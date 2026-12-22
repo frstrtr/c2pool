@@ -77,6 +77,7 @@ class Node : public bip110::interfaces::Node
 
     void init_p2p()
     {
+        if (m_p2p) m_p2p->stop();   // a replaced driver never dials again
         m_p2p = std::make_shared<NodeP2P<config_t>>(m_context, this, m_config);
         // Register the OWNING control block with core::Client BEFORE connect() so
         // every async resolve/connect pins the node with a strong ref. Robust
@@ -135,6 +136,9 @@ public:
         // (set_lifetime + strong-ref capture in core::Client), the old node stays
         // alive until the handler runs — make_socket()'s dynamic_cast can NEVER
         // touch freed memory. This is the exact race the addrman dial-storm hit.
+        // Stopped first: that pending completion keeps the old driver alive,
+        // and it must not dial again meanwhile.
+        if (m_p2p) m_p2p->stop();
         m_p2p = std::make_shared<NodeP2P<config_t>>(m_context, this, m_config);
         m_p2p->set_lifetime(m_p2p);
         assert(m_p2p->lifetime_armed() && "coin-P2P dial lifetime failed to arm");

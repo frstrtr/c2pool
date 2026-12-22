@@ -112,6 +112,34 @@ int c2pool_dash_verify_input(const unsigned char* script_pubkey, unsigned int sc
 }
 
 extern "C" C2POOL_DASH_SCRIPT_EXPORT
+int c2pool_dash_verify_tx(const unsigned char* tx_to, unsigned int tx_to_len,
+                          const unsigned char* const* script_pubkeys,
+                          const unsigned int* script_pubkey_lens,
+                          unsigned int n_inputs, unsigned int flags)
+{
+    try {
+        TxInputStream stream(PROTOCOL_VERSION, tx_to, tx_to_len);
+        CTransaction tx(deserialize, stream);
+        if (n_inputs == 0 || n_inputs != tx.vin.size()) return 0;
+        if (GetSerializeSize(tx, PROTOCOL_VERSION) != tx_to_len) return 0;
+        CAmount am(0);
+        PrecomputedTransactionData txdata(tx);
+        for (unsigned int i = 0; i < n_inputs; ++i) {
+            if (!VerifyScript(
+                    tx.vin[i].scriptSig,
+                    CScript(script_pubkeys[i], script_pubkeys[i] + script_pubkey_lens[i]),
+                    flags,
+                    TransactionSignatureChecker(&tx, i, am, txdata, MissingDataBehavior::FAIL),
+                    nullptr))
+                return 0;
+        }
+        return 1;
+    } catch (const std::exception&) {
+        return 0; // deserialization / any error => fail-closed exclude
+    }
+}
+
+extern "C" C2POOL_DASH_SCRIPT_EXPORT
 int c2pool_dash_legacy_sighash(const unsigned char* tx_to, unsigned int tx_to_len,
                                unsigned int nIn,
                                const unsigned char* script_code, unsigned int script_code_len,

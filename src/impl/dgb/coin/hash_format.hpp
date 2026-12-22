@@ -19,6 +19,7 @@
 // ---------------------------------------------------------------------------
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "dgb_arith256.hpp"  // dgb::coin::u256
@@ -37,6 +38,29 @@ inline std::string u256_be_display_hex(const u256& v)
             out.push_back(H[(w >> sh) & 0xF]);
     }
     return out;
+}
+
+// The inverse: a 64-hex big-endian display hash (either case) as the u256;
+// none for any other text.
+inline std::optional<u256> u256_from_be_display_hex(const std::string& hex)
+{
+    if (hex.size() != 64)
+        return std::nullopt;
+    u256 v;
+    for (int li = 3; li >= 0; --li) {
+        uint64_t w = 0;
+        for (int k = 0; k < 16; ++k) {
+            const char c = hex[static_cast<std::size_t>((3 - li) * 16 + k)];
+            int d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else return std::nullopt;
+            w = (w << 4) | static_cast<uint64_t>(d);
+        }
+        v.limb[li] = w;
+    }
+    return v;
 }
 
 } // namespace dgb::coin

@@ -4,8 +4,8 @@
 // contains + attempt_verify hold one continuous lock, gated on owns_lock() —
 // the BTC reference shape (btc/node.cpp:1054-1058; LTC mirror f445db8e). The
 // prior code read m_tracker.chain.contains() UNLOCKED in the early-return guard,
-// racing clean_tracker()`s exclusive prune -> UAF/SIGSEGV once an M3/#82 caller
-// wires notify_local_share (today zero callers -> latent).
+// racing clean_tracker()`s exclusive prune -> UAF/SIGSEGV. notify_local_share
+// runs for every minted share (the main_dgb.cpp mint path, #884).
 //
 // A true data-race repro is nondeterministic; this guard is the deterministic
 // red/green the invariant admits: it parses the shipped node.cpp and asserts the

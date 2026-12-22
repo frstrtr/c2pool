@@ -145,7 +145,9 @@ template<typename X> const X& ReadWriteAsHelper(const X& x) { return x; }
 #undef READWRITE
 #endif
 #define READWRITE(...) (::legacy::SerReadWriteMany(s, ser_action, __VA_ARGS__))
-#define READWRITEAS(type, obj) (::legacy::SerReadWriteMany(s, ser_action, ReadWriteAsHelper<type>(obj)))
+// ::legacy:: qualified like the rest: CScript (global namespace) expands this in
+// its own SERIALIZE_METHODS, where an unqualified name finds nothing.
+#define READWRITEAS(type, obj) (::legacy::SerReadWriteMany(s, ser_action, ::legacy::ReadWriteAsHelper<type>(obj)))
 #define SER_READ(obj, code) ::legacy::SerRead(s, ser_action, obj, [&](Stream& s, typename std::remove_const<Type>::type& obj) { code; })
 #define SER_WRITE(obj, code) ::legacy::SerWrite(s, ser_action, obj, [&](Stream& s, const Type& obj) { code; })
 
@@ -1113,6 +1115,83 @@ size_t GetSerializeSizeMany(int nVersion, const T&... t)
     SerializeMany(sc, t...);
     return sc.size();
 }
+
+// ---------------------------------------------------------------------------
+// Serialization parameters, from Bitcoin Core v27.2 src/serialize.h (MIT).
+// Added for the vendored primitives/transaction.h (TX_WITH_WITNESS /
+// TX_NO_WITNESS). Additive: nothing above this line uses it. Differences from
+// upstream: ::Serialize/::Unserialize are ::legacy:: qualified (this file's
+// namespace), and the LIFETIMEBOUND annotations are omitted (this header does
+// not include attributes.h).
+// ---------------------------------------------------------------------------
+
+/** Wrapper that overrides the GetParams() function of a stream (and hides GetVersion/GetType). */
+template <typename Params, typename SubStream>
+class ParamsStream
+{
+    const Params& m_params;
+    SubStream& m_substream; // private to avoid leaking version/type into serialization code that shouldn't see it
+
+public:
+    ParamsStream(const Params& params, SubStream& substream) : m_params{params}, m_substream{substream} {}
+    template <typename U> ParamsStream& operator<<(const U& obj) { ::legacy::Serialize(*this, obj); return *this; }
+    template <typename U> ParamsStream& operator>>(U&& obj) { ::legacy::Unserialize(*this, obj); return *this; }
+    void write(Span<const std::byte> src) { m_substream.write(src); }
+    void read(Span<std::byte> dst) { m_substream.read(dst); }
+    void ignore(size_t num) { m_substream.ignore(num); }
+    bool eof() const { return m_substream.eof(); }
+    size_t size() const { return m_substream.size(); }
+    const Params& GetParams() const { return m_params; }
+    int GetVersion() = delete; // Deprecated with Params usage
+    int GetType() = delete;    // Deprecated with Params usage
+};
+
+/** Wrapper that serializes objects with the specified parameters. */
+template <typename Params, typename T>
+class ParamsWrapper
+{
+    const Params& m_params;
+    T& m_object;
+
+public:
+    explicit ParamsWrapper(const Params& params, T& obj) : m_params{params}, m_object{obj} {}
+
+    template <typename Stream>
+    void Serialize(Stream& s) const
+    {
+        ParamsStream ss{m_params, s};
+        ::legacy::Serialize(ss, m_object);
+    }
+    template <typename Stream>
+    void Unserialize(Stream& s)
+    {
+        ParamsStream ss{m_params, s};
+        ::legacy::Unserialize(ss, m_object);
+    }
+};
+
+/**
+ * Helper macro for SerParams structs
+ *
+ * Allows you define SerParams instances and then apply them directly
+ * to an object via function call syntax, eg:
+ *
+ *   constexpr SerParams FOO{....};
+ *   ss << FOO(obj);
+ *
+ * core/pack.hpp defines the same macro, token for token, for c2pool's own
+ * ::ParamsWrapper. The name inside resolves at the point of use, so a struct in
+ * namespace legacy gets legacy::ParamsWrapper and every other one keeps
+ * ::ParamsWrapper; whichever header comes first defines it.
+ */
+#ifndef SER_PARAMS_OPFUNC
+#define SER_PARAMS_OPFUNC                                                                \
+    template <typename T>                                                                \
+    auto operator()(T&& t) const                                                         \
+    {                                                                                    \
+        return ParamsWrapper{*this, t};                                                  \
+    }
+#endif
 
 } // namespace legacy
 

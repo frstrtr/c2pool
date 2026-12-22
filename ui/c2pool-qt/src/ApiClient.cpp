@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ApiClient.hpp"
 
+#include "ApiReachability.hpp"
+
 #include <QFile>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -53,6 +55,8 @@ void ApiClient::getJson(const QString& path, JsonSuccess onSuccess, Failure onFa
 
         connect(reply, &QNetworkReply::finished, this, [this, reply, onSuccess, onFailure, attempts, doRequest]() {
             const auto err = reply->error();
+            const int httpStatus =
+                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             const QByteArray payload = reply->readAll();
             reply->deleteLater();
 
@@ -63,7 +67,11 @@ void ApiClient::getJson(const QString& path, JsonSuccess onSuccess, Failure onFa
                     return;
                 }
                 const QString message = QString("HTTP error: %1").arg(reply->errorString());
-                emit connectionStateChanged("offline");
+                // An error status (403 from a loopback-only route, 404, 500)
+                // is still an answer from the node; a proxy's 502/503/504 or
+                // no response is not.
+                emit connectionStateChanged(QString::fromLatin1(
+                    c2pool_qt::apiStateName(c2pool_qt::apiOnlineForStatus(httpStatus))));
                 emit requestFailed(message);
                 onFailure(message);
                 return;
@@ -98,6 +106,8 @@ void ApiClient::getText(const QString& path, TextSuccess onSuccess, Failure onFa
 
         connect(reply, &QNetworkReply::finished, this, [this, reply, onSuccess, onFailure, attempts, doRequest]() {
             const auto err = reply->error();
+            const int httpStatus =
+                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             const QByteArray payload = reply->readAll();
             reply->deleteLater();
 
@@ -108,7 +118,11 @@ void ApiClient::getText(const QString& path, TextSuccess onSuccess, Failure onFa
                     return;
                 }
                 const QString message = QString("HTTP error: %1").arg(reply->errorString());
-                emit connectionStateChanged("offline");
+                // An error status (403 from a loopback-only route, 404, 500)
+                // is still an answer from the node; a proxy's 502/503/504 or
+                // no response is not.
+                emit connectionStateChanged(QString::fromLatin1(
+                    c2pool_qt::apiStateName(c2pool_qt::apiOnlineForStatus(httpStatus))));
                 emit requestFailed(message);
                 onFailure(message);
                 return;

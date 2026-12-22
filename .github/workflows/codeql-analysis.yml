@@ -5,16 +5,36 @@ on:
     branches: ["master"]
   pull_request:
     branches: ["master"]
+    # Pull requests run CodeQL only when a C/C++ or CMake source (or this
+    # file) changes. CodeQL is not a branch-protection or ruleset required
+    # context, so a pull request outside these paths has no CodeQL run and
+    # nothing waits on it. Every push to master and the nightly schedule run
+    # both languages unfiltered.
+    paths:
+      - '**/*.c'
+      - '**/*.cc'
+      - '**/*.cpp'
+      - '**/*.cxx'
+      - '**/*.h'
+      - '**/*.hh'
+      - '**/*.hpp'
+      - '**/*.hxx'
+      - '**/*.inc'
+      - '**/*.ipp'
+      - '**/*.inl'
+      - '**/CMakeLists.txt'
+      - '**/*.cmake'
+      - '.github/workflows/codeql-analysis.yml'
   schedule:
-    - cron: '30 1 * * 1'   # Weekly on Monday 01:30 UTC
+    - cron: '30 1 * * *'   # Nightly 01:30 UTC
 
-# Concurrency: a newer run on the same ref cancels the stale in-progress
-# one, cutting concurrent load on the shared self-hosted pool (the OOM/
-# oversubscription root cause, not just queue depth). Per-ref group so
-# distinct PRs/branches never cancel each other.
+# Concurrency: one group per pull request; a new push to the pull request
+# cancels its stale run. Push and schedule runs get a group of their own
+# (run_id), so a master or nightly run is never cancelled and never replaced
+# while pending.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 
 env:
@@ -27,18 +47,20 @@ env:
 
 jobs:
   analyze:
-    # Reap-guard: the c-cpp leg takes a HOST-SIDE exclusive flock (see
-    # "Acquire per-host heavy-leg lock" below) shared with build.yml
-    # linux-asan, so CodeQL c-cpp and the ASan build are never co-resident
-    # on one physical host: runner processes on one host share /tmp, so
-    # the flock is exactly per-host mutual exclusion -- a second heavy leg
-    # on the same host WAITS (nothing is ever cancelled) while different
-    # hosts run in parallel. The python leg (build-mode: none) is light
-    # and does not take the lock. A workflow-level concurrency group is
-    # deliberately NOT used: GitHub keeps at most 1 running + 1 pending
-    # per group and CANCELS older pending entries, so a shared repo-global
-    # group deterministically self-cancelled one of each run's own jobs
-    # and serialized all heavy legs repo-wide.
+    # Both legs run on GitHub-hosted ubuntu-24.04 with build-mode: none, so
+    # neither compiles anything, needs the Conan dependency stack, or holds a
+    # self-hosted runner or a per-host heavy-leg slot.
+    #
+    # The self-hosted traced-build path is kept intact below and is inert
+    # here: the heavy-leg lock acquire/release, the bundle staging and the
+    # Conan + cmake steps are all gated on `matrix.build-mode == 'manual'`
+    # and/or `runner.environment != 'github-hosted'`. Reverting to a traced
+    # c-cpp build on the pool is two lines: runs-on back to the
+    # c2pool-build expression and the c-cpp build-mode back to manual
+    # (then also restore the analyze threads/ram caps for that host).
+    # A repo-global workflow concurrency group is deliberately NOT used:
+    # GitHub keeps at most 1 running + 1 pending per group and CANCELS
+    # older pending entries; the group above is per pull request / per run.
     name: Analyze (${{ matrix.language }})
     # Hard cap: the analyze job had no timeout-minutes, so a wedged
     # CodeQL tracer build (uncapped, not the orphan-reap class of #1027/
@@ -49,29 +71,16 @@ jobs:
     # well under the ~2h death point, converting the hang to a
     # deterministic red without touching any legitimate run. +60 min on
     # top of that budget for the per-host heavy-leg lock wait (worst case:
-    # queued behind one full ASan leg on the same host) => 150; the 60-min
-    # STEP cap on the analyze phase below keeps the wedged-tracer fast-red
-    # property unchanged.
+    # queued behind one full ASan leg on the same host) => 150. On the
+    # GitHub-hosted runner there is no lock wait, and the 150-min job cap
+    # stays above the 120-min analyze STEP cap below.
     timeout-minutes: 150
-    # STAYS on c2pool-build — MEASURED, and revisitable (see below).
-    # Two reasons, one temporary and one structural:
-    #  1. TEMPORARY — staging the ~823 MB CodeQL CLI bundle failed on the heavy
-    #     host ("Unable to download and extract CodeQL CLI: the process
-    #     '/usr/bin/tar' failed with exit code 2", 4 attempts / 4 failures).
-    #     Root cause is THROUGHPUT, not corruption: that host's egress varies
-    #     ~258 KB/s..1 MB/s, so a fixed step timeout cuts a large transfer
-    #     mid-flight and leaves a short tarball. Measured directly — the same
-    #     226 MB artifact fetched INTACT once (gzip OK, 1 MB/s) and truncated at
-    #     108 MB on the next attempt purely by timing out at 258 KB/s. Not PMTU:
-    #     TCP completes fine when given time. The bundle has since been cached
-    #     on that host, so this blocker is expected to clear — re-test before
-    #     assuming it still applies.
-    #  2. STRUCTURAL — flock separation. This job and build.yml's linux-asan are
-    #     the ONLY two holders of the per-host reap-guard flock (#1105), and
-    #     linux-asan runs on c2pool-heavy, so these two must stay on different
-    #     hosts or they serialize (measured: the second holder sat blocked in
-    #     `flock -x -w 3600`). Reason 2 stands even after reason 1 clears.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
+    # GitHub-hosted for every event (the repository is public). The earlier
+    # reasons for c2pool-build no longer apply here: the hosted runner takes the
+    # bundle from its tool cache or GitHub's own network (not the lossy WAN
+    # uplink), and with no traced build this job takes no per-host heavy-leg
+    # flock, so it never serializes against build.yml linux-asan.
+    runs-on: ubuntu-24.04
     permissions:
       security-events: write
       packages: read
@@ -82,8 +91,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # build-mode: none = C/C++ extraction without a build (no Conan, no
+          # cmake, no compiler run). The traced path is build-mode: manual.
           - language: c-cpp
-            build-mode: manual
+            build-mode: none
           - language: python
             build-mode: none
 
@@ -425,21 +436,21 @@ jobs:
       # ── Analysis ──────────────────────────────────────────────────────────
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
-        # Step-level cap on the analyze phase only. The 90-min job cap
-        # (see analyze.timeout-minutes) covers init+build+analyze together;
-        # this tighter step cap fast-reds a wedged run-queries/extractor
-        # (the CodeQL-java-tracer runaway class, e.g. runner 145-1) without
-        # waiting on the whole-job budget. Whole-job p95 of successful runs
-        # is 59.2 min, so analyze alone sits comfortably under 60.
-        timeout-minutes: 60
+        # Step-level cap on the analyze phase only. The job cap (see
+        # analyze.timeout-minutes) covers init+analyze together; this tighter
+        # step cap fast-reds a wedged run-queries/extractor (the
+        # CodeQL-java-tracer runaway class, e.g. runner 145-1) without waiting
+        # on the whole-job budget. 120 min: with build-mode: none the C/C++
+        # extraction runs inside this step, on a 4-vCPU hosted runner instead
+        # of a 12-thread self-hosted allocation (traced runs: build ~8 min +
+        # analyze ~7-10 min on 12 threads).
+        timeout-minutes: 120
         with:
           category: "/language:${{ matrix.language }}"
-          # Cap the run-queries footprint on the shared self-hosted 905 box so
-          # CodeQL does not co-OOM with a concurrent ASan job (was auto-sizing
-          # to --ram=60466 --threads=32, nearly the whole box). 0 = action
-          # auto-default, kept for github-hosted (fork) runs.
-          threads: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '12' || '0' }}
-          ram: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '20000' || '0' }}
+          # threads/ram are left to the action's auto-sizing for the hosted
+          # runner (all vCPUs, total RAM minus the system reserve). The former
+          # self-hosted caps (12 threads / 20000 MB) would exceed the hosted
+          # runner's RAM, and an explicit ram of 0 is rejected by the action.
 
       # Steady-state disk hygiene on the VM905 self-hosted runners: drop the
       # checkout payload and _temp, keep _actions/_tool/_update. Always runs.

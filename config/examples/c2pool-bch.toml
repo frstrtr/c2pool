@@ -61,9 +61,12 @@
 [bch.coin_p2p]
 discover = true             # daemonless Bitcoin Cash peer discovery; default false. Must be exactly true (lower case)
 # connect = "203.0.113.10:8333"   # one explicit BCHN peer HOST[:PORT] (CLI --peer); default none. Port omitted = network default (8333 mainnet); port 0 = no explicit peer, use the seed ladder
+# exclusive = false         # the coin peer pool dials only the connect peer (CLI --coin-p2p-exclusive); default false: the connect peer, kept connected outside the target, and up to 20 discovered peers. Must be exactly true (lower case)
 
 [bch.web]
 port = 8085                 # dashboard TCP port; default 0 (off). For a specific bind address use the CLI: --http 127.0.0.1:8085
+# external_ip = "pool.example.com"   # public IP or host name shown in /node_info and the dashboard Stratum URL (behind NAT); default: looked up once at start. CLI --external-ip wins
+# analytics_id = "G-XXXXXXXXXX"   # Google Analytics: GA4 page views only after the visitor accepts the consent bar, addresses and query strings stripped; you need your own privacy notice. Default "" (off). CLI --analytics-id wins
 
 [bch.embedded]
 anchor = 0                  # cold-start ABLA floor anchor, a block HEIGHT (integer); default 0. The catalog help text says H:HASH, but the binary reads a plain height
@@ -72,7 +75,7 @@ anchor = 0                  # cold-start ABLA floor anchor, a block HEIGHT (inte
 # auth_file = "/home/<user>/.bitcoin/bitcoin.conf"   # BCHN bitcoin.conf (rpcuser/rpcpassword) for the external-RPC fallback, endpoint 127.0.0.1:<rpcport> (CLI --rpc-conf); default none
 
 [bch.money]
-# give_author_pct = 0.1                        # [money] author donation, percent 0-100; default 0.1
+# give_author_pct = 0.1                        # [money] author donation, percent 0-100; default 0.1 while minting V35 shares, 0.5 from the first V36 share; a value set here is used for every share version, V36 included
 # node_owner_fee_pct = 1.0                     # [money] node-owner fee, percent 0-100; default 0 (off); needs node_owner_address
 # node_owner_address = "<your-BCH-address>"    # [money] where the node-owner fee is paid; default none
 

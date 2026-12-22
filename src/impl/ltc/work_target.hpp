@@ -1,8 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <core/target_utils.hpp>
 #include <core/uint256.hpp>
 
@@ -88,6 +90,9 @@ struct JobTargetInputs
     uint64_t dust_threshold{0};      // PoolConfig::dust_threshold()
     uint32_t spread{0};              // PoolConfig::SPREAD
     uint32_t block_bits{0};
+    // The login's "/N" (IWorkSource::build_connection_coinbase_for
+    // desired_share_difficulty), internal units as p2pool's; none: no "/N".
+    std::optional<double> share_difficulty;
 };
 
 // The desired share target of a job, before compute_share_target clips it
@@ -102,8 +107,21 @@ struct JobTargetInputs
 // is 0, below DUST, and the dust target applies (p2pool work.py 3020-3028
 // runs it whatever the rate). No rate and no chain an hour deep: the easiest
 // target (2**256-1, clipped to pre_target3).
+// A login "/N" (share_difficulty) is p2pool's desired_share_target from
+// get_user_details, difficulty_to_target(N): get_work runs neither cap then
+// (both sit under `if desired_share_target is None`), so it is the desired
+// target as it is, clipped into the band like any other. N is in p2pool's
+// units, the same as "+N": difficulty 1 is 0x00000000ffff0000..., not scaled
+// by DUMB_SCRYPT_DIFF (p2pool multiplies only the set_difficulty it sends).
+// An N p2pool's difficulty_to_target raises on (below ~1e-241) sets no
+// target there, so the caps apply.
 inline uint256 job_desired_share_target(const JobTargetInputs& in)
 {
+    if (in.share_difficulty) {
+        if (const auto t = chain::difficulty_to_target(*in.share_difficulty))
+            return *t;
+    }
+
     uint256 desired;
     desired.SetHex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
 
@@ -133,6 +151,70 @@ inline uint256 job_desired_share_target(const JobTargetInputs& in)
         }
     }
     return desired;
+}
+
+// ---- Stale-tip serve clamp ------------------------------------------------
+// Port of p2pool-merged-v36 work.py (3c96a793): while the job's previous share
+// (the sharechain tip) has a timestamp more than 600 s behind the wall clock,
+// the job's desired share target is capped at 4x that share's own target
+// (get_work :3077, after the caps above and a login "/N"). It only ever lowers
+// (hardens) what a job asks for: compute_share_target, its band and its
+// emergency decay, and every share check are unchanged. With the tip fresh,
+// or no tip, the desired target is as it was.
+
+// work.py:2110 _serve_stale_tip_max_age (seconds).
+inline constexpr double SERVE_STALE_TIP_MAX_AGE = 600.0;
+// work.py:2155 _stale_tip_serve_max_easing.
+inline constexpr uint32_t STALE_TIP_SERVE_MAX_EASING = 4;
+
+// The job's previous share as the clamp reads it: its own target (from its
+// bits) and its timestamp.
+struct ServeTip
+{
+    uint256  target;
+    uint32_t timestamp{0};
+};
+
+// work.py:2112 _tip_is_stale: time.time() - tip.timestamp > 600.0, strictly.
+// No tip (none, or not in the chain): not stale.
+inline bool tip_is_stale(const std::optional<ServeTip>& tip, double now)
+{
+    return tip && (now - static_cast<double>(tip->timestamp)) > SERVE_STALE_TIP_MAX_AGE;
+}
+
+// work.py:2157 _clamp_stale_tip_serve_target: min(desired, tip.target * 4)
+// while the tip is stale, else desired. The product is taken in 288 bits (the
+// oracle's integers are unbounded): a cap above 2**256-1 leaves desired.
+inline uint256 clamp_stale_tip_serve_target(const uint256& desired, const std::optional<ServeTip>& tip, double now)
+{
+    if (!tip_is_stale(tip, now))
+        return desired;
+    const uint288 cap = uint288(tip->target) * STALE_TIP_SERVE_MAX_EASING;
+    if (!(cap < uint288(desired)))
+        return desired;
+    uint256 out;
+    out.SetHex(cap.GetHex());
+    return out;
+}
+
+// The job's previous share as a ServeTip; none when it is null or not in the
+// chain (work.py: no best share, or a failed read, is "not stale").
+template <class ShareChain>
+std::optional<ServeTip> serve_tip(ShareChain& share_chain, const uint256& prev_share)
+{
+    std::optional<ServeTip> tip;
+    if (prev_share.IsNull() || !share_chain.contains(prev_share))
+        return tip;
+    share_chain.get(prev_share).share.invoke([&](auto* s) {
+        tip = ServeTip{chain::bits_to_target(s->m_bits), s->m_timestamp};
+    });
+    return tip;
+}
+
+// The clock the clamp reads (work.py: time.time()), in seconds.
+inline double serve_clock_now()
+{
+    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 } // namespace ltc::stratum

@@ -20,18 +20,21 @@
 
 namespace c2w::companion::sched {
 
-// Every name below is copied string-for-string from master c7a3bd0cd:
-//   node_coin_state.hpp:715,719          inject-disabled, inject-type-unsupported
-//   mempool.hpp:728-740                  inject_gate_name()
-//   tx_inject_pool.hpp:76-82             admit_name()
+// Every name below is copied string-for-string from master 7ab5099b0:
+//   node_coin_state.hpp:827,831,1088     inject-disabled, inject-type-unsupported,
+//                                        inject-pool-parent-refused
+//   mempool.hpp:931-946                  inject_gate_name()
+//   tx_inject_pool.hpp:100-108           admit_name()
 //   inject_rate_limiter.hpp:83-98        verdict_name() / scoped_name()
 //   inject_sandbox.hpp:91-97             the sandbox verdict names
-// The `*-unknown` names are the node's own unreachable switch defaults.
+// The `*-unknown` names are the node's own unreachable switch defaults;
+// inject-pool-not-tracked is a retrack-only verdict the submit route never answers.
 namespace cause {
 inline constexpr const char* Ok = "ok";
 // node_coin_state.hpp
 inline constexpr const char* Disabled = "inject-disabled";
 inline constexpr const char* TypeUnsupported = "inject-type-unsupported";
+inline constexpr const char* PoolParentRefused = "inject-pool-parent-refused";
 // mempool.hpp add_inject gate
 inline constexpr const char* Oversize = "inject-oversize";
 inline constexpr const char* ScriptCheckUnarmed = "inject-script-check-unarmed";
@@ -44,12 +47,14 @@ inline constexpr const char* BadVersionOrType = "inject-bad-txns-version-or-type
 inline constexpr const char* FeeAboveMax = "inject-fee-above-max";
 inline constexpr const char* ScriptInvalid = "inject-script-invalid";
 inline constexpr const char* SpentShapedOutput = "inject-spent-shaped-output";
+inline constexpr const char* BadAssetLock = "inject-bad-assetlocktx";
 inline constexpr const char* GateUnknown = "inject-unknown";
 // tx_inject_pool.hpp
 inline constexpr const char* PoolDuplicate = "inject-pool-duplicate";
 inline constexpr const char* PoolFull = "inject-pool-full";
 inline constexpr const char* PoolTotalBytes = "inject-pool-total-bytes-exceeded";
 inline constexpr const char* PoolOversize = "inject-pool-oversize";
+inline constexpr const char* PoolNotTracked = "inject-pool-not-tracked";
 inline constexpr const char* PoolUnknown = "inject-pool-unknown";
 // inject_rate_limiter.hpp (local, then aggregate-peer scope)
 inline constexpr const char* RateLimitedCount = "inject-rate-limited-count";
@@ -65,7 +70,13 @@ inline constexpr const char* SandboxScriptsigTooLarge = "inject-sandbox-scriptsi
 inline constexpr const char* SandboxTotalScriptsigTooLarge = "inject-sandbox-total-scriptsig-too-large";
 inline constexpr const char* SandboxTooManySigops = "inject-sandbox-too-many-sigops";
 inline constexpr const char* SandboxUnknown = "inject-sandbox-unknown";
-// Reserved (runtime-submit design; not on master):
+// Node slice N3 (POST /api/tx-inject/validate and the submit path it shares;
+// branch dash/utxo-scan-endpoint, NOT on master yet). They land with that node
+// PR, so they are kept out of node_cause_names() (the master list the parity
+// KAT pins) and listed by pending_node_cause_names() instead.
+inline constexpr const char* TipUnknown = "inject-tip-unknown";                     // node has no tip yet: wait
+inline constexpr const char* InputSpentInMempool = "inject-input-spent-in-mempool"; // another pool tx spends an input
+// Reserved (runtime-submit design; not on master; N3 emits it too):
 inline constexpr const char* ImmatureCoinbaseInput = "inject-immature-coinbase-input";
 inline constexpr const char* PrevoutPrefix = "inject-prevout-";
 inline constexpr const char* OraclePrefix = "inject-oracle-";
@@ -74,8 +85,15 @@ inline constexpr const char* BadToken = "missing or invalid control token";
 } // namespace cause
 
 // Every cause name the master node can put in a submit reply (the list above,
-// without the reserved prefixes), for the KAT drift check.
+// without the reserved prefixes and the pending N3 names), for the KAT drift check.
 const char* const* node_cause_names(size_t& count);
+
+// The names a node built from a pending node slice emits on top of master
+// (N3: inject-tip-unknown, inject-input-spent-in-mempool,
+// inject-immature-coinbase-input). Each is classified; the drift tripwire
+// accepts them in node headers, and they move into node_cause_names() when
+// that node slice is merged.
+const char* const* pending_node_cause_names(size_t& count);
 
 struct Outcome {
     State next = State::Ready;

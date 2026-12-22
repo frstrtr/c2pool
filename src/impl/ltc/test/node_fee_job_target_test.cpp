@@ -35,8 +35,13 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
+
 #include <algorithm>
+#include <cmath>
+#include <fstream>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -51,6 +56,7 @@
 #include <core/uint256.hpp>
 #include <core/web_server.hpp>
 #include <impl/ltc/config_pool.hpp>
+#include <impl/ltc/share.hpp>
 #include <impl/ltc/share_tracker.hpp>
 #include <impl/ltc/work_target.hpp>
 
@@ -97,11 +103,12 @@ double attempts(uint32_t bits)
 struct Node {
     ltc::ShareTracker tracker;
     std::map<PayoutKey, double> rates;
-    uint32_t share_bits(const PayoutKey& rate_key)
+    uint32_t share_bits(const PayoutKey& rate_key, const std::optional<double>& share_difficulty = std::nullopt)
     {
         ltc::stratum::JobTargetInputs in;
         in.local_hash_rate = ltc::stratum::job_local_hash_rate(rates, rate_key);
         in.share_period = ltc::PoolConfig::share_period();
+        in.share_difficulty = share_difficulty;
         const auto desired = ltc::stratum::job_desired_share_target(in);
         return tracker.compute_share_target(uint256(), 1600000000u, desired).bits;
     }
@@ -173,23 +180,27 @@ struct Rig {
         mi.set_ref_hash_fn([this](const uint256&, const std::vector<unsigned char>&,
                                   const std::vector<unsigned char>&, const PayoutKey& rate_key,
                                   uint64_t, uint32_t, uint32_t, bool, const std::string&, const uint256&,
-                                  const Merged&, const std::vector<uint256>&) {
+                                  const Merged&, const std::vector<uint256>&,
+                                  const std::optional<uint16_t>&,
+                                  const std::optional<double>& share_difficulty) {
             MiningInterface::RefHashResult r;
             r.ref_hash.SetHex(std::string(64, '5'));
-            r.bits = node.share_bits(rate_key);
+            r.bits = node.share_bits(rate_key, share_difficulty);
             return r;
         });
         mi.refresh_work();
     }
     // (the job's payout, its frozen share bits)
-    std::pair<std::vector<unsigned char>, uint32_t> job(const PayoutKey& login, const std::vector<unsigned char>& script)
+    std::pair<std::vector<unsigned char>, uint32_t> job(const PayoutKey& login, const std::vector<unsigned char>& script,
+                                                        const std::optional<double>& share_difficulty = std::nullopt)
     {
         auto payout = script;
         Merged merged;
         mi.decide_job_payout(payout, merged);
         uint256 prev;
         prev.SetHex("01");
-        const auto cbr = mi.build_connection_coinbase_for(login, prev, "aabbccdd", payout, merged);
+        const auto cbr = mi.build_connection_coinbase_for(login, prev, "aabbccdd", payout, merged, std::nullopt,
+                                                          share_difficulty);
         EXPECT_FALSE(cbr.coinb1.empty());
         return {payout, cbr.snapshot.frozen_ref.bits};
     }
@@ -323,4 +334,252 @@ TEST(NodeFeeJobTarget, SmallMinerKeepsItsWeightBesideABigOne)
     const double due = small_conn / (small_conn + 9 * big_conn);
     EXPECT_NEAR(weight.front() / total / due, 1.0, 1e-9)
         << "the small miner's weight is its hash rate (was 1/30 of it)";
+}
+
+// ---------------------------------------------------------------------------
+// The login's "/N" (p2pool desired_share_target from get_user_details): the
+// job's desired target is difficulty_to_target(N) in place of both caps,
+// then the same band clip [pre_target3/30, pre_target3]. Without one the job
+// is sized exactly as before.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The band of a job with no prev share in the tracker: [MAX_TARGET/30, MAX_TARGET].
+uint256 band_hi() { return ltc::PoolConfig::max_target(); }
+uint256 band_lo() { return ltc::PoolConfig::max_target() / 30; }
+
+// The difficulty (p2pool units: difficulty 1 = 0x00000000ffff0000...) of a target.
+double difficulty_of(const uint256& t) { return chain::target_to_difficulty(t); }
+
+} // namespace
+
+TEST(ShareDifficultySuffix, SlashNInTheBandIsTheJobsShareTarget)
+{
+    Rig r;
+    // A difficulty in the middle of the band (geometric mean of its edges).
+    const double n = std::sqrt(difficulty_of(band_hi()) * difficulty_of(band_lo()));
+    const auto want = chain::difficulty_to_target(n);
+    ASSERT_TRUE(want.has_value());
+    ASSERT_TRUE(*want > band_lo() && *want < band_hi());
+
+    const auto [payout, bits] = r.job(key_of(0x0a), p2pkh(0x0a), n);
+    EXPECT_EQ(payout, p2pkh(0x0a));
+    EXPECT_EQ(bits, chain::target_to_bits_upper_bound(*want)) << "the job's share target is difficulty_to_target(N)";
+    EXPECT_NE(bits, r.job(key_of(0x0a), p2pkh(0x0a)).second) << "without \"/N\" the job had the band's easiest";
+}
+
+TEST(ShareDifficultySuffix, SlashNIsClippedIntoTheBand)
+{
+    Rig r;
+    const uint32_t easiest = r.node.easiest();
+    const uint32_t hardest = chain::target_to_bits_upper_bound(band_lo());
+    EXPECT_EQ(r.job(key_of(0x0a), p2pkh(0x0a), 1e-6).second, easiest) << "an easier N: the band's easy edge";
+    EXPECT_EQ(r.job(key_of(0x0a), p2pkh(0x0a), 1e12).second, hardest) << "a harder N: the band's hard edge";
+}
+
+// "/N" replaces the per-miner caps (p2pool get_work runs them only when the
+// login gave none): a miner at the hard edge asking for an easy share gets it.
+TEST(ShareDifficultySuffix, SlashNReplacesTheRateCap)
+{
+    Rig r;
+    const double a_easy = attempts(r.node.easiest());
+    r.node.rates[key_of(0x0a)] = a_easy * 100.0;   // Cap 1 wants ~1e5 x the easiest share
+    const uint32_t capped = r.job(key_of(0x0a), p2pkh(0x0a)).second;
+    ASSERT_NEAR(attempts(capped) / a_easy, 30.0, 0.1) << "the rate cap: the hard edge";
+    const double easy_n = difficulty_of(band_hi()) / 2.0;   // easier than the band: clipped to its easy edge
+    EXPECT_EQ(r.job(key_of(0x0a), p2pkh(0x0a), easy_n).second, r.node.easiest())
+        << "\"/N\" in place of the cap, then the band clip";
+}
+
+// Without "/N" the desired target is the caps' exactly, whatever the inputs
+// (the master formula, byte for byte).
+TEST(ShareDifficultySuffix, NoSlashNIsTheCapsUnchanged)
+{
+    for (double rate : {0.0, 1.0, 1e6, 1e12, 1e18}) {
+        for (double pool_aps : {0.0, 1e9, 1e15}) {
+            ltc::stratum::JobTargetInputs in;
+            in.local_hash_rate = rate;
+            in.share_period = ltc::PoolConfig::share_period();
+            in.pool_aps = pool_aps;
+            in.subsidy = 625000000;
+            in.dust_threshold = ltc::PoolConfig::dust_threshold();
+            in.spread = ltc::PoolConfig::SPREAD;
+            in.block_bits = 0x1a01cd2d;
+            const auto without = ltc::stratum::job_desired_share_target(in);
+            // The caps as they were computed before "/N" (Cap 1, then Cap 2).
+            uint256 want;
+            want.SetHex(std::string(64, 'f'));
+            if (rate > 0.0 && rate * in.share_period / 0.0167 > 1.0) {
+                const auto cap = ltc::stratum::average_attempts_to_target(rate * in.share_period / 0.0167);
+                if (cap < want) want = cap;
+            }
+            if (pool_aps > 0.0) {
+                const double payout = (rate / pool_aps) * static_cast<double>(in.subsidy);
+                if (payout < static_cast<double>(in.dust_threshold)) {
+                    const uint288 block_aps = chain::target_to_average_attempts(chain::bits_to_target(in.block_bits));
+                    const double dust_avg = static_cast<double>(block_aps.GetLow64()) * in.spread
+                        * static_cast<double>(in.dust_threshold) / static_cast<double>(in.subsidy);
+                    if (dust_avg > 1.0) {
+                        const auto d = ltc::stratum::average_attempts_to_target(dust_avg);
+                        if (d < want) want = d;
+                    }
+                }
+            }
+            EXPECT_EQ(without.GetHex(), want.GetHex()) << "rate " << rate << " pool_aps " << pool_aps;
+            in.share_difficulty = 512.0;
+            EXPECT_EQ(ltc::stratum::job_desired_share_target(in).GetHex(),
+                      "00000000007fff80000000000000000000000000000000000000000000000000")
+                << "\"/512\": difficulty_to_target(512), no cap (p2pool)";
+        }
+    }
+}
+
+// ---- Stale-tip serve clamp on a real sharechain ----------------------------
+// p2pool-merged-v36 work.py get_work :3077 (_clamp_stale_tip_serve_target
+// :2157, _tip_is_stale :2112): a job built on a prev share whose timestamp is
+// more than 600 s behind the clock asks for at most 4x that share's target.
+// The band clip (the REAL ShareTracker::compute_share_target) is unchanged.
+// A one-share chain: the band at its tip is [MAX_TARGET/30, MAX_TARGET].
+namespace {
+
+constexpr uint32_t kTipTs = 1765280000u;
+
+uint256 stale_tip_hash()
+{
+    uint256 h;
+    h.SetHex("7a");
+    return h;
+}
+
+// The tip: a V36 share with `bits`, timestamp kTipTs, alone in the chain.
+uint32_t add_stale_tip(ltc::ShareTracker& t, const uint256& tip_target)
+{
+    const uint32_t bits = chain::target_to_bits_upper_bound(tip_target);
+    auto* sh = new ltc::MergedMiningShare();
+    sh->m_hash = stale_tip_hash();
+    sh->m_prev_hash = uint256();
+    sh->m_bits = bits;
+    sh->m_max_bits = chain::target_to_bits_upper_bound(ltc::PoolConfig::max_target());
+    sh->m_timestamp = kTipTs;
+    sh->m_min_header.m_timestamp = kTipTs;
+    sh->m_min_header.m_bits = 0x1a0fffff;
+    t.add(ltc::ShareType(sh));
+    return bits;
+}
+
+// A job's share bits on `prev` as ref_hash_fn computes them: the rate cap,
+// the stale-tip clamp at `now` (clamped) or none (the path before it), the
+// band clip.
+uint32_t stale_tip_job_bits(ltc::ShareTracker& t, const uint256& prev, double local_hash_rate, double now,
+                            bool clamped = true)
+{
+    ltc::stratum::JobTargetInputs in;
+    in.local_hash_rate = local_hash_rate;
+    in.share_period = ltc::PoolConfig::share_period();
+    uint256 desired = ltc::stratum::job_desired_share_target(in);
+    if (clamped)
+        desired = ltc::stratum::clamp_stale_tip_serve_target(desired, ltc::stratum::serve_tip(t.chain, prev), now);
+    return t.compute_share_target(prev, kTipTs + 1, desired).bits;
+}
+
+std::string collapsed_main_ltc()
+{
+    std::ifstream f(std::string(C2POOL_IMPL_DIR) + "/../c2pool/main_ltc.cpp");
+    std::stringstream ss;
+    ss << f.rdbuf();
+    std::string out;
+    bool space = false;
+    for (const char c : ss.str()) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            space = true;
+            continue;
+        }
+        if (space && !out.empty())
+            out += ' ';
+        space = false;
+        out += c;
+    }
+    return out;
+}
+
+} // namespace
+
+// 601 s without a share: a job with no rate (the easiest the band allows,
+// MAX_TARGET) asks for 4x the tip's target, 5x harder than before.
+TEST(LtcStaleTipServeClamp, StaleTipCapsTheJobAtFourTimesTheTipsTarget)
+{
+    ltc::ShareTracker t;
+    const uint32_t tip_bits = add_stale_tip(t, ltc::PoolConfig::max_target() / 20);
+    const uint32_t before = stale_tip_job_bits(t, stale_tip_hash(), 0.0, kTipTs + 601.0, /*clamped=*/false);
+    ASSERT_EQ(before, stale_tip_job_bits(t, uint256(), 0.0, kTipTs + 601.0, false)) << "no rate: the band top";
+    const uint32_t served = stale_tip_job_bits(t, stale_tip_hash(), 0.0, kTipTs + 601.0);
+    EXPECT_NEAR(attempts(tip_bits) / attempts(served), 4.0, 0.05) << "4x the tip's target";
+    EXPECT_NEAR(attempts(served) / attempts(before), 5.0, 0.05) << "was the band top, MAX_TARGET";
+}
+
+// A tip 30 s and exactly 600 s behind the clock is fresh; past 600 s it is stale.
+TEST(LtcStaleTipServeClamp, AFreshTipLeavesTheJobAsItWas)
+{
+    ltc::ShareTracker t;
+    add_stale_tip(t, ltc::PoolConfig::max_target() / 20);
+    const uint32_t before = stale_tip_job_bits(t, stale_tip_hash(), 0.0, kTipTs + 30.0, false);
+    EXPECT_EQ(stale_tip_job_bits(t, stale_tip_hash(), 0.0, kTipTs + 30.0), before);
+    EXPECT_EQ(stale_tip_job_bits(t, stale_tip_hash(), 0.0, kTipTs + 600.0), before);
+    EXPECT_NE(stale_tip_job_bits(t, stale_tip_hash(), 0.0, kTipTs + 600.5), before);
+}
+
+// A job its miner's rate already makes harder than the cap keeps its target.
+TEST(LtcStaleTipServeClamp, AHarderJobIsKept)
+{
+    ltc::ShareTracker t;
+    add_stale_tip(t, ltc::PoolConfig::max_target() / 20);
+    const double a_easy = attempts(stale_tip_job_bits(t, stale_tip_hash(), 0.0, kTipTs, false));
+    const double rate = a_easy * 100.0;   // Cap 1 wants far harder: the band's hard edge
+    const uint32_t before = stale_tip_job_bits(t, stale_tip_hash(), rate, kTipTs + 3600.0, false);
+    EXPECT_NEAR(attempts(before) / a_easy, 30.0, 0.1) << "the hard edge";
+    EXPECT_EQ(stale_tip_job_bits(t, stale_tip_hash(), rate, kTipTs + 3600.0), before);
+}
+
+// A prev share the chain does not hold is not stale (work.py: a failed read).
+TEST(LtcStaleTipServeClamp, AnUnknownPrevShareIsNotStale)
+{
+    ltc::ShareTracker t;
+    add_stale_tip(t, ltc::PoolConfig::max_target() / 20);
+    uint256 other;
+    other.SetHex("7b");
+    EXPECT_FALSE(ltc::stratum::serve_tip(t.chain, other).has_value());
+    EXPECT_FALSE(ltc::stratum::serve_tip(t.chain, uint256()).has_value());
+    EXPECT_EQ(stale_tip_job_bits(t, other, 0.0, kTipTs + 3600.0),
+              stale_tip_job_bits(t, other, 0.0, kTipTs + 3600.0, false));
+}
+
+// main_ltc's ref_hash_fn serves the clamped target: the job's previous share
+// and the clock feed the clamp after the rate caps, and that one target goes
+// to both compute_share_target calls (the job's bits and the chain-position
+// recompute). No other job path sizes a share.
+TEST(LtcStaleTipServeClamp, RefHashFnServesTheClampedTarget)
+{
+    const std::string src = collapsed_main_ltc();
+    ASSERT_FALSE(src.empty());
+    const auto at = [&](const std::string& s) { return src.find(s); };
+    const auto rate = at("const uint256 rate_desired_target = ltc::stratum::job_desired_share_target(target_in);");
+    const auto tip = at("const auto job_tip = ltc::stratum::serve_tip(guard->chain, frozen_prev_share);");
+    const auto now = at("const double serve_now = ltc::stratum::serve_clock_now();");
+    const auto clamp = at("const uint256 desired_target = ltc::stratum::clamp_stale_tip_serve_target( "
+                          "rate_desired_target, job_tip, serve_now);");
+    const auto bits = at("guard->compute_share_target( frozen_prev_share, timestamp, desired_target);");
+    const auto pos = at("ltc::ref_hash_chain_position(*guard, params, desired_target, bits, share_version);");
+    for (const auto p : {rate, tip, now, clamp, bits, pos})
+        ASSERT_NE(p, std::string::npos);
+    EXPECT_LT(rate, clamp);
+    EXPECT_LT(tip, clamp);
+    EXPECT_LT(now, clamp);
+    EXPECT_LT(clamp, bits);
+    EXPECT_LT(bits, pos);
+    size_t n = 0;
+    for (auto p = src.find("job_desired_share_target("); p != std::string::npos;
+         p = src.find("job_desired_share_target(", p + 1))
+        ++n;
+    EXPECT_EQ(n, 1u) << "one job target path in main_ltc.cpp";
 }

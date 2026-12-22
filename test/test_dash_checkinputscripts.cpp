@@ -30,6 +30,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 using dash::coin::Mempool;
@@ -282,4 +283,333 @@ TEST(DashCheckInputScripts, PackVersionAndTypeSighashParity)
     EXPECT_EQ(probe.n_type, 1u);
     EXPECT_EQ(probe.payload_len, 0u);
     EXPECT_EQ(probe.consumed, tx.size());
+}
+
+// ── One script check per entry and flag set ────────────────────────────────
+
+namespace {
+
+// `n_in` signed P2PKH inputs over coins (seed, i) of 100'000 each, one output.
+MutableTransaction make_spend(const Key& k, const uint256& prev, uint32_t n_in, int64_t fee)
+{
+    MutableTransaction tx;
+    tx.version = 1; tx.type = 0; tx.locktime = 0;
+    for (uint32_t i = 0; i < n_in; ++i) {
+        TxIn in; in.prevout.hash = prev; in.prevout.index = i; in.sequence = 0xffffffffu;
+        tx.vin.push_back(in);
+    }
+    TxOut out; out.value = int64_t{100'000} * n_in - fee; out.scriptPubKey = to_script(k.spk);
+    tx.vout.push_back(out);
+    const auto unsigned_bytes = ser(tx);
+    for (uint32_t i = 0; i < n_in; ++i) {
+        uint8_t sighash[32];
+        EXPECT_EQ(c2pool_dash_legacy_sighash(unsigned_bytes.data(), (unsigned)unsigned_bytes.size(), i,
+                                             k.spk.data(), (unsigned)k.spk.size(), 1, sighash), 1);
+        tx.vin[i].scriptSig = to_script(k.sign_scriptsig(std::vector<uint8_t>(sighash, sighash + 32)));
+    }
+    return tx;
+}
+
+int verify_all(const std::vector<uint8_t>& txb, const std::vector<std::vector<uint8_t>>& spks, uint32_t flags)
+{
+    std::vector<const unsigned char*> p;
+    std::vector<unsigned int> l;
+    for (const auto& s : spks) { p.push_back(s.data()); l.push_back((unsigned)s.size()); }
+    return c2pool_dash_verify_tx(txb.data(), (unsigned)txb.size(), p.data(), l.data(), (unsigned)spks.size(), flags);
+}
+
+// A pool with the real checker behind two counters (per input, per tx).
+struct Counted {
+    UTXOViewCache utxo{nullptr};
+    Mempool mp;
+    int inputs = 0, txs = 0;
+    Counted() { mp.set_utxo(&utxo); }
+    void fund(const Key& k, const uint256& prev, uint32_t n)
+    {
+        for (uint32_t i = 0; i < n; ++i)
+            utxo.add_coin(Outpoint(prev, i), Coin(100'000, to_script(k.spk), 1, false));
+    }
+    void arm(bool per_tx)
+    {
+        auto one = [this](const std::vector<uint8_t>& t, uint32_t n, const std::vector<uint8_t>& s, uint32_t f) {
+            ++inputs;
+            return c2pool_dash_verify_input(s.data(), (unsigned)s.size(), t.data(), (unsigned)t.size(), n, f) == 1;
+        };
+        if (!per_tx) { mp.set_script_check(one); return; }
+        mp.set_script_check(one, [this](const std::vector<uint8_t>& t, const std::vector<std::vector<uint8_t>>& s,
+                                        uint32_t f) { ++txs; return verify_all(t, s, f) == 1; });
+    }
+    std::pair<size_t, uint64_t> build(uint32_t height = 2'000'000u)
+    {
+        inputs = txs = 0;
+        auto [selected, fees] = mp.get_sorted_txs_with_fees(2'000'000u, false, height, 0);
+        return {selected.size(), fees};
+    }
+};
+
+} // namespace
+
+// Several transactions: the first build checks every input once, the next builds
+// run no script and select the same set for the same fees.
+TEST(DashCheckInputScripts, SecondBuildRunsNoScript)
+{
+    Key k(0x41);
+    constexpr uint32_t kTxs = 3, kInputs = 4;
+    for (const bool per_tx : {false, true}) {
+        Counted c;
+        for (uint32_t t = 0; t < kTxs; ++t) {
+            const uint256 prev = prevhash(static_cast<uint8_t>(0x10 + t));
+            c.fund(k, prev, kInputs);
+            ASSERT_TRUE(c.mp.add_tx(make_spend(k, prev, kInputs, 10'000 + t)));
+        }
+        c.arm(per_tx);
+        const auto first = c.build();
+        EXPECT_EQ(first.first, kTxs);
+        EXPECT_EQ(c.inputs, per_tx ? 0 : int(kTxs * kInputs));
+        EXPECT_EQ(c.txs, per_tx ? int(kTxs) : 0);
+        EXPECT_EQ(c.build(), first);
+        EXPECT_EQ(c.inputs + c.txs, 0) << "a stored verdict answers the second build";
+        EXPECT_EQ(c.build(2'000'001u), first);
+        EXPECT_EQ(c.inputs + c.txs, 0) << "the next height has the same flags";
+    }
+}
+
+// A tx that fails stays out on every build and is checked once.
+TEST(DashCheckInputScripts, FailedVerdictIsKeptAndStaysExcluded)
+{
+    Key k(0x42);
+    Counted c;
+    const uint256 prev = prevhash(0x31);
+    c.fund(k, prev, 3);
+    auto tx = make_spend(k, prev, 3, 10'000);
+    auto ss = tx.vin[2].scriptSig.m_data;
+    ss[6] ^= 0x01;
+    tx.vin[2].scriptSig = to_script(ss);
+    ASSERT_TRUE(c.mp.add_tx(tx));
+    c.arm(false);
+    EXPECT_EQ(c.build().first, 0u);
+    EXPECT_EQ(c.inputs, 3);
+    EXPECT_EQ(c.build().first, 0u);
+    EXPECT_EQ(c.inputs, 0);
+}
+
+// A verdict is for one flag set: when the flags change, the scripts run again.
+TEST(DashCheckInputScripts, OtherFlagsAreCheckedAgain)
+{
+    Key k(0x43);
+    Counted c;
+    const uint256 prev = prevhash(0x32);
+    c.fund(k, prev, 2);
+    ASSERT_TRUE(c.mp.add_tx(make_spend(k, prev, 2, 10'000)));
+    c.arm(false);
+    EXPECT_EQ(c.build(939'455u).first, 1u);
+    EXPECT_EQ(c.inputs, 2);
+    EXPECT_EQ(c.build(939'456u).first, 1u);
+    EXPECT_EQ(c.inputs, 2) << "NULLDUMMY is new at this height";
+    EXPECT_EQ(c.build(939'457u).first, 1u);
+    EXPECT_EQ(c.inputs, 0);
+    EXPECT_EQ(c.build(939'455u).first, 1u);
+    EXPECT_EQ(c.inputs, 2) << "fewer flags are another flag set too";
+}
+
+// A stored pass says nothing about the coins: with a spent input the tx stays
+// out on the next build, and it rides again when the coin is back.
+TEST(DashCheckInputScripts, StoredPassStillNeedsEveryCoin)
+{
+    Key k(0x44);
+    Counted c;
+    const uint256 prev = prevhash(0x33);
+    c.fund(k, prev, 2);
+    ASSERT_TRUE(c.mp.add_tx(make_spend(k, prev, 2, 10'000)));
+    c.arm(false);
+    EXPECT_EQ(c.build().first, 1u);
+    ASSERT_TRUE(c.utxo.spend_coin(Outpoint(prev, 1)).has_value());
+    EXPECT_EQ(c.build().first, 0u) << "a missing coin excludes the tx whatever its verdict";
+    c.fund(k, prev, 2);
+    EXPECT_EQ(c.build().first, 1u);
+    EXPECT_EQ(c.inputs, 0);
+}
+
+// The third coin source may trail the tip: while it still returns a coin that
+// is spent in the view, a stored pass must not let the tx ride.
+TEST(DashCheckInputScripts, StoredPassAndStaleThirdSource)
+{
+    Key k(0x4e);
+    Counted c;
+    const uint256 prev = prevhash(0x3b);
+    c.fund(k, prev, 2);
+    ASSERT_TRUE(c.mp.add_tx(make_spend(k, prev, 2, 10'000)));
+    c.mp.set_fee_coin_lookup([&](const Outpoint& op, Coin& out) {
+        if (op.txid != prev || op.index > 1) return false;
+        out = Coin(100'000, to_script(k.spk), 1, false);
+        return true;
+    });
+    c.arm(false);
+    EXPECT_EQ(c.build().first, 1u);
+    EXPECT_EQ(c.build().first, 1u);
+    EXPECT_EQ(c.inputs, 0);
+    ASSERT_TRUE(c.utxo.spend_coin(Outpoint(prev, 1)).has_value());
+    EXPECT_EQ(c.build().first, 0u);
+}
+
+// The same with the replay fold as the only coin source: without a UTXO view
+// this lookup is the one place that sees the coin go.
+TEST(DashCheckInputScripts, StoredPassStillNeedsEveryCoinFoldOnly)
+{
+    Key k(0x49);
+    Counted c;
+    const uint256 prev = prevhash(0x37);
+    c.fund(k, prev, 2);
+    ASSERT_TRUE(c.mp.add_tx(make_spend(k, prev, 2, 10'000)));   // priced from the view
+    bool spent = false;
+    c.mp.set_utxo(nullptr);
+    c.mp.set_fold_coin_lookup([&](const Outpoint& op, Coin& out) {
+        if (op.txid != prev || op.index > 1 || (spent && op.index == 1)) return false;
+        out = Coin(100'000, to_script(k.spk), 1, false);
+        return true;
+    });
+    c.arm(false);
+    EXPECT_EQ(c.build().first, 1u);
+    EXPECT_EQ(c.inputs, 2);
+    EXPECT_EQ(c.build().first, 1u);
+    EXPECT_EQ(c.inputs, 0);
+    spent = true;
+    EXPECT_EQ(c.build().first, 0u);
+}
+
+// A verdict is for the scriptPubKeys it was reached with: another script under
+// the same outpoint is checked again, whatever the verdict was.
+TEST(DashCheckInputScripts, OtherScriptPubKeyIsCheckedAgain)
+{
+    Key k(0x4a), other(0x4b);
+    Counted c;
+    const uint256 prev = prevhash(0x38);
+    c.fund(k, prev, 2);
+    ASSERT_TRUE(c.mp.add_tx(make_spend(k, prev, 2, 10'000)));
+    c.arm(false);
+    EXPECT_EQ(c.build().first, 1u);
+    EXPECT_EQ(c.inputs, 2);
+    c.utxo.add_coin(Outpoint(prev, 1), Coin(100'000, to_script(other.spk), 1, false));
+    EXPECT_EQ(c.build().first, 0u);
+    EXPECT_EQ(c.inputs, 2);
+    c.fund(k, prev, 2);
+    EXPECT_EQ(c.build().first, 1u) << "and back";
+    EXPECT_EQ(c.inputs, 2);
+}
+
+// The scriptPubKeys count one by one: the same bytes split differently over
+// the inputs are other scripts.
+TEST(DashCheckInputScripts, ScriptPubKeyLengthsCount)
+{
+    Key k(0x4d);
+    Counted c;
+    const uint256 prev = prevhash(0x3a);
+    auto coins = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+        c.utxo.add_coin(Outpoint(prev, 0), Coin(100'000, to_script(a), 1, false));
+        c.utxo.add_coin(Outpoint(prev, 1), Coin(100'000, to_script(b), 1, false));
+    };
+    coins({0x51, 0x52, 0x53}, {0x54});
+    ASSERT_TRUE(c.mp.add_tx(make_spend(k, prev, 2, 10'000)));
+    int calls = 0;
+    c.mp.set_script_check([&](const std::vector<uint8_t>&, uint32_t, const std::vector<uint8_t>&, uint32_t) {
+        ++calls;
+        return true;
+    });
+    EXPECT_EQ(c.build().first, 1u);
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(c.build().first, 1u);
+    EXPECT_EQ(calls, 2);
+    coins({0x51}, {0x52, 0x53, 0x54});
+    EXPECT_EQ(c.build().first, 1u);
+    EXPECT_EQ(calls, 4);
+}
+
+// An entry that leaves the pool takes its verdict with it.
+TEST(DashCheckInputScripts, ReAddedEntryIsCheckedAgain)
+{
+    Key k(0x4c);
+    Counted c;
+    const uint256 prev = prevhash(0x39);
+    c.fund(k, prev, 2);
+    const auto tx = make_spend(k, prev, 2, 10'000);
+    ASSERT_TRUE(c.mp.add_tx(tx));
+    c.arm(false);
+    EXPECT_EQ(c.build().first, 1u);
+    c.mp.remove_tx(dash_txid(tx));
+    EXPECT_EQ(c.build().first, 0u);
+    ASSERT_TRUE(c.mp.add_tx(tx));
+    EXPECT_EQ(c.build().first, 1u);
+    EXPECT_EQ(c.inputs, 2);
+}
+
+// An input whose coin cannot be resolved is no verdict: the scripts run when
+// the coin is there, and a bad script is still caught then.
+TEST(DashCheckInputScripts, UnresolvedCoinLeavesNoVerdict)
+{
+    Key k(0x45);
+    Counted c;
+    const uint256 prev = prevhash(0x34);
+    c.fund(k, prev, 2);
+    ASSERT_TRUE(c.mp.add_tx(make_spend(k, prev, 2, 10'000)));
+    ASSERT_TRUE(c.utxo.spend_coin(Outpoint(prev, 1)).has_value());
+    c.arm(false);
+    EXPECT_EQ(c.build().first, 0u);
+    EXPECT_EQ(c.inputs, 0);
+    c.fund(k, prev, 2);
+    EXPECT_EQ(c.build().first, 1u);
+    EXPECT_EQ(c.inputs, 2);
+}
+
+// Wiring another checker drops the verdicts of the one before.
+TEST(DashCheckInputScripts, NewCheckerStartsWithoutVerdicts)
+{
+    Key k(0x46);
+    Counted c;
+    const uint256 prev = prevhash(0x35);
+    c.fund(k, prev, 2);
+    ASSERT_TRUE(c.mp.add_tx(make_spend(k, prev, 2, 10'000)));
+    c.mp.set_script_check([](const std::vector<uint8_t>&, uint32_t, const std::vector<uint8_t>&, uint32_t) {
+        return false;
+    });
+    EXPECT_EQ(c.build().first, 0u);
+    c.arm(false);
+    EXPECT_EQ(c.build().first, 1u);
+    EXPECT_EQ(c.inputs, 2);
+}
+
+// The one-call check equals the per-input check on every input: valid, one bad
+// signature at each position, a wrong scriptPubKey, a wrong count, bad bytes.
+TEST(DashCheckInputScripts, WholeTxCheckEqualsPerInputCheck)
+{
+    Key k(0x47), other(0x48);
+    constexpr uint32_t n = 5;
+    const auto tx = make_spend(k, prevhash(0x36), n, 10'000);
+    const std::vector<std::vector<uint8_t>> spks(n, k.spk);
+    auto per_input = [&](const std::vector<uint8_t>& b, const std::vector<std::vector<uint8_t>>& s) {
+        for (uint32_t i = 0; i < s.size(); ++i)
+            if (c2pool_dash_verify_input(s[i].data(), (unsigned)s[i].size(), b.data(), (unsigned)b.size(), i,
+                                         kDashScriptFlagsAll) != 1) return 0;
+        return 1;
+    };
+    const auto good = ser(tx);
+    EXPECT_EQ(per_input(good, spks), 1);
+    EXPECT_EQ(verify_all(good, spks, kDashScriptFlagsAll), 1);
+    for (uint32_t i = 0; i < n; ++i) {
+        auto bad = tx;
+        auto ss = bad.vin[i].scriptSig.m_data;
+        ss[6] ^= 0x01;
+        bad.vin[i].scriptSig = to_script(ss);
+        EXPECT_EQ(per_input(ser(bad), spks), 0) << i;
+        EXPECT_EQ(verify_all(ser(bad), spks, kDashScriptFlagsAll), 0) << i;
+        auto wrong = spks;
+        wrong[i] = other.spk;
+        EXPECT_EQ(per_input(good, wrong), 0) << i;
+        EXPECT_EQ(verify_all(good, wrong, kDashScriptFlagsAll), 0) << i;
+    }
+    EXPECT_EQ(verify_all(good, {}, kDashScriptFlagsAll), 0);
+    EXPECT_EQ(verify_all(good, std::vector<std::vector<uint8_t>>(n - 1, k.spk), kDashScriptFlagsAll), 0);
+    EXPECT_EQ(verify_all(good, std::vector<std::vector<uint8_t>>(n + 1, k.spk), kDashScriptFlagsAll), 0);
+    auto longer = good; longer.push_back(0);
+    EXPECT_EQ(verify_all(longer, spks, kDashScriptFlagsAll), 0);
+    EXPECT_EQ(verify_all(std::vector<uint8_t>(good.begin(), good.end() - 1), spks, kDashScriptFlagsAll), 0);
 }

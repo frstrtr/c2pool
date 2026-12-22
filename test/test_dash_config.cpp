@@ -33,6 +33,7 @@
 #include <gtest/gtest.h>
 
 #include <impl/dash/config.hpp>
+#include <impl/dash/host_port_args.hpp>
 #include <core/netaddress.hpp>
 
 #include <cstddef>
@@ -113,4 +114,93 @@ TEST(DashConfig, NetServiceEndpointParse)
     NetService ep{std::string{"192.168.86.52"}, std::string{"19998"}};
     EXPECT_EQ(ep.port(), 19998);
     EXPECT_EQ(ep.to_string(), std::string{"192.168.86.52:19998"});
+}
+
+// (e) #965 call-site pins: main_dash.cpp's --addnode/--connect/peer-list
+// "HOST:PORT" (parse_hostport) and --listen/--stratum/stratum.bind
+// "[HOST:]PORT" (parse_listen), src/impl/dash/host_port_args.hpp. v4 / host
+// names split as before; "[v6]:PORT" carries a port; an unbracketed value
+// with two or more colons is a host with no port.
+TEST(DashHostPortArgs, HostPortV4AndHostName)
+{
+    NetService ns;
+    ASSERT_TRUE(dash::parse_hostport("192.168.86.52:19998", ns));
+    EXPECT_EQ(ns.address(), "192.168.86.52");
+    EXPECT_EQ(ns.port(), 19998);
+    ASSERT_TRUE(dash::parse_hostport("node.example:8999", ns));
+    EXPECT_EQ(ns.address(), "node.example");
+    EXPECT_EQ(ns.port(), 8999);
+    EXPECT_FALSE(dash::parse_hostport("192.168.86.52", ns));
+    EXPECT_FALSE(dash::parse_hostport(":8999", ns));
+    EXPECT_FALSE(dash::parse_hostport("192.168.86.52:", ns));
+    EXPECT_FALSE(dash::parse_hostport("192.168.86.52:0", ns));
+    EXPECT_FALSE(dash::parse_hostport("192.168.86.52:65536", ns));
+    EXPECT_FALSE(dash::parse_hostport("192.168.86.52:89a", ns));
+}
+
+TEST(DashHostPortArgs, HostPortIPv6)
+{
+    NetService ns;
+    ASSERT_TRUE(dash::parse_hostport("[2001:db8::1]:9999", ns));
+    EXPECT_EQ(ns.address(), "2001:db8::1");
+    EXPECT_EQ(ns.port(), 9999);
+    ASSERT_TRUE(dash::parse_hostport("[::1]:8999", ns));
+    EXPECT_EQ(ns.address(), "::1");
+    EXPECT_EQ(ns.port(), 8999);
+    EXPECT_FALSE(dash::parse_hostport("2001:db8::1", ns));
+    EXPECT_FALSE(dash::parse_hostport("2001:db8::1:9999", ns));
+    EXPECT_FALSE(dash::parse_hostport("[::1]", ns));
+    EXPECT_FALSE(dash::parse_hostport("[]:9999", ns));
+    EXPECT_FALSE(dash::parse_hostport("[1.2.3.4]junk", ns));       // malformed bracket
+    EXPECT_FALSE(dash::parse_hostport("[::1]:9999:9998", ns));
+    EXPECT_FALSE(dash::parse_hostport("[::1]:9999abc", ns));
+}
+
+TEST(DashHostPortArgs, ListenV4AndBarePort)
+{
+    std::string host = "0.0.0.0";
+    uint16_t port = 0;
+    ASSERT_TRUE(dash::parse_listen("8999", host, port));     // bare PORT: host kept
+    EXPECT_EQ(host, "0.0.0.0");
+    EXPECT_EQ(port, 8999);
+    ASSERT_TRUE(dash::parse_listen("127.0.0.1:3333", host, port));
+    EXPECT_EQ(host, "127.0.0.1");
+    EXPECT_EQ(port, 3333);
+    EXPECT_FALSE(dash::parse_listen(":3333", host, port));
+    EXPECT_FALSE(dash::parse_listen("127.0.0.1:", host, port));
+    EXPECT_FALSE(dash::parse_listen("0", host, port));
+    EXPECT_FALSE(dash::parse_listen("abc", host, port));
+}
+
+TEST(DashHostPortArgs, ListenIPv6)
+{
+    std::string host = "0.0.0.0";
+    uint16_t port = 0;
+    ASSERT_TRUE(dash::parse_listen("[::]:3333", host, port));
+    EXPECT_EQ(host, "::");
+    EXPECT_EQ(port, 3333);
+    ASSERT_TRUE(dash::parse_listen("[2001:db8::1]:8999", host, port));
+    EXPECT_EQ(host, "2001:db8::1");
+    EXPECT_EQ(port, 8999);
+    EXPECT_FALSE(dash::parse_listen("::1", host, port));     // a v6 host, no port
+    EXPECT_FALSE(dash::parse_listen("[::1]", host, port));
+    EXPECT_FALSE(dash::parse_listen("[]:3333", host, port));
+    EXPECT_FALSE(dash::parse_listen("[1.2.3.4]junk", host, port));
+    EXPECT_FALSE(dash::parse_listen("[::]:3333:3334", host, port));
+}
+
+// stratum.bind from the settings file exits 2 on false like --stratum, and a
+// refused value leaves the host and port untouched (no partial write).
+TEST(DashHostPortArgs, ListenRefusalLeavesHostAndPort)
+{
+    for (const char* bad : {"2001:db8::1:7903", "[1.2.3.4]", "[host]", "[1.2.3.4]junk",
+                            "127.0.0.1:", "127.0.0.1:abc", "1.2.3.4:0"})
+    {
+        SCOPED_TRACE(bad);
+        std::string host = "0.0.0.0";
+        uint16_t port = 7903;
+        EXPECT_FALSE(dash::parse_listen(bad, host, port));
+        EXPECT_EQ(host, "0.0.0.0");
+        EXPECT_EQ(port, 7903);
+    }
 }

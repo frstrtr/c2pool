@@ -13,6 +13,7 @@
 
 using namespace c2pool::settings;
 using c2pool::catalog::C_DASH;
+using c2pool::catalog::C_DGB;
 
 static std::string tmp_write(const std::string& name, const std::string& body) {
     std::string path = "/tmp/" + name;
@@ -106,6 +107,27 @@ int main() {
         CliTracker cli2; ResolvedConfig rc2;
         auto r2 = load(p2, cli2, rc2);
         check(r2.status == LoadStatus::RefusedMoney, "(f) tx_serve_own_set=false unacked -> Refused");
+    }
+
+    // (f2) DGB: embedded.serve_mempool_body (S2, the mempool body in stratum
+    //      jobs) is its own non-money key: true and false load from a
+    //      [dgb.embedded] file without an ack, and serve_mempool_txs in a
+    //      file leaves it Unset.
+    {
+        const struct { const char* name; const char* body; TriBool body_tri; TriBool txs_tri; } cases[] = {
+            {"m0_dgb_body_t.toml", "serve_mempool_body = true\n", TriBool::True, TriBool::Unset},
+            {"m0_dgb_body_f.toml", "serve_mempool_body = false\n", TriBool::False, TriBool::Unset},
+            {"m0_dgb_txs_t.toml", "serve_mempool_txs = true\n", TriBool::Unset, TriBool::True},
+        };
+        for (const auto& c : cases) {
+            std::string p = tmp_write(c.name, std::string("[dgb]\n[dgb.embedded]\n") + c.body);
+            CliTracker cli; ResolvedConfig rc;
+            rc.seed_compiled_defaults(C_DGB);
+            auto r = SettingsFile::load(p, C_DGB, cli, rc);
+            check(r.status == LoadStatus::Ok, "(f2) dgb embedded lever loads without ack");
+            check(rc.get_tri("embedded.serve_mempool_body") == c.body_tri, "(f2) dgb embedded.serve_mempool_body");
+            check(rc.get_tri("embedded.serve_mempool_txs") == c.txs_tri, "(f2) dgb embedded.serve_mempool_txs");
+        }
     }
 
     // (g) non-money file loads with no hash at all

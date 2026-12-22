@@ -138,6 +138,15 @@ public:
     /// and the ceiling. Ignored while a fixed difficulty is set.
     void set_difficulty_hint(double hint);
 
+    /// The first difficulty of a session whose miner names none
+    /// (StratumConfig::start_difficulty, internal units): `start` bounded by
+    /// [min, max] and the ceiling. With the hashrate vardiff a start of 1 or
+    /// more is rounded down to its power-of-two grid, never below min, so
+    /// firmware that reads set_difficulty as an integer reads it exactly.
+    /// The bounds are unchanged: vardiff moves on from it. A start <= 0 (or
+    /// NaN) changes nothing, nor does it while a fixed difficulty is set.
+    void set_start_difficulty(double start);
+
     /// Fixed difficulty for the session ("ADDR+N"): vardiff stops, the
     /// difficulty is `difficulty` bounded by [min, max] and the ceiling
     /// (rounded down to the power-of-two grid with the hashrate vardiff).

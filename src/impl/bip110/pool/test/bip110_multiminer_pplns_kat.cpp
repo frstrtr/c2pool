@@ -36,6 +36,9 @@
 //
 // This is the proof F1b closed the gap: the minted coinbase == generate_share_
 // transaction byte-for-byte, so peers ACCEPT the share and the sharechain forms.
+//
+// [KK] (run_known_key_submit, run first): the real Bip110WorkSource::mining_submit
+// mints no share for a known-key payout, on the share arm or the won-block arm.
 
 #include "../share_tracker.hpp"        // ShareTracker -> share_check.hpp (create_local_share,
                                        // generate_share_transaction, get_expected_payouts,
@@ -45,13 +48,22 @@
 #include "../../coin/block.hpp"        // coin::BlockHeaderType
 #include "../../coin/gentx_coinbase.hpp"  // assemble_gentx_coinbase (SSOT)
 #include "../../coin/template_builder.hpp" // coin::witness_merkle_root
+#include "../../coin/header_chain.hpp"     // [KK]: regtest HeaderChain the work source serves from
+#include "../../stratum/work_source.hpp"   // [KK]: Bip110WorkSource::mining_submit
+#include "../../params.hpp"                // [KK]: REGTEST_ADDR, address_acceptance
 
 #include <core/uint256.hpp>
 #include <core/pack.hpp>
 #include <core/hash.hpp>
 #include <core/target_utils.hpp>
+#include <core/address_utils.hpp>      // [KK]: script_to_address, classify_address_for_coin
+#include <core/known_key_payout.hpp>   // [K]: login policy only, not verification
+#include <core/stratum_types.hpp>      // [KK]: JobSnapshot
+
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -119,7 +131,19 @@ std::vector<unsigned char> p2pkh(unsigned char fill)
     s.push_back(0x88); s.push_back(0xac);
     return s;
 }
-const std::vector<unsigned char> PAYOUT_A = p2pkh(0xA1);
+// A pays HASH160(key 1) (751e76e8...3bd6), a payout core/known_key_payout.hpp
+// refuses at the stratum door. Share verification never reads that list, so a
+// window holding such a share still verifies byte for byte ([K] and [X] below).
+std::vector<unsigned char> p2pkh_key1()
+{
+    static const unsigned char h[20] = {0x75, 0x1e, 0x76, 0xe8, 0x19, 0x91, 0x96, 0xd4, 0x54, 0x94,
+                                        0x1c, 0x45, 0xd1, 0xb3, 0xa3, 0x23, 0xf1, 0x43, 0x3b, 0xd6};
+    std::vector<unsigned char> s = { 0x76, 0xa9, 0x14 };
+    s.insert(s.end(), h, h + 20);
+    s.push_back(0x88); s.push_back(0xac);
+    return s;
+}
+const std::vector<unsigned char> PAYOUT_A = p2pkh_key1();
 const std::vector<unsigned char> PAYOUT_B = p2pkh(0xB2);
 const std::vector<unsigned char> PAYOUT_C = p2pkh(0xC3);
 
@@ -226,6 +250,186 @@ uint256 seed_share(ShareTracker& tracker, const bip110::coin::BlockHeaderType& c
     return uint256();
 }
 
+// ── [KK] a known-key payout at Bip110WorkSource::mining_submit ───────────────
+// Rule (core/known_key_payout.hpp): a payout whose private key is public mints
+// no share on the BIP110 lane, for that payout or for any other script (the
+// donation script included). The share arm answers [false, [24, "Unauthorized:
+// " + reason, null]]; the won-block arm relays the block and returns true.
+//
+// Drives the real mining_submit of a Bip110WorkSource served from a regtest
+// HeaderChain (nBits 0x207fffff: roughly every other nonce wins a block; each
+// arm takes a few nonces) with submit_block_fn_ and create_share_fn_ wired to
+// recorders. The PoW of a submit depends on the job and the submit tuple only,
+// never on the username: one nonce lands on the same arm for every user.
+// Control: an ordinary regtest address mints exactly one share, paying its
+// own script, on each arm.
+std::vector<unsigned char> p2pkh_hash20(const unsigned char* h)
+{
+    std::vector<unsigned char> s = { 0x76, 0xa9, 0x14 };
+    s.insert(s.end(), h, h + 20);
+    s.push_back(0x88); s.push_back(0xac);
+    return s;
+}
+
+bool is_known_key_rejection(const nlohmann::json& reply, const std::string& address)
+{
+    return reply.is_array() && reply.size() == 2
+        && reply[0].is_boolean() && reply[0].get<bool>() == false
+        && reply[1].is_array() && reply[1].size() == 3
+        && reply[1][0].is_number_integer() && reply[1][0].get<int>() == 24
+        && reply[1][1].is_string()
+        && reply[1][1].get<std::string>() == "Unauthorized: " + core::known_key_payout_refusal(address)
+        && reply[1][2].is_null();
+}
+
+void run_known_key_submit()
+{
+    std::printf("[KK] known-key payout at Bip110WorkSource::mining_submit (regtest)\n");
+
+    // HASH160 of the uncompressed generator G (secp256k1 key 1), an entry of
+    // core::kKnownKeyPayoutHashes; its regtest P2PKH is the login.
+    static const unsigned char kHashUncompressedG[20] = {
+        0x91, 0xb2, 0x4b, 0xf9, 0xf5, 0x28, 0x85, 0x32, 0x96, 0x0a,
+        0xc6, 0x87, 0xab, 0xb0, 0x35, 0x12, 0x7b, 0x1d, 0x28, 0xa5};
+    const std::vector<unsigned char> key_script     = p2pkh_hash20(kHashUncompressedG);
+    const std::vector<unsigned char> control_script = p2pkh(0xC3);
+    const std::vector<unsigned char> donation       = bip110::pool::PoolConfig::get_donation_script(36);
+    const auto& enc = bip110::REGTEST_ADDR;
+    const std::string key_addr =
+        core::script_to_address(key_script, enc.hrp_bare, enc.p2pkh, enc.p2sh);
+    const std::string control_addr =
+        core::script_to_address(control_script, enc.hrp_bare, enc.p2pkh, enc.p2sh);
+    std::printf("  [info] known-key login %s, control login %s\n", key_addr.c_str(), control_addr.c_str());
+
+    {
+        std::vector<unsigned char> s;
+        const auto m = core::classify_address_for_coin(
+            key_addr, bip110::address_acceptance(/*testnet=*/true, /*regtest=*/true), s);
+        expect_true("[KK] the known-key login is a regtest BIP110 address paying HASH160(uncompressed G)",
+                    m == core::AddressCoinMatch::Own && s == key_script);
+    }
+    expect_true("[KK] core lists the known-key login", core::is_known_key_payout_address(key_addr));
+    expect_true("[KK] core does not list the control login", !core::is_known_key_payout_address(control_addr));
+    expect_true("[KK] the donation script is neither login's script",
+                donation != key_script && donation != control_script);
+
+    bip110::coin::HeaderChain chain(bip110::coin::BTCChainParams::regtest());
+    expect_true("[KK] regtest header chain has a tip", chain.init() && chain.tip().has_value());
+
+    int relayed = 0;                                      // submit_block_fn_ calls
+    std::vector<std::vector<unsigned char>> minted;       // payout_script of each create_share_fn_ call
+    bip110::stratum::Bip110WorkSource ws(
+        chain, /*is_testnet=*/true,
+        [&relayed](const std::vector<unsigned char>&, uint32_t) { ++relayed; return true; });
+    ws.set_regtest(true);
+    ws.set_donation_script(donation);
+    ws.set_create_share_fn(
+        [&minted](const std::vector<unsigned char>&, const std::vector<unsigned char>&,
+                  const core::stratum::JobSnapshot&, const std::vector<unsigned char>& payout_script) {
+            minted.push_back(payout_script);
+            return uint256::ONE;
+        });
+
+    const core::stratum::CoinbaseResult cbr =
+        ws.build_connection_coinbase(uint256(), "00000001", control_script, {});
+    expect_true("[KK] the work source serves a job", !cbr.coinb1.empty());
+    expect_true("[KK] the job's block nBits is 207fffff", cbr.snapshot.block_nbits_hex == "207fffff");
+    if (cbr.coinb1.empty()) return;
+    core::stratum::JobSnapshot job;
+    job.coinb1 = cbr.coinb1;
+    job.coinb2 = cbr.coinb2;
+    char ntime[9];
+    std::snprintf(ntime, sizeof(ntime), "%08x", static_cast<unsigned>(cbr.snapshot.curtime));
+
+    struct Outcome {
+        nlohmann::json reply;
+        int relayed = 0;
+        std::vector<std::vector<unsigned char>> minted;
+    };
+    auto submit = [&](const std::string& user, const std::string& nonce) {
+        const int r0 = relayed;
+        const size_t m0 = minted.size();
+        Outcome o;
+        o.reply = ws.mining_submit(user, "kk", "00000001", "00000002", ntime, nonce, "1", {}, &job);
+        o.relayed = relayed - r0;
+        o.minted.assign(minted.begin() + static_cast<std::ptrdiff_t>(m0), minted.end());
+        return o;
+    };
+
+    // Find one share-arm nonce and one won-block nonce with the control login.
+    std::string share_nonce, block_nonce;
+    for (uint32_t n = 0; n < 256 && (share_nonce.empty() || block_nonce.empty()); ++n) {
+        char nb[9];
+        std::snprintf(nb, sizeof(nb), "%08x", static_cast<unsigned>(n));
+        const Outcome o = submit(control_addr, nb);
+        if (o.relayed == 1) { if (block_nonce.empty()) block_nonce = nb; }
+        else if (share_nonce.empty()) share_nonce = nb;
+    }
+    expect_true("[KK] a share-arm nonce and a won-block nonce found", !share_nonce.empty() && !block_nonce.empty());
+    if (share_nonce.empty() || block_nonce.empty()) return;
+
+    // Control, share arm: one share, paying the control script.
+    {
+        const Outcome o = submit(control_addr, share_nonce);
+        expect_true("[KK] control share arm: no block relayed", o.relayed == 0);
+        expect_true("[KK] control share arm: exactly one share minted, paying the control script",
+                    o.minted.size() == 1 && o.minted[0] == control_script);
+        expect_true("[KK] control share arm: reply true", o.reply == nlohmann::json(true));
+    }
+    // Control, won-block arm: block relayed, one share, paying the control script.
+    {
+        const Outcome o = submit(control_addr, block_nonce);
+        expect_true("[KK] control won-block arm: the block reached submit_block_fn", o.relayed == 1);
+        expect_true("[KK] control won-block arm: exactly one share minted, paying the control script",
+                    o.minted.size() == 1 && o.minted[0] == control_script);
+        expect_true("[KK] control won-block arm: reply true", o.reply == nlohmann::json(true));
+    }
+    // (a) Known-key login, share arm: no share, refused with error 24.
+    {
+        const Outcome o = submit(key_addr, share_nonce);
+        expect_true("[KK] known-key share arm: no block relayed", o.relayed == 0);
+        expect_true("[KK] known-key share arm: create_share_fn not called (no share to the payout, "
+                    "none to the donation script)", o.minted.empty());
+        expect_true("[KK] known-key share arm: reply [false, [24, \"Unauthorized: \" + refusal, null]]",
+                    is_known_key_rejection(o.reply, key_addr));
+        std::printf("  [info] known-key share-arm reply: %s\n", o.reply.dump().c_str());
+    }
+    // (b) Known-key login, won-block arm: block relayed, no share, reply true.
+    {
+        const Outcome o = submit(key_addr, block_nonce);
+        expect_true("[KK] known-key won-block arm: the block reached submit_block_fn", o.relayed == 1);
+        expect_true("[KK] known-key won-block arm: create_share_fn not called (no share to the payout, "
+                    "none to the donation script)", o.minted.empty());
+        expect_true("[KK] known-key won-block arm: reply true", o.reply == nlohmann::json(true));
+    }
+    // (c) The job's committed payout is the known-key script (share_payout_for
+    // reads job.payout_script), the login an ordinary one: no share on either
+    // arm, the share arm refused, the won block relayed.
+    job.has_payout = true;
+    job.payout_script = key_script;
+    {
+        const Outcome o = submit(control_addr, share_nonce);
+        expect_true("[KK] known-key job payout, share arm: create_share_fn not called", o.minted.empty());
+        expect_true("[KK] known-key job payout, share arm: reply [false, [24, ...]]",
+                    o.reply.is_array() && o.reply.size() == 2 && o.reply[0] == false
+                        && o.reply[1].is_array() && o.reply[1].size() == 3 && o.reply[1][0] == 24);
+    }
+    {
+        const Outcome o = submit(control_addr, block_nonce);
+        expect_true("[KK] known-key job payout, won-block arm: the block reached submit_block_fn", o.relayed == 1);
+        expect_true("[KK] known-key job payout, won-block arm: create_share_fn not called", o.minted.empty());
+    }
+    // The job's committed payout an ordinary script: one share paying it.
+    job.payout_script = control_script;
+    {
+        const Outcome o = submit(key_addr, share_nonce);
+        expect_true("[KK] control job payout: exactly one share minted, paying the job's payout",
+                    o.minted.size() == 1 && o.minted[0] == control_script);
+    }
+    job.has_payout = false;
+    job.payout_script.clear();
+}
+
 } // namespace
 
 int main()
@@ -235,12 +439,16 @@ int main()
 
     std::printf("bip110_multiminer_pplns_kat: F1b PPLNS-distributed coinbase byte-match\n");
 
+    run_known_key_submit();
+
     ShareTracker tracker;
     std::vector<unsigned char> hdr_bytes = from_hex(HDR_961640);
     coin::BlockHeaderType carrier;
     { PackStream ps(hdr_bytes); ps >> carrier; }
 
     // ── Step 1: seed a 2-share chain (miner A genesis <- miner B) = tip ───────
+    expect_true("[K] miner A pays a known-key payout (refused by stratum, not by share verification)",
+                core::is_known_key_payout_script(PAYOUT_A));
     uint256 shareA = seed_share(tracker, carrier, uint256(), PAYOUT_A);
     expect_true("[1] genesis share A minted + tracked", !shareA.IsNull() && tracker.chain.contains(shareA));
     if (shareA.IsNull()) { std::printf("RESULT: FAIL — could not seed A.\n"); return 1; }

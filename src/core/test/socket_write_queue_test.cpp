@@ -28,6 +28,8 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -360,4 +362,72 @@ TEST(SocketWriteQueue, WritesOnClosedSocketAreDroppedWithoutError)
 
     EXPECT_EQ(stub.error_count.load(), 0)
         << "write() on a closed socket must stay a silent no-op";
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 5. A write still in flight when the node closes the socket (a connection it
+//    dropped or replaced) reports nothing: the socket's address may already
+//    belong to another connection, so an error() for it would hit that one.
+//    The read handlers already return silently once the socket is closed.
+// ─────────────────────────────────────────────────────────────────────────────
+TEST(SocketWriteQueue, WriteInFlightOnSocketItsNodeClosedReportsNothing)
+{
+    LoopbackPair pair;
+    StubCommunicator stub;
+
+    auto sock = std::make_shared<core::Socket>(
+        std::move(pair.writer), core::outgoing, &stub,
+        std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
+
+    IoThread io(pair.ioc_writer);
+
+    // Far more than the kernel buffers hold while the reader reads nothing:
+    // the composed write stays in flight.
+    sock->write(make_msg("shares", 0x5A, 32 * 1024 * 1024));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    // The node closes it on its io thread, then the aborted write completes.
+    std::promise<void> closed;
+    boost::asio::post(pair.ioc_writer, [&] { sock->close(); closed.set_value(); });
+    closed.get_future().wait();
+    std::promise<void> drained;
+    boost::asio::post(pair.ioc_writer, [&] { drained.set_value(); });
+    drained.get_future().wait();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    io.stop(pair.ioc_writer);
+
+    EXPECT_EQ(stub.error_count.load(), 0)
+        << "a write aborted by the node's own close() must not report error()";
+}
+
+// 6. Control: a write that fails on a socket the node did NOT close (the peer
+//    went away) still reports error() exactly once.
+TEST(SocketWriteQueue, WriteFailingOnOpenSocketReportsOnce)
+{
+    LoopbackPair pair;
+    StubCommunicator stub;
+
+    auto sock = std::make_shared<core::Socket>(
+        std::move(pair.writer), core::outgoing, &stub,
+        std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
+
+    boost::system::error_code ec;
+    pair.reader->close(ec);   // the peer goes away
+
+    // One queued chain (queued before the io thread runs): its first failed
+    // write fails the rest and reports once. (A node closes the socket on that
+    // report; this stub does not, so a later write would start a new chain.)
+    for (int i = 0; i < 3; ++i)
+        sock->write(make_msg("shares", static_cast<uint8_t>(i), 8 * 1024 * 1024));
+    IoThread io(pair.ioc_writer);
+
+    for (int i = 0; i < 100 && stub.error_count.load() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    io.stop(pair.ioc_writer);
+
+    EXPECT_EQ(stub.error_count.load(), 1)
+        << "a write failing on an open socket must report error() once";
 }

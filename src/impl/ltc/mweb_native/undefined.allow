@@ -1,0 +1,44 @@
+# Symbols the libmw object may need (G4 in check_symbols.cmake). One CMake
+# regular expression per line, matched against the raw (mangled) name.
+#
+# The vendored secp256k1-zkp, under its c2pool_zkp_ prefix.
+^c2pool_zkp_
+#
+# C++ standard library and ABI: names in namespace std (and its mangling
+# abbreviations St, Sa, Sb, Ss, Si, So, Sd), their typeinfo, vtables and VTTs,
+# __gnu_cxx, the __cxxabiv1 typeinfo vtables, operator new and delete,
+# typeinfo of fundamental types, exception handling and static guards.
+^_ZN?K?S[tabsiod]
+^_ZT[ISVT]N?K?S[tabsiod]
+^_ZT[ISV]N10__cxxabiv1
+^_ZT[ISV]N9__gnu_cxx
+^_ZNK?9__gnu_cxx
+^_Z(nw|na|dl|da)
+^_ZT[IS]P?K?[a-z]$
+^__cxa_
+^__gxx_personality_v0$
+^_Unwind_
+^__dynamic_cast$
+#
+# Compiler runtime and toolchain.
+^_GLOBAL_OFFSET_TABLE_$
+^__dso_handle$
+^__stack_chk_fail$
+^__(popcount|udivti|divti|umodti|modti|clz|ctz)[a-z]*[0-9]$
+^__(asan|ubsan|lsan|tsan|sanitizer)_
+#
+# C library (glibc): the functions libmw, its deps and the stubs call, and
+# the names glibc's headers map them to (__isoc23_, *_chk with fortify).
+^__isoc(99|23)_
+^__[a-z0-9_]+_chk$
+^__assert_fail$
+^__errno_location$
+^__libc_single_threaded$
+^(abort|close|closedir|fclose|fdatasync|fflush|fileno|fopen|free|fstat|fsync)$
+^(getcwd|getrandom|isprint|link|lstat|malloc|memchr|memcmp|memcpy|memmove)$
+^(memset|mkdir|mmap|munmap|open|opendir|pathconf|read|readdir|readlink)$
+^(realloc|remove|snprintf|stat|stderr|strcmp|strerror_r|strlen|strtol)$
+^(strtoll|strtoul|strtoull|symlink|sysconf|truncate|write|fprintf|calloc)$
+^(fwrite|fputc|fputs|vfprintf|vsnprintf|strncmp|strchr|strnlen|qsort)$
+^(fstat64|stat64|lstat64|open64|mmap64|truncate64|readdir64|fopen64)$
+^pthread_(mutex|rwlock|once|key|getspecific|setspecific)

@@ -4,6 +4,7 @@
 #include <impl/dash/coin/dash_txid.hpp>
 
 #include <core/uint256.hpp>
+#include <core/log_text.hpp>
 #include <core/random.hpp>
 #include <core/common.hpp>
 
@@ -22,13 +23,13 @@ void Actual::handle_message(std::unique_ptr<RawMessage> rmsg, peer_ptr peer)
     {
         // Unknown command: dropped, never charged (p2pool-dash skips it,
         // util/p2protocol.py:49-53).
-        LOG_WARNING << "Failed to parse message '" << rmsg->m_command << "' from "
-                    << peer->addr().to_string() << ": " << ec.what();
+        LOG_WARNING << "Failed to parse message '" << core::log_text(rmsg->m_command) << "' from "
+                    << peer->addr().to_string() << ": " << core::log_text(ec.what(), 512);
         return;
     } catch (const std::exception& ec)
     {
-        LOG_WARNING << "Failed to parse message '" << rmsg->m_command << "' from "
-                    << peer->addr().to_string() << ": " << ec.what();
+        LOG_WARNING << "Failed to parse message '" << core::log_text(rmsg->m_command) << "' from "
+                    << peer->addr().to_string() << ": " << core::log_text(ec.what(), 512);
         // #1829: a known command whose payload does not parse. Graded on the
         // DASH v36 network only (note_misbehaviour filters by network).
         note_misbehaviour(peer->addr(), misbehaviour::Offence::parse_failure);
@@ -41,8 +42,8 @@ void Actual::handle_message(std::unique_ptr<RawMessage> rmsg, peer_ptr peer)
     }
     catch (const std::exception& ec)
     {
-        LOG_WARNING << "Handler error for '" << rmsg->m_command << "' from "
-                    << peer->addr().to_string() << ": " << ec.what();
+        LOG_WARNING << "Handler error for '" << core::log_text(rmsg->m_command) << "' from "
+                    << peer->addr().to_string() << ": " << core::log_text(ec.what(), 512);
         return;
     }
 }
@@ -283,7 +284,17 @@ void Actual::HANDLER(remember_tx)
         auto it = m_known_txs.find(tx_hash);
         if (it != m_known_txs.end())
         {
-            peer->m_remembered_txs.insert_or_assign(tx_hash, it->second);
+            peer->m_remembered_ledger.remember(peer->m_remembered_txs, tx_hash, it->second,
+                                               remembered_tx_size(it->second));
+            if (peer->m_remembered_ledger.reached_cap())
+            {
+                LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
+                            << " remembered-tx set reached the " << dash::MAX_REMEMBERED_TXS_BYTES
+                            << "-byte cap (" << peer->m_remembered_ledger.total
+                            << " bytes); disconnecting";
+                close_connection(peer->addr());
+                return;
+            }
         }
         else
         {
@@ -304,10 +315,19 @@ void Actual::HANDLER(remember_tx)
         }
 
         coin::Transaction full_tx(tx);
-        peer->m_remembered_txs.insert_or_assign(tx_hash, full_tx);
+        const std::size_t charge = remembered_tx_size(full_tx);
+        peer->m_remembered_ledger.remember(peer->m_remembered_txs, tx_hash, full_tx, charge);
+        if (peer->m_remembered_ledger.reached_cap())
+        {
+            LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
+                        << " remembered-tx set reached the " << dash::MAX_REMEMBERED_TXS_BYTES
+                        << "-byte cap (" << peer->m_remembered_ledger.total
+                        << " bytes); disconnecting";
+            close_connection(peer->addr());
+            return;
+        }
 
-        if (!m_known_txs.contains(tx_hash))
-            m_known_txs.emplace(tx_hash, std::move(full_tx));
+        learn_peer_tx(tx_hash, full_tx, charge);
     }
 }
 
@@ -315,7 +335,7 @@ void Actual::HANDLER(forget_tx)
 {
     for (auto tx_hash : msg->m_tx_hashes)
     {
-        peer->m_remembered_txs.erase(tx_hash);
+        peer->m_remembered_ledger.forget(peer->m_remembered_txs, tx_hash);
     }
 }
 

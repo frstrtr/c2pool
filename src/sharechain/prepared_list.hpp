@@ -51,12 +51,17 @@ struct PreparedList
         }
     }
 
+    /// One node per hash. A second object with a hash that already has a node
+    /// (the same share twice in one batch) gets none: nullptr. Overwriting the
+    /// map entry would orphan the first node (~PreparedList frees only what
+    /// `nodes` holds) and list the share twice.
     PreparedNode *make_node(const item &val)
     {
-        auto node = new PreparedNode(val);
-        nodes[node->hash()] = node;
-
-        return node;
+        auto [it, inserted] = nodes.try_emplace(val.hash(), nullptr);
+        if (!inserted)
+            return nullptr;
+        it->second = new PreparedNode(val);
+        return it->second;
     }
 
     static PreparedNode *merge_nodes(PreparedNode *n1, PreparedNode *n2)
@@ -96,11 +101,14 @@ struct PreparedList
             items.erase(hash);
 
             PreparedNode *head = make_node(*value);
+            if (!head)
+                continue;   // this hash is already placed
             PreparedNode *tail = nullptr;
             if (items.count(head->prev_hash()))
             {
                 tail = make_node(*items[head->prev_hash()]);
-                merge_nodes(tail, head);
+                if (tail)
+                    merge_nodes(tail, head);
                 items.erase(head->prev_hash());
             }
 
@@ -109,8 +117,10 @@ struct PreparedList
             while (tail && items.count(tail->prev_hash()))
             {
                 PreparedNode *new_tail = make_node(*items[tail->prev_hash()]);
-                merge_nodes(new_tail, tail);
                 items.erase(tail->prev_hash());
+                if (!new_tail)
+                    break;
+                merge_nodes(new_tail, tail);
                 tail = new_tail;
             }
 
@@ -123,10 +133,14 @@ struct PreparedList
                 for (auto _head: right_entries)
                 {
                     PreparedNode *new_head = make_node(*_head);
+                    if (!new_head)
+                        continue;   // the same hash twice in the batch: placed once
 //                    branch_heads[new_head->value.hash].insert(new_head);
                     merged_head = merge_nodes(new_head, head);
                     items.erase(new_head->hash());
                 }
+                if (!merged_head)
+                    break;
                 head = merged_head;
             }
 

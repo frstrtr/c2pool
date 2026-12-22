@@ -614,6 +614,46 @@ public:
         if (a == nullptr || !a->resolved || !a->has_entry) return std::nullopt;
         return HeldRow{a->id, a->prev_id, a->height, alt_timestamp_(*a), a->cumulative_difficulty, false};
     }
+    // The held rows read under ONE hold of the index mutex: with_held_rows(fn) calls fn(reader) once. The reader's
+    // held_row, seed_hash_for_height and tip_height are the bodies of held_row, seed_hash_for_height and tip without
+    // their locks; main_row_at is a main-chain row by height. fn calls no public member of the index and keeps no copy
+    // of the reader; nothing is raised or flushed.
+    class HeldRowsReader {
+    public:
+        HeldRowsReader(const HeldRowsReader&) = delete;
+        HeldRowsReader& operator=(const HeldRowsReader&) = delete;
+        std::optional<HeldRow> held_row(const Hash& id) const {
+            if (const RowRecord* r = ix_.rows_.by_id(id))
+                return HeldRow{r->row.id, r->row.prev_id, r->row.height, r->row.timestamp, r->row.cumulative_difficulty, true};
+            const AltBlock* a = ix_.alt_.find(id);
+            if (a == nullptr || !a->resolved || !a->has_entry) return std::nullopt;
+            return HeldRow{a->id, a->prev_id, a->height, ix_.alt_timestamp_(*a), a->cumulative_difficulty, false};
+        }
+        std::optional<Hash> seed_hash_for_height(std::uint64_t h) const {
+            return ix_.rows_.id_at_epoch_height(rx_seedheight(h));
+        }
+        std::optional<Hash> main_row_at(std::uint64_t h) const {
+            const RowRecord* r = ix_.rows_.by_height(h);
+            if (r == nullptr) return std::nullopt;
+            return r->row.id;
+        }
+        std::uint64_t tip_height() const {
+            const RowRecord* t = ix_.rows_.tip();
+            return t ? t->row.height : 0;
+        }
+
+    private:
+        friend class ChainIndex;
+        explicit HeldRowsReader(const ChainIndex& ix) : ix_(ix) {}
+        const ChainIndex& ix_;
+    };
+    template <class Fn>
+    decltype(auto) with_held_rows(Fn&& fn) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        const HeldRowsReader r(*this);
+        return std::forward<Fn>(fn)(r);
+    }
+
     // The oldest main-chain row held.
     std::optional<HeldRow> oldest_row() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -907,6 +947,9 @@ public:
     // The window is the one an offered block on that branch is judged with; the
     // seed is resolved on the anchor's branch. The rules version never drops
     // below the tip's. false + why = cannot judge it now (never a fault).
+    // The seed is the row at the seed height on the anchor's branch, or the
+    // best chain's id for that height from a best-chain row above it; a seed
+    // height above the anchor answers false.
     bool context_target(const Hash& anchor_id,
                         const std::vector<std::pair<std::uint64_t, U128>>& above,
                         std::uint8_t major_version, U128& difficulty, Hash& seed,
@@ -937,9 +980,11 @@ public:
             }
             difficulty = dw.next_difficulty(rules);
         }
-        const std::optional<Hash> s = seed_on_branch_(rx_seedheight(height), anchor_id);
+        const std::uint64_t seed_h = rx_seedheight(height);
+        const std::optional<Hash> s = seed_on_own_branch_(seed_h, anchor_id);
         if (!s) {
-            why = "the RandomX seed block for that height is not held";
+            why = seed_h > anchor_h ? "the RandomX seed height is above the anchor block"
+                                    : "the RandomX seed block for that height is not held";
             return false;
         }
         seed = *s;
@@ -2825,6 +2870,32 @@ private:
         return rows_.id_at_epoch_height(epoch_height);
     }
 
+    // The seed id at an epoch height from the rows of the branch ending at
+    // `branch_tip` alone. The walk goes down from `branch_tip` by parent links,
+    // at most SEEDHASH_EPOCH_BLOCKS + SEEDHASH_EPOCH_LAG of them, reading at
+    // each id the alternative block, else the best-chain row. A row at the
+    // epoch height answers its own id; a best-chain row above it answers the
+    // best chain's id for that height (none held: none). A row below the epoch
+    // height, an unresolved alternative block, an id in neither store and a
+    // walk past the link bound answer none.
+    std::optional<Hash> seed_on_own_branch_(std::uint64_t epoch_height,
+                                            const Hash& branch_tip) const {
+        Hash        cursor = branch_tip;
+        std::size_t guard  = 0;
+        while (const AltBlock* b = alt_.find(cursor)) {
+            if (!b->resolved) return std::nullopt;
+            if (b->height == epoch_height) return b->id;
+            if (b->height < epoch_height) return std::nullopt;
+            cursor = b->prev_id;
+            if (++guard > SEEDHASH_EPOCH_BLOCKS + SEEDHASH_EPOCH_LAG) return std::nullopt;
+        }
+        const RowRecord* r = rows_.by_id(cursor);
+        if (r == nullptr) return std::nullopt;
+        if (r->row.height == epoch_height) return r->row.id;
+        if (r->row.height < epoch_height) return std::nullopt;
+        return rows_.id_at_epoch_height(epoch_height);
+    }
+
     Burial burial_locked_(const Hash& id, std::uint64_t n) const {
         Burial b;
         const auto h = rows_.height_of(id);
@@ -3678,6 +3749,32 @@ private:
         }
         if (r.bad) { why = "snapshot is truncated"; return false; }
 
+        // --- validate fully, before anything changes ------------------------------------
+        // Every test the install below applies, run on the image and a scratch consensus
+        // state: a refusal returns with the index as it was (no reset, no event, no row sink).
+        std::vector<RowRecord> all = below;
+        all.push_back(base);
+        if (!RowStore::contiguous(all)) { why = "snapshot rows are not contiguous"; return false; }
+        {
+            ConsensusState dry = view_.state();
+            dry.seed_direct(base.row, dwin, st, lt, ts);
+            for (const Above& a : above) {
+                EvaluatedBlock ev;
+                std::string    w;
+                if (evaluate_block(a.entry, ev, w) != EvalStatus::Ok) {
+                    why = "a snapshotted block no longer evaluates: " + w;
+                    return false;
+                }
+                ev.input.pow_verified = a.pow;
+                ChainRow    row;
+                ConnectUndo undo;
+                if (dry.connect(ev.input, /*now=*/0, row, undo, w) != ConnectStatus::Ok) {
+                    why = "a snapshotted block no longer connects: " + w;
+                    return false;
+                }
+            }
+        }
+
         // --- install ------------------------------------------------------------------
         reset_locked_();
         // COLD-BOOT-4: the tail comes back, and every row the install / replay
@@ -3687,9 +3784,10 @@ private:
         bound_booking_tail_locked_();
         struct LoadingFlag { bool& f; explicit LoadingFlag(bool& x) : f(x) { f = true; } ~LoadingFlag() { f = false; } } loading(tail_loading_);
         view_.seed_direct(base.row, dwin, st, lt, ts, seeds);
-        std::vector<RowRecord> all = below;
-        all.push_back(base);
-        if (!rows_.install(all)) { why = "snapshot rows are not contiguous"; return false; }
+        if (!rows_.install(all)) {
+            why = "internal invariant failure: snapshot rows are not contiguous after the pre-check passed";
+            return false;
+        }
         for (const auto& s : seeds) rows_.remember_seed_anchor(s.first, s.second);
         rows_.seed_pre_window(base.row.height, dwin);
         seed_long_mirror_(lt);
@@ -3701,13 +3799,15 @@ private:
             EvaluatedBlock ev;
             std::string    w;
             if (evaluate_block(a.entry, ev, w) != EvalStatus::Ok) {
-                why = "a snapshotted block no longer evaluates: " + w;
+                why = "internal invariant failure: a snapshotted block no longer evaluates after the pre-check passed: "
+                    + w;
                 return false;
             }
             const ChainStateView::ConnectOutcome co =
                 view_.connect(a.entry, a.pow, /*now=*/0, a.own, w);
             if (!co.ok) {
-                why = "a snapshotted block no longer connects: " + w;
+                why = "internal invariant failure: a snapshotted block no longer connects after the pre-check passed: "
+                    + w;
                 return false;
             }
             rows_.push(co.row, a.own, a.pow_hash);

@@ -38,7 +38,7 @@ concurrency:
   # superseded CI Required run from cancelling the live leg; direct triggers
   # keep a stable per-ref group.
   group: btc-standalone-smoke-${{ github.ref }}-${{ github.workflow == 'BTC embedded-standalone daemonless smoke' && 'direct' || github.run_id }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/master' }}
 
 jobs:
   btc-embedded-standalone-smoke:
@@ -66,7 +66,11 @@ jobs:
       - name: Install system dependencies
         if: steps.presence.outputs.exists == '1'
         run: |
-          sudo apt-get update -qq
+          # A failing third-party source preinstalled on the runner image
+          # (packages.microsoft.com, not used here) must not fail the job;
+          # the install below still fails if a needed package is missing.
+          sudo apt-get update -qq \
+            || echo "::warning::apt-get update reported a failing source; continuing"
           sudo apt-get install -y --no-install-recommends \
             g++ ccache cmake make libleveldb-dev libsecp256k1-dev
 

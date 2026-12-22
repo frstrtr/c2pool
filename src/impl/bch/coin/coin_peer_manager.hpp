@@ -33,6 +33,7 @@
 ///
 /// Header-only to match the sibling bch coin leaves (coin/*.hpp).
 
+#include <core/http_get_bounded.hpp>
 #include <string>
 #include <map>
 #include <set>
@@ -169,6 +170,13 @@ struct BchPeerInfo
         last_attempt = std::chrono::steady_clock::now();
         score -= 15;
         backoff_sec = std::min(backoff_sec * 2, is_protected ? 600 : 3600);
+    }
+
+    // A dial starts: can_retry() measures the backoff from here, so a peer
+    // being dialed is not drawn again before its backoff has passed.
+    void record_dialing()
+    {
+        last_attempt = std::chrono::steady_clock::now();
     }
 
     bool can_retry() const
@@ -474,7 +482,18 @@ public:
         return result;
     }
 
-    /// Notify that connection to a peer succeeded.
+    /// Notify that a dial to a peer starts (stamps its last attempt).
+    void notify_dialing(const std::string& key)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto* peer = ensure_working_entry_locked(key);
+        if (peer)
+            peer->record_dialing();
+    }
+
+    /// Notify that a peer completed its version/verack handshake (a TCP
+    /// connect alone is not a success: a host that accepts and never
+    /// handshakes is not promoted).
     void notify_connected(const std::string& key)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -1343,30 +1362,17 @@ private:
     {
         std::vector<NetService> result;
         try {
-            boost::asio::io_context tmp_ioc;
-            boost::asio::ip::tcp::resolver resolver(tmp_ioc);
-            auto endpoints = resolver.resolve(host, std::to_string(port));
-
-            boost::asio::ip::tcp::socket sock(tmp_ioc);
-            boost::asio::connect(sock, endpoints);
-
-            // Send HTTP GET
             std::string request =
                 "GET /api/coin_peers HTTP/1.0\r\n"
                 "Host: " + host + "\r\n"
                 "User-Agent: c2pool/0.1\r\n"
                 "Connection: close\r\n\r\n";
-            boost::asio::write(sock, boost::asio::buffer(request));
-
-            // Read response
-            std::string response;
-            boost::system::error_code ec;
-            char buf[4096];
-            while (true) {
-                size_t n = sock.read_some(boost::asio::buffer(buf), ec);
-                if (n > 0) response.append(buf, n);
-                if (ec) break;
-            }
+            // Bounded: a response over core::kHttpGetMaxBytes or not complete by
+            // core::kHttpGetDeadline is dropped.
+            const auto fetched = core::http_get_bounded(host, port, request);
+            if (!fetched.ok)
+                return result;
+            const std::string& response = fetched.response;
 
             // Parse: skip HTTP headers, find JSON body
             auto body_pos = response.find("\r\n\r\n");
@@ -1437,6 +1443,17 @@ private:
     /// Last member: destroyed first, so no seed round outlives the rest.
     c2pool::dns::ParallelSeedResolver m_dns_resolver;
 };
+
+/// Bank the addresses a coin peer gossiped (addr), with that peer as their
+/// source: the address bank bounds what one source group can fill
+/// (CoinAddrMan NEW_BUCKETS_PER_SOURCE_GROUP).
+inline void bank_gossip(BchCoinPeerManager& m, const std::vector<NetService>& addrs,
+                        const NetService& from)
+{
+    const std::string source = from.address();
+    for (const auto& a : addrs)
+        m.add_discovered_peer(a, source);
+}
 
 } // namespace coin
 } // namespace bch

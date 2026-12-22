@@ -10,7 +10,7 @@
 ///   6. Size cap: evict oldest when byte limit exceeded
 ///   7. get_sorted_txs: weight limit respected, FIFO ordering
 ///   8. MempoolEntry weight computation (base_size * 4 + witness_size)
-///   9. Coinbase transactions (null prevout) accepted
+///   9. Coinbase transactions (null prevout) refused
 ///  10. Concurrent add/remove thread safety
 
 #include <gtest/gtest.h>
@@ -360,14 +360,16 @@ TEST(MempoolEntryTest, DifferentNoncesProduceDifferentTxids) {
 
 // ─── Test 9: Coinbase transactions ───────────────────────────────────────────
 
-TEST(MempoolTest, AcceptsCoinbaseTx) {
+// A coinbase is never a mempool tx (Core's mempool rule after
+// CheckTransaction): refused.
+TEST(MempoolTest, RefusesCoinbaseTx) {
     Mempool pool;
     auto cb = make_coinbase(1);
     uint256 txid = compute_txid(cb);
 
-    EXPECT_TRUE(pool.add_tx(cb));
-    EXPECT_EQ(pool.size(), 1u);
-    EXPECT_TRUE(pool.contains(txid));
+    EXPECT_FALSE(pool.add_tx(cb));
+    EXPECT_EQ(pool.size(), 0u);
+    EXPECT_FALSE(pool.contains(txid));
 }
 
 // ─── Test 10: clear() ────────────────────────────────────────────────────────

@@ -514,7 +514,7 @@ static void test_anchor_bundle() {
     b.major_version = 16;
     b.cumulative_difficulty = U128{842403882477ull, 0};
     b.already_generated_coins = 18000000000000000ull;
-    b.seed_ids.push_back({b.height, hash_of(0x82)});
+    b.seed_ids.push_back({b.height, b.id});    // at the anchor's own height: the anchor block's id
     b.difficulty_window.resize(ANCHOR_DIFFICULTY_WINDOW);
     for (std::size_t i = 0; i < b.difficulty_window.size(); ++i)
         b.difficulty_window[i] = {1789000000 + i, U128{100 + i, 0}};
@@ -558,6 +558,16 @@ static void test_anchor_bundle() {
         n.seed_ids.clear();
         check(anchor_self_check(n, XmrNet::Stagenet, why) == AnchorStatus::SeedMisaligned,
               "a bundle with no seed at all is refused");
+        // A seed entry at the anchor's own height names the anchor block, so an
+        // id there that is not the anchor block's id is refused, under its own
+        // status.
+        AnchorBundle d = b;
+        d.seed_ids[0].second = hash_of(0x82);
+        why.clear();
+        check(anchor_self_check(d, XmrNet::Stagenet, why) == AnchorStatus::SeedIdMismatch
+              && !why.empty(),
+              "a seed id at the anchor height that is not the anchor block's id is refused, "
+              "with a reason");
     }
 
     // Cumulative difficulty only ever goes up.

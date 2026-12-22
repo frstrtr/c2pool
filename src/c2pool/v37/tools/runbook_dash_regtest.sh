@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# retired with the owed lane; removed in S2
 # =============================================================================
 # v37 canonical testnet — Phase A, single node, DASH REGTEST on VM100.
 #

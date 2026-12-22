@@ -20,6 +20,8 @@
 //     the mempool (and, since X is live again, it survives the Phase-4 sweep).
 //   - CONNECTED B1+B2: coin Y (spent by B1) now gone; undo depth = 2.
 //   - coin Z (never referenced) live throughout (control).
+//   - A1's parent/child pair (P spends W, C spends P) back in the mempool,
+//     both priced, with one feerate-index node per priced entry.
 //
 // PoW is skipped via a far-ahead peer tip; the checkpoint is seeded BELOW the
 // ASERT anchor (661647) so a 2-deep branch is trusted structurally. Build
@@ -73,14 +75,20 @@ bch::coin::BlockType make_block(const uint256& prev, uint32_t nonce) {
     b.m_merkle_root.SetHex(
         "1111111111111111111111111111111111111111111111111111111111111111");
     b.m_timestamp = 1500000000 + nonce;   // pre-ASERT-anchor era timestamps
-    b.m_bits = 0x1d00ffff;
+    // Minable PoW (regtest powLimit; the params below use it): every header
+    // is PoW-checked.
+    b.m_bits = 0x207fffff;
     b.m_nonce = nonce;
+    while (!bch::coin::check_pow(bch::coin::block_hash(static_cast<const bch::coin::BlockHeaderType&>(b)),
+                                 b.m_bits, bch::coin::bch_pow_limit_regtest()))
+        ++b.m_nonce;
     return b;
 }
 
 const char* OUTPOINT_X = "aa00000000000000000000000000000000000000000000000000000000000000";
 const char* OUTPOINT_Y = "bb00000000000000000000000000000000000000000000000000000000000000";
 const char* OUTPOINT_Z = "cc00000000000000000000000000000000000000000000000000000000000000";
+const char* OUTPOINT_W = "dd00000000000000000000000000000000000000000000000000000000000000";
 
 } // namespace
 
@@ -99,8 +107,15 @@ int main() {
     BlockType A1 = make_block(seed_hash, /*nonce=*/1);
     A1.m_txs.push_back(make_coinbase(0xA0));
     A1.m_txs.push_back(make_tx(OUTPOINT_X, 0, 4000));
+    // ... and a parent/child pair: P spends W, C spends P's output.
+    MutableTransaction a1_parent = make_tx(OUTPOINT_W, 0, 4500);
+    MutableTransaction a1_child  = make_tx(compute_txid(a1_parent).GetHex().c_str(), 0, 4200);
+    A1.m_txs.push_back(a1_parent);
+    A1.m_txs.push_back(a1_child);
     const ::uint256 a1_hash = block_hash(static_cast<const BlockHeaderType&>(A1));
     const ::uint256 id_a1_spend = compute_txid(A1.m_txs[1]);
+    const ::uint256 id_a1_parent = compute_txid(a1_parent);
+    const ::uint256 id_a1_child  = compute_txid(a1_child);
 
     // Branch B: B1 spends Y, B2 extends B1 (=> B-branch is longer, wins).
     BlockType B1 = make_block(seed_hash, /*nonce=*/2);
@@ -117,21 +132,23 @@ int main() {
     // Header chain seeded at the synthetic checkpoint = seed_hash @ H.
     BCHChainParams params = BCHChainParams::mainnet();
     params.fast_start_checkpoint = BCHChainParams::Checkpoint{H, seed_hash};
+    params.pow_limit = bch_pow_limit_regtest();   // minable test PoW
     HeaderChain chain(params);
     CHECK(chain.init());
     CHECK(chain.tip() && chain.tip()->block_hash == seed_hash);
-    chain.set_peer_tip_height(H + 5000);   // far-ahead tip => structural-only (PoW skipped)
 
     // UTXO view: X, Y, Z all live at start.
     uint256 hx; hx.SetHex(OUTPOINT_X);
     uint256 hy; hy.SetHex(OUTPOINT_Y);
     uint256 hz; hz.SetHex(OUTPOINT_Z);
-    const core::coin::Outpoint op_X(hx, 0), op_Y(hy, 0), op_Z(hz, 0);
+    uint256 hw; hw.SetHex(OUTPOINT_W);
+    const core::coin::Outpoint op_X(hx, 0), op_Y(hy, 0), op_Z(hz, 0), op_W(hw, 0);
 
     core::coin::UTXOViewCache utxo(nullptr);
     utxo.add_coin(op_X, core::coin::Coin(5000, {}, 1, false));
     utxo.add_coin(op_Y, core::coin::Coin(5000, {}, 1, false));
     utxo.add_coin(op_Z, core::coin::Coin(5000, {}, 1, false));
+    utxo.add_coin(op_W, core::coin::Coin(5000, {}, 1, false));
 
     Mempool pool;
     BlockConnector conn(chain, pool);
@@ -164,6 +181,22 @@ int main() {
     // A1's tx was returned to the mempool on disconnect; X is live again so it
     // survives the Phase-4 sweep.
     CHECK(pool.contains(id_a1_spend));
+
+    // The re-add path (disconnect_one -> add_tx) and the post-block steps
+    // after it leave one feerate-index node per priced entry.
+    CHECK(pool.contains(id_a1_parent));
+    CHECK(pool.contains(id_a1_child));
+    {
+        const auto snap = pool.get_summary();
+        CHECK(snap.tx_count == 3);
+        CHECK(snap.fee_known_count == 3);   // X and W live again; C via P
+        CHECK(pool.feerate_index_size() == snap.fee_known_count);
+        auto e = pool.get_entry(id_a1_child);
+        CHECK(e && e->fee_known && e->fee == 300);
+        if (pool.feerate_index_size() != snap.fee_known_count)
+            std::cerr << "  re-add: " << pool.feerate_index_size()
+                      << " index nodes for " << snap.fee_known_count << " priced entries\n";
+    }
 
     if (failures == 0) {
         std::cout << "reorg_connect_test: ALL PASS\n";

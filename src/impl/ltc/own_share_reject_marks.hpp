@@ -42,8 +42,8 @@
 //   * Only shares we minted in this process are recorded (the caller passes
 //     only those). A share we received was validated by us and relayed by
 //     others, so a peer dropping us says nothing about it. Our own shares
-//     reloaded from LevelDB carry peer_addr "database" and are not marked
-//     either.
+//     reloaded from LevelDB carry peer_addr ltc::restored_share_origin() and
+//     are not marked either.
 //   * Only a peer ABORT counts as a rejection. Canonical p2pool drops a peer
 //     that sends a bad share by raising PeerMisbehavingError ('share PoW
 //     invalid', data.py), which packetReceived (p2p.py:106-108) turns into

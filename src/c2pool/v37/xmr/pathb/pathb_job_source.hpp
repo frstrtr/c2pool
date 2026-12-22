@@ -9,6 +9,8 @@
 //   set_template  the shared template of the best tip (one template id per
 //                 template), with the Monero network difficulty and the RandomX
 //                 seeds of its height; clear(): no template
+//   reissue       the current template with a new carried list under a new
+//                 template id (the issued jobs of the earlier ids are kept)
 //   bind          the session of one job's extra_nonce (payee and stated vote;
 //                 the listener's session binder): taken by the next get_job of
 //                 that extra_nonce on every return path
@@ -18,6 +20,10 @@
 //                 job's hashing blob (nonce 0) and its block blob; an
 //                 extra_nonce with no session gets the template's values and
 //                 no blob (a peek)
+//                 no job and no peek while the template's network values
+//                 hold no seed (its Monero parent's seed not held)
+//   give_seed     the seed of a held template that has none, found later:
+//                 written under the template's own id (no new id)
 //   rebuild_blob  the issued job's hashing blob
 //   network_job   an issued job for a Monero block (the exact gate, the
 //                 publish arms' candidate, the found line)
@@ -63,7 +69,7 @@ struct JobNetwork {
     bool known = false;                  // false: no network block is attempted
     std::uint64_t difficulty_lo = 0;
     std::uint64_t difficulty_hi = 0;
-    Hash32 seed{};
+    std::optional<Hash32> seed;          // none: the parent's seed is not held (get_job: no job)
     std::optional<Hash32> next_seed;
 };
 
@@ -120,19 +126,17 @@ public:
     // A new template (a new template id); returns the id.
     std::uint32_t set_template(const PathbTemplate& t, const JobNetwork& net) {
         std::lock_guard<std::mutex> lk(mu_);
-        ++next_tid_;
-        if (next_tid_ == 0) ++next_tid_;
         tpl_ = t;
         net_ = net;
-        tid_ = next_tid_;
-        kept_.push_back(tid_);
-        while (kept_.size() > kKeptTemplates) {
-            const std::uint32_t old = kept_.front();
-            kept_.pop_front();
-            withdrawn_.erase(old);
-            jobs_.erase(jobs_.lower_bound({old, 0}), jobs_.upper_bound({old, UINT32_MAX}));
-        }
-        return tid_;
+        return next_id_locked();
+    }
+    // The current template with the carried list `set` (every other field and the network values kept) under a new
+    // template id; returns the id, 0 with no template.
+    std::uint32_t reissue(const std::shared_ptr<const CarriedSet>& set) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!tpl_) return 0;
+        tpl_->carried = set;
+        return next_id_locked();
     }
     // The template withdrawn: no new job; the issued jobs of the kept templates stay for a Monero block found on
     // them (network_job, rebuild_blob, candidate) and are withdrawn for own shares (issued: a share on one is stale).
@@ -144,6 +148,19 @@ public:
     bool has_template() const {
         std::lock_guard<std::mutex> lk(mu_);
         return tpl_.has_value();
+    }
+    // A template is held and its network values hold a seed (with none, get_job answers no job).
+    bool has_template_seed() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return tpl_.has_value() && net_.seed.has_value();
+    }
+    // The seed of the held template when it has none (its parent's seed found after the set): written under the
+    // template's own id; no new id is taken. False: no template held, or it holds a seed already.
+    bool give_seed(const Hash32& seed) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!tpl_ || net_.seed) return false;
+        net_.seed = seed;
+        return true;
     }
     std::uint32_t template_id() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -184,7 +201,7 @@ public:
             } else if (auto node = sessions_.extract(extra_nonce)) {
                 s = std::move(node.mapped());
             }
-            if (!tpl_) return false;
+            if (!tpl_ || !net_.seed) return false;  // no template, or its parent's seed not held: no job
             t = *tpl_;
             net = net_;
             tid = tid_;
@@ -211,6 +228,7 @@ public:
         ij.template_id = tid;
         ij.extra_nonce = extra_nonce;
         ij.job = *job;
+        ij.job.seed = net.seed;  // the seed the miner hashes under (fill: seed_hash); the own share is checked by it
         encode_hashing_blob(job->body.blob, ij.hashing_blob);
         ij.nonce_offset = hashing_nonce_offset(job->body.blob);
         ij.block_blob = job_block_blob(*job, ij.hashing_blob, ij.nonce_offset, t.txs);
@@ -291,6 +309,20 @@ public:
     }
 
 private:
+    // The next template id for the current template; the ring keeps the issued jobs of the last kKeptTemplates ids.
+    std::uint32_t next_id_locked() {
+        ++next_tid_;
+        if (next_tid_ == 0) ++next_tid_;
+        tid_ = next_tid_;
+        kept_.push_back(tid_);
+        while (kept_.size() > kKeptTemplates) {
+            const std::uint32_t old = kept_.front();
+            kept_.pop_front();
+            withdrawn_.erase(old);
+            jobs_.erase(jobs_.lower_bound({old, 0}), jobs_.upper_bound({old, UINT32_MAX}));
+        }
+        return tid_;
+    }
     static void fill(const IssuedJob& j, ::v37::xmr::stratum::TemplateJob& out) {
         out.blob = j.hashing_blob;
         out.nonce_offset = j.nonce_offset;
@@ -298,7 +330,7 @@ private:
         out.height = j.h;
         out.lane_target = stratum_target_of(j.d);
         out.mainchain_target = network_target(j.net);
-        out.seed_hash = j.net.seed;
+        out.seed_hash = *j.net.seed;  // an issued job holds a seed (get_job issues none without one)
         out.next_seed_hash = j.net.next_seed;
         out.monero_major_version = j.hf;
     }
@@ -309,7 +341,7 @@ private:
         out.height = t.h;
         out.lane_target = stratum_target_of(t.d);
         out.mainchain_target = network_target(net);
-        out.seed_hash = net.seed;
+        out.seed_hash = *net.seed;  // a peek is answered only with a seed held
         out.next_seed_hash = net.next_seed;
         out.monero_major_version = t.hf;
     }
@@ -402,10 +434,12 @@ public:
         if (cur_ == 0 || cur_ == job_tid_) return std::nullopt;
         ::v37::xmr::stratum::TemplateJob tj;
         if (!jobs.get_job(en_, tj)) {
-            why_ = "no job (make_job failed)";
+            no_seed_ = !jobs.has_template_seed();
+            why_ = no_seed_ ? "no job (no RandomX seed for the template's Monero parent)" : "no job (make_job failed)";
             return std::nullopt;
         }
         if (tj.blob.empty()) {
+            no_seed_ = false;
             why_ = "no blob (the slot has no session)";
             return std::nullopt;
         }
@@ -422,10 +456,20 @@ public:
         return true;
     }
     std::uint64_t withdrawn() const noexcept { return withdrawn_; }
-    void refused(const std::string& why) { why_ = "refused: " + why; }
+    void refused(const std::string& why) {
+        no_seed_ = false;
+        why_ = "refused: " + why;
+    }
+    // Once per template id the miner got no job of. A template whose Monero parent's seed is not held yet: a wait line
+    // (the seed can still come under the same id), not counted as a skip. Any other reason: a skip line, counted.
     std::optional<std::string> settle() {
         if (cur_ == 0 || cur_ == job_tid_ || cur_ == skipped_tid_) return std::nullopt;
         skipped_tid_ = cur_;
+        if (no_seed_)
+            return "template " + std::to_string(cur_) + ": waiting for the RandomX seed of the template's Monero parent (" +
+                   (job_tid_ != 0 ? "the miner stays on template " + std::to_string(job_tid_)
+                                  : std::string("the miner holds no job")) +
+                   ")";
         ++skipped_;
         return "template " + std::to_string(cur_) + " skipped (miner job of template " + std::to_string(job_tid_) +
                "): " + why_;
@@ -442,6 +486,7 @@ private:
     std::uint64_t skipped_ = 0;
     std::uint64_t withdrawn_ = 0;
     std::string why_;
+    bool no_seed_ = false;  // why_ is the no-seed reason: settle reports a seed wait, not a skip
 };
 
 }  // namespace c2pool::xmr::pathb

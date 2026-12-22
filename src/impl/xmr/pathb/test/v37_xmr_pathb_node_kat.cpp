@@ -8,8 +8,8 @@
 // PathbNode (c2pool/v37/xmr/pathb/pathb_node.hpp): three in-process nodes, a
 // RandomX stub and a scripted Monero chain.
 //   genesis      position 0 = (pool_id, H + 1) on every node; an empty store
-//                with no Path B peer builds no template until --pathb-launch;
-//                with a peer it builds;
+//                builds no template, with a Path B peer or without one; with
+//                --pathb-launch it builds;
 //   relay        carriers mined on one node reach the others through
 //                FC_CARRIER; every node builds the same coinbase bytes for every
 //                tip; Sum(vout) == B(P_r) + F (C48, no penalty);
@@ -54,7 +54,11 @@
 //                earlier variants released); the honest branch indexed after
 //                its PoW, its bodies fetched, the switch by headers first;
 //   startup      the start-up refusals in E1's order (the first failing
-//                step refuses; a later failing input does not decide);
+//                step refuses; a later failing input does not decide); the
+//                wait for the starting block's depth;
+//   launchorder  does the launch order count: each condition alone, both
+//                ends of the launch day, a raw identity, the order of the
+//                reasons;
 //   deep         (e) on BinStore + S + AR (D37): a fork at journal depth J
 //                switches by the journal; at J + 1 (below the journal base)
 //                its bodies DEFER (OwnChainDeep, 0 tokens) and its headers
@@ -239,6 +243,17 @@
 //   relayomitgone a carrier run again after its link went down (a
 //                RandomX park): counted in the total, no entry for the
 //                gone link;
+//   carriedorder E3's carried list byte for byte equal to a full std::sort
+//                over carried_key_less (carried_ref) and to the first
+//                R_MAX of the eligible set by that comparator, ties, the R_MAX cut in and at a bin, every
+//                filter, Placed and Boundary tips; a job's list and root;
+//   carriedkeys  one tiebreak per eligible receipt per build;
+//   carriednocopy the carried-list and omission walks copy no walked id;
+//   nonbestnocarrier a job whose tip is not the best tip mints no carrier;
+//   bestmonotone around every call the best tip stays or is preferred by
+//                fork choice; the tree's best tip == the store's;
+//   carriedparenttip a carrier carrying a receipt whose tip is its parent
+//                is admitted;
 //   omitrules    the omission count (E3's carriable list at the parent):
 //                a full carrier none; a receipt left out by one with room
 //                1; the carrier's own receipt pending first not counted;
@@ -292,6 +307,42 @@
 //                block on a held parent is submitted, one on an abandoned
 //                parent refused and logged by the gated lookup; with the
 //                lane gate closed they are dropped and counted;
+//   listwithdraw a change of the carried list (the tick: changed, seq + 1)
+//                withdraws the jobs of the earlier list: their shares are
+//                receipts (own demoted, watched); the re-issued template's
+//                job carries the new list in the ruled order;
+//   listquiet    a pending change outside the first R_MAX: the tick not
+//                changed (the same seq, the same set); jobs still mint;
+//   listonly     the list changes with the pending set, the best tip and the
+//                Monero tip unchanged (a side carrier placed: a receipt's
+//                walk Placed): changed;
+//   oldjobshare  a withdrawn job's share (tip = best, h >= H), direct and
+//                from the own-share runner: Pending; AdmitPending on a
+//                second node; carried by a later carrier it admits;
+//   keptreissue  a NoTemplate pass ticks the held template: re-issued under
+//                a new id, every field but the list equal; no job possible:
+//                the list still changes, old shares are receipts;
+//   onebuild     at most one carried-list build per pass (none on a pass
+//                that clears or is neither an attempt nor a check);
+//   servedecision the pass's decisions as tables (due, tick, the gate preview);
+//   mineorder    --mine hits queued before a pass are judged before its
+//                tick, on the last tick's list; the template is set after;
+//   minegate     the drain drops iff the gate this pass computes is closed
+//                (HOLD, FORK-FUSE, a held resume, a clear); a resume submits;
+//                the preview equals the gate;
+//   minelate     a hit found after the drain of a pass whose tick changed
+//                the list: a receipt;
+//   tickguard    the tick off the best tip voids the list at each site; a
+//                made template is dropped and the next pass attempts; the
+//                drop pass's preview/gate difference counted apart;
+//   mineevict    a share and a Monero block on a job of the template a pass
+//                evicts are judged; the Monero block is submitted;
+//   listpins     the tip in the compare, a new seq for a returning list,
+//                h_c not compared (a lower h_c voids), the void off best;
+//   listadopt    an adoption voids the current list;
+//   demotedseal  a demoted own receipt's watch ends sealed (its origin bin
+//                sealed at the best tip while it was pending), evicted (P-09)
+//                or placed dead, each counted once;
 //   ctxgate      frames parked on a Monero input run again per (cause, id)
 //                only when that input is held: no storm on a P_r held
 //                without its weights, no context asked for it; the seed;
@@ -300,24 +351,45 @@
 //                evicted past the deferred store's cap leave it (at most
 //                the cap more indexed);
 //   catchjoin    a store not caught up whose catch-up step stays deferred
-//                on a P_r no node serves: the record stays, the tip offered
-//                to the joiner after kCtxTtlMs, the pair paced on that P_r;
+//                on a P_r no node serves: no mark in its store, the tip
+//                offered to the joiner after kCtxTtlMs, the pair paced on
+//                that P_r;
 //   catchwalk    the same past position 0: a parent walk places the
 //                carriers below the P_r no node serves; the tip is still
 //                offered to the joiner after kCtxTtlMs and attempted;
 //   catchgate    the template gate of a store not caught up: the first
 //                round in flight, verified headers whose bodies are in
 //                flight; a node caught up keeps its templates;
-//   catchrestart the record across a restart; a launch node writes none;
+//   catchrestart no mark that it caught up across a restart, the mark at the
+//                catch-up's end; a launch node at the first position has none;
+//   launchwait   who builds a template at the first position: a launch order
+//                that counts, and every reason why it does not, as the node
+//                reads them at each template; two empty nodes that see each
+//                other; the waiting node takes the first carrier;
+//   launchjob    a job at the first position when the launch order stops
+//                counting: withdrawn with every session kept for a reason that
+//                passes, the lane suspended for one that does not, and when
+//                work goes out again;
+//   launchsign   the launch sign: after the store's batch and before the
+//                frame, with a cut at each place; a sign that says more than
+//                "not yet", and what it does to the order; a sign that cannot
+//                be written stops the node (not its store) while an order can
+//                count there, and is tried again by every other node;
+//   caughtmark   the store's mark that it caught up: written with the node's
+//                own first carrier, at a catch-up's end and for a node that
+//                waited at the first position at the first carrier it
+//                received, a restart after each; a store without it and with
+//                no peer builds no template until an empty node of the pool
+//                connects; a torn one reads as none;
 //   catchlocator the catch-up's locator steps after a partition;
 //   catchkeep    a store not caught up whose one HELLO peer holds an unheld
 //                lighter tip: the catch-up ends at its reply (its chain kept)
-//                and the store is caught up (the record gone, templates);
+//                and the store is caught up (its mark written, templates);
 //   catchlight   an unheld lighter tip: at most one locator round per HELLO,
 //                none after its reply; the chain never switches;
 //   catchoffer   a store not caught up, partly walked, offered an unheld
 //                lighter tip: one pair, one attempt, rule (4) keeps its chain
-//                and the store is caught up (no record; after a restart no
+//                and the store is caught up (its mark; after a restart no
 //                NoPathbPeer and no first round);
 //   revcatchundec  the catch-up of a store not caught up ended by an
 //                undecodable reply (STRIKE): caught up, its chain kept;
@@ -335,7 +407,36 @@
 //                its weights admitted; one above the floor DEFERs with no
 //                context and passes on the exact weights; #12 stays exact;
 //                a join replay on a band DEFER ends NotServed (no fetch, no
-//                loop) and waits on the weights.
+//                loop) and waits on the weights;
+//   ebrestart    the prune step roots the tree one position below s2 of the
+//                P-37 floor anchored at base_pos + 1; restarts after falls
+//                and with a larger J load or fault Phase1 at the root by
+//                H(L - J - J_0) against the anchor's; a restarted node mines
+//                as the never-restarted one; a store pruned at min(P-51,
+//                the first x with H(x) > H(L - J) - F - Fresh, view):
+//                Phase1 at its root until the floor passes it.
+//   storestart   the start's choice for every load fault, the loads it makes,
+//                its lines and the status line word for word;
+//   ebraise      the start with a larger --journal-depth over a pruned store:
+//                it runs at the largest depth the store carries, mines as the
+//                never-restarted node of that depth, and reaches the depth
+//                asked over later starts, over one when its prune kept what
+//                the depth asked needs; after falls; with a damaged row;
+//   ebraisewire  that node's header replies and header requests are cut at
+//                the depth it runs with.
+//   ebedges      a node restarted from its pruned store and the never-
+//                restarted node: side branches forking at R - J_0 and R - 1
+//                (R = L - J), their carriers carrying receipts: on the fork
+//                and on the sealed side carrier the same BAN and the same
+//                placement, windows and mmr_root; R - J_0 - 1 outside both
+//                view horizons;
+//   eboldbranch  side carriers on R - J_0 and R - 1 settled before the
+//                prune: in the restarted node's tree only; a carrier on them
+//                DEFERs there (parked, not placed, no verdict);
+//   ebratchet    a node holding its chain from genesis: through the prune
+//                step, a side carrier and an extension, root_pos() =
+//                first_record_pos() <= base_pos() - J_0, base_pos() never
+//                lower.
 // Shards and their gather: pathb_kat_shard.hpp.
 // ---------------------------------------------------------------------------
 #include <arpa/inet.h>
@@ -353,21 +454,29 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "c2pool/v37/xmr/pathb/pathb_own_share.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_job_source.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_serve_pass.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_template_network.hpp"
+#include "c2pool/v37/xmr/xmr_lane_resume_fresh.hpp"
+#include "c2pool/v37/xmr/xmr_lane_suspend_state.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_relay_links.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_relay_node.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_node_rx.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_startup.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_status.hpp"
 #include "pathb_kat_join.hpp"
@@ -380,7 +489,39 @@ namespace c2pool::xmr::pathb {
 // The KATs' view of a node's private state.
 struct PathbNodeTestAccess {
     static void add_pending(PathbNode& n, PendingReceipt r) { n.pending_.add(std::move(r)); }
-    static std::vector<ReceiptBodyV3> carried(PathbNode& n, std::uint64_t x, std::uint64_t h) { return n.carried_list(x, h); }
+    static void add_peer(PathbNode& n, std::uint64_t p) { n.peers_[p] = HelloTail{}; }  // a peer past HELLO
+    static std::vector<ReceiptBodyV3> carried(PathbNode& n, std::uint64_t x, std::uint64_t h) {
+        (void)x;
+        return n.carried_build(n.tree().best().id, h)->bodies;
+    }
+    // carriedorder's reference: E3's carried list by a full std::sort over carried_key_less (the comparator of
+    // carried_order_ok: every tiebreak computed in the comparison) and the walk with its sets.
+    static std::vector<ReceiptBodyV3> carried_ref(PathbNode& n, std::uint64_t x, std::uint64_t h_c) {
+        std::vector<ReceiptBodyV3> out;
+        const CarrierNode& best = n.tree_->best();
+        const LaneView bv = n.store_->view_at(best.id);
+        if (!bv.ok()) return out;
+        const std::uint64_t H_parent = bv.record(bv.pos());
+        const AdmitEnv e = n.env();
+        const OwnChain chain(e, best.id);
+        ClosureWalk walk(e, chain);
+        std::vector<std::pair<CarriedKey, const PendingReceipt*>> ok;
+        for (const PendingReceipt* r : n.pending_.all()) {
+            if (!open_at(H_parent, r->h, n.cfg_.p.open_bins) || !carried_upper_ok(r->h, h_c, n.cfg_.p.fresh_max)) continue;
+            if (bv.placed_open(r->id)) continue;
+            const WalkResult w = walk.walk_tip(r->body.side.tip);
+            if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
+            ok.emplace_back(CarriedKey{r->h, r->id}, r);
+        }
+        std::sort(ok.begin(), ok.end(),
+                  [&](const auto& a, const auto& b) { return carried_key_less(a.first, b.first, best.id); });
+        for (std::size_t i = 0; i < ok.size() && out.size() < n.cfg_.p.r_max; ++i) out.push_back(ok[i].second->body);
+        (void)x;
+        return out;
+    }
+    static void clear_pending(PathbNode& n) {
+        n.pending_.erase_if([](const PendingReceipt&) { return true; });
+    }
     static const HeaderIndex& headers(const PathbNode& n) { return *n.headers_; }
     static std::uint64_t max_settle_depth(const PathbNode& n) { return n.max_settle_depth_; }
     static std::size_t closed(const PathbNode& n) { return n.closed_.size(); }
@@ -418,13 +559,13 @@ struct PathbNodeTestAccess {
     static std::uint64_t omissions(PathbNode& n, const AdmitResult& a) { return n.omissions_of(a); }
     // A frame parked through the node's own park as a DEFER of `cause` at `row` (`fetch`: the id it waits on).
     static void park(PathbNode& n, std::uint64_t peer, const std::vector<std::uint8_t>& frame, Missing cause, RowId row,
-                     const Hash32& fetch = Hash32{}) {
+                     const Hash32& fetch = Hash32{}, std::uint8_t key_fails = 0) {
         AdmitResult r;
         r.verdict = AdmitVerdict::Defer;
         r.row = row;
         r.missing = cause;
         r.fetch = fetch;
-        n.park(peer, frame, r);
+        n.park(peer, frame, r, false, 0, key_fails);
     }
     static bool amount_held(const PathbNode& n, const Hash32& tip, const Hash32& p_r) {
         return n.amounts_.count(std::make_pair(tip, p_r)) != 0;
@@ -432,6 +573,23 @@ struct PathbNodeTestAccess {
     // A body asked by a header page (FetchBodies) at time t.
     static void body_asked(PathbNode& n, const Hash32& id, std::uint64_t t) { n.bodies_asked_[id] = t; }
     static bool hf_live(const PathbNode& n) { return n.headers_first_live(); }
+    // A carrier frame admitted in the role Closure through the node's env (the walk's admission), and its placement
+    // through the node's own.
+    static AdmitResult admit_closure(PathbNode& n, std::uint64_t peer, const std::vector<std::uint8_t>& frame) {
+        return admit_frame_from(n.env(), peer, frame, CarrierRole::Closure);
+    }
+    static AdmitResult admit_as(PathbNode& n, std::uint64_t peer, const std::vector<std::uint8_t>& frame, CarrierRole role) {
+        return admit_frame_from(n.env(), peer, frame, role);
+    }
+    static NodeEventResult settle(PathbNode& n, std::uint64_t peer, const std::vector<std::uint8_t>& frame, const AdmitResult& r) {
+        return n.settle_carrier(peer, frame, r, false);
+    }
+    // window(tip, 16) through the node's window cache.
+    static TipWindow window(PathbNode& n, const Hash32& tip) {
+        const std::optional<Hash32> pt = n.prev_of(tip);
+        if (!pt) return TipWindow{};
+        return n.window_of(tip, *pt, 16);
+    }
 };
 }  // namespace c2pool::xmr::pathb
 
@@ -452,14 +610,17 @@ void genesis() {
         same = same && h[i].tree().genesis().id == net.pool_id && h[i].tree().genesis().H == kPoolH + 1
                && h[i].store().b0() == kPoolH + 1;
     check(same, "genesis: position 0 = (pool_id, H + 1) on every node; b0 = H(0)");
-    check(h[a].make_template(h.now).status == pb::TemplateStatus::NoPathbPeer,
+    const pb::PathbTemplate alone = h[a].make_template(h.now);
+    check(alone.status == pb::TemplateStatus::WaitingForChain && alone.launch == pb::LaunchReason::NotGiven,
           "an empty store with no Path B peer builds no template");
     check(h[c].make_template(h.now).status == pb::TemplateStatus::Ok, "with --pathb-launch it builds");
     const pb::PathbHello hc = h[c].our_hello(11, 0);
     const std::vector<std::uint8_t> hf = *pb::encode_pathb_hello(hc);
     const pb::HelloCheck hk = h[a].on_hello(c, hf, h[a].our_hello(12, 0));
     check(hk.verdict == pb::HelloVerdict::Accept && h[a].has_pathb_peer(), "a HELLO from a Path B peer accepted");
-    check(h[a].make_template(h.now).status == pb::TemplateStatus::Ok, "with a Path B peer it builds");
+    const pb::PathbTemplate beside = h[a].make_template(h.now);
+    check(beside.status == pb::TemplateStatus::WaitingForChain && beside.launch == pb::LaunchReason::NotGiven,
+          "with a Path B peer at the first position too it builds none: it waits for the pool's chain");
     (void)b;
 }
 
@@ -479,8 +640,8 @@ void relay() {
         same_tip = same_tip && h[0].tree().best().id == h[1].tree().best().id && h[1].tree().best().id == h[2].tree().best().id;
         const std::vector<std::uint8_t> c0 = coinbase_bytes(h, 0, 3), c1 = coinbase_bytes(h, 1, 3), c2 = coinbase_bytes(h, 2, 3);
         same_cb = same_cb && !c0.empty() && c0 == c1 && c1 == c2;
-        const pb::PathbTemplate t = h[0].make_template(h.now);
-        const std::optional<pb::PathbJob> j = h[0].make_job(t, h.session(3));
+        const pb::PathbTemplate t = listed(h[0], h[0].make_template(h.now));
+        const std::optional<pb::PathbJob> j = h.seeded(0, h[0].make_job(t, h.session(3)));
         sum_ok = sum_ok && j && vout_sum(j->miner_tx) == t.base + t.fees && t.reward == t.base + t.fees && t.fees == 5000000;
     }
     check(placed, "relay: 30 carriers mined by A are placed (extensions)");
@@ -1087,8 +1248,8 @@ void c48() {
         h.tick_monero(2);
         h.mine(a, 1, 120 + i);
     }
-    const pb::PathbTemplate t = h[a].make_template(h.now);
-    const std::optional<pb::PathbJob> j = h[a].make_job(t, h.session(2));
+    const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
+    const std::optional<pb::PathbJob> j = h.seeded(a, h[a].make_job(t, h.session(2)));
     const pb::WeightInputs at_pr = *h.views[0]->weights_at(t.p_r);
     const pb::WeightInputs at_at = *h.views[0]->weights_at(t.window.inputs.a_t);
     check(j && at_pr.base_reward != at_at.base_reward, "c48: a non-tail chain: B(P_r) != B(A_t)");
@@ -1105,9 +1266,9 @@ void c48() {
     pc.penalty_fill = true;
     hp.nodes.push_back(std::make_unique<pb::PathbNode>(pc, hp.io(p), nullptr));
     for (int i = 0; i < 3; ++i) hp.txs.push_back(pb::TemplateTx{seq32(static_cast<std::uint8_t>(0xF0 + i)), 120000, 900000000ull});
-    const pb::PathbTemplate tp = hp[p].make_template(hp.now);
+    const pb::PathbTemplate tp = listed(hp[p], hp[p].make_template(hp.now));
     const std::optional<std::uint64_t> rr = pb::reward_for_child(tp.median, tp.tx_weight + tp.coinbase, tp.base, 16);
-    const std::optional<pb::PathbJob> jp = hp[p].make_job(tp, hp.session(2));
+    const std::optional<pb::PathbJob> jp = hp.seeded(p, hp[p].make_job(tp, hp.session(2)));
     check(tp.status == pb::TemplateStatus::Ok && tp.tx_weight + tp.coinbase > tp.median && rr && tp.reward == *rr + tp.fees
                   && jp && vout_sum(jp->miner_tx) == tp.reward && jp->miner_tx.prefix.size() + 1 == tp.coinbase,
           "c48: penalised: R == reward_for_child(Z, T + c, B) + F and w == T + the coinbase size");
@@ -1118,6 +1279,7 @@ std::unique_ptr<pb::PathbNode> node_from(Harness& h, const KatNode& n, std::uint
     pb::LoadedState st{kat_head(*n.net), n.tree, n.store, n.ar, n.bodies, 0, 0, {}};
     for (const auto& [id, ref] : n.net->book.refs) st.refs[id] = ref;
     st.refs[n.net->author_id] = n.net->author;
+    st.caught_up = true;
     return std::make_unique<pb::PathbNode>(h.config(n.T, true, J), h.io(self), std::move(st), nullptr);
 }
 
@@ -1455,6 +1617,77 @@ void startup() {
     const pb::StartupResult d = pb::startup_checks(a);
     check(d.ok() && d.identity.form == pb::GenesisForm::Derived && d.identity.height == kPoolH,
           "startup: the derived form on this chain, H deep enough: started");
+    // the starting block right and not deep enough: no refusal, a wait with the blocks missing
+    constexpr std::uint64_t deep = pb::kLaunchDepthFirst;
+    a.monero_tip = kPoolH + deep - 1;
+    const pb::StartupResult w59 = pb::startup_checks(a);
+    a.monero_tip = kPoolH;
+    const pb::StartupResult w0 = pb::startup_checks(a);
+    a.monero_tip = kPoolH + deep;
+    const pb::StartupResult w60 = pb::startup_checks(a);
+    check(w59.waits() && !w59.ok() && w59.wait_blocks == 1 && w59.identity.height == kPoolH && w0.waits()
+                  && w0.wait_blocks == deep && w60.ok() && !w60.waits() && w60.identity == d.identity,
+          "startup (8): the starting block one block short of its depth: the start waits for one; at its depth it passes");
+    check(pb::start_wait_line(w59) == "start: waiting for the starting block: H=" + std::to_string(kPoolH) +
+                                              " is 59 blocks deep, the node starts at 60 (1 Monero blocks to go; no store, "
+                                              "no relay and no miners' port before that)",
+          "startup (8): the line of the wait: " + pb::start_wait_line(w59));
+    {
+        pb::StartupInputs s = a;
+        s.monero_tip = kPoolH + deep - 1;
+        const std::string right = *s.genesis_from;
+        s.genesis_from = std::to_string(kPoolH) + ":" + pb::pid_detail::hex(mon_block(kPoolH + 1)) + ":\"a headline\"";
+        const pb::StartupResult wrong = pb::startup_checks(s);
+        s.genesis_from = right;
+        s.hash_at = [](std::uint64_t) -> std::optional<pb::Hash32> { return std::nullopt; };
+        const pb::StartupResult none = pb::startup_checks(s);
+        check(wrong.refused == pb::StartupStep::GenesisChain && !wrong.waits() && none.refused == pb::StartupStep::GenesisChain
+                      && !none.waits(),
+              "startup (8): another block at H, or none, refuses at once, however deep H is");
+    }
+    // start_when_deep: the checks again at each Monero tip
+    const auto run = [&](const std::vector<std::optional<pb::StartupInputs>>& tips, std::size_t stop_after) {
+        struct Run {
+            pb::StartOutcome out;
+            std::size_t checks = 0, pauses = 0, lines = 0, firsts = 0, no_weights = 0;
+        } r;
+        r.out = pb::start_when_deep(
+                [&]() -> std::optional<pb::StartupResult> {
+                    const std::optional<pb::StartupInputs>& in = tips[std::min(r.checks++, tips.size() - 1)];
+                    if (!in) return std::nullopt;
+                    return pb::startup_checks(*in);
+                },
+                [&] { return ++r.pauses < stop_after; },
+                [&](const pb::StartupResult* at, bool first) {
+                    ++(at != nullptr ? r.lines : r.no_weights);
+                    r.firsts += first ? 1 : 0;
+                });
+        return r;
+    };
+    const auto at_tip = [&](std::uint64_t tip) {
+        pb::StartupInputs s = a;
+        s.monero_tip = tip;
+        return std::optional<pb::StartupInputs>(s);
+    };
+    const auto passes = run({at_tip(kPoolH + deep - 2), std::nullopt, at_tip(kPoolH + deep - 1), at_tip(kPoolH + deep)}, 100);
+    check(!passes.out.stopped && passes.out.result.ok() && passes.checks == 4 && passes.pauses == 3 && passes.lines == 2
+                  && passes.firsts == 1,
+          "startup: the wait ends at the depth: the checks again at each tip, none while a tip's weights are not recorded");
+    check(passes.no_weights == 1 && pb::start_weights_line().find("waiting for the weights") != std::string::npos,
+          "startup: ... a tip without its weights is told too");
+    std::optional<pb::StartupInputs> gone = at_tip(kPoolH + deep - 1);
+    gone->hash_at = [](std::uint64_t h) -> std::optional<pb::Hash32> { return mon_block(h + 1); };
+    const auto left = run({at_tip(kPoolH + deep - 2), gone, at_tip(kPoolH + deep)}, 100);
+    check(!left.out.stopped && left.out.result.refused == pb::StartupStep::GenesisChain && left.checks == 2,
+          "startup: the starting block leaves the chain during the wait: refused");
+    std::optional<pb::StartupInputs> small = at_tip(kPoolH + deep);
+    small->buffers.receipt -= 1;  // the last check's own inputs decide
+    const auto again = run({at_tip(kPoolH + deep - 1), small}, 100);
+    check(!again.out.stopped && again.out.result.refused == pb::StartupStep::RelayBuffers && again.checks == 2,
+          "startup: every check runs again at the wait's end, on that check's inputs (the buffers)");
+    const auto stopped = run({at_tip(kPoolH + deep - 1)}, 2);
+    check(stopped.out.stopped && !stopped.out.result.ok() && stopped.checks == 2 && stopped.lines == 2,
+          "startup: a stop during the wait ends it; nothing started");
     a = base();
     a.net = pb::LaneNet::Stagenet;
     a.T = pb::EpochTable{};
@@ -1462,6 +1695,84 @@ void startup() {
     check(w.refused == pb::StartupStep::LaneRules, "startup: no epoch-0 rules refused");
 }
 
+
+// ---------------------------------------------------------------------------
+// launchorder: does the launch order count (launch_order): the decision alone, no node. Each condition failing alone
+// gives its own reason; the first failing one in order is the reason; both ends of the launch day count and one block
+// outside does not; a raw identity has no first and no last depth, and every other condition holds for it.
+void launchorder() {
+    pb::LaunchInputs base;
+    base.given = true;
+    base.first_position = true;
+    base.synced = true;
+    base.derived = true;
+    base.depth = pb::kLaunchDepthFirst;
+    using R = pb::LaunchReason;
+    const auto with = [&](const std::function<void(pb::LaunchInputs&)>& f) {
+        pb::LaunchInputs in = base;
+        f(in);
+        return pb::launch_order(in);
+    };
+    check(pb::kLaunchDepthFirst == 60 && pb::kLaunchDepthLast == 62, "launchorder: the launch day is 60 to 62 blocks deep");
+    check(pb::launch_order(base) == R::Counts, "launchorder: every condition met: it counts");
+    check(with([](pb::LaunchInputs& in) { in.given = false; }) == R::NotGiven, "launchorder: no order given");
+    check(with([](pb::LaunchInputs& in) { in.first_position = false; }) == R::NotFirstPosition,
+          "launchorder: the node holds a chain");
+    check(with([](pb::LaunchInputs& in) { in.sign = pb::LaunchSign::Held; }) == R::SignHeld,
+          "launchorder: the node held a chain before");
+    check(with([](pb::LaunchInputs& in) { in.sign = pb::LaunchSign::Unreadable; }) == R::SignUnreadable,
+          "launchorder: the launch sign cannot be read whole");
+    check(with([](pb::LaunchInputs& in) { in.sign = pb::LaunchSign::SetAside; }) == R::StoreSetAside,
+          "launchorder: a store of the pool set aside");
+    check(with([](pb::LaunchInputs& in) { in.synced = false; }) == R::NotSynced, "launchorder: the Monero view not synced");
+    check(with([](pb::LaunchInputs& in) { in.depth.reset(); }) == R::BlockNotHeld,
+          "launchorder: the starting block not on the node's Monero chain");
+    check(with([](pb::LaunchInputs& in) { in.peer_tip = true; }) == R::PeerTip,
+          "launchorder: a peer names a tip not held here");
+    const auto at = [&](std::uint64_t depth) { return with([depth](pb::LaunchInputs& in) { in.depth = depth; }); };
+    check(at(59) == R::TooEarly && at(60) == R::Counts && at(61) == R::Counts && at(62) == R::Counts && at(63) == R::TooLate,
+          "launchorder: both ends count, one block outside either does not");
+    // a raw identity
+    const auto raw = [&](const std::function<void(pb::LaunchInputs&)>& f) {
+        return with([&f](pb::LaunchInputs& in) {
+            in.derived = false;
+            in.depth.reset();
+            f(in);
+        });
+    };
+    check(raw([](pb::LaunchInputs&) {}) == R::Counts && raw([](pb::LaunchInputs& in) { in.depth = 0; }) == R::Counts
+                  && raw([](pb::LaunchInputs& in) { in.depth = pb::kLaunchDepthLast + 1; }) == R::Counts,
+          "launchorder: a raw identity counts at any depth");
+    check(raw([](pb::LaunchInputs& in) { in.given = false; }) == R::NotGiven
+                  && raw([](pb::LaunchInputs& in) { in.first_position = false; }) == R::NotFirstPosition
+                  && raw([](pb::LaunchInputs& in) { in.sign = pb::LaunchSign::Held; }) == R::SignHeld
+                  && raw([](pb::LaunchInputs& in) { in.synced = false; }) == R::NotSynced
+                  && raw([](pb::LaunchInputs& in) { in.peer_tip = true; }) == R::PeerTip,
+          "launchorder: every other condition holds for a raw identity");
+    // the first failing condition in order
+    pb::LaunchInputs none;
+    std::vector<R> seen;
+    seen.push_back(pb::launch_order(none));
+    none.given = true;
+    seen.push_back(pb::launch_order(none));
+    none.first_position = true;
+    none.sign = pb::LaunchSign::Held;
+    seen.push_back(pb::launch_order(none));
+    none.sign = pb::LaunchSign::None;
+    seen.push_back(pb::launch_order(none));
+    none.synced = true;
+    none.derived = true;
+    none.peer_tip = true;
+    seen.push_back(pb::launch_order(none));
+    none.depth = pb::kLaunchDepthLast;
+    seen.push_back(pb::launch_order(none));
+    check(seen == std::vector<R>{R::NotGiven, R::NotFirstPosition, R::SignHeld, R::NotSynced, R::BlockNotHeld, R::PeerTip},
+          "launchorder: the reason is the first condition that fails");
+    std::set<std::string> texts;
+    for (int r = 0; r <= static_cast<int>(R::PeerTip); ++r) texts.insert(pb::launch_reason_text(static_cast<R>(r)));
+    check(texts.size() == static_cast<std::size_t>(R::PeerTip) + 1 && texts.count("?") == 0,
+          "launchorder: every reason has a text of its own");
+}
 
 // ---------------------------------------------------------------------------
 // regtestk30: the regtest rig's K30 set (E-43): with no input the default list's G is the golden regtest G; a rig set
@@ -2186,11 +2497,20 @@ struct FakeLinks final : pb::RelayLinks {
     void disconnect(std::uint64_t p) override;
     void ban_key(std::uint64_t, std::uint32_t) override {}
     bool is_banned_key(std::uint64_t) override { return false; }
-    std::uint64_t addr_key(std::uint64_t) const override { return 0; }
+    std::map<std::size_t, std::uint64_t> keys;  // an address key per remote node (none: the link is its own key)
+    bool refuse_next = false;                    // the next send is not taken (the link stays up)
+    std::uint64_t addr_key(std::uint64_t p) const override {
+        const auto it = keys.find(static_cast<std::size_t>((p - 1) % 100));
+        return it == keys.end() ? 0 : it->second;
+    }
     bool is_inbound(std::uint64_t) const override { return false; }
     bool has_peer(std::uint64_t p) const override { return live.count(p) != 0; }
     std::vector<std::uint64_t> peer_ids() const override { return {live.begin(), live.end()}; }
-    std::size_t conns_from(std::uint64_t) const override { return 0; }
+    std::size_t conns_from(std::uint64_t src) const override {
+        std::size_t n = 0;
+        for (const std::uint64_t p : live) n += src != 0 && addr_key(p) == src ? 1 : 0;
+        return n;
+    }
     std::string remote_ip(std::uint64_t) const override { return {}; }
     std::size_t n_peers() const override { return live.size(); }
     void stop() override {}
@@ -2214,6 +2534,7 @@ struct FakeWire {
     std::vector<FakeLinks*> links;
     std::vector<pb::PathbRelayNode*> relays;
     std::function<void(Msg&)> edit;  // edits a frame in flight
+    bool compressed_clock = false;   // the rig floods at a held clock: its relays' frame meters off (kFvMeterOff)
     // A link's id at node `at` for node `from`: from + 1 on the first link, + 100 per reconnect (link ids not reused).
     std::map<std::pair<std::size_t, std::size_t>, std::uint64_t> epoch;
     std::uint64_t id(std::size_t at, std::size_t from) const {
@@ -2221,9 +2542,20 @@ struct FakeWire {
         return from + 1 + 100 * (it == epoch.end() ? 0 : it->second);
     }
     static std::size_t node_of(std::uint64_t p) { return static_cast<std::size_t>((p - 1) % 100); }
+    // A leg's bound (UINT64_MAX: none): at most max_steps deliveries; past it the leg records a failure and step()
+    // delivers nothing more (run() returns with frames left).
+    std::uint64_t steps = 0, max_steps = UINT64_MAX;
+    std::string bound_leg;
+    bool over = false;
     // Delivers one frame, then runs what every relay has queued; false: nothing to deliver.
     bool step() {
         if (q.empty()) return false;
+        if (steps >= max_steps) {
+            if (!over) check(false, bound_leg + ": the FakeWire step bound " + std::to_string(max_steps) + " reached");
+            over = true;
+            return false;
+        }
+        ++steps;
         Msg m = std::move(q.front());
         q.pop_front();
         if (edit) edit(m);
@@ -2252,6 +2584,10 @@ struct FakeWire {
 
 bool FakeLinks::send_to(std::uint64_t p, const std::vector<std::uint8_t>& f) {
     if (live.count(p) == 0) return false;
+    if (refuse_next) {
+        refuse_next = false;
+        return false;
+    }
     if (full_next) {
         full_next = false;
         ++full_drops;
@@ -2274,6 +2610,12 @@ void FakeLinks::disconnect(std::uint64_t p) {
 // The relays' log lines by node, while a vector sets it (kat_relay's log sink).
 std::map<std::size_t, std::vector<std::string>>* g_relay_lines = nullptr;
 
+// The rig parameter FakeWire::compressed_clock (false, the default: the relays run the PRODUCTION frame meter,
+// relay_frame_meter_default()): a rig that floods frames at a held clock sets it, and its relays then run the meter off
+// (start and burst 2^40). Each rig that sets it states its measured rate (frames on one link in one simulated second)
+// against the honest live pace of 1.7 frames /s per link (a burst of at most 4,474, a new key's start 1,085).
+constexpr std::uint64_t kFvMeterOff = std::uint64_t{1} << 40;
+
 struct KatRelay {
     std::unique_ptr<FakeLinks> links;
     std::unique_ptr<pb::PathbRelayNode> relay;
@@ -2295,6 +2637,7 @@ KatRelay kat_relay(Harness& h, FakeWire& w, const pb::EpochTable& T, bool launch
     pb::PathbRelayOptions o;
     o.threads = false;
     o.keepalive_ms = 0;
+    if (w.compressed_clock) o.frame_start = o.frame_burst = kFvMeterOff;
     if (tweak) tweak(o);
     pb::RelayClock clock;
     clock.mono_ms = [&h] { return h.now * 1000; };
@@ -2305,6 +2648,7 @@ KatRelay kat_relay(Harness& h, FakeWire& w, const pb::EpochTable& T, bool launch
     k.node = h.nodes.size();
     pb::PathbNodeIo io = k.relay->bind_io(h.io(k.node));
     if (io_tweak) io_tweak(io);
+    h.keep_seed_of(k.node, io.seed_of);  // the seed_of the node is built with (its KATs' jobs take its answer)
     pb::PathbNodeConfig cfg = h.config(T, launch);
     if (cfg_tweak) cfg_tweak(cfg);
     if (failed) {
@@ -2759,12 +3103,12 @@ void relaysmoke() {
 // ---------------------------------------------------------------------------
 // The prune step (P-51; the node's own horizon) over one scaffold chain built
 // once: the store at 5,000 positions (a span whose body floor seals no bin),
-// then 7,000 positions; side carriers forking at the default body floor at
-// 7,000 (fb), one below it (fb - 1) and one above it (fb + 1), held in the
-// chain's tree (not in its store).
+// then 8,400 positions; side carriers forking at the default side floor at
+// 8,400 (fs), one below it (fs - 1) and one above it (fs + 1), held in the
+// chain's tree (not in its store); fb the default body floor at 8,400.
 constexpr std::uint64_t kPruneJ = 1152;
 constexpr std::uint64_t kYoungL = 5000;
-constexpr std::uint64_t kPruneL = 7000;
+constexpr std::uint64_t kPruneL = 8400;
 
 std::optional<std::uint64_t> h_rec(std::uint64_t x) { return h_pos(x); }
 
@@ -2774,10 +3118,13 @@ struct PruneFloorsWant {
 
 // The floors at the tip L of a chain with H(x) = h_pos(x), from the formulas: P-51 (span_bounds and pre_start; none
 // while no bin is sealed at or before the body floor) or a flag (positions through L); the node's own horizon of a
-// store launched here (min(s(L), L - P-04 + 1)) and the view horizon (L - J) - J_0.
+// store launched here (min(s(L), L - P-04 + 1), s(L) one position below the first x with H(x) >= f - Fresh, f the
+// P-37 floor at the anchor L - J + 1: max(b0, H(anchor - J - J_0) - 2 x (F + Fresh) + 1)) and the view horizon
+// (L - J) - J_0. `keep_for` above J: the own horizon's f and P-04 take it for J, the anchor and the view horizon do
+// not.
 PruneFloorsWant want_floors(std::uint64_t L, std::uint64_t J, std::optional<std::uint64_t> body_keep = std::nullopt,
                             std::optional<std::uint64_t> header_keep = std::nullopt,
-                            std::optional<std::uint64_t> side_keep = std::nullopt) {
+                            std::optional<std::uint64_t> side_keep = std::nullopt, std::uint64_t keep_for = 0) {
     const pb::LaneParams& p = pb::kRuledLaneParams;
     const std::uint64_t j0 = pb::journal_j0(p, pb::kSealDepth), nrt = pb::join_n_rt(p);
     std::uint64_t p51_bodies = 0, p51_headers = 0;
@@ -2790,11 +3137,16 @@ PruneFloorsWant want_floors(std::uint64_t L, std::uint64_t J, std::optional<std:
         }
     }
     const auto through = [L](std::uint64_t n) { return L + 1 > n ? L + 1 - n : 0; };
-    const std::uint64_t q0 = L + 1 - J;
-    const std::uint64_t floor_h = h_pos(q0 - 1) - (p.open_bins + p.fresh_max);
+    const std::uint64_t anchor = L + 1 - J;
+    const std::uint64_t jk = std::max(J, keep_for);
+    const std::uint64_t at = anchor > jk + j0 ? anchor - jk - j0 : 0;
+    const std::uint64_t span2 = 2 * (p.open_bins + p.fresh_max);
+    const std::uint64_t ha = h_pos(std::max<std::uint64_t>(at, 1));
+    const std::uint64_t f = std::max<std::uint64_t>(kLaneB0, (ha > span2 ? ha - span2 : 0) + 1);
+    const std::uint64_t floor_h = f > p.fresh_max + 1 ? f - p.fresh_max - 1 : 0;
     std::uint64_t s = 1;
     while (h_pos(s) <= floor_h) ++s;
-    const std::uint64_t own = std::min(s, through(std::max<std::uint64_t>(1152, J)));
+    const std::uint64_t own = std::min(s - 1, through(std::max<std::uint64_t>(1152, jk)));
     const std::uint64_t view = L - J - j0;
     PruneFloorsWant w;
     w.bodies = std::min({body_keep ? through(*body_keep) : p51_bodies, own, view});
@@ -2803,35 +3155,69 @@ PruneFloorsWant want_floors(std::uint64_t L, std::uint64_t J, std::optional<std:
     return w;
 }
 
+// The tips above L to which a leg grows a copy of the prune chain, from the formulas alone: ebraise's last start, the
+// one that runs at the depth asked, and the first tip at which the store of ebrestart's span root loads. Each leg takes
+// its tip from here and the net holds the Monero rows of the higher one; the legs that mine above L end below it (the
+// raise's tip lies more than J above L).
+namespace ebn {
+struct Raise {
+    std::uint64_t root, jfit, asked, tip;
+};
+struct SpanRoot {
+    std::uint64_t root, tip;
+};
+Raise raise_at(std::uint64_t L, std::uint64_t J);
+SpanRoot span_root_at(std::uint64_t L, std::uint64_t J);
+}  // namespace ebn
+
 struct PruneChain {
-    JoinNet net{900};
+    JoinNet net{rows_for(std::max(ebn::raise_at(kPruneL, kPruneJ).tip, ebn::span_root_at(kPruneL, kPruneJ).tip))};
     std::optional<KatStoreNode> sn;
     MemoryKv young_kv;
-    std::uint64_t fb = 0;
+    std::uint64_t fb = 0, fs = 0;
     pb::Hash32 side_at{}, side_below{}, side_above{};
+    // the store and the never-restarted node at the fall tips (ebrestart): the lowest tip L_b whose H(L_b - J - J_0)
+    // is the anchor's (L - J + 1 - J - J_0), one below it, and 7,300
+    std::vector<std::uint64_t> falls;
+    std::map<std::uint64_t, MemoryKv> kv_at;
+    std::map<std::uint64_t, std::unique_ptr<KatNode>> node_at;
 };
 
 PruneChain& prune_chain() {
     static PruneChain* c = [] {
         auto* x = new PruneChain;
         x->fb = want_floors(kPruneL, kPruneJ).bodies;
+        x->fs = want_floors(kPruneL, kPruneJ).sides;
         x->sn.emplace(x->net, kPruneJ);
         KatNode& n = x->sn->n;
-        store_chain(*x->sn, x->fb + 5, 0x91, 1, 31);
+        store_chain(*x->sn, x->fs + 5, 0x91, 1, 31);
         const auto side = [&](std::uint64_t fork, std::uint64_t k) {
             const pb::CarrierBodyV3 c = scaffold_carrier(n, *n.store.best_at(fork), h_pos(fork + 1), 0x93, k, 3, {});
             const bool ok = place_direct(n, c).outcome == pb::WriteOutcome::SideBranch;
             check(ok, "prune chain: a side carrier forking at " + std::to_string(fork));
             return pb::receipt_id(c.own);
         };
-        x->side_at = side(x->fb, 70001);
-        x->side_below = side(x->fb - 1, 70002);
-        x->side_above = side(x->fb + 1, 70003);
+        x->side_at = side(x->fs, 70001);
+        x->side_below = side(x->fs - 1, 70002);
+        x->side_above = side(x->fs + 1, 70003);
         store_chain(*x->sn, kYoungL - n.tree.best().pos, 0x91, 1, 32);
         x->young_kv = x->sn->kv;
+        {
+            const std::uint64_t j0 = pb::journal_j0(pb::kRuledLaneParams, pb::kSealDepth);
+            const std::uint64_t at = kPruneL + 1 - kPruneJ - kPruneJ - j0;
+            std::uint64_t lb = at + kPruneJ + j0;
+            while (h_pos(lb - 1 - kPruneJ - j0) == h_pos(at)) --lb;
+            x->falls = {lb - 1, lb, 7300};
+        }
+        for (const std::uint64_t at : x->falls) {
+            store_chain(*x->sn, at - n.tree.best().pos, 0x91, 1, 33 + at);
+            x->kv_at[at] = x->sn->kv;
+            x->node_at[at] = std::make_unique<KatNode>(n);
+        }
         store_chain(*x->sn, kPruneL - n.tree.best().pos, 0x91, 1, 33);
-        check(n.tree.best().pos == kPruneL && x->fb > 0, "prune chain: 7,000 positions, the default body floor "
-                                                                + std::to_string(x->fb));
+        check(n.tree.best().pos == kPruneL && x->fb > 0 && x->fs > x->fb + 1 && x->fs + 5 < kYoungL,
+              "prune chain: 8,400 positions, the default body floor " + std::to_string(x->fb) + ", side floor "
+                      + std::to_string(x->fs));
         return x;
     }();
     return *c;
@@ -2933,8 +3319,9 @@ void prune_young() {
 }
 
 // ---------------------------------------------------------------------------
-// prune_default: at 7,000 positions the default floors: bodies and tree nodes from x0(L') - J_0 - 1, carrier records
-// from the retarget window through the tree's root (below the P-51 header floor), side branches from the body floor.
+// prune_default: at 8,400 positions the default floors: bodies and tree nodes from the node's own horizon (below
+// x0(L') - J_0 - 1), carrier records from the retarget window through the tree's root (below the P-51 header floor),
+// side branches from x0(L') - J_0 - 1.
 // One store batch; K_BLHASH, K_BLEAF, K_BMMR, K_AR unchanged; the lane digest unchanged; the pruned node serves the
 // items it keeps and not the ones below; a restart reloads to the same lane digest and root window; A's bound work
 // below the floor in the prune batch (K_BWORK), loaded at the restart: the same profile, the same rule (4) verdict.
@@ -2964,6 +3351,28 @@ void prune_default() {
     check(r.floors_set && r.floors.sides == w.sides && r.floors.bodies == w.bodies && w.sides > 0,
           "prune default: the report carries the floors it applied (floors.sides " + std::to_string(r.floors.sides) +
                   ", floors.bodies " + std::to_string(r.floors.bodies) + ")");
+    // the depth asked, as the daemon sets it: the default one changes nothing; twice it lowers the body and record floors
+    {
+        Harness hk(c.net);
+        pb::PathbNodeConfig cfg = hk.config(kat_table(c.net), true, kPruneJ);
+        cfg.prune_for_depth = kPruneJ;
+        const std::size_t b = load_node(hk, c.sn->kv, cfg);
+        const pb::PathbNode::PruneReport rb = hk[b].prune(hk.now);
+        check(rb.written && rb.root == r.root && rb.first == r.first && rb.floors.bodies == r.floors.bodies
+                      && rb.floors.records == r.floors.records && rb.floors.sides == r.floors.sides
+                      && hk.kvs.back()->data == kv.data,
+              "prune default: with the default depth asked the same floors, the same store");
+        cfg.prune_for_depth = 2 * kPruneJ;
+        const std::size_t d = load_node(hk, c.sn->kv, cfg);
+        const PruneFloorsWant wk = want_floors(kPruneL, kPruneJ, std::nullopt, std::nullopt, std::nullopt, 2 * kPruneJ);
+        const pb::PathbNode::PruneFloors fk = hk[d].prune_floors(hk.now);
+        check(fk.bodies == wk.bodies && fk.records == wk.records && fk.sides == wk.sides && wk.bodies < w.bodies
+                      && wk.sides == w.sides && hk[d].store().journal_depth() == kPruneJ
+                      && hk[d].store().base_pos() == h[a].store().base_pos(),
+              "prune default: with twice the default depth asked the floors (" + floors_text(fk) + ") = the formulas ("
+                      + std::to_string(wk.bodies) + ", " + std::to_string(wk.records) + ", " + std::to_string(wk.sides)
+                      + "); the journal as before");
+    }
     check(h[a].tree().genesis().pos == w.bodies && h[a].tree().genesis().id == at_fb && h[a].tree().find(below_fb) == nullptr
                   && h[a].bodies().get(at_fb) != nullptr && h[a].bodies().get(below_fb) == nullptr,
           "prune default: tree nodes and bodies from the body floor, none below");
@@ -3075,20 +3484,20 @@ void prune_default() {
 
 // ---------------------------------------------------------------------------
 // prune_flags: --pathb-body-keep 10 (below the node's own horizon: raised to min(s(L), L - P-04 + 1)), --pathb-
-// header-keep 5,000 (records from L - 4,999), --pathb-side-keep 100 (raised to the view horizon); restart.
+// header-keep 8,200 (records from L - 8,199), --pathb-side-keep 100 (raised to the view horizon); restart.
 void prune_flags() {
     PruneChain& c = prune_chain();
     Harness h(c.net);
     pb::PathbNodeConfig cfg = h.config(kat_table(c.net), true, kPruneJ);
     cfg.body_keep = 10;
-    cfg.header_keep = 5000;
+    cfg.header_keep = 8200;
     cfg.side_keep = 100;
     const std::size_t a = load_node(h, c.sn->kv, cfg);
     MemoryKv& kv = *h.kvs.back();
-    const PruneFloorsWant w = want_floors(kPruneL, kPruneJ, 10, 5000, 100);
+    const PruneFloorsWant w = want_floors(kPruneL, kPruneJ, 10, 8200, 100);
     const pb::PathbNode::PruneReport r = h[a].prune(h.now);
     check(r.floors.bodies == w.bodies && r.floors.records == w.records && r.floors.sides == w.sides
-                  && w.bodies < kPruneL + 1 - 10 && w.records == kPruneL + 1 - 5000 && w.sides < kPruneL + 1 - 100,
+                  && w.bodies < kPruneL + 1 - 10 && w.records == kPruneL + 1 - 8200 && w.sides < kPruneL + 1 - 100,
           "prune flags: the floors (" + floors_text(r.floors) + "): bodies and sides raised to the own horizon, records at "
           "the flag");
     check(r.written && r.root == w.bodies && r.first == w.records && !record_at(kv, w.records - 1)
@@ -3102,7 +3511,7 @@ void prune_flags() {
 }
 
 // ---------------------------------------------------------------------------
-// prune_side: the side branches of the tree: forking at the side floor (= the body floor) kept with their bodies;
+// prune_side: the side branches of the tree: forking at the side floor (above the body floor) kept with their bodies;
 // forking one below dropped; one above kept.
 void prune_side() {
     PruneChain& c = prune_chain();
@@ -3112,7 +3521,8 @@ void prune_side() {
     check(a.tree().find(c.side_at) != nullptr && a.tree().find(c.side_below) != nullptr && a.tree().find(c.side_above) != nullptr,
           "prune side: the three side carriers held");
     const pb::PathbNode::PruneReport r = a.prune(h.now);
-    check(r.root == c.fb && r.floors.sides == c.fb, "prune side: root and side floor " + std::to_string(c.fb));
+    check(r.root == c.fb && r.floors.sides == c.fs,
+          "prune side: root " + std::to_string(r.root) + ", side floor " + std::to_string(r.floors.sides));
     check(a.tree().find(c.side_at) != nullptr && a.bodies().get(c.side_at) != nullptr && a.tree().find(c.side_above) != nullptr
                   && a.bodies().get(c.side_above) != nullptr,
           "prune side: the side branches forking at and above the floor kept with their bodies");
@@ -3121,7 +3531,7 @@ void prune_side() {
 }
 
 // ---------------------------------------------------------------------------
-// sideprune: K_PSIDE at the prune. The prune chain's three side carriers (forking at the body floor - 1, at it, above
+// sideprune: K_PSIDE at the prune. The prune chain's three side carriers (forking at the side floor - 1, at it, above
 // it) written as K_PSIDE rows, and two rows that do not place (another id beside a body): one at a position above the
 // floor, one below it; the node loaded from that store holds the three; its prune at floors.sides deletes the row of
 // the branch forking below the floor and the row below the floor, and keeps the other three; restarted, it holds the
@@ -3146,10 +3556,10 @@ void sideprune() {
         if (!r) return;
         pb::LaneBatch b;
         r->id = above_id;
-        r->pos = c.fb + 2;
+        r->pos = c.fs + 2;
         b.put(pb::store_keys::pside(0, above_id), pb::encode_pside(*r));
         r->id = below_id;
-        r->pos = c.fb - 5;
+        r->pos = c.fs - 5;
         b.put(pb::store_keys::pside(0, below_id), pb::encode_pside(*r));
         check(pb::commit_lane_batch(src, b), "sideprune: two rows that do not place written");
     }
@@ -3160,7 +3570,7 @@ void sideprune() {
         held = held && h[a].tree().find(id) != nullptr && h[a].bodies().get(id) != nullptr;
     check(held, "sideprune: the loaded node holds the three side carriers with their bodies (K_PSIDE)");
     const pb::PathbNode::PruneReport r = h[a].prune(h.now);
-    check(r.written && r.floors.sides == c.fb && kv.data.count(pb::store_keys::pside(0, c.side_below)) == 0
+    check(r.written && r.floors.sides == c.fs && kv.data.count(pb::store_keys::pside(0, c.side_below)) == 0
                   && kv.data.count(pb::store_keys::pside(0, c.side_at)) == 1
                   && kv.data.count(pb::store_keys::pside(0, c.side_above)) == 1
                   && kv.data.count(pb::store_keys::pside(0, above_id)) == 1
@@ -3177,17 +3587,17 @@ void sideprune() {
 
 // ---------------------------------------------------------------------------
 // prune_hold: an open join hold keeps its floors (taken at its first request) while the best tip moves on; once the
-// hold ends the floors of the current tip apply.
+// hold ends the floors of the current tip apply. The node at J 64 (its own horizon above the P-51 body floor).
 void prune_hold() {
     PruneChain& c = prune_chain();
     Harness h(c.net);
-    const std::size_t a = load_node(h, c.sn->kv, h.config(kat_table(c.net), true, kPruneJ));
+    const std::size_t a = load_node(h, c.sn->kv, h.config(kat_table(c.net), true, 64));
     const pb::JoinServeFloors f0 = h[a].serve_floors_now();
     (void)h[a].serve_getheaders(9, pb::encode_fc_getheaders(pb::GetHeaders{0, pb::Hash32{}, pb::Hash32{}, 16}), h.now);
-    check(h[a].join_holding(9) && f0.bodies == c.fb, "prune hold: an attempt's first request opens the hold at L 7,000");
+    check(h[a].join_holding(9) && f0.bodies == c.fs, "prune hold: an attempt's first request opens the hold at L 8,400");
     h.mon_tip = h_pos(kPruneL) + 1;
     for (int i = 0; i < 48; ++i) {
-        if (i % 4 == 0) h.tick_monero(1);
+        if (i % 4 == 0) h.mon_tip += 1;  // the net's rows reach above kMonTop
         h.mine(a, static_cast<std::size_t>(i % 3), 900 + i);
     }
     h.q.clear();
@@ -3204,13 +3614,952 @@ void prune_hold() {
 }
 
 // ---------------------------------------------------------------------------
+// ebrestart (the restart's P-37 floor; the node's own horizon anchored at base_pos + 1), over the prune chain (8,400
+// positions, J 1,152; H(x) = h_pos(x)); f(L, J) = max(b0, H(L - J - J_0) - 2 x (F + Fresh) + 1), s2 the first
+// position above the tree root with H >= f - Fresh:
+//   prune     the prune step at L roots the tree at s2(anchor) - 1 <= s2(L) - 1; a restart at L loads (phase 1
+//             from s2(L), entry_floor() = f(L)) to the never-restarted node's lane digest and its entries of the
+//             bins f .. f + 4;
+//   fall      a fall to 7,300 (the session's journal base persisted): the restart loads, root_pos() = 7,300 - J,
+//             equal to the never-restarted node at 7,300;
+//   fall edge a fall to L_b (the lowest tip with H(L_b - J - J_0) = H(anchor - J - J_0)) loads; to L_b - 1:
+//             Phase1 at the tree root (the joiner path);
+//   J raised  no fall: a restart with the largest J' whose H(L - J' - J_0) is the anchor's loads; J' + 1: Phase1
+//             at the tree root; J 64 loads. The fault names J', whatever larger depth was asked; on the store without
+//             its bodies from the root to s2(L), which stops a load right after the tree root, one depth per Monero
+//             height from J to J' passes the root, J' + 1 does not;
+//   mining    the restarted node mines 120 positions as the never-restarted node: the same lane digest after
+//             each, no alarm, entry_floor() unchanged;
+//   span root a store pruned at min(P-51, s_span(L), view), s_span the first x with H(x) > H(L - J) - F - Fresh:
+//             the restart at L faults Phase1 at its root (the joiner path); the same store extended to the first tip
+//             whose floor is above H(root) + Fresh loads, one position before it faults. The depth it names is below
+//             J_0, one position before that tip J_0 - 1.
+namespace ebn {
+
+const pb::LaneParams& P = pb::kRuledLaneParams;
+
+std::uint64_t j0() { return pb::journal_j0(P, pb::kSealDepth); }
+
+std::uint64_t floor_at(std::uint64_t L, std::uint64_t J) {
+    const std::uint64_t at = L > J + j0() ? L - J - j0() : 0;
+    const std::uint64_t ha = h_pos(at), span2 = 2 * (P.open_bins + P.fresh_max);
+    return std::max<std::uint64_t>(kLaneB0, (ha > span2 ? ha - span2 : 0) + 1);
+}
+
+// The store at L under the root a session of depth J prunes to: J_fit, the largest depth whose floor at L lies above
+// H(root) + Fresh; asked, past 2 x J_fit by the 12 positions of one Monero height; the tip whose start runs at it.
+Raise raise_at(std::uint64_t L, std::uint64_t J) {
+    Raise r{want_floors(L, J).bodies, J, 0, 0};
+    while (r.jfit < L && floor_at(L, r.jfit + 1) > h_pos(r.root) + P.fresh_max) ++r.jfit;
+    r.asked = 2 * r.jfit + 12;
+    r.tip = L + (r.asked - r.jfit);
+    return r;
+}
+
+// A root at min(P-51, s_span, view), s_span the first x with H(x) > H(L - J) - F - Fresh, and the first tip from L on
+// whose floor lies above H(root) + Fresh.
+SpanRoot span_root_at(std::uint64_t L, std::uint64_t J) {
+    std::uint64_t s_span = 1;
+    const std::uint64_t floor_span = h_pos(L - J) - (P.open_bins + P.fresh_max);
+    while (h_pos(s_span) <= floor_span) ++s_span;
+    SpanRoot s{std::min(want_floors(L, J).sides, s_span), L};
+    while (floor_at(s.tip, J) <= h_pos(s.root) + P.fresh_max) ++s.tip;
+    return s;
+}
+
+std::uint64_t s2_at(std::uint64_t f, std::uint64_t root) {
+    std::uint64_t x = root + 1;
+    while (h_pos(x) + P.fresh_max < f) ++x;
+    return x;
+}
+
+pb::LoadResult load_at(const KatNet& net, MemoryKv& kv, std::uint64_t J) {
+    pb::LoadInputs in;
+    in.T = kat_table(net);
+    in.journal_depth = J;
+    return pb::pathb_load(kv, net.pool_id, net.rules_g, in);
+}
+
+// The daemon's start over `kv` with --journal-depth `asked`; `loads`: the depths it loaded at, in order.
+pb::StoreForStart start_at(const KatNet& net, MemoryKv& kv, std::uint64_t asked, std::vector<std::uint64_t>& loads) {
+    loads.clear();
+    return pb::load_store_for_start(
+            [&](std::uint64_t depth) {
+                loads.push_back(depth);
+                return load_at(net, kv, depth);
+            },
+            j0(), asked);
+}
+
+// A node over a started store, as the daemon builds it: configured with the depth asked, then with the two depths the
+// start gives it.
+std::size_t started_node(Harness& h, pb::StoreForStart& st, std::uint64_t asked, MemoryKv* kv) {
+    if (!st.lr.state) return SIZE_MAX;
+    const std::size_t i = h.nodes.size();
+    pb::PathbNodeConfig cfg = h.config(kat_table(h.net), true, asked);
+    pb::configure_depths(cfg, st, asked);
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(i), std::move(*st.lr.state), kv));
+    return i;
+}
+
+std::string fault_text(const pb::LoadResult& r) {
+    return "fault " + std::to_string(static_cast<int>(r.fault)) + " at " + std::to_string(r.at);
+}
+
+// The entries of the bins lo .. hi at `at` in two stores (each held there).
+bool same_bins(const pb::BinStore& x, const pb::BinStore& y, const pb::Hash32& at, std::uint64_t lo, std::uint64_t hi) {
+    const pb::LaneView a = x.view_at(at), b = y.view_at(at);
+    if (!a.ok() || !b.ok()) return false;
+    for (std::uint64_t bin = lo; bin <= hi; ++bin) {
+        if (!a.entries_held(bin) || !b.entries_held(bin)) return false;
+        const std::vector<const pb::Placement*> ea = a.entries(bin, a.pos()), eb = b.entries(bin, b.pos());
+        if (ea.size() != eb.size()) return false;
+        for (std::size_t i = 0; i < ea.size(); ++i)
+            if (ea[i]->id != eb[i]->id || ea[i]->q != eb[i]->q || ea[i]->p_own != eb[i]->p_own || ea[i]->live != eb[i]->live)
+                return false;
+    }
+    return true;
+}
+
+// The store after a fall: `kv` the chain's unpruned store at the tip it falls to, its records below the pruned root (and
+// K_BWORK) as the prune wrote them, K_PHEAD's first_pos / root_pos / base_pos the prune's, journal_base the session's.
+MemoryKv fallen(MemoryKv kv, const MemoryKv& pruned, std::uint64_t journal_base) {
+    const pb::StoreHead hp = *pb::decode_phead(pruned.data.at(pb::store_keys::phead(0)));
+    for (std::uint64_t x = 0; x < hp.root_pos; ++x) {
+        const std::string k = pb::store_keys::pcarrier(0, x);
+        const auto it = pruned.data.find(k);
+        if (it == pruned.data.end())
+            kv.data.erase(k);
+        else
+            kv.data[k] = it->second;
+    }
+    for (const auto& [k, v] : keys_of(pruned, pb::store_keys::bwork_prefix(0))) kv.data[k] = v;
+    pb::StoreHead h = *pb::decode_phead(kv.data.at(pb::store_keys::phead(0)));
+    h.first_pos = hp.first_pos;
+    h.root_pos = hp.root_pos;
+    h.base_pos = hp.base_pos;
+    h.journal_base = journal_base;
+    kv.data[pb::store_keys::phead(0)] = pb::encode_phead(h);
+    return kv;
+}
+// To `lf`, one of the chain's fall tips, from the prune at L.
+MemoryKv fallen(const PruneChain& c, const MemoryKv& pruned, std::uint64_t lf, std::uint64_t journal_base) {
+    return fallen(c.kv_at.at(lf), pruned, journal_base);
+}
+
+}  // namespace ebn
+
+void ebrestart() {
+    using namespace ebn;
+    PruneChain& c = prune_chain();
+    const std::uint64_t J = kPruneJ, L = kPruneL;
+    Harness h(c.net);
+    const std::size_t a = load_node(h, c.sn->kv, h.config(kat_table(c.net), true, J));
+    MemoryKv& kvp = *h.kvs.back();
+    const std::uint64_t anchor = h[a].store().base_pos() + 1;
+    const pb::PathbNode::PruneReport pr = h[a].prune(h.now);
+    const std::uint64_t root = pr.root;
+    const std::uint64_t f_a = floor_at(anchor, J), f_l = floor_at(L, J), s2_l = s2_at(f_l, root);
+    std::printf("  ebrestart: anchor %llu, root %llu, f(anchor) b0 + %llu, f(L) b0 + %llu, s2(L) %llu, falls %llu %llu %llu\n",
+                (unsigned long long)anchor, (unsigned long long)root, (unsigned long long)(f_a - kLaneB0),
+                (unsigned long long)(f_l - kLaneB0), (unsigned long long)s2_l, (unsigned long long)c.falls[0],
+                (unsigned long long)c.falls[1], (unsigned long long)c.falls[2]);
+    // the prune step and the restart at L
+    check(pr.written && anchor == L - J + 1 && root == c.fb && root + 1 == s2_at(f_a, 0) && root <= s2_l - 1,
+          "ebrestart prune: the prune roots the tree at s2(anchor) - 1 = " + std::to_string(root) + " <= s2(L) - 1 = "
+                  + std::to_string(s2_l - 1));
+    {
+        MemoryKv k5 = kvp;
+        const pb::LoadResult r5 = load_at(c.net, k5, J);
+        check(r5.fault == pb::StoreFault::None && r5.state && r5.state->phase1_from == s2_l
+                      && r5.state->store.entry_floor() == f_l,
+              "ebrestart prune: the restart at L loads, phase 1 from s2(L), entry_floor() = f(L): " + fault_text(r5));
+        MemoryKv k5b = kvp;
+        pb::StoreFault fault = pb::StoreFault::None;
+        const std::size_t b = reload_node(h, k5b, J, &fault);
+        const std::size_t t = h.nodes.size();
+        h.nodes.push_back(node_from(h, c.sn->n, J, t));
+        check(b != SIZE_MAX && h[b].lane_digest() == h[t].lane_digest()
+                      && same_bins(h[b].store(), h[t].store(), h[t].store().best_tip(), f_l, f_l + 4),
+              "ebrestart prune: the restarted node's lane digest and the entries of the bins f .. f + 4 are the "
+              "never-restarted node's");
+    }
+    // falls
+    for (const std::uint64_t lf : c.falls) {
+        const bool loads = h_pos(lf - J - j0()) >= h_pos(anchor - J - j0());
+        MemoryKv kf = fallen(c, kvp, lf, L - J);
+        MemoryKv kf2 = kf;
+        const pb::LoadResult r = load_at(c.net, kf, J);
+        const std::string tag = "ebrestart " + std::string(lf == 7300 ? "fall" : "fall edge") + " (a fall to " + std::to_string(lf) + "): ";
+        if (!loads) {
+            check(r.fault == pb::StoreFault::Phase1 && r.at == root,
+                  tag + "H(L - J - J_0) below the anchor's: Phase1 at the tree root (the joiner path): " + fault_text(r));
+            continue;
+        }
+        check(r.fault == pb::StoreFault::None && r.state && r.state->store.root_pos() == lf - J
+                      && r.state->store.entry_floor() == floor_at(lf, J),
+              tag + "loads; root_pos() = L - J, not the session's journal base; entry_floor() = f(L): " + fault_text(r));
+        pb::StoreFault fault = pb::StoreFault::None;
+        const std::size_t b = reload_node(h, kf2, J, &fault);
+        const std::size_t t = h.nodes.size();
+        h.nodes.push_back(node_from(h, *c.node_at.at(lf), J, t));
+        const std::uint64_t ff = floor_at(lf, J);
+        check(b != SIZE_MAX && h[b].lane_digest() == h[t].lane_digest()
+                      && same_bins(h[b].store(), h[t].store(), h[t].store().best_tip(), ff, ff + 4),
+              tag + "equal to the never-restarted node at " + std::to_string(lf));
+    }
+    // J raised between sessions
+    {
+        std::uint64_t jmax = J;
+        while (h_pos(L - (jmax + 1) - j0()) >= h_pos(anchor - J - j0())) ++jmax;
+        MemoryKv k1 = kvp, k2 = kvp, k3 = kvp;
+        const pb::LoadResult r1 = load_at(c.net, k1, jmax), r2 = load_at(c.net, k2, jmax + 1), r3 = load_at(c.net, k3, 64);
+        check(jmax > J && r1.fault == pb::StoreFault::None && r2.fault == pb::StoreFault::Phase1 && r2.at == root
+                      && r3.fault == pb::StoreFault::None,
+              "ebrestart J raised: no fall; J' " + std::to_string(jmax) + " loads (" + fault_text(r1) + "), J' + 1 faults Phase1 "
+              "at the tree root (" + fault_text(r2) + "), J 64 loads (" + fault_text(r3) + ")");
+        MemoryKv k4 = kvp;
+        const pb::LoadResult r4 = load_at(c.net, k4, L);
+        check(r2.check == pb::kPhase1Root && r2.depth_max == jmax && r4.fault == pb::StoreFault::Phase1 && r4.at == root
+                      && r4.check == pb::kPhase1Root && r4.depth_max == jmax && !r1.depth_max && !r3.depth_max,
+              "ebrestart J raised: the fault at the tree root names J' (" + std::to_string(r2.depth_max.value_or(0))
+                      + " asked with J' + 1, " + std::to_string(r4.depth_max.value_or(0)) + " asked with L)");
+        // a load of this copy that passes the tree root ends at s2, the first position whose body it needs
+        MemoryKv k5 = kvp;
+        for (std::uint64_t x = root + 1; x <= s2_l; ++x) {
+            pb::CarrierRecord rec = *pb::decode_pcarrier(k5.data.at(pb::store_keys::pcarrier(0, x)));
+            rec.kind = pb::RecordBody::None;
+            rec.bytes.clear();
+            k5.data[pb::store_keys::pcarrier(0, x)] = pb::encode_pcarrier(rec);
+        }
+        const std::uint64_t named = r4.depth_max.value_or(0);
+        std::uint64_t tried = 0, passed = 0;
+        for (std::uint64_t j = J; j <= std::min(named, L); j += 12) {  // 12 positions per Monero height (h_pos)
+            const pb::LoadResult r = load_at(c.net, k5, j);
+            ++tried;
+            if (r.fault == pb::StoreFault::Phase1 && r.check == 3 && r.at == s2_at(floor_at(L, j), root)) ++passed;
+        }
+        const pb::LoadResult r5 = load_at(c.net, k5, named), r6 = load_at(c.net, k5, named + 1);
+        check(tried > 1 && passed == tried && r5.fault == pb::StoreFault::Phase1 && r5.check == 3
+                      && r6.fault == pb::StoreFault::Phase1 && r6.at == root && r6.check == pb::kPhase1Root,
+              "ebrestart J raised: " + std::to_string(passed) + " of " + std::to_string(tried) + " depths from J to J', one per "
+              "Monero height, and J' itself pass the tree root; J' + 1 does not");
+    }
+    // mining after the restart
+    {
+        Harness hb(c.net), ht(c.net);
+        MemoryKv k9 = kvp;
+        pb::StoreFault fault = pb::StoreFault::None;
+        const std::size_t b = reload_node(hb, k9, J, &fault);
+        ht.nodes.push_back(node_from(ht, c.sn->n, J, 0));
+        bool same = b != SIZE_MAX;
+        const std::uint64_t floor0 = same ? hb[b].store().entry_floor() : 0;
+        hb.mon_tip = ht.mon_tip = h_pos(L) + 1;
+        for (int i = 0; i < 120 && same; ++i) {
+            if (i % 12 == 0) {  // the net's rows reach above kMonTop
+                hb.mon_tip += 1;
+                ht.mon_tip += 1;
+            }
+            (void)hb.mine(b, static_cast<std::size_t>(i % 3), 910 + static_cast<std::uint32_t>(i));
+            (void)ht.mine(0, static_cast<std::size_t>(i % 3), 910 + static_cast<std::uint32_t>(i));
+            same = hb[b].lane_digest() == ht[0].lane_digest();
+        }
+        check(same && hb[b].store().tip_pos() == L + 120 && hb[b].alarms().count() == 0
+                      && hb[b].store().entry_floor() == floor0,
+              "ebrestart mining: the restarted node mines 120 positions as the never-restarted node (the same lane digest "
+              "after each), no alarm, entry_floor() unchanged");
+    }
+    // a store pruned at min(P-51, s_span, view)
+    {
+        const SpanRoot sr = span_root_at(L, J);
+        const std::uint64_t span_root = sr.root, l_ok = sr.tip;
+        KatStoreNode sn2 = *c.sn;
+        const std::uint64_t nrt = pb::join_n_rt(P);
+        const std::optional<pb::LaneBatch> pb6 =
+                pb::prune_batch(0, sn2.head, sn2.n.tree, sn2.n.store, sn2.n.bodies, span_root + 1 > nrt ? span_root + 1 - nrt : 0, span_root);
+        check(pb6 && pb::commit_lane_batch(sn2.kv, *pb6), "ebrestart span root: the prune batch at the span root commits");
+        MemoryKv k0 = sn2.kv;
+        const pb::LoadResult r0 = load_at(c.net, k0, J);
+        store_chain(sn2, l_ok - 1 - L, 0x91, 1, 36);
+        MemoryKv k1 = sn2.kv;
+        const pb::LoadResult r1 = load_at(c.net, k1, J);
+        store_chain(sn2, 1, 0x91, 1, 37);
+        MemoryKv k2 = sn2.kv;
+        const pb::LoadResult r2 = load_at(c.net, k2, J);
+        check(r0.fault == pb::StoreFault::Phase1 && r0.at == span_root && r1.fault == pb::StoreFault::Phase1
+                      && r1.at == span_root && r2.fault == pb::StoreFault::None && sn2.n.tree.best().pos == l_ok,
+              "ebrestart span root: a store pruned at min(P-51, s_span, view) = " + std::to_string(span_root) + ": the restart at L faults "
+              "Phase1 at its root (the joiner path; " + fault_text(r0) + "); extended to " + std::to_string(l_ok - 1)
+                      + ": Phase1 (" + fault_text(r1) + "); to " + std::to_string(l_ok) + ": loads (" + fault_text(r2) + ")");
+        check(r0.check == pb::kPhase1Root && r0.depth_max && *r0.depth_max < j0() && r1.check == pb::kPhase1Root
+                      && r1.depth_max == j0() - 1 && !r2.depth_max,
+              "ebrestart span root: the depth the fault names is below J_0: " + std::to_string(r0.depth_max.value_or(0))
+                      + " at L, " + std::to_string(r1.depth_max.value_or(0)) + " one position before the first tip that loads");
+        // the start: no second load below J_0, at the default depth and at a larger one
+        std::vector<std::uint64_t> loads, loads2;
+        const pb::StoreForStart sj = start_at(c.net, k0, J, loads), sl = start_at(c.net, k0, L, loads2);
+        check(sj.what == pb::StoreStart::NoDepth && sj.depth == J && loads == std::vector<std::uint64_t>{J}
+                      && sl.what == pb::StoreStart::NoDepth && sl.depth == L && loads2 == std::vector<std::uint64_t>{L}
+                      && sj.lr.at == span_root && !sj.lr.state && !sl.lr.state,
+              "ebrestart span root: the start finds no lawful depth, with J_0 and with L asked, after one load each");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// storestart: what the start does with a load's result, for every fault, check and named depth; the loads it makes;
+// its lines and the status line, word for word.
+void storestart() {
+    using pb::StoreFault;
+    using pb::StoreStart;
+    const std::uint64_t j0 = ebn::j0(), most = 2 * j0, asked = 4 * j0;
+    const auto choose = [&](StoreFault f, unsigned n, std::optional<std::uint64_t> d, std::uint64_t a) {
+        return pb::choose_store_start(f, static_cast<std::uint8_t>(n), d, j0, a);
+    };
+    const auto is = [](const pb::StoreStartChoice& c, StoreStart what, std::uint64_t depth) {
+        return c.what == what && c.depth == depth;
+    };
+    // the faults: None and NoHead run as they are; of the others only Phase1 at the tree root reads the named depth
+    unsigned run = 0, failed = 0;
+    for (unsigned i = 0; i <= static_cast<unsigned>(StoreFault::Work); ++i) {
+        const StoreFault f = static_cast<StoreFault>(i);
+        if (f == StoreFault::Phase1) continue;
+        const pb::StoreStartChoice c = choose(f, pb::kPhase1Root, most, asked);
+        run += is(c, StoreStart::Run, asked) && (f == StoreFault::None || f == StoreFault::NoHead) ? 1 : 0;
+        failed += is(c, StoreStart::Failed, asked) && f != StoreFault::None && f != StoreFault::NoHead ? 1 : 0;
+    }
+    check(run == 2 && failed == static_cast<unsigned>(StoreFault::Work) - 2,
+          "storestart: None and NoHead run; every other fault but Phase1 is a failed load, whatever depth stands beside it");
+    bool others = true;
+    for (unsigned n = 0; n <= 5; ++n)
+        if (n != pb::kPhase1Root) others = others && is(choose(StoreFault::Phase1, n, most, asked), StoreStart::Failed, asked);
+    check(others, "storestart: Phase1 at any place but the tree root: a failed load, no second one");
+    check(is(choose(StoreFault::Phase1, 1, std::nullopt, asked), StoreStart::NoDepth, asked)
+                  && is(choose(StoreFault::Phase1, 1, 0, asked), StoreStart::NoDepth, asked)
+                  && is(choose(StoreFault::Phase1, 1, j0 - 1, asked), StoreStart::NoDepth, asked)
+                  && is(choose(StoreFault::Phase1, 1, j0 - 1, j0), StoreStart::NoDepth, j0),
+          "storestart: the tree root, no depth or one below J_0: no lawful depth");
+    check(is(choose(StoreFault::Phase1, 1, j0, asked), StoreStart::LoadAgain, j0)
+                  && is(choose(StoreFault::Phase1, 1, most, asked), StoreStart::LoadAgain, most)
+                  && is(choose(StoreFault::Phase1, 1, asked - 1, asked), StoreStart::LoadAgain, asked - 1)
+                  && is(choose(StoreFault::Phase1, 1, asked, asked), StoreStart::Failed, asked),
+          "storestart: the tree root, a depth from J_0 up and below the one asked: load again at it");
+    // the loads
+    struct Seen {
+        StoreStart what = StoreStart::Failed;
+        std::uint64_t depth = 0;
+        StoreFault fault = StoreFault::None;
+        std::vector<std::uint64_t> loads;
+        std::uint64_t run = 0, keep = 0;  // the two depths of the node's configuration
+    };
+    const auto start = [&](const std::vector<std::pair<StoreFault, unsigned>>& results, std::uint64_t named) {
+        Seen s;
+        const pb::StoreForStart st = pb::load_store_for_start(
+                [&](std::uint64_t depth) {
+                    pb::LoadResult r;
+                    const std::size_t i = s.loads.size();
+                    s.loads.push_back(depth);
+                    r.fault = i < results.size() ? results[i].first : StoreFault::Scan;
+                    r.check = static_cast<std::uint8_t>(i < results.size() ? results[i].second : 0);
+                    if (r.fault == StoreFault::Phase1 && r.check == pb::kPhase1Root) r.depth_max = named;
+                    return r;
+                },
+                j0, asked);
+        s.what = st.what;
+        s.depth = st.depth;
+        s.fault = st.lr.fault;
+        pb::PathbNodeConfig cfg;
+        cfg.journal_depth = asked;  // as the daemon sets it before the start
+        pb::configure_depths(cfg, st, asked);
+        s.run = cfg.journal_depth;
+        s.keep = cfg.prune_for_depth;
+        return s;
+    };
+    using Loads = std::vector<std::uint64_t>;
+    const Seen s0 = start({{StoreFault::None, 0}}, most);
+    const Seen s1 = start({{StoreFault::Phase1, 1}, {StoreFault::None, 0}}, most);
+    const Seen s2 = start({{StoreFault::Phase1, 1}, {StoreFault::Phase2, 1}}, most);
+    const Seen s3 = start({{StoreFault::Phase1, 1}, {StoreFault::Phase1, 1}}, most);
+    const Seen s4 = start({{StoreFault::Phase1, 3}}, most);
+    const Seen s5 = start({{StoreFault::Phase1, 1}}, j0 - 1);
+    check(s0.what == StoreStart::Run && s0.depth == asked && s0.loads == Loads{asked}
+                  && s1.what == StoreStart::Run && s1.depth == most && s1.loads == Loads({asked, most}),
+          "storestart: a store that loads runs at the depth asked; one that carries less is loaded once more and runs at it");
+    check(s2.what == StoreStart::Failed && s2.depth == asked && s2.fault == StoreFault::Phase2
+                  && s2.loads == Loads({asked, most}) && s3.what == StoreStart::Failed && s3.depth == asked
+                  && s3.loads == Loads({asked, most}),
+          "storestart: a second load that fails is a failed load with the depth asked; never a third load");
+    const Seen s6 = start({{StoreFault::Phase1, 1}, {StoreFault::NoHead, 0}}, most), s7 = start({{StoreFault::NoHead, 0}}, most);
+    check(s6.what == StoreStart::Failed && s6.depth == asked && s6.fault == StoreFault::Phase1
+                  && s6.loads == Loads({asked, most}) && s7.what == StoreStart::Run && s7.fault == StoreFault::NoHead
+                  && s7.loads == Loads{asked},
+          "storestart: no head at the first load is an empty store; none at the second one is a failed load with the first "
+          "one's fault, never an empty store");
+    check(s4.what == StoreStart::Failed && s4.loads == Loads{asked} && s5.what == StoreStart::NoDepth && s5.loads == Loads{asked},
+          "storestart: one load for a fault at another place and for a store no lawful depth loads");
+    check(s0.run == asked && s1.run == most && s2.run == asked && s3.run == asked && s4.run == asked && s5.run == asked
+                  && s0.keep == asked && s1.keep == asked && s2.keep == asked && s3.keep == asked && s4.keep == asked
+                  && s5.keep == asked,
+          "storestart: the node is configured with the depth the start gives it, its prune with the depth asked; both are "
+          "the depth asked after a failed load and with no lawful depth");
+    // the lines (J_0 1,152; the tips are the prune chain's 8,400 and its young 5,000)
+    check(pb::store_carries_line("DIR", most, asked, j0)
+                  == "store: DIR carries --journal-depth up to 2304; 4608 was asked. Running at 2304. Once the best position "
+                     "is 2304 higher than now, one restart runs at 4608. Before going back to an older version, stop the "
+                     "node, copy DIR, and set --journal-depth to 1152.",
+          "storestart: the line of a store that carries less than asked");
+    check(pb::store_carries_line("DIR", most, 3 * j0, j0)
+                  == "store: DIR carries --journal-depth up to 2304; 3456 was asked. Running at 2304. Once the best position "
+                     "is 1152 higher than now, one restart runs at 3456. Before going back to an older version, stop the "
+                     "node, copy DIR, and set --journal-depth to 1152.",
+          "storestart: the same line for a depth asked that is nearer");
+    const std::string waits = "\nThe node waits for a Path B peer and gives out no work until it has joined. Joining replaces "
+                              "this store: to keep it, stop the node and copy DIR before it joins.";
+    pb::StoreForStart st;
+    st.what = StoreStart::NoDepth;
+    st.lr.fault = StoreFault::Phase1;
+    st.lr.check = pb::kPhase1Root;
+    st.lr.at = kYoungL;
+    check(pb::store_failed_lines("DIR", st, j0)
+                  == "store: DIR load failed: cut too high for any --journal-depth from 1152 up (root 5000): another "
+                     "version or a deep fall of the chain." + waits,
+          "storestart: the lines of a store no lawful depth loads");
+    st.what = StoreStart::Failed;
+    st.lr.fault = StoreFault::Phase2;
+    check(pb::store_failed_lines("DIR", st, j0)
+                  == "store: DIR load failed (fault 10 at 5000, check 1): damaged, or written by another version." + waits,
+          "storestart: the lines of any other load failure");
+    st.lr.fault = StoreFault::Poisoned;
+    check(pb::store_failed_lines("DIR", st, j0) == "store: DIR: a write into it failed in an earlier run." + waits,
+          "storestart: the lines of a store with the mark of a failed write");
+    check(pb::journal_depth_help()
+                  == "  --journal-depth <n>          positions rewound by the journal (default and floor 1152; raise only; a store\n"
+                     "                               cut for less needs one later restart for a raise, the start line says when)\n"
+                  && j0 == 1152,
+          "storestart: the help line, with J_0 as its floor");
+    const auto line = [](std::uint64_t tip, std::uint64_t base, std::uint64_t a) {
+        return pb::journal_depth_line(tip, base, a).value_or("none");
+    };
+    check(line(kPruneL, kPruneL - most, asked) == "  journal depth 2304 of 4608" && line(kYoungL, 0, kPruneL) == "  journal depth 5000 of 8400"
+                  && line(0, 0, j0) == "  journal depth 0 of 1152" && line(kPruneL, kPruneL - asked, asked) == "none"
+                  && line(kPruneL, 0, asked) == "none",
+          "storestart: the status line while the node can rewind less than asked, a young chain included; none otherwise");
+}
+
+// ---------------------------------------------------------------------------
+// ebraise (the prune chain pruned at L = 8,400 by a node with J_0): the start with --journal-depth raised past what the
+// store carries. J_fit: the largest J whose floor at L lies above H(root) + Fresh; asked: past 2 x J_fit by the 12
+// positions of one Monero height, so that one more start is not enough.
+//   run       two loads, the second at J_fit; the node equals the never-restarted node with that depth (its chain
+//             built anew) and mines 120 positions as that one;
+//   falls     the root cut at the session's tip L + 1 and a fall to L: one position less than at L + 1; as deep as
+//             J_fit - J_0: exactly J_0; one deeper: no lawful depth, one load;
+//   damaged   a row the second load replays without its body: that load fails elsewhere, no third one;
+//   steps     after J_fit - 1 more positions (the tree root still where it was) the store carries 2 x J_fit - 1; after
+//             13 more the whole depth asked, with one load.
+//   keep      the node that runs on at J_fit to that last tip without a start between: its prune with the depth asked
+//             leaves the tree root where it was and one start reaches the whole depth asked, as many positions above L
+//             as the start line at L names; a prune for the depth it runs with alone moves the root and that start
+//             carries less.
+void ebraise() {
+    using namespace ebn;
+    PruneChain& c = prune_chain();
+    const std::uint64_t J = kPruneJ, L = kPruneL;
+    const PruneFloorsWant w = want_floors(L, J);
+    const Raise goal = raise_at(L, J);
+    const std::uint64_t root = goal.root, jfit = goal.jfit, asked = goal.asked;
+    KatStoreNode sn = *c.sn;
+    const std::optional<pb::LaneBatch> cut =
+            pb::prune_batch(0, sn.head, sn.n.tree, sn.n.store, sn.n.bodies, w.records, root);
+    check(cut && pb::commit_lane_batch(sn.kv, *cut), "ebraise: the store pruned at " + std::to_string(root));
+    const MemoryKv kvl = sn.kv;
+    // n positions more; false where the chain cannot grow: store_chain says at which one, and the leg ends there
+    const auto grown = [](KatStoreNode& x, std::uint64_t n, std::uint64_t seed) {
+        return store_chain(x, n, 0x91, 1, seed).size() == n;
+    };
+    std::vector<std::uint64_t> loads;
+    using Loads = std::vector<std::uint64_t>;
+    const auto same = [&](const pb::StoreForStart& s, pb::StoreStart what, std::uint64_t depth, const Loads& want) {
+        return s.what == what && s.depth == depth && loads == want;
+    };
+    const auto text = [&](const pb::StoreForStart& s) {
+        return std::to_string(loads.size()) + " load(s), depth " + std::to_string(s.depth) + ", " + fault_text(s.lr);
+    };
+    // run
+    MemoryKv kf = kvl;
+    pb::StoreForStart first = start_at(c.net, kf, asked, loads);
+    {
+        pb::StoreForStart& s = first;
+        check(jfit > J && same(s, pb::StoreStart::Run, jfit, {asked, jfit}),
+              "ebraise run: " + std::to_string(asked) + " asked: the store loads again and runs at " + std::to_string(jfit) + " ("
+                      + text(s) + ")");
+        KatNode twin(c.net, jfit);
+        bool placed = true;
+        for (std::uint64_t x = 1; x <= L && placed; ++x)
+            placed = place_direct(twin, *c.sn->n.bodies.get(*c.sn->n.store.best_at(x))).outcome == pb::WriteOutcome::Extended;
+        Harness hb(c.net), ht(c.net);
+        const std::size_t b = started_node(hb, s, asked, nullptr);
+        ht.nodes.push_back(node_from(ht, twin, jfit, 0));
+        bool eq = placed && b != SIZE_MAX;
+        const std::uint64_t f = floor_at(L, jfit);
+        check(eq && hb[b].store().journal_depth() == jfit && hb[b].store().base_pos() == ht[0].store().base_pos()
+                      && hb[b].store().base_pos() == L - jfit && hb[b].lane_digest() == ht[0].lane_digest()
+                      && same_bins(hb[b].store(), ht[0].store(), ht[0].store().best_tip(), f, f + 4)
+                      && pb::journal_depth_line(L, hb[b].store().base_pos(), asked)
+                                 == "  journal depth " + std::to_string(jfit) + " of " + std::to_string(asked),
+              "ebraise run: the journal base, the lane digest and the entries of the bins f .. f + 4 are those of the "
+              "never-restarted node with that depth; the status line says how much of it");
+        hb.mon_tip = ht.mon_tip = h_pos(L) + 1;
+        for (int i = 0; i < 120 && eq; ++i) {
+            if (i % 12 == 0) {
+                hb.mon_tip += 1;
+                ht.mon_tip += 1;
+            }
+            (void)hb.mine(b, static_cast<std::size_t>(i % 3), 910 + static_cast<std::uint32_t>(i));
+            (void)ht.mine(0, static_cast<std::size_t>(i % 3), 910 + static_cast<std::uint32_t>(i));
+            eq = hb[b].lane_digest() == ht[0].lane_digest();
+        }
+        check(eq && hb[b].store().tip_pos() == L + 120 && hb[b].alarms().count() == 0,
+              "ebraise run: it mines 120 positions as the never-restarted node (the same lane digest after each), no alarm");
+    }
+    // damaged: the first position the second load replays
+    {
+        MemoryKv k = kvl;
+        const std::uint64_t x = L - jfit + 1;
+        pb::CarrierRecord rec = *pb::decode_pcarrier(k.data.at(pb::store_keys::pcarrier(0, x)));
+        rec.kind = pb::RecordBody::None;
+        rec.bytes.clear();
+        k.data[pb::store_keys::pcarrier(0, x)] = pb::encode_pcarrier(rec);
+        const pb::StoreForStart s = start_at(c.net, k, asked, loads);
+        check(same(s, pb::StoreStart::Failed, asked, {asked, jfit}) && s.lr.fault == pb::StoreFault::Phase2 && s.lr.at == x
+                      && !s.lr.state,
+              "ebraise damaged: the second load fails at the replayed position " + std::to_string(x) + ": a failed load ("
+                      + text(s) + ")");
+    }
+    // falls
+    {
+        if (!grown(sn, 1, 38)) return;
+        MemoryKv k1 = sn.kv;
+        const pb::StoreForStart up = start_at(c.net, k1, asked, loads);
+        check(same(up, pb::StoreStart::Run, jfit + 1, {asked, jfit + 1}),
+              "ebraise falls: at L + 1 it runs at one more position (" + text(up) + ")");
+        // a session of J_0 at L + 1: its own prune there, then the fall to L
+        KatStoreNode s1 = *c.sn;
+        if (!grown(s1, 1, 38)) return;
+        const PruneFloorsWant w1 = want_floors(L + 1, J);
+        const std::optional<pb::LaneBatch> cut1 =
+                pb::prune_batch(0, s1.head, s1.n.tree, s1.n.store, s1.n.bodies, w1.records, w1.bodies);
+        const bool pruned1 = cut1 && pb::commit_lane_batch(s1.kv, *cut1);
+        std::uint64_t fit1 = 0;
+        while (fit1 < L && floor_at(L, fit1 + 1) > h_pos(w1.bodies) + P.fresh_max) ++fit1;
+        MemoryKv k0 = fallen(c.sn->kv, s1.kv, L + 1 - J);
+        const pb::StoreForStart one = start_at(c.net, k0, asked, loads);
+        check(pruned1 && fit1 == jfit && same(one, pb::StoreStart::Run, fit1, {asked, fit1}),
+              "ebraise falls: the root cut at L + 1 (" + std::to_string(w1.bodies) + "), then a fall of one position to L: at "
+              "one less (" + text(one) + ")");
+        check(L - c.falls[1] == jfit - J && L - c.falls[0] == jfit - J + 1,
+              "ebraise falls: the chain's fall tips lie J_fit - J_0 and one more below L");
+        MemoryKv ke = fallen(c, kvl, c.falls[1], L - J);
+        const pb::StoreForStart edge = start_at(c.net, ke, asked, loads);
+        check(same(edge, pb::StoreStart::Run, J, {asked, J}), "ebraise falls: to " + std::to_string(c.falls[1]) + ": runs at J_0 ("
+                                                                      + text(edge) + ")");
+        MemoryKv kd = fallen(c, kvl, c.falls[0], L - J);
+        const pb::StoreForStart deep = start_at(c.net, kd, asked, loads);
+        check(same(deep, pb::StoreStart::NoDepth, asked, {asked}) && deep.lr.at == root,
+              "ebraise falls: to " + std::to_string(c.falls[0]) + ": no lawful depth, one load (" + text(deep) + ")");
+    }
+    // steps
+    {
+        const std::uint64_t l2 = L + jfit - 1, fit2 = 2 * jfit - 1;
+        if (!grown(sn, l2 - L - 1, 39)) return;
+        MemoryKv k2 = sn.kv;
+        Harness hr(c.net);
+        hr.nodes.push_back(std::make_unique<pb::PathbNode>(hr.config(kat_table(c.net), true, jfit), hr.io(0),
+                                                           std::move(load_at(c.net, k2, jfit).state).value(), &k2));
+        const pb::PathbNode::PruneReport pr = hr[0].prune(hr.now);
+        check(pr.floors_set && pr.root == root, "ebraise steps: the prune at " + std::to_string(l2) + " leaves the tree root at "
+                                                        + std::to_string(pr.root));
+        const pb::StoreForStart s2 = start_at(c.net, k2, asked, loads);
+        check(same(s2, pb::StoreStart::Run, fit2, {asked, fit2}),
+              "ebraise steps: the start at " + std::to_string(l2) + " runs at " + std::to_string(fit2) + " (" + text(s2) + ")");
+        if (!grown(sn, goal.tip - l2, 40)) return;
+        MemoryKv k3 = sn.kv;
+        const pb::StoreForStart s3 = start_at(c.net, k3, asked, loads);
+        check(same(s3, pb::StoreStart::Run, asked, {asked}) && s3.lr.state
+                      && !pb::journal_depth_line(s3.lr.state->store.tip_pos(), s3.lr.state->store.base_pos(), asked),
+              "ebraise steps: the start at " + std::to_string(l2 + asked - fit2) + " runs at the depth asked, one load, no "
+              "status line (" + text(s3) + ")");
+    }
+    // keep: the node still configured by its start at L; with the depth it runs with in place of the one asked, its prune
+    // keeps no more than that depth needs
+    {
+        const std::uint64_t l3 = sn.n.tree.best().pos;
+        const auto run_on = [&](MemoryKv& k, std::uint64_t asked_then) {
+            Harness hr(c.net);
+            pb::PathbNodeConfig cfg = hr.config(kat_table(c.net), true, asked_then);
+            pb::configure_depths(cfg, first, asked_then);
+            hr.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, hr.io(0), std::move(load_at(c.net, k, jfit).state).value(), &k));
+            return hr[0].prune(hr.now);
+        };
+        MemoryKv ka = sn.kv, kb = sn.kv;
+        const pb::PathbNode::PruneReport pa = run_on(ka, asked), pd = run_on(kb, jfit);
+        const pb::StoreForStart sa = start_at(c.net, ka, asked, loads);
+        check(pa.floors_set && pa.root == root && same(sa, pb::StoreStart::Run, asked, {asked}),
+              "ebraise keep: the prune at " + std::to_string(l3) + " for the depth asked leaves the root at "
+                      + std::to_string(pa.root) + "; one start runs at the depth asked (" + text(sa) + ")");
+        const std::string line = pb::store_carries_line("DIR", jfit, asked, j0());
+        check(line.find(" is " + std::to_string(l3 - L) + " higher than now, one restart runs at " + std::to_string(asked) + ".")
+                      != std::string::npos,
+              "ebraise keep: the start line at L names that start, " + std::to_string(l3 - L) + " positions above it");
+        std::uint64_t less = J;
+        while (less < asked && floor_at(l3, less + 1) > h_pos(pd.root) + P.fresh_max) ++less;
+        const pb::StoreForStart sd = start_at(c.net, kb, asked, loads);
+        check(pd.written && pd.root > root && less < asked && same(sd, pb::StoreStart::Run, less, {asked, less}),
+              "ebraise keep: the prune for the depth it runs with moves the root to " + std::to_string(pd.root)
+                      + " and the start runs at " + std::to_string(less) + " (" + text(sd) + ")");
+    }
+}
+
+// ebedges (the prune chain, J 1,152, L 8,400): the node restarted from its pruned store (no adopt bound, root_pos() =
+// base_pos() = R = L - J) and the never-restarted node; side branches forking at P = R - J_0 (the lowest fork of the
+// view horizon) and P = R - 1, every carrier admitted through each node's env (role Closure) and placed through its own
+// placement; also on a chain of 4,000 positions (J 64, unpruned) whose windows read sealed buckets far below their
+// open bins (Monero difficulty 100 x the default). On each P (r: the deepest fresh receipt, its tip t at or above
+// pos(P) - J_0):
+//   window(P) and window(t): window_root and mmr_root equal;
+//   on P    c_own (its coinbase paying window(L)): BAN row 10 body 0; c_rcv (r' paying window(L)): BAN row 26 body 1;
+//   c1      the side carrier on P carrying r: placed at both; mmr_root and leaf_count at c1, no pending bin, window(c1)
+//           equal;
+//   on c1   carriers carrying r2 (tip c1) and r3 (the deepest fresh receipt of a carrier on c1): c2_root (own mmr_root
+//           byte 0 ^ 1) and c2_cb (own coinbase paying window(L)): BAN row 10 body 0; c2_rcv (r2' pays window(L)): BAN
+//           row 26; c2_rroot (r2's mmr_root byte 0 ^ 1): BAN row 27; c2_ok: placed at both, mmr_root, leaf_count and
+//           window(c2_ok) equal;
+//   P - 1 below R - J_0: outside both nodes' view horizon; a carrier on it is placed at neither, the same word.
+// Each the never-restarted node's; the alarms and the lane digests equal after.
+namespace ebe {
+
+const pb::LaneParams& P = pb::kRuledLaneParams;
+std::uint64_t j0() { return pb::journal_j0(P, pb::kSealDepth); }
+
+std::pair<pb::Hash32, std::uint64_t> deepest_tip(const KatNode& n, std::uint64_t pp, std::uint64_t Hp, std::uint64_t top) {
+    const std::uint64_t lowest = Hp - P.open_bins + 1;
+    std::uint64_t x = pp - j0();
+    while (x < top && n.node(*n.store.best_at(x)).h + P.fresh_max < lowest) ++x;
+    const pb::Hash32 t = *n.store.best_at(x);
+    return {t, std::max(lowest, n.node(t).h)};
+}
+
+struct EdgeBodies {
+    bool ok = false;
+    pb::Hash32 pid{}, tid{}, c1id{};
+    pb::CarrierBodyV3 c1, c_own, c_rcv, c2_ok, c2_root, c2_cb, c2_rcv, c2_rroot, c_deep;
+};
+
+EdgeBodies edge_bodies(const KatNode& n, std::uint64_t fpos, std::uint64_t nonce) {
+    EdgeBodies e;
+    const KatNet& net = *n.net;
+    KatNode b(n);
+    const pb::TipWindow wl = b.window(n.tree.best().id);
+    const auto pay_l = [&](pb::ReceiptBodyV3& r, const pb::Hash32& tip, std::uint64_t h) {
+        return wl.ok() && commit_miner_tx(r, *wl.window, tip, r.blob.prev_id, h, net.book, net.author);
+    };
+    const auto flip_mmr = [](pb::ReceiptBodyV3& r) { r.side.mmr_root[0] ^= 1; };
+    e.pid = *n.store.best_at(fpos);
+    const std::uint64_t h1 = n.node(e.pid).h + 1;
+    std::uint64_t h_r = 0;
+    std::tie(e.tid, h_r) = deepest_tip(n, fpos, n.node(e.pid).H, fpos);
+    const pb::ReceiptBodyV3 rr = body_on(b, e.tid, h_r, 5, nonce + 1);
+    pb::ReceiptBodyV3 rbad = body_on(b, e.tid, h_r, 6, nonce + 2);
+    bool ok = pay_l(rbad, e.tid, h_r);
+    e.c1 = carrier_on(b, e.pid, h1, {rr}, 7, nonce + 3);
+    e.c_own = carrier_on(b, e.pid, h1, {rr}, 8, nonce + 4);
+    ok = pay_l(e.c_own.own, e.pid, h1) && ok;
+    e.c_rcv = carrier_on(b, e.pid, h1, {rbad}, 9, nonce + 5);
+    const pb::Hash32 q = *n.store.best_at(fpos - 1);
+    e.c_deep = carrier_on(b, q, n.node(q).h + 1, {}, 19, nonce + 15);
+    ok = admit_place(b, e.c1, pb::CarrierRole::Closure).placed && ok;
+    e.c1id = pb::receipt_id(e.c1.own);
+    const std::uint64_t hc1 = b.node(e.c1id).h, h2 = hc1 + 1;
+    const auto [t3, h3] = deepest_tip(n, fpos + 1, b.node(e.c1id).H, fpos);
+    const pb::ReceiptBodyV3 r2 = body_on(b, e.c1id, hc1, 10, nonce + 6);
+    const pb::ReceiptBodyV3 r3 = body_on(b, t3, h3, 11, nonce + 7);
+    pb::ReceiptBodyV3 r2bad = body_on(b, e.c1id, hc1, 12, nonce + 8);
+    ok = pay_l(r2bad, e.c1id, hc1) && ok;
+    const pb::ReceiptBodyV3 r2root = body_on(b, e.c1id, hc1, 13, nonce + 9, {}, flip_mmr);
+    e.c2_ok = carrier_on(b, e.c1id, h2, {r2, r3}, 14, nonce + 10);
+    e.c2_root = carrier_on(b, e.c1id, h2, {r2, r3}, 15, nonce + 11, {}, flip_mmr);
+    e.c2_cb = carrier_on(b, e.c1id, h2, {r2, r3}, 16, nonce + 12);
+    ok = pay_l(e.c2_cb.own, e.c1id, h2) && ok;
+    e.c2_rcv = carrier_on(b, e.c1id, h2, {r2bad, r3}, 17, nonce + 13);
+    e.c2_rroot = carrier_on(b, e.c1id, h2, {r2root, r3}, 18, nonce + 14);
+    e.ok = ok;
+    return e;
+}
+
+bool same_word(const pb::AdmitResult& x, const pb::AdmitResult& y) {
+    return x.verdict == y.verdict && x.row == y.row && x.body == y.body && x.missing == y.missing;
+}
+
+}  // namespace ebe
+
+// The edges of [R - J_0, R) at the restarted node b and the never-restarted node t (bodies built on `twin`).
+void ebedges_at(Harness& h, std::size_t b, std::size_t t, const KatNode& twin, std::uint64_t R, std::uint64_t seed,
+                const std::string& tag0) {
+    using namespace ebe;
+    using TA = pb::PathbNodeTestAccess;
+    const auto window_eq = [&](const pb::Hash32& id) {
+        const pb::TipWindow x = TA::window(h[t], id), y = TA::window(h[b], id);
+        return x.ok() && y.ok() && x.window_root == y.window_root && x.mmr_root == y.mmr_root;
+    };
+    const auto place_both = [&](const pb::CarrierBodyV3& cb, std::uint64_t fpos, std::string& d) {
+        const std::vector<std::uint8_t> fr = frame_of(cb);
+        const pb::AdmitResult at = TA::admit_closure(h[t], 7, fr), ab = TA::admit_closure(h[b], 7, fr);
+        d = desc(at) + " / " + desc(ab);
+        if (at.verdict == pb::AdmitVerdict::AdmitCarrier) TA::settle(h[t], 7, fr, at);
+        if (ab.verdict == pb::AdmitVerdict::AdmitCarrier) TA::settle(h[b], 7, fr, ab);
+        if (!(at.verdict == pb::AdmitVerdict::AdmitCarrier && same_word(at, ab))) return false;
+        const pb::Hash32 id = pb::receipt_id(cb.own);
+        const pb::LaneView vt = h[t].store().view_at(id), vb = h[b].store().view_at(id), pv = h[b].store().view_at(cb.own.side.tip);
+        return h[t].tree().find(id) != nullptr && h[b].tree().find(id) != nullptr && vt.ok() && vb.ok() && pv.ok()
+               && vb.fork_pos() == fpos && !vb.pending_bin() && vb.leaf_count() == pv.leaf_count() + 1
+               && vb.leaf_count() == vt.leaf_count() && vb.mmr_root() == vt.mmr_root() && window_eq(id);
+    };
+    const auto ban_both = [&](const pb::CarrierBodyV3& cb, pb::RowId row, bool own, std::string& d) {
+        const std::vector<std::uint8_t> fr = frame_of(cb);
+        const pb::AdmitResult at = TA::admit_closure(h[t], 7, fr), ab = TA::admit_closure(h[b], 7, fr);
+        d = desc(at) + " / " + desc(ab);
+        return at.verdict == pb::AdmitVerdict::Ban && at.row == row && (own ? at.body == 0 : at.body >= 1) && same_word(at, ab);
+    };
+    for (const std::uint64_t fpos : {R - j0(), R - 1}) {
+        const std::string tag = tag0 + (fpos == R - 1 ? "P = R - 1 (" : "P = R - J_0 (") + std::to_string(fpos) + "): ";
+        const EdgeBodies e = edge_bodies(twin, fpos, seed + 64 * fpos);
+        const pb::TipWindow wtt = TA::window(h[t], e.tid);
+        std::printf("  %sP %llu: t %llu, f b0 + %llu, window(t) %llu bins read, oldest bin b0 + %llu\n", tag0.c_str(),
+                    (unsigned long long)fpos, (unsigned long long)twin.node(e.tid).pos,
+                    (unsigned long long)(h[b].store().entry_floor() - kLaneB0), (unsigned long long)wtt.bins_read,
+                    (unsigned long long)(wtt.oldest_bin - kLaneB0));
+        check(e.ok && window_eq(e.pid) && window_eq(e.tid),
+              tag + "window(P) and window(t): the never-restarted node's window_root and mmr_root");
+        std::string d;
+        bool ok = ban_both(e.c_own, pb::RowId::R10, true, d);
+        check(ok, tag + "on P: c_own (its coinbase pays window(L)): the same BAN (" + d + ")");
+        ok = ban_both(e.c_rcv, pb::RowId::R26, false, d);
+        check(ok, tag + "on P: c_rcv (r' pays window(L)): the same BAN (" + d + ")");
+        ok = place_both(e.c1, fpos, d) && window_eq(e.c1id);
+        check(ok, tag + "c1 (carrying r) on P: placed at both (" + d + "), mmr_root at c1, no pending bin, window(c1) equal");
+        ok = ban_both(e.c2_root, pb::RowId::R10, true, d);
+        check(ok, tag + "on c1: c2_root (own mmr_root byte 0 ^ 1): the same BAN (" + d + ")");
+        ok = ban_both(e.c2_cb, pb::RowId::R10, true, d);
+        check(ok, tag + "on c1: c2_cb (own coinbase pays window(L)): the same BAN (" + d + ")");
+        ok = ban_both(e.c2_rcv, pb::RowId::R26, false, d);
+        check(ok, tag + "on c1: c2_rcv (r2' pays window(L)): the same BAN (" + d + ")");
+        ok = ban_both(e.c2_rroot, pb::RowId::R27, false, d);
+        check(ok, tag + "on c1: c2_rroot (r2's mmr_root byte 0 ^ 1): the same BAN (" + d + ")");
+        ok = place_both(e.c2_ok, fpos, d);
+        check(ok, tag + "c2_ok (carrying r2, r3) on c1: placed at both (" + d + "), mmr_root at c2_ok, no pending bin, "
+                        "window(c2_ok) equal");
+        if (fpos == R - j0()) {
+            const std::vector<std::uint8_t> fr = frame_of(e.c_deep);
+            const pb::AdmitResult at = TA::admit_closure(h[t], 7, fr), ab = TA::admit_closure(h[b], 7, fr);
+            if (at.verdict == pb::AdmitVerdict::AdmitCarrier) TA::settle(h[t], 7, fr, at);
+            if (ab.verdict == pb::AdmitVerdict::AdmitCarrier) TA::settle(h[b], 7, fr, ab);
+            const pb::Hash32 id = pb::receipt_id(e.c_deep.own);
+            check(same_word(at, ab) && !h[t].store().fork_in_view(fpos - 1) && !h[b].store().fork_in_view(fpos - 1)
+                          && h[t].store().view_at(id).status() != pb::ViewStatus::Ok
+                          && h[b].store().view_at(id).status() != pb::ViewStatus::Ok,
+                  tag + "P - 1 = " + std::to_string(fpos - 1) + ": outside both nodes' view horizon; a carrier on it is "
+                        "placed at neither, the same word (" + desc(at) + " / " + desc(ab) + ")");
+        }
+    }
+    check(h[b].alarms().count() == h[t].alarms().count() && h[b].lane_digest() == h[t].lane_digest(),
+          tag0 + "the restarted node's alarms (" + std::to_string(h[b].alarms().count()) + ", the never-restarted node's "
+                  + std::to_string(h[t].alarms().count()) + ") and lane digest are the never-restarted node's");
+}
+
+void ebedges() {
+    using ebe::j0;
+    {
+        PruneChain& c = prune_chain();
+        const std::uint64_t J = kPruneJ, L = kPruneL, R = L - J;
+        Harness h(c.net);
+        const std::size_t a = load_node(h, c.sn->kv, h.config(kat_table(c.net), true, J));
+        const pb::PathbNode::PruneReport pr = h[a].prune(h.now);
+        MemoryKv kb = *h.kvs.back();
+        pb::StoreFault fault = pb::StoreFault::None;
+        const std::size_t b = reload_node(h, kb, J, &fault);
+        const std::size_t t = h.nodes.size();
+        h.nodes.push_back(node_from(h, c.sn->n, J, t));
+        check(pr.written && b != SIZE_MAX && h[b].store().root_pos() == R && h[b].store().base_pos() == R
+                      && !h[b].store().adopt_bound() && h[b].store().fork_in_view(R - j0())
+                      && !h[b].store().fork_in_view(R - j0() - 1) && h[t].store().base_pos() == R,
+              "ebedges (J 1,152, L 8,400): the store pruned at the tree root " + std::to_string(pr.root) + " restarts: "
+              "root_pos() = base_pos() = L - J, no adopt bound, the lowest fork in view R - J_0; the never-restarted "
+              "node's base_pos() R");
+        if (b != SIZE_MAX) ebedges_at(h, b, t, c.sn->n, R, 0xED0000, "ebedges (J 1,152, L 8,400, pruned) ");
+    }
+    {
+        // windows reading sealed buckets far below their open bins: Monero difficulty 100 x the default
+        static const KatNet net(kMonDiff * 100);
+        const std::uint64_t J = 64, L = 4000, R = L - J;
+        KatStoreNode sn(net, J);
+        store_chain(sn, L, 0xE7, 2, 1301);
+        Harness h(net);
+        MemoryKv kb = sn.kv;
+        pb::StoreFault fault = pb::StoreFault::None;
+        const std::size_t b = reload_node(h, kb, J, &fault);
+        const std::size_t t = h.nodes.size();
+        h.nodes.push_back(node_from(h, sn.n, J, t));
+        check(b != SIZE_MAX && h[b].store().root_pos() == R && h[b].store().base_pos() == R && !h[b].store().adopt_bound()
+                      && h[t].store().base_pos() == R,
+              "ebedges (J 64, L 4,000, D_net 100 x): the store restarts: root_pos() = base_pos() = L - J, no adopt bound; "
+              "the never-restarted node's base_pos() R");
+        if (b != SIZE_MAX) ebedges_at(h, b, t, sn.n, R, 0xEE00000, "ebedges (J 64, L 4,000, D_net 100 x) ");
+    }
+}
+
+// eboldbranch (the prune chain, J 1,152, L 8,400): side carriers s forking at R - J_0 and R - 1 (R = L - J), each
+// carrying one receipt, settled at the node before its prune (its K_PSIDE rows) and at the never-restarted node. The
+// node restarted from its pruned store: each s in its tree, not in its BinStore (its fork below base_pos()). A carrier
+// on s carrying a receipt on s: c3_ok (the never-restarted node: placed) and c3_bad (its own coinbase paying window(L);
+// the never-restarted node: BAN row 10 body 0); at the restarted node, in the role Closure and in the role Frame:
+// DEFER; settled: parked, not placed, no verdict.
+void eboldbranch() {
+    using namespace ebe;
+    using TA = pb::PathbNodeTestAccess;
+    PruneChain& c = prune_chain();
+    const std::uint64_t J = kPruneJ, L = kPruneL, R = L - J;
+    Harness h(c.net);
+    const std::size_t a = load_node(h, c.sn->kv, h.config(kat_table(c.net), true, J));
+    KatNode tb(c.sn->n);
+    std::vector<std::pair<std::uint64_t, pb::Hash32>> sides;
+    std::vector<std::vector<std::uint8_t>> sframes;
+    bool ok = true;
+    for (const std::uint64_t fpos : {R - j0(), R - 1}) {
+        const pb::Hash32 pid = *tb.store.best_at(fpos);
+        const pb::ReceiptBodyV3 rr = body_on(tb, pid, tb.node(pid).h, 4, 0xEF0000 + 8 * fpos + 1);
+        const pb::CarrierBodyV3 sc = carrier_on(tb, pid, tb.node(pid).h + 1, {rr}, 3, 0xEF0000 + 8 * fpos + 2);
+        const bool built = admit_place(tb, sc, pb::CarrierRole::Closure).placed;
+        const pb::Hash32 sid = pb::receipt_id(sc.own);
+        sframes.push_back(frame_of(sc));
+        const pb::AdmitResult ar = TA::admit_closure(h[a], 7, sframes.back());
+        const bool settled = ar.verdict == pb::AdmitVerdict::AdmitCarrier
+                             && TA::settle(h[a], 7, sframes.back(), ar).action == pb::NodeAction::SideBranch;
+        ok = ok && built && settled;
+        sides.emplace_back(fpos, sid);
+    }
+    const pb::PathbNode::PruneReport pr = h[a].prune(h.now);
+    MemoryKv kb = *h.kvs.back();
+    pb::StoreFault fault = pb::StoreFault::None;
+    const std::size_t b = reload_node(h, kb, J, &fault);
+    const std::size_t t = h.nodes.size();
+    h.nodes.push_back(node_from(h, c.sn->n, J, t));
+    for (const std::vector<std::uint8_t>& fr : sframes) {
+        const pb::AdmitResult ar = TA::admit_closure(h[t], 7, fr);
+        const bool settled =
+                ar.verdict == pb::AdmitVerdict::AdmitCarrier && TA::settle(h[t], 7, fr, ar).action == pb::NodeAction::SideBranch;
+        ok = ok && settled;
+    }
+    check(ok && pr.written && b != SIZE_MAX && h[b].store().base_pos() == R && !h[b].store().adopt_bound(),
+          "eboldbranch: two side carriers settled at the node (SideBranch) and at the never-restarted node; the pruned "
+          "store restarts: base_pos() = L - J, no adopt bound");
+    if (b == SIZE_MAX) return;
+    const pb::TipWindow wl = tb.window(tb.tree.best().id);
+    for (const auto& [fpos, sid] : sides) {
+        const std::string tag = std::string("eboldbranch ") + (fpos == R - 1 ? "s on R - 1 (" : "s on R - J_0 (") + std::to_string(fpos) + "): ";
+        check(h[b].tree().find(sid) != nullptr && h[b].store().view_at(sid).status() == pb::ViewStatus::Unknown
+                      && h[t].store().view_at(sid).ok(),
+              tag + "s in the restarted node's tree, not in its BinStore; in the never-restarted node's");
+        const std::uint64_t h3 = tb.node(sid).h + 1;
+        const pb::ReceiptBodyV3 r3 = body_on(tb, sid, tb.node(sid).h, 6, 0xEF0000 + 8 * fpos + 3);
+        const pb::CarrierBodyV3 c3_ok = carrier_on(tb, sid, h3, {r3}, 7, 0xEF0000 + 8 * fpos + 4);
+        pb::CarrierBodyV3 c3_bad = carrier_on(tb, sid, h3, {r3}, 8, 0xEF0000 + 8 * fpos + 5);
+        const bool cb = wl.ok() && commit_miner_tx(c3_bad.own, *wl.window, sid, c3_bad.own.blob.prev_id, h3,
+                                                   c.net.book, c.net.author);
+        for (const bool bad : {false, true}) {
+            const pb::CarrierBodyV3& c3 = bad ? c3_bad : c3_ok;
+            const pb::Hash32 id = pb::receipt_id(c3.own);
+            const std::vector<std::uint8_t> fr = frame_of(c3);
+            const pb::AdmitResult at = TA::admit_closure(h[t], 7, fr);
+            const bool twin_word = bad ? at.verdict == pb::AdmitVerdict::Ban && at.row == pb::RowId::R10 && at.body == 0
+                                       : at.verdict == pb::AdmitVerdict::AdmitCarrier
+                                                 && TA::settle(h[t], 7, fr, at).action == pb::NodeAction::SideBranch
+                                                 && h[t].tree().find(id) != nullptr;
+            const pb::AdmitResult af = TA::admit_as(h[b], 7, fr, pb::CarrierRole::Frame);
+            const pb::AdmitResult ac = TA::admit_closure(h[b], 7, fr);
+            const pb::NodeEventResult sr = TA::settle(h[b], 7, fr, ac);
+            std::printf("  %s%s: the never-restarted node %s; restarted: Frame %s, Closure %s, settled action %u\n", tag.c_str(),
+                        bad ? "c3_bad" : "c3_ok", desc(at).c_str(), desc(af).c_str(), desc(ac).c_str(),
+                        static_cast<unsigned>(sr.action));
+            check(cb && twin_word && af.verdict == pb::AdmitVerdict::Defer && ac.verdict == pb::AdmitVerdict::Defer
+                          && sr.action == pb::NodeAction::Parked && h[b].tree().find(id) == nullptr,
+                  tag + (bad ? "c3_bad" : "c3_ok") + " on s (the never-restarted node: " + desc(at) + "): at the restarted "
+                          "node DEFER (Frame: " + desc(af) + "; Closure: " + desc(ac) + "), parked, not placed");
+        }
+    }
+}
+
+// ebratchet (the prune chain, J 1,152, L 8,400; a node holding the chain from genesis: never restarted, no adopt
+// bound). After every step: root_pos() = first_record_pos(), root_pos() = 0 or root_pos() <= base_pos() - J_0,
+// base_pos() not below any earlier base_pos(). Steps: the prune step; a side carrier on tip - 5 (settled SideBranch, the
+// best tip stays); a carrier on the best tip (settled Placed); the prune step again.
+void ebratchet() {
+    using ebe::j0;
+    using TA = pb::PathbNodeTestAccess;
+    PruneChain& c = prune_chain();
+    Harness h(c.net);
+    h.nodes.push_back(node_from(h, c.sn->n, kPruneJ, 0));
+    pb::PathbNode& nd = h[0];
+    KatNode tb(c.sn->n);
+    std::uint64_t base_hi = 0;
+    const auto step = [&](const std::string& what) {
+        const pb::BinStore& s = nd.store();
+        const std::uint64_t base = s.base_pos();
+        std::printf("  ebratchet %s: tip %llu, base_pos %llu, root_pos %llu, first_record_pos %llu\n", what.c_str(),
+                    (unsigned long long)s.tip_pos(), (unsigned long long)base, (unsigned long long)s.root_pos(),
+                    (unsigned long long)s.first_record_pos());
+        const bool ok = !s.adopt_bound() && s.root_pos() == s.first_record_pos()
+                        && (s.root_pos() == 0 || s.root_pos() + j0() <= base) && base >= base_hi;
+        check(ok, "ebratchet " + what + ": root_pos() " + std::to_string(s.root_pos()) + " = first_record_pos() "
+                          + std::to_string(s.first_record_pos()) + ", <= base_pos() - J_0 (base_pos() "
+                          + std::to_string(base) + "), base_pos() not below " + std::to_string(base_hi));
+        base_hi = std::max(base_hi, base);
+    };
+    step("8,400 positions");
+    const pb::PathbNode::PruneReport p1 = nd.prune(h.now);
+    check(p1.floors_set && nd.store().first_record_pos() > 0,
+          "ebratchet: the prune step drops the records below " + std::to_string(nd.store().first_record_pos()));
+    step("pruned");
+    const std::uint64_t tip = nd.store().tip_pos();
+    const pb::Hash32 pid = *tb.store.best_at(tip - 5);
+    const pb::CarrierBodyV3 sc = carrier_on(tb, pid, tb.node(pid).h + 1, {}, 3, 0xEC0001);
+    const bool sb = admit_place(tb, sc, pb::CarrierRole::Closure).placed;
+    const std::vector<std::uint8_t> fs = frame_of(sc);
+    const pb::AdmitResult as = TA::admit_closure(nd, 7, fs);
+    const bool ss = as.verdict == pb::AdmitVerdict::AdmitCarrier && TA::settle(nd, 7, fs, as).action == pb::NodeAction::SideBranch;
+    check(sb && ss && nd.store().tip_pos() == tip,
+          "ebratchet: a side carrier on tip - 5 settled SideBranch (" + desc(as) + "), the best tip stays");
+    step("a side carrier on tip - 5");
+    const pb::Hash32 bt = tb.tree.best().id;
+    const pb::CarrierBodyV3 ec = carrier_on(tb, bt, tb.node(bt).h + 1, {}, 4, 0xEC0002);
+    const bool ext_ok = admit_place(tb, ec, pb::CarrierRole::Closure).placed;
+    const std::vector<std::uint8_t> fe = frame_of(ec);
+    const pb::AdmitResult ae = TA::admit_closure(nd, 7, fe);
+    const bool es = ae.verdict == pb::AdmitVerdict::AdmitCarrier && TA::settle(nd, 7, fe, ae).action == pb::NodeAction::Placed;
+    check(ext_ok && es && nd.store().tip_pos() == tip + 1,
+          "ebratchet: a carrier on the best tip settled Placed (" + desc(ae) + "), tip " + std::to_string(tip + 1));
+    step("a carrier on the best tip");
+    const pb::PathbNode::PruneReport p2 = nd.prune(h.now);
+    check(p2.floors_set, "ebratchet: the prune step again");
+    step("pruned again");
+}
+
+// ---------------------------------------------------------------------------
 // below: a full node holding its chain from position 0 offers no candidate on a HELLO; once it pruned (no joined x1) it
 // offers none either; its catch-up's reply with no header from its root offers B's tip as a root-evidence pair: the
 // fork (200) lies below its first retained record, so the candidate is in scope, the attempt completes and rule (4)
 // replaces A.
 void below() {
     JoinNet net(900);
-    const std::uint64_t L = 6000, f = 200;
+    const std::uint64_t L = 8400, f = 200;
     ChainShape sb;
     sb.nonce0 = 7300000;
     KatNode a(net, kPruneJ);
@@ -3500,6 +4849,13 @@ void relayp15rx() {
           "relayp15rx: the re-run admits the second and counts it once; no strike, no ban");
 }
 
+// A job network whose seed is the harness's seed_of answer (kat_seed): a template set with it gives jobs.
+pb::JobNetwork kat_job_network() {
+    pb::JobNetwork n;
+    n.seed = kat_seed();
+    return n;
+}
+
 // ---------------------------------------------------------------------------
 // ownbound: the kept own shares are bounded by the issued jobs' lifetime. (1) Three shares kept (RandomX failing); the
 // second's job goes stale; RandomX still fails on the first: the stale second leaves at once (not only from the front).
@@ -3526,8 +4882,8 @@ void ownbound() {
         h.mine(a, 1, 50 + i);
     }
     pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) { return h[a].make_job(t, ss); });
-    const pb::PathbTemplate t = h[a].make_template(h.now);
-    const std::uint32_t tid = js.set_template(t, pb::JobNetwork{});
+    const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
+    const std::uint32_t tid = js.set_template(t, kat_job_network());
     js.bind(7, h.session(1, 7));
     ::v37::xmr::stratum::TemplateJob out;
     const bool got = t.status == pb::TemplateStatus::Ok && js.get_job(7, out);
@@ -3550,8 +4906,8 @@ void deferfound() {
         h.mine(a, 1, 60 + i);
     }
     pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) { return h[a].make_job(t, ss); });
-    const pb::PathbTemplate t = h[a].make_template(h.now);
-    pb::JobNetwork net_vals;
+    const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
+    pb::JobNetwork net_vals = kat_job_network();
     net_vals.known = true;
     net_vals.difficulty_lo = 1000;
     const std::uint32_t tid = js.set_template(t, net_vals);
@@ -3643,9 +4999,9 @@ void blockblob() {
     auto blob_of = [&](std::size_t payee, std::uint32_t en) {
         Got g;
         pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) { return h[a].make_job(t, ss); });
-        const pb::PathbTemplate t = h[a].make_template(h.now);
+        const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
         if (t.status != pb::TemplateStatus::Ok) return g;
-        const std::uint32_t tid = js.set_template(t, pb::JobNetwork{});
+        const std::uint32_t tid = js.set_template(t, kat_job_network());
         js.bind(en, h.session(payee, en));
         ::v37::xmr::stratum::TemplateJob out;
         if (!js.get_job(en, out)) return g;
@@ -3959,7 +5315,13 @@ DrainRun drain_run(int kind) {
     ok = ok && h[a.node].on_own_share(*j2, 832, pb::Hash32{}).action == pb::NodeAction::Pending;
     ok = ok && mine_on(h, w, a.node, 1, 850);  // c2 carries both
     const pb::Hash32 c2 = h[a.node].tree().best().id;
-    pb::CarrierBodyV3 body = *h[a.node].bodies().get(c2);
+    const pb::CarrierBodyV3* const c2_body = h[a.node].bodies().get(c2);
+    if (c2_body == nullptr) {
+        check(false, "drain kind " + std::to_string(kind) + ": setup (c2's body at A)");
+        g_relay_lines = nullptr;
+        return out;
+    }
+    pb::CarrierBodyV3 body = *c2_body;
     ok = ok && body.carried.size() == 2 && h[b.node].tree().find(c1) == nullptr && pb::receipt_id(body.own) == c2;
     if (kind == 2 && body.carried.size() == 2) std::swap(body.carried[0], body.carried[1]);
     if (kind == 1) h.bad_pow.insert(c2);
@@ -6165,11 +7527,11 @@ void statusperiod() {
     std::uint32_t nonce = 2000;
     for (int k = 0; k < 5; ++k) {
         h.tick_monero();
-        const pb::PathbTemplate t = h[b].make_template(h.now);
+        const pb::PathbTemplate t = listed(h[b], h[b].make_template(h.now));
         std::vector<pb::PathbJob> js;
         if (t.status == pb::TemplateStatus::Ok)
             for (std::uint32_t i = 0; i < 6; ++i)
-                if (const std::optional<pb::PathbJob> j = h[b].make_job(t, h.session(2 + (i % 3), nonce + i))) js.push_back(*j);
+                if (const std::optional<pb::PathbJob> j = h.seeded(b, h[b].make_job(t, h.session(2 + (i % 3), nonce + i)))) js.push_back(*j);
         h.mine(a, 1, nonce + 100);  // carries the receipts of the round before
         for (std::uint32_t i = 0; i < js.size(); ++i) (void)h[b].on_own_share(js[i], nonce + 200 + i, pb::Hash32{});
         h.pump();
@@ -6287,9 +7649,9 @@ void wingolden() {
                 (void)h[b].on_own_share(*jb, 90 + i, pb::Hash32{});
                 h.pump();
             }
-        const pb::PathbTemplate t = h[a].make_template(h.now);
+        const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
         const std::optional<pb::PathbJob> j = t.status == pb::TemplateStatus::Ok
-                                                  ? std::optional<pb::PathbJob>(h[a].make_job(t, h.session(1, 100 + i)))
+                                                  ? std::optional<pb::PathbJob>(h.seeded(a, h[a].make_job(t, h.session(1, 100 + i))))
                                                   : std::nullopt;
         if (!j) continue;
         buf.clear();
@@ -6334,9 +7696,9 @@ void wingoldenmb() {
                 (void)h[b].on_own_share(*jb, 90 + i, pb::Hash32{});
                 h.pump();
             }
-        const pb::PathbTemplate t = h[a].make_template(h.now);
+        const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
         const std::optional<pb::PathbJob> j = t.status == pb::TemplateStatus::Ok
-                                                  ? std::optional<pb::PathbJob>(h[a].make_job(t, h.session(1, 100 + i)))
+                                                  ? std::optional<pb::PathbJob>(h.seeded(a, h[a].make_job(t, h.session(1, 100 + i))))
                                                   : std::nullopt;
         if (!j) continue;
         buf.clear();
@@ -6861,6 +8223,7 @@ void catchpage() {
     Harness h(net);
     h.headers_frame = 700000;  // P-14: one FC_HEADERS frame holds a full page of P-01 headers
     FakeWire w;
+    w.compressed_clock = true;  // catch_chain: A's 1,300 carriers to B and C at a held clock (1,300 frames on one link in one simulated second)
     KatRelay a = kat_relay(h, w, table0(net), true);
     KatRelay b = kat_relay(h, w, table0(net), true);
     KatRelay c = kat_relay(h, w, table0(net), true);
@@ -7243,6 +8606,550 @@ std::vector<std::uint8_t> best_frame(Harness& h, std::size_t a) {
     return *pb::encode_fc_carrier(0, *h[a].bodies().get(h[a].tree().best().id), pb::kRuledLaneParams.r_max);
 }
 
+// ---------------------------------------------------------------------------
+// The carried-list KATs (E3): carriedorder, carriedkeys, carriednocopy, nonbestnocarrier, bestmonotone,
+// carriedparenttip.
+
+// A pending receipt on `tip` (at position tip_pos) in origin bin `bin`, its id from the bytes `rng` draws. carried_list
+// reads h(r), the id and the tip; the body holds the tip and prev_id at bin - 1.
+pb::PendingReceipt pending_on(const KatNet& net, std::mt19937_64& rng, const pb::Hash32& tip, std::uint64_t tip_pos,
+                              std::uint64_t bin) {
+    pb::ReceiptBodyV3 r;
+    r.blob.major = 16;
+    r.blob.minor = 16;
+    r.blob.timestamp = mon_ts(bin - 1) + 1;
+    r.blob.prev_id = mon_block(bin - 1);
+    r.blob.nonce = static_cast<std::uint32_t>(rng());
+    for (std::uint8_t& x : r.blob.tree_root) x = static_cast<std::uint8_t>(rng());
+    r.blob.tx_count = 1;
+    for (std::uint8_t& x : r.extra_nonce) x = static_cast<std::uint8_t>(rng());
+    const std::size_t payee = static_cast<std::size_t>(rng() % net.refs.size());
+    r.payee = net.refs[payee];
+    r.side.pool_id = net.pool_id;
+    r.side.payee = net.ids[payee];
+    r.side.tip = tip;
+    r.side.give_author_bp = 10;
+    r.reward_total = kReward;
+    return pb::PendingReceipt{pb::receipt_id(r), r, bin, tip_pos, 0};
+}
+
+// Both lists encode (v3 wire bytes) and are byte-equal, body by body.
+bool same_bodies(const std::vector<pb::ReceiptBodyV3>& x, const std::vector<pb::ReceiptBodyV3>& y) {
+    if (x.size() != y.size()) return false;
+    std::vector<std::uint8_t> bx, by;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        bx.clear();
+        by.clear();
+        if (pb::encode_receipt_body_v3(x[i], bx) != pb::WireError::None ||
+            pb::encode_receipt_body_v3(y[i], by) != pb::WireError::None || bx != by)
+            return false;
+    }
+    return true;
+}
+
+// The first R_MAX of `eligible` by std::sort over carried_key_less at `parent`.
+std::vector<pb::ReceiptBodyV3> first_by_comparator(const std::vector<pb::PendingReceipt>& eligible,
+                                                   const pb::Hash32& parent) {
+    std::vector<const pb::PendingReceipt*> v;
+    for (const pb::PendingReceipt& p : eligible) v.push_back(&p);
+    std::sort(v.begin(), v.end(), [&](const pb::PendingReceipt* x, const pb::PendingReceipt* y) {
+        return pb::carried_key_less(pb::CarriedKey{x->h, x->id}, pb::CarriedKey{y->h, y->id}, parent);
+    });
+    std::vector<pb::ReceiptBodyV3> out;
+    for (std::size_t i = 0; i < v.size() && i < pb::kRuledLaneParams.r_max; ++i) out.push_back(v[i]->body);
+    return out;
+}
+
+// The first R_MAX of `eligible` by (h(r), id): the order with no tiebreak (the pending set's id order in a bin).
+std::vector<pb::ReceiptBodyV3> first_by_bin_id(const std::vector<pb::PendingReceipt>& eligible) {
+    std::vector<const pb::PendingReceipt*> v;
+    for (const pb::PendingReceipt& p : eligible) v.push_back(&p);
+    std::sort(v.begin(), v.end(), [](const pb::PendingReceipt* x, const pb::PendingReceipt* y) {
+        return x->h != y->h ? x->h < y->h : x->id < y->id;
+    });
+    std::vector<pb::ReceiptBodyV3> out;
+    for (std::size_t i = 0; i < v.size() && i < pb::kRuledLaneParams.r_max; ++i) out.push_back(v[i]->body);
+    return out;
+}
+
+struct OrderLeg {
+    std::string name;
+    std::vector<pb::PendingReceipt> eligible;
+    std::vector<pb::PendingReceipt> other;  // each left out by a filter
+};
+
+// One carriedorder leg on node n at (x, h_c), its parent the best tip: carried_list against carried_ref and
+// first_by_comparator (of the eligible set), byte for byte, min(n, R_MAX) bodies, carried_order_ok; with a
+// template, the job's carried list and its receipts_root (next_receipts_root(t.tip, ids of carried_ref)). "" when
+// every assertion holds.
+std::string order_leg(pb::PathbNode& n, const OrderLeg& L, std::uint64_t x, std::uint64_t h_c,
+                      const pb::PathbTemplate* t = nullptr, const pb::PathbSession* s = nullptr) {
+    pb::PathbNodeTestAccess::clear_pending(n);
+    for (const pb::PendingReceipt& p : L.eligible) pb::PathbNodeTestAccess::add_pending(n, p);
+    for (const pb::PendingReceipt& p : L.other) pb::PathbNodeTestAccess::add_pending(n, p);
+    if (n.pending().size() != L.eligible.size() + L.other.size())
+        return L.name + ": pending set " + std::to_string(n.pending().size());
+    const pb::Hash32 parent = n.tree().best().id;
+    const std::vector<pb::ReceiptBodyV3> got = pb::PathbNodeTestAccess::carried(n, x, h_c);
+    const std::vector<pb::ReceiptBodyV3> r0 = pb::PathbNodeTestAccess::carried_ref(n, x, h_c);
+    const std::vector<pb::ReceiptBodyV3> r1 = first_by_comparator(L.eligible, parent);
+    const std::size_t want = std::min<std::size_t>(L.eligible.size(), pb::kRuledLaneParams.r_max);
+    if (got.size() != want) return L.name + ": " + std::to_string(got.size()) + " bodies, want " + std::to_string(want);
+    if (!same_bodies(got, r0)) return L.name + ": not byte-equal to carried_ref";
+    if (!same_bodies(got, r1)) return L.name + ": not byte-equal to first_by_comparator";
+    std::map<pb::Hash32, std::uint64_t> bin_of;
+    for (const pb::PendingReceipt& p : L.eligible) bin_of[p.id] = p.h;
+    std::vector<pb::CarriedKey> keys;
+    for (const pb::ReceiptBodyV3& b : got) keys.push_back(pb::CarriedKey{bin_of[pb::receipt_id(b)], pb::receipt_id(b)});
+    if (!pb::carried_order_ok(keys, parent)) return L.name + ": carried_order_ok false";
+    if (t != nullptr && s != nullptr) {
+        const std::optional<pb::PathbJob> j = job_seeded(n.make_job(listed(n, *t), *s), kat_seed_of);
+        if (!j) return L.name + ": no job";
+        if (!same_bodies(j->carried, got)) return L.name + ": the job's list not byte-equal";
+        const std::optional<pb::Hash32> rr = n.tree().next_receipts_root(t->tip, ids_of(r0));
+        if (!rr || j->body.side.receipts_root != *rr) return L.name + ": the job's receipts_root";
+    }
+    return "";
+}
+
+// carriedorder: E3's carried list equals, byte for byte, carried_ref (a full std::sort over carried_key_less) and
+// first_by_comparator (the first R_MAX of the eligible set by std::sort over carried_key_less), with
+// carried_order_ok and exactly min(n, R_MAX) bodies; a job's carried list equals it, its receipts_root
+// next_receipts_root(t.tip, ids of carried_ref). Sets from the seeds 11, 22, 33: sizes 0, 1, 2, R_MAX - 1, R_MAX,
+// R_MAX + 1, 2 R_MAX - 1, 2 R_MAX, 2 R_MAX + 1 and 500 in one bin; 17 in the lowest open bin and 17 in h(c) + Fresh;
+// two bins with the R_MAX cut inside the lower bin, at its last element and one past it; spread over the open bins
+// (both ends held); with elements each filter leaves out (a sealed bin, h(r) > h(c) + Fresh, placed on the best
+// chain, a tip not held), among 40 eligible and among 3 (each would be a 4th body). On a scaffold: tips on a placed
+// side branch J_0 above its fork (Placed) mixed with on-chain tips; at J_0 + 1 the same side tips are left out
+// (Boundary).
+void carriedorder() {
+    const KatNet net;
+    const std::uint64_t r_max = pb::kRuledLaneParams.r_max, F = pb::kRuledLaneParams.open_bins,
+                        fresh = pb::kRuledLaneParams.fresh_max;
+    std::mt19937_64 rng;
+    using Tips = std::vector<std::pair<pb::Hash32, std::uint64_t>>;
+    const auto make = [&](std::size_t count, const std::function<std::uint64_t(std::size_t)>& bin, const Tips& tips) {
+        std::vector<pb::PendingReceipt> v;
+        for (std::size_t k = 0; k < count; ++k) {
+            const auto& tp = tips[static_cast<std::size_t>(rng() % tips.size())];
+            v.push_back(pending_on(net, rng, tp.first, tp.second, bin(k)));
+        }
+        return v;
+    };
+    const auto cat = [](std::vector<pb::PendingReceipt> x, const std::vector<pb::PendingReceipt>& y) {
+        x.insert(x.end(), y.begin(), y.end());
+        return x;
+    };
+    // part 1: a mined chain of 6 positions; carried_list and make_job
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true);
+    for (int i = 0; i < 6; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 40 + static_cast<std::uint32_t>(i));
+    }
+    pb::PathbNode& n = h[a];
+    const pb::PathbTemplate t = n.make_template(h.now);
+    const pb::Hash32 best = n.tree().best().id;
+    const std::uint64_t best_pos = n.tree().best().pos, best_h = n.tree().best().h;
+    const pb::LaneView bv = n.store().view_at(best);
+    const std::uint64_t H = bv.ok() ? bv.record(bv.pos()) : F;
+    const std::uint64_t lo = H + 1 - F, hi = t.h + fresh;  // the open, carriable bins: H(best) < b + F, b <= h(c) + Fresh
+    Tips chain;
+    for (std::uint64_t p = 1; p <= best_pos; ++p)
+        if (const std::optional<pb::Hash32> id = n.store().best_at(p)) chain.emplace_back(*id, p);
+    check(t.status == pb::TemplateStatus::Ok && t.tip == best && best_pos == 6 && bv.ok() && chain.size() == 6 &&
+                  lo + 4 * r_max < hi,
+          "carriedorder: a template at the best tip (position 6); the open bins " + std::to_string(lo) + " .. " +
+                  std::to_string(hi));
+    const pb::PathbSession s = h.session(2, 9100);
+    const pb::CarrierBodyV3* own_body = n.bodies().get(best);
+    check(own_body != nullptr && best_h >= lo && best_h <= hi && best_pos >= 2 &&
+                  own_body->own.side.tip == chain[best_pos - 2].first,
+          "carriedorder: the best carrier's own receipt: its bin open and carriable (lo <= h <= hi), its tip on the best "
+          "chain (the parent)");
+    std::map<std::string, std::pair<std::size_t, std::string>> groups;  // group -> (legs, first failure)
+    std::size_t tie_legs = 0, tie_decided = 0;
+    const auto run1 = [&](const std::string& group, const OrderLeg& L) {
+        auto& g = groups[group];
+        ++g.first;
+        const std::string f = order_leg(n, L, t.x, t.h, &t, &s);
+        if (g.second.empty()) g.second = f;
+    };
+    const std::uint64_t mid = lo + (hi - lo) / 2;
+    const std::vector<std::size_t> sizes{0, 1, 2, r_max - 1, r_max, r_max + 1, 2 * r_max - 1, 2 * r_max, 2 * r_max + 1, 500};
+    for (const std::uint64_t seed : {11u, 22u, 33u}) {
+        rng.seed(seed);
+        const std::string sd = " seed " + std::to_string(seed);
+        for (const std::size_t sz : sizes) {
+            OrderLeg L{"one bin, " + std::to_string(sz) + sd, make(sz, [&](std::size_t) { return mid; }, chain), {}};
+            if (sz >= 2) {
+                ++tie_legs;
+                if (!same_bodies(first_by_comparator(L.eligible, best), first_by_bin_id(L.eligible))) ++tie_decided;
+            }
+            run1("one bin", L);
+        }
+        run1("edge bins", OrderLeg{"lowest open bin" + sd, make(r_max + 1, [&](std::size_t) { return lo; }, chain), {}});
+        run1("edge bins", OrderLeg{"h(c) + Fresh" + sd, make(r_max + 1, [&](std::size_t) { return hi; }, chain), {}});
+        for (const std::size_t n1 : {r_max + 3, r_max, r_max - 1}) {
+            const std::vector<pb::PendingReceipt> low = make(n1, [&](std::size_t) { return lo + 10; }, chain);
+            const std::vector<pb::PendingReceipt> up = make(5, [&](std::size_t) { return lo + 11; }, chain);
+            run1("two bins", OrderLeg{"two bins " + std::to_string(n1) + " + 5" + sd, cat(low, up), {}});
+        }
+        run1("two bins", OrderLeg{"two bins " + std::to_string(r_max - 1) + " + 20" + sd,
+                                  cat(make(r_max - 1, [&](std::size_t) { return lo + 10; }, chain),
+                                      make(20, [&](std::size_t) { return lo + 11; }, chain)),
+                                  {}});
+        const auto spread = [&](std::size_t k) { return k == 0 ? lo : k == 1 ? hi : lo + rng() % (hi - lo + 1); };
+        for (const std::size_t sz : {std::size_t{2}, r_max + 1, 2 * r_max + 1, std::size_t{200}})
+            run1("spread", OrderLeg{"spread " + std::to_string(sz) + sd, make(sz, spread, chain), {}});
+        // the filters: a sealed bin, h(r) > h(c) + Fresh, a tip not held, the best carrier's own receipt (placed)
+        OrderLeg L{"filters" + sd, make(40, spread, chain), {}};
+        L.other = cat(make(3, [&](std::size_t) { return lo - 1; }, chain), make(3, [&](std::size_t) { return hi + 1; }, chain));
+        Tips unheld;
+        for (int k = 0; k < 3; ++k) {
+            pb::Hash32 id{};
+            for (std::uint8_t& x : id) x = static_cast<std::uint8_t>(rng());
+            unheld.emplace_back(id, best_pos);
+        }
+        L.other = cat(L.other, make(3, spread, unheld));
+        L.other.push_back(pb::PendingReceipt{best, n.bodies().get(best)->own, best_h, best_pos - 1, 0});
+        run1("filters", L);
+        // each filter against a list of 3 (< R_MAX): one element per filter (a sealed bin, h(r) > h(c) + Fresh, a tip
+        // not held, the best carrier's own receipt), each passing the other filters: a filter left out gives 4 bodies
+        OrderLeg L3{"filters, 3 eligible" + sd, make(3, spread, chain), {}};
+        L3.other = cat(make(1, [&](std::size_t) { return lo - 1; }, chain), make(1, [&](std::size_t) { return hi + 1; }, chain));
+        L3.other = cat(L3.other, make(1, [&](std::size_t) { return lo + 1; }, unheld));
+        L3.other.push_back(pb::PendingReceipt{best, n.bodies().get(best)->own, best_h, best_pos - 1, 0});
+        run1("filters, 3 eligible", L3);
+    }
+    for (const auto& [group, g] : groups)
+        check(g.second.empty(), "carriedorder: " + group + ": " + std::to_string(g.first) +
+                                        " legs byte-equal to carried_ref and first_by_comparator, job list and receipts_root equal" +
+                                        (g.second.empty() ? "" : " -- " + g.second));
+    check(tie_decided > 0, "carriedorder: in " + std::to_string(tie_decided) + " of " + std::to_string(tie_legs) +
+                                   " one-bin legs the tiebreak order differs from the id order");
+    // part 2: a scaffold (boundary's shape): the best chain at f + J_0, a side carrier ts at f + 1
+    KatNode sc(net, 1152);
+    const std::uint64_t f = 10;
+    const auto hb = [](std::uint64_t) { return kLaneB0; };
+    const std::vector<pb::Hash32> m1 = scaffold_chain(sc, sc.tree.genesis().id, f, 0x91, hb);
+    const std::vector<pb::Hash32> m2 = scaffold_chain(sc, m1.back(), 2, 0x95, hb);
+    const pb::CarrierBodyV3 tc = scaffold_body(sc, m1.back(), kLaneB0, 0x92, 777, 3);
+    const bool side = place_direct(sc, tc).outcome == pb::WriteOutcome::SideBranch;
+    const pb::Hash32 ts = pb::receipt_id(tc.own);
+    const std::uint64_t j0 = pb::admit_j0(pb::kRuledLaneParams);
+    const std::vector<pb::Hash32> m3 = scaffold_chain(sc, m2.back(), j0 - 2, 0x93, hb);
+    Tips on;  // the top 40 positions of the best chain
+    for (std::size_t k = m3.size() - 40; k < m3.size(); ++k) on.emplace_back(m3[k], f + 2 + 1 + k);
+    const Tips sidetip{{ts, f + 1}};
+    const std::uint64_t slo = kLaneB0 + 1 - F, shi = kLaneB0 + fresh;  // record kLaneB0 on every position; h(c) = kLaneB0
+    const auto sspread = [&](std::size_t k) { return k == 0 ? slo : k == 1 ? shi : slo + rng() % (shi - slo + 1); };
+    for (const int phase : {0, 1}) {
+        if (phase == 1) scaffold_chain(sc, sc.tree.best().id, 1, 0x94, hb);  // ts's fork now J_0 + 1 below the best tip
+        Harness hs(net);
+        hs.nodes.push_back(node_from(hs, sc, 1152, 0));
+        pb::PathbNode& ns = hs[0];
+        const std::uint64_t xs = ns.tree().best().pos + 1;
+        std::size_t legs = 0, placed_tip = 0;
+        std::string fail;
+        for (const std::uint64_t seed : {44u, 55u}) {
+            rng.seed(seed);
+            for (const std::size_t sz : {std::size_t{1}, r_max + 1, 2 * r_max + 1, std::size_t{200}}) {
+                const std::vector<pb::PendingReceipt> main_part = make(sz - sz / 3, sspread, on);
+                const std::vector<pb::PendingReceipt> side_part = make(sz / 3, sspread, sidetip);
+                OrderLeg L{std::string(phase == 0 ? "J_0" : "J_0 + 1") + ", " + std::to_string(sz) + " seed " +
+                                   std::to_string(seed),
+                           phase == 0 ? cat(main_part, side_part) : main_part, phase == 0 ? std::vector<pb::PendingReceipt>{} : side_part};
+                L.other = cat(L.other, make(2, [&](std::size_t) { return slo - 1; }, on));
+                L.other = cat(L.other, make(2, [&](std::size_t) { return shi + 1; }, on));
+                const std::string r = order_leg(ns, L, xs, kLaneB0);
+                ++legs;
+                if (fail.empty()) fail = r;
+                for (const pb::ReceiptBodyV3& b : pb::PathbNodeTestAccess::carried(ns, xs, kLaneB0))
+                    placed_tip += b.side.tip == ts ? 1 : 0;
+            }
+        }
+        if (phase == 0)
+            check(side && ns.tree().best().pos == f + j0 && fail.empty() && placed_tip > 0,
+                  "carriedorder: scaffold at J_0: " + std::to_string(legs) + " legs (on-chain and side tips) byte-equal to "
+                  "carried_ref and first_by_comparator; " + std::to_string(placed_tip) + " side-tip receipts carried (Placed)" + (fail.empty() ? "" : " -- " + fail));
+        else
+            check(ns.tree().best().pos == f + j0 + 1 && fail.empty() && placed_tip == 0,
+                  "carriedorder: scaffold at J_0 + 1: " + std::to_string(legs) + " legs byte-equal to carried_ref and first_by_comparator; no side-tip "
+                  "receipt carried (Boundary)" + (fail.empty() ? "" : " -- " + fail));
+    }
+}
+
+// A chain of 5 positions on node a, a template at its best tip, the open carriable bins [lo, hi] and the best chain's
+// positions 1 .. 5 as tips.
+struct ListBed {
+    const KatNet& net;
+    Harness h;
+    std::size_t a = 0;
+    pb::PathbTemplate t;
+    std::uint64_t lo = 0, hi = 0;
+    std::vector<std::pair<pb::Hash32, std::uint64_t>> chain;
+    explicit ListBed(const KatNet& n) : net(n), h(n) {
+        a = h.add(table0(net), true);
+        for (int i = 0; i < 5; ++i) {
+            h.tick_monero();
+            h.mine(a, 1, 60 + static_cast<std::uint32_t>(i));
+        }
+        t = h[a].make_template(h.now);
+        const pb::LaneView bv = h[a].store().view_at(h[a].tree().best().id);
+        const std::uint64_t H = bv.ok() ? bv.record(bv.pos()) : pb::kRuledLaneParams.open_bins;
+        lo = H + 1 - pb::kRuledLaneParams.open_bins;
+        hi = t.h + pb::kRuledLaneParams.fresh_max;
+        for (std::uint64_t p = 1; p <= h[a].tree().best().pos; ++p)
+            if (const std::optional<pb::Hash32> id = h[a].store().best_at(p)) chain.emplace_back(*id, p);
+    }
+    bool ok() const { return t.status == pb::TemplateStatus::Ok && chain.size() == 5 && lo < hi; }
+};
+
+// carriedkeys: one carried-list build keys each eligible receipt once: keyed == eligible per build. One bin, 64
+// eligible and 6 left out (3 in a sealed bin, 3 above h(c) + Fresh): builds + 1, keyed + 64, also through the tick;
+// make_job on the ticked template: builds + 0, keyed + 0; two bins (40 + 24): keyed + 64.
+void carriedkeys() {
+    const KatNet net;
+    ListBed b(net);
+    pb::PathbNode& n = b.h[b.a];
+    std::mt19937_64 rng(66);
+    const auto add = [&](std::size_t count, std::uint64_t bin) {
+        for (std::size_t k = 0; k < count; ++k) {
+            const auto& tp = b.chain[static_cast<std::size_t>(rng() % b.chain.size())];
+            pb::PathbNodeTestAccess::add_pending(n, pending_on(net, rng, tp.first, tp.second, bin));
+        }
+    };
+    const std::uint64_t mid = b.lo + (b.hi - b.lo) / 2;
+    add(64, mid);
+    add(3, b.lo - 1);
+    add(3, b.hi + 1);
+    const pb::PathbNode::CarriedStats s0 = n.carried_stats();
+    const std::vector<pb::ReceiptBodyV3> c1 = pb::PathbNodeTestAccess::carried(n, b.t.x, b.t.h);
+    const pb::PathbNode::CarriedStats s1 = n.carried_stats();
+    check(b.ok() && n.pending().size() == 70 && c1.size() == pb::kRuledLaneParams.r_max && s1.builds - s0.builds == 1 &&
+                  s1.keyed - s0.keyed == 64,
+          "carriedkeys: one bin, 64 eligible, 6 left out: one build keys " + std::to_string(s1.keyed - s0.keyed) + " (64)");
+    const pb::PathbTemplate tl = listed(n, b.t);
+    const pb::PathbNode::CarriedStats s2 = n.carried_stats();
+    check(tl.carried && tl.carried->bodies.size() == pb::kRuledLaneParams.r_max && s2.builds - s1.builds == 1 &&
+                  s2.keyed - s1.keyed == 64,
+          "carriedkeys: the tick builds once and keys " + std::to_string(s2.keyed - s1.keyed) + " (64)");
+    const std::optional<pb::PathbJob> j = b.h.seeded(b.a, n.make_job(tl, b.h.session(2, 77)));
+    const pb::PathbNode::CarriedStats s2j = n.carried_stats();
+    check(j && j->carried.size() == pb::kRuledLaneParams.r_max && s2j.builds == s2.builds && s2j.keyed == s2.keyed,
+          "carriedkeys: make_job on the ticked template builds " + std::to_string(s2j.builds - s2.builds) + " (0) and keys " +
+                  std::to_string(s2j.keyed - s2.keyed) + " (0)");
+    pb::PathbNodeTestAccess::clear_pending(n);
+    add(40, b.lo + 3);
+    add(24, b.lo + 4);
+    const pb::PathbNode::CarriedStats s3 = n.carried_stats();
+    const std::vector<pb::ReceiptBodyV3> c2 = pb::PathbNodeTestAccess::carried(n, b.t.x, b.t.h);
+    const pb::PathbNode::CarriedStats s4 = n.carried_stats();
+    check(c2.size() == pb::kRuledLaneParams.r_max && s4.builds - s3.builds == 1 && s4.keyed - s3.keyed == 64,
+          "carriedkeys: two bins (40 + 24): one build keys " + std::to_string(s4.keyed - s3.keyed) + " (64)");
+}
+
+// carriednocopy: the walks of the carried-list build and omissions_of copy no walked id out (walked_copied + 0). 24
+// pending receipts on the tips at positions 1 .. 4 (4 distinct tips, none the best tip): a build, the tick and a
+// make_job on its template (no build), and the omission count of a carrier with room on the best tip (all 24 counted:
+// the walk ran for each).
+void carriednocopy() {
+    const KatNet net;
+    ListBed b(net);
+    pb::PathbNode& n = b.h[b.a];
+    std::mt19937_64 rng(77);
+    std::set<pb::Hash32> tips;
+    for (std::size_t k = 0; k < 24; ++k) {
+        const auto& tp = b.chain[k % 4];
+        tips.insert(tp.first);
+        pb::PathbNodeTestAccess::add_pending(n, pending_on(net, rng, tp.first, tp.second, b.lo + rng() % (b.hi - b.lo + 1)));
+    }
+    const pb::PathbNode::CarriedStats s0 = n.carried_stats();
+    const std::vector<pb::ReceiptBodyV3> c1 = pb::PathbNodeTestAccess::carried(n, b.t.x, b.t.h);
+    const pb::PathbNode::CarriedStats s1 = n.carried_stats();
+    check(b.ok() && tips.size() == 4 && n.pending().size() == 24 && c1.size() == pb::kRuledLaneParams.r_max &&
+                  s1.builds - s0.builds == 1 && s1.walked_copied == s0.walked_copied,
+          "carriednocopy: a carried-list build over 24 receipts on 4 tips copies " +
+                  std::to_string(s1.walked_copied - s0.walked_copied) + " walked ids (0)");
+    const pb::PathbTemplate tl = listed(n, b.t);
+    const pb::PathbNode::CarriedStats s1t = n.carried_stats();
+    const std::optional<pb::PathbJob> j = b.h.seeded(b.a, n.make_job(tl, b.h.session(2, 78)));
+    const pb::PathbNode::CarriedStats s2 = n.carried_stats();
+    check(j && s1t.builds - s1.builds == 1 && s2.builds == s1t.builds && s2.walked_copied == s1.walked_copied,
+          "carriednocopy: the tick builds once, make_job builds " + std::to_string(s2.builds - s1t.builds) +
+                  " (0); together they copy " + std::to_string(s2.walked_copied - s1.walked_copied) + " walked ids (0)");
+    // a carrier with room on the best tip
+    const pb::Hash32 best = n.tree().best().id;
+    pb::CarrierBodyV3 c;
+    c.own = pending_on(net, rng, best, n.tree().best().pos, b.t.h).body;
+    pb::AdmitResult ar;
+    ar.verdict = pb::AdmitVerdict::AdmitCarrier;
+    ar.id = pb::receipt_id(c.own);
+    ar.carrier = c;
+    ar.store_placements.push_back(pb::admit_detail::placement_of(c.own, ar.id, b.t.h, n.tree().best().pos + 1));
+    const std::uint64_t om = pb::PathbNodeTestAccess::omissions(n, ar);
+    const pb::PathbNode::CarriedStats s3 = n.carried_stats();
+    check(om == 24 && s3.walked_copied == s2.walked_copied,
+          "carriednocopy: omissions_of counts " + std::to_string(om) + " (24) and copies " +
+                  std::to_string(s3.walked_copied - s2.walked_copied) + " walked ids (0)");
+}
+
+// nonbestnocarrier: a job whose tip is not the best tip never mints a carrier. 17 jobs on one tip; a carrier
+// moves the best tip to its child; each of the 17 shares: Pending, its id not in the tree, own_carriers unchanged, the
+// best tip unchanged.
+void nonbestnocarrier() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true);
+    for (int i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+    }
+    const pb::Hash32 x = h[a].tree().best().id;
+    std::vector<pb::PathbJob> jobs;
+    for (std::uint32_t k = 0; k < 17; ++k)
+        if (const std::optional<pb::PathbJob> j = h.job(a, k + 2, 500 + k)) jobs.push_back(*j);
+    h.mine(a, 1, 30);
+    const pb::Hash32 y = h[a].tree().best().id;
+    const pb::CarrierNode* yn = h[a].tree().find(y);
+    const bool moved = jobs.size() == 17 && y != x && yn != nullptr && yn->parent == x;
+    const std::uint64_t own0 = h[a].own_carriers();
+    std::size_t pending = 0, not_placed = 0, own_same = 0, best_same = 0;
+    for (std::uint32_t k = 0; k < jobs.size(); ++k) {
+        const pb::NodeEventResult r = h[a].on_own_share(jobs[k], 500 + k, pb::Hash32{});
+        pending += r.action == pb::NodeAction::Pending ? 1 : 0;
+        not_placed += h[a].tree().find(share_id(jobs[k], 500 + k)) == nullptr ? 1 : 0;
+        own_same += h[a].own_carriers() == own0 ? 1 : 0;
+        best_same += h[a].tree().best().id == y ? 1 : 0;
+    }
+    check(moved && pending == 17 && not_placed == 17 && own_same == 17 && best_same == 17,
+          "nonbestnocarrier: 17 shares of jobs on the parent of the best tip: Pending " + std::to_string(pending) +
+                  ", not in the tree " + std::to_string(not_placed) + ", own_carriers unchanged " + std::to_string(own_same) +
+                  ", best unchanged " + std::to_string(best_same) + " (17 each)");
+}
+
+// bestmonotone: around every call on node B the best tip stays or moves to one fork_choice_prefers, and the
+// tree's best tip equals the store's. B is driven through extensions (A's, then its own), a lighter side branch (kept),
+// a heavier side branch (a switch) and a carrier whose switch_best the store refuses after the marks (undone).
+void bestmonotone() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true), c = h.add(table0(net), true);
+    std::size_t calls = 0;
+    std::string fail;
+    const auto around = [&](const std::string& what, const std::function<void()>& fn) {
+        const pb::ChainTip before{h[b].tree().best().cum_work, h[b].tree().best().id};
+        fn();
+        const pb::ChainTip after{h[b].tree().best().cum_work, h[b].tree().best().id};
+        ++calls;
+        const bool mono = after.id == before.id || pb::fork_choice_prefers(after, before);
+        if (fail.empty() && (!mono || h[b].tree().best().id != h[b].store().best_tip())) fail = what;
+    };
+    const auto frame = [&](std::size_t i, const pb::Hash32& id) {
+        return *pb::encode_fc_carrier(0, *h[i].bodies().get(id), pb::kRuledLaneParams.r_max);
+    };
+    const auto deliver = [&](std::size_t from, const pb::Hash32& id, const std::string& what) {
+        const std::vector<std::uint8_t> f = frame(from, id);
+        pb::NodeEventResult r;
+        around(what, [&] { r = h[b].on_carrier(from, f); });
+        return r;
+    };
+    const auto best_of = [&](std::size_t i) { return h[i].tree().best().id; };
+    // extensions: A mines 3 (C takes them by the relay, B by the calls)
+    h.cut = {{a, b}, {c, b}};
+    for (int i = 0; i < 3; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 500 + static_cast<std::uint32_t>(i));
+        deliver(a, best_of(a), "A's extension " + std::to_string(i + 1));
+    }
+    // B's own extension (relayed to A and C)
+    around("B mines", [&] {
+        h.tick_monero();
+        h.mine(b, 2, 520);
+    });
+    bool ok = best_of(a) == best_of(b) && best_of(c) == best_of(b) && h[b].tree().best().pos == 4;
+    h.mine(a, 1, 530);
+    deliver(a, best_of(a), "A's extension 5");
+    ok = ok && best_of(b) == best_of(a) && best_of(c) == best_of(a);
+    // C apart: C mines s6; A mines t6, t7
+    h.cut = {{a, b}, {c, b}, {a, c}, {c, a}, {b, c}};
+    h.mine(c, 3, 540);
+    const pb::Hash32 s6 = best_of(c);
+    h.mine(a, 1, 541);
+    deliver(a, best_of(a), "A's extension 6");
+    h.mine(a, 1, 542);
+    const pb::Hash32 t7 = best_of(a);
+    deliver(a, t7, "A's extension 7");
+    // a lighter side branch: s6 below B's best at 7
+    deliver(c, s6, "a lighter side branch");
+    ok = ok && best_of(b) == t7 && h[b].tree().find(s6) != nullptr;
+    // a heavier side branch: s7, s8 on s6
+    h.mine(c, 3, 543);
+    const pb::Hash32 s7 = best_of(c);
+    h.mine(c, 3, 544);
+    const pb::Hash32 s8 = best_of(c);
+    deliver(c, s7, "the side branch at 7");
+    deliver(c, s8, "a heavier side branch");
+    ok = ok && best_of(b) == s8;
+    // A takes s6 .. s8 and mines x9 on s8; B's store refuses switch_best after the marks
+    for (const pb::Hash32& id : {s6, s7, s8}) (void)h[a].on_carrier(c, frame(c, id));
+    h.mine(a, 1, 550);
+    const pb::Hash32 x9 = best_of(a);
+    h[b].faults().fail_switch = true;
+    const pb::NodeEventResult rx = deliver(a, x9, "a refused switch_best");
+    ok = ok && h[a].tree().find(x9) != nullptr && h[a].tree().find(x9)->parent == s8 &&
+         rx.action == pb::NodeAction::NodeInternal && best_of(b) == s8 && h[b].tree().find(x9) == nullptr;
+    check(ok, "bestmonotone: B takes A's extensions and its own, keeps a lighter side branch, switches to a heavier one, "
+              "and undoes a refused switch_best (best at x9's parent, x9 dropped)");
+    check(fail.empty() && calls == 11,
+          "bestmonotone: around each of " + std::to_string(calls) + " calls on B (11) the best tip stays or is preferred by "
+          "fork choice, and the tree's best tip == the store's" + (fail.empty() ? "" : " -- first failure: " + fail));
+}
+
+// carriedparenttip: a carrier that carries a receipt whose tip is the carrier's parent is admitted. C's
+// share of a job on t is a receipt at A (pending, tip t = A's best); A's carrier on t carries it; B admits that
+// carrier (Placed, its best) and places the receipt.
+void carriedparenttip() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true), c = h.add(table0(net), true);
+    for (int i = 0; i < 3; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 300 + static_cast<std::uint32_t>(i));
+    }
+    const pb::Hash32 t = h[a].tree().best().id;
+    const std::optional<pb::PathbJob> jc = h.job(c, 2, 450);
+    pb::ReceiptBodyV3 r = jc ? jc->body : pb::ReceiptBodyV3{};
+    r.blob.nonce = 451;
+    const std::optional<std::vector<std::uint8_t>> rf =
+            pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{r}, pb::kRuledLaneParams);
+    const bool enc = jc && rf.has_value();
+    const std::vector<pb::NodeEventResult> ra = enc ? h[a].on_receipts(c, *rf) : std::vector<pb::NodeEventResult>{};
+    h.pump();
+    const pb::Hash32 rid = pb::receipt_id(r);
+    h.cut = {{a, b}, {c, b}};
+    (void)h.mine(a, 1, 460);
+    const pb::Hash32 cc = h[a].tree().best().id;
+    const pb::CarrierBodyV3* cb = h[a].bodies().get(cc);
+    bool carries = false;
+    for (const pb::ReceiptBodyV3& x : cb ? cb->carried : std::vector<pb::ReceiptBodyV3>{}) carries = carries || pb::receipt_id(x) == rid;
+    const bool shape = enc && ra.size() == 1 && ra[0].action == pb::NodeAction::Pending && r.side.tip == t && cb != nullptr &&
+                       cb->own.side.tip == t && carries;
+    h.cut.clear();
+    h.q.clear();
+    const pb::NodeEventResult rr = h[b].on_carrier(a, *pb::encode_fc_carrier(0, *cb, pb::kRuledLaneParams.r_max));
+    const pb::LaneView v = h[b].store().view_at(h[b].tree().best().id);
+    const bool b_best = h[b].tree().best().id == cc, placed = v.ok() && v.placed_open(rid);
+    check(shape, "carriedparenttip: A's carrier on t carries a receipt whose tip is t (its parent)");
+    check(shape && rr.admit.verdict == pb::AdmitVerdict::AdmitCarrier && rr.action == pb::NodeAction::Placed && b_best &&
+                  placed,
+          "carriedparenttip: B admits that carrier (Placed, its best tip) and places the receipt -- verdict " +
+                  std::to_string(static_cast<int>(rr.admit.verdict)) + ", action " +
+                  std::to_string(static_cast<int>(rr.action)) + ", best " + (b_best ? "c" : "not c") + ", placed " +
+                  (placed ? "yes" : "no"));
+}
+
 // omitrules: the omission count of a peer's carrier (E3's carriable list at its parent). B makes 17 receipts A also
 // holds: A's carrier carries the first 16 (full): no omission for the 17th. B holds a receipt A never gets: A's next
 // carrier, with room, leaves it out: 1. B holds A's next carrier's own receipt pending before the carrier: not counted
@@ -7256,10 +9163,10 @@ void omitrules() {
         h.mine(a, 1, 300 + static_cast<std::uint32_t>(i));
     }
     const std::uint64_t r_max = pb::kRuledLaneParams.r_max;
-    const pb::PathbTemplate t = h[b].make_template(h.now);
+    const pb::PathbTemplate t = listed(h[b], h[b].make_template(h.now));
     std::vector<pb::PathbJob> js;
     for (std::uint32_t i = 0; t.status == pb::TemplateStatus::Ok && i < r_max + 1; ++i)
-        if (const std::optional<pb::PathbJob> j = h[b].make_job(t, h.session(2 + (i % 3), 500 + i))) js.push_back(*j);
+        if (const std::optional<pb::PathbJob> j = h.seeded(b, h[b].make_job(t, h.session(2 + (i % 3), 500 + i)))) js.push_back(*j);
     h.mine(a, 1, 310);
     std::size_t pend = 0;
     for (std::uint32_t i = 0; i < js.size(); ++i)
@@ -7640,6 +9547,7 @@ void revjunkbig() {
     const KatNet net;
     Harness h(net);
     FakeWire w;
+    w.compressed_clock = true;  // 19,932 junk frames in 1.2 s to reach the park's cap (18,932 units in one simulated second)
     KatRelay a = kat_relay(h, w, table0(net), true);
     KatRelay b = kat_relay(h, w, table0(net), false);
     w.connect(0, 1);
@@ -8289,11 +10197,12 @@ void ctxgate() {
 }
 
 // ---------------------------------------------------------------------------
-// catchjoin: a store not caught up (its record K_NCU) whose catch-up DEFERs on a P_r no node serves, before any PoW:
-// the record stays (no reply that DEFERs ends the catch-up), templates continue with the unverified claim noted; once
+// catchjoin: a store not caught up (no mark in it) whose catch-up DEFERs on a P_r no node serves, before any PoW:
+// not caught up (no reply that DEFERs ends the catch-up), no template at the first position (the gate open by the
+// claim, no unverified claim noted); once
 // the step stays deferred kCtxTtlMs the peer's tip is offered to the joiner; the attempt ends NotServed on that P_r and
 // the pair waits on it (no attempt per tick); a new Path B peer releases it once; the P_r resolving releases it and
-// the node reaches the tip, caught up, its record gone.
+// the node reaches the tip, caught up, its mark written.
 std::function<void(pb::PathbNodeIo&)> hide_blocks(std::set<pb::Hash32>& hidden, const pb::FollowerBranchView& view) {
     return [&hidden, &view](pb::PathbNodeIo& io) {
         const auto inner = io.resolve_pr;
@@ -8385,18 +10294,18 @@ void catchjoin() {
     KatRelay j = kat_relay(h, w, table0(net), false, false, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; }, nullptr,
                            hide_blocks(hidden, hview), true);
     MemoryKv& kvj = *h.kvs.back();
-    const std::string ncu = pb::store_keys::ncu(0);
-    const bool rec0 = kvj.data.count(ncu) != 0;
+    const std::string mark = pb::store_keys::caught(0);
+    const bool rec0 = kvj.data.count(mark) == 0;
     pb::PathbRelayNode& rj = *j.relay;
     w.connect(0, 1);
     w.run();
     const pb::TemplateStatus t1 = h[j.node].make_template(h.now).status;
-    check(rec0 && kvj.data.count(ncu) != 0 && !h[j.node].caught_up() && h[j.node].tree().best().pos == 0
-                  && rj.stats().headers_ctx_deferred.load() >= 1 && t1 != pb::TemplateStatus::CatchingUp
-                  && t1 != pb::TemplateStatus::NoPathbPeer && h[j.node].unverified_claims()
+    check(rec0 && kvj.data.count(mark) == 0 && !h[j.node].caught_up() && h[j.node].tree().best().pos == 0
+                  && rj.stats().headers_ctx_deferred.load() >= 1 && t1 == pb::TemplateStatus::WaitingForChain
+                  && !h[j.node].gate_held() && !h[j.node].unverified_claims()
                   && h[j.node].joiner().queue().size() == 0,
-          "catchjoin: the catch-up DEFERs on a P_r no node serves, before any PoW: not caught up, the record stays, no "
-          "template gate (the unverified claim noted), no join yet");
+          "catchjoin: the catch-up DEFERs on a P_r no node serves, before any PoW: not caught up, no mark, no "
+          "template at the first position (the gate open, no unverified claim noted), no join yet");
     std::uint64_t offers_before = 0;
     for (int k = 0; k < 125; ++k) {  // 625 s
         h.now += 5;
@@ -8452,10 +10361,10 @@ void catchjoin() {
                 h[j.node].caught_up() ? 1 : 0, (unsigned long long)rj.stats().join_releases.load(),
                 (unsigned long long)rj.stats().join_attempts.load());
     bool rec_gone = true;
-    for (const auto& kv : h.kvs) rec_gone = rec_gone && (kv.get() != &kvj || kvj.data.count(ncu) == 0);
+    for (const auto& kv : h.kvs) rec_gone = rec_gone && (kv.get() != &kvj || kvj.data.count(mark) != 0);
     check(h[j.node].tree().best().id == h[a.node].tree().best().id && h[j.node].caught_up() && rec_gone
                   && rj.stats().join_releases.load() >= 1 && rj.stats().strikes.load() == 0 && rj.stats().bans.load() == 0,
-          "catchjoin: the P_r resolves: the pair released, J reaches A's tip, caught up, its record gone; no token");
+          "catchjoin: the P_r resolves: the pair released, J reaches A's tip, caught up, its mark written; no token");
     (void)c;
 }
 
@@ -8465,7 +10374,7 @@ void catchjoin() {
 //             ends it; a later connection never opens it again;
 //   verified  headers J verified win while their bodies are in flight: CatchingUp; no progress within P-53 lapses it,
 //             and that tip does not hold the gate again;
-//   caught    a node caught up (its record gone) whose peer reconnects every 11 s with heavier verified headers and
+//   caught    a node caught up (its mark written) whose peer reconnects every 11 s with heavier verified headers and
 //             bodies in flight: templates continue.
 pb::TemplateStatus tstatus(Harness& h, std::size_t i) { return h[i].make_template(h.now).status; }
 void catchgate() {
@@ -8485,25 +10394,29 @@ void catchgate() {
         w.edit = drop(pb::kOpFcHeaders);
         w.connect(0, 1);
         w.run();
-        const pb::TemplateStatus s1 = tstatus(h, j.node);
+        // J stays at the first position: no template there; the gate's own state
+        const auto waits = [&] { return tstatus(h, j.node) == pb::TemplateStatus::WaitingForChain; };
+        bool none = waits();
+        const bool s1 = h[j.node].gate_held();
         const std::uint64_t p53 = h[j.node].config().abandon_timeout_s;
         for (std::uint64_t k = 0; k <= p53 + 1; ++k) {
             h.now += 1;
             j.relay->tick();
             w.run();
         }
-        const pb::TemplateStatus s2 = tstatus(h, j.node);
+        none = none && waits();
+        const bool s2 = h[j.node].gate_held();
         w.links[1]->disconnect(w.id(1, 0));
         w.run();
         w.reconnect(0, 1);
         w.run();
-        const pb::TemplateStatus s3 = tstatus(h, j.node);
+        none = none && waits();
+        const bool s3 = h[j.node].gate_held();
         w.edit = nullptr;
-        check(ok && s1 == pb::TemplateStatus::CatchingUp && s2 != pb::TemplateStatus::CatchingUp
-                      && s3 != pb::TemplateStatus::CatchingUp && !h[j.node].caught_up(),
-              "catchgate: the first round in flight holds templates (CatchingUp); no reply within P-53 ends it; a later "
-              "connection does not open it again (" + std::to_string(static_cast<int>(s1)) + "/" +
-                      std::to_string(static_cast<int>(s2)) + "/" + std::to_string(static_cast<int>(s3)) + ")");
+        check(ok && s1 && !s2 && !s3 && none && !h[j.node].caught_up(),
+              "catchgate: the first round in flight holds the gate; no reply within P-53 ends it; a later connection does "
+              "not open it again; no template at the first position all the while (" + std::to_string(s1 ? 1 : 0) + "/" +
+                      std::to_string(s2 ? 1 : 0) + "/" + std::to_string(s3 ? 1 : 0) + ")");
     }
     {  // verified
         Harness h(net);
@@ -8515,7 +10428,7 @@ void catchgate() {
         w.edit = drop(pb::kOpFcCarrier);
         w.connect(0, 1);
         w.run();
-        const pb::TemplateStatus s1 = tstatus(h, j.node);
+        const bool s1 = h[j.node].gate_held();
         const bool round_over = !h[j.node].first_round_open();
         const std::uint64_t p53 = h[j.node].config().abandon_timeout_s;
         bool held = true;
@@ -8523,13 +10436,13 @@ void catchgate() {
             h.now += 1;
             j.relay->tick();
             w.run();
-            if (k + 2 < p53) held = held && tstatus(h, j.node) == pb::TemplateStatus::CatchingUp;
+            if (k + 2 < p53) held = held && h[j.node].gate_held();
         }
-        const pb::TemplateStatus s2 = tstatus(h, j.node);
+        const bool s2 = h[j.node].gate_held();
         w.edit = nullptr;
-        check(ok && round_over && s1 == pb::TemplateStatus::CatchingUp && held && s2 != pb::TemplateStatus::CatchingUp,
-              "catchgate: verified heavier headers whose bodies are in flight hold templates; no progress within P-53 "
-              "lapses it and the same tip does not hold them again (" + std::to_string(static_cast<int>(s2)) + ")");
+        check(ok && round_over && s1 && held && !s2 && tstatus(h, j.node) == pb::TemplateStatus::WaitingForChain,
+              "catchgate: verified heavier headers whose bodies are in flight hold the gate; no progress within P-53 "
+              "lapses it and the same tip does not hold it again (" + std::to_string(s2 ? 1 : 0) + ")");
     }
     {  // caught
         Harness h(net);
@@ -8546,7 +10459,7 @@ void catchgate() {
             j.relay->tick();
             w.run();
         }
-        const bool caught = h[j.node].caught_up() && kvj.data.count(pb::store_keys::ncu(0)) == 0
+        const bool caught = h[j.node].caught_up() && kvj.data.count(pb::store_keys::caught(0)) != 0
                             && h[j.node].tree().best().id == h[a.node].tree().best().id;
         bool cont = true;
         for (int r = 0; r < 3; ++r) {
@@ -8560,15 +10473,16 @@ void catchgate() {
             cont = cont && tstatus(h, j.node) != pb::TemplateStatus::CatchingUp;
             w.edit = nullptr;
         }
-        check(ok && caught && cont, "catchgate: a node caught up (its record gone) keeps its templates while its peer "
+        check(ok && caught && cont, "catchgate: a node caught up (its mark written) keeps its templates while its peer "
                                     "reconnects every 11 s with heavier headers and bodies in flight");
     }
 }
 
 // ---------------------------------------------------------------------------
-// catchrestart: a store not caught up keeps its record across a restart: J placed three carriers by a partial walk,
-// restarted with no peer: NoPathbPeer; a peer whose claim wins opens the first round (CatchingUp) and P-53 with nothing
-// in flight ends it; caught up, the record leaves and a restart builds templates; a launch node writes no record.
+// catchrestart: a store not caught up stays so across a restart: J placed three carriers by a partial walk, restarted
+// with no peer: NoPathbPeer; a peer whose claim wins opens the first round (CatchingUp) and P-53 with nothing in flight
+// ends it; caught up, the mark is written and a restart builds templates; a launch node at the first position has no
+// mark, after a restart there neither, and builds.
 void catchrestart() {
     const KatNet net;
     Harness h(net);
@@ -8579,13 +10493,13 @@ void catchrestart() {
     }
     const std::size_t jn = h.add(table0(net), false, 1152, true);
     MemoryKv& kvj = *h.kvs.back();
-    const std::string ncu = pb::store_keys::ncu(0);
+    const std::string mark = pb::store_keys::caught(0);
     for (std::uint64_t x = 1; x <= 3; ++x) {
         const std::optional<pb::Hash32> id = h[a].store().best_at(x);
         if (id) (void)h[jn].on_carrier(a, *pb::encode_fc_carrier(0, *h[a].bodies().get(*id), 16));
         h.pump();
     }
-    const bool walked = h[jn].tree().best().pos == 3 && !h[jn].caught_up() && kvj.data.count(ncu) != 0;
+    const bool walked = h[jn].tree().best().pos == 3 && !h[jn].caught_up() && kvj.data.count(mark) == 0;
     const std::size_t j2 = load_node(h, kvj, h.config(table0(net)));
     MemoryKv& kv2 = *h.kvs.back();
     const pb::TemplateStatus s0 = tstatus(h, j2);
@@ -8607,10 +10521,11 @@ void catchrestart() {
     const std::size_t al = h.add(table0(net), true, 1152, true);
     MemoryKv& kva = *h.kvs.back();
     const std::size_t a2 = load_node(h, kva, h.config(table0(net), true));
-    check(kv2.data.count(ncu) == 0 && h[j3].caught_up() && tstatus(h, j3) != pb::TemplateStatus::NoPathbPeer
-                  && kva.data.count(ncu) == 0 && h[al].caught_up() && h[a2].caught_up()
+    check(kv2.data.count(mark) != 0 && h[j3].caught_up() && tstatus(h, j3) != pb::TemplateStatus::NoPathbPeer
+                  && kva.data.count(mark) == 0 && !h[al].caught_up() && !h[a2].caught_up()
                   && tstatus(h, a2) == pb::TemplateStatus::Ok,
-          "catchrestart: caught up, the record leaves and a restart builds templates; a launch node writes none");
+          "catchrestart: caught up, the mark is written and a restart builds templates; a launch node at the first "
+          "position has none and builds");
 }
 
 // ---------------------------------------------------------------------------
@@ -8678,6 +10593,7 @@ PwalkRun pwalk_run(std::uint64_t n, std::uint64_t k, std::uint64_t per_s, std::u
     Harness h(net);
     h.headers_frame = 700000;  // P-14: one FC_HEADERS frame holds a full page of P-01 headers
     FakeWire w;
+    w.compressed_clock = true;  // catch_chain: A's 3,000 carriers to B and C at a held clock (3,000 frames on one link in one simulated second)
     KatRelay a = kat_relay(h, w, table0(net), true);
     KatRelay b = kat_relay(h, w, table0(net), true);
     KatRelay c = kat_relay(h, w, table0(net), true);
@@ -9634,9 +11550,10 @@ void pwalkskipfull() {
 }
 
 // pwalkasked: J (deferred store cap 1,000) follows S at T. S holds 600 carriers t_k on T, none of them flooded to J;
-// J holds 600 parked chains, each a frame on t_k (parked through the node's park, no sender connected). The relay's
-// tick asks each t_k of S, its only peer: S's asked-carrier record stays within kAskedMax (256) at every pass (the rest
-// waits for room), every reply is solicited, each t_k asked once, and J holds all 600.
+// J holds 600 parked chains, each a frame on t_k (parked through the node's park, no sender connected). S's asked
+// record (its capacity 2 x J's deferred cap, 2,000) already holds 1,744 ids asked before, so 256 are left. The
+// relay's tick asks each t_k of S, its only peer: the first pass asks the 256 left, the record stays within its
+// capacity at every pass (the rest waits for room), every reply is solicited, each t_k asked once, and J holds all 600.
 void pwalkasked() {
     const KatNet net;
     Harness h(net);
@@ -9698,7 +11615,15 @@ void pwalkasked() {
     pb::PathbRelayNode& rj = *j.relay;
     const std::uint64_t ps = w.id(j.node, s.node);
     const std::uint64_t sol0 = rj.stats().solicited_jobs.load(), p15 = rj.stats().p15_drops.load();
-    std::size_t held = 0, peak = 0, worst_pass = 0;
+    const std::size_t cap = rj.asked_max(), left = 256;
+    {
+        std::vector<pb::Hash32> before;  // ids asked of S before, recorded at J's time
+        for (std::size_t i = 0; i + left < cap; ++i) before.push_back(block_id(0x7d, 8800000 + i));
+        rj.with_node([&](pb::PathbNode& x) { (void)x.tick(h.now); });  // J's clock at the harness's time
+        rj.test_asked_add(ps, before);
+    }
+    const std::size_t room0 = rj.test_ask_room(ps);
+    std::size_t held = 0, peak = 0, worst_pass = 0, first_pass = 0;
     int secs = 0;
     for (; secs < 60 && held < n; ++secs) {
         h.now += 1;
@@ -9707,19 +11632,23 @@ void pwalkasked() {
         peak = std::max(peak, rj.asked_carriers_of(ps));
         w.run();
         worst_pass = std::max<std::size_t>(worst_pass, to_s - before);
+        if (secs == 0) first_pass = to_s - before;
         held = 0;
         for (const SiblingFrame& f : t) held += h[j.node].tree().find(f.id) != nullptr ? 1 : 0;
     }
     w.edit = nullptr;
     const std::uint64_t solicited = rj.stats().solicited_jobs.load() - sol0;
-    std::printf("  pwalkasked: parked %zu; J holds %zu of %zu after %d s; asks of S %llu (at most %zu in one pass); S's "
-                "asked-carrier record at most %zu; solicited replies %llu; P-15 drops %llu; re-asks %llu\n",
-                parked, held, n, secs, (unsigned long long)to_s, worst_pass, peak, (unsigned long long)solicited,
+    std::printf("  pwalkasked: parked %zu; capacity %zu, room %zu at the start; J holds %zu of %zu after %d s; asks of S %llu "
+                "(%zu in the first pass, at most %zu in one); S's asked-carrier record at most %zu; solicited replies %llu; "
+                "P-15 drops %llu; re-asks %llu\n",
+                parked, cap, room0, held, n, secs, (unsigned long long)to_s, first_pass, worst_pass, peak,
+                (unsigned long long)solicited,
                 (unsigned long long)(rj.stats().p15_drops.load() - p15), (unsigned long long)h[j.node].parent_reasks());
     check(parked == n && held == n, "pwalkasked: 600 parked chains towards S, J holds all 600 t_k");
-    check(peak <= 256 && worst_pass <= 256 && to_s == n,
-          "pwalkasked: S's asked-carrier record within kAskedMax at every pass, each t_k asked once (record at most " +
-                  std::to_string(peak) + ", " + std::to_string(worst_pass) + " in one pass)");
+    check(cap == 2 * h[j.node].deferred_cap() && room0 == left && first_pass == left && peak <= cap && to_s == n,
+          "pwalkasked: S's asked record within its capacity (2 x J's deferred cap, " + std::to_string(cap) +
+                  ") at every pass: the first pass asks the " + std::to_string(left) + " left, each t_k asked once "
+                  "(record at most " + std::to_string(peak) + ", " + std::to_string(first_pass) + " in the first pass)");
     check(solicited >= n && rj.stats().p15_drops.load() == p15, "pwalkasked: every reply solicited, no P-15 drop");
 }
 
@@ -10068,10 +11997,12 @@ void revnotcarrier() {
 }
 
 
-// A relay node in manual mode on the harness's clock over a node loaded from a copy of `from` (the copy in h.kvs).
+// A relay node in manual mode on the harness's clock over a node loaded from a copy of `from` (the copy in h.kvs), at
+// the configured journal depth or at `load_depth`.
 KatRelay kat_relay_loaded(Harness& h, FakeWire& w, const MemoryKv& from, const pb::PathbNodeConfig& cfg,
                           const std::function<void(pb::PathbRelayOptions&)>& tweak = nullptr,
-                          const std::function<void(pb::PathbNodeIo&)>& io_tweak = nullptr) {
+                          const std::function<void(pb::PathbNodeIo&)>& io_tweak = nullptr,
+                          std::optional<std::uint64_t> load_depth = std::nullopt) {
     KatRelay k;
     k.links = std::make_unique<FakeLinks>();
     k.links->wire = &w;
@@ -10080,6 +12011,7 @@ KatRelay kat_relay_loaded(Harness& h, FakeWire& w, const MemoryKv& from, const p
     pb::PathbRelayOptions o;
     o.threads = false;
     o.keepalive_ms = 0;
+    if (w.compressed_clock) o.frame_start = o.frame_burst = kFvMeterOff;
     if (tweak) tweak(o);
     pb::RelayClock clock;
     clock.mono_ms = [&h] { return h.now * 1000; };
@@ -10092,11 +12024,12 @@ KatRelay kat_relay_loaded(Harness& h, FakeWire& w, const MemoryKv& from, const p
     MemoryKv& kv = *h.kvs.back();
     pb::LoadInputs in;
     in.T = cfg.T;
-    in.journal_depth = cfg.journal_depth;
+    in.journal_depth = load_depth.value_or(cfg.journal_depth);
     pb::LoadResult lr = pb::pathb_load(kv, h.net.pool_id, h.net.rules_g, in);
     if (!lr.state) throw std::runtime_error("kat_relay_loaded: the store does not load");
     pb::PathbNodeIo io = k.relay->bind_io(h.io(k.node));
     if (io_tweak) io_tweak(io);
+    h.keep_seed_of(k.node, io.seed_of);  // the seed_of the node is built with (its KATs' jobs take its answer)
     h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, std::move(io), std::move(*lr.state), &kv));
     k.relay->attach(*h.nodes.back());
     k.relay->set_drive([&w] { return w.step(); });
@@ -10111,6 +12044,60 @@ std::function<void(FakeWire::Msg&)> drop_headers(std::size_t from, std::size_t t
     return [from, to](FakeWire::Msg& m) {
         if (m.from == from && m.to == to && !m.f.empty() && m.f[0] == pb::kOpFcHeaders) m.f.clear();
     };
+}
+
+// ebraisewire (the store of ebraise at L = 8,400): the node started with more than its store carries answers a
+// FC_GETHEADERS for the depth asked with J_fit headers, and its own catch-up toward a peer one position ahead asks for
+// J_fit headers: both read the depth the start configured it with, not the one asked.
+void ebraisewire() {
+    using namespace ebn;
+    PruneChain& c = prune_chain();
+    const std::uint64_t L = kPruneL;
+    const PruneFloorsWant want = want_floors(L, kPruneJ);
+    KatStoreNode sn = *c.sn;
+    const std::optional<pb::LaneBatch> cut =
+            pb::prune_batch(0, sn.head, sn.n.tree, sn.n.store, sn.n.bodies, want.records, want.bodies);
+    check(cut && pb::commit_lane_batch(sn.kv, *cut), "ebraisewire: the store pruned at " + std::to_string(want.bodies));
+    std::uint64_t jfit = kPruneJ;
+    while (jfit < L && floor_at(L, jfit + 1) > h_pos(want.bodies) + P.fresh_max) ++jfit;
+    const std::uint64_t asked = 2 * jfit + 12;
+    Harness h(c.net);
+    h.headers_frame = std::uint64_t{1} << 22;  // one FC_HEADERS frame holds `asked` headers
+    h.mon_tip = h_pos(L + 1) + 1;
+    MemoryKv k = sn.kv;
+    std::vector<std::uint64_t> loads;
+    pb::StoreForStart s = start_at(c.net, k, asked, loads);
+    const std::uint64_t depth = s.depth;
+    const std::size_t r = started_node(h, s, asked, nullptr);
+    check(r != SIZE_MAX && jfit > kPruneJ, "ebraisewire: the store starts at " + std::to_string(depth));
+    if (r == SIZE_MAX) return;
+    const std::uint64_t from = L - jfit - 12;  // more than J_fit placed carriers above it
+    const pb::ServeResult a = h[r].serve_getheaders(
+            99, pb::encode_fc_getheaders(pb::GetHeaders{0, *h[r].store().best_at(from), h[r].store().best_tip(),
+                                                        static_cast<std::uint16_t>(asked)}), h.now);
+    pb::HeadersReply rep;
+    const bool read = a.frames.size() == 1 && pb::decode_fc_headers(a.frames[0], 0, 1u << 22, pb::kRuledLaneParams, rep).ok();
+    check(read && rep.first_pos == from + 1 && rep.headers.size() == jfit,
+          "ebraisewire: a reply to a request of " + std::to_string(asked) + " headers holds " + std::to_string(rep.headers.size()));
+    // the peer: the whole chain and one position more, at J_0
+    KatStoreNode sp = *c.sn;
+    store_chain(sp, 1, 0x91, 1, 41);
+    FakeWire w;
+    pb::PathbNodeConfig cx = h.config(table0(c.net), true, asked);
+    pb::configure_depths(cx, s, asked);
+    KatRelay x = kat_relay_loaded(h, w, sn.kv, cx, nullptr, nullptr, jfit);
+    KatRelay y = kat_relay_loaded(h, w, sp.kv, h.config(table0(c.net), true, kPruneJ));
+    std::optional<std::uint64_t> most;  // the max of x's first FC_GETHEADERS; nothing is delivered from it on
+    w.edit = [&](FakeWire::Msg& m) {
+        pb::GetHeaders q;
+        if (!most && m.from == 0 && !m.f.empty() && m.f[0] == pb::kOpFcGetHeaders && pb::decode_fc_getheaders(m.f, 0, q).ok())
+            most = q.max;
+        if (most) m.f.clear();
+    };
+    w.connect(0, 1);
+    w.run();
+    check(h[x.node].tree().best().pos == L && h[y.node].tree().best().pos == L + 1 && most == jfit,
+          "ebraisewire: its catch-up toward a peer one position ahead asks for " + std::to_string(most.value_or(0)) + " headers");
 }
 
 // Two relay nodes (both launched; wire 0 = A, wire 1 = B): they mine `shared` carriers on one chain; apart, B mines
@@ -10210,7 +12197,7 @@ void statusroots() {
     const pb::Hash32 view_id = h[a].tree().best().id;
     const std::uint64_t view_pos = h[a].tree().best().pos;
     const pb::PathbTemplate t0 = h[a].make_template(h.now);
-    (void)js.set_template(t0, pb::JobNetwork{});
+    (void)js.set_template(t0, kat_job_network());
     const std::string same = roots_now();
     // B's carrier on T reaches A within the pass
     h.tick_monero();
@@ -10218,7 +12205,7 @@ void statusroots() {
     const pb::Hash32 succ = h[a].tree().best().id;
     const pb::CarrierNode* sn = h[a].tree().find(succ);
     const pb::PathbTemplate t1 = h[a].make_template(h.now);
-    (void)js.set_template(t1, pb::JobNetwork{});
+    (void)js.set_template(t1, kat_job_network());
     const std::optional<pb::PathbTemplate> cur = js.current();
     const std::string moved = roots_now();
     const pb::PathbTemplate tb = h[b].make_template(h.now);
@@ -10276,10 +12263,797 @@ Branches branches(Harness& h, FakeWire& w, const KatNet& net, int shared, int ow
     return o;
 }
 
-// catchkeep: a store not caught up (its record K_NCU) holding A's chain (6 positions, placed by a walk with no HELLO,
+// launchwait: who builds a template at the first position (launch_order's inputs as the node reads them, at every
+// template).
+//   pair      two empty nodes that see each other, no order: neither builds, neither is caught up; the same with one
+//             order: that node alone builds, the other one takes its first carrier and builds from then on;
+//   alone     the launch node with no peer: its first carrier, then its second;
+//   named     a peer names a tip not held: the order does not count; the peer gone: it counts again;
+//   synced    the Monero view not synced, then synced again;
+//   sign      the node's directory says it held a chain: the order does not count, whatever else holds;
+//   day       a derived identity: 59 blocks deep no, 60, 61 and 62 yes, 63 no, 62 again yes (nothing kept); another
+//             block at the starting height: no;
+//   raw       a raw identity: at any depth;
+//   loaded    a store loaded at the first position waits without the order;
+//   meet      two chains begun at the first position meet: the lighter one's receipts are pending again, one of them with
+//             its tip on the branch that was left, and the next carrier takes both (past J_0: boundary);
+//   asked     the Monero view and the sign are asked at the first position with the order, and at no other time.
+void launchwait() {
+    const KatNet net;
+    using R = pb::LaunchReason;
+    const auto builds = [](Harness& h, std::size_t i) { return tstatus(h, i) == pb::TemplateStatus::Ok; };
+    const auto waits = [](Harness& h, std::size_t i, R why) {
+        const pb::PathbTemplate t = h[i].make_template(h.now);
+        return t.status == pb::TemplateStatus::WaitingForChain && t.launch == why;
+    };
+    for (const bool order : {false, true}) {  // pair
+        Harness h(net);
+        FakeWire w;
+        KatRelay a = kat_relay(h, w, table0(net), order, false, nullptr, nullptr, nullptr, true);
+        KatRelay b = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, nullptr, true);
+        w.connect(0, 1);
+        w.run();
+        for (int k = 0; k < 3; ++k) {
+            h.now += 1;
+            a.relay->tick();
+            b.relay->tick();
+            w.run();
+        }
+        const bool see = h[a.node].has_pathb_peer() && h[b.node].has_pathb_peer();
+        if (!order) {
+            check(see && waits(h, a.node, R::NotGiven) && waits(h, b.node, R::NotGiven) && !h[a.node].caught_up()
+                          && !h[b.node].caught_up(),
+                  "launchwait: two empty nodes that see each other, no launch order: no template at either");
+            continue;
+        }
+        check(see && builds(h, a.node) && waits(h, b.node, R::NotGiven),
+              "launchwait: two empty nodes that see each other, one launch order: that node alone builds");
+        h.tick_monero();
+        const bool first = mine_on(h, w, a.node, 1, 4300);
+        check(first && h[b.node].tree().best().id == h[a.node].tree().best().id && h[b.node].caught_up() && builds(h, b.node),
+              "launchwait: the waiting node takes the first carrier and builds from then on");
+        const bool second = mine_on(h, w, b.node, 2, 4301);
+        check(second && h[a.node].tree().best().pos == 2 && h[a.node].tree().best().id == h[b.node].tree().best().id,
+              "launchwait: ... and its carrier extends the pool's chain");
+    }
+    {  // alone, synced, sign, named
+        Harness h(net);
+        const std::size_t l = h.add(table0(net), true, 1152, true);
+        check(builds(h, l), "launchwait: the launch node with no peer builds at the first position");
+        h.mon_synced = false;
+        const bool unsynced = waits(h, l, R::NotSynced);
+        h.mon_synced = true;
+        check(unsynced && builds(h, l), "launchwait: not while the Monero view is not synced; again once it is");
+        h.launch_signs[l] = pb::LaunchSign::Held;
+        const bool held = waits(h, l, R::SignHeld);
+        h.launch_signs.clear();
+        check(held && builds(h, l), "launchwait: not when its directory says that it held a chain of the pool");
+        Harness o(net);  // another chain of the pool, named by a peer
+        const std::size_t a = o.add(table0(net), true);
+        o.tick_monero();
+        o.mine(a, 2, 4310);
+        const std::uint64_t peer = 77;
+        const pb::HelloCheck hc = h[l].on_hello(peer, *pb::encode_pathb_hello(o[a].our_hello(1077, 0)), h[l].our_hello(1000, 0));
+        const bool named = waits(h, l, R::PeerTip);
+        h[l].disconnect(peer);
+        check(hc.verdict == pb::HelloVerdict::Accept && named && builds(h, l),
+              "launchwait: not while a connected peer names a tip it does not hold; again when that peer is gone");
+        h.tick_monero();
+        const pb::NodeEventResult r1 = h.mine(l, 1, 4320);
+        const pb::NodeEventResult r2 = h.mine(l, 1, 4321);
+        check(r1.action == pb::NodeAction::Placed && r2.action == pb::NodeAction::Placed && h[l].tree().best().pos == 2,
+              "launchwait: the launch node with no peer: its first carrier, then its second");
+        h.mon_synced = false;
+        h.launch_signs[l] = pb::LaunchSign::Held;
+        check(builds(h, l), "launchwait: above the first position the launch order and its inputs do nothing");
+    }
+    {  // day
+        Harness h(net);
+        pb::PathbNodeConfig cfg = h.config(table0(net), true);
+        cfg.identity.form = pb::GenesisForm::Derived;
+        const std::size_t l = h.nodes.size();
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(l)));
+        const auto deep = [&](std::uint64_t d) { h.mon_tip = kPoolH + d; };
+        std::string seen;
+        bool ok = true;
+        const auto at = [&](std::uint64_t d, R want) {
+            deep(d);
+            const pb::PathbTemplate t = h[l].make_template(h.now);
+            ok = ok && t.launch == want
+                 && t.status == (want == R::Counts ? pb::TemplateStatus::Ok : pb::TemplateStatus::WaitingForChain);
+            seen += " " + std::to_string(d) + ":" + std::to_string(static_cast<int>(t.status)) + "/" +
+                    std::to_string(static_cast<int>(t.launch));
+        };
+        at(59, R::TooEarly);
+        at(60, R::Counts);
+        at(61, R::Counts);
+        at(62, R::Counts);
+        at(63, R::TooLate);
+        at(62, R::Counts);
+        check(ok, "launchwait: the launch day of a derived identity: 60 to 62 blocks deep, read at every template:" + seen);
+        pb::PathbNodeIo other = h.io(l + 1);
+        other.monero_block_at = [](std::uint64_t x) -> std::optional<pb::Hash32> { return mon_block(x + 1); };
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, std::move(other)));
+        deep(60);
+        check(waits(h, l + 1, R::BlockNotHeld), "launchwait: another block at the starting height: the order does not count");
+    }
+    {  // raw, loaded
+        Harness h(net);
+        const std::size_t l = h.add(table0(net), true, 1152, true);
+        const std::size_t r = load_node(h, *h.kvs.back(), h.config(table0(net)));
+        bool raw = true;
+        for (const std::uint64_t d : std::vector<std::uint64_t>{1, 59, 63, kMonTop - kPoolH}) {
+            h.mon_tip = kPoolH + d;
+            raw = raw && builds(h, l);
+        }
+        check(raw, "launchwait: a raw identity: the order counts at any depth of the starting height");
+        check(waits(h, r, R::NotGiven), "launchwait: a store loaded at the first position, no order: it waits");
+        h.hello(r, l);
+        check(waits(h, r, R::NotGiven), "launchwait: ... beside a peer at the first position too");
+    }
+    {  // meet
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+        h.tick_monero();
+        std::vector<pb::Hash32> left;
+        for (std::uint32_t k = 0; k < 2; ++k) {
+            h.mine(a, 1, 4340 + k, false);
+            left.push_back(h[a].tree().best().id);
+        }
+        for (std::uint32_t k = 0; k < 3; ++k) h.mine(b, 2, 4350 + k, false);
+        h.q.clear();
+        const bool two = h[a].tree().best().pos == 2 && h[b].tree().best().pos == 3;
+        std::uint64_t repended = 0;
+        for (std::uint64_t x = 1; two && x <= 3; ++x)
+            repended += h[a].on_carrier(b, *pb::encode_fc_carrier(0, *h[b].bodies().get(*h[b].store().best_at(x)), 16)).repended;
+        check(two && h[a].tree().best().id == h[b].tree().best().id && repended == 2 && h[a].pending().holds(left[0])
+                      && h[a].pending().holds(left[1]),
+              "launchwait: two chains begun at the first position meet: the lighter one's two receipts are pending again");
+        const std::optional<pb::PathbJob> j = h.job(a, 1, 4360);
+        std::size_t both = 0;
+        if (j)
+            for (const pb::ReceiptBodyV3& r : j->carried)
+                both += pb::receipt_id(r) == left[0] || pb::receipt_id(r) == left[1] ? 1 : 0;
+        const pb::NodeEventResult r = j ? h[a].on_own_share(*j, 4360, pb::Hash32{}) : pb::NodeEventResult{};
+        check(both == 2 && r.action == pb::NodeAction::Placed && h[a].tree().best().pos == 4
+                      && !h[a].pending().holds(left[0]) && !h[a].pending().holds(left[1]),
+              "launchwait: ... the next carrier takes both, the second with its tip on the branch that was left");
+        h.q.clear();
+    }
+    {  // asked
+        Harness h(net);
+        const auto asked = std::make_shared<std::size_t>(0);
+        const auto node = [&](bool launch) {
+            const std::size_t i = h.nodes.size();
+            pb::PathbNodeIo io = h.io(i);
+            io.monero_synced = [asked] {
+                ++*asked;
+                return true;
+            };
+            io.launch_sign = [asked] {
+                ++*asked;
+                return pb::LaunchSign::None;
+            };
+            h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(table0(net), launch), std::move(io)));
+            return i;
+        };
+        const std::size_t l = node(true), w = node(false);
+        h.tick_monero();
+        const bool first = h[l].launch_reason() == R::Counts && *asked == 2 && h[w].launch_reason() == R::NotGiven
+                           && *asked == 2;
+        h.mine(l, 1, 4370, false);
+        h.q.clear();
+        *asked = 0;
+        check(first && h[l].tree().best().pos == 1 && h[l].launch_reason() == R::NotFirstPosition && builds(h, l)
+                      && *asked == 0,
+              "launchwait: the order's inputs are asked at the first position only, and only with the order");
+    }
+}
+
+// launchsign: the launch sign (LaunchSignFile) with the nodes that write and read it; the sign is a real file in a
+// directory of this run.
+struct SignDir {
+    std::filesystem::path base;
+    explicit SignDir(const std::string& name)
+        : base(std::filesystem::temp_directory_path()
+               / ("pathb_node_kat_sign_" + name + "_" + std::to_string(::getpid()))) {
+        std::filesystem::remove_all(base);
+        std::filesystem::create_directories(store());
+    }
+    ~SignDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(base, ec);
+    }
+    std::filesystem::path store() const { return base / "pathb_db" / "store"; }
+    std::filesystem::path file(const pb::Hash32& pool) const { return base / pb::launch_sign_file_name(kNet, hex32(pool)); }
+    // the sign as a start reads it
+    pb::LaunchSignFile open(const pb::Hash32& pool) const { return pb::LaunchSignFile(file(pool), kNet, hex32(pool), store()); }
+    static constexpr std::uint8_t kNet = static_cast<std::uint8_t>(pb::LaneNet::Regtest);
+};
+std::string file_bytes(const std::filesystem::path& p) {
+    std::string out;
+    if (std::FILE* f = std::fopen(p.string().c_str(), "rb")) {
+        for (int c = std::fgetc(f); c != EOF; c = std::fgetc(f)) out.push_back(static_cast<char>(c));
+        std::fclose(f);
+    }
+    return out;
+}
+bool put_bytes(const std::filesystem::path& p, const std::string& bytes) {
+    std::FILE* f = std::fopen(p.string().c_str(), "wb");
+    if (f == nullptr) return false;
+    const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    return std::fclose(f) == 0 && ok;
+}
+// Node `self`'s I/O with the sign `f`, as the daemon binds it; `at` runs when the node asks for the write.
+pb::PathbNodeIo sign_io(Harness& h, std::size_t self, pb::LaunchSignFile& f, std::function<void()> at = nullptr) {
+    pb::PathbNodeIo io = h.io(self);
+    io.launch_sign = [&f] { return f.sign(); };
+    io.sign_chain = [&f, at = std::move(at)] {
+        if (at) at();
+        return f.held();
+    };
+    return io;
+}
+// The FC_CARRIER frames node `from` has sent that nobody has received yet.
+std::size_t carriers_out(const Harness& h, std::size_t from) {
+    std::size_t n = 0;
+    for (const Msg& m : h.q)
+        if (m.from == from && !m.frame.empty() && m.frame[0] == pb::kOpFcCarrier) ++n;
+    return n;
+}
+// The carriers node i serves to a peer that asks for `id`.
+std::size_t carriers_served(Harness& h, std::size_t i, const pb::Hash32& id) {
+    pb::GetCarrier q;
+    q.ids = {id};
+    q.chain_id = 0;
+    return h[i].serve_getcarrier(9, *pb::encode_fc_getcarrier(q, pb::kRuledLaneParams), h.now).frames.size();
+}
+// The frames node i answers to a peer that asks for its headers, and for its buckets at `at` (both answers are at least
+// one frame, a "not served" one too).
+std::size_t pages_served(Harness& h, std::size_t i, const pb::Hash32& at) {
+    const std::vector<std::uint8_t> page = pb::encode_fc_getheaders(pb::GetHeaders{0, pb::Hash32{}, pb::Hash32{}, 16});
+    const std::vector<std::uint8_t> bins = *pb::encode_getbuckets(pb::GetBuckets{0, at, kLaneB0, kLaneB0 + 1});
+    const std::size_t headers = h[i].serve_getheaders(9, page, h.now).frames.size();
+    const std::size_t buckets = h[i].serve_getbuckets(9, bins, h.now).frames.size();
+    return headers == 0 && buckets == 0 ? 0 : headers != 0 && buckets != 0 ? 2 : 1;
+}
+// A node loaded from a copy of `from` with the sign `f`.
+std::size_t load_signed(Harness& h, const MemoryKv& from, const pb::PathbNodeConfig& cfg, pb::LaunchSignFile& f,
+                        std::function<void()> at = nullptr) {
+    h.kvs.push_back(std::make_unique<MemoryKv>(from));
+    MemoryKv& kv = *h.kvs.back();
+    pb::LoadInputs in;
+    in.T = cfg.T;
+    in.journal_depth = cfg.journal_depth;
+    pb::LoadResult lr = pb::pathb_load(kv, h.net.pool_id, h.net.rules_g, in);
+    check(lr.fault == pb::StoreFault::None && lr.state.has_value(), "launchsign: the store loads");
+    const std::size_t i = h.nodes.size();
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, sign_io(h, i, f, std::move(at)), std::move(*lr.state), &kv));
+    return i;
+}
+void launchsign() {
+    namespace fs = std::filesystem;
+    using S = pb::LaunchSign;
+    using R = pb::LaunchReason;
+    const KatNet net;
+    const pb::Hash32 pool = net.pool_id;
+    const std::string tip_key = pb::store_keys::pcarrier(0, 1);
+    Harness h(net);
+    h.mon_tip = kPoolH + pb::kLaunchDepthFirst;
+    pb::PathbNodeConfig cfg = h.config(table0(net), true);  // the owner's order, a derived identity, the launch day
+    cfg.identity.form = pb::GenesisForm::Derived;
+    const auto order = [&](std::size_t i, R want) {
+        const pb::PathbTemplate t = h[i].make_template(h.now);
+        return t.launch == want
+               && t.status == (want == R::Counts ? pb::TemplateStatus::Ok : pb::TemplateStatus::WaitingForChain);
+    };
+    MemoryKv at_start, at_batch;  // the store before the first carrier, and at the moment of the sign's write
+    pb::Hash32 first{};
+    {  // the order of the three: batch, sign, frame
+        SignDir d("order");
+        pb::LaunchSignFile f = d.open(pool);
+        const bool absent = f.sign() == S::None && !fs::exists(d.file(pool));
+        const bool wrote = f.not_yet();
+        const std::string bytes = file_bytes(d.file(pool));
+        check(absent && wrote && f.sign() == S::None && d.open(pool).sign() == S::None && !bytes.empty(),
+              "launchsign: an empty start writes the sign, it says \"not yet\", and that is no sign");
+        h.kvs.push_back(std::make_unique<MemoryKv>());
+        MemoryKv& kv = *h.kvs.back();
+        const std::size_t l = h.nodes.size();
+        std::size_t calls = 0, out_then = 0;
+        bool batch_then = false, not_yet_then = false;
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, sign_io(h, l, f, [&] {
+            ++calls;
+            batch_then = kv.data.count(tip_key) != 0;
+            not_yet_then = file_bytes(d.file(pool)) == bytes;
+            out_then = carriers_out(h, l);
+            at_batch = kv;
+        }), &kv));
+        (void)h.add(table0(net));  // somebody to send to
+        at_start = kv;
+        const bool none_yet = calls == 0 && order(l, R::Counts);
+        std::FILE* same_file = std::fopen(d.file(pool).string().c_str(), "rb");  // the file that is there now
+        const pb::NodeEventResult r = h.mine(l, 1, 4400, false);
+        first = h[l].tree().best().id;
+        const std::string after = file_bytes(d.file(pool));
+        std::size_t differ = 0;
+        for (std::size_t i = 0; i < bytes.size() && i < after.size(); ++i) differ += bytes[i] != after[i] ? 1 : 0;
+        check(none_yet && r.action == pb::NodeAction::Placed && calls == 1 && batch_then && not_yet_then && out_then == 0,
+              "launchsign: the first carrier: the store's batch, then the sign, then the frame");
+        check(carriers_out(h, l) == 1 && f.sign() == S::Held && d.open(pool).sign() == S::Held
+                      && after.size() == bytes.size() && differ == 1,
+              "launchsign: the sign says that the node held a chain (one byte of it changed), and the frame went out");
+        std::string same;
+        if (same_file != nullptr) {
+            for (int c = std::fgetc(same_file); c != EOF; c = std::fgetc(same_file)) same.push_back(static_cast<char>(c));
+            std::fclose(same_file);
+        }
+        check(!same.empty() && same == after,
+              "launchsign: the value is changed in place: the file is the one that the empty start wrote");
+        const pb::NodeEventResult r2 = h.mine(l, 1, 4401, false);
+        check(r2.action == pb::NodeAction::Placed && calls == 1 && carriers_out(h, l) == 2,
+              "launchsign: written once: the second carrier writes no sign");
+        h.q.clear();
+    }
+    if (at_batch.data.count(tip_key) == 0) return;  // no carrier in the store: the checks above say so
+    {  // a cut before the batch: the empty store and "not yet", inside the three blocks
+        SignDir d("cut0");
+        const bool wrote = d.open(pool).not_yet();
+        pb::LaunchSignFile f = d.open(pool);
+        h.mon_tip = kPoolH + pb::kLaunchDepthLast;
+        const bool again = f.not_yet();
+        const std::size_t l = load_signed(h, at_start, cfg, f);
+        check(wrote && again && order(l, R::Counts) && f.sign() == S::None,
+              "launchsign: a restart inside the three blocks with an empty store and \"not yet\": the order still counts");
+    }
+    {  // a cut between the batch and the sign
+        SignDir d("cut1");
+        const bool wrote = d.open(pool).not_yet();
+        pb::LaunchSignFile f = d.open(pool);
+        std::size_t calls = 0;
+        const std::size_t l = load_signed(h, at_batch, cfg, f, [&] { ++calls; });
+        check(wrote && calls == 1 && f.sign() == S::Held && carriers_out(h, l) == 0 && h[l].tree().best().id == first
+                      && carriers_served(h, l, first) == 1,
+              "launchsign: a cut between the batch and the sign: the next start writes the sign first, then serves the "
+              "carrier");
+        // a cut between the sign and the frame: the same store, the sign held
+        pb::LaunchSignFile g = d.open(pool);
+        const std::size_t l2 = load_signed(h, at_batch, cfg, g);
+        check(g.sign() == S::Held && h[l2].tree().best().id == first && carriers_served(h, l2, first) == 1
+                      && tstatus(h, l2) == pb::TemplateStatus::Ok,
+              "launchsign: a cut between the sign and the frame: the next start goes on from the carrier");
+    }
+    {  // the sign's lines beside an empty store
+        const auto with = [&](const SignDir& d, R want, const std::string& line_part) {
+            pb::LaunchSignFile f = d.open(pool);
+            const std::string bytes = file_bytes(d.file(pool));
+            const bool kept = f.not_yet() && file_bytes(d.file(pool)) == bytes;
+            const std::size_t l = load_signed(h, at_start, cfg, f);
+            const std::string line = f.line();
+            std::printf("  launchsign: %s\n", line.c_str());
+            return kept && order(l, want) && line.find(line_part) != std::string::npos
+                   && line.find("the launch order does not count") == 0;
+        };
+        SignDir held("held"), cut("cut"), other("other"), aside("aside");
+        pb::LaunchSignFile fh = held.open(pool);
+        const bool h_ok = fh.not_yet() && fh.held();
+        const std::string whole = file_bytes(held.file(pool));
+        check(h_ok && with(held, R::SignHeld, held.file(pool).string()),
+              "launchsign: the sign says held, the store is empty: the order does not count; the sign stays as it is");
+        check(put_bytes(cut.file(pool), whole.substr(0, whole.size() - 1))
+                      && with(cut, R::SignUnreadable, "cut short"),
+              "launchsign: a sign cut short: the order does not count; the file stays as it is");
+        const pb::Hash32 other_pool = seq32(0x31);
+        pb::LaunchSignFile fo = other.open(other_pool);
+        const bool o_ok = fo.not_yet() && fo.held();
+        pb::LaunchSignFile mine = other.open(pool);
+        check(o_ok && other.file(pool) != other.file(other_pool) && mine.sign() == S::None && mine.not_yet()
+                      && other.open(other_pool).sign() == S::Held,
+              "launchsign: another pool's sign beside it is not read and not changed");
+        check(put_bytes(cut.file(pool), file_bytes(other.file(other_pool)))
+                      && with(cut, R::SignUnreadable, "not this pool's sign"),
+              "launchsign: another pool's text under this pool's name: it cannot be read as this pool's sign");
+        const bool a_ok = aside.open(pool).not_yet();
+        fs::create_directories(aside.store().string() + ".corrupt-1000");
+        pb::LaunchSignFile fa = aside.open(pool);
+        const std::size_t la = load_signed(h, at_start, cfg, fa);
+        std::printf("  launchsign: %s\n", fa.line().c_str());
+        check(a_ok && fa.not_yet() && order(la, R::StoreSetAside) && fa.line().find(".corrupt-1000") != std::string::npos,
+              "launchsign: a store set aside beside the empty one: the order does not count");
+    }
+    {  // when the sign must be written before the node goes on
+        const std::uint64_t last = pb::kLaunchDepthLast;
+        check(pb::launch_sign_needed(true, true, last) && pb::launch_sign_needed(true, true, pb::kLaunchDepthFirst)
+                      && pb::launch_sign_needed(true, true, std::nullopt) && pb::launch_sign_needed(true, false, std::nullopt)
+                      && pb::launch_sign_needed(true, false, last + 1),
+              "launchsign: needed: the order is there, and the starting block is not known to be past the launch day; with "
+              "a raw identity at any depth");
+        check(!pb::launch_sign_needed(true, true, last + 1) && !pb::launch_sign_needed(false, true, last)
+                      && !pb::launch_sign_needed(false, false, std::nullopt),
+              "launchsign: not needed: past the launch day of a derived identity, and without the order anywhere");
+    }
+    {  // the file of the sign gone while the node runs
+        SignDir d("gone");
+        pb::LaunchSignFile f = d.open(pool);
+        const bool wrote = f.not_yet();
+        fs::remove(d.file(pool));
+        check(wrote && f.held() && f.sign() == S::Held && d.open(pool).sign() == S::Held,
+              "launchsign: the file of the sign gone after the start: the write makes a whole one");
+    }
+    {  // a sign that says "held" already, in a place where no write succeeds any more
+        SignDir d("stands");
+        pb::LaunchSignFile w = d.open(pool);
+        const bool wrote = w.held();
+        pb::LaunchSignFile f = d.open(pool);
+        fs::remove(d.file(pool));
+        fs::create_directories(d.file(pool));
+        const std::size_t l = load_signed(h, at_batch, cfg, f);
+        check(wrote && f.sign() == S::Held && !h[l].sign_refused() && !h[l].sign_owed() && carriers_served(h, l, first) == 1
+                      && tstatus(h, l) == pb::TemplateStatus::Ok,
+              "launchsign: a sign that says \"held\" already is not written again: the node with the order goes on");
+    }
+    {  // a folder that cannot be opened, so it cannot be flushed
+        SignDir d("folder");
+        pb::LaunchSignFile f = d.open(pool);
+        const bool wrote = f.not_yet();
+        pb::LaunchSignFile f2 = d.open(pool);
+        std::error_code ec;
+        fs::permissions(d.base, fs::perms::owner_write | fs::perms::owner_exec, ec);
+        const fs::directory_iterator listed(d.base, ec);
+        const bool closed = static_cast<bool>(ec);
+        if (!closed) std::printf("  launchsign: this user opens every folder: a refused flush is not shown\n");
+        const bool changed = f.held();
+        fs::remove(d.file(pool), ec);
+        const bool whole = f2.held(), again = f2.held();
+        fs::permissions(d.base, fs::perms::owner_all, ec);
+        check(wrote && changed && f.sign() == S::Held,
+              "launchsign: a sign changed in place needs no flush of its folder");
+        check(!closed || (!whole && !again && f2.sign() == S::None),
+              "launchsign: ... a new file does: not written while the folder is not flushed, at the next try too");
+    }
+    {  // the write refused on a node that has the order, inside the launch day: a directory stands where the sign was
+        SignDir d("refused");
+        pb::LaunchSignFile f = d.open(pool);
+        const bool wrote = f.not_yet();
+        h.kvs.push_back(std::make_unique<MemoryKv>());
+        MemoryKv& kv = *h.kvs.back();
+        const std::size_t l = h.nodes.size();
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, sign_io(h, l, f), &kv));
+        const std::optional<pb::PathbJob> j = h.job(l, 1, 4410);
+        fs::remove(d.file(pool));
+        fs::create_directories(d.file(pool));
+        h.q.clear();
+        const pb::NodeEventResult r = j ? h[l].on_own_share(*j, 4410, pb::Hash32{}) : pb::NodeEventResult{};
+        const pb::Hash32 tip = h[l].tree().best().id;
+        check(wrote && r.action == pb::NodeAction::Placed && h[l].sign_refused() && carriers_out(h, l) == 0
+                      && tstatus(h, l) == pb::TemplateStatus::SignRefused && carriers_served(h, l, tip) == 0
+                      && pages_served(h, l, tip) == 0,
+              "launchsign: the sign's write refused, the order given, inside the launch day: the carrier's frame is not "
+              "sent, nothing is served, no template is built");
+        check(!h[l].sign_owed(), "launchsign: ... the node stopped: no later try in this session");
+        check(tip != pool && h[l].our_hello(1077, 0).tail.best_tip == pool,
+              "launchsign: ... its HELLO names the first position, not the chain that it does not send");
+        check(!h[l].poisoned() && kv.data.count(pb::store_keys::poison(0)) == 0 && kv.data.count(tip_key) != 0,
+              "launchsign: ... the store holds the carrier and is not marked as failed");
+        if (h[l].poisoned() || h[l].tree().best().pos != 1) return;  // no store to load again
+        const std::string line = pb::launch_sign_refused_line(f);
+        std::printf("  launchsign: %s\n", line.c_str());
+        check(line.find(d.file(pool).string()) != std::string::npos && !f.why().empty()
+                      && line.find(f.why()) != std::string::npos
+                      && line.find("the next start goes on from it") != std::string::npos,
+              "launchsign: ... the line names the file, the reason and the next start");
+        const pb::NodeEventResult r2 = j ? h[l].on_own_share(*j, 4411, pb::Hash32{}) : pb::NodeEventResult{};
+        check(r2.action == pb::NodeAction::NodeInternal && h[l].tree().best().pos == 1,
+              "launchsign: ... nothing is judged after it");
+        // the next start while the write is still refused, then with the place free again
+        pb::LaunchSignFile f2 = d.open(pool);
+        const std::size_t l2 = load_signed(h, kv, cfg, f2);
+        check(h[l2].sign_refused() && !h[l2].poisoned() && h[l2].tree().best().id == tip
+                      && h.kvs.back()->data == kv.data,
+              "launchsign: the next start with the write still refused: refused at the load, the store as it was");
+        fs::remove(d.file(pool));
+        pb::LaunchSignFile f3 = d.open(pool);
+        const std::size_t l3 = load_signed(h, kv, cfg, f3);
+        check(!h[l3].sign_refused() && d.open(pool).sign() == S::Held && h[l3].tree().best().id == tip
+                      && carriers_served(h, l3, tip) == 1 && pages_served(h, l3, tip) == 2
+                      && tstatus(h, l3) == pb::TemplateStatus::Ok,
+              "launchsign: the next start with the place free: the sign first, then the same chain goes on");
+    }
+    {  // the write refused where no order can count: the node goes on and tries again
+        pb::PathbNodeConfig none = cfg;  // a derived identity, no order
+        none.launch = false;
+        const auto blocked = [&](const SignDir& d) { fs::create_directories(d.file(pool)); };  // it stands in the sign's place
+        const auto goes_on = [&](Harness& g, std::size_t i) {
+            return g[i].sign_owed() && !g[i].sign_refused() && carriers_served(g, i, first) == 1
+                   && pages_served(g, i, first) == 2;
+        };
+        {  // without the order, inside the launch day
+            Harness g(net);
+            g.mon_tip = kPoolH + pb::kLaunchDepthLast;
+            SignDir d("owed");
+            pb::LaunchSignFile f = d.open(pool);
+            blocked(d);
+            const bool no_start_sign = !f.not_yet() && f.sign() == S::None && !f.why().empty();
+            const std::string line = pb::launch_sign_owed_line(f, false);
+            std::printf("  launchsign: %s\n", line.c_str());
+            check(no_start_sign && line.find(d.file(pool).string()) != std::string::npos
+                          && line.find(f.why()) != std::string::npos && line.find("no launch order") != std::string::npos,
+                  "launchsign: an empty start whose sign is refused: no sign, and the line names the file and the reason");
+            std::size_t calls = 0;
+            const std::size_t w = load_signed(g, at_batch, none, f, [&] { ++calls; });
+            (void)g.add(table0(net));  // somebody to send to
+            check(calls == 1 && goes_on(g, w) && tstatus(g, w) == pb::TemplateStatus::Ok,
+                  "launchsign: the sign's write refused at the load, no order on the node: it serves and builds as before");
+            const pb::NodeEventResult r1 = g.mine(w, 1, 4440, false);
+            check(r1.action == pb::NodeAction::Placed && calls == 2 && goes_on(g, w) && carriers_out(g, w) == 1,
+                  "launchsign: ... its own carrier goes out, and the sign is tried again at it");
+            fs::remove(d.file(pool));
+            const pb::NodeEventResult r2 = g.mine(w, 1, 4441, false);
+            check(r2.action == pb::NodeAction::Placed && calls == 3 && !g[w].sign_owed() && !g[w].sign_refused()
+                          && f.sign() == S::Held && d.open(pool).sign() == S::Held && carriers_out(g, w) == 2,
+                  "launchsign: ... the place free again: the next carrier writes the sign");
+            const pb::NodeEventResult r3 = g.mine(w, 1, 4442, false);
+            check(r3.action == pb::NodeAction::Placed && calls == 3 && carriers_out(g, w) == 3,
+                  "launchsign: ... and no later carrier does");
+        }
+        {  // with the order, past the launch day
+            Harness g(net);
+            g.mon_tip = kPoolH + pb::kLaunchDepthLast + 1;
+            SignDir d("past");
+            pb::LaunchSignFile f = d.open(pool);
+            blocked(d);
+            const std::size_t w = load_signed(g, at_batch, cfg, f);
+            (void)g.add(table0(net));
+            const std::string line = pb::launch_sign_owed_line(f, true);
+            std::printf("  launchsign: %s\n", line.c_str());
+            check(goes_on(g, w) && tstatus(g, w) == pb::TemplateStatus::Ok
+                          && line.find("more than 62 blocks deep") != std::string::npos,
+                  "launchsign: the sign's write refused past the launch day: the node with the order goes on too");
+            g.mon_tip = kPoolH + pb::kLaunchDepthLast;  // the Monero chain one block shorter
+            const pb::NodeEventResult r = g.mine(w, 1, 4450, false);
+            check(r.action == pb::NodeAction::Placed && goes_on(g, w) && carriers_out(g, w) == 1,
+                  "launchsign: ... and does not stop when the starting block is less deep again: its chain is out");
+        }
+        {  // a raw identity: no last depth
+            Harness g(net);
+            SignDir d("raw");
+            blocked(d);
+            pb::LaunchSignFile f = d.open(pool), f2 = d.open(pool);
+            g.mon_tip = kPoolH + pb::kLaunchDepthLast + 1;
+            const std::size_t o = load_signed(g, at_batch, g.config(table0(net), true), f);
+            const std::size_t w = load_signed(g, at_batch, g.config(table0(net)), f2);
+            check(g[o].sign_refused() && !g[o].sign_owed() && carriers_served(g, o, first) == 0 && goes_on(g, w),
+                  "launchsign: a raw identity, the sign's write refused: the node with the order stops at any depth, the "
+                  "node without it goes on");
+        }
+        {  // a waiting node that takes the chain
+            Harness g(net);
+            SignDir d("waits");
+            pb::LaunchSignFile f = d.open(pool);
+            blocked(d);
+            const std::size_t l = g.add(table0(net), true);
+            g.kvs.push_back(std::make_unique<MemoryKv>());
+            const std::size_t w = g.nodes.size();
+            g.nodes.push_back(std::make_unique<pb::PathbNode>(g.config(table0(net)), sign_io(g, w, f), g.kvs.back().get()));
+            g.hello(w, l);
+            g.mine(l, 1, 4460);
+            const pb::Hash32 tip = g[l].tree().best().id;
+            check(g[w].tree().best().pos == 1 && g[w].tree().best().id == tip && g[w].sign_owed() && !g[w].sign_refused()
+                          && carriers_served(g, w, tip) == 1,
+                  "launchsign: a waiting node takes the pool's first carrier and serves it with the sign's write refused");
+        }
+        SignDir d("written");
+        pb::LaunchSignFile f = d.open(pool);
+        const std::string line = pb::launch_sign_written_line(f);
+        check(f.held() && line.find(d.file(pool).string()) != std::string::npos && line.find("not written") == std::string::npos,
+              "launchsign: the line of a sign written later names the file");
+    }
+    {  // a waiting node that takes the chain
+        Harness g(net);
+        SignDir d("waiting");
+        pb::LaunchSignFile f = d.open(pool);
+        const bool wrote = f.not_yet();
+        const std::size_t l = g.add(table0(net), true);
+        g.kvs.push_back(std::make_unique<MemoryKv>());
+        MemoryKv& kv = *g.kvs.back();
+        const std::size_t w = g.nodes.size();
+        std::size_t calls = 0;
+        bool batch_then = false;
+        g.nodes.push_back(std::make_unique<pb::PathbNode>(g.config(table0(net)), sign_io(g, w, f, [&] {
+            ++calls;
+            batch_then = kv.data.count(tip_key) != 0;
+        }), &kv));
+        g.hello(w, l);
+        const bool waits = tstatus(g, w) == pb::TemplateStatus::WaitingForChain && calls == 0;
+        g.mine(l, 1, 4420);
+        check(wrote && waits && calls == 1 && batch_then && d.open(pool).sign() == S::Held
+                      && g[w].tree().best().id == g[l].tree().best().id,
+              "launchsign: a waiting node that takes the pool's first carrier writes the sign too, after its batch");
+    }
+    {  // a batch the store refuses: the store's own failure, the sign stays
+        Harness g(net);
+        SignDir d("batch");
+        pb::LaunchSignFile f = d.open(pool);
+        const bool wrote = f.not_yet();
+        g.kvs.push_back(std::make_unique<MemoryKv>());
+        MemoryKv& kv = *g.kvs.back();
+        const std::size_t l = g.nodes.size();
+        std::size_t calls = 0;
+        g.nodes.push_back(std::make_unique<pb::PathbNode>(g.config(table0(net), true), sign_io(g, l, f, [&] { ++calls; }), &kv));
+        kv.fail_next = 1;
+        (void)g.mine(l, 1, 4430, false);
+        check(wrote && g[l].poisoned() && !g[l].sign_refused() && calls == 0 && d.open(pool).sign() == S::None,
+              "launchsign: a batch the store refuses: the store's failure as before, no sign is written");
+    }
+}
+
+// caughtmark: the store's mark that it caught up (K_CAUGHT), with a restart after each place that writes it.
+//   own      a launch node: no mark at the first position, after a restart there neither; its own first carrier writes
+//            it in that carrier's batch; restarted without the flag and with no peer it builds templates; the batch
+//            refused: no mark, the store poisoned;
+//   before   a store without the mark, with the row an earlier version wrote or without it: not caught up; with no
+//            peer no template; that row is not read;
+//   torn     a torn mark reads as none: the store loads, not caught up, and waits for a peer;
+//   cleared  an empty start over leftover rows: both deleted in its batch;
+//   waiting  a node at the first position beside a launch node at the first position: not caught up, no line; the first
+//            carrier it receives ends it: one line at position 1, the mark; restarted with no peer it builds templates;
+//   holder   the one node left that holds the pool's chain, its store without the mark: one more node of the pool with an
+//            empty store and no order connects, the holder's catch-up ends, the mark is written and it builds templates;
+//            the second node takes the chain, and both go on; the same with a torn mark, which is written whole.
+void caughtmark() {
+    const KatNet net;
+    const std::string mark = pb::store_keys::caught(0);
+    pb::LoadInputs in;
+    in.T = table0(net);
+    in.journal_depth = 1152;
+    {
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true, 1152, true);
+        MemoryKv& kv = *h.kvs.back();
+        h[a].note_caught_up();  // the end of a catch-up says nothing at the first position
+        const bool none = kv.data.count(mark) == 0 && !h[a].caught_up();
+        const std::size_t r0 = load_node(h, kv, h.config(table0(net), true));
+        check(none && h.kvs.back()->data.count(mark) == 0 && !h[r0].caught_up(),
+              "caughtmark: a launch node at the first position: no mark, not caught up, after a restart there neither");
+        const auto commits = kv.commits;
+        h.tick_monero();
+        const pb::NodeEventResult own = h.mine(a, 1, 4100, false);
+        h.q.clear();
+        check(own.action == pb::NodeAction::Placed && h[a].tree().best().pos == 1 && kv.commits == commits + 1
+                      && kv.data.count(mark) != 0 && h[a].caught_up(),
+              "caughtmark: its own first carrier writes the mark in that carrier's batch");
+        const std::size_t r1 = load_node(h, kv, h.config(table0(net)));
+        check(h[r1].caught_up() && tstatus(h, r1) == pb::TemplateStatus::Ok,
+              "caughtmark: restarted without the flag and with no peer it builds templates");
+        MemoryKv before = kv;
+        before.data.erase(mark);
+        const std::size_t r2 = load_node(h, before, h.config(table0(net)));
+        before.data[pb::store_keys::ncu(0)] = "a row of an earlier version";
+        const std::size_t r3 = load_node(h, before, h.config(table0(net)));
+        const std::size_t r4 = load_node(h, before, h.config(table0(net), true));
+        check(!h[r2].caught_up() && tstatus(h, r2) == pb::TemplateStatus::NoPathbPeer && !h[r3].caught_up()
+                      && tstatus(h, r3) == pb::TemplateStatus::NoPathbPeer,
+              "caughtmark: a store without the mark: not caught up, no template with no peer; an earlier version's row is "
+              "not read");
+        check(!h[r4].caught_up() && tstatus(h, r4) == pb::TemplateStatus::NoPathbPeer,
+              "caughtmark: the launch order does nothing above the first position: no template with no peer either");
+        MemoryKv torn = kv;
+        if (std::string& v = torn.data[mark]; !v.empty()) v.pop_back();
+        const pb::LoadResult tl = pb::pathb_load(torn, net.pool_id, net.rules_g, in);
+        bool waits = tl.fault == pb::StoreFault::None && tl.state.has_value() && !tl.state->caught_up;
+        if (waits) {
+            const std::size_t r5 = load_node(h, torn, h.config(table0(net)));
+            waits = h[r5].tree().best().id == h[r2].tree().best().id && !h[r5].caught_up()
+                    && tstatus(h, r5) == pb::TemplateStatus::NoPathbPeer;
+        }
+        check(waits, "caughtmark: a torn mark reads as no mark: the store loads, not caught up, no template with no peer");
+        MemoryKv left = kv;
+        left.data[pb::store_keys::ncu(0)] = "a row of an earlier version";
+        const std::size_t e = h.nodes.size();
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(table0(net), true), h.io(e), &left));
+        check(left.data.count(mark) == 0 && left.data.count(pb::store_keys::ncu(0)) == 0 && !h[e].caught_up(),
+              "caughtmark: an empty start over leftover rows deletes both and is not caught up");
+        h.nodes[e].reset();  // before its store goes
+    }
+    {
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true, 1152, true);
+        MemoryKv& kv = *h.kvs.back();
+        h.tick_monero();
+        kv.fail_next = 1;
+        const pb::NodeEventResult own = h.mine(a, 1, 4110, false);
+        check(own.action == pb::NodeAction::NodeInternal && h[a].poisoned() && kv.data.count(mark) == 0 && !h[a].caught_up(),
+              "caughtmark: the first carrier's batch refused: the store poisoned, no mark, not caught up");
+    }
+    {
+        Harness h(net);
+        FakeWire w;
+        KatRelay a = kat_relay(h, w, table0(net), true);
+        KatRelay j = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, nullptr, true);
+        MemoryKv& kvj = *h.kvs.back();
+        std::map<std::size_t, std::vector<std::string>> lines;
+        g_relay_lines = &lines;
+        w.connect(1, 0);
+        w.run();
+        for (int k = 0; k < 3; ++k) {
+            h.now += 1;
+            j.relay->tick();
+            w.run();
+        }
+        check(h[j.node].tree().best().pos == 0 && !h[j.node].caught_up() && kvj.data.count(mark) == 0
+                      && caught_of(lines, j.node).empty(),
+              "caughtmark: a node at the first position beside a peer at the first position: not caught up, no line");
+        h.tick_monero();
+        const bool mined = mine_on(h, w, a.node, 1, 4120);
+        g_relay_lines = nullptr;
+        const std::vector<std::string> cl = caught_of(lines, j.node);
+        const std::optional<CaughtLine> c = cl.size() == 1 ? parse_caught(cl[0]) : std::nullopt;
+        check(mined && h[j.node].tree().best().pos == 1 && h[j.node].caught_up() && kvj.data.count(mark) != 0 && c
+                      && c->form == kCaughtDone && c->pos == 1,
+              "caughtmark: the first carrier it receives ends it: one caught-up line at position 1, the mark written");
+        const std::size_t r = load_node(h, kvj, h.config(table0(net)));
+        check(h[r].caught_up() && tstatus(h, r) == pb::TemplateStatus::Ok,
+              "caughtmark: that node restarted with no peer builds templates");
+    }
+    // holder: the store's mark gone or torn; the holder goes on, the empty node takes the chain, both extend it
+    const auto holder = [&](bool torn) -> std::array<bool, 3> {
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true, 1152, true);
+        for (std::uint32_t k = 0; k < 2; ++k) {
+            h.tick_monero();
+            (void)h.mine(a, 1, 4130 + k, false);
+        }
+        h.q.clear();
+        MemoryKv old_store = *h.kvs.back();
+        if (!torn)
+            old_store.data.erase(mark);
+        else if (std::string& v = old_store.data[mark]; !v.empty())
+            v.pop_back();
+        if (pb::pathb_load(old_store, net.pool_id, net.rules_g, in).fault != pb::StoreFault::None) return {};
+        const pb::Hash32 tip = h[a].tree().best().id;
+        FakeWire w;
+        KatRelay s = kat_relay_loaded(h, w, old_store, h.config(table0(net)));
+        MemoryKv& kvs = *h.kvs.back();
+        KatRelay e = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, nullptr, true);
+        const bool alone = h[s.node].tree().best().id == tip && h[s.node].tree().best().pos == 2 && !h[s.node].caught_up()
+                           && tstatus(h, s.node) == pb::TemplateStatus::NoPathbPeer
+                           && tstatus(h, e.node) == pb::TemplateStatus::WaitingForChain;
+        std::map<std::size_t, std::vector<std::string>> lines;
+        g_relay_lines = &lines;
+        w.connect(1, 0);
+        w.run();
+        for (int k = 0; k < 3; ++k) {
+            h.now += 1;
+            s.relay->tick();
+            e.relay->tick();
+            w.run();
+        }
+        g_relay_lines = nullptr;
+        const std::vector<std::string> cl = caught_of(lines, s.node);
+        const std::optional<CaughtLine> c = cl.size() == 1 ? parse_caught(cl[0]) : std::nullopt;
+        const bool ends = alone && h[s.node].caught_up() && kvs.data.count(mark) != 0 && pb::decode_caught(kvs.data.at(mark))
+                          && c && c->form == kCaughtDone && c->pos == 2 && tstatus(h, s.node) == pb::TemplateStatus::Ok;
+        const bool takes = h[e.node].tree().best().id == tip && h[e.node].caught_up()
+                           && tstatus(h, e.node) == pb::TemplateStatus::Ok;
+        h.tick_monero();
+        const bool m1 = mine_on(h, w, s.node, 1, 4140);
+        const bool m2 = mine_on(h, w, e.node, 2, 4141);
+        return {ends, takes, m1 && m2 && h[s.node].tree().best().pos == 4
+                                     && h[s.node].tree().best().id == h[e.node].tree().best().id};
+    };
+    const std::array<bool, 3> gone = holder(false), torn = holder(true);
+    check(gone[0], "caughtmark: the one holder of the chain, no mark in its store: an empty node of the pool connects, the "
+                   "holder's catch-up ends, the mark is written and it builds templates");
+    check(gone[1], "caughtmark: ... the empty node takes the chain from it and builds templates too");
+    check(gone[2], "caughtmark: ... and a carrier of each goes onto the same chain");
+    check(torn[0] && torn[1] && torn[2],
+          "caughtmark: the one holder with a torn mark: the same node ends its wait, the mark is written whole, both go on");
+}
+
+// catchkeep: a store not caught up (no mark in it) holding A's chain (6 positions, placed by a walk with no HELLO,
 // then restarted) whose one HELLO peer B holds a lighter branch (positions 1..4 and its own 5): the catch-up toward B's
 // unheld tip steps down to the fork, its reply is kept by the node's own header work, and the catch-up ending by that
-// reply leaves the store caught up: the record leaves, the chain is A's, and with no peer it builds templates.
+// reply leaves the store caught up: the mark is written, the chain is A's, and with no peer it builds templates.
 void catchkeep() {
     const KatNet net;
     Harness h(net);
@@ -10293,8 +13067,8 @@ void catchkeep() {
         if (const std::optional<pb::Hash32> id = h[a].store().best_at(x))
             (void)h[jw].on_carrier(77, *pb::encode_fc_carrier(0, *h[a].bodies().get(*id), 16));
     h.q.clear();
-    const std::string ncu = pb::store_keys::ncu(0);
-    const bool walked = h[jw].tree().best().id == tip_a && !h[jw].caught_up() && kvw.data.count(ncu) != 0;
+    const std::string mark = pb::store_keys::caught(0);
+    const bool walked = h[jw].tree().best().id == tip_a && !h[jw].caught_up() && kvw.data.count(mark) == 0;
     KatRelay j = kat_relay_loaded(h, w, kvw, h.config(table0(net)));
     MemoryKv& kvj = *h.kvs.back();
     const pb::TemplateStatus s0 = tstatus(h, j.node);
@@ -10307,7 +13081,7 @@ void catchkeep() {
     w.run();
     const std::uint64_t t_line = h.now * 1000;  // the relay clock's wall_s() * 1000 (the KAT clock sets no wall_ms)
     const std::uint64_t asks = j.relay->stats().catchup_requests.load();
-    const bool caught = h[j.node].caught_up() && kvj.data.count(ncu) == 0 && !h[j.node].first_round_open();
+    const bool caught = h[j.node].caught_up() && kvj.data.count(mark) != 0 && !h[j.node].first_round_open();
     const bool kept = h[j.node].tree().best().id == tip_a && !h[j.node].holds_tip(h[b].tree().best().id);
     w.links[2]->disconnect(w.id(2, 1));
     w.run();
@@ -10320,10 +13094,10 @@ void catchkeep() {
                 (unsigned long long)h[j.node].tree().best().pos, (unsigned long long)h[b].tree().best().pos,
                 (unsigned long long)asks, caught ? 1 : 0, static_cast<int>(s0), static_cast<int>(s1));
     check(br.ok && walked && claim_loses && s0 == pb::TemplateStatus::NoPathbPeer,
-          "catchkeep: setup (J not caught up at A's tip 6, its record kept; B's tip 5 lighter and not held at J)");
+          "catchkeep: setup (J not caught up at A's tip 6, no mark; B's tip 5 lighter and not held at J)");
     check(asks >= 2 && kept && caught && s1 != pb::TemplateStatus::NoPathbPeer && s1 != pb::TemplateStatus::CatchingUp,
           "catchkeep: the catch-up toward B's unheld lighter tip ends at its reply (A's chain kept) and leaves the store "
-          "caught up: the record gone, templates with no peer (asks " + std::to_string(asks) + ")");
+          "caught up: the mark written, templates with no peer (asks " + std::to_string(asks) + ")");
     std::printf("  catchkeep: %s\n", cl.empty() ? "no caught-up line" : cl[0].c_str());
     check(c && c->form == kCaughtDone && c->pos == 6 && c->pos == h[j.node].tree().best().pos && c->t == t_line,
           "catchkeep: one caught-up line, the done-test form ending \" at pos 6 t=" + std::to_string(t_line) +
@@ -10396,8 +13170,10 @@ void catchlight() {
 
 // ---------------------------------------------------------------------------
 // The template gate during a catch-up (E-194) and the caught-up line (E-193).
-// The gate is open at node i: a template is attempted (no CatchingUp, no NoPathbPeer).
+// The gate is open at node i: a template is attempted (no CatchingUp, no NoPathbPeer). At the first position no template
+// is built whatever the gate says: the gate's own state there.
 bool gate_open(Harness& h, std::size_t i) {
+    if (h[i].at_first_position()) return h[i].has_pathb_peer() && !h[i].gate_held();
     const pb::TemplateStatus s = tstatus(h, i);
     return s != pb::TemplateStatus::CatchingUp && s != pb::TemplateStatus::NoPathbPeer;
 }
@@ -10666,7 +13442,7 @@ void gatepassidle() {
 }
 
 // gatenowin (E-194 (v)): after the first round a page or side-header delivery holds the gate only toward a tip whose
-// verified header work wins. J, a store not caught up (its record K_NCU), holds A's chain (6 shared positions and 35
+// verified header work wins. J, a store not caught up (no mark in it), holds A's chain (6 shared positions and 35
 // of A's own, walked with no HELLO, then restarted); its one HELLO peer B holds a lighter branch (the 6 shared and 30 of
 // its own), so no header B serves wins against J's best. B answers every request of J's catch-up (its locator steps,
 // then its branch in pages of a few headers), one frame every 2 s, for more than P-53: past the first round the gate
@@ -10728,7 +13504,7 @@ void gatenowin() {
                 h[j.node].caught_up() ? 1 : 0, secs, h[j.node].tree().best().id == tip_a ? 1 : 0);
     check(br.ok && walked && !pb::fork_choice_prefers(pb::ChainTip{h[b].tree().best().cum_work, tip_b},
                                                       pb::ChainTip{h[j.node].tree().best().cum_work, tip_a}),
-          "gatenowin: setup (J not caught up at A's tip, its record kept; B's tip lighter, not held at J)");
+          "gatenowin: setup (J not caught up at A's tip, no mark; B's tip lighter, not held at J)");
     check(after_round >= 4 && last_after - first_after > p53 && open_s > p53 && held_s == 0,
           "gatenowin: B keeps answering J's page requests inside P-53 for more than P-53 with no verified win: past the "
           "first round the gate stays open (held " + std::to_string(held_s) + " s, open " + std::to_string(open_s) + " s)");
@@ -10980,7 +13756,7 @@ void draindrop() {
 struct GateReads {
     int open_in_hand = 0, held_in_hand = 0, open_after = 0, held_after = 0;
     void read(Harness& h, std::size_t node) {
-        const bool open = gate_open(h, node), in_hand = !h[node].drain_done();
+        const bool open = gate_open(h, node), in_hand = !h[node].nothing_in_hand();
         if (in_hand) ++(open ? open_in_hand : held_in_hand);
         else ++(open ? open_after : held_after);
     }
@@ -11313,7 +14089,8 @@ void gatehand() {
 }
 
 // gatejp (E-166 (v), E-194 (vi)): a hand-over by JoinerPath is no end. J, a store not caught up, walked D's chain
-// 1..10 (C's 1, 2 and D's own 3..10), its journal base at 6 (above tip - J); C holds C's 1, 2 and its own 3..14
+// 1..10 (C's 1, 2 and D's own 3..10), its store base (StoreHead::base_pos, set by hand) at 6 (above tip - J); C holds
+// C's 1, 2 and its own 3..14
 // (heavier). Three copies of D's carriers are parked at J's relay (run again 20 s later). J meets C: its catch-up steps
 // down to position 2, C's headers win and fork below J's journal base, so C's tip is handed to the joiner (no attempt:
 // one HELLO tail, P-40). Then D connects (its tip held at J). Read after every tick of J for 30 s: held while frames
@@ -11354,7 +14131,7 @@ void gatejp() {
     h.q.clear();
     ok = ok && h[jw].tree().best().pos == 10 && !h[jw].caught_up() && h[c.node].tree().best().pos == 14 &&
          copies.size() == 10;
-    {  // the journal base at 6: above tip - J
+    {  // the store base (StoreHead::base_pos, set by hand) at 6: above tip - J
         pb::StoreHead hd = *pb::decode_phead(kvw.data[pb::store_keys::phead(0)]);
         hd.base_pos = 6;
         kvw.data[pb::store_keys::phead(0)] = pb::encode_phead(hd);
@@ -11402,7 +14179,7 @@ void gatejp() {
           "gatejp: the JoinerPath hand-over is no end: no caught-up line and K_NCU set, D's catch-up ended or not");
 }
 
-// gatejpnp (E-166 (v), P-52): gatejp's shape (J at 10, its journal base at 6; C at 14, heavier, forking at 2; D's tip
+// gatejpnp (E-166 (v), P-52): gatejp's shape (J at 10, its store base at 6; C at 14, heavier, forking at 2; D's tip
 // held at J; three copies of D's carriers parked at J's relay, run again 5 s later) with no live (tip, C) pair at C's
 // JoinerPath reply. Once J handles C's HELLO, C's tip is offered to the joiner and attempted; C answers the attempt's
 // top page with
@@ -11469,7 +14246,7 @@ JpnpOut gate_jp_np(int mode) {
     h.q.clear();
     ok = ok && h[jw].tree().best().pos == 10 && !h[jw].caught_up() && h[c.node].tree().best().pos == 14
          && h[e.node].tree().best().pos == 3 && copies.size() == 10 && top.size() == (mode == 0 ? 3u : 2u);
-    {  // the journal base at 6: above tip - J
+    {  // the store base (StoreHead::base_pos, set by hand) at 6: above tip - J
         pb::StoreHead hd = *pb::decode_phead(kvw.data[pb::store_keys::phead(0)]);
         hd.base_pos = 6;
         kvw.data[pb::store_keys::phead(0)] = pb::encode_phead(hd);
@@ -12548,10 +15325,10 @@ void basedrop() {
 }
 
 // seedprune (the seed need not stay held: the fold carries its state from the request's send): A (journal depth 20,
-// body_keep 5) and B share 1,200 positions (the fork); cut, A mines a of its own, B b. A asks B from A's position 10 with
+// body_keep 5) and B share 3,700 positions (the fork); cut, A mines a of its own, B b. A asks B from A's position 10 with
 // max 50; A prunes (its tree's root above the seed) before the first reply or between pages 1 and 2; the decision:
-//   win deep (a 21, b 29; pruned before the first reply): JoinerPath, fork point 1,200;
-//   win      (a 20, b 28; pruned between pages): FetchBodies, fork point 1,200;
+//   win deep (a 21, b 29; pruned before the first reply): JoinerPath, fork point 3,700;
+//   win      (a 20, b 28; pruned between pages): FetchBodies, fork point 3,700;
 //   loss     (a 24, b 20; pruned between pages): Keep at the reply carrying `stop`.
 void seedprune() {
     struct Case {
@@ -12568,9 +15345,9 @@ void seedprune() {
         s.a = h.nodes.size();
         h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(s.a), nullptr));
         s.b = h.add(table0(net), true);
-        for (std::uint32_t i = 0; i < 1200; ++i) {
+        for (std::uint32_t i = 0; i < 3700; ++i) {
             if (i % 12 == 0) h.tick_monero(1);
-            h.mine(s.a, i % 5, 20000 + i);
+            h.mine(s.a, i % 5, 120000 + i);
         }
         s.fork = h[s.a].tree().best().id;
         s.fork_pos = h[s.a].tree().best().pos;
@@ -12590,7 +15367,7 @@ void seedprune() {
         if (cs.before) (void)h[s.a].prune(h.now);
         std::vector<HK> kinds;
         pb::PathbNode::HeadersOutcome o;
-        for (int p = 0; p < 40; ++p) {
+        for (int p = 0; p < 120; ++p) {
             o = serve_page(h, s);
             kinds.push_back(o.kind);
             if (!cs.before && p == 0) (void)h[s.a].prune(h.now);
@@ -12936,12 +15713,12 @@ void deepband() {
 // deeppruned (S1.5, E-38; a pruned full node offers no HELLO tip; its catch-up's reply with no header from its root
 // offers the peer's tip as a root-evidence pair): deepband's shape at a pruned C. A and C (journal depth 20, body_keep 5)
 // share S positions (F = S); C, cut off, mines d of its own, A d + 8 (heavier) or d - 4 (lighter: C's headers and
-// carriers do not reach A); C prunes (its tree's root above 0), then reconnects; its join worker is stepped every
-// second for 60 s.
+// carriers do not reach A), both on the same Monero heights; C prunes (its tree's root above 0), then reconnects; its
+// join worker is stepped every second for 60 s.
 //   base - 1 (d 21): one attempt, Completed, a joiner switch;
 //   base (d 20), base + 1 (d 19): a journal switch in phase 1; 0 attempts;
 //   lighter, root <= F < base (d 24, A d - 4): Keep at `stop`; 0 attempts;
-//   F < root (d 1,200): one attempt, Completed, a joiner switch.
+//   F < root (d 3,600): one attempt, Completed, a joiner switch.
 struct DeepPruned {
     bool setup = false, healed = false, kept = false;
     bool catchup_open = true, stop_indexed = false;  // the catch-up toward A; A's tip header indexed (the comparison read it)
@@ -12953,6 +15730,7 @@ DeepPruned deep_pruned(std::uint64_t shared, std::uint64_t d_c, std::uint64_t d_
     const KatNet net;
     Harness h(net);
     FakeWire w;
+    w.compressed_clock = true;  // A's chain of up to 3,600 shared carriers at a held clock (3,629 frames on one link in one simulated second)
     DeepPruned o;
     KatRelay a = kat_relay(h, w, table0(net), true, false);
     std::map<std::size_t, std::vector<std::string>> lines;
@@ -12974,13 +15752,10 @@ DeepPruned deep_pruned(std::uint64_t shared, std::uint64_t d_c, std::uint64_t d_
     o.f = h[a.node].tree().best().pos;
     w.links[1]->disconnect(w.id(1, 0));
     w.run();
-    for (std::uint64_t i = 0; i < d_c && ok; ++i) {
+    for (std::uint64_t i = 0; i < std::max(d_c, d_a) && ok; ++i) {  // both partitions on the same Monero heights
         if (i % 12 == 0) h.tick_monero();
-        ok = mine_on(h, w, c.node, static_cast<std::size_t>(i % 5), nonce++);
-    }
-    for (std::uint64_t i = 0; i < d_a && ok; ++i) {
-        if (i % 12 == 0) h.tick_monero();
-        ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), nonce++);
+        if (i < d_c) ok = mine_on(h, w, c.node, static_cast<std::size_t>(i % 5), nonce++);
+        if (ok && i < d_a) ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), nonce++);
     }
     (void)h[c.node].prune(h.now);
     o.root = h[c.node].tree().genesis().pos;
@@ -13031,8 +15806,8 @@ void deeppruned() {
         const char* name;
         std::uint64_t shared, d_c, d_a;
     };
-    for (const Case cs : {Case{"base - 1", 1175, 21, 29}, Case{"base", 1175, 20, 28}, Case{"base + 1", 1175, 19, 27},
-                          Case{"lighter", 1175, 24, 20}, Case{"F < root", 40, 1200, 1208}}) {
+    for (const Case cs : {Case{"base - 1", 3600, 21, 29}, Case{"base", 3600, 20, 28}, Case{"base + 1", 3600, 19, 27},
+                          Case{"lighter", 3600, 24, 20}, Case{"F < root", 40, 3600, 3608}}) {
         const DeepPruned o = deep_pruned(cs.shared, cs.d_c, cs.d_a, std::string(cs.name) == "lighter");
         const std::string tag = std::string("deeppruned ") + cs.name;
         const std::string n0 = cs.name;
@@ -13058,8 +15833,9 @@ void deeppruned() {
     }
 }
 
-// A pruned store not caught up: A and D share `shared` positions; D, cut off, mines `d_c` of its own, A `d_a`; a store
-// not caught up (journal depth 20, body_keep 5) walks D's chain and prunes; it restarts from its store as C2 (wire 2).
+// A pruned store not caught up: A and D share `shared` positions; D, cut off, mines `d_c` of its own, A `d_a` (both on
+// the same Monero heights); a store not caught up (journal depth 20, body_keep 5) walks D's chain and prunes; it
+// restarts from its store as C2 (wire 2).
 // `hide_pos` (C2's view): the P_r of A's carrier at that position hidden (0: none).
 struct PrunedRestart {
     KatNet net;
@@ -13072,8 +15848,9 @@ struct PrunedRestart {
     bool ok = true;
     std::uint64_t root = 0;
     pb::Hash32 a_tip{};
-    PrunedRestart(std::uint64_t shared, std::uint64_t d_c, std::uint64_t d_a, std::uint64_t hide_pos)
+    PrunedRestart(std::uint64_t shared, std::uint64_t d_c, std::uint64_t d_a, std::uint64_t hide_pos, bool compressed_clock)
         : h(net), hrows(net.rows, hidden), hview(hrows) {
+        w.compressed_clock = compressed_clock;  // the rig parameter: `shared` carriers flooded A to D at a held clock
         a = kat_relay(h, w, table0(net), true);  // wire 0
         d = kat_relay(h, w, table0(net), true);  // wire 1
         w.connect(0, 1);
@@ -13086,13 +15863,10 @@ struct PrunedRestart {
         ok = ok && h[d.node].tree().best().id == h[a.node].tree().best().id;
         w.links[1]->disconnect(w.id(1, 0));
         w.run();
-        for (std::uint64_t i = 0; i < d_c && ok; ++i) {
+        for (std::uint64_t i = 0; i < std::max(d_c, d_a) && ok; ++i) {
             if (i % 12 == 0) h.tick_monero();
-            ok = mine_on(h, w, d.node, static_cast<std::size_t>(i % 5), nonce++);
-        }
-        for (std::uint64_t i = 0; i < d_a && ok; ++i) {
-            if (i % 12 == 0) h.tick_monero();
-            ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), nonce++);
+            if (i < d_c) ok = mine_on(h, w, d.node, static_cast<std::size_t>(i % 5), nonce++);
+            if (ok && i < d_a) ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), nonce++);
         }
         a_tip = h[a.node].tree().best().id;
         pb::PathbNodeConfig cfg = h.config(table0(net), false, 20);
@@ -13134,11 +15908,11 @@ struct PrunedRestart {
 };
 
 // rootevid (a pruned full node's reply with no header from its root; a store not caught up): A and D share 40; D mines
-// 1,200 of its own, A 1,208; C2 walked D's chain, pruned (its root above the fork 40). C2 meets A: its catch-up's request from its
+// 3,600 of its own, A 3,608; C2 walked D's chain, pruned (its root above the fork 40). C2 meets A: its catch-up's request from its
 // lowest held position gets no header: the root-evidence line (that position), A's tip a root-evidence pair, the
 // hand-over recorded (no caught-up line at the reply); the attempt Completed, adopted; then the caught-up line.
 void rootevid() {
-    PrunedRestart r(40, 1200, 1208, 0);
+    PrunedRestart r(40, 3600, 3608, 0, false);  // 40 shared: the production meter
     std::map<std::size_t, std::vector<std::string>> lines;
     g_relay_lines = &lines;
     r.w.connect(0, 2);
@@ -13182,11 +15956,11 @@ void rootevid() {
           "rootevid: one attempt, Completed, adopted; then the caught-up line");
 }
 
-// fd1mark (a deferred catch-up step's offer at a pruned full node): A and D share 1,200; D mines 20 of its own, A 28;
-// C2 walked D's chain, pruned, the P_r of A's position 1,205 hidden at C2. C2's catch-up toward A defers on it past its
+// fd1mark (a deferred catch-up step's offer at a pruned full node): A and D share 3,600; D mines 20 of its own, A 28;
+// C2 walked D's chain, pruned, the P_r of A's position 3,605 hidden at C2. C2's catch-up toward A defers on it past its
 // context's time: A's tip offered to the joiner as a root-evidence pair.
 void fd1mark() {
-    PrunedRestart r(1200, 20, 28, 1205);
+    PrunedRestart r(3600, 20, 28, 3605, true);  // 3,600 shared at a held clock (3,600 frames on one link in one simulated second)
     r.w.connect(0, 2);
     r.w.run();
     const std::uint64_t pa = r.w.id(2, 0);
@@ -13951,7 +16725,7 @@ void gatewin() {
 // after kCtxTtlMs. The P_r shown again (no Monero tip event: the catch-up's deferred request waits), a frame of A is
 // parked at J's relay (received and not judged; run again 30 s later) and J's attempt completes and adopts: K_NCU
 // stays (its record in the adopted store), no template is built and no caught-up line is printed while that frame is
-// in hand; once it is judged, K_NCU ends, the record leaves the store and the caught-up line is printed.
+// in hand; once it is judged, K_NCU ends, the store gets its mark and the caught-up line is printed.
 void adoptdrain() {
     const KatNet net;
     Harness h(net);
@@ -13978,7 +16752,7 @@ void adoptdrain() {
     KatRelay j = kat_relay(h, w, table0(net), false, false, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; }, nullptr,
                            hide_blocks(hidden, hview), true);
     MemoryKv& kvj = *h.kvs.back();
-    const std::string ncu = pb::store_keys::ncu(0);
+    const std::string mark = pb::store_keys::caught(0);
     pb::PathbRelayNode& rj = *j.relay;
     std::map<std::size_t, std::vector<std::string>> lines;
     g_relay_lines = &lines;
@@ -13999,13 +16773,13 @@ void adoptdrain() {
         w.run();
     }
     const bool adopted = st && st->switched && st->sw.adopted && h[j.node].joined() != nullptr;
-    const bool kept = !h[j.node].caught_up() && kvj.data.count(ncu) != 0 && rj.parked_size() == 1
+    const bool kept = !h[j.node].caught_up() && kvj.data.count(mark) == 0 && rj.parked_size() == 1
                       && caught_of(lines, j.node).empty();
     h.now += 1;
     rj.tick();
     w.run();
     const pb::TemplateStatus s_due = tstatus(h, j.node);
-    const bool still = !h[j.node].caught_up() && kvj.data.count(ncu) != 0;
+    const bool still = !h[j.node].caught_up() && kvj.data.count(mark) == 0;
     int secs = 0;
     for (; secs < 60 && !h[j.node].caught_up(); ++secs) {  // the parked frame runs at its time and is judged
         h.now += 1;
@@ -14016,18 +16790,18 @@ void adoptdrain() {
     g_relay_lines = nullptr;
     const std::optional<CaughtLine> c = cl.size() == 1 ? parse_caught(cl[0]) : std::nullopt;
     std::printf("  adoptdrain: offered %d; adopted %d (J at %llu); K_NCU kept with the frame in hand %d, after a tick %d "
-                "(status %d); caught up after %d s, the record %s; parked %zu\n",
+                "(status %d); caught up after %d s, the mark %s; parked %zu\n",
                 offered ? 1 : 0, adopted ? 1 : 0, (unsigned long long)h[j.node].tree().best().pos, kept ? 1 : 0,
-                still ? 1 : 0, static_cast<int>(s_due), secs, kvj.data.count(ncu) == 0 ? "gone" : "kept",
+                still ? 1 : 0, static_cast<int>(s_due), secs, kvj.data.count(mark) != 0 ? "written" : "absent",
                 rj.parked_size());
     std::printf("  adoptdrain: %s\n", cl.empty() ? "no caught-up line" : cl[0].c_str());
     check(offered && adopted, "adoptdrain: setup (J's catch-up DEFERs, A's tip offered; the attempt adopts)");
     check(kept && still && (s_due == pb::TemplateStatus::CatchingUp || s_due == pb::TemplateStatus::RestsOnClaims),
-          "adoptdrain: the adoption with a frame received and not judged: K_NCU stays (its record in the adopted store), "
+          "adoptdrain: the adoption with a frame received and not judged: K_NCU stays (no mark in the adopted store), "
           "no template (status " + std::to_string(static_cast<int>(s_due)) + ")");
-    check(h[j.node].caught_up() && kvj.data.count(ncu) == 0 && h.now >= until_s && rj.parked_size() == 0
+    check(h[j.node].caught_up() && kvj.data.count(mark) != 0 && h.now >= until_s && rj.parked_size() == 0
                   && h[j.node].tree().best().id == tip && rj.stats().strikes.load() == 0 && rj.stats().bans.load() == 0,
-          "adoptdrain: the frame judged: K_NCU ends, its record leaves the store; J at A's tip; no token");
+          "adoptdrain: the frame judged: K_NCU ends, the store gets its mark; J at A's tip; no token");
     check(c && c->form == kCaughtDone && c->pos == h[j.node].tree().best().pos,
           "adoptdrain: one caught-up line when K_NCU ends, with its \" at pos <n> t=<ms>\" suffix (lines " +
                   std::to_string(cl.size()) + ")");
@@ -14204,8 +16978,9 @@ void adoptdefer() {
 //                 attempt Completed, adopted. J's catch-up toward C restarts: page 1, its continuation answered with no
 //                 header (paused, no catch-up deferral left); the next FC_GETHEADERS to C: from page 1's last header,
 //                 P-53 after that page's send.
-//   seed pruned : C (journal depth 20, body_keep 5) and A share 40; C mines 1,200 of its own, A 1,208; the P_r of A's 41st
-//                 (page 3 of C's comparison from its root) hidden at C. The comparison pauses on it; 15 s later C prunes
+//   seed pruned : C (journal depth 20, body_keep 5) and A share 40; C mines 3,600 of its own, A 3,608 (both on the same
+//                 Monero heights); the P_r of A's 41st (page 3 of C's comparison from its root) hidden at C. The
+//                 comparison pauses on it; 15 s later C prunes
 //                 (the seed, its root, no longer held) and the P_r is shown: the deferral's re-ask is dropped (its seed
 //                 not held); the resume at the next tick, from the paused page's `from`; the comparison runs to its
 //                 decision (JoinerPath at 40).
@@ -14353,13 +17128,10 @@ void adoptresume() {
         }
         w.links[1]->disconnect(w.id(1, 0));
         w.run();
-        for (int i = 0; i < 1200 && ok; ++i) {
+        for (int i = 0; i < 3608 && ok; ++i) {  // both partitions on the same Monero heights
             if (i % 12 == 0) h.tick_monero();
-            ok = mine_on(h, w, c.node, static_cast<std::size_t>(i % 5), nonce++);
-        }
-        for (int i = 0; i < 1208 && ok; ++i) {
-            if (i % 12 == 0) h.tick_monero();
-            ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), nonce++);
+            if (i < 3600) ok = mine_on(h, w, c.node, static_cast<std::size_t>(i % 5), nonce++);
+            if (ok) ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), nonce++);
         }
         const std::optional<pb::Hash32> a41 = h[a.node].store().best_at(41);
         const pb::Hash32 pr = a41 ? h[a.node].bodies().get(*a41)->own.blob.prev_id : pb::Hash32{};
@@ -14427,7 +17199,7 @@ void adoptresume() {
 }
 
 // e185mark (an empty reply to a request from position 0 at a node that pruned meanwhile): A and C (journal depth 20,
-// body_keep 5) share 1,175 (F); C, cut off, mines 24 of its own, A 20 (lighter; C's headers and carriers do not reach
+// body_keep 5) share 3,600 (F); C, cut off, mines 24 of its own, A 20 (lighter; C's headers and carriers do not reach
 // A). C reconnects unpruned; A's replies to C's catch-up carry no header (the locator walks to position 0); C prunes (its
 // first prune) before the reply to its request from position 0 arrives: A's tip a root-evidence pair; its attempt
 // checks the branch's work from F from C's records (its root <= F < its base): A lighter, OutOfScope, no token; C's
@@ -14436,6 +17208,7 @@ void e185mark() {
     const KatNet net;
     Harness h(net);
     FakeWire w;
+    w.compressed_clock = true;  // A's chain of 3,600 carriers at a held clock (3,600 frames on one link in one simulated second)
     KatRelay a = kat_relay(h, w, table0(net), true);  // wire 0
     KatRelay c = kat_relay(h, w, table0(net), true, false, [](pb::PathbRelayOptions& r) { r.join_min_peers = 1; },
                            [](pb::PathbNodeConfig& cf) {
@@ -14448,7 +17221,7 @@ void e185mark() {
     w.run();
     bool ok = true;
     std::uint32_t nonce = 70000;
-    for (std::uint64_t i = 0; i < 1175 && ok; ++i) {
+    for (std::uint64_t i = 0; i < 3600 && ok; ++i) {
         if (i % 12 == 0) h.tick_monero();
         ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), nonce++);
     }
@@ -14546,7 +17319,7 @@ void e185mark() {
 // rootevidneg (the offer at a pruned full node's root reply leaves no live pair): rootevid's shape, A excluded at C2's
 // joiner before C2 meets A: no root-evidence line; the catch-up ends by its reply (the caught-up line); no attempt.
 void rootevidneg() {
-    PrunedRestart r(40, 1200, 1208, 0);
+    PrunedRestart r(40, 3600, 3608, 0, false);  // 40 shared: the production meter
     std::map<std::size_t, std::vector<std::string>> lines;
     g_relay_lines = &lines;
     r.w.connect(0, 2);
@@ -14604,7 +17377,7 @@ void catchoffer() {
     const pb::Hash32 own_tip = h[jn].tree().best().id;
     const pb::Hash32 tip_b = h[b].tree().best().id;
     const bool walked = h[jn].tree().best().pos == 8 && own_tip == h[a].store().best_tip() && !h[jn].caught_up()
-                        && kvj.data.count(pb::store_keys::ncu(0)) != 0 && h[b].tree().best().pos == 3
+                        && kvj.data.count(pb::store_keys::caught(0)) == 0 && h[b].tree().best().pos == 3
                         && h[jn].store().base_pos() > 2;
     const bool lighter = ::c2pool::xmr::native::u128_greater(h[jn].tree().best().cum_work, h[b].tree().best().cum_work);
     KatTransport tr(h, jn);
@@ -14631,9 +17404,9 @@ void catchoffer() {
                   && h[jn].joiner().queue().size() == 0,
           "catchoffer: the one attempt completes and rule (4) keeps J's chain; the pair is not queued again" +
                   (st.report ? std::string(": ") + rep_desc(*st.report) : std::string(": no attempt")));
-    // the completed attempt that rule (4) did not take ends K_NCU: no record; with no peer, and after a restart, no
+    // the completed attempt that rule (4) did not take ends K_NCU: the mark; with no peer, and after a restart, no
     // NoPathbPeer and no first round
-    const bool ended = st.caught_up && h[jn].caught_up() && kvj.data.count(pb::store_keys::ncu(0)) == 0;
+    const bool ended = st.caught_up && h[jn].caught_up() && kvj.data.count(pb::store_keys::caught(0)) != 0;
     const std::size_t jr = load_node(h, kvj, h.config(table0(net), false, J));
     const pb::TemplateStatus s_restart = tstatus(h, jr);
     const pb::HelloCheck hr = h.hello(jr, b);
@@ -14645,7 +17418,7 @@ void catchoffer() {
     check(ended && h[jr].caught_up() && s_restart != pb::TemplateStatus::NoPathbPeer
                   && s_restart != pb::TemplateStatus::CatchingUp && hr.verdict == pb::HelloVerdict::Accept
                   && !h[jr].first_round_open() && s_hello != pb::TemplateStatus::CatchingUp,
-          "catchoffer: the completed attempt that rule (4) did not take ends K_NCU: the record gone; restarted with no "
+          "catchoffer: the completed attempt that rule (4) did not take ends K_NCU: the mark written; restarted with no "
           "peer, templates; a HELLO opens no first round");
 }
 
@@ -14667,8 +17440,8 @@ void revcatchundec() {
         if (const std::optional<pb::Hash32> id = h[a].store().best_at(x))
             (void)h[jw].on_carrier(77, *pb::encode_fc_carrier(0, *h[a].bodies().get(*id), 16));
     h.q.clear();
-    const std::string ncu = pb::store_keys::ncu(0);
-    const bool walked = h[jw].tree().best().id == tip_a && !h[jw].caught_up() && kvw.data.count(ncu) != 0;
+    const std::string mark = pb::store_keys::caught(0);
+    const bool walked = h[jw].tree().best().id == tip_a && !h[jw].caught_up() && kvw.data.count(mark) == 0;
     KatRelay j = kat_relay_loaded(h, w, kvw, h.config(table0(net)));
     MemoryKv& kvj = *h.kvs.back();
     const pb::TemplateStatus s0 = tstatus(h, j.node);
@@ -14684,7 +17457,7 @@ void revcatchundec() {
     w.run();
     const std::uint64_t asks = j.relay->stats().catchup_requests.load();
     const std::uint64_t strikes = j.relay->stats().strikes.load();
-    const bool caught = h[j.node].caught_up() && kvj.data.count(ncu) == 0 && !h[j.node].first_round_open();
+    const bool caught = h[j.node].caught_up() && kvj.data.count(mark) != 0 && !h[j.node].first_round_open();
     const bool kept = h[j.node].tree().best().id == tip_a;
     w.links[2]->disconnect(w.id(2, 1));
     w.run();
@@ -14707,7 +17480,7 @@ void revcatchundec() {
 //   strike  B holds 4 shared and its own 5, 6; J at A's tip 7; B's reply 4, 5, 6 reaches J as 4, 6 (a link broken
 //           inside the reply): STRIKE;
 //   ban     B holds 4 shared and its own 5, which fails its PoW at d at J: BAN.
-// Either way the store not caught up becomes caught up (the record leaves), its chain is kept, and with no peer it
+// Either way the store not caught up becomes caught up (its mark written), its chain is kept, and with no peer it
 // builds templates.
 void catchtok() {
     const KatNet net;
@@ -14725,8 +17498,8 @@ void catchtok() {
             if (const std::optional<pb::Hash32> id = h[a].store().best_at(x))
                 (void)h[jw].on_carrier(77, *pb::encode_fc_carrier(0, *h[a].bodies().get(*id), 16));
         h.q.clear();
-        const std::string ncu = pb::store_keys::ncu(0);
-        const bool walked = h[jw].tree().best().id == tip_a && !h[jw].caught_up() && kvw.data.count(ncu) != 0;
+        const std::string mark = pb::store_keys::caught(0);
+        const bool walked = h[jw].tree().best().id == tip_a && !h[jw].caught_up() && kvw.data.count(mark) == 0;
         KatRelay j = kat_relay_loaded(h, w, kvw, h.config(table0(net)));
         MemoryKv& kvj = *h.kvs.back();
         const pb::TemplateStatus s0 = tstatus(h, j.node);
@@ -14746,7 +17519,7 @@ void catchtok() {
         w.run();
         const pb::PathbRelayStats& st = j.relay->stats();
         const std::uint64_t asks = st.catchup_requests.load(), strikes = st.strikes.load(), bans = st.bans.load();
-        const bool caught = h[j.node].caught_up() && kvj.data.count(ncu) == 0 && !h[j.node].first_round_open();
+        const bool caught = h[j.node].caught_up() && kvj.data.count(mark) != 0 && !h[j.node].first_round_open();
         const bool kept = h[j.node].tree().best().id == tip_a;
         if (w.links[2]->live.count(w.id(2, 1)) != 0) w.links[2]->disconnect(w.id(2, 1));
         w.run();
@@ -14768,7 +17541,7 @@ void catchtok() {
 }
 
 // ---------------------------------------------------------------------------
-// catchheavy: a store not caught up (its record K_NCU; journal depth 4) that walked D's chain 1..8 meets B (A's 1, 2
+// catchheavy: a store not caught up (no mark in it; journal depth 4) that walked D's chain 1..8 meets B (A's 1, 2
 // and its own 3: lighter) and C (A's 1, 2 and its own 3..14: heavier); both forks at 2, below J's journal base. B and C
 // answer J's catch-up requests (from a held id) with no header, as servers that hold none of J's positions; their
 // joiner pages are served. B's tip is offered from the empty reply at position 0 and its attempt completes, rule (4)
@@ -14831,8 +17604,8 @@ HeavyResult catch_heavy(int mode) {  // 0 later, 1 open, 2 silent
         if (const std::optional<pb::Hash32> id = h[d.node].store().best_at(x))
             (void)h[jw].on_carrier(77, *pb::encode_fc_carrier(0, *h[d.node].bodies().get(*id), 16));
     h.q.clear();
-    const std::string ncu = pb::store_keys::ncu(0);
-    out.setup = ok && h[jw].tree().best().pos == 8 && !h[jw].caught_up() && kvw.data.count(ncu) != 0
+    const std::string mark = pb::store_keys::caught(0);
+    out.setup = ok && h[jw].tree().best().pos == 8 && !h[jw].caught_up() && kvw.data.count(mark) == 0
                 && h[a.node].tree().best().pos == 14 && h[b.node].tree().best().pos == 3;
     KatRelay j = kat_relay_loaded(h, w, kvw, h.config(table0(net), false, J),
                                   [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; });
@@ -14919,7 +17692,7 @@ HeavyResult catch_heavy(int mode) {  // 0 later, 1 open, 2 silent
     out.c_asks = rj.stats().catchup_requests.load() - asks0;
     out.j_pos = h[j.node].tree().best().pos;
     out.at_c = h[j.node].tree().best().id == tip_c;
-    out.ncu_end = !h[j.node].caught_up() || kvj.data.count(ncu) != 0;
+    out.ncu_end = !h[j.node].caught_up() || kvj.data.count(mark) == 0;
     if (mode == 2) {
         const std::size_t jr = load_node(h, kvj, h.config(table0(net), false, J));
         (void)h.hello(jr, a.node);
@@ -15020,6 +17793,2019 @@ void catchctx() {
                   && h[j.node].tree().best().pos == 4,
           "catchctx: a caught-up store's catch-up deferred past kCtxTtlMs queues no join pair (offers " +
                   std::to_string(offers) + ")");
+}
+
+// ---------------------------------------------------------------------------
+// seedbranch / seednokey / seedmemo: the seed of P_r's branch through the node's RandomX wiring (pathb_node_rx.hpp:
+// the walk, the memo, node_hash, the keying worker; the KATs' engine hashes to the seed itself, and the PoW word is
+// that hash against the seed of P_r's branch on the net's rows).
+//   seedbranch  L's Monero main chain leaves V's at 3000319 (branch 2, its own block at the seed height 3000320, up to
+//               3000460); L mines to h 3000420; V (main on the other chain) catches up L's chain headers first, then
+//               a frame of L: placed, judged with the seed of each P_r's branch (3000320 on branch 2), no strike, no
+//               ban, L's link kept
+//   seednokey   the same with V's engine holding the main seeds only: the work on branch 2's seed waits for its keying
+//               (no RandomX alarm, no token), is resumed when it is keyed (one keying, within P-53), and is judged; a
+//               frame on it after the seed left the engine is held until the next tip event (a seed is built once in
+//               an interval), then keyed once more and placed
+//   seedlost    the same with the seed keyed at its miss and no keying: each wait recorded after it resumes at once
+//   seedjoin    a load-failed node's join attempt ends on branch 2's seed: the gate shut for P-53, open at the keying
+//               on the same clock; the next attempt joins (seedjoinlost: the seed keyed at its miss)
+//   seedheldcap   the jobs held for a seed, one cap: the source with the most jobs loses its oldest; at the keying the
+//               other source's job is placed
+//   seedkeyfail a failed keying: the RandomX alarm; the held job not run on the clock, once at the tip event
+//   seedthread  seednokey with the keying worker on its own thread
+//   seedrace    a hold overlapping its seed's keying: the job runs at the release (a), or at the next tip event (b)
+//   parkretry   the relay starts with a park retry of 100 .. 2000 ms only
+//   seedmemo    40 kept rows off the index (3000461 .. 3000500) whose parent at 3000460 nobody holds, 3 P_r on them:
+//               after the first walk each call looks up one id (the stopping id) until it arrives; then the walks
+//               resume from it and end on the main chain's seed at 3000320; the row event's drops
+// Every Monero tip event of these KATs runs through rx_event (node_rx_event, as main runs it).
+// ---------------------------------------------------------------------------
+constexpr std::uint8_t kBr2Tag = 0x42;
+constexpr std::uint64_t kSeedEdge = 3000320;  // 2048 x 1465
+constexpr std::uint64_t kBr2Top = 3000460;
+pb::Hash32 br2_block(std::uint64_t h) { return block_id(kBr2Tag, h); }
+
+// The id at the seed height of height(P_r) + 1 on P_r's branch (below the net's rows: the shared main chain).
+pb::Hash32 branch_seed(const KatMoneroRows& rows, const pb::Hash32& p_r) {
+    const std::optional<pb::BranchBlock> b0 = rows.block(p_r);
+    if (!b0) return pb::Hash32{};
+    const std::uint64_t s = ::xmr::coin::rx_seedheight(b0->height + 1);
+    pb::Hash32 cur = p_r;
+    while (const std::optional<pb::BranchBlock> b = rows.block(cur)) {
+        if (b->height == s) return b->id;
+        if (b->height < s) break;
+        cur = b->prev_id;
+    }
+    return mon_block(s);
+}
+
+// A node's rows for the walk: the net's rows with the node's own main chain, and kept rows; lookups counted.
+struct KatSeedRows final : pb::ISeedRows {
+    const KatMoneroRows* rows = nullptr;
+    bool br2_main = false;
+    std::uint64_t tip = kMonTop;
+    std::map<pb::Hash32, pb::BranchBlock> kept_rows;
+    std::set<pb::Hash32> hidden;
+    mutable std::uint64_t lookups = 0;
+    mutable std::set<pb::Hash32> looked;  // the ids looked up (held or kept) since the caller cleared it
+    std::optional<pb::Hash32> main_at(std::uint64_t h) const {
+        if (br2_main && h >= kSeedEdge) return h <= kBr2Top ? std::optional<pb::Hash32>(br2_block(h)) : std::nullopt;
+        return h <= kMonTop ? std::optional<pb::Hash32>(mon_block(h)) : std::nullopt;
+    }
+    std::optional<pb::SeedRow> held(const pb::Hash32& id) const override {
+        ++lookups;
+        looked.insert(id);
+        if (hidden.count(id) != 0) return std::nullopt;
+        const std::optional<pb::BranchBlock> b = rows->block(id);
+        if (!b) return std::nullopt;
+        const std::optional<pb::Hash32> m = main_at(b->height);
+        return pb::SeedRow{b->id, b->prev_id, b->height, m && *m == id};
+    }
+    std::optional<pb::SeedRow> kept(const pb::Hash32& id, std::uint64_t) const override {
+        ++lookups;
+        looked.insert(id);
+        const auto it = kept_rows.find(id);
+        if (it == kept_rows.end()) return std::nullopt;
+        return pb::SeedRow{it->second.id, it->second.prev_id, it->second.height, false};
+    }
+    std::optional<pb::Hash32> main_id_at(std::uint64_t h) const override { return main_at(h); }
+    std::optional<pb::Hash32> seed_id_for(std::uint64_t h_child) const override {
+        return main_at(::xmr::coin::rx_seedheight(h_child));
+    }
+    std::uint64_t tip_height() const override { return tip; }
+    pb::SeedRowsHold hold() const {
+        return [this](const std::function<void(const pb::ISeedRows&)>& fn) { fn(*this); };
+    }
+};
+
+// The KATs' RandomX engine: a hash is the seed itself; `any`: every seed keyed; `silent`: a seed not keyed is keyed at
+// the miss, with no keying and no callback (a build that finished meanwhile); `fail`: every keying fails; `forget`: a
+// build replaced before any job runs on it (another seed's build; -1: every build); `one_other`: one slot for the seeds
+// not pinned (a build there replaces the seed it holds).
+struct KatRxEngine final : pb::INodeRxEngine {
+    mutable std::mutex mu;
+    std::set<pb::Hash32> keyed;
+    bool any = true, silent = false, fail = false, one_other = false;
+    int forget = 0;
+    mutable std::function<void()> on_miss_once;  // run once, after a residency query answers "not keyed"
+    std::function<void()> on_hash_miss_once;     // run once, at a hash that answers "not keyed" (before it answers)
+    void add(const pb::Hash32& s) {
+        std::lock_guard<std::mutex> lk(mu);
+        keyed.insert(s);
+    }
+    void arm(std::function<void()> f) {
+        std::lock_guard<std::mutex> lk(mu);
+        on_miss_once = std::move(f);
+    }
+    std::uint64_t keys = 0, not_keyed = 0;
+    std::vector<std::pair<std::uint64_t, pb::Hash32>> pins;
+    void set(bool a, std::set<pb::Hash32> k = {}) {
+        std::lock_guard<std::mutex> lk(mu);
+        any = a;
+        keyed = std::move(k);
+    }
+    void drop(const pb::Hash32& s) {
+        std::lock_guard<std::mutex> lk(mu);
+        any = false;
+        keyed.erase(s);
+    }
+    bool has(const pb::Hash32& s) const {
+        std::lock_guard<std::mutex> lk(mu);
+        return keyed.count(s) != 0;
+    }
+    std::uint64_t misses() const {
+        std::lock_guard<std::mutex> lk(mu);
+        return not_keyed;
+    }
+    std::uint64_t keyings() const {
+        std::lock_guard<std::mutex> lk(mu);
+        return keys;
+    }
+    void failing(bool f) {
+        std::lock_guard<std::mutex> lk(mu);
+        fail = f;
+    }
+    bool ready() const override { return true; }
+    std::string mode_name() const override { return "kat"; }
+    bool resident(const pb::Hash32& s) const override {
+        bool r = false;
+        std::function<void()> hook;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            r = any || keyed.count(s) != 0;
+            if (!r && on_miss_once) hook = std::exchange(on_miss_once, nullptr);
+        }
+        if (hook) hook();
+        return r;
+    }
+    pb::RxHash hash(const std::vector<std::uint8_t>&, const pb::Hash32& seed, pb::Hash32& pow) override {
+        std::function<void()> hook;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (any || keyed.count(seed) != 0) {
+                pow = seed;
+                return pb::RxHash::Hashed;
+            }
+            ++not_keyed;
+            if (silent) keyed.insert(seed);
+            hook = std::exchange(on_hash_miss_once, nullptr);
+        }
+        if (hook) hook();
+        return pb::RxHash::NotKeyed;
+    }
+    bool key(const pb::Hash32& s) override {
+        std::lock_guard<std::mutex> lk(mu);
+        ++keys;
+        if (fail) return false;
+        if (forget != 0) {
+            if (forget > 0) --forget;
+            return true;
+        }
+        if (one_other)
+            for (auto it = keyed.begin(); it != keyed.end();) {
+                bool pinned = false;
+                for (const auto& p : pins) pinned = pinned || p.second == *it;
+                if (!pinned && *it != s) it = keyed.erase(it);
+                else ++it;
+            }
+        keyed.insert(s);
+        return true;
+    }
+    void set_pins(const std::vector<std::pair<std::uint64_t, pb::Hash32>>& p) override {
+        std::lock_guard<std::mutex> lk(mu);
+        pins = p;
+    }
+};
+
+// The seed each mined body's job carried, by body id (the KAT's mining step records it). A judge that reads it
+// passes a recorded body only under that seed (its miner hashed under no other) and judges any other body as before.
+struct KatMinedSeeds {
+    std::map<pb::Hash32, pb::Hash32> by_id;
+    void add(const pb::PathbJob& j, std::uint32_t nonce) {
+        if (j.seed) by_id[share_id(j, nonce)] = *j.seed;
+    }
+};
+
+struct KatRxNode {
+    KatSeedRows rows;
+    KatRxEngine eng;
+    pb::NodeRxIo io;
+    std::uint64_t judged = 0, judged_edge = 0;  // PoW words; with branch 2's seed at 3000320
+    const KatMinedSeeds* mined = nullptr;  // the mined seeds, read by the judge (none: the judge as before)
+    std::optional<std::uint64_t> mon_tip;  // the node's own Monero tip (none: the harness's, one for every node)
+    // a leg's bound on the relay's residency reads (rx_wire; UINT64_MAX: none): past it a read records a failure and
+    // answers "not keyed"
+    std::atomic<std::uint64_t> res_reads{0};
+    std::uint64_t res_max = UINT64_MAX;
+    std::string res_leg;
+    // run once, inside the judge call that brings `judged` to judge_at (0: none), after its hash
+    std::uint64_t judge_at = 0;
+    std::function<void()> on_judge;
+    bool resident_read(const pb::Hash32& s) {
+        const std::uint64_t n = ++res_reads;
+        if (n > res_max) {
+            if (n == res_max + 1) check(false, res_leg + ": the residency read bound " + std::to_string(res_max) + " passed");
+            return false;
+        }
+        return eng.resident(s);
+    }
+};
+
+// The node's I/O through make_node_rx_io; L: its template P_r on branch 2 from the seed edge; `manual`: the keyer
+// pumped by the KAT, else on its own thread. The judge answers by the node's mined seeds when it has them; the Monero
+// tip is the node's own when it has one.
+std::function<void(pb::PathbNodeIo&)> rx_io(KatRxNode& k, const KatNet& net, bool manual = true) {
+    return [&k, &net, manual](pb::PathbNodeIo& io) {
+        pb::NodeRxWiring w;
+        w.engine = &k.eng;
+        w.rows = k.rows.hold();
+        w.manual = manual;
+        w.judge = [&k, &net](const pb::Hash32& pow, std::uint64_t, const pb::HashingBlob& b, const pb::Hash32& seed) {
+            const pb::Hash32 s = branch_seed(net.rows, b.prev_id);
+            ++k.judged;
+            if (s == br2_block(kSeedEdge)) ++k.judged_edge;
+            if (k.judge_at != 0 && k.judged == k.judge_at && k.on_judge) {  // a leg's one-shot step after this hash
+                k.judge_at = 0;
+                std::exchange(k.on_judge, nullptr)();
+            }
+            if (k.mined != nullptr)  // a recorded body passes only under the seed its job carried
+                if (const auto it = k.mined->by_id.find(pb::receipt_id(b)); it != k.mined->by_id.end())
+                    return it->second == seed;
+            return pow == s;
+        };
+        k.io = pb::make_node_rx_io(std::move(w));
+        io.seed_of = k.io.seed_of;
+        io.verify = k.io.verify;
+        io.monero_tip = [&k, harness_tip = io.monero_tip]() -> std::optional<std::uint64_t> {
+            if (k.mon_tip) return k.mon_tip;
+            return harness_tip ? harness_tip() : std::nullopt;
+        };
+        if (k.rows.br2_main)
+            io.monero_block_at = [](std::uint64_t h) -> std::optional<pb::Hash32> {
+                return h >= kSeedEdge ? br2_block(h) : mon_block(h);
+            };
+    };
+}
+
+// The relay wired to the node's keying as main wires it.
+void rx_wire(KatRxNode& k, pb::PathbRelayNode& r) {
+    r.set_seed_resident([&k](const pb::Hash32& s) { return k.resident_read(s); });
+    k.io.keyer->set_on_adopted([&r](const pb::Hash32& s) { r.on_seed_keyed(s); });
+    k.io.keyer->set_on_failed([&r](const pb::Hash32& s) { r.on_seed_key_failed(s); });
+}
+
+// The Monero tip event through the shared function, as main runs it: the keyer's new interval, the repin (the tip
+// moved), the rows event under the node lock, the relay's tip step.
+void rx_event(KatRxNode& k, pb::PathbRelayNode& r, bool tip_moved = false) {
+    pb::node_rx_event(
+            *k.io.keyer, tip_moved, [&k] { (void)k.io.repin(); },
+            [&k, &r] {
+                r.with_node([&k](pb::PathbNode&) {
+                    k.io.on_rows_event();
+                    return 0;
+                });
+            },
+            [&r] { r.on_monero_tip(); });
+}
+
+// Branch 2 in the net's rows: from main 3000319, its own blocks 3000320 .. 3000460.
+void add_branch2(KatNet& net) {
+    const pb::RowWeights rwt = rw(kTailAgc, 300000, 300000);
+    pb::Hash32 p = mon_block(kSeedEdge - 1);
+    for (std::uint64_t hh = kSeedEdge; hh <= kBr2Top; ++hh) p = net.rows.add(kBr2Tag, hh, p, mon_ts(hh), kMonDiff, rwt, false);
+}
+
+// L mines to h 3000420 or more on branch 2; the carriers mined (0: a mine stopped). rec: each job's seed recorded.
+std::uint32_t mine_br2(Harness& h, std::size_t l, std::uint32_t nonce0, KatMinedSeeds* rec = nullptr) {
+    h.mon_tip = kBr2Top;
+    std::uint32_t n = 0;
+    bool mined = true;
+    while (mined && h[l].tree().best().h < 3000420 && n < 400) {
+        const std::optional<pb::PathbJob> j = h.job(l, n % 5, nonce0 + n);
+        if (j && rec != nullptr) rec->add(*j, nonce0 + n);
+        mined = j && h[l].on_own_share(*j, nonce0 + n, pb::Hash32{}).action == pb::NodeAction::Placed;
+        ++n;
+    }
+    return mined ? n : 0;
+}
+
+// V catches up L on the harness clock (1 s steps), V's keyer pumped when it holds a request (`pump`), or (`idle`, its
+// own thread) waited for before the clock moves; the seconds.
+int rx_catch_up(Harness& h, FakeWire& w, KatRelay& l, KatRelay& v, KatRxNode& V, bool pump, int max_s = 600,
+                bool idle = false) {
+    w.run();
+    int secs = 0;
+    for (; secs < max_s && h[v.node].tree().best().id != h[l.node].tree().best().id; ++secs) {
+        if (pump && V.io.keyer->queued() > 0) (void)V.io.keyer->pump();
+        if (idle) {
+            (void)V.io.keyer->wait_idle();
+            for (pb::PathbRelayNode* r : {l.relay.get(), v.relay.get()}) r->pump();
+            while (w.step()) {
+            }
+        }
+        h.now += 1;
+        for (pb::PathbRelayNode* r : {l.relay.get(), v.relay.get()}) {
+            r->tick();
+            r->pump();
+        }
+        while (w.step()) {
+        }
+    }
+    return secs;
+}
+
+// A placed carrier's FC_CARRIER frame at a node.
+std::vector<std::uint8_t> frame_at(Harness& h, std::size_t node, const pb::Hash32& id) {
+    const pb::CarrierBodyV3* b = h[node].bodies().get(id);
+    if (b == nullptr) return {};
+    return pb::encode_fc_carrier(h[node].config().identity.chain_id, *b, h[node].config().p.r_max)
+            .value_or(std::vector<std::uint8_t>{});
+}
+
+// mode 0: seedbranch; 1: seednokey (V's keyer pumped); 2: seedlost (the seed keyed at the miss, the keyer never
+// pumped: each wait recorded after that is resumed at once).
+void seedbranch_run(int mode) {
+    const std::string tag = mode == 0 ? "seedbranch: " : mode == 1 ? "seednokey: " : "seedlost: ";
+    const pb::Hash32 seed = br2_block(kSeedEdge);
+    KatNet net;
+    add_branch2(net);
+    Harness h(net);
+    FakeWire w;
+    KatRxNode L, V;
+    L.rows.rows = &net.rows;
+    L.rows.br2_main = true;
+    L.rows.tip = kBr2Top;
+    V.rows.rows = &net.rows;
+    if (mode != 0) V.eng.set(false, {mon_block(2998272), mon_block(kSeedEdge)});
+    V.eng.silent = mode == 2;
+    KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+    KatRelay v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+    rx_wire(V, *v.relay);
+    const std::uint32_t n = mine_br2(h, l.node, 7000);
+    const pb::Hash32 tip_l = h[l.node].tree().best().id;
+    const std::uint64_t h_l = h[l.node].tree().best().h;
+    const std::uint64_t p53 = h[v.node].config().abandon_timeout_s;
+    w.connect(0, 1);
+    const int secs = rx_catch_up(h, w, l, v, V, mode == 1);
+    pb::PathbRelayNode& rv = *v.relay;
+    const std::uint64_t pl = 1;  // L at V
+    std::printf("  %sL mined %u to h %llu; after %d s (P-53 %llu s) V at %llu (L at %llu); V judged %llu (%llu on branch "
+                "2's seed); keyings %llu; not keyed %llu, rx alarms %llu, held now %zu; V strikes %llu bans %llu\n",
+                tag.c_str(), n, (unsigned long long)h_l, secs, (unsigned long long)p53,
+                (unsigned long long)h[v.node].tree().best().pos, (unsigned long long)h[l.node].tree().best().pos,
+                (unsigned long long)V.judged, (unsigned long long)V.judged_edge, (unsigned long long)V.eng.keyings(),
+                (unsigned long long)rv.stats().rx_not_keyed.load(), (unsigned long long)rv.stats().rx_failures.load(),
+                rv.seed_held(), (unsigned long long)rv.strikes_of(pl), (unsigned long long)rv.stats().bans.load());
+    check(n > 0 && h_l >= 3000420 && h[v.node].tree().best().id == tip_l && V.judged_edge > 0 && rv.strikes_of(pl) == 0
+                  && rv.stats().bans.load() == 0 && rv.hello_ok(pl),
+          tag + "V catches up L's chain (h " + std::to_string(h_l) + "): placed, judged with branch 2's seed, 0 strikes, "
+                "0 bans, L's link kept");
+    if (mode != 0)
+        check(rv.stats().rx_failures.load() == 0 && rv.stats().rx_not_keyed.load() > 0 && V.eng.misses() > 0
+                      && V.eng.has(seed) && V.eng.keyings() == (mode == 1 ? 1u : 0u) && rv.seed_held() == 0
+                      && static_cast<std::uint64_t>(secs) < p53,
+              tag + "the catch-up on branch 2's seed waited for it: no RandomX alarm, resumed within P-53 (" +
+                      std::to_string(secs) + " s)");
+    // a frame of L on its frame path (seednokey, seedlost: branch 2's seed gone from V's engine first)
+    if (mode != 0) V.eng.drop(seed);
+    const std::uint64_t judged0 = V.judged, nk0 = rv.stats().rx_not_keyed.load();
+    const std::optional<pb::PathbJob> j = h.job(l.node, 3, 9000);
+    const bool placed = j && h[l.node].on_own_share(*j, 9000, pb::Hash32{}).action == pb::NodeAction::Placed;
+    w.run();
+    const std::size_t held = rv.seed_held(seed);
+    const bool waited = h[v.node].tree().best().id != h[l.node].tree().best().id;
+    bool refused = false;
+    if (mode == 1) {
+        // branch 2's seed was built in this interval (the catch-up's keying) and left the engine: its request is
+        // refused until the next Monero tip event (one build per seed per interval); at the event the held frame runs, asks, and is keyed
+        refused = V.io.keyer->queued() == 0 && V.io.keyer->stats().guarded >= 1 && V.eng.keyings() == 1;
+        rx_event(V, rv);
+        w.run();
+        (void)V.io.keyer->pump();
+        w.run();
+    }
+    std::printf("  %sframe: held by seed %zu, not placed before the keying %d, keyings %llu\n", tag.c_str(), held,
+                waited ? 1 : 0, (unsigned long long)V.eng.keyings());
+    check(placed && h[v.node].tree().best().id == h[l.node].tree().best().id && V.judged > judged0 && rv.strikes_of(pl) == 0
+                  && rv.stats().bans.load() == 0,
+          tag + "a frame of L at h " + std::to_string(h[l.node].tree().best().h) + ": placed at V, 0 strikes, 0 bans");
+    if (mode == 1)
+        check(held == 1 && waited && refused && rv.stats().rx_not_keyed.load() == nk0 + 2
+                      && rv.stats().rx_failures.load() == 0 && rv.seed_held() == 0
+                      && rv.stats().seed_held_released.load() >= 1 && V.eng.keyings() == 2,
+              tag + "the frame on a seed not keyed: held by its seed (no alarm, no token); the seed, built in this "
+                    "interval, asked again at the next tip event, keyed once more; the frame run and placed");
+    if (mode == 2)
+        check(held == 0 && !waited && rv.stats().rx_not_keyed.load() == nk0 + 1 && V.eng.keyings() == 0,
+              tag + "the frame on a seed keyed at its miss: not held, run at once");
+}
+void seedbranch() { seedbranch_run(0); }
+void seednokey() { seedbranch_run(1); }
+void seedlost() { seedbranch_run(2); }
+
+// seedjoin / seedjoinlost: a load-failed node J joins L's chain; its attempt ends NodeInternal on branch 2's seed
+// (not keyed); the join gate shut for P-53; at the keying (seedjoinlost: the seed keyed at the miss, no keying) the
+// gate opens on the same clock and the next attempt joins L's tip.
+void seedjoin_run(bool lost) {
+    const std::string tag = lost ? "seedjoinlost: " : "seedjoin: ";
+    const pb::Hash32 seed = br2_block(kSeedEdge);
+    KatNet net;
+    add_branch2(net);
+    Harness h(net);
+    FakeWire w;
+    KatRxNode L, J;
+    L.rows.rows = &net.rows;
+    L.rows.br2_main = true;
+    L.rows.tip = kBr2Top;
+    J.rows.rows = &net.rows;
+    J.eng.set(false, {mon_block(2998272), mon_block(kSeedEdge)});
+    J.eng.silent = lost;
+    KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+    KatRelay j = kat_relay(h, w, table0(net), false, true, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; }, nullptr,
+                           rx_io(J, net));
+    pb::PathbRelayNode& rj = *j.relay;
+    rx_wire(J, rj);
+    const std::uint32_t n = mine_br2(h, l.node, 7000);
+    w.connect(l.node, j.node);
+    w.run();
+    const std::uint64_t now0 = h.now;
+    const std::optional<pb::JoinStep> s1 = rj.join_step();
+    w.run();
+    const bool nk = s1 && s1->report && s1->report->end == pb::AttemptEnd::NodeInternal
+                    && s1->report->not_keyed == std::optional<pb::Hash32>(seed);
+    const bool shut = !rj.join_gate_open();
+    if (!lost) {
+        (void)J.io.keyer->pump();
+        w.run();
+    }
+    const bool open = rj.join_gate_open();
+    const std::optional<pb::JoinStep> s2 = rj.join_step();
+    w.run();
+    std::printf("  %sL mined %u; attempt 1 end %d not keyed %d; gate shut %d, after %s open %d; attempt 2 switched %d; "
+                "J at %llu (L at %llu); keyings %llu; rx alarms %llu\n",
+                tag.c_str(), n, s1 && s1->report ? static_cast<int>(s1->report->end) : -1, nk ? 1 : 0, shut ? 1 : 0,
+                lost ? "the miss" : "the keying", open ? 1 : 0, s2 && s2->switched ? 1 : 0,
+                (unsigned long long)h[j.node].tree().best().pos, (unsigned long long)h[l.node].tree().best().pos,
+                (unsigned long long)J.eng.keyings(), (unsigned long long)rj.stats().rx_failures.load());
+    check(n > 0 && nk && open && h.now == now0 && s2 && s2->switched
+                  && h[j.node].tree().best().id == h[l.node].tree().best().id && rj.stats().rx_failures.load() == 0
+                  && rj.stats().strikes.load() == 0 && rj.stats().bans.load() == 0,
+          tag + "an attempt ended on a seed not keyed: the next one allowed at " + (lost ? "the miss" : "its keying") +
+                  " on the same clock (no P-53), and it joins L's tip; no alarm, no strike");
+    if (!lost) check(shut, tag + "before the keying the join gate is shut (P-53)");
+    if (lost) check(J.eng.keyings() == 0, tag + "no keying ran");
+}
+void seedjoin() { seedjoin_run(false); }
+void seedjoinlost() { seedjoin_run(true); }
+
+// seedheldcap: the jobs held for a seed under one cap (the default parked_max): source Y holds one job, the oldest;
+// source X the rest; one more job of X: X loses its oldest, Y's job stays; at the keying Y's frame is placed.
+void seedheldcap() {
+    const pb::Hash32 seed = br2_block(kSeedEdge);
+    KatNet net;
+    add_branch2(net);
+    Harness h(net);
+    FakeWire w;
+    KatRxNode L, V;
+    L.rows.rows = &net.rows;
+    L.rows.br2_main = true;
+    L.rows.tip = kBr2Top;
+    V.rows.rows = &net.rows;
+    KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+    KatRelay v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+    pb::PathbRelayNode& rv = *v.relay;
+    rx_wire(V, rv);
+    const std::uint32_t n = mine_br2(h, l.node, 7000);
+    w.connect(0, 1);
+    (void)rx_catch_up(h, w, l, v, V, false);
+    const bool caught = h[v.node].tree().best().id == h[l.node].tree().best().id;
+    V.eng.set(false, {mon_block(2998272), mon_block(kSeedEdge)});
+    // L's next carrier, not delivered: Y's job; X's jobs: frames of carriers V holds
+    const std::optional<pb::PathbJob> jb = h.job(l.node, 3, 9100);
+    const bool mined = jb && h[l.node].on_own_share(*jb, 9100, pb::Hash32{}).action == pb::NodeAction::Placed;
+    w.q.clear();
+    const pb::Hash32 c_new = h[l.node].tree().best().id;
+    const std::vector<std::uint8_t> fy = frame_at(h, l.node, c_new);
+    const std::vector<std::uint8_t> fx0 = frame_at(h, l.node, h[l.node].store().best_at(150).value_or(pb::Hash32{}));
+    const std::vector<std::uint8_t> fx1 = frame_at(h, l.node, h[l.node].store().best_at(151).value_or(pb::Hash32{}));
+    const std::size_t cap = pb::PathbRelayOptions{}.parked_max;
+    const std::uint64_t pl = 1, px = 88;  // Y = L's link; X: another source
+    rv.test_hold(pl, fy, seed);
+    rv.test_hold(px, fx0, seed);
+    for (std::size_t i = 2; i < cap; ++i) rv.test_hold(px, fx1, seed);
+    const bool full = rv.seed_held() == cap && rv.stats().seed_held_evicted.load() == 0;
+    rv.test_hold(px, fx1, seed);
+    const bool y_held = rv.seed_held_has(fy), x0_held = rv.seed_held_has(fx0);
+    const bool rule_c = rv.stats().seed_held_evicted.load() == 1 && rv.seed_held() == cap && y_held && !x0_held
+                        && rv.seed_held_has(fx1);
+    (void)V.io.keyer->request(seed);
+    (void)V.io.keyer->pump();
+    w.run();
+    std::printf("  seedheldcap: cap %zu (frame buffer %llu B); full %d; after one more of X: evicted %llu, Y held %d, X's "
+                "oldest held %d; at the keying V at %llu (Y's carrier at %llu); strikes Y %llu X %llu, bans %llu\n",
+                cap, (unsigned long long)h[v.node].config().buffers.frame, full ? 1 : 0,
+                (unsigned long long)rv.stats().seed_held_evicted.load(), y_held ? 1 : 0, x0_held ? 1 : 0,
+                (unsigned long long)h[v.node].tree().best().pos,
+                (unsigned long long)h[l.node].tree().best().pos, (unsigned long long)rv.strikes_of(pl),
+                (unsigned long long)rv.strikes_of(px), (unsigned long long)rv.stats().bans.load());
+    check(n > 0 && caught && mined && !fy.empty() && !fx0.empty() && fx0 != fx1 && full && rule_c
+                  && h[v.node].tree().best().id == c_new && rv.strikes_of(pl) == 0 && rv.strikes_of(px) == 0
+                  && rv.stats().bans.load() == 0,
+          "seedheldcap: the set full, X (the most jobs) loses its oldest, Y's older job stays; at the keying Y's frame is "
+          "placed; no strike, no ban");
+}
+
+// seedkeyfail: V's keying of branch 2's seed fails: the RandomX alarm; the held job not run again on the clock (5 s),
+// once at the Monero tip event (its seed asked again); keyed then: the job runs, placed.
+void seedkeyfail() {
+    const pb::Hash32 seed = br2_block(kSeedEdge);
+    KatNet net;
+    add_branch2(net);
+    Harness h(net);
+    FakeWire w;
+    KatRxNode L, V;
+    L.rows.rows = &net.rows;
+    L.rows.br2_main = true;
+    L.rows.tip = kBr2Top;
+    V.rows.rows = &net.rows;
+    KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+    KatRelay v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+    pb::PathbRelayNode& rv = *v.relay;
+    rx_wire(V, rv);
+    const std::uint32_t n = mine_br2(h, l.node, 7000);
+    w.connect(0, 1);
+    (void)rx_catch_up(h, w, l, v, V, false);
+    const bool caught = h[v.node].tree().best().id == h[l.node].tree().best().id;
+    V.eng.set(false, {mon_block(2998272), mon_block(kSeedEdge)});
+    V.eng.failing(true);
+    const std::optional<pb::PathbJob> jb = h.job(l.node, 3, 9200);
+    const bool mined = jb && h[l.node].on_own_share(*jb, 9200, pb::Hash32{}).action == pb::NodeAction::Placed;
+    w.run();
+    const pb::Hash32 c_new = h[l.node].tree().best().id;
+    const std::size_t held1 = rv.seed_held(seed);
+    const std::uint64_t alarms0 = rv.stats().rx_failures.load();
+    (void)V.io.keyer->pump();  // the keying fails
+    w.run();
+    const bool alarmed = rv.stats().rx_failures.load() == alarms0 + 1 && rv.stats().seed_key_failed.load() == 1;
+    const std::uint64_t m0 = V.eng.misses();
+    for (int i = 0; i < 5; ++i) {
+        h.now += 1;
+        for (pb::PathbRelayNode* r : {l.relay.get(), v.relay.get()}) {
+            r->tick();
+            r->pump();
+        }
+        while (w.step()) {
+        }
+    }
+    const std::uint64_t quiet_misses = V.eng.misses() - m0;
+    const bool quiet = quiet_misses == 0 && rv.seed_held(seed) == 1;
+    rx_event(V, rv);
+    w.run();
+    const std::uint64_t tip_misses = V.eng.misses() - m0 - quiet_misses;
+    const bool asked = V.io.keyer->queued() == 1;
+    const bool once = tip_misses == 1 && rv.seed_held(seed) == 1 && asked;
+    V.eng.failing(false);
+    (void)V.io.keyer->pump();
+    w.run();
+    std::printf("  seedkeyfail: held %zu; alarms +%llu, failed keyings %llu; misses over 5 s +%llu; at the tip event +%llu, "
+                "asked again %d; keyed: V at %llu (L at %llu)\n",
+                held1, (unsigned long long)(rv.stats().rx_failures.load() - alarms0),
+                (unsigned long long)rv.stats().seed_key_failed.load(), (unsigned long long)quiet_misses,
+                (unsigned long long)tip_misses, asked ? 1 : 0, (unsigned long long)h[v.node].tree().best().pos,
+                (unsigned long long)h[l.node].tree().best().pos);
+    check(n > 0 && caught && mined && held1 == 1 && alarmed && quiet && once && h[v.node].tree().best().id == c_new
+                  && rv.seed_held() == 0 && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0,
+          "seedkeyfail: a failed keying raises the RandomX alarm; its held job is not run on the clock, runs once at the "
+          "tip event, and is placed once the seed is keyed");
+}
+
+// seedrace: a hold overlapping its seed's keying. (a) The hold's residency read answers "not keyed", then the keying
+// is installed and its release runs on another thread before the hold inserts the job: the job runs at that release,
+// before any tip event. (b) The keying is installed after the hold's read and no release follows: the job is held
+// with its seed keyed and runs at the next tip event. Both placed, no alarm.
+void seedrace() {
+    const pb::Hash32 seed = br2_block(kSeedEdge);
+    KatNet net;
+    add_branch2(net);
+    Harness h(net);
+    FakeWire w;
+    KatRxNode L, V;
+    L.rows.rows = &net.rows;
+    L.rows.br2_main = true;
+    L.rows.tip = kBr2Top;
+    V.rows.rows = &net.rows;
+    KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+    KatRelay v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+    pb::PathbRelayNode& rv = *v.relay;
+    rx_wire(V, rv);
+    const std::uint32_t n = mine_br2(h, l.node, 7000);
+    w.connect(0, 1);
+    (void)rx_catch_up(h, w, l, v, V, false);
+    const bool caught = h[v.node].tree().best().id == h[l.node].tree().best().id;
+    const auto same = [&] { return h[v.node].tree().best().id == h[l.node].tree().best().id; };
+    // (a)
+    V.eng.drop(seed);
+    std::thread kt;
+    std::atomic<bool> done{false};
+    int done_in_hook = -1;
+    V.eng.arm([&] {
+        kt = std::thread([&] {
+            V.eng.add(seed);
+            rv.on_seed_keyed(seed);
+            done = true;
+        });
+        for (int i = 0; i < 200 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        done_in_hook = done.load() ? 1 : 0;
+    });
+    const std::optional<pb::PathbJob> ja = h.job(l.node, 3, 9300);
+    const bool mined_a = ja && h[l.node].on_own_share(*ja, 9300, pb::Hash32{}).action == pb::NodeAction::Placed;
+    w.run();
+    if (kt.joinable()) kt.join();
+    w.run();
+    const bool a_before_tip = same();
+    const std::size_t a_held = rv.seed_held();
+    rx_event(V, rv);
+    w.run();
+    const bool a_after_tip = same() && rv.seed_held() == 0;
+    // (b)
+    V.eng.drop(seed);
+    V.eng.arm([&] { V.eng.add(seed); });
+    const std::optional<pb::PathbJob> jb = h.job(l.node, 3, 9301);
+    const bool mined_b = jb && h[l.node].on_own_share(*jb, 9301, pb::Hash32{}).action == pb::NodeAction::Placed;
+    w.run();
+    const bool b_before_tip = same();
+    const std::size_t b_held = rv.seed_held(seed);
+    rx_event(V, rv);
+    w.run();
+    const bool b_after_tip = same() && rv.seed_held() == 0;
+    std::printf("  seedrace: (a) the release done while the hold read the residency %d, done after %d; placed before the tip event %d (held %zu), "
+                "after it %d; (b) placed before the tip event %d (held %zu, keyed %d), after it %d: V at %llu (L at %llu); "
+                "rx alarms %llu\n",
+                done_in_hook, done.load() ? 1 : 0, a_before_tip ? 1 : 0, a_held, a_after_tip ? 1 : 0, b_before_tip ? 1 : 0,
+                b_held, V.eng.resident(seed) ? 1 : 0, b_after_tip ? 1 : 0, (unsigned long long)h[v.node].tree().best().pos,
+                (unsigned long long)h[l.node].tree().best().pos, (unsigned long long)rv.stats().rx_failures.load());
+    check(n > 0 && caught && mined_a && done.load() && a_before_tip && a_held == 0 && a_after_tip,
+          "seedrace (a): a keying released while the hold reads its residency: the job runs at that release, placed");
+    check(mined_b && !b_before_tip && b_held == 1 && b_after_tip && rv.stats().rx_failures.load() == 0
+                  && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0,
+          "seedrace (b): a job held with its seed keyed and no release runs at the next tip event, placed; no alarm, "
+          "no strike");
+}
+
+// ---------------------------------------------------------------------------
+// The keyer's guard: at most one build per seed per interval between Monero tip events, success or failure
+// (node_rx_event, the shared function: the rig's rx_event as main runs it); a failed build is recorded for its interval.
+// On the rig's pump (no verify thread) with the keyer in manual mode.
+//   keyerpingpong  two non-pinned seeds A and B in the engine's one other slot, the forced order (build A, build B
+//                  replacing A before A's jobs run, A's jobs ask A again): at most 2 builds in the interval, B's jobs
+//                  judged, the keyer idle; the same held jobs over 3 events with every build replaced before a job
+//                  runs: 2 builds per event, 6 in all; kept, every job judged
+//   keyerretry     V holds a job of L on branch 2's seed; every build replaced before a job runs (the other seed's
+//                  build). In the interval of a build, the not-keyed re-request (the release's re-run), rx_retry and
+//                  rx_rerun reach their request and add no build; over 3 events with no new frame one build each (the
+//                  held re-run per tip asks again, accepted; the seed not resident at each event); kept: placed
+//   keyerdigests   a frame of L parked by V's node on a P_r V's index does not hold (rerun_digests); the seed built and
+//                  replaced in the interval; the index holds the P_r again and the parked digest runs again: it
+//                  reaches its request, no build; the next event builds once; placed
+//   keyerfail      a failed build is recorded for its interval: (a) a pinned seed, the keyer alone, in the first
+//                  interval: 3 requests, one accepted, failed 1, fail_guarded 2; at the next event accepted, built;
+//                  (b) V's held job: an rx_retry re-run in the failure's interval refused, no build; after the event
+//                  asked again, built, placed
+//   keyerorder     the tip step's request for a seed built in the previous interval is accepted (the clear runs first in
+//                  node_rx_event)
+// The pin floor: min(H(L - J) - (F - 1), the open heights' floor), clamped to 1,983 heights below t + 1:
+//   pinfloor       V (index main to 3000700, t + 1 = 3000701) with its lane floor wired from its node as main wires it:
+//                  the old main seed 2998272 pinned and asked by V's own repin (no miss); L's carriers on it (P_r at
+//                  3000101) judged after that keying with no miss and no hold
+//   pinclamp       for every t + 1 inside the lag before 3002368 and a lane floor past 1,984 heights, the next seed's
+//                  pin is kept; inside 1,983 heights the old seed is pinned
+//   pinreply       replies to our own asks on V's old main seed (2998272, not pinned: no lane floor): the catch-up
+//                  (headers, then frames), the join path, a context block (ctx_hash): keyed once in the interval, judged
+// ---------------------------------------------------------------------------
+
+KatNet& with_br2(KatNet& n) {
+    add_branch2(n);
+    return n;
+}
+
+// The pumping legs' bounds: at most `steps` FakeWire deliveries and `reads` residency reads in the leg (UINT64_MAX:
+// none).
+struct LegBound {
+    std::uint64_t steps = UINT64_MAX;
+    std::uint64_t reads = UINT64_MAX;
+};
+constexpr LegBound kBoundKeyerFailB{186, 5};
+constexpr LegBound kBoundSeedFailEnd{190, 20};
+constexpr LegBound kBoundSeedCarryA{186, 9};
+constexpr LegBound kBoundSeedCarryD{186, 4};
+constexpr LegBound kBoundSeedCarryE{189, 9};
+constexpr LegBound kBoundSeedCarryF1{186, 2};
+constexpr LegBound kBoundSeedCarryF2{186, 4};
+constexpr LegBound kBoundSeedCarryF2C{186, 4};
+constexpr LegBound kBoundSeedCarryF2U{186, 2};
+constexpr LegBound kBoundSeedCarryG1{187, 5};
+constexpr LegBound kBoundSeedCarryG2{187, 3};
+constexpr LegBound kBoundSeedHeldRelease{0, UINT64_MAX};
+constexpr LegBound kBoundFoldWaitGone{180, 2};
+
+std::string bound_text(std::uint64_t b) { return b == UINT64_MAX ? std::string("none") : std::to_string(b); }
+
+// A leg's counts against its bounds.
+void leg_counts(const std::string& leg, const FakeWire& w, const KatRxNode* V) {
+    std::printf("  %s: steps %llu (bound %s), residency reads %llu (bound %s)\n", leg.c_str(),
+                (unsigned long long)w.steps, bound_text(w.max_steps).c_str(),
+                (unsigned long long)(V != nullptr ? V->res_reads.load() : 0),
+                V != nullptr ? bound_text(V->res_max).c_str() : "none");
+}
+
+// The keyer guard's relay rig: L mines on branch 2; V catches up with every seed keyed; then V keys the main seeds only and L
+// mines one carrier more: V holds its job for branch 2's seed (`hide`: the carrier's P_r taken off V's index first,
+// so V's node parks the frame).
+struct GkRig {
+    KatNet net;
+    Harness h;
+    FakeWire w;
+    KatRxNode L, V;
+    KatRelay l, v;
+    const pb::Hash32 seed = br2_block(kSeedEdge);
+    pb::Hash32 c_new{};
+    std::vector<std::uint8_t> frame;
+    std::uint32_t mined = 0;
+    bool caught = false, placed_l = false;
+    GkRig() : h(with_br2(net)) {}
+    pb::PathbRelayNode& rv() { return *v.relay; }
+    pb::RxKeyer& K() { return *V.io.keyer; }
+    bool same() { return h[v.node].tree().best().id == h[l.node].tree().best().id; }
+    void start(bool hide = false) {
+        L.rows.rows = &net.rows;
+        L.rows.br2_main = true;
+        L.rows.tip = kBr2Top;
+        V.rows.rows = &net.rows;
+        l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+        v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+        rx_wire(V, rv());
+        mined = mine_br2(h, l.node, 7000);
+        w.connect(0, 1);
+        (void)rx_catch_up(h, w, l, v, V, false);
+        caught = same();
+        V.eng.set(false, {mon_block(2998272), mon_block(kSeedEdge)});
+        const std::optional<pb::PathbJob> jb = h.job(l.node, 3, 9200);
+        placed_l = jb && h[l.node].on_own_share(*jb, 9200, pb::Hash32{}).action == pb::NodeAction::Placed;
+        c_new = h[l.node].tree().best().id;
+        frame = frame_at(h, l.node, c_new);
+        if (hide) {
+            if (const pb::CarrierBodyV3* b = h[l.node].bodies().get(c_new)) V.rows.hidden.insert(b->own.blob.prev_id);
+            rv().with_node([this](pb::PathbNode&) {
+                V.io.on_rows_event();
+                return 0;
+            });
+        }
+        w.run();
+    }
+    void tick(std::uint64_t s) {
+        h.now += s;
+        for (pb::PathbRelayNode* r : {l.relay.get(), v.relay.get()}) {
+            r->tick();
+            r->pump();
+        }
+        w.run();
+    }
+    void event(bool tip_moved = false) {
+        rx_event(V, rv(), tip_moved);
+        w.run();
+    }
+    // The leg's bounds, set before start(); its counts.
+    std::string leg;
+    void bound(const std::string& name, const LegBound& b) {
+        leg = w.bound_leg = V.res_leg = name;
+        w.max_steps = b.steps;
+        V.res_max = b.reads;
+    }
+    void counts() const { leg_counts(leg, w, &V); }
+    // One request for branch 2's seed and its build pumped with the engine failing (the failure recorded); then the
+    // next tip event.
+    void fail_event() {
+        (void)K().request(seed);
+        V.eng.failing(true);
+        (void)K().pump();
+        w.run();
+        V.eng.failing(false);
+        event();
+    }
+    std::uint64_t expired() { return rv().stats().seed_held_expired.load(); }
+    bool placed(const pb::Hash32& id) {
+        const pb::CarrierNode* n = h[v.node].tree().find(id);
+        return n != nullptr && n->verified;
+    }
+};
+
+pb::ParkedFrame gk_parked(const std::vector<std::uint8_t>& f) {
+    pb::ParkedFrame p;
+    p.peer = 1;  // L at V
+    p.frame = f;
+    return p;
+}
+
+// Two seeds in one slot, and the same held jobs over 3 events, on the keyer alone.
+void keyerpingpong() {
+    KatRxEngine e;
+    const pb::Hash32 P = mon_block(kSeedEdge), A = block_id(0x61, 3000001), B = block_id(0x62, 3000001);
+    e.set(false, {P});
+    e.one_other = true;
+    e.pins = {{kSeedEdge, P}};
+    pb::RxKeyer K(e, true);
+    const std::vector<std::uint8_t> bytes{1, 2, 3};
+    // each held job of seed s runs once: judged, or held again (node_hash posts its request)
+    const auto run = [&](const pb::Hash32& s, int& held, int& judged) {
+        int still = 0;
+        for (int i = 0; i < held; ++i) {
+            pb::Hash32 pow{};
+            std::string why;
+            try {
+                if (pb::node_hash(e, &K, bytes, s, pow, why)) ++judged;
+            } catch (const pb::RandomxNotKeyed&) {
+                ++still;
+            }
+        }
+        held = still;
+    };
+    int held_a = 3, held_b = 3, judged_a = 0, judged_b = 0;
+    // one interval, the forced order: the jobs ask A and B; the keyer builds A, then B (replacing A) before A's jobs
+    // run; A's jobs ask A again; ... (at most 10 rounds)
+    run(A, held_a, judged_a);
+    run(B, held_b, judged_b);
+    const bool asked = K.queued() == 2;
+    int rounds = 0;
+    for (; rounds < 10 && K.queued() > 0; ++rounds) {
+        (void)K.pump();
+        run(A, held_a, judged_a);
+        run(B, held_b, judged_b);
+    }
+    const pb::RxKeyer::Stats s1 = K.stats();
+    std::printf("  keyerpingpong: one interval: builds %llu (requests %llu, guarded %llu) in %d rounds; A's jobs held %d judged %d; "
+                "B's held %d judged %d; queued %zu\n",
+                (unsigned long long)s1.built, (unsigned long long)s1.requests, (unsigned long long)s1.guarded, rounds, held_a,
+                judged_a, held_b, judged_b, K.queued());
+    check(asked && s1.built <= 2 && s1.guarded >= 1 && judged_b == 3 && held_a == 3 && K.queued() == 0,
+          "keyerpingpong: two seeds in the one other slot, the forced order: at most 2 builds in the interval (" +
+                  std::to_string(s1.built) + "), B's jobs judged, A's held to the next event, the keyer idle");
+    // On the keyer: the same held jobs (A's 3, B's 3 again), NO new job, 3 events, every build replaced before a
+    // job runs (the swap order in every event)
+    held_b = 3;
+    e.drop(B);
+    e.forget = -1;
+    std::string per;
+    bool each = true;
+    std::uint64_t all = 0;
+    for (int ev = 0; ev < 3; ++ev) {
+        const pb::RxKeyer::Stats a = K.stats();
+        pb::node_rx_event(K, false, nullptr, nullptr, [&] {
+            run(A, held_a, judged_a);
+            run(B, held_b, judged_b);
+        });
+        for (int i = 0; i < 10 && K.queued() > 0; ++i) {
+            (void)K.pump();
+            run(A, held_a, judged_a);
+            run(B, held_b, judged_b);
+        }
+        const pb::RxKeyer::Stats b = K.stats();
+        per += (ev ? "," : "") + std::to_string(b.built - a.built);
+        all += b.built - a.built;
+        each = each && b.built - a.built <= 2 && K.queued() == 0;
+    }
+    // kept (two seeds keep their slots): the next event builds each once and every held job is judged
+    e.forget = 0;
+    e.one_other = false;
+    const pb::RxKeyer::Stats k0 = K.stats();
+    pb::node_rx_event(K, false, nullptr, nullptr, [&] {
+        run(A, held_a, judged_a);
+        run(B, held_b, judged_b);
+    });
+    (void)K.pump();
+    run(A, held_a, judged_a);
+    run(B, held_b, judged_b);
+    const std::uint64_t kept = K.stats().built - k0.built;
+    std::printf("  keyerpingpong: 3 events, every build replaced: builds per event %s (%llu in all); kept: %llu builds, held %d "
+                "%d, judged %d %d\n",
+                per.c_str(), (unsigned long long)all, (unsigned long long)kept, held_a, held_b, judged_a, judged_b);
+    check(each && all <= 6 && kept == 2 && held_a == 0 && held_b == 0 && judged_a == 3 && judged_b == 6,
+          "keyerpingpong: no input across 3 events: at most 2 builds per event (" + per + "), " + std::to_string(all) +
+                  " <= 2k in all; kept: every held job judged");
+}
+
+// On the relay: the not-keyed re-request, rx_retry, rx_rerun and the held re-run per tip.
+void keyerretry() {
+    GkRig g;
+    g.start();
+    pb::RxKeyer& K = g.K();
+    pb::PathbRelayNode& rv = g.rv();
+    const bool setup = g.mined > 0 && g.caught && g.placed_l && !g.frame.empty() && rv.seed_held(g.seed) == 1 &&
+                       K.queued() == 1;
+    g.V.eng.forget = -1;  // every build replaced before a job runs on it (the other seed's build)
+    // the interval: the held job's request builds once; the release's re-run misses and asks again: refused
+    const pb::RxKeyer::Stats s0 = K.stats();
+    const std::size_t b0 = K.pump();
+    g.w.run();
+    const pb::RxKeyer::Stats s1 = K.stats();
+    const bool nk = b0 == 1 && s1.built == s0.built + 1 && s1.guarded > s0.guarded && K.queued() == 0 &&
+                    rv.seed_held(g.seed) == 1;
+    // rx_retry: the frame parked again, run after the park retry: it misses and asks again: refused
+    rv.test_effects({gk_parked(g.frame)}, {}, {}, {});
+    g.tick(1);
+    const pb::RxKeyer::Stats s2 = K.stats();
+    const bool retry = s2.built == s1.built && s2.guarded > s1.guarded && K.queued() == 0;
+    // rx_rerun: the same
+    rv.test_effects({}, {gk_parked(g.frame)}, {}, {});
+    g.tick(1);
+    const pb::RxKeyer::Stats s3 = K.stats();
+    const bool rerun = s3.built == s2.built && s3.guarded > s2.guarded && K.queued() == 0;
+    const std::size_t extra = K.pump();
+    g.w.run();
+    const std::size_t held3 = rv.seed_held(g.seed);
+    // 3 events, no new frame: the held re-run per tip asks, accepted, one build; the release's re-runs refused
+    bool each = true;
+    std::string per;
+    for (int ev = 0; ev < 3; ++ev) {
+        const pb::RxKeyer::Stats a = K.stats();
+        const bool gone = !g.V.eng.has(g.seed);
+        g.event();
+        const bool asked = K.queued() == 1;
+        for (int i = 0; i < 4; ++i) {
+            (void)K.pump();
+            g.w.run();
+        }
+        const pb::RxKeyer::Stats b = K.stats();
+        per += (ev ? "," : "") + std::to_string(b.built - a.built);
+        each = each && gone && asked && b.built == a.built + 1 && b.guarded > a.guarded && K.queued() == 0;
+    }
+    // kept: the next event builds once and the job is placed
+    g.V.eng.forget = 0;
+    g.event();
+    const std::size_t b5 = K.pump();
+    g.w.run();
+    const bool placed = g.same();
+    std::printf("  keyerretry: setup %d (held %zu); the interval: built %llu, guarded %llu -> %llu -> %llu -> %llu, extra builds "
+                "%zu, held %zu; 3 events: builds %s; kept: %zu build, placed %d; strikes %llu bans %llu\n",
+                setup ? 1 : 0, rv.seed_held(), (unsigned long long)(s1.built - s0.built), (unsigned long long)s0.guarded,
+                (unsigned long long)s1.guarded, (unsigned long long)s2.guarded, (unsigned long long)s3.guarded, extra, held3,
+                per.c_str(), b5, placed ? 1 : 0, (unsigned long long)rv.strikes_of(1),
+                (unsigned long long)rv.stats().bans.load());
+    check(setup, "keyerretry: setup (V caught up; L's new carrier held at V for branch 2's seed, its request queued)");
+    check(nk, "keyerretry: the not-keyed re-request (the release's re-run) in the interval of the seed's build: refused, "
+              "no build");
+    check(retry && rerun && extra == 0,
+          "keyerretry: rx_retry and rx_rerun re-runs reach their request in the interval: refused, no build");
+    check(each, "keyerretry: 3 events, no new frame: one build each (" + per +
+                        "): the held re-run per tip asks again, accepted (the seed not resident at each event)");
+    check(placed && b5 == 1 && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0 && rv.seed_held() == 0,
+          "keyerretry: kept at the next event: one build, the job placed, no strike, no ban");
+}
+
+// On rerun_digests: a frame parked by V's node (its P_r off V's index) run again in the interval of a build.
+void keyerdigests() {
+    GkRig g;
+    g.start(true);
+    pb::RxKeyer& K = g.K();
+    pb::PathbRelayNode& rv = g.rv();
+    const std::vector<pb::Hash32> ds = rv.with_node([](pb::PathbNode& n) { return n.parked_digests(); });
+    const std::size_t held0 = rv.seed_held(g.seed);
+    const std::size_t q0 = K.queued();
+    // the seed built in this interval (a request of the node's other work, or the one queued) and replaced
+    g.V.eng.forget = -1;
+    (void)K.request(g.seed);
+    const pb::RxKeyer::Stats s0 = K.stats();
+    const std::size_t b0 = K.pump();
+    g.w.run();
+    // V's index holds the P_r again (no event): the parked digests run again: the frame misses, asks: refused
+    g.V.rows.hidden.clear();
+    const pb::RxKeyer::Stats s1 = K.stats();
+    const std::uint64_t rr0 = rv.stats().parked_reruns.load();
+    rv.test_rerun_digests(ds);
+    g.w.run();
+    const pb::RxKeyer::Stats s2 = K.stats();
+    const std::uint64_t rr = rv.stats().parked_reruns.load() - rr0;
+    const bool refused = rr >= 1 && s2.built == s1.built && s2.guarded > s1.guarded && K.queued() == 0 &&
+                         rv.seed_held(g.seed) >= 1;
+    // the next event: one build; kept: placed
+    g.V.eng.forget = 0;
+    g.event();
+    const std::size_t b1 = K.pump();
+    g.w.run();
+    const bool placed = g.same();
+    std::printf("  keyerdigests: parked digests %zu (held by seed %zu, queued %zu); the interval: built %llu; re-run %llu: guarded "
+                "%llu -> %llu, built +%llu, held %zu; next event: %zu build, placed %d\n",
+                ds.size(), held0, q0, (unsigned long long)(s1.built - s0.built), (unsigned long long)rr,
+                (unsigned long long)s1.guarded, (unsigned long long)s2.guarded, (unsigned long long)(s2.built - s1.built),
+                rv.seed_held(g.seed), b1, placed ? 1 : 0);
+    check(g.mined > 0 && g.caught && g.placed_l && !ds.empty() && b0 == 1,
+          "keyerdigests: setup (L's new carrier parked by V's node on its P_r; the seed built once in the interval)");
+    check(refused, "keyerdigests: rerun_digests in the interval of the seed's build: the frame reaches its request, "
+                   "refused, no build");
+    check(b1 == 1 && placed && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0,
+          "keyerdigests: the next event builds once; placed, no strike, no ban");
+}
+
+// A failed build is recorded for its interval.
+void keyerfail() {
+    // (a) the keyer alone: a pinned seed, the engine failing, the first interval (no event yet); each request after the
+    // previous build ended
+    KatRxEngine e;
+    const pb::Hash32 P = mon_block(kSeedEdge);
+    e.set(false, {});
+    e.pins = {{kSeedEdge, P}};
+    pb::RxKeyer K(e, true);
+    e.failing(true);
+    constexpr std::uint64_t kAsks = 3;
+    std::uint64_t accepted = 0;
+    for (std::uint64_t i = 0; i < kAsks; ++i) {
+        accepted += K.request(P) ? 1 : 0;
+        (void)K.pump();
+    }
+    const pb::RxKeyer::Stats s = K.stats();
+    const std::size_t q = K.queued();
+    e.failing(false);
+    pb::node_rx_event(K, false, nullptr, nullptr, nullptr);
+    const bool q2 = K.request(P);
+    const std::size_t b2 = K.pump();
+    std::printf("  keyerfail (a): %llu requests in the first interval, the engine failing: accepted %llu, failed %llu, "
+                "fail_guarded %llu, queued %zu; after the event: accepted %d, built %zu, resident %d\n",
+                (unsigned long long)kAsks, (unsigned long long)accepted, (unsigned long long)s.failed,
+                (unsigned long long)s.fail_guarded, q, q2 ? 1 : 0, b2, e.has(P) ? 1 : 0);
+    check(accepted == 1 && s.failed == 1 && s.fail_guarded == kAsks - 1 && q == 0,
+          "keyerfail (a): a pinned seed's failed build in the first interval: the later requests refused (failed 1, "
+          "fail_guarded " + std::to_string(kAsks - 1) + "), none queued");
+    check(q2 && b2 == 1 && e.has(P), "keyerfail (a): at the next event one request accepted, built, resident");
+    // (b) V's held job
+    GkRig g;
+    g.bound("keyerfail (b)", kBoundKeyerFailB);
+    g.start();
+    pb::RxKeyer& KV = g.K();
+    pb::PathbRelayNode& rv = g.rv();
+    const bool setup = g.mined > 0 && g.caught && g.placed_l && rv.seed_held(g.seed) == 1 && KV.queued() == 1;
+    g.V.eng.failing(true);
+    const std::size_t f0 = KV.pump();
+    g.w.run();
+    const pb::RxKeyer::Stats a = KV.stats();
+    rv.test_effects({gk_parked(g.frame)}, {}, {}, {});
+    g.tick(1);
+    const pb::RxKeyer::Stats b = KV.stats();
+    const bool refused = KV.queued() == 0 && b.fail_guarded > a.fail_guarded && b.built == a.built && b.failed == a.failed;
+    g.V.eng.failing(false);
+    g.event();
+    const bool asked = KV.queued() == 1;
+    const std::size_t b3 = KV.pump();
+    g.w.run();
+    std::printf("  keyerfail (b): V: failed builds %llu; the rx_retry re-run in the interval: queued %zu, fail_guarded "
+                "%llu -> %llu, built +%llu; after the event asked %d, built %zu, placed %d\n",
+                (unsigned long long)a.failed, KV.queued(), (unsigned long long)a.fail_guarded,
+                (unsigned long long)b.fail_guarded, (unsigned long long)(b.built - a.built), asked ? 1 : 0, b3,
+                g.same() ? 1 : 0);
+    check(setup && f0 == 0 && a.failed == 1 && refused,
+          "keyerfail (b): V's held job: an rx_retry re-run in the failure's interval is refused, no build");
+    check(asked && b3 == 1 && g.same() && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0,
+          "keyerfail (b): after the event asked again, built, placed; no strike, no ban");
+    g.counts();
+}
+
+// The clear runs first in the shared function.
+void keyerorder() {
+    KatRxEngine e;
+    e.set(false, {});
+    e.forget = -1;
+    pb::RxKeyer K(e, true);
+    const pb::Hash32 A = block_id(0x61, 3000001);
+    const bool q0 = K.request(A);
+    const std::size_t b0 = K.pump();
+    const bool refused = !K.request(A);
+    bool in_step = false;
+    std::uint64_t ev = 0;
+    pb::node_rx_event(K, false, nullptr, nullptr, [&] {
+        in_step = K.request(A);
+        ev = K.event();
+    });
+    const std::size_t b1 = K.pump();
+    check(q0 && b0 == 1 && refused && in_step && ev == 1 && b1 == 1 && K.stats().guarded == 1,
+          "keyerorder: the tip step's request for a seed built in the previous interval: accepted (the clear first), "
+          "built again");
+}
+
+// ---------------------------------------------------------------------------
+// The end of a job held for a seed's keying: a tip event that finds its seed's keying failed since the previous event
+// and the seed not keyed counts one for each job held on it; a job at 2 is dropped (no strike, no ban, no token). The
+// count travels with the job, its ticket and its parked frame. On GkRig (V holds L's job for branch 2's seed).
+//   seedfailend      (a) the keying failing: the first counted tip event releases the job (asked again, held), the
+//                    second drops it: none held, no strike, no ban, its source's tokens not reduced, inbound idle;
+//                    (b) the keying healed: L's frame offered again is placed; (c) a later job on the same seed, whose
+//                    keying failed in (a), its builds replaced for 2 events (no failure): kept, placed at the third;
+//                    (d) a job at 1, its retry
+//                    failed, the seed keyed with no callback before the event: released, placed; (e) a job at 1, its
+//                    retry queued and not pumped across the next event: not counted, held; pumped: placed
+//   seedcarry        a job at 1 through each copy of the count: (a) test_effects' not_keyed, retry and rerun frames;
+//                    (b) the placement re-hold; (c) the node's park, taken back at 1; (d) a frame parked by V's node at 1
+//                    run again through rerun_digests; (e) a receipt job at 1 parked on its seed, taken back and run
+//                    again, and the same receipt parked again at 0 keeps 1; (f1) a carrier job at 1 whose admission
+//                    DEFERs: parked at 1, and begin_carrier at 1 returns a ticket at 1; (f2) the placement's count
+//                    through test_fail_next_complete: held at 1, dropped at the next counted tip event (a job at 0:
+//                    not dropped); (f2-u) the hook not armed: placed; (f2-o) the hook fired once: the same frame
+//                    placed; (g1) a frame at 1 parked on its parent, released by the parent's placement, meets the seed
+//                    not keyed: held at 1, dropped; (g2) it DEFERs again: parked at 1; (h) a digest stored at 0, parked
+//                    again at 1: the stored copy reads 1. Each "dropped" at its first counted tip event
+//   seedheldrelease  a held set at the cap whose released seed's entries are not at the front of their source's list:
+//                    the keying's release: the released count and the other seed's count; its steps at most n + S;
+//                    the next eviction's victim the oldest job of the source with the most jobs
+//   foldwaitgone     a link down between the owner event's link test and the not-keyed wait of its headers: no wait
+//                    stays; a live link keeps its wait; the seed's keying erases it
+// ---------------------------------------------------------------------------
+
+void seedfailend() {
+    GkRig g;
+    g.bound("seedfailend", kBoundSeedFailEnd);
+    g.start();
+    pb::RxKeyer& K = g.K();
+    pb::PathbRelayNode& rv = g.rv();
+    const std::uint64_t pl = 1;  // L at V
+    const std::optional<std::uint64_t> src = rv.test_job_src(g.frame);
+    const bool setup = g.mined > 0 && g.caught && g.placed_l && rv.seed_held(g.seed) == 1 && K.queued() == 1 && src;
+    const double tok0 = src ? rv.test_src_tokens(*src) : 0.0;
+    // (a) the engine failing: pump (fails), event; pump (fails), event
+    g.V.eng.failing(true);
+    (void)K.pump();
+    g.w.run();
+    g.event();
+    const bool first = K.queued() == 1 && rv.seed_held(g.seed) == 1 && g.expired() == 0;
+    (void)K.pump();
+    g.w.run();
+    g.event();
+    const bool idle = rv.with_node([](pb::PathbNode& n) { return n.drain_done(); });
+    const double tok1 = src ? rv.test_src_tokens(*src) : 0.0;
+    const bool second = rv.seed_held() == 0 && g.expired() == 1 && rv.strikes_of(pl) == 0 &&
+                        rv.stats().bans.load() == 0 && tok1 >= tok0 && idle;
+    g.V.eng.failing(false);
+    // (b) healed: L's frame offered again
+    g.w.q.push_back(FakeWire::Msg{g.l.node, g.v.node, g.frame});
+    g.w.run();
+    const bool reheld = rv.seed_held(g.seed) == 1 && K.queued() == 1;
+    (void)K.pump();
+    g.w.run();
+    const bool healed = reheld && g.same() && rv.seed_held() == 0;
+    // L's next carrier, delivered to V
+    const auto next = [&g](std::uint32_t nonce) {
+        const std::optional<pb::PathbJob> j = g.h.job(g.l.node, 3, nonce);
+        const bool ok = j && g.h[g.l.node].on_own_share(*j, nonce, pb::Hash32{}).action == pb::NodeAction::Placed;
+        g.w.run();
+        return ok;
+    };
+    // (c) the seed not resident; every build replaced for 2 events; kept at the third. The seed's keying failed twice in
+    // (a) on this relay; no event here counts
+    const std::uint64_t e0_c = g.expired();
+    g.V.eng.drop(g.seed);
+    g.V.eng.forget = -1;
+    const bool mined_c = next(9210);
+    bool kept_c = rv.seed_held(g.seed) == 1;
+    for (int ev = 0; ev < 2; ++ev) {
+        g.event();
+        (void)K.pump();
+        g.w.run();
+        kept_c = kept_c && rv.seed_held(g.seed) == 1;
+    }
+    g.V.eng.forget = 0;
+    g.event();
+    (void)K.pump();
+    g.w.run();
+    const bool placed_c = mined_c && kept_c && g.same() && rv.seed_held() == 0 && g.expired() == e0_c;
+    // (d) a job at 1, its retry failed, the seed keyed with no callback before the event
+    const std::uint64_t e0_d = g.expired();
+    g.V.eng.drop(g.seed);
+    const bool mined_d = next(9220);
+    g.event();
+    g.V.eng.failing(true);
+    (void)K.pump();
+    g.w.run();
+    g.event();
+    const bool at1_d = rv.seed_held(g.seed) == 1 && K.queued() == 1 && g.expired() == e0_d;
+    (void)K.pump();
+    g.w.run();
+    g.V.eng.failing(false);
+    g.V.eng.add(g.seed);
+    g.event();
+    const bool placed_d = mined_d && at1_d && g.same() && rv.seed_held() == 0 && g.expired() == e0_d;
+    // (e) a job at 1, its retry queued and not pumped across the next event
+    const std::uint64_t e0_e = g.expired();
+    g.V.eng.drop(g.seed);
+    const bool mined_e = next(9230);
+    const bool held_e = rv.seed_held(g.seed) == 1 && K.queued() == 1;
+    g.V.eng.failing(true);
+    (void)K.pump();
+    g.w.run();
+    g.V.eng.failing(false);
+    g.event();
+    const bool at1_e = rv.seed_held(g.seed) == 1 && K.queued() == 1 && g.expired() == e0_e;
+    g.event();
+    const bool kept_e = rv.seed_held(g.seed) == 1 && g.expired() == e0_e;
+    (void)K.pump();
+    g.w.run();
+    const bool placed_e = mined_e && held_e && at1_e && kept_e && g.same() && rv.seed_held() == 0;
+    std::printf("  seedfailend: setup %d; (a) first %d, second %d (held %zu, dropped %llu, strikes %llu, bans %llu, tokens "
+                "%.1f -> %.1f, idle %d); (b) %d; (c) mined %d, kept %d, placed %d; (d) mined %d, at 1 %d, placed %d; (e) "
+                "mined %d, held %d, at 1 %d, kept %d, placed %d\n",
+                setup ? 1 : 0, first ? 1 : 0, second ? 1 : 0, rv.seed_held(), (unsigned long long)g.expired(),
+                (unsigned long long)rv.strikes_of(pl), (unsigned long long)rv.stats().bans.load(), tok0, tok1,
+                idle ? 1 : 0, healed ? 1 : 0, mined_c ? 1 : 0, kept_c ? 1 : 0, placed_c ? 1 : 0, mined_d ? 1 : 0,
+                at1_d ? 1 : 0, placed_d ? 1 : 0, mined_e ? 1 : 0, held_e ? 1 : 0, at1_e ? 1 : 0, kept_e ? 1 : 0,
+                placed_e ? 1 : 0);
+    check(setup && first, "seedfailend (a): the first tip event with the keying failed releases the job: asked again, held");
+    check(second, "seedfailend (a): the second drops it: none held, no strike, no ban, its source's tokens not reduced, "
+                  "inbound idle");
+    check(healed, "seedfailend (b): the keying healed: L's frame offered again is placed");
+    check(placed_c, "seedfailend (c): builds replaced for 2 events, no failure: the job kept, placed at the third");
+    check(placed_d, "seedfailend (d): a job at 1, its retry failed, the seed keyed with no callback before the event: "
+                    "released, placed");
+    check(placed_e, "seedfailend (e): a job at 1, its retry queued and not pumped across the next event: not counted, "
+                    "held; pumped: placed");
+    g.counts();
+}
+
+// seedcarry's rig: GkRig; V's held job placed; L's next carriers c1 (on V's tip) and c2 (on c1) not delivered; branch
+// 2's seed taken off V's engine; one tip event.
+struct ScRig : GkRig {
+    pb::Hash32 c1{}, c2{};
+    std::vector<std::uint8_t> f1, f2;
+    bool ready = false;
+    std::vector<std::uint8_t> next(std::uint32_t nonce, pb::Hash32& id) {
+        const std::optional<pb::PathbJob> j = h.job(l.node, 3, nonce);
+        if (!j || h[l.node].on_own_share(*j, nonce, pb::Hash32{}).action != pb::NodeAction::Placed) return {};
+        id = h[l.node].tree().best().id;
+        return frame_at(h, l.node, id);
+    }
+    std::size_t carried(const pb::Hash32& id) {
+        const pb::CarrierBodyV3* b = h[l.node].bodies().get(id);
+        return b == nullptr ? SIZE_MAX : b->carried.size();
+    }
+    pb::Hash32 pr_of(const pb::Hash32& id) {
+        const pb::CarrierBodyV3* b = h[l.node].bodies().get(id);
+        return b == nullptr ? pb::Hash32{} : b->own.blob.prev_id;
+    }
+    void begin(const std::string& name, const LegBound& b) {
+        bound(name, b);
+        start();
+        const bool held = rv().seed_held(seed) == 1 && K().queued() == 1;
+        (void)K().pump();
+        w.run();
+        const bool healed = same() && rv().seed_held() == 0;
+        f1 = next(9300, c1);
+        f2 = next(9301, c2);
+        w.q.clear();
+        V.eng.drop(seed);
+        event();
+        ready = mined > 0 && caught && placed_l && held && healed && !f1.empty() && !f2.empty() && carried(c1) == 0 &&
+                carried(c2) == 0;
+    }
+    // `f` run once right after c1's own hash (inside its admission)
+    void after_c1_hash(std::function<void()> f) {
+        V.judge_at = V.judged + 1;
+        V.on_judge = std::move(f);
+    }
+    int parked_fails() {
+        return rv().with_node([](pb::PathbNode& n) {
+            const std::vector<pb::Hash32> ds = n.parked_digests();
+            const pb::ParkedFrame* p = ds.size() == 1 ? n.deferred().get(ds[0]) : nullptr;
+            return p != nullptr ? static_cast<int>(p->key_fails) : -1;
+        });
+    }
+    int take_parked_fails() {
+        return rv().with_node([](pb::PathbNode& n) {
+            const std::vector<pb::Hash32> ds = n.parked_digests();
+            const std::optional<pb::ParkedFrame> f = ds.size() == 1 ? n.take_parked(ds[0]) : std::nullopt;
+            return f ? static_cast<int>(f->key_fails) : -1;
+        });
+    }
+};
+
+void seedcarry() {
+    const auto pf = [](const std::vector<std::uint8_t>& f, std::uint8_t kf) {
+        pb::ParkedFrame p = gk_parked(f);
+        p.key_fails = kf;
+        return p;
+    };
+    // (a) the not_keyed, retry and rerun frames of test_effects; (b) the placement re-hold; (c) the node's park; (h)
+    run_part("seedcarry (a)-(c), (h)", [&] {
+        ScRig g;
+        g.begin("seedcarry (a)-(c), (h)", kBoundSeedCarryA);
+        pb::PathbRelayNode& rv = g.rv();
+        std::uint64_t e0 = g.expired();
+        rv.test_effects({}, {}, {{pf(g.f1, 1), g.seed}}, {});
+        const bool h_nk = rv.seed_held(g.seed) == 1;
+        g.fail_event();
+        const bool nk = h_nk && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        e0 = g.expired();
+        rv.test_effects({pf(g.f1, 1)}, {}, {}, {});
+        g.tick(1);  // the park retry due: run, not keyed, held
+        const bool h_rt = rv.seed_held(g.seed) == 1;
+        g.fail_event();
+        const bool rt = h_rt && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        e0 = g.expired();
+        rv.test_effects({}, {pf(g.f1, 1)}, {}, {});
+        g.tick(1);
+        const bool h_rr = rv.seed_held(g.seed) == 1;
+        g.fail_event();
+        const bool rr = h_rr && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        e0 = g.expired();
+        rv.test_rehold_placement(1, 1, g.f1, g.seed, 1);
+        const bool h_b = rv.seed_held(g.seed) == 1;
+        g.fail_event();
+        const bool b = h_b && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        (void)rv.with_node([&g](pb::PathbNode& n) {
+            pb::PathbNodeTestAccess::park(n, 88, g.f2, pb::Missing::ParentUnknown, pb::RowId::R4, g.c1, 1);
+            return 0;
+        });
+        const int kc = g.take_parked_fails();
+        (void)rv.with_node([&g](pb::PathbNode& n) {
+            pb::PathbNodeTestAccess::park(n, 88, g.f2, pb::Missing::ParentUnknown, pb::RowId::R4, g.c1, 0);
+            pb::PathbNodeTestAccess::park(n, 88, g.f2, pb::Missing::ParentUnknown, pb::RowId::R4, g.c1, 1);
+            return 0;
+        });
+        const int kh = g.parked_fails();
+        (void)g.take_parked_fails();
+        std::printf("  seedcarry (a)-(c), (h): ready %d; (a) not_keyed %d, retry %d, rerun %d; (b) %d; (c) taken at %d; "
+                    "(h) stored at %d; dropped %llu\n",
+                    g.ready ? 1 : 0, nk ? 1 : 0, rt ? 1 : 0, rr ? 1 : 0, b ? 1 : 0, kc, kh,
+                    (unsigned long long)g.expired());
+        check(g.ready && nk, "seedcarry (a) not_keyed: a frame at 1 held, dropped at its first counted tip event");
+        check(g.ready && rt, "seedcarry (a) retry: a frame at 1 parked, run, held, dropped at its first counted tip event");
+        check(g.ready && rr, "seedcarry (a) rerun: a frame at 1 parked, run, held, dropped at its first counted tip event");
+        check(g.ready && b, "seedcarry (b): the placement re-hold at 1: held, dropped at its first counted tip event");
+        check(g.ready && kc == 1, "seedcarry (c): a frame parked at 1 by the node's park is taken back at 1");
+        check(g.ready && kh == 1, "seedcarry (h): a digest stored at 0, parked again at 1: the stored copy reads 1");
+        g.counts();
+    });
+    // (d) a frame parked by V's node at 1 (its P_r off V's index), run again through rerun_digests
+    run_part("seedcarry (d)", [&] {
+        ScRig g;
+        g.begin("seedcarry (d)", kBoundSeedCarryD);
+        pb::PathbRelayNode& rv = g.rv();
+        g.V.rows.hidden.insert(g.pr_of(g.c1));
+        g.V.eng.add(g.seed);
+        rv.test_hold(1, g.f1, g.seed, 1);  // the seed resident: to the queue; its admission DEFERs on the seed
+        g.w.run();
+        const int kp = g.parked_fails();
+        const std::vector<pb::Hash32> ds = rv.with_node([](pb::PathbNode& n) { return n.parked_digests(); });
+        g.V.rows.hidden.clear();
+        g.V.eng.drop(g.seed);
+        const std::uint64_t e0 = g.expired();
+        rv.test_rerun_digests(ds);
+        g.w.run();
+        const bool held = rv.seed_held(g.seed) == 1;
+        g.fail_event();
+        const bool d = kp == 1 && held && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        std::printf("  seedcarry (d): ready %d; parked at %d; run again: held %d; dropped %llu\n", g.ready ? 1 : 0, kp,
+                    held ? 1 : 0, (unsigned long long)(g.expired() - e0));
+        check(g.ready && d, "seedcarry (d): a frame parked by V's node at 1, run again through rerun_digests: held, "
+                            "dropped at its first counted tip event");
+        g.counts();
+    });
+    // (e) a receipt job at 1 parked on its seed (its P_r off V's index), taken back, run again
+    run_part("seedcarry (e)", [&] {
+        ScRig g;
+        g.begin("seedcarry (e)", kBoundSeedCarryE);
+        pb::PathbRelayNode& rv = g.rv();
+        pb::RxKeyer& K = g.K();
+        const pb::CarrierBodyV3* c = g.h[g.l.node].bodies().get(g.c1);
+        const std::vector<std::uint8_t> fr =
+                c == nullptr ? std::vector<std::uint8_t>{}
+                             : pb::encode_fb_receipts(g.h[g.v.node].config().identity.chain_id,
+                                                      std::vector<pb::ReceiptBodyV3>{c->own}, pb::kRuledLaneParams)
+                                       .value_or(std::vector<std::uint8_t>{});
+        const pb::Hash32 key = ::v37::sha256d(fr);
+        const pb::Hash32 pr = g.pr_of(g.c1);
+        const auto send = [&g, &fr] {
+            g.w.q.push_back(FakeWire::Msg{g.l.node, g.v.node, fr});
+            g.w.run();
+        };
+        // held at 0; a failed keying; the tip event with its P_r off V's index: counted to 1, run, parked on its seed
+        const auto park_at1 = [&] {
+            send();
+            const bool h0 = rv.seed_held(g.seed) == 1;
+            (void)K.request(g.seed);
+            g.V.eng.failing(true);
+            (void)K.pump();
+            g.w.run();
+            g.V.eng.failing(false);
+            g.V.rows.hidden.insert(pr);
+            g.event();
+            return h0 && rv.seed_held() == 0 && rv.receipt_parked(fr);
+        };
+        // its P_r held again: taken back and run (not keyed: held); a failed keying; the next tip event
+        const auto taken_dropped = [&] {
+            g.V.rows.hidden.clear();
+            const std::uint64_t e0 = g.expired();
+            rv.test_rerun_digests({key});
+            g.w.run();
+            const bool held = rv.seed_held(g.seed) == 1 && !rv.receipt_parked(fr);
+            g.fail_event();
+            return held && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        };
+        const bool p1 = !fr.empty() && park_at1();
+        const bool e1 = p1 && taken_dropped();
+        const bool p2 = park_at1();
+        send();  // the same receipt's job at 0, its P_r still off V's index: parked again on the same key
+        const bool again = rv.receipt_parked(fr) && rv.seed_held() == 0;
+        const bool e2 = p2 && again && taken_dropped();
+        std::printf("  seedcarry (e): ready %d; parked at 1 %d, dropped %d; parked again %d %d, dropped %d\n",
+                    g.ready ? 1 : 0, p1 ? 1 : 0, e1 ? 1 : 0, p2 ? 1 : 0, again ? 1 : 0, e2 ? 1 : 0);
+        check(g.ready && e1, "seedcarry (e): a receipt job at 1 parked on its seed, taken back and run again: held, "
+                             "dropped at its first counted tip event");
+        check(g.ready && e2, "seedcarry (e): the same receipt parked again at 0 keeps the larger count 1");
+        g.counts();
+    });
+    // (f1) a carrier job at 1 on the real path whose admission DEFERs (its parent not held)
+    run_part("seedcarry (f1)", [&] {
+        ScRig g;
+        g.begin("seedcarry (f1)", kBoundSeedCarryF1);
+        pb::PathbRelayNode& rv = g.rv();
+        g.V.eng.add(g.seed);
+        rv.test_hold(88, g.f2, g.seed, 1);  // the seed resident: to the queue
+        g.w.run();
+        const int kf = g.take_parked_fails();
+        const int kt = rv.with_node([&g](pb::PathbNode& n) {
+            return static_cast<int>(n.begin_carrier(88, g.f2, true, false, {}, 88, 1).key_fails);
+        });
+        std::printf("  seedcarry (f1): ready %d; parked and taken back at %d; begin_carrier at 1: a ticket at %d\n",
+                    g.ready ? 1 : 0, kf, kt);
+        check(g.ready && kf == 1, "seedcarry (f1): V's carrier job at 1 whose admission DEFERs: parked, taken back at 1");
+        check(g.ready && kt == 1, "seedcarry (f1): begin_carrier at 1 returns a ticket at 1");
+        g.counts();
+    });
+    // (f2) the placement's count through test_fail_next_complete: V's carrier job passes begin_carrier with the seed
+    // resident; the seed taken off the engine right after c1's own hash (inside its admission); the hook armed before the
+    // pump (the release queue empty)
+    const auto f2_rig = [](ScRig& g, const std::string& name, const LegBound& b, bool arm, std::uint8_t kf) {
+        g.begin(name, b);
+        g.V.eng.add(g.seed);
+        g.after_c1_hash([&g] { g.V.eng.drop(g.seed); });
+        if (arm)
+            (void)g.rv().with_node([&g](pb::PathbNode& n) {
+                n.test_fail_next_complete(g.seed);
+                return 0;
+            });
+        g.rv().test_hold(1, g.f1, g.seed, kf);
+        g.w.run();
+    };
+    // (f2) at 1; then (f2-o)
+    run_part("seedcarry (f2)", [&] {
+        ScRig g;
+        f2_rig(g, "seedcarry (f2)", kBoundSeedCarryF2, true, 1);
+        pb::PathbRelayNode& rv = g.rv();
+        const bool held = rv.seed_held(g.seed) == 1 && !g.V.eng.has(g.seed) && !g.placed(g.c1);
+        const std::uint64_t e0 = g.expired();
+        g.fail_event();
+        const bool dropped = held && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        (void)rv.test_park(1, g.f1, 0);  // the same frame once more, due at once; the seed still off the engine
+        g.w.run();
+        const bool once = g.placed(g.c1) && rv.seed_held() == 0;
+        std::printf("  seedcarry (f2): ready %d; held at 1 %d, dropped %d; (f2-o) the same frame again: placed %d, held %zu\n",
+                    g.ready ? 1 : 0, held ? 1 : 0, dropped ? 1 : 0, g.placed(g.c1) ? 1 : 0, rv.seed_held());
+        check(g.ready && dropped, "seedcarry (f2): V's carrier job at 1, its placement not keyed (the test hook): held at 1, "
+                                  "dropped at its first counted tip event");
+        check(g.ready && once, "seedcarry (f2-o): the hook fired once: the same frame run once more is placed, none held");
+        g.counts();
+    });
+    // (f2) control: the same steps with a job at 0
+    run_part("seedcarry (f2) control", [&] {
+        ScRig g;
+        f2_rig(g, "seedcarry (f2) control", kBoundSeedCarryF2C, true, 0);
+        pb::PathbRelayNode& rv = g.rv();
+        const bool held = rv.seed_held(g.seed) == 1 && !g.placed(g.c1);
+        const std::uint64_t e0 = g.expired();
+        g.fail_event();
+        const bool released = held && g.expired() == e0 && (g.placed(g.c1) || rv.seed_held(g.seed) == 1);
+        std::printf("  seedcarry (f2) control: ready %d; held at 0 %d; at the event dropped %llu, placed %d, held %zu\n",
+                    g.ready ? 1 : 0, held ? 1 : 0, (unsigned long long)(g.expired() - e0), g.placed(g.c1) ? 1 : 0,
+                    rv.seed_held());
+        check(g.ready && released, "seedcarry (f2) control: the same steps with a job at 0: released at the event, not "
+                                   "dropped");
+        g.counts();
+    });
+    // (f2-u) the hook not armed
+    run_part("seedcarry (f2-u): the hook not armed", [&] {
+        ScRig g;
+        f2_rig(g, "seedcarry (f2-u)", kBoundSeedCarryF2U, false, 1);
+        pb::PathbRelayNode& rv = g.rv();
+        const bool placed = g.placed(g.c1) && rv.seed_held() == 0 && !g.V.eng.has(g.seed);
+        std::printf("  seedcarry (f2-u): ready %d; placed %d, held %zu\n", g.ready ? 1 : 0, g.placed(g.c1) ? 1 : 0,
+                    rv.seed_held());
+        check(g.ready && placed, "seedcarry (f2-u): the hook not armed: the placement runs as in production, placed, none "
+                                 "held");
+        g.counts();
+    });
+    // (g) c2's frame at 1 parked by V's node on its parent c1; c1 placed (its job at 0, the seed resident); right after
+    // c1's own hash `step` runs; the drain then runs c2
+    const auto g_rig = [](ScRig& g, const std::string& name, const LegBound& b, const std::function<void()>& step) {
+        g.begin(name, b);
+        g.V.eng.add(g.seed);
+        g.rv().test_hold(88, g.f2, g.seed, 1);  // the seed resident: to the queue; DEFERs on its parent: parked at 1
+        g.w.run();
+        const int kp = g.parked_fails();
+        g.after_c1_hash(step);
+        g.rv().test_hold(88, g.f1, g.seed, 0);
+        g.w.run();
+        return kp;
+    };
+    // (g1) the drain meets the seed not keyed
+    run_part("seedcarry (g1)", [&] {
+        ScRig g;
+        const int kp = g_rig(g, "seedcarry (g1)", kBoundSeedCarryG1, [&g] { g.V.eng.drop(g.seed); });
+        pb::PathbRelayNode& rv = g.rv();
+        const bool held = g.placed(g.c1) && !g.placed(g.c2) && rv.seed_held(g.seed) == 1 && g.parked_fails() == -1;
+        const std::uint64_t e0 = g.expired();
+        g.fail_event();
+        const bool g1 = kp == 1 && held && g.expired() == e0 + 1 && rv.seed_held() == 0;
+        std::printf("  seedcarry (g1): ready %d; parked at %d; c1 placed, c2 held %d; dropped %llu\n", g.ready ? 1 : 0, kp,
+                    held ? 1 : 0, (unsigned long long)(g.expired() - e0));
+        check(g.ready && g1, "seedcarry (g1): a frame at 1 parked on its parent, released by the parent's placement, meets "
+                             "the seed not keyed: held, dropped at its first counted tip event");
+        g.counts();
+    });
+    // (g2) the drain DEFERs again (c2's P_r taken off V's index)
+    run_part("seedcarry (g2)", [&] {
+        ScRig g;
+        const int kp = g_rig(g, "seedcarry (g2)", kBoundSeedCarryG2, [&g] { g.V.rows.hidden.insert(g.pr_of(g.c2)); });
+        const bool parked = g.placed(g.c1) && !g.placed(g.c2) && g.rv().seed_held() == 0;
+        const int kt = g.take_parked_fails();
+        std::printf("  seedcarry (g2): ready %d; parked at %d; c1 placed, c2 parked again %d, taken back at %d\n",
+                    g.ready ? 1 : 0, kp, parked ? 1 : 0, kt);
+        check(g.ready && kp == 1 && parked && kt == 1, "seedcarry (g2): a frame at 1 parked on its parent, released by the "
+                                                      "parent's placement, DEFERs again: parked, taken back at 1");
+        g.counts();
+    });
+}
+
+void seedheldrelease() {
+    KatNet net;
+    Harness h(net);
+    FakeWire w;
+    w.bound_leg = "seedheldrelease";
+    w.max_steps = kBoundSeedHeldRelease.steps;
+    KatRelay v = kat_relay(h, w, table0(net), false);
+    pb::PathbRelayNode& rv = *v.relay;
+    const std::size_t cap = pb::PathbRelayOptions{}.parked_max;
+    const std::size_t q = cap / 8;
+    const pb::Hash32 A = block_id(0x61, 1), B = block_id(0x62, 1), C = block_id(0x63, 1);
+    const auto fr = [](std::uint64_t i) {
+        return std::vector<std::uint8_t>{0xa5, static_cast<std::uint8_t>(i >> 8), static_cast<std::uint8_t>(i)};
+    };
+    const std::uint64_t px = 88, py = 89;  // X, Y: two sources
+    std::uint64_t fi = 0;
+    // X: q jobs on B, then 3q on A; Y: 2q on B, then 2q on A (A's entries behind B's in each source's list)
+    for (std::size_t i = 0; i < q; ++i) rv.test_hold(px, fr(fi++), B);
+    for (std::size_t i = 0; i < 3 * q; ++i) rv.test_hold(px, fr(fi++), A);
+    const std::uint64_t y0 = fi;
+    for (std::size_t i = 0; i < 2 * q; ++i) rv.test_hold(py, fr(fi++), B);
+    for (std::size_t i = 0; i < 2 * q; ++i) rv.test_hold(py, fr(fi++), A);
+    const std::size_t n = rv.seed_held();
+    const std::size_t S = 2;
+    const bool full = 8 * q == cap && n == cap && rv.seed_held(A) == 5 * q && rv.seed_held(B) == 3 * q &&
+                      rv.stats().seed_held_evicted.load() == 0;
+    const std::uint64_t r0 = rv.stats().seed_held_released.load(), s0 = rv.stats().seed_release_steps.load();
+    rv.on_seed_keyed(A);
+    const std::uint64_t released = rv.stats().seed_held_released.load() - r0;
+    const std::uint64_t steps = rv.stats().seed_release_steps.load() - s0;
+    const std::size_t b_after = rv.seed_held(B);
+    const bool counts = released == 5 * q && rv.seed_held(A) == 0 && b_after == 3 * q && rv.seed_held() == 3 * q;
+    // filled to the cap on C by 6 sources of fewer jobs than X's q; one more job of X: the source with the most jobs (Y,
+    // 2q) loses its oldest
+    for (std::uint64_t k = 0; rv.seed_held() < cap; ++k) rv.test_hold(100 + k % 6, fr(fi++), C);
+    const std::uint64_t ev0 = rv.stats().seed_held_evicted.load();
+    rv.test_hold(px, fr(fi++), C);
+    const bool victim = rv.stats().seed_held_evicted.load() == ev0 + 1 && !rv.seed_held_has(fr(y0)) &&
+                        rv.seed_held_has(fr(y0 + 1)) && rv.seed_held_has(fr(0)) && rv.seed_held() == cap;
+    std::printf("  seedheldrelease: cap %zu, held %zu (A %zu, B %zu); the keying of A: released %llu, B held %zu, steps "
+                "%llu (n + S = %zu); the next eviction: Y's oldest %d, X's oldest kept %d\n",
+                cap, n, 5 * q, 3 * q, (unsigned long long)released, b_after, (unsigned long long)steps, n + S,
+                !rv.seed_held_has(fr(y0)) ? 1 : 0, rv.seed_held_has(fr(0)) ? 1 : 0);
+    check(full && counts, "seedheldrelease: a keying's release at the cap, its seed's entries behind another's: the "
+                          "released count and the other seed's count");
+    check(full && steps <= n + S, "seedheldrelease: the keying release's steps at most n + S (" + std::to_string(steps) +
+                                          " <= " + std::to_string(n + S) + ")");
+    check(full && victim, "seedheldrelease: the next eviction's victim: the oldest job of the source with the most jobs");
+    leg_counts("seedheldrelease", w, nullptr);
+}
+
+void foldwaitgone() {
+    KatNet net;
+    add_branch2(net);
+    Harness h(net);
+    FakeWire w;
+    w.bound_leg = "foldwaitgone";
+    w.max_steps = kBoundFoldWaitGone.steps;
+    KatRxNode L, V;
+    V.res_leg = "foldwaitgone";
+    V.res_max = kBoundFoldWaitGone.reads;
+    L.rows.rows = &net.rows;
+    L.rows.br2_main = true;
+    L.rows.tip = kBr2Top;
+    V.rows.rows = &net.rows;
+    V.eng.set(false, {mon_block(2998272), mon_block(kSeedEdge)});
+    KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+    KatRelay v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+    pb::PathbRelayNode& rv = *v.relay;
+    rx_wire(V, rv);
+    const std::uint32_t n = mine_br2(h, l.node, 7000);
+    // the first hash on branch 2's seed (not keyed) takes V's link to L down before it answers: after the owner event's
+    // link test, before the not-keyed branch records its wait
+    std::uint64_t downed = 0;
+    V.eng.on_hash_miss_once = [&] {
+        downed = w.id(v.node, l.node);
+        v.links->disconnect(downed);
+    };
+    // the harness clock in 1 s steps (each relay ticked and pumped, the wire run) until `done`, within P-53
+    const int p53 = static_cast<int>(h[v.node].config().abandon_timeout_s);
+    const auto tick_until = [&](const std::function<bool()>& done) {
+        int secs = 0;
+        for (; secs < p53 && !done(); ++secs) {
+            h.now += 1;
+            for (pb::PathbRelayNode* r : {l.relay.get(), v.relay.get()}) {
+                r->tick();
+                r->pump();
+            }
+            while (w.step()) {
+            }
+        }
+        return secs;
+    };
+    std::map<std::size_t, std::vector<std::string>> lines;
+    g_relay_lines = &lines;
+    w.connect(l.node, v.node);
+    w.run();
+    const int race_s = tick_until([&downed] { return downed != 0; });
+    g_relay_lines = nullptr;
+    bool branch = false;
+    for (const std::string& s : lines[v.node])
+        branch = branch || s.find("peer " + std::to_string(downed) + " FC_HEADERS not judged") != std::string::npos;
+    const bool gone = n > 0 && downed != 0 && !rv.peer_known(downed) && branch;
+    const std::size_t after_race = rv.fold_waits();
+    // a live link: its wait kept; the seed's keying erases it
+    w.reconnect(l.node, v.node);
+    w.run();
+    const int live_s = tick_until([&rv] { return rv.fold_waits() != 0; });
+    const std::size_t live = rv.fold_waits();
+    (void)V.io.keyer->pump();
+    w.run();
+    const std::size_t keyed = rv.fold_waits();
+    std::printf("  foldwaitgone: L mined %u; the race after %d s (P-53 %d s): link %llu down %d, its headers' not-keyed "
+                "branch %d, waits %zu; a live link after %d s: waits %zu; after the keying %zu\n",
+                n, race_s, p53, (unsigned long long)downed, downed != 0 && !rv.peer_known(downed) ? 1 : 0, branch ? 1 : 0,
+                after_race, live_s, live, keyed);
+    check(gone && after_race == 0, "foldwaitgone: a link down between the owner event's link test and the not-keyed "
+                                   "wait: no wait stays");
+    check(gone && live == 1, "foldwaitgone: a live link keeps its wait");
+    check(gone && live == 1 && keyed == 0, "foldwaitgone: the seed's keying erases it");
+    leg_counts("foldwaitgone", w, &V);
+}
+
+// The rows of a main chain at every height up to `tip` (pinclamp: heights past the KATs' Monero rows).
+struct SynthSeedRows final : pb::ISeedRows {
+    std::uint64_t tip = 0;
+    std::optional<pb::SeedRow> held(const pb::Hash32&) const override { return std::nullopt; }
+    std::optional<pb::SeedRow> kept(const pb::Hash32&, std::uint64_t) const override { return std::nullopt; }
+    std::optional<pb::Hash32> main_id_at(std::uint64_t h) const override {
+        return h <= tip ? std::optional<pb::Hash32>(block_id(0x53, h)) : std::nullopt;
+    }
+    std::optional<pb::Hash32> seed_id_for(std::uint64_t h_child) const override {
+        return main_id_at(::xmr::coin::rx_seedheight(h_child));
+    }
+    std::uint64_t tip_height() const override { return tip; }
+};
+
+bool has_pin(const std::vector<std::pair<std::uint64_t, pb::Hash32>>& pins, std::uint64_t s) {
+    for (const auto& p : pins)
+        if (p.first == s) return true;
+    return false;
+}
+
+// The lane floor from the node; the old main seed's carriers judged after the node's own keying.
+void pinfloor() {
+    KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRxNode L, V;
+    L.rows.rows = &net.rows;
+    V.rows.rows = &net.rows;  // main to 3000700: t + 1 = 3000701, the open heights' floor 3000603 (seed 3000320)
+    KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+    KatRelay v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+    pb::PathbRelayNode& rv = *v.relay;
+    rx_wire(V, rv);
+    *V.io.lane_floor = [&rv] { return rv.with_node([](pb::PathbNode& n) { return n.lane_floor_height(); }); };
+    // L mines on main at the default Monero tip (P_r at 3000101: seed 2998272); V catches up, every seed keyed
+    std::uint32_t n = 0;
+    bool mined = true;
+    for (; mined && n < 24; ++n) {
+        const std::optional<pb::PathbJob> j = h.job(l.node, n % 5, 8000 + n);
+        mined = j && h[l.node].on_own_share(*j, 8000 + n, pb::Hash32{}).action == pb::NodeAction::Placed;
+    }
+    w.connect(0, 1);
+    (void)rx_catch_up(h, w, l, v, V, false, 120);
+    const bool caught = h[v.node].tree().best().id == h[l.node].tree().best().id;
+    // V restarts its keying (nothing keyed); its own repin: the pins with the lane floor; the ones not keyed asked
+    V.eng.set(false, {});
+    const std::optional<std::uint64_t> floor = (*V.io.lane_floor)();
+    const pb::RxKeyer::Stats s0 = V.io.keyer->stats();
+    const std::uint64_t m0 = V.eng.misses();
+    const std::vector<std::pair<std::uint64_t, pb::Hash32>> pins = V.io.repin();
+    const pb::RxKeyer::Stats s1 = V.io.keyer->stats();
+    const bool old_pinned = has_pin(pins, 2998272) && has_pin(pins, kSeedEdge);
+    const std::size_t keyed = V.io.keyer->pump();
+    // L mines on: V judges its carriers on the old main seed after its own keying: no miss, no hold
+    const std::uint64_t judged0 = V.judged, nk0 = rv.stats().rx_not_keyed.load();
+    for (std::uint32_t k = 0; mined && k < 6; ++k) {
+        const std::optional<pb::PathbJob> j = h.job(l.node, k % 5, 8100 + k);
+        mined = j && h[l.node].on_own_share(*j, 8100 + k, pb::Hash32{}).action == pb::NodeAction::Placed;
+    }
+    w.run();
+    const bool placed = h[v.node].tree().best().id == h[l.node].tree().best().id;
+    std::printf("  pinfloor: L mined %u; V caught up %d; lane floor %llu; pins %zu (old 2998272 %d); requests +%llu, misses "
+                "+%llu, built %zu; then judged +%llu, not keyed +%llu, misses %llu; placed %d\n",
+                n, caught ? 1 : 0, (unsigned long long)floor.value_or(0), pins.size(), has_pin(pins, 2998272) ? 1 : 0,
+                (unsigned long long)(s1.requests - s0.requests), (unsigned long long)(V.eng.misses() - m0), keyed,
+                (unsigned long long)(V.judged - judged0), (unsigned long long)(rv.stats().rx_not_keyed.load() - nk0),
+                (unsigned long long)V.eng.misses(), placed ? 1 : 0);
+    check(mined && caught && floor && *floor < 3000385 && old_pinned && s1.requests == s0.requests + 2 && keyed == 2 &&
+                  V.eng.misses() == m0,
+          "pinfloor: the lane floor H(L - J) - (F - 1) below the switch: the old main seed 2998272 pinned and "
+          "keyed by V's own repin (no miss, no peer-caused request)");
+    check(placed && V.judged > judged0 && rv.stats().rx_not_keyed.load() == nk0 && V.eng.misses() == m0 &&
+                  rv.seed_held() == 0 && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0,
+          "pinfloor: L's carriers on the old main seed judged after V's own keying: no miss, no hold");
+}
+
+// The clamp inside the lag.
+void pinclamp() {
+    SynthSeedRows r;
+    const std::uint64_t open = pb::kRuledLaneParams.open_bins + pb::kRuledLaneParams.fresh_max;
+    const std::uint64_t next = 3002368;  // 2048 x 1466
+    int windows = 0, kept = 0;
+    for (std::uint64_t h1 = next + 1; h1 <= next + ::xmr::coin::SEEDHASH_EPOCH_LAG; ++h1) {
+        r.tip = h1 - 1;
+        for (const std::uint64_t reach : {std::uint64_t{98}, std::uint64_t{1984}, std::uint64_t{1985}, std::uint64_t{2100}}) {
+            const std::vector<std::pair<std::uint64_t, pb::Hash32>> pins = pb::main_seed_pins(r, open, h1 - reach);
+            ++windows;
+            if (has_pin(pins, next) && has_pin(pins, kSeedEdge)) ++kept;
+        }
+    }
+    r.tip = 3000600;
+    const bool inside = has_pin(pb::main_seed_pins(r, open, 3000601 - 1983), 2998272) &&
+                        !has_pin(pb::main_seed_pins(r, open), 2998272);
+    std::printf("  pinclamp: t + 1 inside the lag before %llu: the next seed pinned in %d of %d (reach 98, 1984, 1985, 2100)\n",
+                (unsigned long long)next, kept, windows);
+    check(windows == 4 * 64 && kept == windows && inside,
+          "pinclamp: a lane floor past 1,984 heights inside the lag keeps the next seed's pin; within "
+          "1,983 heights the old seed is pinned");
+}
+
+// Replies to our own asks on the old main seed: the catch-up, the join path, a context block.
+void pinreply() {
+    // (2) the catch-up: headers, then frames, on V's old main seed (not pinned: no lane floor)
+    {
+        KatNet net;
+        Harness h(net);
+        FakeWire w;
+        KatRxNode L, V;
+        L.rows.rows = &net.rows;
+        V.rows.rows = &net.rows;
+        V.eng.set(false, {mon_block(kSeedEdge)});
+        KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+        KatRelay v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+        pb::PathbRelayNode& rv = *v.relay;
+        rx_wire(V, rv);
+        std::uint32_t n = 0;
+        bool mined = true;
+        for (; mined && n < 24; ++n) {
+            const std::optional<pb::PathbJob> j = h.job(l.node, n % 5, 8000 + n);
+            mined = j && h[l.node].on_own_share(*j, 8000 + n, pb::Hash32{}).action == pb::NodeAction::Placed;
+        }
+        w.connect(0, 1);
+        const int secs = rx_catch_up(h, w, l, v, V, true, 120);
+        const pb::RxKeyer::Stats s = V.io.keyer->stats();
+        std::printf("  pinreply: catch-up after %d s: V at %llu (L at %llu); builds %llu, guarded %llu; not keyed %llu; "
+                    "judged %llu\n",
+                    secs, (unsigned long long)h[v.node].tree().best().pos, (unsigned long long)h[l.node].tree().best().pos,
+                    (unsigned long long)s.built, (unsigned long long)s.guarded,
+                    (unsigned long long)rv.stats().rx_not_keyed.load(), (unsigned long long)V.judged);
+        check(mined && h[v.node].tree().best().id == h[l.node].tree().best().id && s.built == 1 &&
+                      V.eng.has(mon_block(2998272)) && rv.stats().rx_not_keyed.load() > 0 &&
+                      rv.stats().rx_failures.load() == 0 && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0,
+              "pinreply: the catch-up on V's old main seed: keyed once in the interval, judged, placed");
+    }
+    // (3) the join path
+    {
+        KatNet net;
+        Harness h(net);
+        FakeWire w;
+        KatRxNode L, J;
+        L.rows.rows = &net.rows;
+        J.rows.rows = &net.rows;
+        J.eng.set(false, {mon_block(kSeedEdge)});
+        KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+        KatRelay j = kat_relay(h, w, table0(net), false, true, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; },
+                               nullptr, rx_io(J, net));
+        pb::PathbRelayNode& rj = *j.relay;
+        rx_wire(J, rj);
+        std::uint32_t n = 0;
+        bool mined = true;
+        for (; mined && n < 24; ++n) {
+            const std::optional<pb::PathbJob> jb = h.job(l.node, n % 5, 8000 + n);
+            mined = jb && h[l.node].on_own_share(*jb, 8000 + n, pb::Hash32{}).action == pb::NodeAction::Placed;
+        }
+        w.connect(l.node, j.node);
+        w.run();
+        const std::optional<pb::JoinStep> s1 = rj.join_step();
+        w.run();
+        const bool nk = s1 && s1->report && s1->report->end == pb::AttemptEnd::NodeInternal &&
+                        s1->report->not_keyed == std::optional<pb::Hash32>(mon_block(2998272));
+        const std::size_t b = J.io.keyer->pump();
+        w.run();
+        const std::optional<pb::JoinStep> s2 = rj.join_step();
+        w.run();
+        const pb::RxKeyer::Stats s = J.io.keyer->stats();
+        std::printf("  pinreply: join: attempt 1 not keyed on 2998272 %d; built %zu; attempt 2 switched %d; builds %llu\n",
+                    nk ? 1 : 0, b, s2 && s2->switched ? 1 : 0, (unsigned long long)s.built);
+        check(mined && nk && b == 1 && s2 && s2->switched && h[j.node].tree().best().id == h[l.node].tree().best().id &&
+                      s.built == 1 && rj.stats().rx_failures.load() == 0 && rj.stats().bans.load() == 0,
+              "pinreply: the join path on the old main seed: keyed once in the interval, judged, joined");
+    }
+    // (4) a context block (ctx_hash): keyed once in the interval, judged
+    {
+        KatNet net;
+        KatSeedRows rows;
+        rows.rows = &net.rows;
+        KatRxEngine e;
+        e.set(false, {});
+        e.forget = -1;
+        pb::NodeRxWiring wr;
+        wr.engine = &e;
+        wr.rows = rows.hold();
+        wr.manual = true;
+        pb::NodeRxIo io = pb::make_node_rx_io(std::move(wr));
+        const pb::Hash32 S = mon_block(2998272);
+        const std::vector<std::uint8_t> blob{7, 7, 7};
+        const auto ctx = [&] {
+            pb::Hash32 pow{};
+            try {
+                return io.ctx_hash(blob, S, pow) && pow == S;
+            } catch (const pb::RandomxFailure&) {
+                return false;
+            }
+        };
+        const bool m1 = !ctx() && io.keyer->queued() == 1;
+        const std::size_t b1 = io.keyer->pump();  // built, replaced
+        const bool m2 = !ctx() && io.keyer->queued() == 0 && io.keyer->stats().guarded == 1;
+        e.forget = 0;
+        pb::node_rx_event(*io.keyer, false, nullptr, nullptr, nullptr);
+        const bool m3 = !ctx() && io.keyer->queued() == 1;
+        const std::size_t b2 = io.keyer->pump();
+        const bool judged = ctx();
+        check(m1 && b1 == 1 && m2 && m3 && b2 == 1 && judged && io.keyer->stats().built == 2,
+              "pinreply: a context block on the old main seed (ctx_hash): keyed once per interval, judged");
+    }
+}
+
+// parkretry: the relay refuses to start with park_retry_ms outside 100 .. 2000 ms; at the bounds it starts.
+void parkretry() {
+    const KatNet net;
+    const auto starts = [&net](std::uint32_t ms) {
+        Harness h(net);
+        FakeWire w;
+        try {
+            (void)kat_relay(h, w, table0(net), false, false, [ms](pb::PathbRelayOptions& o) { o.park_retry_ms = ms; });
+            return true;
+        } catch (const std::runtime_error&) {
+            return false;
+        }
+    };
+    const bool lo = starts(99), lo_ok = starts(100), hi_ok = starts(2000), hi = starts(2001), zero = starts(0);
+    std::printf("  parkretry: starts at 0 %d, 99 %d, 100 %d, 2000 %d, 2001 %d\n", zero, lo, lo_ok, hi_ok, hi);
+    check(!zero && !lo && lo_ok && hi_ok && !hi, "parkretry: the relay starts with a park retry of 100 .. 2000 ms only");
+}
+
+// seedthread: seednokey with V's keyer on its own thread: the keying and on_seed_keyed run beside the relays' pump.
+void seedthread() {
+    KatNet net;
+    add_branch2(net);
+    Harness h(net);
+    FakeWire w;
+    KatRxNode L, V;
+    L.rows.rows = &net.rows;
+    L.rows.br2_main = true;
+    L.rows.tip = kBr2Top;
+    V.rows.rows = &net.rows;
+    V.eng.set(false, {mon_block(2998272), mon_block(kSeedEdge)});
+    KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+    KatRelay v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net, false));
+    pb::PathbRelayNode& rv = *v.relay;
+    rx_wire(V, rv);
+    V.io.keyer->start();
+    const std::uint32_t n = mine_br2(h, l.node, 7000);
+    w.connect(0, 1);
+    const int secs = rx_catch_up(h, w, l, v, V, false, 600, true);
+    const std::uint64_t failed = V.io.keyer->wait_idle();
+    const pb::RxKeyer::Stats ks = V.io.keyer->stats();
+    V.io.keyer->stop();
+    std::printf("  seedthread: after %d s V at %llu (L at %llu); keyings built %llu failed %llu; rx alarms %llu\n", secs,
+                (unsigned long long)h[v.node].tree().best().pos, (unsigned long long)h[l.node].tree().best().pos,
+                (unsigned long long)ks.built, (unsigned long long)ks.failed, (unsigned long long)rv.stats().rx_failures.load());
+    check(n > 0 && h[v.node].tree().best().id == h[l.node].tree().best().id && failed == 0 && ks.built >= 1
+                  && rv.stats().rx_failures.load() == 0 && rv.stats().bans.load() == 0
+                  && static_cast<std::uint64_t>(secs) < h[v.node].config().abandon_timeout_s,
+          "seedthread: the keying thread keys branch 2's seed beside the relays; V catches up within P-53, no alarm, "
+          "no ban");
+}
+
+void seedmemo() {
+    KatNet net;
+    KatSeedRows r;
+    r.rows = &net.rows;
+    const pb::Hash32 gone = block_id(0x44, 3000460);
+    pb::Hash32 p = gone;
+    std::vector<pb::Hash32> kept;
+    for (std::uint64_t hh = 3000461; hh <= 3000500; ++hh) {
+        pb::BranchBlock b;
+        b.id = block_id(0x43, hh);
+        b.prev_id = p;
+        b.height = hh;
+        b.timestamp = mon_ts(hh);
+        r.kept_rows[b.id] = b;
+        kept.push_back(b.id);
+        p = b.id;
+    }
+    const std::vector<pb::Hash32> keys = {kept[39], kept[34], kept[29]};
+    KatRxEngine eng;
+    pb::NodeRxWiring wr;
+    wr.engine = &eng;
+    wr.rows = r.hold();
+    wr.manual = true;
+    const pb::NodeRxIo io = pb::make_node_rx_io(std::move(wr));
+    // one pass of the re-run gate over the parked keys: the ids each call looks up (most), the seeds found
+    const auto pass = [&] {
+        std::size_t most = 0, seeds = 0;
+        for (const pb::Hash32& k : keys) {
+            r.looked.clear();
+            seeds += io.seed_of(k) == std::optional<pb::Hash32>(mon_block(kSeedEdge)) ? 1 : 0;
+            most = std::max(most, r.looked.size());
+        }
+        return std::make_pair(most, seeds);
+    };
+    const auto first = pass();
+    bool waits = true;
+    std::size_t most_wait = 0;
+    for (int i = 0; i < 4; ++i) {
+        io.on_rows_event();
+        const auto pw = pass();
+        most_wait = std::max(most_wait, pw.first);
+        waits = waits && pw.first == 1 && pw.second == 0;
+    }
+    std::printf("  seedmemo: first pass %zu ids per call; waiting passes at most %zu id per call; memo walks %llu waits %llu\n",
+                first.first, most_wait, (unsigned long long)io.memo->stats().walks, (unsigned long long)io.memo->stats().waits);
+    check(first.second == 0 && first.first > 40 && io.memo->defers() == 3 && io.memo->stop_of(keys[0]) == gone && waits
+                  && io.memo->stats().walks == 3 && io.memo->stats().waits == 12,
+          "seedmemo: 3 P_r on kept rows whose walk runs out at 3000460: one walk each, then one id per call per pass");
+    // the stopping row arrives (kept; its parent the main row at 3000459): the walks resume there and end on the seed
+    pb::BranchBlock g;
+    g.id = gone;
+    g.prev_id = mon_block(3000459);
+    g.height = 3000460;
+    r.kept_rows[gone] = g;
+    io.on_rows_event();
+    const auto resumed = pass();
+    std::printf("  seedmemo: resumed: at most %zu ids per call, %zu seeds; resumes %llu\n", resumed.first, resumed.second,
+                (unsigned long long)io.memo->stats().resumes);
+    check(resumed.second == 3 && resumed.first <= 3 && io.memo->stats().resumes == 3 && io.memo->stats().walks == 3
+                  && io.memo->defers() == 0 && io.memo->seeds() == 0,
+          "seedmemo: the stopping row arrives: each walk resumes from it (3 ids at most) and ends on 3000320's id; "
+          "kept-row P_r not memoised");
+    // a held P_r: its seed memoised while it is held; a P_r nobody holds or keeps: no entry; a DEFER not asked again
+    // goes at the second row event
+    const pb::Hash32 held_pr = mon_block(3000450);
+    const bool s1 = io.seed_of(held_pr) == std::optional<pb::Hash32>(mon_block(kSeedEdge));
+    const std::size_t memo1 = io.memo->seeds();
+    r.hidden.insert(held_pr);
+    io.on_rows_event();
+    const std::size_t memo2 = io.memo->seeds();
+    const std::size_t d0 = io.memo->defers();
+    (void)io.seed_of(block_id(0x45, 3000450));
+    const bool none = io.memo->defers() == d0;
+    pb::BranchBlock k2;
+    k2.id = block_id(0x46, 3000470);
+    k2.prev_id = block_id(0x47, 3000469);
+    k2.height = 3000470;
+    r.kept_rows[k2.id] = k2;
+    (void)io.seed_of(k2.id);
+    const std::size_t d1 = io.memo->defers();
+    io.on_rows_event();
+    const std::size_t d2 = io.memo->defers();
+    io.on_rows_event();
+    check(s1 && memo1 == 1 && memo2 == 0 && none && d1 == 1 && d2 == 1 && io.memo->defers() == 0,
+          "seedmemo: a held P_r's seed kept while held, dropped at the row event after; a P_r nobody holds: no entry; "
+          "a DEFER not asked goes");
 }
 
 // ---------------------------------------------------------------------------
@@ -15303,7 +20089,7 @@ void jobslot() {
         std::uint32_t en = 0x01000000u;
         std::size_t followed = 0;
         for (std::uint64_t k = 0; k < 66; ++k) {
-            const std::uint32_t tid = js.set_template(slot_template(k), pb::JobNetwork{});
+            const std::uint32_t tid = js.set_template(slot_template(k), kat_job_network());
             for (int i = 0; i < 1000; ++i) {
                 js.bind(en, s);
                 ::v37::xmr::stratum::TemplateJob o;
@@ -15327,7 +20113,7 @@ void jobslot() {
             none = none && !js.get_job(e, o);
         }
         const std::size_t after_clear = js.sessions_held();
-        (void)js.set_template(slot_template(1), pb::JobNetwork{});
+        (void)js.set_template(slot_template(1), kat_job_network());
         fail = true;
         for (std::uint32_t e = 2000; e < 3000; ++e) {
             js.bind(e, s);
@@ -15341,11 +20127,11 @@ void jobslot() {
     }
     {  // an issued extra_nonce: its job again on the same template, a peek on the next
         pb::PathbJobSource js(slot_make(&fail));
-        const std::uint32_t t1 = js.set_template(slot_template(1), pb::JobNetwork{});
+        const std::uint32_t t1 = js.set_template(slot_template(1), kat_job_network());
         js.bind(9, s);
         ::v37::xmr::stratum::TemplateJob a, b, c;
         const bool ga = js.get_job(9, a), gb = js.get_job(9, b);
-        const std::uint32_t t2 = js.set_template(slot_template(2), pb::JobNetwork{});
+        const std::uint32_t t2 = js.set_template(slot_template(2), kat_job_network());
         const bool gc = js.get_job(9, c);
         check(ga && gb && gc && !a.blob.empty() && b.blob == a.blob && a.template_id == t1 && c.blob.empty()
                       && c.template_id == t2 && js.issued(t1, 9).has_value() && !js.issued(t2, 9).has_value(),
@@ -15360,7 +20146,7 @@ void jobslot() {
         std::size_t followed = 0, lines = 0, orphan_lines = 0;
         const std::size_t n = 30000;
         for (std::size_t k = 0; k < n; ++k) {
-            const std::uint32_t tid = js.set_template(slot_template(k), pb::JobNetwork{});
+            const std::uint32_t tid = js.set_template(slot_template(k), kat_job_network());
             for (int i = 0; i < 3; ++i) {
                 js.bind(en, s);
                 ::v37::xmr::stratum::TemplateJob o;
@@ -15401,14 +20187,14 @@ void minerwithdraw() {
     js.bind_own(M, s);
     pb::MinerSlot slot(M);
     const bool none_before = !slot.withdraw_due(js);
-    const std::uint32_t t1 = js.set_template(slot_template(1), pb::JobNetwork{});
+    const std::uint32_t t1 = js.set_template(slot_template(1), kat_job_network());
     const std::optional<::v37::xmr::stratum::TemplateJob> j1 = slot.next(js);
     if (j1) slot.pushed(j1->template_id);
     const bool none_current = !slot.withdraw_due(js);
     js.clear();
     const bool once = slot.withdraw_due(js);
     const bool not_twice = !slot.withdraw_due(js) && !slot.next(js) && !slot.settle();
-    const std::uint32_t t2 = js.set_template(slot_template(2), pb::JobNetwork{});
+    const std::uint32_t t2 = js.set_template(slot_template(2), kat_job_network());
     const std::optional<::v37::xmr::stratum::TemplateJob> j2 = slot.next(js);
     if (j2) slot.pushed(j2->template_id);
     check(none_before && j1 && j1->template_id == t1 && none_current && once && not_twice && slot.withdrawn() == 1,
@@ -15443,10 +20229,10 @@ void minerflush() {
     const std::uint32_t M = 0x00fffd00u;
     js.bind_own(M, s);
     const pb::PathbTemplate held = slot_template(11), gone = slot_template(12);
-    const std::uint32_t t_held = js.set_template(held, pb::JobNetwork{});
+    const std::uint32_t t_held = js.set_template(held, kat_job_network());
     ::v37::xmr::stratum::TemplateJob j1, j2;
     const bool g1 = js.get_job(M, j1);
-    const std::uint32_t t_gone = js.set_template(gone, pb::JobNetwork{});
+    const std::uint32_t t_gone = js.set_template(gone, kat_job_network());
     const bool g2 = js.get_job(M, j2);
     js.clear();   // the template withdrawn (a DEFER)
     std::vector<std::string> log;
@@ -15489,12 +20275,2336 @@ void minerflush() {
 }
 
 // ---------------------------------------------------------------------------
+// The carried list of a tick (E3) and the serve pass (pathb_serve_pass.hpp, pathb_serve_decision.hpp): one build per
+// pass, in the tick's node-lock hold; the list compared by (tip, ids) and numbered (seq); a share of a job whose list
+// is not the current one goes in as a receipt; the pass order: the template step, the lane state, the --mine drain,
+// the tick, the lane gate.
+
+// Node `to` takes a receipt of node `from`'s job (payee k, extra nonce en) with nonce `nonce`, by FB_RECEIPTS from
+// `from`: its body, its id, the action and the verdict at `to` (to's flood stays in the queue).
+struct GotReceipt {
+    pb::ReceiptBodyV3 body;
+    pb::Hash32 id{};
+    pb::NodeAction action = pb::NodeAction::None;
+    pb::AdmitVerdict verdict = pb::AdmitVerdict::Drop;
+};
+GotReceipt receipt_to(Harness& h, std::size_t from, std::size_t to, std::size_t k, std::uint32_t en, std::uint32_t nonce) {
+    GotReceipt g;
+    const std::optional<pb::PathbJob> j = h.job(from, k, en);
+    if (!j) return g;
+    g.body = j->body;
+    g.body.blob.nonce = nonce;
+    g.id = pb::receipt_id(g.body);
+    const std::optional<std::vector<std::uint8_t>> f =
+            pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{g.body}, pb::kRuledLaneParams);
+    if (!f) return g;
+    const std::vector<pb::NodeEventResult> r = h[to].on_receipts(from, *f);
+    if (r.size() == 1) {
+        g.action = r[0].action;
+        g.verdict = r[0].admit.verdict;
+    }
+    return g;
+}
+
+// The (bin, id) keys of a list from the bins of node n's pending set (read while the receipts are pending).
+std::vector<pb::CarriedKey> keys_of(const std::vector<pb::Hash32>& ids, const std::map<pb::Hash32, std::uint64_t>& bin) {
+    std::vector<pb::CarriedKey> k;
+    for (const pb::Hash32& id : ids) {
+        const auto it = bin.find(id);
+        k.push_back(pb::CarriedKey{it == bin.end() ? 0 : it->second, id});
+    }
+    return k;
+}
+std::map<pb::Hash32, std::uint64_t> pending_bins(const pb::PathbNode& n) {
+    std::map<pb::Hash32, std::uint64_t> m;
+    for (const pb::PendingReceipt* r : n.pending().all()) m[r->id] = r->h;
+    return m;
+}
+std::vector<pb::Hash32> pending_ids(const pb::PathbNode& n) {
+    std::vector<pb::Hash32> v;
+    for (const pb::PendingReceipt* r : n.pending().all()) v.push_back(r->id);
+    return v;
+}
+bool holds_all(const std::vector<pb::Hash32>& list, const std::vector<pb::Hash32>& want) {
+    for (const pb::Hash32& w : want)
+        if (std::find(list.begin(), list.end(), w) == list.end()) return false;
+    return true;
+}
+// Every template field but the carried list byte-equal.
+bool same_but_list(const pb::PathbTemplate& x, const pb::PathbTemplate& y) {
+    if (x.txs.size() != y.txs.size()) return false;
+    for (std::size_t i = 0; i < x.txs.size(); ++i)
+        if (x.txs[i].hash != y.txs[i].hash || x.txs[i].weight != y.txs[i].weight || x.txs[i].fee != y.txs[i].fee) return false;
+    return x.status == y.status && x.tip == y.tip && x.x == y.x && x.p_r == y.p_r && x.h == y.h && x.hf == y.hf &&
+           x.timestamp == y.timestamp && x.d == y.d && x.base == y.base && x.median == y.median && x.reward == y.reward &&
+           x.fees == y.fees && x.tx_weight == y.tx_weight && x.coinbase == y.coinbase &&
+           x.window.window_root == y.window.window_root && x.window.mmr_root == y.window.mmr_root && x.fetch == y.fetch;
+}
+
+// The serve pass rig over node a of h: its job source (make_job of a; make_fails: no job), the CPU miner's own slot
+// (kRigMine) and its queued hits, the listener gate, the lane state from a scripted HOLD and the template step's
+// FORK-FUSE, the template step's status in place of make_template's when scripted (the source's Defer, the node's
+// HOLD, FORK-FUSE, NoTemplate), and the serve loop's --mine hit path: a Monero block counted submitted when its job is
+// held for the network (network_job), a share or a block run as an own share (the own-share runner) when its job is
+// issued for own shares, else stale. The pow hash of every hit is zero (it meets any d).
+struct RigGate {
+    bool suspended = false;
+    bool lane_suspended() const { return suspended; }
+    void set_lane_suspended(bool v) { suspended = v; }
+};
+struct RigHit {
+    std::uint32_t template_id = 0;
+    std::uint32_t nonce = 0;
+    bool network = false;
+    bool share = true;
+};
+constexpr std::uint32_t kRigMine = 0x00ff0000u;
+// The rig's word for a template status in its template lines (the serve loop has its own words).
+const char* status_word(pb::TemplateStatus s) {
+    switch (s) {
+        case pb::TemplateStatus::Ok: return "ok";
+        case pb::TemplateStatus::NoPathbPeer: return "no-pathb-peer";
+        case pb::TemplateStatus::CatchingUp: return "catching-up";
+        case pb::TemplateStatus::Poisoned: return "poisoned";
+        case pb::TemplateStatus::RestsOnClaims: return "rests-on-claims";
+        case pb::TemplateStatus::Hold: return "hold";
+        case pb::TemplateStatus::ForkFuse: return "fork-fuse";
+        case pb::TemplateStatus::Defer: return "defer";
+        case pb::TemplateStatus::NoTemplate: return "no-template";
+        case pb::TemplateStatus::WaitingForChain: return "waiting-for-chain";
+        case pb::TemplateStatus::SignRefused: return "sign-refused";
+    }
+    return "?";
+}
+using ::c2pool::v37n::xmr::LaunchJobs;
+struct PassRig {
+    Harness& h;
+    std::size_t a;
+    bool make_fails = false;
+    pb::PathbJobSource js;
+    RigGate gate;
+    ::c2pool::v37n::xmr::LaneSuspendState lane;
+    bool hold = false;
+    bool fork_fuse = false;
+    // the node view's: the first position, the launch order counts, and it can count again
+    bool nv_first = false, nv_counts = false, nv_again = false;
+    bool job_out = false;  // a job at the first position set
+    LaunchJobs launch_state = LaunchJobs::Stand;
+    std::optional<pb::TemplateStatus> script;  // the next template step's status in place of make_template's
+    pb::Hash32 nv_best{};
+    pb::ServePassState st;
+    std::deque<RigHit> queue;                  // the miner's hits queued before the drain
+    std::deque<RigHit> late;                   // hits found after the drain (step 5)
+    std::function<void()> on_drain;            // after the drained hits: an admission between the pass's holds
+    std::optional<bool> gate_fresh;            // the gate's fresh in place of the held template's
+    pb::OwnShareRunner runner;
+    std::uint64_t made = 0, clears = 0, ticks = 0, notifies = 0, own_calls = 0, stale = 0, net_submitted = 0,
+                  net_stale = 0, dropped = 0;
+    std::uint32_t tid_at_drain = 0;
+    std::vector<pb::NodeEventResult> results;
+    std::chrono::steady_clock::time_point drained_at{}, passed_at{};
+    // The template step's seed reads, through the template-network functions the serve loop calls: seed_of answers
+    // the harness's seed (kat_seed; branch: another id in its place) and none for a parent in no_seed; the index's
+    // by-height value is the harness's seed (main_seed: another id in its place).
+    std::set<pb::Hash32> no_seed;
+    std::optional<pb::Hash32> branch, main_seed;
+    // the source branch: the template step gives the writer a source snapshot of the template's own parent and
+    // height, with this seed (none: no snapshot, the else-branch)
+    std::optional<pb::Hash32> source_seed;
+    std::uint64_t seed_calls = 0;                                // seed_of calls
+    pb::TemplateStatus status = pb::TemplateStatus::NoTemplate;  // the last template step's status and reason
+    std::string reason;
+    pb::TemplateNetwork tnet;                                    // the last template step's decision
+    pb::TemplateSeedCounts seed_counts;
+    pb::TemplateLineState line_state;
+    std::vector<std::string> lines;                              // the template lines, as the serve loop prints them
+    std::function<void()> on_notify;                             // at each notify, after its count
+
+    PassRig(Harness& hh, std::size_t node)
+        : h(hh), a(node),
+          js([this](const pb::PathbTemplate& t, const pb::PathbSession& s) -> std::optional<pb::PathbJob> {
+              if (make_fails) return std::nullopt;
+              return h[a].make_job(t, s);
+          }),
+          runner([this](const pb::OwnShare& o) { return h[a].on_own_share(o.job, o.nonce, o.pow_hash); },
+                 [this](const pb::OwnShare& o) { return js.issued(o.template_id, o.extra_nonce).has_value(); }) {
+        js.bind_own(kRigMine, h.session(1, kRigMine));
+    }
+    pb::PathbNode& n() { return h[a]; }
+    std::uint64_t builds() { return h[a].carried_stats().builds; }
+    // The miner's job of the current template (its own slot): the template id (0: no job).
+    std::uint32_t mine_job() {
+        ::v37::xmr::stratum::TemplateJob tj;
+        if (!js.get_job(kRigMine, tj) || tj.blob.empty()) return 0;
+        return tj.template_id;
+    }
+    void on_hit(const RigHit& x) {
+        if (x.network) ++(js.network_job(x.template_id, kRigMine) ? net_submitted : net_stale);
+        if (!x.share && !x.network) return;
+        const std::optional<pb::IssuedJob> j = js.issued(x.template_id, kRigMine);
+        if (!j) {
+            ++stale;
+            return;
+        }
+        ++own_calls;
+        if (const std::optional<pb::NodeEventResult> r =
+                    runner.submit(pb::own_share_of(x.template_id, kRigMine, *j, x.nonce, pb::Hash32{})))
+            results.push_back(*r);
+    }
+    std::optional<pb::Hash32> seed_read(const pb::Hash32& p_r) {
+        ++seed_calls;
+        if (no_seed.count(p_r) != 0) return std::nullopt;
+        return branch ? *branch : kat_seed();
+    }
+    std::optional<pb::Hash32> main_read(std::uint64_t) const { return main_seed ? *main_seed : kat_seed(); }
+    pb::ServePassOps ops() {
+        pb::ServePassOps o;
+        o.reset_clock = [](pb::ServeDue) {};
+        o.make_template = [this](pb::JobNetwork& net) {
+            ++made;
+            pb::PathbTemplate t;
+            if (script) {
+                t.status = *script;
+                script.reset();
+            } else {
+                t = h[a].make_template(h.now);
+            }
+            fork_fuse = t.status == pb::TemplateStatus::ForkFuse;
+            status = t.status;
+            reason.clear();
+            tnet = pb::TemplateNetwork{};
+            if (t.status == pb::TemplateStatus::Ok) {
+                ::c2pool::xmr::node::MinerData src;
+                if (source_seed) {
+                    src.prev_id = t.p_r;
+                    src.height = t.h;
+                    src.seed_hash = *source_seed;
+                    src.difficulty.lo = kMonDiff;
+                }
+                tnet = pb::template_network(
+                        t, source_seed ? &src : nullptr, [this](const pb::Hash32& p) { return seed_read(p); },
+                        [this](std::uint64_t hh) { return main_read(hh); });
+                reason = pb::template_network_reason(tnet);
+            }
+            net = tnet.net;
+            return t;
+        };
+        o.clear = [this] {
+            ++clears;
+            js.clear();
+        };
+        o.lane_update = [this] {
+            launch_state = ::c2pool::v37n::xmr::launch_jobs(launch_state, nv_first, nv_counts, nv_again, job_out,
+                                                            status == pb::TemplateStatus::Ok);
+            if (::c2pool::v37n::xmr::launch_jobs_gone(launch_state) && js.has_template()) js.clear();
+            (void)lane.update(hold, fork_fuse, launch_state == LaunchJobs::Over);
+        };
+        o.lane_suspended = [this] { return lane.suspended(); };
+        o.listener_suspended = [this] { return gate.lane_suspended(); };
+        o.view_best = [this] { return nv_best; };
+        o.has_template = [this] { return js.has_template(); };
+        o.current = [this] { return js.current(); };
+        o.drain = [this](bool closed) {
+            tid_at_drain = js.template_id();
+            while (!queue.empty()) {
+                const RigHit x = queue.front();
+                queue.pop_front();
+                if (closed)
+                    ++dropped;
+                else
+                    on_hit(x);
+            }
+            if (on_drain) on_drain();
+            drained_at = std::chrono::steady_clock::now();
+        };
+        o.tick = [this](const pb::Hash32& tip, std::uint64_t hh) {
+            ++ticks;
+            return h[a].carried_step(tip, hh);
+        };
+        o.set_template = [this](const pb::PathbTemplate& t, const pb::JobNetwork& net) {
+            seed_counts.on_set(tnet);
+            if (t.x == 1) job_out = true;
+            return js.set_template(t, net);
+        };
+        o.reissue = [this](const std::shared_ptr<const pb::CarriedSet>& s) { return js.reissue(s); };
+        o.notify = [this] {
+            ++notifies;
+            if (on_notify) on_notify();
+        };
+        o.late_seed = [this](const pb::PathbTemplate& held) {
+            return pb::template_late_seed(
+                    js, held, [this](const pb::Hash32& p) { return seed_read(p); },
+                    [this](std::uint64_t hh) { return main_read(hh); }, seed_counts, status, reason);
+        };
+        o.apply_gate = [this] {
+            return ::c2pool::v37n::xmr::apply_lane_gate(gate, lane.suspended(), [this] {
+                if (gate_fresh) return *gate_fresh;
+                const std::optional<pb::PathbTemplate> c = js.current();
+                return c && c->tip == nv_best;
+            });
+        };
+        return o;
+    }
+    // One pass: the node view's best tip, then the pass.
+    pb::ServePassOut pass(const pb::ServeDueIn& in) {
+        nv_best = h[a].tree().best().id;
+        nv_first = h[a].at_first_position();
+        const pb::LaunchReason why = h[a].launch_reason();
+        nv_counts = why == pb::LaunchReason::Counts;
+        nv_again = pb::launch_can_count_again(why);
+        pb::ServePassOps o = ops();
+        const pb::ServePassOut out = pb::serve_pass(o, st, in);
+        passed_at = std::chrono::steady_clock::now();
+        if (const std::optional<std::string> l = pb::template_change_line(line_state, status, reason, status_word(status)))
+            lines.push_back(*l);
+        return out;
+    }
+    // Step 5: the hits found after the drain (the lane gate open).
+    void late_pop() {
+        while (!late.empty()) {
+            const RigHit x = late.front();
+            late.pop_front();
+            on_hit(x);
+        }
+    }
+};
+// The due decision's inputs: an attempt (the Monero tip moved), a check (the throttle passed, a template held), none (nothing moved,
+// the throttle not passed).
+pb::ServeDueIn in_attempt(bool held) {
+    pb::ServeDueIn x;
+    x.have_state = true;
+    x.tip_moved = true;
+    x.held = held;
+    return x;
+}
+pb::ServeDueIn in_check() {
+    pb::ServeDueIn x;
+    x.have_state = true;
+    x.thr = true;
+    x.held = true;
+    return x;
+}
+pb::ServeDueIn in_none(bool held) {
+    pb::ServeDueIn x;
+    x.have_state = true;
+    x.held = held;
+    return x;
+}
+const char* action_name(pb::TickAction x) {
+    switch (x) {
+        case pb::TickAction::None: return "none";
+        case pb::TickAction::SetTemplate: return "set";
+        case pb::TickAction::Reissue: return "reissue";
+        case pb::TickAction::Nothing: return "nothing";
+        case pb::TickAction::Void: return "void";
+        case pb::TickAction::VoidDrop: return "void+drop";
+    }
+    return "?";
+}
+
+// launchjob: a job at the first position when the launch order stops counting (launch_jobs, the serve loop's pass driven
+// by the node):
+//   kinds     every reason: which can count again (its jobs are withdrawn, no session closes) and which cannot (the
+//             lane suspends);
+//   depth     63 blocks deep: the lane suspends for the launch order alone, the job is gone and a hit found after that
+//             is not placed; 62 deep again: the lane resumes with a template;
+//   no step   63 deep on a pass that asks for no template: the job is gone at that pass too;
+//   moved     another block at the starting height: the lane suspends;
+//   peer      a peer names a chain: the job is withdrawn on a pass that builds nothing, the lane stays open; a share on
+//             it is stale, a Monero block on it goes out; that peer gone: a new job at the next attempt;
+//   ring      the withdrawn job is kept for a Monero block until four later templates are set;
+//   waits     the view not synced, less than 60 deep: withdrawn, no suspend; then 63 deep: the lane suspends, and stays
+//             so for a reason that can pass until the order counts;
+//   before    a share handed over before the pass that suspends or withdraws: placed; the next pass goes on above the
+//             first position, no suspend;
+//   chain     the pool's chain arrives while the lane is suspended: it stays so until a template is built there; while
+//             the jobs are withdrawn: the lane stays open;
+//   idle      a node that waits and never gave a job suspends nothing.
+void launchjob() {
+    const KatNet net;
+    using Lane = ::c2pool::v37n::xmr::LaneSuspendState;
+    Harness h(net);
+    pb::PathbNodeConfig cfg = h.config(table0(net), true);
+    cfg.identity.form = pb::GenesisForm::Derived;
+    const auto launcher = [&] {
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(h.nodes.size())));
+        return h.nodes.size() - 1;
+    };
+    const auto deep = [&](std::uint64_t d) { h.mon_tip = kPoolH + d; };
+    using R = pb::LaunchReason;
+    const auto over = [](const PassRig& r) { return r.lane.causes == Lane::kLaunchOver && r.gate.suspended; };
+    const auto open = [](const PassRig& r) { return r.lane.causes == 0 && !r.gate.suspended; };
+    const auto withdrawn = [&](const PassRig& r) {
+        return open(r) && r.launch_state == LaunchJobs::Withdrawn && !r.js.has_template();
+    };
+    // node i learns from a peer's HELLO of a chain that it does not hold
+    const std::uint64_t peer = 77;
+    Harness o(net);
+    const std::size_t x = o.add(table0(net), true);
+    o.tick_monero();
+    o.mine(x, 2, 4510);
+    const auto names = [&](Harness& g, std::size_t i) {
+        (void)g[i].on_hello(peer, *pb::encode_pathb_hello(o[x].our_hello(1077, 0)), g[i].our_hello(1000, 0));
+    };
+    {  // kinds
+        std::string seen;
+        bool ok = true;
+        for (int k = 0; k <= static_cast<int>(R::PeerTip); ++k) {
+            const R r = static_cast<R>(k);
+            const bool want = r == R::Counts || r == R::NotSynced || r == R::TooEarly || r == R::PeerTip;
+            ok = ok && pb::launch_can_count_again(r) == want && pb::launch_reason_text(r) != "?";
+            seen += " " + std::to_string(k) + ":" + (pb::launch_can_count_again(r) ? "again" : "over");
+        }
+        check(ok && pb::launch_reason_text(static_cast<R>(static_cast<int>(R::PeerTip) + 1)) == "?",
+              "launchjob: the reasons that pass by themselves: not synced, less than 60 deep, a peer names a chain:" + seen);
+    }
+    {  // depth
+        const std::size_t l = launcher();
+        PassRig rig(h, l);
+        deep(62);
+        rig.pass(in_attempt(false));
+        const std::uint32_t tid = rig.mine_job();
+        const bool out = tid != 0 && rig.job_out && open(rig);
+        deep(63);
+        rig.pass(in_attempt(true));
+        const bool closed = over(rig) && rig.lane.n_suspend == 1 && rig.lane.n_launch_over == 1 && !rig.js.has_template();
+        rig.queue.push_back(RigHit{tid, 4500});
+        rig.pass(in_none(false));
+        rig.late.push_back(RigHit{tid, 4501});
+        rig.late_pop();
+        check(out && closed && rig.dropped == 1 && rig.own_calls == 0 && rig.stale == 1 && h[l].at_first_position(),
+              "launchjob: the block that ends the launch day: the lane suspends for the launch order, the job is gone, a "
+              "share after it is not placed");
+        deep(62);
+        rig.pass(in_attempt(false));
+        const std::uint32_t t2 = rig.mine_job();
+        check(open(rig) && rig.lane.n_resume == 1 && t2 != 0,
+              "launchjob: 62 blocks deep again: the order counts, the lane resumes with a job");
+        // peer: no template step on that pass
+        names(h, l);
+        const std::uint64_t made = rig.made, own = rig.own_calls, stale = rig.stale;
+        rig.pass(in_none(true));
+        const bool by_peer = withdrawn(rig) && rig.made == made && h[l].launch_reason() == R::PeerTip;
+        rig.queue.push_back(RigHit{t2, 4511});
+        rig.queue.push_back(RigHit{t2, 4512, true, false});
+        rig.pass(in_attempt(false));
+        check(by_peer && withdrawn(rig) && rig.lane.n_suspend == 1 && rig.status == pb::TemplateStatus::WaitingForChain
+                      && rig.mine_job() == 0,
+              "launchjob: a peer names a chain: the job is withdrawn at the next pass, the lane stays open, no new job");
+        check(rig.own_calls == own && rig.stale == stale + 2 && rig.net_submitted == 1 && rig.net_stale == 0
+                      && rig.dropped == 1 && h[l].at_first_position(),
+              "launchjob: ... a share on the withdrawn job places nothing, a Monero block on it goes out");
+        h[l].disconnect(peer);
+        rig.pass(in_attempt(false));
+        const std::uint32_t t3 = rig.mine_job();
+        check(open(rig) && rig.lane.n_suspend == 1 && t3 != 0 && t3 != t2,
+              "launchjob: ... that peer gone: the next attempt sets a new job");
+        // ring: t3 was the first template after the withdrawal
+        for (std::size_t k = 2; k < pb::PathbJobSource::kKeptTemplates; ++k) rig.pass(in_attempt(true));
+        rig.on_hit(RigHit{t2, 4513, true, false});
+        const bool kept = rig.net_submitted == 2 && rig.net_stale == 0;
+        rig.pass(in_attempt(true));
+        rig.on_hit(RigHit{t2, 4514, true, false});
+        check(kept && rig.net_submitted == 2 && rig.net_stale == 1,
+              "launchjob: the withdrawn job is kept for a Monero block until the ring's count of later templates is set");
+    }
+    {  // no step
+        const std::size_t l = launcher();
+        PassRig rig(h, l);
+        deep(62);
+        rig.pass(in_attempt(false));
+        const std::uint32_t tid = rig.mine_job();
+        const std::uint64_t made = rig.made;
+        deep(63);
+        rig.pass(in_none(true));
+        const bool gone = over(rig) && rig.made == made && !rig.js.has_template();
+        rig.on_hit(RigHit{tid, 4540});
+        check(tid != 0 && gone && rig.own_calls == 0 && rig.stale == 1 && h[l].at_first_position(),
+              "launchjob: the launch day ends on a pass that asks for no template: the job is gone at that pass, a share "
+              "after it is not placed");
+    }
+    {  // moved
+        const std::size_t l = h.nodes.size();
+        const auto other = std::make_shared<bool>(false);
+        pb::PathbNodeIo io = h.io(l);
+        io.monero_block_at = [other](std::uint64_t at) -> std::optional<pb::Hash32> { return mon_block(*other ? at + 1 : at); };
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, std::move(io)));
+        PassRig rig(h, l);
+        deep(62);
+        rig.pass(in_attempt(false));
+        const bool out = rig.mine_job() != 0 && open(rig);
+        *other = true;
+        rig.pass(in_attempt(true));
+        check(out && over(rig) && h[l].launch_reason() == R::BlockNotHeld && !rig.js.has_template(),
+              "launchjob: the starting block is not on the node's Monero chain any more: the lane suspends");
+    }
+    {  // waits
+        const std::size_t l = launcher();
+        PassRig rig(h, l);
+        deep(61);
+        rig.pass(in_attempt(false));
+        bool ok = rig.mine_job() != 0 && open(rig);
+        h.mon_synced = false;
+        rig.pass(in_attempt(true));
+        ok = ok && withdrawn(rig) && h[l].launch_reason() == R::NotSynced;
+        h.mon_synced = true;
+        rig.pass(in_attempt(false));
+        check(ok && open(rig) && rig.launch_state == LaunchJobs::Stand && rig.mine_job() != 0 && rig.lane.n_suspend == 0,
+              "launchjob: the Monero view not synced: the job is withdrawn, the lane stays open; synced: a new job");
+        deep(59);
+        rig.pass(in_attempt(true));
+        ok = withdrawn(rig) && h[l].launch_reason() == R::TooEarly;
+        deep(60);
+        rig.pass(in_attempt(false));
+        check(ok && open(rig) && rig.launch_state == LaunchJobs::Stand && rig.mine_job() != 0 && rig.lane.n_suspend == 0,
+              "launchjob: less than 60 blocks deep: the job is withdrawn, the lane stays open; 60 deep: a new job");
+        h.mon_synced = false;
+        rig.pass(in_attempt(true));
+        ok = withdrawn(rig);
+        h.mon_synced = true;
+        deep(63);
+        rig.pass(in_attempt(false));
+        ok = ok && over(rig) && rig.lane.n_suspend == 1;
+        h.mon_synced = false;
+        rig.pass(in_attempt(false));
+        ok = ok && over(rig) && rig.lane.n_resume == 0;
+        h.mon_synced = true;
+        deep(62);
+        rig.pass(in_attempt(false));
+        check(ok && open(rig) && rig.lane.n_suspend == 1 && rig.lane.n_resume == 1 && rig.mine_job() != 0,
+              "launchjob: withdrawn, then 63 deep: the lane suspends, stays so for a reason that can pass, and resumes when "
+              "the order counts");
+    }
+    {  // before
+        const std::size_t l = launcher();
+        PassRig rig(h, l);
+        deep(62);
+        rig.pass(in_attempt(false));
+        const std::uint32_t tid = rig.mine_job();
+        deep(63);
+        rig.on_hit(RigHit{tid, 4520});
+        const bool placed = rig.results.size() == 1 && rig.results.back().action == pb::NodeAction::Placed;
+        rig.pass(in_attempt(true));
+        check(tid != 0 && placed && open(rig) && rig.lane.n_suspend == 0 && rig.mine_job() != 0
+                      && h[l].tree().best().pos == 1,
+              "launchjob: a share handed over before the pass that suspends is placed, and the node goes on above the first "
+              "position");
+        h.q.clear();
+    }
+    {  // before, an order that waits: a node with a store
+        h.kvs.push_back(std::make_unique<MemoryKv>());
+        MemoryKv& kv = *h.kvs.back();
+        const std::size_t l = h.nodes.size();
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(l), &kv));
+        PassRig rig(h, l);
+        deep(62);
+        rig.pass(in_attempt(false));
+        const std::uint32_t tid = rig.mine_job();
+        names(h, l);
+        const bool waits = h[l].launch_reason() == R::PeerTip;
+        rig.on_hit(RigHit{tid, 4521});
+        const bool placed = rig.results.size() == 1 && rig.results.back().action == pb::NodeAction::Placed;
+        rig.pass(in_attempt(true));
+        check(tid != 0 && waits && placed && open(rig) && rig.launch_state == LaunchJobs::Stand && rig.lane.n_suspend == 0
+                      && rig.mine_job() != 0 && h[l].tree().best().pos == 1,
+              "launchjob: a share handed over before the pass that withdraws is placed, and the node goes on above the first "
+              "position");
+        check(kv.data.count(pb::store_keys::caught(0)) != 0 && h[l].caught_up(),
+              "launchjob: ... its store gets the mark with that carrier, the named chain beside it");
+        h.q.clear();
+    }
+    {  // chain, idle
+        Harness g(net);
+        g.kvs.push_back(std::make_unique<MemoryKv>());  // a store: the node is not caught up after a received carrier
+        g.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, g.io(0), g.kvs.back().get()));
+        const std::size_t l = 0;
+        const std::size_t w = g.add(table0(net));
+        const std::size_t b = g.add(table0(net), true);  // the node whose chain arrives
+        PassRig rig(g, l), idle(g, w);
+        g.mon_tip = kPoolH + 62;
+        rig.pass(in_attempt(false));
+        idle.pass(in_attempt(false));
+        g.mon_tip = kPoolH + 63;
+        rig.pass(in_attempt(true));
+        idle.pass(in_attempt(false));
+        const bool suspended = over(rig);
+        check(suspended && idle.status == pb::TemplateStatus::WaitingForChain && !idle.job_out && open(idle)
+                      && idle.lane.n_suspend == 0,
+              "launchjob: a node that waits and never gave a job suspends nothing");
+        g.mine(b, 2, 4530);
+        rig.pass(in_attempt(false));
+        bool kept = over(rig) && g[l].tree().best().pos == 1 && rig.status == pb::TemplateStatus::NoPathbPeer;
+        g.hello(l, b);
+        rig.pass(in_attempt(false));
+        kept = kept && over(rig) && rig.status == pb::TemplateStatus::CatchingUp;
+        g[l].note_caught_up();
+        rig.pass(in_attempt(false));
+        check(kept && rig.status == pb::TemplateStatus::Ok && open(rig) && rig.lane.n_resume == 1 && rig.mine_job() != 0,
+              "launchjob: the pool's chain arrives: the lane stays suspended until a template is built above the first "
+              "position");
+    }
+    {  // chain, while the order waits
+        Harness g(net);
+        g.kvs.push_back(std::make_unique<MemoryKv>());
+        g.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, g.io(0), g.kvs.back().get()));
+        const std::size_t l = 0;
+        const std::size_t b = g.add(table0(net), true);  // the node whose chain arrives
+        PassRig rig(g, l);
+        g.mon_tip = kPoolH + 62;
+        rig.pass(in_attempt(false));
+        const bool out = rig.mine_job() != 0;
+        g.mine(b, 2, 4531, false);  // its frame waits
+        g.hello(l, b);
+        rig.pass(in_none(true));
+        const bool waits = withdrawn(rig) && g[l].launch_reason() == R::PeerTip;
+        g.pump();
+        rig.pass(in_attempt(false));
+        const bool here = open(rig) && g[l].tree().best().pos == 1;
+        g[l].note_caught_up();
+        rig.pass(in_attempt(false));
+        check(out && waits && here && open(rig) && rig.lane.n_suspend == 0 && rig.status == pb::TemplateStatus::Ok
+                      && rig.mine_job() != 0,
+              "launchjob: the pool's chain arrives while the job is withdrawn: the lane never closes, and the next "
+              "template is above the first position");
+    }
+}
+
+// listwithdraw: a change of the carried list withdraws the jobs issued under the earlier list. A template at A (its
+// list empty, seq s), job J1; 3 receipts on A admitted (each enters the first R_MAX); the tick: changed, seq s + 1, the
+// 3 in the set; J1's share: Pending, not in the tree, own_carriers unchanged, own demoted + 1 and watched; J2 of the
+// template re-issued with the set (a new id, seq s + 1): Placed, its list the 3 in the ruled order (carried_order_ok);
+// the next carrier carries the demoted receipt: its watch ends live.
+void listwithdraw() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+    for (int i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+    }
+    pb::PathbNode& n = h[a];
+    pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& s) { return n.make_job(t, s); });
+    const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
+    const std::uint64_t seq1 = n.carried_seq();
+    const std::uint32_t tid1 = js.set_template(t1, kat_job_network());
+    js.bind(501, h.session(2, 501));
+    ::v37::xmr::stratum::TemplateJob o1;
+    const bool g1 = js.get_job(501, o1);
+    const std::optional<pb::IssuedJob> j1 = js.issued(tid1, 501);
+    std::vector<pb::Hash32> rid;
+    for (std::uint32_t k = 0; k < 3; ++k) {
+        const GotReceipt g = receipt_to(h, b, a, 3 + k, 700 + k, 900 + k);
+        if (g.action == pb::NodeAction::Pending) rid.push_back(g.id);
+    }
+    h.q.clear();
+    if (!(t1.status == pb::TemplateStatus::Ok && t1.carried && t1.carried->bodies.empty() && g1 && j1 &&
+          j1->job.carried_seq == seq1 && rid.size() == 3)) {
+        check(false, "listwithdraw: setup (a template at A with an empty list, J1, 3 receipts admitted pending)");
+        return;
+    }
+    const std::map<pb::Hash32, std::uint64_t> bins = pending_bins(n);
+    const pb::PathbNode::CarriedStep st = n.carried_step(t1.tip, t1.h);
+    check(st.tip_is_best && st.changed && st.set && st.set->seq == seq1 + 1 && n.carried_seq() == seq1 + 1 &&
+                  st.set->ids.size() == 3 && holds_all(st.set->ids, rid),
+          "listwithdraw: the tick after 3 receipts entered the first R_MAX: changed, seq " + std::to_string(n.carried_seq()) +
+                  " (" + std::to_string(seq1 + 1) + "), the 3 in the set");
+    const std::uint64_t own0 = n.own_carriers();
+    const pb::PathbNode::DemotedCounts d0 = n.demoted_counts();
+    const pb::NodeEventResult r1 = n.on_own_share(j1->job, 501, pb::Hash32{});
+    const pb::Hash32 s1 = share_id(j1->job, 501);
+    check(r1.action == pb::NodeAction::Pending && n.tree().find(s1) == nullptr && n.own_carriers() == own0 &&
+                  n.demoted_counts().own == d0.own + 1 && n.demoted_watch_size() == 1 && n.pending().holds(s1),
+          "listwithdraw: J1's share (its list not the current one): Pending (" + std::to_string(static_cast<int>(r1.action)) +
+                  "), not in the tree, own_carriers unchanged, own demoted " + std::to_string(n.demoted_counts().own - d0.own) +
+                  " (1), watched " + std::to_string(n.demoted_watch_size()) + " (1)");
+    const std::uint32_t tid2 = js.reissue(st.set);
+    js.bind(502, h.session(2, 502));
+    ::v37::xmr::stratum::TemplateJob o2;
+    const bool g2 = js.get_job(502, o2);
+    const std::optional<pb::IssuedJob> j2 = js.issued(tid2, 502);
+    const pb::NodeEventResult r2 = j2 ? n.on_own_share(j2->job, 502, pb::Hash32{}) : pb::NodeEventResult{};
+    const pb::CarrierBodyV3* c2 = j2 ? n.bodies().get(share_id(j2->job, 502)) : nullptr;
+    const std::vector<pb::Hash32> c2ids = c2 ? ids_of(c2->carried) : std::vector<pb::Hash32>{};
+    check(tid2 != 0 && tid2 != tid1 && g2 && j2 && j2->job.carried_seq == seq1 + 1 && r2.action == pb::NodeAction::Placed &&
+                  c2 != nullptr && c2ids == st.set->ids && pb::carried_order_ok(keys_of(c2ids, bins), t1.tip),
+          "listwithdraw: J2 of the re-issued template (id " + std::to_string(tid2) + " after " + std::to_string(tid1) +
+                  "): Placed, its list the tick's 3 in the ruled order");
+    // the demoted receipt, carried by the next carrier: the watch ends live
+    const pb::PathbTemplate t3 = listed(n, n.make_template(h.now));
+    const std::optional<pb::PathbJob> j3 = h.seeded(a, n.make_job(t3, h.session(2, 503)));
+    const pb::NodeEventResult r3 = j3 ? n.on_own_share(*j3, 503, pb::Hash32{}) : pb::NodeEventResult{};
+    const pb::PathbNode::DemotedCounts d3 = n.demoted_counts();
+    check(t3.carried && holds_all(t3.carried->ids, {s1}) && r3.action == pb::NodeAction::Placed && !n.pending().holds(s1) &&
+                  d3.live == d0.live + 1 && d3.dead == d0.dead && d3.sealed == d0.sealed && d3.evicted == d0.evicted &&
+                  n.demoted_watch_size() == 0,
+          "listwithdraw: the demoted receipt carried by the next carrier: the watch ends live (live + " +
+                  std::to_string(d3.live - d0.live) + ", watched " + std::to_string(n.demoted_watch_size()) + ")");
+}
+
+// listquiet: a pending change outside the first R_MAX leaves the list: 16 receipts on A in one bin, the tick (seq s); a
+// 17th one Monero height up (its bin above theirs: it sorts after them): the tick: not changed, the same seq and the same
+// set object; J1, made after the first tick: Placed, its list the 16.
+void listquiet() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+    for (int i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+    }
+    pb::PathbNode& n = h[a];
+    std::size_t pend = 0;
+    for (std::uint32_t k = 0; k < 16; ++k)
+        pend += receipt_to(h, b, a, 2 + k % 5, 600 + k, 800 + k).action == pb::NodeAction::Pending ? 1 : 0;
+    h.q.clear();
+    const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
+    const std::uint64_t seq1 = n.carried_seq();
+    const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
+    h.tick_monero();
+    const GotReceipt g17 = receipt_to(h, b, a, 3, 650, 850);
+    h.q.clear();
+    std::uint64_t lo = UINT64_MAX, hi = 0;
+    for (const pb::Hash32& id : t1.carried ? t1.carried->ids : std::vector<pb::Hash32>{}) {
+        const pb::PendingReceipt* p = n.pending().get(id);
+        if (p) lo = std::min(lo, p->h), hi = std::max(hi, p->h);
+    }
+    const pb::PendingReceipt* p17 = n.pending().get(g17.id);
+    if (!(pend == 16 && t1.carried && t1.carried->ids.size() == 16 && j1 && g17.action == pb::NodeAction::Pending && p17 &&
+          lo == hi && p17->h > hi && p17->h <= t1.h + pb::kRuledLaneParams.fresh_max && n.pending().size() == 17)) {
+        check(false, "listquiet: setup (16 in one bin, a 17th in a higher carriable bin, 17 pending)");
+        return;
+    }
+    const pb::CarriedSet* set1 = t1.carried.get();
+    const std::uint64_t b0 = n.carried_stats().builds;
+    const pb::PathbNode::CarriedStep st = n.carried_step(t1.tip, t1.h);
+    check(st.tip_is_best && !st.changed && st.set.get() == set1 && n.carried_seq() == seq1 && st.set->seq == seq1 &&
+                  n.carried_stats().builds == b0 + 1,
+          "listquiet: a 17th that sorts after the first R_MAX: the tick builds once, not changed, the same seq (" +
+                  std::to_string(n.carried_seq()) + ") and the same set");
+    const pb::NodeEventResult r1 = n.on_own_share(*j1, 501, pb::Hash32{});
+    const pb::CarrierBodyV3* c1 = n.bodies().get(share_id(*j1, 501));
+    check(r1.action == pb::NodeAction::Placed && c1 != nullptr && ids_of(c1->carried) == set1->ids,
+          "listquiet: J1's share: Placed with the 16");
+}
+
+// listonly: the list changes while the pending set, the best tip and the Monero tip stay: a pending receipt whose tip is
+// a side carrier s6 the node does not hold (the walk: not held, left out); s6 placed off the best chain (the walk:
+// Placed): the tick: changed, the receipt in the list.
+void listonly() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true), c = h.add(table0(net), true);
+    for (int i = 0; i < 5; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 30 + static_cast<std::uint32_t>(i));
+    }
+    h.cut = {{a, c}, {b, c}, {c, a}, {c, b}};
+    h.mine(c, 3, 40);
+    const pb::Hash32 s6 = h[c].tree().best().id;
+    h.mine(a, 1, 41);
+    h.mine(a, 1, 42);
+    pb::PathbNode& n = h[a];
+    const std::optional<pb::PathbJob> jc = h.job(c, 2, 460);
+    if (!jc || n.tree().find(s6) != nullptr || n.tree().best().pos != 7) {
+        check(false, "listonly: setup (A at 7, C's side carrier s6 not held by A, a job of C on s6)");
+        return;
+    }
+    pb::ReceiptBodyV3 r = jc->body;
+    r.blob.nonce = 461;
+    const pb::Hash32 rid = pb::receipt_id(r);
+    pb::PathbNodeTestAccess::add_pending(n, pb::PendingReceipt{rid, r, jc->h, h[c].tree().best().pos, 0});
+    const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
+    const std::uint64_t seq1 = n.carried_seq();
+    const std::vector<pb::Hash32> ids0 = pending_ids(n);
+    const pb::Hash32 best0 = n.tree().best().id;
+    const std::uint64_t mon0 = h.mon_tip;
+    const pb::NodeEventResult rs6 =
+            n.on_carrier(c, *pb::encode_fc_carrier(0, *h[c].bodies().get(s6), pb::kRuledLaneParams.r_max));
+    h.q.clear();
+    const bool same = pending_ids(n) == ids0 && n.tree().best().id == best0 && h.mon_tip == mon0 && n.tree().find(s6) != nullptr;
+    const bool out0 = t1.carried && std::find(t1.carried->ids.begin(), t1.carried->ids.end(), rid) == t1.carried->ids.end();
+    const pb::PathbNode::CarriedStep st = n.carried_step(t1.tip, t1.h);
+    check(out0 && rs6.action == pb::NodeAction::SideBranch && same,
+          "listonly: setup: the receipt left out while s6 is not held; s6 placed off the best chain; the pending set, the "
+          "best tip and the Monero tip unchanged");
+    check(st.tip_is_best && st.changed && st.set && std::find(st.set->ids.begin(), st.set->ids.end(), rid) != st.set->ids.end() &&
+                  n.carried_seq() == seq1 + 1,
+          "listonly: the tick: changed (seq + 1), the receipt on s6 in the list");
+}
+
+// oldjobshare: a share of a withdrawn job (an own receipt whose tip is the best tip and h >= H) is admitted as a
+// receipt: run directly, Pending; run again by the own-share runner (kept by a RandomX failure before the tick),
+// Pending; the receipt is AdmitPending on a second node; a later job's carrier carries it and the second node admits
+// that carrier (AdmitCarrier, Placed) and places the receipt.
+void oldjobshare() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true), c = h.add(table0(net), true);
+    for (int i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+    }
+    pb::PathbNode& n = h[a];
+    const GotReceipt x = receipt_to(h, c, a, 3, 700, 900);
+    h.pump();
+    const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
+    const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
+    const std::optional<pb::PathbJob> j1r = h.seeded(a, n.make_job(t1, h.session(2, 502)));
+    if (!(x.action == pb::NodeAction::Pending && j1 && j1r && j1->carried.size() == 1)) {
+        check(false, "oldjobshare: setup (a receipt pending at A, two jobs carrying it)");
+        return;
+    }
+    pb::OwnShareRunner runner([&](const pb::OwnShare& s) { return n.on_own_share(s.job, s.nonce, s.pow_hash); },
+                              [](const pb::OwnShare&) { return true; });
+    pb::PathbNodeTestAccess::memo_clear(n);
+    h.throw_pow.insert(x.id);
+    const std::optional<pb::NodeEventResult> rk = runner.submit(pb::OwnShare{7, 502, *j1r, 502, pb::Hash32{}});
+    const bool kept = !rk && runner.kept() == 1;
+    const GotReceipt y = receipt_to(h, c, a, 4, 701, 901);
+    h.cut = {{a, b}};
+    h.pump();
+    const pb::PathbNode::CarriedStep st = n.carried_step(t1.tip, t1.h);
+    const pb::NodeEventResult r1 = n.on_own_share(*j1, 501, pb::Hash32{});
+    const std::vector<pb::NodeEventResult> rr = runner.run_kept();
+    const pb::Hash32 d1 = share_id(*j1, 501), d2 = share_id(*j1r, 502);
+    check(kept && y.action == pb::NodeAction::Pending && st.changed && r1.action == pb::NodeAction::Pending &&
+                  n.tree().find(d1) == nullptr && n.pending().holds(d1),
+          "oldjobshare: after the tick (changed) the withdrawn job's share run directly: Pending (" +
+                  std::to_string(static_cast<int>(r1.action)) + ")");
+    check(rr.size() == 1 && rr[0].action == pb::NodeAction::Pending && runner.kept() == 0 && n.pending().holds(d2),
+          "oldjobshare: the share kept by a RandomX failure before the tick, run again after it: Pending (" +
+                  std::to_string(rr.empty() ? -1 : static_cast<int>(rr[0].action)) + ")");
+    pb::ReceiptBodyV3 body1 = j1->body;
+    body1.blob.nonce = 501;
+    const std::vector<pb::NodeEventResult> rb =
+            h[b].on_receipts(a, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{body1}, pb::kRuledLaneParams));
+    const bool admitted = rb.size() == 1 && rb[0].admit.verdict == pb::AdmitVerdict::AdmitPending &&
+                          rb[0].action == pb::NodeAction::Pending && h[b].pending().holds(d1);
+    if (!admitted)
+        std::printf("  oldjobshare: GUARD: the own receipt of a withdrawn job (tip = best, h >= H) is not admitted pending "
+                    "on a second node (verdict %d)\n", rb.empty() ? -1 : static_cast<int>(rb[0].admit.verdict));
+    check(admitted, "oldjobshare: that receipt (tip = best, h >= H) on a second node: AdmitPending");
+    const pb::PathbTemplate t3 = listed(n, n.make_template(h.now));
+    const std::optional<pb::PathbJob> j3 = h.seeded(a, n.make_job(t3, h.session(2, 503)));
+    const pb::NodeEventResult r3 = j3 ? n.on_own_share(*j3, 503, pb::Hash32{}) : pb::NodeEventResult{};
+    const pb::Hash32 cid = j3 ? share_id(*j3, 503) : pb::Hash32{};
+    const pb::CarrierBodyV3* cb = n.bodies().get(cid);
+    const bool carries = cb != nullptr && holds_all(ids_of(cb->carried), {d1});
+    const pb::NodeEventResult rc =
+            cb ? h[b].on_carrier(a, *pb::encode_fc_carrier(0, *cb, pb::kRuledLaneParams.r_max)) : pb::NodeEventResult{};
+    const pb::LaneView vb = h[b].store().view_at(h[b].tree().best().id);
+    check(r3.action == pb::NodeAction::Placed && carries && rc.admit.verdict == pb::AdmitVerdict::AdmitCarrier &&
+                  rc.action == pb::NodeAction::Placed && h[b].tree().best().id == cid && vb.ok() && vb.placed_open(d1),
+          "oldjobshare: A's next carrier carries it; the second node admits that carrier (verdict " +
+                  std::to_string(static_cast<int>(rc.admit.verdict)) + ", Placed) and places the receipt");
+}
+
+// keptreissue: a NoTemplate pass keeps the held template and ticks it. Pass 1 sets T1 (the miner's job J1 on it); a
+// receipt admitted; pass 2, its template step NoTemplate: the tick on T1 changed: re-issued under a new id, every field
+// but the list byte-equal, the new list holds the receipt, the miner's job of the new id carries it; J1's share:
+// Pending. A second leg with no job possible (make_job fails): the tick changes the list (seq + 1), the miner gets no
+// job, the old job's share: Pending. reissue with no template held: 0.
+void keptreissue() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+    for (int i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+    }
+    PassRig rig(h, a);
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    const std::uint32_t tid1 = rig.mine_job();
+    const std::optional<pb::PathbTemplate> T1 = rig.js.current();
+    const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
+    h.q.clear();
+    if (!(p1.action == pb::TickAction::SetTemplate && tid1 == p1.tid && T1 && r.action == pb::NodeAction::Pending)) {
+        check(false, "keptreissue: setup (T1 set, the miner's job on it, a receipt pending)");
+        return;
+    }
+    const std::uint64_t seq0 = rig.n().carried_seq();
+    rig.script = pb::TemplateStatus::NoTemplate;
+    const pb::ServePassOut p2 = rig.pass(in_attempt(true));
+    const std::optional<pb::PathbTemplate> T2 = rig.js.current();
+    check(p2.tmpl == pb::PassTemplate::NoTemplate && p2.subject == pb::TickSubject::Kept &&
+                  p2.action == pb::TickAction::Reissue && p2.changed && p2.tid != 0 && p2.tid != tid1 &&
+                  rig.js.template_id() == p2.tid && rig.notifies == 2,
+          std::string("keptreissue: the NoTemplate pass ticks the held template: ") + action_name(p2.action) + ", id " +
+                  std::to_string(p2.tid) + " after " + std::to_string(tid1));
+    check(T2 && same_but_list(*T1, *T2) && T2->carried && T2->carried->seq == seq0 + 1 &&
+                  holds_all(T2->carried->ids, {r.id}) && T1->carried && !holds_all(T1->carried->ids, {r.id}),
+          "keptreissue: every field but the list byte-equal; the new list (seq + 1) holds the receipt");
+    const std::uint32_t tid2 = rig.mine_job();
+    const std::optional<pb::IssuedJob> jn = rig.js.issued(tid2, kRigMine);
+    const std::size_t before = rig.results.size();
+    rig.on_hit(RigHit{tid1, 601});
+    check(tid2 == p2.tid && jn && holds_all(ids_of(jn->job.carried), {r.id}) && rig.results.size() == before + 1 &&
+                  rig.results.back().action == pb::NodeAction::Pending,
+          "keptreissue: the miner's job of the new id carries the receipt; J1's share: Pending");
+    // no job possible: the list still changes at the tick; the old job's share is a receipt
+    const GotReceipt r2 = receipt_to(h, b, a, 4, 701, 901);
+    h.q.clear();
+    rig.make_fails = true;
+    rig.script = pb::TemplateStatus::NoTemplate;
+    const std::uint64_t seq1 = rig.n().carried_seq();
+    const pb::ServePassOut p3 = rig.pass(in_attempt(true));
+    const std::uint32_t tid3 = rig.mine_job();
+    const std::size_t before3 = rig.results.size();
+    rig.on_hit(RigHit{tid2, 602});
+    rig.make_fails = false;
+    check(r2.action == pb::NodeAction::Pending && p3.action == pb::TickAction::Reissue && rig.n().carried_seq() == seq1 + 1 &&
+                  tid3 == 0 && rig.results.size() == before3 + 1 && rig.results.back().action == pb::NodeAction::Pending,
+          "keptreissue: no job possible: the tick still changes the list (seq + 1), no job for the miner, the old job's "
+          "share: Pending");
+    rig.js.clear();
+    check(rig.js.reissue(T2->carried) == 0, "keptreissue: reissue with no template held: 0");
+}
+
+// onebuild: one carried-list build per pass at most (carried_stats builds). An attempt (Ok) and 257 jobs of its
+// template: + 1; a NoTemplate pass whose list changed, the re-issue and 257 jobs: + 1; a check with the list
+// unchanged: + 1, no new id, no notify, the issued jobs unchanged; a pass that is neither an attempt nor a check
+// (a template held): + 0, no tick; a pass whose template step clears: + 0, no tick, the seq unchanged.
+void onebuild() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+    for (int i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+    }
+    const GotReceipt r0 = receipt_to(h, b, a, 3, 700, 900);
+    h.q.clear();
+    PassRig rig(h, a);
+    std::uint32_t en = 10000;
+    const auto jobs257 = [&] {
+        std::size_t got = 0;
+        for (int k = 0; k < 257; ++k) {
+            rig.js.bind(en, h.session(2 + k % 5, en));
+            ::v37::xmr::stratum::TemplateJob tj;
+            if (rig.js.get_job(en++, tj) && !tj.blob.empty()) ++got;
+        }
+        return got;
+    };
+    const std::uint64_t b0 = rig.builds();
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    const std::size_t g1 = jobs257();
+    const std::uint64_t b1 = rig.builds();
+    check(r0.action == pb::NodeAction::Pending && p1.action == pb::TickAction::SetTemplate && g1 == 257 && b1 == b0 + 1,
+          "onebuild: an attempt (Ok) and 257 jobs of its template: builds + " + std::to_string(b1 - b0) + " (1), jobs " +
+                  std::to_string(g1));
+    const GotReceipt r1 = receipt_to(h, b, a, 4, 701, 901);
+    h.q.clear();
+    rig.script = pb::TemplateStatus::NoTemplate;
+    const pb::ServePassOut p2 = rig.pass(in_attempt(true));
+    const std::size_t g2 = jobs257();
+    const std::uint64_t b2 = rig.builds();
+    check(r1.action == pb::NodeAction::Pending && p2.action == pb::TickAction::Reissue && g2 == 257 && b2 == b1 + 1,
+          "onebuild: a NoTemplate pass whose list changed, the re-issue and 257 jobs: builds + " + std::to_string(b2 - b1) +
+                  " (1)");
+    const std::uint64_t issued0 = rig.js.issued_count(), notif0 = rig.notifies;
+    const std::uint32_t tid0 = rig.js.template_id();
+    const pb::ServePassOut p3 = rig.pass(in_check());
+    const std::uint64_t b3 = rig.builds();
+    check(p3.due == pb::ServeDue::Check && p3.action == pb::TickAction::Nothing && b3 == b2 + 1 &&
+                  rig.js.issued_count() == issued0 && rig.js.template_id() == tid0 && rig.notifies == notif0,
+          "onebuild: a check with the list unchanged: builds + " + std::to_string(b3 - b2) +
+                  " (1), no new id, no notify, the issued jobs unchanged");
+    const std::uint64_t seq3 = rig.n().carried_seq(), ticks3 = rig.ticks;
+    const pb::ServePassOut p4 = rig.pass(in_none(true));
+    const std::uint64_t b4 = rig.builds();
+    check(p4.due == pb::ServeDue::None && p4.subject == pb::TickSubject::None && b4 == b3 && rig.ticks == ticks3 &&
+                  rig.n().carried_seq() == seq3,
+          "onebuild: a pass that is neither an attempt nor a check (a template held): builds + " + std::to_string(b4 - b3) +
+                  " (0), no tick");
+    rig.script = pb::TemplateStatus::Defer;
+    const pb::ServePassOut p5 = rig.pass(in_attempt(true));
+    const std::uint64_t b5 = rig.builds();
+    check(p5.tmpl == pb::PassTemplate::Cleared && p5.subject == pb::TickSubject::None && b5 == b4 &&
+                  rig.ticks == ticks3 && rig.n().carried_seq() == seq3 && !rig.js.has_template(),
+          "onebuild: a pass whose template step clears: builds + " + std::to_string(b5 - b4) + " (0), no tick, seq unchanged");
+}
+
+// servedecision: the pass's decisions (pathb_serve_decision.hpp) as tables. Due: each of the 256 inputs against the
+// rule (an attempt on any unthrottled trigger or the redo, or with the throttle passed on an epoch move or no template
+// held; else a check iff the throttle passed and a template is held; the clock reset iff either), its 8 flags (no
+// pending-set input), and named rows. Tick: the subject for each (due, template step, held) and the action for each
+// (subject, tip is best, changed). The lane gate's preview: each template-step outcome, with `fresh` and the held
+// template read only when they decide.
+void servedecision() {
+    static_assert(sizeof(pb::ServeDueIn) == 8, "the due decision: 8 flag inputs, none a pending-set value");
+    std::size_t bad = 0;
+    for (unsigned m = 0; m < 256; ++m) {
+        pb::ServeDueIn in;
+        in.best_moved = (m & 1) != 0;
+        in.tip_moved = (m & 2) != 0;
+        in.prev_moved = (m & 4) != 0;
+        in.have_state = (m & 8) != 0;
+        in.epoch_moved = (m & 16) != 0;
+        in.held = (m & 32) != 0;
+        in.thr = (m & 64) != 0;
+        in.redo = (m & 128) != 0;
+        pb::ServeDue want = pb::ServeDue::None;
+        if (in.best_moved || in.tip_moved || in.prev_moved || !in.have_state || in.redo)
+            want = pb::ServeDue::Attempt;
+        else if (in.thr && (in.epoch_moved || !in.held))
+            want = pb::ServeDue::Attempt;
+        else if (in.thr)
+            want = pb::ServeDue::Check;
+        const pb::ServeDueOut o = pb::serve_due(in);
+        if (o.due != want || o.reset_clock != (want != pb::ServeDue::None)) ++bad;
+    }
+    check(bad == 0, "servedecision: the due decision on each of 256 inputs: " + std::to_string(bad) + " rows off the rule (0)");
+    pb::ServeDueIn q;
+    q.have_state = true;
+    q.held = true;
+    const pb::ServeDueOut quiet = pb::serve_due(q);
+    q.thr = true;
+    const pb::ServeDueOut chk = pb::serve_due(q);
+    q.thr = false;
+    q.epoch_moved = true;
+    const pb::ServeDueOut fee_wait = pb::serve_due(q);
+    q.thr = true;
+    const pb::ServeDueOut fee = pb::serve_due(q);
+    pb::ServeDueIn r;
+    r.have_state = true;
+    r.held = true;
+    r.redo = true;
+    const pb::ServeDueOut redo = pb::serve_due(r);
+    check(quiet.due == pb::ServeDue::None && !quiet.reset_clock && chk.due == pb::ServeDue::Check && chk.reset_clock &&
+                  fee_wait.due == pb::ServeDue::None && fee.due == pb::ServeDue::Attempt && redo.due == pb::ServeDue::Attempt &&
+                  redo.reset_clock,
+          "servedecision: due rows: quiet (throttle not passed): none, no clock reset; the throttle passed with a template "
+          "held: a check (clock reset); an epoch move waits for the throttle, then an attempt; the redo: an attempt");
+    // the tick decision: the subject
+    using D = pb::ServeDue;
+    using A = pb::PassTemplate;
+    using S = pb::TickSubject;
+    struct SubjectRow {
+        D due;
+        A a;
+        bool held;
+        S want;
+    };
+    const SubjectRow sr[] = {
+            {D::None, A::None, false, S::None},          {D::None, A::None, true, S::None},
+            {D::None, A::Ok, true, S::None},             {D::None, A::NoTemplate, true, S::None},
+            {D::None, A::Cleared, true, S::None},        {D::Attempt, A::Ok, false, S::Fresh},
+            {D::Attempt, A::Ok, true, S::Fresh},         {D::Attempt, A::NoTemplate, true, S::Kept},
+            {D::Attempt, A::NoTemplate, false, S::None}, {D::Attempt, A::Cleared, false, S::None},
+            {D::Attempt, A::Cleared, true, S::None},     {D::Attempt, A::None, true, S::None},
+            {D::Check, A::None, true, S::Kept},          {D::Check, A::None, false, S::None},
+    };
+    std::size_t sbad = 0;
+    for (const SubjectRow& x : sr) sbad += pb::serve_tick_subject(x.due, x.a, x.held) == x.want ? 0 : 1;
+    check(sbad == 0, "servedecision: the tick subject: the made template on an Ok attempt; the held one on a NoTemplate attempt "
+                     "or a check with a template held; none on a pass that is neither, after a clear, or with none held (" +
+                     std::to_string(sbad) + " rows off)");
+    // the tick decision: the action
+    using T = pb::TickAction;
+    struct ActionRow {
+        S s;
+        bool best;
+        bool changed;
+        T want;
+    };
+    const ActionRow ar[] = {
+            {S::None, true, true, T::None},        {S::None, false, false, T::None},
+            {S::Fresh, true, false, T::SetTemplate}, {S::Fresh, true, true, T::SetTemplate},
+            {S::Fresh, false, false, T::VoidDrop}, {S::Fresh, false, true, T::VoidDrop},
+            {S::Kept, true, true, T::Reissue},     {S::Kept, true, false, T::Nothing},
+            {S::Kept, false, true, T::Void},       {S::Kept, false, false, T::Void},
+    };
+    std::size_t abad = 0;
+    for (const ActionRow& x : ar) abad += pb::serve_tick_action(x.s, x.best, x.changed) == x.want ? 0 : 1;
+    check(abad == 0, "servedecision: the tick action: off the best tip the list voided (the made template dropped); the made "
+                     "template set; the held one re-issued only when its list changed (" + std::to_string(abad) + " rows off)");
+    // the lane gate's preview
+    int cur_calls = 0;
+    const auto cur_true = [&] {
+        ++cur_calls;
+        return true;
+    };
+    const bool f_ok = pb::lane_fresh_preview(A::Ok, true, cur_true), f_ok_off = pb::lane_fresh_preview(A::Ok, false, cur_true);
+    const bool f_clear = pb::lane_fresh_preview(A::Cleared, true, cur_true);
+    const int calls_ok_clear = cur_calls;
+    const bool f_none = pb::lane_fresh_preview(A::None, false, cur_true), f_nt = pb::lane_fresh_preview(A::NoTemplate, false, cur_true);
+    check(f_ok && !f_ok_off && !f_clear && calls_ok_clear == 0 && f_none && f_nt && cur_calls == 2,
+          "servedecision: fresh: this pass's Ok template on the best tip; false on a clearing status; the held template "
+          "(read only) when make_template did not run or returned NoTemplate");
+    int fresh_calls = 0;
+    const auto fresh_true = [&] {
+        ++fresh_calls;
+        return true;
+    };
+    const auto fresh_false = [&] {
+        ++fresh_calls;
+        return false;
+    };
+    const bool g_s = pb::lane_gate_preview(true, true, fresh_true), g_open = pb::lane_gate_preview(false, false, fresh_false);
+    const int calls0 = fresh_calls;
+    const bool g_res = pb::lane_gate_preview(false, true, fresh_true), g_held = pb::lane_gate_preview(false, true, fresh_false);
+    check(g_s && !g_open && calls0 == 0 && !g_res && g_held && fresh_calls == 2,
+          "servedecision: the gate's preview: closed while suspended, open with the listener gate open (fresh not "
+          "evaluated); with the listener gate closed: open iff fresh");
+}
+
+// mineorder: the --mine hits queued before a pass are judged before its tick, on the list of the last tick. T1 at A
+// (the miner's job J1, its list L1 of 2); a hit H1 on J1 queued; a receipt R on A admitted (it enters the first R_MAX);
+// pass 2 (an attempt): the template id at the drain still T1's; H1: Placed (own_carriers + 1), its list L1
+// (carried_order_ok at A); the best tip moved to H1, so the tick voids (the template made on A dropped, seq + 1, no
+// build); pass 3 (the redo, nothing else moved): the tick at H1: changed, seq + 1, R in the list.
+void mineorder() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+    for (int i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+    }
+    const GotReceipt p = receipt_to(h, b, a, 2, 690, 890), q2 = receipt_to(h, b, a, 3, 691, 891);
+    h.q.clear();
+    PassRig rig(h, a);
+    pb::PathbNode& n = rig.n();
+    const pb::Hash32 A = n.tree().best().id;
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    const std::uint32_t tid1 = rig.mine_job();
+    const std::optional<pb::IssuedJob> j1 = rig.js.issued(tid1, kRigMine);
+    const GotReceipt R = receipt_to(h, b, a, 4, 700, 900);
+    h.q.clear();
+    if (!(p.action == pb::NodeAction::Pending && q2.action == pb::NodeAction::Pending && p1.action == pb::TickAction::SetTemplate &&
+          j1 && j1->job.carried.size() == 2 && R.action == pb::NodeAction::Pending)) {
+        check(false, "mineorder: setup (T1 at A with a list of 2, the miner's job J1, a receipt R pending)");
+        return;
+    }
+    const std::map<pb::Hash32, std::uint64_t> bins = pending_bins(n);
+    const std::vector<pb::Hash32> L1 = ids_of(j1->job.carried);
+    rig.queue.push_back(RigHit{tid1, 1001});
+    const std::uint64_t own0 = n.own_carriers(), seq0 = n.carried_seq(), b0 = rig.builds();
+    const pb::ServePassOut p2 = rig.pass(in_attempt(true));
+    const pb::Hash32 h1 = share_id(j1->job, 1001);
+    const pb::CarrierBodyV3* c1 = n.bodies().get(h1);
+    const std::vector<pb::Hash32> c1ids = c1 ? ids_of(c1->carried) : std::vector<pb::Hash32>{};
+    check(rig.tid_at_drain == tid1, "mineorder: the template id at the drain is T1's (the template is set after the tick)");
+    check(rig.results.size() == 1 && rig.results[0].action == pb::NodeAction::Placed && n.own_carriers() == own0 + 1 &&
+                  n.tree().best().id == h1 && c1ids == L1 && pb::carried_order_ok(keys_of(c1ids, bins), A),
+          "mineorder: H1, queued before the pass, drained before the tick: Placed, its list the last tick's (L1, "
+          "carried_order_ok at A)");
+    check(p2.action == pb::TickAction::VoidDrop && n.carried_seq() == seq0 + 1 && rig.builds() == b0 &&
+                  rig.js.template_id() == tid1,
+          std::string("mineorder: the best tip moved to H1 before the tick: ") + action_name(p2.action) +
+                  " (the template made on A dropped), seq + 1, no build, T1 still current");
+    const pb::ServePassOut p3 = rig.pass(in_none(true));
+    const std::shared_ptr<const pb::CarriedSet> cur = n.carried_current();
+    check(p3.due == pb::ServeDue::Attempt && p3.action == pb::TickAction::SetTemplate && p3.changed &&
+                  n.carried_seq() == seq0 + 2 && cur && cur->tip == h1 && holds_all(cur->ids, {R.id}),
+          "mineorder: the next pass (the redo, nothing else moved): the tick at H1 changed, seq + 1, R in the list");
+}
+
+// minegate: the drain drops the queued hits iff the gate this pass computes is closed, and that preview equals the gate
+// on every pass of these legs. FORK-FUSE this pass (its template step): dropped and counted, no own share, no Monero
+// block submitted. The held resume (the cause cleared, no template on the best tip): dropped. The resume (this pass's
+// Ok template on the best tip): the queued Monero block SUBMITTED. HOLD this pass (from an open lane): dropped. A pass
+// whose template step clears with the lane open: the share stale (no own share). One that clears on a resume: the
+// queued Monero block dropped. With the listener gate closed and the lane open, a pass that runs no template step and
+// holds its template on the best tip: open, the Monero block submitted, no mismatch. A gate forced held on such a pass:
+// a gate mismatch (not a drop pass).
+void minegate() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true);
+    for (int i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+    }
+    PassRig rig(h, a);
+    const pb::ServePassOut p0 = rig.pass(in_attempt(false));
+    std::uint32_t tid = rig.mine_job();
+    if (!(p0.action == pb::TickAction::SetTemplate && tid != 0)) {
+        check(false, "minegate: setup (a template set, the miner's job on it)");
+        return;
+    }
+    struct Snap {
+        std::uint64_t dropped, net, own, stale;
+    };
+    const auto snap = [&] { return Snap{rig.dropped, rig.net_submitted, rig.own_calls, rig.stale}; };
+    const auto two = [&](std::uint32_t t, std::uint32_t nonce) {
+        rig.queue.push_back(RigHit{t, nonce, true, false});
+        rig.queue.push_back(RigHit{t, nonce + 1, false, true});
+    };
+    // FORK-FUSE this pass, from an open lane
+    two(tid, 2001);
+    Snap s = snap();
+    rig.script = pb::TemplateStatus::ForkFuse;
+    const pb::ServePassOut pf = rig.pass(in_attempt(true));
+    check(pf.preview_closed && pf.gate_closed && !pf.mismatch && rig.dropped == s.dropped + 2 && rig.net_submitted == s.net &&
+                  rig.own_calls == s.own,
+          "minegate: FORK-FUSE this pass (from an open lane): the queued Monero block and share dropped and counted (" +
+                  std::to_string(rig.dropped - s.dropped) + "), none submitted, no own share; preview == gate (closed)");
+    // the held resume: FORK-FUSE cleared, no template held
+    two(tid, 2011);
+    s = snap();
+    rig.script = pb::TemplateStatus::NoTemplate;
+    const pb::ServePassOut ph = rig.pass(in_attempt(false));
+    check(rig.gate.suspended && ph.preview_closed && ph.gate_closed && !ph.mismatch && rig.dropped == s.dropped + 2 &&
+                  rig.net_submitted == s.net,
+          "minegate: the held resume (the cause cleared, no template on the best tip): dropped (" +
+                  std::to_string(rig.dropped - s.dropped) + "); preview == gate (held)");
+    // the resume: this pass's Ok template on the best tip
+    rig.queue.push_back(RigHit{tid, 2021, true, false});
+    s = snap();
+    const pb::ServePassOut pr = rig.pass(in_attempt(false));
+    check(!pr.preview_closed && !pr.gate_closed && !pr.mismatch && !rig.gate.suspended &&
+                  pr.action == pb::TickAction::SetTemplate && rig.net_submitted == s.net + 1 && rig.dropped == s.dropped,
+          "minegate: the resume (this pass's Ok template on the best tip): the queued Monero block SUBMITTED (" +
+                  std::to_string(rig.net_submitted - s.net) + "); preview == gate (open)");
+    // HOLD this pass, from an open lane
+    tid = rig.mine_job();
+    two(tid, 2031);
+    s = snap();
+    rig.hold = true;
+    rig.script = pb::TemplateStatus::Hold;
+    const pb::ServePassOut pH = rig.pass(in_attempt(true));
+    check(pH.preview_closed && pH.gate_closed && !pH.mismatch && rig.dropped == s.dropped + 2 && rig.net_submitted == s.net &&
+                  rig.own_calls == s.own,
+          "minegate: HOLD this pass (from an open lane): dropped and counted (" + std::to_string(rig.dropped - s.dropped) +
+                  "), none submitted, no own share; preview == gate (closed)");
+    rig.hold = false;
+    const pb::ServePassOut pR = rig.pass(in_attempt(false));  // the resume
+    // a clearing template step with the lane open: the share is stale (the clear before the drain)
+    tid = rig.mine_job();
+    rig.queue.push_back(RigHit{tid, 2041, false, true});
+    s = snap();
+    rig.script = pb::TemplateStatus::Defer;
+    const pb::ServePassOut pc = rig.pass(in_attempt(true));
+    check(pR.action == pb::TickAction::SetTemplate && !pR.gate_closed && tid != 0 && !pc.preview_closed && !pc.mismatch &&
+                  rig.stale == s.stale + 1 && rig.own_calls == s.own,
+          "minegate: a pass whose template step clears (lane open): the queued share stale (" +
+                  std::to_string(rig.stale - s.stale) + "), no own share");
+    // a clearing template step on a resume: the queued Monero block dropped
+    rig.hold = true;
+    rig.script = pb::TemplateStatus::Hold;
+    (void)rig.pass(in_attempt(true));
+    rig.hold = false;
+    rig.queue.push_back(RigHit{tid, 2051, true, false});
+    s = snap();
+    rig.script = pb::TemplateStatus::Defer;
+    const pb::ServePassOut pd = rig.pass(in_attempt(true));
+    check(pd.preview_closed && pd.gate_closed && !pd.mismatch && rig.dropped == s.dropped + 1 && rig.net_submitted == s.net,
+          "minegate: a pass whose template step clears on a resume: fresh false, the queued Monero block dropped (" +
+                  std::to_string(rig.dropped - s.dropped) + "); preview == gate (held)");
+    check(rig.st.gate_mismatch == 0 && rig.st.drop_mismatch == 0,
+          "minegate: preview == gate on every pass above (gate mismatches " + std::to_string(rig.st.gate_mismatch) +
+                  ", drop " + std::to_string(rig.st.drop_mismatch) + ")");
+    // no template step this pass; the listener gate closed, the lane open, the held template on the best tip
+    const pb::ServePassOut po = rig.pass(in_attempt(false));
+    tid = rig.mine_job();
+    rig.gate.suspended = true;
+    rig.queue.push_back(RigHit{tid, 2061, true, false});
+    s = snap();
+    const pb::ServePassOut pn = rig.pass(in_none(true));
+    check(po.action == pb::TickAction::SetTemplate && pn.due == pb::ServeDue::None && !pn.preview_closed && !pn.gate_closed &&
+                  !pn.mismatch && rig.net_submitted == s.net + 1 && rig.st.gate_mismatch == 0,
+          "minegate: a pass with no template step after an Ok one (the listener gate closed, the held template on the best "
+          "tip): open, the Monero block submitted (" + std::to_string(rig.net_submitted - s.net) + "), no mismatch");
+    // the gate forced held on such a pass (a template set on the best tip first: the Monero block above was also run
+    // as an own share and moved the best tip): a gate mismatch
+    const pb::ServePassOut po2 = rig.pass(in_attempt(true));
+    rig.gate.suspended = true;
+    rig.gate_fresh = false;
+    const pb::ServePassOut pm = rig.pass(in_none(true));
+    rig.gate_fresh.reset();
+    check(po2.action == pb::TickAction::SetTemplate && pm.mismatch && !pm.preview_closed && pm.gate_closed &&
+                  rig.st.gate_mismatch == 1 && rig.st.drop_mismatch == 0,
+          "minegate: the gate held where the preview is open on a pass that dropped nothing: a gate mismatch (" +
+                  std::to_string(rig.st.gate_mismatch) + "), not drop (" + std::to_string(rig.st.drop_mismatch) + ")");
+}
+
+// minelate: a hit found after the drain is judged after the tick: T1 (the miner's job J1); a receipt admitted; a check
+// pass: the tick changed, T1 re-issued (seq + 1); J1's hit found after the drain (step 5): Pending, own demoted + 1.
+// The rig's time from the end of the drain to the end of the pass is printed (the KAT rig's, not a measurement).
+void minelate() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+    for (int i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+    }
+    PassRig rig(h, a);
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    const std::uint32_t tid1 = rig.mine_job();
+    const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
+    h.q.clear();
+    const std::uint64_t seq0 = rig.n().carried_seq(), dem0 = rig.n().demoted_counts().own;
+    rig.on_drain = [&] { rig.late.push_back(RigHit{tid1, 3001}); };
+    const pb::ServePassOut p2 = rig.pass(in_check());
+    rig.on_drain = nullptr;
+    const double window_ms = std::chrono::duration<double, std::milli>(rig.passed_at - rig.drained_at).count();
+    rig.late_pop();
+    std::printf("  minelate: the KAT rig's time from the end of the drain to the end of the pass: %.3f ms (pending %zu; "
+                "not a measurement)\n", window_ms, rig.n().pending().size());
+    check(p1.action == pb::TickAction::SetTemplate && tid1 != 0 && r.action == pb::NodeAction::Pending &&
+                  p2.action == pb::TickAction::Reissue && rig.n().carried_seq() == seq0 + 1 && !rig.results.empty() &&
+                  rig.results.back().action == pb::NodeAction::Pending && rig.n().demoted_counts().own == dem0 + 1,
+          "minelate: J1's hit found after the drain of a pass whose tick changed the list: Pending, own demoted + 1");
+}
+
+// tickguard: the tick's guard at each site. The made template (Ok): a drained Placed hit moves the best tip after the
+// view: the list voided (seq + 1), the template dropped (the id unchanged, no notify, no build), and the next pass
+// attempts with nothing else moved. The same on a resume with no template held (after HOLD): the queued Monero block
+// SUBMITTED, the preview open and the gate held: counted once as drop_mismatch, not as a gate mismatch. The held
+// template on a NoTemplate pass and on a check: another node's carrier moves the best tip between the drain and the
+// tick: the list voided (seq + 1), no build, no re-issue. A pass whose best tip moved before it: the made template on
+// the new tip is set (a new id) while the held one is on the old tip.
+void tickguard() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+    for (int i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+    }
+    PassRig rig(h, a);
+    pb::PathbNode& n = rig.n();
+    // b's next carrier on a's best tip, kept from a (delivered by the caller)
+    const auto b_carrier = [&](std::uint32_t nonce) {
+        h.pump();
+        h.cut = {{b, a}};
+        h.mine(b, 2, nonce);
+        h.cut.clear();
+        h.q.clear();
+        return *pb::encode_fc_carrier(0, *h[b].bodies().get(h[b].tree().best().id), pb::kRuledLaneParams.r_max);
+    };
+    // the made template: a drained Placed hit
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    const std::uint32_t tid1 = rig.mine_job();
+    rig.queue.push_back(RigHit{tid1, 4001});
+    std::uint64_t seq0 = n.carried_seq(), b0 = rig.builds(), nt0 = rig.notifies;
+    const pb::ServePassOut p2 = rig.pass(in_attempt(true));
+    check(p1.action == pb::TickAction::SetTemplate && tid1 == p1.tid && !rig.results.empty() &&
+                  rig.results.back().action == pb::NodeAction::Placed && p2.action == pb::TickAction::VoidDrop && p2.tid == 0 &&
+                  rig.js.template_id() == tid1 && n.carried_seq() == seq0 + 1 && rig.notifies == nt0 && rig.builds() == b0 &&
+                  rig.st.drops == 1 && !n.carried_current(),
+          std::string("tickguard: the made template off the best tip at the tick (a drained Placed hit): ") +
+                  action_name(p2.action) + ", the id unchanged, no notify, no build, seq + 1");
+    const pb::ServePassOut p3n = rig.pass(in_none(true));
+    const std::uint32_t tid3 = rig.mine_job();
+    check(p3n.due == pb::ServeDue::Attempt && p3n.action == pb::TickAction::SetTemplate && tid3 == p3n.tid,
+          "tickguard: the next pass with nothing else moved attempts (the redo) and sets a template");
+    // a resume with no template held: the Monero block submitted, the drop mismatch counted
+    rig.hold = true;
+    rig.script = pb::TemplateStatus::Hold;
+    (void)rig.pass(in_attempt(true));
+    rig.hold = false;
+    const std::vector<std::uint8_t> fb = b_carrier(4100);
+    const std::uint32_t tid_net = rig.js.network_job(tid3, kRigMine) ? tid3 : 0;
+    rig.queue.push_back(RigHit{tid_net, 4011, true, false});
+    const std::uint64_t net0 = rig.net_submitted, dm0 = rig.st.drop_mismatch, gm0 = rig.st.gate_mismatch;
+    rig.on_drain = [&] { (void)n.on_carrier(b, fb); };
+    const pb::ServePassOut p4 = rig.pass(in_attempt(true));
+    rig.on_drain = nullptr;
+    check(tid_net != 0 && p4.action == pb::TickAction::VoidDrop && !p4.preview_closed && p4.gate_closed &&
+                  rig.net_submitted == net0 + 1 && rig.st.drop_mismatch == dm0 + 1 && rig.st.gate_mismatch == gm0,
+          "tickguard: a resume whose made template is dropped (no template held): the queued Monero block SUBMITTED (" +
+                  std::to_string(rig.net_submitted - net0) + "), preview open, gate held: drop_mismatch " +
+                  std::to_string(rig.st.drop_mismatch - dm0) + " (1), gate mismatch " +
+                  std::to_string(rig.st.gate_mismatch - gm0) + " (0)");
+    // the held template on a NoTemplate pass
+    const pb::ServePassOut p5 = rig.pass(in_none(false));  // the redo: a template on the new best tip
+    const std::vector<std::uint8_t> fc = b_carrier(4200);
+    const std::uint32_t tid5 = rig.js.template_id();
+    seq0 = n.carried_seq();
+    b0 = rig.builds();
+    nt0 = rig.notifies;
+    rig.on_drain = [&] { (void)n.on_carrier(b, fc); };
+    rig.script = pb::TemplateStatus::NoTemplate;
+    const pb::ServePassOut p6 = rig.pass(in_attempt(true));
+    rig.on_drain = nullptr;
+    check(p5.action == pb::TickAction::SetTemplate && p6.subject == pb::TickSubject::Kept && p6.action == pb::TickAction::Void &&
+                  n.carried_seq() == seq0 + 1 && rig.builds() == b0 && rig.js.template_id() == tid5 && rig.notifies == nt0 &&
+                  !n.carried_current(),
+          std::string("tickguard: the held template on a NoTemplate pass, the best tip moved before the tick: ") +
+                  action_name(p6.action) + " (seq + 1, no build, no re-issue)");
+    // the held template on a check
+    const pb::ServePassOut p7 = rig.pass(in_attempt(true));  // a template on the new best tip
+    const std::vector<std::uint8_t> fd = b_carrier(4300);
+    const std::uint32_t tid7 = rig.js.template_id();
+    seq0 = n.carried_seq();
+    b0 = rig.builds();
+    nt0 = rig.notifies;
+    rig.on_drain = [&] { (void)n.on_carrier(b, fd); };
+    const pb::ServePassOut p8 = rig.pass(in_check());
+    rig.on_drain = nullptr;
+    check(p7.action == pb::TickAction::SetTemplate && p8.due == pb::ServeDue::Check && p8.action == pb::TickAction::Void &&
+                  n.carried_seq() == seq0 + 1 && rig.builds() == b0 && rig.js.template_id() == tid7 && rig.notifies == nt0,
+          std::string("tickguard: the held template on a check, the best tip moved before the tick: ") +
+                  action_name(p8.action) + " (seq + 1, no build, no re-issue)");
+    // the best tip moved before the pass: the made template on the new tip is set while the held one is on the old tip
+    const std::vector<std::uint8_t> fe = b_carrier(4400);
+    (void)n.on_carrier(b, fe);
+    const std::optional<pb::PathbTemplate> held = rig.js.current();
+    const std::uint32_t tid9 = rig.js.template_id();
+    const pb::ServePassOut p9 = rig.pass(in_attempt(true));
+    check(held && held->tip != n.tree().best().id && p9.action == pb::TickAction::SetTemplate && p9.tid != tid9 &&
+                  rig.js.current() && rig.js.current()->tip == n.tree().best().id,
+          std::string("tickguard: the best tip moved before the pass (the held template on the old tip): the made template ") +
+                  "on the new tip " + action_name(p9.action) + " with a new id");
+}
+
+// mineevict: hits on a job of the template this pass's set_template evicts from the ring are judged (the drain runs
+// before the tick and the set): the miner's job J on T1; a list change (J's seq behind); T2 .. T4 set (the ring of
+// kKeptTemplates full); a share and a Monero block on J queued; pass 5 (Ok): both run as own shares (Pending), none
+// stale; the Monero block SUBMITTED; after the pass T1 is out of the ring (no job of it for own shares or the
+// network).
+void mineevict() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+    for (int i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+    }
+    PassRig rig(h, a);
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    const std::uint32_t t1 = rig.mine_job();
+    const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
+    h.q.clear();
+    for (std::size_t k = 1; k < pb::PathbJobSource::kKeptTemplates; ++k) (void)rig.pass(in_attempt(true));
+    const bool ring_full = rig.js.template_id() == t1 + pb::PathbJobSource::kKeptTemplates - 1 && rig.js.issued(t1, kRigMine);
+    rig.queue.push_back(RigHit{t1, 5001});
+    rig.queue.push_back(RigHit{t1, 5002, true, false});
+    const std::uint64_t own0 = rig.own_calls, stale0 = rig.stale, net0 = rig.net_submitted, nst0 = rig.net_stale;
+    const std::size_t res0 = rig.results.size();
+    const pb::ServePassOut p5 = rig.pass(in_attempt(true));
+    const bool both_pending = rig.results.size() == res0 + 2 && rig.results[res0].action == pb::NodeAction::Pending &&
+                              rig.results[res0 + 1].action == pb::NodeAction::Pending;
+    check(p1.action == pb::TickAction::SetTemplate && t1 != 0 && r.action == pb::NodeAction::Pending && ring_full &&
+                  p5.action == pb::TickAction::SetTemplate && rig.own_calls == own0 + 2 && rig.stale == stale0 &&
+                  both_pending,
+          "mineevict: a share and a Monero block on a job of the template this pass evicts: both run as own shares "
+          "(Pending), none stale");
+    check(rig.net_submitted == net0 + 1 && rig.net_stale == nst0,
+          "mineevict: the Monero block on a job of the template this pass evicts: SUBMITTED (" +
+                  std::to_string(rig.net_submitted - net0) + "), not stale (" + std::to_string(rig.net_stale - nst0) + ")");
+    check(!rig.js.issued(t1, kRigMine) && !rig.js.network_job(t1, kRigMine),
+          "mineevict: after the pass that template is out of the ring");
+}
+
+// listpins: the tick's compare and its seq. Two empty lists at two tips: changed at the second (a set at its own tip),
+// and a job of a template there is made. A list that returns to an earlier value: a new seq, and a job of the earlier
+// value gives a receipt. Monero heights: a higher h_c with the same ids: not changed (the same set); then an h_c below
+// the last tick's: changed, a new seq. carried_step off the best tip: the void (no list current, seq + 1, no build).
+void listpins() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+    for (int i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+    }
+    pb::PathbNode& n = h[a];
+    const pb::PathbTemplate tA = listed(n, n.make_template(h.now));
+    const pb::Hash32 A = tA.tip;
+    h.mine(a, 1, 30);
+    pb::PathbTemplate tB = n.make_template(h.now);
+    const pb::PathbNode::CarriedStep sB = n.carried_step(tB.tip, tB.h);
+    tB.carried = sB.set;
+    const std::optional<pb::PathbJob> jB = h.seeded(a, n.make_job(tB, h.session(2, 501)));
+    check(tA.carried && tA.carried->ids.empty() && tB.tip != A && sB.changed && sB.set && sB.set->tip == tB.tip &&
+                  sB.set->ids.empty() && jB.has_value(),
+          "listpins: two empty lists at two tips: changed at the second, its set at its own tip; a job there is made");
+    // a list that returns to an earlier value
+    const std::optional<pb::PathbJob> j0 = h.seeded(a, n.make_job(tB, h.session(2, 502)));
+    const std::uint64_t s0 = n.carried_seq();
+    const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
+    h.q.clear();
+    const pb::PathbNode::CarriedStep s1 = n.carried_step(tB.tip, tB.h);
+    pb::PathbNodeTestAccess::clear_pending(n);
+    const pb::PathbNode::CarriedStep s2 = n.carried_step(tB.tip, tB.h);
+    const pb::NodeEventResult r0 = j0 ? n.on_own_share(*j0, 502, pb::Hash32{}) : pb::NodeEventResult{};
+    check(r.action == pb::NodeAction::Pending && s1.changed && s1.set->seq == s0 + 1 && s2.changed && s2.set->ids.empty() &&
+                  s2.set->seq == s0 + 2 && s2.set->seq != s0 && r0.action == pb::NodeAction::Pending,
+          "listpins: a list back at an earlier value gets a new seq (" + std::to_string(s2.set->seq) + ", earlier " +
+                  std::to_string(s0) + "); a job of the earlier value: Pending");
+    // Monero heights: h_c not compared; a lower h_c voids
+    const pb::PathbNode::CarriedStep u0 = n.carried_step(tB.tip, tB.h);
+    const pb::PathbNode::CarriedStep u1 = n.carried_step(tB.tip, tB.h + 1);
+    const std::uint64_t su = n.carried_seq();
+    const pb::PathbNode::CarriedStep u2 = n.carried_step(tB.tip, tB.h);
+    check(u0.set && !u1.changed && u1.set.get() == u0.set.get() && u2.changed && u2.set->seq > su &&
+                  n.carried_seq() > su,
+          "listpins: a higher h_c with the same ids: not changed (the same set); then an h_c below the last tick's: "
+          "changed, a new seq");
+    // off the best tip: the void
+    const std::uint64_t sv = n.carried_seq(), bv = n.carried_stats().builds;
+    const pb::PathbNode::CarriedStep v = n.carried_step(A, tA.h);
+    check(!v.tip_is_best && !v.changed && !v.set && !n.carried_current() && n.carried_seq() == sv + 1 &&
+                  n.carried_stats().builds == bv,
+          "listpins: carried_step off the best tip: no list current, seq + 1, no build");
+}
+
+// listadopt: an adoption voids the current list. adoptdrain's setup (J empty, not caught up; its catch-up toward A
+// DEFERs on a hidden P_r; A's tip offered after kCtxTtlMs; the P_r shown again; a frame of A parked at J's relay): J's
+// tick at its best tip before the attempt; after the adoption no list is current and J's seq moved on.
+void listadopt() {
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    std::set<pb::Hash32> hidden;
+    const HiddenRows hrows(net.rows, hidden);
+    const pb::FollowerBranchView hview(hrows);
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    bool ok = true;
+    for (int i = 0; i < 8; ++i) {
+        if (i % 3 == 0) h.tick_monero();
+        ok = ok && mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), 3800 + static_cast<std::uint32_t>(i));
+    }
+    const pb::Hash32 tip = h[a.node].tree().best().id;
+    const std::optional<pb::Hash32> c1 = h[a.node].store().best_at(1);
+    const pb::CarrierBodyV3* b1 = c1 ? h[a.node].bodies().get(*c1) : nullptr;
+    const pb::CarrierBodyV3* bt = h[a.node].bodies().get(tip);
+    if (!ok || b1 == nullptr || bt == nullptr) {
+        check(false, "listadopt: setup (A's chain)");
+        return;
+    }
+    const pb::Hash32 X = b1->own.blob.prev_id;
+    hidden.insert(X);
+    KatRelay j = kat_relay(h, w, table0(net), false, false, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; }, nullptr,
+                           hide_blocks(hidden, hview), true);
+    pb::PathbRelayNode& rj = *j.relay;
+    w.connect(0, 1);
+    w.run();
+    for (int k = 0; k < 130 && h[j.node].joiner().queue().size() == 0; ++k) {
+        h.now += 5;
+        rj.tick();
+        w.run();
+    }
+    const bool offered = h[j.node].joiner().queue().size() == 1 && !h[j.node].caught_up();
+    hidden.erase(X);
+    const std::uint64_t until_s = h.now + 30;
+    rj.test_park(w.id(1, 0), *pb::encode_fc_carrier(0, *bt, 16), until_s * 1000);
+    const pb::PathbNode::CarriedStep before =
+            rj.with_node([&](pb::PathbNode& n) { return n.carried_step(n.tree().best().id, 0); });
+    const std::uint64_t seq0 = rj.with_node([](pb::PathbNode& n) { return n.carried_seq(); });
+    std::optional<pb::JoinStep> st;
+    for (int k = 0; k < 12 && !(st && st->switched); ++k) {
+        st = rj.join_step();
+        w.run();
+    }
+    const bool adopted = st && st->switched && st->sw.adopted && h[j.node].joined() != nullptr;
+    const bool voided = rj.with_node([](pb::PathbNode& n) { return !n.carried_current(); });
+    const std::uint64_t seq1 = rj.with_node([](pb::PathbNode& n) { return n.carried_seq(); });
+    check(offered && adopted && before.tip_is_best && before.set,
+          "listadopt: setup (J ticked a list at its best tip; A's tip offered; the attempt adopts)");
+    check(voided && seq1 > seq0, "listadopt: after the adoption no list is current and the seq moved on (" +
+                                         std::to_string(seq0) + " -> " + std::to_string(seq1) + ")");
+}
+
+// demotedseal: the watch of a demoted own receipt ends when it leaves the pending set. Sealed: the share of a job
+// whose list was withdrawn, admitted pending and watched; the best chain moves on by another node's carriers (none
+// carries it) until its origin bin seals at the best tip: sealed + 1, live, dead and evicted unchanged, the watch
+// empty, held and counted 0 sealed while the bin is open. Evicted (P-09 of 2): the demoted receipt in the oldest bin,
+// then a receipt in a newer bin: it is evicted, and at the next best-tip change evicted + 1, the watch empty. Dead:
+// another node's carrier at the next position, one Fresh step of Monero height up, does not carry it; the node's next
+// carrier carries it: placed dead (h(r) below that position's record): dead + 1, the watch empty.
+void demotedseal() {
+    const KatNet net;
+    {  // sealed
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+        for (int i = 0; i < 4; ++i) {
+            h.tick_monero();
+            h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+        }
+        pb::PathbNode& n = h[a];
+        const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
+        const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
+        const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
+        h.q.clear();
+        const pb::PathbNode::CarriedStep st = n.carried_step(t1.tip, t1.h);
+        h.cut = {{a, b}};
+        const pb::PathbNode::DemotedCounts d0 = n.demoted_counts();
+        const pb::NodeEventResult r1 = j1 ? n.on_own_share(*j1, 501, pb::Hash32{}) : pb::NodeEventResult{};
+        h.q.clear();
+        const pb::Hash32 d1 = j1 ? share_id(*j1, 501) : pb::Hash32{};
+        const pb::PendingReceipt* p1 = n.pending().get(d1);
+        const std::uint64_t origin = p1 ? p1->h : 0;
+        const std::uint64_t F = n.config().p.open_bins;
+        if (!(j1 && r.action == pb::NodeAction::Pending && st.changed && r1.action == pb::NodeAction::Pending && p1 &&
+              n.demoted_counts().own == d0.own + 1 && n.demoted_watch_size() == 1)) {
+            check(false, "demotedseal: setup (a list change, the earlier job's share Pending, demoted and watched)");
+            return;
+        }
+        bool open_held = true;
+        int moves = 0;
+        for (int i = 0; i < 80; ++i) {
+            const std::optional<std::uint64_t> H = n.best_record();
+            if (H && *H >= origin + F) break;
+            open_held = open_held && n.pending().holds(d1) && n.demoted_watch_size() == 1 &&
+                        n.demoted_counts().sealed == d0.sealed;
+            h.tick_monero(n.config().p.fresh_max);
+            h.mine(b, 1, 800 + static_cast<std::uint32_t>(i));
+            ++moves;
+        }
+        const std::optional<std::uint64_t> H = n.best_record();
+        const pb::PathbNode::DemotedCounts d2 = n.demoted_counts();
+        check(H && *H >= origin + F && moves > 0 && open_held && !n.pending().holds(d1) && d2.sealed == d0.sealed + 1 &&
+                      d2.live == d0.live && d2.dead == d0.dead && d2.evicted == d0.evicted && n.demoted_watch_size() == 0,
+              "demotedseal: the demoted receipt (origin bin " + std::to_string(origin) + ") held and watched while its bin "
+              "is open; after " + std::to_string(moves) + " carriers of another node (H " + std::to_string(H.value_or(0)) +
+              ") it seals: sealed + " + std::to_string(d2.sealed - d0.sealed) + " (1), live + " +
+              std::to_string(d2.live - d0.live) + ", dead + " + std::to_string(d2.dead - d0.dead) + ", evicted + " +
+              std::to_string(d2.evicted - d0.evicted) + " (0 each), watched " + std::to_string(n.demoted_watch_size()));
+    }
+    {  // evicted
+        Harness h(net);
+        h.pending_cap = 2;
+        const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+        for (int i = 0; i < 4; ++i) {
+            h.tick_monero();
+            h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+        }
+        pb::PathbNode& n = h[a];
+        const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
+        const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
+        h.tick_monero();
+        const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
+        h.q.clear();
+        const pb::PathbNode::CarriedStep st = n.carried_step(t1.tip, t1.h);
+        h.cut = {{a, b}};
+        const pb::PathbNode::DemotedCounts d0 = n.demoted_counts();
+        const pb::NodeEventResult r1 = j1 ? n.on_own_share(*j1, 501, pb::Hash32{}) : pb::NodeEventResult{};
+        h.q.clear();
+        const pb::Hash32 d1 = j1 ? share_id(*j1, 501) : pb::Hash32{};
+        const pb::PendingReceipt* p1 = n.pending().get(d1);
+        const pb::PendingReceipt* pr = n.pending().get(r.id);
+        const bool setup = j1 && r.action == pb::NodeAction::Pending && st.changed && r1.action == pb::NodeAction::Pending &&
+                           p1 && pr && p1->h < pr->h && n.pending().size() == 2 && n.demoted_watch_size() == 1;
+        const GotReceipt r2 = receipt_to(h, b, a, 4, 701, 901);
+        h.q.clear();
+        const bool evicted_now = r2.action == pb::NodeAction::Pending && !n.pending().holds(d1) && n.pending().size() == 2 &&
+                                 n.demoted_watch_size() == 1;
+        h.mine(b, 1, 960);
+        const pb::PathbNode::DemotedCounts d2 = n.demoted_counts();
+        check(setup && evicted_now && d2.evicted == d0.evicted + 1 && d2.sealed == d0.sealed && d2.live == d0.live &&
+                      d2.dead == d0.dead && n.demoted_watch_size() == 0,
+              "demotedseal: P-09 of 2: the demoted receipt (the oldest bin) evicted by a newer one; at the next best-tip "
+              "change evicted + " + std::to_string(d2.evicted - d0.evicted) + " (1), sealed + " +
+              std::to_string(d2.sealed - d0.sealed) + " (0), watched " + std::to_string(n.demoted_watch_size()));
+    }
+    {  // dead
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+        for (int i = 0; i < 4; ++i) {
+            h.tick_monero();
+            h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+        }
+        pb::PathbNode& n = h[a];
+        const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
+        const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
+        const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
+        h.q.clear();
+        const pb::PathbNode::CarriedStep st = n.carried_step(t1.tip, t1.h);
+        h.cut = {{a, b}};
+        const pb::PathbNode::DemotedCounts d0 = n.demoted_counts();
+        const pb::NodeEventResult r1 = j1 ? n.on_own_share(*j1, 501, pb::Hash32{}) : pb::NodeEventResult{};
+        h.q.clear();
+        const pb::Hash32 d1 = j1 ? share_id(*j1, 501) : pb::Hash32{};
+        const pb::PendingReceipt* p1 = n.pending().get(d1);
+        const std::uint64_t origin = p1 ? p1->h : 0;
+        const bool setup = j1 && r.action == pb::NodeAction::Pending && st.changed && r1.action == pb::NodeAction::Pending &&
+                           p1 && n.demoted_watch_size() == 1;
+        h.tick_monero(n.config().p.fresh_max);
+        h.mine(b, 1, 970);
+        const std::optional<std::uint64_t> Hn = n.best_record();
+        const bool next = n.tree().best().id == h[b].tree().best().id && n.pending().holds(d1) && Hn && *Hn > origin;
+        const pb::PathbTemplate t2 = listed(n, n.make_template(h.now));
+        const std::optional<pb::PathbJob> j2 = h.seeded(a, n.make_job(t2, h.session(2, 502)));
+        const pb::NodeEventResult r2 = j2 ? n.on_own_share(*j2, 502, pb::Hash32{}) : pb::NodeEventResult{};
+        const pb::CarrierBodyV3* c2 = j2 ? n.bodies().get(share_id(*j2, 502)) : nullptr;
+        const bool carried = c2 != nullptr && holds_all(ids_of(c2->carried), {d1});
+        const pb::PathbNode::DemotedCounts d2 = n.demoted_counts();
+        check(setup && next && carried && r2.action == pb::NodeAction::Placed && !n.pending().holds(d1) &&
+                      d2.dead == d0.dead + 1 && d2.live == d0.live && d2.sealed == d0.sealed && d2.evicted == d0.evicted &&
+                      n.demoted_watch_size() == 0,
+              "demotedseal: the demoted receipt (h(r) " + std::to_string(origin) + ") carried only after another node's "
+              "carrier at the next position (record " + std::to_string(Hn.value_or(0)) + "): placed dead: dead + " +
+              std::to_string(d2.dead - d0.dead) + " (1), live + " + std::to_string(d2.live - d0.live) + " (0), watched " +
+              std::to_string(n.demoted_watch_size()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The seed of a template's jobs on the serve-pass rig, through the template-network functions the serve loop calls
+// (pathb_template_network.hpp). The rig's seed_of answers the harness's seed (kat_seed), none for a parent in its
+// no_seed set, or another id in place of kat_seed (branch); its by-height value is the harness's seed.
+//   seedjobnone  a template whose Monero parent has no seed: set, and get_job answers no job (the miner's slot, a
+//                bound session, a peek); the no-seed count + 1 and its line once (C1); a queued hit on
+//                the older id ends as with the second template seeded (C2); an older job answers issued() while the
+//                ring keeps its id, none kKeptTemplates ids after it (C3)
+//   seedjobmain  the writer's decision for a main parent: the else-branch gives the main chain's id at the seed
+//                height, with no branch-seed fact; the source branch gives the source's values with known = true
+//   seedlines    the no-seed count once per set; the template line once per change of reason; master's line for a
+//                Defer; a template with no seed built and dropped at the tick: its line once, no count; the line texts
+//                and the counts line by literal; the job's seed on a branch's seed is seed_of's
+
+// A node a with a state (four carriers mined on it) and its peer b (keptreissue's setup).
+struct SeedRigNet {
+    Harness h;
+    std::size_t a = 0, b = 0;
+    explicit SeedRigNet(const KatNet& net) : h(net) {
+        a = h.add(table0(net), true);
+        b = h.add(table0(net), true);
+        for (int i = 0; i < 4; ++i) {
+            h.tick_monero();
+            h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+        }
+    }
+};
+
+// The miner's job (tid_old) on a template with a seed; then, by an attempt, a template whose Monero parent has no
+// seed (tid_none) set over it (no_seed false: the same two passes, the second template with a seed). False: a step of
+// the setup failed.
+bool seed_none_set(PassRig& rig, std::uint32_t& tid_old, std::uint32_t& tid_none, bool no_seed = true) {
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    tid_old = rig.mine_job();
+    const std::optional<pb::PathbTemplate> t1 = rig.js.current();
+    if (p1.action != pb::TickAction::SetTemplate || tid_old != p1.tid || !t1) return false;
+    if (no_seed) rig.no_seed.insert(t1->p_r);
+    const pb::ServePassOut p2 = rig.pass(in_attempt(true));
+    tid_none = p2.tid;
+    const std::optional<pb::PathbTemplate> t2 = rig.js.current();
+    return p2.action == pb::TickAction::SetTemplate && t2 && t2->p_r == t1->p_r &&
+           rig.js.issued(tid_old, kRigMine).has_value();
+}
+
+void seedjobnone() {
+    const KatNet net;
+    SeedRigNet s(net);
+    PassRig rig(s.h, s.a);
+    std::uint32_t tid_old = 0, tid_none = 0;
+    if (!seed_none_set(rig, tid_old, tid_none)) {
+        check(false, "seedjobnone: setup (the miner's job on a template with a seed, then a template whose parent has "
+                     "no seed set)");
+        return;
+    }
+    // (C1) the template is set; get_job answers no job on each of its paths, and fills nothing
+    ::v37::xmr::stratum::TemplateJob own, bound, peek;
+    const bool g_own = rig.js.get_job(kRigMine, own);
+    rig.js.bind(7, s.h.session(1, 7));
+    const bool g_bound = rig.js.get_job(7, bound);
+    const bool g_peek = rig.js.get_job(7, peek);
+    const bool filled = own.template_id != 0 || !own.blob.empty() || bound.template_id != 0 || !bound.blob.empty() ||
+                        peek.template_id != 0 || !peek.blob.empty();
+    check(rig.js.has_template() && rig.js.template_id() == tid_none && !rig.js.has_template_seed() && !g_own &&
+                  !g_bound && !g_peek && !filled,
+          "seedjobnone (C1): the template is set and get_job answers no job (the miner's slot, a bound session, a "
+          "peek); no stratum job is filled, none with an all-zero seed");
+    const std::string l1 = std::string("template: built -- ") + pb::kTemplateNoSeedReason;
+    const pb::ServePassOut pc = rig.pass(in_check());
+    check(pc.due == pb::ServeDue::Check && rig.seed_counts.no_seed == 1 &&
+                  rig.seed_counts.branch_seed == 0 && rig.lines.size() == 1 && rig.lines.front() == l1,
+          "seedjobnone (C1): the no-seed count + 1 at the set; its line once over the set's pass and a check (" +
+                  std::to_string(rig.lines.size()) + " lines)");
+    // (C2) a queued hit on the older id while the no-seed template is held ends as on master: read against the same
+    // two passes in a rig whose second template holds a seed (the own-share path is master's here)
+    {
+        SeedRigNet sr(net), s0(net);
+        PassRig r(sr.h, sr.a), r0(s0.h, s0.a);
+        std::uint32_t old_r = 0, none_r = 0, old_0 = 0, seeded_0 = 0;
+        const bool setup = seed_none_set(r, old_r, none_r) && seed_none_set(r0, old_0, seeded_0, false) &&
+                           !r.js.has_template_seed() && r0.js.has_template_seed();
+        const bool before = r.js.issued(old_r, kRigMine).has_value();
+        r.queue.push_back(RigHit{old_r, 4001});
+        r0.queue.push_back(RigHit{old_0, 4001});
+        (void)r.pass(in_check());
+        (void)r0.pass(in_check());
+        const bool one = r.own_calls == 1 && r.stale == 0 && r.results.size() == 1 && r0.own_calls == 1 &&
+                         r0.stale == 0 && r0.results.size() == 1;
+        check(setup && before && one && r.results.front().action == r0.results.front().action &&
+                      r.n().tree().best().id == r0.n().tree().best().id,
+              "seedjobnone (C2): a queued hit on the older id while the no-seed template is held ends as with the "
+              "second template seeded: one own-share call each, none stale, one result each, the same action and "
+              "best tip");
+    }
+    // (C3) the older job answers issued() while the ring keeps its id; kKeptTemplates ids after it, none
+    bool lives = true;
+    for (std::size_t after = 1; after < pb::PathbJobSource::kKeptTemplates; ++after) {
+        lives = lives && rig.js.issued(tid_old, kRigMine).has_value();
+        lives = lives && rig.pass(in_attempt(true)).action == pb::TickAction::SetTemplate;
+    }
+    check(lives && !rig.js.issued(tid_old, kRigMine).has_value() && !rig.js.has_template_seed(),
+          "seedjobnone (C3): the older job answers issued() for kKeptTemplates - 1 ids after its own and none at the "
+          "kKeptTemplates-th (master's ring)");
+}
+
+void seedjobmain() {
+    const KatNet net;
+    KatSeedRows r;
+    r.rows = &net.rows;
+    KatRxEngine eng;
+    pb::NodeRxWiring wr;
+    wr.engine = &eng;
+    wr.rows = r.hold();
+    wr.manual = true;
+    const pb::NodeRxIo io = pb::make_node_rx_io(std::move(wr));
+    std::uint64_t calls = 0;
+    const auto seed_of = [&](const pb::Hash32& p) {
+        ++calls;
+        return io.seed_of(p);
+    };
+    const auto main_seed_at = [&r](std::uint64_t hh) { return r.seed_id_for(hh); };
+    pb::PathbTemplate t;
+    t.status = pb::TemplateStatus::Ok;
+    t.p_r = mon_block(kMonTop);
+    t.h = kMonTop + 1;
+    const pb::Hash32 main_seed = mon_block(::xmr::coin::rx_seedheight(t.h));
+    // the else-branch: no source snapshot; a source whose parent is not the template's
+    const pb::TemplateNetwork e = pb::template_network(t, nullptr, seed_of, main_seed_at);
+    ::c2pool::xmr::node::MinerData other;
+    other.prev_id = br2_block(kBr2Top);
+    other.height = t.h;
+    other.seed_hash = br2_block(kSeedEdge);
+    other.difficulty.lo = kMonDiff;
+    const pb::TemplateNetwork e2 = pb::template_network(t, &other, seed_of, main_seed_at);
+    pb::TemplateSeedCounts counts;
+    counts.on_set(e);
+    counts.on_set(e2);
+    check(e.net.seed && *e.net.seed == main_seed && !e.net.known && !e.no_seed && !e.branch_seed &&
+                  pb::template_network_reason(e).empty() && e2.net.seed && *e2.net.seed == main_seed &&
+                  !e2.net.known && !e2.no_seed && !e2.branch_seed && calls == 2 && counts.branch_seed == 0 &&
+                  counts.no_seed == 0,
+          "seedjobmain: a main parent on the else-branch: the seed is the main chain's id at the seed height; the "
+          "branch-seed count stays 0; no reason");
+    // the source branch: the source's parent is the template's
+    ::c2pool::xmr::node::MinerData src = other;
+    src.prev_id = t.p_r;
+    src.next_seed_hash = mon_block(kSeedEdge);
+    const pb::TemplateNetwork sb = pb::template_network(t, &src, seed_of, main_seed_at);
+    check(sb.net.known && sb.net.seed && *sb.net.seed == src.seed_hash && sb.net.next_seed == src.next_seed_hash &&
+                  sb.net.difficulty_lo == kMonDiff && !sb.no_seed && !sb.branch_seed && calls == 2,
+          "seedjobmain: the source branch: the source's seed, next seed and difficulty, known = true; seed_of not read");
+}
+
+void seedlines() {
+    const KatNet net;
+    SeedRigNet s(net);
+    PassRig rig(s.h, s.a);
+    const std::string l_none = std::string("template: built -- ") + pb::kTemplateNoSeedReason;
+    const std::string l_branch = std::string("template: built -- ") + pb::kTemplateBranchSeedReason;
+    check(l_none == "template: built -- no job: the RandomX seed of the template's Monero parent is not held" &&
+                  l_branch == "template: built -- jobs use the seed of the Monero parent's branch, not this node's "
+                              "main-chain seed",
+          "seedlines: the two template lines' texts, by literal");
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    const std::uint32_t tid1 = rig.mine_job();
+    const std::optional<pb::PathbTemplate> t1 = rig.js.current();
+    if (!(p1.action == pb::TickAction::SetTemplate && tid1 == p1.tid && t1 && rig.lines.empty())) {
+        check(false, "seedlines: setup (a template with a seed set, the miner's job on it, no line)");
+        return;
+    }
+    // a template with no seed built and dropped at the tick (a drained Placed hit moves the best tip first)
+    rig.no_seed.insert(t1->p_r);
+    rig.queue.push_back(RigHit{tid1, 4001});
+    const pb::ServePassOut p2 = rig.pass(in_attempt(true));
+    check(p2.action == pb::TickAction::VoidDrop && rig.js.template_id() == tid1 && rig.seed_counts.no_seed == 0 &&
+                  rig.lines.size() == 1 && rig.lines.back() == l_none,
+          std::string("seedlines: a template with no seed built and dropped at the tick (") + action_name(p2.action) +
+                  "): its line once, the no-seed count unchanged");
+    // two templates with no seed set on two passes, one reason: the count + 1 at each set, no line more
+    const pb::ServePassOut p3 = rig.pass(in_none(true));  // the redo: an attempt
+    const pb::ServePassOut p4 = rig.pass(in_attempt(true));
+    check(p3.action == pb::TickAction::SetTemplate && p4.action == pb::TickAction::SetTemplate &&
+                  rig.seed_counts.no_seed == 2 && rig.lines.size() == 1,
+          "seedlines: two templates set with no seed: the no-seed count + 1 at each set; one reason over two passes: "
+          "one line (" + std::to_string(rig.lines.size()) + ")");
+    // a change of reason gives one line: a Defer, then a template on a branch's seed
+    rig.script = pb::TemplateStatus::Defer;
+    const pb::ServePassOut p5 = rig.pass(in_attempt(true));
+    const bool defer_line =
+            rig.lines.size() == 2 && rig.lines.back() == std::string("template: none -- ") + status_word(pb::TemplateStatus::Defer);
+    rig.no_seed.clear();
+    rig.branch = br2_block(kSeedEdge);
+    const pb::ServePassOut p6 = rig.pass(in_attempt(false));
+    check(p5.tmpl == pb::PassTemplate::Cleared && defer_line && p6.action == pb::TickAction::SetTemplate &&
+                  rig.seed_counts.branch_seed == 1 && rig.lines.size() == 3 && rig.lines.back() == l_branch,
+          "seedlines: a change of reason gives one line each (a Defer; a template on a branch's seed)");
+    // the miner's job of the template set on a branch's seed: its seed is seed_of's answer, not the by-height value
+    ::v37::xmr::stratum::TemplateJob j6;
+    const bool g6 = rig.js.get_job(kRigMine, j6) && !j6.blob.empty();
+    check(g6 && j6.template_id == p6.tid && j6.seed_hash == br2_block(kSeedEdge) && j6.seed_hash != kat_seed(),
+          "seedlines: the job's seed on a branch's seed is seed_of's (not the by-height value)");
+    // the status block's counts line by literal (two templates set with no seed, one on a branch's seed); none at
+    // zero counts
+    const std::optional<std::string> sl = pb::template_seeds_line(rig.seed_counts);
+    check(sl && *sl == "  template seeds: no-seed=2 branch-seed=1" && !pb::template_seeds_line(pb::TemplateSeedCounts{}),
+          "seedlines: the counts line by literal (no-seed=2 branch-seed=1); none at zero counts");
+    // master's template line for a Defer, byte-same ("template: none -- <status>[: <reason>]", with the serve loop's
+    // word for a Defer and its reason for a cold pool), once per change
+    const char* defer_word = "defer (a Monero input, a weight input or a bucket is missing)";
+    pb::TemplateLineState last;
+    const std::optional<std::string> d1 = pb::template_change_line(last, pb::TemplateStatus::Defer, "pool cold", defer_word);
+    const std::optional<std::string> d2 = pb::template_change_line(last, pb::TemplateStatus::Defer, "pool cold", defer_word);
+    const std::optional<std::string> d3 = pb::template_change_line(last, pb::TemplateStatus::Defer, "", defer_word);
+    check(d1 && *d1 == "template: none -- defer (a Monero input, a weight input or a bucket is missing): pool cold" && !d2 &&
+                  d3 && *d3 == "template: none -- defer (a Monero input, a weight input or a bucket is missing)",
+          "seedlines: master's template line for a Defer, byte-same, once per change");
+}
+
+// seedlate: a template set with no seed is given its parent's seed on a later pass whose tick subject is the held
+// template (a check, or an attempt that ends NoTemplate), when seed_of answers, under its own id (no new id); a seed
+// given on a pass whose tick ends Nothing or Void sends one notify, a re-issue its own; the branch-seed count and the
+// status reason move with the give. The in-process miner's slot on the no-seed template: one wait line, no skip
+// counted; after the give, the job of the template it waited on.
+// The miner's job of the current template: its id and seed (none: no job).
+std::optional<std::pair<std::uint32_t, pb::Hash32>> rig_job(PassRig& rig) {
+    ::v37::xmr::stratum::TemplateJob tj;
+    if (!rig.js.get_job(kRigMine, tj) || tj.blob.empty()) return std::nullopt;
+    return std::make_pair(tj.template_id, tj.seed_hash);
+}
+
+void seedlate() {
+    const KatNet net;
+    // (e), (a), (j), (h): one rig
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        if (!seed_none_set(rig, tid_old, tid_none)) {
+            check(false, "seedlate: setup (the miner's job on a template with a seed, then a template whose parent has "
+                         "no seed set)");
+            return;
+        }
+        // the in-process miner's slot on the template with no seed (its older job tid_old): a wait line once, no skip
+        // counted
+        pb::MinerSlot slot(kRigMine);
+        slot.pushed(tid_old);
+        const bool waits = !slot.next(rig.js);
+        const std::optional<std::string> w1 = slot.settle();
+        const std::optional<std::string> w2 = slot.settle();
+        check(waits && w1 &&
+                      *w1 == "template " + std::to_string(tid_none) +
+                                     ": waiting for the RandomX seed of the template's Monero parent (the miner stays "
+                                     "on template " +
+                                     std::to_string(tid_old) + ")" &&
+                      !w2 && slot.skipped() == 0,
+              "seedlate: the miner's slot on a template with no seed: one wait line naming the older job, by "
+              "literal; no second line; no skip counted (" + std::to_string(slot.skipped()) + ")");
+        rig.no_seed.clear();  // seed_of answers from here on: the by-height id (kat_seed)
+        // (e) a pass that is neither an attempt nor a check: no seed_of call
+        const std::uint64_t ce = rig.seed_calls;
+        const pb::ServePassOut pe = rig.pass(in_none(true));
+        check(pe.due == pb::ServeDue::None && !pe.late_seed && rig.seed_calls == ce && !rig.js.has_template_seed() &&
+                      !rig_job(rig),
+              "seedlate (e): a pass that is neither an attempt nor a check: no seed_of call, no seed given");
+        // (a) one check: the seed given under the template's own id
+        const std::uint64_t n0 = rig.notifies, k1 = rig.seed_counts.no_seed, k3 = rig.seed_counts.branch_seed;
+        const std::size_t l0 = rig.lines.size();
+        const pb::ServePassOut pa = rig.pass(in_check());
+        const auto ja = rig_job(rig);
+        check(pa.due == pb::ServeDue::Check && pa.subject == pb::TickSubject::Kept &&
+                      pa.action == pb::TickAction::Nothing && pa.late_seed && ja && ja->first == tid_none &&
+                      ja->second == kat_seed() && rig.js.template_id() == tid_none && rig.notifies == n0 + 1 &&
+                      rig.seed_counts.no_seed == k1 && rig.seed_counts.branch_seed == k3 &&
+                      rig.js.issued(tid_old, kRigMine).has_value(),
+              std::string("seedlate (a): one check (") + action_name(pa.action) +
+                      "): get_job answers, the job's seed is the by-height id, the template id unchanged, notifies + " +
+                      std::to_string(rig.notifies - n0) + " (1), the counts unchanged, the older job still issued");
+        // after the give the slot gets the job of the template it waited on
+        const std::optional<::v37::xmr::stratum::TemplateJob> sj = slot.next(rig.js);
+        check(sj && sj->template_id == tid_none && !sj->blob.empty(),
+              "seedlate: after the give the miner's slot gets the job of the template it waited on");
+        // (j) after the give the status reason no longer reads the no-seed text (and no line marks the end)
+        check(rig.status == pb::TemplateStatus::Ok && rig.reason.empty() && rig.lines.size() == l0,
+              "seedlate (j): after the give the status reason no longer reads the no-seed text: '" + rig.reason + "'");
+        // (h) a held template WITH a seed: no seed_of call; give_seed on it answers false and the seed stays
+        const std::uint64_t ch = rig.seed_calls;
+        const pb::ServePassOut ph = rig.pass(in_check());
+        const bool gave = rig.js.give_seed(br2_block(kSeedEdge));
+        const auto jh = rig_job(rig);
+        check(!ph.late_seed && rig.seed_calls == ch && !gave && jh && jh->second == kat_seed(),
+              "seedlate (h): a held template with a seed: no seed_of call; give_seed answers false; the seed stays");
+    }
+    // (b) seed_of answers another id: the job's seed is seed_of's, the branch-seed count + 1
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        rig.no_seed.clear();
+        rig.branch = br2_block(kSeedEdge);
+        const std::uint64_t k3 = rig.seed_counts.branch_seed;
+        const pb::ServePassOut pb_ = rig.pass(in_check());
+        const auto jb = rig_job(rig);
+        check(setup && pb_.late_seed && jb && jb->first == tid_none && jb->second == br2_block(kSeedEdge) &&
+                      rig.seed_counts.branch_seed == k3 + 1 && rig.reason == pb::kTemplateBranchSeedReason &&
+                      !rig.lines.empty() &&
+                      rig.lines.back() == std::string("template: built -- ") + pb::kTemplateBranchSeedReason,
+              "seedlate (b): seed_of answers another id: the job's seed is seed_of's; the branch-seed count + 1; its "
+              "reason and line");
+    }
+    // (c) seed_of keeps answering none over three checks
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        const std::uint64_t n0 = rig.notifies;
+        bool each = setup;
+        for (int k = 0; k < 3; ++k) {
+            const std::uint64_t c0 = rig.seed_calls;
+            const pb::ServePassOut pc = rig.pass(in_check());
+            each = each && !pc.late_seed && !rig_job(rig) && rig.seed_calls == c0 + 1 &&
+                   rig.js.template_id() == tid_none;
+        }
+        check(each && rig.notifies == n0 && !rig.js.has_template_seed(),
+              "seedlate (c): seed_of answers none over three checks: no job each time, one seed_of call per pass, "
+              "notifies unchanged, no id taken");
+    }
+    // (d) an attempt sets a new template before the answer: the step acts on the held one only
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        const std::uint64_t c0 = rig.seed_calls;
+        const pb::ServePassOut pd = rig.pass(in_attempt(true));
+        const bool fresh = pd.subject == pb::TickSubject::Fresh && pd.action == pb::TickAction::SetTemplate &&
+                           !pd.late_seed && rig.seed_calls == c0 + 1 && pd.tid != tid_none;
+        rig.no_seed.clear();
+        const pb::ServePassOut pk = rig.pass(in_check());
+        const auto jd = rig_job(rig);
+        check(setup && fresh && pk.late_seed && jd && jd->first == pd.tid && jd->second == kat_seed() &&
+                      !rig.js.issued(tid_none, kRigMine).has_value(),
+              "seedlate (d): an attempt that sets a new template runs no step (the template's own seed read only); "
+              "the next check gives the seed to the template then held");
+    }
+    // (f) a check whose tick ends Reissue in the pass that gives the seed
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        const GotReceipt r = receipt_to(s.h, s.b, s.a, 3, 700, 900);
+        s.h.q.clear();
+        rig.no_seed.clear();
+        std::vector<std::optional<std::pair<std::uint32_t, pb::Hash32>>> at_notify;
+        rig.on_notify = [&] { at_notify.push_back(rig_job(rig)); };
+        const std::uint64_t n0 = rig.notifies;
+        const pb::ServePassOut pf = rig.pass(in_check());
+        rig.on_notify = nullptr;
+        const auto jf = rig_job(rig);
+        check(setup && r.action == pb::NodeAction::Pending && pf.action == pb::TickAction::Reissue && pf.late_seed &&
+                      pf.tid != 0 && pf.tid != tid_none && rig.notifies == n0 + 1 && at_notify.size() == 1 &&
+                      at_notify[0] && at_notify[0]->first == pf.tid && at_notify[0]->second == kat_seed() && jf &&
+                      jf->first == pf.tid && jf->second == kat_seed(),
+              std::string("seedlate (f): a check whose tick ends ") + action_name(pf.action) +
+                      " in the pass that gives the seed: the re-issued id's job carries it; notifies + " +
+                      std::to_string(rig.notifies - n0) + " (1); at the notify get_job answers with the seed");
+    }
+    // (g) a check whose tick ends Void in the pass that gives the seed (b's carrier admitted after the drain)
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        Harness& h = s.h;
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        h.pump();
+        h.cut = {{s.b, s.a}};
+        h.mine(s.b, 2, 4200);
+        h.cut.clear();
+        h.q.clear();
+        const std::vector<std::uint8_t> fc =
+                *pb::encode_fc_carrier(0, *h[s.b].bodies().get(h[s.b].tree().best().id), pb::kRuledLaneParams.r_max);
+        rig.no_seed.clear();
+        rig.on_drain = [&] { (void)rig.n().on_carrier(s.b, fc); };
+        const std::uint64_t n0 = rig.notifies;
+        const pb::ServePassOut pg = rig.pass(in_check());
+        rig.on_drain = nullptr;
+        const auto jg = rig_job(rig);
+        check(setup && pg.action == pb::TickAction::Void && pg.late_seed && jg && jg->first == tid_none &&
+                      jg->second == kat_seed() && rig.notifies == n0 + 1,
+              std::string("seedlate (g): a check whose tick ends ") + action_name(pg.action) +
+                      " in the pass that gives the seed: get_job answers with the given seed; notifies + " +
+                      std::to_string(rig.notifies - n0) + " (1)");
+    }
+    // (i) an attempt that ends NoTemplate with the no-seed template held and seed_of answering: the seed is given
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        rig.no_seed.clear();
+        rig.script = pb::TemplateStatus::NoTemplate;
+        const pb::ServePassOut pi = rig.pass(in_attempt(true));
+        const auto ji = rig_job(rig);
+        check(setup && pi.due == pb::ServeDue::Attempt && pi.tmpl == pb::PassTemplate::NoTemplate &&
+                      pi.subject == pb::TickSubject::Kept && pi.late_seed && ji && ji->first == tid_none &&
+                      ji->second == kat_seed(),
+              "seedlate (i): an attempt that ends NoTemplate with the no-seed template held: the seed is given");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The own share checked under the seed its job was issued with.
+//   seedjobbranch  V caught up to L's chain on branch 2, V's own Monero tip below its best tip's parent: V's template
+//                  names a parent on branch 2; the writer's seed is branch 2's id at the seed height, not the main
+//                  chain's (the branch-seed count + 1); a source of that parent at another height is the else-branch; a
+//                  share of V on the writer's seed is placed at V and at L (no strike, no ban, the link kept), the
+//                  own-seed count 0
+//   ownseed        through an own-share runner: (a) the job's seed is the admission's: placed, its own hash used;
+//                  (b) another seed: hashed, refused, the count + 1, the first line once; (f) a check that ends before
+//                  the own id, then a share as (a): the second line once; (c) a receipt with another seed: refused,
+//                  nothing pended or sent; (d) a share of V on V's by-height seed: refused at V; (e) a job from
+//                  the source branch with a seed that is not the node's: refused; (a') a job from the job source as
+//                  issued: placed with no verify call
+
+// seedjobbranch's and ownseed (d)'s net: L on branch 2 (its main chain) and V on the main chain; L's chain mined on
+// branch 2, each job's seed recorded; V caught up to it. V's own Monero tip is the seed edge, below its best
+// tip's Monero parent, so V's template takes that parent (on branch 2).
+struct BranchJobNet {
+    KatNet net;
+    Harness h;
+    FakeWire w;
+    KatRxNode L, V;
+    KatMinedSeeds mined;
+    KatRelay l, v;
+    std::uint32_t n = 0;
+    bool ready = false;
+    BranchJobNet() : h(net) {
+        add_branch2(net);
+        L.rows.rows = &net.rows;
+        L.rows.br2_main = true;
+        L.rows.tip = kBr2Top;
+        V.rows.rows = &net.rows;
+        L.mined = &mined;
+        V.mined = &mined;
+        V.mon_tip = kSeedEdge;
+        l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+        v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+        rx_wire(V, *v.relay);
+        n = mine_br2(h, l.node, 7000, &mined);
+        w.connect(0, 1);
+        (void)rx_catch_up(h, w, l, v, V, false);
+        for (int k = 0; k < 3 && !h[v.node].caught_up(); ++k) {  // the catch-up's end, at a tick after it
+            h.now += 1;
+            for (pb::PathbRelayNode* r : {l.relay.get(), v.relay.get()}) {
+                r->tick();
+                r->pump();
+            }
+            w.run();
+        }
+        ready = n > 0 && h[v.node].tree().best().id == h[l.node].tree().best().id && h[v.node].caught_up();
+    }
+};
+
+void seedjobbranch() {
+    BranchJobNet s;
+    Harness& h = s.h;
+    pb::PathbNode& nv = h[s.v.node];
+    if (!s.ready) {
+        check(false, "seedjobbranch: setup (L's chain mined on branch 2, V caught up to it)");
+        return;
+    }
+    const pb::PathbTemplate t = listed(nv, nv.make_template(h.now));
+    const std::optional<pb::BranchBlock> pr = s.net.rows.block(t.p_r);
+    const bool on_br2 = t.status == pb::TemplateStatus::Ok && pr && t.p_r == br2_block(pr->height);
+    // the writer's decision with V's seed_of and V's by-height read
+    const auto main_seed_at = [&s](std::uint64_t hh) { return s.V.rows.seed_id_for(hh); };
+    const pb::TemplateNetwork e = pb::template_network(t, nullptr, s.V.io.seed_of, main_seed_at);
+    pb::TemplateSeedCounts counts;
+    counts.on_set(e);
+    check(on_br2 && e.net.seed && *e.net.seed == br2_block(kSeedEdge) && *e.net.seed != mon_block(kSeedEdge) &&
+                  !e.no_seed && e.branch_seed && counts.branch_seed == 1,
+          "seedjobbranch: V's template names a parent on branch 2; the writer's seed is branch 2's id at the seed "
+          "height, not the main chain's; the branch-seed count + 1");
+    // the height half of the source test: a source of the template's parent at another height (V's own Monero tip)
+    ::c2pool::xmr::node::MinerData other;
+    other.prev_id = t.p_r;
+    other.height = kSeedEdge;
+    other.seed_hash = mon_block(kSeedEdge);
+    other.difficulty.lo = kMonDiff;
+    const pb::TemplateNetwork eh = pb::template_network(t, &other, s.V.io.seed_of, main_seed_at);
+    check(on_br2 && t.h != other.height && eh.net.seed && *eh.net.seed == br2_block(kSeedEdge) && !eh.net.known &&
+                  eh.branch_seed,
+          "seedjobbranch (seedjobmain's height half): a source of the template's parent at another height is not the "
+          "template's: the else-branch's seed, known = false");
+    // a share of V on a job with the writer's seed (the value the job source writes at issue)
+    std::vector<std::string> lines;
+    pb::OwnShareRunner runner([&nv](const pb::OwnShare& o) { return nv.on_own_share(o.job, o.nonce, o.pow_hash); },
+                              [](const pb::OwnShare&) { return true; },
+                              [&lines](const std::string& l) { lines.push_back(l); });
+    std::optional<pb::PathbJob> j = h.job(s.v.node, 3, 9000);
+    pb::OwnShare o;
+    if (j) {
+        j->seed = e.net.seed;
+        s.mined.add(*j, 9000);
+        o.job = *j;
+    }
+    o.nonce = 9000;
+    const std::optional<pb::NodeEventResult> r = j ? runner.submit(o) : std::nullopt;
+    s.w.run();
+    const pb::Hash32 id = j ? share_id(*j, 9000) : pb::Hash32{};
+    pb::PathbRelayNode& rl = *s.l.relay;
+    const std::uint64_t pv = s.w.id(s.l.node, s.v.node);  // V at L
+    check(r && r->action == pb::NodeAction::Placed && nv.tree().best().id == id && h[s.l.node].tree().best().id == id &&
+                  rl.strikes_of(pv) == 0 && rl.stats().bans.load() == 0 && s.v.relay->stats().bans.load() == 0 &&
+                  rl.hello_ok(pv) && runner.stats().seed_differs == 0 && lines.empty(),
+          "seedjobbranch: a share of V on the writer's seed: placed at V and at L, 0 strikes, 0 bans, the link kept; "
+          "the own-seed count stays 0");
+}
+
+void ownseed() {
+    const std::string first_line =
+            "own share: the job's RandomX seed is not its Monero parent's seed; the share's own hash is not used";
+    const std::string second_line = "own share: job seeds match their Monero parents' seeds again";
+    const auto own = [](const pb::PathbJob& j, std::uint32_t nonce) {
+        pb::OwnShare o;
+        o.job = j;
+        o.nonce = nonce;
+        return o;
+    };
+    const pb::Hash32 other = br2_block(kSeedEdge);  // another seed: branch 2's, not the harness's
+    // (a), (b), (f), (c): node a, whose seed_of can be made to answer no seed, and its peer b; three carriers mined
+    {
+        const KatNet net;
+        Harness h(net);
+        bool deny = false;
+        pb::PathbNodeIo io = h.io(0);
+        const auto inner = io.seed_of;
+        io.seed_of = [&deny, inner](const pb::Hash32& p_r) -> std::optional<pb::Hash32> {
+            if (deny) return std::nullopt;
+            return inner(p_r);
+        };
+        h.keep_seed_of(0, io.seed_of);
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(table0(net), true), std::move(io), nullptr));
+        const std::size_t a = 0;
+        (void)h.add(table0(net), true);
+        for (int i = 0; i < 3; ++i) {
+            h.tick_monero();
+            h.mine(a, 1, 50 + i);
+        }
+        std::vector<std::string> lines;
+        pb::OwnShareRunner runner(
+                [&h, a](const pb::OwnShare& o) { return h[a].on_own_share(o.job, o.nonce, o.pow_hash); },
+                [](const pb::OwnShare&) { return true; }, [&lines](const std::string& l) { lines.push_back(l); });
+        // (a)
+        const std::uint64_t c_a = h[a].verify_calls();
+        const std::optional<pb::PathbJob> ja = h.job(a, 1, 702);
+        const std::optional<pb::NodeEventResult> ra = ja ? runner.submit(own(*ja, 702)) : std::nullopt;
+        check(ja && ja->seed && *ja->seed == kat_seed() && ra && ra->action == pb::NodeAction::Placed &&
+                      h[a].verify_calls() == c_a && runner.stats().seed_differs == 0 && lines.empty(),
+              "ownseed (a): the job's seed is the admission's: placed, its own hash used (no verify call)");
+        h.pump();
+        // (b)
+        std::optional<pb::PathbJob> jb = h.job(a, 1, 703);
+        if (jb) {
+            jb->seed = other;
+            h.bad_pow.insert(share_id(*jb, 703));
+        }
+        const pb::Hash32 tip_b = h[a].tree().best().id;
+        const std::size_t q_b = h.q.size();
+        const std::uint64_t c_b = h[a].verify_calls();
+        const std::optional<pb::NodeEventResult> rb = jb ? runner.submit(own(*jb, 703)) : std::nullopt;
+        check(rb && rb->action == pb::NodeAction::Verdict && rb->admit.verdict == pb::AdmitVerdict::Ban &&
+                      h[a].verify_calls() == c_b + 1 && h[a].tree().best().id == tip_b && h.q.size() == q_b &&
+                      runner.stats().seed_differs == 1 && lines.size() == 1 && lines.front() == first_line &&
+                      !pb::PathbNodeTestAccess::own_pow_set(h[a]),
+              "ownseed (b): another seed: the own id hashed (one verify call), refused with a BAN; the best tip "
+              "unchanged, 0 frames sent; the own-seed count + 1, the first line once; no own hash kept");
+        // (f)
+        deny = true;
+        const std::optional<pb::PathbJob> jf = h.job(a, 1, 31);
+        const std::optional<pb::NodeEventResult> rf = jf ? runner.submit(own(*jf, 31)) : std::nullopt;
+        const bool ended = rf && rf->action == pb::NodeAction::Parked && rf->admit.missing &&
+                           *rf->admit.missing == pb::Missing::Seed && runner.stats().seed_differs == 1 &&
+                           lines.size() == 1;
+        deny = false;
+        const std::optional<pb::PathbJob> jf2 = h.job(a, 1, 41);
+        const std::optional<pb::NodeEventResult> rf2 = jf2 ? runner.submit(own(*jf2, 41)) : std::nullopt;
+        check(ended && rf2 && rf2->action == pb::NodeAction::Placed && runner.stats().seed_differs == 1 &&
+                      lines.size() == 2 && lines.back() == second_line,
+              "ownseed (f): a check that ends before the own id (no seed): the count unchanged, no second line; then a "
+              "share on its job's seed: the second line once");
+        h.pump();
+        // (c)
+        std::optional<pb::PathbJob> jc = h.job(a, 2, 500);
+        h.mine(a, 1, 30);
+        if (jc) {
+            jc->seed = other;
+            h.bad_pow.insert(share_id(*jc, 500));
+        }
+        const std::size_t pend_c = h[a].pending().size(), q_c = h.q.size();
+        const std::optional<pb::NodeEventResult> rc = jc ? runner.submit(own(*jc, 500)) : std::nullopt;
+        check(rc && rc->action == pb::NodeAction::Verdict && h[a].pending().size() == pend_c && h.q.size() == q_c,
+              "ownseed (c): a receipt of the own share with another seed: refused, nothing pended, nothing sent");
+    }
+    // (d) a share of V on V's by-height seed (the main chain's id at the seed height) while its parent is on branch 2
+    {
+        BranchJobNet s;
+        pb::PathbNode& nv = s.h[s.v.node];
+        std::optional<pb::PathbJob> j = s.ready ? s.h.job(s.v.node, 3, 9000) : std::nullopt;
+        pb::OwnShare o;
+        if (j) {
+            j->seed = s.V.rows.seed_id_for(j->h);
+            s.mined.add(*j, 9000);
+            o.job = *j;
+        }
+        o.nonce = 9000;
+        pb::OwnShareRunner runner([&nv](const pb::OwnShare& x) { return nv.on_own_share(x.job, x.nonce, x.pow_hash); },
+                                  [](const pb::OwnShare&) { return true; });
+        const pb::Hash32 tip_v = nv.tree().best().id;
+        const std::optional<pb::NodeEventResult> r = j ? runner.submit(o) : std::nullopt;
+        s.w.run();
+        check(j && j->seed && *j->seed == mon_block(kSeedEdge) && r && r->action == pb::NodeAction::Verdict &&
+                      nv.tree().best().id == tip_v && s.l.relay->stats().bans.load() == 0,
+              "ownseed (d): a share of V on V's by-height seed, its parent on branch 2: refused at V; L's bans stay 0");
+    }
+    // (e) the serve-pass rig: a job issued from the source branch, with the source's seed, while the node's
+    // seed_of for the template's parent is the harness's
+    {
+        const KatNet net;
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        rig.source_seed = other;
+        const pb::ServePassOut p = rig.pass(in_attempt(false));
+        const std::uint32_t tid = rig.mine_job();
+        const std::optional<pb::IssuedJob> ij = rig.js.issued(tid, kRigMine);
+        const std::optional<pb::Hash32> own_value = ij ? s.h.seed_ofs[s.a](ij->job.body.blob.prev_id) : std::nullopt;
+        if (ij) s.h.bad_pow.insert(share_id(ij->job, 4001));
+        const std::size_t q_e = s.h.q.size();
+        rig.on_hit(RigHit{tid, 4001});
+        check(p.action == pb::TickAction::SetTemplate && tid == p.tid && rig.tnet.net.known && ij && ij->job.seed &&
+                      *ij->job.seed == other && own_value && *own_value == kat_seed() && rig.results.size() == 1 &&
+                      rig.results.back().action == pb::NodeAction::Verdict && rig.runner.stats().seed_differs == 1 &&
+                      s.h.q.size() == q_e,
+              "ownseed (e): a job issued from the source branch with a seed that is not the node's (the template's "
+              "own value is): refused, the own-seed count + 1, 0 frames sent");
+    }
+    // (a') the serve-pass rig: a job taken from the job source and mined as issued
+    {
+        const KatNet net;
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        const pb::ServePassOut p = rig.pass(in_attempt(false));
+        const std::uint32_t tid = rig.mine_job();
+        const std::uint64_t c0 = s.h[s.a].verify_calls();
+        rig.on_hit(RigHit{tid, 4001});
+        check(p.action == pb::TickAction::SetTemplate && tid == p.tid && rig.results.size() == 1 &&
+                      rig.results.back().action == pb::NodeAction::Placed && s.h[s.a].verify_calls() == c0 &&
+                      rig.runner.stats().seed_differs == 0,
+              "ownseed (a'): a job from the job source mined as issued: placed with no verify call; the own-seed "
+              "count stays 0");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // E-194 (vii): the template gate during a join attempt. A held read counts as held by (vii) alone when no other clause
 // of the gate holds at that read: nothing in hand, the first round ended, no header-path delivery, no kept attempt or
 // adoption due.
 bool vii_alone(Harness& h, std::size_t n) {
     const pb::PathbNode& x = h[n];
-    return x.drain_done() && !x.first_round_open() && !x.delivering() && !x.kept_due() && !x.adopt_due();
+    return x.nothing_in_hand() && !x.first_round_open() && !x.delivering() && !x.kept_due() && !x.adopt_due();
 }
 struct ViiReads {
     int open = 0, held = 0, alone = 0;
@@ -16070,6 +23180,7 @@ KatRelay kat_relay_vii(Harness& h, FakeWire& w, const pb::EpochTable& T, bool la
     pb::PathbRelayOptions o;
     o.threads = false;
     o.keepalive_ms = 0;
+    if (w.compressed_clock) o.frame_start = o.frame_burst = kFvMeterOff;
     if (tweak) tweak(o);
     pb::RelayClock clock;
     clock.mono_ms = [&h] { return h.now * 1000; };
@@ -16082,6 +23193,7 @@ KatRelay kat_relay_vii(Harness& h, FakeWire& w, const pb::EpochTable& T, bool la
     if (pre_io) pre_io(io0);
     pb::PathbNodeIo io = k.relay->bind_io(std::move(io0));
     if (io_tweak) io_tweak(io);
+    h.keep_seed_of(k.node, io.seed_of);  // the seed_of the node is built with (its KATs' jobs take its answer)
     const pb::PathbNodeConfig cfg = h.config(T, launch);
     if (persist) {
         h.kvs.push_back(std::make_unique<MemoryKv>());
@@ -17111,6 +24223,7 @@ void hp_firstround() {
     const bool sent = rj.stats().tip_header_requests.load() == tips0 + 1 && rj.header_waiting(w.id(j.node, b.node)) == 0;
     const bool open2 = h[j.node].first_round_open();
     const pb::TemplateStatus s2 = h[j.node].make_template(h.now).status;
+    const bool gate2 = h[j.node].gate_held();
     w.edit = nullptr;
     rj.receive(w.id(j.node, a.node), held);
     w.run();
@@ -17124,7 +24237,8 @@ void hp_firstround() {
                 open1 ? 1 : 0, open2 ? 1 : 0, static_cast<int>(s2), open3 ? 1 : 0,
                 (unsigned long long)h[j.node].tree().best().pos, (unsigned long long)h[a.node].tree().best().pos);
     check(ok && !held.empty() && open1 && sent, "hp_firstround: the first round open with C in flight; T to B answered");
-    check(open2 && s2 == pb::TemplateStatus::CatchingUp, "hp_firstround: T's reply leaves the first round open (templates held)");
+    check(open2 && gate2 && s2 == pb::TemplateStatus::WaitingForChain,
+          "hp_firstround: T's reply leaves the first round open (the gate held, no template at the first position)");
     check(!open3 && h[j.node].tree().best().id == h[a.node].tree().best().id, "hp_firstround: C's reply ends it; J at A's tip");
 }
 
@@ -17358,6 +24472,1036 @@ void hp_qbound() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The frame meter and the two ask records (pathb_ask_meter.hpp):
+//   meterbucket  FrameMeter at relay_frame_meter_default(): the defaults, bursts, a new key, a live trace, kept keys
+//   askrecords   AskedRecord, RelayRecord and page_want
+//   metercharge  the relay's charge points (one unit per wire frame, unsolicited only); the removers of a peer's record
+//   nodeasks     the node's asks at the relay (the page's room, the parent asks, an asked id's end)
+//   relayasks    the relay's own asks (the missing-bodies fetch driven by test hooks)
+//   meterpace    the production meter against an honest stream at the real pace
+//   askcost      the asked record's cost at 113 peers x its capacity; the worst re-ask pass
+//   The node-ask record's capacity is 2 x the node's deferred cap (2 x P-47 = 2,304 here); the relay record 256.
+// ---------------------------------------------------------------------------
+constexpr std::uint64_t kNs = 1000000000ull;
+
+pb::Hash32 fv_id(std::uint64_t i) { return block_id(0x7e, 9000000 + i); }
+
+void meterbucket() {
+    const pb::FrameMeterPolicy d = pb::relay_frame_meter_default();
+    check(d.rate == 51.0 / 10.0 && d.burst == 4474 && d.start == 1085 && d.keys == 16384,
+          "meterbucket: the defaults: 5.1 frames /s, burst 4,474, start 1,085, 16,384 keys");
+    // A key not seen starts at 1,085; 665 s later 4,474; a kept key's reconnect does not raise its level
+    {
+        pb::FrameMeter m(d);
+        m.link_up(1, 0);
+        std::uint64_t ok = 0;
+        for (int i = 0; i < 1085; ++i) ok += m.take(1, 0) ? 1 : 0;
+        const bool over = m.take(1, 0);
+        m.link_up(2, 0);
+        const double at665 = *m.level(2, 665 * kNs);
+        m.link_up(3, 0);
+        for (int i = 0; i < 500; ++i) (void)m.take(3, 0);
+        m.link_down(3, 10 * kNs);
+        const double kept = *m.level(3, 10 * kNs);
+        m.link_up(3, 10 * kNs);
+        const double back = *m.level(3, 10 * kNs);
+        std::printf("  meterbucket: taken %llu of 1,086 at start; level at 665 s %.3f; kept %.3f, after the reconnect %.3f\n",
+                    (unsigned long long)ok, at665, kept, back);
+        check(ok == 1085 && !over && at665 == 4474 && back == kept && kept < 1085,
+              "meterbucket: a key not seen starts at 1,085 (a full re-offer passes, the next frame dropped); 665 s later "
+              "4,474; a kept key's reconnect does not raise its level");
+    }
+    // A full key takes a burst of 4,474 frames back to back; a second burst inside the refill time is
+    // dropped beyond the refill
+    {
+        pb::FrameMeter m(d);
+        m.link_up(4, 0);
+        const std::uint64_t t = 3000 * kNs;
+        std::uint64_t ok = 0;
+        for (int i = 0; i < 1085 + 1085 + 2304; ++i) ok += m.take(4, t) ? 1 : 0;
+        const bool over = m.take(4, t);
+        std::uint64_t again = 0;
+        for (int i = 0; i < 4474; ++i) again += m.take(4, t + 100 * kNs) ? 1 : 0;
+        const std::uint64_t want = static_cast<std::uint64_t>(d.rate * 100.0);
+        std::printf("  meterbucket: burst %llu of 4,474, then %d; a second burst 100 s later: %llu taken (refill %llu)\n",
+                    (unsigned long long)ok, over ? 1 : 0, (unsigned long long)again, (unsigned long long)want);
+        check(ok == 4474 && !over, "meterbucket: a burst of 4,474 frames back to back on a full key "
+                                   "passes");
+        check(again == want, "meterbucket: a second worst-case burst inside the refill time: only the refill passes, the "
+                             "rest dropped and counted");
+    }
+    // A new key: a HELLO re-offer, then a re-pend offer of 200 inside the refill time
+    {
+        pb::FrameMeter m(d);
+        m.link_up(5, 0);
+        std::uint64_t first = 0, second = 0;
+        for (int i = 0; i < 1085; ++i) first += m.take(5, 0) ? 1 : 0;
+        for (int i = 0; i < 200; ++i) second += m.take(5, 10 * kNs) ? 1 : 0;
+        const std::uint64_t want = static_cast<std::uint64_t>(d.rate * 10.0);
+        check(first == 1085 && second == want, "meterbucket: a re-offer then a re-pend offer inside the refill time: "
+                                               "the frames within the bucket pass, the rest counted");
+    }
+    // A fixed arrival trace from a stated level: on a full key the live stream (17 per 10 s = 1.7 /s) and two
+    // streams (34 per 10 s) pass for an hour; on a spent key frames above 5.1 /s are dropped until it rebuilds
+    {
+        pb::FrameMeter m(d);
+        m.link_up(6, 0);
+        m.link_up(7, 0);
+        std::uint64_t one = 0, two = 0;
+        const std::uint64_t t0 = 1000 * kNs;  // both full
+        for (std::uint64_t s = 0; s < 3600; s += 10) {
+            for (int i = 0; i < 17; ++i) one += m.take(6, t0 + s * kNs) ? 0 : 1;
+            for (int i = 0; i < 34; ++i) two += m.take(7, t0 + s * kNs) ? 0 : 1;
+        }
+        m.link_up(8, 0);
+        bool spent = false;  // the key spent by a refusal within burst + 1 takes
+        for (std::uint64_t i = 0; i <= static_cast<std::uint64_t>(d.burst) && !spent; ++i) spent = !m.take(8, 0);
+        std::uint64_t spent_ok = 0, spent_drop = 0;
+        for (std::uint64_t s = 1; s <= 20; ++s)
+            for (int i = 0; i < 6; ++i) (m.take(8, s * kNs) ? spent_ok : spent_drop) += 1;
+        std::printf("  meterbucket: drops on one stream %llu, two streams %llu; a spent key at 6 /s for 20 s: %llu taken, "
+                    "%llu dropped\n",
+                    (unsigned long long)one, (unsigned long long)two, (unsigned long long)spent_ok,
+                    (unsigned long long)spent_drop);
+        check(spent && one == 0 && two == 0 && spent_drop > 0 && spent_ok <= static_cast<std::uint64_t>(d.rate * 20.0) + 1,
+              "meterbucket: a fixed trace from a stated level: one and two live streams pass on a full key; on a spent "
+              "key frames above 5.1 /s are dropped and counted until the level rebuilds");
+    }
+    // The kept keys (cap 3 here): a live key never evicted; a key full again dropped, back at 1,085; one address
+    // that reconnects many times holds one entry
+    {
+        pb::FrameMeterPolicy p = d;
+        p.keys = 3;
+        pb::FrameMeter m(p);
+        m.link_up(100, 0);  // live, the oldest
+        for (std::uint64_t k = 101; k <= 104; ++k) {
+            m.link_up(k, 0);
+            (void)m.take(k, 0);
+        }
+        for (std::uint64_t k = 101; k <= 104; ++k) m.link_down(k, 1 * kNs);  // the fourth release evicts 101
+        const bool live_kept = m.level(100, 1 * kNs).has_value() && m.live(100);
+        const bool oldest_gone = !m.level(101, 1 * kNs).has_value() && m.level(104, 1 * kNs).has_value();
+        const std::size_t kept1 = m.kept();
+        pb::FrameMeter f(d);
+        f.link_up(200, 0);
+        for (int i = 0; i < 100; ++i) (void)f.take(200, 0);
+        f.link_down(200, 0);
+        f.sweep(877 * kNs);
+        const bool dropped = !f.level(200, 877 * kNs).has_value();
+        f.link_up(200, 877 * kNs);
+        const double back = *f.level(200, 877 * kNs);
+        pb::FrameMeter r(d);
+        for (int i = 0; i < 100; ++i) {
+            r.link_up(300, static_cast<std::uint64_t>(i) * kNs);
+            (void)r.take(300, static_cast<std::uint64_t>(i) * kNs);
+            r.link_down(300, static_cast<std::uint64_t>(i) * kNs);
+        }
+        std::printf("  meterbucket: live key kept %d, oldest kept key evicted %d, kept %zu; full again dropped %d, back "
+                    "at %.1f; 100 reconnects: kept %zu, keys %zu\n",
+                    live_kept ? 1 : 0, oldest_gone ? 1 : 0, kept1, dropped ? 1 : 0, back, r.kept(), r.keys());
+        check(live_kept && oldest_gone && kept1 == 3 && dropped && back == 1085 && r.kept() == 1 && r.keys() == 1,
+              "meterbucket: a live key is never evicted at the cap; a key full again is dropped and returns at 1,085; one "
+              "address that reconnects many times holds one entry");
+    }
+}
+
+void askrecords() {
+    // The asked record: a direct drive past the bound; an asked id's end
+    {
+        pb::AskedRecord a(256);
+        std::vector<pb::Hash32> ids;
+        for (std::uint64_t i = 0; i < 257; ++i) ids.push_back(fv_id(i));
+        (void)a.record(1, ids, 0, 0, 11);
+        check(a.size(1) == 257 && a.over() == 1 && a.room(1, 5, 11) == 0 && a.room(1, 11, 11) == 256,
+              "askrecords: an ask past the bound: no clear (257 recorded, counted once); the room counts live ids "
+              "only: 0 inside the node's time, 256 after it");
+        pb::AskedRecord b(256);
+        (void)b.record(1, {fv_id(1)}, 0, 0, 11);
+        (void)b.record(2, {fv_id(1)}, 5, 5, 11);  // asked again of another peer inside its time
+        const bool kept = b.holds(1, fv_id(1));
+        (void)b.record(2, {fv_id(1)}, 20, 20, 11);  // asked again after its end: dropped everywhere first
+        const bool gone = !b.holds(1, fv_id(1)) && b.room(1, 20, 11) == 256 && b.holds(2, fv_id(1));
+        pb::AskedRecord c(256);
+        (void)c.record(1, {fv_id(1)}, 0, 0, 11);
+        const std::vector<pb::Hash32> added = c.record(1, {fv_id(1), fv_id(2)}, 1, 1, 11);
+        c.unrecord(1, added);
+        const bool only_added = added.size() == 1 && c.holds(1, fv_id(1)) && !c.holds(1, fv_id(2));
+        check(kept && gone && only_added,
+              "askrecords: an id asked again of another peer inside its time keeps the first peer's entry; asked again "
+              "after its end, the first peer's entry is gone and its room is free; a refused send removes only the ids that "
+              "call added");
+    }
+    // An ask recorded for a forgotten peer (its link gone) and taken back at the refused send leaves no per-peer
+    // slot; a live peer's slot with other ids stays
+    {
+        pb::AskedRecord a(8);
+        (void)a.record(5, {fv_id(900)}, 0, 0, 11);
+        a.forget_peer(5);
+        const std::size_t s0 = a.slots();
+        const std::vector<pb::Hash32> added = a.record(5, {fv_id(901)}, 1, 1, 11);
+        a.unrecord(5, added);
+        const std::size_t s1 = a.slots();
+        (void)a.record(6, {fv_id(902)}, 1, 1, 11);
+        const std::vector<pb::Hash32> more = a.record(6, {fv_id(903)}, 1, 1, 11);
+        a.unrecord(6, more);
+        std::printf("  askrecords: slots after the forget %zu, after the refused ask %zu; a live peer's slot kept %zu\n",
+                    s0, s1, a.slots());
+        check(s0 == 0 && added.size() == 1 && s1 == 0 && a.ids() == 1 && a.slots() == 1 && a.holds(6, fv_id(902)),
+              "askrecords: an ask to a forgotten peer, taken back at its refused send, leaves no per-peer slot; a live "
+              "peer's slot with other ids stays");
+    }
+    // The relay record: an ask to a forgotten peer, taken back at its refused send, leaves no per-peer slot; a live
+    // peer's slot with another id stays
+    {
+        pb::RelayRecord r(4);
+        (void)r.record(5, fv_id(910), pb::RelayAsk::Fetch);
+        r.forget_peer(5);
+        const std::size_t s0 = r.slots();
+        const bool rec = r.record(5, fv_id(911), pb::RelayAsk::Fetch);
+        r.unrecord(5, fv_id(911));
+        const std::size_t s1 = r.slots();
+        (void)r.record(6, fv_id(912), pb::RelayAsk::Fetch);
+        (void)r.record(6, fv_id(913), pb::RelayAsk::BodySet);
+        r.unrecord(6, fv_id(913));
+        std::printf("  askrecords: relay record slots after the forget %zu, after the refused ask %zu; a live peer's slot "
+                    "kept %zu\n",
+                    s0, s1, r.slots());
+        check(s0 == 0 && rec && s1 == 0 && r.slots() == 1 && r.holds(6, fv_id(912)) && !r.holds(6, fv_id(913)),
+              "askrecords: the relay record: an ask to a forgotten peer, taken back at its refused send, leaves no "
+              "per-peer slot; a live peer's slot with another id stays");
+    }
+    // An id held by 113 peers; 112 leave by a reply (erase), a refused send (unrecord) and a link's down
+    // (forget_peer), in turn: its holders' list keeps fewer than 4 x its holders' slots at every step, 3 at most for the
+    // last one
+    {
+        pb::AskedRecord a(4);
+        const pb::Hash32 x = fv_id(777);
+        for (std::uint64_t p = 1; p <= 113; ++p) (void)a.record(p, {x}, 0, 0, 11);
+        const std::size_t cap0 = a.holders_capacity(x);
+        bool bound = a.holders(x) == 113 && cap0 >= 113;
+        std::size_t worst = 0;  // the most slots per holder seen
+        for (std::uint64_t p = 1; p <= 112; ++p) {
+            if (p % 3 == 0) (void)a.erase(p, x);
+            else if (p % 3 == 1) a.unrecord(p, {x});
+            else a.forget_peer(p);
+            const std::size_t h = a.holders(x), c = a.holders_capacity(x);
+            bound = bound && h == 113 - p && c < pb::AskedRecord::kHoldersRelease * h;
+            worst = std::max(worst, h == 0 ? 0 : (c + h - 1) / h);
+        }
+        std::printf("  askrecords: 113 holders, list capacity %zu; after 112 left: %zu holder, capacity %zu; at most %zu "
+                    "slots per holder on the way\n",
+                    cap0, a.holders(x), a.holders_capacity(x), worst);
+        check(bound && a.holders(x) == 1 && a.holders_capacity(x) < pb::AskedRecord::kHoldersRelease && a.holds(113, x),
+              "askrecords: an id's holders' list keeps fewer than 4 x its holders' slots at every exit (a reply, a "
+              "refused send, a link's down); the last holder keeps at most 3");
+    }
+    // The relay record: 256, master's clear at a NEW id, a repeated id neither counts nor clears, kinds kept
+    {
+        pb::RelayRecord r(256);
+        for (std::uint64_t i = 0; i < 256; ++i) (void)r.record(1, fv_id(i), pb::RelayAsk::Fetch);
+        const bool full = r.size(1) == 256 && r.clears() == 0;
+        const bool rep = !r.record(1, fv_id(5), pb::RelayAsk::Fetch) && r.size(1) == 256 && r.clears() == 0;
+        const bool fresh = r.record(1, fv_id(999), pb::RelayAsk::BodySet) && r.size(1) == 1 && r.clears() == 1;
+        const std::optional<pb::RelayAsk> k = r.take(1, fv_id(999));
+        pb::RelayRecord s(4);
+        for (std::uint64_t i = 0; i < 4; ++i) (void)s.record(2, fv_id(i), pb::RelayAsk::Fetch);
+        const bool small_rep = !s.record(2, fv_id(0), pb::RelayAsk::Fetch) && s.size(2) == 4 && s.clears() == 0;
+        check(full && rep && fresh && k == pb::RelayAsk::BodySet && !r.holds(1, fv_id(999)) && small_rep,
+              "askrecords: the relay record holds 256 ids with no clear; a repeated id at a full record neither counts "
+              "nor clears (at 256 and at 4); a NEW id at a full record clears it and is recorded; the kind is kept");
+    }
+    // A page's body asks
+    {
+        std::vector<pb::Hash32> ids;
+        for (std::uint64_t i = 0; i < 10; ++i) ids.push_back(fv_id(i));
+        const auto none = [](const pb::Hash32&) { return false; };
+        const pb::PageWant full_store = pb::page_want(ids, 0, 5, none);
+        const pb::PageWant split = pb::page_want(ids, 100, 3, none);
+        const pb::PageWant zero = pb::page_want(ids, 100, 0, none);
+        const pb::PageWant skip = pb::page_want(ids, 2, 100, [&](const pb::Hash32& id) { return id == fv_id(0); });
+        check(full_store.want.size() == 1 && !full_store.record_full,
+              "askrecords: a page at a full store still asks one id (master's 'at least the first of them') when the "
+              "asked record has room");
+        check(split.want.size() == 3 && split.record_full && zero.want.empty() && zero.record_full && skip.want.size() == 2
+                      && skip.want[0] == fv_id(1),
+              "askrecords: a page asks at most the asked record's room (a hard limit; none at room 0) and at most the "
+              "store's room; held or waiting ids skipped");
+    }
+}
+
+// The relay rig: L launched (it mines), V not (it catches up), M launched; V's options by `vt`.
+struct FvRig {
+    KatNet net;
+    Harness h;
+    FakeWire w;
+    KatRelay l, v, m;
+    bool with_m = false;
+    explicit FvRig(const std::function<void(pb::PathbRelayOptions&)>& vt = nullptr, bool three = false)
+        : h(net), with_m(three) {
+        h.headers_frame = 700000;
+        l = kat_relay(h, w, table0(net), true);
+        v = kat_relay(h, w, table0(net), false, false, vt);
+        if (three) m = kat_relay(h, w, table0(net), true);
+    }
+    pb::PathbRelayNode& rv() { return *v.relay; }
+    std::uint64_t at_v(const KatRelay& x) const { return w.id(v.node, x.node); }
+    std::uint32_t mine(std::uint32_t k, std::uint32_t nonce0) {
+        std::uint32_t n = 0;
+        for (; n < k; ++n) {
+            const std::optional<pb::PathbJob> j = h.job(l.node, n % 5, nonce0 + n);
+            if (!j || h[l.node].on_own_share(*j, nonce0 + n, pb::Hash32{}).action != pb::NodeAction::Placed) break;
+        }
+        return n;
+    }
+    void step_s(int secs) {
+        for (int s = 0; s < secs; ++s) {
+            h.now += 1;
+            std::vector<pb::PathbRelayNode*> rs{l.relay.get(), v.relay.get()};
+            if (with_m) rs.push_back(m.relay.get());
+            for (pb::PathbRelayNode* r : rs) {
+                r->tick();
+                r->pump();
+            }
+            w.run();
+        }
+    }
+    bool same() { return h[v.node].tree().best().id == h[l.node].tree().best().id; }
+    bool catch_up(int max_s) {
+        for (int s = 0; s < max_s && !same(); ++s) step_s(1);
+        return same();
+    }
+    void push(std::size_t from, const std::vector<std::uint8_t>& f) {
+        w.q.push_back(FakeWire::Msg{from, v.node, f});
+        w.run();
+    }
+    // The node's own asks of `ids` to `peer`, in frames of 16.
+    void node_asks(std::uint64_t peer, const std::vector<pb::Hash32>& ids) {
+        for (std::size_t i = 0; i < ids.size(); i += 16)
+            rv().test_node_ask(peer, std::vector<pb::Hash32>(ids.begin() + static_cast<std::ptrdiff_t>(i),
+                                                              ids.begin() + static_cast<std::ptrdiff_t>(std::min(i + 16, ids.size()))));
+    }
+};
+
+// V's FC_GETCARRIER frames and ids by the node they go to.
+struct AskTap {
+    std::map<std::size_t, std::uint64_t> frames, ids;
+    std::function<bool(FakeWire::Msg&)> drop;  // a frame cleared in flight
+    void arm(FvRig& g) {
+        g.w.edit = [this, &g](FakeWire::Msg& m) {
+            if (m.from == g.v.node && !m.f.empty() && m.f[0] == pb::kOpFcGetCarrier) {
+                ++frames[m.to];
+                pb::GetCarrier q;
+                if (pb::decode_fc_getcarrier(m.f, g.h[g.v.node].config().identity.chain_id, pb::kRuledLaneParams, q).ok())
+                    ids[m.to] += q.ids.size();
+            }
+            if (drop && drop(m)) m.f.clear();
+        };
+    }
+};
+
+std::vector<pb::Hash32> fv_ids(std::uint64_t from, std::uint64_t n) {
+    std::vector<pb::Hash32> o;
+    for (std::uint64_t i = 0; i < n; ++i) o.push_back(fv_id(from + i));
+    return o;
+}
+
+void metercharge() {
+    const auto small = [](pb::PathbRelayOptions& o) {
+        o.frame_burst = 3;
+        o.frame_start = 3;
+        o.frame_rate_x = 1;  // 1.7 /s; the harness clock is held while a leg charges
+    };
+    // Unsolicited FC_CARRIER and FB_RECEIPTS frames charged one unit each, a 17-body frame one unit;
+    // over the bucket dropped and counted; another key unaffected; a reply to the node's own ask exempt
+    {
+        FvRig g(small, true);
+        AskTap tap;
+        bool hold_asks = false;  // V's FC_GETCARRIER to L cleared in flight (L does not answer)
+        tap.drop = [&](FakeWire::Msg& m) { return hold_asks && m.from == g.v.node && m.to == g.l.node && m.f[0] == pb::kOpFcGetCarrier; };
+        tap.arm(g);
+        const std::uint32_t n = g.mine(20, 6000);
+        g.w.connect(g.l.node, g.v.node);
+        g.w.connect(g.m.node, g.v.node);
+        const bool caught = g.catch_up(300);
+        g.step_s(5);  // L's key full again (3 at 1.7 /s)
+        const std::uint64_t pl = g.at_v(g.l), pm = g.at_v(g.m);
+        const pb::Hash32 held = g.h[g.l.node].tree().best().id;
+        const std::vector<std::uint8_t> fc = frame_at(g.h, g.l.node, held);
+        const pb::FrameMeter::Stats s0 = g.rv().frame_stats();
+        for (int i = 0; i < 5; ++i) g.push(g.l.node, fc);
+        const pb::FrameMeter::Stats s1 = g.rv().frame_stats();
+        const bool carrier_kind = s1.taken - s0.taken == 3 && s1.dropped - s0.dropped == 2;
+        g.push(g.m.node, fc);  // M's key: its own bucket
+        const pb::FrameMeter::Stats s2 = g.rv().frame_stats();
+        const bool other = s2.taken - s1.taken == 1 && s2.dropped == s1.dropped;
+        // a reply to the node's own ask: not charged, even at an empty level
+        hold_asks = true;
+        g.rv().test_node_ask(pl, {held});
+        g.w.run();
+        hold_asks = false;
+        g.push(g.l.node, fc);
+        const pb::FrameMeter::Stats s3 = g.rv().frame_stats();
+        const bool exempt = s3.taken == s2.taken && s3.dropped == s2.dropped;
+        // FB_RECEIPTS: 17 bodies in one frame are one unit
+        g.step_s(2);  // full again
+        std::vector<pb::ReceiptBodyV3> bodies;
+        for (const pb::CarrierNode* x = &g.h[g.l.node].tree().best(); x != nullptr && x->pos > 0 && bodies.size() < 17;
+             x = g.h[g.l.node].tree().find(x->parent))
+            bodies.push_back(g.h[g.l.node].bodies().get(x->id)->own);
+        const std::vector<std::uint8_t> fr =
+                pb::encode_fb_receipts(g.h[g.l.node].config().identity.chain_id, bodies, pb::kRuledLaneParams)
+                        .value_or(std::vector<std::uint8_t>{});
+        const pb::FrameMeter::Stats s4 = g.rv().frame_stats();
+        g.push(g.l.node, fr);
+        const pb::FrameMeter::Stats s5 = g.rv().frame_stats();
+        const bool one_unit = s5.taken - s4.taken == 1 && s5.dropped == s4.dropped;
+        for (int i = 0; i < 3; ++i) g.push(g.l.node, fr);
+        const pb::FrameMeter::Stats s6 = g.rv().frame_stats();
+        const bool receipts_kind = s6.taken - s5.taken == 2 && s6.dropped - s5.dropped == 1;
+        std::printf("  metercharge: L mined %u, caught %d, pm %llu; carriers taken +%llu dropped +%llu; M +%llu; reply %d; "
+                    "17-body frame +%llu; receipts taken +%llu dropped +%llu (%zu bodies)\n",
+                    n, caught ? 1 : 0, (unsigned long long)pm, (unsigned long long)(s1.taken - s0.taken),
+                    (unsigned long long)(s1.dropped - s0.dropped), (unsigned long long)(s2.taken - s1.taken),
+                    exempt ? 1 : 0, (unsigned long long)(s5.taken - s4.taken), (unsigned long long)(s6.taken - s5.taken),
+                    (unsigned long long)(s6.dropped - s5.dropped), bodies.size());
+        check(n == 20 && caught && carrier_kind && other && bodies.size() == 17 && one_unit && receipts_kind,
+              "metercharge: unsolicited FC_CARRIER and FB_RECEIPTS frames are charged one unit per wire frame (a 17-body "
+              "frame one unit); over the bucket dropped and counted; another key unaffected");
+        check(exempt, "metercharge: a reply to the node's own ask is not charged");
+    }
+    // A link's down event that runs between its up's record and the up's link test: one link_down, not two; the
+    // other link of the same address key stays counted live
+    {
+        FvRig g(nullptr, true);
+        const std::uint64_t key = ::c2pool::v37n::net::kAddrKeyMin + 9;
+        g.v.links->keys[g.l.node] = key;
+        g.v.links->keys[g.m.node] = key;
+        g.w.connect(g.m.node, g.v.node);
+        g.w.run();
+        const std::uint64_t pl = g.w.id(g.v.node, g.l.node), pm = g.w.id(g.v.node, g.m.node);
+        const std::uint32_t before = g.rv().frame_live(key);
+        bool fired = false;
+        g.rv().set_test_up_mid([&](std::uint64_t p) {
+            if (p != pl || fired) return;
+            fired = true;
+            g.v.links->disconnect(p);  // the down event runs at once (the link's reader thread, in production)
+        });
+        g.w.connect(g.l.node, g.v.node);
+        g.w.run();
+        g.rv().set_test_up_mid(nullptr);
+        const std::uint32_t after = g.rv().frame_live(key);
+        std::printf("  metercharge: live links on the key %u before; the down ran inside the up %d; after %u (M's link "
+                    "up %d)\n",
+                    before, fired ? 1 : 0, after, g.v.links->has_peer(pm) ? 1 : 0);
+        check(before == 1 && fired && after == 1 && g.v.links->has_peer(pm),
+              "metercharge: a down event between a link's up record and its link test counts one link down; the other "
+              "link of that address key stays counted live");
+    }
+    // A link with no HELLO whose drop is in flight (the transport removed it, its down event not fired yet):
+    // whichever remover takes the peer's record, the hello-timeout tick or the down event, counts the address key down
+    // and releases its budget state, once; the other then finds no record. Both orders.
+    for (const bool timeout_first : {true, false}) {
+        FvRig g;
+        const std::uint64_t key = ::c2pool::v37n::net::kAddrKeyMin + 11;
+        g.v.links->keys[g.l.node] = key;
+        g.w.connect(g.l.node, g.v.node);  // V's up event: the record, the key's link counted; no wire step: no HELLO
+        const std::uint64_t pl = g.at_v(g.l);
+        (void)g.rv().test_src_tokens(key);  // the key's budget state: a full bucket, no score
+        const std::uint32_t live0 = g.rv().frame_live(key);
+        const bool known0 = g.rv().test_src_known(key);
+        const std::uint64_t to0 = g.rv().stats().hello_timeout.load();
+        g.v.links->live.erase(pl);  // the transport removed the link; its down event has not fired
+        const auto down = [&] {
+            g.v.links->event(pl, false);
+            g.rv().pump();
+        };
+        const auto timeout = [&] {
+            g.h.now += 11;  // past hello_timeout_ms (10 s)
+            g.rv().tick();
+        };
+        if (timeout_first) timeout(); else down();
+        const std::uint32_t live1 = g.rv().frame_live(key);
+        const bool known1 = g.rv().test_src_known(key);
+        if (timeout_first) down(); else timeout();
+        const std::uint32_t live2 = g.rv().frame_live(key);
+        const bool known2 = g.rv().test_src_known(key);
+        const std::uint64_t timeouts = g.rv().stats().hello_timeout.load() - to0;
+        const std::string tag = timeout_first ? "metercharge (a hello timeout before the down event)"
+                                              : "metercharge (the down event before a hello timeout)";
+        std::printf("  %s: the key's live links %u, %u, %u; its budget state known %d, %d, %d; timeouts %llu\n",
+                    tag.c_str(), live0, live1, live2, known0 ? 1 : 0, known1 ? 1 : 0, known2 ? 1 : 0,
+                    (unsigned long long)timeouts);
+        check(live0 == 1 && live1 == 0 && live2 == 0,
+              tag + ": the record's remover counts the address key down once (1, then 0, then 0)");
+        check(known0 && !known1 && !known2, tag + ": the record's remover releases the address key's budget state once");
+        check(timeouts == (timeout_first ? 1u : 0u), tag + ": a hello timeout counted only for a record held at the tick");
+    }
+    // Two links on one address key, M's past HELLO: a hello timeout of L, whose drop is in flight, counts the key down
+    // once (2, then 1) and keeps the key's budget state while M's link holds the key; the down event after it changes
+    // nothing
+    {
+        FvRig g(nullptr, true);
+        const std::uint64_t key = ::c2pool::v37n::net::kAddrKeyMin + 12;
+        g.v.links->keys[g.l.node] = key;
+        g.v.links->keys[g.m.node] = key;
+        g.w.connect(g.m.node, g.v.node);
+        g.w.run();                         // M's HELLO
+        g.w.connect(g.l.node, g.v.node);  // L's record and link counted; no wire step: no HELLO from L
+        const std::uint64_t pl = g.at_v(g.l), pm = g.at_v(g.m);
+        (void)g.rv().test_src_tokens(key);
+        const std::uint32_t live0 = g.rv().frame_live(key);
+        const std::uint64_t to0 = g.rv().stats().hello_timeout.load();
+        g.v.links->live.erase(pl);  // the transport removed L's link; its down event has not fired
+        g.h.now += 11;
+        g.rv().tick();
+        const std::uint32_t live1 = g.rv().frame_live(key);
+        const bool known1 = g.rv().test_src_known(key);
+        g.v.links->event(pl, false);
+        g.rv().pump();
+        const std::uint32_t live2 = g.rv().frame_live(key);
+        const bool known2 = g.rv().test_src_known(key);
+        const std::uint64_t timeouts = g.rv().stats().hello_timeout.load() - to0;
+        std::printf("  metercharge (two links on the key, a hello timeout of one): live links %u, %u, %u; budget state "
+                    "known %d, %d; timeouts %llu; M up %d\n",
+                    live0, live1, live2, known1 ? 1 : 0, known2 ? 1 : 0, (unsigned long long)timeouts,
+                    g.v.links->has_peer(pm) ? 1 : 0);
+        check(live0 == 2 && live1 == 1 && live2 == 1 && known1 && known2 && timeouts == 1 && g.v.links->has_peer(pm),
+              "metercharge (two links on the key, a hello timeout of one): one count down; the key's budget state kept "
+              "while the other link holds the key; the down event after it counts nothing");
+    }
+    // An address key's bucket survives a reconnect; a link with no address key is its own key
+    for (const bool keyed : {true, false}) {
+        FvRig g(small);
+        const std::uint64_t key = ::c2pool::v37n::net::kAddrKeyMin + 7;
+        if (keyed) g.v.links->keys[g.l.node] = key;
+        (void)g.mine(5, 6100);
+        g.w.connect(g.l.node, g.v.node);
+        const bool caught = g.catch_up(200);
+        g.step_s(5);
+        const std::uint64_t pl = g.at_v(g.l);
+        const std::uint64_t k1 = keyed ? key : pl;
+        const std::vector<std::uint8_t> fc = frame_at(g.h, g.l.node, g.h[g.l.node].tree().best().id);
+        for (int i = 0; i < 4; ++i) g.push(g.l.node, fc);
+        const double spent = g.rv().frame_level(k1).value_or(-1);
+        g.w.links[g.v.node]->disconnect(pl);
+        g.w.run();
+        g.w.reconnect(g.v.node, g.l.node);
+        g.rv().pump();  // the up event, no frame delivered
+        const std::uint64_t pl2 = g.at_v(g.l);
+        const std::uint64_t k2 = keyed ? key : pl2;
+        const double after = g.rv().frame_level(k2).value_or(-1);
+        std::printf("  metercharge (%s): caught %d; level spent %.2f; after the reconnect (key %s) %.2f\n",
+                    keyed ? "an address key" : "no address key", caught ? 1 : 0, spent, keyed ? "kept" : "new", after);
+        if (keyed)
+            check(caught && spent < 1 && after < 1, "metercharge: an address key's spent bucket is not reset by a "
+                                                    "reconnect");
+        else
+            check(caught && spent < 1 && pl2 != pl && after == 3, "metercharge: a link with no address key is its own "
+                                                                  "key: a new link starts at the start level");
+    }
+}
+
+void nodeasks() {
+    // A page asks at most the asked record's room; nothing is charged; bodies_asked_ holds only the ids sent
+    {
+        FvRig g;
+        AskTap tap;
+        tap.arm(g);
+        const std::uint32_t n = g.mine(60, 6200);
+        g.step_s(1);  // the node clocks set
+        const std::uint64_t pl = g.at_v(g.l);
+        const std::size_t cap = g.rv().asked_max();  // 2 x the node's deferred cap
+        g.rv().test_asked_add(pl, fv_ids(0, cap - 20));  // room 20 left
+        const bool room20 = cap == 2 * g.h[g.v.node].deferred_cap() && g.rv().test_ask_room(pl) == 20;
+        g.w.connect(g.l.node, g.v.node);
+        bool over = false, markall = false;
+        for (int s = 0; s < 400 && !g.same(); ++s) {
+            g.step_s(1);
+            const std::uint64_t sent = tap.ids[g.l.node];
+            if (g.h[g.v.node].bodies_asked_count() > sent) markall = true;
+            if (g.rv().asked_carriers_of(pl) > cap) over = true;
+        }
+        std::printf("  nodeasks: L mined %u; V caught %d; page ids sent %llu; asked over %llu; carriers charged %llu\n",
+                    n, g.same() ? 1 : 0, (unsigned long long)tap.ids[g.l.node], (unsigned long long)g.rv().asked_over(),
+                    (unsigned long long)g.rv().stats().frame_carrier_charged.load());
+        check(n == 60 && room20 && g.same() && !over && g.rv().asked_over() == 0 && !markall
+                      && g.rv().stats().frame_carrier_charged.load() == 0,
+              "nodeasks: with ids already recorded for the server, its pages ask at most the record's room; the record "
+              "never passes its capacity (2 x the node's deferred cap) and no clear runs; no reply is charged; "
+              "bodies_asked_ holds only the ids sent");
+    }
+    // A page at room 0 asks nothing until the room is free (the earlier asks' end), then the catch-up completes
+    {
+        FvRig g;
+        AskTap tap;
+        tap.arm(g);
+        (void)g.mine(30, 6300);
+        g.step_s(1);
+        const std::uint64_t pl = g.at_v(g.l);
+        g.rv().test_asked_add(pl, fv_ids(1000, g.rv().asked_max()));  // room 0
+        g.w.connect(g.l.node, g.v.node);
+        g.step_s(9);
+        const std::uint64_t early = tap.ids[g.l.node];
+        const bool caught = g.catch_up(120);
+        std::printf("  nodeasks room 0: ids asked in 9 s %llu; caught %d\n", (unsigned long long)early, caught ? 1 : 0);
+        check(early == 0 && caught, "nodeasks: a page at room 0 asks nothing and holds no page in flight; once the "
+                                    "node's records of the earlier asks end the next page goes and the catch-up completes");
+    }
+    // The first parent ask at a full record is withheld and not recorded as made; when one id's node
+    // record ends (room 1) one reask goes, not two; a refused send leaves no entry; a direct drive past the bound
+    {
+        FvRig g;
+        AskTap tap;
+        tap.arm(g);
+        (void)g.mine(5, 6400);
+        g.w.connect(g.l.node, g.v.node);
+        const bool caught = g.catch_up(200);
+        g.step_s(12);  // headers first ended
+        const std::uint64_t pl = g.at_v(g.l);
+        bool drop = true;
+        tap.drop = [&](FakeWire::Msg& m) { return drop && m.from == g.l.node && !m.f.empty() && m.f[0] == pb::kOpFcCarrier; };
+        std::vector<pb::Hash32> c;
+        for (int i = 0; i < 4; ++i) {
+            (void)g.mine(1, 6500 + static_cast<std::uint32_t>(i));
+            c.push_back(g.h[g.l.node].tree().best().id);
+        }
+        g.w.run();
+        drop = false;
+        g.rv().test_asked_add(pl, fv_ids(2000, 1));  // ends first
+        g.step_s(3);
+        g.rv().test_asked_add(pl, fv_ids(2001, g.rv().asked_max() - 1));  // room 0
+        g.step_s(2);
+        const std::uint64_t asks0 = g.h[g.v.node].parent_asks(), reasks0 = g.h[g.v.node].parent_reasks();
+        const std::uint64_t f0 = tap.frames[g.l.node];
+        (void)g.h[g.v.node].on_carrier(pl, frame_at(g.h, g.l.node, c[1]));
+        (void)g.h[g.v.node].on_carrier(pl, frame_at(g.h, g.l.node, c[3]));
+        g.w.run();
+        const bool withheld = g.h[g.v.node].parent_asks() == asks0 && tap.frames[g.l.node] == f0;
+        g.step_s(5);
+        const bool none_yet = g.h[g.v.node].parent_reasks() == reasks0;
+        g.step_s(1);  // the first id's node record ended: room 1
+        const std::uint64_t one = g.h[g.v.node].parent_reasks() - reasks0;
+        const bool placed = g.catch_up(120);
+        std::printf("  nodeasks parents: caught %d; withheld %d; none before the end %d; reasks at room 1: %llu; over %llu; "
+                    "placed %d\n",
+                    caught ? 1 : 0, withheld ? 1 : 0, none_yet ? 1 : 0, (unsigned long long)one,
+                    (unsigned long long)g.rv().asked_over(), placed ? 1 : 0);
+        check(caught && withheld && none_yet && one == 1 && g.rv().asked_over() == 0 && placed,
+              "nodeasks: a first parent ask at a full record is withheld and NOT recorded as made; reask_parents asks "
+              "it once the room frees (the earlier ids' node records ended), one parent per free place; the "
+              "chain is placed");
+        const std::size_t a0 = g.rv().asked_carriers_of(pl);
+        g.v.links->refuse_next = true;
+        g.rv().test_node_ask(pl, {fv_id(900000)});  // outside every id this leg recorded
+        const bool unsent = g.rv().asked_carriers_of(pl) == a0;
+        check(unsent, "nodeasks: a node ask whose frame the link did not take leaves no entry");
+    }
+    {
+        FvRig g;
+        g.w.connect(g.l.node, g.v.node);
+        g.w.run();
+        const std::uint64_t pl = g.at_v(g.l);
+        const std::size_t cap = g.rv().asked_max();
+        g.node_asks(pl, fv_ids(4000, cap + 1));
+        check(g.rv().asked_carriers_of(pl) == cap + 1 && g.rv().asked_over() >= 1,
+              "nodeasks: node asks driven past the bound (its capacity + 1): no whole-set clear (" +
+                      std::to_string(cap + 1) + " recorded), counted");
+    }
+}
+
+void relayasks() {
+    // Relay asks that are never answered: the asked record keeps its room; the 257th relay ask is sent after a
+    // clear; the catch-up by headers first completes
+    {
+        FvRig g;
+        AskTap tap;
+        tap.arm(g);
+        (void)g.mine(40, 6600);
+        g.w.connect(g.l.node, g.v.node);
+        g.w.run();
+        const std::uint64_t pl = g.at_v(g.l);
+        const std::uint64_t f0 = tap.frames[g.l.node];
+        for (std::uint64_t i = 0; i < 300; ++i) g.rv().test_request_carrier(pl, fv_id(5000 + i));
+        g.w.run();
+        const std::size_t room = g.rv().test_ask_room(pl);
+        const std::uint64_t sent = tap.frames[g.l.node] - f0;
+        const bool caught = g.catch_up(300);
+        std::printf("  relayasks: relay asks sent %llu; relay record %zu, clears %llu; asked room %zu; caught %d\n",
+                    (unsigned long long)sent, g.rv().relay_asked_of(pl), (unsigned long long)g.rv().relay_clears(), room,
+                    caught ? 1 : 0);
+        check(sent >= 300 && g.rv().relay_clears() == 1 && room == g.rv().asked_max() && caught,
+              "relayasks: relay asks never answered: every NEW id is sent, the 257th after a clear (no per-kind stop); "
+              "the asked record keeps its room (its capacity, 2 x the node's deferred cap); the catch-up completes by "
+              "headers first");
+    }
+    // Duplicates, kinds, both records, a refused send, no time end, a re-run, the size 256
+    do {
+        FvRig g;
+        AskTap tap;
+        tap.arm(g);
+        (void)g.mine(10, 6700);
+        g.w.connect(g.l.node, g.v.node);
+        const bool caught = g.catch_up(200);
+        const std::uint64_t pl = g.at_v(g.l);
+        std::vector<pb::Hash32> c;
+        for (const pb::CarrierNode* x = &g.h[g.l.node].tree().best(); x != nullptr && x->pos > 0 && c.size() < 4;
+             x = g.h[g.l.node].tree().find(x->parent))
+            c.push_back(x->id);
+        if (c.size() < 4) {
+            check(false, "relayasks: setup (4 of L's carriers collected: " + std::to_string(c.size()) + ")");
+            break;
+        }
+        const std::uint64_t f0 = tap.frames[g.l.node];
+        const std::uint64_t w0 = g.rv().stats().relay_asks_withheld.load();
+        g.rv().test_request_carrier(pl, fv_id(6000));
+        g.rv().test_request_carrier(pl, fv_id(6000));
+        g.w.run();
+        const bool dup = tap.frames[g.l.node] - f0 == 1 && g.rv().stats().relay_asks_withheld.load() == w0 + 1;
+        g.rv().test_request_body_set(pl, c[0]);
+        g.rv().test_request_carrier(pl, c[1]);
+        const int k_set = g.rv().test_carrier_reply(pl, frame_at(g.h, g.l.node, c[0]));
+        const int k_fetch = g.rv().test_carrier_reply(pl, frame_at(g.h, g.l.node, c[1]));
+        const std::size_t a0 = g.rv().asked_carriers_of(pl), r0 = g.rv().relay_asked_of(pl);
+        g.rv().test_node_ask(pl, {c[2]});
+        g.rv().test_request_carrier(pl, c[2]);
+        (void)g.rv().test_carrier_reply(pl, frame_at(g.h, g.l.node, c[2]));
+        const bool both = g.rv().asked_carriers_of(pl) == a0 && g.rv().relay_asked_of(pl) == r0;
+        g.v.links->refuse_next = true;
+        g.rv().test_request_carrier(pl, fv_id(6001));
+        const bool unsent = g.rv().relay_asked_of(pl) == r0;
+        g.rv().test_request_carrier(pl, fv_id(6002));
+        g.step_s(15);  // the node's clock past abandon_timeout_s
+        const bool waits = g.rv().relay_asked_of(pl) == r0 + 1;
+        // a body-set id survives its frame's re-run: L's carrier parked at V (its parent withheld), run again
+        bool drop = true;  // L's floods and V's asks to L cleared in flight
+        tap.drop = [&](FakeWire::Msg& m) {
+            return drop && !m.f.empty()
+                   && ((m.from == g.l.node && m.f[0] == pb::kOpFcCarrier) || (m.from == g.v.node && m.to == g.l.node && m.f[0] == pb::kOpFcGetCarrier));
+        };
+        g.rv().test_request_body_set(pl, c[3]);
+        (void)g.mine(2, 6800);
+        g.w.run();
+        (void)g.h[g.v.node].on_carrier(pl, frame_at(g.h, g.l.node, g.h[g.l.node].tree().best().id));
+        const std::vector<pb::Hash32> ds = g.rv().with_node([](pb::PathbNode& n) { return n.parked_digests(); });
+        g.rv().test_rerun_digests(ds);
+        g.w.run();
+        const int k_rerun = g.rv().test_carrier_reply(pl, frame_at(g.h, g.l.node, c[3]));
+        drop = false;
+        // the size: 256 at the default
+        const std::size_t r1 = g.rv().relay_asked_of(pl);
+        for (std::uint64_t i = 0; r1 + i < 256; ++i) g.rv().test_request_carrier(pl, fv_id(7000 + i));
+        const bool full = g.rv().relay_asked_of(pl) == 256 && g.rv().relay_clears() == 0;
+        g.rv().test_request_carrier(pl, fv_id(7999));
+        const bool cleared = g.rv().relay_asked_of(pl) == 1 && g.rv().relay_clears() == 1;
+        std::printf("  relayasks: caught %d; dup %d; kinds %d %d; both %d; unsent %d; waits %d; rerun %d (%zu parked); "
+                    "full %d, cleared %d\n",
+                    caught ? 1 : 0, dup ? 1 : 0, k_set, k_fetch, both ? 1 : 0, unsent ? 1 : 0, waits ? 1 : 0, k_rerun,
+                    ds.size(), full ? 1 : 0, cleared ? 1 : 0);
+        check(caught && dup, "relayasks: duplicates suppressed: a second ask of a recorded id is not sent");
+        check(k_set == 2 && k_fetch == 1, "relayasks: the kind is kept: a body-set reply classed as a body set, a fetch "
+                                          "reply as solicited");
+        check(both, "relayasks: an id in both records leaves both at its reply");
+        check(unsent, "relayasks: a relay ask whose frame the link did not take leaves no entry");
+        check(waits, "relayasks: a relay id has no time end (recorded past abandon_timeout_s)");
+        check(!ds.empty() && k_rerun == 2, "relayasks: a body-set id is not ended by its frame's re-run");
+        check(full && cleared, "relayasks: the relay record clears at 256 (a NEW id at a full record), not before");
+    } while (false);
+    // A withheld receipt ask leaves its `may` unspent; an unanswered id's re-ask after a clear
+    do {
+        FvRig g([](pb::PathbRelayOptions& o) { o.relay_own_asks_max = 4; });
+        AskTap tap;
+        tap.arm(g);
+        (void)g.mine(4, 6900);
+        g.w.connect(g.l.node, g.v.node);
+        const bool caught = g.catch_up(200);
+        const std::uint64_t pl = g.at_v(g.l);
+        const auto fr = [&](const pb::Hash32& id) {
+            return pb::encode_fb_receipts(g.h[g.l.node].config().identity.chain_id,
+                                          std::vector<pb::ReceiptBodyV3>{g.h[g.l.node].bodies().get(id)->own},
+                                          pb::kRuledLaneParams)
+                    .value_or(std::vector<std::uint8_t>{});
+        };
+        const pb::Hash32 b1 = g.h[g.l.node].tree().best().id;
+        const pb::CarrierNode* const n1 = g.h[g.l.node].tree().find(b1);
+        if (n1 == nullptr || g.h[g.l.node].bodies().get(b1) == nullptr ||
+            g.h[g.l.node].bodies().get(n1->parent) == nullptr) {
+            check(false, "relayasks: setup (L's best two bodies)");
+            break;
+        }
+        const pb::Hash32 b2 = n1->parent;
+        const pb::Hash32 k1 = block_id(0x71, 1), k2 = block_id(0x71, 2), x = fv_id(8000);
+        const std::uint64_t f0 = tap.frames[g.l.node];
+        g.rv().test_receipt_asks(pl, k1, fr(b1), pb::Missing::Bodies, x);  // sent
+        g.rv().test_receipt_asks(pl, k2, fr(b2), pb::Missing::Bodies, x);  // withheld: x in flight
+        g.w.run();
+        const std::uint64_t f1 = tap.frames[g.l.node];
+        for (std::uint64_t i = 1; i <= 4; ++i) g.rv().test_request_carrier(pl, fv_id(8000 + i));  // a clear frees x
+        g.w.run();
+        const std::uint64_t f2 = tap.frames[g.l.node];
+        g.rv().test_receipt_asks(pl, k1, fr(b1), pb::Missing::Bodies, x);  // its `may` spent: not asked
+        g.w.run();
+        const std::uint64_t f3 = tap.frames[g.l.node];
+        g.rv().test_receipt_asks(pl, k2, fr(b2), pb::Missing::Bodies, x);  // its `may` unspent: asked
+        g.w.run();
+        const std::uint64_t f4 = tap.frames[g.l.node];
+        std::printf("  relayasks receipts: caught %d; first two %llu; after the clear +%llu; re-runs +%llu, +%llu\n",
+                    caught ? 1 : 0, (unsigned long long)(f1 - f0), (unsigned long long)(f2 - f1),
+                    (unsigned long long)(f3 - f2), (unsigned long long)(f4 - f3));
+        check(caught && f1 - f0 == 1 && f2 - f1 == 4 && f3 == f2 && f4 - f3 == 1,
+              "relayasks: a receipt's ask withheld while its id is in flight records no `may`: after a clear it asks "
+              "at its next run, while the receipt that asked first does not (its `may` spent)");
+        // An unanswered id is asked again of its peer only after its record clears; the link's down ends it
+        const pb::Hash32 y = fv_id(8100);
+        g.rv().test_request_carrier(pl, y);
+        g.rv().test_request_carrier(pl, y);
+        g.w.run();
+        const std::uint64_t f5 = tap.frames[g.l.node];
+        for (std::uint64_t i = 1; i <= 4; ++i) g.rv().test_request_carrier(pl, fv_id(8100 + i));
+        g.rv().test_request_carrier(pl, y);
+        g.w.run();
+        const std::uint64_t f6 = tap.frames[g.l.node];
+        g.w.links[g.v.node]->disconnect(pl);
+        g.w.run();
+        check(f5 - f4 == 1 && f6 - f5 == 5 && g.rv().relay_asked_of(pl) == 0,
+              "relayasks: an unanswered id is not asked again of its peer while recorded; asked again after that peer's "
+              "relay record clears; the link's down ends the record");
+    } while (false);
+    // The same id asked of another peer through that peer's own path; not again while recorded there
+    {
+        FvRig g(nullptr, true);
+        AskTap tap;
+        tap.arm(g);
+        g.w.connect(g.l.node, g.v.node);
+        g.w.connect(g.m.node, g.v.node);
+        g.w.run();
+        const std::uint64_t pl = g.at_v(g.l), pm = g.at_v(g.m);
+        const pb::Hash32 x = fv_id(9000);
+        g.rv().test_request_carrier(pl, x);
+        g.w.run();
+        const std::uint64_t m0 = tap.frames[g.m.node];
+        g.rv().test_request_carrier(pm, x);
+        g.w.run();
+        const std::uint64_t m1 = tap.frames[g.m.node];
+        g.rv().test_request_carrier(pm, x);
+        g.w.run();
+        const std::uint64_t m2 = tap.frames[g.m.node];
+        check(m1 - m0 == 1 && m2 == m1, "relayasks: an id in flight to A is still asked of B through B's own path "
+                                        "(one ask), and not again of B while recorded there");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// meterpace: V at the PRODUCTION meter defaults (relay_frame_meter_default(): 5.1 frames /s, burst 4,474, a new key's
+// start 1,085) against an honest stream at the real pace. When V connects, L holds a gap of 1,500 carriers and a full
+// pending set (P-09 = 18,432 receipts, made on an older tip): L's HELLO re-offer (frames of 17 receipts), V's catch-up
+// (the replies to its asks are solicited), and from the connect on, L's live stream: one carrier and 16 receipts per
+// T = 10 s (1.7 frames /s; one receipt per FB_RECEIPTS frame), for 900 s after V reaches L's tip. The wire carries at
+// most 1,000 frames per simulated second (pwalk's pace). V reaches L's tip; no frame dropped at V; every FB_RECEIPTS
+// frame of L charged; 0 strikes, 0 bans.
+void meterpace() {
+    FvRig g([](pb::PathbRelayOptions& o) {
+        o.frame_rate_x = 0;  // 0: relay_frame_meter_default(), the production defaults
+        o.frame_burst = 0;
+        o.frame_start = 0;
+    });
+    const pb::FrameMeterPolicy def = pb::relay_frame_meter_default();
+    const pb::LaneParams& p = pb::kRuledLaneParams;
+    const std::uint64_t gap = 1500, live_s = 900, per_s = 1000, T = p.carrier_interval_s, r_max = p.r_max;
+    const std::uint64_t p09 = pb::relay_horizons(p).pending_cap;
+    std::uint32_t nonce = 71000;
+    std::uint64_t carriers = 0;
+    const auto carrier = [&] {
+        if (carriers % 12 == 0) g.h.tick_monero();
+        ++carriers;
+        return g.mine(1, nonce++) == 1;
+    };
+    bool ok = true;
+    for (std::uint64_t i = 0; i < gap && ok; ++i) ok = carrier();
+    // the pending set: shares of a job on L's tip before its next carrier (a share whose job's tip moved is a receipt)
+    const std::optional<pb::PathbJob> old = g.h.job(g.l.node, 1, nonce++);
+    ok = ok && old && carrier();
+    for (std::uint64_t i = 0; ok && i < p09; ++i)
+        (void)g.h[g.l.node].on_own_share(*old, 2000000 + static_cast<std::uint32_t>(i), pb::Hash32{});
+    const std::size_t pending0 = g.h[g.l.node].pending().size();
+    std::uint64_t to_v_rec = 0, to_v_car = 0;
+    g.w.edit = [&](FakeWire::Msg& m) {
+        if (m.to != g.v.node || m.from != g.l.node || m.f.empty()) return;
+        to_v_rec += m.f[0] == pb::kOpFbReceipts ? 1 : 0;
+        to_v_car += m.f[0] == pb::kOpFcCarrier ? 1 : 0;
+    };
+    g.w.connect(g.l.node, g.v.node);
+    const std::uint64_t pl = g.at_v(g.l);
+    const pb::FrameMeter::Stats s0 = g.rv().frame_stats();
+    double level_min = def.start;
+    std::uint64_t caught_s = 0, live_c = 0, live_r = 0, taken_max_s = 0, secs = 0;
+    for (std::uint64_t s = 1; s <= 1800 && ok && (caught_s == 0 || s <= caught_s + live_s); ++s) {
+        secs = s;
+        g.h.now += 1;
+        if (s % T == 0) {  // L's live stream: 16 receipts of a job on the tip before its carrier, then the carrier
+            const std::optional<pb::PathbJob> lj = g.h.job(g.l.node, 2, nonce++);
+            ok = lj && carrier();
+            ++live_c;
+            for (std::uint64_t k = 0; ok && k < r_max; ++k)
+                live_r += g.h[g.l.node].on_own_share(*lj, 3000000 + static_cast<std::uint32_t>(s * r_max + k), pb::Hash32{}).action
+                                          == pb::NodeAction::Pending
+                                  ? 1
+                                  : 0;
+        }
+        const std::uint64_t t0 = g.rv().frame_stats().taken;
+        for (pb::PathbRelayNode* r : {g.l.relay.get(), g.v.relay.get()}) {
+            r->tick();
+            r->pump();
+        }
+        for (std::uint64_t m = 0; m < per_s && g.w.step(); ++m) {
+        }
+        taken_max_s = std::max(taken_max_s, g.rv().frame_stats().taken - t0);
+        if (const std::optional<double> lv = g.rv().frame_level(pl)) level_min = std::min(level_min, *lv);
+        if (caught_s == 0 && g.same()) caught_s = s;
+    }
+    g.w.edit = nullptr;
+    const pb::FrameMeter::Stats s1 = g.rv().frame_stats();
+    const std::uint64_t reoffer = g.l.relay->stats().reoffer_frames.load();
+    const std::uint64_t strikes = g.rv().stats().strikes.load() + g.l.relay->stats().strikes.load();
+    const std::uint64_t bans = g.rv().stats().bans.load() + g.l.relay->stats().bans.load();
+    std::printf("  meterpace: gap %llu; pending at L %zu (P-09 %llu); re-offer frames %llu; V at L's tip after %llu s (ran %llu "
+                "s, L at %llu); live %llu carriers, %llu receipts; frames L to V: FB_RECEIPTS %llu, FC_CARRIER %llu; V's "
+                "meter: taken %llu (at most %llu in one second), dropped %llu (relay %llu); L's key level at least %.1f "
+                "(start %.0f, burst %.0f, rate %.1f /s); V's queue dropped %llu, P-15 dropped %llu; strikes %llu, bans "
+                "%llu\n",
+                (unsigned long long)gap, pending0, (unsigned long long)p09, (unsigned long long)reoffer,
+                (unsigned long long)caught_s, (unsigned long long)secs,
+                (unsigned long long)g.h[g.l.node].tree().best().pos, (unsigned long long)live_c, (unsigned long long)live_r,
+                (unsigned long long)to_v_rec, (unsigned long long)to_v_car, (unsigned long long)(s1.taken - s0.taken),
+                (unsigned long long)taken_max_s, (unsigned long long)(s1.dropped - s0.dropped),
+                (unsigned long long)g.rv().stats().frame_dropped.load(), level_min, def.start, def.burst, def.rate,
+                (unsigned long long)g.rv().stats().queue_dropped.load(), (unsigned long long)g.rv().stats().p15_drops.load(),
+                (unsigned long long)strikes, (unsigned long long)bans);
+    check(ok && pending0 == p09 && reoffer >= (p09 + r_max) / (1 + r_max) && live_r == live_c * r_max,
+          "meterpace: setup (L: a gap of 1,500 carriers, a full pending set of P-09 receipts re-offered at the HELLO; the "
+          "live stream of one carrier and 16 receipts per T)");
+    check(caught_s != 0 && g.same(), "meterpace: V reaches L's tip and follows the live stream");
+    check(s1.dropped == s0.dropped && g.rv().stats().frame_dropped.load() == 0,
+          "meterpace: at the production defaults no honest frame is dropped (the re-offer, the catch-up, the live stream)");
+    check(s1.taken - s0.taken >= to_v_rec && to_v_rec >= reoffer + live_r,
+          "meterpace: every FB_RECEIPTS frame of L (the re-offer and the live receipts) is charged at V");
+    check(strikes == 0 && bans == 0, "meterpace: 0 strikes, 0 bans");
+}
+
+// ---------------------------------------------------------------------------
+// askcost: the asked record's cost at 113 peers x its capacity (2 x P-47 = 2,304, twice the node's deferred cap by
+// default) and at a quarter of it, every peer's ids distinct (the most entries): room, a re-ask's record of one id, a reply's erase with
+// the ask again, and the sweep per ended id. Each op's time per call at the capacity is within 3 times its time at the
+// quarter. Then the worst re-ask pass as the node lock holds
+// it: 1,152 parked frames (the store's cap) waiting on 1,152 parents none asked, 113 peers past HELLO, every peer's
+// record full at its capacity (room 0):
+// reask_parents tries every peer for every parent and asks nothing; its time is printed.
+struct FvCost {
+    double room_ns = 0, record_ns = 0, erase_ns = 0, sweep_ns = 0;
+    bool ok = false;
+};
+FvCost fv_cost(std::size_t a, std::uint64_t peers) {
+    using clk = std::chrono::steady_clock;
+    const auto per = [](clk::time_point t0, std::size_t n) {
+        return std::chrono::duration<double, std::nano>(clk::now() - t0).count() / static_cast<double>(n);
+    };
+    pb::AskedRecord r(a);
+    for (std::uint64_t p = 1; p <= peers; ++p) {
+        std::vector<pb::Hash32> ids;
+        for (std::size_t i = 0; i < a; ++i) ids.push_back(fv_id(p * 100000 + i));
+        (void)r.record(p, ids, 100, 100, 11);
+    }
+    FvCost c;
+    std::size_t sink = 0;
+    const std::size_t n = 100000;
+    auto t0 = clk::now();
+    for (std::size_t k = 0; k < n; ++k) sink += r.room(1 + k % peers, 105, 11);
+    c.room_ns = per(t0, n);
+    t0 = clk::now();
+    for (std::size_t k = 0; k < n; ++k) {
+        const std::uint64_t p = 1 + k % peers;
+        sink += r.record(p, {fv_id(p * 100000 + (k / peers) % a)}, 101, 101, 11).size();
+    }
+    c.record_ns = per(t0, n);
+    t0 = clk::now();
+    for (std::size_t k = 0; k < n; ++k) {
+        const std::uint64_t p = 1 + k % peers;
+        const pb::Hash32 id = fv_id(p * 100000 + (k / peers) % a);
+        sink += r.erase(p, id) ? 1 : 0;
+        sink += r.record(p, {id}, 102, 102, 11).size();
+    }
+    c.erase_ns = per(t0, n);
+    const std::size_t held = r.ids();
+    t0 = clk::now();
+    r.sweep(200, 11);
+    c.sweep_ns = per(t0, held);
+    c.ok = sink == 2 * n && held == a * peers && r.ids() == 0 && r.size(1) == 0 && r.room(1, 200, 11) == a;
+    return c;
+}
+void askcost() {
+    const std::size_t store = static_cast<std::size_t>(pb::waiting_cap_default()), cap = 2 * store;
+    const std::uint64_t peers = 113;
+    const FvCost lo = fv_cost(cap / 4, peers), hi = fv_cost(cap, peers);
+    const auto x = [](double h, double l) { return l > 0 ? h / l : 1e9; };
+    const double rr = x(hi.room_ns, lo.room_ns), rc = x(hi.record_ns, lo.record_ns), re = x(hi.erase_ns, lo.erase_ns),
+                 rs = x(hi.sweep_ns, lo.sweep_ns);
+    std::printf("  askcost: 113 peers x %zu (x %zu): room %.0f ns (%.0f), record one id %.0f ns (%.0f), erase and record "
+                "%.0f ns (%.0f), sweep per ended id %.0f ns (%.0f); ratios %.2f %.2f %.2f %.2f\n",
+                cap, cap / 4, hi.room_ns, lo.room_ns, hi.record_ns, lo.record_ns, hi.erase_ns, lo.erase_ns, hi.sweep_ns,
+                lo.sweep_ns, rr, rc, re, rs);
+    check(lo.ok && hi.ok && rr <= 3 && rc <= 3 && re <= 3 && rs <= 3,
+          "askcost: at 113 peers x the capacity (2,304) against x a quarter, room, record, erase and the sweep per ended "
+          "id each within 3 times per op (O(1) or O(log a), not O(a))");
+    // the worst re-ask pass
+    const KatNet net;
+    Harness h(net);
+    const std::size_t s = h.add(table0(net), true);
+    const std::size_t j = h.add(table0(net), false);
+    h.cut = {{s, j}, {j, s}};
+    for (int i = 0; i < 3; ++i) {
+        if (i % 3 == 0) h.tick_monero();
+        h.mine(s, static_cast<std::size_t>(i % 5), 83000 + static_cast<std::uint32_t>(i));
+    }
+    for (std::uint32_t k = 0; k < store; ++k) {
+        const std::optional<pb::PathbJob> jb = h.job(s, k % 5, 84000 + k);
+        if (!jb) break;
+        pb::CarrierBodyV3 c;
+        c.own = jb->body;
+        c.own.blob.nonce = 84000 + k;
+        c.own.side.tip = fv_id(30000000 + k);
+        c.own.blob.prev_id = seq32(0xd1);
+        c.own.blob.prev_id[1] = static_cast<std::uint8_t>(k);
+        c.own.blob.prev_id[2] = static_cast<std::uint8_t>(k >> 8);
+        pb::PathbNodeTestAccess::park(h[j], pb::PathbNode::kOwnPeer, *pb::encode_fc_carrier(0, c, 16),
+                                      pb::Missing::ParentUnknown, pb::RowId::R4, fv_id(30000000 + k));
+    }
+    for (std::uint64_t p = 1; p <= peers; ++p) pb::PathbNodeTestAccess::add_peer(h[j], 7000 + p);
+    pb::AskedRecord rec(cap);
+    for (std::uint64_t p = 1; p <= peers; ++p) {
+        std::vector<pb::Hash32> ids;
+        for (std::size_t i = 0; i < cap; ++i) ids.push_back(fv_id(p * 100000 + i));
+        (void)rec.record(7000 + p, ids, 100, 100, 11);
+    }
+    std::uint64_t calls = 0;
+    const auto room = [&](std::uint64_t p) {
+        ++calls;
+        return rec.room(p, 100, 11);
+    };
+    const std::size_t parked = h[j].deferred().size();
+    const std::uint64_t asks0 = h[j].parent_asks();
+    const std::size_t q0 = h.q.size();
+    const auto t0 = std::chrono::steady_clock::now();
+    h[j].reask_parents(room);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("  askcost re-ask: %zu parked frames, %llu peers past HELLO, every record full; room read %llu times; asks "
+                "%llu; the pass %.1f ms (the time the node lock holds it)\n",
+                parked, (unsigned long long)peers, (unsigned long long)calls,
+                (unsigned long long)(h[j].parent_asks() - asks0), ms);
+    check(parked == store && calls == store * peers && h[j].parent_asks() == asks0 && h.q.size() == q0,
+          "askcost: the worst re-ask pass (1,152 parents, 113 peers, every record full): every peer tried for every parent, "
+          "nothing asked; its time printed");
+}
+
 int main(int argc, char** argv) {
     std::printf("v37_xmr_pathb_node_kat\n");
     return run_sections("v37_xmr_pathb_node_kat",
@@ -17382,6 +25526,7 @@ int main(int argc, char** argv) {
                                 {"joinserve", joinserve, 11},
                                 {"n7b2", n7b2, 1},
                                 {"startup", startup, 0},
+                                {"launchorder", launchorder, 0},
                                 {"poison", poison, 0},
                                 {"joinpages", joinpages, 1},
                                 {"tokens", tokens, 0},
@@ -17456,6 +25601,12 @@ int main(int argc, char** argv) {
                                 {"wingoldenmb", wingoldenmb, 0},
                                 {"relayomit", relayomit, 0},
                                 {"relayomitgone", relayomitgone, 0},
+                                {"carriedorder", carriedorder, 4},
+                                {"carriedkeys", carriedkeys, 0},
+                                {"carriednocopy", carriednocopy, 0},
+                                {"nonbestnocarrier", nonbestnocarrier, 0},
+                                {"bestmonotone", bestmonotone, 0},
+                                {"carriedparenttip", carriedparenttip, 0},
                                 {"omitrules", omitrules, 0},
                                 {"omitfresh", omitfresh, 0},
                                 {"omitopen", omitopen, 1},
@@ -17488,10 +25639,33 @@ int main(int argc, char** argv) {
                                 {"prune_side", prune_side, 0, "prune_chain"},
                                 {"sideprune", sideprune, 5, "prune_chain"},
                                 {"prune_hold", prune_hold, 4, "prune_chain"},
+                                {"ebrestart", ebrestart, 40, "prune_chain"},
+                                {"storestart", storestart, 0},
+                                // ebraise, ebraisewire: weights estimated from the positions they replay and place
+                                {"ebraise", ebraise, 70, "prune_chain"},
+                                {"ebraisewire", ebraisewire, 20, "prune_chain"},
+                                {"ebedges", ebedges, 25, "prune_chain"},
+                                {"eboldbranch", eboldbranch, 18, "prune_chain"},
+                                {"ebratchet", ebratchet, 12, "prune_chain"},
                                 {"below", below, 111},
                                 {"jobslot", jobslot, 1},
                                 {"minerwithdraw", minerwithdraw, 0},
                                 {"minerflush", minerflush, 0},
+                                {"listwithdraw", listwithdraw, 0},
+                                {"listquiet", listquiet, 0},
+                                {"listonly", listonly, 0},
+                                {"oldjobshare", oldjobshare, 0},
+                                {"keptreissue", keptreissue, 0},
+                                {"onebuild", onebuild, 0},
+                                {"servedecision", servedecision, 0},
+                                {"mineorder", mineorder, 0},
+                                {"minegate", minegate, 0},
+                                {"minelate", minelate, 0},
+                                {"tickguard", tickguard, 0},
+                                {"mineevict", mineevict, 0},
+                                {"listpins", listpins, 0},
+                                {"listadopt", listadopt, 1},
+                                {"demotedseal", demotedseal, 1},
                                 {"ctxgate", ctxgate, 1},
                                 {"parkidx", parkidx, 0},
                                 {"catchjoin", catchjoin, 0},
@@ -17579,6 +25753,10 @@ int main(int argc, char** argv) {
                                 {"revnotcarrier", revnotcarrier, 0},
                                 {"statustime", statustime, 0},
                                 {"statusroots", statusroots, 0},
+                                {"launchwait", launchwait, 0},
+                                {"launchsign", launchsign, 0},
+                                {"launchjob", launchjob, 0},
+                                {"caughtmark", caughtmark, 0},
                                 {"catchkeep", catchkeep, 0},
                                 {"catchlight", catchlight, 0},
                                 {"catchoffer", catchoffer, 0},
@@ -17587,6 +25765,43 @@ int main(int argc, char** argv) {
                                 {"catchheavy", catchheavy, 0},
                                 {"catchctx", catchctx, 0},
                                 {"floorpr", floorpr, 0},
+                                {"seedbranch", seedbranch, 2},
+                                {"seednokey", seednokey, 2},
+                                {"seedlost", seedlost, 2},
+                                {"seedjoin", seedjoin, 2},
+                                {"seedjoinlost", seedjoinlost, 2},
+                                {"seedheldcap", seedheldcap, 3},
+                                {"seedkeyfail", seedkeyfail, 2},
+                                {"seedthread", seedthread, 2},
+                                {"seedrace", seedrace, 2},
+                                {"keyerpingpong", keyerpingpong, 0},
+                                {"keyerretry", keyerretry, 2},
+                                {"keyerdigests", keyerdigests, 2},
+                                {"keyerfail", keyerfail, 2},
+                                {"keyerorder", keyerorder, 0},
+                                {"seedfailend", seedfailend, 2},
+                                {"seedcarry", seedcarry, 18},
+                                {"seedheldrelease", seedheldrelease, 1},
+                                {"foldwaitgone", foldwaitgone, 2},
+                                {"pinfloor", pinfloor, 2},
+                                {"pinclamp", pinclamp, 0},
+                                {"pinreply", pinreply, 2},
+                                {"meterbucket", meterbucket, 0},
+                                {"askrecords", askrecords, 0},
+                                {"metercharge", metercharge, 2},
+                                {"nodeasks", nodeasks, 4},
+                                {"relayasks", relayasks, 4},
+                                // meterpace: weight derived from its measured run time; alone in shard 0 (--plan=4)
+                                {"meterpace", meterpace, 1553},
+                                {"askcost", askcost, 5},
+                                {"parkretry", parkretry, 0},
+                                {"seedmemo", seedmemo, 0},
+                                {"seedjobnone", seedjobnone, 0},
+                                {"seedjobmain", seedjobmain, 0},
+                                {"seedlines", seedlines, 0},
+                                {"seedlate", seedlate, 0},
+                                {"seedjobbranch", seedjobbranch, 0},
+                                {"ownseed", ownseed, 0},
                                 {"viins", viins, 1},
                                 {"viishort", viishort, 1},
                                 {"viibig", viibig, 1},

@@ -10,8 +10,14 @@
 
 #include <core/pack.hpp>
 #include <core/message.hpp>
+#include <core/packet.hpp>
 
 #include <boost/asio.hpp>
+#include <atomic>
+#include <cstdint>
+#include <future>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <iterator>
 #include <fstream>
@@ -543,6 +549,258 @@ TEST(CoinBroadcaster, SubmitBlockRawNoPeersReturnsZero)
     std::vector<unsigned char> dummy_block(80, 0x00);
     EXPECT_EQ(bc.submit_block_raw(dummy_block), 0u)
         << "no peers => 0 relays => caller must NOT claim broadcast success";
+}
+
+// ─── Found-block relay count: only handshaked peers are sent ─────────────────
+// A broadcaster slot without a completed handshake (a dial in flight, a
+// refused dial waiting for its retry, or a peer that accepted and never
+// answers version/verack) is not sent to and not counted. The count is what
+// the logs and the embedded aux backends report for a found block, and a
+// counted send also credits the peer's broadcast_successes. Every
+// broadcaster call below runs on the io thread, as in the node.
+
+namespace {
+
+using bcast_tcp = boost::asio::ip::tcp;
+
+const std::vector<std::byte> kRelayPrefix{std::byte{0xfb}, std::byte{0xc0},
+                                          std::byte{0xb6}, std::byte{0xdb}};
+
+// Runs f on the io thread and returns its result (rethrows its exception).
+template <typename F>
+auto relay_on_io(boost::asio::io_context& ioc, F f) -> decltype(f())
+{
+    std::packaged_task<decltype(f())()> task(std::move(f));
+    auto fut = task.get_future();
+    boost::asio::post(ioc, [&task] { task(); });
+    return fut.get();
+}
+
+// A loopback port with no listener: bind one, read its number, close it.
+uint16_t closed_loopback_port()
+{
+    boost::asio::io_context io;
+    bcast_tcp::acceptor a(io, bcast_tcp::endpoint(
+                                  boost::asio::ip::make_address("127.0.0.1"), 0));
+    const uint16_t port = a.local_endpoint().port();
+    a.close();
+    return port;
+}
+
+std::vector<unsigned char> bcast_frame(std::unique_ptr<RawMessage> raw)
+{
+    auto ps = core::Packet::from_message(kRelayPrefix, raw);
+    const auto sp = ps.get_span();
+    return {reinterpret_cast<const unsigned char*>(sp.data()),
+            reinterpret_cast<const unsigned char*>(sp.data()) + sp.size()};
+}
+
+// version + verack frames: a peer that completes the handshake.
+std::vector<unsigned char> bcast_handshake()
+{
+    auto script = bcast_frame(ltc::coin::p2p::message_version::make_raw(
+        70017, 1, 1700000000,
+        addr_t{1, NetService{"127.0.0.1", 9333}},
+        addr_t{1, NetService{"127.0.0.1", 9333}},
+        42, "/fake:0.21/", 3000001));
+    const auto v = bcast_frame(ltc::coin::p2p::message_verack::make_raw());
+    script.insert(script.end(), v.begin(), v.end());
+    return script;
+}
+
+// A coin peer on 127.0.0.1: accepts and writes `script` (frames, in order),
+// then keeps the connection. An empty script: it accepts and never answers,
+// so its broadcaster slot is connected but never handshaked.
+struct FakeCoinPeer {
+    boost::asio::io_context io;
+    bcast_tcp::acceptor acc{io};
+    uint16_t port = 0;
+    std::string host{"127.0.0.1"};
+    std::vector<unsigned char> script;
+    std::atomic<int> accepts{0};
+    std::atomic<bool> quit{false};
+    std::mutex mu;
+    std::vector<std::shared_ptr<bcast_tcp::socket>> socks;
+    std::thread t;
+
+    explicit FakeCoinPeer(std::vector<unsigned char> s = {})
+        : script(std::move(s))
+    {
+        acc.open(bcast_tcp::v4());
+        acc.set_option(bcast_tcp::acceptor::reuse_address(true));
+        acc.bind(bcast_tcp::endpoint(boost::asio::ip::make_address(host), 0));
+        acc.listen();
+        port = acc.local_endpoint().port();
+        boost::system::error_code ec;
+        acc.non_blocking(true, ec);
+        t = std::thread([this] { loop(); });
+    }
+    ~FakeCoinPeer()
+    {
+        quit = true;
+        if (t.joinable()) t.join();
+        std::lock_guard<std::mutex> l(mu);
+        for (auto& s : socks) {
+            boost::system::error_code ec;
+            s->shutdown(bcast_tcp::socket::shutdown_both, ec);
+            s->close(ec);
+        }
+    }
+    void loop()
+    {
+        while (!quit) {
+            auto s = std::make_shared<bcast_tcp::socket>(io);
+            boost::system::error_code ec;
+            acc.accept(*s, ec);
+            if (ec) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
+            if (!script.empty())
+                boost::asio::write(*s, boost::asio::buffer(script), ec);
+            std::lock_guard<std::mutex> l(mu);
+            socks.push_back(std::move(s));
+            ++accepts;
+        }
+    }
+};
+
+// A broadcaster whose only slot is its local daemon at host:port.
+struct RelayCountRig {
+    std::filesystem::path dir;
+    std::string key;
+    boost::asio::io_context ioc;
+    std::unique_ptr<CoinBroadcaster> bc;
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type> guard{
+        boost::asio::make_work_guard(ioc)};
+    std::thread io;
+
+    RelayCountRig(const std::string& host, uint16_t port)
+        : key(host + ":" + std::to_string(port))
+    {
+        dir = std::filesystem::temp_directory_path()
+            / ("c2pool-relaycount-" + std::to_string(::getpid()) + "-"
+               + std::to_string(reinterpret_cast<uintptr_t>(this)));
+        std::filesystem::create_directories(dir);
+        c2pool::merged::PeerManagerConfig pm;
+        pm.max_peers = 4;
+        pm.min_peers = 1;
+        pm.disable_discovery = true;   // the one peer, no seeds
+        bc = std::make_unique<CoinBroadcaster>(ioc, "LTC", kRelayPrefix,
+                                               PeerEndpoint::from(host, port),
+                                               dir.string(), pm);
+        io = std::thread([this] { ioc.run(); });
+        relay_on_io(ioc, [&] { bc->start(); });
+    }
+    explicit RelayCountRig(const FakeCoinPeer& d) : RelayCountRig(d.host, d.port) {}
+    ~RelayCountRig()
+    {
+        relay_on_io(ioc, [&] { bc->stop(); });
+        relay_on_io(ioc, [&] { bc.reset(); });
+        guard.reset();
+        ioc.stop();
+        if (io.joinable()) io.join();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    template <typename F>
+    auto on_io(F f) { return relay_on_io(ioc, std::move(f)); }
+    size_t relay(const std::vector<unsigned char>& block)
+    {
+        return on_io([&] { return bc->submit_block_raw(block); });
+    }
+    int slots() { return on_io([&] { return bc->connected_count(); }); }
+    bool handshaked()
+    {
+        return on_io([&] { return bc->live_local_daemon_key().has_value(); });
+    }
+    // The slot's broadcast_successes, read back through the peer DB that
+    // the peer manager writes when it stops (-1: the peer has no entry).
+    // Last call of a test: the peer manager stays stopped.
+    int successes()
+    {
+        on_io([&] { bc->peer_manager().stop(); });
+        std::ifstream f(dir / "peers_LTC.json");
+        const auto j = nlohmann::json::parse(f, nullptr, false);
+        if (j.is_discarded() || !j.contains("peers") || !j["peers"].contains(key))
+            return -1;
+        return j["peers"][key].value("broadcast_successes", -1);
+    }
+    template <typename P>
+    bool until(P pred, std::chrono::milliseconds limit)
+    {
+        const auto end = std::chrono::steady_clock::now() + limit;
+        while (std::chrono::steady_clock::now() < end) {
+            if (pred()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return pred();
+    }
+};
+
+} // namespace
+
+// The local daemon slot is kept while its dial is refused, with no socket.
+// None of the three sends may count it: the raw relay returns 0, and the full
+// block and the inv credit no broadcast success.
+TEST(CoinBroadcaster, RelayCountSlotWithoutSocketIsNotCounted)
+{
+    RelayCountRig rig("127.0.0.1", closed_loopback_port());
+    ASSERT_EQ(rig.slots(), 1) << "the local daemon slot is not kept";
+    ASSERT_FALSE(rig.handshaked());
+    const std::vector<unsigned char> block(80, 0x00);
+    EXPECT_EQ(rig.relay(block), 0u)
+        << "a slot with no socket was counted as sent";
+    rig.on_io([&] {
+        ltc::coin::BlockType full;
+        rig.bc->submit_block(full);
+        rig.bc->send_block_inv(uint256());
+    });
+    EXPECT_EQ(rig.successes(), 0)
+        << "a send to a slot with no socket was credited";
+}
+
+// A peer that accepted and never answers version/verack: its slot is TCP
+// connected but not handshaked, so the found-block count is 0, and neither
+// the full block nor the inv is credited (with a socket, each write would
+// succeed).
+TEST(CoinBroadcaster, RelayCountConnectedWithoutHandshakeIsNotCounted)
+{
+    FakeCoinPeer peer;                                   // accepts, never answers
+    RelayCountRig rig(peer);
+    ASSERT_TRUE(rig.until([&] { return peer.accepts.load() >= 1; },
+                          std::chrono::milliseconds(5000)))
+        << "the broadcaster never dialed its peer";
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // connect completes
+    ASSERT_EQ(rig.slots(), 1);
+    ASSERT_FALSE(rig.handshaked())
+        << "the peer handshaked, so the slot is not one without a handshake";
+    const std::vector<unsigned char> block(80, 0x00);
+    EXPECT_EQ(rig.relay(block), 0u)
+        << "a slot that never handshaked was counted as sent";
+    rig.on_io([&] {
+        ltc::coin::BlockType full;
+        rig.bc->submit_block(full);
+        rig.bc->send_block_inv(uint256());
+    });
+    EXPECT_EQ(rig.successes(), 0)
+        << "a send to a slot that never handshaked was credited";
+}
+
+// The same relay with a handshaked peer: the raw relay counts 1, and the raw
+// relay, the full block and the inv credit 3 broadcast successes.
+TEST(CoinBroadcaster, RelayCountHandshakedPeerIsCounted)
+{
+    FakeCoinPeer peer(bcast_handshake());
+    RelayCountRig rig(peer);
+    ASSERT_TRUE(rig.until([&] { return rig.handshaked(); },
+                          std::chrono::milliseconds(5000)))
+        << "the peer never completed its handshake";
+    const std::vector<unsigned char> block(80, 0x00);
+    EXPECT_EQ(rig.relay(block), 1u) << "a handshaked peer was not counted";
+    rig.on_io([&] {
+        ltc::coin::BlockType full;
+        rig.bc->submit_block(full);
+        rig.bc->send_block_inv(uint256());
+    });
+    EXPECT_EQ(rig.successes(), 3) << "a handshaked peer was not credited";
 }
 
 TEST(CoinBroadcaster, ConstructionWithConfig)
@@ -1102,6 +1360,93 @@ TEST(CoinPeerManager, ConnectOnlyDialsTheGivenPeersAndNoOther)
         db_after += std::string(std::istreambuf_iterator<char>(f), {});
     }
     EXPECT_EQ(db_after, db_before) << "the connect-only run rewrote the peer DB";
+    std::filesystem::remove_all(dir);
+}
+
+// ─── Seed paths with discovery off (--offline) ──────────────────────────────
+// disable_discovery closes every seed path in the manager itself: no DNS round,
+// no fixed or HTTP fallback, no getpeerinfo bootstrap, whatever seeds were set.
+// Without it the same start() runs them (control). Seeds are local: localhost
+// for DNS and HTTP (the HTTP fallback is only armed, never fired here).
+namespace {
+struct SeedRun { int paths = 0; int getpeerinfo = 0; bool closed = false; };
+
+SeedRun start_with_all_seeds(PeerManagerConfig cfg, const std::string& tag)
+{
+    boost::asio::io_context ioc;
+    const auto dir = std::filesystem::temp_directory_path()
+                   / ("c2pool-seedpaths-" + tag + "-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    SeedRun r;
+    {
+        CoinPeerManager pm(ioc, "TEST", dir.string(), cfg);
+        pm.set_dns_seeds({{"localhost", 19333}});
+        pm.set_fixed_seeds({NetService("8.8.8.8", 19333)});
+        pm.set_http_peer_seeds({{"localhost", 1}});
+        pm.set_getpeerinfo_fn([&r]() { ++r.getpeerinfo; return std::vector<NetService>{}; });
+        pm.start();
+        pm.arm_emergency_fallbacks();
+        r.paths = pm.seed_paths_run();
+        r.closed = pm.seed_paths_closed();
+        pm.stop();
+    }
+    ioc.restart();
+    ioc.poll();
+    std::filesystem::remove_all(dir);
+    return r;
+}
+} // namespace
+
+TEST(CoinPeerManagerSeedPaths, DiscoveryOffRunsNoSeedPath)
+{
+    PeerManagerConfig cfg;
+    cfg.disable_discovery = true;
+    const auto r = start_with_all_seeds(cfg, "off");
+    EXPECT_TRUE(r.closed);
+    EXPECT_EQ(r.paths, 0) << "a seed path ran with discovery off";
+    EXPECT_EQ(r.getpeerinfo, 0) << "getpeerinfo bootstrap ran with discovery off";
+}
+
+TEST(CoinPeerManagerSeedPaths, DiscoveryOnRunsTheSeedPaths)
+{
+    const auto r = start_with_all_seeds(PeerManagerConfig{}, "on");
+    EXPECT_FALSE(r.closed);
+    EXPECT_GE(r.paths, 4) << "DNS round, fixed and HTTP fallback armed, getpeerinfo";
+    EXPECT_EQ(r.getpeerinfo, 1);
+}
+
+// ─── Emergency re-arm guard across stop() ───────────────────────────────────
+// stop() cancels the emergency wait and releases the re-arm guard itself; the
+// cancelled wait's handler then touches no member, so it can neither release
+// the guard of a wait armed after a restart nor write into a manager that is
+// already gone (the last poll, after the manager's scope; ASan reports it).
+TEST(CoinPeerManagerEmergency, StopReleasesTheGuardAndACancelledWaitTouchesNothing)
+{
+    boost::asio::io_context ioc;
+    const auto dir = std::filesystem::temp_directory_path()
+                   / ("c2pool-emergency-guard-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    {
+        CoinPeerManager pm(ioc, "TEST", dir.string(), PeerManagerConfig{});
+        pm.start();
+        pm.arm_emergency_fallbacks();
+        EXPECT_EQ(pm.emergency_attempts(), 1);
+        pm.arm_emergency_fallbacks();               // armed: the guard holds
+        EXPECT_EQ(pm.emergency_attempts(), 1);
+        pm.stop();
+        pm.start();
+        pm.arm_emergency_fallbacks();
+        EXPECT_EQ(pm.emergency_attempts(), 2) << "stop() left the re-arm guard set";
+        ioc.restart();
+        ioc.poll();                                 // the first, cancelled wait's handler runs
+        pm.arm_emergency_fallbacks();               // the second wait is still armed
+        EXPECT_EQ(pm.emergency_attempts(), 2) << "a cancelled wait released the armed wait's guard";
+        pm.stop();
+    }
+    ioc.restart();
+    ioc.poll();                                     // cancelled waits of a manager that is gone
     std::filesystem::remove_all(dir);
 }
 

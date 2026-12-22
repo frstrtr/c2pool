@@ -522,6 +522,19 @@ uint256 share_init_verify(const ShareT& share, bool check_pow = true)
                 if (share.m_segwit_data->m_txid_merkle_link.m_branch.size() > 16)
                     throw std::invalid_argument("segwit txid merkle branch too long");
             }
+
+            // The reference's none-value for segwit_data is the whole
+            // {txid_merkle_link {branch [], index 0}, wtxid_merkle_root 2**256-1}
+            // (p2pool-merged-v36 data.py:767, :2300-2301). It reads there as
+            // None, and a segwit-active share without segwit_data is refused
+            // (data.py:1431). The loader here keeps it as a value, so the same
+            // share is refused here. A coinbase-only share's real segwit_data
+            // ({[], root 0}) is not the none-value and passes.
+            if (!share.m_segwit_data.has_value()
+                || (share.m_segwit_data->m_txid_merkle_link.m_branch.empty()
+                    && share.m_segwit_data->m_wtxid_merkle_root
+                           == SegwitDataDefault::get().m_wtxid_merkle_root))
+                throw std::invalid_argument("share without segwit_data");
         }
     }
 
@@ -2186,7 +2199,7 @@ uint256 verify_share(const ShareT& share, TrackerT& tracker)
 //     / desired_version default to 36.
 //   • FAIL-CLOSED FIRST: check_header_fail_closed(min_header) before any hashing
 //     (decision card #6: nonzero flags/clear_bits/xor_key refused pre-hash).
-//   • donation u16 default = 66 (0.1%, decision card #5) — was 50 on BTC.
+//   • donation u16: no default; every caller passes the share's (the ref_hash's).
 //   • abswork stored %2^64 (NIT-2) so the in-memory value == the wire value
 //     (AbsworkV36Format::Write emits GetLow64()).
 //   • segwit_data ALWAYS populated (v36 >= SEGWIT_ACTIVATION => always active): a
@@ -2197,9 +2210,8 @@ uint256 verify_share(const ShareT& share, TrackerT& tracker)
 //     header assembly. PoW == block-identity duality preserved (share_identity.hpp),
 //     so pow_hash = share_hash exactly as the BTC lane. tx HASHING stays SHA256d.
 //
-// DEFINED-BUT-UNWIRED: nothing calls this at runtime. main_bip110 stays the M2
-// header-follower; PR-B wires create_share_fn + pool::SharechainNode and the
-// operator wire-genesis checkpoint gates the first mint.
+// Runtime caller: mint_submitted_share (stratum/sharechain_wiring.hpp) with
+// --bip110-sharechain, passing the job's donation.
 // ============================================================================
 template <typename TrackerT>
 uint256 create_local_share(
@@ -2210,7 +2222,7 @@ uint256 create_local_share(
     const uint256& prev_share,
     const std::vector<uint256>& merkle_branches,
     const std::vector<unsigned char>& payout_script,
-    uint16_t donation = 66,                         // decision #5: 0.1% -> u16 66 (was 50)
+    uint16_t donation,                              // the share's, as the ref_hash committed it
     const std::vector<MergedAddressEntry>& merged_addrs = {},
     StaleInfo stale_info = StaleInfo::none,
     bool segwit_active = true,                       // v36-genesis: segwit always active

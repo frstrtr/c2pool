@@ -23,17 +23,60 @@
 
 #include <core/web_server.hpp>
 #include <core/uint256.hpp>
+#include <core/donation.hpp>
+#include <core/author_fee.hpp>
+#include <btclibs/util/strencodings.h>
 
 #include <cctype>
+#include <cmath>
+#include <atomic>
+#include <map>
+#include <memory>
+#include <optional>
 #include <cstdio>
+#include <ctime>
 #include <string>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <random>
+#include <span>
+#include <system_error>
 #include <thread>
+#include <utility>
+#include <vector>
 
 using core::MiningInterface;
 
 namespace {
+
+// A fresh directory for the files of one test in this process, removed at
+// the end of the test: <gtest TempDir>/c2pool_dashboard_data_<test>_<token>,
+// the token random per directory. Two processes running the same test (CTest
+// -j, two jobs on one host) never share a file. Declared first in a test, so
+// it outlives every MiningInterface that writes into it.
+struct TestTmpDir {
+    std::filesystem::path dir;
+    TestTmpDir()
+    {
+        const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+        std::random_device rd;
+        const uint64_t token = (static_cast<uint64_t>(rd()) << 32) ^ rd()
+            ^ static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        dir = std::filesystem::path(::testing::TempDir())
+            / ("c2pool_dashboard_data_" + std::string(info ? info->name() : "test") + "_" + std::to_string(token));
+        std::filesystem::create_directories(dir);
+    }
+    ~TestTmpDir()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    TestTmpDir(const TestTmpDir&) = delete;
+    TestTmpDir& operator=(const TestTmpDir&) = delete;
+    std::string file(const std::string& name) const { return (dir / name).string(); }
+};
 
 nlohmann::json find_block(const nlohmann::json& arr, const std::string& hash)
 {
@@ -72,6 +115,14 @@ void wire_dash_template(MiningInterface& mi)
     mi.set_pool_hashrate_fn([]() { return 4294967296.0; });   // 2^32 H/s
 }
 
+// Block times of rows recorded as they are found: the live estimator is a
+// block's rate at find only while the block is within
+// MiningInterface::kLiveRateAtFindMaxLag of now.
+uint64_t found_now(int64_t offset = 0)
+{
+    return static_cast<uint64_t>(static_cast<int64_t>(std::time(nullptr)) + offset);
+}
+
 } // namespace
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -97,14 +148,15 @@ TEST(DashboardData, LuckIsComputedFromTheLiveTemplateWhenTheCacheIsCold)
     // NO dashboard poll has happened: the netdiff cache is cold (0), and the
     // caller passes 0 for both netdiff and pool hashrate — the exact call
     // shape of the DASH record sites after this fix.
-    mi.record_found_block(2516911, uint256S(h1), /*ts=*/1785955172, "DASH",
+    const uint64_t t1 = found_now(-2);
+    mi.record_found_block(2516911, uint256S(h1), /*ts=*/t1, "DASH",
                           "XoZcEFbqwnty5secW7HYjdQEZYfubMkURu", h1,
                           /*network_difficulty=*/0.0,
                           /*share_difficulty=*/kShareDifficulty,
                           /*pool_hashrate=*/0.0, /*subsidy=*/0);
     // Second block 2 s later: expected_time = 1.0 * 2^32 / 2^32 = 1 s,
     // time_to_find = 2 s, luck = 50%.
-    mi.record_found_block(2516914, uint256S(h2), /*ts=*/1785955174, "DASH",
+    mi.record_found_block(2516914, uint256S(h2), /*ts=*/t1 + 2, "DASH",
                           "XoZcEFbqwnty5secW7HYjdQEZYfubMkURu", h2,
                           0.0, kShareDifficulty, 0.0, 0);
 
@@ -317,16 +369,23 @@ TEST(DashboardData, LegacyProducerWithoutPaymentsTotalIsUnchanged)
 // THE INCIDENT: /fee returned the bare string "1.0" and /local_stats carried
 // fee=1.0 alongside donation_proportion=0.01 — two spellings of the same 1%
 // in two different units, with nothing naming either unit.
+//
+// donation_percent / donation_proportion restated the node-owner fee until
+// 2026-12-16; they are the AUTHOR fee now, as in p2pool (web.py:
+// donation_proportion = donation_percentage/100): the donation field of
+// this node's shares, 66/65535 for --give-author 0.1. The node-owner fee
+// stays in fee / fee_percent.
 TEST(DashboardData, FeeFieldsDeclareTheirUnits)
 {
     MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
                        c2pool::address::Blockchain::DASH);
     mi.set_pool_fee_percent(1.0);
+    mi.set_author_fee_percent(0.1);
     auto stats = mi.rest_local_stats();
     EXPECT_DOUBLE_EQ(stats["fee"].get<double>(), 1.0);            // legacy: percent
     EXPECT_DOUBLE_EQ(stats["fee_percent"].get<double>(), 1.0);    // named unit
-    EXPECT_DOUBLE_EQ(stats["donation_percent"].get<double>(), 1.0);
-    EXPECT_DOUBLE_EQ(stats["donation_proportion"].get<double>(), 0.01);
+    EXPECT_DOUBLE_EQ(stats["donation_percent"].get<double>(), 6600.0 / 65535.0);
+    EXPECT_DOUBLE_EQ(stats["donation_proportion"].get<double>(), 66.0 / 65535.0);
     EXPECT_EQ(stats["fee_units"].get<std::string>(), "percent");
 }
 
@@ -361,13 +420,152 @@ TEST(DashboardData, GlobalStatsLastBlockReadsTheFoundBlockLedger)
     EXPECT_TRUE(gs.contains("local_workers"));
 }
 
+// last_block / last_block_ts are the height and time of the highest
+// parent-chain row that /recent_blocks lists as main_chain (confirmed, or
+// pending with no evidence against it), at a known height at or below the
+// height the parent template builds when that height is known.
+// /local_stats last_block_found is the same row's time. The ledger is the
+// LTC node's of 2026-12-16: six confirmed blocks (3228375 the newest), two
+// pending rows at 27588573 and 27272772, and a merged DOGE row; the template
+// builds 3231071. Before: last_block 27588573 / 1792690954.
+TEST(DashboardData, GlobalStatsLastBlockIsTheNewestParentBlockInRecentBlocks)
+{
+    using FB = MiningInterface::FoundBlock;
+    using St = MiningInterface::BlockStatus;
+    const std::string h3085349 = "e353fe7d65896bfeeab87efec46890ed8f67d5609fc1e365fb76162906075dee";
+    const std::string h3160570 = "62ea7394b708fcb49cd2d1127c0734b5b2d605ea248ec8eea5f93665bb63afb2";
+    const std::string h3204796 = "fdb03a27a5b288d9655ee17dd4d9112dcd815a9587db07a2b5b21b6be402255c";
+    const std::string h3211872 = "84024db9063696eabf560504fa15737d6ab15a560441e5bab7fd51bd03571223";
+    const std::string h3223422 = std::string(56, '0') + "03223422";
+    const std::string h3228375 = std::string(56, '0') + "03228375";
+    const std::string h27588573 = "f11e7c6c88ac3c37cb593086a6f4d666d7fc8101bd60265be8d24d17b367b72a";
+    const std::string h27272772 = "521906df2ba641bf155313b2574a9196070e97fcdaa64d87c04257aded38e96d";
+    const std::string hDoge = std::string(56, '0') + "06500000";
+    const std::string h3228400 = std::string(56, '0') + "03228400";
+    const std::string h3231071 = std::string(56, '0') + "03231071";
+
+    auto row = [](uint64_t height, const std::string& hash, uint64_t ts, St status,
+                  const std::string& chain = "LTC", const std::string& parent_hash = "") {
+        FB b;
+        b.height = height;
+        b.hash = hash;
+        b.ts = ts;
+        b.status = status;
+        b.chain = chain;
+        b.parent_hash = parent_hash;
+        if (status == St::confirmed) b.confirmations = 100;
+        b.network_difficulty = 9.5e7;
+        b.authorship = MiningInterface::BlockAuthorship::sharechain_peer;
+        return b;
+    };
+    const std::vector<FB> on_disk = {
+        row(3085349, h3085349, 1775491294, St::confirmed),
+        row(3160570, h3160570, 1786832375, St::confirmed),
+        row(3204796, h3204796, 1793436566, St::confirmed),
+        row(3211872, h3211872, 1794498365, St::confirmed),
+        row(3223422, h3223422, 1796292751, St::confirmed),
+        row(3228375, h3228375, 1797035701, St::confirmed),
+        row(27588573, h27588573, 1792690954, St::pending),
+        row(27272772, h27272772, 1787831788, St::pending),
+        row(6500000, hDoge, 1797035701, St::confirmed, "DOGE", h3228375),
+    };
+
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    // The parent template: it builds 3231071 (valid) or is not known.
+    MiningInterface::CoinWorkInfo work;
+    work.valid = true;
+    work.height = 3231071;
+    work.network_difficulty = 9.5e7;
+    mi.set_coin_work_fn([&work]() { return work; });
+    mi.set_found_block_persistence([](const FB&) { return true; },
+                                   [&on_disk]() { return on_disk; });
+    mi.load_persisted_found_blocks();
+
+    // The highest height among the /recent_blocks rows with main_chain.
+    auto recent_main_chain_max = [&mi]() {
+        uint64_t best = 0;
+        for (const auto& r : mi.rest_recent_blocks())
+            if (r["main_chain"].get<bool>() && r["height"].get<uint64_t>() > best)
+                best = r["height"].get<uint64_t>();
+        return best;
+    };
+    auto expect_last = [&mi](uint64_t height, uint64_t ts, const char* phase) {
+        const auto gs = mi.rest_global_stats();
+        EXPECT_EQ(gs["last_block"].get<uint64_t>(), height) << phase;
+        ASSERT_TRUE(gs["last_block_ts"].is_number()) << phase;
+        EXPECT_EQ(gs["last_block_ts"].get<uint64_t>(), ts) << phase;
+        const auto ls = mi.rest_local_stats();
+        ASSERT_TRUE(ls["last_block_found"].is_number()) << phase;
+        EXPECT_EQ(ls["last_block_found"].get<uint64_t>(), ts)
+            << phase << ": /local_stats last_block_found is the same row";
+    };
+
+    // A. Right after a restart: no verdict has run, no row has evidence
+    // against it; the template builds 3231071. The rows above it and the
+    // merged DOGE row are not last_block.
+    EXPECT_EQ(mi.rest_local_stats()["network_height"].get<uint64_t>(), 3231071u);
+    expect_last(3228375, 1797035701, "A: template height 3231071");
+
+    // B. The verdict lane has run: the header chain holds the six confirmed
+    // blocks, spans 2026-04-01..2026-12-16, and does not hold the two
+    // pending rows' hashes, so /recent_blocks lists them main_chain:false.
+    // The template height is then not known (no bound).
+    auto in_header_chain = [=](const std::string& h) {
+        return h == h3085349 || h == h3160570 || h == h3204796 || h == h3211872
+            || h == h3223422 || h == h3228375;
+    };
+    mi.set_block_field_lookups(
+        [in_header_chain](const std::string& h) { return in_header_chain(h) ? 9.5e7 : 0.0; },
+        [](const std::string&) { return uint32_t(0); });
+    mi.set_block_chain_span_fn([] {
+        return std::pair<uint64_t, uint64_t>{1775001600, 1797379200};
+    });
+    mi.set_block_verify_fn([](const std::string&) { return 0; });
+    EXPECT_EQ(mi.run_block_verification_now(h27588573), 0);
+    EXPECT_EQ(mi.run_block_verification_now(h27272772), 0);
+    {
+        const auto recent = mi.rest_recent_blocks();
+        ASSERT_EQ(recent.size(), 8u) << "the merged DOGE row is not a /recent_blocks row";
+        for (const auto& h : {h27588573, h27272772}) {
+            const auto r = find_block(recent, h);
+            ASSERT_TRUE(r.is_object()) << h;
+            EXPECT_EQ(r["status"].get<std::string>(), "pending") << h;
+            EXPECT_FALSE(r["main_chain"].get<bool>()) << h;
+        }
+    }
+    work.valid = false;
+    EXPECT_TRUE(mi.rest_local_stats()["network_height"].is_null());
+    expect_last(3228375, 1797035701, "B: template height not known");
+    EXPECT_EQ(mi.rest_global_stats()["last_block"].get<uint64_t>(), recent_main_chain_max())
+        << "last_block is the highest /recent_blocks row with main_chain:true";
+
+    // C1. A block at 3228400 is recorded and orphaned (the template builds
+    // 3231071 again): not last_block.
+    work.valid = true;
+    mi.set_block_verify_fn([h3228400](const std::string& h) { return h == h3228400 ? -1 : 0; });
+    mi.record_found_block(3228400, uint256S(h3228400), 1797039451, "LTC",
+                          "", "", 9.5e7, 1.0, 1.0, 1);
+    EXPECT_EQ(mi.run_block_verification_now(h3228400), -1);
+    expect_last(3228375, 1797035701, "C1: orphaned 3228400");
+    EXPECT_EQ(mi.rest_global_stats()["last_block"].get<uint64_t>(), recent_main_chain_max());
+
+    // C2. A fresh block at 3231071, the template's own height, pending with
+    // no evidence against it: last_block at once.
+    mi.record_found_block(3231071, uint256S(h3231071), 1797440101, "LTC",
+                          "", "", 9.5e7, 1.0, 1.0, 1);
+    expect_last(3231071, 1797440101, "C2: pending 3231071 at the template height");
+    EXPECT_EQ(mi.rest_global_stats()["last_block"].get<uint64_t>(), recent_main_chain_max());
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 6. All-time best share survives a restart
 // ═══════════════════════════════════════════════════════════════════════════
 
 TEST(DashboardData, AllTimeBestShareSurvivesARestart)
 {
-    const std::string log_path = "/tmp/c2pool_test_bestshare_statlog.json";
+    TestTmpDir tmp;
+    const std::string log_path = tmp.file("c2pool_test_bestshare_statlog.json");
     std::remove(log_path.c_str());
     std::remove((log_path + ".best.json").c_str());
 
@@ -405,7 +603,8 @@ TEST(DashboardData, AllTimeBestShareSurvivesARestart)
 // A persisted record must only ever RAISE the in-memory one.
 TEST(DashboardData, PersistedBestShareNeverLowersALiveRecord)
 {
-    const std::string log_path = "/tmp/c2pool_test_bestshare_statlog2.json";
+    TestTmpDir tmp;
+    const std::string log_path = tmp.file("c2pool_test_bestshare_statlog2.json");
     std::remove(log_path.c_str());
     std::remove((log_path + ".best.json").c_str());
     {
@@ -538,6 +737,247 @@ TEST(DashboardData, NodeFeeIsZeroNotAbsentWhenNothingIsMiningLocally)
     auto stats = mi.rest_local_stats();
     ASSERT_TRUE(stats.contains("node_fee"));
     EXPECT_DOUBLE_EQ(stats["node_fee"].get<double>(), 0.0);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 7b. The author fee has its own field, apart from the node-owner fee
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Live (2026-12-16): every fee field of /local_stats was the node-owner fee
+// (BTC --fee 0.1 --give-author 0: donation_percent 0.1), and no field carried
+// the author fee at all, though every share commits it.
+TEST(DashboardData, AuthorFeeHasItsOwnField)
+{
+    // (a) an author fee of 0.1% and no node-owner fee: 0.1% is committed as
+    // round(65535 * 0.1 / 100) = 66, i.e. 66/65535 = 0.1007095...%.
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::LITECOIN);
+        mi.set_pool_fee_percent(0.0);
+        mi.set_author_fee_percent(0.1);
+        auto stats = mi.rest_local_stats();
+        ASSERT_TRUE(stats.contains("author_fee_percent"));
+        EXPECT_NEAR(stats["author_fee_percent"].get<double>(), 6600.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_percent"].get<double>(), 6600.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_proportion"].get<double>(), 66.0 / 65535.0, 1e-14);
+        EXPECT_DOUBLE_EQ(stats["fee"].get<double>(), 0.0);
+        EXPECT_DOUBLE_EQ(stats["fee_percent"].get<double>(), 0.0);
+    }
+    // (b) a node-owner fee and no author fee (contabo BTC: --fee 0.1
+    // --give-author 0): the author fee is 0, the node fee stays in fee.
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::BITCOIN);
+        mi.set_pool_fee_percent(0.1);
+        mi.set_author_fee_percent(0.0);
+        auto stats = mi.rest_local_stats();
+        ASSERT_TRUE(stats.contains("author_fee_percent"));
+        EXPECT_NEAR(stats["author_fee_percent"].get<double>(), 0.0, 1e-12);
+        EXPECT_NEAR(stats["donation_percent"].get<double>(), 0.0, 1e-12);
+        EXPECT_NEAR(stats["donation_proportion"].get<double>(), 0.0, 1e-14);
+        EXPECT_DOUBLE_EQ(stats["fee"].get<double>(), 0.1);
+        EXPECT_DOUBLE_EQ(stats["fee_percent"].get<double>(), 0.1);
+    }
+    // (c) pool-wide: the donation output's share of the current PPLNS outputs
+    // (LTC /current_payouts, 2026-12-16: 0.00630115 of 6.25674383).
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::LITECOIN);
+        const auto donation = core::donation::get_donation_script(36);
+        const std::string miner_hex = "76a914" + std::string(40, '1') + "88ac";
+        const std::string donation_hex =
+            HexStr(std::span<const unsigned char>(donation.data(), donation.size()));
+        mi.set_donation_script(donation);
+        // No outputs: no number.
+        EXPECT_TRUE(mi.rest_global_stats()["pool_author_fee_percent"].is_null());
+        mi.set_cached_pplns_outputs({{miner_hex, 625044268ULL}, {donation_hex, 630115ULL}});
+        auto gs = mi.rest_global_stats();
+        ASSERT_TRUE(gs["pool_author_fee_percent"].is_number());
+        EXPECT_NEAR(gs["pool_author_fee_percent"].get<double>(), 0.1007097, 1e-6);
+        EXPECT_NEAR(gs["pool_author_fee_percent"].get<double>(),
+                    630115.0 * 100.0 / (625044268.0 + 630115.0), 1e-12);
+        // The pre-V36 P2PK donation is matched by its key's P2PKH address,
+        // the row /current_payouts shows it under.
+        const auto p2pk = core::donation::get_donation_script(35);
+        mi.set_donation_script(p2pk);
+        mi.set_cached_pplns_outputs(
+            {{miner_hex, 625044268ULL},
+             {HexStr(std::span<const unsigned char>(p2pk.data(), p2pk.size())), 630115ULL}});
+        EXPECT_NEAR(mi.rest_global_stats()["pool_author_fee_percent"].get<double>(),
+                    630115.0 * 100.0 / (625044268.0 + 630115.0), 1e-12);
+    }
+    // No donation script to find among the outputs: unknown, not 0.
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::LITECOIN);
+        mi.set_cached_pplns_outputs({{"76a914" + std::string(40, '1') + "88ac", 625044268ULL}});
+        EXPECT_TRUE(mi.rest_global_stats()["pool_author_fee_percent"].is_null());
+    }
+}
+
+// BTC, BCH and DGB with no --give-author: the shares' donation follows the
+// version the node mints (core::author_fee_pct), so the author fee shown is
+// asked at each read: 66/65535 while V35 shares are minted, 328/65535 from the
+// first V36 share, with no restart. An explicit --give-author shows the same
+// value at both versions. The function replaces set_author_fee_percent's.
+TEST(DashboardData, AuthorFeeFollowsTheMintedShareVersion)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::BITCOIN);
+    mi.set_author_fee_percent(2.5);   // overridden by the function below
+    std::atomic<int64_t> minted{35};
+    std::optional<double> give_author;   // unset: by share version
+    mi.set_author_fee_percent_fn([&minted, &give_author]() {
+        return core::author_fee_pct(give_author, minted.load());
+    });
+    const auto shown = [&mi]() { return mi.rest_local_stats(); };
+    {
+        auto stats = shown();
+        EXPECT_NEAR(stats["author_fee_percent"].get<double>(), 6600.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_percent"].get<double>(), 6600.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_proportion"].get<double>(), 66.0 / 65535.0, 1e-14);
+    }
+    minted = 36;   // the first V36 share
+    {
+        auto stats = shown();
+        EXPECT_NEAR(stats["author_fee_percent"].get<double>(), 32800.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_percent"].get<double>(), 32800.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_proportion"].get<double>(), 328.0 / 65535.0, 1e-14);
+    }
+    give_author = 0.3;   // --give-author 0.3: 197/65535 at both versions
+    for (int64_t v : {int64_t(35), int64_t(36)}) {
+        minted = v;
+        EXPECT_NEAR(shown()["author_fee_percent"].get<double>(), 19700.0 / 65535.0, 1e-12) << v;
+    }
+}
+
+namespace {
+
+std::string slurp_squashed(const std::string& rel)
+{
+    std::ifstream f(std::string(C2POOL_SRC_ROOT) + "/" + rel, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    EXPECT_FALSE(text.empty()) << "cannot read " << rel;
+    // Whitespace runs as one space, so a call split over lines matches.
+    std::string out;
+    bool ws = false;
+    for (char c : text) {
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+            ws = true;
+            continue;
+        }
+        if (ws && !out.empty())
+            out += ' ';
+        ws = false;
+        out += c;
+    }
+    return out;
+}
+
+std::size_t count_of(const std::string& hay, const std::string& needle)
+{
+    std::size_t n = 0;
+    for (auto p = hay.find(needle); p != std::string::npos; p = hay.find(needle, p + needle.size()))
+        ++n;
+    return n;
+}
+
+} // namespace
+
+// Every coin binary hands its web server the author fee its shares carry,
+// and BCH / DGB the node-owner fee they arm (they showed fee 0 with --fee).
+// BTC, BCH and DGB hand it as a function of the share version the node mints
+// (their donation follows it with no --give-author).
+// c2pool-bip110 without --bip110-sharechain pays --give-author to the
+// --node-owner-address: author fee 0 there, and that part in the node fee;
+// with no --node-owner-address nobody is paid a node fee.
+TEST(DashboardData, EveryCoinMainWiresItsFeesIntoItsWebServer)
+{
+    struct Lane {
+        const char* file;
+        const char* after;     // the web server / its MiningInterface exists
+        const char* author;    // the one author-fee call
+        const char* pool_fee;  // the one node-owner-fee call (nullptr: wired before)
+        const char* fee_rule;  // what the node-owner fee shown is (nullptr: the call says)
+    };
+    const Lane lanes[] = {
+        {"c2pool/main_ltc.cpp", "core::WebServer web_server(",
+         "web_server.get_mining_interface()->set_author_fee_percent(dev_donation);", nullptr, nullptr},
+        {"c2pool/main_dash.cpp", "web_server = std::make_unique<core::WebServer>(",
+         "web_server->get_mining_interface()->set_author_fee_percent(dev_donation);", nullptr, nullptr},
+        {"c2pool/main_btc.cpp", "mi->set_pool_fee_percent(node_owner_fee);",
+         "mi->set_author_fee_percent_fn([dev_donation, auto_ratchet]() { "
+         "return core::author_fee_pct(dev_donation, auto_ratchet->mint_version_peek()); });",
+         nullptr, nullptr},
+        {"impl/bch/pool_entrypoint.hpp", "auto* mi = web_server->get_mining_interface();",
+         "mi->set_author_fee_percent_fn([dev_donation, job_share_version]() { "
+         "return core::author_fee_pct(dev_donation, job_share_version->load(std::memory_order_relaxed)); });",
+         "mi->set_pool_fee_percent(armed_node_owner_fee);",
+         "armed_node_owner_fee = node_owner_fee;"},
+        {"c2pool/main_dgb.cpp", "auto* mi = web_server->get_mining_interface();",
+         "mi->set_author_fee_percent_fn([give_author_pct, dgb_versions]() { "
+         "return core::author_fee_pct(give_author_pct, dgb_versions->mint_version_peek()); });",
+         "mi->set_pool_fee_percent(armed_node_owner_fee);",
+         "armed_node_owner_fee = node_owner_fee;"},
+        {"c2pool/main_bip110.cpp", "web_server->set_dashboard_dir(dashboard_dir);",
+         "mi->set_author_fee_percent(sharechain_enabled ? share_donation * 100.0 / 65535.0 : 0.0);",
+         "mi->set_pool_fee_percent(sharechain_enabled ? node_owner_fee_pct : (donation_address.empty() "
+         "? 0.0 : node_owner_fee_pct + give_author_pct));",
+         nullptr},
+    };
+    for (const auto& l : lanes) {
+        const std::string m = slurp_squashed(l.file);
+        const auto after = m.find(l.after);
+        ASSERT_NE(after, std::string::npos) << l.file << ": " << l.after;
+        EXPECT_EQ(count_of(m, "set_author_fee_percent(") + count_of(m, "set_author_fee_percent_fn("), 1u)
+            << l.file;
+        const auto author = m.find(l.author);
+        ASSERT_NE(author, std::string::npos) << l.file << ": " << l.author;
+        EXPECT_GT(author, after) << l.file << ": the author fee is set before its web server exists";
+        if (l.pool_fee) {
+            EXPECT_EQ(count_of(m, "set_pool_fee_percent("), 1u) << l.file;
+            const auto pool_fee = m.find(l.pool_fee);
+            ASSERT_NE(pool_fee, std::string::npos) << l.file << ": " << l.pool_fee;
+            EXPECT_GT(pool_fee, after) << l.file;
+            if (l.fee_rule) {
+                const auto rule = m.find(l.fee_rule);
+                ASSERT_NE(rule, std::string::npos) << l.file << ": " << l.fee_rule;
+                EXPECT_EQ(count_of(m, l.fee_rule), 1u) << l.file;
+            }
+        }
+    }
+    // BCH / DGB: the fee shown is the one armed, set where the work source
+    // arms it.
+    for (const char* file : {"impl/bch/pool_entrypoint.hpp", "c2pool/main_dgb.cpp"}) {
+        const std::string m = slurp_squashed(file);
+        const auto armed = m.find("armed_node_owner_fee = node_owner_fee;");
+        ASSERT_NE(armed, std::string::npos) << file;
+        const auto arm = m.rfind("work_source->set_node_owner_fee(node_owner_fee,", armed);
+        ASSERT_NE(arm, std::string::npos) << file;
+        EXPECT_LT(armed - arm, 120u) << file << ": armed_node_owner_fee is set away from the arm";
+        EXPECT_EQ(count_of(m, "double armed_node_owner_fee = 0.0;"), 1u) << file;
+    }
+    // BIP110's sharechain shares carry the --give-author donation: the
+    // author fee shown is the share_donation both seams receive.
+    const std::string wiring = slurp_squashed("impl/bip110/stratum/sharechain_wiring.hpp");
+    EXPECT_NE(wiring.find("p.donation = donation; // the minted share carries the same"), std::string::npos);
+    EXPECT_NE(wiring.find("/* donation */ donation, // the job's ref_hash committed to it"), std::string::npos);
+    EXPECT_NE(slurp_squashed("c2pool/main_bip110.cpp")
+                  .find("const uint16_t share_donation = core::donation_percent_to_u16(give_author_pct);"),
+              std::string::npos);
+    // Without --bip110-sharechain the donation script is the
+    // --node-owner-address and --give-author is paid to it; the owner output
+    // falls back to that script (no node-owner script is ever set), so with
+    // no --node-owner-address there is none.
+    const std::string bip110 = slurp_squashed("c2pool/main_bip110.cpp");
+    EXPECT_EQ(count_of(bip110, "set_node_owner_script("), 0u);
+    EXPECT_NE(slurp_squashed("impl/bip110/stratum/work_source.cpp")
+                  .find("owner_script = !node_owner_script_.empty() ? node_owner_script_ : donation_script_;"),
+              std::string::npos);
+    const auto owner_don = bip110.find("auto donation_script = core::address_to_script(donation_address);");
+    ASSERT_NE(owner_don, std::string::npos);
+    EXPECT_NE(bip110.find("work_source->set_donation_script(donation_script);", owner_don), std::string::npos);
+    EXPECT_NE(bip110.find("work_source->set_give_author_ppm(give_author_ppm);"), std::string::npos);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -701,7 +1141,8 @@ constexpr double kWeekBinWidth = 604800.0 / 300.0;  // 2016.0
 
 TEST(DashboardData, GraphViewsSidecarRoundTrip)
 {
-    const std::string path = "/tmp/c2pool_test_g4_views.json";
+    TestTmpDir tmp;
+    const std::string path = tmp.file("c2pool_test_g4_views.json");
     std::remove(path.c_str());
     std::remove((path + ".views").c_str());
     std::remove((path + ".best.json").c_str());
@@ -754,7 +1195,8 @@ TEST(DashboardData, GraphViewsSidecarRoundTrip)
 // into DOA — review-mandated served-dict hygiene).
 TEST(DashboardData, GraphViewsPoolRatesServedShapeHasNoNullKey)
 {
-    const std::string path = "/tmp/c2pool_test_g4_poolrates.json";
+    TestTmpDir tmp;
+    const std::string path = tmp.file("c2pool_test_g4_poolrates.json");
     std::remove(path.c_str());
     std::remove((path + ".views").c_str());
     std::remove((path + ".best.json").c_str());
@@ -788,7 +1230,8 @@ TEST(DashboardData, GraphViewsPoolRatesServedShapeHasNoNullKey)
 // file from loading; the node degrades to reseed-from-flat and keeps serving.
 TEST(DashboardData, GraphViewsCorruptSidecarDegradesToFlatSeed)
 {
-    const std::string path = "/tmp/c2pool_test_g4_corrupt.json";
+    TestTmpDir tmp;
+    const std::string path = tmp.file("c2pool_test_g4_corrupt.json");
     std::remove(path.c_str());
     std::remove((path + ".views").c_str());
     std::remove((path + ".best.json").c_str());
@@ -823,7 +1266,8 @@ TEST(DashboardData, GraphViewsCorruptSidecarDegradesToFlatSeed)
 // absent sidecar on an existing flat log is the ordinary upgrade path.
 TEST(DashboardData, GraphViewsTruncatedAndMissingSidecarTolerated)
 {
-    const std::string path = "/tmp/c2pool_test_g4_trunc.json";
+    TestTmpDir tmp;
+    const std::string path = tmp.file("c2pool_test_g4_trunc.json");
     std::remove(path.c_str());
     std::remove((path + ".views").c_str());
     std::remove((path + ".best.json").c_str());
@@ -887,16 +1331,17 @@ TEST(DashboardData, RecentBlocksCarriesOracleParityResidualFields)
     const std::string h2 =
         "2222222222222222222222222222222222222222222222222222222222222222";
     // Two blocks 2 s apart -> the newer row computes a luck (single-hashrate).
-    mi.record_found_block(2516911, uint256S(h1), 1785955172, "DASH",
+    const uint64_t t1 = found_now(-2);
+    mi.record_found_block(2516911, uint256S(h1), t1, "DASH",
                           "XoZcEFbqwnty5secW7HYjdQEZYfubMkURu", h1,
                           0.0, kShareDifficulty, 0.0, 0);
-    mi.record_found_block(2516914, uint256S(h2), 1785955174, "DASH",
+    mi.record_found_block(2516914, uint256S(h2), t1 + 2, "DASH",
                           "XoZcEFbqwnty5secW7HYjdQEZYfubMkURu", h2,
                           0.0, kShareDifficulty, 0.0, 0);
 
     // As of the second block's own time, so the open round after it adds
     // nothing to the pool aggregate below.
-    auto arr = mi.rest_recent_blocks_at(1785955174.0);
+    auto arr = mi.rest_recent_blocks_at(static_cast<double>(t1 + 2));
     auto blk = find_block(arr, h2);
     ASSERT_TRUE(blk.is_object());
 
@@ -1027,10 +1472,11 @@ TEST(DashboardData, HeaderLookupFillsNetdiffWhenTemplateAndCacheAreCold)
 
     // First (predecessor) block, then the winning block 2 s later — the exact
     // call shape of the replay hook: netdiff 0, pool_hashrate 0, subsidy 0.
-    mi.record_found_block(2531045, uint256S(h1), /*ts=*/1788182946, "DASH",
+    const uint64_t t1 = found_now(-2);
+    mi.record_found_block(2531045, uint256S(h1), /*ts=*/t1, "DASH",
                           "XghFtkZ8W3vhEHejUBbD3n387hemVJ6Pt4", h1,
                           0.0, kShareDifficulty, 0.0, 0);
-    mi.record_found_block(2531046, uint256S(h2), /*ts=*/1788182948, "DASH",
+    mi.record_found_block(2531046, uint256S(h2), /*ts=*/t1 + 2, "DASH",
                           "XghFtkZ8W3vhEHejUBbD3n387hemVJ6Pt4", h2,
                           0.0, kShareDifficulty, 0.0, 0);
 
@@ -1098,9 +1544,10 @@ TEST(DashboardData, EnrichmentFillsNetdiffOnAlreadyAttributedRow)
         "3333333333333333333333333333333333333333333333333333333333330002";
     // Predecessor, then the attributed win with NO netdiff (no header, no
     // template) — lands attributed but luck-less.
-    mi.record_found_block(2531045, uint256S(h1), 1788182946, "DASH",
+    const uint64_t t1 = found_now(-2);
+    mi.record_found_block(2531045, uint256S(h1), t1, "DASH",
                           "Xminer", h1, 0.0, kShareDifficulty, 0.0, 0);
-    mi.record_found_block(2531046, uint256S(h2), 1788182948, "DASH",
+    mi.record_found_block(2531046, uint256S(h2), t1 + 2, "DASH",
                           "Xminer", h2, 0.0, kShareDifficulty, 0.0, 0);
     {
         auto blk = find_block(mi.rest_recent_blocks(), h2);
@@ -1109,7 +1556,7 @@ TEST(DashboardData, EnrichmentFillsNetdiffOnAlreadyAttributedRow)
         EXPECT_TRUE(blk["luck"].is_null());
     }
     // A later attributed record for the same block carries the real netdiff.
-    mi.record_found_block(2531046, uint256S(h2), 1788182948, "DASH",
+    mi.record_found_block(2531046, uint256S(h2), t1 + 2, "DASH",
                           "Xminer", h2, /*network_difficulty=*/1.0,
                           kShareDifficulty, 4294967296.0, 0);
 
@@ -1274,6 +1721,135 @@ TEST(Bip110Dashboard, CurrencyInfoEmbeddedTrueViaDisplayOverride)
     // F3: display-only override flips it true without arming any coin-node path.
     mi.set_embedded_display(true);
     EXPECT_TRUE(mi.rest_web_currency_info().value("embedded", false));
+}
+
+// BIP-110 explorer links: no public explorer indexes the fork, so with the
+// bundled explorer on the block prefix is its /block?q= page under /explorer
+// (or the configured explorer URL), and the address / tx prefixes are absent
+// (the bundled explorer has no address page and resolves mempool txs only).
+// With it off every prefix is absent. Never a Bitcoin or Litecoin explorer.
+namespace {
+const char* const kBip110Hash =
+    "00000000000000000dbc9b6d3a2e40ebbbeeb5c65f750a26f05616f5097ffb53";
+const char* const kBip110Miner = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+
+void make_bip110(MiningInterface& mi, bool explorer)
+{
+    mi.set_coin_label("BIP110");
+    mi.set_explorer_enabled(explorer);
+    mi.record_found_block(984099, uint256S(kBip110Hash), 1795000000, "BIP110",
+                          kBip110Miner, kBip110Hash, 0.0, 0.0, 0.0, 312500000,
+                          MiningInterface::BlockAuthorship::this_node);
+}
+} // namespace
+
+TEST(Bip110Dashboard, ExplorerOnLinksBlocksToTheOwnExplorerOnly)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::BITCOIN);
+    make_bip110(mi, /*explorer=*/true);
+
+    const auto ci = mi.rest_web_currency_info();
+    EXPECT_EQ(ci.value("block_explorer_url_prefix", std::string()), "/explorer/block?q=");
+    EXPECT_FALSE(ci.contains("address_explorer_url_prefix")) << ci.dump();
+    EXPECT_FALSE(ci.contains("tx_explorer_url_prefix")) << ci.dump();
+    EXPECT_TRUE(ci.value("explorer_enabled", false));
+    ASSERT_TRUE(ci["coins"].is_array());
+    ASSERT_EQ(ci["coins"].size(), 1u);
+    EXPECT_EQ(ci["coins"][0].value("symbol", std::string()), "BIP110");
+    EXPECT_EQ(ci["coins"][0].value("block_explorer_url_prefix", std::string()),
+              "/explorer/block?q=");
+    EXPECT_FALSE(ci["coins"][0].contains("address_explorer_url_prefix"));
+    EXPECT_FALSE(ci["coins"][0].contains("tx_explorer_url_prefix"));
+
+    const std::string want = std::string("/explorer/block?q=") + kBip110Hash;
+    const auto blk = find_block(mi.rest_recent_blocks(), kBip110Hash);
+    ASSERT_TRUE(blk.is_object());
+    EXPECT_EQ(blk["explorer_url"].get<std::string>(), want);
+    const auto mp = mi.rest_miner_payouts(kBip110Miner);
+    ASSERT_EQ(mp["blocks"].size(), 1u) << mp.dump();
+    EXPECT_EQ(mp["blocks"][0]["explorer_url"].get<std::string>(), want);
+
+    // A configured explorer URL is the base (a trailing '/' is dropped).
+    mi.set_explorer_url("https://bip110.example/explorer/");
+    EXPECT_EQ(mi.rest_web_currency_info().value("block_explorer_url_prefix", std::string()),
+              "https://bip110.example/explorer/block?q=");
+    EXPECT_EQ(find_block(mi.rest_recent_blocks(), kBip110Hash)["explorer_url"].get<std::string>(),
+              std::string("https://bip110.example/explorer/block?q=") + kBip110Hash);
+}
+
+TEST(Bip110Dashboard, ExplorerOffPublishesNoExplorerLinks)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::BITCOIN);
+    make_bip110(mi, /*explorer=*/false);
+
+    const auto ci = mi.rest_web_currency_info();
+    for (const char* key : {"address_explorer_url_prefix", "block_explorer_url_prefix",
+                            "tx_explorer_url_prefix"}) {
+        EXPECT_FALSE(ci.contains(key)) << key << " in " << ci.dump();
+        EXPECT_FALSE(ci["coins"][0].contains(key)) << key;
+    }
+    const auto blk = find_block(mi.rest_recent_blocks(), kBip110Hash);
+    ASSERT_TRUE(blk.is_object());
+    EXPECT_TRUE(blk["explorer_url"].is_null()) << blk["explorer_url"].dump();
+    const auto mp = mi.rest_miner_payouts(kBip110Miner);
+    ASSERT_EQ(mp["blocks"].size(), 1u) << mp.dump();
+    EXPECT_TRUE(mp["blocks"][0]["explorer_url"].is_null());
+}
+
+TEST(Bip110Dashboard, OperatorExplorerLinksWinOverTheOwnExplorer)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::BITCOIN);
+    make_bip110(mi, /*explorer=*/true);
+    mi.set_custom_explorer_links("https://x.example/a/", "https://x.example/b/",
+                                 "https://x.example/t/");
+    const auto ci = mi.rest_web_currency_info();
+    EXPECT_EQ(ci.value("address_explorer_url_prefix", std::string()), "https://x.example/a/");
+    EXPECT_EQ(ci.value("block_explorer_url_prefix", std::string()), "https://x.example/b/");
+    EXPECT_EQ(ci.value("tx_explorer_url_prefix", std::string()), "https://x.example/t/");
+}
+
+// The same fields on the Bitcoin-enum coins are unchanged by the explorer
+// switch: BTC keeps blockchair/bitcoin, BCH blockchair/bitcoin-cash.
+TEST(Bip110Dashboard, BtcAndBchExplorerLinksIgnoreTheExplorerSwitch)
+{
+    for (const char* label : {"", "BCH"}) {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::BITCOIN);
+        if (*label) mi.set_coin_label(label);
+        mi.set_explorer_enabled(true);
+        const std::string slug = *label ? "bitcoin-cash" : "bitcoin";
+        const auto ci = mi.rest_web_currency_info();
+        EXPECT_EQ(ci.value("address_explorer_url_prefix", std::string()),
+                  "https://blockchair.com/" + slug + "/address/");
+        EXPECT_EQ(ci.value("block_explorer_url_prefix", std::string()),
+                  "https://blockchair.com/" + slug + "/block/");
+        EXPECT_EQ(ci.value("tx_explorer_url_prefix", std::string()),
+                  "https://blockchair.com/" + slug + "/transaction/");
+        EXPECT_EQ(ci["coins"][0].value("block_explorer_url_prefix", std::string()),
+                  "https://blockchair.com/" + slug + "/block/");
+    }
+}
+
+// /miner_payouts links a block through the coin's own block explorer (the
+// /recent_blocks prefix), not Bitcoin's on every non-LTC coin.
+TEST(DashboardData, MinerPayoutsLinkTheCoinsOwnBlockExplorer)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DASH);
+    const std::string h =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const std::string miner = "XoZcEFbqwnty5secW7HYjdQEZYfubMkURu";
+    mi.record_found_block(2516911, uint256S(h), 1785955172, "DASH", miner, h,
+                          0.0, 0.0, 0.0, 0, MiningInterface::BlockAuthorship::this_node);
+    const auto mp = mi.rest_miner_payouts(miner);
+    ASSERT_EQ(mp["blocks"].size(), 1u) << mp.dump();
+    EXPECT_EQ(mp["blocks"][0]["explorer_url"].get<std::string>(),
+              "https://blockchair.com/dash/block/" + h);
+    EXPECT_EQ(find_block(mi.rest_recent_blocks(), h)["explorer_url"].get<std::string>(),
+              "https://blockchair.com/dash/block/" + h);
 }
 
 // ---------------------------------------------------------------------------
@@ -1892,6 +2468,34 @@ TEST(DashboardData, BestShareIsFedByLocalPseudoshares)
     EXPECT_EQ(bs["round"]["miner"].get<std::string>(), "w1");
 }
 
+// The cheap gate the BTC/BCH Best Share sinks (and the LTC path) run before
+// rebuilding a share's hash: true exactly when update_best_difficulty would
+// raise a leg.
+TEST(DashboardData, BestDifficultyGateMatchesTheLegs)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::BITCOIN);
+    EXPECT_FALSE(mi.beats_best_difficulty(0.0, false));
+    EXPECT_FALSE(mi.beats_best_difficulty(-1.0, false));
+    EXPECT_TRUE(mi.beats_best_difficulty(10.0, false));
+
+    mi.update_best_difficulty(100.0, "w1", "", /*update_merged=*/false);
+    EXPECT_FALSE(mi.beats_best_difficulty(100.0, false));   // equal raises nothing
+    EXPECT_FALSE(mi.beats_best_difficulty(99.0, false));
+    EXPECT_TRUE(mi.beats_best_difficulty(100.5, false));
+    // The merged legs were not raised, so with them any positive share counts.
+    EXPECT_TRUE(mi.beats_best_difficulty(50.0, true));
+
+    // A new round: the round leg is 0 again, so a lower share can set it.
+    mi.reset_best_difficulty_round();
+    EXPECT_TRUE(mi.beats_best_difficulty(50.0, false));
+    mi.update_best_difficulty(50.0, "w2", "", false);
+    EXPECT_FALSE(mi.beats_best_difficulty(50.0, false));
+    auto bs = mi.rest_best_share();
+    EXPECT_DOUBLE_EQ(bs["round"]["difficulty"].get<double>(), 50.0);
+    EXPECT_DOUBLE_EQ(bs["all_time"]["difficulty"].get<double>(), 100.0);
+}
+
 TEST(DashboardData, SharechainShareTargetsDoNotReachBestShare)
 {
     MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
@@ -1911,7 +2515,7 @@ TEST(DashboardData, SharechainShareTargetsDoNotReachBestShare)
     EXPECT_EQ(bs["round"]["miner"].get<std::string>(), "w1");
     EXPECT_DOUBLE_EQ(bs["merged"]["round"]["difficulty"].get<double>(), 1.5e6);
 
-    // Default (DASH / bip110 callers) still raises the PRIMARY legs only.
+    // Default (the DASH stratum submit feed) raises the PRIMARY legs only.
     mi.record_share_difficulty(2.0e6, "dash", "ab");
     bs = mi.rest_best_share();
     EXPECT_DOUBLE_EQ(bs["round"]["difficulty"].get<double>(), 2.0e6);
@@ -1947,7 +2551,8 @@ TEST(DashboardData, BestShareMedianRowIsTheWindowMedian)
 
 TEST(DashboardData, MergedAllTimeBestShareSurvivesARestart)
 {
-    const std::string log_path = "/tmp/c2pool_test_bestshare_merged_statlog.json";
+    TestTmpDir tmp;
+    const std::string log_path = tmp.file("c2pool_test_bestshare_merged_statlog.json");
     std::remove(log_path.c_str());
     std::remove((log_path + ".best.json").c_str());
     {
@@ -2008,11 +2613,13 @@ TEST(DashboardData, BestPseudoshareHashIsItsHeadersPowHash)
 // A v1 sidecar (no "v") on LTC holds a sharechain share TARGET: the LTC card's
 // only feed was the verify hook, which reported every pool miner's share
 // target. It must not come back as this node's all-time record (field 2026-11:
-// a peer's 21631 on two unrelated nodes). DASH's feeds did not change, so its
-// v1 files keep loading.
+// a peer's 21631 on two unrelated nodes). DASH's v1/v2 primary leg was fed by
+// its share tracker hook too and is dropped below v3
+// (web_server_best_share_at_time_test.cpp).
 TEST(DashboardData, PreFixLtcBestShareSidecarIsDropped)
 {
-    const std::string log_path = "/tmp/c2pool_test_bestshare_v1_statlog.json";
+    TestTmpDir tmp;
+    const std::string log_path = tmp.file("c2pool_test_bestshare_v1_statlog.json");
     const std::string side = log_path + ".best.json";
     const auto write_v1 = [&side] {
         std::ofstream f(side, std::ios::trunc);
@@ -2030,14 +2637,15 @@ TEST(DashboardData, PreFixLtcBestShareSidecarIsDropped)
         EXPECT_DOUBLE_EQ(bs["all_time"]["difficulty"].get<double>(), 0.0)
             << "a peer's share target came back as this node's record";
         EXPECT_FALSE(bs["has_best_share"].get<bool>());
-        // The first local hash starts the record; the file is rewritten as v2.
+        // The first local hash starts the record; the file is rewritten as
+        // the current version (v3: v2 plus the at-share difficulty).
         best_pseudoshare(mi, 900.0, "w1");
         mi.save_stat_log();
     }
     {
         std::ifstream f(side);
         const auto j = nlohmann::json::parse(f);
-        EXPECT_EQ(j.value("v", 0), 2);
+        EXPECT_EQ(j.value("v", 0), 3);
         EXPECT_DOUBLE_EQ(j.value("difficulty", 0.0), 900.0);
     }
     {
@@ -2047,7 +2655,7 @@ TEST(DashboardData, PreFixLtcBestShareSidecarIsDropped)
         mi.load_stat_log();
         const auto bs = mi.rest_best_share();
         EXPECT_DOUBLE_EQ(bs["all_time"]["difficulty"].get<double>(), 900.0)
-            << "a v2 file is this node's own record";
+            << "a v3 file is this node's own record";
         EXPECT_EQ(bs["all_time"]["miner"].get<std::string>(), "w1");
     }
 
@@ -2057,9 +2665,380 @@ TEST(DashboardData, PreFixLtcBestShareSidecarIsDropped)
                            c2pool::address::Blockchain::DASH);
         mi.set_stat_log_path(log_path);
         mi.load_stat_log();
-        EXPECT_DOUBLE_EQ(mi.rest_best_share()["all_time"]["difficulty"].get<double>(), 21631.0)
-            << "DASH's feeds are unchanged; its v1 files load as before";
+        EXPECT_DOUBLE_EQ(mi.rest_best_share()["all_time"]["difficulty"].get<double>(), 0.0)
+            << "a DASH v1 primary leg was fed by the share tracker hook";
     }
     std::remove(log_path.c_str());
     std::remove(side.c_str());
+}
+
+// #1142 item 11: /network_difficulty?period= windows the history the way
+// p2pool-dash does instead of ignoring the query and returning everything.
+TEST(DashboardData, NetworkDifficultyPeriodWindowsAndAnchorsTheHistory)
+{
+    const double now = 1'000'000.0;
+    const std::vector<std::pair<double, double>> samples = {
+        {now - 7200, 10.0},   // before the hour window: the anchor value
+        {now - 1800, 20.0},
+        {now - 600,  30.0},
+    };
+    auto arr = MiningInterface::window_network_difficulty(samples, now, "hour", 40.0);
+    ASSERT_EQ(arr.size(), 4u);
+    EXPECT_DOUBLE_EQ(arr[0]["ts"].get<double>(), now - 3600);
+    EXPECT_DOUBLE_EQ(arr[0]["network_diff"].get<double>(), 10.0);
+    EXPECT_EQ(arr[0]["source"], "window_start");
+    EXPECT_DOUBLE_EQ(arr[1]["network_diff"].get<double>(), 20.0);
+    EXPECT_DOUBLE_EQ(arr[2]["network_diff"].get<double>(), 30.0);
+    EXPECT_DOUBLE_EQ(arr[3]["ts"].get<double>(), now);
+    EXPECT_DOUBLE_EQ(arr[3]["network_diff"].get<double>(), 40.0);
+    EXPECT_EQ(arr[3]["source"], "current");
+
+    // "day" keeps the pre-hour sample; an unknown period reads as "day".
+    EXPECT_EQ(MiningInterface::window_network_difficulty(samples, now, "day", 40.0).size(), 4u);
+    EXPECT_EQ(MiningInterface::window_network_difficulty(samples, now, "bogus", 40.0),
+              MiningInterface::window_network_difficulty(samples, now, "day", 40.0));
+}
+
+TEST(DashboardData, NetworkDifficultyPeriodInterpolatesAnEmptyWindow)
+{
+    const double now = 1'000'000.0;
+    // Only a pre-window sample: hold 10 at the start, ramp to the live 70.
+    const std::vector<std::pair<double, double>> samples = {{now - 7200, 10.0}};
+    auto arr = MiningInterface::window_network_difficulty(samples, now, "hour", 70.0);
+    ASSERT_EQ(arr.size(), 7u);   // start + 5 fills + current
+    double last_ts = -1;
+    for (const auto& p : arr) {
+        EXPECT_GT(p["ts"].get<double>(), last_ts);
+        last_ts = p["ts"].get<double>();
+    }
+    EXPECT_EQ(arr[3]["source"], "interpolated");
+    EXPECT_DOUBLE_EQ(arr[3]["ts"].get<double>(), now - 1800);
+    EXPECT_DOUBLE_EQ(arr[3]["network_diff"].get<double>(), 40.0);
+
+    // Nothing known at all: an empty array, never a fabricated zero line.
+    EXPECT_TRUE(MiningInterface::window_network_difficulty({}, now, "hour", 0.0).empty());
+}
+
+TEST(DashboardData, NetworkDifficultyPeriodDownsamplesKeepingBothEnds)
+{
+    const double now = 1'000'000.0;
+    std::vector<std::pair<double, double>> samples;
+    for (int i = 0; i < 300; ++i)
+        samples.emplace_back(now - 3500 + i * 10, 1.0 + i);
+    auto arr = MiningInterface::window_network_difficulty(samples, now, "hour", 0.0);
+    EXPECT_LE(arr.size(), 31u);
+    EXPECT_DOUBLE_EQ(arr.front()["network_diff"].get<double>(), 1.0);
+    EXPECT_DOUBLE_EQ(arr.back()["network_diff"].get<double>(), 300.0);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// No miners on THIS node: notice while the share chain has pool hashrate,
+// warning only when the share chain shows none.
+// ═══════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+bool has_text(const nlohmann::json& arr, const std::string& needle)
+{
+    if (!arr.is_array()) return false;
+    for (const auto& w : arr)
+        if (w.is_string() && w.get<std::string>().find(needle) != std::string::npos)
+            return true;
+    return false;
+}
+
+} // namespace
+
+TEST(DashboardData, NoLocalMinersWhilePoolHashesIsANoticeNotAWarning)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DASH);
+    mi.set_pool_hashrate_fn([]() { return 4.9e13; });
+    auto stats = mi.rest_local_stats();
+
+    EXPECT_FALSE(has_text(stats["warnings"], "pool is idle"));
+    EXPECT_FALSE(has_text(stats["warnings"], "No miners"));
+    ASSERT_TRUE(stats.contains("notices"));
+    EXPECT_TRUE(has_text(stats["notices"], "No miners on this node"));
+    EXPECT_TRUE(has_text(stats["notices"], "the pool is active on other nodes"));
+}
+
+TEST(DashboardData, NoLocalMinersAndNoPoolHashrateKeepsTheIdleWarning)
+{
+    // No provider wired, and a provider reporting 0 or a non-finite value:
+    // the share chain shows no hashrate, so the idle warning stays.
+    for (int variant = 0; variant < 3; ++variant) {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::DASH);
+        if (variant == 1) mi.set_pool_hashrate_fn([]() { return 0.0; });
+        if (variant == 2) mi.set_pool_hashrate_fn([]() { return std::nan(""); });
+        auto stats = mi.rest_local_stats();
+        EXPECT_TRUE(has_text(stats["warnings"], "pool is idle")) << "variant " << variant;
+        ASSERT_TRUE(stats.contains("notices")) << "variant " << variant;
+        EXPECT_TRUE(stats["notices"].is_array() && stats["notices"].empty())
+            << "variant " << variant;
+    }
+}
+
+TEST(DashboardData, SoloModeOrLocalMinersShowNeitherIdleWarningNorNotice)
+{
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::DASH);
+        mi.set_solo_mode(true);
+        auto stats = mi.rest_local_stats();
+        EXPECT_FALSE(has_text(stats["warnings"], "pool is idle"));
+        EXPECT_FALSE(has_text(stats["notices"], "No miners"));
+    }
+    for (double pool_hr : {0.0, 4.9e13}) {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::DASH);
+        mi.set_pool_hashrate_fn([pool_hr]() { return pool_hr; });
+        mi.set_stratum_workers_fn([]() {
+            std::map<std::string, core::stratum::WorkerInfo> m;
+            core::stratum::WorkerInfo w;
+            w.username = "XdgF55miner";
+            w.worker_name = "rig1";
+            w.hashrate = 1.0e12;
+            m["s1"] = w;
+            return m;
+        });
+        auto stats = mi.rest_local_stats();
+        EXPECT_FALSE(has_text(stats["warnings"], "pool is idle")) << pool_hr;
+        EXPECT_FALSE(has_text(stats["notices"], "No miners")) << pool_hr;
+    }
+}
+
+TEST(DashboardData, NonzeroRateOnAShareChainThatStoppedKeepsTheIdleWarning)
+{
+    // Most lanes compute the pool rate from the stored head with no "now",
+    // so a share chain that stopped can keep a nonzero rate. Tip never moves:
+    // the warning stays and no notice claims the pool is active.
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DASH);
+    mi.set_pool_hashrate_fn([]() { return 4.9e13; });
+    const uint256 tip = uint256S("00000000000017edd5c873257298232c845140d5edf8540706f20993ada08382");
+    mi.set_best_share_hash_fn([tip]() { return tip; });
+    for (int i = 0; i < 3; ++i) {
+        auto stats = mi.rest_local_stats();
+        EXPECT_TRUE(has_text(stats["warnings"], "pool is idle")) << "call " << i;
+        EXPECT_FALSE(has_text(stats["notices"], "No miners on this node")) << "call " << i;
+    }
+}
+
+TEST(DashboardData, MovingShareChainTipTurnsTheIdleWarningIntoANotice)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DASH);
+    mi.set_pool_hashrate_fn([]() { return 4.9e13; });
+    auto tip = std::make_shared<uint256>(
+        uint256S("00000000000017edd5c873257298232c845140d5edf8540706f20993ada08382"));
+    mi.set_best_share_hash_fn([tip]() { return *tip; });
+
+    auto first = mi.rest_local_stats();   // baseline only
+    EXPECT_TRUE(has_text(first["warnings"], "pool is idle"));
+
+    *tip = uint256S("0000000000018c6480487c742f4f10962f92d6d33afa67e1622255a68aa1ac45");
+    auto moved = mi.rest_local_stats();
+    EXPECT_FALSE(has_text(moved["warnings"], "pool is idle"));
+    EXPECT_TRUE(has_text(moved["notices"], "No miners on this node"));
+}
+
+TEST(DashboardData, ShareChainLivenessWindowAndNullTips)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DASH);
+    // No provider wired: the rate alone decides.
+    EXPECT_TRUE(mi.observe_share_chain_live(100));
+
+    auto tip = std::make_shared<uint256>();   // null
+    mi.set_best_share_hash_fn([tip]() { return *tip; });
+    const uint256 a = uint256S("00000000000017edd5c873257298232c845140d5edf8540706f20993ada08382");
+    const uint256 b = uint256S("0000000000018c6480487c742f4f10962f92d6d33afa67e1622255a68aa1ac45");
+
+    EXPECT_FALSE(mi.observe_share_chain_live(1000));   // null: nothing seen
+    *tip = a;
+    EXPECT_FALSE(mi.observe_share_chain_live(1010));   // first hash: baseline, not a change
+    *tip = uint256();
+    EXPECT_FALSE(mi.observe_share_chain_live(1020));   // null never counts as a change
+    *tip = a;
+    EXPECT_FALSE(mi.observe_share_chain_live(1030));   // same as baseline
+    *tip = b;
+    EXPECT_TRUE(mi.observe_share_chain_live(2000));    // changed at 2000
+    EXPECT_TRUE(mi.observe_share_chain_live(2900));    // 900 s: still live
+    EXPECT_FALSE(mi.observe_share_chain_live(2901));   // past the window
+    *tip = a;
+    EXPECT_TRUE(mi.observe_share_chain_live(3000));    // moved again
+}
+
+// explorer_local_only: the explorer UI listens on the node's host only. The
+// currency info carries it only when the explorer is on and the node set it;
+// the dashboard then links to the explorer for a visitor on that host only.
+TEST(ExplorerNavLink, LocalOnlyIsInTheCurrencyInfoOnlyWhenSet)
+{
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::LITECOIN);
+        mi.set_explorer_enabled(true);
+        const auto ci = mi.rest_web_currency_info();
+        EXPECT_TRUE(ci.value("explorer_enabled", false));
+        EXPECT_FALSE(ci.contains("explorer_local_only")) << ci.dump();
+    }
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::LITECOIN);
+        mi.set_explorer_enabled(true);
+        mi.set_explorer_local_only(true);
+        const auto ci = mi.rest_web_currency_info();
+        EXPECT_TRUE(ci.value("explorer_local_only", false)) << ci.dump();
+    }
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::LITECOIN);
+        mi.set_explorer_local_only(true);   // explorer off: nothing to link to
+        const auto ci = mi.rest_web_currency_info();
+        EXPECT_FALSE(ci.contains("explorer_local_only")) << ci.dump();
+    }
+}
+
+TEST(ExplorerNavLink, DashboardLinksALocalOnlyExplorerForALocalVisitorOnly)
+{
+    std::ifstream f(std::string(C2POOL_SRC_ROOT) + "/../web-static/dashboard.html", std::ios::binary);
+    ASSERT_TRUE(f.good());
+    const std::string html((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const auto at = html.find("var explorerHref = info.explorer_url ||");
+    ASSERT_NE(at, std::string::npos);
+    const std::string block = html.substr(at, 1600);
+    EXPECT_NE(block.find("if (info.explorer_local_only)\n                        return isLocal ? 'http://' + h + ':9090' : '';"),
+              std::string::npos) << block;
+    EXPECT_NE(block.find("var isLocal = h === 'localhost' || /^127\\./.test(h) || h === '::1' || h === '[::1]';"),
+              std::string::npos) << block;
+    EXPECT_NE(block.find("if (nav && explorerHref) {"), std::string::npos) << block;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Pool-wide numbers: /global_stats needs no /local_stats poll, and the
+// /stratum_stats "pool" object says it is this node's stratum
+// ═══════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+// The coin-work summary as main_dgb wires it (no WebServer template): the
+// last template served, its difficulty from the template's bits. `reads`
+// counts the reads of the summary.
+void wire_dgb_coin_work(MiningInterface& mi, std::shared_ptr<double> diff,
+                        std::shared_ptr<int> reads)
+{
+    mi.set_coin_work_fn([diff, reads]() {
+        ++*reads;
+        MiningInterface::CoinWorkInfo cw;
+        cw.valid              = true;
+        cw.height             = 22000000;
+        cw.coinbase_value_sat = 27700000000;
+        cw.network_difficulty = *diff;
+        return cw;
+    });
+}
+
+} // namespace
+
+// DGB: /global_stats network_block_difficulty and network_hashrate read 0
+// until something polled /local_stats, the only reader of the coin-work
+// summary that stored its difficulty. main_dgb wires no network-hashrate fn
+// and runs no refresh_work(): the summary of the last template served is
+// the only source (difficulty 185325.8 live, 2026-12-16).
+TEST(DashboardData, DgbGlobalStatsNetworkHashrateNeedsNoLocalStatsPoll)
+{
+    {
+        std::ifstream f(std::string(C2POOL_SRC_ROOT) + "/c2pool/main_dgb.cpp", std::ios::binary);
+        ASSERT_TRUE(f.good());
+        const std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const auto cw = src.find("mi->set_coin_work_fn(");
+        ASSERT_NE(cw, std::string::npos);
+        EXPECT_NE(src.find("info.network_difficulty = chain::target_to_difficulty(chain::bits_to_target(t->bits));", cw),
+                  std::string::npos) << "DGB's difficulty comes from its coin-work summary";
+        EXPECT_EQ(src.find("set_network_hashrate_fn("), std::string::npos)
+            << "DGB's network_hashrate is the difficulty-based one";
+    }
+
+    constexpr double kDiff = 185325.8;
+    constexpr double kTwo32 = 4294967296.0;
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DIGIBYTE);
+    auto diff = std::make_shared<double>(kDiff);
+    auto reads = std::make_shared<int>(0);
+    wire_dgb_coin_work(mi, diff, reads);
+
+    // The first request is /global_stats: nothing polled /local_stats.
+    auto gs = mi.rest_global_stats();
+    EXPECT_DOUBLE_EQ(gs["network_block_difficulty"].get<double>(), kDiff);
+    EXPECT_GT(gs["network_hashrate"].get<double>(), 0.0)
+        << "network_hashrate read 0 until /local_stats was polled";
+    EXPECT_DOUBLE_EQ(gs["network_hashrate"].get<double>(), kDiff * kTwo32 / 75.0)
+        << "DGB: one block of the algorithm per 75 s";
+    EXPECT_EQ(*reads, 1)
+        << "/global_stats reads the coin-work summary once; its parent template height reuses it";
+    EXPECT_EQ(gs["network_height"], 22000000);
+    EXPECT_DOUBLE_EQ(mi.rest_p2pool_global_stats()["network_hashrate"].get<double>(),
+                     kDiff * kTwo32 / 75.0);
+
+    // The difficulty moves: /global_stats follows it on its own.
+    *diff = 2.0 * kDiff;
+    *reads = 0;
+    gs = mi.rest_global_stats();
+    EXPECT_DOUBLE_EQ(gs["network_block_difficulty"].get<double>(), 2.0 * kDiff);
+    EXPECT_EQ(*reads, 1);
+
+    // /local_stats still stores it, with one read of its own.
+    *diff = 3.0 * kDiff;
+    *reads = 0;
+    (void)mi.rest_local_stats();
+    EXPECT_EQ(*reads, 1) << "/local_stats reads the coin-work summary once";
+    EXPECT_DOUBLE_EQ(mi.get_network_difficulty(), 3.0 * kDiff);
+
+    // A summary without a difficulty keeps the last one.
+    *diff = 0.0;
+    gs = mi.rest_global_stats();
+    EXPECT_DOUBLE_EQ(gs["network_block_difficulty"].get<double>(), 3.0 * kDiff);
+}
+
+// /global_rate: the same difficulty-based rate, with no /local_stats poll
+// before it, and one read of the summary per request.
+TEST(DashboardData, DgbGlobalRateNeedsNoLocalStatsPoll)
+{
+    constexpr double kDiff = 185325.8;
+    constexpr double kTwo32 = 4294967296.0;
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DIGIBYTE);
+    auto diff = std::make_shared<double>(kDiff);
+    auto reads = std::make_shared<int>(0);
+    wire_dgb_coin_work(mi, diff, reads);
+
+    // The first request is /global_rate.
+    EXPECT_DOUBLE_EQ(mi.rest_global_rate().get<double>(), kDiff * kTwo32 / 75.0)
+        << "/global_rate read 0 until /local_stats was polled";
+    EXPECT_EQ(*reads, 1) << "/global_rate reads the coin-work summary once";
+
+    *diff = 2.0 * kDiff;
+    *reads = 0;
+    EXPECT_DOUBLE_EQ(mi.rest_global_rate().get<double>(), 2.0 * kDiff * kTwo32 / 75.0);
+    EXPECT_EQ(*reads, 1);
+}
+
+// /stratum_stats "pool" is this node's stratum sessions only; trackers read
+// its hashrate/workers as the pool's. It says so in "scope"; the name stays.
+TEST(DashboardData, StratumStatsPoolObjectIsScopedToThisNode)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    mi.set_pool_hashrate_fn([] { return 86.6e9; });   // the sharechain's rate
+    const auto ss = mi.rest_stratum_stats(/*reveal_ips=*/false);
+    ASSERT_TRUE(ss.contains("pool")) << ss.dump();
+    ASSERT_TRUE(ss["pool"].contains("scope")) << ss["pool"].dump();
+    EXPECT_EQ(ss["pool"]["scope"].get<std::string>(), "node");
+    for (const char* key : {"connections", "workers", "hashrate", "total_accepted", "uptime"})
+        EXPECT_TRUE(ss["pool"].contains(key)) << key;
+    // No session on this node: its stratum rate is 0 while the pool hashes.
+    EXPECT_DOUBLE_EQ(ss["pool"]["hashrate"].get<double>(), 0.0);
+    EXPECT_DOUBLE_EQ(mi.rest_global_stats()["pool_hash_rate"].get<double>(), 86.6e9);
 }

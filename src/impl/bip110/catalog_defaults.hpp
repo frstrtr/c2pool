@@ -18,7 +18,7 @@ inline void register_catalog_defaults(c2pool::settings::ResolvedConfig& rc) {
     // catalog row (seeded by seed_compiled_defaults), so only the author/dev
     // donation percent needs its FROM_POOL_CONFIG L0 filled here.
     using c2pool::settings::Source;
-    rc.set("money.give_author_pct", "0.1", Source::CompiledDefault); // 0.1% author/dev donation (main_bip110 give_author_pct default; HARD RULE author-fee default=0.1%)
+    rc.set("money.give_author_pct", "0.5", Source::CompiledDefault); // 0.5% author/dev donation (main_bip110 give_author_pct default = core::kAuthorFeeDefaultPct)
 }
 
 } // namespace c2pool::impl::bip110

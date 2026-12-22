@@ -6,7 +6,7 @@
 // poolhashps=0 while the node was fully peered + mining, because the embedded
 // prod build runs MiningInterface with an UNPOPULATED m_node (the enhanced_node
 // stub whose peer/hashrate/share accessors all return 0). It lied to the
-// operator TWICE in one night about contabo LTC+DOGE prod health.)
+// operator TWICE in one night about LTC+DOGE prod health.)
 //
 // This test pins the un-stub fix in place: it constructs MiningInterface with
 // node == nullptr -- the exact embedded-prod topology that produced the false
@@ -20,11 +20,16 @@
 #include <core/web_server.hpp>
 #include <impl/dash/config_pool.hpp>   // dash::SharechainConfig SHARE_PERIOD / TARGET_LOOKBEHIND
 #include <impl/ltc/config_pool.hpp>    // ltc::PoolConfig  SHARE_PERIOD / TARGET_LOOKBEHIND
+#include <c2pool/ltc/doge_topology_sync_state.hpp>
+#include <c2pool/ltc/mweb_topology_state.hpp>
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>     // network-share rule under node (std::system)
+#include <filesystem>  // network-share rule under node (temp script)
 #include <memory>
 #include <fstream>   // folded merged-gating KAT (#912)
+#include <regex>     // #926 pool-tab link rules
 #include <sstream>
 #include <vector>
 
@@ -46,7 +51,7 @@ TEST(WebHonestyRegression, GetInfoSourcesLiveHooksNotZeroStubs) {
             peers.push_back(json{{"addr", "10.0.0." + std::to_string(i)}});
         return peers;
     });
-    // Real pool hashrate -- 62.2 GH/s was the verified contabo prod truth once
+    // Real pool hashrate -- 62.2 GH/s was the verified prod truth once
     // the stub was fixed (see founding-charter-verified-prod).
     mi.set_pool_hashrate_fn([] { return 62.2e9; });
     // Live sharechain stats (same truthful source #462 used for stale/DOA).
@@ -66,6 +71,39 @@ TEST(WebHonestyRegression, GetInfoSourcesLiveHooksNotZeroStubs) {
         << "poolshares must come from the live sharechain stats hook";
     EXPECT_GT(r["difficulty"].get<double>(), 0.0)
         << "difficulty must come from the live sharechain stats hook";
+}
+
+// #891 coin-side: the DASH path never fills m_cached_template, so getinfo
+// reported blocks=0 on a node synced to the mainnet tip while
+// networkhashps was already live. blocks must fall
+// back to the coin-work summary height.
+TEST(WebHonestyRegression, GetInfoBlocksFallsBackToCoinWorkHeight) {
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr);
+    mi.set_coin_work_fn([] {
+        MiningInterface::CoinWorkInfo cw;
+        cw.valid = true;
+        cw.height = 2563570;
+        cw.network_difficulty = 97544222.37;
+        return cw;
+    });
+
+    json r = mi.getinfo("kat");
+    EXPECT_EQ(r["blocks"].get<uint64_t>(), 2563570u)
+        << "blocks must come from the coin-work summary when no template is cached";
+}
+
+// An invalid (not yet sourced) coin-work summary must not leak its height.
+TEST(WebHonestyRegression, GetInfoBlocksIgnoresInvalidCoinWork) {
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr);
+    mi.set_coin_work_fn([] {
+        MiningInterface::CoinWorkInfo cw;
+        cw.valid = false;
+        cw.height = 12345;
+        return cw;
+    });
+
+    json r = mi.getinfo("kat");
+    EXPECT_EQ(r["blocks"].get<uint64_t>(), 0u);
 }
 
 // Belt-and-braces: a nodeless interface with NO hooks still returns a
@@ -666,7 +704,7 @@ TEST(WebHonestyRegression, TransitionBannerHiddenWhenNoHigherVersionSignalled) {
     EXPECT_FALSE(r["auto_ratchet"].value("v36_active", true));
 }
 
-// (b) LTC PROD (voidbind.com, captured live mid-cross): format v35 everywhere,
+// (b) LTC PROD (captured live mid-cross): format v35 everywhere,
 //     59.79% of the full-chain vote already desiring V36, 19.15% work-weighted in
 //     the sampling window. A genuinely higher version IS signalled -> banner SHOWN.
 //     Also pins the gauges the banner renders (chain maturity, propagation bar,
@@ -1163,6 +1201,58 @@ TEST(WebGaugeParity, BestShareRecordIsRealNotSharechainAverage) {
                "not the sharechain average";
         EXPECT_NE(d, 1024.0)
             << scope << " must not be re-sourced from average_difficulty";
+    }
+}
+
+// /best_share shape: every leg keeps its fields and adds the network
+// difficulty in effect when its hash was found (network_difficulty_at_share,
+// 0 = unknown) and the basis of pct_of_block ("at_share" / "current");
+// network_difficulty stays the live value. Additive only: an older dashboard
+// reads the same keys as before.
+TEST(WebGaugeParity, BestShareLegsCarryTheDifficultyAtTheShare) {
+    MiningInterface mi(/*testnet=*/true, /*node=*/nullptr);
+    mi.update_network_difficulty(2000.0, "test");
+    mi.record_share_difficulty(500.0, "minerA", "aa");
+    mi.record_best_pseudoshare(400.0, "minerA", "", "", "", "", "", "", 0, "", "", {});
+    mi.update_network_difficulty(1000.0, "test");
+
+    const json b = mi.rest_best_share();
+    ASSERT_TRUE(b.contains("network_difficulty"));
+    EXPECT_DOUBLE_EQ(b["network_difficulty"].get<double>(), 1000.0);
+    for (const char* scope : {"all_time", "session", "round"}) {
+        ASSERT_TRUE(b.contains(scope)) << scope;
+        const auto& e = b[scope];
+        for (const char* key : {"difficulty", "pct_of_block", "miner", "timestamp", "hash",
+                                "network_difficulty_at_share", "pct_basis"})
+            EXPECT_TRUE(e.contains(key)) << scope << "." << key;
+        EXPECT_DOUBLE_EQ(e["network_difficulty_at_share"].get<double>(), 2000.0) << scope;
+        EXPECT_DOUBLE_EQ(e["pct_of_block"].get<double>(), 25.0) << scope;
+        EXPECT_EQ(e["pct_basis"].get<std::string>(), "at_share") << scope;
+    }
+    ASSERT_TRUE(b.contains("merged"));
+    for (const char* scope : {"all_time", "round"}) {
+        const auto& e = b["merged"][scope];
+        for (const char* key : {"difficulty", "pct_of_block", "miner", "timestamp",
+                                "network_difficulty_at_share", "pct_basis"})
+            EXPECT_TRUE(e.contains(key)) << "merged." << scope << "." << key;
+        // No aux chain: nothing to measure against, and it says so.
+        EXPECT_DOUBLE_EQ(e["network_difficulty_at_share"].get<double>(), 0.0) << scope;
+        EXPECT_EQ(e["pct_basis"].get<std::string>(), "current") << scope;
+    }
+    EXPECT_TRUE(b["merged"].contains("network_difficulty"));
+
+    // /local_stats best_share serves the same legs with the same math.
+    const json ls = mi.rest_local_stats()["best_share"];
+    EXPECT_DOUBLE_EQ(ls["network_difficulty"].get<double>(), 1000.0);
+    for (const char* scope : {"all_time", "session", "round"}) {
+        ASSERT_TRUE(ls.contains(scope)) << "local_stats." << scope;
+        const auto& e = ls[scope];
+        for (const char* key : {"difficulty", "pct_of_block", "miner", "timestamp", "hash",
+                                "network_difficulty_at_share", "pct_basis"})
+            EXPECT_TRUE(e.contains(key)) << "local_stats." << scope << "." << key;
+        EXPECT_EQ(e["network_difficulty_at_share"], b[scope]["network_difficulty_at_share"]) << scope;
+        EXPECT_EQ(e["pct_of_block"], b[scope]["pct_of_block"]) << scope;
+        EXPECT_EQ(e["pct_basis"], b[scope]["pct_basis"]) << scope;
     }
 }
 
@@ -1752,6 +1842,33 @@ TEST(DashboardBestShare, RecordGatesOnHasBestNotAverage) {
            "it a syncing node renders the sharechain average as a 'Best Share'.";
 }
 
+// renderBestShare shows "best / difficulty" with the network difficulty in
+// effect when the share was found, for the parent and the merged row, and
+// marks a pct measured against the live difficulty (pct_basis "current" or
+// absent).
+TEST(DashboardBestShare, ShowsTheDifficultyAtTheShareAndMarksTheLiveBasis) {
+    const auto html = read_dashboard();
+    auto start = html.find("function renderBestShare(bs)");
+    ASSERT_NE(start, std::string::npos) << "renderBestShare not found";
+    auto end = html.find("\n        function ", start + 1);
+    ASSERT_NE(end, std::string::npos);
+    const std::string fn = html.substr(start, end - start);
+
+    EXPECT_NE(fn.find("network_difficulty_at_share"), std::string::npos)
+        << "the card must show the difficulty the share was measured against";
+    EXPECT_NE(fn.find("pct_basis === 'at_share'"), std::string::npos)
+        << "the card must tell an at-share pct from a live-difficulty one";
+    EXPECT_NE(fn.find("vs current difficulty"), std::string::npos)
+        << "a pct against the live difficulty must be marked";
+    EXPECT_NE(fn.find("shareNetDiff(bs.round, bs.network_difficulty)"), std::string::npos)
+        << "the parent row's divisor must be the round leg's at-share difficulty";
+    EXPECT_NE(fn.find("shareNetDiff(mr, bs.merged.network_difficulty)"), std::string::npos)
+        << "the merged row's divisor must be the merged round leg's at-share difficulty";
+    // The divisor is no longer the bare live value.
+    EXPECT_EQ(fn.find("format_difficulty(bs.network_difficulty))"), std::string::npos);
+    EXPECT_EQ(fn.find("format_difficulty(bs.merged.network_difficulty))"), std::string::npos);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // #948 — block_value_miner (NET of pool fee) vs block_value_payments (GROSS):
 // the two sibling fields used different conventions with nothing in the name
@@ -1892,6 +2009,33 @@ TEST(DashboardMergedGating, MinersTableMergedPayoutColumnIsGated) {
               std::string::npos)
         << "the per-miner merged-payout cell is appended without the gate "
            "class; every miner row shows '0.0000 DOGE' on a standalone coin.";
+}
+
+// dashboard.html: #node_role_note carries no text in the static page. The
+// page script sets its text only for the node role it shows (relay, or a
+// mining node with no work), so a reader of the plain page sees no role note.
+TEST(WebStaticDashboard, NodeRoleNoteHasNoStaticText) {
+    const auto html = read_web_static("dashboard.html");
+    bool declared = false;
+    for (const auto& line : lines_of(html)) {
+        const auto at = line.find("id=\"node_role_note\"");
+        if (at == std::string::npos) continue;
+        declared = true;
+        const auto open_end = line.find('>', at);
+        ASSERT_NE(open_end, std::string::npos) << line;
+        EXPECT_EQ(line.compare(open_end + 1, 6, "</div>"), 0)
+            << "#node_role_note has static text:\n" << line;
+        EXPECT_NE(line.find("display: none"), std::string::npos) << line;
+    }
+    EXPECT_TRUE(declared) << "#node_role_note not found; re-point this KAT.";
+    // Both texts are still set by the page script, each once.
+    for (const char* text : {"Relay node: no Stratum acceptor runs here",
+                             "Relay node: no coin daemon or embedded template source"}) {
+        const auto first = html.find(text);
+        EXPECT_NE(first, std::string::npos) << text;
+        EXPECT_EQ(html.find(text, first + 1), std::string::npos) << text;
+    }
+    EXPECT_NE(html.find("var _relayNode = local_stats.node_role === 'relay';"), std::string::npos);
 }
 
 // miners.html: the "Merged Mining Blocks" section must be hidden by default
@@ -2108,4 +2252,544 @@ TEST(DashboardSessionStates, FailbackReadsStandbyHashingElsewhere) {
         << "the standby chip does not say the rigs hash on another node";
     // The stalled warning still lists stalled only (failback rows are standby).
     EXPECT_NE(html.find("return sw.state === 'stalled';"), std::string::npos);
+}
+
+// D-DOGE tip row: the DOGE row of /api/node_topology carries the embedded DOGE
+// header-chain tip, and a chain with no tip yet writes no height.
+TEST(DogeTopologySyncState, ReportsHeaderTipAndSynced) {
+    const auto r = c2pool::topology::doge_topology_sync_state(
+        /*blocks_connected=*/120, /*gate_depth=*/100, /*header_tip=*/5432100u);
+    EXPECT_TRUE(r.at("synced").get<bool>());
+    EXPECT_EQ(r.at("height").get<int>(), 5432100);
+}
+
+TEST(DogeTopologySyncState, NoTipWritesNoHeight) {
+    const auto r = c2pool::topology::doge_topology_sync_state(0, 100, 0u);
+    EXPECT_FALSE(r.at("synced").get<bool>());
+    EXPECT_FALSE(r.contains("height"));
+}
+
+// The DOGE hook is a lambda inside main(), so pin that it feeds the header tip.
+TEST(DogeTopologySyncState, MainLtcDogeHookFeedsHeaderTip) {
+    std::ifstream f(std::string(WEB_STATIC_DIR) + "/../src/c2pool/main_ltc.cpp");
+    ASSERT_TRUE(f.is_open());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    const auto hook = src.find("if (msym == \"DOGE\") {");
+    ASSERT_NE(hook, std::string::npos);
+    const auto end = src.find("merged_broadcasters[cfg.chain_id]", hook);
+    ASSERT_NE(end, std::string::npos);
+    const std::string body = src.substr(hook, end - hook);
+    EXPECT_NE(body.find("doge_topology_sync_state("), std::string::npos);
+    EXPECT_NE(body.find("doge_chain ? doge_chain->height() : 0u"), std::string::npos)
+        << "/api/node_topology DOGE row no longer reports the header tip";
+}
+
+// D-LTC MWEB flag, backend: the LTC row carries the template's MWEB state, and
+// a node with no template yet says nothing instead of claiming MWEB is off.
+TEST(LtcMwebTopologyState, ColdStartWritesNoFlag) {
+    MiningInterface mi(/*testnet=*/true, /*node=*/nullptr);
+    json coins = json::array({json{{"coin", "LTC"}}});
+    c2pool::ltc::add_mweb_topology_state(coins, mi.get_work_snapshot());
+    EXPECT_FALSE(coins[0].contains("mweb_active"));
+    EXPECT_FALSE(coins[0].contains("mweb_degraded"));
+}
+
+TEST(LtcMwebTopologyState, ReportsStateOnLtcRowOnly) {
+    MiningInterface::WorkSnapshot work;
+    work.subsidy = 625000000;
+    work.mweb_active = true;
+    work.degraded = true;
+    json coins = json::array({json{{"coin", "LTC"}}, json{{"coin", "DOGE"}}});
+    c2pool::ltc::add_mweb_topology_state(coins, work);
+    EXPECT_TRUE(coins[0].at("mweb_active").get<bool>());
+    EXPECT_TRUE(coins[0].at("mweb_degraded").get<bool>());
+    EXPECT_FALSE(coins[1].contains("mweb_active"));
+    EXPECT_FALSE(coins[1].contains("mweb_degraded"));
+
+    work.mweb_active = false;
+    work.degraded = false;
+    c2pool::ltc::add_mweb_topology_state(coins, work);
+    EXPECT_FALSE(coins[0].at("mweb_active").get<bool>());
+    EXPECT_FALSE(coins[0].at("mweb_degraded").get<bool>());
+}
+
+// The LTC topology hook is a lambda inside main(), so pin that it calls the
+// helper with the live snapshot.
+TEST(LtcMwebTopologyState, MainLtcTopologyHookFeedsTheFlag) {
+    std::ifstream f(std::string(WEB_STATIC_DIR) + "/../src/c2pool/main_ltc.cpp");
+    ASSERT_TRUE(f.is_open());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    const auto hook = src.find("set_node_topology_fn(");
+    ASSERT_NE(hook, std::string::npos);
+    const auto end = src.find("set_sharechain_window_fn(", hook);
+    ASSERT_NE(end, std::string::npos);
+    const std::string body = src.substr(hook, end - hook);
+    EXPECT_NE(body.find("add_mweb_topology_state(coins, work_mi->get_work_snapshot())"),
+              std::string::npos)
+        << "/api/node_topology no longer reports LTC MWEB state";
+}
+
+// D-LTC MWEB flag, frontend: the node card shows the state, gated on the field
+// being present so other coins and a cold start stay silent.
+TEST(LtcMwebTopologyState, DashboardRendersGatedMwebState) {
+    std::ifstream f(DASHBOARD_HTML_PATH);
+    ASSERT_TRUE(f.is_open());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string html = ss.str();
+    const auto start = html.find("function renderNodeTopology(t)");
+    ASSERT_NE(start, std::string::npos);
+    const auto end = html.find("\n        function ", start + 1);
+    ASSERT_NE(end, std::string::npos);
+    const std::string fn = html.substr(start, end - start);
+    EXPECT_NE(fn.find("typeof c.mweb_active === 'boolean'"), std::string::npos)
+        << "the MWEB chip must be gated on the backend reporting it";
+    for (const char* label : {"MWEB active", "MWEB inactive", "MWEB degraded"})
+        EXPECT_NE(fn.find(label), std::string::npos) << "missing label: " << label;
+    EXPECT_NE(fn.find("tip + mweb + nowork"), std::string::npos)
+        << "the MWEB chip is computed but never rendered";
+}
+
+// #2601: the P2Pool Nodes table's TxPool column comes from /peer_txpool_sizes,
+// joined on the address string /peer_list gives the row (masked the same way
+// for a non-local viewer). A peer with no entry, or no number, shows "–",
+// never 0; so does an address that appears on more than one row of the whole
+// /peer_list (a mask drops the port, and the map holds one number for all of
+// them). The two requests go out at once; the rows never wait on the sizes.
+// Only the latest loadPeers() call renders rows and fills cells. Bytes show in
+// the first of B / kB / MB whose rounded value is below 1000.
+TEST(DashboardPeersTxpool, ColumnJoinsPeerTxpoolSizesByAddressAndShowsDashWhenMissing) {
+    std::ifstream f(DASHBOARD_HTML_PATH);
+    ASSERT_TRUE(f.is_open());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string html = ss.str();
+    auto squeeze = [](const std::string& in) {
+        std::string out;
+        for (char c : in)
+            if (c != ' ' && c != '\n' && c != '\t' && c != '\r') out += c;
+        return out;
+    };
+
+    // The header of the P2Pool Nodes table (the one whose body is
+    // #peers_tbody): Address, Version, Direction, Uptime, TxPool.
+    const auto tbody = html.find("<tbody id=\"peers_tbody\">");
+    ASSERT_NE(tbody, std::string::npos);
+    const auto thead = html.rfind("<thead>", tbody);
+    ASSERT_NE(thead, std::string::npos);
+    EXPECT_EQ(squeeze(html.substr(thead, tbody - thead)),
+              "<thead><tr><th>Address</th><th>Version</th><th>Direction</th>"
+              "<th>Uptime</th><th>TxPool</th></tr></thead>")
+        << "the P2Pool Nodes header is Address, Version, Direction, Uptime, TxPool";
+
+    // The helper: own-key lookup, one row per address, numbers only, "–"
+    // otherwise.
+    const auto hs = html.find("function peerTxpoolText(sizes, address, addressCounts)");
+    ASSERT_NE(hs, std::string::npos) << "peerTxpoolText() is gone";
+    const auto he = html.find("\n        var peersLoadGen = 0;", hs);
+    ASSERT_NE(he, std::string::npos);
+    const std::string helper = squeeze(html.substr(hs, he - hs));
+    EXPECT_NE(helper.find("if(!Object.prototype.hasOwnProperty.call(sizes,address))return'\\u2013';"),
+              std::string::npos) << "no entry must show the en dash";
+    EXPECT_NE(helper.find("if(addressCounts&&addressCounts[address]>1)return'\\u2013';"),
+              std::string::npos) << "an address on more than one row must show the en dash";
+    EXPECT_NE(helper.find("return(typeofn==='number'&&isFinite(n)&&n>=0)?format_txpool_bytes(n):'\\u2013';"),
+              std::string::npos) << "a non-number or a negative must show the en dash";
+    EXPECT_EQ(helper.find("String(n)"), std::string::npos) << "bytes are shown with a unit";
+    EXPECT_NE(helper.find("if(!sizes||typeofsizes!=='object'||typeofaddress!=='string')return'\\u2013';"),
+              std::string::npos) << "no map must show the en dash";
+    EXPECT_EQ(helper.find("||0"), std::string::npos) << "a missing entry must not read as 0";
+    EXPECT_EQ(helper,
+              "functionpeerTxpoolText(sizes,address,addressCounts){"
+              "if(!sizes||typeofsizes!=='object'||typeofaddress!=='string')return'\\u2013';"
+              "if(!Object.prototype.hasOwnProperty.call(sizes,address))return'\\u2013';"
+              "if(addressCounts&&addressCounts[address]>1)return'\\u2013';"
+              "varn=sizes[address];"
+              "return(typeofn==='number'&&isFinite(n)&&n>=0)?format_txpool_bytes(n):'\\u2013';}")
+        << "peerTxpoolText() is exactly the rules above";
+
+    // loadPeers: both requests at once; rows render with "–" and the cells
+    // are filled from the row's own address when the sizes arrive.
+    const auto ls = html.find("function loadPeers()");
+    ASSERT_NE(ls, std::string::npos);
+    const auto le = html.find("\n        function ", ls + 1);
+    ASSERT_NE(le, std::string::npos);
+    const std::string load = squeeze(html.substr(ls, le - ls));
+    EXPECT_NE(load.find("d3.json('../peer_txpool_sizes',function(sizes){txpoolSizes=sizes;"
+                        "if(peersShown)fillTxpool();});d3.json('../peer_list',function(peers){"),
+              std::string::npos) << "the sizes request must not hold up /peer_list";
+    EXPECT_NE(load.find("d3.select('#peers_tbody').selectAll('td.peer-txpool')"
+                        ".text(function(p){returnpeerTxpoolText(txpoolSizes,p.address,addressCounts);});}"),
+              std::string::npos)
+        << "fillTxpool() writes only the td.peer-txpool cells, from the row's own address";
+    // Exactly one cell per row carries the class: the one the fill selects.
+    std::size_t classes = 0;
+    for (auto at = load.find("peer-txpool"); at != std::string::npos;
+         at = load.find("peer-txpool", at + 1))
+        ++classes;
+    EXPECT_EQ(classes, 2u) << "peer-txpool names the fill selector and the TxPool cell only";
+    EXPECT_NE(load.find(".attr('colspan','5')"), std::string::npos)
+        << "the 'No peers connected' row must span the five columns";
+    // The /peer_list callback, in order: the generation check first; then
+    // addressCounts over every row of /peer_list, right before the rows
+    // render; then the TxPool cell ("–") and the fill.
+    const auto first = load.find("d3.json('../peer_list',function(peers){if(gen!==peersLoadGen)return;"
+                                 "d3.select('#peers_loading').style('display','none');");
+    EXPECT_NE(first, std::string::npos)
+        << "the generation check is the /peer_list callback's first statement";
+    const auto counted = load.find(
+        "peers.forEach(function(p){if(p&&typeofp.address==='string')"
+        "addressCounts[p.address]=(addressCounts[p.address]||0)+1;});"
+        "vartr=d3.select('#peers_tbody').selectAll('tr')"
+        ".data(pagePeers('p2pool','p2pool_peers_show_more',peers,loadPeers))");
+    EXPECT_NE(counted, std::string::npos)
+        << "addressCounts counts every /peer_list row, right before the rows render";
+    const auto filled = load.find("tr.append('td').attr('class','peer-txpool').text('\\u2013');"
+                                  "peersShown=true;fillTxpool();");
+    EXPECT_NE(filled, std::string::npos)
+        << "each row's last cell is td.peer-txpool showing the en dash, filled once the rows render";
+    EXPECT_LT(first, counted) << "the generation check comes before the counting";
+    EXPECT_LT(counted, filled) << "the counting comes before the fill";
+    // Only the latest loadPeers() call fills the TxPool cells.
+    EXPECT_NE(html.find("var peersLoadGen = 0;\n        function loadPeers()"), std::string::npos);
+    EXPECT_NE(load.find("vargen=++peersLoadGen;"), std::string::npos);
+    EXPECT_NE(load.find("functionfillTxpool(){if(gen!==peersLoadGen)return;"), std::string::npos)
+        << "an older call's sizes must not land in newer rows";
+
+    // The unit formatter: decimal B / kB / MB, the first unit whose rounded
+    // value is below 1000.
+    const auto fs = html.find("function format_txpool_bytes(n)");
+    ASSERT_NE(fs, std::string::npos);
+    ASSERT_LT(fs, hs) << "format_txpool_bytes() sits right before peerTxpoolText()";
+    const std::string fmt = squeeze(html.substr(fs, hs - fs));
+    EXPECT_NE(fmt.find("varb=Math.round(n);if(b<1000)returnb+'B';"), std::string::npos)
+        << "B while the rounded byte count is below 1000";
+    EXPECT_NE(fmt.find("varkb=(n/1000).toFixed(1);if(Number(kb)<1000)returnkb+'kB';"),
+              std::string::npos)
+        << "kB while the shown value is below 1000.0: 999950 B shows 1.00 MB";
+    EXPECT_NE(fmt.find("return(n/1000000).toFixed(2)+'MB';"), std::string::npos)
+        << "MB with two decimals";
+    EXPECT_EQ(fmt,
+              "functionformat_txpool_bytes(n){"
+              "varb=Math.round(n);if(b<1000)returnb+'B';"
+              "varkb=(n/1000).toFixed(1);if(Number(kb)<1000)returnkb+'kB';"
+              "return(n/1000000).toFixed(2)+'MB';}")
+        << "format_txpool_bytes() is exactly the three bands";
+}
+
+// ===========================================================================
+// #926: a coin switcher at the coin name in the header (#pool-tabs). An
+// optional nodes.json beside the page (the node's --dashboard-dir) lists the
+// operator's coin nodes, [{"coin": "LTC", "url": "https://..."}, ...]. On a
+// page with #pool-tabs that reads its own node, multipool.js adds a button
+// after the coin name that opens a dropdown: this node's own coins
+// (/api/node_topology) are current entries and not links, every other listed
+// coin a link to its node. No file, a reply other than 200, a malformed file
+// or a list with no link: the strip is exactly what it is without the
+// feature. The DOM behaviour runs against multipool.js itself in
+// web-static/sharechain-explorer/tests/unit/multipool-node-tabs.test.ts; these
+// KATs pin the same rules in the C++ suite and run the url and coin rules
+// through the regexes multipool.js uses.
+// ===========================================================================
+namespace {
+// `var <name> = /<body>/<flags>;` in `src` -> the regex, ECMAScript grammar.
+std::regex js_regex_var(const std::string& src, const std::string& name) {
+    const std::string head = "var " + name + " = /";
+    const auto at = src.find(head);
+    EXPECT_NE(at, std::string::npos) << name << " not found in multipool.js";
+    if (at == std::string::npos) return std::regex("$^");
+    const auto eol = src.find(";\n", at);
+    const std::string lit = src.substr(at + head.size(), eol - at - head.size());
+    const auto slash = lit.rfind('/');
+    const std::string body = lit.substr(0, slash), flags = lit.substr(slash + 1);
+    auto f = std::regex::ECMAScript;
+    if (flags.find('i') != std::string::npos) f |= std::regex::icase;
+    return std::regex(body, f);
+}
+std::string section(const std::string& src, const std::string& from, const std::string& to) {
+    const auto a = src.find(from);
+    const auto b = src.find(to, a == std::string::npos ? 0 : a);
+    EXPECT_NE(a, std::string::npos) << "missing: " << from;
+    EXPECT_NE(b, std::string::npos) << "missing: " << to;
+    if (a == std::string::npos || b == std::string::npos) return {};
+    return src.substr(a, b - a);
+}
+size_t count_of(const std::string& s, const std::string& what) {
+    size_t n = 0;
+    for (auto p = s.find(what); p != std::string::npos; p = s.find(what, p + 1)) ++n;
+    return n;
+}
+} // namespace
+
+// No nodes.json: the page keeps today's strip. The static markup is the one
+// active label, and multipool.js draws today's strip (renderTabs) before it
+// asks for nodes.json, only on a page with #pool-tabs that reads this node.
+TEST(DashboardPoolTabs, NoNodesJsonKeepsTodaysSingleActiveLabel) {
+    const auto html = read_dashboard();
+    const auto inner = section(html, "<div class=\"pool-tabs\" id=\"pool-tabs\">", "</div>");
+    EXPECT_NE(inner.find("<span class=\"pool-tab active\" id=\"currency-symbol\">...</span>"),
+              std::string::npos)
+        << "#pool-tabs must hold the single active label as its static markup";
+    EXPECT_EQ(count_of(inner, "<span"), 1u) << inner;
+    EXPECT_EQ(inner.find("<a "), std::string::npos) << inner;
+    EXPECT_EQ(inner.find("<button"), std::string::npos) << inner;
+
+    const auto js = read_web_static("multipool.js");
+    EXPECT_NE(js.find("            renderTabs();\n"
+                      "            if (config.activePool === poolId && document.getElementById('pool-tabs')) "
+                      "loadNodeMenu(info.symbol);\n"),
+              std::string::npos)
+        << "nodes.json is read after today's strip is drawn, only on a page with "
+           "#pool-tabs that reads this node (direct mode, this node's coin active)";
+    EXPECT_EQ(count_of(js, "loadNodeMenu("), 2u) << "one definition, one call (direct mode only)";
+}
+
+// Only a 200 reply that parses is a list; anything else, or an exception on
+// the way, leaves the strip. node_topology is asked only when the list has a
+// link.
+TEST(DashboardPoolTabs, SwitcherComesOnlyFromA200NodesJson) {
+    const auto js = read_web_static("multipool.js");
+    const auto get = section(js, "function getJson(url, cb)", "function loadNodeMenu(own)");
+    EXPECT_NE(get.find("function done(v) { try { cb(v); } catch (e)"), std::string::npos);
+    EXPECT_NE(get.find("if (xhr.status === 200) {\n"
+                       "                    try { v = JSON.parse(xhr.responseText); } catch (e) { v = null; }"),
+              std::string::npos)
+        << "a reply other than 200, or a body that does not parse, is no list";
+    EXPECT_NE(get.find("xhr.onerror = xhr.ontimeout = function() { done(null); };"), std::string::npos);
+    EXPECT_EQ(count_of(get, ".open("), 1u);
+
+    const auto load = section(js, "function loadNodeMenu(own)", "// ── Proxy mode flag");
+    EXPECT_NE(load.find("getJson('nodes.json', function(list) {\n"
+                        "            if (!nodeMenu(list, own, [])) return;\n"
+                        "            getJson('../api/node_topology', function(topo) {"),
+              std::string::npos)
+        << "nodes.json beside the page first; node_topology only for a list with a link";
+    EXPECT_EQ(count_of(js, "getJson('"), 2u) << "no other request";
+}
+
+// The dropdown: this node's coins are current entries without href; other
+// coins are links whose text and href are set as text and attribute; a plain
+// click opens the chosen node. Closed until asked; floats and scrolls.
+TEST(DashboardPoolTabs, DropdownWritesTextNeverHtml) {
+    const auto js = read_web_static("multipool.js");
+    const auto feature = section(js, "// ── Coin switcher (optional nodes.json)", "// ── Proxy mode flag");
+    EXPECT_EQ(feature.find("innerHTML"), std::string::npos)
+        << "nodes.json and node_topology data must never be written as HTML";
+    EXPECT_NE(feature.find("var NODE_URL_MAX = 2048;"), std::string::npos);
+    EXPECT_NE(feature.find("url.length > NODE_URL_MAX"), std::string::npos);
+    EXPECT_NE(feature.find("var NODE_ENTRIES_MAX = 16;"), std::string::npos);
+    EXPECT_NE(feature.find("if (!links) return null;"), std::string::npos)
+        << "a list with no link must leave today's strip";
+
+    const auto render = section(js, "function renderNodeMenu(entries)", "function getJson(url, cb)");
+    EXPECT_NE(render.find("var item = document.createElement(t.current ? 'span' : 'a');"), std::string::npos)
+        << "a current (this node) entry is never a link";
+    EXPECT_NE(render.find("item.setAttribute('aria-current', 'true');"), std::string::npos);
+    EXPECT_NE(render.find("item.textContent = t.symbol + ' \\u00B7 this node';"), std::string::npos);
+    EXPECT_NE(render.find("item.setAttribute('href', t.url);"), std::string::npos);
+    EXPECT_NE(render.find("item.textContent = t.symbol;"), std::string::npos);
+    EXPECT_NE(render.find("window.location.assign(t.url);"), std::string::npos);
+    EXPECT_NE(render.find("menu.hidden = true;"), std::string::npos) << "closed until asked";
+    EXPECT_NE(render.find("btn.setAttribute('aria-haspopup', 'true');"), std::string::npos);
+    for (const char* s : {"ms.position = 'absolute';", "ms.maxHeight = '60vh';", "ms.overflowY = 'auto';",
+                          "ms.maxWidth = 'calc(100vw - 32px)';"})
+        EXPECT_NE(render.find(s), std::string::npos) << "phone-safe dropdown: " << s;
+}
+
+// The link and coin rules, run through multipool.js's own regexes with the
+// search RE.test() does: an http(s) URL with a host and no user part; a short
+// plain coin symbol. Anything else renders no entry.
+TEST(DashboardPoolTabs, LinkRulesAcceptOnlyHttpUrls) {
+    const auto js = read_web_static("multipool.js");
+    const auto url_re = js_regex_var(js, "NODE_URL_RE");
+    const auto coin_re = js_regex_var(js, "NODE_COIN_RE");
+    for (const char* ok : {"https://dash.example.org", "http://10.0.0.5:8082/",
+                           "HTTPS://DASH.EXAMPLE.ORG/dashboard.html", "https://dash.example.org/?a=1#x",
+                           "https://dash.example.org#top"})
+        EXPECT_TRUE(std::regex_search(std::string(ok), url_re)) << ok;
+    for (const std::string bad : {std::string("javascript:alert(1)"), std::string("JavaScript:alert(1)"),
+                                  std::string("data:text/html,x"), std::string("vbscript:x"),
+                                  std::string("//evil.example"), std::string("/"),
+                                  std::string("/dash/dashboard.html"), std::string("/\\evil.example"),
+                                  std::string("\\\\evil.example"), std::string("https://user@evil.example"),
+                                  std::string("https://a:b@evil.example/"),
+                                  std::string("https://dash.example.org/\"><script>x</script>"),
+                                  std::string("https://dash.example.org/'x"),
+                                  std::string("https://dash.example.org/a b"),
+                                  std::string("https://dash.example.org/\x01"),
+                                  std::string("https://dash.example.org/\0", 26),
+                                  std::string("ftp://dash.example.org"), std::string("dash.example.org"),
+                                  std::string("dashboard.html"), std::string(""), std::string("https://"),
+                                  std::string("https:///x")})
+        EXPECT_FALSE(std::regex_search(bad, url_re)) << bad;
+    for (const char* ok : {"LTC", "DASH", "BIP110", "tLTC", "DOGE", "c2.pool_x-1"})
+        EXPECT_TRUE(std::regex_search(std::string(ok), coin_re)) << ok;
+    for (const std::string bad : {std::string(""), std::string("<b>DASH</b>"), std::string("DA SH"),
+                                  std::string("DASH\n"), std::string("-DASH"), std::string(".DASH"),
+                                  std::string(17, 'D'), std::string("D\"ASH")})
+        EXPECT_FALSE(std::regex_search(bad, coin_re)) << bad;
+}
+
+// ===========================================================================
+// Network share (pool_hash_rate / global_stats.network_hashrate) on the
+// dashboard's c2pool Hash Rate card and dual.html's tile, display only. One
+// formatter, c2pNetShareText, the same copy in both pages: two decimals from
+// 0.1% up, below it rounded at the second significant digit (LTC 0.0038%,
+// which dual.html's toFixed(2) showed as 0.00%); null without a network rate
+// above 0, and the card's line is then hidden.
+// ===========================================================================
+namespace {
+// A page's c2pNetShare block, each line without its indent; "" if absent.
+std::string net_share_block(const std::string& page) {
+    const auto b = page.find("// BEGIN c2pNetShare");
+    const auto e = page.find("// END c2pNetShare");
+    if (b == std::string::npos || e == std::string::npos || e < b) return {};
+    std::string out;
+    bool line_start = true;
+    for (char c : page.substr(b, e - b)) {
+        if (line_start && (c == ' ' || c == '\t')) continue;
+        line_start = c == '\n';
+        out += c;
+    }
+    return out;
+}
+
+// `head ... }` in `src`, braces matched, with every space and newline removed.
+std::string squeezed_js_function(const std::string& src, const std::string& head) {
+    const auto at = src.find(head);
+    if (at == std::string::npos) return {};
+    int depth = 0;
+    for (std::size_t i = src.find('{', at); i < src.size(); ++i) {
+        if (src[i] == '{') {
+            ++depth;
+        } else if (src[i] == '}' && --depth == 0) {
+            std::string out;
+            for (char c : src.substr(at, i + 1 - at))
+                if (c != ' ' && c != '\n' && c != '\t' && c != '\r') out += c;
+            return out;
+        }
+    }
+    return {};
+}
+
+const char* const kNetShareRule =
+    "function c2pNetShareText(poolRate, networkRate) {\n"
+    "if (typeof networkRate !== 'number' || !isFinite(networkRate) || networkRate <= 0) return null;\n"
+    "if (typeof poolRate !== 'number' || !isFinite(poolRate) || poolRate < 0) return null;\n"
+    "var pct = poolRate / networkRate * 100;\n"
+    "if (pct === 0 || pct >= 0.1) return pct.toFixed(2) + '%';\n"
+    "return pct.toFixed(Math.min(20, 1 - Math.floor(Math.log10(pct)))) + '%';\n"
+    "}\n";
+} // namespace
+
+TEST(DashboardNetShare, OneFormatterInBothPages) {
+    const auto dash = net_share_block(read_web_static("dashboard.html"));
+    const auto dual = net_share_block(read_web_static("dual.html"));
+    ASSERT_FALSE(dash.empty()) << "dashboard.html has no c2pNetShare block";
+    ASSERT_FALSE(dual.empty()) << "dual.html has no c2pNetShare block";
+    EXPECT_EQ(dash, dual) << "the c2pNetShare blocks of the two pages differ";
+    EXPECT_NE(dash.find(kNetShareRule), std::string::npos)
+        << "c2pNetShareText is exactly the rule above:\n" << dash;
+}
+
+TEST(DashboardNetShare, HashRateCardShowsTheLineOnlyWithANetworkRate) {
+    const auto html = read_web_static("dashboard.html");
+    const auto card = html.find("<h3>c2pool Hash Rate</h3>");
+    ASSERT_NE(card, std::string::npos);
+    const auto next = html.find("<div class=\"stat-card kpi\">", card);
+    ASSERT_NE(next, std::string::npos);
+    const std::string body = html.substr(card, next - card);
+    EXPECT_NE(body.find("<div class=\"stat-detail\" id=\"pool_net_share_line\" style=\"display: none;\""),
+              std::string::npos) << "the line is in the card and starts hidden:\n" << body;
+    EXPECT_NE(body.find(">Network share: <span id=\"pool_net_share\">-</span> of "
+                        "<span id=\"pool_net_rate\">-</span></div>"),
+              std::string::npos) << body;
+    for (const std::string id : {"id=\"pool_net_share_line\"", "id=\"pool_net_share\"", "id=\"pool_net_rate\""}) {
+        std::size_t n = 0;
+        for (auto p = html.find(id); p != std::string::npos; p = html.find(id, p + 1)) ++n;
+        EXPECT_EQ(n, 1u) << id;
+    }
+    const auto fn = squeezed_js_function(html, "function renderGlobalStats(local_stats, global_stats) {");
+    ASSERT_FALSE(fn.empty()) << "renderGlobalStats() is gone";
+    EXPECT_NE(fn.find("varnetShare=c2pNetShareText(global_stats.pool_hash_rate,global_stats.network_hashrate);"
+                      "if(netShare!==null){d3.select('#pool_net_share').text(netShare);"
+                      "d3.select('#pool_net_rate').text(format_hashrate(global_stats.network_hashrate));"
+                      "d3.select('#pool_net_share_line').style('display',null);}"
+                      "else{d3.select('#pool_net_share_line').style('display','none');}"),
+              std::string::npos)
+        << "the line shows the share and the network rate, and is hidden when there is no share:\n" << fn;
+}
+
+TEST(DashboardNetShare, DualTileUsesTheSameFormatter) {
+    const auto html = read_web_static("dual.html");
+    const auto fn = squeezed_js_function(html, "function renderStats(p, ls, gs, blocks) {");
+    ASSERT_FALSE(fn.empty()) << "renderStats() is gone";
+    EXPECT_NE(fn.find("varshare=c2pNetShareText(pr,nr);"), std::string::npos) << fn;
+    EXPECT_NE(fn.find("box.appendChild(tile('Networkshare',share===null?'-':share,"
+                      "share===null?'':'of'+fmtHash(nr)));"),
+              std::string::npos) << fn;
+    EXPECT_EQ(fn.find("toFixed(2)"), std::string::npos)
+        << "the 2-decimal format showed LTC's 0.0038% as 0.00%";
+}
+
+// The rule itself, run under node (when installed) for each page's copy.
+TEST(DashboardNetShare, RuleUnderNode) {
+#ifdef _WIN32
+    GTEST_SKIP() << "no node harness on Windows";
+#else
+    if (std::system("node -e 'process.exit(0)' >/dev/null 2>&1") != 0)
+        GTEST_SKIP() << "node not installed";
+    std::string js = "var fns = [\n";
+    for (const char* page : {"dashboard.html", "dual.html"}) {
+        const auto block = net_share_block(read_web_static(page));
+        ASSERT_FALSE(block.empty()) << page;
+        js += "(function () {\n" + block + "return c2pNetShareText;\n})(),\n";
+    }
+    js += R"JS(];
+// [pool rate, network rate, text]. The first four are live (2026-12-16):
+// LTC, DASH c2pool chain, DASH p2pool-dash chain, DGB.
+var cases = [
+    [86.6e9, 2.259e15, '0.0038%'],
+    [59.5e12, 2.849e15, '2.09%'],
+    [6.89e12, 2.849e15, '0.24%'],
+    [2.9e5, 1.06e13, '0.0000027%'],
+    [1, 1000, '0.10%'],
+    [99, 1e5, '0.099%'],
+    [999, 1e6, '0.100%'],
+    [3, 1e5, '0.0030%'],
+    [0, 1e15, '0.00%'],
+    [5, 1, '500.00%'],
+    [1, 0, null], [1, -5, null], [1, null, null], [1, undefined, null],
+    [1, NaN, null], [1, Infinity, null], [1, '1e3', null],
+    [null, 1e15, null], [undefined, 1e15, null], [-1, 1e15, null],
+    [NaN, 1e15, null], [Infinity, 1e15, null], ['5', 1e15, null],
+];
+var bad = 0;
+fns.forEach(function (f, i) {
+    cases.forEach(function (c) {
+        var got = f(c[0], c[1]);
+        if (got !== c[2]) {
+            console.log('page ' + i + ': ' + String(c[0]) + ' / ' + String(c[1]) + ' -> '
+                        + JSON.stringify(got) + ', want ' + JSON.stringify(c[2]));
+            ++bad;
+        }
+    });
+});
+process.exit(bad ? 1 : 0);
+)JS";
+    const auto tmp = std::filesystem::temp_directory_path()
+        / ("c2pool_net_share_rule_"
+           + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".js");
+    {
+        std::ofstream f(tmp, std::ios::binary);
+        f << js;
+    }
+    const int rc = std::system(("node '" + tmp.string() + "'").c_str());
+    std::filesystem::remove(tmp);
+    EXPECT_EQ(rc, 0) << "a page's c2pNetShareText answers a case wrongly (see stdout)";
+#endif
 }

@@ -170,6 +170,7 @@ struct TipWindow {
     std::uint8_t v = 0;
     Hash32 missing_id{};
     std::uint64_t missing_bin = 0;
+    bool pending = false;  // MissingBucket: missing_bin is a pending bin of t's chain (claim_fork)
     WindowInputs inputs{};
     std::shared_ptr<const Window> window;  // set iff ok()
     Hash32 window_root{};
@@ -219,6 +220,7 @@ inline TipWindow tip_window(const BinStore& s, const Hash32& t, const WindowPara
     if (const std::optional<std::uint64_t> pb = view.pending_bin()) {  // a bin of t's chain not held yet (claim_fork)
         out.defer = WindowDefer::MissingBucket;
         out.missing_bin = *pb;
+        out.pending = true;
         return out;
     }
     const Hash32 mmr_root = view.mmr_root_at(view.pos());

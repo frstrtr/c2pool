@@ -241,8 +241,8 @@ TEST(LTC_AutoRatchetSim, C4_FreshNodeMintsBaselineOnBootstrap)
 // ---------------------------------------------------------------------------
 // C5 — distinct-origin precondition (#920, extends #930's mode-2 guard). The
 // mode-2 guard closed the 100%-self case (a pool mining ALONE ratcheting itself
-// into V36 with ZERO external consent — the contabo "72.25% on a ~100%-self
-// window" incident) by requiring >= 1 distinct NON-self author. #920 closes the
+// into V36 with ZERO external consent) by requiring >= 1 distinct NON-self
+// author. #920 closes the
 // GENERAL hole it left: a supermajority authored by ONE entity and injected
 // through a SINGLE peer arrives with one non-self peer_addr and cleared that bar
 // of 1. The live guard (auto_ratchet.hpp ACTIVATE branch) now requires
@@ -282,7 +282,7 @@ TEST(LTC_AutoRatchetSim, C5_SingleExternalOriginDoesNotActivate)
 TEST(LTC_AutoRatchetSim, C5_MixedWindowActivates)
 {
     // >= 2 distinct origins back the 95%/60% window, so activation is permitted.
-    // This is the intended 2-node prod crossing (voidbind + G2 dest) shape: each
+    // This is the shape of a crossing between two nodes: each
     // node sees its own YES-votes (self origin) plus the peer's (one non-self).
     EXPECT_TRUE(effective_activation_guarded(95, 100, uint288(95), uint288(100), /*origins*/ 2));
     EXPECT_TRUE(effective_activation_guarded(100, 100, uint288(100), uint288(100), /*origins*/ 4));

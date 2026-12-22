@@ -44,7 +44,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -59,6 +62,10 @@ struct ViewContext
     bool        testnet{false};
     uint32_t    window_size{0};        ///< SharechainConfig::chain_length()
     std::string my_address;            ///< local payout address ("mine" marking)
+    /// The node's own addresses as the window writes a share's "m": the
+    /// payout address, then every local stratum worker login
+    /// (self_addresses below). Written as the window's `my_addresses`.
+    std::vector<std::string> my_addresses;
     std::string fee_hash160;           ///< node-fee hash160 (fee-share marking)
     /// Full hashes of shares known to have solved a DASH block, from the
     /// found-block store (survives restart). A view sends as `block_hashes`
@@ -83,6 +90,74 @@ inline std::string script_to_dash_address(const std::vector<unsigned char>& scri
                                    testnet ? 140 : 76,
                                    testnet ?  19 : 16);
 }
+
+// ── Own addresses ("mine" marking) ──────────────────────────────────────────
+// An address as the window writes a share's "m": decoded to its payout script,
+// then re-encoded with script_to_dash_address. Every spelling of one script
+// (the mainnet 'X' and the testnet 'y' form of one hash160) gives the one
+// string the window writes. Empty when the address does not decode, or when it
+// decodes to a script the DASH encoder does not write in base58 (only P2PKH
+// and P2SH are; a share's payout script is P2PKH).
+inline std::string window_address(const std::string& address, bool testnet)
+{
+    if (address.empty()) return {};
+    const auto script = core::address_to_script(address);
+    const bool p2pkh = script.size() == 25 && script[0] == 0x76 && script[1] == 0xa9
+                    && script[2] == 0x14 && script[23] == 0x88 && script[24] == 0xac;
+    const bool p2sh  = script.size() == 23 && script[0] == 0xa9 && script[1] == 0x14
+                    && script[22] == 0x87;
+    if (!p2pkh && !p2sh) return {};
+    return script_to_dash_address(script, testnet);
+}
+
+// The node's own addresses for the window's `my_addresses`: the payout
+// address first, then each local stratum worker login in the order given,
+// each as window_address writes it. No empty entry and no address twice.
+inline std::vector<std::string> self_addresses(const std::string& payout_address,
+                                               const std::vector<std::string>& worker_logins,
+                                               bool testnet)
+{
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+    auto add = [&](const std::string& a) {
+        if (!a.empty() && seen.insert(a).second) out.push_back(a);
+    };
+    add(window_address(payout_address, testnet));
+    for (const auto& login : worker_logins)
+        add(window_address(login, testnet));
+    return out;
+}
+
+// The local stratum worker logins. The dashboard seams are bound, and the HTTP
+// thread is serving, before the stratum acceptor's work source exists, so the
+// source is bound later and read under its own mutex (the TemplateSource
+// pattern, dashboard_pplns.hpp). Unbound, it gives no logins.
+class WorkerLoginSource
+{
+public:
+    using ReadFn = std::function<std::vector<std::string>()>;
+
+    void bind(ReadFn fn)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_read = std::move(fn);
+    }
+
+    std::vector<std::string> read() const
+    {
+        ReadFn fn;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            fn = m_read;
+        }
+        if (!fn) return {};
+        return fn();
+    }
+
+private:
+    mutable std::mutex m_mutex;
+    ReadFn             m_read;
+};
 
 // ── Coinbase tag extraction ─────────────────────────────────────────────────
 // Longest printable-ASCII run in the share's coinbase scriptSig, shown as the
@@ -214,6 +289,7 @@ inline nlohmann::json build_window(TrackerT& tracker, const ViewContext& ctx)
     result["chain_length"] = static_cast<int>(chain.size());
     result["window_size"]  = static_cast<int>(ctx.window_size);
     result["my_address"]   = ctx.my_address;
+    result["my_addresses"] = ctx.my_addresses;
     result["fee_hash160"]  = ctx.fee_hash160;
 
     nlohmann::json shares_arr = nlohmann::json::array();

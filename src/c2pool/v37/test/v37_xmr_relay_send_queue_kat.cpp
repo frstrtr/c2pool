@@ -358,6 +358,18 @@ int main() {
     C(A->st().p15_drops.load() == 0 && B->st().p15_drops.load() == 0 && A->st().p15_counted.load() > 0 &&
       B->st().p15_counted.load() > 0,
       "S1 a restarted node's honest re-offer (P-09 receipts) passes the receiver's valid-object budget (P-15): 0 dropped");
+    {
+        const pb::FrameMeter::Stats ma = A->r().frame_stats(), mb = B->r().frame_stats();
+        std::printf("    S1 METRIC meter (production defaults) A taken=%llu dropped=%llu | B taken=%llu dropped=%llu | "
+                    "re-offer frames A->B %llu, B->A %llu\n",
+                    (unsigned long long)ma.taken, (unsigned long long)ma.dropped, (unsigned long long)mb.taken,
+                    (unsigned long long)mb.dropped, (unsigned long long)A->st().reoffer_frames.load(),
+                    (unsigned long long)B->st().reoffer_frames.load());
+        C(ma.dropped == 0 && mb.dropped == 0 && A->st().frame_dropped.load() == 0 && B->st().frame_dropped.load() == 0 &&
+                  mb.taken >= A->st().reoffer_frames.load() && ma.taken >= B->st().reoffer_frames.load(),
+          "S1 ... and the receiver's frame meter at the production defaults (start 1,085 frames, rate 5.1 /s): every "
+          "re-offer frame charged, 0 dropped");
+    }
 
     // ── S3 the per-link send queue is bounded ────────────────────────────────
     {

@@ -15,6 +15,7 @@
 // MUST appear in BOTH this ctest registration AND the build.yml --target
 // allowlist, or it becomes a #143-style NOT_BUILT sentinel that reds master.
 
+#include <ctime>
 #include <impl/dash/stratum/work_source.hpp>
 #include <impl/dash/coin/vendor/bls_mode_guard.hpp>  // DashBlsModeGuard
 
@@ -33,6 +34,7 @@
 #include <impl/dash/coin/arm_resolution.hpp>       // #738 resolve_embedded_arm (run-path arm decision)
 #include <impl/dash/coin/v36_work_policy.hpp>      // resolve_v36_work_policy (DASH v36 network: work source)
 #include <impl/dash/coin/mn_state_db.hpp>         // MNState (seed a resolvable MN payee for the #996 fail-closed gate)
+#include <impl/dash/coin/mempool_probe_json.hpp>  // islock_stats_json (/local_stats "islock")
 
 #include <core/stratum_work_source.hpp>
 #include <core/target_utils.hpp>
@@ -392,6 +394,60 @@ TEST(DashStratumWorkSource, TemplateServesFixtureFieldsWithCorrectEncodings)
     EXPECT_EQ(ws->get_current_gbt_prevhash(), std::string(kPrevHashHex));
 }
 
+// ── /embedded_template superblock field ─────────────────────────────────────
+// The field reports the treasury payees the served coinbase actually pays. It
+// was a hardcoded {active:false, payouts:[]} placeholder, so at mainnet
+// superblock 2558864 the node served all six treasury payees while the field
+// said none.
+
+static std::string fixture_script_payee(unsigned char fill)
+{
+    std::vector<unsigned char> s = {0x76, 0xa9, 0x14};
+    s.insert(s.end(), 20, fill);
+    s.push_back(0x88);
+    s.push_back(0xac);
+    return "!" + HexStr(std::span<const unsigned char>(s.data(), s.size()));
+}
+
+TEST(DashStratumWorkSource, EmbeddedTemplateJsonReportsServedSuperblockPayees)
+{
+    Fixture fx(true);
+    dash::coin::PackedPayment t1, t2;
+    t1.payee = fixture_script_payee(0x33); t1.amount = 6'000'000'000ULL;
+    t2.payee = fixture_script_payee(0x44); t2.amount =   100'000'000ULL;
+    for (const auto& t : {t1, t2}) {
+        fx.fallback_work.m_packed_payments.push_back(t);
+        fx.fallback_work.m_superblock_payments.push_back(t);
+        fx.fallback_work.m_payment_amount += t.amount;
+        fx.fallback_work.m_coinbase_value += t.amount;
+    }
+    auto ws = fx.make();
+    ASSERT_FALSE(ws->get_current_work_template().empty());
+
+    const auto j = ws->embedded_template_json();
+    ASSERT_EQ(j.value("state", ""), "ok");
+    const auto& sb = j.at("superblock");
+    EXPECT_TRUE(sb.at("active").get<bool>());
+    ASSERT_EQ(sb.at("payouts").size(), 2u);
+    EXPECT_EQ(sb["payouts"][0].at("payee").get<std::string>(), t1.payee);
+    EXPECT_EQ(sb["payouts"][0].at("amount_duffs").get<uint64_t>(), t1.amount);
+    EXPECT_EQ(sb["payouts"][1].at("payee").get<std::string>(), t2.payee);
+    EXPECT_EQ(sb["payouts"][1].at("amount_duffs").get<uint64_t>(), t2.amount);
+    EXPECT_EQ(sb.at("total_duffs").get<uint64_t>(), t1.amount + t2.amount);
+}
+
+TEST(DashStratumWorkSource, EmbeddedTemplateJsonOrdinaryBlockReportsNoSuperblock)
+{
+    Fixture fx(true);   // masternode payee only -- it must not read as treasury
+    auto ws = fx.make();
+    ASSERT_FALSE(ws->get_current_work_template().empty());
+
+    const auto sb = ws->embedded_template_json().at("superblock");
+    EXPECT_FALSE(sb.at("active").get<bool>());
+    EXPECT_TRUE(sb.at("payouts").empty());
+    EXPECT_EQ(sb.at("total_duffs").get<uint64_t>(), 0u);
+}
+
 TEST(DashStratumWorkSource, MerkleBranchesFoldToTheBlockMerkleRoot)
 {
     Fixture fx(true);
@@ -491,6 +547,11 @@ struct SubmitRig {
         job.merkle_branches = cbr.snapshot.merkle_branches;
         job.tx_data         = cbr.snapshot.tx_data;
         job.subsidy         = cbr.snapshot.subsidy;
+        // The payout this job's coinbase was built with, frozen with the job
+        // as core::StratumSession does (JobEntry -> JobSnapshot). The share
+        // minted from a submit on it carries exactly this payout.
+        job.has_payout      = true;
+        job.payout_script   = fixture_miner_script();
         prev.SetHex(kPrevHashHex);
     }
 
@@ -1094,14 +1155,20 @@ TEST(DashStratumWorkSource, SnapshotFreezesHeaderAtomicallyWithCoinbase)
 {
     Fixture fx(true);
     auto ws = fx.make();
+    const auto before = static_cast<uint32_t>(std::time(nullptr));
     auto cbr = ws->build_connection_coinbase(uint256::ZERO, "00000000",
                                              fixture_miner_script(), {});
+    const auto after = static_cast<uint32_t>(std::time(nullptr));
     ASSERT_FALSE(cbr.coinb1.empty());
     EXPECT_TRUE(cbr.snapshot.has_header);
     EXPECT_EQ(cbr.snapshot.gbt_prevhash, std::string(kPrevHashHex));
     EXPECT_EQ(cbr.snapshot.header_version, static_cast<uint32_t>(kVersion));
     EXPECT_EQ(cbr.snapshot.block_nbits_hex, "1e0ffff0");
-    EXPECT_EQ(cbr.snapshot.curtime, kCurtime);
+    // The time is the job's own: the clock, for a template older than it.
+    ASSERT_GT(before, kCurtime);
+    EXPECT_GE(cbr.snapshot.curtime, before);
+    EXPECT_LE(cbr.snapshot.curtime, after);
+    EXPECT_EQ(cbr.snapshot.bits_hold_until, 0u) << "mainnet: the bits do not depend on the time";
     EXPECT_EQ(cbr.snapshot.height, 424242u);
     // require_job_snapshot is set: the core session refuses mixed jobs.
     EXPECT_TRUE(ws->get_stratum_config().require_job_snapshot);
@@ -1986,6 +2053,54 @@ TEST(DashDashboardWiring, LocalStatsSumsStratumWorkerHashrate)
         EXPECT_EQ(w.get<std::string>().find("pool is idle"), std::string::npos);
 }
 
+// /local_stats "islock": the InstantSend lock stores' counts, through the coin
+// metrics hook as main_dash wires it (Mempool::islock_stats, one read under
+// the pool lock).
+TEST(DashDashboardWiring, LocalStatsCarriesTheIslockCounts)
+{
+    using dash::coin::Mempool;
+    Mempool mp;
+    auto op = [](uint8_t tag) {
+        uint256 h;
+        h.data()[0] = tag;
+        return std::pair<uint256, uint32_t>{h, 0u};
+    };
+    auto id = [](uint8_t tag) {
+        uint256 h;
+        h.data()[31] = tag;
+        return h;
+    };
+    mp.add_verified_islock(id(1), {op(1)});
+    mp.add_islock(id(2), {op(2), op(3)});
+    ASSERT_TRUE(mp.keep_unverifiable_islock(id(2), {op(2), op(3)}).kept);
+    mp.add_islock(id(4), {op(4)});
+    mp.revoke_unverified_islock(id(4), {op(4)}, /*bad_signature=*/true);
+
+    core::MiningInterface mi(false, nullptr, c2pool::address::Blockchain::DASH);
+    mi.set_coin_metrics_fn([&mp]() {
+        nlohmann::json out = nlohmann::json::object();
+        out["islock"] = dash::coin::islock_stats_json(mp.islock_stats());
+        return out;
+    });
+    const auto stats = mi.rest_local_stats();
+    ASSERT_TRUE(stats.contains("islock"));
+    const auto& is = stats["islock"];
+    for (const char* key : {"verified_held", "unverified_kept", "unverified_locks", "unverified_cap",
+                            "released_chainlock", "released_expiry", "released_cap",
+                            "released_relay_bound", "contested", "revoked"})
+        EXPECT_TRUE(is.contains(key) && is[key].is_number_unsigned()) << key;
+    EXPECT_EQ(is["verified_held"].get<uint64_t>(), 1u);
+    EXPECT_EQ(is["unverified_kept"].get<uint64_t>(), 2u);
+    EXPECT_EQ(is["unverified_locks"].get<uint64_t>(), 1u);
+    EXPECT_EQ(is["unverified_cap"].get<uint64_t>(), Mempool::MAX_UNVERIFIABLE_LOCK_OUTPOINTS);
+    EXPECT_EQ(is["released_chainlock"].get<uint64_t>(), 0u);
+    EXPECT_EQ(is["released_expiry"].get<uint64_t>(), 0u);
+    EXPECT_EQ(is["released_cap"].get<uint64_t>(), 0u);
+    EXPECT_EQ(is["released_relay_bound"].get<uint64_t>(), 0u);
+    EXPECT_EQ(is["contested"].get<uint64_t>(), 0u);
+    EXPECT_EQ(is["revoked"].get<uint64_t>(), 1u);
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // C1 mainnet gate (v0.2.4 tag-blocker). The embedded template arm's only prod
 // caller does not pass the E2d SML/QuorumManager seams, so build_embedded_
@@ -2114,6 +2229,38 @@ TEST(DashStratumC1MainnetGate, TestnetPopulatedCoinStateServesEmbedded)
     auto gw = ws.get_work(job_in);
     EXPECT_EQ(gw.source, dash::coin::WorkSource::Embedded);
     EXPECT_EQ(gw.work.m_height, kEmbeddedPrevHeight + 1u);
+}
+
+// Testnet: a block's bits depend on its own time (10 minutes and 2 hours after
+// the parent they ease). A job's time follows the clock only as far as the
+// template's bits are known to hold: to the end of TEMPLATE_TIME_ROOM when they
+// are the same there, else not past the template's own time.
+TEST(DashStratumC1MainnetGate, TestnetJobTimeStopsWhereTheBitsChange)
+{
+    const auto serve = [](uint32_t eases_after) {
+        dash::coin::NodeCoinState cs;
+        seed_populated(cs);
+        cs.set_bits_at_time_fn([=](const uint256&, uint32_t t) -> std::optional<uint32_t> {
+            return t > kCurtime + eases_after ? 0x1e0fffffu : 0x1e0ffff0u;
+        });
+        auto fallback = []() -> dash::coin::DashWorkData { return rich_work(); };
+        auto submit   = [](const std::vector<unsigned char>&, uint32_t, bool) { return true; };
+        dash::stratum::DASHWorkSource ws(cs, fallback, submit, core::stratum::StratumConfig{},
+                                         /*is_testnet=*/true);
+        return ws.build_connection_coinbase(uint256::ZERO, "00000000", fixture_miner_script(), {}).snapshot;
+    };
+    // The clock is long past the template's time in every case.
+    ASSERT_GT(static_cast<uint32_t>(std::time(nullptr)), kCurtime + 1000u);
+
+    const auto steady = serve(600);
+    EXPECT_EQ(steady.block_nbits_hex, "1e0ffff0");
+    EXPECT_EQ(steady.bits_hold_until, kCurtime + dash::coin::TEMPLATE_TIME_ROOM);
+    EXPECT_EQ(steady.curtime, kCurtime + dash::coin::TEMPLATE_TIME_ROOM);
+
+    const auto changing = serve(40);
+    EXPECT_EQ(changing.block_nbits_hex, "1e0ffff0");
+    EXPECT_EQ(changing.bits_hold_until, kCurtime) << "the bits ease within the room";
+    EXPECT_EQ(changing.curtime, kCurtime);
 }
 
 // RE-SOAK integration: a stale-cached EMBEDDED template (built with an older
@@ -4692,4 +4839,47 @@ TEST(DashBlsModeGuard, StratumObjectsShareTheBuildsBlsMode)
 #else
     EXPECT_EQ(bls_modes(), kBlsModeStub);
 #endif
+}
+
+// The Best Share feed carries the job's block nbits: record_best_pseudoshare
+// forwards the nbits the stratum session passed (the header's nBits, the
+// block target the hash was checked against), so the dashboard measures the
+// record against the difficulty of that job, not the node's difficulty when
+// the submit is processed (one retarget off for a share of an older job).
+TEST(DashStratumWorkSource, BestPseudoshareForwardsTheJobsBlockBits)
+{
+    Fixture f;
+    auto ws = f.make();
+    int calls = 0;
+    double got_diff = 0.0;
+    std::string got_miner, got_bits;
+    core::MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                             c2pool::address::Blockchain::DASH);
+    ws->set_on_share_difficulty_fn(
+        [&](double diff, const std::string& miner, const uint256& pow_hash,
+            const std::string& nbits_hex) {
+            ++calls;
+            got_diff = diff;
+            got_miner = miner;
+            got_bits = nbits_hex;
+            // As main_dash.cpp binds it.
+            mi.record_share_difficulty(diff, miner, pow_hash.GetHex(), /*update_best=*/true,
+                                       core::MiningInterface::bits_hex_to_difficulty(nbits_hex));
+        });
+    const std::string job_bits = "1b0404cb";
+    const double job_diff = chain::target_to_difficulty(chain::bits_to_target(0x1b0404cbu));
+    ASSERT_GT(job_diff, 0.0);
+    mi.update_network_difficulty(job_diff * 2.0, "test");   // the template moved on
+
+    ws->record_best_pseudoshare(1234.5, "Xminer", "", "", "", "", "", "", 0, "", job_bits, {});
+    ASSERT_EQ(calls, 1);
+    EXPECT_DOUBLE_EQ(got_diff, 1234.5);
+    EXPECT_EQ(got_miner, "Xminer");
+    EXPECT_EQ(got_bits, job_bits);
+
+    const auto bs = mi.rest_best_share();
+    EXPECT_DOUBLE_EQ(bs["round"]["network_difficulty_at_share"].get<double>(), job_diff);
+    EXPECT_DOUBLE_EQ(bs["round"]["pct_of_block"].get<double>(), 1234.5 / job_diff * 100.0);
+    EXPECT_EQ(bs["round"]["pct_basis"].get<std::string>(), "at_share");
+    EXPECT_DOUBLE_EQ(bs["network_difficulty"].get<double>(), job_diff * 2.0);
 }

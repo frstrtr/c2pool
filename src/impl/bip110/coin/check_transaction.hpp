@@ -39,6 +39,11 @@
 namespace bip110 {
 namespace coin {
 
+// Bitcoin's money and maturity bounds: Knots/Core amount.h MAX_MONEY
+// (21,000,000 * COIN) and consensus/consensus.h COINBASE_MATURITY (100); no
+// pegout. BIP-110 keeps Bitcoin's supply.
+inline constexpr core::coin::ChainLimits BIP110_LIMITS = {2'100'000'000'000'000LL, 100, 0};
+
 // Mempool-context coinbase test (Bitcoin Core CTransaction::IsCoinBase):
 // exactly one input whose prevout is null (hash all-zero, index 0xffffffff).
 inline bool is_coinbase(const MutableTransaction& tx) {

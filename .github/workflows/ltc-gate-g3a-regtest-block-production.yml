@@ -35,6 +35,13 @@ env:
   GIT_HTTP_LOW_SPEED_LIMIT: '1000'
   GIT_HTTP_LOW_SPEED_TIME: '20'
 
+# One concurrency group per pull request: a new push cancels the stale run.
+# Push, schedule and dispatch runs get a group of their own (run_id), so they
+# are never cancelled and never replaced while pending.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/master' && github.run_id) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/master') }}
+
 jobs:
   g3a-regtest-block-production:
     name: LTC gate G3a — populated-regtest block-production

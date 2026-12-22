@@ -6,24 +6,38 @@
 // headers, applies the BLAKE2b PoW at/after Blake2bHeight=961640 (SHA256d below,
 // shared prefix), and FOLLOWS the BLAKE2b fork chain — rejecting the canonical
 // SHA256d chain past the fork despite its higher work — with NO Knots/bitcoind
-// daemon, exactly as btc.voidbind runs embedded today. --selftest keeps the
+// daemon, like the embedded BTC lane. --selftest keeps the
 // live BLAKE2b block-hash KAT arm. Mining (164-byte template assembly / the
 // Knots-GBT backend) is M2+; this milestone proves fork-following header sync.
 //
 // PER-COIN ISOLATION: src/impl/bip110 lane + the lane-local BLAKE2b primitive.
 // No SHA256d/scrypt/X11 lane is touched.
 
+// Build-time version header (the c2pool_version_header CMake target: git
+// describe at build time). Guarded like the other mains: a manual compile
+// without the generated include dir still builds with the "dev" fallback below.
+#if __has_include(<c2pool_build_version.h>)
+#include <c2pool_build_version.h>
+#endif
 #include <cassert>   // sharechain dial/accept lifetime arm assertion
 #include <impl/bip110/params.hpp>
+#include <impl/bip110/host_port_args.hpp>  // --peer/--http/--stratum/--sharechain-addnode split (#965)
 #include <impl/bip110/pow.hpp>
 #include <impl/bip110/coin/header_chain.hpp>
+#include <impl/btc/coin/header_source_step.hpp>   // header-sync driver tick rule (shared with c2pool-btc)
 #include <impl/bip110/coin/template_builder.hpp>  // get_block_subsidy (dashboard block-value projection)
 #include <impl/bip110/coin/node.hpp>
 #include <impl/bip110/coin/node_interface.hpp>
 #include <impl/bip110/coin/coin_peer_manager.hpp>
+#include <impl/bip110/coin/coin_peer_pool.hpp>     // bip110::coin::CoinPeerPool -- the pool of fork peers (shared with c2pool-btc)
+#include <impl/bip110/coin/coin_peer_pool_p2p.hpp> // bip110::coin::make_pool_peer -- one pooled fork-peer connection
+#include <impl/bip110/coin/block_body_check.hpp>   // bip110::coin::block_body_matches_header -- pooled bodies vs their header + BIP-110 block rules
+#include <core/coin/tx_announce_quorum.hpp>        // which relayed txs a template may carry
+#include <impl/bip110/coin/witness_alternates.hpp> // another witness for a stored txid
 #include <impl/bip110/coin/broadcaster.hpp>        // M3 PR-C2 NODE_BLAKE2B fan-out pool
 #include <impl/bip110/coin/broadcaster_full.hpp>   // M3 PR-C2 found-block keystone
 #include <impl/bip110/coin/inbound_listener.hpp>   // coin-p2p INBOUND accept path (:8333)
+#include <impl/bip110/coin/network_plan.hpp>       // --offline: what --run reaches out to
 #include <impl/bip110/coin/chain_seeds.hpp>
 #include <impl/bip110/coin/mempool.hpp>            // M3 daemonless tx-serving
 #include <impl/bip110/coin/block_json.hpp>         // explorer getblock verbosity=2 JSON
@@ -32,7 +46,12 @@
 #include <impl/bip110/coin/block_confirm.hpp>      // found-block confirm/orphan resolver (B2 telemetry)
 #include <impl/bip110/coin/parent_tx_resolver.hpp> // M3 tier-3 input pricing
 #include <impl/bip110/coin/utxo_reorg.hpp>         // GAP4 reorg-blindness fix
+#include <impl/bip110/coin/utxo_follow.hpp>        // UtxoFollower: the UTXO view on the active chain (keep, catch up, re-anchor)
 #include <impl/bip110/stratum/work_source.hpp>
+#include <impl/bip110/stratum/sharechain_wiring.hpp>   // mint_submitted_share, job_ref_hash (the sharechain seams)
+#ifdef C2POOL_BIP110_TEST_SEAMS
+#error "test seam must not be compiled into c2pool-bip110"
+#endif
 
 // ── M3 sharechain MINT lane (behind --bip110-sharechain; default OFF) ────────
 #include <impl/bip110/pool/node.hpp>               // bip110::pool::Node / Config
@@ -52,14 +71,16 @@
 #include <core/target_utils.hpp>
 #include <core/found_block_lookups.hpp>
 #include <core/address_utils.hpp>
+#include <core/author_fee.hpp>              // donation_percent_to_u16 (--give-author)
 #include <core/netaddress.hpp>
 #include <core/stratum_server.hpp>
 #include <core/web_server.hpp>              // shared coin-generic dashboard + /node_info
+#include <core/analytics_tag.hpp>           // --analytics-id
 #include <core/filesystem.hpp>             // config_path() for graph_db stats persistence
 #include <core/log.hpp>
 #include <core/param_catalog.hpp>           // M0b catalog: C_BIP110 / BIN_BIP110
 #include <core/settings_file.hpp>           // M0b resolved-config (give_author / fee L0)
-#include <impl/bip110/catalog_defaults.hpp> // M0b L0 compiled defaults (author 0.1%)
+#include <impl/bip110/catalog_defaults.hpp> // M0b L0 compiled defaults (author 0.5%)
 
 #include <boost/asio.hpp>
 
@@ -72,11 +93,14 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
+#include <core/sha256_init.hpp>
+#include <core/thread_stack_floor.hpp>  // core::ensure_thread_stack_floor (8 MiB thread stacks)
 
 #ifndef C2POOL_VERSION
 #define C2POOL_VERSION "dev"
@@ -85,11 +109,6 @@
 namespace io = boost::asio;
 
 namespace {
-
-// Standalone header-sync driver cadence (file-scope so the nested async lambdas
-// use them as constant expressions without an explicit capture).
-constexpr int kTickSec = 10;
-constexpr int kNoProgressFailoverSec = 40;
 
 std::vector<unsigned char> from_hex(const std::string& s)
 {
@@ -116,9 +135,50 @@ void print_banner(const char* argv0)
         "  --run                embedded daemonless SPV header-follower\n"
         "  --coin-p2p-discover  discover NODE_BLAKE2B fork peers (DNS + fixed seeds)\n"
         "  --peer IP:PORT       add an explicit fork peer (repeatable)\n"
-        "  --fork-checkpoint    seed the Knots 961640 checkpoint for a fast proof\n"
+        "  --offline            no coin P2P discovery, no inbound :8333 listener, no\n"
+        "                       default sharechain beacon, no sharechain :9337\n"
+        "                       listener (no flag gives its port); only --peer and\n"
+        "                       --sharechain-addnode are dialed (alias --no-discovery).\n"
+        "                       Without it, --run with no --peer turns discovery on\n"
+        "  --fork-checkpoint    root the chain at the Knots 961640 checkpoint, for a\n"
+        "                       fast proof\n"
         "  --http [HOST:]PORT   serve the shared coin-generic dashboard (HTML at\n"
         "                       \"/\", JSON /node_info for health probes)\n"
+        "  --dashboard-dir PATH the dashboard's static files (default: web-static,\n"
+        "                       relative to the working directory)\n"
+        "  --analytics-id ID    Google Analytics (GA4) measurement ID, G-XXXXXXXXXX;\n"
+        "                       off by default. Every HTML page --http serves then shows\n"
+        "                       a consent bar; only after a visitor accepts are GA4\n"
+        "                       page views sent, with addresses and query strings\n"
+        "                       stripped. You are responsible for your own privacy notice.\n"
+        "  --stratum-http[=true|false|auto]  also answer the web API (GET/HEAD,\n"
+        "                       read-only) on the stratum port, as python p2pool did\n"
+        "                       on its worker port; default false; auto = on when\n"
+        "                       --http binds ::, binds 0.0.0.0 and --stratum is\n"
+        "                       IPv4, or binds the --stratum address (not loopback)\n"
+        "  --stratum-http-budget N  HTTP requests in progress on the stratum port at\n"
+        "                       once: at most N and at most max_stratum_connections\n"
+        "                       - 1; others are answered 503 (default 16; 0 = every\n"
+        "                       HTTP request on the stratum port is answered 503)\n"
+        "  --stratum-http-per-ip N  HTTP requests in progress on the stratum port at\n"
+        "                       once from one address, one /64 for IPv6: at most N;\n"
+        "                       others are answered 503 (default 6; 0 = no limit\n"
+        "                       below --stratum-http-budget)\n"
+        "  --stratum-tls [HOST:]PORT  a second stratum listener that speaks TLS\n"
+        "                       (stratum+ssl://), so miners can verify the pool's\n"
+        "                       certificate; PORT alone binds the --stratum host.\n"
+        "                       Same sessions, limits and miner list as the plain\n"
+        "                       port; TLS 1.2+, no client certificates (default off)\n"
+        "  --stratum-tls-cert FILE  PEM certificate chain (leaf first) for\n"
+        "                       --stratum-tls; re-read with the key when either\n"
+        "                       file changes, and on SIGHUP\n"
+        "  --stratum-tls-key FILE  PEM private key for --stratum-tls (no passphrase)\n"
+        "  --stratum-tls-rate-per-ip R / --stratum-tls-burst-per-ip N  TLS accepts a\n"
+        "                       second from one address (IPv6: one /64) and how many\n"
+        "                       back to back (default 5 and 20; 0 = no limit)\n"
+        "  --stratum-tls-handshakes N / --stratum-tls-handshakes-per-ip N  TLS\n"
+        "                       handshakes in progress at once, in total and from one\n"
+        "                       address (default 32 and 8; 0 = no limit)\n"
         "  --node-owner-address ADDR  subsidy fallback / donation payout when a\n"
         "                       miner has no resolvable payout address (base58/bech32)\n"
         "  --bip110-sharechain  ARM the M3 v36 sharechain MINT (DEFAULT OFF): start\n"
@@ -211,25 +271,34 @@ int run_embedded(bool coin_p2p_discover,
                  bool sharechain_enabled,
                  const std::vector<std::pair<std::string, uint16_t>>& sharechain_addnodes,
                  bool explorer_enabled = true,
-                 const std::string& coin_externalip = std::string())
+                 const std::string& coin_externalip = std::string(),
+                 const std::string& dashboard_dir = "web-static",
+                 bool offline = false,
+                 // network_plan.hpp: false under --offline (no :9337 listener).
+                 bool sharechain_listener = true,
+                 // network_plan.hpp: true under --offline (dial only --sharechain-addnode).
+                 bool sharechain_named_only = false)
 {
     core::log::Logger::init();
+    if (offline)
+        LOG_INFO << "[EMB-BIP110] offline: coin P2P discovery off, no inbound listener, "
+                    "no default sharechain beacon, no sharechain listener "
+                    "(dialing only --peer / --sharechain-addnode)";
 
     LOG_INFO << "[EMB-BIP110] c2pool-bip110 " << C2POOL_VERSION
              << " starting — EMBEDDED daemonless BLAKE2b fork follower (mainnet)";
 
     auto chain_params = bip110::coin::BTCChainParams::mainnet();
     if (fork_checkpoint) {
-        // Seed the Knots consensus checkpoint at the first BLAKE2b block so the
-        // node follows the fork from 961640 without a full genesis IBD. All
-        // pre-fork (SHA256d) history is implicitly trusted; the fork gate then
-        // requires every subsequent header to be v2 BLAKE2b.
-        bip110::coin::BTCChainParams::Checkpoint cp;
-        cp.height = bip110::BLAKE2B_HEIGHT;  // 961640
-        cp.hash.SetHex("0000000000000050c1e5f69672f459293be14f46e5a494e7a8c8541396f18eeb");
-        chain_params.fast_start_checkpoint = cp;
-        LOG_INFO << "[EMB-BIP110] fork checkpoint seeded: height=" << cp.height
-                 << " hash=" << cp.hash.GetHex();
+        // Follow the fork without a full genesis IBD (BTCChainParams::
+        // use_fork_checkpoint): rooted at the Knots checkpoint 961640, with
+        // the fork's blocks at 961641 and 963648 required. A stored chain
+        // that holds other blocks there is cleared once and syncs again.
+        bip110::coin::BTCChainParams::use_fork_checkpoint(chain_params);
+        const auto& cp = *chain_params.fast_start_checkpoint;
+        LOG_INFO << "[EMB-BIP110] fork checkpoint: height=" << cp.height << " hash=" << cp.hash.GetHex();
+        for (const auto& [height, hash] : chain_params.checkpoints)
+            LOG_INFO << "[EMB-BIP110] fork checkpoint: required " << height << "=" << hash.GetHex();
     }
 
     const std::string db_path = std::string(getenv("HOME") ? getenv("HOME") : ".")
@@ -246,7 +315,27 @@ int run_embedded(bool coin_p2p_discover,
     MiniConfig config;
     config.coin()->m_p2p.prefix = { std::byte{0xf9}, std::byte{0xbe}, std::byte{0xb4}, std::byte{0xd9} };
 
+    // Template eligibility: a relayed transaction may go into a template once
+    // peers in at least two network groups (IPv4 /16, IPv6 /32) announced or
+    // sent the copy the mempool holds, by its wtxid (the witness included).
+    // The coin peer pool reports each MSG_WTX announcement of a pooled peer
+    // that negotiated wtxidrelay and each transaction a pooled peer delivers
+    // asked of it, with the slot's key, from a peer that advertises
+    // NODE_WITNESS (on_tx_announced, on_tx_from); a peer that is not routable
+    // counts as one group with every other such peer (relay_quorum_key). The
+    // quorum knows which ids the mempool holds, and an entry leaving it is
+    // forgotten. Declared before the coin peer pool.
+    core::coin::TxAnnounceQuorum tx_quorum;
+    // A copy of a stored txid with another witness: swapped in once its wtxid
+    // is eligible and the stored copy's is not (the mempool loop below).
+    bip110::coin::WitnessAlternates tx_alternates;
+
     bip110::coin::Node<MiniConfig> coin_node(&ioc, &config);
+
+    // The NODE_BLAKE2B peer manager (--coin-p2p-discover; built below). Declared
+    // before the fan-out broadcaster and the coin peer pool, whose hooks hold a
+    // raw pointer to it, so both are destroyed first.
+    std::unique_ptr<bip110::coin::BtcCoinPeerManager> coin_peer_mgr;
 
     // ── M3 PR-C2 addrman-backed FOUND-BLOCK fan-out (behind --bip110-sharechain;
     // DEFAULT OFF) ───────────────────────────────────────────────────────────
@@ -255,6 +344,9 @@ int run_embedded(bool coin_p2p_discover,
     // exists (the NODE_BLAKE2B addrman that feeds the fan-out slot set). With the
     // flag OFF both stay null and stratum_submit_fn calls
     // coin_node.submit_block_with_fallback directly — byte-identical to M2.
+    // With the coin peer pool the fan-out slots report into fanout_sink, which
+    // nothing reads (they relay won blocks and crawl the fork mesh only).
+    bip110::interfaces::Node fanout_sink;
     std::unique_ptr<bip110::coin::Bip110Broadcaster<MiniConfig>>     coin_broadcaster;
     std::unique_ptr<bip110::coin::Bip110BroadcasterFull<MiniConfig>> coin_broadcaster_full;
 
@@ -270,7 +362,13 @@ int run_embedded(bool coin_p2p_discover,
     if (!utxo_db.open())
         LOG_WARNING << "[EMB-BIP110] UTXOViewDB open failed — running without UTXO persistence";
     core::coin::UTXOViewCache utxo_cache(&utxo_db);
-    bip110::coin::Mempool mempool;
+    bip110::coin::Mempool mempool{bip110::coin::BIP110_LIMITS};
+    mempool.set_on_added([&tx_quorum](const uint256& /*txid*/, const uint256& wtxid) {
+        tx_quorum.set_pooled(wtxid, true);
+    });
+    mempool.set_on_removed([&tx_quorum](const uint256& /*txid*/, const uint256& wtxid) {
+        tx_quorum.forget(wtxid);
+    });
     mempool.set_utxo(&utxo_cache);
     mempool.set_tip_height(header_chain.height());
     // BIP-110 keeps txid over the NON-witness serialization (segwit-invariant).
@@ -279,6 +377,32 @@ int run_embedded(bool coin_p2p_discover,
         return Hash(packed.get_span());
     };
     constexpr uint32_t BIP110_KEEP_DEPTH = core::coin::LTC_MIN_BLOCKS_TO_KEEP;
+
+    // ── Coin peer pool: the fork-network connections ─────────────────────────
+    // Up to kCoinPoolTargetPeers outbound NODE_BLAKE2B peers (bip110::coin::
+    // CoinPeerPool, the pool c2pool-btc runs standalone), built below once the
+    // peer sources exist. Headers, announcements, transactions and checked block
+    // bodies from any pooled peer feed coin_node's events; a won block goes to
+    // every pooled peer. coin_node itself then holds no connection. Declared
+    // here, after the UTXO view and the mempool its hooks use (so it is destroyed
+    // first) and before the won-block relay below that reaches it. Null when no
+    // peer source is configured (neither --peer nor --coin-p2p-discover).
+    std::unique_ptr<bip110::coin::CoinPeerPool> coin_pool;
+    // The primary won-block relay: every pooled fork peer with a completed
+    // handshake, then coin_node's own arm (P2P relay + optional submitblock RPC
+    // backup). True iff the block reached at least one of them.
+    auto primary_relay = [&coin_node, &coin_pool](const std::vector<unsigned char>& block_bytes) -> bool {
+        bool pool_relayed = false;
+        if (coin_pool) {
+            try {
+                pool_relayed = coin_pool->broadcast_block(block_bytes) > 0;
+            } catch (const std::exception& e) {
+                LOG_WARNING << "[EMB-BIP110] pooled fork peer relay failed: " << e.what();
+            }
+        }
+        const bool reached = coin_node.submit_block_with_fallback(block_bytes);
+        return reached || pool_relayed;
+    };
 
     // Explorer raw-block retention window (heights kept for /api/explorer
     // getblock body lookups). 288 ≈ 2 days at 10-min blocks — matches the LTC
@@ -304,18 +428,18 @@ int run_embedded(bool coin_p2p_discover,
             void(const std::vector<unsigned char>&, uint32_t)>>();
 
     auto stratum_submit_fn =
-        [&coin_node, &coin_broadcaster_full, found_block_report](
+        [primary_relay, &coin_broadcaster_full, found_block_report](
             const std::vector<unsigned char>& block_bytes, uint32_t height) -> bool {
             LOG_INFO << "[EMB-BIP110] submitting won block height=" << height
                      << " bytes=" << block_bytes.size();
             // FLAG-ON: route through the found-block keystone — ARM A fans the
-            // block to every live NODE_BLAKE2B fan-out peer, ARM B is the same
-            // coin_node.submit_block_with_fallback (primary relay + optional RPC).
-            // FLAG-OFF: coin_broadcaster_full is null -> the single M2 call,
-            // byte-identical to today.
+            // block to every live NODE_BLAKE2B fan-out peer, ARM B is the
+            // primary relay (the coin peer pool, then coin_node's
+            // submit_block_with_fallback: primary relay + optional RPC).
+            // FLAG-OFF: coin_broadcaster_full is null -> the primary relay alone.
             const bool reached = coin_broadcaster_full
                 ? coin_broadcaster_full->on_block_found(block_bytes).reached_network()
-                : coin_node.submit_block_with_fallback(block_bytes);
+                : primary_relay(block_bytes);
             // TELEMETRY (dashboard only, downstream of submit): record the won
             // block so the found-blocks card + confirm/orphan lane observe it.
             // The block met block target (independent BLAKE2b recompute upstream)
@@ -338,12 +462,20 @@ int run_embedded(bool coin_p2p_discover,
     // rolls the view back to the fork (and permanently on an unrecoverable
     // rollback), so templates are NEVER built from a diverged ledger — the
     // work source falls back to coinbase-only (never a wrong fee).
+    // The serve gate also requires the view to be AT the header tip
+    // (UtxoFollower::fresh, kServeMaxLag 0): until the tip block's body is
+    // connected the mempool still holds the transactions it confirmed, and a
+    // view left behind (bodies not received, the view not yet anchored) prices
+    // nothing it should. The follower is built with the UTXO connect below.
     std::atomic<bool> utxo_consistent{true};
+    std::shared_ptr<bip110::coin::UtxoFollower> utxo_follower;
     work_source->set_mempool(&mempool, serve_mempool_txs,
-        [&header_chain, &utxo_consistent]() {
+        [&header_chain, &utxo_consistent, &utxo_follower]() {
             return utxo_consistent.load(std::memory_order_relaxed)
-                && header_chain.height() >= header_chain.params().blake2b_height;
+                && header_chain.height() >= header_chain.params().blake2b_height
+                && utxo_follower && utxo_follower->fresh();
         });
+    work_source->set_tx_eligibility([&tx_quorum](const uint256& wtxid) { return tx_quorum.eligible(wtxid); });
     LOG_INFO << "[EMB-BIP110] mempool tx-serving "
              << (serve_mempool_txs ? "ENABLED" : "DISABLED (coinbase-only)")
              << " — daemonless ingest+price+select+xcheck";
@@ -385,7 +517,7 @@ int run_embedded(bool coin_p2p_discover,
                        "no donation => work is REFUSED (burn guard), never zero-value.";
     }
 
-    // ── REWARD SPLIT: author/dev donation (give_author_pct, default 0.1%) +
+    // ── REWARD SPLIT: author/dev donation (give_author_pct, default 0.5%) +
     // node-owner fee (node_owner_fee_pct, default 0). Percent -> parts-per-million
     // (integer): 0.1% = 1000 ppm, 1% = 10000 ppm. llround keeps the ppm exact for
     // typical human inputs; the split itself is integer FLOOR division and the
@@ -402,6 +534,11 @@ int run_embedded(bool coin_p2p_discover,
              << give_author_ppm << " ppm) node-owner-fee=" << node_owner_fee_pct << "% ("
              << node_owner_fee_ppm << " ppm) — integer floor split, miner absorbs remainder"
              << (node_owner_fee_ppm > 0 ? "; owner+donation consolidated (single key)" : "");
+    // The donation field of every share this node mints (--bip110-sharechain).
+    const uint16_t share_donation = core::donation_percent_to_u16(give_author_pct);
+    if (sharechain_enabled)
+        LOG_INFO << "[EMB-BIP110] share donation: " << share_donation << "/65535 (--give-author "
+                 << give_author_pct << "%)";
 
     // ── M3 SHARECHAIN MINT (behind --bip110-sharechain; DEFAULT OFF) ─────────
     // With the flag OFF this block is skipped ENTIRELY: no bip110::pool::Node is
@@ -415,7 +552,8 @@ int run_embedded(bool coin_p2p_discover,
     // server, and ioc.run() (the lambda captures the raw node pointer; the
     // io_context drives its peers). WIRE-GENESIS FREEZE: params live in
     // params.hpp / config_pool.hpp (9337 / 8640 / SPREAD 3 / proto 3600 /
-    // donation u16 66) — DO NOT change them here and DO NOT default the flag ON;
+    // donation u16 328 by default) — DO NOT change them here and DO NOT default the flag ON;
+    // the donation is a field of each share, set by --give-author (share_donation);
     // the operator performs the explicit params-freeze checkpoint before enabling
     // it in production.
     std::unique_ptr<bip110::pool::Config> sharechain_cfg;
@@ -430,6 +568,13 @@ int run_embedded(bool coin_p2p_discover,
     // block, so weak_from_this() returns EMPTY — exactly the silent no-op that
     // made the e527abfe guard inert. Flag-ON exercises this hard (beacon :9337
     // self-dial + coin-P2P + ioc.stop() mid-resolve). All .get() sites unchanged.
+    // #1830 round segments (display only): set with the sharechain when their
+    // LevelDB opens. The recorder shares the store, so the store lives as long
+    // as any task that holds the recorder. Every round record of the recorder
+    // goes through its one queue (c2pool/storage/round_record_queue.hpp).
+    std::shared_ptr<core::LevelDBStore>                    round_split_db;
+    std::shared_ptr<c2pool::storage::RoundSplitRecorder>   round_split;
+    bip110::stratum::RoundQueuePtr                         round_queue;
     std::shared_ptr<bip110::pool::Node>   sharechain_node;
     if (sharechain_enabled) {
         sharechain_cfg  = std::make_unique<bip110::pool::Config>();          // (1) lifetime >= node
@@ -441,8 +586,11 @@ int run_embedded(bool coin_p2p_discover,
         // regtest > OurBeacon (default seed list). This whole block is INSIDE the
         // flag-ON guard: flag-OFF constructs no sharechain node and never dials.
         using PC = bip110::pool::PoolConfig;
-        const auto sc_mode = PC::select_bootstrap_mode(
-            /*has_explicit_peers=*/!sharechain_addnodes.empty(), /*regtest=*/false);
+        // --offline: no default beacon dial (explicit addnodes are still dialed).
+        const auto sc_mode = (offline && sharechain_addnodes.empty())
+            ? PC::BootstrapMode::RegtestIsolated
+            : PC::select_bootstrap_mode(
+                  /*has_explicit_peers=*/!sharechain_addnodes.empty(), /*regtest=*/false);
         auto& sc_addrs = sharechain_cfg->pool()->m_bootstrap_addrs;
         switch (sc_mode) {
         case PC::BootstrapMode::ExplicitPeers:
@@ -460,7 +608,8 @@ int run_embedded(bool coin_p2p_discover,
                      << " default seed(s) (prefix=" << PC::prefix_hex() << " :9337)";
             break;
         case PC::BootstrapMode::RegtestIsolated:
-            LOG_INFO << "[EMB-BIP110] sharechain bootstrap: regtest — 0 seeds (isolated)";
+            LOG_INFO << "[EMB-BIP110] sharechain bootstrap: " << (offline ? "offline" : "regtest")
+                     << " — 0 seeds (isolated)";
             break;
         }
 
@@ -478,10 +627,60 @@ int run_embedded(bool coin_p2p_discover,
         assert(sharechain_node->lifetime_armed() &&
                "sharechain node dial/accept lifetime failed to arm");
 
+        // #1830 round segments (display only; bip110/stratum/sharechain_wiring.hpp).
+        // The removal watcher is registered here: after the node's own (its
+        // constructor), on this thread, before the IO context runs and so
+        // before the first think.
+        // TODO(#1830 slice 2): record blocks found by a peer's share, and keep
+        // this lane's found-block rows across restarts.
+        {
+            // One store per sharechain net: a mark of one chain never meets
+            // the shares of another.
+            const std::string rs_path = (core::filesystem::config_path()
+                / bip110::stratum::round_split_db_dir(*sharechain_cfg) / "round_split_db").string();
+            std::error_code rs_ec;
+            std::filesystem::create_directories(
+                std::filesystem::path(rs_path).parent_path(), rs_ec);
+            round_split_db = std::make_shared<core::LevelDBStore>(rs_path, core::LevelDBOptions{});
+            if (!round_split_db->open()) {
+                LOG_WARNING << "[EMB-BIP110] round_split_db open failed at " << rs_path
+                            << " -- found blocks are recorded without a round segment";
+                round_split_db.reset();
+            } else {
+                round_split = std::make_shared<c2pool::storage::RoundSplitRecorder>(
+                    round_split_db, "BIP110", bip110::stratum::round_held_window());
+                bip110::stratum::watch_round_removals(node_raw, round_split);
+                round_queue = bip110::stratum::make_round_queue(ioc, node_raw, round_split);
+                // The work source holds the queue weakly: the queue's timer
+                // lives on `ioc`, and the queue goes with this scope and the
+                // IO context's own tasks, before `ioc` does.
+                work_source->set_block_share_fn(
+                    [&ioc, weak_queue = std::weak_ptr<bip110::stratum::RoundQueue>(round_queue)](
+                        const std::vector<unsigned char>& header_164b, uint32_t /*height*/,
+                        const core::stratum::JobSnapshot& job, const uint256& share_hash,
+                        const std::vector<unsigned char>& /*payout_script*/) {
+                        bip110::stratum::report_block_share(ioc, weak_queue.lock(), header_164b, job,
+                                                            share_hash);
+                    });
+                LOG_INFO << "[EMB-BIP110] round segments -> " << rs_path;
+            }
+        }
+
         node_raw->set_target_outbound_peers(
-            sharechain_addnodes.empty() ? 4 : std::max<size_t>(1, sharechain_addnodes.size()));
+            bip110::coin::sharechain_outbound_target(sharechain_named_only, sharechain_addnodes.size()));
+        if (sharechain_named_only) {
+            // --offline: never an address learned from a peer or kept in addrs.json.
+            std::vector<NetService> named;
+            for (const auto& [h, p] : sharechain_addnodes)
+                named.emplace_back(h, p);
+            node_raw->set_outbound_named_only(std::move(named));
+        }
         node_raw->set_seed_escalation_enabled(false);                        // (4) federation/fresh — fail-safe
-        node_raw->core::Server::listen(bip110::pool::PoolConfig::P2P_PORT);   // 9337
+        // --offline: no sharechain listener (network_plan.hpp).
+        if (sharechain_listener)
+            node_raw->core::Server::listen(bip110::pool::PoolConfig::P2P_PORT);   // 9337
+        else
+            LOG_INFO << "[EMB-BIP110] sharechain NOT listening (--offline), outbound only";
 
         // M3 PR-C2 (job 2 — WON-SHARE robustness): wire the p2pool
         // best_share_var.changed.watch(broadcast_share) RE-SPREAD trigger
@@ -501,152 +700,28 @@ int run_embedded(bool coin_p2p_discover,
         // (2) MINT on the stratum submit path. Mirrors main_btc.cpp:2215-2411,
         // adapted to bip110 (164B v2 header; BLAKE2b compute_share_hash inside
         // create_local_share). Drops the EXCLUSIVE tracker lock BEFORE broadcast.
+        // #2250: this node's own minted shares and their fate (p2pool work.py
+        // my_share_hashes / my_doa_share_hashes / get_stale_counts). The ref
+        // hash reads it for the stale_info byte a job announces; every mint is
+        // recorded. Settled once a minute too, so an idle node (no job built)
+        // folds a share on the best chain before the tracker prunes it.
+        auto stale_ledger = std::make_shared<bip110::pool::stale::LocalStaleLedger>();
+        bip110::stratum::arm_stale_settle(std::make_shared<boost::asio::steady_timer>(ioc),
+                                          stale_ledger, node_raw);
         work_source->set_create_share_fn(
-            [node_raw](const std::vector<unsigned char>& full_coinbase,
+            [node_raw, stale_ledger, share_donation, ws = work_source.get()](const std::vector<unsigned char>& full_coinbase,
                        const std::vector<unsigned char>& header_164b,
                        const core::stratum::JobSnapshot&  job,
                        const std::vector<unsigned char>& payout_script) -> uint256
             {
-                if (!node_raw || header_164b.size() != 164) return uint256::ZERO;
-
-                // Parse the 164B v2 header into a full coin::BlockHeaderType.
-                bip110::coin::BlockHeaderType full_hdr;
-                try {
-                    PackStream ps(std::vector<std::byte>(
-                        reinterpret_cast<const std::byte*>(header_164b.data()),
-                        reinterpret_cast<const std::byte*>(header_164b.data()) + 164));
-                    ps >> full_hdr;
-                } catch (const std::exception& e) {
-                    LOG_WARNING << "[BIP110-CREATE-SHARE] header parse failed: " << e.what();
-                    return uint256::ZERO;
-                }
-
-                // Coinbase scriptSig (share.m_coinbase is the scriptSig, 2..100B).
-                BaseScript coinbase_bs(
-                    bip110::stratum::extract_coinbase_scriptsig(full_coinbase));
-
-                // Stratum merkle branches: hex of LE-internal bytes (ParseHex+memcpy,
-                // NOT SetHex — SetHex would reverse and break the miner's root).
-                std::vector<uint256> merkle_branches;
-                merkle_branches.reserve(job.merkle_branches.size());
-                for (const auto& bhex : job.merkle_branches) {
-                    uint256 b;
-                    auto bb = ParseHex(bhex);
-                    if (bb.size() == 32) std::memcpy(b.begin(), bb.data(), 32);
-                    merkle_branches.push_back(b);
-                }
-
-                // EXCLUSIVE tracker lock (try, non-blocking) — decline if the
-                // compute thread is mid-think, exactly like btc.
-                std::unique_lock<std::shared_mutex> lk(
-                    node_raw->tracker_mutex(), std::try_to_lock);
-                if (!lk.owns_lock()) {
-                    LOG_INFO << "[BIP110-CREATE-SHARE] tracker busy — share deferred";
-                    return uint256::ZERO;
-                }
-
-                // (5) Caller-side mint-freshness gate — PoolConfig::STALE_SHARES
-                // (=30). Refuse to extend a stale verified tip (a private low-diff
-                // fork peers would reject). Genesis / unknown prev is exempt so the
-                // first shares can still form. BTC C1 precedent (main_btc.cpp:2287).
-                {
-                    auto& tk = node_raw->tracker();
-                    int32_t raw_h = -1;
-                    for (const auto& [hh, th] : tk.chain.get_heads()) {
-                        (void)th;
-                        auto h = tk.chain.get_height(hh);
-                        if (h > raw_h) raw_h = h;
-                    }
-                    int32_t v_h = (!job.prev_share_hash.IsNull()
-                                   && tk.chain.contains(job.prev_share_hash))
-                        ? tk.chain.get_height(job.prev_share_hash) : -1;
-                    if (raw_h >= 0 && v_h >= 0 &&
-                        (raw_h - v_h) > (int32_t)bip110::pool::PoolConfig::STALE_SHARES) {
-                        static int stale_log = 0;
-                        if (stale_log++ % 20 == 0)
-                            LOG_WARNING << "[BIP110-CREATE-SHARE] refused: verified tip stale"
-                                        << " (v_h=" << v_h << " raw_h=" << raw_h
-                                        << " gap=" << (raw_h - v_h) << " > "
-                                        << bip110::pool::PoolConfig::STALE_SHARES << ")";
-                        return uint256::ZERO;
-                    }
-                }
-
-                uint256 share_hash;
-                try {
-                    // PR-C: build_connection_coinbase now FREEZES the sharechain ref
-                    // fields into JobSnapshot.frozen_ref (populated by ref_hash_fn)
-                    // and stamps job.prev_share_hash from best_share_hash_fn, so
-                    // has_frozen=TRUE — create_local_share reproduces the EXACT
-                    // ref_hash the coinbase committed (extend-off-real-tip), instead
-                    // of re-deriving from the tracker and taking the genesis branch.
-                    // The abswork %2^64 wrap (NIT-2) is applied inside create_local_share.
-                    share_hash = bip110::pool::create_local_share(
-                        node_raw->tracker(),
-                        full_hdr,
-                        coinbase_bs,
-                        /* subsidy */               job.subsidy,
-                        /* prev_share */            job.prev_share_hash,
-                        merkle_branches,
-                        payout_script,
-                        /* donation */              66,   // WIRE-GENESIS FREEZE (0.1%)
-                        /* merged_addrs */          {},   // no merged mining on bip110
-                        /* stale_info */            bip110::pool::StaleInfo::none,
-                        /* segwit_active */         job.segwit_active,
-                        /* witness_commitment */    job.witness_commitment_hex,
-                        /* message_data */          {},
-                        /* actual_coinbase_bytes */ full_coinbase,
-                        /* witness_root */          job.witness_root,
-                        /* override_max_bits */     job.frozen_ref.max_bits,
-                        /* override_bits */         job.frozen_ref.bits,
-                        /* frozen_absheight */      job.frozen_ref.absheight,
-                        /* frozen_abswork */        job.frozen_ref.abswork,
-                        /* frozen_far_share_hash */ job.frozen_ref.far_share_hash,
-                        /* frozen_timestamp */      job.frozen_ref.timestamp,
-                        /* frozen_merged_payout */  job.frozen_ref.merged_payout_hash,
-                        /* has_frozen */            true,
-                        /* frozen_merkle_branches*/ job.frozen_ref.frozen_merkle_branches,
-                        /* frozen_witness_root */   job.frozen_ref.frozen_witness_root,
-                        /* frozen_merged_cb_info */ job.frozen_ref.frozen_merged_coinbase_info,
-                        /* share_version */         36,
-                        /* desired_version */       36);
-                } catch (const std::exception& e) {
-                    LOG_WARNING << "[BIP110-CREATE-SHARE] threw: " << e.what();
-                    return uint256::ZERO;
-                }
-
-                // FINDING A/#941 — mark the OWN minted share verified + persist
-                // its body, WHILE the exclusive lock is still held (no re-lock,
-                // no IO-thread stall). Without this the share only ever landed in
-                // the RAW chain: verified_size / has_shares stayed 0 (the operator
-                // "no bip110 shares" symptom) and the body was never written to
-                // LevelDB (local mint never goes through handle_shares), so it did
-                // not survive a restart. Own share is trivially valid — the gentx
-                // cross-check above already passed — so we mark it verified
-                // DIRECTLY, never through the crash-prone peer attempt_verify path.
-                if (!share_hash.IsNull())
-                    node_raw->verify_and_persist_local_share_locked(share_hash);
-
-                // Drop the EXCLUSIVE lock BEFORE broadcast (lock-discipline
-                // invariant — a held-lock broadcast is the serve-dead/deadlock
-                // class; broadcast_share/notify_local_share take their own locks).
-                lk.unlock();
-
-                if (!share_hash.IsNull()) {
-                    // (3) F3: hand the template tx set to the node BEFORE broadcast
-                    // so the share is backable ([{"data": <raw-tx-hex>}, ...]).
-                    nlohmann::json tmpl_txs = nlohmann::json::array();
-                    if (job.tx_data)
-                        for (const auto& tx_hex : *job.tx_data)
-                            tmpl_txs.push_back(nlohmann::json::object({{"data", tx_hex}}));
-                    node_raw->register_template_txs(share_hash, tmpl_txs);
-
-                    node_raw->broadcast_share(share_hash);
-                    node_raw->notify_local_share(share_hash);
-                    LOG_INFO << "[BIP110-CREATE-SHARE] OK + broadcast: hash="
-                             << share_hash.GetHex().substr(0, 16);
-                }
-                return share_hash;
+                // Dead on arrival: the block changed since the job (the core's
+                // own DOA comparison; p2pool work.py on_time).
+                const bool solve_doa = bip110::pool::stale::prevhash_changed(
+                    job.gbt_prevhash, ws->get_current_gbt_prevhash());
+                return bip110::stratum::mint_submitted_share(node_raw, full_coinbase, header_164b,
+                                                             job, payout_script, share_donation,
+                                                             stale_ledger.get(),
+                                                             solve_doa);
             });
 
         // (6b) M3 PR-C: the coinbase's donation output (p2pool-canonical SECOND-
@@ -713,7 +788,7 @@ int run_embedded(bool coin_p2p_discover,
         //
         // Near-verbatim port of main_btc.cpp:1869-2125 with the bip110 v36 deltas:
         //   • share_version = desired_version = 36 (no AutoRatchet — v36 always)
-        //   • donation u16 = 66 (WIRE-GENESIS freeze, 0.1%; NOT btc's 50)
+        //   • donation u16 = share_donation (--give-author; default 328 = 0.5%)
         //   • no merged mining (merged_addresses / merged_coinbase_info empty)
         //   • segwit_data = a REAL SegwitData with the coinbase-only witness merkle
         //     root ZERO (merkle([0]), python v36 data.py:1090) — NOT the 0xff None-
@@ -726,171 +801,15 @@ int run_embedded(bool coin_p2p_discover,
         //     matching create_local_share's ordering (share_check.hpp:2256-2269) so
         //     the (bits,max_bits) the ref commits equal what peers derive.
         work_source->set_ref_hash_fn(
-            [node_raw](const uint256& prev_share_hash,
+            [node_raw, stale_ledger, share_donation](const uint256& prev_share_hash,
                        const std::vector<unsigned char>& scriptSig,
                        const std::vector<unsigned char>& payout_script,
                        uint64_t subsidy, uint32_t block_bits, uint32_t timestamp)
             -> core::stratum::RefHashResult
             {
-                core::stratum::RefHashResult result;
-                result.share_version   = 36;
-                result.desired_version = 36;
-                result.timestamp       = timestamp;   // overwritten below if clipped
-
-                bip110::pool::RefHashParams p;
-                p.share_version   = 36;
-                p.desired_version = 36;
-                p.prev_share      = prev_share_hash;
-                p.coinbase_scriptSig = scriptSig;
-                p.share_nonce     = 0;                // share commitment nonce (== m_nonce)
-                p.subsidy         = subsidy;          // BLOCK subsidy (== job.subsidy)
-                p.donation        = 66;               // WIRE-GENESIS freeze (0.1%)
-                p.stale_info      = 0;
-                p.timestamp       = timestamp;
-
-                // Pubkey extract — MUST mirror create_local_share (share_check.hpp:
-                // 2296-2316) so the payout identity the ref commits == the minted
-                // share's. P2PKH(25)/P2SH(23)/P2WPKH(22).
-                if (payout_script.size() >= 20) {
-                    if (payout_script.size() == 25 &&
-                        payout_script[0] == 0x76 && payout_script[1] == 0xa9 &&
-                        payout_script[2] == 0x14 && payout_script[23] == 0x88 &&
-                        payout_script[24] == 0xac) {
-                        std::memcpy(p.pubkey_hash.data(), payout_script.data() + 3, 20);
-                        p.pubkey_type = 0;
-                    } else if (payout_script.size() == 23 &&
-                               payout_script[0] == 0xa9 && payout_script[1] == 0x14 &&
-                               payout_script[22] == 0x87) {
-                        std::memcpy(p.pubkey_hash.data(), payout_script.data() + 2, 20);
-                        p.pubkey_type = 2;
-                    } else if (payout_script.size() == 22 &&
-                               payout_script[0] == 0x00 && payout_script[1] == 0x14) {
-                        std::memcpy(p.pubkey_hash.data(), payout_script.data() + 2, 20);
-                        p.pubkey_type = 1;
-                    } else {
-                        std::memcpy(p.pubkey_hash.data(), payout_script.data(), 20);
-                        p.pubkey_type = 0;
-                    }
-                }
-
-                // Segwit (coinbase-only): match create_local_share's segwit-active
-                // coinbase-only SegwitData — empty txid_merkle_link branch + the REAL
-                // witness merkle root ZERO (merkle([0]), python v36 data.py:1090), NOT
-                // the 0xff None-sentinel. MUST be the has_segwit=TRUE path so this
-                // exact root is serialized into the ref_hash. The found-block coinbase
-                // witness commitment is computed over this same ZERO root, so a won
-                // block passes segwit's witness-commitment consensus check.
-                p.has_segwit  = true;
-                {
-                    bip110::pool::SegwitData sd = bip110::pool::SegwitDataDefault::get();
-                    sd.m_wtxid_merkle_root = uint256::ZERO;   // coinbase-only real root
-                    p.segwit_data = sd;
-                }
-
-                // Genesis / tracker-busy fallbacks (ref_hash won't match a live tip,
-                // but that IS the right answer pre-bootstrap / when prev unknown).
-                auto set_genesis = [&] {
-                    p.absheight = 1;
-                    p.far_share_hash = uint256::ZERO;
-                    p.abswork = uint128(chain::target_to_average_attempts(
-                        chain::bits_to_target(p.bits)).GetLow64());
-                };
-                auto set_block_bits_fallback = [&] {
-                    p.bits = block_bits; p.max_bits = block_bits;
-                    result.bits = block_bits; result.max_bits = block_bits;
-                };
-
-                if (node_raw) {
-                    auto guard = node_raw->read_tracker();
-                    if (guard) {
-                        auto& tracker = *guard;
-                        // Step 1: clip timestamp + absheight + far_share_hash off prev
-                        // (BEFORE compute_share_target — share_check.hpp ordering).
-                        if (!prev_share_hash.IsNull() && tracker.chain.contains(prev_share_hash)) {
-                            tracker.chain.get(prev_share_hash).share.invoke([&](auto* prev) {
-                                p.absheight = prev->m_absheight + 1;
-                                if (p.timestamp <= prev->m_timestamp)
-                                    p.timestamp = prev->m_timestamp + 1;
-                            });
-                            auto [prev_height, _last] =
-                                tracker.chain.get_height_and_last(prev_share_hash);
-                            if (prev_height >= 99) {
-                                try {
-                                    p.far_share_hash =
-                                        tracker.chain.get_nth_parent_key(prev_share_hash, 99);
-                                } catch (const std::exception&) {
-                                    p.far_share_hash = uint256::ZERO;
-                                }
-                            } else {
-                                p.far_share_hash = uint256::ZERO;
-                            }
-                            // Step 2: share_target with the CLIPPED timestamp.
-                            try {
-                                auto st = tracker.compute_share_target(
-                                    prev_share_hash, p.timestamp,
-                                    chain::bits_to_target(block_bits));
-                                p.bits = st.bits; p.max_bits = st.max_bits;
-                                result.bits = st.bits; result.max_bits = st.max_bits;
-                            } catch (const std::exception&) {
-                                set_block_bits_fallback();
-                            }
-                            // Step 3: abswork = prev_abswork + aps(this-share-bits).
-                            tracker.chain.get(prev_share_hash).share.invoke([&](auto* prev) {
-                                auto attempts = chain::target_to_average_attempts(
-                                    chain::bits_to_target(p.bits));
-                                p.abswork = uint128(
-                                    (prev->m_abswork + uint128(attempts.GetLow64())).GetLow64());
-                            });
-                            // Step 4: merged_payout_hash — computed on THIS guard (no
-                            // re-lock). Verify recomputes with the BLOCK target
-                            // (share.m_min_header.m_bits), so use block_bits here.
-                            try {
-                                p.merged_payout_hash = tracker.compute_merged_payout_hash(
-                                    prev_share_hash, chain::bits_to_target(block_bits));
-                            } catch (const std::exception&) {
-                                p.merged_payout_hash = uint256();
-                            }
-                        } else {
-                            // prev unknown / genesis: derive share_target off null prev
-                            // (compute_share_target returns the floor), then genesis.
-                            try {
-                                auto st = tracker.compute_share_target(
-                                    prev_share_hash, p.timestamp,
-                                    chain::bits_to_target(block_bits));
-                                p.bits = st.bits; p.max_bits = st.max_bits;
-                                result.bits = st.bits; result.max_bits = st.max_bits;
-                            } catch (const std::exception&) {
-                                set_block_bits_fallback();
-                            }
-                            set_genesis();
-                        }
-                    } else {
-                        // Tracker busy — fallback (ref_hash won't match peers).
-                        set_block_bits_fallback();
-                        set_genesis();
-                    }
-                } else {
-                    set_block_bits_fallback();
-                    set_genesis();
-                }
-
-                // Mirror the walked values into the result for snap.frozen_ref.
-                result.absheight      = p.absheight;
-                result.abswork        = p.abswork;
-                result.far_share_hash = p.far_share_hash;
-                result.timestamp      = p.timestamp;
-                result.merged_payout_hash = p.merged_payout_hash;
-
-                try {
-                    auto [rh, nn] = bip110::pool::compute_ref_hash_for_work(p);
-                    result.ref_hash         = rh;
-                    result.last_txout_nonce = nn;
-                } catch (const std::exception& e) {
-                    LOG_WARNING << "[BIP110-STRATUM] compute_ref_hash_for_work threw: "
-                                << e.what();
-                    // result.ref_hash stays null -> build_connection_coinbase refuses.
-                }
-                return result;
+                return bip110::stratum::job_ref_hash(node_raw, prev_share_hash, scriptSig, payout_script,
+                                                     subsidy, block_bits, timestamp, share_donation,
+                                                     stale_ledger.get());
             });
 
         LOG_INFO << "[EMB-BIP110] M3 PR-C ref-commitment wired (best_share + ref_hash;"
@@ -905,8 +824,9 @@ int run_embedded(bool coin_p2p_discover,
         // (6) IRREVERSIBLE first-outbound to the fresh federation sharechain.
         // Stays INSIDE the flag-ON block so it never runs by default.
         node_raw->start_outbound_connections();
-        LOG_INFO << "[EMB-BIP110] M3 sharechain MINT wired + node LIVE on :"
-                 << bip110::pool::PoolConfig::P2P_PORT
+        LOG_INFO << "[EMB-BIP110] M3 sharechain MINT wired + node LIVE "
+                 << (sharechain_listener ? "on :" + std::to_string(bip110::pool::PoolConfig::P2P_PORT)
+                                         : std::string("with no listener (--offline)"))
                  << " (--bip110-sharechain; prefix=" << bip110::pool::PoolConfig::prefix_hex()
                  << " proto=" << bip110::pool::PoolConfig::ADVERTISED_PROTOCOL_VERSION
                  << " share=v36) — outbound dialing started";
@@ -930,16 +850,183 @@ int run_embedded(bool coin_p2p_discover,
         return bip110::coin::block_hash(hdr);
     };
 
-    auto hdr_caught_up = std::make_shared<bool>(false);
+    // Header sync caught up: the last headers batch was short (the peer had
+    // no more). Read by the work gate from the stratum side, so atomic.
+    auto hdr_caught_up = std::make_shared<std::atomic<bool>>(false);
+    // No work until the header chain is synced: caught up, and its tip at or
+    // above the UTXO view's height (after the header store was cleared the
+    // headers resync from the root, and a job on that stale tip is not work).
+    work_source->set_header_sync_gate([hdr_caught_up, &utxo_follower]() {
+        return hdr_caught_up->load() && (!utxo_follower || utxo_follower->headers_reached_view());
+    });
 
     // ── M3 UTXO maintenance: connect every full block into the own-UTXO view ──
     // The p2p_node auto-requests every inv'd block via getdata(MSG_WITNESS_BLOCK),
     // so witness data arrives intact. Registration order matters: UTXO connect
     // FIRST (so the post-tip mempool passes see the applied block), mirroring
     // main_btc.cpp. This deepens the T2 pricing view one block at a time.
+    // bip110::coin::UtxoFollower (utxo_follow.hpp) keeps the view on the active
+    // chain: a block is connected only as the active chain's block right after
+    // the view's best (the first one anchors an empty view), found in the header
+    // chain by its BIP-110 identity (bip110::coin::block_hash: BLAKE2b at/after
+    // the v2 fork -- SHA256d(header) never matches past the fork); a body that
+    // cannot connect yet is kept and offered again after every body, on every
+    // tip change and on each catch-up step; the catch-up step (the pool driver)
+    // fetches the active chain's next blocks while the view is behind the tip,
+    // and re-anchors a view too far behind or off the active chain.
+    // Coin peer pool: the pool runs this UTXO connect itself, in chain order
+    // (on_body_in_order), after its body check, and sets utxo_connect_by_pool;
+    // the full_block subscriber below then leaves the connect to the pool.
+    auto utxo_connect_by_pool = std::make_shared<bool>(false);
+    // The RDTS weight cap of a body, by its parent's median time past (header
+    // chain): for the body check (block_body_matches_header).
+    auto rdts_cap_for = [&header_chain](const bip110::coin::BlockType& b) {
+        const auto mtp = bip110::coin::parent_median_time_past(
+            b.m_previous_block,
+            [&header_chain](const uint256& h) -> std::optional<bip110::coin::BlockHeaderType> {
+                auto e = header_chain.get_header(h);
+                if (!e) return std::nullopt;
+                return e->header;
+            });
+        return bip110::coin::rdts_weight_cap_applies(b, mtp);
+    };
+    {
+        bip110::coin::UtxoFollowHost fh;
+        fh.view = [&utxo_cache]() { return utxo_cache.get_best(); };
+        fh.tip_height = [&header_chain]() { return header_chain.height(); };
+        fh.active_at = [&header_chain](uint32_t h) -> std::optional<uint256> {
+            auto e = header_chain.get_header_by_height(h);
+            if (!e) return std::nullopt;
+            return e->block_hash;
+        };
+        fh.height_of = [&header_chain](const uint256& id) -> std::optional<uint32_t> {
+            auto e = header_chain.get_header(id);
+            if (!e) return std::nullopt;
+            return e->height;
+        };
+        // The connect itself (the follower checked utxo_connect_gate):
+        // utxo_connect_and_flush drops the block's changes if the flush or the
+        // connect fails (the view stays at its best; connected again later).
+        fh.connect = [&utxo_cache, &utxo_db, &mempool, bip110_txid, BIP110_KEEP_DEPTH]
+                     (const bip110::coin::BlockType& block, uint32_t height) -> bool {
+            const uint256 block_hash =
+                bip110::coin::block_hash(static_cast<const bip110::coin::BlockHeaderType&>(block));
+            if (!bip110::coin::utxo_connect_and_flush(utxo_cache, utxo_db, block, height, bip110_txid,
+                                                      block_hash, BIP110_KEEP_DEPTH))
+                return false;
+            // (Explorer raw-block retention hoisted OUT of this connect gate to
+            // the top of the full_block subscriber — DASH/LTC parity — so it
+            // persists every received body regardless of connect contiguity.)
+            // The mempool: the new tip height, and the block's transactions and
+            // their conflicts out. Only here, for a connected block: a block
+            // message that does not connect removes nothing from the pool.
+            mempool.connected_block(block, height);
+            LOG_INFO << "[EMB-BIP110] UTXO connect: h=" << height
+                     << " txs=" << block.m_txs.size()
+                     << " best_height=" << utxo_cache.get_best_height();
+            return true;
+        };
+        // An active-chain body the view will not connect (below the view, a
+        // stale anchor, a kept one dropped): its transactions are confirmed and
+        // leave the pool -- only for a body that matches its header and the
+        // BIP-110 block rules (the pool's body check).
+        fh.skipped = [&mempool, rdts_cap_for](const bip110::coin::BlockType& block) {
+            if (bip110::coin::block_body_matches_header(block, rdts_cap_for(block)))
+                mempool.remove_for_block(block);
+        };
+        // Kept bodies connected (their full_block pass ran when they came): the
+        // UTXO-based mempool passes on the connected view.
+        fh.after_kept = [&mempool, &utxo_cache]() {
+            mempool.revalidate_inputs(&utxo_cache);
+            mempool.recompute_unknown_fees(&utxo_cache);
+        };
+        // A connect made the view fresh (the serve gate opens): bump the work
+        // generation, so stratum pushes populated work; the tip header's own
+        // bump came while the gate was still shut (coinbase-only work).
+        std::weak_ptr<bip110::stratum::Bip110WorkSource> fresh_ws = work_source;
+        fh.on_fresh = [fresh_ws]() {
+            if (auto ws = fresh_ws.lock())
+                ws->bump_work_generation();
+        };
+        // ── GAP4 UTXO-view reorg handling ────────────────────────────────────
+        // The view is on an abandoned branch: flag it inconsistent (serve
+        // coinbase-only), roll the view back to the common ancestor via undo data
+        // (removing rolled-back coins, restoring the coins they spent;
+        // fail-closed on missing/legacy/too-deep undo or a record of another
+        // block), requarantine + re-price the mempool against the reconciled
+        // view, then clear the flag. A rolled-back coin can NEVER be
+        // priced/included afterwards (GAP2's inclusion rule is the 2nd wall). On
+        // failure the disconnects already made are dropped
+        // (reorg_disconnect_or_discard): the view is the DB's again, at its old
+        // best, never half-undone; the flag stays set and the follower
+        // suspends the view (no connect) and re-anchors it at once.
+        fh.rollback = [&utxo_cache, &utxo_db, &header_chain, &mempool, &utxo_consistent,
+                       BIP110_KEEP_DEPTH]() -> bool {
+            const uint32_t old_h = utxo_cache.get_best_height();
+            utxo_consistent.store(false, std::memory_order_relaxed);
+            const auto tip = header_chain.tip();
+            auto res = bip110::coin::reorg_disconnect_or_discard(
+                utxo_cache, utxo_db, header_chain, tip ? tip->block_hash : uint256(),
+                BIP110_KEEP_DEPTH);
+            if (res != bip110::coin::ReorgResult::OK) {
+                LOG_ERROR << "[EMB-BIP110] UTXO reorg FAILED ("
+                          << bip110::coin::reorg_result_name(res) << ") view_h=" << old_h
+                          << " tip_h=" << header_chain.height() << " — partial rollback dropped;"
+                             " serving coinbase-only until the view is re-anchored (fail closed,"
+                             " never a wrong ledger)";
+                return false;
+            }
+            mempool.requarantine_all();
+            mempool.set_tip_height(utxo_cache.get_best_height());
+            mempool.recompute_unknown_fees(&utxo_cache);
+            mempool.revalidate_inputs(&utxo_cache);
+            utxo_consistent.store(true, std::memory_order_relaxed);
+            LOG_INFO << "[EMB-BIP110] UTXO reorg reconciled to fork h="
+                     << utxo_cache.get_best_height() << " (from h=" << old_h << ", tip h="
+                     << header_chain.height() << ")";
+            return true;
+        };
+        // Wipe the view; the next connected block anchors it, as the first
+        // anchor. Every mempool price came from the old view. The wipe
+        // (UTXOViewCache::reanchor -> UTXOViewDB::reset) also drops the
+        // explorer's retained block bodies (the 'F' records in the same DB):
+        // getblock serves header partials for older heights until new bodies
+        // refill the EXPLORER_DEPTH window.
+        fh.reanchor = [&utxo_cache, &mempool, &utxo_consistent]() -> bool {
+            if (!utxo_cache.reanchor())
+                return false;
+            mempool.requarantine_all();
+            mempool.recompute_unknown_fees(&utxo_cache);
+            utxo_consistent.store(true, std::memory_order_relaxed);
+            LOG_WARNING << "[EMB-BIP110] UTXO view wiped for a re-anchor: its coins, undo"
+                           " records and the explorer's retained block bodies (these refill"
+                           " from new blocks)";
+            return true;
+        };
+        // The bodies come through the coin peer pool (built below), asked
+        // only of peers that serve every block (NODE_NETWORK): a catch-up
+        // body can be deeper than the 288 a NODE_NETWORK_LIMITED peer keeps.
+        fh.fetch = [&coin_pool](const std::vector<uint256>& ids) {
+            if (coin_pool)
+                coin_pool->fetch_bodies(ids, bip110::coin::serves_all_blocks);
+        };
+        // The best height the pooled peers reported (their version height):
+        // the below-the-view deadline counts only while it is below the view.
+        fh.peer_best_height = [&coin_pool]() -> uint32_t {
+            uint32_t best = 0;
+            if (coin_pool)
+                for (const auto& r : coin_pool->rows())
+                    best = std::max(best, r.start_height);
+            return best;
+        };
+        utxo_follower = std::make_shared<bip110::coin::UtxoFollower>(std::move(fh));
+    }
+    auto utxo_connect_block = [utxo_follower](const bip110::coin::BlockType& block) {
+        utxo_follower->on_body(block);
+    };
     coin_node.full_block.subscribe(
-        [&header_chain, &utxo_cache, &utxo_db, &mempool, bip110_txid, BIP110_KEEP_DEPTH,
-         explorer_enabled, EXPLORER_DEPTH]
+        [&header_chain, &utxo_db, explorer_enabled, EXPLORER_DEPTH,
+         utxo_connect_block, utxo_connect_by_pool]
         (const bip110::coin::BlockType& block)
         {
             // ── Explorer raw-block retention — persist EVERY received full block ─
@@ -948,9 +1035,9 @@ int run_embedded(bool coin_p2p_discover,
             // already-seen body is still stored and served. bip110::coin::
             // retain_full_block resolves the block IDENTITY (BLAKE2b at/after the
             // v2 fork, SHA256d below) against the header chain — the SAME key the
-            // chain is indexed by — NOT SHA256d(header). The Hash() the connect leg
-            // below uses never matches the BLAKE2b key past the fork, which is why
-            // retention never fired live. STORAGE / SERVE ONLY — no consensus /
+            // chain is indexed by — NOT SHA256d(header), which never matches the
+            // BLAKE2b key past the fork (why retention never fired live while it
+            // used Hash()). STORAGE / SERVE ONLY — no consensus /
             // share / reward / coinbase / gentx / wire path is touched here.
             if (explorer_enabled) {
                 auto stored = bip110::coin::retain_full_block(
@@ -964,82 +1051,25 @@ int run_embedded(bool coin_p2p_discover,
                     LOG_INFO << "[EMB-BIP110] explorer retain: h=" << *stored;
             }
 
-            auto packed_hdr = pack(static_cast<const bip110::coin::BlockHeaderType&>(block));
-            uint256 block_hash = Hash(packed_hdr.get_span());
-            auto entry = header_chain.get_header(block_hash);
-            if (!entry) return;                     // header sync lagging — drop
-            uint32_t height = entry->height;
-            if (height <= utxo_cache.get_best_height()) return;   // monotonic
-            // GAP4 continuity gate: only connect a block that extends the current
-            // view tip. A non-contiguous block means a reorg is pending — the
-            // tip-changed handler rolls the view back to the fork first, then the
-            // new branch re-connects contiguously from fork+1. Skip (named) here.
-            {
-                uint256 view_best = utxo_cache.get_best_block();
-                if (!view_best.IsNull() && block.m_previous_block != view_best) {
-                    LOG_WARNING << "[EMB-BIP110] utxo-connect skipped: non-contiguous "
-                                   "(reorg pending) h=" << height
-                                << " prev=" << block.m_previous_block.GetHex().substr(0, 16)
-                                << " view_best=" << view_best.GetHex().substr(0, 16);
-                    return;
-                }
-            }
-            try {
-                auto undo = utxo_cache.connect_block(block, height, bip110_txid, block_hash);
-                utxo_db.put_block_undo(height, undo);
-                utxo_cache.flush(block_hash, height);
-                utxo_cache.prune_undo(height, BIP110_KEEP_DEPTH);
-                // (Explorer raw-block retention hoisted OUT of this connect gate to
-                // the top of the subscriber — DASH/LTC parity — so it persists every
-                // received body regardless of connect contiguity.)
-                mempool.set_tip_height(height);
-                LOG_INFO << "[EMB-BIP110] UTXO connect: h=" << height
-                         << " txs=" << block.m_txs.size()
-                         << " best_height=" << utxo_cache.get_best_height();
-            } catch (const std::exception& e) {
-                LOG_WARNING << "[EMB-BIP110] UTXO connect_block failed h=" << height
-                            << ": " << e.what();
-            }
+            if (*utxo_connect_by_pool) return;
+            utxo_connect_block(block);
         });
 
-    // ── GAP4 UTXO-view reorg handling ───────────────────────────────────────
-    // On a fork-chain reorg the header chain fires on_tip_changed. If the view's
-    // best is already on the new chain this is a plain extension (no-op — the
-    // connect handler applies the new blocks). Otherwise the view is on an
-    // abandoned branch: flag it inconsistent (serve coinbase-only), roll the view
-    // back to the common ancestor via undo data (removing rolled-back coins,
-    // restoring the coins they spent; fail-closed on missing/legacy/too-deep
-    // undo or a record of another block), requarantine + re-price the mempool
-    // against the reconciled view, then clear the flag. A rolled-back coin can
-    // NEVER be priced/included afterwards (GAP2's inclusion rule is the 2nd wall).
+    // On a fork-chain reorg the header chain fires on_tip_changed: the follower
+    // offers its kept bodies first (a branch that just became active may extend
+    // the view: a plain extension rolls nothing back), then, if the view's best
+    // left the active chain, rolls the view back to the fork (fh.rollback) and
+    // offers them again; if the rollback fails it suspends the view and
+    // re-anchors it before returning (no connect in between).
     header_chain.set_on_tip_changed(
-        [&utxo_cache, &utxo_db, &header_chain, &mempool, &utxo_consistent, BIP110_KEEP_DEPTH]
-        (const uint256& /*old_tip*/, uint32_t old_h, const uint256& new_tip, uint32_t new_h)
+        [utxo_follower](const uint256& /*old_tip*/, uint32_t old_h, const uint256& /*new_tip*/,
+                        uint32_t new_h)
         {
-            uint256  view_best = utxo_cache.get_best_block();
-            uint32_t view_h    = utxo_cache.get_best_height();
-            if (view_best.IsNull()) return;    // nothing connected yet
-            auto active_at = header_chain.get_header_by_height(view_h);
-            if (active_at && active_at->block_hash == view_best)
-                return;                        // view already on the new chain — plain extension
-
-            utxo_consistent.store(false, std::memory_order_relaxed);
-            auto res = bip110::coin::reorg_disconnect_to_fork(
-                utxo_cache, utxo_db, header_chain, new_tip, BIP110_KEEP_DEPTH);
-            if (res != bip110::coin::ReorgResult::OK) {
-                LOG_ERROR << "[EMB-BIP110] UTXO reorg FAILED ("
-                          << bip110::coin::reorg_result_name(res) << ") old_h=" << old_h
-                          << " new_h=" << new_h << " — serving coinbase-only until view "
-                             "rebuild (fail closed, never a wrong ledger)";
-                return;   // leave utxo_consistent=false (until restart / rebuild)
-            }
-            mempool.requarantine_all();
-            mempool.set_tip_height(utxo_cache.get_best_height());
-            mempool.recompute_unknown_fees(&utxo_cache);
-            mempool.revalidate_inputs(&utxo_cache);
-            utxo_consistent.store(true, std::memory_order_relaxed);
-            LOG_INFO << "[EMB-BIP110] UTXO reorg reconciled to fork h="
-                     << utxo_cache.get_best_height() << " (new tip h=" << new_h << ")";
+            if (utxo_follower->on_tip_changed() == bip110::coin::UtxoFollower::TipChange::RollbackFailed)
+                LOG_WARNING << "[EMB-BIP110] UTXO view could not follow the reorg (old_h=" << old_h
+                            << " new_h=" << new_h << "): "
+                            << (utxo_follower->suspended() ? "suspended, re-anchor retried"
+                                                           : "re-anchored");
         });
 
     // ── M3 mempool tx ingest ──────────────────────────────────────────────
@@ -1048,17 +1078,19 @@ int run_embedded(bool coin_p2p_discover,
     // its output values to the tier-3 priced-parent side table (self-authenticating
     // — a fetched parent that a child spends is priced from THESE bytes).
     coin_node.new_tx.subscribe(
-        [&mempool, &utxo_cache](const bip110::coin::Transaction& tx) {
+        [&mempool, &utxo_cache, &tx_alternates](const bip110::coin::Transaction& tx) {
             bip110::coin::MutableTransaction mtx(tx);
             mempool.add_parent_priced(mtx);         // T3: record output values
+            if (tx_alternates.offer(mempool, mtx))  // the txid is held with another witness
+                return;
             (void)mempool.add_tx(mtx, &utxo_cache);  // T1/T2: admit + price
         });
 
-    // Post-tip mempool maintenance (after the UTXO connect above): drop confirmed
-    // + conflicting txs, evict stale-input txs, re-price previously-unknown fees.
+    // Post-tip mempool maintenance (after the UTXO connect above, which took
+    // a connected block's transactions out of the pool): evict stale-input
+    // txs, re-price previously-unknown fees.
     coin_node.full_block.subscribe(
-        [&mempool, &utxo_cache](const bip110::coin::BlockType& block) {
-            mempool.remove_for_block(block);
+        [&mempool, &utxo_cache](const bip110::coin::BlockType& /*block*/) {
             int evicted  = mempool.revalidate_inputs(&utxo_cache);
             int resolved = mempool.recompute_unknown_fees(&utxo_cache);
             mempool.evict_expired();
@@ -1069,9 +1101,14 @@ int run_embedded(bool coin_p2p_discover,
         });
 
     // ── TIER-3 parent-tx resolver (daemonless input pricing driver) ──────────
+    // Coin peer pool: the getdata goes to one pooled fork peer (the next one
+    // each call); coin_node then holds no connection.
     auto parent_resolver = std::make_shared<bip110::coin::ParentTxResolver>(
-        mempool, [&coin_node](const std::vector<uint256>& txids) {
-            coin_node.request_tx(txids);
+        mempool, [&coin_node, &coin_pool](const std::vector<uint256>& txids) {
+            if (coin_pool)
+                coin_pool->request_txs(txids);
+            else
+                coin_node.request_tx(txids);
         });
 
     // Ingest header batches, drive the peer's start_height into the fast-sync
@@ -1093,15 +1130,19 @@ int run_embedded(bool coin_p2p_discover,
                      << " v2=" << (lh.is_v2() ? 1 : 0)
                      << " committed_height=" << lh.m_height;
             if (headers.size() >= 2000) {
-                *hdr_caught_up = false;
-                coin_node.send_getheaders(70016, {last_hash}, uint256::ZERO);
+                // More follow only if this batch extended the chain to its
+                // last header (a full batch that added nothing does not hold
+                // work again: the work gate reads this flag).
+                if (bip110::coin::header_batch_more_follow(headers.size(), header_chain.has_header(last_hash))) {
+                    *hdr_caught_up = false;
+                    coin_node.send_getheaders(70016, {last_hash}, uint256::ZERO);
+                }
             } else {
                 *hdr_caught_up = true;
             }
         });
 
-    // Peer discovery + explicit peers -> a shared candidate dialer with failover.
-    std::unique_ptr<bip110::coin::BtcCoinPeerManager> coin_peer_mgr;
+    // Peer discovery (the scored NODE_BLAKE2B peer manager; declared above).
     const std::string pm_dir = std::string(getenv("HOME") ? getenv("HOME") : ".")
                              + "/.c2pool/bip110/peers";
     if (coin_p2p_discover) {
@@ -1138,17 +1179,17 @@ int run_embedded(bool coin_p2p_discover,
 
     // ── COIN-P2P INBOUND LISTENER (:8333) ─────────────────────────────────────
     // Make the branded coin-p2p node (/c2pool:0.1/bip110/frstrtr/ + NODE_BLAKE2B)
-    // REACHABLE: the primary NodeP2P is outbound-only, so only the ~6 fork peers
-    // we dial ever see our UA. A separate accept-only InboundListener on
-    // 0.0.0.0:8333 lets bitnodes/crawlers and any fork node DIAL US and record
-    // our brand + services. It REUSES core::Server's accept path (the same
-    // eb60bf4c strong-ref UAF guard as the outbound arm) via set_lifetime BEFORE
-    // listen(), the broadcaster per-slot session pattern, and the addrman getaddr
-    // supplier. The primary NodeP2P (coin_node) stays UNTOUCHED — zero regression
-    // to the outbound fork peers. Network-identity only: version/verack/ping/
-    // getaddr are FREE p2p (no consensus/wire/params change). Always-on whenever
-    // coin p2p is armed (not sharechain-flag-gated). Declared at run_embedded
-    // scope so it outlives ioc.run().
+    // REACHABLE: the outbound arms (the coin peer pool, the fan-out) only dial,
+    // so only the fork peers we dial ever see our UA. A separate accept-only
+    // InboundListener on 0.0.0.0:8333 lets bitnodes/crawlers and any fork node
+    // DIAL US and record our brand + services. It REUSES core::Server's accept
+    // path (the same eb60bf4c strong-ref UAF guard as the outbound arm) via
+    // set_lifetime BEFORE listen(), the broadcaster per-slot session pattern, and
+    // the addrman getaddr supplier. The outbound connections stay UNTOUCHED —
+    // zero regression to the outbound fork peers. Network-identity only:
+    // version/verack/ping/getaddr are FREE p2p (no consensus/wire/params change).
+    // Always-on whenever coin p2p is armed (not sharechain-flag-gated). Declared
+    // at run_embedded scope so it outlives ioc.run().
     std::shared_ptr<bip110::coin::p2p::InboundListener<MiniConfig>> inbound_listener;
     if (coin_p2p_discover) {
         inbound_listener =
@@ -1195,125 +1236,317 @@ int run_embedded(bool coin_p2p_discover,
                  << bip110::coin::p2p::InboundListener<MiniConfig>::MAX_INBOUND << ")";
     }
 
-    // ── Knots peer-discovery wiring (getaddr crawl + addr ingest + scorer
-    // feedback), ported from Bitcoin Knots net/net_processing. The PRIMARY
-    // coin-P2P arm now (1) sends getaddr on connect, (2) banks the NODE_BLAKE2B-
-    // filtered addr gossip into the bucketed addrman (source-group keyed), and
-    // (3) feeds connect / disconnect / dial-failure back to the scorer so the
-    // tried table fills. Without this the embedded node latched at the single
-    // oracle peer and never grew (dashboard "CONNECTIONS 1 Active/Target").
-    // Stored on the coin Node and re-applied to every start_p2p() redial. ───────
-    if (coin_peer_mgr) {
-        auto* mgr = coin_peer_mgr.get();
-        coin_node.enable_getaddr_discovery();
-        coin_node.set_addr_callback(
-            [mgr](const std::vector<NetService>& addrs, const NetService& source) {
-                for (const auto& a : addrs)
-                    mgr->add_discovered_peer(a, source.address());
-            });
-        coin_node.set_on_peer_connected(
-            [mgr](const NetService& s) { mgr->notify_connected(s.to_string()); });
-        coin_node.set_on_peer_disconnected(
-            [mgr](const NetService& s) { mgr->notify_disconnected(s.to_string()); });
-        coin_node.set_on_dial_failed(
-            [mgr](const NetService& s) { mgr->notify_dial_failed(s.to_string()); });
-        // Self-address advertisement on the primary arm: addr_from = our reachable
-        // IP, SeenLocal from the peer's version echo, self-addr push at verack +
-        // on the ping tick, and the self-connect nonce guard. Shared tables.
-        coin_node.set_local_addr_table(local_addr);
-        coin_node.set_self_nonce_registry(self_nonce);
-        // addr-relay sink (Knots RelayAddress 2-hop gossip): a fresh batch we
-        // banked is forwarded to a couple of inbound sessions so a learned peer's
-        // reachability spreads through us. Weak-capture the listener (may be null
-        // in non-discovery builds; here it is always set alongside coin_peer_mgr).
-        if (inbound_listener) {
-            std::weak_ptr<bip110::coin::p2p::InboundListener<MiniConfig>> weak_il = inbound_listener;
-            coin_node.set_addr_relay_sink(
-                [weak_il](const std::vector<bip110::coin::p2p::btc_addr_record_t>& recs,
-                          const NetService& source) {
-                    if (auto il = weak_il.lock())
-                        il->relay_addr(recs, source.to_string(), /*fanout=*/2);
-                });
-        }
-        LOG_INFO << "[EMB-BIP110] Knots peer crawl wired (primary arm): "
-                    "getaddr-on-connect + NODE_BLAKE2B addr ingest + scorer feedback "
-                    "+ self-advertise (addr_from/SeenLocal/self-addr) + addr-relay";
-    }
-
-    // Round-robin dialer over explicit peers + the discovered set. Redials the
-    // next candidate whenever the handshake is not complete (a non-fork peer is
-    // dropped at the NODE_BLAKE2B version gate and we walk on).
+    // ── Coin peer pool (the fork-network connections) ─────────────────────────
+    // kCoinPoolTargetPeers outbound connections (bip110::coin::CoinPeerPool, the
+    // pool c2pool-btc runs without --bitcoind), each a bip110 NodeP2P with its own
+    // event sink. It replaces the single primary connection (and its 10 s
+    // header-sync driver): headers, block announcements, transactions and block
+    // bodies from any pooled peer feed coin_node's events (the new_headers /
+    // new_tx / full_block subscribers above); a won block goes to every pooled
+    // peer (primary_relay).
+    //
+    // Who is dialed: the explicit fork peers (--peer) first, then the peer
+    // manager's candidates (--coin-p2p-discover; the NODE_BLAKE2B addrman,
+    // scored, /16-diverse, backed off), never a key a fan-out slot already holds.
+    // Each pooled peer is the same driver the primary was, so it keeps the BIP-110
+    // peer rules (coin_peer_pool_p2p.hpp): the NODE_BLAKE2B version gate (a peer
+    // without it is dropped before verack, then the slot as a failed dial), our
+    // NODE_BLAKE2B services and branded user agent, the BIP-110 block identity
+    // for its getdata / served-block paths; and, with the peer manager, what the
+    // primary arm had (Knots net/net_processing): getaddr on connect, the
+    // NODE_BLAKE2B addr intake into the addrman (and the self-authenticated add
+    // of the peer itself at verack), self-advertisement (addr_from / SeenLocal /
+    // self-addr push, the self-connect nonce) and the addr relay to inbound
+    // sessions; the BIP 35 mempool request when serving mempool transactions.
+    // The peer manager hears a handshake as connected and a dropped slot as a
+    // disconnect or a failed dial from the pool (once per slot).
+    //
+    // Headers go through the header chain, which follows only the BIP-110 chain
+    // (v2 BLAKE2b headers at and after the fork, the committed height); a peer
+    // whose headers do not move the tip is the pool's failover victim. A block
+    // body reaches the mempool and the UTXO view only if it was asked for, its
+    // header is in the chain and it passes block_body_matches_header: the
+    // c2pool-btc checks plus the v2 committed transaction count and the RDTS
+    // weight cap (block_body_check.hpp).
     auto explicit_list = std::make_shared<std::vector<NetService>>(explicit_peers);
-    auto explicit_idx  = std::make_shared<size_t>(0);
-    auto tried = std::make_shared<std::set<std::string>>();
-    // The address the PRIMARY coin-P2P arm is currently dialing. Captured on every
-    // (re)dial so the fan-out broadcaster can EXCLUDE it (set_primary_addr): with
-    // the addrman near-empty the fan-out candidate set would otherwise be the same
-    // one peer the primary already holds, so a fan-out probe opens a DUPLICATE
-    // inbound to it, which Knots drops as redundant (the "EOF shortly after
-    // getaddr" churn). Excluding the primary makes each fan-out probe dial a
-    // DISTINCT fork peer, stay handshaked, and survive to receive the delayed addr
-    // reply (and, via the self-authenticated add, bank itself into the addrman).
-    auto primary_addr = std::make_shared<NetService>();
-    auto dial_next = [&coin_node, &coin_peer_mgr, explicit_list, explicit_idx, tried,
-                      primary_addr]() -> bool {
-        // Prefer explicit peers first (round-robin), then discovered candidates.
-        if (!explicit_list->empty()) {
-            NetService ep = (*explicit_list)[(*explicit_idx)++ % explicit_list->size()];
-            *primary_addr = ep;
-            LOG_INFO << "[EMB-BIP110] dialing explicit fork peer " << ep.to_string();
-            coin_node.start_p2p(ep);
-            return true;
+    // The pool's exempt peers: one per --peer entry (Core addnode).
+    auto exempt_list = std::make_shared<std::vector<NetService>>(bip110::coin::exempt_peers(explicit_peers));
+    std::shared_ptr<std::function<void()>> keepalive;   // the pool driver
+    std::shared_ptr<std::function<void(NetService, int)>> resolve_keepalive;   // host-name --peer
+    if (!explicit_peers.empty() || coin_peer_mgr) {
+        // An explicit peer given by host name is resolved (async, the asio
+        // resolver the dial path uses); its addresses take its place among the
+        // explicit peers (the pool dials addresses only), so the next free slot
+        // goes to them first (pool_candidates puts the explicit peers first). A
+        // failed resolve is tried again after peer_resolve_backoff_sec (30 s,
+        // doubling, at most 30 min).
+        auto resolve_peer = std::make_shared<std::function<void(NetService, int)>>();
+        std::weak_ptr<std::function<void(NetService, int)>> weak_resolve = resolve_peer;
+        *resolve_peer = [&ioc, explicit_list, exempt_list, weak_resolve](NetService ns, int failures) {
+            auto resolver = std::make_shared<boost::asio::ip::tcp::resolver>(ioc);
+            resolver->async_resolve(
+                ns.address(), std::to_string(ns.port()),
+                [&ioc, resolver, explicit_list, exempt_list, weak_resolve, ns, failures](
+                    const boost::system::error_code& ec,
+                    boost::asio::ip::tcp::resolver::results_type results) {
+                    if (ec) {
+                        const int64_t wait = bip110::coin::peer_resolve_backoff_sec(failures);
+                        LOG_WARNING << "[EMB-BIP110] explicit fork peer " << ns.to_string()
+                                    << " not resolved (" << ec.message() << "): tried again in "
+                                    << wait << "s";
+                        auto timer = std::make_shared<io::steady_timer>(ioc, std::chrono::seconds(wait));
+                        timer->async_wait([timer, weak_resolve, ns, failures](const boost::system::error_code& e) {
+                            if (e) return;
+                            if (auto again = weak_resolve.lock())
+                                (*again)(ns, failures + 1);
+                        });
+                        return;
+                    }
+                    std::vector<NetService> addrs;
+                    for (const auto& r : results)
+                        addrs.emplace_back(r.endpoint().address().to_string(), r.endpoint().port());
+                    const size_t n = bip110::coin::add_resolved_peers(*explicit_list, ns, addrs, exempt_list.get());
+                    LOG_INFO << "[EMB-BIP110] explicit fork peer " << ns.to_string()
+                             << " resolved: " << n << " address(es) added";
+                });
+        };
+        resolve_keepalive = resolve_peer;
+        for (const auto& ns : explicit_peers) {
+            if (!bip110::coin::is_peer_hostname(ns))
+                continue;
+            LOG_WARNING << "[EMB-BIP110] explicit fork peer " << ns.to_string()
+                        << " is a host name: resolving it (the coin peer pool dials addresses)";
+            (*resolve_peer)(ns, 0);
         }
-        if (coin_peer_mgr) {
-            auto cands = coin_peer_mgr->get_peers_to_connect(*tried);
-            if (cands.empty()) { tried->clear(); cands = coin_peer_mgr->get_peers_to_connect(*tried); }
-            if (cands.empty()) {
-                LOG_WARNING << "[EMB-BIP110] no fork peers to dial yet";
-                return false;
-            }
-            const auto& ep = cands.front();
-            tried->insert(ep.to_string());
-            *primary_addr = ep.to_net_service();
-            LOG_INFO << "[EMB-BIP110] dialing discovered fork peer " << ep.to_string();
-            coin_node.start_p2p(ep.to_net_service());
-            return true;
+        auto* mgr = coin_peer_mgr.get();
+        std::weak_ptr<bip110::coin::p2p::InboundListener<MiniConfig>> weak_il = inbound_listener;
+        bip110::coin::CoinPeerPoolHost ph;
+        ph.dial = [&ioc, &config, mgr, local_addr, self_nonce, weak_il, serve_mempool_txs]
+                  (const NetService& addr, bip110::coin::PoolPeerHooks hooks)
+                  -> std::unique_ptr<bip110::coin::PoolPeer> {
+            return bip110::coin::make_pool_peer<MiniConfig>(
+                &ioc, &config, addr, std::move(hooks),
+                [mgr, local_addr, self_nonce, weak_il, serve_mempool_txs]
+                (bip110::coin::p2p::NodeP2P<MiniConfig>& peer) {
+                    if (mgr) {
+                        peer.enable_getaddr_discovery();
+                        peer.set_addr_callback(
+                            [mgr](const std::vector<NetService>& addrs, const NetService& source) {
+                                for (const auto& a : addrs)
+                                    mgr->add_discovered_peer(a, source.address());
+                            });
+                        peer.set_local_addr_table(local_addr);
+                        peer.set_self_nonce_registry(self_nonce);
+                        if (!weak_il.expired())
+                            peer.set_addr_relay_sink(
+                                [weak_il](const std::vector<bip110::coin::p2p::btc_addr_record_t>& recs,
+                                          const NetService& source) {
+                                    if (auto il = weak_il.lock())
+                                        il->relay_addr(recs, source.to_string(), /*fanout=*/2);
+                                });
+                    }
+                    if (serve_mempool_txs)
+                        peer.enable_mempool_request();   // BIP35 pull (skipped if peer !NODE_BLOOM)
+                });
+        };
+        // Outbound diversity: one slot per network group (core::netgroup),
+        // one explicit fork peer per --peer entry exempt. The NODE_BLAKE2B
+        // fork network is small, so a second peer may take a held group when
+        // no new group is left and slots are short (at most 2 per group).
+        ph.is_explicit = [exempt_list](const PeerEndpoint& ep) {
+            return bip110::coin::is_exempt_peer(*exempt_list, ep);
+        };
+        ph.allow_same_group_when_short = true;
+        ph.candidates = [explicit_list, mgr, &coin_broadcaster]
+                        (const std::set<std::string>& exclude) {
+            return bip110::coin::pool_candidates(
+                *explicit_list, exclude,
+                coin_broadcaster ? coin_broadcaster->slot_keys() : std::vector<std::string>{},
+                mgr ? std::function<std::vector<PeerEndpoint>(const std::set<std::string>&)>(
+                          [mgr](const std::set<std::string>& taken) {
+                              return mgr->get_peers_to_connect(taken, btc::coin::kCoinPoolCandidateDepth);
+                          })
+                    : nullptr);
+        };
+        if (mgr) {
+            ph.connected    = [mgr](const std::string& k) { mgr->notify_connected(k); };
+            ph.disconnected = [mgr](const std::string& k) { mgr->notify_disconnected(k); };
+            ph.dial_failed  = [mgr](const std::string& k) { mgr->notify_dial_failed(k); };
         }
-        return false;
-    };
-    dial_next();
+        ph.has_header = [&header_chain](const uint256& h) { return header_chain.has_header(h); };
+        // A full block locator (tip, then exponentially back to genesis): a peer
+        // that does not hold our tip answers from the fork point.
+        ph.locator = [&header_chain, &chain_params]() {
+            auto loc = header_chain.get_locator();
+            if (loc.empty())
+                loc.push_back(chain_params.genesis_hash);
+            return loc;
+        };
+        ph.height = [&header_chain]() { return header_chain.height(); };
+        ph.header_height = [&header_chain](const uint256& h) -> std::optional<uint32_t> {
+            auto e = header_chain.get_header(h);
+            if (!e) return std::nullopt;
+            return e->height;
+        };
+        ph.tip = [&header_chain]() {
+            auto tip = header_chain.tip();
+            return tip ? tip->block_hash : uint256();
+        };
+        ph.caught_up = [hdr_caught_up]() { return hdr_caught_up->load(); };
+        ph.on_empty_headers = [hdr_caught_up]() {
+            if (!*hdr_caught_up)
+                LOG_INFO << "[EMB-BIP110] Header sync caught up (a fork peer has no headers"
+                            " after our tip). Waiting on announcements.";
+            *hdr_caught_up = true;
+        };
+        ph.on_headers = [&coin_node](const std::vector<bip110::coin::BlockHeaderType>& h) {
+            coin_node.new_headers.happened(h);
+        };
+        ph.on_block_announced = [&coin_node](const uint256& h) { coin_node.new_block.happened(h); };
+        ph.on_tx = [&coin_node](const bip110::coin::Transaction& tx) { coin_node.new_tx.happened(tx); };
+        ph.on_tx_announced = [&tx_quorum](const uint256& wtxid, const std::string& key) {
+            tx_quorum.note(wtxid, btc::coin::relay_quorum_key(key, std::nullopt));
+        };
+        ph.on_tx_from = [&tx_quorum](const std::string& key, const bip110::coin::Transaction& tx) {
+            tx_quorum.note(bip110::coin::Bip110PoolCoin::wtxid(tx), btc::coin::relay_quorum_key(key, std::nullopt));
+        };
+        // A pooled block body goes on only if it was asked for, its header is in
+        // the chain and it matches that header and the BIP-110 block rules
+        // (rdts_cap_for, above).
+        ph.body_valid = [rdts_cap_for](const bip110::coin::BlockType& b) {
+            return bip110::coin::block_body_matches_header(b, rdts_cap_for(b));
+        };
+        // Bodies from two or more peers that pass every c2pool-btc check and
+        // fail only a BIP-110 rule (the committed transaction count, the RDTS
+        // weight cap): an ERROR naming the rule (BodyRuleAlarm: once per block,
+        // at most every 10 min), so a rule of ours the fork network does not
+        // share shows at once.
+        auto rule_alarm = std::make_shared<bip110::coin::BodyRuleAlarm>();
+        ph.on_bad_body = [rdts_cap_for, rule_alarm](const bip110::coin::BlockType& b, size_t peers) {
+            if (peers < 2)
+                return;
+            const auto rule = bip110::coin::block_body_rule(b, rdts_cap_for(b));
+            const uint256 id = bip110::coin::block_hash(
+                static_cast<const bip110::coin::BlockHeaderType&>(b));
+            if (rule_alarm->should_log(id, rule, peers, std::chrono::steady_clock::now()))
+                LOG_ERROR << "[EMB-BIP110] block " << id.GetHex().substr(0, 16) << ": bodies from "
+                          << peers << " fork peers pass every Bitcoin check and fail only the"
+                             " BIP-110 " << bip110::coin::body_rule_name(rule) << " rule -- if"
+                             " the fork network accepts this block, that rule does not match"
+                             " the network's";
+        };
+        ph.body_best_height = [&utxo_cache]() -> std::optional<uint32_t> {
+            if (utxo_cache.get_best_block().IsNull()) return std::nullopt;
+            return utxo_cache.get_best_height();
+        };
+        // The UTXO connect in chain order (which also takes a connected block's
+        // transactions out of the mempool); coin_node's full_block path (explorer
+        // retention, the mempool's stale-input and re-pricing passes) on
+        // arrival, after the connect when the body is not held for its parent.
+        *utxo_connect_by_pool = true;
+        ph.on_body_in_order = utxo_connect_block;
+        // After a held body's UTXO connect (its full_block pass ran on arrival,
+        // before the connect): the UTXO-based mempool passes on the connected
+        // view and the work bump.
+        std::weak_ptr<bip110::stratum::Bip110WorkSource> weak_ws = work_source;
+        ph.after_late_connect = [&mempool, &utxo_cache, weak_ws](const bip110::coin::BlockType&) {
+            const int evicted  = mempool.revalidate_inputs(&utxo_cache);
+            const int resolved = mempool.recompute_unknown_fees(&utxo_cache);
+            if (evicted > 0 || resolved > 0)
+                LOG_INFO << "[EMB-BIP110] post-connect mempool maintenance (held block): evicted="
+                         << evicted << " resolved_fees=" << resolved;
+            if (auto ws = weak_ws.lock())
+                ws->bump_work_generation();
+        };
+        ph.on_full_block = [&coin_node](const bip110::coin::BlockType& b) {
+            coin_node.full_block.happened(b);
+        };
+        coin_pool = std::make_unique<bip110::coin::CoinPeerPool>(
+            std::move(ph), bip110::coin::kCoinPoolTargetPeers, "[EMB-BIP110]");
+        LOG_INFO << "[EMB-BIP110] coin peer pool: target " << coin_pool->target()
+                 << " outbound NODE_BLAKE2B fork peers (explicit=" << explicit_list->size()
+                 << ", discovery=" << (mgr ? "on" : "off") << ")";
+        // First dials now (before the fan-out's first discovery pass below).
+        coin_pool->tick();
+
+        // ── Pool driver ─────────────────────────────────────────────────────
+        // Every kCoinPoolPollSec the pool's poll(): block-body retries and the
+        // chain-order hold; every kCoinPoolTickSec its full tick: slot upkeep +
+        // refill, and the header-source step over the whole pool
+        // (header_source_step: progress = the header tip, from any peer). Then,
+        // once header sync is caught up, the UTXO view's catch-up step
+        // (UtxoFollower::catch_up: the next bodies while the view is behind the
+        // tip, a re-anchor when it is too far behind or off the active chain).
+        // Weak self-ref avoids a shared_ptr cycle; `keepalive` holds it.
+        auto pool_timer = std::make_shared<io::steady_timer>(ioc);
+        auto schedule_pool = std::make_shared<std::function<void()>>();
+        std::weak_ptr<std::function<void()>> weak_pool = schedule_pool;
+        auto* pool_ptr = coin_pool.get();
+        *schedule_pool = [pool_timer, weak_pool, pool_ptr, utxo_follower, hdr_caught_up]() {
+            pool_timer->expires_after(
+                std::chrono::seconds(static_cast<int>(bip110::coin::kCoinPoolPollSec)));
+            pool_timer->async_wait([weak_pool, pool_ptr, utxo_follower, hdr_caught_up]
+                                   (const boost::system::error_code& ec) {
+                if (ec) return;
+                try {
+                    pool_ptr->poll();
+                    utxo_follower->on_tick(*hdr_caught_up);
+                } catch (const std::exception& e) {
+                    LOG_WARNING << "[EMB-BIP110] coin peer pool tick error: " << e.what();
+                }
+                if (auto self = weak_pool.lock()) (*self)();
+            });
+        };
+        keepalive = schedule_pool;
+        (*schedule_pool)();
+    } else {
+        LOG_WARNING << "[EMB-BIP110] no fork peer source (pass --peer IP:PORT or "
+                       "--coin-p2p-discover): no coin-network connection";
+    }
 
     // ── M3 PR-C2: construct the addrman-backed FOUND-BLOCK fan-out pool + the
     // found-block keystone (flag-ON only). Placed AFTER coin_peer_mgr (the
-    // NODE_BLAKE2B addrman) and dial_next (the primary is now dialing). With the
-    // flag OFF this whole block is skipped: coin_broadcaster* stay null and
-    // stratum_submit_fn keeps calling coin_node.submit_block_with_fallback —
-    // byte-identical to M2. ─────────────────────────────────────────────────────
+    // NODE_BLAKE2B addrman) and the coin peer pool (its first dials are out).
+    // With the flag OFF this whole block is skipped: coin_broadcaster* stay null
+    // and stratum_submit_fn keeps calling the primary relay alone. ─────────────
+    // With the coin peer pool, fan-out slots relay won blocks (ARM A) and crawl
+    // the fork mesh only: their events go to fanout_sink (not coin_node), they
+    // fetch no announced block or transaction (bodies reach the mempool and the
+    // UTXO view only through the pool's body check), and they serve a relayed
+    // block by the BIP-110 block identity.
     std::shared_ptr<io::steady_timer> broadcaster_timer;
     if (sharechain_enabled) {
         constexpr size_t kFanoutMaxPeers = 8;
         coin_broadcaster = std::make_unique<bip110::coin::Bip110Broadcaster<MiniConfig>>(
             &ioc,
-            static_cast<bip110::interfaces::Node*>(&coin_node),
+            coin_pool ? &fanout_sink : static_cast<bip110::interfaces::Node*>(&coin_node),
             &config,
             kFanoutMaxPeers);
         coin_broadcaster_full =
             std::make_unique<bip110::coin::Bip110BroadcasterFull<MiniConfig>>(
                 coin_broadcaster.get());
-        // ARM B — the standing primary sink (M2 path: primary coin-P2P relay +
-        // optional submitblock RPC backup). Never masked by ARM A.
-        coin_broadcaster_full->set_primary_submit(
-            [&coin_node](const std::vector<unsigned char>& b) {
-                return coin_node.submit_block_with_fallback(b);
-            });
+        // ARM B — the standing primary sink: the primary relay (the coin peer
+        // pool, then coin_node's P2P relay + optional submitblock RPC backup).
+        // Never masked by ARM A.
+        coin_broadcaster_full->set_primary_submit(primary_relay);
         // Wire the SAME Knots peer-discovery seams onto every fan-out slot, so a
         // fan-out peer's addr gossip ALSO grows the shared addrman + tried set
-        // (not just the primary arm). Only when the scored peer manager exists.
-        if (coin_peer_mgr) {
+        // (not just the pooled peers). Only when the scored peer manager exists.
+        const bool fanout_relay_only = static_cast<bool>(coin_pool);
+        if (coin_peer_mgr || fanout_relay_only) {
             auto* mgr = coin_peer_mgr.get();
             std::weak_ptr<bip110::coin::p2p::InboundListener<MiniConfig>> weak_il = inbound_listener;
             coin_broadcaster->set_slot_configurator(
-                [mgr, local_addr, self_nonce, weak_il](bip110::coin::p2p::NodeP2P<MiniConfig>& slot) {
+                [mgr, local_addr, self_nonce, weak_il, fanout_relay_only]
+                (bip110::coin::p2p::NodeP2P<MiniConfig>& slot) {
+                    if (fanout_relay_only) {
+                        slot.set_fetch_filter([](const uint256&, bool) { return false; });
+                        slot.set_header_hash_fn([](const bip110::coin::BlockHeaderType& h) {
+                            return bip110::coin::block_hash(h);
+                        });
+                    }
+                    if (!mgr)
+                        return;
                     slot.enable_getaddr_discovery();
                     slot.set_addr_callback(
                         [mgr](const std::vector<NetService>& addrs, const NetService& source) {
@@ -1349,15 +1582,21 @@ int run_embedded(bool coin_p2p_discover,
         auto bc_tick = std::make_shared<std::function<void()>>();
         std::weak_ptr<std::function<void()>> weak_bc_tick = bc_tick;
         *bc_tick = [broadcaster_timer, weak_bc_tick, &coin_broadcaster, &coin_peer_mgr,
-                    explicit_list, primary_addr]() {
-            // Keep the fan-out's primary-exclusion current with the primary arm's
-            // live dial target, so a slot is never spent dueling the primary for
-            // the same peer (the redundant-inbound EOF). Harmless if unset.
-            if (coin_broadcaster && !primary_addr->address().empty())
-                coin_broadcaster->set_primary_addr(*primary_addr);
+                    explicit_list, &coin_pool]() {
+            // The fork peers the coin peer pool holds (dialing or live): never a
+            // fan-out target, so a slot is never spent dueling the pool for the
+            // same peer (the redundant-inbound EOF) and each fan-out probe dials
+            // a DISTINCT fork peer.
+            std::set<std::string> pooled;
+            if (coin_pool)
+                for (const auto& k : coin_pool->slot_keys())
+                    pooled.insert(k);
             std::vector<NetService> targets;
-            // Explicit fork peers first (the operator's pinned NODE_BLAKE2B set).
-            for (const auto& ep : *explicit_list) targets.push_back(ep);
+            // Explicit fork peers first (the operator's pinned NODE_BLAKE2B set);
+            // with the pool, a host-name entry by its resolved addresses only.
+            for (const auto& ep : *explicit_list)
+                if (!coin_pool || !bip110::coin::is_peer_hostname(ep))
+                    targets.push_back(ep);
             // Then the addrman tried set (NODE_BLAKE2B-filtered, scored).
             if (coin_peer_mgr)
                 for (const auto& ep : coin_peer_mgr->get_tried_peers(/*max_count=*/16))
@@ -1369,10 +1608,14 @@ int run_embedded(bool coin_p2p_discover,
             // the tried set, so a freshly-crawled oracle mesh was never dialed and
             // the pool stayed pinned at the explicit/primary peer.
             if (coin_peer_mgr) {
-                std::set<std::string> none;
-                for (const auto& ep : coin_peer_mgr->get_peers_to_connect(none))
+                for (const auto& ep : coin_peer_mgr->get_peers_to_connect(pooled))
                     targets.push_back(ep.to_net_service());
             }
+            targets.erase(std::remove_if(targets.begin(), targets.end(),
+                                         [&pooled](const NetService& t) {
+                                             return pooled.count(t.to_string()) != 0;
+                                         }),
+                          targets.end());
             if (coin_broadcaster) {
                 coin_broadcaster->prune_dead();
                 coin_broadcaster->discover(targets);
@@ -1386,57 +1629,9 @@ int run_embedded(bool coin_p2p_discover,
         (*bc_tick)();
     }
 
-    // Self-rescheduling driver: (re)issue getheaders on a fresh handshake or a
-    // stall, and fail over to the next candidate after no header progress.
-    auto last_height   = std::make_shared<uint32_t>(header_chain.height());
-    auto last_progress = std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
-    auto was_handshaked = std::make_shared<bool>(false);
-    auto timer = std::make_shared<io::steady_timer>(ioc);
-    auto driver = std::make_shared<std::function<void()>>();
-    std::weak_ptr<std::function<void()>> weak_driver = driver;
-    auto keepalive = driver;  // outlive this scope
-    *driver = [timer, weak_driver, &coin_node, &header_chain, &chain_params,
-               dial_next, hdr_caught_up, last_height, last_progress, was_handshaked]() {
-        timer->expires_after(std::chrono::seconds(kTickSec));
-        timer->async_wait([timer, weak_driver, &coin_node, &header_chain, &chain_params,
-                           dial_next, hdr_caught_up, last_height, last_progress, was_handshaked]
-                          (const boost::system::error_code& ec) {
-            if (ec) return;
-            const uint32_t h = header_chain.height();
-            const bool handshaked = coin_node.is_handshake_complete();
-            const bool caught_up = *hdr_caught_up;
-            const auto now = std::chrono::steady_clock::now();
-            const bool advanced = (h > *last_height);
-            if (advanced) { *last_height = h; *last_progress = now; }
-
-            auto send_locator = [&]() {
-                uint256 loc;
-                if (auto tip = header_chain.tip(); tip) loc = tip->block_hash;
-                else loc = chain_params.genesis_hash;
-                LOG_INFO << "[EMB-BIP110] getheaders locator=" << loc.GetHex().substr(0, 16)
-                         << " height=" << h << (h >= chain_params.blake2b_height ? " [on BLAKE2b fork]" : "");
-                coin_node.send_getheaders(70016, {loc}, uint256::ZERO);
-            };
-            if (handshaked && !caught_up) {
-                if (!*was_handshaked || !advanced) send_locator();
-            }
-            *was_handshaked = handshaked;
-
-            if (!caught_up && now - *last_progress >= std::chrono::seconds(kNoProgressFailoverSec)) {
-                LOG_INFO << "[EMB-BIP110] no header progress for " << kNoProgressFailoverSec
-                         << "s (height=" << h << ", handshaked=" << handshaked << ") — failover";
-                dial_next();
-                *last_progress = now;
-                *was_handshaked = false;
-            }
-            if (auto self = weak_driver.lock()) (*self)();
-        });
-    };
-    (*driver)();
-
     // ── Shared coin-generic dashboard (--http) ───────────────────────────────
     // Serve the SAME refined web-static dashboard the BTC/DGB/DASH lanes serve
-    // (btc.voidbind parity), rendered per-coin from the runtime coin LABEL. This
+    // (BTC lane parity), rendered per-coin from the runtime coin LABEL. This
     // replaces the old bespoke StatusHttp JSON-on-every-path endpoint: the shared
     // core::WebServer routes REST endpoints (incl /node_info) BEFORE static files
     // in http_session.cpp, so "/" now resolves to the HTML dashboard while
@@ -1731,17 +1926,20 @@ int run_embedded(bool coin_p2p_discover,
         mi->set_worker_port(stratum_port);
         // Sharechain peer port (LTC semantics): the live :9337 inbound listener
         // when the sharechain node exists, else 0 (M2 has no listener).
-        mi->set_p2p_port(sharechain_enabled
+        mi->set_p2p_port(sharechain_enabled && sharechain_listener
                              ? bip110::pool::PoolConfig::P2P_PORT : 0);
         // Self-advertised public IP for the miner-config URL + peer endpoint.
         // Without this /node_info emits external_ip "0.0.0.0" (the miner-config
         // card then shows 0.0.0.0:port). The operator-supplied --coin-externalip
         // (the reachable public IP of this host, e.g. 203.0.113.10) is the same
         // address the sharechain :9337 + coin-p2p :8333 listeners bind on; surface
-        // it. Auto-detect from peer echoes still fills it later when unset. LTC
-        // ref main_ltc.cpp:1778.
+        // it. LTC ref main_ltc.cpp:1778.
         if (!coin_externalip.empty())
             mi->set_external_ip(coin_externalip);
+        // Unset: the core public-IP probe (one lookup on a detached thread, as
+        // main_ltc / main_dash); a host name: its address. Off under --offline.
+        if (bip110::coin::plan_network({false, offline, 0, 0}).public_ip_probe)
+            mi->auto_detect_external_info();
         // Payout/owner address for the dashboard: powers the sharechain-window
         // "mine" highlight (my_address), the Node-Fee card's own-entitlement line
         // (/payout_addrs ∩ /current_merged_payouts) and the explorer's fee-share
@@ -1749,18 +1947,30 @@ int run_embedded(bool coin_p2p_discover,
         // script is set separately on the work_source above.
         if (!donation_address.empty())
             mi->set_payout_address(donation_address);
-        // Point static serving at the on-disk frontend (CWD-relative, same as
-        // btc/dgb): "/" -> web-static/dashboard.html. The deploy pairs a
-        // web-static copied from THIS commit next to the binary/CWD.
-        web_server->set_dashboard_dir("web-static");
-        // Node fee card — configured node-owner fee percent.
-        mi->set_pool_fee_percent(node_owner_fee_pct);
+        // Static serving from the on-disk frontend: --dashboard-dir (default
+        // "web-static", relative to the working directory); "/" ->
+        // <dir>/dashboard.html. The deploy pairs a web-static copied from THIS
+        // commit.
+        web_server->set_dashboard_dir(dashboard_dir);
+        web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
+        // Fees for the Node fee card and local_stats.author_fee_percent.
+        // With --bip110-sharechain the shares carry --give-author
+        // (share_donation, sharechain_wiring.hpp) and the node fee is --fee.
+        // Without it no share is minted, and the donation script is the
+        // --node-owner-address (above): --give-author is paid to the node
+        // owner, in one output with --fee (work_source.cpp
+        // build_connection_coinbase). The author gets nothing there, and the
+        // node owner gets --fee plus --give-author. With no
+        // --node-owner-address there is no owner output (no owner script, no
+        // donation script): nobody is paid a node fee.
+        mi->set_pool_fee_percent(sharechain_enabled ? node_owner_fee_pct : (donation_address.empty() ? 0.0 : node_owner_fee_pct + give_author_pct));
+        mi->set_author_fee_percent(sharechain_enabled ? share_donation * 100.0 / 65535.0 : 0.0);
 
         // Node topology card: embedded SPV follower state + the old StatusHttp
         // fork fields (blake2b_height / on_blake2b_chain) find their honest new
         // home here. Mirror of main_btc.cpp node_topology_fn.
         mi->set_node_topology_fn([&header_chain, &coin_node, &chain_params,
-                                  &coin_broadcaster]() {
+                                  &coin_broadcaster, &coin_pool]() {
             const uint32_t synced   = header_chain.height();
             const uint32_t peer_tip = header_chain.peer_tip_height();
             const bool     emb_p2p  = coin_node.has_p2p();
@@ -1773,6 +1983,10 @@ int run_embedded(bool coin_p2p_discover,
             // handshaked. Gate the primary on the completed handshake so the number
             // reflects real, answerable links.
             int embedded_peers = coin_node.is_handshake_complete() ? 1 : 0;
+            // Every pooled fork peer with a completed handshake (coin_node then
+            // holds no connection).
+            const size_t pool_live = coin_pool ? coin_pool->live_count() : 0;
+            embedded_peers += static_cast<int>(pool_live);
             if (coin_broadcaster)
                 embedded_peers += static_cast<int>(coin_broadcaster->live_count());
             return nlohmann::json{
@@ -1794,7 +2008,7 @@ int run_embedded(bool coin_p2p_discover,
                 // sharechain peers — the c2pool-Nodes card gets those via
                 // set_peer_info_fn below). Keep "embedded_peers" for compat.
                 {"peers", embedded_peers},
-                {"broadcast_route", emb_p2p ? "p2p" : (ext_rpc ? "rpc" : "none")},
+                {"broadcast_route", (emb_p2p || pool_live > 0) ? "p2p" : (ext_rpc ? "rpc" : "none")},
                 {"blake2b_height", chain_params.blake2b_height},
                 {"on_blake2b_chain", synced >= chain_params.blake2b_height},
             };
@@ -1804,7 +2018,7 @@ int run_embedded(bool coin_p2p_discover,
         // target_height + the single embedded fork peer's version-advertised
         // tip so the sync cards render the REAL BIP-110 header tip. Mirror of
         // main_btc.cpp coin_sync_status_fn.
-        mi->set_coin_sync_status_fn([&header_chain, &coin_node, &coin_broadcaster]()
+        mi->set_coin_sync_status_fn([&header_chain, &coin_node, &coin_broadcaster, &coin_pool]()
                                         -> nlohmann::json {
             nlohmann::json s = nlohmann::json::object();
             const uint32_t hh = header_chain.height();
@@ -1822,6 +2036,19 @@ int run_embedded(bool coin_p2p_discover,
                     {"conntime", p2p->peer_uptime_sec()},
                     {"connected", true},
                 });
+            }
+            // Every pooled fork peer with a completed handshake.
+            if (coin_pool) {
+                for (const auto& r : coin_pool->rows()) {
+                    if (!seen.insert(r.addr).second) continue;
+                    if (r.start_height > th) th = r.start_height;
+                    peers.push_back({
+                        {"subver", r.subver},
+                        {"startingheight", r.start_height},
+                        {"conntime", r.conntime},
+                        {"connected", true},
+                    });
+                }
             }
             // Fold EVERY live fork peer into the sync cards, not just the
             // primary — so target_height is honest over the whole NODE_BLAKE2B
@@ -1858,7 +2085,7 @@ int run_embedded(bool coin_p2p_discover,
         // peers), (3) the peer manager's routable directory (the learned breadth,
         // grown by the self-authenticated handshake add + addr crawl + seeds).
         // Deduped by addr; the primary/live entries win their richer fields.
-        mi->set_coin_peer_info_fn([&coin_node, &coin_broadcaster, &coin_peer_mgr]()
+        mi->set_coin_peer_info_fn([&coin_node, &coin_broadcaster, &coin_peer_mgr, &coin_pool]()
                                       -> nlohmann::json {
             nlohmann::json arr = nlohmann::json::array();
             std::set<std::string> seen;
@@ -1873,6 +2100,21 @@ int run_embedded(bool coin_p2p_discover,
                         {"startingheight", p->peer_start_height()},
                         {"conntime", p->peer_uptime_sec()},
                         {"role", "primary"},
+                    });
+                }
+            }
+            // (1b) Pooled fork peers with a completed handshake (the coin peer
+            // pool: header source, bodies, transactions, won-block relay).
+            if (coin_pool) {
+                for (const auto& r : coin_pool->rows()) {
+                    if (!seen.insert(r.addr).second) continue;
+                    arr.push_back({
+                        {"addr", r.addr},
+                        {"connected", true},
+                        {"subver", r.subver},
+                        {"startingheight", r.start_height},
+                        {"conntime", r.conntime},
+                        {"role", "pool"},
                     });
                 }
             }
@@ -1955,6 +2197,11 @@ int run_embedded(bool coin_p2p_discover,
             for (auto& [id, w] : ws->snapshot_stratum_workers()) total += w.hashrate;
             return total;
         });
+        // The local-hashrate graph reads the stratum RateMonitor's windowed
+        // per-user rates (as main_dash.cpp does), so it falls to zero when
+        // sessions stay connected but stop submitting. Display only.
+        if (auto* ss = stratum_server.get())
+            mi->set_local_rates_fn([ss]() { return ss->get_local_rates(); });
 
         // FINDING A1 — dashboard sharechain feeds. Under M3 flag-ON the
         // sharechain node EXISTS (sharechain_node != null), so wire the two
@@ -2115,12 +2362,28 @@ int run_embedded(bool coin_p2p_discover,
             // Nested-lock hazard: snapshot the LOCK-FREE best BEFORE read_tracker(),
             // and call current_pplns() (which takes + releases its OWN guard)
             // BEFORE taking this fn's guard — DASH ordering (main_dash.cpp:1886-1888).
+            // The last window served: returned while the tracker is busy, so a
+            // refresh that meets a locked tracker does not blank the explorer
+            // until the next refresh.
+            struct LastWindow { std::mutex m; nlohmann::json j = nlohmann::json::object(); };
+            auto last_window = std::make_shared<LastWindow>();
             mi->set_sharechain_window_fn(
-                [scn, mi, current_pplns, ws = work_source.get()]() -> nlohmann::json {
+                [scn, mi, current_pplns, ws = work_source.get(), last_window]() -> nlohmann::json {
                     const uint256 best = scn->get_tracker_snapshot().best_share;  // lock-free
                     auto cur = current_pplns();          // takes + releases its own guard
+                    // Found-block share hashes for the explorer's block marks
+                    // (the ledger's own mutex, taken before the tracker guard).
+                    std::vector<std::string> found;
+                    if (mi)
+                        for (const auto& fb : mi->get_found_blocks()) {
+                            const std::string sh = mi->found_block_share_hash(fb);
+                            if (!sh.empty()) found.push_back(sh);
+                        }
                     auto guard = scn->read_tracker();
-                    if (!guard) return nlohmann::json::object();  // tracker busy -> honest empty
+                    if (!guard) {   // tracker busy -> the last window served
+                        std::lock_guard<std::mutex> l(last_window->m);
+                        return last_window->j;
+                    }
                     std::string fee_hash160 = mi ? mi->get_node_fee_hash160() : std::string{};
                     const bool testnet = bip110::pool::PoolConfig::is_testnet;
                     // "This node" self-identity for the explorer's blue highlight
@@ -2163,7 +2426,7 @@ int run_embedded(bool coin_p2p_discover,
                         *guard, best,
                         bip110::pool::PoolConfig::chain_length(),
                         my_address, fee_hash160,
-                        testnet);
+                        testnet, found);
                     if (!my_addrs.empty())
                         w["my_addresses"] = std::move(my_addrs);
                     // Fold the projected split in as the explorer's per-share
@@ -2173,6 +2436,8 @@ int run_embedded(bool coin_p2p_discover,
                     // is the overlay source. Read-only.
                     if (cur.is_object() && !cur.empty())
                         w["pplns_current"] = std::move(cur);
+                    std::lock_guard<std::mutex> l(last_window->m);
+                    last_window->j = w;
                     return w;
                 });
             // bip110 has no share-tip refresh event (MI stratum off, no
@@ -2209,17 +2474,19 @@ int run_embedded(bool coin_p2p_discover,
                         "(explorer window walk + V36? column feed + pplns overlay; "
                         "read-only) — explorer/PPLNS-view/V36? now reflect the mint";
 
-            // P5 — Best Share card + hashrate ring. The tracker already FIRES
+            // P5 — hashrate ring + share stats. The tracker FIRES
             // m_on_share_difficulty for every verified share (share_tracker.hpp)
-            // with (difficulty, miner); it was never wired on this lane, so
-            // record_share_difficulty() was never called and the card read
-            // "— / no record yet" FOREVER while 4 rigs submitted shares all day.
-            // Set once at startup before think() begins; the callback runs under
-            // the compute thread's exclusive lock (same as the stats publish),
-            // touches no consensus/mint/coinbase state. LTC ref main_ltc.cpp:4446.
+            // with (difficulty, miner). Set once at startup before think()
+            // begins; the callback runs under the compute thread's exclusive
+            // lock (same as the stats publish), touches no consensus/mint/
+            // coinbase state. LTC ref main_ltc.cpp m_on_share_difficulty.
+            // A verified share (any member, startup re-verify, catch-up sync)
+            // carries its share target, not a hash this node found, so it
+            // does not reach the Best Share legs (update_best=false).
             scn->tracker().m_on_share_difficulty =
                 [mi](double diff, const std::string& miner) {
-                    mi->record_share_difficulty(diff, miner);
+                    mi->record_share_difficulty(diff, miner, /*share_hash=*/"",
+                                                /*update_best=*/false);
                 };
 
             // P2-remainder — the seams the window+pplns commit left unwired:
@@ -2396,6 +2663,9 @@ int run_embedded(bool coin_p2p_discover,
             std::filesystem::create_directories(
                 std::filesystem::path(graph_db_path).parent_path(), mkdir_ec);
             mi->set_stat_log_path(graph_db_path);
+            // Before v3 the share tracker hook fed the Best Share legs: a
+            // v1/v2 all-time record is a share target, dropped at load.
+            mi->set_best_share_tracker_fed_before_v3(true);
             mi->load_stat_log();
             LOG_INFO << "[EMB-BIP110] graph_db stats persistence -> " << graph_db_path;
         }
@@ -2533,6 +2803,13 @@ int run_embedded(bool coin_p2p_discover,
         }
         } // if (mi != nullptr)
     }
+    // HTTP on the stratum port (--stratum-http; auto follows the --http bind).
+    if (stratum_server)
+        core::configure_stratum_http(*stratum_server, web_server.get(),
+                                     core::stratum_http_mode_setting(),
+                                     core::stratum_http_limits_setting());
+    // The TLS stratum listener (--stratum-tls), when set.
+    core::configure_stratum_tls(stratum_server.get(), core::stratum_tls_setting());
 
     // Periodic tip log — the live-proof capture line.
     auto tip_timer = std::make_shared<io::steady_timer>(ioc);
@@ -2561,18 +2838,25 @@ int run_embedded(bool coin_p2p_discover,
     // the new set (BIP-110 freezes the tx set per job — there is no miner-side
     // merkle fold, so a fresh set needs a fresh job).
     if (serve_mempool_txs) {
-        coin_node.enable_mempool_request();   // BIP35 pull (skipped if peer !NODE_BLOOM)
+        // BIP35 pull (skipped if peer !NODE_BLOOM). Pooled fork peers opt in
+        // when they are dialed (the coin peer pool's per-peer setup).
+        coin_node.enable_mempool_request();
         auto mp_timer = std::make_shared<io::steady_timer>(ioc);
         auto mp_ka = mp_timer;
         auto last_epoch = std::make_shared<uint64_t>(mempool.epoch());
         auto mp_loop = std::make_shared<std::function<void()>>();
         std::weak_ptr<std::function<void()>> weak_mp = mp_loop;
-        *mp_loop = [mp_timer, weak_mp, &mempool, parent_resolver, work_source, last_epoch]() {
+        *mp_loop = [mp_timer, weak_mp, &mempool, parent_resolver, work_source, last_epoch,
+                    &tx_alternates, &tx_quorum, &utxo_cache]() {
             mp_timer->expires_after(std::chrono::seconds(5));
-            mp_timer->async_wait([mp_timer, weak_mp, &mempool, parent_resolver, work_source, last_epoch]
+            mp_timer->async_wait([mp_timer, weak_mp, &mempool, parent_resolver, work_source, last_epoch,
+                                  &tx_alternates, &tx_quorum, &utxo_cache]
                                  (const boost::system::error_code& ec) {
                 if (ec) return;
                 parent_resolver->pump();
+                // The eligible copy of a txid replaces an ineligible stored one.
+                tx_alternates.resolve(mempool, &utxo_cache,
+                                      [&tx_quorum](const uint256& w) { return tx_quorum.eligible(w); });
                 uint64_t e = mempool.epoch();
                 if (e != *last_epoch) { *last_epoch = e; work_source->bump_work_generation(); }
                 if (auto self = weak_mp.lock()) (*self)();
@@ -2599,6 +2883,7 @@ int run_embedded(bool coin_p2p_discover,
     // Guarded on sharechain_node: flag-OFF (M2, no sharechain) stays a no-op.
     std::shared_ptr<io::steady_timer> think_timer;
     std::shared_ptr<io::steady_timer> hb_timer;
+    std::shared_ptr<io::steady_timer> round_flush_timer;
     if (sharechain_node) {
         auto* scn = sharechain_node.get();
 
@@ -2640,6 +2925,12 @@ int run_embedded(bool coin_p2p_discover,
         static std::shared_ptr<std::function<void()>> hb_keepalive;
         hb_keepalive = hb_loop;
 
+        // #1830: save the round accumulator every 30 s.
+        if (round_split) {
+            round_flush_timer = std::make_shared<io::steady_timer>(ioc);
+            bip110::stratum::arm_round_flush(round_flush_timer, round_split);
+        }
+
         LOG_INFO << "[EMB-BIP110] sharechain think/clean tick (5s) + heartbeat (30s) armed";
     }
 
@@ -2650,16 +2941,27 @@ int run_embedded(bool coin_p2p_discover,
     // so a clean SIGTERM lost every verified share minted since the last flush.
     // Flag-OFF: sharechain_node is null, so this is a no-op (M2 unchanged). The
     // capture keeps a shared_ptr copy so the node outlives the flush call.
-    signals.async_wait([&ioc, sharechain_node](const boost::system::error_code&, int) {
+    signals.async_wait([&ioc, sharechain_node, round_split, round_queue](const boost::system::error_code&, int) {
         LOG_INFO << "[EMB-BIP110] shutdown signal — stopping";
         if (sharechain_node)
             sharechain_node->shutdown();
+        // #1830: the round records still pending get their segments now. This
+        // handler runs on the IO context's one thread, so no won block
+        // reports and no other drain runs meanwhile, and shutdown() above has
+        // returned the tracker's lock. drain_now() waits 1 s at most for that
+        // lock (20 tries, 50 ms apart).
+        if (round_queue)
+            round_queue->drain_now();
+        // #1830: the round accumulator (its own mutex, no tracker lock).
+        if (round_split) {
+            try { round_split->flush(); } catch (...) {}
+        }
         ioc.stop();
     });
 
     LOG_INFO << "[EMB-BIP110] entering io loop";
     ioc.run();
-    (void)keepalive; (void)tip_ka;
+    (void)keepalive; (void)tip_ka; (void)resolve_keepalive;
     return 0;
 }
 
@@ -2667,9 +2969,17 @@ int run_embedded(bool coin_p2p_discover,
 
 int main(int argc, char** argv)
 {
+    // Thread stacks of at least 8 MiB, before any thread starts:
+    // core/thread_stack_floor.hpp (an unlimited RLIMIT_STACK soft limit
+    // otherwise gives every thread 2 MiB).
+    core::ensure_thread_stack_floor();
+    // SHA-256 implementation (SSE4 / AVX2 / SHA-NI when the CPU has them),
+    // self-tested, before any thread starts: core/sha256_init.hpp.
+    core::init_sha256();
     bool selftest = true;
     bool run = false;
     bool coin_p2p_discover = false;
+    bool offline = false;          // --offline / --no-discovery (network_plan.hpp)
     std::string coin_externalip;   // --coin-externalip: self-advertise override
     bool fork_checkpoint = false;
     std::string http_host = "0.0.0.0";
@@ -2688,9 +2998,9 @@ int main(int argc, char** argv)
     // ── REWARD SPLIT L0 (resolved config): author/dev donation percent and the
     // node-owner fee percent read from the settings catalog defaults (mirrors
     // main_ltc/main_dash). money.give_author_pct is a FROM_POOL_CONFIG row filled
-    // by impl/bip110/catalog_defaults.hpp (0.1%); money.node_owner_fee_pct is the
+    // by impl/bip110/catalog_defaults.hpp (0.5%); money.node_owner_fee_pct is the
     // LIT "0" catalog row seeded by seed_compiled_defaults. CLI flags below win. ──
-    double give_author_pct   = 0.1;   // HARD RULE: author-fee default = 0.1%
+    double give_author_pct   = core::kAuthorFeeDefaultPct;   // author-fee default = 0.5%
     double node_owner_fee_pct = 0.0;  // node-owner fee default = 0
     // M3 good-citizen mandate: include REAL network txs by default (never mine
     // coinbase-only EMPTY blocks while the fork network has pending txs). Money
@@ -2704,6 +3014,9 @@ int main(int argc, char** argv)
     // exposing it is safe; --no-explorer disables both the gate and raw-block
     // retention). Consumed by explorer.py --coin bip110 --c2pool ...
     bool explorer_enabled = true;
+    // --dashboard-dir PATH: the dashboard's static files (default web-static,
+    // relative to the working directory).
+    std::string dashboard_dir = "web-static";
     {
         namespace cs = c2pool::settings;
         cs::ResolvedConfig rc;
@@ -2713,19 +3026,26 @@ int main(int argc, char** argv)
         node_owner_fee_pct = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee_pct);
     }
 
-    auto parse_hostport = [](const std::string& v, std::string& h, uint16_t& p) {
-        auto c = v.rfind(':');
-        if (c == std::string::npos) { p = static_cast<uint16_t>(std::stoi(v)); }
-        else { h = v.substr(0, c); p = static_cast<uint16_t>(std::stoi(v.substr(c + 1))); }
+    // [HOST:]PORT (#965): a malformed value stops here with exit code 2.
+    const auto parse_hostport = [](const char* flag, const std::string& v, std::string& h, uint16_t& p) {
+        if (bip110::split_bind_arg(v, h, p))
+            return true;
+        std::fprintf(stderr, "%s malformed (want [HOST:]PORT): %s\n", flag, v.c_str());
+        return false;
     };
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--version") { std::printf("c2pool-bip110 %s\n", C2POOL_VERSION); return 0; }
+        if (arg == "--version") {   // tls=: the TLS stratum listener is built in (on) or not; openssl=: the OpenSSL it links
+            std::printf("c2pool-bip110 %s tls=%s openssl=%s\n", C2POOL_VERSION, core::stratum_tls_supported() ? "on" : "off",
+                        core::stratum_tls_openssl_version().c_str());
+            return 0;
+        }
         if (arg == "--help" || arg == "-h") { print_banner(argv[0]); return 0; }
         else if (arg == "--selftest") { selftest = true; run = false; }
         else if (arg == "--run") { run = true; selftest = false; }
         else if (arg == "--coin-p2p-discover") { coin_p2p_discover = true; }
+        else if (arg == "--offline" || arg == "--no-discovery") { offline = true; }
         else if (arg == "--coin-externalip" && i + 1 < argc) {
             // Operator-pinned reachable IP for self-address advertisement (Knots
             // -externalip). Optional: peer-echo scoring auto-discovers it on a
@@ -2736,11 +3056,11 @@ int main(int argc, char** argv)
         else if (arg == "--fork-checkpoint") { fork_checkpoint = true; }
         else if (arg == "--peer" && i + 1 < argc) {
             std::string host = "127.0.0.1"; uint16_t port = 8333;
-            parse_hostport(argv[++i], host, port);
+            if (!parse_hostport("--peer", argv[++i], host, port)) return 2;
             explicit_peers.emplace_back(host, port);
         }
         else if (arg == "--http" && i + 1 < argc) {
-            parse_hostport(argv[++i], http_host, http_port);
+            if (!parse_hostport("--http", argv[++i], http_host, http_port)) return 2;
         }
         else if (arg == "--stratum" && i + 1 < argc) {
             // --stratum [HOST:]PORT — bind a stratum TCP listener for miners.
@@ -2749,16 +3069,58 @@ int main(int argc, char** argv)
             // the port correctly (bare std::stoi stopped at the first '.',
             // yielding 0 and silently disabling the listener). A bare `--stratum
             // 9336` is still accepted.
-            std::string ep = argv[++i];
-            auto colon = ep.find(':');
-            if (colon == std::string::npos) {
-                stratum_port = static_cast<uint16_t>(std::stoi(ep));
-            } else {
-                stratum_addr = ep.substr(0, colon);
-                stratum_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
-            }
+            if (!parse_hostport("--stratum", argv[++i], stratum_addr, stratum_port)) return 2;
         }
         else if (arg == "--no-stratum") { stratum_port = 0; }
+        else if (arg == "--analytics-id" && i + 1 < argc) {
+            if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
+                std::fprintf(stderr, "bad value: --analytics-id %s (expected a Google Analytics "
+                                     "measurement ID, G-XXXXXXXXXX)\n", argv[i]);
+                return 1;
+            }
+        }
+        else if (arg == "--stratum-http" || arg.rfind("--stratum-http=", 0) == 0) {
+            // the web API on the stratum port too (core/stratum_http.hpp)
+            if (!core::parse_stratum_http_flag(arg, core::stratum_http_mode_setting())) {
+                std::fprintf(stderr, "bad value: %s (expected --stratum-http=true, false or auto)\n",
+                             arg.c_str());
+                return 1;
+            }
+        }
+        // --stratum-http-budget N / --stratum-http-per-ip N (core/stratum_http.hpp).
+        else if (arg == "--stratum-http-budget" && i + 1 < argc) {
+            if (!core::parse_stratum_http_count(argv[++i], core::stratum_http_limits_setting().budget)) {
+                std::fprintf(stderr, "bad value: --stratum-http-budget %s (expected a count)\n", argv[i]);
+                return 1;
+            }
+        }
+        else if (arg == "--stratum-http-per-ip" && i + 1 < argc) {
+            if (!core::parse_stratum_http_count(argv[++i], core::stratum_http_limits_setting().per_ip)) {
+                std::fprintf(stderr, "bad value: --stratum-http-per-ip %s (expected a count)\n", argv[i]);
+                return 1;
+            }
+        }
+        // --stratum-tls [HOST:]PORT / --stratum-tls-cert FILE / --stratum-tls-key
+        // FILE: the TLS stratum listener (core/stratum_tls.hpp); checked once
+        // every flag is read (check_stratum_tls_settings).
+        else if (arg == "--stratum-tls" && i + 1 < argc) {
+            core::stratum_tls_setting().bind = argv[++i];
+        }
+        else if (arg == "--stratum-tls-cert" && i + 1 < argc) {
+            core::stratum_tls_setting().cert = argv[++i];
+        }
+        else if (arg == "--stratum-tls-key" && i + 1 < argc) {
+            core::stratum_tls_setting().key = argv[++i];
+        }
+        else if ((arg == "--stratum-tls-rate-per-ip" || arg == "--stratum-tls-burst-per-ip"
+                  || arg == "--stratum-tls-handshakes" || arg == "--stratum-tls-handshakes-per-ip")
+                 && i + 1 < argc) {
+            std::string err;
+            if (!core::parse_stratum_tls_limit_flag(arg, argv[++i], core::stratum_tls_setting(), err)) {
+                std::fprintf(stderr, "c2pool-bip110: %s\n", err.c_str());
+                return 1;
+            }
+        }
         else if ((arg == "--node-owner-address" || arg == "--donation") && i + 1 < argc) {
             donation_address = argv[++i];
         }
@@ -2772,6 +3134,7 @@ int main(int argc, char** argv)
         else if (arg == "--serve-mempool-txs") { serve_mempool_txs = true; }
         else if (arg == "--no-serve-mempool-txs") { serve_mempool_txs = false; }
         else if (arg == "--bip110-sharechain") { sharechain_enabled = true; }
+        else if (arg == "--dashboard-dir" && i + 1 < argc) { dashboard_dir = argv[++i]; }
         else if (arg == "--explorer") { explorer_enabled = true; }
         else if (arg == "--no-explorer") { explorer_enabled = false; }
         else if (arg == "--sharechain-addnode" && i + 1 < argc) {
@@ -2779,23 +3142,39 @@ int main(int argc, char** argv)
             // (pool-P2P, :9337) peer override; overrides the OurBeacon default
             // seed list. Mirrors main_btc.cpp --sharechain-addnode.
             std::string ep = argv[++i];
-            auto colon = ep.rfind(':');
-            if (colon == std::string::npos) {
+            std::string ep_host;
+            uint16_t ep_port = 0;
+            if (!bip110::split_required_host_port(ep, ep_host, ep_port)) {
                 std::fprintf(stderr, "--sharechain-addnode requires HOST:PORT\n");
                 return 1;
             }
-            sharechain_addnodes.emplace_back(
-                ep.substr(0, colon),
-                static_cast<uint16_t>(std::stoi(ep.substr(colon + 1))));
+            sharechain_addnodes.emplace_back(ep_host, ep_port);
         }
     }
 
+    // --stratum-tls / --stratum-tls-cert / --stratum-tls-key: a complete set
+    // this build supports, whose certificate and key load; else refused here.
+    if (auto bad = core::stratum_tls_bind_error(core::stratum_tls_setting())) {
+        std::fprintf(stderr, "%s\n", bad->c_str());   // #965: exit code 2
+        return 2;
+    }
+    if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
+        std::fprintf(stderr, "c2pool-bip110: %s\n", why->c_str());
+        return 1;
+    }
+    if (!run && core::stratum_tls_setting().any_set())
+        std::fprintf(stderr, "c2pool-bip110: warning: --stratum-tls has no effect without --run (no stratum listener)\n");
+
     if (run) {
-        if (!coin_p2p_discover && explicit_peers.empty()) {
-            // Default to discovery so `--run` alone still finds fork peers.
-            coin_p2p_discover = true;
-        }
-        return run_embedded(coin_p2p_discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip);
+        // `--run` alone turns discovery on so it still finds fork peers;
+        // --offline turns discovery, the inbound listener and the default
+        // beacon off (network_plan.hpp).
+        const auto plan = bip110::coin::plan_network({coin_p2p_discover, offline,
+                                                      explicit_peers.size(), sharechain_addnodes.size()});
+        if (plan.discover_ignored)
+            std::fprintf(stderr, "c2pool-bip110: --coin-p2p-discover is ignored with --offline\n");
+        return run_embedded(plan.discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip, dashboard_dir, offline,
+                            plan.sharechain_listener, plan.sharechain_named_only);
     }
 
     print_banner(argv[0]);

@@ -16,6 +16,12 @@
 //      its coin disappears from the UTXO set, and the next connect evicts it.
 //   3. NO-VIEW CONTRACT -- with NO UTXO view wired the same connect leaves the
 //      pool untouched on the Phase-4 axis (cold-start / headers-only safe).
+//   4. CANONICAL ORDER -- a block whose child is placed before its parent (BCH
+//      blocks are in txid order) leaves no output it spent live in the view:
+//      every output goes in before any input is spent.
+//   5. The pool does not price a tx spending that in-block-spent output; it
+//      prices one spending the child's live output.
+//   6. The record of such a connect undoes it exactly.
 //
 // Build posture matches block_connector_test: header-only over coin/*.hpp +
 // <core/*>, plus coin/transaction.cpp for the MutableTransaction ctors; NO
@@ -71,6 +77,12 @@ bch::coin::BlockType make_block(uint32_t nonce) {
 const char* OUTPOINT_A = "aa00000000000000000000000000000000000000000000000000000000000000";
 const char* OUTPOINT_F = "ff00000000000000000000000000000000000000000000000000000000000000";
 const char* OUTPOINT_G = "0f00000000000000000000000000000000000000000000000000000000000000";
+const char* OUTPOINT_K = "4b00000000000000000000000000000000000000000000000000000000000000";
+const char* NULL_PREV  = "0000000000000000000000000000000000000000000000000000000000000000";
+
+uint256 txid_fn(const bch::coin::MutableTransaction& tx) {
+    return bch::coin::compute_txid(tx);
+}
 
 // Seed a HeaderChain whose fast-start checkpoint IS the tip block hash, so the
 // connector best-chain gate sees the block as the tip without fighting PoW.
@@ -154,6 +166,80 @@ int main() {
 
         CHECK(pool.contains(id_G));         // no Phase-4 sweep -> survivor kept
         CHECK(pool.size() == 1);
+    }
+
+    // ---- 4-6) Canonical order: a child placed before its parent --------
+    {
+        const uint32_t H2 = 800051;
+        BlockType ctor_block = make_block(/*nonce=*/40);
+        MutableTransaction cb = make_tx(NULL_PREV, 0xffffffff, 5000000000LL);
+        MutableTransaction P  = make_tx(OUTPOINT_K, 0, 4500);                       // spends K
+        MutableTransaction C  = make_tx(compute_txid(P).GetHex().c_str(), 0, 4200); // spends P:0
+        ctor_block.m_txs.push_back(cb);
+        ctor_block.m_txs.push_back(C);   // the child first, as txid order may place it
+        ctor_block.m_txs.push_back(P);
+
+        uint256 k_hash; k_hash.SetHex(OUTPOINT_K);
+        const core::coin::Outpoint op_K(k_hash, 0);
+        const core::coin::Outpoint op_P(compute_txid(P), 0);
+        const core::coin::Outpoint op_C(compute_txid(C), 0);
+        const core::coin::Outpoint op_CB(compute_txid(cb), 0);
+
+        {
+            const int at_start = failures;
+            HeaderChain chain = make_chain(ctor_block, H2);
+            CHECK(chain.init());
+            core::coin::UTXOViewCache utxo(nullptr);
+            utxo.add_coin(op_K, core::coin::Coin(5000, {}, 1, false));
+
+            Mempool pool;
+            pool.set_utxo(&utxo);
+            BlockConnector conn(chain, pool);
+            conn.set_utxo(&utxo);
+            conn.on_full_block(ctor_block);
+
+            // 4) Nothing the block spent stays live.
+            CHECK(!utxo.have_coin(op_K));
+            CHECK(!utxo.have_coin(op_P));    // made and spent in the block
+            CHECK(utxo.have_coin(op_C));
+            CHECK(utxo.have_coin(op_CB));
+            if (failures == at_start)
+                std::cout << "[case 4] a child before its parent leaves no spent output live: ok\n";
+
+            // 5) A tx spending P:0 again is not priced; one spending C:0 is.
+            const int at_5 = failures;
+            MutableTransaction T = make_tx(compute_txid(P).GetHex().c_str(), 0, 4000);
+            MutableTransaction U = make_tx(compute_txid(C).GetHex().c_str(), 0, 4100);
+            CHECK(pool.add_tx(T, &utxo));
+            CHECK(pool.add_tx(U, &utxo));
+            auto eT = pool.get_entry(compute_txid(T));
+            auto eU = pool.get_entry(compute_txid(U));
+            CHECK(eT && !eT->fee_known);
+            CHECK(eU && eU->fee_known && eU->fee == 100);
+            if (failures == at_5)
+                std::cout << "[case 5] the pool does not price a spend of an in-block-spent output: ok\n";
+        }
+
+        // 6) The record undoes the connect exactly.
+        {
+            const int at_start = failures;
+            core::coin::UTXOViewCache utxo(nullptr);
+            utxo.add_coin(op_K, core::coin::Coin(5000, {}, 1, false));
+            core::coin::BlockUndo undo = utxo.connect_block_outputs_first(ctor_block, H2, &txid_fn);
+            CHECK(!utxo.have_coin(op_K));
+            CHECK(!utxo.have_coin(op_P));
+            CHECK(utxo.have_coin(op_C));
+            CHECK(utxo.have_coin(op_CB));
+            CHECK(undo.tx_undos.size() == 2);
+            CHECK(utxo.disconnect_block(ctor_block, undo, &txid_fn));
+            core::coin::Coin k;
+            CHECK(utxo.get_coin(op_K, k) && k.value == 5000 && k.height == 1 && !k.coinbase);
+            CHECK(!utxo.have_coin(op_P));
+            CHECK(!utxo.have_coin(op_C));
+            CHECK(!utxo.have_coin(op_CB));
+            if (failures == at_start)
+                std::cout << "[case 6] the record undoes it exactly: ok\n";
+        }
     }
 
     if (failures == 0) {

@@ -67,6 +67,11 @@ export function applyMiddleware(
     negotiate: (o) => call('negotiate', [], o) as Promise<{ apiVersion: string }>,
     fetchCurrentPayouts: (o) => call('fetchCurrentPayouts', [], o),
     fetchMinerDetail: (a, o) => call('fetchMinerDetail', [a], o),
+    // Optional ops: present on the wrapper only when the transport has them.
+    ...(typeof transport.fetchRecentBlocks === 'function'
+      ? { fetchRecentBlocks: (o?: RequestOptions) => call('fetchRecentBlocks', [], o) } : {}),
+    ...(typeof transport.fetchRecentMergedBlocks === 'function'
+      ? { fetchRecentMergedBlocks: (o?: RequestOptions) => call('fetchRecentMergedBlocks', [], o) } : {}),
     subscribeStream: transport.subscribeStream.bind(transport),
   };
 }

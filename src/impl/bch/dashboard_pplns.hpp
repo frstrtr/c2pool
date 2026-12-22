@@ -25,12 +25,10 @@
 // block's winner is unknown), so the fee is left unallocated and the donation
 // output absorbs the remainder. The v36 allocator has no finder fee at all.
 //
-// Address rendering: classify_script is driven with bitcoin (not litecoin)
-// chain params, so worker/donation scripts render to BCH legacy base58
-// ('1'.../'3'...) — identical to BTC. Native CashAddr display encoding is a
-// core-touching follow-up (would add a coin-registered script->cashaddr
-// encoder in src/core), deliberately OUT of this fenced src/impl/bch-only
-// slice. Undecodable scripts fall back to raw hex so nothing is dropped.
+// Address rendering: classify_script renders P2PKH / P2SH through the BCH
+// CashAddr display encoder the pool entrypoint registers (CashAddr without the
+// prefix: qq.., pp..); without it (tests), BCH legacy base58 ('1'/'3', as on
+// BTC). Undecodable scripts fall back to raw hex so nothing is dropped.
 //
 // This is DISPLAY-ONLY and READ-ONLY: it walks the sharechain under the
 // caller's read guard, reads no mutable / verified state, sends no wire bytes,

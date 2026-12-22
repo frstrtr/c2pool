@@ -11,22 +11,40 @@
 /// for optimal block template building.
 ///
 /// Thread-safe via internal mutex.
+///
+/// Bounds (DigiByte Core v9.26.7 numbers):
+///   - a relayed tx passes Core's CheckTransaction and the standard size
+///     rules before it is stored (accept_relayed_tx);
+///   - the byte cap counts each tx's full serialized size, witness included;
+///   - at most max_txs() entries;
+///   - an entry whose fee cannot be proved (an input in neither the UTXO view
+///     nor the pool) is "unpriced": at most MAX_UNPRICED_TXS of them, a random
+///     one evicted past that, each dropped UNPRICED_EXPIRY_SECS after it became
+///     unpriced, with its in-pool descendants. No template selects an unpriced
+///     entry or a child of one.
 
 #include "block.hpp"
+#include "consensus_limits.hpp"
 #include "transaction.hpp"
 
 #include <core/uint256.hpp>
 #include <core/pack.hpp>
 #include <core/hash.hpp>
 #include <core/log.hpp>
+#include <core/coin/check_transaction.hpp>
+#include <core/coin/tx_announce_quorum.hpp>
 #include <core/coin/utxo_view_cache.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <random>
 #include <set>
+#include <string>
 #include <vector>
 #include <ctime>
 #include <cstdint>
@@ -51,6 +69,25 @@ struct MempoolEntry {
         uint32_t vsize = (weight + 3) / 4;  // ceil(weight/4)
         return (fee_known && vsize > 0) ? static_cast<double>(fee) / vsize : 0.0;
     }
+};
+
+/// A pool entry held without its transaction: its txid, its fee status and
+/// its output count.
+struct MempoolEntryStub {
+    uint256  txid;
+    uint64_t fee{0};
+    bool     fee_known{false};
+    uint32_t n_vout{0};
+};
+
+/// Every pool entry, taken under one lock (select_mempool_body's input):
+/// `entries` holds a full copy of each priced entry whose
+/// fee * 1000 >= min_feerate_sat_per_kvb * vsize (vsize = ceil(weight / 4)),
+/// or whose fee * 1000 or min_feerate_sat_per_kvb * vsize exceeds 2^64 - 1;
+/// `stubs` holds every other entry.
+struct MempoolSnapshot {
+    std::vector<MempoolEntry>     entries;
+    std::vector<MempoolEntryStub> stubs;
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -80,11 +117,29 @@ inline void compute_tx_weight(const MutableTransaction& tx,
 
 class Mempool {
 public:
-    /// Maximum total bytes (legacy serialized) in the pool.
-    static constexpr size_t DEFAULT_MAX_BYTES = 300ULL * 1024 * 1024;  // 300 MB
+    /// Maximum total bytes in the pool: each tx's full serialized size,
+    /// witness included.
+    static constexpr size_t DEFAULT_MAX_BYTES = 300ULL * 1024 * 1024;  // 300 MiB
 
-    /// Transaction expiry window.
+    /// Transaction expiry window (DigiByte DEFAULT_MEMPOOL_EXPIRY_HOURS 336).
     static constexpr time_t DEFAULT_EXPIRY_SECS = 14 * 24 * 3600;  // 14 days
+
+    /// A relayed tx's weight bound (DigiByte policy.h MAX_STANDARD_TX_WEIGHT).
+    static constexpr uint32_t MAX_STANDARD_TX_WEIGHT = 400'000;
+    /// A relayed tx's smallest non-witness size (policy.h
+    /// MIN_STANDARD_TX_NONWITNESS_SIZE).
+    static constexpr uint32_t MIN_STANDARD_TX_NONWITNESS_SIZE = 65;
+    /// CheckTransaction's base-size bound: MAX_BLOCK_WEIGHT / WITNESS_SCALE_FACTOR.
+    static constexpr uint64_t MAX_TX_BASE_SIZE = kDgbMaxBlockWeight / kDgbWitnessScaleFactor;
+    /// Unpriced entries held at most (net_processing.h
+    /// DEFAULT_MAX_ORPHAN_TRANSACTIONS).
+    static constexpr size_t MAX_UNPRICED_TXS = 100;
+    /// An unpriced entry's lifetime (txorphanage.cpp ORPHAN_TX_EXPIRE_TIME).
+    static constexpr time_t UNPRICED_EXPIRY_SECS = 20 * 60;
+
+    /// Bucket upper edges, in sat/kvB, of priced_feerate_histogram(); the
+    /// last bucket holds the rest.
+    static constexpr std::array<uint64_t, 4> FEERATE_BUCKET_EDGES{1'000, 10'000, 100'000, 1'000'000};
 
     explicit Mempool(core::coin::ChainLimits limits = core::coin::LTC_LIMITS,
                      size_t max_bytes  = DEFAULT_MAX_BYTES,
@@ -92,6 +147,7 @@ public:
         : m_limits(limits)
         , m_max_bytes(max_bytes)
         , m_expiry_sec(expiry_sec)
+        , m_rng(std::random_device{}())
     {}
 
     /// Update the current chain tip height (for coinbase maturity checks).
@@ -99,14 +155,62 @@ public:
     void set_tip_height(uint32_t h) { m_tip_height = h; }
     void set_utxo(core::coin::UTXOViewCache* u) { m_utxo.store(u); }
 
+    /// The entry count cap (default: the announce quorum's entry bound).
+    void set_max_txs(size_t n) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_max_txs = n;
+    }
+    size_t max_txs() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_max_txs;
+    }
+
+    /// Tests: the clock (seconds) and the random pick (an index in [0, n)).
+    void set_clock(std::function<time_t()> now) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_now = std::move(now);
+    }
+    void set_random_pick(std::function<size_t(size_t)> pick) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_pick = std::move(pick);
+    }
+
     // Disable copy
     Mempool(const Mempool&) = delete;
     Mempool& operator=(const Mempool&) = delete;
 
     // ─── Mutation ────────────────────────────────────────────────────────
 
+    /// The relay entry (wire_mempool_ingest): Core's CheckTransaction plus the
+    /// mempool coinbase refusal, then DigiByte Core's standard size rules
+    /// (`tx-size` above MAX_STANDARD_TX_WEIGHT, `tx-size-small` below
+    /// MIN_STANDARD_TX_NONWITNESS_SIZE), then add_tx. A refused tx is counted
+    /// by its reason (refusals()) and never priced or stored.
+    bool accept_relayed_tx(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo) {
+        uint32_t base_size = 0, witness_size = 0, weight = 0;
+        compute_tx_weight(tx, base_size, witness_size, weight);
+        std::string reason;
+        if (!core::coin::check_transaction(tx, m_limits, MAX_TX_BASE_SIZE,
+                                           [base_size](const MutableTransaction&) { return base_size; },
+                                           reason)) {
+        } else if (weight > MAX_STANDARD_TX_WEIGHT) {
+            reason = "tx-size";
+        } else if (base_size < MIN_STANDARD_TX_NONWITNESS_SIZE) {
+            reason = "tx-size-small";
+        } else {
+            return add_tx(tx, utxo);
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            ++m_refused[reason];
+        }
+        LOG_DEBUG_OTHER << "[EMB-DGB] Mempool refused a relayed tx: " << reason
+                        << " w=" << weight << " base=" << base_size;
+        return false;
+    }
+
     /// Add a transaction to the pool (no fee computation).
-    /// Returns false if already known or if the tx is malformed.
+    /// Returns false if already known.
     bool add_tx(const MutableTransaction& tx) {
         return add_tx(tx, nullptr);
     }
@@ -115,6 +219,8 @@ public:
     /// When utxo is non-null, computes fee = sum(input_values) - sum(output_values).
     /// Falls back to fee_known=false if any input is missing from the UTXO set
     /// or from a parent mempool transaction (chain-of-unconfirmed / CPFP).
+    /// Returns true when the tx is in the pool afterwards (an unpriced tx can
+    /// be the one the unpriced bound evicts).
     bool add_tx(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo) {
         uint256 txid = compute_txid(tx);
 
@@ -124,48 +230,61 @@ public:
         if (m_pool.count(txid))
             return false;
 
+        const time_t now = now_locked();
+        expire_unpriced_locked(now);
+
         MempoolEntry entry;
         entry.tx    = tx;
         entry.txid  = txid;
         compute_tx_weight(tx, entry.base_size, entry.witness_size, entry.weight);
-        entry.time_added  = std::time(nullptr);
+        entry.time_added  = now;
 
         // Compute fee from UTXO + mempool parent lookups
         compute_fee_locked(entry, utxo);
 
-        // Enforce size cap: evict oldest entries until we have room
+        // Enforce the count and byte caps: unpriced entries go first, then
+        // the oldest.
+        const size_t entry_bytes = size_t(entry.base_size) + entry.witness_size;
         int evicted = 0;
-        while (m_total_bytes + entry.base_size > m_max_bytes && !m_time_index.empty()) {
-            auto oldest = m_time_index.begin();
-            evict_one_locked(oldest->second);
+        while (!m_pool.empty()
+               && (m_pool.size() >= m_max_txs || m_total_bytes + entry_bytes > m_max_bytes)) {
+            evict_for_room_locked();
             ++evicted;
         }
+        m_cap_evicted += evicted;
 
         m_pool[txid] = std::move(entry);
         auto& stored = m_pool[txid];
         m_time_index.emplace(stored.time_added, txid);
-        m_total_bytes += stored.base_size;
+        m_total_bytes += entry_bytes;
+        m_base_bytes += stored.base_size;
 
         // Track spent outputs for conflict detection
         for (const auto& vin : stored.tx.vin) {
             m_spent_outputs[std::make_pair(vin.prevout.hash, vin.prevout.index)] = txid;
         }
 
-        // Add to feerate index if fee is known
+        // Add to feerate index if fee is known, else to the unpriced set
         if (stored.fee_known) {
             m_feerate_index.emplace(stored.feerate(), txid);
+        } else {
+            add_unpriced_locked(txid, entry_bytes, now);
         }
 
         // Periodic mempool stats (every 100 txs)
         if (m_pool.size() % 100 == 0 || m_pool.size() <= 5) {
             LOG_INFO << "[EMB] Mempool: size=" << m_pool.size()
-                     << " bytes=" << m_total_bytes << "/" << m_max_bytes
+                     << " bytes=" << m_base_bytes
+                     << " total=" << m_total_bytes << "/" << m_max_bytes
+                     << " unpriced=" << m_unpriced.size()
                      << " txid=" << txid.GetHex().substr(0, 16)
                      << " w=" << stored.weight
                      << " fee=" << (stored.fee_known ? std::to_string(stored.fee) : "?")
                      << (evicted > 0 ? " evict=" + std::to_string(evicted) : "");
         }
-        return true;
+
+        limit_unpriced_locked();
+        return m_pool.count(txid) > 0;
     }
 
     /// Remove a single transaction by txid.
@@ -179,9 +298,40 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_pool.find(txid);
         if (it == m_pool.end()) return;
+        if (it->second.fee_known)
+            erase_feerate_locked(it->second);
+        else
+            leave_unpriced_locked(txid);
         it->second.fee = fee;
         it->second.fee_known = true;
         m_feerate_index.emplace(it->second.feerate(), txid);
+    }
+
+    /// Post-block maintenance, under one lock: drop mined txs, and
+    /// conflicting txs with their descendants, price newly provable txs,
+    /// drop priced txs whose inputs the block spent, then the 14-day
+    /// expiry, the unpriced expiry and the unpriced bound. Call once the
+    /// UTXO view is at `block` (`utxo` may be null).
+    void on_block_connected(const BlockType& block, uint32_t height,
+                            core::coin::UTXOViewCache* utxo) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_tip_height = height;
+        remove_for_block_locked(block);
+        recompute_unknown_fees_locked(utxo);
+        revalidate_inputs_locked(utxo);
+        const time_t now = now_locked();
+        evict_expired_locked(now);
+        expire_unpriced_locked(now);
+        limit_unpriced_locked();
+        const auto h = priced_feerate_histogram_locked();
+        LOG_INFO << "[EMB] Mempool: h=" << height << " size=" << m_pool.size()
+                 << " total=" << m_total_bytes << " base=" << m_base_bytes
+                 << " unpriced=" << m_unpriced.size() << "/" << m_unpriced_bytes
+                 << " unpriced_expired=" << m_unpriced_expired
+                 << " unpriced_evicted=" << m_unpriced_evicted
+                 << " cap_evicted=" << m_cap_evicted
+                 << " refused=" << refused_total_locked()
+                 << " feerate_kvb=" << h[0] << "/" << h[1] << "/" << h[2] << "/" << h[3] << "/" << h[4];
     }
 
     /// Remove confirmed txs + double-spend conflicts from mempool.
@@ -189,84 +339,17 @@ public:
     ///
     /// Phase 1: remove txs whose txid appears in the block.
     /// Phase 2: remove mempool txs that spend the same outputs as block txs
-    ///          (double-spend / conflict detection via m_spent_outputs).
+    ///          (double-spend / conflict detection via m_spent_outputs),
+    ///          each with its in-pool descendants at any depth.
     void remove_for_block(const BlockType& block) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        int removed = 0, conflicts = 0;
-
-        // Phase 1: remove confirmed txs by txid
-        for (const auto& mtx : block.m_txs) {
-            uint256 txid = compute_txid(mtx);
-            if (m_pool.count(txid)) ++removed;
-            remove_tx_locked(txid);
-        }
-
-        // Phase 2: remove mempool txs that conflict with block txs
-        // (spend the same input as a confirmed tx)
-        for (const auto& mtx : block.m_txs) {
-            for (const auto& vin : mtx.vin) {
-                auto key = std::make_pair(vin.prevout.hash, vin.prevout.index);
-                auto it = m_spent_outputs.find(key);
-                if (it != m_spent_outputs.end()) {
-                    // A mempool tx spends the same output — it's now invalid
-                    auto conflict_txid = it->second;
-                    if (m_pool.count(conflict_txid)) {
-                        LOG_INFO << "[EMB-BTC] Mempool: removing conflict tx "
-                                 << conflict_txid.GetHex().substr(0, 16)
-                                 << " (spends same input as confirmed tx)";
-                        ++conflicts;
-                    }
-                    remove_tx_locked(conflict_txid);
-                }
-            }
-        }
-
-        // Phase 3: remove orphaned children of conflict-removed txs.
-        // When a mempool tx is removed due to double-spend conflict (Phase 2),
-        // any child mempool tx that spends its outputs becomes orphaned.
-        // Reference: LTC txmempool.cpp removeRecursive()
-        int orphans = 0;
-        if (conflicts > 0) {
-            // Collect orphaned children: mempool txs whose inputs reference
-            // a txid that was just removed (no longer in m_pool).
-            std::vector<uint256> orphan_txids;
-            for (auto& [txid, entry] : m_pool) {
-                for (const auto& vin : entry.tx.vin) {
-                    // If input references a tx NOT in UTXO and NOT in mempool,
-                    // then this tx is orphaned (parent was conflict-removed).
-                    // Quick check: if prevout.hash was a conflict victim.
-                    if (!m_pool.count(vin.prevout.hash)) {
-                        // Parent not in mempool — check if it was a removed conflict
-                        // by testing if this output is in m_spent_outputs
-                        // (it won't be, since the parent was erased from m_spent_outputs
-                        // during Phase 2). So just check: is the parent hash absent?
-                        // This is conservative — could false-positive for confirmed txs,
-                        // but those are fine (child remains valid, input is in UTXO).
-                        // We only mark as orphan if fee computation would fail.
-                        if (entry.fee_known) {
-                            // Fee was known → inputs were valid before this block.
-                            // Re-check by attempting fee recompute next cycle.
-                            entry.fee_known = false;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (removed > 0 || conflicts > 0) {
-            LOG_INFO << "[EMB] Mempool: block cleanup removed=" << removed
-                     << " conflicts=" << conflicts
-                     << " remaining=" << m_pool.size();
-        }
+        remove_for_block_locked(block);
     }
 
     /// Evict entries older than expiry_sec.
     void evict_expired() {
-        time_t cutoff = std::time(nullptr) - m_expiry_sec;
         std::lock_guard<std::mutex> lock(m_mutex);
-        while (!m_time_index.empty() && m_time_index.begin()->first < cutoff) {
-            evict_one_locked(m_time_index.begin()->second);
-        }
+        evict_expired_locked(now_locked());
     }
 
     /// Clear the entire mempool.
@@ -276,7 +359,10 @@ public:
         m_time_index.clear();
         m_feerate_index.clear();
         m_spent_outputs.clear();
+        m_unpriced.clear();
         m_total_bytes = 0;
+        m_base_bytes = 0;
+        m_unpriced_bytes = 0;
     }
 
     // ─── Queries ─────────────────────────────────────────────────────────
@@ -291,9 +377,69 @@ public:
         return m_pool.size();
     }
 
-    size_t byte_size() const {
+    /// Sum of the entries' base (no-witness) sizes.
+    size_t byte_size() const { return base_bytes(); }
+    size_t base_bytes() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_base_bytes;
+    }
+
+    /// Sum of the entries' full serialized sizes (witness included): the
+    /// quantity the byte cap bounds.
+    size_t total_bytes() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_total_bytes;
+    }
+
+    /// Nodes in the feerate index: one per priced entry.
+    size_t feerate_index_size() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_feerate_index.size();
+    }
+
+    /// The unpriced set: its entry count and its total serialized bytes.
+    size_t unpriced_count() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_unpriced.size();
+    }
+    size_t unpriced_bytes() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_unpriced_bytes;
+    }
+    bool is_unpriced(const uint256& txid) const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_unpriced.count(txid) > 0;
+    }
+
+    /// Unpriced entries dropped at UNPRICED_EXPIRY_SECS, and those evicted
+    /// past MAX_UNPRICED_TXS (descendants included in both).
+    uint64_t unpriced_expired() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_unpriced_expired;
+    }
+    uint64_t unpriced_evicted() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_unpriced_evicted;
+    }
+
+    /// Entries evicted to make room under the count or byte cap.
+    uint64_t cap_evicted() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_cap_evicted;
+    }
+
+    /// Relayed txs refused by accept_relayed_tx, by reason.
+    std::map<std::string, uint64_t> refusals() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_refused;
+    }
+
+    /// Priced entries by feerate (sat/kvB): bucket i < 4 counts those below
+    /// FEERATE_BUCKET_EDGES[i] and at or above the edge before it; bucket 4
+    /// counts the rest.
+    std::array<size_t, 5> priced_feerate_histogram() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return priced_feerate_histogram_locked();
     }
 
     /// Sum of all known fees across mempool transactions.
@@ -455,28 +601,8 @@ public:
     /// Call after a new block is connected (new UTXOs may resolve missing inputs).
     /// Returns the number of transactions whose fees were successfully computed.
     int recompute_unknown_fees(core::coin::UTXOViewCache* utxo) {
-        if (!utxo) return 0;
         std::lock_guard<std::mutex> lock(m_mutex);
-        int resolved = 0;
-        int still_unknown = 0;
-        uint64_t resolved_total_fee = 0;
-        for (auto& [txid, entry] : m_pool) {
-            if (entry.fee_known) continue;
-            if (compute_fee_locked(entry, utxo)) {
-                m_feerate_index.emplace(entry.feerate(), txid);
-                resolved_total_fee += entry.fee;
-                ++resolved;
-            } else {
-                ++still_unknown;
-            }
-        }
-        if (resolved > 0 || still_unknown > 0) {
-            LOG_INFO << "[EMB] Mempool fee revalidation: resolved=" << resolved
-                     << " still_unknown=" << still_unknown
-                     << " resolved_fees=" << resolved_total_fee << " sat"
-                     << " pool_size=" << m_pool.size();
-        }
-        return resolved;
+        return recompute_unknown_fees_locked(utxo);
     }
 
     /// Re-validate all fee-known mempool transactions against the UTXO set.
@@ -486,34 +612,8 @@ public:
     /// Call after remove_for_block() + UTXO connect to catch stale transactions.
     /// Returns the number of evicted transactions.
     int revalidate_inputs(core::coin::UTXOViewCache* utxo) {
-        if (!utxo) return 0;
         std::lock_guard<std::mutex> lock(m_mutex);
-
-        std::vector<uint256> to_remove;
-        for (const auto& [txid, entry] : m_pool) {
-            if (!entry.fee_known) continue;  // already quarantined
-            for (const auto& vin : entry.tx.vin) {
-                core::coin::Outpoint op(vin.prevout.hash, vin.prevout.index);
-                core::coin::Coin coin;
-                if (!utxo->get_coin(op, coin)) {
-                    // Input not in UTXO — check if parent is in mempool (CPFP)
-                    if (m_pool.count(vin.prevout.hash) &&
-                        vin.prevout.index < m_pool.at(vin.prevout.hash).tx.vout.size())
-                        continue;  // parent still in mempool, tx is valid
-                    to_remove.push_back(txid);
-                    break;
-                }
-            }
-        }
-
-        for (const auto& txid : to_remove)
-            remove_tx_locked(txid);
-
-        if (!to_remove.empty()) {
-            LOG_INFO << "[EMB] Mempool revalidate: evicted " << to_remove.size()
-                     << " stale txs (inputs spent), remaining=" << m_pool.size();
-        }
-        return static_cast<int>(to_remove.size());
+        return revalidate_inputs_locked(utxo);
     }
 
     /// Snapshot of all txids currently in the pool.
@@ -523,6 +623,27 @@ public:
         out.reserve(m_pool.size());
         for (auto& [txid, _] : m_pool)
             out.push_back(txid);
+        return out;
+    }
+
+    /// Snapshot of every entry (select_mempool_body's input): a full copy of
+    /// each priced entry at or above `min_feerate_sat_per_kvb`, a stub of
+    /// every other entry (MempoolSnapshot).
+    MempoolSnapshot snapshot_entries(uint64_t min_feerate_sat_per_kvb) const {
+        constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+        std::lock_guard<std::mutex> lock(m_mutex);
+        MempoolSnapshot out;
+        for (const auto& [txid, entry] : m_pool) {
+            const uint64_t vsize = (static_cast<uint64_t>(entry.weight) + 3) / 4;
+            const bool fits = entry.fee <= kMax / 1000
+                           && (vsize == 0 || min_feerate_sat_per_kvb <= kMax / vsize);
+            if (entry.fee_known
+                && (!fits || entry.fee * 1000 >= min_feerate_sat_per_kvb * vsize))
+                out.entries.push_back(entry);
+            else
+                out.stubs.push_back({entry.txid, entry.fee, entry.fee_known,
+                                     static_cast<uint32_t>(entry.tx.vout.size())});
+        }
         return out;
     }
 
@@ -586,7 +707,7 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         MempoolSummary s;
         s.tx_count = m_pool.size();
-        s.total_bytes = m_total_bytes;
+        s.total_bytes = m_base_bytes;
         s.entries.reserve(m_pool.size());
 
         std::vector<double> feerates;  // for median computation
@@ -636,6 +757,103 @@ public:
 
 private:
     // ─── Internal (caller holds mutex) ───────────────────────────────────
+
+    int recompute_unknown_fees_locked(core::coin::UTXOViewCache* utxo) {
+        if (!utxo) return 0;
+        int resolved = 0;
+        int still_unknown = 0;
+        uint64_t resolved_total_fee = 0;
+        for (auto& [txid, entry] : m_pool) {
+            if (entry.fee_known) continue;
+            if (compute_fee_locked(entry, utxo)) {
+                m_feerate_index.emplace(entry.feerate(), txid);
+                leave_unpriced_locked(txid);
+                resolved_total_fee += entry.fee;
+                ++resolved;
+            } else {
+                ++still_unknown;
+            }
+        }
+        if (resolved > 0 || still_unknown > 0) {
+            LOG_INFO << "[EMB] Mempool fee revalidation: resolved=" << resolved
+                     << " still_unknown=" << still_unknown
+                     << " resolved_fees=" << resolved_total_fee << " sat"
+                     << " pool_size=" << m_pool.size();
+        }
+        return resolved;
+    }
+
+    int revalidate_inputs_locked(core::coin::UTXOViewCache* utxo) {
+        if (!utxo) return 0;
+
+        std::vector<uint256> to_remove;
+        for (const auto& [txid, entry] : m_pool) {
+            if (!entry.fee_known) continue;  // already quarantined
+            for (const auto& vin : entry.tx.vin) {
+                core::coin::Outpoint op(vin.prevout.hash, vin.prevout.index);
+                core::coin::Coin coin;
+                if (!utxo->get_coin(op, coin)) {
+                    // Input not in UTXO — check if parent is in mempool (CPFP)
+                    if (m_pool.count(vin.prevout.hash) &&
+                        vin.prevout.index < m_pool.at(vin.prevout.hash).tx.vout.size())
+                        continue;  // parent still in mempool, tx is valid
+                    to_remove.push_back(txid);
+                    break;
+                }
+            }
+        }
+
+        for (const auto& txid : to_remove)
+            remove_tx_locked(txid);
+
+        if (!to_remove.empty()) {
+            LOG_INFO << "[EMB] Mempool revalidate: evicted " << to_remove.size()
+                     << " stale txs (inputs spent), remaining=" << m_pool.size();
+        }
+        return static_cast<int>(to_remove.size());
+    }
+
+    void remove_for_block_locked(const BlockType& block) {
+        int removed = 0, conflicts = 0;
+        size_t descendants = 0;
+
+        // Phase 1: remove confirmed txs by txid
+        for (const auto& mtx : block.m_txs) {
+            uint256 txid = compute_txid(mtx);
+            if (m_pool.count(txid)) ++removed;
+            remove_tx_locked(txid);
+        }
+
+        // Phase 2: remove mempool txs that conflict with block txs (spend
+        // the same input as a confirmed tx), each with its in-pool
+        // descendants at any depth: they spend an output that no longer
+        // exists, so they can never confirm on this chain.
+        // Reference: DigiByte Core txmempool.cpp removeForBlock ->
+        // removeConflicts -> removeRecursive.
+        // A tx spending a confirmed coin is not a descendant: it keeps its
+        // fee and its feerate index node.
+        for (const auto& mtx : block.m_txs) {
+            for (const auto& vin : mtx.vin) {
+                auto key = std::make_pair(vin.prevout.hash, vin.prevout.index);
+                auto it = m_spent_outputs.find(key);
+                if (it == m_spent_outputs.end()) continue;
+                const uint256 conflict_txid = it->second;
+                if (!m_pool.count(conflict_txid)) continue;
+                LOG_INFO << "[EMB-BTC] Mempool: removing conflict tx "
+                         << conflict_txid.GetHex().substr(0, 16)
+                         << " (spends same input as confirmed tx)";
+                ++conflicts;
+                descendants += remove_with_descendants_locked(conflict_txid) - 1;
+            }
+        }
+
+        if (removed > 0 || conflicts > 0) {
+            LOG_INFO << "[EMB] Mempool: block cleanup removed=" << removed
+                     << " conflicts=" << conflicts
+                     << " descendants=" << descendants
+                     << " remaining=" << m_pool.size();
+        }
+    }
 
     /// Compute fee for a mempool entry using UTXO + parent mempool lookups.
     /// Includes MoneyRange overflow checks and coinbase/pegout maturity.
@@ -726,7 +944,9 @@ private:
         auto it = m_pool.find(txid);
         if (it == m_pool.end()) return;
 
-        m_total_bytes -= it->second.base_size;
+        m_total_bytes -= size_t(it->second.base_size) + it->second.witness_size;
+        m_base_bytes -= it->second.base_size;
+        leave_unpriced_locked(txid);
 
         // Clean up spent outputs index
         for (const auto& vin : it->second.tx.vin) {
@@ -746,21 +966,126 @@ private:
         }
 
         // Remove from feerate index
-        if (it->second.fee_known) {
-            auto fr_range = m_feerate_index.equal_range(it->second.feerate());
-            for (auto fi = fr_range.first; fi != fr_range.second; ++fi) {
-                if (fi->second == txid) {
-                    m_feerate_index.erase(fi);
-                    break;
-                }
-            }
-        }
+        if (it->second.fee_known)
+            erase_feerate_locked(it->second);
 
         m_pool.erase(it);
     }
 
     void evict_one_locked(const uint256& txid) {
         remove_tx_locked(txid);
+    }
+
+    void erase_feerate_locked(const MempoolEntry& e) {
+        auto fr_range = m_feerate_index.equal_range(e.feerate());
+        for (auto fi = fr_range.first; fi != fr_range.second; ++fi) {
+            if (fi->second == e.txid) {
+                m_feerate_index.erase(fi);
+                break;
+            }
+        }
+    }
+
+    // ─── The unpriced set (caller holds mutex) ──────────────────────────
+
+    time_t now_locked() const { return m_now ? m_now() : std::time(nullptr); }
+
+    /// An index in [0, n), n > 0.
+    size_t pick_locked(size_t n) {
+        if (m_pick)
+            return m_pick(n) % n;
+        return std::uniform_int_distribution<size_t>(0, n - 1)(m_rng);
+    }
+
+    void add_unpriced_locked(const uint256& txid, size_t bytes, time_t since) {
+        if (m_unpriced.emplace(txid, Unpriced{since, bytes}).second)
+            m_unpriced_bytes += bytes;
+    }
+
+    void leave_unpriced_locked(const uint256& txid) {
+        auto it = m_unpriced.find(txid);
+        if (it == m_unpriced.end()) return;
+        m_unpriced_bytes -= it->second.bytes;
+        m_unpriced.erase(it);
+    }
+
+    /// Remove `txid` and every in-pool tx that spends its outputs, at any
+    /// depth. Returns how many entries were removed.
+    size_t remove_with_descendants_locked(const uint256& txid) {
+        size_t n = 0;
+        std::vector<uint256> todo{txid};
+        while (!todo.empty()) {
+            const uint256 id = todo.back();
+            todo.pop_back();
+            if (!m_pool.count(id)) {
+                leave_unpriced_locked(id);
+                continue;
+            }
+            for (auto so = m_spent_outputs.lower_bound({id, 0});
+                 so != m_spent_outputs.end() && so->first.first == id; ++so)
+                todo.push_back(so->second);
+            remove_tx_locked(id);
+            ++n;
+        }
+        return n;
+    }
+
+    /// Room for one entry under the caps: a random unpriced entry (with its
+    /// descendants) when there is one, else the oldest entry.
+    void evict_for_room_locked() {
+        if (!m_unpriced.empty()) {
+            auto it = std::next(m_unpriced.begin(), static_cast<std::ptrdiff_t>(pick_locked(m_unpriced.size())));
+            remove_with_descendants_locked(it->first);
+        } else if (!m_time_index.empty()) {
+            evict_one_locked(m_time_index.begin()->second);
+        }
+    }
+
+    /// Drop each unpriced entry UNPRICED_EXPIRY_SECS after it became unpriced.
+    void expire_unpriced_locked(time_t now) {
+        std::vector<uint256> due;
+        for (const auto& [id, u] : m_unpriced)
+            if (u.since + UNPRICED_EXPIRY_SECS <= now)
+                due.push_back(id);
+        for (const auto& id : due)
+            m_unpriced_expired += remove_with_descendants_locked(id);
+    }
+
+    /// Past MAX_UNPRICED_TXS, evict random unpriced entries (DigiByte Core
+    /// LimitOrphans: "Evict a random orphan").
+    void limit_unpriced_locked() {
+        while (m_unpriced.size() > MAX_UNPRICED_TXS) {
+            auto it = std::next(m_unpriced.begin(), static_cast<std::ptrdiff_t>(pick_locked(m_unpriced.size())));
+            m_unpriced_evicted += remove_with_descendants_locked(it->first);
+        }
+    }
+
+    /// The 14-day expiry, by arrival time.
+    void evict_expired_locked(time_t now) {
+        const time_t cutoff = now - m_expiry_sec;
+        while (!m_time_index.empty() && m_time_index.begin()->first < cutoff)
+            evict_one_locked(m_time_index.begin()->second);
+    }
+
+    std::array<size_t, 5> priced_feerate_histogram_locked() const {
+        std::array<size_t, 5> h{};
+        for (const auto& [txid, e] : m_pool) {
+            if (!e.fee_known) continue;
+            const uint64_t vsize = std::max<uint64_t>(1, (uint64_t(e.weight) + 3) / 4);
+            const long double kvb = static_cast<long double>(e.fee) * 1000 / vsize;
+            size_t b = 0;
+            while (b < FEERATE_BUCKET_EDGES.size() && kvb >= FEERATE_BUCKET_EDGES[b])
+                ++b;
+            ++h[b];
+        }
+        return h;
+    }
+
+    uint64_t refused_total_locked() const {
+        uint64_t n = 0;
+        for (const auto& [reason, count] : m_refused)
+            n += count;
+        return n;
     }
 
     // ─── State ───────────────────────────────────────────────────────────
@@ -779,12 +1104,33 @@ private:
     /// Mirrors Litecoin Core's mapNextTx for O(1) double-spend detection.
     std::map<std::pair<uint256, uint32_t>, uint256> m_spent_outputs;
 
-    size_t m_total_bytes{0};    // sum of base_size across all entries
+    /// The unpriced set: each fee_known=false entry, when it became unpriced
+    /// and its serialized bytes.
+    struct Unpriced {
+        time_t since{0};
+        size_t bytes{0};
+    };
+    std::map<uint256, Unpriced> m_unpriced;
+
+    size_t m_total_bytes{0};    // sum of base_size + witness_size across all entries
+    size_t m_base_bytes{0};     // sum of base_size across all entries
+    size_t m_unpriced_bytes{0}; // sum of bytes across m_unpriced
     size_t m_max_bytes;
     time_t m_expiry_sec;
     core::coin::ChainLimits m_limits;   // MoneyRange + maturity constants
     uint32_t m_tip_height{0};           // current chain tip (for maturity checks)
     std::atomic<core::coin::UTXOViewCache*> m_utxo{nullptr};  // for template-time input validation
+
+    /// The entry count cap: the announce quorum's entry bound
+    /// (tx_announce_quorum.hpp), as btc's mempool carries it.
+    size_t m_max_txs{core::coin::TxAnnounceQuorum::Config{}.max_entries};
+    uint64_t m_unpriced_expired{0};
+    uint64_t m_unpriced_evicted{0};
+    uint64_t m_cap_evicted{0};
+    std::map<std::string, uint64_t> m_refused;  // accept_relayed_tx refusals by reason
+    std::function<time_t()> m_now;              // tests: the clock
+    std::function<size_t(size_t)> m_pick;       // tests: the random pick
+    std::mt19937_64 m_rng;
 };
 
 } // namespace coin

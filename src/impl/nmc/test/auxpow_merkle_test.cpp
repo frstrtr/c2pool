@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <map>
 #include <stdexcept>
 #include <vector>
 #include <filesystem>
@@ -627,6 +628,56 @@ TEST(NmcAuxStep4, ParentOwnBitsAreNotTheAuxGate)
     EXPECT_EQ(ap.check_proof(aux, 1, aux_bits), AuxPow::CheckResult::VALID);
 }
 
+// The parent transaction is the parent block's coinbase: its first transaction
+// (namecoin-core auxpow.cpp:60).
+TEST(NmcAuxStep4, TheParentTransactionIsTheFirstOfItsBlock)
+{
+    const uint256 aux = leaf_of(0x01);
+    const uint32_t aux_bits = 0x207fffffu;
+    AuxPow ap = complete_proof(aux, 0x1d00ffffu);
+    ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
+    ASSERT_EQ(ap.check_proof(aux, 1, aux_bits), AuxPow::CheckResult::VALID);
+
+    // The same transaction as the second one of the block.
+    ap.parent_coinbase_index = 1;
+    ap.parent_header.m_merkle_root = combine(ap.parent_coinbase_branch[0], parent_coinbase_txid(ap.parent_coinbase));
+    ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
+    EXPECT_EQ(ap.check_proof(aux, 1, aux_bits), AuxPow::CheckResult::INVALID);
+}
+
+// The parent block is not a block of this chain, and has no AuxPoW of its own
+// (namecoin-core auxpow.cpp:44, validation.cpp:1918).
+TEST(NmcAuxStep4, TheParentBlockIsOfAnotherChain)
+{
+    const uint32_t bits = 0x207fffffu;
+    nmc::coin::BlockHeaderType h{};
+    h.m_version = 0x10101;
+    h.m_bits    = bits;
+    const uint256 aux = nmc::coin::block_hash(h);
+    struct Case { uint32_t parent_version; bool mainnet, testnet; };
+    for (const Case& c : {Case{0x20000000u, true, true}, Case{0x00010001u, false, true}, Case{0x20000100u, false, false}}) {
+        AuxPow ap = complete_proof(aux, 0x1d00ffffu);
+        ap.parent_header.m_version = c.parent_version;
+        ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(bits)));
+        EXPECT_EQ(nmc::coin::HeaderChain(nmc::coin::NMCChainParams::mainnet()).verify_auxpow_header(h, ap) == AuxPow::CheckResult::VALID, c.mainnet)
+            << std::hex << c.parent_version;
+        EXPECT_EQ(nmc::coin::HeaderChain(nmc::coin::NMCChainParams::testnet()).verify_auxpow_header(h, ap) == AuxPow::CheckResult::VALID, c.testnet)
+            << std::hex << c.parent_version;
+    }
+}
+
+TEST(NmcAuxStep4, TheChainMerkleBranchHasAtMost30Levels)
+{
+    AuxPow ap = complete_proof(leaf_of(0x01), 0x1d00ffffu);
+    ap.parent_coinbase.vin.clear();   // no commitment to compare: the length alone decides
+    ap.parent_header.m_merkle_root = combine(parent_coinbase_txid(ap.parent_coinbase), ap.parent_coinbase_branch[0]);
+    for (const size_t levels : {30u, 31u, 40u}) {
+        ap.chain_merkle_branch.assign(levels, leaf_of(0x55));
+        EXPECT_EQ(ap.check_proof(leaf_of(0x01), 1),
+                  levels <= 30 ? AuxPow::CheckResult::INCOMPLETE : AuxPow::CheckResult::INVALID) << levels;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // P1d - HeaderChain::add_auxpow_header / verify_auxpow_header consensus GATE.
 //
@@ -741,6 +792,12 @@ static NMCChainParams params_activation(int32_t act_height)
     NMCChainParams p = NMCChainParams::mainnet();
     p.aux_chain_id = 1;
     p.auxpow_activation_height = act_height;   // TEST-only override of the pinned production height
+    // Chains the tests can mine: an easy pow limit, the minimum-difficulty
+    // rule from any time (two difficulties, see plain_header), no retarget.
+    p.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
+    p.allow_min_difficulty = true;
+    p.min_difficulty_since = 0;
+    p.no_retargeting = true;
     return p;
 }
 
@@ -833,13 +890,61 @@ TEST(NmcPFActivationPin, TestnetActivatesFromGenesis)
 // gate enforced from the connected height, and tip advance. Cumulative-work
 // summation + work-based reorg stay a later sub-leg.
 // ---------------------------------------------------------------------------
-static BlockHeaderType plain_header(const uint256& prev, uint32_t bits, uint32_t nonce)
+// The two difficulties these chains use, both under the easy pow limit of
+// params_activation(): kEasyBits IS the pow limit (a minimum-difficulty
+// block), kHardBits is 128x the work. Under the minimum-difficulty rule a
+// block may take kEasyBits when it comes more than 2x the target spacing
+// after its parent, and otherwise takes the bits of the last block not at
+// the minimum (the chain roots here are kHardBits).
+constexpr uint32_t kEasyBits = 0x207fffffu;
+constexpr uint32_t kHardBits = 0x2000ffffu;
+constexpr uint32_t kRootTime = 1600000000u;
+
+// Each header's time, by hash, so a child can be timed after its parent.
+static std::map<uint256, uint32_t>& header_times()
+{
+    static std::map<uint256, uint32_t> m;
+    return m;
+}
+
+// A plain header on `prev` with `bits`: timed as the rule wants (a
+// kEasyBits block 1201 s after its parent, any other at its parent's time),
+// `salt` keeping siblings apart, and its nonce searched until its own proof
+// of work meets `bits`.
+static BlockHeaderType plain_header(const uint256& prev, uint32_t bits, uint32_t salt)
 {
     BlockHeaderType h{};
     h.m_version        = 1;
     h.m_previous_block = prev;
     h.m_bits           = bits;
-    h.m_nonce          = nonce;
+    h.m_merkle_root    = leaf_of(static_cast<unsigned char>(salt & 0xff));
+    *(h.m_merkle_root.begin() + 1) = static_cast<unsigned char>((salt >> 8) & 0xff);
+    auto it = header_times().find(prev);
+    const uint32_t parent_time = it == header_times().end() ? kRootTime : it->second;
+    h.m_timestamp = bits == kEasyBits ? parent_time + 1201 : parent_time;
+    const uint256 target = chain::bits_to_target(bits);
+    for (uint32_t n = 0; n < 10000000u; ++n) {
+        h.m_nonce = n;
+        if (!(pow_hash(h) > target)) break;
+    }
+    header_times()[block_hash(h)] = h.m_timestamp;
+    return h;
+}
+
+// A header that carries an AuxPoW: plain_header's timing, the version with
+// the AuxPoW flag and chain id 1 (its proof of work is its parent's, checked
+// by check_proof, so no nonce is searched).
+static BlockHeaderType aux_header(const uint256& prev, uint32_t bits, uint32_t salt)
+{
+    BlockHeaderType h{};
+    h.m_version        = 0x00010101;   // chain id 1 << 16 | VERSION_AUXPOW | 1
+    h.m_previous_block = prev;
+    h.m_bits           = bits;
+    h.m_merkle_root    = leaf_of(static_cast<unsigned char>(salt & 0xff));
+    auto it = header_times().find(prev);
+    const uint32_t parent_time = it == header_times().end() ? kRootTime : it->second;
+    h.m_timestamp = bits == kEasyBits ? parent_time + 1201 : parent_time;
+    header_times()[block_hash(h)] = h.m_timestamp;
     return h;
 }
 
@@ -847,7 +952,7 @@ TEST(NmcP1eStore, EmptyChainSeedsRootAtHeightZero)
 {
     HeaderChain chain_(params_activation(19200));   // pinned so plain<activation ADMITs
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, 0x1d00ffffu, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     EXPECT_TRUE(chain_.add_header(g));
     EXPECT_TRUE(chain_.has_header(block_hash(g)));
     EXPECT_EQ(chain_.size(), 1u);
@@ -858,9 +963,9 @@ TEST(NmcP1eStore, ConnectsChildByPrevHashAndAdvancesTip)
 {
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, 0x1d00ffffu, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
-    BlockHeaderType c = plain_header(block_hash(g), 0x1d00ffffu, 2);
+    BlockHeaderType c = plain_header(block_hash(g), kHardBits, 2);
     EXPECT_TRUE(chain_.add_header(c));
     EXPECT_EQ(chain_.size(), 2u);
     EXPECT_EQ(chain_.height(), 1u);
@@ -872,10 +977,10 @@ TEST(NmcP1eStore, OrphanWithUnknownParentIsRejected)
 {
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, 0x1d00ffffu, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
     uint256 bogus = leaf_of(0xAB);                  // not g's hash
-    BlockHeaderType o = plain_header(bogus, 0x1d00ffffu, 3);
+    BlockHeaderType o = plain_header(bogus, kHardBits, 3);
     EXPECT_FALSE(chain_.add_header(o));
     EXPECT_FALSE(chain_.has_header(block_hash(o)));
     EXPECT_EQ(chain_.size(), 1u);
@@ -885,7 +990,7 @@ TEST(NmcP1eStore, UnpinnedActivationRefusesToConnect)
 {
     HeaderChain chain_(params_chain_id_1());        // activation height == -1
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, 0x1d00ffffu, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     EXPECT_FALSE(chain_.add_header(g));             // REJECT_UNPINNED: build nothing
     EXPECT_EQ(chain_.size(), 0u);
 }
@@ -894,11 +999,11 @@ TEST(NmcP1eStore, VerifiedAuxPowConnectsAtActivationHeight)
 {
     HeaderChain chain_(params_activation(1));       // activation at height 1
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, 0x1d00ffffu, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));              // genesis (height 0, plain)
 
     uint32_t aux_bits = 0x207fffffu;                // easy aux target
-    BlockHeaderType h1 = plain_header(block_hash(g), aux_bits, 7);
+    BlockHeaderType h1 = aux_header(block_hash(g), aux_bits, 7);
     uint256 aux = block_hash(h1);                   // production seam: aux == header hash
     AuxPow ap = complete_proof(aux, /*parent_own_bits=*/0x1d00ffffu);
     ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
@@ -926,11 +1031,11 @@ TEST(NmcP1eStore, AdmittedAuxPowIsDroppedFromResidentIndex)
 {
     HeaderChain chain_(params_activation(1));       // activation at height 1
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, 0x1d00ffffu, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));              // genesis (height 0, plain)
 
     uint32_t aux_bits = 0x207fffffu;
-    BlockHeaderType h1 = plain_header(block_hash(g), aux_bits, 7);
+    BlockHeaderType h1 = aux_header(block_hash(g), aux_bits, 7);
     uint256 aux = block_hash(h1);
     AuxPow ap = complete_proof(aux, /*parent_own_bits=*/0x1d00ffffu);
     ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
@@ -953,11 +1058,11 @@ TEST(NmcP1eStore, PrematureAuxPowIsRejectedByStoreEvenWhenProofValid)
 {
     HeaderChain chain_(params_activation(19200));   // activation far above height 1
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, 0x1d00ffffu, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
 
     uint32_t aux_bits = 0x207fffffu;
-    BlockHeaderType h1 = plain_header(block_hash(g), aux_bits, 9);
+    BlockHeaderType h1 = aux_header(block_hash(g), aux_bits, 9);
     uint256 aux = block_hash(h1);
     AuxPow ap = complete_proof(aux, 0x1d00ffffu);
     ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
@@ -996,11 +1101,11 @@ TEST(NmcP1eWork, GenesisChainWorkIsItsOwnBlockProof)
     using nmc::coin::get_block_proof;
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, 0x1d00ffffu, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
-    EXPECT_EQ(chain_.cumulative_work(), get_block_proof(0x1d00ffffu));
+    EXPECT_EQ(chain_.cumulative_work(), get_block_proof(kHardBits));
     ASSERT_TRUE(chain_.tip().has_value());
-    EXPECT_EQ(chain_.tip()->chain_work, get_block_proof(0x1d00ffffu));
+    EXPECT_EQ(chain_.tip()->chain_work, get_block_proof(kHardBits));
 }
 
 TEST(NmcP1eWork, ChildChainWorkIsParentPlusOwnProof)
@@ -1008,11 +1113,11 @@ TEST(NmcP1eWork, ChildChainWorkIsParentPlusOwnProof)
     using nmc::coin::get_block_proof;
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, 0x1d00ffffu, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
-    BlockHeaderType c = plain_header(block_hash(g), 0x1d00ffffu, 2);
+    BlockHeaderType c = plain_header(block_hash(g), kHardBits, 2);
     ASSERT_TRUE(chain_.add_header(c));
-    uint256 want = get_block_proof(0x1d00ffffu) + get_block_proof(0x1d00ffffu);
+    uint256 want = get_block_proof(kHardBits) + get_block_proof(kHardBits);
     EXPECT_EQ(chain_.cumulative_work(), want);
     ASSERT_TRUE(chain_.tip().has_value());
     EXPECT_EQ(chain_.tip()->chain_work, want);
@@ -1022,11 +1127,11 @@ TEST(NmcP1eWork, CumulativeWorkAccumulatesMonotonicallyAcrossAChain)
 {
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType prev = plain_header(z, 0x1d00ffffu, 1);
+    BlockHeaderType prev = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(prev));
     uint256 last = chain_.cumulative_work();
     for (uint32_t i = 2; i <= 6; ++i) {
-        BlockHeaderType c = plain_header(block_hash(prev), 0x1d00ffffu, i);
+        BlockHeaderType c = plain_header(block_hash(prev), kHardBits, i);
         ASSERT_TRUE(chain_.add_header(c));
         uint256 now = chain_.cumulative_work();
         EXPECT_TRUE(now > last);                    // strictly increasing per block
@@ -1040,10 +1145,10 @@ TEST(NmcP1eWork, RejectedHeaderDoesNotAdvanceCumulativeWork)
 {
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, 0x1d00ffffu, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
     uint256 before = chain_.cumulative_work();
-    BlockHeaderType orphan = plain_header(leaf_of(0xAB), 0x1d00ffffu, 99);
+    BlockHeaderType orphan = plain_header(leaf_of(0xAB), kHardBits, 99);
     EXPECT_FALSE(chain_.add_header(orphan));         // unknown parent
     EXPECT_EQ(chain_.cumulative_work(), before);     // work unchanged on reject
 }
@@ -1056,8 +1161,8 @@ TEST(NmcP1eWork, RejectedHeaderDoesNotAdvanceCumulativeWork)
 // tie-break). Mirrors btc::coin::HeaderChain fork choice.
 // ---------------------------------------------------------------------------
 namespace {
-constexpr uint32_t kEasyBits = 0x1d00ffffu;   // BTC genesis-era target
-constexpr uint32_t kHardBits = 0x1c0fffffu;   // ~16x more work per block
+// (kEasyBits / kHardBits: defined with plain_header above.)
+
 }
 
 TEST(NmcP1eForkChoice, HeavierSingleBlockReorgsOverLongerLighterChain)
@@ -1066,7 +1171,7 @@ TEST(NmcP1eForkChoice, HeavierSingleBlockReorgsOverLongerLighterChain)
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
     // Long, light chain: g <- a1 <- a2 <- a3  (height 3).
-    BlockHeaderType g  = plain_header(z, kEasyBits, 1);
+    BlockHeaderType g  = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
     BlockHeaderType a1 = plain_header(block_hash(g),  kEasyBits, 2);
     ASSERT_TRUE(chain_.add_header(a1));
@@ -1086,14 +1191,14 @@ TEST(NmcP1eForkChoice, HeavierSingleBlockReorgsOverLongerLighterChain)
     EXPECT_EQ(chain_.height(), 1u);                      // reorg shortened the tip
     EXPECT_EQ(chain_.tip()->block_hash, block_hash(b1));
     EXPECT_EQ(chain_.cumulative_work(),
-              get_block_proof(kEasyBits) + get_block_proof(kHardBits));
+              get_block_proof(kHardBits) + get_block_proof(kHardBits));
 }
 
 TEST(NmcP1eForkChoice, LighterSiblingIsStoredButDoesNotReorg)
 {
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType g  = plain_header(z, kEasyBits, 1);
+    BlockHeaderType g  = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
     BlockHeaderType a1 = plain_header(block_hash(g), kHardBits, 2);   // heavy tip
     ASSERT_TRUE(chain_.add_header(a1));
@@ -1111,7 +1216,7 @@ TEST(NmcP1eForkChoice, EqualWorkSiblingAtTipHeightSwitchesTip)
 {
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType g  = plain_header(z, kEasyBits, 1);
+    BlockHeaderType g  = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
     BlockHeaderType a1 = plain_header(block_hash(g), kEasyBits, 2);
     ASSERT_TRUE(chain_.add_header(a1));
@@ -1130,7 +1235,7 @@ TEST(NmcP1eForkChoice, ReReceivingHeadersDoesNotFlipFlopTheTip)
 {
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType g  = plain_header(z, kEasyBits, 1);
+    BlockHeaderType g  = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
     BlockHeaderType a1 = plain_header(block_hash(g), kEasyBits, 2);
     ASSERT_TRUE(chain_.add_header(a1));
@@ -1151,7 +1256,7 @@ TEST(NmcP1eForkChoice, TipExtendsAfterAWorkReorg)
     using nmc::coin::get_block_proof;
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType g  = plain_header(z, kEasyBits, 1);
+    BlockHeaderType g  = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
     BlockHeaderType a1 = plain_header(block_hash(g), kEasyBits, 2);
     ASSERT_TRUE(chain_.add_header(a1));
@@ -1164,7 +1269,7 @@ TEST(NmcP1eForkChoice, TipExtendsAfterAWorkReorg)
     EXPECT_EQ(chain_.height(), 2u);
     EXPECT_EQ(chain_.tip()->block_hash, block_hash(b2));
     EXPECT_EQ(chain_.cumulative_work(),
-              get_block_proof(kEasyBits) + get_block_proof(kHardBits)
+              get_block_proof(kHardBits) + get_block_proof(kHardBits)
               + get_block_proof(kEasyBits));
 }
 
@@ -1173,11 +1278,11 @@ TEST(NmcP1eForkChoice, FirstHeaderBecomesTipRegardlessOfPriorState)
     HeaderChain chain_(params_activation(19200));
     EXPECT_FALSE(chain_.tip().has_value());
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, kEasyBits, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
     ASSERT_TRUE(chain_.tip().has_value());
     EXPECT_EQ(chain_.tip()->block_hash, block_hash(g));
-    EXPECT_EQ(chain_.cumulative_work(), nmc::coin::get_block_proof(kEasyBits));
+    EXPECT_EQ(chain_.cumulative_work(), nmc::coin::get_block_proof(kHardBits));
 }
 
 // ── P1f: HeaderChain::get_locator — BIP31 block locator over tip ancestry ──
@@ -1192,7 +1297,7 @@ TEST(NmcP1fLocator, SingleHeaderLocatorIsJustTheTip)
 {
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, kEasyBits, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
     auto loc = chain_.get_locator();
     ASSERT_EQ(loc.size(), 1u);
@@ -1203,7 +1308,7 @@ TEST(NmcP1fLocator, ShortChainLocatorIsDenseTipToRoot)
 {
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType g  = plain_header(z, kEasyBits, 1);
+    BlockHeaderType g  = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
     BlockHeaderType a1 = plain_header(block_hash(g),  kEasyBits, 2);
     ASSERT_TRUE(chain_.add_header(a1));
@@ -1220,7 +1325,7 @@ TEST(NmcP1fLocator, LongChainFrontIsContiguousAndAnchoredAtRoot)
 {
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, kEasyBits, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
     std::vector<uint256> hashes{block_hash(g)};
     uint256 prev = block_hash(g);
@@ -1244,7 +1349,7 @@ TEST(NmcP1fLocator, BackoffStrideDoublesPastTheDenseHead)
 {
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, kEasyBits, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
     uint256 prev = block_hash(g);
     for (uint32_t i = 1; i <= 30; ++i) {
@@ -1264,7 +1369,7 @@ TEST(NmcP1fLocator, LocatorFollowsTheTipAfterAWorkReorg)
 {
     HeaderChain chain_(params_activation(19200));
     uint256 z; z.SetNull();
-    BlockHeaderType g  = plain_header(z, kEasyBits, 1);
+    BlockHeaderType g  = plain_header(z, kHardBits, 1);
     ASSERT_TRUE(chain_.add_header(g));
     // Light branch a1<-a2 builds the initial tip.
     BlockHeaderType a1 = plain_header(block_hash(g),  kEasyBits, 2);
@@ -1406,7 +1511,7 @@ TEST(NmcP1fPersist, SingleHeaderSurvivesReopen)
 {
     const std::string dir = fresh_db_dir("nmc_p1f_single");
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, kEasyBits, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     {
         HeaderChain a(params_activation(19200), dir);
         ASSERT_TRUE(a.init());
@@ -1428,7 +1533,7 @@ TEST(NmcP1fPersist, MultiHeaderChainRestoresTipHeightAndWork)
 {
     const std::string dir = fresh_db_dir("nmc_p1f_multi");
     uint256 z; z.SetNull();
-    BlockHeaderType g  = plain_header(z, kEasyBits, 1);
+    BlockHeaderType g  = plain_header(z, kHardBits, 1);
     BlockHeaderType c1 = plain_header(block_hash(g),  kEasyBits, 2);
     BlockHeaderType c2 = plain_header(block_hash(c1), kEasyBits, 3);
     uint256 want_work;
@@ -1460,7 +1565,7 @@ TEST(NmcP1fPersist, MultiHeaderChainRestoresTipHeightAndWork)
 TEST(NmcP1fPersist, InMemoryModeWithoutDbPathPersistsNothing)
 {
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, kEasyBits, 1);
+    BlockHeaderType g = plain_header(z, kHardBits, 1);
     {
         HeaderChain mem(params_activation(19200), "");   // no db_path -> pure in-memory
         ASSERT_TRUE(mem.init());
@@ -1486,9 +1591,9 @@ TEST(NmcP1fAcceptPersist, ValidatedAuxPowHeaderSurvivesReopenViaAcceptPath)
 {
     const std::string dir = fresh_db_dir("nmc_p1f_auxpow_accept");
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, kEasyBits, 1);           // genesis, height 0
+    BlockHeaderType g = plain_header(z, kHardBits, 1);           // genesis, height 0
     uint32_t aux_bits = 0x207fffffu;                            // easy aux target
-    BlockHeaderType h1 = plain_header(block_hash(g), aux_bits, 7);
+    BlockHeaderType h1 = aux_header(block_hash(g), aux_bits, 7);
     uint256 aux = block_hash(h1);                               // production seam
     AuxPow ap = complete_proof(aux, /*parent_own_bits=*/0x1d00ffffu);
     ASSERT_TRUE(mine_parent(ap, chain::bits_to_target(aux_bits)));
@@ -1527,7 +1632,7 @@ TEST(NmcP1fAcceptPersist, InvalidProofAuxPowLeavesNothingOnDiskAfterReopen)
     BlockHeaderType g = plain_header(z, kEasyBits, 1);
     // height-1 header carrying an UNMINED parent: aux target == 1, so the parent
     // PoW cannot clear it => check_proof INVALID => never connected, never written.
-    BlockHeaderType h1 = plain_header(block_hash(g), /*aux_bits=*/0x03000001u, 7);
+    BlockHeaderType h1 = aux_header(block_hash(g), /*aux_bits=*/0x03000001u, 7);
     uint256 aux = block_hash(h1);
     AuxPow ap = complete_proof(aux, 0x1d00ffffu);
     ASSERT_TRUE(pow_hash(ap.parent_header) > chain::bits_to_target(h1.m_bits));

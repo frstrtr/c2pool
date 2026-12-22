@@ -12,46 +12,125 @@
 
 #include "block.hpp"
 #include "transaction.hpp"
+#include "sigops.hpp"
+#include "check_transaction.hpp"
 
 #include <core/uint256.hpp>
 #include <core/pack.hpp>
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/coin/utxo_view_cache.hpp>
+#include <core/coin/tx_announce_quorum.hpp>
+#include <core/coin/tx_finality.hpp>
+#include <core/coin/package_limits.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <random>
 #include <set>
+#include <string>
 #include <vector>
 #include <ctime>
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <string>
 
 namespace btc {
 namespace coin {
 
 // ─── MempoolEntry ────────────────────────────────────────────────────────────
 
+/// Core policy/policy.h DEFAULT_BYTES_PER_SIGOP: a tx's size for the package
+/// limits and its feerate is GetVirtualTransactionSize(weight, sigop cost,
+/// 20) = ceil(max(weight, sigop cost x 20) / 4).
+inline constexpr int64_t kBytesPerSigop = 20;
+
 struct MempoolEntry {
     MutableTransaction tx;
     uint256  txid;
+    uint256  wtxid;             // the stored copy's (relay eligibility is keyed on it)
     uint32_t base_size{0};      // legacy serialized bytes (no witness)
     uint32_t witness_size{0};   // extra bytes for witness data
     uint32_t weight{0};         // base_size*4 + witness_size  (BIP 141)
     uint64_t fee{0};            // satoshi (computed from UTXO when available)
     bool     fee_known{false};  // true when fee was computed from UTXO lookups
     time_t   time_added{0};
+    time_t   unpriced_since{0};  // when it joined the unpriced set; 0: not in it
+    // Its sigop cost (Core GetTransactionSigOpCost); sigops_known false: a
+    // prevout resolved in neither the pool nor the UTXO view, so this is its
+    // legacy cost only, a lower bound (Mempool::price_sigops_locked).
+    int64_t  sigop_cost{0};
+    bool     sigops_known{false};
+    // Its in-pool package, itself included (Core CTxMemPoolEntry): the
+    // ancestors and descendants in the pool, counted and in sigop-adjusted
+    // vbytes. Kept exact on every add, removal and re-pricing: admission
+    // reads them (core/coin/package_limits.hpp Package) for the packages it
+    // would otherwise walk, and replace-by-fee will read them for Core's
+    // eviction count (rule 5).
+    uint32_t ancestor_count{1};
+    uint64_t ancestor_vsize{0};
+    uint32_t descendant_count{1};
+    uint64_t descendant_vsize{0};
+
+    /// Core's sigop-adjusted virtual size (CTxMemPoolEntry::GetTxSize): what
+    /// the package limits count and the selection's feerate divides by. The
+    /// block's budget stays its weight.
+    uint32_t vsize() const {
+        const int64_t adjusted = std::max<int64_t>(weight, sigop_cost * kBytesPerSigop);
+        return static_cast<uint32_t>((adjusted + 3) / 4);
+    }
 
     double feerate() const {
-        uint32_t vsize = (weight + 3) / 4;  // ceil(weight/4)
-        return (fee_known && vsize > 0) ? static_cast<double>(fee) / vsize : 0.0;
+        const uint32_t v = vsize();
+        return (fee_known && v > 0) ? static_cast<double>(fee) / v : 0.0;
     }
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+/// Bitcoin Core policy/policy.h: a mempool tx's in-pool package limits, the tx
+/// itself included (core/coin/package_limits.hpp CORE_LIMITS; sizes are the
+/// pool's vsizes, here sigop-adjusted). They also bound the template
+/// selection's fixed-point passes (get_sorted_txs_with_fees) by the chain
+/// depth.
+inline constexpr const core::coin::package_limits::Limits& kPackageLimits =
+    core::coin::package_limits::CORE_LIMITS;
+inline constexpr uint32_t kMaxAncestorCount   = static_cast<uint32_t>(kPackageLimits.ancestor_count);
+inline constexpr uint64_t kMaxAncestorVsize   = kPackageLimits.ancestor_vsize;
+inline constexpr uint32_t kMaxDescendantCount = static_cast<uint32_t>(kPackageLimits.descendant_count);
+inline constexpr uint64_t kMaxDescendantVsize = kPackageLimits.descendant_vsize;
+/// Core's CPFP carve-out (policy.h EXTRA_DESCENDANT_TX_SIZE_LIMIT): a tx of at
+/// most this many vbytes with exactly one in-pool ancestor may take that
+/// ancestor one descendant (and this many vbytes) past the limits.
+inline constexpr uint64_t kExtraDescendantTxVsize = kPackageLimits.carve_out_vsize;
+
+/// Core's standard size (policy.h MAX_STANDARD_TX_WEIGHT): a relayed tx of
+/// more weight is refused (tx-size). Only add_tx reads it; a block's txs never
+/// pass through add_tx.
+inline constexpr uint32_t kMaxStandardTxWeight = 400'000;
+/// Unpriced entries (an input in neither the UTXO view nor the pool, so no
+/// fee) are bounded as Core v28 bounds its orphans: at most kMaxUnpricedTxs
+/// (net_processing.h DEFAULT_MAX_ORPHAN_TRANSACTIONS), a random one evicted
+/// past it (txorphanage.cpp LimitOrphans), and each dropped
+/// kUnpricedExpirySecs after it became unpriced (txorphanage.h
+/// ORPHAN_TX_EXPIRE_TIME), with its in-pool descendants. A template never
+/// selects one: get_sorted_txs_with_fees walks the feerate index, which holds
+/// priced entries only, and leaves out a child whose parent it left out.
+inline constexpr size_t kMaxUnpricedTxs     = 100;
+inline constexpr time_t kUnpricedExpirySecs = 20 * 60;
+
+/// The wtxid of a copy: SHA256d of its serialization with witness (BIP 141).
+inline uint256 relay_wtxid_of(const MutableTransaction& tx) {
+    auto packed = pack(TX_WITH_WITNESS(tx));
+    return Hash(packed.get_span());
+}
 
 /// Compute txid = SHA256d of legacy (non-witness) serialization.
 inline uint256 compute_txid(const MutableTransaction& tx) {
@@ -76,7 +155,11 @@ inline void compute_tx_weight(const MutableTransaction& tx,
 
 // ─── Mempool ─────────────────────────────────────────────────────────────────
 
+struct MempoolTestAccess;   // tests: state admission never produces
+
 class Mempool {
+    friend struct MempoolTestAccess;
+
 public:
     /// Maximum total bytes (legacy serialized) in the pool.
     static constexpr size_t DEFAULT_MAX_BYTES = 300ULL * 1024 * 1024;  // 300 MB
@@ -84,7 +167,7 @@ public:
     /// Transaction expiry window.
     static constexpr time_t DEFAULT_EXPIRY_SECS = 14 * 24 * 3600;  // 14 days
 
-    explicit Mempool(core::coin::ChainLimits limits = core::coin::LTC_LIMITS,
+    explicit Mempool(core::coin::ChainLimits limits = BTC_LIMITS,
                      size_t max_bytes  = DEFAULT_MAX_BYTES,
                      time_t expiry_sec = DEFAULT_EXPIRY_SECS)
         : m_limits(limits)
@@ -96,6 +179,27 @@ public:
     /// Call after each block connection.
     void set_tip_height(uint32_t h) { m_tip_height = h; }
     void set_utxo(core::coin::UTXOViewCache* u) { m_utxo.store(u); }
+    /// The node sets a UTXO view (main_btc, before the work source is built)
+    /// and requires it: a selection that finds none serves a coinbase-only
+    /// template (logged once) rather than txs whose inputs and P2SH / witness
+    /// sigops it cannot check. Not required (tests): no view selects as the
+    /// legacy path does.
+    void set_require_utxo(bool r) { m_require_utxo.store(r); }
+    /// The clock add_tx and the expiries read (tests set one; default the
+    /// wall clock).
+    void set_clock(std::function<time_t()> clock) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_clock = std::move(clock);
+    }
+    /// Which unpriced entry goes past kMaxUnpricedTxs: an index below the
+    /// argument into the unpriced set, oldest first (tests set one; default
+    /// uniform random, as Core).
+    void set_unpriced_pick(std::function<size_t(size_t)> pick) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_unpriced_pick = std::move(pick);
+    }
+    /// Selections refused for want of a required UTXO view.
+    uint64_t selections_without_view() const { return m_selections_without_view.load(); }
 
     /// Monotonic mutation counter, bumped on every add/remove/clear that
     /// could change the selected tx set. Readers (e.g. the stratum work
@@ -122,48 +226,175 @@ public:
     bool add_tx(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo) {
         uint256 txid = compute_txid(tx);
 
+        // Structural validity first (Core CheckTransaction + the mempool
+        // coinbase rejection; check_transaction.hpp): reads only the tx, so it
+        // runs before the mutex. A tx that fails is never priced or stored.
+        // It stays ahead of every other admission rule (a conflict or package
+        // check reads only structurally valid txs).
+        {
+            std::string reason;
+            if (!check_transaction(tx, m_limits, reason)) {
+                // Counted; logged at debug (peers relay such txs).
+                m_refused_structural.fetch_add(1, std::memory_order_relaxed);
+                LOG_DEBUG_OTHER << "[EMB-BTC] Mempool REJECT structural " << reason
+                                << " txid=" << txid.GetHex().substr(0, 16);
+                return false;
+            }
+        }
+
+        // Core's standard size (tx-size), before it is priced or stored.
+        uint32_t base_size = 0, witness_size = 0, weight = 0;
+        compute_tx_weight(tx, base_size, witness_size, weight);
+        if (weight > kMaxStandardTxWeight) {
+            m_refused_tx_size.fetch_add(1, std::memory_order_relaxed);
+            LOG_DEBUG_OTHER << "[EMB-BTC] Mempool REJECT tx-size weight=" << weight
+                            << " txid=" << txid.GetHex().substr(0, 16);
+            return false;
+        }
+
         std::lock_guard<std::mutex> lock(m_mutex);
+        const time_t now = now_locked();
+        expire_unpriced_locked(now);
 
         // Reject duplicates
         if (m_pool.count(txid))
             return false;
 
+        // First seen wins: a tx spending an outpoint a pool tx already claims
+        // is refused, before anything else is judged. Each claimed outpoint
+        // keeps one spender in m_spent_outputs, which every descendant walk
+        // reads (the package limits, the counters, the removals). Full
+        // replace-by-fee replaces this rule later.
+        for (const auto& vin : tx.vin) {
+            auto so = m_spent_outputs.find(std::make_pair(vin.prevout.hash, vin.prevout.index));
+            if (so != m_spent_outputs.end() && m_pool.count(so->second)) {
+                m_refused_conflict.fetch_add(1, std::memory_order_relaxed);
+                LOG_DEBUG_OTHER << "[EMB-BTC] Mempool REJECT txn-mempool-conflict txid="
+                                << txid.GetHex().substr(0, 16) << " spends "
+                                << vin.prevout.hash.GetHex().substr(0, 16) << ":" << vin.prevout.index
+                                << " claimed by " << so->second.GetHex().substr(0, 16);
+                return false;
+            }
+        }
+
         MempoolEntry entry;
         entry.tx    = tx;
         entry.txid  = txid;
-        compute_tx_weight(tx, entry.base_size, entry.witness_size, entry.weight);
-        entry.time_added  = std::time(nullptr);
+        entry.wtxid = relay_wtxid_of(tx);
+        entry.base_size    = base_size;
+        entry.witness_size = witness_size;
+        entry.weight       = weight;
+        entry.time_added   = now;
+        price_sigops_locked(entry, utxo ? utxo : m_utxo.load());
+
+        // Core's package limits (policy.h), exact in any arrival order
+        // (core/coin/package_limits.hpp: X's own ancestry and descendants, every
+        // ancestor's descendants and every descendant's ancestry with X, the
+        // CPFP carve-out). A tx can arrive after its children, whose parents
+        // were missing then: they are its in-pool descendants. The entries'
+        // package counters are exact here, so an ancestor's (or descendant's)
+        // package is read rather than walked when X has no in-pool
+        // descendants (or ancestors).
+        namespace pl = core::coin::package_limits;
+        pl::Walk<uint256> ancestors, descendants;
+        ancestors.over = !collect_ancestors_locked(tx, ancestors.keys, pl::ancestor_walk_limit(kPackageLimits));
+        collect_descendants_locked(txid, descendants.keys, pl::descendant_walk_limit(kPackageLimits));
+        descendants.over = descendants.keys.size() > pl::descendant_walk_limit(kPackageLimits);
+        const auto verdict = pl::check(
+            txid, entry.vsize(), ancestors, descendants,
+            [&](const uint256& a, size_t limit) {
+                pl::Walk<uint256> w;
+                collect_descendants_locked(a, w.keys, limit);
+                w.over = w.keys.size() > limit;
+                return w;
+            },
+            [&](const uint256& d, size_t limit) {
+                pl::Walk<uint256> w;
+                w.over = !collect_ancestors_locked(m_pool.at(d).tx, w.keys, limit);
+                return w;
+            },
+            [&](const uint256& k) { return m_pool.at(k).vsize(); },
+            [&](const uint256& k) -> std::optional<pl::Package> {
+                const auto& e = m_pool.at(k);
+                return pl::Package{e.ancestor_count, e.ancestor_vsize, e.descendant_count, e.descendant_vsize};
+            },
+            kPackageLimits);
+        if (verdict.reject) {
+            (verdict.chain() ? m_refused_too_long_chain : m_refused_too_long_descendants)
+                .fetch_add(1, std::memory_order_relaxed);
+            // Counted apart (an ancestry over the limits, or a descendant
+            // package; Core's reason is too-long-mempool-chain for both);
+            // logged at debug (a relayed chain past the limits refuses many
+            // links, and a walk stopped past the count has no vsize: 0).
+            LOG_DEBUG_OTHER << "[EMB-BTC] Mempool REJECT too-long-mempool-chain ("
+                            << (verdict.chain() ? "ancestry" : "descendants") << ") txid=" << txid.GetHex().substr(0, 16) << " at=" << verdict.at.GetHex().substr(0, 16)
+                            << " count=" << verdict.count << " vsize=" << verdict.vsize;
+            return false;
+        }
 
         // Compute fee from UTXO + mempool parent lookups
         compute_fee_locked(entry, utxo);
 
-        // Enforce size cap: evict oldest entries until we have room
-        int evicted = 0;
-        while (m_total_bytes + entry.base_size > m_max_bytes && !m_time_index.empty()) {
-            auto oldest = m_time_index.begin();
-            evict_one_locked(oldest->second);
-            ++evicted;
+        size_t evicted = 0;
+        // An unpriced tx past kMaxUnpricedTxs: a random unpriced entry goes
+        // (with its in-pool descendants), as Core's LimitOrphans.
+        if (!entry.fee_known) {
+            while (m_unpriced.size() >= kMaxUnpricedTxs)
+                evicted += evict_random_unpriced_locked();
+        }
+        // The size cap counts each tx's whole serialization, witness
+        // included; then the tx-count cap (set_max_txs). Unpriced entries go
+        // first, then the oldest.
+        const size_t entry_bytes = size_t(entry.base_size) + entry.witness_size;
+        while (m_total_bytes + entry_bytes > m_max_bytes && !m_time_index.empty())
+            evicted += evict_for_room_locked();
+        while (m_pool.size() >= m_max_txs && !m_time_index.empty())
+            evicted += evict_for_room_locked();
+        // An eviction took one of its in-pool ancestors: it is refused, as
+        // it would have gone with them (mempool full).
+        if (evicted > 0) {
+            for (const auto& a : ancestors.keys) {
+                if (!m_pool.count(a)) {
+                    LOG_DEBUG_OTHER << "[EMB-BTC] Mempool REJECT mempool-full txid=" << txid.GetHex().substr(0, 16)
+                                    << " (an in-pool ancestor was evicted)";
+                    return false;
+                }
+            }
         }
 
         m_pool[txid] = std::move(entry);
         auto& stored = m_pool[txid];
         m_time_index.emplace(stored.time_added, txid);
-        m_total_bytes += stored.base_size;
+        m_total_bytes += size_t(stored.base_size) + stored.witness_size;
+        m_base_bytes  += stored.base_size;
 
         // Track spent outputs for conflict detection
         for (const auto& vin : stored.tx.vin) {
             m_spent_outputs[std::make_pair(vin.prevout.hash, vin.prevout.index)] = txid;
         }
 
-        // Add to feerate index if fee is known
+        // Its package and every package it joins (after its inputs are in
+        // the spent-output index, through which its ancestors find it).
+        recompute_package_locked(txid);
+        for (const auto& a : ancestors.keys)
+            recompute_package_locked(a);
+        for (const auto& d : descendants.keys)
+            recompute_package_locked(d);
+
+        // Add to feerate index if fee is known; else it is unpriced.
         if (stored.fee_known) {
             m_feerate_index.emplace(stored.feerate(), txid);
+        } else {
+            mark_unpriced_locked(txid, stored, now);
         }
+        m_pool_wtxids.insert(stored.wtxid);
+        m_relay_quorum.set_pooled(stored.wtxid, true);
 
         // Periodic mempool stats (every 100 txs)
         if (m_pool.size() % 100 == 0 || m_pool.size() <= 5) {
             LOG_INFO << "[EMB] Mempool: size=" << m_pool.size()
-                     << " bytes=" << m_total_bytes << "/" << m_max_bytes
+                     << " bytes=" << m_base_bytes << " total=" << m_total_bytes << "/" << m_max_bytes
+                     << " unpriced=" << m_unpriced.size()
                      << " txid=" << txid.GetHex().substr(0, 16)
                      << " w=" << stored.weight
                      << " fee=" << (stored.fee_known ? std::to_string(stored.fee) : "?")
@@ -184,6 +415,7 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_pool.find(txid);
         if (it == m_pool.end()) return;
+        unmark_unpriced_locked(txid, it->second);
         it->second.fee = fee;
         it->second.fee_known = true;
         m_feerate_index.emplace(it->second.feerate(), txid);
@@ -208,6 +440,7 @@ public:
 
         // Phase 2: remove mempool txs that conflict with block txs
         // (spend the same input as a confirmed tx)
+        std::set<uint256> conflict_removed;
         for (const auto& mtx : block.m_txs) {
             for (const auto& vin : mtx.vin) {
                 auto key = std::make_pair(vin.prevout.hash, vin.prevout.index);
@@ -220,38 +453,29 @@ public:
                                  << conflict_txid.GetHex().substr(0, 16)
                                  << " (spends same input as confirmed tx)";
                         ++conflicts;
+                        conflict_removed.insert(conflict_txid);
                     }
                     remove_tx_locked(conflict_txid);
                 }
             }
         }
 
-        // Phase 3: remove orphaned children of conflict-removed txs.
-        // When a mempool tx is removed due to double-spend conflict (Phase 2),
-        // any child mempool tx that spends its outputs becomes orphaned.
-        // Reference: LTC txmempool.cpp removeRecursive()
-        int orphans = 0;
+        // Phase 3: the children of conflict-removed txs (their inputs are
+        // gone) are unpriced: out of the feerate index, never selected, and
+        // dropped with their descendants kUnpricedExpirySecs later unless
+        // re-priced. Only a spender of a tx Phase 2 removed is marked; a tx
+        // spending a confirmed output keeps its fee.
         if (conflicts > 0) {
-            // Collect orphaned children: mempool txs whose inputs reference
-            // a txid that was just removed (no longer in m_pool).
-            std::vector<uint256> orphan_txids;
             for (auto& [txid, entry] : m_pool) {
                 for (const auto& vin : entry.tx.vin) {
-                    // If input references a tx NOT in UTXO and NOT in mempool,
-                    // then this tx is orphaned (parent was conflict-removed).
-                    // Quick check: if prevout.hash was a conflict victim.
-                    if (!m_pool.count(vin.prevout.hash)) {
-                        // Parent not in mempool — check if it was a removed conflict
-                        // by testing if this output is in m_spent_outputs
-                        // (it won't be, since the parent was erased from m_spent_outputs
-                        // during Phase 2). So just check: is the parent hash absent?
-                        // This is conservative — could false-positive for confirmed txs,
-                        // but those are fine (child remains valid, input is in UTXO).
-                        // We only mark as orphan if fee computation would fail.
+                    if (conflict_removed.count(vin.prevout.hash)) {
                         if (entry.fee_known) {
                             // Fee was known → inputs were valid before this block.
-                            // Re-check by attempting fee recompute next cycle.
+                            // Re-check by attempting fee recompute next cycle:
+                            // unpriced until then (out of the feerate index).
+                            erase_feerate_locked(txid, entry);
                             entry.fee_known = false;
+                            mark_unpriced_locked(txid, entry, now_locked());
                         }
                     }
                 }
@@ -265,13 +489,22 @@ public:
         }
     }
 
-    /// Evict entries older than expiry_sec.
-    void evict_expired() {
-        time_t cutoff = std::time(nullptr) - m_expiry_sec;
+    /// Evict entries older than expiry_sec, with their in-pool descendants
+    /// (Core's Expire); the count removed.
+    size_t evict_expired() {
         std::lock_guard<std::mutex> lock(m_mutex);
-        while (!m_time_index.empty() && m_time_index.begin()->first < cutoff) {
-            evict_one_locked(m_time_index.begin()->second);
-        }
+        const time_t cutoff = now_locked() - m_expiry_sec;
+        size_t n = 0;
+        while (!m_time_index.empty() && m_time_index.begin()->first < cutoff)
+            n += remove_with_descendants_locked(m_time_index.begin()->second);
+        return n;
+    }
+
+    /// Drop the unpriced entries kUnpricedExpirySecs old, with their in-pool
+    /// descendants; the count removed. add_tx runs it too.
+    size_t expire_unpriced() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return expire_unpriced_locked(now_locked());
     }
 
     /// Clear the entire mempool.
@@ -282,8 +515,58 @@ public:
         m_feerate_index.clear();
         m_spent_outputs.clear();
         m_total_bytes = 0;
+        m_base_bytes = 0;
+        m_unpriced.clear();
+        m_pool_wtxids.clear();
+        m_relay_quorum.clear();
         m_epoch.fetch_add(1, std::memory_order_relaxed);
     }
+
+    // ─── Relay eligibility ───────────────────────────────────────────────
+    //
+    // With the quorum on, a relayed tx joins a template only once its stored
+    // copy's wtxid is eligible (core::coin::TxAnnounceQuorum): the protected
+    // peer (the configured local daemon) sent it, or peers in at least 2
+    // distinct network groups announced it by wtxid or delivered that copy. A tx not eligible
+    // stays in the pool and out of every template (and its children with it:
+    // a child is selected only after its parents). Off by default.
+
+    void enable_relay_quorum(bool on) { m_relay_quorum_on.store(on, std::memory_order_relaxed); }
+    bool relay_quorum_enabled() const { return m_relay_quorum_on.load(std::memory_order_relaxed); }
+    /// A peer announced the tx `id` by wtxid (BIP 339), or delivered the copy
+    /// whose wtxid it is, on the connection it was asked of. A txid (MSG_TX)
+    /// announcement is never noted. The record is marked pooled when the
+    /// pool holds that copy, and a pooled copy that turns eligible bumps the
+    /// epoch (a cached template is built again).
+    void note_relay(const uint256& id, const std::string& peer_key) {
+        const bool was_eligible = m_relay_quorum.eligible(id);
+        m_relay_quorum.note(id, peer_key);
+        bool pooled = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            pooled = m_pool_wtxids.count(id) > 0;
+        }
+        if (pooled) {
+            m_relay_quorum.set_pooled(id, true);
+            if (!was_eligible && m_relay_quorum.eligible(id))
+                m_epoch.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    /// At most this many txs in the pool (the oldest go first): no more than
+    /// the relay quorum keeps records, so every pooled tx can keep its own.
+    void set_max_txs(size_t n) { m_max_txs = n; }
+    size_t max_txs() const { return m_max_txs; }
+    /// The protected peer's key (the configured local daemon), or nullopt.
+    void set_relay_protected(std::optional<std::string> peer_key) { m_relay_quorum.set_protected(std::move(peer_key)); }
+    /// Whether a pooled tx's copy (its wtxid) may join a template.
+    bool relay_eligible(const uint256& wtxid) const
+    {
+        return !relay_quorum_enabled() || m_relay_quorum.eligible(wtxid);
+    }
+    /// Txs a selection left out as not eligible, summed over selections.
+    uint64_t relay_ineligible_skipped() const { return m_relay_ineligible_skipped.load(std::memory_order_relaxed); }
+    /// The quorum itself (tests, stats).
+    const core::coin::TxAnnounceQuorum& relay_quorum() const { return m_relay_quorum; }
 
     // ─── Queries ─────────────────────────────────────────────────────────
 
@@ -297,10 +580,56 @@ public:
         return m_pool.size();
     }
 
+    /// Transactions refused by check_transaction (structurally invalid).
+    uint64_t refused_structural() const { return m_refused_structural.load(std::memory_order_relaxed); }
+    /// Transactions refused because they spend an outpoint a pool tx claims.
+    uint64_t refused_conflict() const { return m_refused_conflict.load(std::memory_order_relaxed); }
+    /// Transactions refused for Core's package limits (too-long-mempool-chain:
+    /// their ancestry; too-long-mempool-descendants: an ancestor's descendants).
+    uint64_t refused_too_long_chain() const { return m_refused_too_long_chain.load(std::memory_order_relaxed); }
+    uint64_t refused_too_long_descendants() const {
+        return m_refused_too_long_descendants.load(std::memory_order_relaxed);
+    }
+    /// The fixed-point passes the last get_sorted_txs_with_fees made (tests).
+    size_t last_selection_passes() const { return m_last_selection_passes.load(std::memory_order_relaxed); }
+    /// An entry's package counters (tests); nullopt when not in the pool.
+    std::optional<std::array<uint64_t, 4>> package_of(const uint256& txid) const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_pool.find(txid);
+        if (it == m_pool.end())
+            return std::nullopt;
+        const auto& e = it->second;
+        return std::array<uint64_t, 4>{e.ancestor_count, e.ancestor_vsize, e.descendant_count, e.descendant_vsize};
+    }
+
+    /// The base (no-witness) bytes of the pool's txs.
     size_t byte_size() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_base_bytes;
+    }
+    /// What the size cap counts: each tx's whole serialization, witness
+    /// included.
+    size_t total_size() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_total_bytes;
     }
+    size_t max_bytes() const { return m_max_bytes; }
+    /// Unpriced entries now (at most kMaxUnpricedTxs once an unpriced tx is
+    /// admitted).
+    size_t unpriced_count() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_unpriced.size();
+    }
+    /// Nodes in the feerate index: one per priced entry (diagnostics).
+    size_t feerate_index_size() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_feerate_index.size();
+    }
+    /// Relayed txs refused for Core's standard size (tx-size).
+    uint64_t refused_tx_size() const { return m_refused_tx_size.load(std::memory_order_relaxed); }
+    /// Unpriced entries dropped at kUnpricedExpirySecs, and evicted for room.
+    uint64_t unpriced_expired() const { return m_unpriced_expired.load(std::memory_order_relaxed); }
+    uint64_t unpriced_evicted() const { return m_unpriced_evicted.load(std::memory_order_relaxed); }
 
     /// Sum of all known fees across mempool transactions.
     uint64_t total_fees() const {
@@ -320,34 +649,13 @@ public:
         return it->second;
     }
 
-    /// Return up to max_weight BIP141 weight units worth of transactions,
-    /// in FIFO order (oldest first — fair ordering without feerate data).
-    /// Legacy method for backward compatibility.
-    std::vector<MutableTransaction> get_sorted_txs(uint32_t max_weight) const {
-        std::lock_guard<std::mutex> lock(m_mutex);
-
-        std::vector<MutableTransaction> result;
-        uint32_t total_weight = 0;
-
-        // Iterate by arrival time (oldest first)
-        for (auto& [ts, txid] : m_time_index) {
-            auto it = m_pool.find(txid);
-            if (it == m_pool.end()) continue;
-
-            const auto& entry = it->second;
-            if (total_weight + entry.weight > max_weight) continue;
-
-            total_weight += entry.weight;
-            result.push_back(entry.tx);
-        }
-        return result;
-    }
-
     /// Result struct for fee-aware transaction selection.
     struct SelectedTx {
         MutableTransaction tx;
         uint64_t fee{0};
         bool     fee_known{false};
+        uint32_t weight{0};       // BIP141 weight
+        int64_t  sigop_cost{0};   // GetTransactionSigOpCost
     };
 
     /// Return transactions sorted by feerate (highest first), up to max_weight.
@@ -374,8 +682,22 @@ public:
     /// Reward-neutral: total_fees sums only INCLUDED txs' known fees, so
     /// coinbasevalue tracks exactly the txs that ship — excluding an invalid tx
     /// correctly excludes its fee (an invalid tx could never have paid it).
+    ///
+    /// With `final_at` (the block being built: its height, its parent's median
+    /// time past and mtp_at for the heights below) a tx not final in that block
+    /// is left out (Core BlockAssembler::TestPackageTransactions: IsFinalTx at
+    /// the height and the median time past, BIP113), and so is a tx whose BIP68
+    /// relative lock-times that block does not satisfy (ConnectBlock
+    /// SequenceLocks; CSV is active on every BTC network). A coin from the UTXO
+    /// view counts at its height, a parent in this template at the template's
+    /// height; a locking input whose height or time is unknown is not
+    /// satisfied (core/coin/tx_finality.hpp). A child of a tx left out is left
+    /// out with it (its parent is never selected).
     std::pair<std::vector<SelectedTx>, uint64_t>
-    get_sorted_txs_with_fees(uint32_t max_weight) const {
+    get_sorted_txs_with_fees(uint32_t max_weight,
+                             int64_t max_sigop_cost = sigops::BTC_SIGOP_RULES.max_block_cost
+                                                      - sigops::COINBASE_SIGOP_RESERVE,
+                             std::optional<core::coin::LockTimeCutoff> final_at = std::nullopt) const {
         std::lock_guard<std::mutex> lock(m_mutex);
 
         std::vector<SelectedTx> result;
@@ -387,6 +709,91 @@ public:
         std::set<std::pair<uint256, uint32_t>> consumed;
 
         auto* utxo = m_utxo.load();
+        if (!utxo && m_require_utxo.load()) {
+            m_selections_without_view.fetch_add(1);
+            if (!m_logged_no_view.exchange(true))
+                LOG_ERROR << "[BTC-MEMPOOL] no UTXO view on a node that requires one: the block template "
+                             "is coinbase-only until it is set";
+            return {std::move(result), total_fees};
+        }
+        // One UTXO lookup per outpoint per selection: the coin, or nullopt
+        // when it is not in the view (admissible, the sigop count and the
+        // BIP68 coin heights share it).
+        std::map<std::pair<uint256, uint32_t>, std::optional<core::coin::Coin>> utxo_coin_of;
+        auto utxo_coin = [&](const uint256& hash, uint32_t index) -> const std::optional<core::coin::Coin>& {
+            auto [it, inserted] = utxo_coin_of.try_emplace(std::make_pair(hash, index));
+            if (inserted) {
+                core::coin::Coin coin;
+                if (utxo->get_coin(core::coin::Outpoint(hash, index), coin))
+                    it->second = std::move(coin);
+            }
+            return it->second;
+        };
+
+        // The block being built, for IsFinalTx and BIP68: its median times
+        // past looked up once per height in this selection.
+        std::optional<core::coin::LockTimeCutoff> block;
+        std::map<uint32_t, std::optional<int64_t>> mtp_memo;
+        if (final_at && final_at->height != 0) {
+            block = core::coin::LockTimeCutoff{final_at->height, final_at->mtp, {}};
+            if (final_at->mtp_at)
+                block->mtp_at = [&mtp_memo, f = final_at->mtp_at](uint32_t h) -> std::optional<int64_t> {
+                    auto it = mtp_memo.find(h);
+                    if (it == mtp_memo.end())
+                        it = mtp_memo.emplace(h, f(h)).first;
+                    return it->second;
+                };
+        }
+        std::map<uint256, bool> final_of;
+        auto final_here = [&](const MempoolEntry& entry) -> bool {
+            if (!block)
+                return true;
+            auto it = final_of.find(entry.txid);
+            if (it != final_of.end())
+                return it->second;
+            const bool ok = core::coin::final_in_block(entry.tx, [&](size_t i) -> std::optional<uint32_t> {
+                const auto& prevout = entry.tx.vin[i].prevout;
+                if (m_pool.count(prevout.hash))
+                    return block->height;   // a parent in this template
+                if (utxo)
+                    if (const auto& coin = utxo_coin(prevout.hash, prevout.index))
+                        return coin->height;
+                return std::nullopt;
+            }, *block);
+            return final_of.emplace(entry.txid, ok).first->second;
+        };
+
+        // Sigop cost (Core GetTransactionSigOpCost): the selected txs' total
+        // stays within `max_sigop_cost` (the block's MAX_BLOCK_SIGOPS_COST less
+        // what the coinbase needs). A tx whose cost cannot be computed (a
+        // prevout script neither a UTXO coin nor a mempool parent's output) is
+        // left out.
+        int64_t total_sigop_cost = 0;
+        std::map<uint256, std::optional<int64_t>> sigop_cost_of;
+        auto prevout_script = [&](const uint256& hash, uint32_t index)
+            -> std::optional<std::vector<unsigned char>> {
+            auto parent = m_pool.find(hash);
+            if (parent != m_pool.end()) {
+                if (index < parent->second.tx.vout.size())
+                    return parent->second.tx.vout[index].scriptPubKey.m_data;
+                return std::nullopt;
+            }
+            if (utxo) {
+                if (const auto& coin = utxo_coin(hash, index))
+                    return coin->scriptPubKey.m_data;
+                return std::nullopt;
+            }
+            // No UTXO view (the node always sets one; this is the legacy
+            // test path, as `admissible` below): a confirmed coin we cannot
+            // see, its P2SH/witness sigops uncounted.
+            return std::vector<unsigned char>{};
+        };
+        auto sigop_cost = [&](const MempoolEntry& entry) -> std::optional<int64_t> {
+            auto it = sigop_cost_of.find(entry.txid);
+            if (it == sigop_cost_of.end())
+                it = sigop_cost_of.emplace(entry.txid, sigops::tx_sigop_cost(entry.tx, prevout_script)).first;
+            return it->second;
+        };
 
         // Can `entry` join the template given the current selection state?
         //   - refuse if any input outpoint is already consumed (double-spend)
@@ -400,6 +807,17 @@ public:
         //     confirmed coin we cannot see (unchanged legacy behaviour; the fee
         //     was computable, so the input resolved at add time).
         auto admissible = [&](const MempoolEntry& entry) -> bool {
+            // A tx spending one outpoint twice (Core bad-txns-inputs-duplicate,
+            // refused at admission by check_transaction) never joins a
+            // template, however it reached the pool.
+            {
+                std::set<std::pair<uint256, uint32_t>> own;
+                for (const auto& vin : entry.tx.vin)
+                    if (!own.emplace(vin.prevout.hash, vin.prevout.index).second)
+                        return false;
+            }
+            if (!final_here(entry))
+                return false;   // not final, or its relative lock-times unmet, in this block
             for (const auto& vin : entry.tx.vin) {
                 std::pair<uint256, uint32_t> op(vin.prevout.hash, vin.prevout.index);
                 if (consumed.count(op)) return false;  // intra-template double-spend
@@ -413,9 +831,7 @@ public:
                     if (!selected.count(vin.prevout.hash))
                         return false;  // parent not yet in template — defer
                 } else if (utxo) {
-                    core::coin::Outpoint uop(vin.prevout.hash, vin.prevout.index);
-                    core::coin::Coin coin;
-                    if (!utxo->get_coin(uop, coin))
+                    if (!utxo_coin(vin.prevout.hash, vin.prevout.index))
                         return false;  // absent from UTXO and mempool — stale
                 }
             }
@@ -427,21 +843,32 @@ public:
         // until one adds nothing, so a high-feerate CPFP child admitted only
         // after its lower-feerate parent still lands — parent first, never
         // dropped. Bounded by the tx count (each pass adds ≥1 or terminates).
+        std::set<uint256> ineligible;   // counted once per selection
         bool progress = true;
+        size_t passes = 0;
         while (progress) {
             progress = false;
+            ++passes;
             for (auto it = m_feerate_index.begin(); it != m_feerate_index.end(); ++it) {
                 if (selected.count(it->second)) continue;  // already in template
                 auto pit = m_pool.find(it->second);
                 if (pit == m_pool.end()) continue;
                 const auto& entry = pit->second;
                 if (!entry.fee_known) continue;
+                if (!relay_eligible(entry.wtxid)) {   // not eligible (relay_eligible)
+                    if (ineligible.insert(entry.txid).second)
+                        m_relay_ineligible_skipped.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 if (total_weight + entry.weight > max_weight) continue;
                 if (!admissible(entry)) continue;
+                const auto cost = sigop_cost(entry);
+                if (!cost || total_sigop_cost + *cost > max_sigop_cost) continue;
 
+                total_sigop_cost += *cost;
                 total_weight += entry.weight;
                 total_fees += entry.fee;
-                result.push_back({entry.tx, entry.fee, true});
+                result.push_back({entry.tx, entry.fee, true, entry.weight, *cost});
                 selected.insert(entry.txid);
                 for (const auto& vin : entry.tx.vin)
                     consumed.emplace(vin.prevout.hash, vin.prevout.index);
@@ -454,6 +881,7 @@ public:
         // Including them with fee=0 would cause coinbasevalue mismatch
         // vs p2pool (which gets accurate fees from daemon GBT).
 
+        m_last_selection_passes.store(passes, std::memory_order_relaxed);
         return {std::move(result), total_fees};
     }
 
@@ -466,15 +894,36 @@ public:
         int resolved = 0;
         int still_unknown = 0;
         uint64_t resolved_total_fee = 0;
+        std::vector<uint256> resized;   // its sigop cost resolved with its fee
         for (auto& [txid, entry] : m_pool) {
             if (entry.fee_known) continue;
             if (compute_fee_locked(entry, utxo)) {
+                if (!entry.sigops_known) {
+                    price_sigops_locked(entry, utxo);
+                    resized.push_back(txid);
+                }
                 m_feerate_index.emplace(entry.feerate(), txid);
+                unmark_unpriced_locked(txid, entry);
                 resolved_total_fee += entry.fee;
                 ++resolved;
             } else {
                 ++still_unknown;
             }
+        }
+        // Their sizes changed: so did their packages' and every package
+        // they are in.
+        if (!resized.empty()) {
+            // Each one walked on its own (a walk does not expand an entry a
+            // shared set already holds), then merged.
+            std::set<uint256> affected(resized.begin(), resized.end());
+            for (const auto& h : resized) {
+                std::set<uint256> mine;
+                collect_ancestors_locked(m_pool.at(h).tx, mine, SIZE_MAX);
+                collect_descendants_locked(h, mine);
+                affected.insert(mine.begin(), mine.end());
+            }
+            for (const auto& h : affected)
+                recompute_package_locked(h);
         }
         if (resolved > 0 || still_unknown > 0) {
             LOG_INFO << "[EMB] Mempool fee revalidation: resolved=" << resolved
@@ -574,7 +1023,14 @@ public:
     /// Aggregate mempool statistics + sorted entry list.
     struct MempoolSummary {
         size_t   tx_count{0};
-        size_t   total_bytes{0};
+        size_t   total_bytes{0};      // base (no-witness) bytes
+        size_t   total_size{0};       // what the size cap counts (witness included)
+        size_t   max_bytes{0};
+        size_t   unpriced_count{0};
+        size_t   feerate_index_nodes{0};
+        uint64_t refused_tx_size{0};
+        uint64_t unpriced_expired{0};
+        uint64_t unpriced_evicted{0};
         uint64_t total_fees{0};
         uint32_t total_weight{0};
         size_t   fee_known_count{0};
@@ -592,7 +1048,14 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         MempoolSummary s;
         s.tx_count = m_pool.size();
-        s.total_bytes = m_total_bytes;
+        s.total_bytes = m_base_bytes;
+        s.total_size = m_total_bytes;
+        s.max_bytes = m_max_bytes;
+        s.unpriced_count = m_unpriced.size();
+        s.feerate_index_nodes = m_feerate_index.size();
+        s.refused_tx_size = m_refused_tx_size.load(std::memory_order_relaxed);
+        s.unpriced_expired = m_unpriced_expired.load(std::memory_order_relaxed);
+        s.unpriced_evicted = m_unpriced_evicted.load(std::memory_order_relaxed);
         s.entries.reserve(m_pool.size());
 
         std::vector<double> feerates;  // for median computation
@@ -732,7 +1195,16 @@ private:
         auto it = m_pool.find(txid);
         if (it == m_pool.end()) return;
 
-        m_total_bytes -= it->second.base_size;
+        // Its in-pool ancestors and descendants: their package counters are
+        // recomputed once it is gone (they no longer reach each other through
+        // it).
+        std::set<uint256> affected;
+        collect_ancestors_locked(it->second.tx, affected, SIZE_MAX);
+        collect_descendants_locked(txid, affected);
+        affected.erase(txid);
+
+        m_total_bytes -= size_t(it->second.base_size) + it->second.witness_size;
+        m_base_bytes  -= it->second.base_size;
 
         // Clean up spent outputs index
         for (const auto& vin : it->second.tx.vin) {
@@ -751,30 +1223,201 @@ private:
             }
         }
 
-        // Remove from feerate index
-        if (it->second.fee_known) {
-            auto fr_range = m_feerate_index.equal_range(it->second.feerate());
-            for (auto fi = fr_range.first; fi != fr_range.second; ++fi) {
-                if (fi->second == txid) {
-                    m_feerate_index.erase(fi);
-                    break;
-                }
-            }
-        }
+        erase_feerate_locked(txid, it->second);
+        unmark_unpriced_locked(txid, it->second);
 
+        m_pool_wtxids.erase(it->second.wtxid);
+        m_relay_quorum.forget(it->second.wtxid);   // its record goes with it
         m_pool.erase(it);
+        for (const auto& a : affected)
+            recompute_package_locked(a);
         m_epoch.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /// The in-pool ancestors of `tx` (parents found in the pool, their parents,
+    /// ...) into `out`; false as soon as more than `limit` are found.
+    bool collect_ancestors_locked(const MutableTransaction& tx, std::set<uint256>& out, size_t limit) const {
+        std::vector<uint256> stack;
+        auto visit = [&](const MutableTransaction& t) {
+            for (const auto& vin : t.vin)
+                if (m_pool.count(vin.prevout.hash) && out.insert(vin.prevout.hash).second)
+                    stack.push_back(vin.prevout.hash);
+        };
+        visit(tx);
+        while (!stack.empty()) {
+            if (out.size() > limit)
+                return false;
+            const uint256 h = stack.back();
+            stack.pop_back();
+            visit(m_pool.at(h).tx);
+        }
+        return out.size() <= limit;
+    }
+
+    /// The in-pool descendants of `txid` (the pool's spenders of its outputs,
+    /// their spenders, ...) into `out`, stopping once more than `limit`.
+    void collect_descendants_locked(const uint256& txid, std::set<uint256>& out,
+                                    size_t limit = SIZE_MAX) const {
+        std::vector<uint256> stack{txid};
+        while (!stack.empty() && out.size() <= limit) {
+            const uint256 h = stack.back();
+            stack.pop_back();
+            for (auto so = m_spent_outputs.lower_bound({h, 0}); so != m_spent_outputs.end() && so->first.first == h;
+                 ++so)
+                if (so->second != txid && m_pool.count(so->second) && out.insert(so->second).second)
+                    stack.push_back(so->second);
+        }
+    }
+
+    /// Its sigop cost (Core GetTransactionSigOpCost) for its sigop-adjusted
+    /// size: each prevout script from a pool parent or the UTXO view. A tx
+    /// with a prevout in neither is counted at its legacy cost, a lower bound
+    /// (its P2SH and witness sigops need the prevout): such a tx has no fee
+    /// either, so it never reaches a template, and when recompute_unknown_fees
+    /// prices it its cost and its packages are counted again, exactly. The
+    /// package limits were judged at its admission on that lower bound and
+    /// are not judged again after the re-pricing; only the counters follow.
+    void price_sigops_locked(MempoolEntry& e, core::coin::UTXOViewCache* view) const {
+        auto prevout = [&](const uint256& hash, uint32_t index) -> std::optional<std::vector<unsigned char>> {
+            auto parent = m_pool.find(hash);
+            if (parent != m_pool.end()) {
+                if (index < parent->second.tx.vout.size())
+                    return parent->second.tx.vout[index].scriptPubKey.m_data;
+                return std::nullopt;
+            }
+            core::coin::Coin coin;
+            if (view && view->get_coin(core::coin::Outpoint(hash, index), coin))
+                return coin.scriptPubKey.m_data;
+            return std::nullopt;
+        };
+        if (const auto cost = sigops::tx_sigop_cost(e.tx, prevout)) {
+            e.sigop_cost   = *cost;
+            e.sigops_known = true;
+            return;
+        }
+        auto legacy_only = [](const uint256&, uint32_t) -> std::optional<std::vector<unsigned char>> {
+            return std::vector<unsigned char>{};
+        };
+        e.sigop_cost   = sigops::tx_sigop_cost(e.tx, legacy_only).value_or(0);
+        e.sigops_known = false;
+    }
+
+    /// Recompute an entry's package counters from the pool as it is.
+    void recompute_package_locked(const uint256& txid) {
+        auto it = m_pool.find(txid);
+        if (it == m_pool.end())
+            return;
+        auto& e = it->second;
+        std::set<uint256> anc, desc;
+        collect_ancestors_locked(e.tx, anc, SIZE_MAX);
+        collect_descendants_locked(txid, desc);
+        e.ancestor_count = static_cast<uint32_t>(anc.size() + 1);
+        e.ancestor_vsize = e.vsize();
+        for (const auto& a : anc)
+            e.ancestor_vsize += m_pool.at(a).vsize();
+        e.descendant_count = static_cast<uint32_t>(desc.size() + 1);
+        e.descendant_vsize = e.vsize();
+        for (const auto& d : desc)
+            e.descendant_vsize += m_pool.at(d).vsize();
     }
 
     void evict_one_locked(const uint256& txid) {
         remove_tx_locked(txid);
     }
 
+    /// Its feerate-index entry, if priced.
+    void erase_feerate_locked(const uint256& txid, const MempoolEntry& e) {
+        if (!e.fee_known)
+            return;
+        auto fr_range = m_feerate_index.equal_range(e.feerate());
+        for (auto fi = fr_range.first; fi != fr_range.second; ++fi) {
+            if (fi->second == txid) {
+                m_feerate_index.erase(fi);
+                break;
+            }
+        }
+    }
+
+    time_t now_locked() const { return m_clock ? m_clock() : std::time(nullptr); }
+
+    void mark_unpriced_locked(const uint256& txid, MempoolEntry& e, time_t t) {
+        if (e.unpriced_since != 0)
+            return;
+        e.unpriced_since = t > 0 ? t : 1;
+        m_unpriced.emplace(e.unpriced_since, txid);
+    }
+    void unmark_unpriced_locked(const uint256& txid, MempoolEntry& e) {
+        if (e.unpriced_since == 0)
+            return;
+        m_unpriced.erase({e.unpriced_since, txid});
+        e.unpriced_since = 0;
+    }
+
+    /// Remove `txid` and its in-pool descendants; the count removed.
+    size_t remove_with_descendants_locked(const uint256& txid) {
+        std::set<uint256> gone;
+        collect_descendants_locked(txid, gone);
+        gone.insert(txid);
+        size_t n = 0;
+        for (const auto& h : gone) {
+            if (m_pool.count(h)) {
+                remove_tx_locked(h);
+                ++n;
+            }
+        }
+        return n;
+    }
+    /// Remove the unpriced entry `key` names, with its descendants; the key
+    /// leaves the set even if the pool no longer holds it.
+    size_t remove_unpriced_locked(std::pair<time_t, uint256> key) {
+        const size_t n = remove_with_descendants_locked(key.second);
+        m_unpriced.erase(key);
+        return n;
+    }
+    size_t expire_unpriced_locked(time_t now) {
+        size_t n = 0;
+        while (!m_unpriced.empty() && m_unpriced.begin()->first + kUnpricedExpirySecs <= now) {
+            n += remove_unpriced_locked(*m_unpriced.begin());
+            m_unpriced_expired.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (n > 0)
+            LOG_DEBUG_OTHER << "[EMB-BTC] Mempool: " << n << " tx(s) dropped with expired unpriced entries";
+        return n;
+    }
+    size_t evict_random_unpriced_locked() {
+        if (m_unpriced.empty())
+            return 0;
+        const size_t size = m_unpriced.size();
+        const size_t k = m_unpriced_pick ? m_unpriced_pick(size)
+                                         : std::uniform_int_distribution<size_t>(0, size - 1)(m_rng);
+        auto it = m_unpriced.begin();
+        std::advance(it, std::min(k, size - 1));
+        m_unpriced_evicted.fetch_add(1, std::memory_order_relaxed);
+        return remove_unpriced_locked(*it);
+    }
+    /// Room for one more under the size or count cap: the oldest unpriced
+    /// entry first (with its descendants), else the oldest entry.
+    size_t evict_for_room_locked() {
+        if (!m_unpriced.empty()) {
+            m_unpriced_evicted.fetch_add(1, std::memory_order_relaxed);
+            return remove_unpriced_locked(*m_unpriced.begin());
+        }
+        evict_one_locked(m_time_index.begin()->second);
+        return 1;
+    }
+
     // ─── State ───────────────────────────────────────────────────────────
 
     mutable std::mutex m_mutex;
+    // Relay eligibility (thread-safe on its own).
+    core::coin::TxAnnounceQuorum m_relay_quorum;
+    std::set<uint256>            m_pool_wtxids;   // the stored copies' wtxids (under m_mutex)
+    size_t m_max_txs{core::coin::TxAnnounceQuorum::Config{}.max_entries};   // set_max_txs
+    std::atomic<bool>            m_relay_quorum_on{false};
+    mutable std::atomic<uint64_t> m_relay_ineligible_skipped{0};
     // Monotonic tx-set mutation counter; see epoch().
     std::atomic<uint64_t> m_epoch{0};
+    std::atomic<uint64_t> m_refused_structural{0};   // txs check_transaction refused
 
     std::map<uint256, MempoolEntry>  m_pool;        // txid → entry
     std::multimap<time_t, uint256>   m_time_index;  // arrival time → txid (FIFO)
@@ -788,12 +1431,29 @@ private:
     /// Mirrors Litecoin Core's mapNextTx for O(1) double-spend detection.
     std::map<std::pair<uint256, uint32_t>, uint256> m_spent_outputs;
 
-    size_t m_total_bytes{0};    // sum of base_size across all entries
+    std::atomic<uint64_t> m_refused_conflict{0};              // a claimed outpoint spent again
+    std::atomic<uint64_t> m_refused_too_long_chain{0};        // ancestors past Core's limits
+    std::atomic<uint64_t> m_refused_too_long_descendants{0};  // an ancestor's descendants past them
+    mutable std::atomic<size_t> m_last_selection_passes{0};   // get_sorted_txs_with_fees' passes
+
+    size_t m_total_bytes{0};    // what the size cap counts: base + witness of every entry
+    size_t m_base_bytes{0};     // sum of base_size across all entries
+    // The unpriced entries, (unpriced since, txid), oldest first.
+    std::set<std::pair<time_t, uint256>> m_unpriced;
+    std::function<time_t()>       m_clock;
+    std::function<size_t(size_t)> m_unpriced_pick;
+    std::mt19937_64               m_rng{std::random_device{}()};
+    std::atomic<uint64_t> m_refused_tx_size{0};
+    std::atomic<uint64_t> m_unpriced_expired{0};
+    std::atomic<uint64_t> m_unpriced_evicted{0};
     size_t m_max_bytes;
     time_t m_expiry_sec;
     core::coin::ChainLimits m_limits;   // MoneyRange + maturity constants
     uint32_t m_tip_height{0};           // current chain tip (for maturity checks)
     std::atomic<core::coin::UTXOViewCache*> m_utxo{nullptr};  // for template-time input validation
+    std::atomic<bool>             m_require_utxo{false};
+    mutable std::atomic<bool>     m_logged_no_view{false};
+    mutable std::atomic<uint64_t> m_selections_without_view{0};
 };
 
 } // namespace coin

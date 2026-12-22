@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <set>
 #include <vector>
@@ -95,6 +96,34 @@ inline std::vector<std::size_t> select_backable_shares(
     return out;
 }
 
+// Send side of the per-peer remembered-tx cap (p2pool p2p.py sendShares): the
+// remember_tx that precedes a shares message must keep the receiver's
+// remembered set under its cap. Returns the length of the longest prefix of
+// `per_share_refs` whose distinct txs with needed(hash) == true, each charged
+// charge(hash), total strictly less than `cap`. send_shares sends only that
+// prefix; the rest stay unsent and are offered again later.
+template <typename NeededFn, typename ChargeFn>
+inline std::size_t remember_cap_prefix(
+    const std::vector<std::vector<uint256>>& per_share_refs,
+    std::int64_t cap, NeededFn needed, ChargeFn charge)
+{
+    std::set<uint256> counted;
+    std::int64_t total = 0;
+    for (std::size_t i = 0; i < per_share_refs.size(); ++i)
+    {
+        std::set<uint256> fresh;
+        std::int64_t add = 0;
+        for (const auto& th : per_share_refs[i])
+            if (!counted.contains(th) && needed(th) && fresh.insert(th).second)
+                add += charge(th);
+        if (total + add >= cap)
+            return i;
+        total += add;
+        counted.insert(fresh.begin(), fresh.end());
+    }
+    return per_share_refs.size();
+}
+
 // Batch form of the F3 gate. Keeps in `shares` only entries every one of whose
 // referenced new-tx hashes we hold, and returns how many were dropped.
 template <typename Share, typename Held, typename HashesOf>
@@ -134,6 +163,48 @@ inline std::size_t broadcast_and_mark(MarkedSet& marked, Peers& peers,
     for (const auto& h : actually_sent)
         marked.insert(h);
     return actually_sent.size();
+}
+
+// Cap enforcement for the remember_tx-fed m_known_txs cache, once per
+// clean_tracker() cycle from its IO-phase post (NodeImpl::
+// evict_known_txs_io_phase). The txs of the template retention window
+// (retain_template_txs) are owned by the window: they count toward neither the
+// cap nor the eviction, so a peer-learned tx the window also holds stays. The
+// learned txs are evicted oldest-first down to `cap`. `order` keeps at most
+// 2 x the map's size + 1024 entries: past that, keys no longer in the map are
+// dropped from it. Returns how many map entries were evicted.
+template <typename Map, typename Key>
+inline std::size_t enforce_known_txs_cap(Map& known_txs, std::deque<Key>& order,
+                                         const std::deque<std::set<Key>>& window,
+                                         std::size_t cap)
+{
+    // Keys the window rotated out, or a re-learned tx's earlier entry, stay in
+    // `order` until they reach its front; past the bound they are compacted.
+    if (order.size() > 2 * known_txs.size() + 1024)
+        std::erase_if(order, [&](const Key& k) { return known_txs.find(k) == known_txs.end(); });
+    std::size_t evicted = 0;
+    if (known_txs.size() > cap) {   // else the learned count cannot exceed it
+        std::set<Key> owned;   // window keys present in the map
+        for (const auto& s : window)
+            for (const auto& k : s)
+                if (known_txs.find(k) != known_txs.end())
+                    owned.insert(k);
+        std::size_t learned = known_txs.size() - owned.size();
+        while (learned > cap && !order.empty()) {
+            const Key oldest = order.front();
+            order.pop_front();
+            if (owned.count(oldest))
+                continue;   // the window owns its bytes
+            if (known_txs.erase(oldest)) {
+                ++evicted;
+                --learned;
+            }
+        }
+    }
+    // Drop leading keys no longer in the map, so `order` tracks the live set.
+    while (!order.empty() && known_txs.find(order.front()) == known_txs.end())
+        order.pop_front();
+    return evicted;
 }
 
 } // namespace bip110::pool

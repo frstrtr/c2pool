@@ -16,6 +16,8 @@
 #include <core/version_gate.hpp>   // SSOT: core::version_gate::is_v36_active
 
 #include <chrono>
+#include <stdexcept>
+#include <string>
 
 namespace dash
 {
@@ -354,6 +356,16 @@ inline ShareType load_share(chain::RawShare& rshare, NetService peer_addr)
         // The heap object's ownership moves into the live variant (no copy).
         PublicShareType::load(rshare.type, stream)
             .invoke([&](auto* obj) { share = obj; });
+    }
+    // A share's contents end where the share ends: bytes after it refuse the
+    // share, on both networks (p2pool util/pack.py Type._unpack raises LateEnd
+    // when pos != len(data); p2pool/data.py load_share unpacks the contents
+    // with that rule). The parsed object is freed before the refusal.
+    if (const std::size_t rest = stream.cursor_size(); rest != 0)
+    {
+        share.destroy();
+        throw std::invalid_argument("share contents have " + std::to_string(rest)
+                                    + " byte(s) after the end of the share");
     }
     // Propagate ingestion source to the share so the dashboard / audit
     // trail can show which peer gossiped it. Matches LTC share.hpp:260.

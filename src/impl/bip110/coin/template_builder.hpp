@@ -246,13 +246,10 @@ public:
     static constexpr uint32_t MAX_BLOCK_WEIGHT  = 4'000'000u;
     static constexpr uint32_t COINBASE_RESERVE  = 2'000u;   // weight reserved for coinbase tx
 
-    /// Build a WorkData template from the current chain tip + mempool.
+    /// Build a coinbase-only WorkData template from the current chain tip.
     /// Returns std::nullopt if the chain has no tip yet (not synced to genesis).
-    /// underfill_tripped: optional underfill-guard observation seam. Defaults
-    /// to nullptr so every existing caller is byte-for-byte unchanged
-    /// (SAFE-ADDITIVE); the guard KAT passes a bool to pin the wiring without
-    /// a log scraper. The guard itself is log-only (WARNING), exactly like
-    /// LTC/DOGE — it never alters the template.
+    /// underfill_tripped: optional underfill-guard observation seam (always
+    /// false here: no mempool transaction is selected).
     static std::optional<rpc::WorkData> build_template(
         const HeaderChain& chain,
         const Mempool&     pool,
@@ -278,7 +275,7 @@ public:
             get_ancestor,
             tip.height,
             tip.header.m_bits,
-            tip.header.m_timestamp,
+            block_time(tip.header),
             now_ts,
             chain.params());
         // After a checkpoint, the chain may lack enough headers for difficulty
@@ -306,68 +303,17 @@ public:
         // ── Subsidy ────────────────────────────────────────────────────────
         uint64_t subsidy = get_block_subsidy(next_h, chain.params().subsidy_halving_interval);
 
-        // ── Transactions from mempool (fee-sorted when UTXO available) ────
-        auto [selected_txs, total_fees] =
-            pool.get_sorted_txs_with_fees(MAX_BLOCK_WEIGHT - COINBASE_RESERVE);
-
-        // coinbasevalue = block reward + included transaction fees
-        // Matches litecoind's getblocktemplate coinbasevalue field.
-        uint64_t coinbasevalue = subsidy + total_fees;
-
-        nlohmann::json         tx_array = nlohmann::json::array();
+        // ── Transactions: none. The stratum work source is the one template
+        // path that takes mempool transactions (those the relay eligibility
+        // rule admits); this getwork template is coinbase-only, so the
+        // underfill guard does not apply (never tripped).
+        (void)pool;
+        if (underfill_tripped) *underfill_tripped = false;
+        const uint64_t total_fees = 0;
+        const uint64_t coinbasevalue = subsidy;
+        nlohmann::json           tx_array = nlohmann::json::array();
         std::vector<Transaction> tx_objects;
         std::vector<uint256>     tx_hashes;
-
-        uint64_t selected_bytes = 0;  // wire bytes packed into this template (underfill guard)
-        for (const auto& stx : selected_txs) {
-            uint256     txid     = compute_txid(stx.tx);
-            auto        packed   = pack(TX_WITH_WITNESS(stx.tx));
-            selected_bytes += packed.get_span().size();
-            std::string hex_data = HexStr(packed.get_span());
-            // wtxid = SHA256d of witness serialization (for witness merkle tree)
-            uint256     wtxid    = Hash(packed.get_span());
-
-            nlohmann::json entry;
-            entry["data"] = hex_data;
-            entry["txid"] = txid.GetHex();
-            entry["hash"] = wtxid.GetHex();  // wtxid for witness commitment
-            // Per-tx fee field — p2pool reads this in helper.py:123
-            // and uses it in data.py:876-884 to adjust subsidy when
-            // transactions are excluded from shares.
-            if (stx.fee_known)
-                entry["fee"] = static_cast<int64_t>(stx.fee);
-            else
-                entry["fee"] = nullptr;  // JSON null → p2pool uses base_subsidy fallback
-            tx_array.push_back(std::move(entry));
-
-            tx_objects.push_back(Transaction(stx.tx));
-            tx_hashes.push_back(txid);
-        }
-
-        // ── Underfill guard ────────────────────────────────────────────────
-        // Do not silently treat a near-empty template as healthy when the
-        // mempool held fee-paying backlog that should have filled it. We cannot
-        // fabricate transactions, so we surface loudly (WARNING) for
-        // contabo-prod-watch / the operator rather than shipping a false-empty
-        // block as normal. Genuinely empty mempools never trip this. Mirrors
-        // the LTC/DOGE TemplateBuilder guard; additive only — the GBT JSON
-        // below is untouched either way.
-        {
-            const uint64_t mempool_bytes = static_cast<uint64_t>(pool.byte_size());
-            const uint64_t mempool_fees  = pool.total_fees();
-            const bool tripped = underfill_guard_trips(selected_bytes,
-                                                       mempool_bytes,
-                                                       mempool_fees);
-            if (underfill_tripped) *underfill_tripped = tripped;
-            if (tripped) {
-                LOG_WARNING << "[EMB-BTC] TemplateBuilder UNDERFILL: selected "
-                            << selected_txs.size() << " tx / " << selected_bytes
-                            << "B into template while mempool holds " << pool.size()
-                            << " tx / " << mempool_bytes << "B (" << mempool_fees
-                            << " sat fees) — near-empty block on a non-empty "
-                            << "mempool; template-fill regression, gates cutover.";
-            }
-        }
 
         // ── Build GBT-compatible JSON ──────────────────────────────────────
         nlohmann::json data;
@@ -384,7 +330,7 @@ public:
         data["sigoplimit"]        = 80000;
         data["sizelimit"]         = 4'000'000;
         data["weightlimit"]       = 4'000'000;
-        data["mintime"]           = static_cast<int64_t>(tip.header.m_timestamp + 1);
+        data["mintime"]           = static_cast<int64_t>(block_time(tip.header)) + 1;
 
         LOG_INFO << "[EMB-BTC] TemplateBuilder: height=" << next_h
                  << " version=0x" << std::hex << block_version << std::dec
@@ -393,7 +339,7 @@ public:
                  << " subsidy=" << subsidy << " fees=" << total_fees
                  << " coinbasevalue=" << coinbasevalue << " sat"
                  << " txs=" << data["transactions"].size()
-                 << " tip_ts=" << tip.header.m_timestamp
+                 << " tip_ts=" << block_time(tip.header)
                  << " now=" << now_ts
                  << " synced=" << chain.is_synced();
         auto t1 = std::chrono::steady_clock::now();

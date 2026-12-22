@@ -17,10 +17,20 @@ on:
       - master
       - v37-dev
 
+# One concurrency group per pull request: a new push cancels the stale run.
+# Push, schedule and dispatch runs get a group of their own (run_id), so they
+# are never cancelled and never replaced while pending.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/master' && github.run_id) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/master') }}
+
 jobs:
   honesty:
     name: Test-floor guard honesty
-    runs-on: [self-hosted, X64, Linux]
+    # GitHub-hosted for every event: bash + jq over synthetic junit files,
+    # no build. The bare [self-hosted, X64, Linux] label set matched the
+    # non-build .196 runners as well as the build pool.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 

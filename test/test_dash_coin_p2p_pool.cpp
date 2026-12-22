@@ -50,22 +50,36 @@
 #include <gtest/gtest.h>
 
 #include <impl/dash/coin/p2p_client.hpp>
+#include <impl/dash/coin/coin_peer_manager.hpp>   // scored dial plan (no-service drop KAT)
 #include <impl/dash/coin/govsync_status.hpp>   // R5 coverage wiring proof
 #include <impl/dash/config.hpp>
 
 #include <core/netaddress.hpp>
+#include <core/socket.hpp>
 #include <core/uint256.hpp>
 #include <btclibs/util/strencodings.h>   // ParseHexBytes (wire-magic bytes)
 
 #include <boost/asio.hpp>
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
+
+#ifndef DASH_MAIN_SRC
+#error "DASH_MAIN_SRC must be defined by CMake to src/c2pool/main_dash.cpp"
+#endif
 
 using dash::coin::p2p::CoinClient;
 using dash::coin::p2p::InvDedup;
@@ -93,6 +107,10 @@ struct PoolRig
         , client(&ioc, &coin_state, &config, "COIN-P2P-POOL-KAT")
     {
         config.coin()->m_p2p.prefix = ParseHexBytes("cee2caff");   // testnet magic
+        // The rig is a node past its initial block download, where a
+        // NODE_NETWORK_LIMITED peer is kept (Dash Core protocol.cpp:252-257).
+        // The client's own default is false, as in Core; the IBD KATs clear it.
+        client.set_initial_block_download_completed(true);
     }
 
     // ── simulated clock ──────────────────────────────────────────────────
@@ -864,7 +882,7 @@ TEST(DashCoinP2PPool, stateful_request_legs_go_to_the_primary_only)
     for (int i = 1; i <= 3; ++i) before.push_back(rig.session(i)->msgs_sent);
 
     rig.client.send_getheaders(70230, {}, uint256::ZERO);
-    rig.client.send_getmnlistd(uint256::ZERO, uint256::ONE);
+    rig.client.send_getmnlistd(uint256::ZERO, uint256::ONE, dash::coin::AskPurpose::Tip);
     rig.client.send_mempool();
 
     EXPECT_EQ(rig.session(1)->msgs_sent, before[0] + 3u)
@@ -1253,8 +1271,11 @@ TEST(DashCoinP2PPool, a_throwing_subscriber_costs_one_message_not_the_pool)
     EXPECT_NO_THROW(rig.deliver(2, PoolRig::block_inv(hash_n(12))));
     EXPECT_EQ(fired, 2);
     ASSERT_NE(rig.session(2), nullptr);
-    rig.deliver(2, rig.version_msg(1234, "/Dash Core:22.0.0/"));
-    EXPECT_EQ(rig.session(2)->subver, "/Dash Core:22.0.0/")
+    // A ping is answered with a pong: the write is the observable (a second
+    // version is ignored, Dash Core net_processing.cpp:3944-3948).
+    const uint64_t sent = rig.session(2)->msgs_sent;
+    rig.deliver(2, p2p::message_ping::make_raw(0x5151));
+    EXPECT_EQ(rig.session(2)->msgs_sent, sent + 1)
         << "inbound dispatch stopped after a handler threw";
 }
 
@@ -1806,7 +1827,7 @@ TEST(DashStatefulFold, fold_getmnlistd_rotates_across_archival_peers_and_skips_p
     // the live tip follower still uses — puts every ask on the primary.
     const uint64_t p1_before_pinned = rig.session(1)->msgs_sent;
     for (int i = 0; i < 3; ++i)
-        rig.client.send_getmnlistd(uint256::ZERO, hash_n(500 + i));
+        rig.client.send_getmnlistd(uint256::ZERO, hash_n(500 + i), dash::coin::AskPurpose::Tip);
     EXPECT_EQ(rig.session(1)->msgs_sent, p1_before_pinned + 3u)
         << "the pinned getmnlistd leg must still land on the primary";
 
@@ -1816,7 +1837,7 @@ TEST(DashStatefulFold, fold_getmnlistd_rotates_across_archival_peers_and_skips_p
     std::vector<uint64_t> before;
     for (int i = 1; i <= 4; ++i) before.push_back(rig.session(i)->msgs_sent);
     for (int i = 0; i < 3; ++i)
-        rig.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(9000 + i));
+        rig.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(9000 + i), dash::coin::AskPurpose::Historical);
 
     const uint64_t d1 = rig.session(1)->msgs_sent - before[0];
     const uint64_t d2 = rig.session(2)->msgs_sent - before[1];
@@ -1868,7 +1889,7 @@ TEST(DashStatefulFold, fold_getmnlistd_never_wedges_when_only_pruned_peers_exist
     std::vector<uint64_t> before{rig.session(1)->msgs_sent,
                                  rig.session(2)->msgs_sent};
     for (int i = 0; i < 4; ++i)
-        rig.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(300 + i));
+        rig.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(300 + i), dash::coin::AskPurpose::Historical);
     const uint64_t sent = (rig.session(1)->msgs_sent - before[0])
                         + (rig.session(2)->msgs_sent - before[1]);
     EXPECT_EQ(sent, 4u) << "the fold request must never be dropped even when no "
@@ -1967,10 +1988,10 @@ TEST(DashStatefulFold, stateful_getmnlistd_stall_expands_outbound_like_a_body_st
     // The fold asks peer 1 (records it as the stateful carrier), then two
     // timeout re-asks go unanswered — each strikes the carrier. Two strikes =
     // BULK_NONSERVER_STRIKE_MAX => demoted.
-    rig.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700));   // first ask
+    rig.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700), dash::coin::AskPurpose::Historical);   // first ask
     ASSERT_EQ(rig.client.bulk_nonserver_strikes_for_test(PoolRig::peer_key(1)), 0);
-    rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(700));      // re-ask #1
-    rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(700));      // re-ask #2
+    rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(700), dash::coin::AskPurpose::Historical);      // re-ask #1
+    rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(700), dash::coin::AskPurpose::Historical);      // re-ask #2
     EXPECT_GE(rig.client.bulk_nonserver_strikes_for_test(PoolRig::peer_key(1)), 2);
     ASSERT_TRUE(rig.client.bulk_demoted_for_test(PoolRig::peer_key(1)))
         << "a chronically-unanswered stateful carrier must demote, exactly like "
@@ -2002,9 +2023,9 @@ TEST(DashStatefulFold, stateful_getmnlistd_stall_expands_outbound_like_a_body_st
     for (int i = 2; i <= 8; ++i) red.handshake_services(i, SVC_LIMITED_ONLY);
     red.client.update_dial_targets({PoolRig::peer_addr(9), PoolRig::peer_addr(10),
                                     PoolRig::peer_addr(11), PoolRig::peer_addr(12)});
-    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700));
-    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700));
-    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700));
+    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700), dash::coin::AskPurpose::Historical);
+    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700), dash::coin::AskPurpose::Historical);
+    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700), dash::coin::AskPurpose::Historical);
     red.run_seconds(5);
     EXPECT_EQ(red.client.bulk_nonserver_strikes_for_test(PoolRig::peer_key(1)), 0)
         << "the plain rotating send must never strike — that is why EXPANSION "
@@ -2030,7 +2051,7 @@ TEST(DashStatefulFold, getmnlistd_reask_strikes_the_stalled_carrier)
     ASSERT_EQ(rig.client.bulk_nonserver_strikes_for_test(c1), 0);
 
     // A timeout re-ask strikes THAT carrier (it did not answer in time).
-    rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(11));
+    rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(11), dash::coin::AskPurpose::Historical);
     EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(c1), 1)
         << "the stalled stateful carrier must be struck (dashd disconnect-on-stall)";
 
@@ -2040,7 +2061,7 @@ TEST(DashStatefulFold, getmnlistd_reask_strikes_the_stalled_carrier)
     red.handshake_services(2, SVC_FULL);
     const std::string rc = red.client.select_stateful_peer_key_for_test();
     ASSERT_FALSE(rc.empty());
-    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(12));
+    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(12), dash::coin::AskPurpose::Historical);
     EXPECT_EQ(red.client.bulk_nonserver_strikes_for_test(rc), 0)
         << "a first-ask rotating send must not demote its carrier";
 }
@@ -2565,4 +2586,1964 @@ TEST(DashCoinP2PPool, govsync_zero_count_answer_does_not_cover_when_objects_exis
         << "\"I have nothing\" while an object exists is not coverage";
     rig.deliver(1, p2p::message_ssc::make_raw(p2p::DASH_MASTERNODE_SYNC_GOVOBJ, 1));
     EXPECT_TRUE(rig.client.gov_peer_covered(PoolRig::peer_key(1)));
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// LOCK DRAIN — `mempool` to learn the InstantSend locks of a peer's pool
+// ══════════════════════════════════════════════════════════════════════════
+//
+// Dash Core re-serves the ISDLOCK invs of its pool only in reply to `mempool`
+// (net_processing.cpp:6635-6665@v24.0.5). The drain asks up to two peers
+// that offer NODE_BLOOM, one at a time; while its window is open on a peer,
+// that peer's isdlock invs are asked for in one getdata and its tx and dstx
+// invs earn no getdata and no dedup slot. Every other peer, and every other
+// inv type, is handled as always.
+
+namespace {
+
+constexpr uint64_t kFullBloom = 1u | (1u << 2);   // NODE_NETWORK | NODE_BLOOM
+using DrainClient = CoinClient<dash::Config>;
+
+/// The (type, hash) entries of an inv or getdata payload (CompactSize count).
+std::vector<std::pair<uint32_t, uint256>> inv_entries(const RawMessage& m)
+{
+    PackStream ps = m.m_data;
+    auto sp = ps.get_span();
+    const auto* p = reinterpret_cast<const unsigned char*>(sp.data());
+    std::vector<std::pair<uint32_t, uint256>> out;
+    if (sp.size() < 1) return out;
+    size_t n = 0, off = 0;
+    if (p[0] < 253) { n = p[0]; off = 1; }
+    else if (p[0] == 253 && sp.size() >= 3) { n = p[1] | (size_t(p[2]) << 8); off = 3; }
+    else if (p[0] == 254 && sp.size() >= 5) {
+        n = p[1] | (size_t(p[2]) << 8) | (size_t(p[3]) << 16) | (size_t(p[4]) << 24);
+        off = 5;
+    }
+    for (size_t i = 0; i < n && off + (i + 1) * 36 <= sp.size(); ++i) {
+        const unsigned char* q = p + off + i * 36;
+        const uint32_t type = q[0] | (q[1] << 8) | (q[2] << 16) | (static_cast<uint32_t>(q[3]) << 24);
+        uint256 h;
+        std::memcpy(h.data(), q + 4, 32);
+        out.emplace_back(type, h);
+    }
+    return out;
+}
+
+struct DrainRig : PoolRig
+{
+    struct Wrote {
+        std::string cmd;
+        std::vector<std::pair<uint32_t, uint256>> items;
+        size_t payload{0};
+    };
+    std::map<std::string, std::vector<Wrote>> wrote;   // per peer, in order
+    std::map<std::string, uint64_t> last_ping;          // per peer: the last ping's nonce
+
+    DrainRig()
+    {
+        use_fake_clock();
+        client.set_max_peers(8);
+        client.set_write_tap_for_test([this](const std::string& k, const RawMessage& m) {
+            Wrote w{m.m_command, {}, 0};
+            PackStream ps = m.m_data;
+            w.payload = ps.get_span().size();
+            if (m.m_command == "getdata") w.items = inv_entries(m);
+            if (m.m_command == "ping" && ps.get_span().size() == 8) {
+                const auto* b = reinterpret_cast<const unsigned char*>(ps.get_span().data());
+                uint64_t nonce = 0;
+                for (int i = 7; i >= 0; --i) nonce = (nonce << 8) | b[i];
+                last_ping[k] = nonce;
+            }
+            wrote[k].push_back(std::move(w));
+        });
+    }
+    void handshake_as(int n, uint64_t services, uint32_t height,
+                      const std::string& subver = "/Dash Core:24.0.5/")
+    {
+        attach(n);
+        deliver(n, version_msg(height, subver, services));
+        deliver(n, p2p::message_verack::make_raw());
+    }
+    size_t count(int n, const std::string& cmd) const
+    {
+        const auto it = wrote.find(peer_key(n));
+        if (it == wrote.end()) return 0;
+        return static_cast<size_t>(std::count_if(it->second.begin(), it->second.end(),
+                                                  [&](const Wrote& w) { return w.cmd == cmd; }));
+    }
+    /// getdata entries written to peer n, from its `from`-th message on.
+    std::vector<std::pair<uint32_t, uint256>> asked(int n, size_t from = 0) const
+    {
+        std::vector<std::pair<uint32_t, uint256>> out;
+        const auto it = wrote.find(peer_key(n));
+        if (it == wrote.end()) return out;
+        for (size_t i = from; i < it->second.size(); ++i)
+            out.insert(out.end(), it->second[i].items.begin(), it->second[i].items.end());
+        return out;
+    }
+    size_t written(int n) const
+    {
+        const auto it = wrote.find(peer_key(n));
+        return it == wrote.end() ? 0 : it->second.size();
+    }
+    /// Peer n answers the last ping it was sent (none sent: nothing).
+    void pong(int n)
+    {
+        const auto it = last_ping.find(peer_key(n));
+        if (it != last_ping.end()) deliver(n, p2p::message_pong::make_raw(it->second));
+    }
+    static std::unique_ptr<RawMessage> inv(const std::vector<std::pair<uint32_t, uint256>>& e)
+    {
+        std::vector<p2p::inventory_type> v;
+        for (const auto& [t, h] : e)
+            v.emplace_back(static_cast<p2p::inventory_type::inv_type>(t), h);
+        return p2p::message_inv::make_raw(v);
+    }
+};
+
+constexpr uint32_t kTx = 1, kDstx = 16, kClsig = 29, kIsd = 31;
+
+/// An isdlock message and its inv hash (SerializeHash of the payload).
+std::pair<std::unique_ptr<RawMessage>, uint256> isdlock_msg(uint32_t seed)
+{
+    std::vector<p2p::GovOutPoint> in(1);
+    in[0].hash = hash_n(0x09000000u + seed);
+    in[0].index = 0;
+    auto m = p2p::message_isdlock::make_raw(uint8_t{1}, in, hash_n(0x0a000000u + seed),
+                                            hash_n(0x0c), std::vector<uint8_t>(96, 0xab));
+    PackStream ps = m->m_data;
+    const uint256 h = ::Hash(ps.get_span());
+    return {std::move(m), h};
+}
+
+/// The drain on peer n sees its reply (an inv carrying a clsig inv) and runs
+/// its tail out, so it closes.
+void reply_and_close(DrainRig& rig, int n, uint32_t seed)
+{
+    rig.pong(n);
+    rig.deliver(n, DrainRig::inv({{kClsig, hash_n(0x0b000000u + seed)}}));
+    rig.run_seconds(DrainClient::LOCK_DRAIN_TAIL_SEC + 1);
+}
+
+} // namespace
+
+TEST(DashCoinP2PLockDrain, takes_the_isdlock_invs_of_the_reply_only)
+{
+    DrainRig rig;
+    rig.client.set_tx_pull(true);
+    rig.client.set_dstx_pull(true);
+    rig.client.set_lock_drain(true);
+    for (int n = 1; n <= 3; ++n) rig.handshake_as(n, kFullBloom, 1000);
+    rig.run_seconds(1);
+    ASSERT_EQ(rig.count(1, "mempool"), 1u) << "the first of the equally ranked peers is asked";
+    EXPECT_EQ(rig.count(2, "mempool") + rig.count(3, "mempool"), 0u) << "one drain at a time";
+    const size_t mark = rig.written(1);
+
+    const uint256 t1 = hash_n(0x7101), d1 = hash_n(0x7102), l1 = hash_n(0x7103),
+                  l2 = hash_n(0x7104), c1 = hash_n(0x7105);
+    rig.deliver(1, DrainRig::inv({{kTx, t1}, {kIsd, l1}, {kDstx, d1}, {kIsd, l2}, {kClsig, c1}}));
+
+    const auto got = rig.asked(1, mark);
+    const std::vector<std::pair<uint32_t, uint256>> want{{kClsig, c1}, {kIsd, l1}, {kIsd, l2}};
+    EXPECT_EQ(got, want) << "the clsig as always, the isdlock invs in one getdata, no tx or dstx";
+    EXPECT_EQ(rig.client.tx_pull_sent_count(), 0u);
+    EXPECT_EQ(rig.client.tx_pull_inflight(), 0u);
+    EXPECT_EQ(rig.client.dstx_pull_sent_count(), 0u);
+    EXPECT_NE(rig.client.tx_ingest_status().find("tx_inv_offered=0 "), std::string::npos)
+        << "a drained tx inv is not counted as relay";
+    const auto* s = rig.session(1);
+    ASSERT_NE(s, nullptr);
+    EXPECT_EQ(s->lock_drain.isdlock_pulled, 2u);
+    EXPECT_EQ(s->lock_drain.tx_invs, 1u);
+    EXPECT_EQ(s->lock_drain.dstx_invs, 1u);
+    EXPECT_EQ(s->lock_drain.other_invs, 1u);
+    EXPECT_EQ(rig.client.lock_drain_tx_skipped_count(), 2u);
+    EXPECT_FALSE(rig.client.inv_dedup().contains(kIsd, l1)) << "the drain's asks stay out of the relay dedup";
+    EXPECT_FALSE(rig.client.inv_dedup().contains(kTx, t1));
+
+    // The same tx announced by another peer is pulled from it: the drain took
+    // no dedup slot. Relay handles that peer's isdlock inv as always.
+    const size_t mark2 = rig.written(2);
+    rig.deliver(2, DrainRig::inv({{kTx, t1}, {kIsd, l1}}));
+    const std::vector<std::pair<uint32_t, uint256>> want2{{kTx, t1}, {kIsd, l1}};
+    EXPECT_EQ(rig.asked(2, mark2), want2);
+    EXPECT_EQ(rig.client.tx_pull_sent_count(), 1u);
+}
+
+// The same inv sequences handled with the drain armed and not armed: a peer
+// without an open drain, and the drained peer once both drains have closed,
+// are asked exactly the same.
+TEST(DashCoinP2PLockDrain, inv_handling_outside_the_drain_is_unchanged)
+{
+    DrainRig on, off;
+    for (DrainRig* r : {&on, &off}) {
+        r->client.set_tx_pull(true);
+        for (int n = 1; n <= 3; ++n) r->handshake_as(n, kFullBloom, 1000);
+    }
+    on.client.set_lock_drain(true);
+    on.run_seconds(1);
+    off.run_seconds(1);
+    ASSERT_EQ(on.count(1, "mempool"), 1u);
+    ASSERT_EQ(off.count(1, "mempool") + off.count(2, "mempool") + off.count(3, "mempool"), 0u);
+
+    const std::vector<std::pair<uint32_t, uint256>> seq3{
+        {kTx, hash_n(0x7201)}, {kIsd, hash_n(0x7202)}, {kDstx, hash_n(0x7203)},
+        {kClsig, hash_n(0x7204)}, {2, hash_n(0x7205)}};
+    const size_t on3 = on.written(3), off3 = off.written(3);
+    on.deliver(3, DrainRig::inv(seq3));
+    off.deliver(3, DrainRig::inv(seq3));
+    EXPECT_EQ(on.asked(3, on3), off.asked(3, off3)) << "a peer without an open drain";
+    EXPECT_EQ(on.written(3) - on3, off.written(3) - off3);
+    EXPECT_EQ(on.client.tx_pull_sent_count(), off.client.tx_pull_sent_count());
+
+    // Both drains see their reply and close (peer 1, then peer 2); then peer 1
+    // again.
+    for (DrainRig* r : {&on, &off}) reply_and_close(*r, 1, 1);
+    ASSERT_EQ(on.count(2, "mempool"), 1u);
+    for (DrainRig* r : {&on, &off}) reply_and_close(*r, 2, 2);
+    ASSERT_EQ(on.client.lock_drains_done(), 2u);
+    const std::vector<std::pair<uint32_t, uint256>> seq1{
+        {kTx, hash_n(0x7301)}, {kIsd, hash_n(0x7302)}, {kTx, hash_n(0x7303)}};
+    const size_t on1 = on.written(1), off1 = off.written(1);
+    on.deliver(1, DrainRig::inv(seq1));
+    off.deliver(1, DrainRig::inv(seq1));
+    EXPECT_EQ(on.asked(1, on1), off.asked(1, off1)) << "the drained peer after its drain";
+    EXPECT_EQ(on.written(1) - on1, off.written(1) - off1) << "one getdata per inv, as always";
+}
+
+// Count: at most LOCK_DRAIN_MAX_LOCKS isdlocks asked for per drain. Time: a
+// drain whose reply never comes closes LOCK_DRAIN_CAP_SEC after the request.
+TEST(DashCoinP2PLockDrain, the_drain_is_bounded_by_count_and_by_its_cap)
+{
+    DrainRig rig;
+    rig.client.set_tx_pull(true);
+    rig.client.set_lock_drain(true);
+    for (int n = 1; n <= 3; ++n) rig.handshake_as(n, kFullBloom, 1000);
+    rig.run_seconds(1);
+    ASSERT_EQ(rig.count(1, "mempool"), 1u);
+    const int64_t started = rig.session(1)->lock_drain.started;
+    ASSERT_EQ(started, rig.fake_now);
+
+    // Count: a full inv message (Dash Core's MAX_INV_SZ), then five more.
+    std::vector<std::pair<uint32_t, uint256>> many, more;
+    for (uint32_t i = 0; i < DrainClient::LOCK_DRAIN_MAX_LOCKS; ++i)
+        many.emplace_back(kIsd, hash_n(0x01000000u + i));
+    for (uint32_t i = 0; i < 5; ++i) more.emplace_back(kIsd, hash_n(0x01800000u + i));
+    const size_t mark = rig.written(1);
+    rig.deliver(1, DrainRig::inv(many));
+    EXPECT_EQ(rig.written(1) - mark, 1u) << "one getdata for the message";
+    rig.deliver(1, DrainRig::inv(more));
+    EXPECT_EQ(rig.asked(1, mark).size(), DrainClient::LOCK_DRAIN_MAX_LOCKS);
+    EXPECT_EQ(rig.written(1) - mark, 1u) << "nothing past the bound";
+    EXPECT_EQ(rig.session(1)->lock_drain.isdlock_over, 5u);
+    EXPECT_EQ(rig.session(1)->lock_drain.reply_at, 0) << "isdlock invs do not mark the reply";
+
+    // Cap: no tx, dstx or clsig inv ever came.
+    rig.fake_now = started + DrainClient::LOCK_DRAIN_CAP_SEC - 1;
+    rig.deliver(1, DrainRig::inv({{kIsd, hash_n(0x7401)}}));
+    rig.client.tick_for_test();
+    EXPECT_TRUE(rig.session(1)->lock_drain.active);
+    rig.fake_now = started + DrainClient::LOCK_DRAIN_CAP_SEC;
+    const size_t mark2 = rig.written(1);
+    rig.deliver(1, DrainRig::inv({{kTx, hash_n(0x7402)}}));
+    const std::vector<std::pair<uint32_t, uint256>> want{{kTx, hash_n(0x7402)}};
+    EXPECT_EQ(rig.asked(1, mark2), want) << "at the cap the tx inv is pulled as always";
+    rig.client.tick_for_test();
+    EXPECT_FALSE(rig.session(1)->lock_drain.active);
+    EXPECT_EQ(rig.client.lock_drains_done(), 1u);
+}
+
+// The reply may come late: until the first inv carrying a tx, dstx or clsig
+// inv after `mempool`, and LOCK_DRAIN_TAIL_SEC after it (and
+// LOCK_DRAIN_QUIET_SEC after the last inv carrying tx invs), the peer's tx
+// invs are not pulled.
+TEST(DashCoinP2PLockDrain, a_late_reply_is_not_pulled_as_tx_invs)
+{
+    DrainRig rig;
+    rig.client.set_tx_pull(true);
+    rig.client.set_lock_drain(true);
+    for (int n = 1; n <= 3; ++n) rig.handshake_as(n, kFullBloom, 1000);
+    rig.run_seconds(1);
+    ASSERT_EQ(rig.count(1, "mempool"), 1u);
+    const int64_t started = rig.fake_now;
+    rig.pong(1);
+
+    rig.fake_now = started + 70;   // relayed isdlocks meanwhile: not the reply
+    rig.deliver(1, DrainRig::inv({{kIsd, hash_n(0x7501)}}));
+    rig.client.tick_for_test();
+    ASSERT_TRUE(rig.session(1)->lock_drain.active);
+
+    const int64_t reply = started + 120;
+    rig.fake_now = reply;
+    rig.deliver(1, DrainRig::inv({{kTx, hash_n(0x7502)}, {kIsd, hash_n(0x7503)},
+                                  {kTx, hash_n(0x7504)}, {kClsig, hash_n(0x7505)}}));
+    EXPECT_EQ(rig.session(1)->lock_drain.reply_at, reply);
+    rig.fake_now = reply + DrainClient::LOCK_DRAIN_TAIL_SEC - 1;
+    rig.deliver(1, DrainRig::inv({{kTx, hash_n(0x7506)}}));   // still within the tail
+    rig.client.tick_for_test();
+    EXPECT_TRUE(rig.session(1)->lock_drain.active);
+    rig.fake_now = reply + DrainClient::LOCK_DRAIN_TAIL_SEC;
+    rig.client.tick_for_test();
+    EXPECT_TRUE(rig.session(1)->lock_drain.active) << "tx invs came less than the quiet time ago";
+    EXPECT_EQ(rig.client.tx_pull_sent_count(), 0u) << "no tx inv of the late reply is pulled";
+
+    rig.fake_now = reply + DrainClient::LOCK_DRAIN_TAIL_SEC - 1 + DrainClient::LOCK_DRAIN_QUIET_SEC;
+    rig.client.tick_for_test();
+    EXPECT_FALSE(rig.session(1)->lock_drain.active);
+    rig.deliver(1, DrainRig::inv({{kTx, hash_n(0x7507)}}));
+    EXPECT_EQ(rig.client.tx_pull_sent_count(), 1u) << "after its reply the peer is relay again";
+}
+
+// Only NODE_BLOOM peers are asked (Dash Core disconnects any other asker,
+// net_processing.cpp:5444-5455@v24.0.5); then peers at the best height,
+// Dash Core peers, full nodes first; at most LOCK_DRAIN_PEERS drains, one at
+// a time.
+TEST(DashCoinP2PLockDrain, asks_bloom_peers_best_first_one_at_a_time)
+{
+    DrainRig rig;
+    rig.client.set_tx_pull(true);
+    rig.client.set_lock_drain(true);
+    rig.handshake_as(1, /*NODE_NETWORK only*/ 1u, 1000);
+    // Not a full node; NODE_NETWORK_LIMITED keeps it past the initial block
+    // download (an outbound peer without block service is disconnected at
+    // its version).
+    rig.handshake_as(2, /*NODE_NETWORK_LIMITED | NODE_BLOOM*/ SVC_LIMITED | (1u << 2), 1000);
+    rig.handshake_as(3, kFullBloom, 990);                     // behind the best height
+    rig.handshake_as(4, kFullBloom, 1000);
+    rig.handshake_as(5, kFullBloom, 1000, "/Satoshi:0.1/");   // other software
+    rig.run_seconds(1);
+    EXPECT_EQ(rig.count(4, "mempool"), 1u) << "at the best height, Dash Core, full";
+    for (int n : {1, 2, 3, 5}) EXPECT_EQ(rig.count(n, "mempool"), 0u) << "peer " << n;
+
+    reply_and_close(rig, 4, 4);
+    EXPECT_EQ(rig.client.lock_drains_done(), 1u);
+    EXPECT_EQ(rig.count(2, "mempool"), 1u) << "then at the best height, Dash Core";
+    for (int n : {1, 3, 5}) EXPECT_EQ(rig.count(n, "mempool"), 0u) << "peer " << n;
+
+    reply_and_close(rig, 2, 2);
+    rig.run_seconds(5);
+    EXPECT_EQ(rig.client.lock_drains_done(), DrainClient::LOCK_DRAIN_PEERS);
+    EXPECT_EQ(rig.client.lock_drain_attempts(), DrainClient::LOCK_DRAIN_PEERS);
+    EXPECT_EQ(rig.count(1, "mempool"), 0u) << "a peer without NODE_BLOOM is never asked";
+    EXPECT_EQ(rig.count(3, "mempool") + rig.count(5, "mempool"), 0u);
+}
+
+// Fewer than LOCK_DRAIN_SETTLE_PEERS handshaked peers: the first drain waits
+// LOCK_DRAIN_SETTLE_SEC. A peer that leaves inside its drain does not count;
+// the next peer is asked, and the requests are bounded.
+TEST(DashCoinP2PLockDrain, settles_first_and_a_peer_leaving_frees_the_slot)
+{
+    DrainRig rig;
+    rig.client.set_tx_pull(true);
+    rig.client.set_lock_drain(true);
+    rig.handshake_as(1, kFullBloom, 1000);
+    rig.run_seconds(DrainClient::LOCK_DRAIN_SETTLE_SEC - 1);
+    EXPECT_EQ(rig.count(1, "mempool"), 0u) << "one peer: the drain waits for others";
+    rig.run_seconds(1);
+    ASSERT_EQ(rig.count(1, "mempool"), 1u);
+
+    rig.handshake_as(2, kFullBloom, 1000);
+    rig.client.misbehaving_for_test(PoolRig::peer_key(1), 100);
+    rig.run_seconds(1);   // peer 1 leaves; its drain does not count
+    EXPECT_EQ(rig.client.lock_drains_done(), 0u);
+    rig.run_seconds(1);
+    EXPECT_EQ(rig.count(2, "mempool"), 1u) << "the next peer is asked";
+    for (int n = 3; n <= 6; ++n) {
+        rig.handshake_as(n, kFullBloom, 1000);
+        rig.client.misbehaving_for_test(PoolRig::peer_key(n - 1), 100);
+        rig.run_seconds(2);
+    }
+    EXPECT_EQ(rig.client.lock_drain_attempts(), DrainClient::LOCK_DRAIN_MAX_ATTEMPTS);
+    EXPECT_EQ(rig.client.lock_drains_done(), 0u);
+    size_t asked = 0;
+    for (int n = 1; n <= 6; ++n) asked += rig.count(n, "mempool");
+    EXPECT_EQ(asked, DrainClient::LOCK_DRAIN_MAX_ATTEMPTS) << "the requests are bounded";
+}
+
+// The drain's isdlock asks: a delivered one is not asked for again by the
+// next drain; one not delivered when its peer leaves is; none of them takes
+// a relay dedup slot, so a reply wider than the relay dedup evicts none of
+// its entries.
+TEST(DashCoinP2PLockDrain, undelivered_isdlocks_are_freed_when_the_peer_leaves)
+{
+    DrainRig rig;
+    rig.client.set_tx_pull(true);
+    rig.client.set_lock_drain(true);
+    for (int n = 1; n <= 3; ++n) rig.handshake_as(n, kFullBloom, 1000);
+    const uint256 relayed = hash_n(0x7601);
+    rig.deliver(3, DrainRig::inv({{kClsig, relayed}}));   // a relay dedup entry
+    ASSERT_TRUE(rig.client.inv_dedup().contains(kClsig, relayed));
+    const size_t dedup_before = rig.client.inv_dedup().size();
+    rig.run_seconds(1);
+    ASSERT_EQ(rig.count(1, "mempool"), 1u);
+
+    auto [m1, h1] = isdlock_msg(1);
+    auto [m2, h2] = isdlock_msg(2);
+    std::vector<std::pair<uint32_t, uint256>> wide{{kIsd, h1}, {kIsd, h2}};
+    for (uint32_t i = 0; i < 2 * InvDedup::DEFAULT_CAPACITY; ++i)
+        wide.emplace_back(kIsd, hash_n(0x02000000u + i));
+    rig.deliver(1, DrainRig::inv(wide));
+    EXPECT_EQ(rig.session(1)->lock_drain.isdlock_pulled, wide.size());
+    EXPECT_TRUE(rig.client.inv_dedup().contains(kClsig, relayed))
+        << "a wide reply must not evict the relay dedup";
+    EXPECT_EQ(rig.client.inv_dedup().size(), dedup_before);
+
+    rig.deliver(1, std::move(m1));   // h1 delivered, h2 and the rest not
+    EXPECT_EQ(rig.session(1)->lock_drain.isdlock_delivered, 1u);
+    EXPECT_EQ(rig.client.lock_drain_delivered_count(), 1u);
+    rig.client.misbehaving_for_test(PoolRig::peer_key(1), 100);
+    rig.run_seconds(DrainClient::LOCK_DRAIN_SETTLE_SEC);   // peer 1 leaves; peer 2 is asked next
+    ASSERT_EQ(rig.count(2, "mempool"), 1u);
+    EXPECT_EQ(rig.client.lock_drain_known_count(), 1u) << "only the delivered one stays known";
+
+    const size_t mark = rig.written(2);
+    rig.deliver(2, DrainRig::inv({{kIsd, h1}, {kIsd, h2}}));
+    const std::vector<std::pair<uint32_t, uint256>> want{{kIsd, h2}};
+    EXPECT_EQ(rig.asked(2, mark), want) << "the undelivered one is asked for again, the delivered one not";
+    rig.deliver(2, std::move(m2));
+    EXPECT_EQ(rig.session(2)->lock_drain.isdlock_delivered, 1u);
+}
+
+// tx invs a drain did not pull are watched: announced by a peer without an
+// open drain, or received, they count as seen; otherwise, after
+// LOCK_DRAIN_WATCH_SEC, as unseen.
+TEST(DashCoinP2PLockDrain, counts_the_undrained_txs_seen_elsewhere)
+{
+    DrainRig rig;
+    rig.client.set_tx_pull(true);
+    rig.client.set_lock_drain(true);
+    for (int n = 1; n <= 3; ++n) rig.handshake_as(n, kFullBloom, 1000);
+    rig.run_seconds(1);
+    ASSERT_EQ(rig.count(1, "mempool"), 1u);
+    rig.deliver(1, DrainRig::inv({{kTx, hash_n(0x7701)}, {kTx, hash_n(0x7702)},
+                                  {kDstx, hash_n(0x7703)}}));
+    rig.deliver(3, DrainRig::inv({{kTx, hash_n(0x7701)}}));
+    EXPECT_EQ(rig.client.lock_drain_skipped_seen_count(), 1u);
+    rig.run_seconds(DrainClient::LOCK_DRAIN_WATCH_SEC);
+    EXPECT_EQ(rig.client.lock_drain_skipped_unseen_count(), 2u);
+    EXPECT_EQ(rig.client.lock_drain_skipped_unwatched_count(), 0u);
+    EXPECT_NE(rig.client.tx_ingest_status().find("drain_tx_not_pulled=3 "), std::string::npos)
+        << rig.client.tx_ingest_status();
+}
+
+// Not armed: no `mempool` is sent and every inv is handled as before.
+TEST(DashCoinP2PLockDrain, off_by_default)
+{
+    DrainRig rig;
+    rig.client.set_tx_pull(true);
+    EXPECT_FALSE(rig.client.lock_drain_enabled());
+    for (int n = 1; n <= 3; ++n) rig.handshake_as(n, kFullBloom, 1000);
+    rig.run_seconds(DrainClient::LOCK_DRAIN_SETTLE_SEC + 1);
+    for (int n = 1; n <= 3; ++n) EXPECT_EQ(rig.count(n, "mempool"), 0u);
+    rig.deliver(1, DrainRig::inv({{kTx, hash_n(0x7801)}}));
+    EXPECT_EQ(rig.client.tx_pull_sent_count(), 1u);
+}
+
+// The drain's traffic counters against the serialized messages of a
+// Core-shaped reply: N pool txs, L of them locked (an ISDLOCK inv each), one
+// ChainLock inv; then the L locks it asked for, two inputs each.
+TEST(DashCoinP2PLockDrain, counts_the_reply_traffic_in_wire_bytes)
+{
+    DrainRig rig;
+    rig.client.set_tx_pull(true);
+    rig.client.set_lock_drain(true);
+    for (int n = 1; n <= 3; ++n) rig.handshake_as(n, kFullBloom, 1000);
+    rig.run_seconds(1);
+    ASSERT_EQ(rig.count(1, "mempool"), 1u);
+    const auto& sent = rig.wrote[PoolRig::peer_key(1)];
+    ASSERT_GE(sent.size(), 2u);
+    EXPECT_EQ(sent[sent.size() - 2].cmd, "mempool");
+    EXPECT_EQ(sent[sent.size() - 2].payload, 0u) << "`mempool` has no payload";
+    EXPECT_EQ(sent.back().cmd, "ping") << "a ping right after it";
+
+    constexpr uint32_t N = 300, L = 270;
+    std::vector<std::pair<uint32_t, uint256>> reply;
+    for (uint32_t i = 0; i < N; ++i) {
+        reply.emplace_back(kTx, hash_n(0x02000000u + i));
+        if (i < L) reply.emplace_back(kIsd, hash_n(0x03000000u + i));
+    }
+    reply.emplace_back(kClsig, hash_n(0x04000000u));
+    auto inv = DrainRig::inv(reply);
+    PackStream ps = inv->m_data;
+    const uint64_t inv_payload = ps.get_span().size();
+    const size_t mark = rig.written(1);
+    rig.deliver(1, std::move(inv));
+
+    const auto& d = rig.session(1)->lock_drain;
+    EXPECT_EQ(inv_payload, 3u + 36u * (N + L + 1));
+    EXPECT_EQ(d.inv_bytes, 24u + inv_payload);
+    // The clsig's own getdata (normal path) first, then the drain's one.
+    ASSERT_EQ(rig.written(1), mark + 2);
+    const auto& getdata = rig.wrote[PoolRig::peer_key(1)][mark + 1];
+    EXPECT_EQ(getdata.cmd, "getdata");
+    EXPECT_EQ(getdata.items.size(), L);
+    EXPECT_EQ(d.getdata_bytes, 24u + getdata.payload);
+
+    uint64_t lock_bytes = 0;
+    for (uint32_t i = 0; i < L; ++i) {
+        std::vector<p2p::GovOutPoint> in(2);
+        in[0].hash = hash_n(0x05000000u + i);
+        in[0].index = 0;
+        in[1].hash = hash_n(0x06000000u + i);
+        in[1].index = 1;
+        auto m = p2p::message_isdlock::make_raw(uint8_t{1}, in, hash_n(0x02000000u + i),
+                                                hash_n(0x0c), std::vector<uint8_t>(96, 0xab));
+        PackStream mp = m->m_data;
+        lock_bytes += 24 + mp.get_span().size();
+        rig.deliver(1, std::move(m));
+    }
+    EXPECT_EQ(d.locks_received, L);
+    EXPECT_EQ(d.lock_bytes, lock_bytes);
+    EXPECT_EQ(lock_bytes, uint64_t{L} * (24 + 1 + 1 + 72 + 32 + 32 + 96));
+    // N=300, L=270: inv 20,583 B, getdata 9,747 B, locks 69,660 B.
+    EXPECT_EQ(d.inv_bytes, 20'583u);
+    EXPECT_EQ(d.getdata_bytes, 9'747u);
+    EXPECT_EQ(d.lock_bytes, 69'660u);
+}
+
+// The reply starts only after the pong that answers the ping sent right after
+// `mempool`: Dash Core keeps sending relayed tx invs while the request waits
+// behind the peer's getdata requests (net_processing.cpp:5899-5915@v24.0.5).
+// A tx inv before that pong starts no tail.
+TEST(DashCoinP2PLockDrain, the_reply_starts_only_after_the_pong)
+{
+    DrainRig rig;
+    rig.client.set_tx_pull(true);
+    rig.client.set_lock_drain(true);
+    for (int n = 1; n <= 3; ++n) rig.handshake_as(n, kFullBloom, 1000);
+    rig.run_seconds(1);
+    ASSERT_EQ(rig.count(1, "mempool"), 1u);
+    ASSERT_EQ(rig.count(1, "ping"), 1u);
+    const int64_t started = rig.fake_now;
+
+    rig.deliver(1, DrainRig::inv({{kTx, hash_n(0x7901)}, {kClsig, hash_n(0x7902)}}));   // relayed
+    EXPECT_EQ(rig.session(1)->lock_drain.reply_at, 0) << "before the pong: not the reply";
+    rig.fake_now = started + DrainClient::LOCK_DRAIN_TAIL_SEC + DrainClient::LOCK_DRAIN_QUIET_SEC + 5;
+    rig.client.tick_for_test();
+    ASSERT_TRUE(rig.session(1)->lock_drain.active) << "no tail started";
+    rig.deliver(1, p2p::message_pong::make_raw(rig.last_ping.at(PoolRig::peer_key(1)) ^ 2u));
+    EXPECT_FALSE(rig.session(1)->lock_drain.pong_seen) << "another nonce";
+
+    rig.pong(1);
+    EXPECT_TRUE(rig.session(1)->lock_drain.pong_seen);
+    const int64_t reply = rig.fake_now;
+    rig.deliver(1, DrainRig::inv({{kTx, hash_n(0x7903)}, {kClsig, hash_n(0x7904)}}));
+    EXPECT_EQ(rig.session(1)->lock_drain.reply_at, reply);
+    EXPECT_EQ(rig.client.tx_pull_sent_count(), 0u);
+    rig.fake_now = reply + DrainClient::LOCK_DRAIN_TAIL_SEC;
+    rig.client.tick_for_test();
+    EXPECT_FALSE(rig.session(1)->lock_drain.active);
+}
+
+// The drain waits for the lock checker (set_lock_drain_ready_fn), and starts
+// LOCK_DRAIN_READY_WAIT_SEC after the first handshake in any case.
+TEST(DashCoinP2PLockDrain, waits_for_the_lock_checker)
+{
+    for (const bool becomes_ready : {true, false}) {
+        SCOPED_TRACE(becomes_ready ? "ready later" : "never ready");
+        DrainRig rig;
+        rig.client.set_tx_pull(true);
+        rig.client.set_lock_drain(true);
+        bool ready = false;
+        int asked = 0;
+        rig.client.set_lock_drain_ready_fn([&] { ++asked; return ready; });
+        const int64_t first = rig.fake_now;
+        for (int n = 1; n <= 3; ++n) rig.handshake_as(n, kFullBloom, 1000);
+        rig.run_seconds(DrainClient::LOCK_DRAIN_SETTLE_SEC + 20);
+        EXPECT_GT(asked, 0);
+        for (int n = 1; n <= 3; ++n) EXPECT_EQ(rig.count(n, "mempool"), 0u) << "the checker is not ready";
+        if (becomes_ready) {
+            ready = true;
+            rig.run_seconds(1);
+            EXPECT_EQ(rig.count(1, "mempool"), 1u);
+        } else {
+            rig.run_seconds(first + DrainClient::LOCK_DRAIN_READY_WAIT_SEC - 1 - rig.fake_now);
+            EXPECT_EQ(rig.count(1, "mempool"), 0u);
+            rig.run_seconds(1);
+            EXPECT_EQ(rig.count(1, "mempool"), 1u) << "the drain runs after the longest wait";
+        }
+    }
+}
+
+// The lock checker reads the median start height of the handshaked peers: the
+// middle one for an odd count, the lower middle one for an even count.
+TEST(DashCoinP2PLockDrain, median_peer_height_is_the_lower_middle)
+{
+    DrainRig rig;
+    EXPECT_EQ(rig.client.median_peer_start_height(), 0u) << "no peer";
+    rig.handshake_as(1, kFullBloom, 1000);
+    rig.handshake_as(2, kFullBloom, 999'999);
+    EXPECT_EQ(rig.client.median_peer_start_height(), 1000u) << "two peers: the lower middle one";
+    rig.handshake_as(3, kFullBloom, 1001);
+    EXPECT_EQ(rig.client.median_peer_start_height(), 1001u);
+    EXPECT_EQ(rig.client.best_peer_height(), 999'999u) << "the highest announced";
+}
+
+// A peer announcing start height 0 is left out of the median.
+TEST(DashCoinP2PLockDrain, median_peer_height_leaves_out_a_peer_announcing_zero)
+{
+    DrainRig rig;
+    rig.handshake_as(1, kFullBloom, 0);
+    EXPECT_EQ(rig.client.median_peer_start_height(), 0u) << "only a peer announcing 0: none";
+    rig.handshake_as(2, kFullBloom, 1000);
+    EXPECT_EQ(rig.client.median_peer_start_height(), 1000u) << "two peers, one announcing 0";
+    rig.handshake_as(3, kFullBloom, 1002);
+    EXPECT_EQ(rig.client.median_peer_start_height(), 1000u) << "the lower middle of 1000 and 1002";
+}
+
+// Tip-change SECOND carrier (orphan h=2584571, 2026-12-07). The tip-change
+// getmnlistd goes to the primary; when the primary does not have the block yet
+// it never answers. send_getmnlistd_second() asks one more peer at the same
+// moment, never the primary, and only for an incremental (non-ZERO base) ask.
+TEST(DashTipSml, tip_getmnlistd_second_ask_goes_to_a_peer_other_than_the_primary)
+{
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary (first handshaked)
+    rig.handshake_services(2, SVC_FULL);
+    rig.handshake_services(3, SVC_FULL);
+    ASSERT_EQ(rig.client.handshaked_peer_count(), 3u);
+
+    const uint256 base = hash_n(7100);
+    for (int round = 0; round < 6; ++round) {
+        std::vector<uint64_t> before;
+        for (int i = 1; i <= 3; ++i) before.push_back(rig.session(i)->msgs_sent);
+        const uint256 tip = hash_n(7200 + round);
+        rig.client.send_getmnlistd(base, tip, dash::coin::AskPurpose::Tip);
+        const std::string second = rig.client.send_getmnlistd_second(base, tip);
+
+        EXPECT_EQ(rig.session(1)->msgs_sent - before[0], 1u)
+            << "round " << round << ": the primary gets exactly the first ask";
+        ASSERT_FALSE(second.empty()) << "round " << round << ": a second peer must be asked";
+        EXPECT_NE(second, PoolRig::peer_key(1))
+            << "round " << round << ": the second ask must not go to the primary";
+        EXPECT_EQ((rig.session(2)->msgs_sent - before[1])
+                      + (rig.session(3)->msgs_sent - before[2]), 1u)
+            << "round " << round << ": exactly one non-primary peer is asked";
+    }
+}
+
+TEST(DashTipSml, tip_getmnlistd_second_ask_skips_full_list_and_lone_primary)
+{
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+
+    // A ZERO base asks for the whole list: never sent twice.
+    const uint64_t p2_before = rig.session(2)->msgs_sent;
+    EXPECT_TRUE(rig.client.send_getmnlistd_second(uint256::ZERO, hash_n(7300)).empty());
+    EXPECT_EQ(rig.session(2)->msgs_sent, p2_before);
+
+    // One other peer: it gets the second ask every time, also when it was the
+    // last carrier (the rotating picker would skip it and land on the primary).
+    for (int round = 0; round < 3; ++round) {
+        const uint64_t p1 = rig.session(1)->msgs_sent;
+        const uint64_t p2 = rig.session(2)->msgs_sent;
+        EXPECT_EQ(rig.client.send_getmnlistd_second(hash_n(7400), hash_n(7410 + round)),
+                  PoolRig::peer_key(2)) << "round " << round;
+        EXPECT_EQ(rig.session(1)->msgs_sent, p1) << "round " << round;
+        EXPECT_EQ(rig.session(2)->msgs_sent, p2 + 1u) << "round " << round;
+    }
+
+    // Only the primary is up: no second ask (it already has the first one).
+    PoolRig lone;
+    lone.handshake_services(1, SVC_FULL);
+    const uint64_t p1_before = lone.session(1)->msgs_sent;
+    EXPECT_TRUE(lone.client.send_getmnlistd_second(hash_n(7301), hash_n(7302)).empty());
+    EXPECT_EQ(lone.session(1)->msgs_sent, p1_before);
+}
+
+// The peer that announced the block holds it, so it gets the second ask ahead
+// of the rotation; an announcement by the primary falls back to the rotation.
+TEST(DashTipSml, tip_getmnlistd_second_ask_prefers_the_block_announcer)
+{
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+    rig.handshake_services(3, SVC_FULL);
+    rig.handshake_services(4, SVC_FULL);
+
+    for (int round = 0; round < 4; ++round) {
+        const uint256 tip = hash_n(7500 + round);
+        rig.client.record_block_announcer_for_test(tip, PoolRig::peer_key(3));
+        EXPECT_EQ(rig.client.send_getmnlistd_second(hash_n(7499), tip), PoolRig::peer_key(3))
+            << "round " << round << ": the announcer must be asked, not the next in rotation";
+    }
+
+    const uint256 own = hash_n(7600);
+    rig.client.record_block_announcer_for_test(own, PoolRig::peer_key(1));
+    const std::string k = rig.client.send_getmnlistd_second(hash_n(7499), own);
+    EXPECT_FALSE(k.empty());
+    EXPECT_NE(k, PoolRig::peer_key(1)) << "an announcing primary never gets the second ask";
+}
+
+// The second ask must not take over the "last carrier" slot: a later re-ask
+// strikes the carrier of the rotating (fold) ask that stayed silent, never the
+// peer that only got the extra tip ask.
+TEST(DashTipSml, reask_strikes_the_fold_carrier_not_the_second_tip_peer)
+{
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+    rig.handshake_services(3, SVC_FULL);
+
+    const std::string x = rig.client.select_stateful_peer_key_for_test();  // fold carrier
+    ASSERT_FALSE(x.empty());
+    const std::string y = rig.client.send_getmnlistd_second(hash_n(7700), hash_n(7701));
+    ASSERT_FALSE(y.empty());
+    ASSERT_NE(x, y);
+
+    rig.client.send_getmnlistd_reask(hash_n(7700), hash_n(7702), dash::coin::AskPurpose::Tip);
+    EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(x), 1)
+        << "the silent fold carrier is the one struck";
+    EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(y), 0)
+        << "the second tip peer must not be struck for the fold's silence";
+}
+
+// A tip ask sent again (the timeout re-ask) goes to a carrier not asked for
+// that block yet: the full list ask after a wipe goes to the primary, and its
+// repeat must not go back to it when it stayed silent.
+TEST(DashTipSml, tip_reask_goes_to_a_peer_not_asked_for_that_block)
+{
+    using dash::coin::AskPurpose;
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+    rig.handshake_services(3, SVC_FULL);
+    const auto& book = rig.client.tip_ask_book();
+    const uint256 t = hash_n(7900);
+
+    rig.client.send_getmnlistd(uint256::ZERO, t, AskPurpose::Tip);
+    ASSERT_TRUE(book.has_ask(t, PoolRig::peer_key(1)));
+    ASSERT_EQ(book.ask_count(), 1u);
+
+    rig.client.send_getmnlistd_reask(uint256::ZERO, t, AskPurpose::Tip);
+    EXPECT_EQ(book.ask_count(), 2u) << "the repeat went to a peer not asked before";
+    rig.client.send_getmnlistd_reask(uint256::ZERO, t, AskPurpose::Tip);
+    EXPECT_EQ(book.ask_count(), 3u);
+    for (int i = 1; i <= 3; ++i)
+        EXPECT_TRUE(book.has_ask(t, PoolRig::peer_key(i))) << "peer " << i;
+
+    // Every carrier was asked: the repeat still goes out.
+    const uint64_t before = rig.client.total_msgs_sent();
+    rig.client.send_getmnlistd_reask(uint256::ZERO, t, AskPurpose::Tip);
+    EXPECT_EQ(rig.client.total_msgs_sent() - before, 1u);
+}
+
+// The first repeats of a full list ask for an empty list do not strike the
+// carrier asked last; the striking re-ask does. Both go to a carrier not yet
+// asked for that block.
+TEST(DashTipSml, empty_list_reask_without_strike_leaves_the_carrier)
+{
+    using dash::coin::AskPurpose;
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+    rig.handshake_services(3, SVC_FULL);
+    const auto& book = rig.client.tip_ask_book();
+    const uint256 t = hash_n(7950);
+
+    const std::string x = rig.client.select_stateful_peer_key_for_test();
+    ASSERT_FALSE(x.empty());
+    rig.client.send_getmnlistd_reask_no_strike(uint256::ZERO, t);
+    rig.client.send_getmnlistd_reask_no_strike(uint256::ZERO, t);
+    for (int i = 1; i <= 3; ++i)
+        EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(PoolRig::peer_key(i)), 0)
+            << "attempts 1 and 2 strike nobody (peer " << i << ")";
+    EXPECT_EQ(book.ask_count(), 2u) << "each repeat went to a carrier not asked before";
+
+    // From attempt 3 the maintainer sends the striking re-ask: the carrier
+    // asked last (the second repeat's) is struck once.
+    rig.client.send_getmnlistd_reask(uint256::ZERO, t, AskPurpose::Tip);
+    int struck = 0;
+    for (int i = 1; i <= 3; ++i)
+        struck += rig.client.bulk_nonserver_strikes_for_test(PoolRig::peer_key(i));
+    EXPECT_EQ(struck, 1) << "attempt 3 strikes one carrier";
+}
+
+// Only a getmnlistd sent for the tip feed (AskPurpose::Tip) is recorded in
+// the tip ask book. A historical ask (member-set, fold or anchor snapshot) is
+// written to the peer and not recorded, through every send function.
+TEST(DashTipSml, only_tip_getmnlistd_asks_enter_the_tip_ask_book)
+{
+    using dash::coin::AskPurpose;
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+    rig.handshake_services(3, SVC_FULL);
+    const auto sent = [&] {
+        uint64_t n = 0;
+        for (int i = 1; i <= 3; ++i) n += rig.session(i)->msgs_sent;
+        return n;
+    };
+    const auto& book = rig.client.tip_ask_book();
+    ASSERT_EQ(book.ask_count(), 0u);
+
+    uint64_t before = sent();
+    rig.client.send_getmnlistd(uint256::ZERO, hash_n(7801), AskPurpose::Historical);
+    rig.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(7802), AskPurpose::Historical);
+    rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(7802), AskPurpose::Historical);
+    EXPECT_GE(sent() - before, 3u) << "the three historical asks were written";
+    EXPECT_EQ(book.ask_count(), 0u) << "a historical ask is not a tip ask";
+
+    before = sent();
+    const uint256 base = hash_n(7810);
+    rig.client.send_getmnlistd(base, hash_n(7811), AskPurpose::Tip);
+    EXPECT_TRUE(book.has_ask(hash_n(7811), PoolRig::peer_key(1)))
+        << "the tip ask to the primary is recorded";
+    const std::string second = rig.client.send_getmnlistd_second(base, hash_n(7811));
+    ASSERT_FALSE(second.empty());
+    EXPECT_TRUE(book.has_ask(hash_n(7811), second)) << "the second tip ask is recorded";
+    rig.client.send_getmnlistd_rotating(base, hash_n(7812), AskPurpose::Tip);
+    rig.client.send_getmnlistd_reask(base, hash_n(7813), AskPurpose::Tip);
+    rig.client.send_getmnlistd_reask_refused(base, hash_n(7814), PoolRig::peer_key(2));
+    EXPECT_GE(sent() - before, 5u);
+    EXPECT_EQ(book.ask_count(), 5u) << "every tip ask is recorded";
+    EXPECT_EQ(book.target_count(), 4u);
+}
+
+// A historical ask answered twice by the peer that was asked. The consumer
+// claims the first reply and drops its await (as the quorum member source
+// does), so the second copy reaches the tip feed. It arrives there as not
+// solicited: the historical ask was never a tip ask. A tip ask is the
+// control: its first reply is solicited, a second copy is not.
+TEST(DashTipSml, second_copy_of_a_historical_reply_is_unsolicited_on_the_tip_feed)
+{
+    using dash::coin::AskPurpose;
+    using dash::coin::vendor::CSimplifiedMNListDiff;
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+
+    const uint256 old_block = hash_n(7820);
+    bool awaiting = true;
+    rig.client.add_historical_mnlistdiff_filter(
+        [&](const CSimplifiedMNListDiff& d) {
+            if (!awaiting || d.blockHash != old_block) return false;
+            awaiting = false;
+            return true;
+        });
+    std::vector<dash::coin::TipDiffContext> fed;
+    rig.coin_state.new_mnlistdiff.subscribe(
+        [&](const CSimplifiedMNListDiff&) {
+            fed.push_back(rig.client.current_tip_diff_context());
+        });
+
+    const uint64_t p1 = rig.session(1)->msgs_sent;
+    rig.client.send_getmnlistd(uint256::ZERO, old_block, AskPurpose::Historical);
+    ASSERT_EQ(rig.session(1)->msgs_sent, p1 + 1u) << "the ask went to the primary";
+    EXPECT_EQ(rig.client.tip_ask_book().ask_count(), 0u);
+
+    CSimplifiedMNListDiff reply;   // ZERO base
+    reply.blockHash = old_block;
+    rig.deliver(1, p2p::message_mnlistdiff::make_raw(reply));
+    EXPECT_FALSE(awaiting) << "the historical consumer claimed the first reply";
+    EXPECT_TRUE(fed.empty()) << "a claimed reply does not reach the tip feed";
+    rig.deliver(1, p2p::message_mnlistdiff::make_raw(reply));
+    ASSERT_EQ(fed.size(), 1u) << "the second copy reaches the tip feed";
+    EXPECT_EQ(fed[0].peer_key, PoolRig::peer_key(1));
+    EXPECT_FALSE(fed[0].solicited) << "a historical ask does not make a tip diff solicited";
+
+    const uint256 tip = hash_n(7821);
+    rig.client.send_getmnlistd(uint256::ZERO, tip, AskPurpose::Tip);
+    CSimplifiedMNListDiff tip_reply;
+    tip_reply.blockHash = tip;
+    rig.deliver(1, p2p::message_mnlistdiff::make_raw(tip_reply));
+    rig.deliver(1, p2p::message_mnlistdiff::make_raw(tip_reply));
+    ASSERT_EQ(fed.size(), 3u);
+    EXPECT_TRUE(fed[1].solicited) << "the reply to a tip ask is solicited";
+    EXPECT_FALSE(fed[2].solicited) << "one ask covers one reply";
+}
+
+namespace {
+
+// Puts the process-wide K-carrier fan-out flag and width
+// (fresh_datum_race_enabled / fresh_datum_race_k) and the getmnlistd tracker
+// flag back as they were when the test ends.
+struct GetmnlistdFlagsGuard
+{
+    bool fanout  = dash::coin::fresh_datum_race_enabled();
+    int  k       = dash::coin::fresh_datum_race_k();
+    bool tracker = dash::coin::embedded_getmnlistd_tracker_enabled();
+    ~GetmnlistdFlagsGuard()
+    {
+        dash::coin::set_fresh_datum_race_enabled(fanout);
+        dash::coin::set_fresh_datum_race_k(k);
+        dash::coin::set_embedded_getmnlistd_tracker_enabled(tracker);
+    }
+};
+
+// Full attach + version/verack for a peer at `addr`, advertising SVC_FULL.
+void handshake_full_at(PoolRig& rig, const NetService& addr)
+{
+    rig.client.attach_peer_for_test(addr);
+    rig.client.handle(rig.version_msg(1000, "/Dash Core:21.1.0/", SVC_FULL), addr);
+    rig.client.handle(p2p::message_verack::make_raw(), addr);
+}
+
+uint64_t msgs_sent_to(const PoolRig& rig, const std::vector<std::string>& keys)
+{
+    uint64_t n = 0;
+    for (const auto& key : keys)
+        if (const PeerSession* s = rig.client.peer_session(key)) n += s->msgs_sent;
+    return n;
+}
+
+} // namespace
+
+// The two re-ask send paths other than the single rotating carrier record a
+// Tip ask for every carrier they write to, and nothing for a historical
+// re-ask:
+//   * the K-carrier fan-out (race_getmnlistd; fresh_datum_race_enabled on,
+//     K = 2), three peers in three /16 groups: every re-ask goes to two of
+//     them;
+//   * the slot tracker (reask_via_tracker; tracker flag on, fan-out off, so
+//     K = 1): every re-ask goes to one capable peer.
+TEST(DashTipSml, fanout_and_tracker_reasks_record_tip_asks_only)
+{
+    using dash::coin::AskPurpose;
+    GetmnlistdFlagsGuard flags;
+    {   // K-carrier fan-out
+        PoolRig rig;
+        const std::vector<NetService> addrs{PoolRig::peer_addr(1),
+                                            NetService{std::string("198.51.100.1"), 19999},
+                                            NetService{std::string("203.0.113.1"), 19999}};
+        std::vector<std::string> keys;
+        for (const auto& a : addrs) {
+            handshake_full_at(rig, a);
+            keys.push_back(a.to_string());
+        }
+        ASSERT_EQ(rig.client.handshaked_peer_count(), 3u);
+        dash::coin::set_fresh_datum_race_enabled(true);
+        dash::coin::set_fresh_datum_race_k(2);
+        ASSERT_EQ(dash::coin::fresh_datum_race_width(), 2);
+        const auto& book = rig.client.tip_ask_book();
+
+        uint64_t before = msgs_sent_to(rig, keys);
+        rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(7850), AskPurpose::Historical);
+        EXPECT_EQ(msgs_sent_to(rig, keys) - before, 2u)
+            << "the historical re-ask goes to two peers";
+        EXPECT_EQ(book.ask_count(), 0u) << "a historical re-ask is not a tip ask";
+
+        const uint256 base = hash_n(7851);
+        before = msgs_sent_to(rig, keys);
+        rig.client.send_getmnlistd_reask(base, hash_n(7852), AskPurpose::Tip);
+        rig.client.send_getmnlistd_reask_refused(base, hash_n(7853), std::string());
+        EXPECT_EQ(msgs_sent_to(rig, keys) - before, 4u)
+            << "each tip re-ask goes to two peers";
+        EXPECT_EQ(book.ask_count(), 4u) << "every tip ask of the fan-out is recorded";
+        EXPECT_EQ(book.target_count(), 2u);
+        size_t asked = 0;
+        for (const auto& key : keys) asked += book.has_ask(hash_n(7852), key) ? 1u : 0u;
+        EXPECT_EQ(asked, 2u);
+    }
+    for (const AskPurpose purpose : {AskPurpose::Historical, AskPurpose::Tip}) {
+        SCOPED_TRACE(purpose == AskPurpose::Tip ? "tracker, tip re-ask"
+                                                : "tracker, historical re-ask");
+        PoolRig rig;
+        rig.handshake_services(1, SVC_FULL);   // primary
+        rig.handshake_services(2, SVC_FULL);
+        rig.handshake_services(3, SVC_FULL);
+        dash::coin::set_fresh_datum_race_enabled(false);
+        dash::coin::set_embedded_getmnlistd_tracker_enabled(true);
+        ASSERT_EQ(dash::coin::fresh_datum_race_width(), 1);
+        const std::vector<std::string> keys{PoolRig::peer_key(1), PoolRig::peer_key(2),
+                                            PoolRig::peer_key(3)};
+        const uint64_t before = msgs_sent_to(rig, keys);
+        rig.client.send_getmnlistd_reask(hash_n(7860), hash_n(7861), purpose);
+        EXPECT_EQ(msgs_sent_to(rig, keys) - before, 1u) << "the tracker asks one capable peer";
+        EXPECT_EQ(rig.client.tip_ask_book().ask_count(), purpose == AskPurpose::Tip ? 1u : 0u);
+        dash::coin::set_embedded_getmnlistd_tracker_enabled(false);
+    }
+}
+
+// The refusal re-ask strikes the peer whose reply was refused (the key the
+// maintainer passes), not the last stateful carrier. An empty key strikes
+// nobody.
+TEST(DashTipSml, refusal_reask_strikes_the_refused_peer_not_the_last_carrier)
+{
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+    rig.handshake_services(3, SVC_FULL);
+
+    rig.client.send_getmnlistd_reask_refused(hash_n(7870), hash_n(7871), std::string());
+    for (int i = 1; i <= 3; ++i)
+        EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(PoolRig::peer_key(i)), 0)
+            << "an empty key strikes nobody (peer " << i << ")";
+
+    const std::string last = rig.client.select_stateful_peer_key_for_test();
+    ASSERT_FALSE(last.empty());
+    const std::string refused =
+        last == PoolRig::peer_key(2) ? PoolRig::peer_key(3) : PoolRig::peer_key(2);
+    rig.client.send_getmnlistd_reask_refused(hash_n(7870), hash_n(7872), refused);
+    EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(refused), 1)
+        << "the peer whose reply was refused is struck";
+    EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(last), 0)
+        << "the last stateful carrier is not struck for another peer's reply";
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// OUTBOUND SERVICE FLAGS — Dash Core VERSION HasAllDesirableServiceFlags
+// ══════════════════════════════════════════════════════════════════════════
+//
+// Oracle: Dash Core v24.0.2.
+//   net_processing.cpp:3972-3977  ExpectServicesFromConn() &&
+//                                 !HasAllDesirableServiceFlags -> fDisconnect
+//   net.h:939-949                 ExpectServicesFromConn: false for inbound,
+//                                 manual and feeler connections
+//   protocol.cpp:12               g_initial_block_download_completed(false)
+//   protocol.cpp:252-257          GetDesirableServiceFlags
+//   protocol.cpp:259-261          SetServiceFlagsIBDCache
+//   protocol.h:383-386            HasAllDesirableServiceFlags
+//   net_processing.cpp:2281       UpdatedBlockTip: SetServiceFlagsIBDCache(!fInitialDownload)
+//   net_processing.cpp:3944-3948  a redundant version is logged and ignored
+//   net_processing.cpp:4186-4190  a message before the version is logged and ignored
+//   net_processing.cpp:4194-4199  a redundant verack is ignored
+//
+// Like Dash Core, an outbound peer that is not a manual connection and does
+// not offer the desirable services is disconnected at its version: no
+// verack, flagged, counted, and its address is held off the dial plan. In the
+// initial block download that means NODE_NETWORK; after it, NODE_NETWORK or
+// NODE_NETWORK_LIMITED. A protected peer (pinned key, loopback, private LAN)
+// is our manual connection and is kept. elect_primary() prefers a peer that
+// can serve blocks. The PoolRig addresses (192.0.2.x) are not protected, and
+// PoolRig stands for a node past its initial block download.
+
+namespace {
+
+constexpr uint64_t kSvcBloomOnly = 1u << 2;   // NODE_BLOOM: no block service
+
+struct ServiceRig : PoolRig
+{
+    std::map<std::string, std::vector<std::string>> wrote;   // per peer: commands, in order
+    int height_callbacks{0};
+
+    ServiceRig()
+    {
+        use_fake_clock();
+        client.set_max_peers(8);
+        client.set_write_tap_for_test([this](const std::string& k, const RawMessage& m) {
+            wrote[k].push_back(m.m_command);
+        });
+        client.set_on_peer_height([this](uint32_t) { ++height_callbacks; });
+    }
+    /// attach + version + verack for a peer at `a` advertising `services`.
+    void handshake_at(const NetService& a, uint64_t services, uint32_t height = 1000)
+    {
+        client.attach_peer_for_test(a);
+        client.handle(version_msg(height, "/Dash Core:24.0.5/", services), a);
+        client.handle(p2p::message_verack::make_raw(), a);
+    }
+    size_t count(const NetService& a, const std::string& cmd) const
+    {
+        const auto it = wrote.find(a.to_string());
+        if (it == wrote.end()) return 0;
+        return static_cast<size_t>(std::count(it->second.begin(), it->second.end(), cmd));
+    }
+    bool handshaked(const NetService& a) const
+    {
+        const PeerSession* s = client.peer_session(a.to_string());
+        return s && s->handshake.complete();
+    }
+    bool is_primary(const NetService& a) const
+    {
+        const PeerSession* s = client.peer_session(a.to_string());
+        return s && s->primary;
+    }
+    bool flagged(const NetService& a) const
+    {
+        return client.flagged_for_disconnect_for_test(a.to_string());
+    }
+};
+
+/// The peer at `a` was kept: answered with one verack, handshaked, not
+/// flagged, not counted, not on cooldown.
+void expect_kept(const ServiceRig& rig, const NetService& a, const char* what)
+{
+    EXPECT_FALSE(rig.flagged(a)) << what;
+    EXPECT_EQ(rig.count(a, "verack"), 1u) << what;
+    EXPECT_TRUE(rig.handshaked(a)) << what;
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 0u) << what;
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(a.to_string())) << what;
+}
+
+/// A non-protected peer advertising `svc` (no block service) at its version.
+void expect_no_block_service_disconnect(uint64_t svc)
+{
+    const std::string what = "services=" + std::to_string(svc);
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.handshake_at(a, svc, /*height=*/5000);
+
+    EXPECT_TRUE(rig.flagged(a)) << what;
+    EXPECT_EQ(rig.count(a, "version"), 1u) << what << ": our own version went out at attach";
+    EXPECT_EQ(rig.count(a, "verack"), 0u) << what << ": a peer without block service gets no verack";
+    EXPECT_FALSE(rig.handshaked(a)) << what << ": its verack is dropped, the handshake never completes";
+    EXPECT_FALSE(rig.is_primary(a)) << what;
+    EXPECT_FALSE(rig.client.is_handshake_complete()) << what;
+    EXPECT_EQ(rig.client.handshaked_peer_count(), 0u) << what;
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u) << what;
+    EXPECT_EQ(rig.client.best_peer_height(), 0u) << what << ": the height of a dropped peer is not used";
+    EXPECT_EQ(rig.height_callbacks, 0) << what;
+
+    // Held off the dial plan for the backoff, from the version on.
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(a.to_string())) << what;
+    const int64_t at = rig.fake_now;
+
+    // The pool tick removes it; the cooldown outlives the session.
+    rig.run_seconds(1);
+    EXPECT_EQ(rig.client.peer_session(a.to_string()), nullptr) << what;
+    EXPECT_EQ(rig.client.connected_peer_count(), 0u) << what;
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(a.to_string())) << what;
+    // 1800 s, as a number: the symbol alone would follow any change to it.
+    EXPECT_EQ(CoinClient<dash::Config>::NO_BLOCK_SERVICE_BACKOFF_SEC, 1800) << what;
+    rig.fake_now = at + 1800 - 1;
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(a.to_string())) << what;
+    rig.fake_now = at + 1800;
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(a.to_string())) << what;
+
+    // A peer that serves blocks is the first primary.
+    const NetService b = PoolRig::peer_addr(2);
+    rig.handshake_at(b, SVC_NETWORK);
+    EXPECT_TRUE(rig.is_primary(b)) << what;
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u) << what;
+}
+
+} // namespace
+
+TEST(DashCoinP2PServiceFlags, outbound_peer_without_block_service_is_disconnected)
+{
+    expect_no_block_service_disconnect(0);
+}
+
+TEST(DashCoinP2PServiceFlags, outbound_peer_with_only_node_bloom_is_disconnected)
+{
+    expect_no_block_service_disconnect(kSvcBloomOnly);
+}
+
+TEST(DashCoinP2PServiceFlags, outbound_peer_with_only_node_network_limited_is_kept)
+{
+    ServiceRig rig;   // past the initial block download (PoolRig)
+    ASSERT_TRUE(rig.client.initial_block_download_completed());
+    const NetService a = PoolRig::peer_addr(1);
+    rig.handshake_at(a, SVC_LIMITED_ONLY, /*height=*/5000);
+    expect_kept(rig, a, "NODE_NETWORK_LIMITED only");
+    EXPECT_TRUE(rig.is_primary(a));
+    EXPECT_EQ(rig.client.best_peer_height(), 5000u);
+    EXPECT_EQ(rig.height_callbacks, 1);
+}
+
+TEST(DashCoinP2PServiceFlags, outbound_peer_with_only_node_network_is_kept)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.handshake_at(a, SVC_NETWORK, /*height=*/5000);
+    expect_kept(rig, a, "NODE_NETWORK only");
+    EXPECT_TRUE(rig.is_primary(a));
+    EXPECT_EQ(rig.client.best_peer_height(), 5000u);
+}
+
+TEST(DashCoinP2PServiceFlags, protected_peer_without_block_service_is_kept)
+{
+    {
+        ServiceRig rig;   // operator-pinned (--coin-p2p-connect) key
+        const NetService a = PoolRig::peer_addr(1);
+        rig.client.set_protected_peer_keys({a.to_string()});
+        rig.handshake_at(a, 0);
+        expect_kept(rig, a, "pinned key");
+        // The first answerable peer is still promoted.
+        EXPECT_TRUE(rig.is_primary(a));
+    }
+    {
+        ServiceRig rig;   // loopback
+        const NetService a{"127.0.0.1", 19999};
+        rig.handshake_at(a, 0);
+        expect_kept(rig, a, "loopback");
+        EXPECT_TRUE(rig.is_primary(a));
+    }
+    {
+        ServiceRig rig;   // private LAN
+        const NetService a{"10.0.0.1", 9999};
+        rig.handshake_at(a, kSvcBloomOnly);
+        expect_kept(rig, a, "private LAN");
+    }
+}
+
+TEST(DashCoinP2PServiceFlags, elect_primary_prefers_a_block_serving_peer)
+{
+    ServiceRig rig;
+    const NetService first   = PoolRig::peer_addr(1);   // the first primary
+    const NetService pinned  = PoolRig::peer_addr(2);   // older, protected, no services
+    const NetService serving = PoolRig::peer_addr(3);   // younger, NODE_NETWORK
+    rig.client.set_protected_peer_keys({pinned.to_string()});
+    rig.handshake_at(first, SVC_FULL);
+    rig.handshake_at(pinned, 0);
+    rig.handshake_at(serving, SVC_NETWORK);
+    ASSERT_EQ(rig.client.handshaked_peer_count(), 3u);
+    ASSERT_TRUE(rig.is_primary(first));
+
+    rig.client.error(std::string("KAT: primary lost"), first);
+    EXPECT_TRUE(rig.is_primary(serving))
+        << "the oldest peer that can serve blocks takes over";
+    EXPECT_FALSE(rig.is_primary(pinned))
+        << "an older peer without block service is passed over";
+    EXPECT_EQ(rig.client.peer_key(), serving.to_string());
+}
+
+TEST(DashCoinP2PServiceFlags, elect_primary_falls_back_to_the_oldest_when_none_serves_blocks)
+{
+    ServiceRig rig;
+    const NetService first = PoolRig::peer_addr(1);
+    const NetService older{"127.0.0.1", 19998};   // loopback: protected
+    const NetService younger{"127.0.0.1", 19997};
+    rig.handshake_at(first, SVC_FULL);
+    rig.handshake_at(older, 0);
+    rig.handshake_at(younger, 0);
+    ASSERT_EQ(rig.client.handshaked_peer_count(), 3u);
+
+    rig.client.error(std::string("KAT: primary lost"), first);
+    EXPECT_TRUE(rig.is_primary(older))
+        << "with no block-serving peer left, the oldest handshaked peer is primary";
+    EXPECT_FALSE(rig.is_primary(younger));
+    EXPECT_TRUE(rig.client.is_handshake_complete());
+}
+
+// ── (a) initial block download: GetDesirableServiceFlags ─────────────────
+//
+// protocol.cpp:12 starts the flag false. protocol.cpp:252-257: a peer that
+// offers NODE_NETWORK_LIMITED needs only that once the initial block download
+// is completed; every other peer needs NODE_NETWORK. protocol.h:383-386:
+// HasAllDesirableServiceFlags = !(desirable & ~services).
+TEST(DashCoinP2PServiceFlags, desirable_service_flags_follow_the_ibd_flag)
+{
+    boost::asio::io_context ioc;
+    dash::interfaces::Node coin_state;
+    dash::Config config("dash-coin-p2p-ibd-flag-kat");
+    CoinClient<dash::Config> c(&ioc, &coin_state, &config, "IBD-FLAG-KAT");
+
+    EXPECT_FALSE(c.initial_block_download_completed()) << "protocol.cpp:12: false at start";
+    EXPECT_EQ(c.desirable_service_flags(0), SVC_NETWORK);
+    EXPECT_EQ(c.desirable_service_flags(SVC_LIMITED_ONLY), SVC_NETWORK);
+    EXPECT_EQ(c.desirable_service_flags(SVC_FULL), SVC_NETWORK);
+    EXPECT_FALSE(c.has_all_desirable_service_flags(SVC_LIMITED_ONLY));
+    EXPECT_FALSE(c.has_all_desirable_service_flags(SVC_LIMITED_ONLY | kSvcBloomOnly));
+    EXPECT_TRUE(c.has_all_desirable_service_flags(SVC_NETWORK));
+    EXPECT_TRUE(c.has_all_desirable_service_flags(SVC_FULL));
+    EXPECT_FALSE(c.has_all_desirable_service_flags(kSvcBloomOnly));
+    EXPECT_FALSE(c.has_all_desirable_service_flags(0));
+
+    c.set_initial_block_download_completed(true);   // protocol.cpp:259-261
+    EXPECT_TRUE(c.initial_block_download_completed());
+    EXPECT_EQ(c.desirable_service_flags(0), SVC_NETWORK);
+    EXPECT_EQ(c.desirable_service_flags(SVC_NETWORK), SVC_NETWORK);
+    EXPECT_EQ(c.desirable_service_flags(SVC_LIMITED_ONLY), SVC_LIMITED_ONLY);
+    EXPECT_EQ(c.desirable_service_flags(SVC_FULL), SVC_LIMITED_ONLY);
+    EXPECT_TRUE(c.has_all_desirable_service_flags(SVC_LIMITED_ONLY));
+    EXPECT_TRUE(c.has_all_desirable_service_flags(SVC_LIMITED_ONLY | kSvcBloomOnly));
+    EXPECT_TRUE(c.has_all_desirable_service_flags(SVC_NETWORK));
+    EXPECT_TRUE(c.has_all_desirable_service_flags(SVC_FULL));
+    EXPECT_FALSE(c.has_all_desirable_service_flags(kSvcBloomOnly));
+    EXPECT_FALSE(c.has_all_desirable_service_flags(0));
+    EXPECT_EQ(CoinClient<dash::Config>::services_hex(SVC_LIMITED_ONLY), "00000400");
+}
+
+// In the initial block download (net_processing.cpp:3972-3977 with
+// protocol.cpp:252-257 and the flag false): a NODE_NETWORK_LIMITED-only
+// outbound peer is disconnected; NODE_NETWORK peers are kept, and so is a
+// protected peer with NODE_NETWORK_LIMITED only (net.h:939-949).
+TEST(DashCoinP2PServiceFlags, in_initial_block_download_a_limited_only_peer_is_disconnected)
+{
+    ServiceRig rig;
+    rig.client.set_initial_block_download_completed(false);
+    const NetService limited = PoolRig::peer_addr(1);
+    const NetService network = PoolRig::peer_addr(2);
+    const NetService both    = PoolRig::peer_addr(3);
+    const NetService local{"127.0.0.1", 19999};
+
+    rig.handshake_at(limited, SVC_LIMITED_ONLY, /*height=*/5000);
+    EXPECT_TRUE(rig.flagged(limited));
+    EXPECT_EQ(rig.count(limited, "verack"), 0u);
+    EXPECT_FALSE(rig.handshaked(limited));
+    EXPECT_FALSE(rig.is_primary(limited));
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(limited.to_string()));
+    EXPECT_EQ(rig.client.best_peer_height(), 0u);
+
+    rig.handshake_at(network, SVC_NETWORK);
+    EXPECT_FALSE(rig.flagged(network));
+    EXPECT_TRUE(rig.handshaked(network));
+    EXPECT_TRUE(rig.is_primary(network));
+    rig.handshake_at(both, SVC_FULL);
+    EXPECT_FALSE(rig.flagged(both));
+    EXPECT_TRUE(rig.handshaked(both));
+    rig.handshake_at(local, SVC_LIMITED_ONLY);
+    EXPECT_FALSE(rig.flagged(local)) << "a protected peer is exempt";
+    EXPECT_TRUE(rig.handshaked(local));
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
+}
+
+// After the initial block download (the flag set, protocol.cpp:259-261):
+// NODE_NETWORK_LIMITED is enough; a peer without either flag is still
+// disconnected.
+TEST(DashCoinP2PServiceFlags, after_initial_block_download_a_limited_only_peer_is_kept)
+{
+    ServiceRig rig;
+    rig.client.set_initial_block_download_completed(false);
+    rig.client.set_initial_block_download_completed(true);
+    const NetService limited = PoolRig::peer_addr(1);
+    rig.handshake_at(limited, SVC_LIMITED_ONLY, /*height=*/5000);
+    expect_kept(rig, limited, "NODE_NETWORK_LIMITED only, after IBD");
+    EXPECT_TRUE(rig.is_primary(limited));
+    EXPECT_EQ(rig.client.best_peer_height(), 5000u);
+
+    const NetService none = PoolRig::peer_addr(2);
+    rig.handshake_at(none, kSvcBloomOnly);
+    EXPECT_TRUE(rig.flagged(none));
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
+}
+
+// main_dash's header tip-changed callback, read from the shipped source. The
+// body is the shared on_header_tip callback; HeaderChain runs it through the
+// thin wrapper passed to header_chain->set_on_tip_changed(), and the startup
+// tip event (startup_tip_event.hpp) runs it once directly. These helpers cut
+// out the body and the wrapper, so the pins below read the code that runs on a
+// tip change, not the wrapper around it.
+namespace {
+std::string read_main_dash()
+{
+    std::ifstream in(DASH_MAIN_SRC);
+    EXPECT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+constexpr const char* kTipBodyHead =
+    "on_header_tip = std::make_shared<dash::coin::HeaderChain::TipChangedCallback>(";
+constexpr const char* kTipWrapperHead = "header_chain->set_on_tip_changed(";
+constexpr const char* kStatementEnd = "\n            });";
+
+// [begin, end) of the statement that starts at `head`, or {npos, npos}.
+std::pair<size_t, size_t> statement_at(const std::string& src, const char* head)
+{
+    const auto at = src.find(head);
+    if (at == std::string::npos) return {std::string::npos, std::string::npos};
+    const auto end = src.find(kStatementEnd, at);
+    if (end == std::string::npos) return {std::string::npos, std::string::npos};
+    return {at, end};
+}
+} // namespace
+
+// main_dash feeds the flag the way PeerManagerImpl::UpdatedBlockTip does
+// (net_processing.cpp:2281, SetServiceFlagsIBDCache(!fInitialDownload)): on
+// every header tip change, from the latched HeaderChain::is_initial_block_
+// download() (validation.cpp:1981-2003; its KATs are in
+// test_dash_header_chain.cpp, DashHeaderChainIbd).
+TEST(DashCoinP2PServiceFlags, main_dash_feeds_the_ibd_flag_on_every_header_tip_change)
+{
+    const std::string src = read_main_dash();
+
+    const auto [at, end] = statement_at(src, kTipBodyHead);
+    ASSERT_NE(at, std::string::npos) << "the tip-changed body is not on_header_tip";
+    ASSERT_NE(end, std::string::npos);
+    const std::string body = src.substr(at, end - at);
+    EXPECT_NE(body.find("cp = coin_p2p.get()"), std::string::npos);
+    EXPECT_NE(body.find("hc = header_chain.get()"), std::string::npos);
+    EXPECT_NE(body.find(
+                  "if (cp) cp->set_initial_block_download_completed(!hc->is_initial_block_download());"),
+              std::string::npos)
+        << "the tip-changed callback must feed !is_initial_block_download() to the coin client";
+
+    // HeaderChain's callback is the wrapper, and the wrapper runs that body.
+    const auto [w_at, w_end] = statement_at(src, kTipWrapperHead);
+    ASSERT_NE(w_at, std::string::npos);
+    ASSERT_NE(w_end, std::string::npos);
+    const std::string wrapper = src.substr(w_at, w_end - w_at);
+    EXPECT_NE(wrapper.find("cb = on_header_tip"), std::string::npos);
+    EXPECT_NE(wrapper.find("(*cb)(old_tip, old_height, new_tip, new_height, branch_switch);"),
+              std::string::npos)
+        << "the header chain's tip-changed callback must run on_header_tip";
+}
+
+// main_dash sets the flag nowhere else: not at startup from HeaderChain::init()
+// and not after the store loads. Dash Core's only SetServiceFlagsIBDCache
+// caller is UpdatedBlockTip (net_processing.cpp:2281), which is sent only when
+// blocks were connected (validation.cpp:3826 and 3833-3836); PeerManagerImpl
+// has no InitializeCurrentBlockTip handler. The one writer is the
+// on_header_tip body, and that body has two callers: the header chain's
+// tip-changed wrapper, and the startup tip event (startup_tip_event.hpp),
+// which runs it once when a restored leg lags the stored header tip.
+TEST(DashCoinP2PServiceFlags, main_dash_sets_the_ibd_flag_only_on_a_header_tip_change)
+{
+    const std::string src = read_main_dash();
+
+    const std::string setter = "set_initial_block_download_completed(";
+    size_t setters = 0;
+    for (auto at = src.find(setter); at != std::string::npos; at = src.find(setter, at + 1))
+        ++setters;
+    EXPECT_EQ(setters, 1u) << "the tip-changed callback is the only writer";
+
+    const auto [cb, end] = statement_at(src, kTipBodyHead);
+    ASSERT_NE(cb, std::string::npos);
+    ASSERT_NE(end, std::string::npos);
+    const auto set = src.find(setter);
+    EXPECT_TRUE(cb < set && set < end) << "and that writer is inside the on_header_tip body";
+
+    // The body's callers: the wrapper's (*cb)(...) and the startup tip
+    // event's (*on_header_tip)(...), once each.
+    const auto [w_at, w_end] = statement_at(src, kTipWrapperHead);
+    ASSERT_NE(w_at, std::string::npos);
+    ASSERT_NE(w_end, std::string::npos);
+    EXPECT_NE(src.substr(w_at, w_end - w_at).find("(*cb)("), std::string::npos);
+    const std::string direct = "(*on_header_tip)(";
+    const auto first = src.find(direct);
+    ASSERT_NE(first, std::string::npos);
+    EXPECT_EQ(src.find(direct, first + 1), std::string::npos)
+        << "the startup tip event is the only direct caller of on_header_tip";
+    const auto check = src.rfind("auto startup_tip_check = [&]() {", first);
+    ASSERT_NE(check, std::string::npos);
+    const auto check_end = src.find("\n    };", check);
+    ASSERT_NE(check_end, std::string::npos);
+    EXPECT_GT(check_end, first) << "the direct call sits inside startup_tip_check";
+}
+
+// ── warm restart: the flag waits for the first header tip change ─────────
+//
+// A restarted process starts with the flag false (protocol.cpp:12), and only
+// the on_header_tip body sets it (the two pins above): on a header tip change,
+// or once from the startup tip event when a restored leg lags the stored tip. So after a restart, until
+// the first header tip change, an outbound non-protected peer that offers
+// only NODE_NETWORK_LIMITED is disconnected, even when the stored tip is fresh
+// and HeaderChain::is_initial_block_download() would already answer false
+// (DashHeaderChainIbd.WarmRestartOnAFreshStoredTipIsOutOfIbdAtTheFirstQuery).
+// Dash Core behaves the same way (net_processing.cpp:2281; validation.cpp:3826
+// and 3833-3836). Its hold on the dial plan ends when the flag is set: Dash
+// Core skips such an address only while the flag is false (net.cpp:3255). A
+// peer with neither flag stays held for the whole 1800 s.
+TEST(DashCoinP2PServiceFlags, warm_restart_requires_node_network_until_the_first_tip_change)
+{
+    ServiceRig rig;
+    rig.client.set_initial_block_download_completed(false);   // a new process
+    // What main_dash's tip-changed callback does with the header chain's
+    // is_initial_block_download() answer (pinned above).
+    const auto on_header_tip_change = [&rig](bool initial_block_download) {
+        rig.client.set_initial_block_download_completed(!initial_block_download);
+    };
+
+    // Before the first header tip change.
+    const NetService limited = PoolRig::peer_addr(1);
+    const NetService network = PoolRig::peer_addr(2);
+    const NetService none    = PoolRig::peer_addr(4);
+    rig.handshake_at(limited, SVC_LIMITED_ONLY, /*height=*/5000);
+    EXPECT_TRUE(rig.flagged(limited)) << "NODE_NETWORK_LIMITED only, before the first tip change";
+    EXPECT_EQ(rig.count(limited, "verack"), 0u);
+    EXPECT_FALSE(rig.handshaked(limited));
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
+    const int64_t at = rig.fake_now;
+    rig.handshake_at(none, kSvcBloomOnly);
+    EXPECT_TRUE(rig.flagged(none)) << "neither NODE_NETWORK nor NODE_NETWORK_LIMITED";
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 2u);
+    rig.handshake_at(network, SVC_NETWORK, /*height=*/5000);
+    EXPECT_FALSE(rig.flagged(network));
+    EXPECT_TRUE(rig.handshaked(network));
+    EXPECT_TRUE(rig.is_primary(network));
+
+    // Both are held off the dial plan while the flag is false.
+    rig.run_seconds(1);
+    EXPECT_EQ(rig.client.peer_session(limited.to_string()), nullptr);
+    EXPECT_EQ(rig.client.peer_session(none.to_string()), nullptr);
+    rig.fake_now = at + 600;
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(limited.to_string()));
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(none.to_string()));
+
+    // The first header tip change, on a tip within the max tip age.
+    on_header_tip_change(/*initial_block_download=*/false);
+    ASSERT_TRUE(rig.client.initial_block_download_completed());
+
+    // The NODE_NETWORK_LIMITED peer passes the check now, so its hold ends at
+    // once; the peer with neither flag keeps the whole 1800 s.
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(limited.to_string()))
+        << "a drop caused only by the IBD rule ends when the flag is set";
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(none.to_string()));
+    rig.fake_now = at + 1800 - 1;
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(none.to_string()));
+    rig.fake_now = at + 1800;
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(none.to_string()));
+
+    const NetService later = PoolRig::peer_addr(3);
+    rig.handshake_at(later, SVC_LIMITED_ONLY, /*height=*/5001);
+    EXPECT_FALSE(rig.flagged(later)) << "NODE_NETWORK_LIMITED only, after the first tip change";
+    EXPECT_EQ(rig.count(later, "verack"), 1u);
+    EXPECT_TRUE(rig.handshaked(later));
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(later.to_string()));
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 2u);
+
+    // The peer dropped before the change is dialed again and kept.
+    rig.handshake_at(limited, SVC_LIMITED_ONLY, /*height=*/5001);
+    EXPECT_FALSE(rig.flagged(limited));
+    EXPECT_TRUE(rig.handshaked(limited));
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 2u);
+}
+
+// ── a pinned HOST:PORT target is protected where it lands ───────────────
+//
+// The protected set holds the --coin-p2p-connect targets as given, so a pin
+// given as a name is "name:port", while the session key is the address the
+// dial landed on. The pin is read from the dial target (core::Socket::
+// dial_target(), set by the Factory): Dash Core marks -connect/-addnode by
+// connection type (MANUAL), whatever the name, and ExpectServicesFromConn is
+// false for it (net.h:939-949). Here the name lands on a public address (not
+// loopback, not LAN), in the initial block download, and the peer offers
+// NODE_NETWORK_LIMITED only: it is kept and never held off the dial plan.
+TEST(DashCoinP2PServiceFlags, a_pinned_hostname_is_protected_at_the_address_it_resolved_to)
+{
+    ServiceRig rig;
+    rig.client.set_initial_block_download_completed(false);
+    const NetService pin{"dashd.pinned.example", 19999};
+    const NetService landed{"198.51.100.7", 19999};   // RFC 5737 TEST-NET-2: public
+    rig.client.set_protected_peer_keys({pin.to_string()});
+
+    rig.client.attach_dialed_peer_for_test(landed, pin);
+    const PeerSession* s = rig.client.peer_session(landed.to_string());
+    ASSERT_NE(s, nullptr);
+    EXPECT_TRUE(s->pinned);
+    rig.client.handle(rig.version_msg(5000, "/Dash Core:24.0.2/", SVC_LIMITED_ONLY), landed);
+    rig.client.handle(p2p::message_verack::make_raw(), landed);
+    expect_kept(rig, landed, "pinned name, NODE_NETWORK_LIMITED only, in IBD");
+    EXPECT_TRUE(rig.is_primary(landed));
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(pin.to_string()));
+    rig.run_seconds(1);
+    EXPECT_NE(rig.client.peer_session(landed.to_string()), nullptr) << "still held after the tick";
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(landed.to_string()));
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(pin.to_string()));
+
+    // The same kind of peer dialed for a name that is not pinned is dropped.
+    const NetService other{"other.example", 19999};
+    const NetService landed2{"198.51.100.8", 19999};
+    rig.client.attach_dialed_peer_for_test(landed2, other);
+    ASSERT_NE(rig.client.peer_session(landed2.to_string()), nullptr);
+    EXPECT_FALSE(rig.client.peer_session(landed2.to_string())->pinned);
+    rig.client.handle(rig.version_msg(5000, "/Dash Core:24.0.2/", SVC_LIMITED_ONLY), landed2);
+    EXPECT_TRUE(rig.flagged(landed2));
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(landed2.to_string()));
+}
+
+// connected() reads the pin from the socket's dial target. A real loopback
+// socket (its address is loopback, so it is protected anyway; the pinned flag
+// is what this checks).
+TEST(DashCoinP2PServiceFlags, connected_takes_the_pin_from_the_socket_dial_target)
+{
+    using boost::asio::ip::tcp;
+    ServiceRig rig;
+    const NetService pin{"dashd.pinned.example", 19999};
+    rig.client.set_protected_peer_keys({pin.to_string()});
+
+    // One listener per socket: the session key is the remote endpoint, and
+    // the client holds one session per endpoint.
+    const auto open = [&](const std::optional<NetService>& dialed) {
+        tcp::acceptor acceptor(rig.ioc, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+        auto ours = std::make_unique<tcp::socket>(rig.ioc);
+        ours->connect(acceptor.local_endpoint());
+        auto theirs = std::make_shared<tcp::socket>(acceptor.accept());
+        auto sock = std::make_shared<core::Socket>(
+            std::move(ours), core::outgoing, &rig.client,
+            std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
+        sock->init();
+        if (dialed) sock->set_dial_target(*dialed);
+        rig.client.connected(sock);
+        return std::make_pair(sock->get_addr(), theirs);
+    };
+
+    const auto [pinned_addr, pinned_peer] = open(pin);
+    const PeerSession* a = rig.client.peer_session(pinned_addr.to_string());
+    ASSERT_NE(a, nullptr);
+    EXPECT_TRUE(a->pinned) << "dialed for the pinned name";
+
+    const auto [plain_addr, plain_peer] = open(NetService{"other.example", 19999});
+    ASSERT_NE(plain_addr.to_string(), pinned_addr.to_string());
+    const PeerSession* b = rig.client.peer_session(plain_addr.to_string());
+    ASSERT_NE(b, nullptr);
+    EXPECT_FALSE(b->pinned) << "dialed for a name that is not pinned";
+}
+
+// ── a peer dropped at its version is scored as a failed dial ─────────────
+//
+// m_on_peer_connected fires at the verack, so a peer disconnected at its
+// version is never credited (no score, no tried entry, no anchor, no addrman
+// good()), and the drop fires m_on_dial_failed (record_dial_failed: score -15,
+// attempt and backoff). With 8 known peers that lack block service and a
+// pool target of 8, the dial plan (get_peers_to_connect, as main_dash builds
+// it every 60 s) still reaches the peers that serve blocks. The manager does
+// not persist the time of the last attempt, so a reload stands for its
+// backoff having run out while the client still holds the 8 off its dial
+// plan.
+namespace {
+std::string pm_tmp_dir(const std::string& tag)
+{
+    const auto dir = std::filesystem::temp_directory_path()
+        / ("c2pool_dash_pool_pm_" + tag + "_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    return dir.string();
+}
+} // namespace
+
+TEST(DashCoinP2PServiceFlags, peers_without_block_service_are_scored_as_failed_dials)
+{
+    using dash::coin::DashCoinPeerManager;
+    ServiceRig rig;
+    boost::asio::io_context pm_ioc;   // never run: no seed lookups, no timers fire
+    const std::string dir = pm_tmp_dir("nbs");
+    dash::coin::DashPeerManagerConfig cfg;
+    cfg.valid_ports = {19999};
+    cfg.max_concurrent_connections = 8;   // main_dash: the pool target
+    cfg.max_connections_per_cycle = 8;
+
+    std::vector<NetService> no_service, serving;
+    for (int i = 1; i <= 8; ++i)
+        no_service.push_back(NetService{"11." + std::to_string(i) + ".0.1", 19999});
+    for (int i = 1; i <= 2; ++i)
+        serving.push_back(NetService{"22." + std::to_string(i) + ".0.1", 19999});
+
+    {
+        DashCoinPeerManager pm(pm_ioc, "DASH", dir, cfg);
+        pm.start();
+        for (const auto& a : no_service) pm.add_discovered_peer(a);
+        for (const auto& a : serving) pm.add_discovered_peer(a);
+        ASSERT_EQ(pm.peer_count(), 10u);
+        // Wired as main_dash wires it.
+        rig.client.set_on_peer_connected(
+            [&pm](const NetService& s) { pm.notify_connected(s.to_string()); });
+        rig.client.set_on_peer_disconnected(
+            [&pm](const NetService& s) { pm.notify_disconnected(s.to_string()); });
+        rig.client.set_on_dial_failed(
+            [&pm](const NetService& s) { pm.notify_dial_failed(s.to_string()); });
+
+        for (const auto& a : no_service) rig.handshake_at(a, kSvcBloomOnly);
+        rig.run_seconds(1);
+        EXPECT_EQ(rig.client.no_block_service_disconnects(), 8u);
+        EXPECT_EQ(rig.client.connected_peer_count(), 0u);
+        const auto st = pm.peer_stats();
+        EXPECT_EQ(st.anchor_count, 0) << "a peer dropped at its version is no anchor";
+        EXPECT_EQ(st.tried, 0) << "nor a tried peer";
+        EXPECT_EQ(pm.addrman().tried_count(), 0u) << "nor good() in the address table";
+        // The order of equal scores decides nothing here: every dropped peer
+        // now scores below every serving peer, which was never dialed.
+        for (const auto& d : no_service) {
+            const auto sd = pm.peer_score(d.to_string());
+            ASSERT_TRUE(sd.has_value()) << d.to_string();
+            for (const auto& s : serving) {
+                const auto ss = pm.peer_score(s.to_string());
+                ASSERT_TRUE(ss.has_value()) << s.to_string();
+                EXPECT_LT(*sd, *ss) << d.to_string() << " scores below " << s.to_string();
+            }
+        }
+        rig.client.set_on_peer_connected(nullptr);
+        rig.client.set_on_peer_disconnected(nullptr);
+        rig.client.set_on_dial_failed(nullptr);
+        pm.stop();
+    }
+
+    DashCoinPeerManager pm(pm_ioc, "DASH", dir, cfg);
+    pm.start();
+    std::vector<NetService> plan;
+    for (const auto& ep : pm.get_peers_to_connect({})) plan.push_back(ep.to_net_service());
+    ASSERT_FALSE(plan.empty());
+    std::set<std::string> in_plan;
+    for (const auto& t : plan) in_plan.insert(t.to_string());
+    for (const auto& a : serving)
+        EXPECT_EQ(in_plan.count(a.to_string()), 1u) << a.to_string() << " is in the dial plan";
+
+    rig.client.connect(plan);
+    const auto d = rig.client.dialing_keys();
+    const std::set<std::string> dialing(d.begin(), d.end());
+    for (const auto& a : serving)
+        EXPECT_EQ(dialing.count(a.to_string()), 1u) << a.to_string() << " is dialed";
+    for (const auto& a : no_service)
+        EXPECT_EQ(dialing.count(a.to_string()), 0u) << a.to_string() << " is still held off";
+
+    // A serving peer is credited when its handshake completes, not before.
+    rig.client.set_on_peer_connected(
+        [&pm](const NetService& s) { pm.notify_connected(s.to_string()); });
+    rig.client.attach_peer_for_test(serving[0]);
+    rig.client.handle(rig.version_msg(1000, "/Dash Core:24.0.2/", SVC_NETWORK), serving[0]);
+    EXPECT_EQ(pm.peer_stats().tried, 0) << "an accepted version is not yet a connect";
+    rig.client.handle(p2p::message_verack::make_raw(), serving[0]);
+    ASSERT_TRUE(rig.handshaked(serving[0]));
+    EXPECT_EQ(pm.peer_stats().tried, 1) << "the verack is";
+    EXPECT_EQ(pm.peer_stats().anchor_count, 1);
+    rig.client.set_on_peer_connected(nullptr);
+    pm.stop();
+    std::filesystem::remove_all(dir);
+}
+
+// ── no reachable peer serves blocks: one WARN ───────────────────────────
+//
+// While no peer is handshaked, max_peers() peers in a row disconnected at the
+// version for missing services log one WARN that names the condition and the
+// remedy (a NODE_NETWORK or a pinned peer), and no more than one per
+// NO_BLOCK_SERVICE_WARN_INTERVAL_SEC (600 s). A completed handshake resets the
+// count, and a drop while a peer is handshaked is not counted. Dash Core has
+// the same dead end and no such line.
+TEST(DashCoinP2PServiceFlags, no_peer_serving_blocks_is_warned_once_per_interval)
+{
+    ServiceRig rig;   // a pool target of 8
+    ASSERT_EQ(rig.client.max_peers(), 8u);
+    rig.client.set_initial_block_download_completed(false);
+    EXPECT_EQ(CoinClient<dash::Config>::NO_BLOCK_SERVICE_WARN_INTERVAL_SEC, 600);
+    int n = 0;
+    const auto drop = [&rig, &n]() {
+        rig.handshake_at(PoolRig::peer_addr(++n), SVC_LIMITED_ONLY);
+        rig.client.tick_for_test();   // the pool tick removes it
+    };
+
+    for (int i = 0; i < 7; ++i) drop();
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 7u);
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 0u) << "fewer than a pool's worth";
+    drop();
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 1u) << "the eighth in a row";
+    for (int i = 0; i < 8; ++i) drop();
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 16u);
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 1u) << "one WARN, not one per peer";
+    rig.fake_now += 599;
+    drop();
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 1u);
+    rig.fake_now += 1;
+    drop();
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 2u) << "the next one 600 s later";
+
+    // A peer that serves blocks completes its handshake: the count resets,
+    // and drops while it is held are not counted.
+    const NetService network = PoolRig::peer_addr(200);
+    rig.handshake_at(network, SVC_NETWORK);
+    ASSERT_TRUE(rig.handshaked(network));
+    for (int i = 0; i < 8; ++i) drop();
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 26u);
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 2u);
+
+    // It is lost; the drops after it start a new count: neither the 18 drops
+    // before its handshake nor the 8 while it was held are counted.
+    rig.client.error(std::string("KAT: lost"), network);
+    ASSERT_EQ(rig.client.handshaked_peer_count(), 0u);
+    rig.fake_now += 600;
+    for (int i = 0; i < 7; ++i) drop();
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 2u) << "the count restarted at the handshake";
+    drop();
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 3u);
+}
+
+// ── (b) a redundant version: net_processing.cpp:3944-3948 ────────────────
+//
+// A version after the accepted one is logged and ignored: no misbehaviour,
+// never the service check, and nothing about the peer changes.
+TEST(DashCoinP2PServiceFlags, redundant_version_after_the_handshake_changes_nothing)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.handshake_at(a, SVC_NETWORK, /*height=*/1000);
+    ASSERT_TRUE(rig.handshaked(a));
+    ASSERT_TRUE(rig.is_primary(a));
+    const PeerSession* s = rig.client.peer_session(a.to_string());
+    ASSERT_NE(s, nullptr);
+    const std::string subver = s->subver;
+    const uint32_t version = s->version;
+    ASSERT_EQ(rig.height_callbacks, 1);
+
+    rig.client.handle(p2p::message_version::make_raw(
+                          70231, /*services=*/0, 1234567890ull,
+                          addr_t{0, NetService{"127.0.0.1", 19999}},
+                          addr_t{0, NetService{"127.0.0.1", 19999}},
+                          0x99ull, "/Other:9.9/", /*height=*/9999),
+                      a);
+
+    EXPECT_FALSE(rig.flagged(a)) << "a redundant version never reaches the service check";
+    EXPECT_TRUE(rig.handshaked(a));
+    EXPECT_TRUE(rig.is_primary(a));
+    EXPECT_EQ(s->services, SVC_NETWORK);
+    EXPECT_EQ(s->version, version);
+    EXPECT_EQ(s->subver, subver);
+    EXPECT_EQ(s->start_height, 1000u);
+    EXPECT_EQ(s->misbehavior, 0);
+    EXPECT_EQ(rig.client.best_peer_height(), 1000u);
+    EXPECT_EQ(rig.height_callbacks, 1) << "the height callback does not fire";
+    EXPECT_EQ(rig.count(a, "verack"), 1u) << "no second verack";
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 0u);
+    rig.run_seconds(1);
+    EXPECT_NE(rig.client.peer_session(a.to_string()), nullptr) << "still connected";
+}
+
+// ── (c) messages before the version: net_processing.cpp:4186-4190 ────────
+//
+// A verack, or any other message, from a peer whose version has not been
+// accepted is logged and ignored: the handshake does not advance and no
+// primary is elected. Its version is then checked as usual.
+TEST(DashCoinP2PServiceFlags, verack_before_version_is_ignored_then_the_version_is_checked)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.client.attach_peer_for_test(a);
+    rig.client.handle(p2p::message_verack::make_raw(), a);
+    EXPECT_FALSE(rig.handshaked(a)) << "a verack before the version does not advance the handshake";
+    EXPECT_FALSE(rig.is_primary(a));
+    EXPECT_FALSE(rig.client.is_handshake_complete());
+    rig.client.handle(p2p::message_ping::make_raw(0x77), a);
+    EXPECT_EQ(rig.count(a, "pong"), 0u) << "a ping before the version is not answered";
+
+    rig.client.handle(rig.version_msg(1000, "/Dash Core:24.0.5/", /*services=*/0), a);
+    EXPECT_TRUE(rig.flagged(a)) << "disconnected through the service check";
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
+    EXPECT_EQ(rig.count(a, "verack"), 0u);
+    EXPECT_FALSE(rig.handshaked(a));
+    EXPECT_FALSE(rig.is_primary(a));
+    rig.run_seconds(1);
+    EXPECT_EQ(rig.client.peer_session(a.to_string()), nullptr);
+}
+
+// The order Dash Core expects still completes: version, then verack.
+TEST(DashCoinP2PServiceFlags, verack_after_version_completes_the_handshake)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.client.attach_peer_for_test(a);
+    rig.client.handle(rig.version_msg(1000, "/Dash Core:24.0.5/", SVC_NETWORK), a);
+    EXPECT_EQ(rig.count(a, "verack"), 1u);
+    EXPECT_FALSE(rig.handshaked(a));
+    rig.client.handle(p2p::message_verack::make_raw(), a);
+    EXPECT_TRUE(rig.handshaked(a));
+    EXPECT_TRUE(rig.is_primary(a));
+    rig.client.handle(p2p::message_verack::make_raw(), a);   // redundant: ignored
+    EXPECT_TRUE(rig.handshaked(a));
+    EXPECT_TRUE(rig.is_primary(a));
+    rig.client.handle(p2p::message_ping::make_raw(0x78), a);
+    EXPECT_EQ(rig.count(a, "pong"), 1u);
+}
+
+// A second version between the version and the verack is ignored like one
+// after the verack: Dash Core's check is pfrom.nVersion != 0
+// (net_processing.cpp:3944-3948), and nVersion is set when the first version
+// is accepted, not at the verack. No misbehaviour, never the service check,
+// no second verack, and nothing about the peer changes.
+TEST(DashCoinP2PServiceFlags, second_version_before_the_verack_is_ignored)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.client.attach_peer_for_test(a);
+    rig.client.handle(rig.version_msg(1000, "/Dash Core:24.0.5/", SVC_NETWORK), a);
+    ASSERT_EQ(rig.count(a, "verack"), 1u);
+    const PeerSession* s = rig.client.peer_session(a.to_string());
+    ASSERT_NE(s, nullptr);
+    ASSERT_FALSE(s->handshake.complete()) << "between the version and the verack";
+    const uint32_t version = s->version;
+
+    rig.client.handle(p2p::message_version::make_raw(
+                          70231, /*services=*/0, 1234567890ull,
+                          addr_t{0, NetService{"127.0.0.1", 19999}},
+                          addr_t{0, NetService{"127.0.0.1", 19999}},
+                          0x99ull, "/Other:9.9/", /*height=*/9999),
+                      a);
+    EXPECT_FALSE(rig.flagged(a)) << "the second version never reaches the service check";
+    EXPECT_EQ(s->services, SVC_NETWORK);
+    EXPECT_EQ(s->version, version);
+    EXPECT_EQ(s->subver, "/Dash Core:24.0.5/");
+    EXPECT_EQ(s->start_height, 1000u);
+    EXPECT_EQ(s->misbehavior, 0);
+    EXPECT_EQ(rig.count(a, "verack"), 1u) << "no second verack";
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 0u);
+
+    rig.client.handle(p2p::message_verack::make_raw(), a);
+    EXPECT_TRUE(rig.handshaked(a));
+    EXPECT_TRUE(rig.is_primary(a));
+    EXPECT_EQ(rig.client.best_peer_height(), 1000u);
+}
+
+// A message before the version does not extend the pre-handshake deadline
+// (CONNECT_TIMEOUT_SEC, 10 s from the attach): Dash Core ignores it
+// (net_processing.cpp:4186-4190). The peer is removed at the deadline set when
+// it was attached.
+TEST(DashCoinP2PServiceFlags, a_message_before_the_version_does_not_extend_the_handshake_deadline)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.client.attach_peer_for_test(a);
+    const PeerSession* s = rig.client.peer_session(a.to_string());
+    ASSERT_NE(s, nullptr);
+    const int64_t deadline = s->handshake_deadline;
+    EXPECT_EQ(deadline, rig.fake_now + 10);
+
+    rig.fake_now = deadline - 1;
+    rig.client.handle(p2p::message_ping::make_raw(0x79), a);
+    rig.client.handle(p2p::message_verack::make_raw(), a);
+    EXPECT_EQ(s->handshake_deadline, deadline) << "not extended";
+    rig.client.tick_for_test();
+    ASSERT_NE(rig.client.peer_session(a.to_string()), nullptr) << "1 s before the deadline";
+
+    rig.fake_now = deadline;
+    rig.client.tick_for_test();
+    EXPECT_EQ(rig.client.peer_session(a.to_string()), nullptr)
+        << "removed at the deadline set at the attach";
+}
+
+// ── wire framing: a command arrives NUL padded ───────────────────────────
+//
+// core::Socket::read_command reads the header's 12-byte command, and
+// core::Packet::to_message() keeps its NUL padding ("version\0\0\0\0\0"); only
+// MessageHandler::parse() strips it, after the pre-version gate. Dash Core
+// compares the parsed msg_type (net_processing.cpp:3944, 4186), so the gate
+// compares the command without the padding.
+
+namespace {
+
+/// `m` as core::Socket hands it over: rebuilt by core::Packet::to_message()
+/// from a 12-byte, NUL-padded command.
+std::unique_ptr<RawMessage> padded_off_the_wire(std::unique_ptr<RawMessage> m)
+{
+    core::Packet p(4);
+    p.command = m->m_command;
+    p.command.resize(12);
+    p.message_length = static_cast<uint32_t>(m->m_data.size());
+    const std::byte* b = m->m_data.data();
+    p.payload.assign(b, b + m->m_data.size());
+    return p.to_message();
+}
+
+} // namespace
+
+TEST(DashCoinP2PServiceFlags, padded_wire_commands_complete_the_handshake)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.client.attach_peer_for_test(a);
+
+    // A padded verack before the version is still ignored.
+    auto early = padded_off_the_wire(p2p::message_verack::make_raw());
+    ASSERT_EQ(early->m_command.size(), 12u) << "padded, as off the wire";
+    rig.client.handle(std::move(early), a);
+    EXPECT_FALSE(rig.handshaked(a));
+    EXPECT_FALSE(rig.is_primary(a));
+    EXPECT_FALSE(rig.client.is_handshake_complete());
+
+    // A padded version is the version: checked, accepted and answered.
+    auto version = padded_off_the_wire(
+        rig.version_msg(1000, "/Dash Core:24.0.5/", SVC_NETWORK));
+    ASSERT_EQ(version->m_command.size(), 12u) << "padded, as off the wire";
+    rig.client.handle(std::move(version), a);
+    EXPECT_FALSE(rig.flagged(a));
+    EXPECT_EQ(rig.count(a, "verack"), 1u) << "the peer gets our verack";
+    const PeerSession* s = rig.client.peer_session(a.to_string());
+    ASSERT_NE(s, nullptr);
+    EXPECT_EQ(s->services, SVC_NETWORK);
+    EXPECT_EQ(s->start_height, 1000u);
+    EXPECT_FALSE(rig.handshaked(a));
+
+    // The padded verack after it completes the handshake; a NODE_NETWORK
+    // peer becomes primary.
+    auto verack = padded_off_the_wire(p2p::message_verack::make_raw());
+    ASSERT_EQ(verack->m_command.size(), 12u) << "padded, as off the wire";
+    rig.client.handle(std::move(verack), a);
+    EXPECT_TRUE(rig.handshaked(a));
+    EXPECT_TRUE(rig.is_primary(a));
+    EXPECT_TRUE(rig.client.is_handshake_complete());
+    EXPECT_EQ(rig.client.best_peer_height(), 1000u);
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 0u);
 }

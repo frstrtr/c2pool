@@ -245,11 +245,11 @@ inline nlohmann::json refusal(const std::string& method,
     return r;
 }
 
-/// The two ways an operator can make body-backed queries work. Symmetric by
-/// design: one costs an external process, the other costs disk.
+/// What makes body-backed queries work: an external daemon RPC. This node
+/// keeps headers only, and retaining bodies is not planned (#1147).
 inline std::vector<std::string> body_remedies()
 {
-    return {"external-daemon-rpc", "archive-mode"};
+    return {"external-daemon-rpc"};
 }
 
 /// Reason text shared by every body-requiring query, so the wording cannot
@@ -259,9 +259,8 @@ inline std::string body_reason(const std::string& what)
     return what + " requires transaction bodies; this node retains block "
                   "HEADERS ONLY (X11+DGW validated, genesis..tip). Replay "
                   "streams every block body through the fold and prunes it "
-                  "immediately, so no body store exists. Remedies: connect an "
-                  "external daemon RPC, or enable archive mode to retain "
-                  "bodies (materially larger disk footprint).";
+                  "immediately, so no body store exists. Remedy: connect an "
+                  "external daemon RPC.";
 }
 
 /// getbestblockhash. Answerable only while the chain is synced: the tip of a
@@ -585,7 +584,7 @@ inline nlohmann::json getblock(const HeaderChain& hc,
 
 /// getrawtransaction <txid>. Doubly unanswerable: it needs the block body the
 /// transaction lives in AND a txid->block index to find which body that is.
-/// Both are named, because archive mode alone does not fix this one.
+/// Both are named: the daemon behind the RPC needs transaction indexing too.
 inline nlohmann::json getrawtransaction(const std::string& txid)
 {
     auto r = refusal(
@@ -593,12 +592,11 @@ inline nlohmann::json getrawtransaction(const std::string& txid)
         "getrawtransaction withheld for txid '" + txid + "': this node retains "
         "block HEADERS ONLY. Serving a transaction needs (1) the block body it "
         "is in, which replay prunes immediately after folding, and (2) a "
-        "txid->block index, which is not built even in archive mode unless "
-        "transaction indexing is also enabled. Remedies: connect an external "
-        "daemon RPC, or enable archive mode WITH transaction indexing.",
-        {"external-daemon-rpc", "archive-mode+txindex"});
+        "txid->block index, which this node does not build. Remedy: connect "
+        "an external daemon RPC with transaction indexing enabled.",
+        {"external-daemon-rpc"});
     // Second code so a caller can tell this apart from a plain body refusal:
-    // enabling archive mode alone will NOT make this succeed.
+    // a daemon RPC without transaction indexing will NOT make this succeed.
     r["also_requires"] = CODE_REQUIRES_TX_INDEX;
     return r;
 }

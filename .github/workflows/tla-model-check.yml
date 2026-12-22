@@ -32,12 +32,19 @@ env:
   TLA_TOOLS_URL: 'https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar'
   TLA_TOOLS_SHA256: '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88'
 
+# One concurrency group per pull request: a new push cancels the stale run.
+# Push, schedule and dispatch runs get a group of their own (run_id), so they
+# are never cancelled and never replaced while pending.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   tlc:
     name: tlc ratchet + seal
-    # Self-hosted for trusted events; fork PRs fall back to GitHub-hosted
-    # (never run untrusted fork code self-hosted) -- the proto-harness.yml pattern.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
+    # GitHub-hosted for every event: Java TLC on committed specs (4
+    # workers, 4g heap by default), no build, no LAN data.
+    runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4

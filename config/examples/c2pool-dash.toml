@@ -65,6 +65,7 @@
 port = 8082                 # dashboard + JSON API TCP port; default 8080 (0 = off). 8082 here so it does not collide with c2pool-ltc
 dashboard_dir = "web-static"   # dashboard static files; default "web-static", relative to the working directory. Use an absolute path (the release ships it beside the binary) when you start the node from elsewhere
 # external_ip = "pool.example.com"   # miner-facing host shown in the dashboard Stratum URL (behind NAT); default: auto-detect
+# analytics_id = "G-XXXXXXXXXX"   # Google Analytics: GA4 page views only after the visitor accepts the consent bar, addresses and query strings stripped; you need your own privacy notice. Default "" (off). CLI --analytics-id wins
 
 [dash.stratum]
 bind = "0.0.0.0:7903"       # Stratum (miner) listener [HOST:]PORT; default off (port 0). A bare port binds 0.0.0.0
@@ -81,10 +82,10 @@ bind = "0.0.0.0:7903"       # Stratum (miner) listener [HOST:]PORT; default off 
 # prefix = "<hex>"                      # [money] private sharechain prefix (needs network_id); default empty
 
 [dash.money]
-# give_author_pct = 0.1                        # [money] author donation, percent 0-100; default 0.1
+# give_author_pct = 0.5                        # [money] author donation, percent 0-100; default 0.5
 # node_owner_fee_pct = 1.0                     # [money] node-owner fee, percent 0-100; default 0 (off)
 # node_owner_address = "<your-DASH-address>"   # [money] where the node-owner fee is paid; default none
-# redistribute = "pplns"                       # [money] where shares of an empty or invalid login go: pplns, fee, boost or donate; default pplns
+# redistribute = "split"                       # [money] where shares of an empty or invalid login go: split (50% node owner / 50% donation; pplns without node_owner_address), pplns, fee, boost or donate; default split
 
 [dash.control]
 # token_file = "/etc/c2pool/control.token"     # [money] control-plane token file (mode 0600, owner-only, 32-128 char token) that unlocks POST /api/config/apply on loopback; default none (apply stays off)
@@ -124,7 +125,7 @@ bind = "0.0.0.0:7903"       # Stratum (miner) listener [HOST:]PORT; default off 
 #   advertise_host -- stratum advertise host (CLI: --stratum-advertise)
 # [dash.web]
 #   host -- web bind host (CLI: --web-host)
-#   explorer -- loopback-only /api/explorer surface (default on) (CLI: --explorer / --no-explorer)
+#   explorer -- /api/explorer surface, direct local requests only (default on) (CLI: --explorer / --no-explorer)
 # [dash.global]
 #   message_blob_hex -- authority message blob hex (CLI: --message-blob-hex / --transition-message)
 # [dash.money]
@@ -138,7 +139,7 @@ bind = "0.0.0.0:7903"       # Stratum (miner) listener [HOST:]PORT; default off 
 #   utxo_snapshot_pin -- S2: digest-gated pin file for a snapshot newer than the built-in pin (CLI: --embedded-utxo-snapshot-pin)
 #   superblock -- daemonless superblock payee sourcing (CLI: --embedded-superblock)
 #   govsync -- observe-only governance store (CLI: --embedded-govsync)
-#   serve_mempool_txs -- fee-carrying templates (daemonless default ON; DGB: advisory GBT only -- the mined stratum job stays coinbase-only until the S2 job-commit lands) (CLI: --embedded-serve-mempool-txs)
+#   serve_mempool_txs -- fee-carrying templates (daemonless default ON; DGB: the S1 fee-proof lane only, the stratum job body is --embedded-serve-mempool-body) (CLI: --embedded-serve-mempool-txs)
 #   tx_serve_own_set [money] -- serve-time self-validation referee (default ON) (CLI: --embedded-tx-serve-own-set)
 #   mempool_ingest -- coin-P2P MSG_TX pull (default ON) (CLI: --embedded-mempool-ingest)
 #   ingest_isdlock -- MSG_ISDLOCK feed (default ON) (CLI: --embedded-ingest-isdlock)

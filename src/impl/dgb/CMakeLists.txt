@@ -32,6 +32,7 @@ if(AUX_DOGE)
   add_compile_definitions(AUX_DOGE)
 endif()
 
+add_subdirectory(crypto)   # dgb_pow: the five algos' PoW hashes (vendored DigiByte primitives)
 add_subdirectory(coin)
 add_subdirectory(stratum)   # dgb_stratum: IWorkSource (#82 miner-facing path)
 # add_subdirectory(daemon)

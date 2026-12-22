@@ -174,6 +174,27 @@ public:
     void set_vote_weight_fn(std::function<int(const std::string&)> fn) {
         m_vote_weight_fn = std::move(fn);
     }
+    /// The voting weight the tally gives `mn_outpoint_key` now (0 when the
+    /// seam is unset or the outpoint is not in the DMN list).
+    int vote_weight(const std::string& mn_outpoint_key) const {
+        return m_vote_weight_fn ? m_vote_weight_fn(mn_outpoint_key) : 0;
+    }
+
+    /// Whether add_verified_funding_vote would keep this vote, by the
+    /// replacement rule alone (no signature involved). Dash Core
+    /// CGovernanceObject::ProcessVote (governance/object.cpp) rejects an
+    /// obsolete vote before it checks the vote's signature.
+    bool would_keep_funding_vote(const uint256& parent_hash,
+                                 const std::string& mn_outpoint_key,
+                                 int32_t outcome, int64_t timestamp) const {
+        auto po = m_funding_votes.find(parent_hash);
+        if (po == m_funding_votes.end()) return true;
+        auto it = po->second.find(mn_outpoint_key);
+        if (it == po->second.end()) return true;
+        if (timestamp < it->second.timestamp) return false;
+        if (timestamp == it->second.timestamp && outcome < it->second.outcome) return false;
+        return true;
+    }
 
     /// RemoveInvalidVotes parity (Dash Core v24 governance.cpp:1180-1226 +
     /// votedb.cpp:81-101): when a masternode's operator (or voting) key
@@ -212,7 +233,9 @@ public:
     /// the ECDSA/keyIDVoting path applies ONLY to PROPOSAL funding votes,
     /// which this store does not tally). The store trusts what it is given
     /// and only tallies verified votes (see FAIL-CLOSED note above).
-    void add_verified_funding_vote(const uint256& parent_hash,
+    /// Returns true when the vote was stored; false when the replacement rule
+    /// below drops it (ProcessVote returns false for it).
+    bool add_verified_funding_vote(const uint256& parent_hash,
                                    const std::string& mn_outpoint_key,
                                    int32_t outcome, int64_t timestamp) {
         auto& per_obj = m_funding_votes[parent_hash];
@@ -232,10 +255,10 @@ public:
             // A diverging rule here means c2pool and dashd keep DIFFERENT
             // latest-votes for the same MN => tally divergence => the wrong
             // trigger can win locally => wrong superblock payees.
-            if (timestamp < it->second.timestamp) return;
+            if (timestamp < it->second.timestamp) return false;
             if (timestamp == it->second.timestamp &&
                 outcome < it->second.outcome)
-                return;
+                return false;
         }
         uint256 fp;
         if (m_signer_fp_fn) {
@@ -249,6 +272,7 @@ public:
             if (m_unverifiable_total > 0) --m_unverifiable_total;
             if (uit->second.empty()) m_unverifiable.erase(uit);
         }
+        return true;
     }
 
     /// dashcore CGovernanceObject::GetAbsoluteYesCount(VOTE_SIGNAL_FUNDING) ==

@@ -168,6 +168,7 @@ std::string write_confirmed_state()
     j["activated_height"] = 2;
     j["confirmed_at"] = 3;
     j["confirm_count"] = 4;
+    j["min_distinct_origins"] = 2;  // written under the #920 rule
     std::ofstream(path) << j.dump(2);
     return path;
 }

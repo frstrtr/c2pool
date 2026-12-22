@@ -12,6 +12,9 @@
 // renders as a labelled "no live node" state with NULL height/synced, and that
 // a present handle flips to real readings -- and that a THROWING probe is
 // treated as not-live, never a crash.
+// The readings main_dgb sets (set_live_node_readings: the coin peer pool's
+// tip and caught-up snapshots) replace the chain's while live, never change
+// is_synced() (the aux and work gates), and a throwing one is not live.
 // MUST also be in BOTH build.yml --target allowlists (#143 NOT_BUILT trap).
 // ---------------------------------------------------------------------------
 
@@ -106,5 +109,50 @@ TEST(DgbLiveNodeStatus, ThrowingProbeIsNotLiveNeverCrashes)
     EXPECT_NO_THROW({
         EXPECT_FALSE(node.has_live_node());
         EXPECT_EQ(node.live_status().at("state").get<std::string>(), "no live node");
+    });
+}
+
+// --- the readings main_dgb sets win over the chain while live; is_synced()
+//     (the aux and work gates) stays false --------------------------------------
+TEST(DgbLiveNodeStatus, ReadingsComeFromTheProbesNotTheChain)
+{
+    HeaderChain hc;
+    EmbeddedCoinNode node(hc, make_subsidy());
+    node.set_live_node_probe([]{ return true; });
+    node.set_live_node_readings([]() -> std::optional<uint32_t> { return 4242u; }, []{ return true; });
+
+    const nlohmann::json s = node.live_status();
+    EXPECT_EQ(s.at("state").get<std::string>(), "live");
+    EXPECT_EQ(s.at("height").get<long long>(), 4242);
+    EXPECT_EQ(s.at("synced").get<bool>(), true);
+    EXPECT_FALSE(node.is_synced()) << "display only: the gates still read false";
+
+    // An empty chain while live: a real 0, not null.
+    node.set_live_node_readings([]() -> std::optional<uint32_t> { return std::nullopt; }, []{ return false; });
+    EXPECT_EQ(node.live_status().at("height").get<long long>(), 0);
+    EXPECT_EQ(node.live_status().at("synced").get<bool>(), false);
+
+    // Not live: no readings.
+    node.set_live_node_readings([]() -> std::optional<uint32_t> { return 4242u; }, []{ return true; });
+    node.set_live_node_probe([]{ return false; });
+    EXPECT_TRUE(node.live_status().at("height").is_null());
+    EXPECT_TRUE(node.live_status().at("synced").is_null());
+}
+
+// --- a THROWING reading is not live, never a crash --------------------------
+TEST(DgbLiveNodeStatus, AThrowingReadingIsNotLive)
+{
+    HeaderChain hc;
+    EmbeddedCoinNode node(hc, make_subsidy());
+    node.set_live_node_probe([]{ return true; });
+    node.set_live_node_readings([]() -> std::optional<uint32_t> { throw std::runtime_error("pool gone"); },
+                                []{ return true; });
+    EXPECT_NO_THROW({
+        EXPECT_EQ(node.live_status().at("state").get<std::string>(), "no live node");
+    });
+    node.set_live_node_readings([]() -> std::optional<uint32_t> { return 7u; },
+                                []() -> bool { throw std::runtime_error("pool gone"); });
+    EXPECT_NO_THROW({
+        EXPECT_TRUE(node.live_status().at("height").is_null());
     });
 }

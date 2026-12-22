@@ -12,11 +12,13 @@
 //   1. DGB_MIN_DAEMON_VERSION -- the getnetworkinfo["version"] accept floor,
 //      conformed to oracle frstrtr/p2pool-dgb-scrypt networks/digibyte.py
 //      VERSION_CHECK (82202 == DigiByte Core 7.17.2, oracle HEAD 22761e7).
-//   2. make_gbt_request() -- DigiByte getblocktemplate body. DGB GBT requires
-//      the "segwit" rule AND a SEPARATE top-level "algo" param; V36 is
-//      Scrypt-only so algo is always "scrypt". "scrypt" is the mining
-//      algorithm, NOT a BIP9 rule -- the prior Path-A stub note rules=
-//      ["scrypt"] was wrong; the shape is {"rules":[...],"algo":"scrypt"}.
+//   2. make_gbt_params() -- DigiByte getblocktemplate params: the template
+//      request {"rules":[...]} (the "segwit" rule) and the mining algo as the
+//      SECOND positional param, "scrypt" (DigiByte Core rpc/mining.cpp reads
+//      the algo from params[1]; python's p2pool-dgb sends it positionally).
+//      An "algo" key inside the request object is not read: a digibyted run
+//      with another -algo served that algo's bits. "scrypt" is the mining
+//      algorithm, NOT a BIP9 rule.
 //
 // Header-only + nlohmann-only: includes nothing from the transport stack, so
 // it builds on master today and the guard test is a clean standalone link.
@@ -43,11 +45,19 @@ inline bool daemon_version_acceptable(int version)
     return DGB_MIN_DAEMON_VERSION <= version;
 }
 
-// Build the DigiByte getblocktemplate request body: segwit rule(s) plus the
-// mandatory separate Scrypt algo param. V36 c2pool-dgb is Scrypt-only.
+// The mining algo c2pool-dgb asks getblocktemplate for (params[1]).
+inline constexpr const char* DGB_GBT_ALGO = "scrypt";
+
+// The getblocktemplate template request (params[0]): the caller's rules.
 inline nlohmann::json make_gbt_request(const std::vector<std::string>& rules)
 {
-    return nlohmann::json::object({{"rules", rules}, {"algo", "scrypt"}});
+    return nlohmann::json::object({{"rules", rules}});
+}
+
+// The getblocktemplate params: [template request, "scrypt"].
+inline nlohmann::json make_gbt_params(const std::vector<std::string>& rules)
+{
+    return nlohmann::json::array({make_gbt_request(rules), DGB_GBT_ALGO});
 }
 
 // DGB chain-identity genesis hashes (DigiByte Core kernel/chainparams.cpp).

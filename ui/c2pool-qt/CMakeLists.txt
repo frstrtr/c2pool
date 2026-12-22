@@ -210,6 +210,33 @@ if(C2POOL_QT_BUILD_TESTS)
     add_test(NAME tx_inject_form_precheck
              COMMAND c2pool-qt_test_tx_inject_form_precheck)
 
+    # ── #2040 Overview / Mining / status-bar gates ───────────────────────
+    # test_node_stats: the Overview and Mining pages read the keys the node
+    # serves (/global_stats, /local_stats, /stratum_stats, /connected_miners)
+    # against DASH and LTC fixtures; Qt-Core only (NodeStats.hpp).
+    # test_api_reachability: the status bar's API / daemon labels (any HTTP
+    # status but a proxy's 502/503/504 is an answer; pages that send no
+    # request of their own get a /uptime probe); Qt-free (ApiReachability.hpp).
+    # Both also pin their call sites in the widget sources (test/SourcePin.hpp).
+    add_executable(c2pool-qt_test_node_stats
+        test/test_node_stats.cpp
+    )
+    target_include_directories(c2pool-qt_test_node_stats PRIVATE src)
+    target_compile_definitions(c2pool-qt_test_node_stats PRIVATE
+        C2POOL_QT_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(c2pool-qt_test_node_stats PRIVATE Qt6::Core)
+    add_test(NAME node_stats
+             COMMAND c2pool-qt_test_node_stats)
+
+    add_executable(c2pool-qt_test_api_reachability
+        test/test_api_reachability.cpp
+    )
+    target_include_directories(c2pool-qt_test_api_reachability PRIVATE src)
+    target_compile_definitions(c2pool-qt_test_api_reachability PRIVATE
+        C2POOL_QT_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME api_reachability
+             COMMAND c2pool-qt_test_api_reachability)
+
     # ── Teardown leak/crash gate (issue #852) ────────────────────────────
     # The embedded-view host tore itself down via deregisterObject(nullptr),
     # a null-deref inside QWebChannel. This KAT exercises the destroy fence

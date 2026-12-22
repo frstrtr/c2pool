@@ -1033,6 +1033,226 @@ static void test_reorg_rollback_is_exact() {
     checkf(faulted, "rollback: the peer that proposed an invalid branch was not faulted");
 }
 
+// context_target's seed around an epoch height, on real rows. The best chain
+// ends three rows above the epoch height inside the recorded range, so every
+// branch built below stays an alternative. Each case asks for the block 65
+// above that epoch height, whose seed height it is, with the recorded headers
+// above its anchor as the steps.
+static void test_context_target_seed() {
+    const std::uint64_t e1     = rx_seedheight(G::TEST_LAST);     // the epoch height inside the range
+    const std::uint64_t judged = e1 + SEEDHASH_EPOCH_LAG + 1;      // the judged height
+    Fixture f(e1 - G::TEST_FIRST + 4);                             // rows up to e1 + 3
+    ChainIndex& idx = *f.idx;
+    const auto row_at = [&](std::uint64_t h) { return f.main_ids[static_cast<std::size_t>(h - G::TEST_FIRST)]; };
+    checkf(e1 > G::TEST_FIRST + 2 && rx_seedheight(judged) == e1 && idx.tip() && idx.tip()->height == e1 + 3
+               && idx.tip()->id == row_at(e1 + 3),
+           "ctx seed: fixture: the best chain does not end three rows above the epoch height");
+
+    // An alternative block at `h` on `prev`, held verified.
+    const std::uint64_t reward = idx.view().state().expected_base_reward();
+    const auto alt_on = [&](const Hash& prev, std::uint64_t h, std::uint8_t salt) {
+        const BlockEntry e = f.sibling(prev, h, salt, reward);
+        const Hash id = id_of(e);
+        const OfferResult r = idx.offer_block(&f.peer_, e, false);
+        checkf(r.outcome == OfferOutcome::StoredAsAlt && idx.holds_verified(id) && !idx.is_on_best_chain(id),
+               "ctx seed: fixture: the branch block at %llu was %s",
+               static_cast<unsigned long long>(h), to_string(r.outcome));
+        return id;
+    };
+
+    // context_target at `anchor` (height `a`); the steps are the recorded
+    // headers from a + 1 up to the judged block's parent.
+    struct Answer {
+        bool          ok     = false;
+        std::size_t   steps  = 0;
+        std::uint64_t height = 0;
+        Hash          seed{};
+        std::string   why;
+    };
+    const auto ask = [&](const Hash& anchor, std::uint64_t a) {
+        std::vector<std::pair<std::uint64_t, U128>> steps;
+        for (std::uint64_t h = a + 1; h < judged; ++h) {
+            const G::GoldenHeader& r = header_at(h);
+            steps.push_back({r.timestamp, u128_of(r.difficulty_lo, r.difficulty_hi)});
+        }
+        Answer out;
+        U128   d{};
+        out.steps = steps.size();
+        out.ok = idx.context_target(anchor, steps, header_at(judged).major_version, d, out.seed, out.height,
+                                    out.why);
+        return out;
+    };
+    const std::string above = "the RandomX seed height is above the anchor block";
+
+    {   // a best-chain anchor below the tip, one below the epoch height; the row at the epoch height is above it
+        const Answer a = ask(row_at(e1 - 1), e1 - 1);
+        checkf(a.steps == 65 && !a.ok && a.why == above,
+               "ctx seed: a best-chain anchor one below the epoch height answered %d \"%s\" (%zu steps)",
+               a.ok ? 1 : 0, a.why.c_str(), a.steps);
+    }
+    {   // an alternative anchor one below the epoch height, on the row two below it
+        const Hash b = alt_on(row_at(e1 - 2), e1 - 1, 61);
+        const Answer a = ask(b, e1 - 1);
+        checkf(a.steps == 65 && !a.ok && a.why == above,
+               "ctx seed: an alternative anchor one below the epoch height answered %d \"%s\" (%zu steps)",
+               a.ok ? 1 : 0, a.why.c_str(), a.steps);
+    }
+    {   // an alternative branch with its own block at the epoch height (on the row one below it); the anchor its top
+        const Hash b0 = alt_on(row_at(e1 - 1), e1, 62);
+        const Hash b1 = alt_on(b0, e1 + 1, 63);
+        const Answer a = ask(b1, e1 + 1);
+        checkf(a.steps == 63 && a.ok && a.height == judged && a.seed == b0 && a.seed != row_at(e1),
+               "ctx seed: an alternative branch with its own block at the epoch height did not answer that block "
+               "(%d \"%s\", %zu steps)",
+               a.ok ? 1 : 0, a.why.c_str(), a.steps);
+    }
+    {   // an alternative anchor above the epoch height, on the row one above it
+        const Hash b = alt_on(row_at(e1 + 1), e1 + 2, 64);
+        const Answer a = ask(b, e1 + 2);
+        checkf(a.steps == 62 && a.ok && a.height == judged && a.seed == row_at(e1),
+               "ctx seed: an alternative anchor above the epoch height did not answer the best chain's row at it "
+               "(%d \"%s\", %zu steps)",
+               a.ok ? 1 : 0, a.why.c_str(), a.steps);
+    }
+}
+
+// The two RandomX seed tables: the state view's (its seed ids, then its rows) and the row store's (its seed anchors,
+// then its rows). After a boot, after connects across an epoch height, after a reorg across it and after a snapshot
+// restore they answer alike for a height whose seed height it is, and the template inputs carry that answer where
+// they answer; with the rows across the epoch height gone and none connected again (an own fork abandoned), both
+// answer none. A boot whose seed list holds, at the tip's own epoch height, an id that is not the tip's leaves the two
+// DIFFERENT there: the view keeps the tip's id, the row store the list's (the index's own end past the anchor loader).
+static void test_seed_tables() {
+    const std::uint64_t e1     = rx_seedheight(G::TEST_LAST);     // the epoch height inside the range
+    const std::uint64_t judged = e1 + SEEDHASH_EPOCH_LAG + 1;      // a height whose seed height is e1
+    const std::uint64_t e0     = rx_seedheight(G::TEST_FIRST);    // the boot's seed list's epoch height
+    const auto agree = [](const ChainIndex& idx, std::uint64_t h) {
+        return idx.view().seed_hash_for_height(h) == idx.seed_hash_for_height(h);
+    };
+    const auto template_carries = [](const ChainIndex& idx) {
+        const auto ti = idx.template_inputs();
+        if (!ti) return true;
+        const std::optional<Hash> s = idx.seed_hash_for_height(ti->height);
+        return s.has_value() && ti->seed_hash == *s;
+    };
+
+    {   // after the boot
+        Fixture f0(0);
+        checkf(agree(*f0.idx, G::TEST_FIRST) && f0.idx->seed_hash_for_height(G::TEST_FIRST).has_value()
+                   && agree(*f0.idx, judged) && template_carries(*f0.idx),
+               "seed tables: after the boot the view's by-height seed and the row store's differ");
+    }
+    {   // connects across the epoch height, a reorg across it, a snapshot restore
+        Fixture f(e1 - G::TEST_FIRST + 4);                             // rows up to e1 + 3
+        ChainIndex& idx = *f.idx;
+        const auto row_at = [&](std::uint64_t h) { return f.main_ids[static_cast<std::size_t>(h - G::TEST_FIRST)]; };
+        checkf(e1 > G::TEST_FIRST + 2 && rx_seedheight(judged) == e1 && idx.tip() && idx.tip()->height == e1 + 3,
+               "seed tables: fixture: the best chain does not end three rows above the epoch height");
+        checkf(agree(idx, judged) && idx.seed_hash_for_height(judged) == std::optional<Hash>(row_at(e1))
+                   && template_carries(idx),
+               "seed tables: after connects across the epoch height the view's by-height seed and the row store's "
+               "differ");
+
+        // a heavier branch from the row below the epoch height: six blocks over the best chain's four
+        Hash prev = row_at(e1 - 1);
+        std::vector<Hash> alt;
+        for (std::uint64_t i = 0; i < 6; ++i) {
+            const std::uint64_t reward = idx.view().state().expected_base_reward();
+            const BlockEntry e = f.sibling(prev, e1 + i, static_cast<std::uint8_t>(1 + i), reward);
+            (void)idx.offer_block(&f.peer_, e, false);
+            prev = id_of(e);
+            alt.push_back(prev);
+        }
+        checkf(idx.tip() && idx.tip()->id == alt.back(),
+               "seed tables: the heavier branch across the epoch height was not adopted");
+        checkf(agree(idx, judged) && idx.seed_hash_for_height(judged) == std::optional<Hash>(alt.front())
+                   && template_carries(idx),
+               "seed tables: after a reorg across the epoch height the view's by-height seed and the row store's "
+               "differ");
+
+        // a snapshot of that chain, restored into a fresh index
+        std::vector<std::uint8_t> snap;
+        std::string why;
+        checkf(idx.save_snapshot(snap, why), "seed tables: snapshot save failed: %s", why.c_str());
+        ModelVerifier mv2;
+        LightVerifierPowSource<ModelVerifier> src2(mv2);
+        ChainIndex restored(f.opts, src2);
+        checkf(restored.load_snapshot(snap, why), "seed tables: snapshot load failed: %s", why.c_str());
+        checkf(agree(restored, judged) && restored.seed_hash_for_height(judged) == std::optional<Hash>(alt.front())
+                   && template_carries(restored),
+               "seed tables: after a snapshot restore the view's by-height seed and the row store's differ");
+    }
+    {   // own blocks across the epoch height, then the own fork abandoned with nothing connected in its place
+        Fixture g(e1 - G::TEST_FIRST);                                 // rows up to e1 - 1
+        ChainIndex& idx = *g.idx;
+        Hash prev = g.main_ids.back();
+        bool own_ok = true;
+        for (std::uint64_t h = e1; h <= e1 + 1; ++h) {
+            const G::GoldenHeader& hdr = header_at(h);
+            const std::uint64_t reward = idx.view().state().expected_base_reward();
+            const BlockEntry e = make_block(hdr.major_version, hdr.minor_version, hdr.timestamp, prev,
+                                            static_cast<std::uint32_t>(h - G::TEST_FIRST), h, reward, /*salt=*/0);
+            std::string why;
+            own_ok = own_ok && idx.submit_own_block(e, why);
+            prev = id_of(e);
+        }
+        checkf(own_ok && idx.tip() && idx.tip()->height == e1 + 1 && agree(idx, judged)
+                   && idx.seed_hash_for_height(judged).has_value() && template_carries(idx),
+               "seed tables: after own blocks across the epoch height the view's by-height seed and the row store's "
+               "differ");
+        idx.on_peer_gone(g.peer_);                      // a peer left: the own-fork guard may act
+        (void)idx.check_own_fork(0);                    // the guard starts timing the own fork
+        const bool abandoned = idx.check_own_fork(g.opts.own_fork_bound_ms);
+        checkf(abandoned && idx.tip() && idx.tip()->height == e1 - 1 && !idx.view().seed_hash_for_height(judged)
+                   && !idx.seed_hash_for_height(judged) && template_carries(idx),
+               "seed tables: with the rows across the epoch height gone and none connected again, a by-height seed "
+               "still answers");
+    }
+    {   // a boot whose seed list holds, at the tip's own epoch height, an id that is not the tip's: the seed row moved
+        // to the epoch height the list names, with IK's own boot windows and list
+        ChainRow tip = stagenet_seed_row();
+        tip.height = e0;
+        const std::vector<std::pair<std::uint64_t, Hash>> seeds = stagenet_seed_ids();
+        const auto differ = [&](const ChainIndex& idx) {
+            const std::optional<Hash> v = idx.view().seed_hash_for_height(G::TEST_FIRST);
+            const std::optional<Hash> r = idx.seed_hash_for_height(G::TEST_FIRST);
+            return v && r && *v == tip.id && *r == fake_id(e0) && *v != *r;
+        };
+        ChainIndexOptions o;
+        o.net = XmrNet::Stagenet;
+        ModelVerifier mv1;
+        LightVerifierPowSource<ModelVerifier> src1(mv1);
+        ChainIndex direct(o, src1);
+        direct.seed_direct(tip, difficulty_seed(), short_term_seed(), long_term_seed(), timestamp_seed(), seeds);
+        checkf(tip.id != fake_id(e0) && differ(direct),
+               "seed tables: a seed_direct boot with another id at the tip's epoch height: the view does not keep the "
+               "tip's id there while the row store keeps the list's");
+        AnchorBundle b;
+        b.network                 = to_string(XmrNet::Stagenet);
+        b.height                  = tip.height;
+        b.id                      = tip.id;
+        b.prev_id                 = tip.prev_id;
+        b.timestamp               = tip.timestamp;
+        b.major_version           = tip.major_version;
+        b.cumulative_difficulty   = tip.cumulative_difficulty;
+        b.already_generated_coins = tip.already_generated_coins;
+        b.seed_ids                = seeds;
+        for (const DifficultyRow& d : difficulty_seed())
+            b.difficulty_window.push_back({d.timestamp, d.cumulative_difficulty});
+        b.short_term_weights      = short_term_seed();
+        b.long_term_weights       = long_term_seed();
+        ModelVerifier mv2;
+        LightVerifierPowSource<ModelVerifier> src2(mv2);
+        ChainIndex anchored(o, src2);
+        std::string why;
+        const bool booted = anchored.boot_from_anchor(b, timestamp_seed(), why);
+        checkf(booted && differ(anchored),
+               "seed tables: a boot_from_anchor with another id at the tip's epoch height: the view does not keep the "
+               "tip's id there while the row store keeps the list's (%s)",
+               why.c_str());
+    }
+}
+
 static void test_bad_pow_is_banned() {
     ScriptedPowSource pow;
     ChainIndexOptions o;
@@ -1722,6 +1942,8 @@ int main() {
     test_reorg_equal_work_and_prefer_own();
     test_reorg_refusals();
     test_reorg_rollback_is_exact();
+    test_context_target_seed();
+    test_seed_tables();
     test_bad_pow_is_banned();
     test_burial();
     test_snapshot();

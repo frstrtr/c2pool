@@ -86,7 +86,8 @@
 //   refuses (the caller discards the lane store and rebuilds); records at or
 //   beyond leaf_count are ignored and deleted. load_lane_prefix (slice S4w-a):
 //   the same from a store base (the MMR from its peaks at base_leaf_count, the
-//   leaves from there on); restored() builds the store of a restart.
+//   leaves from there on); restored() builds the store of a restart with the
+//   load's P-37 floor.
 //
 // Header-only. Not included by any running component; included by its KATs only.
 // ---------------------------------------------------------------------------
@@ -661,7 +662,9 @@ public:
     // here) with the leaves lc0 .. lc(H(root)) - 1 and their buckets (`sealed`,
     // a body held or not); `placements` the stored placements the node may
     // read (q, p_own, live and the placing carrier set; q-ascending, list
-    // order). nullopt: the inputs are not one consistent store.
+    // order); `entry_floor` the load's P-37 floor (0: every placement held).
+    // nullopt: the inputs are not one consistent store (a placement of a bin
+    // below entry_floor, or a nonzero entry_floor below b0, included).
     struct RestoredStart {
         std::uint64_t b0 = 0;
         std::uint64_t first_pos = 0;
@@ -676,10 +679,12 @@ public:
         // (the lane records hold them), so the replay seals them as the join did
         std::optional<std::uint64_t> adopt_bound;
         std::vector<SealedBin> served;
+        std::uint64_t entry_floor = 0;  // P-37: the placements of bins below it are not held
     };
     static std::optional<BinStore> restored(const LaneParams& p, std::uint64_t journal_depth, RestoredStart r,
                                             std::uint32_t chain = 0) {
         if (r.ids.empty() || r.ids.size() != r.records.size()) return std::nullopt;
+        if (r.entry_floor > 0 && r.entry_floor < r.b0) return std::nullopt;
         const std::uint64_t root_pos = r.first_pos + r.ids.size() - 1;
         const std::uint64_t root_H = r.records.back();
         const std::uint64_t lc_root = bin_leaf_count(root_H, r.b0, p.open_bins);
@@ -711,8 +716,9 @@ public:
                 return std::nullopt;
             s.served_.emplace(sb.bucket.bin_lo, sb);
         }
+        s.entry_floor_ = r.entry_floor;
         for (Placement& x : r.placements) {
-            if (x.q < r.first_pos || x.q > root_pos || x.bin < r.b0) return std::nullopt;
+            if (x.q < r.first_pos || x.q > root_pos || x.bin < r.b0 || x.bin < r.entry_floor) return std::nullopt;
             s.placed_q_[x.id] = PlacedAt{x.bin, x.q};
             s.by_bin_[x.bin].push_back(std::move(x));
         }
@@ -942,8 +948,10 @@ public:
         if (!mo) return std::nullopt;  // a bin of c's chain below it is pending
         BinMmr& m = *mo;
         // a branch forking at a claimed prefix node f (ruling 53, E-100): a bin b <= H(f) + Fresh may hold placements
-        // below x0 (claims, none held): it is held only from a served bucket of a carrier of the branch (pending)
-        const bool claimed = pv.fork_pos() < root_pos_;
+        // below x0 (claims, none held): it is held only from a served bucket of a carrier of the branch (pending). A
+        // store without an adopt bound (a full node's, restored or not) holds every placement of the bins at or above
+        // its P-37 floor: it seals such a branch's bins from its placements
+        const bool claimed = adopt_bound_.has_value() && pv.fork_pos() < root_pos_;
         const std::uint64_t side_bound = claimed ? records_[pv.fork_pos() - off_] + p_.fresh_max : 0;
         std::vector<SealedBin> sealed;
         std::vector<std::uint64_t> pending;

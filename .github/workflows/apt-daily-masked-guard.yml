@@ -24,6 +24,13 @@ on:
 permissions:
   contents: read
 
+# One concurrency group per pull request: a new push cancels the stale run.
+# Push, schedule and dispatch runs get a group of their own (run_id), so they
+# are never cancelled and never replaced while pending.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   guard:
     runs-on: [self-hosted, Linux, X64, c2pool-build]

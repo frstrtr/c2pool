@@ -21,12 +21,17 @@ Dashboard: `http://localhost:8080`. Stratum: `stratum+tcp://YOUR_IP:<port>`, whe
 The packaged `c2pool-dash` is built with BLS (`./c2pool-dash --version` ends in
 `bls=dashbls`).
 
+The Linux packages need glibc 2.38 or newer (Ubuntu 24.04 or newer, Debian 13
+or newer). On Ubuntu 22.04 or Debian 12, build from source (Option 2).
+
 ---
 
 ## Option 2: Build from source
 
 This guide covers building c2pool on Ubuntu 24.04 LTS.  
 The same steps work on Ubuntu 22.04 and Debian 12 with minor version differences.
+On Ubuntu 22.04, build libsecp256k1 from source first:
+[Ubuntu 22.04: build libsecp256k1 from source](#ubuntu-2204-build-libsecp256k1-from-source).
 
 ### Tested configuration
 
@@ -83,10 +88,69 @@ sudo apt-get install -y \
 > # then add to the cmake configure line:  -DCMAKE_PREFIX_PATH=$HOME/local/usr
 > ```
 >
+> **libsecp256k1 must be 0.2.0 or newer, with the `schnorrsig`, `extrakeys` and
+> `recovery` modules** (script verification checks Taproot spends; the Dash node
+> recovers the key of a spork signature). Configure stops with an error
+> otherwise. Upstream secp256k1 enables `schnorrsig` and `extrakeys` by default
+> but leaves `recovery` off: a library built from source needs
+> `-DSECP256K1_ENABLE_MODULE_RECOVERY=ON` (or `--enable-module-recovery`).
+> Ubuntu 24.04's `libsecp256k1-dev` (0.2.0) qualifies; Ubuntu 22.04's (0.1,
+> 2021) does not: build it from source there, with the steps in
+> [Ubuntu 22.04: build libsecp256k1 from source](#ubuntu-2204-build-libsecp256k1-from-source).
+>
 > **No system Boost is needed (`libboost-dev` is not a dependency).** Every C++
 > translation unit, including the ones that link no Boost (vendored RandomX,
 > the XMR node's `monero_rpc.cpp`), resolves Boost headers from Conan's pinned
 > Boost only; a system Boost under `/usr/include`, if installed, is never used.
+
+### Ubuntu 22.04: build libsecp256k1 from source
+
+Build [bitcoin-core/secp256k1](https://github.com/bitcoin-core/secp256k1)
+v0.8.0 with the flags below (the same version the Linux, macOS and Windows release
+packages link, and the same module flags; the Linux release build,
+`scripts/ci/build_linux_secp256k1.sh`, also builds the shared library).
+Do not use the default commands from secp256k1's own README: they leave the
+**recovery** module off (its upstream default), and c2pool does not build
+without it.
+
+```bash
+cd ~
+git clone https://github.com/bitcoin-core/secp256k1.git
+cd secp256k1
+git checkout v0.8.0
+cmake -B build -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/opt/secp256k1 -DCMAKE_INSTALL_LIBDIR=lib \
+    -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DSECP256K1_ENABLE_MODULE_RECOVERY=ON \
+    -DSECP256K1_BUILD_TESTS=OFF -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF \
+    -DSECP256K1_BUILD_BENCHMARK=OFF -DSECP256K1_BUILD_EXAMPLES=OFF
+cmake --build build -j$(nproc)
+sudo cmake --install build
+```
+
+Then, in step 5, configure c2pool with two more flags:
+
+```bash
+# still inside build/ (Ubuntu 22.04)
+cmake .. -DCMAKE_TOOLCHAIN_FILE=conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release \
+    -DSECP256K1_LIBRARIES=/opt/secp256k1/lib/libsecp256k1.a \
+    -DSECP256K1_INCLUDE_DIRS=/opt/secp256k1/include
+```
+
+The Dash BLS configure (below) takes the same two flags. Configure prints
+`secp256k1 found: /opt/secp256k1/lib/libsecp256k1.a` and
+`Looking for secp256k1_selftest - found`.
+
+- The library is static (`BUILD_SHARED_LIBS=OFF`): it is linked into the
+  c2pool binary, so nothing changes at run time.
+  `CMAKE_POSITION_INDEPENDENT_CODE=ON` is required, because c2pool also links
+  it into a shared library.
+- The distro `libsecp256k1-dev` from step 1 can stay installed.
+- If a configure in this build directory already failed the secp256k1 check,
+  add `-U 'C2POOL_SECP256K1_*'` once: CMake caches the result of that check.
+- Without sudo: use `-DCMAKE_INSTALL_PREFIX=$HOME/secp256k1`, run
+  `cmake --install build` without `sudo`, and use `$HOME/secp256k1` in the two
+  c2pool flags.
 
 ---
 

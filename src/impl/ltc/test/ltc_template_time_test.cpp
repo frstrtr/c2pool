@@ -59,6 +59,7 @@ TEST(LtcTemplateTime, CurtimeNeverAtOrBelowMtp)
     for (uint32_t i = 0; i < 11; ++i)
         ts.push_back(now + 7200 + i * 150);
     HeaderChain chain(ltc_test::easy_testnet_params());
+    chain.set_clock([now] { return static_cast<int64_t>(now) + 4 * 3600; });   // headers up to 2 h ahead are taken
     grow(chain, ts);
     const int64_t mtp = now + 7200 + 5 * 150;   // the 6th of the last 11
 

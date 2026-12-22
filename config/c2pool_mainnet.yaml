@@ -59,7 +59,9 @@ seed_nodes:
 
 # ─── Coin Daemon P2P (optional, adds local daemon as peer) ─────────────────
 # If you run a local litecoind, uncomment to add it as a priority peer.
-# Without this, embedded SPV syncs from DNS seeds only.
+# Without this, embedded SPV syncs from DNS seeds only: the daemon at the RPC
+# host is NOT dialed by default. Either line alone is enough: a port alone
+# dials ltc_rpc_host, an address alone the chain's default port.
 # coind_p2p_port: 9333
 # coind_p2p_address: 127.0.0.1
 
@@ -67,7 +69,7 @@ seed_nodes:
 # --address is OPTIONAL in integrated/solo mode.
 # Miners set payout address as their stratum username (p2pool-style).
 # --address is only required for --custodial mode.
-donation_percentage: 0.1       # Developer donation % (default: 0.1%)
+donation_percentage: 0.5       # Developer donation % (default: 0.5%)
 # node_owner_fee: 0.0          # Node owner fee % (default: 0%)
 # node_owner_address: ""       # Node owner payout address (LTC)
 # node_owner_merged_address: "" # Explicit merged chain (DOGE) payout address for node fee
@@ -77,7 +79,7 @@ donation_percentage: 0.1       # Developer donation % (default: 0.1%)
 #                               # with an RPC daemon except DOGE; an address of another chain
 #                               # or network disables that chain at startup.
 #                               # CLI: --merged-payout-address SYMBOL:ADDRESS
-# redistribute: pplns           # Redistribution mode: pplns, fee, boost, donate
+# redistribute: split           # Unattributable shares: split (default: 50% node owner / 50% donation), pplns, fee, boost, donate
 
 # ─── Stratum per-connection vardiff tuning ───────────────────────────────────
 min_difficulty: 0.001          # Floor for per-connection difficulty (smallest ASICs)
@@ -125,7 +127,8 @@ dashboard_dir: "web-static"    # Static dashboard directory (relative or absolut
 # tx_explorer_prefix: "https://blockchair.com/litecoin/transaction/"
 
 # ─── Lite Block Explorer ─────────────────────────────────────────────────────
-explorer: true                             # Enable block storage + explorer REST API
+explorer: true                             # Block storage + explorer REST API (on by default)
+# explorer_host: 127.0.0.1                  # start.sh/start.bat: explorer.py bind address; 0.0.0.0 = every interface
 # explorer_url: "http://localhost:9090"      # Explorer URL for dashboard nav link
 explorer_depth_ltc: 288                    # LTC blocks to keep
 explorer_depth_doge: 1440                  # DOGE blocks to keep

@@ -165,12 +165,13 @@ test('LTC_VERSION_BADGES: classify matches spec', () => {
   assert.equal(c({}), 'unknown');
 });
 
-test('DASH_VERSION_BADGES: classify matches spec (v16 boundary)', () => {
+test('DASH_VERSION_BADGES: V16 until the node reports a version', () => {
   const c = DASH_VERSION_BADGES.classify;
-  assert.equal(c({ version: 16 }), 'v16');
-  assert.equal(c({ version: 17 }), 'v16');    // ≥16 stays current
+  assert.equal(c({ version: 16 }), 'current');
+  assert.equal(c({ version: 17 }), 'current');  // ≥16 stays current
   assert.equal(c({ version: 15 }), 'stale');
   assert.equal(c({}), 'unknown');
+  assert.equal(DASH_VERSION_BADGES.palette.current!.label, 'V16');
 });
 
 test('DASH_COIN_PPLNS_DESCRIPTOR: no merged chains, Dash explorer link', () => {

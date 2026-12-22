@@ -326,6 +326,45 @@ inline std::vector<unsigned char> cashaddr_to_script_for_net(const std::string& 
     return cashaddr_to_script(addr, prefix);
 }
 
+// Display form of a P2PKH / P2SH20 / P2SH32 scriptPubKey: CashAddr under the
+// network prefix, written without the "prefix:" part (qq../qr.. P2PKH, pp..
+// P2SH). Returns {} for any other script. Display only.
+inline std::string script_to_display_cashaddr(const std::vector<unsigned char>& s,
+                                              const std::string& prefix) {
+    CashAddrContent c;
+    if (s.size() == 25 && s[0] == 0x76 && s[1] == 0xa9 && s[2] == 0x14
+            && s[23] == 0x88 && s[24] == 0xac) {
+        c.type = PUBKEY_TYPE;
+        c.hash.assign(s.begin() + 3, s.begin() + 23);
+    } else if (s.size() == 23 && s[0] == 0xa9 && s[1] == 0x14 && s[22] == 0x87) {
+        c.type = SCRIPT_TYPE;
+        c.hash.assign(s.begin() + 2, s.begin() + 22);
+    } else if (s.size() == 35 && s[0] == 0xaa && s[1] == 0x20 && s[34] == 0x87) {
+        c.type = SCRIPT_TYPE;
+        c.hash.assign(s.begin() + 2, s.begin() + 34);
+    } else {
+        return {};
+    }
+    const std::string full = EncodeCashAddr(prefix, c);
+    const auto colon = full.find(':');
+    return colon == std::string::npos ? full : full.substr(colon + 1);
+}
+
+// Register the BCH CashAddr display encoder into the generic core hook, so
+// core::script_to_address / classify_script (every dashboard address) render
+// CashAddr without the prefix. The decoder below accepts that form back
+// (default prefix). Idempotent (once per process). Display only.
+inline void register_cashaddr_encoder(bool testnet, bool regtest) {
+    static std::once_flag once;
+    std::call_once(once, [testnet, regtest]() {
+        const std::string prefix = regtest ? std::string(REGTEST_PREFIX) : prefix_for(testnet);
+        core::register_address_encoder(
+            [prefix](const std::vector<unsigned char>& s) -> std::string {
+                return script_to_display_cashaddr(s, prefix);
+            });
+    });
+}
+
 // Register the BCH CashAddr decoder into the generic core address hook so
 // core::address_to_script (the stratum payout path) resolves a miner CashAddr
 // username to a real payout scriptPubKey. Without this the BCH payout script is

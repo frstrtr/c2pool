@@ -14,6 +14,10 @@ on:
     types: [opened, synchronize, reopened, edited]
   push:
     branches: [master]
+  # Merge queue: runs the push-path check on the queued tree (master + the
+  # queued PRs), so a combination that breaks the canon fails before it merges.
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read

@@ -35,6 +35,14 @@
 //          ref/coinbase (hash_link) half of peer verification — the F1 blocker
 //          (empty {0x6a,0x00} commitment) is closed.
 //
+//      (e) segwit_data none-value: share_init_verify (proof of work not checked)
+//          accepts the minted coinbase-only share ({[], root 0}) with its stored
+//          hash, refuses the same share carrying the reference's none-value
+//          ({[], root 2**256-1}, p2pool-merged-v36 data.py:767, :2300-2301) or
+//          no segwit_data at all, and passes an ordinary segwit_data (a txid
+//          branch, a real witness root) and a 2**256-1 root under a non-empty
+//          branch (not the none-value).
+//
 //      SCOPE NOTE (F1b, NOT proven here): full share_check peer acceptance ALSO
 //      runs generate_share_transaction (share_check.hpp:1840-1952) and THROWS if
 //      the coinbase outputs != the PPLNS distribution. That requires
@@ -341,6 +349,82 @@ int main()
         uint256 peer_share_hash = compute_share_hash(s->m_min_header, peer_mr);
         expect_eq_hex("[d] peer reconstruction (hash_link->merkle->BLAKE2b) == stored m_hash",
                       peer_share_hash.GetHex(), s->m_hash.GetHex());
+    });
+
+    // ── (e) segwit_data none-value at share_init_verify ──────────────────────
+    // The reference reads the whole {branch [], index 0, wtxid_merkle_root
+    // 2**256-1} as None and refuses a segwit-active share without segwit_data
+    // (p2pool-merged-v36 data.py:767, :2300-2301, :1431). Each case is the
+    // minted share with only segwit_data changed; check_pow = false.
+    tracker.chain.get(minted).share.invoke([&](auto* s) {
+        auto init = [](const auto& share, std::string& why) -> std::optional<uint256> {
+            try {
+                return share_init_verify(share, /*check_pow=*/false);
+            } catch (const std::invalid_argument& e) {
+                why = e.what();
+                return std::nullopt;
+            }
+        };
+        const std::string kRefused = "share without segwit_data";
+        uint256 all_ones;
+        all_ones.SetHex(std::string(64, 'f'));
+
+        // [e1] the minted coinbase-only share: segwit_data {[], root 0} is a value.
+        expect_true("[e1] minted segwit_data is {[], root 0}",
+                    s->m_segwit_data.has_value()
+                    && s->m_segwit_data->m_txid_merkle_link.m_branch.empty()
+                    && s->m_segwit_data->m_wtxid_merkle_root.IsNull());
+        std::string why1;
+        auto h1 = init(*s, why1);
+        expect_true("[e1] coinbase-only share accepted, hash == stored m_hash" +
+                        (why1.empty() ? std::string() : " (refused: " + why1 + ")"),
+                    h1.has_value() && *h1 == s->m_hash);
+
+        // [e2] the same share carrying the none-value is refused.
+        auto none_share = *s;
+        none_share.m_segwit_data = SegwitDataDefault::get();
+        expect_true("[e2] SegwitDataDefault is {[], root 2**256-1}",
+                    none_share.m_segwit_data->m_txid_merkle_link.m_branch.empty()
+                    && none_share.m_segwit_data->m_wtxid_merkle_root == all_ones);
+        std::string why2;
+        auto h2 = init(none_share, why2);
+        expect_true("[e2] none-value segwit_data refused (\"" + why2 + "\")",
+                    !h2.has_value() && why2 == kRefused);
+
+        // [e3] no segwit_data at all is refused the same way.
+        auto absent_share = *s;
+        absent_share.m_segwit_data.reset();
+        std::string why3;
+        auto h3 = init(absent_share, why3);
+        expect_true("[e3] absent segwit_data refused (\"" + why3 + "\")",
+                    !h3.has_value() && why3 == kRefused);
+
+        // [e4] an ordinary segwit_data (a txid branch, a real witness root) passes.
+        auto tx_share = *s;
+        {
+            SegwitData sd;
+            uint256 leaf, root;
+            leaf.SetHex("1111111111111111111111111111111111111111111111111111111111111111");
+            root.SetHex("2222222222222222222222222222222222222222222222222222222222222222");
+            sd.m_txid_merkle_link.m_branch = { leaf };
+            sd.m_txid_merkle_link.m_index = 0;
+            sd.m_wtxid_merkle_root = root;
+            tx_share.m_segwit_data = sd;
+        }
+        std::string why4;
+        auto h4 = init(tx_share, why4);
+        expect_true("[e4] ordinary segwit_data passes share_init_verify" +
+                        (why4.empty() ? std::string() : " (refused: " + why4 + ")"),
+                    h4.has_value() && !h4->IsNull());
+
+        // [e5] root 2**256-1 under a non-empty branch is not the none-value.
+        auto ones_share = tx_share;
+        ones_share.m_segwit_data->m_wtxid_merkle_root = all_ones;
+        std::string why5;
+        auto h5 = init(ones_share, why5);
+        expect_true("[e5] root 2**256-1 with a non-empty branch passes" +
+                        (why5.empty() ? std::string() : " (refused: " + why5 + ")"),
+                    h5.has_value());
     });
 
     if (g_fail == 0) {

@@ -284,6 +284,45 @@ TEST(DogeUtxoFullWiring, InvAsksTheAnnouncingPeerOnly)
     EXPECT_FALSE(synced.on_inv("", w, true, t)) << "no peer: nothing";
 }
 
+// A peer marked as waiting after an empty headers reply loses its block
+// announcements for RESPONSE_TIME. Once the chain is synced, the follow-up
+// getheaders after a batch is answered with an empty headers message, which
+// never reaches answered(): a synced follow-up does not wait.
+TEST(DogeUtxoFullWiring, SyncedFollowUpLeavesAnnouncementsAsked)
+{
+    using Asks = doge::coin::HeaderAsks;
+    const auto t = Asks::Clock::time_point{} + std::chrono::hours(1);
+    const auto s = [](int n) { return std::chrono::seconds(n); };
+    const uint256 b1 = tag(0x0c, 1), b2 = tag(0x0c, 2), b3 = tag(0x0c, 3);
+    // Synced: inv, getheaders, the batch (answered), the follow-up (answered
+    // with an empty headers message, which answered() never sees).
+    Asks synced;
+    ASSERT_TRUE(synced.on_inv("a", b1, true, t));
+    synced.answered("a");
+    synced.follow_up("a", true, t);
+    EXPECT_FALSE(synced.outstanding("a", t + s(1))) << "a synced follow-up does not wait";
+    EXPECT_TRUE(synced.on_inv("a", b2, true, t + s(40)))
+        << "the next block's announcement is asked at once, not at the 60 s poll";
+    synced.follow_up("", true, t);
+    EXPECT_FALSE(synced.outstanding("", t)) << "no peer: nothing";
+    // Catching up: the follow-up's answer is the next batch; until it comes
+    // the peer is not asked twice.
+    Asks catching;
+    ASSERT_TRUE(catching.on_inv("a", b1, false, t));
+    catching.answered("a");
+    catching.follow_up("a", false, t);
+    EXPECT_TRUE(catching.outstanding("a", t + s(1))) << "a follow-up while catching up waits";
+    EXPECT_FALSE(catching.on_inv("a", b3, false, t + s(40)));
+    catching.answered("a");
+    EXPECT_TRUE(catching.on_inv("a", b3, false, t + s(41))) << "the next batch answered it";
+    // What a waiting ask without an answer costs: the peer is not asked again
+    // for RESPONSE_TIME.
+    Asks waiting;
+    waiting.sent("a", t);
+    EXPECT_FALSE(waiting.on_inv("a", b2, true, t + Asks::RESPONSE_TIME - s(1)));
+    EXPECT_TRUE(waiting.on_inv("a", b2, true, t + Asks::RESPONSE_TIME));
+}
+
 // V3-S4: a peer streaming copies of a recent block the full lane never asked
 // for (placeable, not full_only) is bounded: one queue slot per hash.
 TEST(DogeUtxoFullWiring, UnsolicitedPlaceableBodiesAreBounded)

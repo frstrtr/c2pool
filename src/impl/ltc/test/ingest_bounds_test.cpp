@@ -115,14 +115,18 @@ TEST(LtcRememberedTxCap, ChargesEachInsertAndTripsOverTheCap)
     EXPECT_FALSE(peer.remembered_txs_over_cap());
     EXPECT_EQ(peer.m_remembered_txs_size, 0);
 
-    // Just under the cap: still accepted.
-    peer.remember_tx(uint256(1), tx, ltc::Peer::MAX_REMEMBERED_TXS_SIZE
-                                     - ltc::Peer::REMEMBERED_TX_OVERHEAD);
-    EXPECT_FALSE(peer.remembered_txs_over_cap());
-    EXPECT_EQ(peer.m_remembered_txs_size, ltc::Peer::MAX_REMEMBERED_TXS_SIZE);
+    // p2pool-merged-v36@b91879d p2p.py:40: 25,000,000 bytes, 100 per entry.
+    static_assert(ltc::Peer::MAX_REMEMBERED_TXS_SIZE == 25'000'000);
+    static_assert(ltc::Peer::REMEMBERED_TX_OVERHEAD == 100);
 
-    // One more byte of transaction data and the peer is over.
-    peer.remember_tx(uint256(2), tx, 1);
+    // 24,999,999 bytes: still accepted.
+    peer.remember_tx(uint256(1), tx, 24'999'999 - ltc::Peer::REMEMBERED_TX_OVERHEAD);
+    EXPECT_FALSE(peer.remembered_txs_over_cap());
+    EXPECT_EQ(peer.m_remembered_txs_size, 24'999'999);
+
+    // One byte more reaches 25,000,000: the peer is at the cap (p2pool: >=).
+    peer.remember_tx(uint256(2), tx, 1 - ltc::Peer::REMEMBERED_TX_OVERHEAD);
+    EXPECT_EQ(peer.m_remembered_txs_size, 25'000'000);
     EXPECT_TRUE(peer.remembered_txs_over_cap());
     EXPECT_EQ(peer.m_remembered_txs.size(), 2u);
 }

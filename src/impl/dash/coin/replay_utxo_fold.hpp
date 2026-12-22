@@ -454,15 +454,24 @@ public:
     /// Disconnect the tip block using its stored undo record (reorg support
     /// within the undo window). `block` must be the tip body — its vin
     /// outpoints key the spent-coin restore, exactly like dashd's
-    /// DisconnectBlock walks the block against CBlockUndo.
-    bool disconnect_tip(const BlockType& block)
+    /// DisconnectBlock walks the block against CBlockUndo. `block_hash` must
+    /// be computed from `block` itself (its X11 header hash), never taken
+    /// from the fold's own cursor: it is the identity checked against the tip.
+    bool disconnect_tip(const BlockType& block, const uint256& block_hash)
     {
         if (!m_store) return refuse("replay-utxo-not-open");
         if (!m_have_cursor || m_best_height == 0)
             return refuse("replay-utxo-disconnect-no-tip");
-        if (!flush()) return false;  // simplify: operate on a consistent store
 
         const uint32_t h = m_best_height;
+        // The body must be the tip block itself: `block_hash` is its identity
+        // (the hash its feeder passed to on_replay_block), checked before the
+        // store is flushed, the undo record is read, or anything is written.
+        if (!(block_hash == m_best_hash))
+            return refuse("replay-utxo-disconnect-not-tip: h=" + std::to_string(h) +
+                          " got=" + block_hash.GetHex().substr(0, 16) +
+                          " tip=" + m_best_hash.GetHex().substr(0, 16));
+        if (!flush()) return false;  // simplify: operate on a consistent store
         BlockUndo undo;
         {
             std::vector<uint8_t> u;
@@ -485,20 +494,57 @@ public:
             }
         }
 
-        // Remove every output the block added.
-        for (const auto& op : undo.added_outpoints)
-            m_overlay[op] = std::nullopt;
+        // Check the undo record against the body before touching the set, so
+        // a refusal leaves the overlay as it was. The record must be the one
+        // apply_block_txs wrote for exactly this body: one TxUndo per
+        // non-coinbase tx with one spent coin per input, and added_outpoints
+        // equal to the body's spendable outputs, in tx order (txid:n, the
+        // same is_unspendable rule connect used). added_begin[i] is where tx
+        // i's outputs start in added_outpoints.
+        const size_t ntx = block.m_txs.size();
+        if (ntx == 0 || undo.tx_undos.size() != ntx - 1)
+            return refuse("replay-utxo-disconnect-undo-tx-count-mismatch: h=" +
+                          std::to_string(h));
+        std::vector<size_t> added_begin(ntx + 1, 0);
+        {
+            size_t k = 0;
+            for (size_t i = 0; i < ntx; ++i) {
+                const auto& tx = block.m_txs[i];
+                if (i >= 1 && undo.tx_undos[i - 1].spent_coins.size() != tx.vin.size())
+                    return refuse("replay-utxo-disconnect-vin-count-mismatch: h=" +
+                                  std::to_string(h));
+                added_begin[i] = k;
+                const uint256 txid = dash_txid(tx);
+                for (uint32_t n = 0; n < static_cast<uint32_t>(tx.vout.size()); ++n) {
+                    if (::core::coin::is_unspendable(tx.vout[n].scriptPubKey))
+                        continue;
+                    if (k >= undo.added_outpoints.size() ||
+                        undo.added_outpoints[k] != Outpoint(txid, n))
+                        return refuse("replay-utxo-disconnect-added-mismatch: h=" +
+                                      std::to_string(h) + " tx=" + std::to_string(i) +
+                                      " vout=" + std::to_string(n) +
+                                      " (undo record does not match the body)");
+                    ++k;
+                }
+            }
+            added_begin[ntx] = k;
+            if (k != undo.added_outpoints.size())
+                return refuse("replay-utxo-disconnect-added-count-mismatch: h=" +
+                              std::to_string(h) + " body=" + std::to_string(k) +
+                              " undo=" + std::to_string(undo.added_outpoints.size()));
+        }
 
-        // Restore spent inputs, reverse tx order (dashd DisconnectBlock).
-        size_t undo_idx = undo.tx_undos.size();
-        for (int i = static_cast<int>(block.m_txs.size()) - 1; i >= 1; --i) {
+        // dashd DisconnectBlock order: txs in reverse; for each tx remove the
+        // outputs it created, then restore the coins it spent. An output that
+        // was created and spent inside this block is therefore absent after
+        // the undo (#2069).
+        for (size_t i = ntx; i-- > 0;) {
+            for (size_t k = added_begin[i]; k < added_begin[i + 1]; ++k)
+                m_overlay[undo.added_outpoints[k]] = std::nullopt;
+            if (i == 0)
+                break;  // the coinbase spends nothing
             const auto& tx = block.m_txs[i];
-            if (undo_idx == 0)
-                return refuse("replay-utxo-disconnect-undo-underrun");
-            --undo_idx;
-            const auto& tu = undo.tx_undos[undo_idx];
-            if (tu.spent_coins.size() != tx.vin.size())
-                return refuse("replay-utxo-disconnect-vin-count-mismatch");
+            const auto& tu = undo.tx_undos[i - 1];
             for (size_t j = 0; j < tx.vin.size(); ++j) {
                 Outpoint op(tx.vin[j].prevout.hash, tx.vin[j].prevout.index);
                 m_overlay[op] = tu.spent_coins[j];

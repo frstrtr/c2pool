@@ -50,11 +50,16 @@ TEST(DgbRpcRequest, VersionBelowFloorRejects)
 
 // --- getblocktemplate request body shape ------------------------------------
 
+// DigiByte Core reads the algo from params[1] (rpc/mining.cpp), as python
+// sends it; not from the request object.
 TEST(DgbRpcRequest, GbtCarriesSeparateScryptAlgo)
 {
-    auto j = make_gbt_request({"segwit"});
-    ASSERT_TRUE(j.contains("algo"));
-    EXPECT_EQ(j["algo"].get<std::string>(), "scrypt");
+    auto p = dgb::coin::make_gbt_params({"segwit"});
+    ASSERT_TRUE(p.is_array());
+    ASSERT_EQ(p.size(), 2u);
+    EXPECT_EQ(p[1].get<std::string>(), "scrypt");
+    EXPECT_EQ(p[0], make_gbt_request({"segwit"}));
+    EXPECT_FALSE(p[0].contains("algo")) << "an algo inside the request is not read";
 }
 
 TEST(DgbRpcRequest, GbtRulesContainSegwit)
@@ -81,5 +86,5 @@ TEST(DgbRpcRequest, GbtPreservesCallerRulesAndForcesScrypt)
     ASSERT_EQ(j["rules"].size(), 2u);
     EXPECT_EQ(j["rules"][0].get<std::string>(), "segwit");
     EXPECT_EQ(j["rules"][1].get<std::string>(), "!extra");
-    EXPECT_EQ(j["algo"].get<std::string>(), "scrypt");
+    EXPECT_EQ(dgb::coin::make_gbt_params({"segwit", "!extra"})[1].get<std::string>(), "scrypt");
 }

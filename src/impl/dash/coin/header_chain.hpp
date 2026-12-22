@@ -4,12 +4,26 @@
 /// Dash Header Chain — SPV header-only chain with X11 PoW validation.
 /// DarkGravityWave v3 per-block difficulty retarget (24-block lookback).
 /// Persistence via LevelDB for fast restarts.
+///
+/// A header is stored when (in this order):
+///   * its parent is held and it is not;
+///   * the chain it starts in its headers message has the total work
+///     core/coin/header_work_floor.hpp asks for (no floor on testnet);
+///   * its parent is the fast-start anchor or lies above it: the anchor is the
+///     store's checkpoint (Dash Core v24.0.2 validation.cpp:4506-4516), and the
+///     pre-anchor span is held for lookups only, never as a parent;
+///   * its X11 hash meets its bits, and on mainnet the bits are the DGW bits of
+///     its own fully held window from anchor+25 on, or within 3x the easiest
+///     known target at anchor+1 .. anchor+24;
+///   * its time is above the median time past of its parent and at most two
+///     hours ahead of the clock (validation.cpp:4518-4525, chain.h:24).
 
 #include "block.hpp"
 #include "lane_diag.hpp"        // ProgressReporter / LogSuppressor (backfill telemetry)
 #include <impl/bitcoin_family/coin/chain_params.hpp>
 #include <impl/dash/crypto/hash_x11.hpp>
 
+#include <core/coin/header_work_floor.hpp>
 #include <core/uint256.hpp>
 #include <core/leveldb_store.hpp>
 #include <core/log.hpp>
@@ -20,6 +34,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <functional>
 #include <iomanip>
 #include <map>
@@ -307,6 +322,7 @@ public:
                 return false;
             }
             load_from_db();
+            reselect_anchored_tip();
         }
         // Prefer fast-start checkpoint over genesis when chain is empty.
         // Matches c2pool-ltc init order: an anchor block jumps us past
@@ -400,7 +416,34 @@ public:
             persist_tip();
             LOG_INFO << "[EMB-DASH] Genesis seeded: " << m_params.genesis_hash.GetHex().substr(0, 16);
         }
+        LOG_INFO << "[EMB-DASH] header store rules: " << store_rules_text();
         return true;
+    }
+
+    /// The header store rules this chain applies, as init() logs them once per
+    /// start: the work floor (off on testnet), the anchor parent rule, the DGW
+    /// window rule (logged only on testnet, or with set_refuse_dgw_mismatch(false)
+    /// for a mismatch), and the two time rules.
+    std::string store_rules_text() const {
+        std::string s;
+        if (m_params.allow_min_difficulty)
+            s += "work floor off";
+        else
+            s += "work floor " + std::to_string(core::coin::HEADER_WORK_BUFFER_BLOCKS)
+                 + " blocks (min_chain_work 0)";
+        if (m_params.fast_start_checkpoint.has_value())
+            s += ", parent at or above the anchor h="
+                 + std::to_string(m_params.fast_start_checkpoint->height);
+        else
+            s += ", no anchor";
+        if (m_params.allow_min_difficulty)
+            s += ", DGW logged only";
+        else if (m_refuse_dgw_mismatch)
+            s += ", DGW window fully held";
+        else
+            s += ", DGW window fully held, mismatch logged only";
+        s += ", time > MTP and <= now+" + std::to_string(MAX_TIME_AHEAD) + " s";
+        return s;
     }
 
     std::optional<IndexEntry> tip() const {
@@ -537,6 +580,34 @@ public:
         return times[times.size() / 2];
     }
 
+    /// Median-time-past of the block `hash` (Dash Core GetMedianTimePast: the
+    /// median of its own and its 10 ancestors' timestamps). A block built on
+    /// `hash` is valid only with a time above it ("time-too-old" otherwise).
+    /// nullopt when `hash` is unknown, off our best chain, more than
+    /// `max_depth` blocks below our tip, below height 10, or any of the 11
+    /// headers is missing (below a fast-start anchor) or synthetic (time 0).
+    std::optional<uint32_t> median_time_past_at(const uint256& hash,
+                                                uint32_t max_depth = UINT32_MAX) const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_headers.find(hash);
+        if (it == m_headers.end()) return std::nullopt;
+        const uint32_t h = it->second.height;
+        auto at = m_height_index.find(h);
+        if (at == m_height_index.end() || at->second != hash) return std::nullopt;
+        if (h > m_tip_height || m_tip_height - h > max_depth) return std::nullopt;
+        static constexpr uint32_t MEDIAN_SPAN = 11;
+        if (h + 1 < MEDIAN_SPAN) return std::nullopt;
+        std::vector<uint32_t> times;
+        times.reserve(MEDIAN_SPAN);
+        for (uint32_t n = 0; n < MEDIAN_SPAN; ++n) {
+            const auto e = get_header_by_height_internal(h - n);
+            if (!e || e->header.m_timestamp == 0) return std::nullopt;
+            times.push_back(e->header.m_timestamp);
+        }
+        std::sort(times.begin(), times.end());
+        return times[MEDIAN_SPAN / 2];
+    }
+
     bool has_header(const uint256& hash) const {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_headers.count(hash) > 0;
@@ -553,11 +624,14 @@ public:
         return get_header_by_height_internal(h);
     }
 
+    /// One header, as a headers message of one (the same rules as add_headers).
     bool add_header(const BlockHeaderType& header) {
         PendingTipChange ptc;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            if (!add_header_internal(header)) return false;
+            const std::vector<BlockHeaderType> one{header};
+            HeaderMessage msg(one, header_work_floor_locked());
+            if (!admit_locked(msg, 0)) return false;
             persist_tip();
             ptc = m_pending_tip_change;
             m_pending_tip_change.fired = false;
@@ -567,21 +641,47 @@ public:
         return true;
     }
 
+    /// One headers message. The work floor is read once, from the tip the
+    /// message arrives on; a header refused by it is not stored and is not
+    /// misbehaviour.
     int add_headers(const std::vector<BlockHeaderType>& headers) {
         int accepted = 0;
         PendingTipChange last_ptc;
+        uint256 floor;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            floor = header_work_floor_locked();
+        }
+        HeaderMessage msg(headers, floor);
         // X11 is fast (~0.1ms per header) so large batches are fine
         static constexpr size_t BATCH_SIZE = 500;
+        // The lock is released between slices. The slice merge below assumes
+        // one writer (the io-thread header feed, live_feed.hpp): an add_header
+        // from another thread between two slices would fire its own callback
+        // from a tip this batch then reports past.
         for (size_t offset = 0; offset < headers.size(); offset += BATCH_SIZE) {
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 size_t end = std::min(offset + BATCH_SIZE, headers.size());
                 for (size_t i = offset; i < end; ++i) {
-                    if (add_header_internal(headers[i]))
+                    if (admit_locked(msg, i))
                         ++accepted;
                 }
-                if (m_pending_tip_change.fired)
-                    last_ptc = m_pending_tip_change;
+                if (m_pending_tip_change.fired) {
+                    // Merge this slice's change into the batch's: first old
+                    // tip kept, newest tip taken, was_reorg recomputed against
+                    // the first old tip on the current height index.
+                    if (!last_ptc.fired) {
+                        last_ptc = m_pending_tip_change;
+                    } else {
+                        last_ptc.step_reorg_seen = last_ptc.step_reorg_seen
+                            || m_pending_tip_change.step_reorg_seen;
+                        last_ptc.new_tip = m_pending_tip_change.new_tip;
+                        last_ptc.new_height = m_pending_tip_change.new_height;
+                        last_ptc.was_reorg = tip_change_is_reorg_locked(
+                            last_ptc.old_tip, last_ptc.old_height);
+                    }
+                }
                 m_pending_tip_change.fired = false;
             }
             if (offset + BATCH_SIZE < headers.size())
@@ -643,6 +743,13 @@ public:
                 }
             }
         }
+        if (last_ptc.fired && last_ptc.step_reorg_seen && !last_ptc.was_reorg)
+            LOG_INFO << "[EMB-DASH] header batch passed through tips that left the"
+                        " final chain; final tip "
+                     << last_ptc.new_tip.GetHex().substr(0, 16) << "@"
+                     << last_ptc.new_height << " still extends the previous tip "
+                     << last_ptc.old_tip.GetHex().substr(0, 16) << "@"
+                     << last_ptc.old_height << ", reported as no reorg";
         if (last_ptc.fired && m_on_tip_changed)
             m_on_tip_changed(last_ptc.old_tip, last_ptc.old_height, last_ptc.new_tip, last_ptc.new_height, last_ptc.was_reorg);
         // CP2 validate: received vs accepted. accepted==0 on a non-empty batch
@@ -662,6 +769,7 @@ public:
             if (m_hdr_cp2_log.allow(kKey, now))
                 LOG_INFO << "[DASH] CP2 validate add_headers: received="
                          << headers.size() << " accepted=" << accepted
+                         << " below_work_floor=" << msg.gate.refused()
                          << " suppressed=" << m_hdr_cp2_log.take_suppressed(kKey);
         }
         if (accepted == 0 && !headers.empty())
@@ -689,7 +797,9 @@ public:
     /// dashd requires of any header it stores. Headers that do not chain
     /// downward from the trusted anchor are IGNORED (fail closed). Does NOT
     /// move the tip / best-work: pre-anchor headers never compete for the tip,
-    /// and the synthetic-anchor daemon-tip honesty guards stay intact.
+    /// and the synthetic-anchor daemon-tip honesty guards stay intact. Nor are
+    /// they ever a parent: add_header refuses a header whose parent lies below
+    /// the anchor.
     ///
     /// REWARD-SAFETY: every installed header is bound to the release-pinned
     /// anchor by an unbroken X11 prev-hash chain AND is independently
@@ -698,9 +808,9 @@ public:
     /// installs → leg (b) still fails closed.
     ///
     /// Returns the number of headers newly installed. A header the walk
-    /// links that is ALREADY held (loaded from the header DB after a restart,
-    /// or dropped from the height index by a reorg's rebuild, which stops at
-    /// the synthetic anchor) is re-entered into the height index — the same
+    /// links that is ALREADY held (loaded from the header DB after a restart:
+    /// the index rebuilt at load stops at the synthetic anchor) is re-entered
+    /// into the height index — the same
     /// downward proof that installs a header also dates it — and counted in
     /// `*reindexed` when given. Without that, after a restart every
     /// pre-anchor HEIGHT lookup stayed empty for good while the hashes were
@@ -800,8 +910,45 @@ public:
         if (m_tip.IsNull()) return false;
         auto it = m_headers.find(m_tip);
         if (it == m_headers.end()) return false;
-        auto now = static_cast<uint32_t>(std::time(nullptr));
-        return (now - it->second.header.m_timestamp) < 86400; // 24 hours
+        // A tip that does not run through the fast-start anchor is never a
+        // synced tip, however fresh its timestamp.
+        if (!descends_from_anchor_locked(it->second)) return false;
+        // Signed tip age, as chain_rpc::sync_status computes it. Admission
+        // takes a header up to MAX_TIME_AHEAD past the clock; such a tip has
+        // a negative age and counts as synced.
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        const int64_t age = now - static_cast<int64_t>(it->second.header.m_timestamp);
+        return age < 86400; // 24 hours
+    }
+
+    /// Dash Core max_tip_age default: DEFAULT_MAX_TIP_AGE{6h} (v24.0.2
+    /// src/kernel/chainstatemanager_opts.h:18).
+    static constexpr int64_t IBD_MAX_TIP_AGE_SEC = 6 * 60 * 60;
+
+    /// Dash Core Chainstate::IsInitialBlockDownload (validation.cpp:1981-2003)
+    /// on the header tip. True while there is no tip, while the tip does not
+    /// run through the fast-start anchor, or while the tip time is more than
+    /// IBD_MAX_TIP_AGE_SEC before this chain's clock (set_clock). The anchor
+    /// rule stands in for Core's minimum chain work term (validation.cpp:
+    /// 1995-1997): Dash sets nMinimumChainWork (v24.0.2 chainparams.cpp:231
+    /// mainnet, :443 testnet), but this header chain is rooted at the
+    /// fast-start anchor and holds no total work below it to compare.
+    /// is_synced() uses the same anchor rule. The first false is latched and
+    /// returned from then on, as Core latches m_cached_finished_ibd. Core's
+    /// LoadingBlocks() case has no counterpart here.
+    bool is_initial_block_download() const {
+        if (m_cached_finished_ibd.load(std::memory_order_relaxed)) return false;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_cached_finished_ibd.load(std::memory_order_relaxed)) return false;
+        if (m_tip.IsNull()) return true;
+        auto it = m_headers.find(m_tip);
+        if (it == m_headers.end()) return true;
+        if (!descends_from_anchor_locked(it->second)) return true;
+        if (static_cast<int64_t>(it->second.header.m_timestamp) < m_now() - IBD_MAX_TIP_AGE_SEC)
+            return true;
+        LOG_INFO << "[EMB-DASH] Leaving InitialBlockDownload (latching to false)";
+        m_cached_finished_ibd.store(true, std::memory_order_relaxed);
+        return false;
     }
 
     void set_peer_tip_height(uint32_t height) { m_peer_tip_height.store(height); }
@@ -818,6 +965,31 @@ public:
     uint32_t peer_tip_height() const
     { return m_peer_tip_height.load(std::memory_order_relaxed); }
 
+    /// Refuse (default) or log-and-accept a header whose bits are not the DGW
+    /// bits of its own window. The mismatch is logged either way; testnet
+    /// always accepts (its min-difficulty rules are not modelled). A window
+    /// that is not fully held is refused on mainnet either way.
+    void set_refuse_dgw_mismatch(bool refuse) { m_refuse_dgw_mismatch = refuse; }
+    bool refuse_dgw_mismatch() const { return m_refuse_dgw_mismatch; }
+
+    /// The clock the two-hour future limit reads, in seconds since the epoch.
+    /// The system clock unless set (tests set a fixed one).
+    void set_clock(std::function<int64_t()> now) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_now = now ? std::move(now) : std::function<int64_t()>(system_now);
+    }
+
+    /// Headers the work floor refused (each refused chain counts once), and of
+    /// those the ones refused because a proof of work missed its bits.
+    uint64_t headers_below_work_floor() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_below_work_floor;
+    }
+    uint64_t headers_bad_proof() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_work_bad_proof;
+    }
+
     /// Backfill progress line throttle: at most one line per `headers` of
     /// forward progress OR per `ms` of wall clock, whichever comes first.
     /// Telemetry only; exposed so a KAT can prove the line fires without
@@ -826,6 +998,51 @@ public:
     void set_progress_throttle(uint64_t headers, int64_t ms)
     {
         m_hdr_progress = diag::ProgressReporter(headers, ms);
+    }
+
+    /// The block a ChainLock locks: its height and hash.
+    struct LockedBlock {
+        uint32_t height{0};
+        uint256  hash;
+    };
+
+    /// A ChainLock the caller has BLS-verified (main_dash: the maintainer's
+    /// on_new_chainlock, after its verifier accepted the signature; nothing
+    /// here checks a signature). Dash Core keeps the locked block on its
+    /// active chain (its ChainLock handler, EnforceBestChainLock): a header at
+    /// or above the locked height that is not on the locked block's chain
+    /// does not compete for the tip, and a tip off that chain moves to the
+    /// header with the most work held on it, also when that is less work than
+    /// the tip had. A lock below the one held, or another block at its
+    /// height, changes nothing. A lock whose header is not held yet is kept
+    /// and applied when the header arrives. Returns true when the tip moved;
+    /// the tip-changed callback then fires as for a headers message.
+    bool apply_verified_chainlock(uint32_t height, const uint256& hash) {
+        if (hash.IsNull()) return false;
+        PendingTipChange ptc;
+        bool moved = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_chainlock
+                && (height < m_chainlock->height
+                    || (height == m_chainlock->height && hash != m_chainlock->hash)))
+                return false;
+            m_chainlock = LockedBlock{height, hash};
+            moved = enforce_chainlock_locked();
+            if (!moved) return false;
+            persist_tip();
+            ptc = m_pending_tip_change;
+            m_pending_tip_change.fired = false;
+        }
+        if (ptc.fired && m_on_tip_changed)
+            m_on_tip_changed(ptc.old_tip, ptc.old_height, ptc.new_tip, ptc.new_height, ptc.was_reorg);
+        return moved;
+    }
+
+    /// The ChainLock held (the newest verified one given), if any.
+    std::optional<LockedBlock> chainlock() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_chainlock;
     }
 
     void set_dynamic_checkpoint(uint32_t height, const uint256& hash) {
@@ -857,39 +1074,282 @@ public:
     void set_on_tip_changed(TipChangedCallback cb) { m_on_tip_changed = std::move(cb); }
 
 private:
-    bool add_header_internal(const BlockHeaderType& header) {
-        // Dash: block identity = X11(header)
-        uint256 bhash = x11_hash(header);
-
-        if (m_headers.count(bhash))
-            return false;
-
-        // Genesis
-        if (header.m_previous_block.IsNull()) {
-            if (bhash != m_params.genesis_hash) return false;
-            IndexEntry entry;
-            entry.header = header;
-            entry.hash = bhash;
-            entry.height = 0;
-            entry.chain_work = get_block_proof(header.m_bits);
-            entry.prev_hash = uint256::ZERO;
-            entry.status = HEADER_VALID_CHAIN;
-            m_headers[bhash] = entry;
-            m_height_index[0] = bhash;
-            m_tip = bhash;
+    /// A persisted store whose tip does not run through the fast-start anchor
+    /// (written before the anchor rule) re-selects its tip at load: the
+    /// highest-work stored header that does descend from the anchor (at
+    /// least the anchor itself). Without this, headers the store already holds
+    /// are refused as duplicates and the tip could never move again.
+    void reselect_anchored_tip()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_params.fast_start_checkpoint.has_value() || m_tip.IsNull()) return;
+        const auto& cp = m_params.fast_start_checkpoint.value();
+        auto anchor_it = m_headers.find(cp.hash);
+        if (anchor_it == m_headers.end()) {
+            // A store written before this anchor existed (its tip below the
+            // anchor, or on no chain through it). Start from the anchor exactly
+            // as an empty store does: init() seeds it and selects it as the tip
+            // right after this returns. The old entries stay stored for lookups.
+            LOG_WARNING << "[EMB-DASH] stored tip h=" << m_tip_height << " "
+                        << m_tip.GetHex().substr(0, 16)
+                        << " is not on a chain through the fast-start anchor h="
+                        << cp.height << " (not held); starting from the anchor";
+            m_tip.SetNull();
             m_tip_height = 0;
-            m_best_work = entry.chain_work;
-            persist_header(entry);
-            LOG_INFO << "[EMB-DASH] Genesis: hash=" << bhash.GetHex().substr(0, 16);
-            return true;
+            m_best_work = uint256::ZERO;
+            m_height_index.clear();
+            return;
+        }
+        auto tip_it = m_headers.find(m_tip);
+        if (tip_it != m_headers.end() && descends_from_anchor_locked(tip_it->second)) return;
+
+        // Descent by height order: an entry descends iff it is the anchor or
+        // its parent descends. One pass over the entries at or above it.
+        std::vector<const IndexEntry*> above;
+        for (const auto& [h, e] : m_headers)
+            if (e.height >= cp.height) above.push_back(&e);
+        std::sort(above.begin(), above.end(),
+                  [](const IndexEntry* a, const IndexEntry* b) { return a->height < b->height; });
+        std::set<uint256> desc;
+        const IndexEntry* best = &anchor_it->second;
+        for (const IndexEntry* e : above) {
+            const bool d = (e->hash == cp.hash) || desc.count(e->prev_hash) != 0;
+            if (!d) continue;
+            desc.insert(e->hash);
+            if (e->chain_work > best->chain_work
+                || (e->chain_work == best->chain_work && e->height > best->height))
+                best = e;
+        }
+        LOG_WARNING << "[EMB-DASH] stored tip h=" << m_tip_height << " "
+                    << m_tip.GetHex().substr(0, 16)
+                    << " does not run through the fast-start anchor; tip re-selected"
+                       " at h=" << best->height << " " << best->hash.GetHex().substr(0, 16);
+        m_tip = best->hash;
+        m_tip_height = best->height;
+        m_best_work = best->chain_work;
+        rebuild_height_index(m_tip);
+        m_dirty_headers.insert(m_tip);   // flush_dirty() writes the tip only with a dirty entry
+        persist_tip();
+    }
+
+    /// Does `e` lie on a chain through the fast-start anchor? Always true for
+    /// a store without one (it syncs from genesis). Caller holds m_mutex.
+    ///
+    /// The walk stops at the first ancestor that is on the current best chain
+    /// at its height, provided that chain itself runs through the anchor: the
+    /// tip only moves to descendants (this rule), so that is the usual case
+    /// and a linear extension costs one lookup. A side branch costs its depth.
+    ///
+    /// INVARIANT the shortcut relies on: at heights between the anchor and the
+    /// tip, m_height_index holds the best chain (reindex_from_fork_point on
+    /// every non-linear tip change), and it holds no entry above the tip
+    /// (reindex_from_fork_point drops them; a linear extension adds only the
+    /// new tip's height). Anything that moves the tip without these breaks
+    /// it (e.g. set_dynamic_checkpoint, not used by the Dash node: it keeps
+    /// the heights below its stub). tip_change_is_reorg_locked relies on the
+    /// same invariant.
+    bool descends_from_anchor_locked(const IndexEntry& e) const
+    {
+        if (!m_params.fast_start_checkpoint.has_value()) return true;
+        const auto& cp = m_params.fast_start_checkpoint.value();
+        if (e.height < cp.height) return false;
+        if (e.height == cp.height) return e.hash == cp.hash;
+        auto anchor_at = m_height_index.find(cp.height);
+        const bool best_runs_through_anchor =
+            m_tip_height >= cp.height && anchor_at != m_height_index.end()
+            && anchor_at->second == cp.hash;
+        uint256  h  = e.prev_hash;
+        uint32_t ht = e.height - 1;
+        while (true) {
+            if (ht < cp.height) return false;
+            if (ht == cp.height) return h == cp.hash;
+            if (best_runs_through_anchor && ht <= m_tip_height) {
+                auto at = m_height_index.find(ht);
+                if (at != m_height_index.end() && at->second == h) return true;
+            }
+            auto it = m_headers.find(h);
+            if (it == m_headers.end()) return false;
+            h = it->second.prev_hash;
+            --ht;
+        }
+    }
+
+    static int64_t system_now() { return static_cast<int64_t>(std::time(nullptr)); }
+
+    /// How far ahead of the clock a header's time may be (chain.h:24).
+    static constexpr int64_t MAX_TIME_AHEAD = 2 * 60 * 60;
+
+    /// Is `prev` the fast-start anchor or above it? Always true for a store
+    /// without one. Caller holds m_mutex.
+    bool parent_on_anchor_locked(const IndexEntry& prev) const {
+        if (!m_params.fast_start_checkpoint.has_value()) return true;
+        const auto& cp = m_params.fast_start_checkpoint.value();
+        if (prev.height != cp.height) return prev.height > cp.height;
+        return prev.hash == cp.hash;
+    }
+
+    /// The time a header on `prev` must be above: the median time past of
+    /// `prev`, i.e. the median of its own and its 10 ancestors' times
+    /// (chain.h:281-295; fewer only near genesis, where the chain has fewer).
+    ///
+    /// Within 10 blocks above the fast-start anchor (or above a genesis stub)
+    /// some of those times are not held: the anchor entry is synthetic (bits 0,
+    /// time 0) and nothing below it is linked. The rule then takes the least
+    /// value that median can have, whatever the missing times are: with u of
+    /// the n times missing, the (n/2 - u)-th smallest held time (0-based), and
+    /// no floor (-1) when n/2 < u, i.e. fewer than 6 of 11 held. That never
+    /// refuses a header the full rule accepts, and it is the full rule once all
+    /// 11 are held (from anchor+12 on). The near-anchor DGW bound is of the
+    /// same kind. Caller holds m_mutex.
+    int64_t median_time_floor_locked(const IndexEntry& prev) const {
+        static constexpr uint32_t MEDIAN_SPAN = 11;
+        const uint32_t n = std::min<uint32_t>(MEDIAN_SPAN, prev.height + 1);
+        std::vector<int64_t> times;
+        times.reserve(n);
+        const IndexEntry* e = &prev;
+        while (times.size() < n && e->header.m_bits != 0) {
+            times.push_back(e->header.m_timestamp);
+            if (e->prev_hash.IsNull()) break;
+            auto it = m_headers.find(e->prev_hash);
+            if (it == m_headers.end()) break;
+            e = &it->second;
+        }
+        const std::size_t missing = n - times.size();
+        const std::size_t mid = n / 2;
+        if (mid < missing) return -1;
+        std::sort(times.begin(), times.end());
+        return times[mid - missing];
+    }
+
+    /// One headers message: each header's X11 hash (its block id and its proof
+    /// of work), computed at most once, and the work rule over the message.
+    struct HeaderMessage {
+        /// A header as the work rule reads it: its parent link and position.
+        struct Link {
+            uint256     m_previous_block;
+            std::size_t index{0};
+        };
+
+        HeaderMessage(const std::vector<BlockHeaderType>& hs, const uint256& floor)
+            : headers(hs), ids(hs.size()), links(make_links(hs)), gate(links, floor) {}
+        HeaderMessage(const HeaderMessage&) = delete;
+        HeaderMessage& operator=(const HeaderMessage&) = delete;
+
+        const uint256& id(std::size_t k) {
+            if (!ids[k]) ids[k] = x11_hash(headers[k]);
+            return *ids[k];
         }
 
+        const std::vector<BlockHeaderType>&  headers;
+        std::vector<std::optional<uint256>>  ids;
+        const std::vector<Link>              links;   // before gate: gate reads it
+        core::coin::HeaderBatchWork<std::vector<Link>> gate;
+
+    private:
+        static std::vector<Link> make_links(const std::vector<BlockHeaderType>& hs) {
+            std::vector<Link> out;
+            out.reserve(hs.size());
+            for (std::size_t k = 0; k < hs.size(); ++k)
+                out.push_back(Link{hs[k].m_previous_block, k});
+            return out;
+        }
+    };
+
+    /// The total work a chain of headers needs to be stored: the tip's work
+    /// less 144 tip blocks (core/coin/header_work_floor.hpp). No minimum chain
+    /// work: the chain is rooted at the fast-start anchor. None on a network
+    /// with minimum-difficulty blocks (testnet). Caller holds m_mutex.
+    uint256 header_work_floor_locked() const {
+        if (m_params.allow_min_difficulty || m_tip.IsNull()) return uint256::ZERO;
+        auto it = m_headers.find(m_tip);
+        if (it == m_headers.end()) return uint256::ZERO;
+        return core::coin::header_work_floor(m_best_work, get_block_proof(it->second.header.m_bits),
+                                             uint256::ZERO);
+    }
+
+    /// headers[i] of `msg`: stored when its parent is held, it is not stored
+    /// yet, the work rule allows it and add_header_internal's rules pass.
+    /// Caller holds m_mutex.
+    bool admit_locked(HeaderMessage& msg, std::size_t i) {
+        const BlockHeaderType& header = msg.headers[i];
+        if (header.m_previous_block.IsNull())
+            return add_genesis_locked(header, msg.id(i));
         auto prev_it = m_headers.find(header.m_previous_block);
         if (prev_it == m_headers.end())
             return false; // orphan
+        const uint256 bhash = msg.id(i);
+        if (m_headers.count(bhash))
+            return false;
 
-        const auto& prev = prev_it->second;
+        // The work rule comes before the proof-of-work check, and asks for a
+        // header's proof of work only when its claimed work is needed.
+        const auto hash_of = [&msg](const HeaderMessage::Link& l) { return msg.id(l.index); };
+        const auto proof_of = [&msg](const HeaderMessage::Link& l) {
+            return get_block_proof(msg.headers[l.index].m_bits);
+        };
+        const auto pow_ok = [this, &msg](std::size_t k) {
+            return check_pow(msg.id(k), msg.headers[k].m_bits, m_params.pow_limit);
+        };
+        const std::size_t bad_before = msg.gate.bad_proof();
+        if (!msg.gate.allows(i, prev_it->second.chain_work, hash_of, proof_of, pow_ok)) {
+            ++m_below_work_floor;
+            if (msg.gate.bad_proof() != bad_before) ++m_work_bad_proof;
+            if (m_below_work_floor <= 5 || m_below_work_floor % 1000 == 0)
+                LOG_INFO << "[EMB-DASH] header h=" << (prev_it->second.height + 1) << " "
+                         << bhash.GetHex().substr(0, 16)
+                         << " starts a chain below the work floor; not stored (#"
+                         << m_below_work_floor << ")";
+            return false;
+        }
+        return add_header_internal(header, bhash, prev_it->second);
+    }
+
+    bool add_genesis_locked(const BlockHeaderType& header, const uint256& bhash) {
+        if (m_headers.count(bhash))
+            return false;
+        if (bhash != m_params.genesis_hash) return false;
+        // Only an EMPTY store starts from the genesis header: the branch
+        // below sets the tip, its height and the best work. A store that
+        // already has a tip (a fast-start anchor, or any chain) keeps it.
+        // Pre-anchor history is the backfill walk's.
+        if (!m_tip.IsNull()) return false;
+        IndexEntry entry;
+        entry.header = header;
+        entry.hash = bhash;
+        entry.height = 0;
+        entry.chain_work = get_block_proof(header.m_bits);
+        entry.prev_hash = uint256::ZERO;
+        entry.status = HEADER_VALID_CHAIN;
+        m_headers[bhash] = entry;
+        m_height_index[0] = bhash;
+        m_tip = bhash;
+        m_tip_height = 0;
+        m_best_work = entry.chain_work;
+        persist_header(entry);
+        LOG_INFO << "[EMB-DASH] Genesis: hash=" << bhash.GetHex().substr(0, 16);
+        return true;
+    }
+
+    /// Log a refused header: the first five of each kind, then every 1000th.
+    static void note_refused(uint64_t& count, uint32_t height, const uint256& bhash, const char* why) {
+        ++count;
+        if (count <= 5 || count % 1000 == 0)
+            LOG_WARNING << "[EMB-DASH] header h=" << height << " " << bhash.GetHex().substr(0, 16)
+                        << " refused: " << why << " (#" << count << ")";
+    }
+
+    /// `header` (X11 hash `bhash`) on its held parent `prev`.
+    bool add_header_internal(const BlockHeaderType& header, const uint256& bhash, const IndexEntry& prev) {
         uint32_t new_height = prev.height + 1;
+
+        // The fast-start anchor is the store's checkpoint (validation.cpp:
+        // 4506-4516): a header's parent is the anchor or lies above it. The
+        // pre-anchor span is held for lookups only and is never a parent.
+        if (!parent_on_anchor_locked(prev)) {
+            note_refused(m_below_anchor_logs, new_height, bhash,
+                         "its parent lies below the fast-start anchor");
+            return false;
+        }
 
         // X11 PoW check (X11 is fast — no need for skip optimization like scrypt)
         if (!check_pow(bhash, header.m_bits, m_params.pow_limit)) {
@@ -910,6 +1370,19 @@ private:
             return false;
         }
 
+        // Time (validation.cpp:4518-4525): above the median time past of the
+        // parent, and at most two hours (chain.h:24) ahead of the clock.
+        if (static_cast<int64_t>(header.m_timestamp) <= median_time_floor_locked(prev)) {
+            note_refused(m_time_old_logs, new_height, bhash,
+                         "its time is not above the median time past of its parent");
+            return false;
+        }
+        if (static_cast<int64_t>(header.m_timestamp) > m_now() + MAX_TIME_AHEAD) {
+            note_refused(m_time_new_logs, new_height, bhash,
+                         "its time is more than two hours ahead of the clock");
+            return false;
+        }
+
         IndexEntry entry;
         entry.header = header;
         entry.hash = bhash;
@@ -921,52 +1394,46 @@ private:
         m_headers[bhash] = entry;
         persist_header(entry);
 
+        // The tip moves only to a header with strictly more work than the
+        // tip (Dash Core: the first header seen of equal work stays,
+        // validation.cpp CBlockIndexWorkComparator). A second header of equal
+        // work at the tip's height is stored and does not take the tip; a
+        // verified ChainLock decides between the two (apply_verified_chainlock).
         bool dominated = entry.chain_work > m_best_work;
-        bool equal_at_tip = entry.chain_work == m_best_work
-                         && new_height == m_tip_height
-                         && bhash != m_tip;
-        if (dominated || equal_at_tip) {
-            uint32_t old_height = m_tip_height;
-            uint256  old_tip = m_tip;
-            m_best_work = entry.chain_work;
-            m_tip = bhash;
-            m_tip_height = new_height;
-            bool linear_extension =
-                new_height == old_height + 1
-                && entry.prev_hash == m_height_index[old_height];
-            if (linear_extension) {
-                m_height_index[new_height] = bhash;
-            } else {
-                rebuild_height_index(bhash);
-                // SPV B4 (parity audit): alert on deep reorgs — operator
-                // visibility for serious network events. Threshold 3 blocks
-                // since Dash ChainLocks make anything deeper very rare.
-                int32_t depth = static_cast<int32_t>(old_height)
-                              - static_cast<int32_t>(new_height) + 1;
-                if (old_height > new_height && depth >= 3) {
-                    LOG_WARNING << "[EMB-DASH] DEEP REORG: old_tip="
-                                << old_tip.GetHex().substr(0, 16)
-                                << "@" << old_height << " → new_tip="
-                                << bhash.GetHex().substr(0, 16)
-                                << "@" << new_height
-                                << " (depth=" << depth << ")";
-                } else if (old_height > 0) {
-                    LOG_INFO << "[EMB-DASH] reorg: old_tip="
-                             << old_tip.GetHex().substr(0, 16)
-                             << "@" << old_height << " → new_tip="
-                             << bhash.GetHex().substr(0, 16)
-                             << "@" << new_height;
-                }
-            }
-            m_pending_tip_change.fired = true;
-            // A rebuilt height index with a pre-existing chain (old_height>0)
-            // means the new tip did not linearly extend the old one — a reorg
-            // the SML axis must react to.
-            m_pending_tip_change.was_reorg = !linear_extension && old_height > 0;
-            m_pending_tip_change.old_tip = old_tip;
-            m_pending_tip_change.old_height = old_height;
-            m_pending_tip_change.new_tip = bhash;
-            m_pending_tip_change.new_height = new_height;
+        // A store that started from the fast-start anchor keeps a best chain
+        // that runs through the anchor. A header that does not descend from
+        // it is stored (lookups keep working) but never competes for the tip,
+        // whatever its work: below the anchor the store holds no cumulative
+        // work to compare against.
+        if (dominated && !descends_from_anchor_locked(entry)) {
+            const uint64_t n_nd = ++m_not_descending_logs;
+            if (n_nd <= 5 || n_nd % 1000 == 0)
+                LOG_INFO << "[EMB-DASH] header h=" << new_height << " "
+                         << bhash.GetHex().substr(0, 16)
+                         << " does not descend from the fast-start anchor; it"
+                            " does not compete for the tip (#"
+                         << n_nd << ")";
+            dominated = false;
+        }
+        // A header that is not on the chain of a verified ChainLock does not
+        // compete for the tip, whatever its work (Dash Core's ChainLock
+        // handler keeps the locked block on the active chain).
+        if (dominated && conflicts_with_chainlock_locked(entry)) {
+            const uint64_t n_cl = ++m_chainlock_conflict_logs;
+            if (n_cl <= 5 || n_cl % 1000 == 0)
+                LOG_INFO << "[EMB-DASH] header h=" << new_height << " "
+                         << bhash.GetHex().substr(0, 16)
+                         << " is not on the chain of the ChainLock at h="
+                         << m_chainlock->height << " "
+                         << m_chainlock->hash.GetHex().substr(0, 16)
+                         << "; it does not compete for the tip (#" << n_cl << ")";
+            dominated = false;
+        }
+        if (dominated) {
+            move_tip_locked(entry);
+        } else if (m_chainlock && bhash == m_chainlock->hash) {
+            // The header of a ChainLock that arrived before it.
+            enforce_chainlock_locked();
         }
 
         return true;
@@ -977,21 +1444,81 @@ private:
     static constexpr uint32_t TESTNET_DGW_HEIGHT = 4002;
 
     bool validate_difficulty(const BlockHeaderType& header, uint32_t new_height) {
+        // The first DGW window above the fast-start anchor reaches below it,
+        // where the store holds no headers, so full DGW cannot be computed
+        // there. Bound it instead by the DGW clamp: a DGW target is at most 3x
+        // the average target of its window. This bound assumes the window's
+        // pre-anchor blocks are not easier than the easiest known target (the
+        // pinned anchor and this header's own ancestors above it); it must be
+        // re-checked at every re-pin of the anchor. (Testnet's min-difficulty
+        // blocks are exempt, as below.)
+        if (m_params.fast_start_checkpoint.has_value()) {
+            const auto& cp = m_params.fast_start_checkpoint.value();
+            if (new_height > cp.height && new_height <= cp.height + DGW_PAST_BLOCKS) {
+                const bool min_diff_block = m_params.allow_min_difficulty
+                    && header.m_bits == m_params.pow_limit.GetCompact();
+                if (cp.has_header && !min_diff_block) {
+                    uint256 easiest = target_from_bits(cp.hdr_bits);
+                    auto it = m_headers.find(header.m_previous_block);
+                    while (it != m_headers.end() && it->second.height > cp.height) {
+                        const uint256 t = target_from_bits(it->second.header.m_bits);
+                        if (t > easiest) easiest = t;
+                        it = m_headers.find(it->second.prev_hash);
+                    }
+                    uint256 bound = easiest;
+                    bound *= 3u;
+                    if (bound > m_params.pow_limit) bound = m_params.pow_limit;
+                    if (target_from_bits(header.m_bits) > bound) {
+                        const uint64_t n_na = ++m_near_anchor_logs;
+                        if (n_na <= 5 || n_na % 1000 == 0)
+                            LOG_WARNING << "[EMB-DASH] header h=" << new_height
+                                        << " bits=0x" << std::hex << header.m_bits
+                                        << std::dec << " is easier than 3x the"
+                                           " anchor window allows (#"
+                                        << n_na << ")";
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
         uint32_t dgw_height = m_params.allow_min_difficulty ? TESTNET_DGW_HEIGHT : MAINNET_DGW_HEIGHT;
         if (new_height <= dgw_height + DGW_PAST_BLOCKS + 2) return true;
-        if (m_params.fast_start_checkpoint.has_value()) {
-            uint32_t cp_h = m_params.fast_start_checkpoint->height;
-            if (new_height > cp_h && new_height < cp_h + DGW_PAST_BLOCKS + 10)
-                return true;
-        }
-        if (m_headers.size() < static_cast<size_t>(DGW_PAST_BLOCKS + 10))
-            return true;
 
         auto prev_it = m_headers.find(header.m_previous_block);
         if (prev_it == m_headers.end()) return false;
 
-        auto get_ancestor = [this](uint32_t h) -> std::optional<IndexEntry> {
-            return this->get_header_by_height_internal(h);
+        // DGW over THIS header's own ancestors (prev links), not the best
+        // chain's height index: a header on a side branch is judged by the
+        // window it actually extends. A synthetic root (the fast-start anchor,
+        // a genesis stub: bits 0) holds no bits, so the window stops there.
+        std::vector<IndexEntry> window;
+        window.reserve(static_cast<size_t>(DGW_PAST_BLOCKS));
+        for (auto it = prev_it;
+             it != m_headers.end() && window.size() < static_cast<size_t>(DGW_PAST_BLOCKS);
+             it = m_headers.find(it->second.prev_hash)) {
+            if (it->second.header.m_bits == 0) break;
+            window.push_back(it->second);
+            if (it->second.prev_hash.IsNull()) break;
+        }
+        const uint32_t top = prev_it->second.height;
+        // A window that is not fully held is not judged as valid: mainnet
+        // refuses the header. Above a fast-start anchor the window is held from
+        // anchor+25 on (anchor+1 .. anchor+24 take the bound above). Testnet
+        // accepts it, as it accepts a DGW mismatch below.
+        if (window.size() < static_cast<size_t>(DGW_PAST_BLOCKS)) {
+            if (m_params.allow_min_difficulty) return true;
+            const uint64_t n_wh = ++m_window_not_held_logs;
+            if (n_wh <= 5 || n_wh % 1000 == 0)
+                LOG_WARNING << "[EMB-DASH] header h=" << new_height
+                            << " refused: its DGW window is not fully held ("
+                            << window.size() << " of " << DGW_PAST_BLOCKS << ", #"
+                            << n_wh << ")";
+            return false;
+        }
+        auto get_ancestor = [&window, top](uint32_t h) -> std::optional<IndexEntry> {
+            if (h > top || top - h >= window.size()) return std::nullopt;
+            return window[top - h];
         };
 
         uint32_t expected_bits = dark_gravity_wave(
@@ -1011,8 +1538,11 @@ private:
                             << " at height=" << new_height
                             << " actual=0x" << std::hex << header.m_bits
                             << " expected=0x" << expected_bits << std::dec;
-            // Accept despite mismatch — PoW (X11) is still validated
-            return true;
+            // Mainnet refuses a header whose bits are not the DGW bits of its
+            // own window. Testnet has min-difficulty rules this port does not
+            // model, so there a mismatch is logged and accepted as before;
+            // set_refuse_dgw_mismatch(false) does the same on mainnet.
+            return m_params.allow_min_difficulty || !m_refuse_dgw_mismatch;
         }
 
         return true;
@@ -1025,6 +1555,171 @@ private:
         return hit != m_headers.end() ? std::optional{hit->second} : std::nullopt;
     }
 
+    /// Make `entry` (held, on a chain through the anchor) the tip, from any
+    /// tip: a linear extension adds one height-index entry, anything else
+    /// re-points the index from the fork point up (reindex_from_fork_point).
+    /// The change is recorded for the tip-changed
+    /// callback, which fires once per message after the mutex is released.
+    /// m_best_work becomes the new tip's work, also when that is less (a
+    /// ChainLock moved the tip). Caller holds m_mutex.
+    void move_tip_locked(const IndexEntry& entry) {
+        uint32_t old_height = m_tip_height;
+        uint256  old_tip = m_tip;
+        m_best_work = entry.chain_work;
+        m_tip = entry.hash;
+        m_tip_height = entry.height;
+        bool linear_extension =
+            entry.height == old_height + 1
+            && entry.prev_hash == m_height_index[old_height];
+        if (linear_extension) {
+            m_height_index[entry.height] = entry.hash;
+        } else {
+            reindex_from_fork_point(entry);
+            // SPV B4 (parity audit): alert on deep reorgs — operator
+            // visibility for serious network events. Threshold 3 blocks
+            // since Dash ChainLocks make anything deeper very rare.
+            int32_t depth = static_cast<int32_t>(old_height)
+                          - static_cast<int32_t>(entry.height) + 1;
+            if (old_height > entry.height && depth >= 3) {
+                LOG_WARNING << "[EMB-DASH] DEEP REORG: old_tip="
+                            << old_tip.GetHex().substr(0, 16)
+                            << "@" << old_height << " → new_tip="
+                            << entry.hash.GetHex().substr(0, 16)
+                            << "@" << entry.height
+                            << " (depth=" << depth << ")";
+            } else if (old_height > 0) {
+                LOG_INFO << "[EMB-DASH] reorg: old_tip="
+                         << old_tip.GetHex().substr(0, 16)
+                         << "@" << old_height << " → new_tip="
+                         << entry.hash.GetHex().substr(0, 16)
+                         << "@" << entry.height;
+            }
+        }
+        // While a change is pending (not yet delivered to the consumers),
+        // later tip moves keep its FIRST old tip: the consumers still hold
+        // state up to that tip, so the reported transition is first old
+        // tip -> current tip. was_reorg is then exactly "the current tip
+        // does not descend from the first old tip". A flip and back inside
+        // one batch is not a reorg for them; a flip followed by a linear
+        // extension still is.
+        const bool step_reorg = !linear_extension && old_height > 0;
+        if (!m_pending_tip_change.fired) {
+            m_pending_tip_change.old_tip = old_tip;
+            m_pending_tip_change.old_height = old_height;
+            m_pending_tip_change.step_reorg_seen = step_reorg;
+        } else {
+            m_pending_tip_change.step_reorg_seen =
+                m_pending_tip_change.step_reorg_seen || step_reorg;
+        }
+        m_pending_tip_change.fired = true;
+        m_pending_tip_change.new_tip = entry.hash;
+        m_pending_tip_change.new_height = entry.height;
+        m_pending_tip_change.was_reorg = tip_change_is_reorg_locked(
+            m_pending_tip_change.old_tip, m_pending_tip_change.old_height);
+    }
+
+    /// The hash of `e`'s ancestor at height `h` (`e` itself at its own
+    /// height); null when `h` is above `e` or the walk leaves the store.
+    /// Caller holds m_mutex.
+    uint256 ancestor_at_locked(const IndexEntry& e, uint32_t h) const {
+        if (h > e.height) return uint256();
+        if (h == e.height) return e.hash;
+        uint256  cur = e.prev_hash;
+        uint32_t ht  = e.height - 1;
+        while (ht > h) {
+            auto it = m_headers.find(cur);
+            if (it == m_headers.end()) return uint256();
+            cur = it->second.prev_hash;
+            --ht;
+        }
+        return cur;
+    }
+
+    /// Is `e` at or above the ChainLock height and off the locked block's
+    /// chain? A header below the lock height is not judged here, and so is a
+    /// header whose ancestry leaves the store. Caller holds m_mutex.
+    bool conflicts_with_chainlock_locked(const IndexEntry& e) const {
+        if (!m_chainlock || e.height < m_chainlock->height) return false;
+        const uint256 at = ancestor_at_locked(e, m_chainlock->height);
+        return !at.IsNull() && at != m_chainlock->hash;
+    }
+
+    /// Keep the tip on the chain of the ChainLock held: when the locked
+    /// header is held, descends from the anchor and the tip's chain does not
+    /// hold it, the tip moves to the header with the most work on the locked
+    /// block's chain (the locked block itself when it has no held child).
+    /// Returns true when the tip moved. Caller holds m_mutex.
+    bool enforce_chainlock_locked() {
+        if (!m_chainlock) return false;
+        const uint32_t lh = m_chainlock->height;
+        const uint256  lhash = m_chainlock->hash;
+        auto it = m_headers.find(lhash);
+        if (it == m_headers.end() || it->second.height != lh) return false;
+        if (!descends_from_anchor_locked(it->second)) return false;
+        if (lh <= m_tip_height) {
+            auto at = m_height_index.find(lh);
+            if (at != m_height_index.end() && at->second == lhash) return false;
+        }
+        const IndexEntry* best = &it->second;
+        for (const auto& [h, e] : m_headers) {
+            if (e.height <= lh || e.chain_work <= best->chain_work) continue;
+            if (ancestor_at_locked(e, lh) == lhash) best = &e;
+        }
+        LOG_WARNING << "[EMB-DASH] ChainLock h=" << lh << " "
+                    << lhash.GetHex().substr(0, 16)
+                    << " is not on our chain (tip h=" << m_tip_height << " "
+                    << m_tip.GetHex().substr(0, 16) << "); the tip moves to h="
+                    << best->height << " " << best->hash.GetHex().substr(0, 16);
+        move_tip_locked(*best);
+        return true;
+    }
+
+    // True when the current best chain does not run through (old_tip,
+    // old_height): the old tip is not an ancestor of the current tip. A
+    // current tip lower than old_height has no index entry there, which is
+    // "does not descend". old_height == 0 (no previous chain) is never a
+    // reorg. Caller holds m_mutex; the height index is current.
+    bool tip_change_is_reorg_locked(const uint256& old_tip, uint32_t old_height) const {
+        if (old_height == 0) return false;
+        auto it = m_height_index.find(old_height);
+        return it == m_height_index.end() || it->second != old_tip;
+    }
+
+    /// Point the height index at the chain of `new_tip` after a tip move
+    /// that is not a one-block extension. The heights above the new tip
+    /// leave the index. Then the walk goes down from the new tip and writes
+    /// each header at its height, until it reaches a header the index already
+    /// holds at that height: the fork point. From there down the old chain
+    /// and the new one are the same. The cost is the depth of the fork plus
+    /// the heights dropped above the new tip, not the length of the chain.
+    ///
+    /// Each height the index holds is the tip's ancestor at that height, or a
+    /// header below the fast-start anchor that install_preanchor_span dated.
+    /// So the result equals rebuild_height_index(new_tip), except that the
+    /// dated heights below the anchor stay dated: every tip runs through the
+    /// anchor, so they are on the new chain too. (set_dynamic_checkpoint, not
+    /// used by the Dash node, keeps the heights below its stub; a later move
+    /// above the stub keeps them too, where a rebuild drops them.) Caller
+    /// holds m_mutex.
+    void reindex_from_fork_point(const IndexEntry& new_tip) {
+        m_height_index.erase(m_height_index.upper_bound(new_tip.height),
+                             m_height_index.end());
+        const IndexEntry* e = &new_tip;
+        while (true) {
+            auto [at, added] = m_height_index.try_emplace(e->height, e->hash);
+            if (!added) {
+                if (at->second == e->hash) return;   // the fork point
+                at->second = e->hash;
+            }
+            if (e->prev_hash.IsNull()) return;
+            auto it = m_headers.find(e->prev_hash);
+            if (it == m_headers.end()) return;
+            e = &it->second;
+        }
+    }
+
+    /// The height index from scratch: the chain of `new_tip` down to the
+    /// first header whose parent is not held (or null). Used at load.
     void rebuild_height_index(const uint256& new_tip) {
         m_height_index.clear();
         uint256 current = new_tip;
@@ -1143,10 +1838,25 @@ private:
     uint256  m_best_work;
 
     std::atomic<uint32_t> m_peer_tip_height{0};
+    mutable std::atomic<bool> m_cached_finished_ibd{false};   // see is_initial_block_download()
+    bool m_refuse_dgw_mismatch{true};   // see set_refuse_dgw_mismatch()
+    std::function<int64_t()> m_now{system_now};   // see set_clock()
+    uint64_t m_below_work_floor{0};     // see headers_below_work_floor()
+    uint64_t m_work_bad_proof{0};
+    uint64_t m_not_descending_logs{0};  // log throttles, per instance
+    uint64_t m_chainlock_conflict_logs{0};
+    uint64_t m_near_anchor_logs{0};
+    uint64_t m_below_anchor_logs{0};
+    uint64_t m_window_not_held_logs{0};
+    uint64_t m_time_old_logs{0};
+    uint64_t m_time_new_logs{0};
     std::unique_ptr<core::LevelDBStore> m_db;
     std::set<uint256> m_dirty_headers;
 
     TipChangedCallback m_on_tip_changed;
+
+    /// The newest verified ChainLock given (apply_verified_chainlock).
+    std::optional<LockedBlock> m_chainlock;
 
     // ─── Backfill telemetry (no lock: touched only on the ingest thread) ──
     /// 2000 headers OR 15 s, whichever comes first. Per-INSTANCE, unlike the
@@ -1160,11 +1870,14 @@ private:
 
     struct PendingTipChange {
         bool fired{false};
-        // was_reorg: the tip advanced onto a branch that does NOT directly
-        // extend the previous tip (the height index had to be rebuilt). The
-        // SML axis consumes this to wipe + cold-resync the incremental SML,
-        // whose applied diffs were relative to the now-orphaned branch.
+        // was_reorg: the new tip does not descend from old_tip, the tip the
+        // consumers last saw (the first old tip of a coalesced change). The
+        // SML axis wipes + cold-resyncs on it; the mined-commitment index and
+        // the live fold run their undo walk.
         bool was_reorg{false};
+        // Trace only: some tip move inside this pending change was a branch
+        // switch, even if the final tip extends the first old tip.
+        bool step_reorg_seen{false};
         uint256 old_tip, new_tip;
         uint32_t old_height{0}, new_height{0};
     };

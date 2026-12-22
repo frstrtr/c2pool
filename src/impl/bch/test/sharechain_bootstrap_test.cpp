@@ -49,6 +49,8 @@ using bch::build_sharechain_bootstrap;
 using AddNodes = std::vector<std::pair<std::string, uint16_t>>;
 } // namespace
 
+int run_host_port_args_checks();   // host_port_args_kat_test.cpp (#965)
+
 int main()
 {
     // ---- 1) REGRESSION WITNESS: empty BEFORE seed -> populated AFTER -------
@@ -135,6 +137,9 @@ int main()
     CHECK(PoolConfig::DEFAULT_IDENTIFIER_HEX == "b826c0a51ddc2d2b");
     CHECK(PoolConfig::MINIMUM_PROTOCOL_VERSION == 3301);
     CHECK(PoolConfig::ADVERTISED_PROTOCOL_VERSION == 3600);
+
+    // ---- 7) #965 HOST:PORT argument splits (host_port_args.hpp) -----------
+    failures += run_host_port_args_checks();
 
     if (failures) {
         std::cerr << failures << " CHECK(s) FAILED\n";

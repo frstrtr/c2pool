@@ -65,7 +65,8 @@ static std::unique_ptr<HeaderChain> make_chain_with_genesis(bool testnet = true)
 }
 
 /// Create a chain with a "synced" fake header (recent timestamp) for WorkData tests.
-/// The sync gate requires tip timestamp within 2 hours of wall clock.
+/// The sync gate (HeaderChain::is_synced) requires a tip at most 86400 s
+/// behind the wall clock and at most 7200 s ahead of it.
 static std::unique_ptr<HeaderChain> make_synced_chain() {
     LTCChainParams p = make_ltc_chain_params_testnet();
     auto chain = std::make_unique<HeaderChain>(p);

@@ -33,7 +33,12 @@
 
 #include "abla.hpp"
 
+#include <core/uint256.hpp>
+
+#include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <optional>
 
 namespace bch {
 namespace coin {
@@ -58,7 +63,16 @@ public:
           m_is_testnet(is_testnet),
           m_cursor_height(anchor_height),
           m_cursor(anchor_state),
-          m_valid(true) {}
+          m_valid(true) { remember(); }
+
+    /// One folded position: the State after the block at `height` (`hash`).
+    struct Point {
+        uint32_t    height;
+        uint256     hash;
+        abla::State state;
+    };
+    /// Folded positions kept for a reorg rewind (the cursor is the newest).
+    static constexpr std::size_t REWIND_DEPTH = 64;
 
     /// Anchor at the activation/floor State for `anchor_height`. This is the
     /// safe cold-start: the floor State's limit is exactly the 32 MB floor, and
@@ -80,6 +94,13 @@ public:
     ///                        until reanchor() supplies a fresh known-good State.
     /// While stale, further records are ignored until reanchor().
     void record_block_size(uint32_t height, uint64_t serialized_size) {
+        record_block(height, uint256(), serialized_size);
+    }
+
+    /// As record_block_size(), and remembers the block's hash with the folded
+    /// State, so a reorg below the cursor can be detected (cursor_hash() no
+    /// longer on the best chain) and rewound (rewind()).
+    void record_block(uint32_t height, const uint256& hash, uint64_t serialized_size) {
         if (!m_valid)
             return;  // awaiting reanchor() after a gap/reorg
         if (height <= m_cursor_height)
@@ -90,14 +111,50 @@ public:
         }
         m_cursor = m_cursor.NextBlockState(m_config, serialized_size);
         m_cursor_height = height;
+        m_cursor_hash = hash;
+        remember();
     }
 
     /// Re-establish a known-good anchor (after a gap, reorg, or initial BCHN
     /// pin). Clears the stale flag and resumes folding from `height`.
     void reanchor(uint32_t height, abla::State state) {
+        reanchor(height, uint256(), state);
+    }
+
+    /// As reanchor(), with the hash of the anchor block; drops every
+    /// remembered position (they belong to the old anchor).
+    void reanchor(uint32_t height, const uint256& hash, abla::State state) {
         m_cursor_height = height;
         m_cursor        = state;
+        m_cursor_hash   = hash;
         m_valid         = true;
+        m_ring.clear();
+        remember();
+    }
+
+    /// Reorg rewind: move the cursor back to the newest remembered position
+    /// whose hash is still the best chain's block at that height
+    /// (`best_hash_at(height)`, nullopt when the chain has no block there).
+    /// Positions without a hash never match. Returns false when no remembered
+    /// position is on the best chain (a reorg deeper than REWIND_DEPTH): the
+    /// caller then reanchors at a known-good anchor.
+    template <typename BestHashAt>
+    bool rewind(BestHashAt&& best_hash_at) {
+        while (!m_ring.empty()) {
+            const Point& p = m_ring.back();
+            if (!p.hash.IsNull()) {
+                const std::optional<uint256> best = best_hash_at(p.height);
+                if (best && *best == p.hash) {
+                    m_cursor_height = p.height;
+                    m_cursor        = p.state;
+                    m_cursor_hash   = p.hash;
+                    m_valid         = true;
+                    return true;
+                }
+            }
+            m_ring.pop_back();
+        }
+        return false;
     }
 
     /// State governing the block we are about to build on top of `tip_height`.
@@ -110,6 +167,15 @@ public:
         if (!m_valid || m_cursor_height != tip_height)
             return nullptr;
         return &m_cursor;
+    }
+
+    /// As above, and the cursor must sit on the tip block itself: nullptr when
+    /// the cursor has a hash and it is not `tip_hash`.
+    const abla::State* state_for_tip(uint32_t tip_height, const uint256& tip_hash) const {
+        const abla::State* s = state_for_tip(tip_height);
+        if (s && !m_cursor_hash.IsNull() && m_cursor_hash != tip_hash)
+            return nullptr;
+        return s;
     }
 
     /// The dynamic build budget the builder would use right now for `tip_height`
@@ -129,13 +195,26 @@ public:
     bool     is_current(uint32_t tip_height) const { return m_valid && m_cursor_height == tip_height; }
     bool     is_stale()       const { return !m_valid; }
     uint32_t cursor_height()  const { return m_cursor_height; }
+    /// Hash of the block the cursor sits on (null when not known).
+    const uint256&     cursor_hash()  const { return m_cursor_hash; }
+    /// The running State at the cursor, valid or not (for persistence).
+    const abla::State& cursor_state() const { return m_cursor; }
+    std::size_t        rewind_depth() const { return m_ring.size(); }
 
 private:
+    void remember() {
+        m_ring.push_back(Point{m_cursor_height, m_cursor_hash, m_cursor});
+        while (m_ring.size() > REWIND_DEPTH)
+            m_ring.pop_front();
+    }
+
     abla::Config m_config;
     bool         m_is_testnet;
     uint32_t     m_cursor_height;
     abla::State  m_cursor;
     bool         m_valid;
+    uint256      m_cursor_hash;      // null until a hashed fold/reanchor
+    std::deque<Point> m_ring;        // newest at the back; the cursor is back()
 };
 
 } // namespace coin

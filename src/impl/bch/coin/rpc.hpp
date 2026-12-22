@@ -23,6 +23,7 @@
 // Source-only; impl_bch stays unregistered in CMake (bch = skip-green).
 // ---------------------------------------------------------------------------
 
+#include <mutex>
 #include "block.hpp"
 #include "rpc_data.hpp"
 #include "node_interface.hpp"
@@ -59,6 +60,10 @@ private:
 
     io::io_context* m_context;
     beast::tcp_stream m_stream;
+    // m_stream, m_resolver and m_http_request: one user at a time, any thread
+    // (a won-block submitblock runs on its own thread). Recursive: Send() and
+    // sync_reconnect() take it, and Send() calls sync_reconnect().
+    std::recursive_mutex m_send_mutex;
     boost::asio::ip::tcp::resolver m_resolver;
     http::request<http::string_body> m_http_request;
 
@@ -79,6 +84,8 @@ public:
     ~NodeRPC();
 
     void connect(NetService address, std::string userpass);
+    /// An endpoint was given (connect() ran): an --rpc-conf is configured.
+    bool configured() const { return !m_userpass.empty() || m_address.port() != 0; }
     void reconnect();
     void sync_reconnect();
     bool check();
@@ -92,6 +99,7 @@ public:
     // RPC Methods
     nlohmann::json getblocktemplate(std::vector<std::string> rules);
     nlohmann::json getnetworkinfo();
+    nlohmann::json getpeerinfo();
     nlohmann::json getblockchaininfo();
     nlohmann::json getmininginfo();
     // verbose: true -- json result, false -- hex-encode result;

@@ -159,10 +159,10 @@ TEST(BtcTemplateTopologySpend, ChildWithoutSelectableParentExcluded)
 }
 
 // --- Test 2: intra-template double-spend -> only one spender ships ------------
-// D1 and D2 spend the SAME outpoint (CONFIRMED_X:0). m_spent_outputs keeps only
-// the last writer, so both stay selectable; the OLD selector admitted BOTH,
-// producing a double-spending block body. The fix ships only the higher-feerate
-// spender and drops the second.
+// D1 and D2 spend the SAME outpoint (CONFIRMED_X:0). The OLD selector admitted
+// BOTH, producing a double-spending block body. add_tx keeps one spender per
+// outpoint (first seen wins): D2 is refused, and only D1 ships. The selector's
+// own per-template outpoint set stays as a second guard.
 TEST(BtcTemplateTopologySpend, IntraTemplateDoubleSpendPruned)
 {
     Mempool mp;
@@ -174,9 +174,9 @@ TEST(BtcTemplateTopologySpend, IntraTemplateDoubleSpendPruned)
     ASSERT_NE(d1, d2);
 
     ASSERT_TRUE(mp.add_tx(D1));
-    ASSERT_TRUE(mp.add_tx(D2));
-    mp.set_tx_fee(d1, 5000);    // higher feerate -> visited first -> wins
-    mp.set_tx_fee(d2, 1000);
+    EXPECT_FALSE(mp.add_tx(D2));   // the outpoint is D1's
+    mp.set_tx_fee(d1, 5000);
+    mp.set_tx_fee(d2, 1000);       // not in the pool: no effect
 
     auto [sel, fees] = mp.get_sorted_txs_with_fees(4'000'000);
 
@@ -218,7 +218,7 @@ TEST(BtcTemplateTopologySpend, PrunedSetIsValidBodyAndMerkleMatches)
 
     ASSERT_TRUE(mp.add_tx(A));
     ASSERT_TRUE(mp.add_tx(D1));
-    ASSERT_TRUE(mp.add_tx(D2));
+    EXPECT_FALSE(mp.add_tx(D2));      // the outpoint is D1's
     ASSERT_TRUE(mp.add_tx(OP));       // fee unknown
     ASSERT_TRUE(mp.add_tx(OC));
     mp.set_tx_fee(aid, 3000);

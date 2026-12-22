@@ -128,6 +128,23 @@ constexpr const char* REGTEST_BLOCK_2_HEX =
     "9355588c0bf26f17205704383b0201000000";
 
 
+// A wait for an event, not for a fixed time: polls `done` until it holds. The outer limit is far above what a
+// busy machine needs; it is reached only when the event never comes, and then the wait is itself a failed check.
+constexpr std::chrono::seconds kEventLimit{30};
+
+template <class Pred>
+bool wait_for_event(Pred done, const char* what) {
+    const auto until = std::chrono::steady_clock::now() + kEventLimit;
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= until) {
+            kat::check(false, what);
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
 PeerRef peer(const char* addr, std::uint64_t id) {
     PeerRef p;
     p.addr    = addr;
@@ -175,11 +192,13 @@ void test_worker_loop() {
     // nothing drains, then prove the queue refuses rather than grows.
     rt::WorkerLoop small("small", /*capacity=*/4);
     small.start();
-    std::atomic<bool> release{false};
+    std::atomic<bool> release{false}, parked{false};
     small.post([&] {
+        parked.store(true);
         while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    // The worker has taken the blocking task off the queue (the queue is empty again).
+    wait_for_event([&] { return parked.load(); }, "the worker takes the blocking task (outer limit reached)");
     int accepted = 0;
     for (int i = 0; i < 8; ++i) if (small.post([] {})) ++accepted;
     kat::checkf(accepted == 4, "the data queue is bounded at its capacity (accepted %d)", accepted);
@@ -230,9 +249,13 @@ void test_verify_inbound() {
 
     // Overflow drops data messages, counts them, and still delivers a peer
     // departure: a lost on_peer_gone strands the cohort height forever.
-    std::atomic<bool> release{false};
-    loop.post([&] { while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::atomic<bool> release{false}, parked{false};
+    loop.post([&] {
+        parked.store(true);
+        while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    });
+    // The worker has taken the blocking task off the queue (the queue is empty again).
+    wait_for_event([&] { return parked.load(); }, "the worker takes the blocking task (outer limit reached)");
     for (int i = 0; i < 6; ++i) inbound.on_new_block(peer("1.2.3.4:18080", 7), BlockEntry{}, 42, true);
     inbound.on_peer_gone(peer("1.2.3.4:18080", 7));
     release.store(true);

@@ -39,6 +39,9 @@
 
 #include <gtest/gtest.h>
 
+#include <fstream>
+#include <sstream>
+
 #include <core/uint256.hpp>
 #include <impl/dash/clean_drop_tails.hpp>
 #include <impl/dash/config_pool.hpp>
@@ -418,8 +421,8 @@ TEST(DashCleanDropTails, BacklogBoundedAndDrainsWithInflow)
 
 TEST(DashCleanDropTails, ExemptSegmentNeverDropped)
 {
-    // drop_tails honours whatever predicate it is given (node.cpp's is dead
-    // today, #2263): this pins the plumbing only.
+    // drop_tails honours whatever predicate it is given: this pins the
+    // plumbing only (node.cpp's predicate, supersede_exempts_tail, below).
     dash::ShareTracker t;
     Incident inc;
     inc.build(t, 60, 300);
@@ -554,4 +557,138 @@ TEST(DashCleanDropTails, EffectiveCapFollowsHeightCacheState)
     }
     dash::drop_tails_height_cache_disabled().store(false);
     EXPECT_EQ(dash::clean_drop_tails_effective_cap(), 512);
+}
+
+// --- The restart-reorg exemption clean_tracker passes (#2263) ---------------
+// supersede_exempts_tail: while the supersede hint is active, the tail whose
+// key is the hint's segment id (target_segment_last, the segment's missing
+// parent) is not trimmed. Threshold 20 (2*5+10), as the other lanes' KATs.
+namespace {
+
+dash::SupersedeHint hint_naming(const uint256& segment, const uint256& head) {
+    dash::SupersedeHint h;
+    h.active = true;
+    h.target_segment_last = segment;
+    h.target_head = head;
+    h.budget = 400;
+    return h;
+}
+
+auto exempt_by(const dash::SupersedeHint& hint) {
+    return [hint](const uint256& tail) { return dash::supersede_exempts_tail(hint, tail); };
+}
+
+}  // namespace
+
+// A 30-share segment whose missing parent is the hint's segment id keeps every
+// share while the hint is active; with the hint off it trims to height 19.
+TEST(DashCleanDropTails, SupersedeHintKeepsTheChallengerSegment)
+{
+    const uint256 seg = hx("d7a2110");
+    {
+        dash::ShareTracker t;
+        uint64_t id = 0x110000;
+        std::vector<uint256> all;
+        const auto run = add_run(t, seg, 30, id, all);
+        ASSERT_EQ(t.chain.get_last(run.back()), seg);
+        ASSERT_EQ(t.chain.get_tails().count(seg), 1u);
+        const auto hint = hint_naming(seg, run.back());
+        EXPECT_EQ(dash::drop_tails(t, 20, 0, exempt_by(hint)).dropped, 0);
+        EXPECT_EQ(dash::drop_tails(t, 20, dash::kCleanDropTailsMaxPerPass, exempt_by(hint)).dropped, 0);
+        EXPECT_EQ(t.chain.size(), 30u);
+        EXPECT_EQ(t.chain.get_height(run.back()), 30);
+    }
+    {
+        dash::ShareTracker t;
+        uint64_t id = 0x110000;
+        std::vector<uint256> all;
+        const auto run = add_run(t, seg, 30, id, all);
+        EXPECT_EQ(dash::drop_tails(t, 20, 0, exempt_by(dash::SupersedeHint{})).dropped, 11);
+        EXPECT_EQ(t.chain.size(), 19u);
+        EXPECT_EQ(t.chain.get_height(run.back()), 19);
+    }
+}
+
+// Two segments past the threshold, the hint naming one: that one keeps every
+// share; the other trims exactly as with no hint.
+TEST(DashCleanDropTails, SupersedeHintTrimsTheSiblingAsWithoutHint)
+{
+    const uint256 seg_a = hx("d7a21a0");
+    const uint256 seg_b = hx("d7a21b0");
+    dash::ShareTracker t;
+    uint64_t id = 0x120000;
+    std::vector<uint256> all;
+    const auto run_a = add_run(t, seg_a, 30, id, all);
+    const auto run_b = add_run(t, seg_b, 26, id, all);
+    std::vector<uint256> removed;
+    const auto r = dash::drop_tails(t, 20, 0, exempt_by(hint_naming(seg_a, run_a.back())), &removed);
+    EXPECT_EQ(t.chain.get_height(run_a.back()), 30);
+    EXPECT_EQ(t.chain.get_height(run_b.back()), 19);
+    EXPECT_EQ(r.dropped, 7);
+
+    dash::ShareTracker u;
+    uint64_t id_u = 0x120000 + 30;
+    std::vector<uint256> all_u;
+    add_run(u, seg_b, 26, id_u, all_u);
+    std::vector<uint256> removed_u;
+    EXPECT_EQ(dash::drop_tails(u, 20, 0, exempt_by(dash::SupersedeHint{}), &removed_u).dropped, 7);
+    EXPECT_EQ(removed, removed_u) << "the sibling trims exactly as with no hint";
+}
+
+// A hint that is not active, and an active hint naming a key with no tail,
+// leave drop-tails exactly as with no hint.
+TEST(DashCleanDropTails, SupersedeHintIgnoresAnInactiveOrUnmatchedHint)
+{
+    const uint256 seg = hx("d7a2110");
+    for (int c = 0; c < 2; ++c) {
+        dash::ShareTracker t;
+        uint64_t id = 0x130000;
+        std::vector<uint256> all;
+        const auto run = add_run(t, seg, 30, id, all);
+        dash::SupersedeHint hint = hint_naming(c == 0 ? seg : hx("ffff01"), run.back());
+        if (c == 0)
+            hint.active = false;
+        EXPECT_EQ(dash::drop_tails(t, 20, 0, exempt_by(hint)).dropped, 11) << "case " << c;
+        EXPECT_EQ(t.chain.get_height(run.back()), 19) << "case " << c;
+    }
+}
+
+// The guard clean_tracker passed before #2263's fix, verbatim: it required
+// chain.contains(tail_hash), which a tail key (a missing parent) never is, so
+// with the hint naming the segment it exempted nothing and the segment drained.
+TEST(DashCleanDropTails, TheEarlierGuardNeverFired)
+{
+    const uint256 seg = hx("d7a2110");
+    dash::ShareTracker t;
+    uint64_t id = 0x140000;
+    std::vector<uint256> all;
+    const auto run = add_run(t, seg, 30, id, all);
+    const auto hint = hint_naming(seg, run.back());
+    auto earlier = [&](const uint256& tail_hash) -> bool {
+        if (!hint.active) return false;
+        try {
+            return t.chain.contains(tail_hash) &&
+                   t.chain.get_last(tail_hash) == hint.target_segment_last;
+        } catch (...) {}
+        return false;
+    };
+    EXPECT_EQ(dash::drop_tails(t, 20, 0, earlier).dropped, 11);
+    EXPECT_TRUE(dash::supersede_exempts_tail(hint, seg));
+}
+
+// clean_tracker Step 3 passes supersede_exempts_tail to drop_tails, and no
+// chain.contains(tail_hash) guard is left in node.cpp.
+TEST(DashCleanDropTails, CleanTrackerPassesTheSupersedeExemption)
+{
+    std::ifstream f(DASH_NODE_CPP_SRC);
+    ASSERT_TRUE(f.good()) << DASH_NODE_CPP_SRC;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string s = ss.str();
+    const auto lam = s.find("auto exempt_tail = [this](const uint256& tail_hash) -> bool {");
+    ASSERT_NE(lam, std::string::npos);
+    const std::string body = s.substr(lam, s.find("};", lam) - lam);
+    EXPECT_NE(body.find("return dash::supersede_exempts_tail(m_supersede_hint, tail_hash);"), std::string::npos);
+    EXPECT_EQ(s.find("m_tracker.chain.contains(tail_hash)"), std::string::npos);
+    EXPECT_NE(s.find("dash::drop_tails(m_tracker, 2 * CL + 10, cap, exempt_tail)"), std::string::npos);
 }

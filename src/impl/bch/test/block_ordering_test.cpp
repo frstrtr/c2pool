@@ -20,10 +20,9 @@
 //      passes, and the mempool is reconciled to the new tip. This is the
 //      "indexes the connect on direct-block delivery" path asserted in the
 //      connector header but left untested by slice 1 (which relied on the block
-//      already being the checkpoint tip). PoW is skipped via a far-ahead
-//      peer-tip (structural-only validation, the connector's normal fast-sync
-//      contract); difficulty is trusted for the single block building on the
-//      synthetic checkpoint seed (null-prev trust branch in validate_difficulty).
+//      already being the checkpoint tip). The block is mined on a test
+//      powLimit (every header is PoW-checked); its nBits is not checked for the
+//      single block building on the time-less checkpoint seed.
 //
 //   3. IDEMPOTENT RE-DELIVERY of the now-connected tip: replaying it is a clean
 //      no-op (header already known -> add_header false; gate still passes but
@@ -74,8 +73,13 @@ bch::coin::BlockType make_block(const uint256& prev, uint32_t nonce) {
     b.m_merkle_root.SetHex(
         "1111111111111111111111111111111111111111111111111111111111111111");
     b.m_timestamp = 1700000000;
-    b.m_bits = 0x1d00ffff;
+    // Minable PoW (regtest powLimit; the params below use it): every header
+    // is PoW-checked.
+    b.m_bits = 0x207fffff;
     b.m_nonce = nonce;
+    while (!bch::coin::check_pow(bch::coin::block_hash(static_cast<const bch::coin::BlockHeaderType&>(b)),
+                                 b.m_bits, bch::coin::bch_pow_limit_regtest()))
+        ++b.m_nonce;
     return b;
 }
 
@@ -89,6 +93,7 @@ const char* OUTPOINT_C = "cc0000000000000000000000000000000000000000000000000000
 bch::coin::BCHChainParams seeded_params(const uint256& tip_hash, uint32_t H) {
     bch::coin::BCHChainParams params = bch::coin::BCHChainParams::mainnet();
     params.fast_start_checkpoint = bch::coin::BCHChainParams::Checkpoint{H, tip_hash};
+    params.pow_limit = bch::coin::bch_pow_limit_regtest();   // minable test PoW
     return params;
 }
 
@@ -161,10 +166,8 @@ int main() {
     {
         HeaderChain chain(seeded_params(seed_hash, H));
         CHECK(chain.init());
-        // Far-ahead peer tip => structural-only validation (PoW skipped) for a
-        // block well below (peer_tip - 2100); difficulty is trusted for the one
-        // block building on the null-prev seed.
-        chain.set_peer_tip_height(H + 5000);
+        // nBits is not checked for the one block building on the time-less
+        // seed; PoW is checked (mined on the test powLimit).
 
         Mempool pool;
         CHECK(pool.add_tx(tx_A));

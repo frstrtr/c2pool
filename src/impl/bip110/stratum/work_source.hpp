@@ -79,8 +79,8 @@ public:
     // Sharechain WRITE seam (M3). Called when a share meets sharechain (not
     // block) target. Left unset in M2 => shares are validated + counted but not
     // minted into a p2pool sharechain. Returns the share hash or uint256::ZERO.
-    // PR-B (M3): the 4th arg is the miner payout_script derived in mining_submit
-    // from the authorized username (core::address_to_script, donation fallback).
+    // PR-B (M3): the 4th arg is the share's payout_script: the payout the job's
+    // coinbase committed (share_payout_for; no call when it has none).
     // create_local_share REQUIRES it to build the share's PPLNS payout identity;
     // BTC's CreateShareFn is likewise 4-arg (main_btc.cpp:2219). Left unset in
     // M2 (default OFF) => shares are validated + counted but not minted.
@@ -88,6 +88,20 @@ public:
         const std::vector<unsigned char>& full_coinbase,
         const std::vector<unsigned char>& header_164b,
         const core::stratum::JobSnapshot&  job,
+        const std::vector<unsigned char>& payout_script)>;
+
+    // Won-block share report (#1830, display only). Called on the won-block arm
+    // after the submit fn has returned and after the mint: the 164-byte header,
+    // the block height, the job, the hash of the share minted on the block
+    // (uint256::ZERO: none was minted) and the payout that share carries (the
+    // one the job's coinbase committed; empty with no share). Unset: no call.
+    // Whatever it throws is dropped: the submit's result does not depend on
+    // it. It must not block (no tracker lock, no store write): post the work.
+    using BlockShareFn = std::function<void(
+        const std::vector<unsigned char>& header_164b,
+        uint32_t height,
+        const core::stratum::JobSnapshot&  job,
+        const uint256& share_hash,
         const std::vector<unsigned char>& payout_script)>;
 
     // Sharechain REF-COMMITMENT producer (M3 PR-C, flag-ON only). Given the job's
@@ -137,6 +151,9 @@ public:
 
     // ── IWorkSource: config + read-only state ────────────────────────────
     const core::stratum::StratumConfig& get_stratum_config() const override { return config_; }
+    // With the share chain on, an empty login is refused (its jobs would all
+    // be held: a job's coinbase commits its payout).
+    std::string authorize_refusal(const std::string& username) const override;
     std::function<uint256()>            get_best_share_hash_fn() const override;
     std::string                         get_current_gbt_prevhash() const override;
     uint64_t                            get_work_generation() const override { return work_generation_.load(); }
@@ -161,11 +178,20 @@ public:
     void unregister_stratum_worker(const std::string& id) override;
     void update_stratum_worker(const std::string& id, double hr, double dead, double diff,
                                uint64_t acc, uint64_t rej, uint64_t stale) override;
+    /// Refresh the session's TCP round-trip latency (ms). The stratum session
+    /// samples it from the kernel on every accepted submit; without this
+    /// override the base no-op kept the value sampled at authorize, so the
+    /// dashboard's Latency column froze at the connect-time reading.
+    void update_stratum_worker_rtt(const std::string& id, double rtt_ms) override;
 
     // ── IWorkSource: work generation ─────────────────────────────────────
     nlohmann::json                       get_current_work_template() const override;
     std::vector<std::string>             get_stratum_merkle_branches() const override { return {}; }
     std::pair<std::string, std::string>  get_coinbase_parts() const override { return {"", ""}; }
+    /// The txids of the transactions (after the coinbase) of the job whose
+    /// coinb1 is `coinb1_hex`; empty when unknown. Read-only (diagnostics,
+    /// KATs).
+    std::vector<uint256> frozen_txids(const std::string& coinb1_hex) const;
     core::stratum::CoinbaseResult        build_connection_coinbase(
         const uint256& prev_share_hash,
         const std::string& extranonce1_hex,
@@ -206,13 +232,14 @@ public:
     // to the donation script (single-key consolidation, our 13zQ/bc1qyr94… key).
     void set_node_owner_script(std::vector<unsigned char> s) { node_owner_script_ = std::move(s); }
     // Author/dev donation as parts-per-million of the coinbase value (0.1% =
-    // 1000 ppm). Default 0.1% is applied by the caller (main_bip110 / catalog
+    // 1000 ppm). Default 0.5% is applied by the caller (main_bip110 / catalog
     // defaults); 0 => no author donation (miner keeps it). Integer floor split.
     void set_give_author_ppm(uint64_t ppm) { give_author_ppm_ = ppm; }
     // Node-owner fee as parts-per-million of the coinbase value (1% = 10000 ppm).
     // Default 0 => no node-owner output. Integer floor split.
     void set_node_owner_fee_ppm(uint64_t ppm) { node_owner_fee_ppm_ = ppm; }
     void set_create_share_fn(CreateShareFn fn) { create_share_fn_ = std::move(fn); }
+    void set_block_share_fn(BlockShareFn fn) { block_share_fn_ = std::move(fn); }
 
     // M3 PR-C sharechain wiring (flag-ON only). set from main_bip110 INSIDE the
     // --bip110-sharechain block. When unset (M2 default OFF) the OP_RETURN stays
@@ -236,6 +263,15 @@ public:
     // when not ready). The work source only ever READS the mempool.
     void set_mempool(bip110::coin::Mempool* mp, bool serve, std::function<bool()> ready_fn)
     { mempool_ = mp; serve_txs_ = serve; utxo_ready_fn_ = std::move(ready_fn); }
+
+    /// Which mempool transactions a template may carry, asked by the stored
+    /// copy's wtxid (main_bip110: the announce quorum); unset, none. An
+    /// ineligible entry leaves the candidates with its in-pool children.
+    void set_tx_eligibility(std::function<bool(const uint256&)> f) { tx_eligible_ = std::move(f); }
+    // No work (next_work: not ok, so no job) while this returns false: the
+    // header chain is still syncing (main_bip110: header sync not caught up,
+    // or the header tip below the UTXO view's height). Unset: always ready.
+    void set_header_sync_gate(std::function<bool()> ready) { header_sync_gate_ = std::move(ready); }
 
     // Lock-safe copy of the per-connection worker registry for the shared
     // dashboard (set_stratum_workers_fn / set_stratum_hashrate_fn on the web
@@ -286,6 +322,7 @@ private:
     uint64_t                     give_author_ppm_{0};  // author donation, ppm of coinbasevalue (0.1% = 1000)
     uint64_t                     node_owner_fee_ppm_{0};// node-owner fee, ppm of coinbasevalue (1% = 10000)
     CreateShareFn                create_share_fn_;
+    BlockShareFn                 block_share_fn_;       // won block -> its share (display only)
 
     // M3 PR-C sharechain ref-commitment (flag-ON only; unset in M2). See setters.
     std::function<uint256()>     best_share_hash_fn_;   // sharechain tip -> job.prev_share_hash
@@ -296,6 +333,9 @@ private:
     bip110::coin::Mempool*       mempool_{nullptr};
     bool                         serve_txs_{false};
     std::function<bool()>        utxo_ready_fn_;
+    std::function<bool(const uint256&)> tx_eligible_;  // see set_tx_eligibility
+    std::function<bool()>        header_sync_gate_;
+    mutable std::atomic<bool>    header_sync_gated_{false};   // the last next_work's gate state (logged on change)
 
     mutable std::mutex           workers_mutex_;
     std::map<std::string, core::stratum::WorkerInfo> workers_;
@@ -320,12 +360,20 @@ private:
         std::vector<std::vector<unsigned char>> other_txs;
         std::vector<uint256> other_txids;
         uint64_t fee_total{0};
+        // The payout ref_hash_fn_ committed into this coinbase (share chain
+        // on); a share minted on it carries this payout. Empty: none.
+        std::vector<unsigned char> ref_payout;
         std::chrono::steady_clock::time_point at;
     };
     mutable std::mutex           freeze_mutex_;
     mutable std::map<std::string, FreezeEntry> freeze_map_;   // key = hex(h2)
     static constexpr std::chrono::seconds FREEZE_TTL{360};
     void gc_freezes() const;
+    // The payout a share minted on the freeze `f` of `job` carries: with the
+    // share chain on, the payout its coinbase ref committed (false, no share,
+    // when none); else the job's payout, or the username's without one.
+    bool share_payout_for(const HeaderFreeze& f, const core::stratum::JobSnapshot& job,
+                          const std::string& username, std::vector<unsigned char>& out) const;
 };
 
 }  // namespace bip110::stratum

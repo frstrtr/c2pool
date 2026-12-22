@@ -36,6 +36,9 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#ifdef C2POOL_BIP110_TEST_SEAMS
+#include <optional>
+#endif
 
 namespace bip110::pool
 {
@@ -72,7 +75,7 @@ public:
 
     // ---- Donation ----------------------------------------------------------
     // Delegated to the chain-agnostic SSOT: v36+ => COMBINED_DONATION_SCRIPT
-    // (P2SH a9148c6272...8e8587). The per-share donation u16 default (66 == 0.1%)
+    // (P2SH a9148c6272...8e8587). The per-share donation u16 (default 328 == 0.5%)
     // lives in the money/give_author catalog, applied at mint (PR-B).
     static std::vector<unsigned char> get_donation_script(int64_t share_version)
     {
@@ -93,10 +96,22 @@ public:
 
     static uint64_t dust_threshold()    { return SHARECHAIN_DUST_THRESHOLD; }
 
+#ifdef C2POOL_BIP110_TEST_SEAMS
+    // TEST TARGETS ONLY (they define C2POOL_BIP110_TEST_SEAMS): an easier share
+    // floor so a KAT can mint through the real stratum path on a CPU. The mint
+    // and share verification both read max_target(), so a KAT stays
+    // self-consistent. Built without the macro, c2pool-bip110 has no such member
+    // and its floor is the constant below.
+    static inline std::optional<uint256> override_max_target;
+#endif
+
     // MAX_TARGET: share difficulty floor (easiest allowed share PoW), from the
     // params.hpp SSOT (SHARECHAIN_MAX_TARGET_HEX — standard bdiff-1 2^224 floor).
     static uint256 max_target()
     {
+#ifdef C2POOL_BIP110_TEST_SEAMS
+        if (override_max_target) return *override_max_target;
+#endif
         static const uint256 MAINNET_MAX = uint256S(SHARECHAIN_MAX_TARGET_HEX);
         return MAINNET_MAX;
     }

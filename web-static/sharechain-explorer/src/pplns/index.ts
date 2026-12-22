@@ -22,6 +22,9 @@ import {
   GENERIC_COIN_PPLNS_DESCRIPTOR,
   COIN_PPLNS_DESCRIPTORS,
   descriptorForCoin,
+  coinForSnapshot,
+  liveVersionBadges,
+  reportedShareVersion,
 } from './classify.js';
 import { renderMinerDetail, type DetailPanelHandle } from './detail.js';
 import {
@@ -60,6 +63,9 @@ export {
   GENERIC_COIN_PPLNS_DESCRIPTOR,
   COIN_PPLNS_DESCRIPTORS,
   descriptorForCoin,
+  coinForSnapshot,
+  liveVersionBadges,
+  reportedShareVersion,
 };
 
 const DEFAULTS = {
@@ -99,7 +105,10 @@ function buildController(
   if (container === null) {
     throw new Error('PplnsView.init: container not found');
   }
-  const coin: CoinPplnsDescriptor = options.coin;
+  const baseCoin: CoinPplnsDescriptor = options.coin;
+  // The descriptor the current snapshot renders with (coinForSnapshot):
+  // DASH badges are named after the share version the node reports.
+  let coin: CoinPplnsDescriptor = baseCoin;
   const transport = options.transport;
   const tracker = new PendingTracker();
   const state: PplnsState = {
@@ -266,6 +275,7 @@ function buildController(
       if (destroyed) return;
       const snapshot = parseSnapshot(raw);
       state.snapshot = snapshot;
+      coin = coinForSnapshot(baseCoin, snapshot);
       state.lastTip  = snapshot.tip ?? state.lastTip;
       paintFromState();
       emit('ready', snapshot);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "PageOverview.hpp"
 
+#include "NodeStats.hpp"
+
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QJsonDocument>
@@ -62,17 +64,14 @@ void PageOverview::refresh(ApiClient* api)
         [](const QString&) { }
     );
 
-    // Global stats (pool hashrate, stale ratio)
+    // Global stats (pool hashrate, stale ratio, network difficulty)
     api->getJson("/global_stats",
         [this](const QJsonDocument& doc) {
             if (!doc.isObject()) return;
-            const auto obj = doc.object();
-            const double hashrate = obj.value("pool_hashrate").toDouble();
-            poolHashrateValue_->setText(hashrate > 0
-                ? QString("%1 MH/s").arg(hashrate / 1e6, 0, 'f', 2)
-                : "0.00");
-            staleRateValue_->setText(
-                QString::number(obj.value("pool_stale_ratio").toDouble(), 'f', 6));
+            const auto gs = c2pool_qt::parseGlobalStats(doc.object());
+            poolHashrateValue_->setText(c2pool_qt::formatHashrate(gs.poolHashrate));
+            staleRateValue_->setText(QString::number(gs.staleProp, 'f', 6));
+            networkDiffValue_->setText(QString::number(gs.networkDifficulty, 'f', 4));
             statusValue_->setText("OK");
         },
         [this](const QString& err) {
@@ -80,15 +79,12 @@ void PageOverview::refresh(ApiClient* api)
         }
     );
 
-    // Local stats (network difficulty, connections)
+    // Local stats (P2P connections)
     api->getJson("/local_stats",
         [this](const QJsonDocument& doc) {
             if (!doc.isObject()) return;
-            const auto obj = doc.object();
-            networkDiffValue_->setText(
-                QString::number(obj.value("difficulty").toDouble(), 'f', 4));
             peersValue_->setText(
-                QString::number(obj.value("connections").toInt()));
+                QString::number(c2pool_qt::localPeerCount(doc.object())));
         },
         [](const QString&) { }
     );

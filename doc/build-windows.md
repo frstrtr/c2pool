@@ -63,11 +63,12 @@ pip install "conan>=2.0,<3.0"
 ### Build secp256k1 from source
 
 ```powershell
-git clone https://github.com/bitcoin-core/secp256k1
+git clone --depth 1 --branch v0.8.0 https://github.com/bitcoin-core/secp256k1
 cd secp256k1
 cmake -B build -G "Visual Studio 17 2022" -A x64 ^
     -DCMAKE_BUILD_TYPE=Release ^
     -DCMAKE_INSTALL_PREFIX=C:\secp256k1 ^
+    -DSECP256K1_ENABLE_MODULE_RECOVERY=ON ^
     -DSECP256K1_BUILD_TESTS=OFF ^
     -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF ^
     -DSECP256K1_BUILD_BENCHMARK=OFF ^
@@ -75,6 +76,11 @@ cmake -B build -G "Visual Studio 17 2022" -A x64 ^
 cmake --build build --config Release
 cmake --install build --config Release
 ```
+
+`SECP256K1_ENABLE_MODULE_RECOVERY=ON` is required: upstream leaves the recovery
+module off by default, and c2pool does not build without it. v0.8.0 is the
+version the release packages link on every platform; the default branch is not
+a release and can change between builds.
 
 ### Build c2pool
 

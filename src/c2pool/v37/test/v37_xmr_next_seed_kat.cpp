@@ -187,7 +187,9 @@ bool serve(pb::PathbJobSource& jobs, const node::MinerData& md, strat::TemplateJ
     net.known = true;
     net.difficulty_lo = md.difficulty.lo;
     net.difficulty_hi = md.difficulty.hi;
-    std::copy(md.seed_hash.begin(), md.seed_hash.end(), net.seed.begin());
+    pb::Hash32 s{};
+    std::copy(md.seed_hash.begin(), md.seed_hash.end(), s.begin());
+    net.seed = s;
     if (md.next_seed_hash) {
         pb::Hash32 n{};
         std::copy(md.next_seed_hash->begin(), md.next_seed_hash->end(), n.begin());

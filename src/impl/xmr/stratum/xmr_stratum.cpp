@@ -329,7 +329,7 @@ bool XmrStratumServer::make_job(XmrStratumSession& s, std::uint32_t extra_nonce,
 }
 
 bool XmrStratumServer::handle_login(XmrStratumSession& s, std::uint32_t req_id,
-                                    std::string_view login) {
+                                    std::string_view login, bool* no_job) {
     if (s.logged_in()) {
         // duplicate login on one connection — p2pool drops it (L275-278)
         return false;
@@ -339,6 +339,11 @@ bool XmrStratumServer::handle_login(XmrStratumSession& s, std::uint32_t req_id,
     const std::uint32_t extra_nonce = get_next_extra_nonce();
     JobNotify job;
     if (!make_job(s, extra_nonce, job)) {
+        // The caller asked to be told: no reply here, it keeps the login.
+        if (no_job) {
+            *no_job = true;
+            return true;
+        }
         // No template yet — reply with an error but keep the connection; the
         // next broadcast_job() will feed it.
         m_transport.send_line(s.client_id(),

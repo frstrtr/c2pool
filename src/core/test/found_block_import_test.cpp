@@ -38,6 +38,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -51,6 +52,7 @@
 #include <boost/asio/io_context.hpp>
 #include <nlohmann/json.hpp>
 
+#include <c2pool/storage/found_block_record_map.hpp>
 #include <c2pool/storage/found_block_store.hpp>
 #include <core/found_block_import.hpp>
 #include <core/uint256.hpp>
@@ -96,6 +98,7 @@ struct FakeChain {
         l.header = [this](const std::string& hash) {
             ++asked;
             fbi::Header h;
+            h.tip_height = tip;   // told for any hash, as header_chain_lookup does
             auto it = entries.find(hash);
             if (it == entries.end()) return h;
             h.known = true;
@@ -103,7 +106,6 @@ struct FakeChain {
             h.height = it->second.height;
             h.ts = it->second.ts;
             h.difficulty = it->second.difficulty;
-            h.tip_height = tip;
             return h;
         };
         l.ready = [this] { return synced(); };
@@ -660,6 +662,45 @@ TEST(FoundBlockImport, MergedRowsNeedTheAuxHeaderChain)
     EXPECT_EQ(*blocks[0].parent_height, 3200001u);
 }
 
+// A merged row's tx_count and coinbase_txid are imported like a parent
+// row's (the parser reads them from any row), so a node importing another
+// node's /recent_merged_blocks serves them on its own. block_reward is not
+// read (the import takes `subsidy`), so the value stays null.
+TEST(FoundBlockImport, MergedRowsCarryTxCountAndCoinbaseTxid)
+{
+    FakeChain ltc, doge;
+    ltc.lowest = 3088000;
+    ltc.add(hash_of(0x91), 3200001, kT0, kD);
+    ltc.tip = 3200100;
+    doge.lowest = 6160000;
+    doge.add(hash_of(0xd1), 6454700, kT0 + 5, 3.3e7);
+    doge.tip = 6455000;
+    auto src = source_over(ltc);
+    src.aux["DOGE"] = doge.lookup();
+
+    nlohmann::json file = nlohmann::json::array({
+        {{"pow_hash", hash_of(0xd1)}, {"symbol", "DOGE"}, {"height", 6454700},
+         {"parent_hash", hash_of(0x91)}, {"tx_count", 37}, {"coinbase_txid", hash_of(0xc1)},
+         {"block_reward", 10001.17205332}, {"confirmations", 12}, {"status", "confirmed"}},
+    });
+    MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+    const auto rep = import_text(mi, file.dump(), src);
+    ASSERT_EQ(rep.imported, 1u) << rep.summary();
+
+    const auto r = row_of(mi.rest_recent_merged_blocks(), "pow_hash", hash_of(0xd1));
+    ASSERT_TRUE(r.is_object());
+    ASSERT_TRUE(r.contains("tx_count") && r["tx_count"].is_number()) << r.dump(1);
+    EXPECT_EQ(r["tx_count"].get<uint32_t>(), 37u);
+    ASSERT_TRUE(r.contains("coinbase_txid") && r["coinbase_txid"].is_string()) << r.dump(1);
+    EXPECT_EQ(r["coinbase_txid"].get<std::string>(), hash_of(0xc1));
+    EXPECT_TRUE(r["block_reward"].is_null()) << "the import does not read block_reward";
+    // Status and confirmations come from the import's own header-chain
+    // check (6455000 - 6454700 + 1 deep), never from the file.
+    ASSERT_TRUE(r.contains("status") && r["status"].is_string()) << r.dump(1);
+    EXPECT_EQ(r["status"].get<std::string>(), "confirmed");
+    EXPECT_EQ(r["confirmations"].get<uint32_t>(), 301u);
+}
+
 // ── Two files in one run: the parent chain's and the merged chain's ────────
 // What an outside operator does against a public node:
 //   curl .../recent_blocks > blocks.json; curl .../recent_merged_blocks > merged.json
@@ -1119,4 +1160,554 @@ TEST(FoundBlockImport, ShallowBlockIsImportedPending)
     const auto r2 = row_of(rows, "hash", hash_of(0xe2));
     EXPECT_EQ(str(r2, "status"), "pending");
     EXPECT_TRUE(r2["main_chain"].get<bool>());
+}
+
+// ── A row above the tip ──────────────────────────────────────────────────────
+// At startup a header chain counts as synced with a tip up to a day old, so a
+// block the source found after that tip is not held yet. Its row waits (it is
+// not refused as not on chain) and gets in once the chain reaches it.
+TEST(FoundBlockImport, ARowAboveTheTipWaitsForTheChainToReachIt)
+{
+    FakeChain ltc;
+    ltc.add(hash_of(0xa1), 3200001, kT0, kD);
+    ltc.tip = 3200100;
+    const nlohmann::json file = nlohmann::json::array({
+        {{"hash", hash_of(0xa1)}, {"height", 3200001}, {"ts", kT0}},
+        {{"hash", hash_of(0xa2)}, {"height", 3200105}, {"ts", kT0 + 3000}},   // after the tip
+    });
+
+    // One pass: the row above the tip waits; nothing is refused.
+    {
+        MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+        const auto rep = mi.import_found_blocks(fbi::parse(file.dump()).rows, source_over(ltc));
+        EXPECT_EQ(rep.imported, 1u) << rep.summary();
+        EXPECT_EQ(rep.rejected_total(), 0u) << rep.summary();
+        ASSERT_EQ(rep.deferred.size(), 1u);
+        EXPECT_EQ(rep.deferred[0].hash, hash_of(0xa2));
+        EXPECT_EQ(rep.deferred[0].above_tip_waits, 1u);
+    }
+
+    // The startup one-shot: a few passes wait, then the chain syncs past it.
+    boost::asio::io_context ioc;
+    MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+    mi.set_io_context(&ioc);
+    std::optional<fbi::Report> done;
+    mi.start_found_block_import(fbi::parse(file.dump()), source_over(ltc),
+                                std::chrono::milliseconds(5),
+                                [&done](const fbi::Report& r) { done = r; });
+    ioc.run_for(std::chrono::milliseconds(40));
+    EXPECT_FALSE(done.has_value()) << "the row waits while the tip is below it";
+    EXPECT_EQ(mi.get_found_blocks().size(), 1u);
+    ltc.add(hash_of(0xa2), 3200105, kT0 + 3000, kD);
+    ltc.tip = 3200110;   // 6 deep
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done && std::chrono::steady_clock::now() < deadline)
+        ioc.run_for(std::chrono::milliseconds(20));
+    ASSERT_TRUE(done.has_value());
+    EXPECT_EQ(done->rows, 2u);
+    EXPECT_EQ(done->imported, 2u) << done->summary();
+    EXPECT_EQ(done->rejected_total(), 0u) << done->summary();
+    EXPECT_TRUE(done->deferred.empty());
+    const auto r2 = row_of(mi.rest_recent_blocks(), "hash", hash_of(0xa2));
+    EXPECT_EQ(str(r2, "status"), "confirmed");
+    EXPECT_EQ(r2["height"].get<uint64_t>(), 3200105u);
+}
+
+// header_chain_lookup, the lookup every embedded header chain gets, tells
+// the tip for a hash its chain does not hold: the rule above reads it.
+TEST(FoundBlockImport, TheHeaderChainLookupTellsTheTipForAnUnknownHash)
+{
+    struct TinyChain {
+        struct Entry {
+            uint32_t height{0};
+            uint256 block_hash;
+            struct { uint32_t m_timestamp{0}; uint32_t m_bits{0}; } header;
+        };
+        std::optional<Entry> get_header(const uint256&) const { return std::nullopt; }
+        std::optional<Entry> get_header_by_height(uint32_t) const { return std::nullopt; }
+        uint32_t height() const { return 812; }
+        bool is_synced() const { return true; }
+        uint32_t lowest_height() const { return 0; }
+    };
+    const TinyChain chain;
+    const auto lookup = fbi::header_chain_lookup(&chain);
+    const fbi::Header h = lookup.header(hash_of(0x51));
+    EXPECT_FALSE(h.known);
+    EXPECT_EQ(h.tip_height, 812u);
+}
+
+// Headers arrive on another thread: for a hash the chain holds, the tip is
+// read again after the header, so a block that arrived between the two reads
+// is not judged against an older tip (as 0 deep, pending).
+TEST(FoundBlockImport, TheHeaderChainLookupReadsTheTipAgainForAHeldHash)
+{
+    struct GrowingChain {
+        struct Entry {
+            uint32_t height{0};
+            uint256 block_hash;
+            struct { uint32_t m_timestamp{0}; uint32_t m_bits{0}; } header;
+        };
+        uint256 held;
+        mutable int reads{0};
+        std::optional<Entry> get_header(const uint256& h) const
+        {
+            if (h != held) return std::nullopt;
+            Entry e;
+            e.height = 600;
+            e.block_hash = held;
+            e.header.m_timestamp = 1800000000u;
+            e.header.m_bits = 0x1d00ffffu;
+            return e;
+        }
+        std::optional<Entry> get_header_by_height(uint32_t height) const
+        {
+            return height == 600 ? get_header(held) : std::nullopt;
+        }
+        // The first read sees the tip before the batch that brought 600..606.
+        uint32_t height() const { return reads++ == 0 ? 100 : 606; }
+        bool is_synced() const { return true; }
+        uint32_t lowest_height() const { return 0; }
+    };
+    GrowingChain chain;
+    chain.held.SetHex(hash_of(0x52));
+    const auto lookup = fbi::header_chain_lookup(&chain);
+    const fbi::Header h = lookup.header(hash_of(0x52));
+    ASSERT_TRUE(h.known);
+    EXPECT_TRUE(h.main_chain);
+    EXPECT_EQ(h.height, 600u);
+    EXPECT_EQ(h.tip_height, 606u) << "the tip read after the header, not the one before it";
+}
+
+// A row that waited above the tip comes back alone in a later pass: too few
+// rows for a median of its own, so it is judged against the file's median
+// rate of the first pass, not against nothing.
+TEST(FoundBlockImport, ALaterPassTakesTheFilesMedianRate)
+{
+    FakeChain ltc;
+    ltc.add(hash_of(0xc1), 3200001, kT0, kD);
+    ltc.add(hash_of(0xc2), 3200002, kT0 + 600, kD);
+    ltc.add(hash_of(0xc3), 3200003, kT0 + 1200, kD);
+    ltc.tip = 3200100;
+    const nlohmann::json file = nlohmann::json::array({
+        {{"hash", hash_of(0xc1)}, {"height", 3200001}, {"ts", kT0}, {"pool_hashrate_at_find", kRate}},
+        {{"hash", hash_of(0xc2)}, {"height", 3200002}, {"ts", kT0 + 600}, {"pool_hashrate_at_find", kRate}},
+        {{"hash", hash_of(0xc3)}, {"height", 3200003}, {"ts", kT0 + 1200}, {"pool_hashrate_at_find", kRate}},
+        // after the tip, at a rate no pool of this file had
+        {{"hash", hash_of(0xc4)}, {"height", 3200105}, {"ts", kT0 + 3000}, {"pool_hashrate_at_find", 4.0e6}},
+    });
+
+    // One pass: the report carries its median.
+    {
+        MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+        const auto rep = mi.import_found_blocks(fbi::parse(file.dump()).rows, source_over(ltc));
+        EXPECT_EQ(rep.imported, 3u) << rep.summary();
+        ASSERT_EQ(rep.deferred.size(), 1u);
+        EXPECT_DOUBLE_EQ(rep.file_median, kRate);
+    }
+
+    boost::asio::io_context ioc;
+    MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+    mi.set_io_context(&ioc);
+    std::optional<fbi::Report> done;
+    mi.start_found_block_import(fbi::parse(file.dump()), source_over(ltc),
+                                std::chrono::milliseconds(5),
+                                [&done](const fbi::Report& r) { done = r; });
+    ioc.run_for(std::chrono::milliseconds(20));
+    EXPECT_FALSE(done.has_value());
+    ltc.add(hash_of(0xc4), 3200105, kT0 + 3000, kD);
+    ltc.tip = 3200110;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done && std::chrono::steady_clock::now() < deadline)
+        ioc.run_for(std::chrono::milliseconds(20));
+    ASSERT_TRUE(done.has_value());
+    EXPECT_EQ(done->imported, 4u) << done->summary();
+    EXPECT_EQ(done->rate_refused, 1u) << done->summary();
+    const auto rows = mi.rest_recent_blocks();
+    const auto r4 = row_of(rows, "hash", hash_of(0xc4));
+    EXPECT_TRUE(r4["pool_hashrate_at_find"].is_null()) << r4.dump();
+    EXPECT_EQ(str(r4, "luck_method"), "hashrate_unavailable");
+    for (unsigned tag : {0xc1u, 0xc2u, 0xc3u})
+        EXPECT_NEAR(num(row_of(rows, "hash", hash_of(tag)), "pool_hashrate_at_find"), kRate, kRate * 1e-12);
+}
+
+// The wait is bounded: a row more than kAboveTipMaxBlocks above the tip (a
+// share chain height in a block's place) is refused at once, a row past
+// kAboveTipMaxWaits passes is refused, and a row without a height cannot be
+// placed above the tip.
+TEST(FoundBlockImport, ARowAboveTheTipWaitsOnlySoLong)
+{
+    FakeChain ltc;
+    ltc.tip = 3200100;
+    auto row = [](unsigned tag, std::optional<uint64_t> height, uint32_t waits = 0) {
+        fbi::Row r;
+        r.hash = hash_of(tag);
+        r.height = height;
+        r.ts = kT0;
+        r.above_tip_waits = waits;
+        return r;
+    };
+    const std::vector<fbi::Row> rows{
+        row(0xb1, 3200100 + fbi::kAboveTipMaxBlocks),                 // waits
+        row(0xb2, 3200100 + fbi::kAboveTipMaxBlocks + 1),             // too far above
+        row(0xb3, 3200101, fbi::kAboveTipMaxWaits - 1),               // one more wait
+        row(0xb4, 3200101, fbi::kAboveTipMaxWaits),                   // waited enough
+        row(0xb5, std::nullopt),                                      // no height
+        row(0xb6, 3200100),                                           // at the tip
+    };
+    MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+    const auto rep = mi.import_found_blocks(rows, source_over(ltc));
+    ASSERT_EQ(rep.deferred.size(), 2u) << rep.summary();
+    EXPECT_EQ(rep.deferred[0].hash, hash_of(0xb1));
+    EXPECT_EQ(rep.deferred[1].hash, hash_of(0xb3));
+    EXPECT_EQ(rep.deferred[1].above_tip_waits, fbi::kAboveTipMaxWaits);
+    EXPECT_EQ(rejected(rep, fbi::kNotOnChain), 4u) << rep.summary();
+
+    // The startup one-shot ends, the row refused, when the chain never
+    // reaches it.
+    boost::asio::io_context ioc;
+    MiningInterface mi2(false, nullptr, Blockchain::LITECOIN);
+    mi2.set_io_context(&ioc);
+    std::optional<fbi::Report> done;
+    const nlohmann::json file = nlohmann::json::array({
+        {{"hash", hash_of(0xc1)}, {"height", 3200101}, {"ts", kT0}},
+    });
+    mi2.start_found_block_import(fbi::parse(file.dump()), source_over(ltc),
+                                 std::chrono::milliseconds(1),
+                                 [&done](const fbi::Report& r) { done = r; });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!done && std::chrono::steady_clock::now() < deadline)
+        ioc.run_for(std::chrono::milliseconds(20));
+    ASSERT_TRUE(done.has_value());
+    EXPECT_EQ(done->rows, 1u);
+    EXPECT_EQ(done->imported, 0u);
+    EXPECT_EQ(rejected(*done, fbi::kNotOnChain), 1u) << done->summary();
+    EXPECT_TRUE(done->deferred.empty());
+}
+
+// ── The source's effort survives a restart ───────────────────────────────────
+// It is kept with the row (FoundBlock::imported_effort) and persisted in the
+// fblk extension tail, through the same mapping the LTC node's persistence
+// callbacks use (c2pool/storage/found_block_record_map.hpp). After a restart
+// the rows still serve it, and importing the file again changes nothing.
+TEST(FoundBlockImport, SourceEffortSurvivesARestart)
+{
+    using c2pool::storage::FoundBlockRecord;
+    using FB = MiningInterface::FoundBlock;
+    std::map<std::string, std::vector<uint8_t>> disk;
+    int writes = 0;
+    auto wire = [&](MiningInterface& mi) {
+        mi.set_found_block_persistence(
+            [&](const FB& b) {
+                disk[b.chain + ":" + b.hash] =
+                    c2pool::storage::found_block_record_of(b, 0).serialize();
+                ++writes;
+                return true;
+            },
+            [&]() {
+                std::vector<FB> out;
+                for (const auto& [k, bytes] : disk)
+                    out.push_back(c2pool::storage::found_block_of<FB>(
+                        FoundBlockRecord::deserialize(bytes)));
+                return out;
+            });
+    };
+
+    const double doge_diff = 3.3e7;
+    FakeChain ltc, doge;
+    ltc.tip = 3200100;
+    nlohmann::json file = nlohmann::json::array();
+    const double coverage[3] = {0.0, 1.0, 0.7};
+    const double effort[3] = {1.0, 1.1, 0.4};
+    for (unsigned i = 0; i < 3; ++i) {
+        const std::string h = hash_of(0xf10 + i);
+        const uint64_t t = kT0 + i * 86400;
+        doge.add(h, 6454000 + i, t, doge_diff);
+        nlohmann::json r{{"pow_hash", h}, {"symbol", "DOGE"}, {"height", 6454000 + i}, {"ts", t},
+                         {"pool_hashrate_at_find", kRate}, {"measured", true},
+                         {"effort", effort[i]}};
+        if (i == 0) {
+            r["effort_method"] = "first_block";
+        } else {
+            r["effort_method"] = "integrated";
+            r["history_coverage"] = coverage[i];
+            r["prev_block_hash"] = hash_of(0xf10 + i - 1);
+        }
+        file.push_back(r);
+    }
+    doge.tip = 6455000;
+    auto src = source_over(ltc);
+    src.aux["DOGE"] = doge.lookup();
+    {
+        MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+        wire(mi);
+        const auto rep = import_text(mi, file.dump(), src);
+        EXPECT_EQ(rep.imported, 3u);
+        EXPECT_EQ(rep.effort_taken, 2u) << rep.summary();
+        EXPECT_EQ(rep.effort_refused, 0u);
+        EXPECT_EQ(rep.effort_not_used, 0u);
+    }
+    ASSERT_EQ(disk.size(), 3u);
+    const auto rec = FoundBlockRecord::deserialize(disk.at("DOGE:" + hash_of(0xf11)));
+    EXPECT_EQ(disk.at("DOGE:" + hash_of(0xf11))[0], 4) << "no version bump";
+    EXPECT_DOUBLE_EQ(rec.imported_effort, 1.1);
+    EXPECT_DOUBLE_EQ(rec.imported_coverage, 1.0);
+    EXPECT_EQ(rec.imported_prev_hash, hash_of(0xf10));
+    EXPECT_DOUBLE_EQ(rec.pool_hashrate, kRate);
+    EXPECT_FALSE(FoundBlockRecord::deserialize(disk.at("DOGE:" + hash_of(0xf10)))
+                     .has_imported_effort()) << "the first block took none";
+
+    MiningInterface restarted(false, nullptr, Blockchain::LITECOIN);
+    wire(restarted);
+    restarted.load_persisted_found_blocks();
+    const auto rows = restarted.rest_recent_merged_blocks();
+    const auto r1 = row_of(rows, "pow_hash", hash_of(0xf11));
+    EXPECT_EQ(str(r1, "effort_method"), "imported") << r1.dump();
+    EXPECT_DOUBLE_EQ(num(r1, "effort"), 1.1);
+    EXPECT_DOUBLE_EQ(num(r1, "history_coverage"), 1.0);
+    const auto r2 = row_of(rows, "pow_hash", hash_of(0xf12));
+    EXPECT_EQ(str(r2, "effort_method"), "imported");
+    EXPECT_DOUBLE_EQ(num(r2, "effort"), 0.4);
+    EXPECT_DOUBLE_EQ(num(r2, "history_coverage"), 0.7);
+    EXPECT_NEAR(num(r2, "effort_covered"), 0.28, 1e-12);
+    EXPECT_NEAR(num(r2, "pool_hashrate_at_find"), kRate, 1e-3);
+    // /found_block/<hash> serves the ledger row the same way.
+    EXPECT_EQ(str(restarted.rest_found_block(hash_of(0xf12)), "effort_method"), "imported");
+
+    writes = 0;
+    const auto again = import_text(restarted, file.dump(), src);
+    EXPECT_EQ(again.imported + again.merged, 0u) << again.summary();
+    EXPECT_EQ(again.unchanged, 3u);
+    EXPECT_EQ(again.effort_taken, 0u);
+    EXPECT_EQ(again.effort_not_used, 2u) << "both rows hold one already";
+    EXPECT_EQ(writes, 0);
+}
+
+// ── The source's effort: what a hostile or stale file cannot do ──────────────
+// Regression KATs from the independent verification of the first cut of this
+// change (each asserted the hole then; each asserts it closed now).
+namespace {
+
+const double kOneADay = kD * kT32 / 86400.0;   // the pool rate of one block a day
+
+nlohmann::json ltc_file_row(const std::string& h, uint64_t height, uint64_t t,
+                            bool with_rate = true)
+{
+    nlohmann::json r{{"hash", h}, {"chain", "LTC"}, {"height", height}, {"ts", t}};
+    if (with_rate) {
+        r["pool_hashrate_at_find"] = kOneADay;
+        r["share_difficulty"] = kShareDiff;
+    }
+    return r;
+}
+
+MiningInterface::FoundBlock mi_row(const MiningInterface& mi, const std::string& hash)
+{
+    for (const auto& b : mi.get_found_blocks())
+        if (b.hash == hash) return b;
+    return MiningInterface::FoundBlock{};
+}
+
+void offer_effort(nlohmann::json& r, double effort, double coverage, const std::string& prev)
+{
+    r["effort_method"] = "integrated";
+    r["measured"] = true;
+    r["effort"] = effort;
+    r["history_coverage"] = coverage;
+    r["prev_block_hash"] = prev;
+}
+
+} // namespace
+
+// Four blocks a day apart at one block a day: 4 found, 4 expected. A file
+// that claims each round integrated over 1e-12 of it (an effort of 1.0,
+// perfectly plausible) would replace each single sample and count its block
+// against ~0 expected (effort x coverage): 400 % all-time luck. Under half of
+// the round measured, a source figure does not compete.
+TEST(FoundBlockImport, SourceEffortOverATinyCoverageIsNotUsed)
+{
+    const double now = static_cast<double>(kT0) + 3 * 86400.0 + 60.0;
+    FakeChain ltc;
+    ltc.tip = 3300000;
+    nlohmann::json file = nlohmann::json::array();
+    for (unsigned i = 0; i < 4; ++i) {
+        const std::string h = hash_of(0x300 + i);
+        const uint64_t t = kT0 + i * 86400ull;
+        ltc.add(h, 3200000 + i, t, kD);
+        auto r = ltc_file_row(h, 3200000 + i, t);
+        if (i > 0) offer_effort(r, 1.0, 1e-12, hash_of(0x300 + i - 1));
+        file.push_back(r);
+    }
+    MiningInterface node(false, nullptr, Blockchain::LITECOIN);
+    const auto rep = import_text(node, file.dump(), source_over(ltc));
+    EXPECT_EQ(rep.imported, 4u) << rep.summary();
+    EXPECT_EQ(rep.effort_taken, 0u) << rep.summary();
+    EXPECT_EQ(rep.effort_not_used, 3u);
+    EXPECT_EQ(str(row_of(node.rest_recent_blocks_at(now), "hash", hash_of(0x302)), "effort_method"),
+              "single_sample");
+    const auto all = node.rest_luck_stats_at(now)["periods"]["all"];
+    EXPECT_EQ(all["k"].get<uint64_t>(), 4u) << all.dump();
+    EXPECT_NEAR(all["blocks_expected"].get<double>(), 4.0, 1e-6);
+    EXPECT_NEAR(all["luck"].get<double>(), 100.0, 1e-4);
+}
+
+// The node's own history covers the last ~60 % of a one-day round at one
+// block a day: its own effort is ~1.0. A file claiming the whole round at
+// effort 50 -- a mean pool rate 50x what the node itself measured over most
+// of the same round -- passes every absolute bound (share floor, 1 % of the
+// yardstick, the network's rate: up to effort 576 here). It is refused: an
+// imported figure must agree with the node's own measurement within
+// kImportedRateBand. One 3x off is refused; one 2x off is taken.
+TEST(FoundBlockImport, SourceEffortFarFromTheNodesOwnRateIsRefused)
+{
+    FakeChain ltc;
+    ltc.tip = 3300000;
+    const std::string P = hash_of(0x400), X = hash_of(0x401);
+    const uint64_t tP = kT0, tX = kT0 + 86400;
+    ltc.add(P, 3200000, tP, kD);
+    ltc.add(X, 3200001, tX, kD);
+    auto own_node = [&](MiningInterface& node) {
+        for (double t = tP + 0.4 * 86400.0 + 3600.0; t <= tX + 3600.0; t += 3600.0)
+            node.add_luck_rate_sample(t, kOneADay, 0.0, kD);
+        nlohmann::json plain = nlohmann::json::array({ltc_file_row(P, 3200000, tP),
+                                                      ltc_file_row(X, 3200001, tX)});
+        ASSERT_EQ(import_text(node, plain.dump(), source_over(ltc)).imported, 2u);
+        const auto own = row_of(node.rest_recent_blocks(), "hash", X);
+        ASSERT_EQ(str(own, "effort_method"), "integrated");
+        ASSERT_NEAR(num(own, "effort"), 1.0, 0.05);
+        ASSERT_GT(num(own, "history_coverage"), 0.5);
+        ASSERT_LT(num(own, "history_coverage"), 0.7);
+    };
+    auto offered = [&](double effort) {
+        nlohmann::json f = nlohmann::json::array({ltc_file_row(P, 3200000, tP),
+                                                  ltc_file_row(X, 3200001, tX)});
+        offer_effort(f[1], effort, 1.0, P);
+        return f.dump();
+    };
+    for (double forged : {50.0, 3.2, 0.3}) {
+        MiningInterface node(false, nullptr, Blockchain::LITECOIN);
+        own_node(node);
+        const auto rep = import_text(node, offered(forged), source_over(ltc));
+        EXPECT_EQ(rep.effort_taken, 0u) << forged << " " << rep.summary();
+        EXPECT_EQ(rep.effort_refused, 1u) << forged;
+        const auto after = row_of(node.rest_recent_blocks(), "hash", X);
+        EXPECT_EQ(str(after, "effort_method"), "integrated") << forged << " " << after.dump();
+        EXPECT_NEAR(num(after, "effort"), 1.0, 0.05);
+        EXPECT_TRUE(after["luck_approximate"].get<bool>()) << "60 % covered: approximate";
+    }
+    MiningInterface node(false, nullptr, Blockchain::LITECOIN);
+    own_node(node);
+    const auto rep = import_text(node, offered(2.0), source_over(ltc));
+    EXPECT_EQ(rep.effort_taken, 1u) << rep.summary();
+    EXPECT_EQ(str(row_of(node.rest_recent_blocks(), "hash", X), "effort_method"), "imported");
+}
+
+// No history, two rows, no rate and no share difficulty in the file: no
+// yardstick at all. An effort of 1e-300 would be a luck of 1e302 %; the
+// smallest denormal a luck of inf, served as null under a method claiming a
+// value. Out of its absolute bounds, a figure is refused whatever the
+// yardstick; the row is what the node can say of it alone
+// (hashrate_unavailable, a null luck under the label that says why). A rate
+// at find of 1e-300 in the same file shape is no pool rate either.
+TEST(FoundBlockImport, SourceEffortOutsideItsBoundsIsRefusedWithoutAYardstick)
+{
+    for (double effort : {1e-300, std::numeric_limits<double>::denorm_min(), 1e-7, 2e6}) {
+        FakeChain ltc;
+        ltc.tip = 3300000;
+        const std::string P = hash_of(0x500), X = hash_of(0x501);
+        const uint64_t tP = kT0, tX = kT0 + 86400;
+        ltc.add(P, 3200000, tP, kD);
+        ltc.add(X, 3200001, tX, kD);
+        nlohmann::json file = nlohmann::json::array({ltc_file_row(P, 3200000, tP, false),
+                                                     ltc_file_row(X, 3200001, tX, false)});
+        offer_effort(file[1], effort, 1.0, P);
+        MiningInterface node(false, nullptr, Blockchain::LITECOIN);
+        const auto rep = import_text(node, file.dump(), source_over(ltc));
+        EXPECT_EQ(rep.effort_taken, 0u) << effort << " " << rep.summary();
+        EXPECT_EQ(rep.effort_refused, 1u) << effort;
+        const auto r = row_of(node.rest_recent_blocks(), "hash", X);
+        EXPECT_EQ(str(r, "luck_method"), "hashrate_unavailable") << effort << " " << r.dump();
+        EXPECT_TRUE(r["luck"].is_null());
+        EXPECT_TRUE(r["effort_method"].is_null());
+    }
+    FakeChain ltc;
+    ltc.tip = 3300000;
+    const std::string P = hash_of(0x510), X = hash_of(0x511);
+    ltc.add(P, 3200000, kT0, kD);
+    ltc.add(X, 3200001, kT0 + 86400, kD);
+    nlohmann::json file = nlohmann::json::array({ltc_file_row(P, 3200000, kT0, false),
+                                                 ltc_file_row(X, 3200001, kT0 + 86400, false)});
+    file[1]["pool_hashrate_at_find"] = 1e-300;
+    MiningInterface node(false, nullptr, Blockchain::LITECOIN);
+    const auto rep = import_text(node, file.dump(), source_over(ltc));
+    EXPECT_EQ(rep.rate_refused, 1u) << rep.summary();
+    const auto r = row_of(node.rest_recent_blocks(), "hash", X);
+    EXPECT_EQ(str(r, "luck_method"), "hashrate_unavailable") << r.dump();
+    EXPECT_TRUE(r["luck"].is_null());
+}
+
+// File A has P, X: X takes the source's effort over P -> X. File B, a later
+// and fuller snapshot, has P, Q, X: X's round now runs from Q, the figure it
+// holds applies to nothing, and B's valid Q -> X figure takes its place.
+// Importing B again changes nothing.
+TEST(FoundBlockImport, SourceEffortOfARoundThatChangedMakesWayForAValidOne)
+{
+    FakeChain ltc;
+    ltc.tip = 3300000;
+    const std::string P = hash_of(0x600), Q = hash_of(0x601), X = hash_of(0x602);
+    const uint64_t tP = kT0, tQ = kT0 + 86400, tX = kT0 + 2 * 86400;
+    ltc.add(P, 3200000, tP, kD);
+    ltc.add(Q, 3200001, tQ, kD);
+    ltc.add(X, 3200002, tX, kD);
+    MiningInterface node(false, nullptr, Blockchain::LITECOIN);
+
+    nlohmann::json a = nlohmann::json::array({ltc_file_row(P, 3200000, tP),
+                                              ltc_file_row(X, 3200002, tX)});
+    offer_effort(a[1], 2.2, 1.0, P);
+    EXPECT_EQ(import_text(node, a.dump(), source_over(ltc)).effort_taken, 1u);
+    EXPECT_EQ(str(row_of(node.rest_recent_blocks(), "hash", X), "effort_method"), "imported");
+
+    nlohmann::json b = nlohmann::json::array({ltc_file_row(P, 3200000, tP),
+                                              ltc_file_row(Q, 3200001, tQ),
+                                              ltc_file_row(X, 3200002, tX)});
+    offer_effort(b[1], 1.1, 1.0, P);
+    offer_effort(b[2], 1.15, 1.0, Q);
+    const auto rb = import_text(node, b.dump(), source_over(ltc));
+    EXPECT_EQ(rb.effort_taken, 2u) << rb.summary();
+    EXPECT_EQ(rb.effort_not_used, 0u);
+    const auto x = row_of(node.rest_recent_blocks(), "hash", X);
+    EXPECT_EQ(str(x, "effort_method"), "imported") << x.dump();
+    EXPECT_DOUBLE_EQ(num(x, "effort"), 1.15);
+    EXPECT_EQ(str(x, "prev_block_hash"), Q);
+    const auto held = mi_row(node, X);
+    EXPECT_EQ(held.imported_prev_hash, Q);
+
+    const auto again = import_text(node, b.dump(), source_over(ltc));
+    EXPECT_EQ(again.effort_taken, 0u) << again.summary();
+    EXPECT_EQ(again.effort_not_used, 2u) << "both hold one for their round now";
+    EXPECT_EQ(again.merged, 0u);
+}
+
+// A row whose own difficulty this node does not know (a merged row stored
+// before the aux difficulty was, with no aux header to name it) has no round
+// the figure can be judged on: counted as not judged, not as refused.
+TEST(FoundBlockImport, SourceEffortThatCannotBeJudgedIsCountedApart)
+{
+    FakeChain ltc, doge;
+    ltc.tip = 3300000;
+    const std::string D1 = hash_of(0x6d0), D2 = hash_of(0x6d1);
+    doge.add(D1, 6454000, kT0, 0.0);           // headers without a difficulty
+    doge.add(D2, 6454100, kT0 + 86400, 0.0);
+    doge.tip = 6460000;
+    auto src = source_over(ltc);
+    src.aux["DOGE"] = doge.lookup();
+    nlohmann::json file = nlohmann::json::array({
+        {{"pow_hash", D1}, {"symbol", "DOGE"}, {"height", 6454000}, {"ts", kT0}},
+        {{"pow_hash", D2}, {"symbol", "DOGE"}, {"height", 6454100}, {"ts", kT0 + 86400}}});
+    offer_effort(file[1], 1.2, 1.0, D1);
+    MiningInterface node(false, nullptr, Blockchain::LITECOIN);
+    const auto rep = import_text(node, file.dump(), src);
+    EXPECT_EQ(rep.imported, 2u) << rep.summary();
+    EXPECT_EQ(rep.effort_not_judged, 1u) << rep.summary();
+    EXPECT_EQ(rep.effort_refused, 0u);
+    EXPECT_NE(rep.summary().find("not judged 1"), std::string::npos) << rep.summary();
 }

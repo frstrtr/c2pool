@@ -252,6 +252,92 @@ if (BUILD_TESTING)
     target_include_directories(f1_finalize_kat_btc PRIVATE ${CMAKE_SOURCE_DIR}/src)
     add_test(NAME f1_finalize_kat_btc COMMAND f1_finalize_kat_btc)
 
+    # OWED RETIRED -- v37_owed_retired_refusal_kat
+    #   The owed payout is retired and Path B is the only v37 mode. The pure
+    #   refusal c2pool-v37-btc and c2pool-v37-btc-dash call first
+    #   (c2pool/v37/v37_owed_retired.hpp): every start they accepted before is
+    #   refused with the exact text, only --help alone is not, the text names no
+    #   mechanism, and the exit status is free in both binaries. Stdlib-only.
+    #   SAME HOLLOW-GREEN GUARD: listed in BOTH build.yml --target lists.
+    add_executable(v37_owed_retired_refusal_kat v37_owed_retired_refusal_kat.cpp)
+    target_compile_features(v37_owed_retired_refusal_kat PRIVATE cxx_std_20)
+    target_include_directories(v37_owed_retired_refusal_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    add_test(NAME v37_owed_retired_refusal_kat COMMAND v37_owed_retired_refusal_kat)
+
+    # OWED RETIRED -- v37_owed_retired_binary_kat
+    #   Runs the BUILT c2pool-v37-btc and c2pool-v37-btc-dash (their paths are
+    #   the arguments) in a scratch cwd/HOME: every start each accepted before
+    #   exits 11 with exactly the refusal line on stderr, prints nothing on
+    #   stdout and creates no file; --help alone exits 0 with the help text.
+    #   add_dependencies orders both binaries before it, so every leg that
+    #   builds the KAT builds them. Listed in BOTH build.yml --target lists.
+    if (NOT WIN32 AND TARGET c2pool-v37-btc AND TARGET c2pool-v37-btc-dash)
+        add_executable(v37_owed_retired_binary_kat v37_owed_retired_binary_kat.cpp)
+        target_compile_features(v37_owed_retired_binary_kat PRIVATE cxx_std_20)
+        target_include_directories(v37_owed_retired_binary_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
+        add_dependencies(v37_owed_retired_binary_kat c2pool-v37-btc c2pool-v37-btc-dash)
+        add_test(NAME v37_owed_retired_binary_kat
+                 COMMAND v37_owed_retired_binary_kat $<TARGET_FILE:c2pool-v37-btc>
+                                                     $<TARGET_FILE:c2pool-v37-btc-dash>)
+    endif()
+
+    # OWED RETIRED -- the fence: v37_owed_retired_fence_kat (+ one per header)
+    #   Every v37 product target carries C2POOL_V37_OWED_RETIRED (the configure-
+    #   time assertion in src/c2pool/CMakeLists.txt), and each owed-ledger header
+    #   stops the compile with its own #error under it, whose text names that
+    #   header ("owed-retired fence: <header>.hpp"). One OBJECT target per
+    #   header (owed_retired_fence/fence_<header>.cpp: that header alone)
+    #   carries the definition; its test builds it and passes only when THAT
+    #   header's own #error text is in the output (PASS_REGULAR_EXPRESSION on
+    #   the phrase, which appears only inside that #error message: never the
+    #   bare file name, which an include trace also prints when a nested
+    #   header's #error fires, and no compiler location format, so it holds
+    #   under GCC and Clang):
+    #     v37_owed_retired_fence_kat                         w4_settlement.hpp
+    #     v37_owed_retired_fence_kat_<header>                the six others
+    #   One control per header, v37_owed_retired_fence_ctl_<header>, builds the
+    #   SAME single TU without the definition and must PASS, so that header's
+    #   fence test fails on the fence and nothing else. All fence and control
+    #   targets are EXCLUDE_FROM_ALL: only these tests build them (one at a
+    #   time: RESOURCE_LOCK; one job: --parallel 1). No executable, so no
+    #   build.yml --target entry: the tests build their own targets.
+    #   The two lists below name the same seven headers (all seven / all but
+    #   w4_settlement, whose fence test keeps the plain name).
+    set(_v37_owed_fence_headers w4_settlement w4_owed_incremental owed_event_log
+                                settle_finalize_driver w5_coinbase btc_settle_store
+                                btc_finalize_driver)
+    set(_v37_owed_fence_others w4_owed_incremental owed_event_log settle_finalize_driver
+                               w5_coinbase btc_settle_store btc_finalize_driver)
+    foreach(_h IN LISTS _v37_owed_fence_headers)
+        set(_src ${CMAKE_CURRENT_SOURCE_DIR}/owed_retired_fence/fence_${_h}.cpp)
+        add_library(v37_owed_retired_fence_${_h} OBJECT EXCLUDE_FROM_ALL ${_src})
+        target_compile_features(v37_owed_retired_fence_${_h} PRIVATE cxx_std_20)
+        target_include_directories(v37_owed_retired_fence_${_h} PRIVATE ${CMAKE_SOURCE_DIR}/src)
+        target_compile_definitions(v37_owed_retired_fence_${_h} PRIVATE C2POOL_V37_OWED_RETIRED)
+        add_library(v37_owed_retired_fence_ctl_${_h} OBJECT EXCLUDE_FROM_ALL ${_src})
+        target_compile_features(v37_owed_retired_fence_ctl_${_h} PRIVATE cxx_std_20)
+        target_include_directories(v37_owed_retired_fence_ctl_${_h} PRIVATE ${CMAKE_SOURCE_DIR}/src)
+        add_test(NAME v37_owed_retired_fence_ctl_${_h}
+                 COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+                         --target v37_owed_retired_fence_ctl_${_h} --parallel 1)
+        set_tests_properties(v37_owed_retired_fence_ctl_${_h} PROPERTIES
+            RESOURCE_LOCK v37_owed_retired_fence_build)
+    endforeach()
+    add_test(NAME v37_owed_retired_fence_kat
+             COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+                     --target v37_owed_retired_fence_w4_settlement --parallel 1)
+    set_tests_properties(v37_owed_retired_fence_kat PROPERTIES
+        PASS_REGULAR_EXPRESSION "owed-retired fence: w4_settlement\\.hpp"
+        RESOURCE_LOCK v37_owed_retired_fence_build)
+    foreach(_h IN LISTS _v37_owed_fence_others)
+        add_test(NAME v37_owed_retired_fence_kat_${_h}
+                 COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+                         --target v37_owed_retired_fence_${_h} --parallel 1)
+        set_tests_properties(v37_owed_retired_fence_kat_${_h} PROPERTIES
+            PASS_REGULAR_EXPRESSION "owed-retired fence: ${_h}\\.hpp"
+            RESOURCE_LOCK v37_owed_retired_fence_build)
+    endforeach()
+
     # Track A2 / RDWR-OQ2 V37.1 CONSENSUS ACTIVATION — proves the SHIPPED default
     # is now V37.1 (the gate ON under the sybil-neutral Combined rule) via the
     # add-only LaneParams version marker (LaneParams::v37_0()/v37_1()/shipped(),
@@ -342,7 +428,7 @@ if (BUILD_TESTING)
         ${CMAKE_SOURCE_DIR}/src/impl/xmr/stratum/xmr_stratum.cpp)
     target_compile_features(v37_xmr_stratum_resume_kat PRIVATE cxx_std_20)
     target_include_directories(v37_xmr_stratum_resume_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    target_link_libraries(v37_xmr_stratum_resume_kat PRIVATE xmr_coin Threads::Threads)
+    target_link_libraries(v37_xmr_stratum_resume_kat PRIVATE xmr_pathb xmr_coin Threads::Threads)
     add_test(NAME v37_xmr_stratum_resume_kat COMMAND v37_xmr_stratum_resume_kat)
     # v37_xmr_stratum_dos_kat (NET-DOS, stratum): the listener's DoS policy over
     # loopback from 127.0.0.x source addresses -- the minimum requested
@@ -421,7 +507,13 @@ if (BUILD_TESTING)
             ${CMAKE_SOURCE_DIR}/src/impl/xmr/third_party/randomx)
         target_compile_definitions(v37_xmr_o2_randomx_kat PRIVATE V37_XMR_O2_WITH_RANDOMX)
         target_link_libraries(v37_xmr_o2_randomx_kat PRIVATE xmr_coin randomx Threads::Threads)
-        add_test(NAME v37_xmr_o2_randomx_kat COMMAND v37_xmr_o2_randomx_kat)
+        # Two entries of one binary: `base` = suites A to C, `seedstarve` = suite D,
+        # so suite D can be run alone.
+        add_test(NAME v37_xmr_o2_randomx_kat COMMAND v37_xmr_o2_randomx_kat base)
+        add_test(NAME v37_xmr_o2_randomx_kat_seedstarve COMMAND v37_xmr_o2_randomx_kat seedstarve)
+        # Suite D's figures are taken with no other test running.
+        set_tests_properties(v37_xmr_o2_randomx_kat v37_xmr_o2_randomx_kat_seedstarve
+            PROPERTIES RUN_SERIAL TRUE)
         # v37_xmr_rx_seed_switch_kat (RX-SEED-SWITCH): the light verifier and the
         # stratum share check across an UN-ANNOUNCED RandomX seed switch (no
         # next_seed_hash, the native template path): every hash equals a fresh
@@ -561,13 +653,10 @@ if (BUILD_TESTING)
     # all 3 tries still fails. Drop a name when its issue's race is fixed.
     #   v37_xmr_relay_discovery_kat   #1890 D2: one link per node pair under
     #                                 load.
-    #   v37_xmr_relay_node_nonce_kat  #1885 N5: duplicate in/out pair closed
-    #                                 by the acceptor.
     # (v37_convergence_soak, #1905, is an undiagnosed safety pin and is NOT
     # retried; see its add_test below.)
-    set(V37_FLAKY_RETRY v37_xmr_relay_discovery_kat v37_xmr_relay_node_nonce_kat)
+    set(V37_FLAKY_RETRY v37_xmr_relay_discovery_kat)
     set(V37_FLAKY_ISSUE_v37_xmr_relay_discovery_kat 1890)
-    set(V37_FLAKY_ISSUE_v37_xmr_relay_node_nonce_kat 1885)
     foreach(_gap2_kat xmr_relay_wire_kat)
 
     #   v37_xmr_drops_default_kat   the default XMR build leaves raindrops
@@ -640,6 +729,14 @@ if (BUILD_TESTING)
             add_test(NAME ${_pathb_relay_kat} COMMAND ${_pathb_relay_kat})
         endif()
     endforeach()
+    # v37_xmr_relay_discovery_kat never runs while a v37_xmr_pathb_node_kat shard runs: it holds every shard's
+    # RESOURCE_LOCK, listed in the GLOBAL property V37_PATHB_NODE_KAT_LOCKS (set in src/impl/xmr/pathb/test).
+    get_property(_node_kat_locks GLOBAL PROPERTY V37_PATHB_NODE_KAT_LOCKS)
+    if (NOT _node_kat_locks)
+        message(FATAL_ERROR
+            "V37_PATHB_NODE_KAT_LOCKS is empty: src/impl/xmr/pathb/test must be configured before src/c2pool/v37/test")
+    endif()
+    set_tests_properties(v37_xmr_relay_discovery_kat PROPERTIES RESOURCE_LOCK "${_node_kat_locks}")
     #   v37_xmr_ctx_pow_kat        receipt CONTEXT WORK: a Monero block a peer
     #                               serves as a receipt's context (FB_CTX) is
     #                               used only if our own verified chain index

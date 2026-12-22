@@ -142,6 +142,10 @@ static IndexEntry make_entry(const BlockType& b, const uint256& hash, uint32_t h
     return e;
 }
 
+// Only an empty header store starts from the genesis header
+// (bip110_genesis_header_kat.cpp).
+int run_genesis_header_kat();
+
 int main()
 {
     const uint32_t H = 970000;   // comfortably past the M3 fork (961640)
@@ -249,6 +253,8 @@ int main()
         std::printf("[4] retained bodies = %u (expect ~%u)\n", retained, EXPLORER_DEPTH + 1);
         CHECK(retained <= EXPLORER_DEPTH + 1, "[4] retained count bounded by window");
     }
+
+    g_fail += run_genesis_header_kat();
 
     if (g_fail == 0) std::printf("\nALL PASS: bip110 explorer retention seam (v2 identity + bounded window + full serve)\n");
     else             std::printf("\n%d CHECK(s) FAILED\n", g_fail);

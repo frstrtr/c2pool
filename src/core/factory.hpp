@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 
+#include <core/accept_backoff.hpp>
 #include <core/log.hpp>
 #include <core/dial.hpp>
 #include <core/socket.hpp>
@@ -237,11 +238,18 @@ class Server
 private:
 	INetwork* m_node;
 	std::optional<io::ip::tcp::acceptor> m_acceptor;
+	// After a failed accept the next one waits (core/accept_backoff.hpp); the
+	// listener keeps accepting once descriptors are free again.
+	AcceptBackoff m_accept_backoff;
+	std::optional<io::steady_timer> m_accept_retry;
 
 	// Explicit lifetime handle registered by the owner via Factory::set_lifetime.
 	// weak_ptr at rest (self-cycle-free); locked into a strong ref per async op.
 	std::weak_ptr<INetwork> m_lifetime;
 	bool m_has_lifetime{false};
+
+	// Given to every accepted socket (Socket::set_max_message_length).
+	uint32_t m_max_message_length{Socket::DEFAULT_MAX_MESSAGE_LENGTH};
 
 protected:
 	void accept()
@@ -257,19 +265,54 @@ protected:
         m_acceptor->async_accept(
 			[this, strong, weak_node, was_managed](boost::system::error_code ec, io::ip::tcp::socket io_socket)
 			{
-				if (ec)
-				{
-					LOG_ERROR << "listen error: " << ec.what();
+				// The listener was closed (shutdown): stop accepting.
+				if (ec == io::error::operation_aborted)
 					return;
-				}
-
 				// strong (explicit-managed) pins the node; else re-lock esft.
+				// Before anything touches this Server: the node may be gone.
 				std::shared_ptr<INetwork> strong_node = strong ? strong : weak_node.lock();
 				if (was_managed && !strong_node) return;  // node destroyed mid-flight
+				if (ec)
+				{
+					if (!m_acceptor || !m_acceptor->is_open())
+						return;
+					// Any other failure (EMFILE: out of descriptors) is retried
+					// after a wait, not dropped: a listener that stopped here stayed
+					// deaf until a restart. The retry is armed before the report
+					// (a log sink that throws must not leave the listener deaf);
+					// reported at most once a minute.
+					const auto f = m_accept_backoff.on_failed(AcceptBackoff::clock::now());
+					if (m_accept_retry) {
+						m_accept_retry->expires_after(f.delay);
+						m_accept_retry->async_wait([this, strong, weak_node, was_managed](boost::system::error_code wait_ec)
+						{
+							if (wait_ec) return;   // cancelled: the Server is gone or closing
+							std::shared_ptr<INetwork> alive = strong ? strong : weak_node.lock();
+							if (was_managed && !alive) return;
+							if (m_acceptor && m_acceptor->is_open())
+								accept();
+						});
+					}
+					if (f.report) {
+						boost::system::error_code ep_ec;
+						const auto ep = m_acceptor->local_endpoint(ep_ec);
+						LOG_ERROR << "listen error on port " << (ep_ec ? 0 : ep.port()) << ": " << ec.message()
+						          << (f.unreported ? " (" + std::to_string(f.unreported) + " more since the last report)" : std::string())
+						          << "; next accept in " << f.delay.count() << " ms";
+					}
+					return;
+				}
+				if (const uint64_t n = m_accept_backoff.on_accepted()) {
+					boost::system::error_code ep_ec;
+					const auto ep = m_acceptor->local_endpoint(ep_ec);
+					LOG_INFO << "listen on port " << (ep_ec ? 0 : ep.port()) << ": accepting again after "
+					         << n << " failed accept(s)";
+				}
 				INetwork* node_ptr = strong_node ? strong_node.get() : m_node;
 
 				auto tcp_socket = std::make_unique<io::ip::tcp::socket>(std::move(io_socket));
 				auto socket = core::make_socket(std::move(tcp_socket), core::connection_type::incoming, node_ptr);
+				socket->set_max_message_length(m_max_message_length);
 				socket->init();
 				if (socket->status()) {
 					node_ptr->connected(socket);
@@ -293,6 +336,11 @@ public:
 	// See Client::lifetime_locked — same contract for the inbound (accept) path.
 	bool lifetime_locked() const { return m_has_lifetime && m_lifetime.lock() != nullptr; }
 
+	// The payload length cap of every socket accepted from here on (default
+	// Socket::DEFAULT_MAX_MESSAGE_LENGTH). Call before listen().
+	void set_max_message_length(uint32_t n) { m_max_message_length = n; }
+	uint32_t max_message_length() const { return m_max_message_length; }
+
 	Server(io::io_context* context, INetwork* node, const std::string& /*label*/ = "")
 		: m_node(node)
 	{
@@ -300,8 +348,10 @@ public:
 		// constructed BaseNode used for share-admit unit tests) leaves the
 		// acceptor unengaged so no null io_context is dereferenced. listen()
 		// is only valid once a real io_context has been wired in.
-		if (context)
+		if (context) {
 			m_acceptor.emplace(*context);
+			m_accept_retry.emplace(*context);
+		}
 	}
 
 	void listen(auto listen_port, ListenFamily family = ListenFamily::Auto)
@@ -357,6 +407,7 @@ public:
     }
 
 	uint16_t listen_port() const { return m_acceptor->local_endpoint().port(); }
+	const AcceptBackoff& accept_backoff() const { return m_accept_backoff; }
 
 	/// Canonical p2p.py:110 — `if self.node.serverfactory.listen_port is not None`.
 	///
@@ -399,6 +450,9 @@ private:
 	std::weak_ptr<INetwork> m_lifetime;
 	bool m_has_lifetime{false};
 
+	// Given to every dialled socket (Socket::set_max_message_length).
+	uint32_t m_max_message_length{Socket::DEFAULT_MAX_MESSAGE_LENGTH};
+
 	// strong / weak_node / was_managed are CAPTURED BY resolve() while the node
 	// was provably alive (before async_resolve) and threaded through here. Do NOT
 	// re-derive them by dereferencing m_node: on the dial-teardown race m_node may
@@ -428,13 +482,14 @@ private:
 
 		auto tcp_socket = std::make_unique<io::ip::tcp::socket>(*m_context);
 		auto socket = core::make_socket(std::move(tcp_socket), core::connection_type::outgoing, live_node);
+		socket->set_max_message_length(m_max_message_length);
 
-		// #965 Phase-3: a single-family list (every v4-only host) goes to the same
-		// range async_connect as before; a mixed A+AAAA list gets per-attempt
-		// deadlines so a hung family falls through to the other (core/dial.hpp).
+		// Every attempt has a connect deadline; in a mixed A+AAAA list every
+		// attempt but the last also has the shorter family-fallback deadline so a
+		// hung family falls through to the other (core/dial.hpp).
 		const bool mixed = core::is_mixed_family(endpoints);
 		core::dial_endpoints(*socket->raw(), std::move(endpoints),
-			core::FAMILY_FALLBACK_ATTEMPT_TIMEOUT, m_label,
+			core::DialTimeouts{}, m_label,
 			[this, strong, weak_node, was_managed, mixed, addr, socket = socket]
 			(const auto& ec, boost::asio::ip::tcp::endpoint ep)
 			{
@@ -478,6 +533,9 @@ private:
 					core::record_dial_family(addr.address(), core::dial_family_of(ep.address()));
 
 				LOG_TRACE << "[" << m_label << "] Handshake with " << ep.address() << ":" << ep.port();
+				// Tell the node which of its dials this is: for a HOST:PORT
+				// name the socket's own address is whichever endpoint won.
+				socket->set_dial_target(addr);
 				socket->init();
 
 				node_ptr->connected(socket);
@@ -590,6 +648,11 @@ public:
 	// fails LOUDLY in CI/soak instead of SEGV'ing in prod.
 	bool lifetime_locked() const { return m_has_lifetime && m_lifetime.lock() != nullptr; }
 
+	// The payload length cap of every socket dialled from here on (default
+	// Socket::DEFAULT_MAX_MESSAGE_LENGTH). Call before connect().
+	void set_max_message_length(uint32_t n) { m_max_message_length = n; }
+	uint32_t max_message_length() const { return m_max_message_length; }
+
 	Client(io::io_context* context, INetwork* node, const std::string& label = "Net")
 		: m_node(node), m_context(context), m_label(label)
 	{
@@ -638,6 +701,18 @@ public:
 	bool lifetime_armed() const
 	{
 		return (Components::lifetime_locked() && ...);
+	}
+
+	// The payload length cap of every socket this node dials or accepts from
+	// here on, applied to EVERY component (Client and/or Server). Default
+	// Socket::DEFAULT_MAX_MESSAGE_LENGTH; call before connect()/listen().
+	// There is no Factory-level getter: each component keeps its own value
+	// (equal after this call), so read it per component, e.g.
+	// Server::max_message_length() / Client::max_message_length(), or on the
+	// socket itself (Socket::max_message_length()).
+	void set_max_message_length(uint32_t n)
+	{
+		(Components::set_max_message_length(n), ...);
 	}
 };
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "address_validator.hpp"
 #include <core/log.hpp>
+#include <core/log_text.hpp>
 #include <btclibs/base58.h>
 #include <btclibs/hash.h>
 #include <algorithm>
@@ -223,7 +224,7 @@ AddressValidationResult BlockchainAddressValidator::validate_address_strict(cons
     result.blockchain = m_primary_blockchain;
     result.network = m_primary_network;
     
-    LOG_DEBUG_OTHER << "Validating address: " << address << " for " 
+    LOG_DEBUG_OTHER << "Validating address: " << core::log_text(address) << " for " 
                     << get_blockchain_name(m_primary_blockchain) << " " 
                     << get_network_name(m_primary_network);
     

@@ -34,6 +34,7 @@
 
 using c2pool::dgb::HeaderChain;
 using c2pool::dgb::HeaderSample;
+using c2pool::dgb::IngestResult;
 using dgb::coin::EmbeddedCoinNode;
 using dgb::coin::WorkTemplateInputs;
 using dgb::coin::build_work_template;
@@ -121,6 +122,23 @@ TEST(DgbEmbeddedCoinNode, PrevhashEmittedByteIdenticalToHashFormatSSOT)
     ASSERT_TRUE(t.contains("previousblockhash"));
     EXPECT_EQ(t["previousblockhash"].get<std::string>(),
               u256_be_display_hex(dgb::coin::u256(0xdeadbeefull)));
+}
+
+// 3c. A continuity header (its PoW unchecked) on the tip: no
+// previousblockhash, never that header's id.
+TEST(DgbEmbeddedCoinNode, AContinuityTipHoldsThePrevhash)
+{
+    HeaderChain hc;
+    hc.set_policy(c2pool::dgb::HeaderPolicy{false, false});   // the Scrypt-only chain
+    HeaderSample x{SCRYPT, 1000, 100};
+    x.block_hash = dgb::coin::u256(0xdeadbeefull);
+    hc.validate_and_append(x);
+    HeaderSample y{2 | dgb::coin::DGB_BLOCK_VERSION_SHA256D, 1075, 999999};   // no work behind it
+    y.block_hash = dgb::coin::u256(0xbadf00dull);
+    ASSERT_EQ(hc.validate_and_append(y), IngestResult::ACCEPTED_CONTINUITY);
+    EmbeddedCoinNode node(hc, make_subsidy());
+    const nlohmann::json t = build_work_template(node.make_inputs(0));
+    EXPECT_FALSE(t.contains("previousblockhash")) << "a template on an unproved parent";
 }
 
 // 4. getwork() returns a non-fabricated WorkData (template body only).

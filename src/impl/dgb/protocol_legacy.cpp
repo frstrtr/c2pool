@@ -3,6 +3,7 @@
 #include "share.hpp"
 
 #include <core/uint256.hpp>
+#include <core/log_text.hpp>
 #include <core/random.hpp>
 #include <core/common.hpp>
 
@@ -17,8 +18,8 @@ void Legacy::handle_message(std::unique_ptr<RawMessage> rmsg, peer_ptr peer)
         result = m_handler.parse(rmsg);
     } catch (const std::exception& ec)
     {
-        LOG_WARNING << "Failed to parse message '" << rmsg->m_command << "' from "
-                    << peer->addr().to_string() << ": " << ec.what();
+        LOG_WARNING << "Failed to parse message '" << core::log_text(rmsg->m_command) << "' from "
+                    << peer->addr().to_string() << ": " << core::log_text(ec.what(), 512);
         return;
     }
 
@@ -28,8 +29,8 @@ void Legacy::handle_message(std::unique_ptr<RawMessage> rmsg, peer_ptr peer)
     }
     catch (const std::exception& ec)
     {
-        LOG_WARNING << "Handler error for '" << rmsg->m_command << "' from "
-                    << peer->addr().to_string() << ": " << ec.what();
+        LOG_WARNING << "Handler error for '" << core::log_text(rmsg->m_command) << "' from "
+                    << peer->addr().to_string() << ": " << core::log_text(ec.what(), 512);
         return;
     }
 }
@@ -52,6 +53,10 @@ void Legacy::HANDLER(addrs)
 
 void Legacy::HANDLER(addrme)
 {
+    // One-link records: the link's first addrme is its node's listen address
+    // (a later one may be a relayed loopback peer's).
+    ::pool::link::on_addrme(m_link_records, peer, msg->m_port);
+
     // #1716 (sibling half of #882): the loopback HOST address, not the loopback
     // NETWORK address. The DGB canonical, p2pool-dgb-scrypt p2p.py:267, compares
     // `host == 127.0.0.1`, and so does the Actual generation
@@ -216,18 +221,22 @@ void Legacy::HANDLER(sharereq)
 
 void Legacy::HANDLER(sharereply)
 {
+    // The reply OWNS the shares it loads (dgb::OwnedShares): a reply whose
+    // request already timed out or was cancelled is dropped by
+    // got_share_reply, and frees them then.
     dgb::ShareReplyData result;
     if (msg->m_result == ShareReplyResult::good)
     {
-        result.m_items.reserve(msg->m_shares.size());
-        result.m_raw_items.reserve(msg->m_shares.size());
+        auto& owned = result.owned();
+        owned.m_items.reserve(msg->m_shares.size());
+        owned.m_raw_items.reserve(msg->m_shares.size());
         for (auto& rshare : msg->m_shares)
         {
             try
             {
                 auto share = dgb::load_share(rshare, peer->addr());
-                result.m_items.push_back(share);
-                result.m_raw_items.push_back(rshare);
+                owned.m_items.push_back(share);
+                owned.m_raw_items.push_back(rshare);
             }
             catch(const std::exception& e)
             {
@@ -294,7 +303,19 @@ void Legacy::HANDLER(remember_tx)
         auto it = m_known_txs.find(tx_hash);
         if (it != m_known_txs.end())
         {
-            peer->m_remembered_txs.insert_or_assign(tx_hash, it->second);
+            // p2pool handle_remember_tx: charge the packed size; over the cap, disconnect.
+            peer->remember_tx(tx_hash, it->second,
+                              static_cast<std::int64_t>(pack(coin::TX_WITH_WITNESS(it->second)).size()));
+            if (peer->remembered_txs_over_cap())
+            {
+                LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
+                            << " exceeded remembered_txs cap ("
+                            << peer->m_remembered_txs_size << " > "
+                            << dgb::Peer::MAX_REMEMBERED_TXS_SIZE
+                            << " bytes) — disconnecting";
+                close_connection(peer->addr());
+                return;
+            }
         }
         else
         {
@@ -315,7 +336,17 @@ void Legacy::HANDLER(remember_tx)
         }
 
         coin::Transaction full_tx(tx);
-        peer->m_remembered_txs.insert_or_assign(tx_hash, full_tx);
+        peer->remember_tx(tx_hash, full_tx, static_cast<std::int64_t>(packed.size()));
+        if (peer->remembered_txs_over_cap())
+        {
+            LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
+                        << " exceeded remembered_txs cap ("
+                        << peer->m_remembered_txs_size << " > "
+                        << dgb::Peer::MAX_REMEMBERED_TXS_SIZE
+                        << " bytes) — disconnecting";
+            close_connection(peer->addr());
+            return;
+        }
 
         if (!m_known_txs.contains(tx_hash))
         {
@@ -329,7 +360,7 @@ void Legacy::HANDLER(forget_tx)
 {
     for (auto tx_hash : msg->m_tx_hashes)
     {
-        peer->m_remembered_txs.erase(tx_hash);
+        peer->forget_tx(tx_hash);
     }
 }
 

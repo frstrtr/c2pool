@@ -315,6 +315,7 @@ struct RNode {
     std::atomic<bool> seed_off{false};  // the follower holds no seed (a seed DEFER) while set
     // The node's PathbNodeIo::fetch_context as the relay binds it (a Monero block from the own source or a peer).
     std::function<bool(const pb::Hash32& id, std::uint64_t timeout_s)> fetch_context;
+    pk::SeedOf seed_of;  // the node's seed_of: a job made by the rig (job()) carries its answer
     mutable std::mutex lmtx;
     std::vector<std::string> logs;
 
@@ -410,6 +411,7 @@ struct Rig {
             if (rn->seed_off) return std::nullopt;
             return s(p);
         };
+        n->seed_of = io.seed_of;
         pb::PathbNodeConfig c = h.config(pk::kat_table(net), launch);
         if (another_pool) c.identity.pool_id = other_pool;
         pb::PathbNodeIo bound = n->relay->bind_io(std::move(io));
@@ -424,9 +426,9 @@ struct Rig {
     // A job of node n for payee k on its best tip (none: no template).
     std::optional<pb::PathbJob> job(RNode& n, std::size_t payee, std::uint32_t extra_nonce = 0) {
         return n.r().with_node([&](pb::PathbNode& pn) -> std::optional<pb::PathbJob> {
-            const pb::PathbTemplate t = pn.make_template(h.now);
+            const pb::PathbTemplate t = pk::listed(pn, pn.make_template(h.now));
             if (t.status != pb::TemplateStatus::Ok) return std::nullopt;
-            return pn.make_job(t, h.session(payee, extra_nonce));
+            return pk::job_seeded(pn.make_job(t, h.session(payee, extra_nonce)), n.seed_of);
         });
     }
     // Node n's share of `job` with nonce `nonce` (its own hash: zero meets any d).

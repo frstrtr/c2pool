@@ -47,9 +47,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cctype>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -111,9 +113,16 @@ struct GovernanceTrigger {
     int32_t                        event_block_height{0};
     std::vector<SuperblockPayment> payments;
 
+    /// Sum of the scheduled amounts, bounded (every amount is > 0 and within
+    /// MoneyRange by parse). Display and logging only; the budget check is
+    /// resolve_superblock_payments().
     int64_t total_amount() const {
         int64_t t = 0;
-        for (const auto& p : payments) t += p.amount;
+        for (const auto& p : payments) {
+            if (p.amount > std::numeric_limits<int64_t>::max() - t)
+                return std::numeric_limits<int64_t>::max();
+            t += p.amount;
+        }
         return t;
     }
 };
@@ -475,7 +484,8 @@ inline uint256 govvote_identity_hash(const uint256& mn_outpoint_hash,
 ///   - a proposal hash that is not a well-formed uint256 hex string.
 ///
 /// The caller (GovernanceStore / superblock.hpp) is responsible for the
-/// event_block_height == candidate-height match and the budget/threshold gates.
+/// event_block_height == candidate-height match and the budget/threshold gates;
+/// the maintainer applies the height admission rules below before storing.
 inline std::optional<GovernanceTrigger> parse_superblock_trigger(
     const std::string& plain_json, const uint256& object_hash, bool testnet)
 {
@@ -542,6 +552,37 @@ inline std::optional<GovernanceTrigger> parse_superblock_trigger(
         trig.payments.push_back(std::move(p));
     }
     return trig;
+}
+
+/// dashcore CSuperblock::IsValidBlockHeight (Dash Core v24.0.6
+/// governance/superblock.cpp:122-127): a superblock can happen only at or
+/// after the network's nSuperblockStartBlock and once per nSuperblockCycle.
+/// The trigger constructor rejects any other event_block_height (:96-98).
+inline bool is_valid_superblock_height(int64_t height, int start_block, int cycle)
+{
+    return cycle > 0 && height >= start_block && height % cycle == 0;
+}
+
+/// dashcore CSuperblock::IsExpired, future arm (Dash Core v24.0.6
+/// governance/superblock.cpp:370-373, on every network since 24.0.6):
+/// a trigger whose event height lies MORE than two cycles ahead of
+/// `tip_height` is expired. SuperblockManager::AddTrigger applies it with
+/// nCachedBlockHeight, the height of the active chain tip (:479), so an event
+/// height of exactly tip + 2 * cycle is still admitted.
+inline bool superblock_trigger_too_far_ahead(int64_t event_height, int64_t tip_height, int cycle)
+{
+    return tip_height + int64_t{cycle} * 2 < event_height;
+}
+
+/// dashcore CSuperblock::IsExpired, past arm, for a trigger with status Valid
+/// (Dash Core v24.0.7 governance/superblock.cpp:342-366): a trigger whose
+/// event height is more than min(576, cycle) blocks below `tip_height` is
+/// expired. Dash Core v24.0.7 CheckTrigger (superblock.cpp:453-468) applies it
+/// with nCachedBlockHeight before the signature check, and AddTrigger keeps
+/// no such trigger.
+inline bool superblock_trigger_past_expiry(int64_t event_height, int64_t tip_height, int cycle)
+{
+    return tip_height > event_height + std::min<int64_t>(576, cycle);
 }
 
 } // namespace coin

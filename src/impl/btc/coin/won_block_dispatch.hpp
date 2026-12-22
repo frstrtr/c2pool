@@ -2,14 +2,13 @@
 #pragma once
 // ---------------------------------------------------------------------------
 // btc::coin::make_on_block_found -- the won-block DISPATCH handler the run-loop
-// installs as btc::ShareTracker::m_on_block_found (gate #744).
+// installs through btc::ShareTracker::set_on_block_found (gate #744).
 //
-// BTC exposes ShareTracker::m_on_block_found and fires it (share_tracker.hpp
-// L385 scan path, L540 live-verify path) the moment a verified sharechain share
-// crosses the BTC network target -- i.e. a block was WON by ANY peer's share,
-// not just a local stratum submit. But main_btc.cpp never ASSIGNED that member,
-// so a peer-relayed won share was detected and then SILENTLY DROPPED: the full
-// subsidy lost. (The stratum submit path already dual-broadcasts via
+// The tracker keeps its block-found hook private and fires it from one place,
+// fire_block_found_checked (both the scan and the live-verify path go through
+// it), once a verified sharechain share solves a block at the network's
+// expected difficulty -- a block WON by ANY peer's share, not just a local
+// stratum submit. (The stratum submit path already dual-broadcasts via
 // coin_node.submit_block_for_connect; this closes the OTHER seam -- the
 // sharechain-detected won block.)
 //
@@ -83,8 +82,8 @@ using FoundBlockReporter =
                        const std::vector<unsigned char>& block_bytes,
                        const std::string& block_hex)>;
 
-// Build the m_on_block_found handler. The run-loop assigns the returned closure
-// to tracker.m_on_block_found; `relay_p2p` may be empty (no embedded sink yet)
+// Build the found-block handler. main_btc passes the returned closure to
+// tracker.set_on_block_found; `relay_p2p` may be empty (no embedded sink yet)
 // and `submit_rpc` may be empty -- broadcast_block_for_connect guards each leg.
 inline std::function<void(const uint256&)>
 make_on_block_found(WonBlockReconstructor reconstruct,

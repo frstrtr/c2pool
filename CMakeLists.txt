@@ -75,6 +75,113 @@ else()
     message(STATUS "dashd ZMQ hashblock tip-notify: DISABLED (C2POOL_WITH_ZMQ=OFF)")
 endif()
 
+# Optional TLS stratum listener (--stratum-tls, stratum+ssl://;
+# src/core/stratum_tls.hpp), linked against OpenSSL >= 1.1.1 found with
+# find_package(OpenSSL) (system libssl-dev; OPENSSL_ROOT_DIR elsewhere).
+# C2POOL_STRATUM_TLS_STATIC_OPENSSL (default ON) links the static libssl.a /
+# libcrypto.a, so no binary gains a shared-library dependency (the Linux
+# packages and the static c2pool-v37-xmr daemon keep their library set).
+# AUTO-DETECT: a configure that does not set C2POOL_STRATUM_TLS turns it ON on
+# Linux when that OpenSSL is found, and leaves it OFF on macOS and Windows,
+# whose release packages provide no OpenSSL yet. ON with OpenSSL missing is a
+# configure error. OFF: no OpenSSL dependency; the binaries refuse the
+# --stratum-tls flags with a message saying this build has no TLS.
+option(C2POOL_STRATUM_TLS_STATIC_OPENSSL "Link OpenSSL statically for the TLS stratum listener" ON)
+macro(c2pool_find_stratum_openssl)
+    if(C2POOL_STRATUM_TLS_STATIC_OPENSSL)
+        set(OPENSSL_USE_STATIC_LIBS TRUE)
+    endif()
+    find_package(OpenSSL 1.1.1 QUIET)
+endmacro()
+# A static libcrypto names extra libraries in its pkg-config Libs.private
+# (Ubuntu 26.04, OpenSSL 3.5: -l:libjitterentropy.a -lz -lzstd -ldl, from
+# libjitterentropy3-dev, zlib1g-dev and libzstd-dev). A missing one only fails
+# at link time, so look for each here and list the missing ones in <out_var>
+# (empty: none missing). -l:<file> needs that exact file; -l<name> needs a
+# lib<name>.a or lib<name>.so the linker can find. libcrypto/libssl themselves
+# and the C runtime libraries are not probed.
+function(c2pool_stratum_openssl_missing_static_deps out_var)
+    set(_missing "")
+    find_package(PkgConfig QUIET)
+    if(PKG_CONFIG_FOUND)
+        execute_process(
+            COMMAND ${PKG_CONFIG_EXECUTABLE} --static --libs-only-l libcrypto
+            OUTPUT_VARIABLE _libs OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET RESULT_VARIABLE _rc)
+        if(_rc EQUAL 0)
+            separate_arguments(_flags UNIX_COMMAND "${_libs}")
+            foreach(_flag IN LISTS _flags)
+                if(_flag MATCHES "^-l:(.+)$")
+                    set(_name "${CMAKE_MATCH_1}")
+                elseif(_flag MATCHES "^-l(.+)$")
+                    set(_name "${CMAKE_MATCH_1}")
+                    if(_name MATCHES "^(crypto|ssl|dl|pthread|m|rt|c)$")
+                        continue()
+                    endif()
+                else()
+                    continue()
+                endif()
+                unset(_c2p_static_dep CACHE)
+                find_library(_c2p_static_dep NAMES "${_name}")
+                if(NOT _c2p_static_dep)
+                    list(APPEND _missing "${_name}")
+                endif()
+                unset(_c2p_static_dep CACHE)
+            endforeach()
+        endif()
+    endif()
+    set(${out_var} "${_missing}" PARENT_SCOPE)
+endfunction()
+if(NOT DEFINED CACHE{C2POOL_STRATUM_TLS})
+    set(_c2p_stratum_tls_default OFF)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        c2pool_find_stratum_openssl()
+        if(OPENSSL_FOUND)
+            set(_c2p_static_missing "")
+            if(C2POOL_STRATUM_TLS_STATIC_OPENSSL)
+                c2pool_stratum_openssl_missing_static_deps(_c2p_static_missing)
+            endif()
+            if(_c2p_static_missing)
+                message(STATUS "stratum TLS listener: auto-detect leaves it OFF: the static OpenSSL"
+                    " also needs ${_c2p_static_missing}, which was not found"
+                    " (Ubuntu: libjitterentropy3-dev for libjitterentropy.a, libzstd-dev for zstd, zlib1g-dev for z)")
+            else()
+                set(_c2p_stratum_tls_default ON)
+            endif()
+        endif()
+    endif()
+    set(C2POOL_STRATUM_TLS ${_c2p_stratum_tls_default} CACHE BOOL
+        "Build the TLS stratum listener (--stratum-tls); needs OpenSSL >= 1.1.1")
+endif()
+option(C2POOL_STRATUM_TLS "Build the TLS stratum listener (--stratum-tls); needs OpenSSL >= 1.1.1" OFF)
+set(C2POOL_STRATUM_TLS_AVAILABLE OFF)
+if(C2POOL_STRATUM_TLS)
+    c2pool_find_stratum_openssl()
+    if(NOT OPENSSL_FOUND OR NOT TARGET OpenSSL::SSL OR NOT TARGET OpenSSL::Crypto)
+        message(FATAL_ERROR
+            "C2POOL_STRATUM_TLS=ON but OpenSSL >= 1.1.1 was not found"
+            " (static libraries: C2POOL_STRATUM_TLS_STATIC_OPENSSL=${C2POOL_STRATUM_TLS_STATIC_OPENSSL})."
+            " Install it (libssl-dev on Debian/Ubuntu) or point OPENSSL_ROOT_DIR at it,"
+            " set -DC2POOL_STRATUM_TLS_STATIC_OPENSSL=OFF to link the shared libraries,"
+            " or configure with -DC2POOL_STRATUM_TLS=OFF (the binaries then refuse --stratum-tls).")
+    endif()
+    if(C2POOL_STRATUM_TLS_STATIC_OPENSSL)
+        c2pool_stratum_openssl_missing_static_deps(_c2p_static_missing)
+        if(_c2p_static_missing)
+            message(FATAL_ERROR
+                "C2POOL_STRATUM_TLS=ON with a static OpenSSL, but its libcrypto also needs"
+                " ${_c2p_static_missing}, which was not found (Ubuntu: libjitterentropy3-dev,"
+                " libzstd-dev or zlib1g-dev provide them). Install them,"
+                " set -DC2POOL_STRATUM_TLS_STATIC_OPENSSL=OFF to link the shared libraries,"
+                " or configure with -DC2POOL_STRATUM_TLS=OFF.")
+        endif()
+    endif()
+    set(C2POOL_STRATUM_TLS_AVAILABLE ON)
+    message(STATUS "stratum TLS listener: ENABLED (OpenSSL ${OPENSSL_VERSION}: ${OPENSSL_SSL_LIBRARY} ${OPENSSL_CRYPTO_LIBRARY})")
+else()
+    message(STATUS "stratum TLS listener: DISABLED (C2POOL_STRATUM_TLS=OFF; --stratum-tls is refused)")
+endif()
+
 # Threading (needed by LevelDB on some platforms)
 find_package(Threads REQUIRED)
 
@@ -115,6 +222,49 @@ else()
     message(STATUS "secp256k1 found via find_package (Conan/vcpkg)")
     set(SECP256K1_LIBRARIES secp256k1::secp256k1)
     set(SECP256K1_INCLUDE_DIRS "")
+endif()
+
+# Script verification (btclibs_script: Bitcoin Core v27.2 pubkey.cpp, see
+# src/btclibs/VENDOR.md) needs libsecp256k1 >= 0.2.0 -- secp256k1_selftest and
+# secp256k1_context_static first shipped there -- built with the schnorrsig and
+# extrakeys modules (BIP340 signatures, BIP341 output-key tweaks). Ubuntu 24.04's
+# libsecp256k1-dev (0.2.0) and 26.04's (0.7.0) have both modules; the macOS and
+# Windows builds compile bitcoin-core/secp256k1 from source
+# (scripts/ci/build_macos_deps.sh, the Windows CI and release jobs), whose build
+# enables both by default. A library without them is a configure error, never a
+# build that silently cannot check Taproot spends.
+#
+# The DASH node (c2pool-dash and the test_dash_* executables, part of every
+# configuration) also needs the recovery module: it recovers the public key of a
+# spork signature (secp256k1_ecdsa_recoverable_signature_parse_compact,
+# secp256k1_ecdsa_recover). Upstream secp256k1 leaves that module OFF, so a
+# library built with its default flags lacks both the header and the symbols.
+# Ubuntu 24.04's libsecp256k1-dev and every CI and release build
+# (scripts/ci/build_linux_secp256k1.sh, scripts/ci/build_macos_deps.sh, the
+# Windows jobs) have it. Without it the build would stop at link time; the check
+# below stops it at configure instead.
+include(CheckSymbolExists)
+set(CMAKE_REQUIRED_LIBRARIES ${SECP256K1_LIBRARIES})
+set(CMAKE_REQUIRED_INCLUDES ${SECP256K1_INCLUDE_DIRS})
+check_symbol_exists(secp256k1_selftest "secp256k1.h" C2POOL_SECP256K1_HAS_SELFTEST)
+check_symbol_exists(secp256k1_schnorrsig_verify "secp256k1.h;secp256k1_schnorrsig.h" C2POOL_SECP256K1_HAS_SCHNORRSIG)
+check_symbol_exists(secp256k1_xonly_pubkey_tweak_add_check "secp256k1.h;secp256k1_extrakeys.h" C2POOL_SECP256K1_HAS_EXTRAKEYS)
+check_symbol_exists(secp256k1_ecdsa_recover "secp256k1.h;secp256k1_recovery.h" C2POOL_SECP256K1_HAS_RECOVERY)
+unset(CMAKE_REQUIRED_LIBRARIES)
+unset(CMAKE_REQUIRED_INCLUDES)
+if(NOT C2POOL_SECP256K1_HAS_SELFTEST)
+    message(FATAL_ERROR "libsecp256k1 >= 0.2.0 is required (secp256k1_selftest not found in ${SECP256K1_LIBRARIES})")
+endif()
+if(NOT C2POOL_SECP256K1_HAS_SCHNORRSIG OR NOT C2POOL_SECP256K1_HAS_EXTRAKEYS)
+    message(FATAL_ERROR "libsecp256k1 must be built with the schnorrsig and extrakeys modules "
+                        "(-DSECP256K1_ENABLE_MODULE_SCHNORRSIG=ON -DSECP256K1_ENABLE_MODULE_EXTRAKEYS=ON, "
+                        "or --enable-module-schnorrsig --enable-module-extrakeys)")
+endif()
+if(NOT C2POOL_SECP256K1_HAS_RECOVERY)
+    message(FATAL_ERROR "libsecp256k1 must be built with the recovery module, which upstream leaves off "
+                        "(-DSECP256K1_ENABLE_MODULE_RECOVERY=ON, or --enable-module-recovery): "
+                        "secp256k1_ecdsa_recover or secp256k1_recovery.h not found for ${SECP256K1_LIBRARIES}. "
+                        "See doc/build-unix.md, \"build libsecp256k1 from source\".")
 endif()
 
 # ── E1 Phase-L: optional dashbls (BLS12-381) backend for type-6 quorum-

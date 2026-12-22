@@ -19,6 +19,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # line and actually activates. Same folding rule: into the existing
     # allowlisted target.
     #
+    # head_gc_test.cpp: head GC rule v3 (DESIGN-LTC-HEAD-GC.md), a dead head
+    # loses only the top-5 protection; think() marks, clean_tracker() removes,
+    # drop-tails resumes; the GC/control consensus pin. Same folding rule.
+    #
     # head_retention_test.cpp + share_fetch_failover_test.cpp: the two
     # p2pool-merged-v36 kr1z1s convergence hotfixes ported into c2pool LTC — the
     # clean_tracker head-retention predicate (F2 (#23) + #25(B)) and the
@@ -28,6 +32,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # existing allowlisted target (a standalone add_executable would be absent
     # from build.yml's --target list and silently Not-Run — the #769 trap).
     #
+    # ltc_explorer_setting_test.cpp: c2pool-ltc's explorer setting (default
+    # on; off by config or --no-explorer; the command line wins), the served
+    # window, explorer_host on this host, and main_ltc.cpp's wiring of each.
+    # Same folding rule: into the existing allowlisted target.
+    #
     # serve_marked_shares_test.cpp + own_share_reject_marks_test.cpp: getshares
     # replies are complete and contiguous even for shares pushed to a peer that
     # dropped right after (dba0be63d skipped them forever); the narrowed
@@ -35,10 +44,17 @@ if (BUILD_TESTING AND GTest_FOUND)
     # NodeImpl + real loopback peer. Same folding rule: into the existing
     # allowlisted target.
     #
+    # send_shares_lock_test.cpp: send_shares runs under its caller's shared
+    # tracker lock and takes none of its own (a std::shared_mutex must not be
+    # locked twice by one thread). REAL NodeImpl + real loopback peer. Same
+    # folding rule: into the existing allowlisted target.
+    #
     # restart_reload_window_test.cpp: the 2026-11-13 restart stall — a restart
     # reloads the whole persisted window (the store's height index keeps every
     # share of a height; the loader reads the share records). REAL store and
-    # NodeImpl. Same folding rule: into the existing allowlisted target.
+    # NodeImpl. Also the startup seed: the REAL ltc::Node constructor publishes
+    # the reloaded verified best for a job built during the first think. Same
+    # folding rule: into the existing allowlisted target.
     #
     # parent_fetch_rotation_test.cpp: same incident — a parent is asked of every
     # connected peer, at once, before the pacer backs it off. REAL NodeImpl +
@@ -64,14 +80,19 @@ if (BUILD_TESTING AND GTest_FOUND)
     # allowlisted target.
     #
     # ingest_bounds_test.cpp + ingest_ownership_test.cpp: the LTC inbound-share
-    # memory bounds that replace the rss_limit_mb self-abort (contabo
-    # 2026-09-09..11). The first is KAT + source-structural (IngestBudget,
+    # memory bounds that replace the rss_limit_mb self-abort. The first is KAT + source-structural (IngestBudget,
     # ancestor-walk depth bound, per-peer remembered-tx cap, and the guards that
     # keep the cache eviction WIRED — its predecessor prune_shares had no call
     # site at all). The second drives a REAL ltc::NodeImpl through
     # processing_shares_phase2 to pin share OWNERSHIP: a dropped/duplicate/
     # verify-failed/late-reply share is freed, an adopted one is not. Same
     # folding rule: into the existing allowlisted target.
+    #
+    # remembered_txs_cap_test.cpp: the per-peer remembered-tx cap
+    # (25,000,000 bytes, p2pool-merged-v36 p2p.py:40) through the real
+    # ltc::Legacy and ltc::Actual remember_tx handlers, at its boundary; and
+    # the send side: remember_cap_prefix under 2,500,000 bytes, the sender's
+    # charge against the receiver's, and send_shares sending only that prefix.
     #
     # per_peer_ingest_test.cpp: #1600 per-peer ingest-budget fairness — one peer
     # cannot exceed its per-peer slice while others still admit, releases
@@ -144,6 +165,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # REAL mainnet blocks 3200604 and litecoind's 3200605 template
     # (ltc_mweb_tx_fixtures.hpp). Same folding rule.
     #
+    # mweb_p2_node_test.cpp: MWEB P2's node rules, walk, parent rules and
+    # trailer (no libmw), on REAL mainnet block 3200572 changed one field at a
+    # time; every V1 refusal is named by a P2 failure. Same folding rule.
+    #
     # mweb_tx_wire_test.cpp: txs carrying an mw::Transaction (REAL mainnet
     # peg-in and peg-out) parse to the end of the message with litecoind's
     # txid / wtxid / locktime / re-encoding; truncation, trailing bytes and
@@ -178,6 +203,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # mining gate closed until the set is built from genesis, a body spending
     # a coin the set does not hold refused. Same folding rule.
     #
+    # tip_age_synced_test.cpp: the LTC and DOGE header chains' tip-age rule
+    # (is_synced), the tip-age part of Core's IsInitialBlockDownload: synced
+    # unless the tip is more than 86400 s behind the clock or more than
+    # 7200 s ahead of it; the DOGE merged-mining backend serves work on a tip
+    # up to 7200 s ahead. Same folding rule.
+    #
     # doge_utxo_full_wiring_test.cpp: the rules main_ltc's DOGE handlers apply
     # through doge::coin::UtxoFullState (every copy of a deep body placed, the
     # pool's tip never 0, start live only near the tip, the swap on every
@@ -211,11 +242,24 @@ if (BUILD_TESTING AND GTest_FOUND)
     # mintime are above the parent's median time past (time-too-old). Same
     # folding rule.
     #
+    # ltc_template_underfill_test.cpp: the [EMB-LTC] UNDERFILL guard counts
+    # the priced backlog only (an unpriced tx enters no template) and the
+    # selection counts the priced txs no block on this view can carry yet
+    # (template_left_out). Same folding rule: into the existing allowlisted
+    # target.
+    #
     # found_block_verify_test.cpp: the dashboard verdict on a found LTC block
     # and a found DOGE block (ltc::coin::found_block, the verifiers main_ltc
     # wires): a side-branch block is never confirmed, a block the chain never
     # saw is orphaned once the chain is 6 deep from its height, a live DOGE
     # tip is not a confirmation, a best-chain block confirms once 6 deep.
+    # Same folding rule.
+    #
+    # found_block_rpc_view_test.cpp: the same verdict on an LTC parent block
+    # in RPC mode (--no-embedded-ltc), over litecoind's best chain
+    # (rpc_parent_verdict: getblockcount/getblockhash/getblockheader): a
+    # side-branch or unseen block is orphaned 6 deep, a best-chain block
+    # confirms 6 deep, RPC errors and a daemon that is down leave it pending.
     # Same folding rule.
     #
     # dashboard_found_block_test.cpp: one LTC find -> the same /recent_blocks
@@ -224,6 +268,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # gossiped share): BIP34 block height (never the share absheight), the
     # payout address (never raw pubkey-hash hex), the share's own hash (never
     # the winner's parent). Field share of LTC 3211872. Same folding rule.
+    #
+    # supersede_hint_equivalence_test.cpp (X1 A2): compute_supersede_hint with
+    # its cheap filters first returns the identical hint as the previous order,
+    # on random forests and full-length chains; descends_from equals
+    # is_child_of. Same folding rule: into the existing allowlisted target.
     #
     # found_block_wiring_test.cpp: source-structural guard that main_ltc.cpp's
     # two LTC record sites use those builders and label the finder this_node.
@@ -244,6 +293,16 @@ if (BUILD_TESTING AND GTest_FOUND)
     # CAuxPow::check, a root or chain that is not known fails closed, and the
     # one-chain (DOGE) bytes are pinned to the pre-fix path. Same folding rule.
     #
+    # node_share_stats_test.cpp: the /local_stats node_shares counts (p2pool
+    # get_stale_counts) and the V36 pplns_window, its half-life checked
+    # against the payout decay table. Same folding rule.
+    #
+    # stale_report_test.cpp (#2250): the node's own orphan/DOA report in the
+    # stale_info byte of its minted shares (p2pool work.py get_stale_counts /
+    # get_work), the ledger over a real LTC chain, the job's ref_hash
+    # committing to the byte, and the main_ltc wiring. Same folding rule: into
+    # the existing allowlisted target.
+    #
     # merged_aux_hardening_test.cpp: several aux chains under one parent: each
     # chain's createauxblock address is of its own chain and network; a hung,
     # failing or slow aux daemon drops out of that round's commitment (the
@@ -254,6 +313,22 @@ if (BUILD_TESTING AND GTest_FOUND)
     # chain's own block size limit; one slow or throwing submit neither delays
     # nor aborts the others; the chain merkle tree height is capped. Same
     # folding rule.
+    #
+    # merged_coinbase_verification_test.cpp: a share's merged coinbase is
+    # rebuilt from the merged PPLNS weights at its previous share: the split
+    # equals the p2pool oracle's on ported vectors, on-chain COMBINED-donation
+    # coinbases re-serialize to their txids, the minted coinbase is the SINGLE
+    # form the check rebuilds, other coinbases do not pass, the unmarked
+    # commitment shape, the header chain id, the merged_payout_hash claim and
+    # the log-only mode. Reads share_check.hpp and main_ltc.cpp through
+    # C2POOL_IMPL_DIR. Same folding rule.
+    #
+    # merged_donation_kat_test.cpp: the aux coinbase's donation output pays the
+    # single P2PKH key (c2pool/merged/merged_donation.hpp), the LTC providers
+    # give the split that script, an old combined P2SH entry is folded into the
+    # donation, the addresses follow from the bytes, and the LTC share donation
+    # is unchanged. Reads main_ltc.cpp through C2POOL_IMPL_DIR. Same folding
+    # rule.
     #
     # merged_rebuild_payouts_test.cpp: the merged work is always buildable: a
     # rebuild without payouts never commits to the parent's hash (keeps the
@@ -268,6 +343,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # count and link, re-emit byte-identical, the stripped form still parses,
     # the txid stays witness-stripped, flag 8 and empty witnesses are refused.
     # Same folding rule.
+    #
+    # coin_dial_in_flight_test.cpp: the coin-daemon P2P driver (NodeP2P, the
+    # merged CoinBroadcaster's slots too) has one dial in flight, a stopped
+    # driver closes a late connection, a dropped slot is stopped, and a dial
+    # that ends lets the next tick dial (real sockets on 127.0.0.1). Same
+    # folding rule.
     #
     # doge_p2p_raw_parser_test.cpp: NodeP2P with a raw (AuxPoW) parser: what
     # it cannot read is delivered by no standard-parse fallback. Same
@@ -305,6 +386,39 @@ if (BUILD_TESTING AND GTest_FOUND)
     # (core::coin::PeerHeightGate), headers a store holds unverified are
     # verified at load (LTC), and the check's cost per header. Mined test
     # headers: ltc_mined_headers.hpp. Same folding rule.
+    #
+    # mempool_relay_quorum_test.cpp: relay eligibility at template selection
+    # (Mempool::enable_relay_quorum over core::coin::TxAnnounceQuorum): a tx
+    # one peer relayed never reaches the LTC selection or the DOGE template;
+    # the protected peer alone, or 2 network groups, qualify it; a child waits
+    # with its parent; the quorum's records follow every removal path; the
+    # stored copy (by wtxid) is what must qualify. Same folding rule.
+    #
+    # relay_peer_wiring_test.cpp: the peer side of relay eligibility: the tx
+    # handler takes only what it asked for (the local daemon's slot takes
+    # unrequested txs); over loopback sockets, a broadcaster's daemon counts
+    # as protected only once handshaked (version, then verack). Same folding
+    # rule.
+    #
+    # mempool_check_transaction_test.cpp: Core CheckTransaction at LTC and
+    # DOGE admission (core::coin::check_transaction): a tx spending one
+    # outpoint twice is refused and, placed in the pool anyway, never
+    # selected; each chain's MAX_MONEY at its boundary. Same folding rule.
+    #
+    # mempool_memory_bounds_test.cpp: the pool's memory bounds: the entry
+    # cap, the size cap in base + witness bytes, the unanchored class (100
+    # entries, random eviction, 20-minute expiry, descendants with it), a
+    # block's conflict with its descendants, the extra-txn ring, and the
+    # gauges against a recount. Same folding rule.
+    #
+    # mempool_feerate_index_test.cpp: one feerate-index node per priced
+    # entry through a block's conflict, the unpricing it causes and the
+    # reprice. Same folding rule.
+    #
+    # mempool_unlocked_lookups_test.cpp: the pool's block-path passes look
+    # their coins up with no pool lock held (copy, look up, decide), equal
+    # the locked rule with nothing moving, act only on the entry they
+    # copied, and re-run or skip when the view moved. Same folding rule.
     #
     # mempool_final_tx_test.cpp: the embedded LTC mempool and template take
     # only txs final in the next block (litecoind IsFinalTx, #2137 S1):
@@ -387,6 +501,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # to the pre-fix bytes; every tracker copy takes the cache lock. Same
     # folding rule.
     #
+    # gentx_mismatch_dump_test.cpp: a share whose coinbase does not match
+    # the PPLNS payouts is refused with a few log lines; the window-sized
+    # dump runs only with C2POOL_LTC_GENTX_DUMP=1, at most 5 times a
+    # process. Same folding rule.
+    #
     # share_v3601_flag_day_test.cpp: share version 3601, the flag day: the
     # version follows from the share's timestamp (not the ratchet), the
     # boundary skips the 60% switch gate (V35 -> V36 keeps it), straddling
@@ -406,6 +525,13 @@ if (BUILD_TESTING AND GTest_FOUND)
     # caller's guard when it holds one), driven on a REAL ltc::NodeImpl against
     # a compute thread moving the best share. Same folding rule.
     #
+    # redistribute_split_test.cpp: --redistribute split (the default): a share
+    # of work the node cannot attribute pays the node owner with donation
+    # 32768/65535, and PPLNS gives the owner and the donation half of its
+    # weight each, on the parent (V36 decayed weights) and on DOGE (flat
+    # merged weights, the share's merged address), for V36 and 3601 shares.
+    # REAL ShareTracker. Same folding rule.
+    #
     # redistribute_script_type_test.cpp: a redistribution recipient taken from
     # an address share keeps the (hash, type) the share carries; a P2WSH / P2TR
     # / bare script is not a recipient (never its first bytes as P2PKH). Same
@@ -414,6 +540,14 @@ if (BUILD_TESTING AND GTest_FOUND)
     # solo_payouts_test.cpp: --solo pays each miner to its login's own script
     # (P2SH, P2WPKH, P2WSH, P2TR; never P2PKH of a script hash, never the zero
     # key) and the outputs add up to the subsidy. Same folding rule.
+    #
+    # fill_budget_kat_test.cpp: G2 fill-budget token bucket (underfill ramp, port
+    # of p2pool-merged-v36 fillbudget.py) -- grant() is a pure read, settle() the
+    # one debit, floor = legacy 50 kB in every state. Same folding rule.
+    #
+    # fill_budget_runtime_kat_test.cpp: G2 runtime owner (EmbeddedCoinNode) --
+    # grant per work event, settle on share FOUND, reset on parent change, ramp
+    # back above the floor; settle key == core ShareCreationParams branch.
     #
     # head_score_block_solution_test.cpp: think() head selection as in
     # p2pool-merged-v36 (data.py:1690-1696, 2933-2967): a head whose share
@@ -431,6 +565,13 @@ if (BUILD_TESTING AND GTest_FOUND)
     # drew (was ~0.64 of them; field 0.08% of the block for --fee 1). Same
     # folding rule.
     #
+    # best_share_refresh_test.cpp: c2pool-ltc's best-share fan-out
+    # (impl/ltc/best_share_refresh.hpp) runs the miners' work in the call and
+    # the tip-driven dashboard feeds, then a window drop, as their own handler
+    # on the main loop: one pass for the latest change, none on a busy
+    # sharechain (it runs again). REAL io_context + core::LatestEventPass,
+    # recording web server. Same folding rule.
+    #
     # local_share_block_hook_test.cpp: a locally minted share that solves a
     # block reaches the found-block and merged-block hooks with the share
     # readable. notify_local_share verifies under its own EXCLUSIVE lock and
@@ -446,20 +587,107 @@ if (BUILD_TESTING AND GTest_FOUND)
     # to the peers as after a think — and a
     # run_think() skipped while a cycle holds the slot is served by one think
     # from the cycle's epilogue (the #854 pending re-think, ported from DASH).
+    # The think watchdog is log-only (a wedged cycle keeps its slot), and a
+    # clean that loses the slot to a think runs once from that think's epilogue.
+    # A dispatch that throws gives the slot back.
     # REAL NodeImpl with its compute thread and a test io_context, plus the
     # slot protocol under thread contention. Same folding rule.
+    #
+    # ltc_stratum_merkle_fold_test.cpp: core compute_merkle_branches over the
+    # embedded template's m_hashes folds back to the txid merkle root
+    # [coinbase, tx1..txN], N = 0..9 and 33. Same folding rule.
+    #
+    # ltc_stratum_job_header_test.cpp: an LTC stratum job is one template
+    # unit: MiningInterface sets WorkSnapshot::has_header with the header of
+    # the template its coinbase was built from (none from a template without
+    # a non-zero parent, non-zero bits and a height), and under the LTC
+    # default config (require_job_snapshot) a job without one is not served
+    # and a served job carries the snapshot's header, through a real
+    # core::StratumServer on 127.0.0.1. Same folding rule.
+    #
+    # clean_drop_tails_test.cpp: clean_tracker's drop-tails step with a
+    # per-pass head-height cache (clean_drop_tails.hpp, X1 A3): master's loop
+    # verbatim against it over random forests, the safety net, the REAL
+    # NodeImpl::clean_tracker pass, and (C2POOL_REPLAY_STORE_LTC set) a
+    # recorded store. Same folding rule.
+    #
+    # drop_tails_hint_test.cpp (#2263): the supersede hint Step 3 hands to
+    # drop_tails keeps the challenger's bottom only for a non-null key that
+    # is not the incumbent's own segment (the incumbent taken after Step 1's
+    # think), with real compute_supersede_hint hints at CHAIN_LENGTH 400; and
+    # source pins on the Step 3 call and the hint's key. Same folding rule.
+    #
+    # script_flags_test.cpp: the LTC/DOGE consensus script-flag tables
+    # (impl/{ltc,doge}/coin/script_flags.hpp) pinned on both sides of every
+    # activation height against litecoind's GetBlockScriptFlags and dogecoind's
+    # ConnectBlock. Same folding rule.
+    #
+    # script_vectors_test.cpp: Litecoin Core's and Dogecoin Core v1.14.9's own
+    # script_tests / tx_valid / tx_invalid / sighash vectors (vectors/, see
+    # vectors/README.md) plus BIP341's wallet vectors, run through the Bitcoin
+    # Core v27.2 interpreter vendored in btclibs_script, directly and through
+    # core::coin::verify_tx_scripts. Same folding rule.
+    #
+    # mempool_script_verify_test.cpp (+ script_spend_fixtures.cpp, spends
+    # signed by libsecp256k1 in a btclibs-only TU): the LTC/DOGE pool's
+    # script checks on its own worker (prevouts from the view or an in-pool
+    # parent, the next block's flags, a template takes a tx only once its
+    # scripts passed), the punish split (P2SH-only re-check), refusals kept
+    # by wtxid until the tip changes, Core's weight and sigop bounds per
+    # chain, results for entries no longer there, a pool destroyed with
+    # checks pending, the bounded queue, the required-and-unset pool, and
+    # main_ltc's wiring of both pools. Same folding rule.
+    #
+    # script_verify_api_test.cpp: core::coin::verify_tx_scripts and
+    # verify_input_script driven with spends signed here by libsecp256k1
+    # (P2PKH, P2WPKH, P2TR key path, P2SH multisig, malformed requests).
+    # Same folding rule.
+    # utxo_write_watch_test.cpp: the c2pool-ltc watchdog rule for a silent io
+    # thread (abort past 30 s outside marked UTXO writes or past 300 s in all;
+    # a stall line per check while it waits), writes held open by a test
+    # thread, and main_ltc.cpp's wiring of the mark at each write to the LTC
+    # UTXO store, in the io pulse and in the external watchdog. Reads
+    # main_ltc.cpp through C2POOL_IMPL_DIR. Same folding rule.
+    #
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
+    # round_segment_wiring_test.cpp: the round segment of each LTC found block
+    # (#1830, impl/ltc/round_segment_wiring.hpp) through the ordered
+    # round-record queue. A record site only queues a report; the queue's drain
+    # walks under the tracker's read guard, oldest start share first, and
+    # writes after releasing it; a busy tracker and a minted share not held
+    # yet are tried again by a timer; a block without a share has no finder;
+    # every reported block gets a segment; drain_now() records what is
+    # pending. REAL NodeImpl, share chain and LevelDB; the record sites, the
+    # queue and the shutdown drain of main_ltc.cpp through C2POOL_IMPL_DIR.
+    # Same folding rule.
+    #
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
+        # auto_ratchet_shared_lock_test.cpp: get_share_version from several
+        # threads under a shared tracker lock, as the IO and PPLNS pre-compute
+        # threads call it: one transition and one state-file write, a new
+        # height counted once by several readers, 0 reports under
+        # ThreadSanitizer.
+        auto_ratchet_shared_lock_test.cpp
         auto_ratchet_sim_test.cpp
+        # auto_ratchet_state_file_test.cpp (#920): every save writes
+        # "min_distinct_origins": 2; a file without it loads its ACTIVATED as
+        # VOTING (count cleared) and keeps its CONFIRMED; a file is read whole
+        # or not at all.
+        auto_ratchet_state_file_test.cpp
         auto_ratchet_tail_guard_test.cpp
         auxpow_tree_slot_test.cpp
         best_share_hash_lock_test.cpp
         broadcast_lock_discipline_test.cpp
         broadcast_tx_completeness_test.cpp
         build_stops_test.cpp
+        # chain_generation_paths_test.cpp: the LTC paths that change the share
+        # chains (add, verified add, drop tails, head GC, bad-share removal,
+        # clear_unowned) change their generation(), on that chain only.
+        chain_generation_paths_test.cpp
         chain_topology_endpoints_kat_test.cpp
         chain_walk_window_test.cpp
+        clean_drop_tails_test.cpp
         cmpct_litecoind_vector_test.cpp
         cmpct_v3_mweb_state_test.cpp
         compact_block_merkle_test.cpp
@@ -474,6 +702,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         doge_headers_parse_test.cpp
         doge_mempool_validity_test.cpp
         doge_p2p_raw_parser_test.cpp
+        coin_dial_in_flight_test.cpp
         doge_range_sync_test.cpp
         doge_schedule_witness_test.cpp
         doge_template_budget_test.cpp
@@ -482,34 +711,69 @@ if (BUILD_TESTING AND GTest_FOUND)
         doge_utxo_full_test.cpp
         doge_utxo_full_wiring_test.cpp
         doge_utxo_lane_test.cpp
+        drop_tails_hint_test.cpp
         emergency_decay_overflow_test.cpp
+        explorer_self_addresses_test.cpp
         f11_donation_invariance_test.cpp
+        fill_budget_kat_test.cpp
+        fill_budget_runtime_kat_test.cpp
         found_block_peer_txid_test.cpp
+        found_block_rpc_view_test.cpp
         found_block_verify_test.cpp
         found_block_wiring_test.cpp
+        gentx_mismatch_dump_test.cpp
         head_retention_test.cpp
+        head_gc_test.cpp
         head_score_block_solution_test.cpp
         header_pow_always_test.cpp
+        # header_low_work_test.cpp: which headers the LTC and DOGE chains store (work, time)
+        header_low_work_test.cpp
         hogaddr_spend_guard_test.cpp
+        host_port_args_test.cpp
         ingest_bounds_test.cpp
         ingest_convergence_test.cpp
         ingest_ownership_test.cpp
         invalid_pow_score_test.cpp
+        # io_chain_reads_lock_test.cpp: the version handler's best share and a
+        # share reply's oldest parent read the chain under the tracker lock taken
+        # with try_to_lock (busy: download runs, no parent this cycle); a churn
+        # case for ThreadSanitizer. Reads node.cpp through C2POOL_IMPL_DIR.
+        io_chain_reads_lock_test.cpp
+        # io_phase_verified_counts_test.cpp: run_think()'s IO phase reads the
+        # verified chain only through counts taken under the tracker lock; a
+        # mint while the epilogue runs (a case for ThreadSanitizer). Reads
+        # node.cpp through C2POOL_IMPL_DIR.
+        io_phase_verified_counts_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp
+        best_share_refresh_test.cpp
         local_share_block_hook_test.cpp
+        ltc_explorer_setting_test.cpp
         ltc_fd_plan_test.cpp
         ltc_full_view_prices_old_inputs_test.cpp
         ltc_gentx_golden_kat_test.cpp
+        ltc_stratum_job_header_test.cpp
+        ltc_stratum_merkle_fold_test.cpp
         ltc_template_time_test.cpp
+        ltc_template_underfill_test.cpp
         ltc_utxo_full_rerun_test.cpp
         ltc_utxo_lane_rerun_test.cpp
         mempool_bip68_test.cpp
+        mempool_check_transaction_test.cpp
+        mempool_feerate_index_test.cpp
+        mempool_unlocked_lookups_test.cpp
+        mempool_memory_bounds_test.cpp
         mempool_final_tx_test.cpp
         mempool_mweb_admission_test.cpp
+        mempool_relay_quorum_test.cpp
+        mempool_script_verify_test.cpp
+        relay_peer_wiring_test.cpp
         merged_aux_hardening_test.cpp
+        merged_coinbase_verification_test.cpp
+        merged_donation_kat_test.cpp
         merged_found_record_test.cpp
         merged_multi_aux_test.cpp
+        merged_payout_hash_memo_test.cpp
         merged_rebuild_payouts_test.cpp
         merged_refresh_request_test.cpp
         merged_weights_threads_test.cpp
@@ -517,20 +781,48 @@ if (BUILD_TESTING AND GTest_FOUND)
         mweb_ext_poller_test.cpp
         mweb_fetch_retry_test.cpp
         mweb_next_header_test.cpp
+        mweb_p2_node_test.cpp
         mweb_state_hash_binding_test.cpp
         mweb_tx_wire_test.cpp
         node_fee_job_target_test.cpp
+        node_share_stats_test.cpp
         own_share_reject_marks_test.cpp
         parent_fetch_rotation_test.cpp
         peer_block_pow_carry_test.cpp
         per_peer_ingest_test.cpp
         pool_rate_head_select_test.cpp
+        # ratchet_recount_test.cpp: the AutoRatchet steps only at the node's
+        # best read under the tracker guard (ratchet_entry.hpp): a job's
+        # previous share is read for its timestamp only, a historical share
+        # is read and never stepped, a skipped sample is owed; the count in
+        # ACTIVATED equals the counting rule fed the samples taken (rising
+        # depth, prune plateau, sibling, revert, restart); one 3601 flag-day
+        # decision per job; source pins of the wiring; 0 reports under
+        # ThreadSanitizer with jobs, ticks, readers and the timer together.
+        ratchet_recount_test.cpp
         redistribute_script_type_test.cpp
+        redistribute_split_test.cpp
+        remembered_txs_cap_test.cpp
         restart_reload_window_test.cpp
         restart_reorg_supersede_test.cpp
+        round_segment_wiring_test.cpp
+        script_flags_test.cpp
+        script_spend_fixtures.cpp
+        script_vectors_test.cpp
+        script_verify_api_test.cpp
+        segwit_none_value_test.cpp
         self_connection_ban_test.cpp
+        one_link_per_peer_test.cpp
+        # loopback_self_dial_test.cpp: a real node dials its own 127.0.0.1
+        # listen address, once, 20 times, two at once; nothing is left and the
+        # node links to another node after (a case for AddressSanitizer).
+        loopback_self_dial_test.cpp
+        network_plan_test.cpp
         serve_marked_shares_test.cpp
+        send_shares_lock_test.cpp
         bootstrap_hosts_test.cpp
+        share_address_all_upper_test.cpp
+        share_contents_end_test.cpp
         share_fetch_failover_test.cpp
         share_message_unpack_bounds_test.cpp
         share_remove_owns_data_test.cpp
@@ -539,6 +831,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         share_v3601_rewrap_test.cpp
         sharereq_busy_wait_test.cpp
         solo_payouts_test.cpp
+        stale_report_test.cpp
+        supersede_hint_equivalence_test.cpp
         template_gap_gate_test.cpp
         template_hogex_survives_truncation_test.cpp
         template_mweb_ext_merge_test.cpp
@@ -546,8 +840,11 @@ if (BUILD_TESTING AND GTest_FOUND)
         template_topology_spend_test.cpp
         think_best_change_notify_test.cpp
         think_gate_test.cpp
+        think_kick_thread_test.cpp
+        tip_age_synced_test.cpp
         utxo_order_test.cpp
         utxo_view_stats_test.cpp
+        utxo_write_watch_test.cpp
         version_switch_floor_test.cpp
         wirecompat_runtime_test.cpp
     )
@@ -558,15 +855,39 @@ if (BUILD_TESTING AND GTest_FOUND)
     target_link_libraries(share_test PRIVATE c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage ltc_coin pool)  # OBJECT-lib SCC direct-naming (#22/#39)
     # core_utxo: gettxoutsetinfo (utxo_stats_ltc) for the full LTC view's KAT (#2137 S2).
     target_link_libraries(share_test PRIVATE core_utxo)
+    target_link_libraries(share_test PRIVATE core_script_verify)  # script_*_test.cpp
     # #1131 source-structural KAT: verified.remove(bad) must borrow (owns_data=false),
     # not own — folded into this EXISTING allowlisted target (no new executable).
     target_compile_definitions(share_test PRIVATE
         LTC_SHARE_TRACKER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../share_tracker.hpp"
-        C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../..")   # #1129 5-lane structural guard
+        C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../.."   # #1129 5-lane structural guard
+        C2POOL_SCRIPT_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/vectors")  # script_vectors_test.cpp
 
     include(GoogleTest)
     include_directories(${gtest_SOURCE_DIR}/include ${gtest_SOURCE_DIR})
     gtest_add_tests(share_test "" AUTO)
+
+    # ltc_walk_replay_test: differential replay of X1 stage A1 (get_chain's
+    # bounds check by has_depth) over a RECORDED LTC mainnet share chain, old
+    # and new code side by side, every output byte-compared: heights, lasts,
+    # chains, think(), PPLNS / merged payouts, and the drop-tails step.
+    # L1 runs the committed topology fixture (fixtures/); L2 the full store
+    # named by C2POOL_REPLAY_STORE_LTC (skipped when unset). Listed in
+    # build.yml's --target allowlists.
+    # merged_payout_hash_memo_replay_test.cpp: the compute_merged_payout_hash
+    # memo against the direct computation over the same fixture (L1) and the
+    # same recorded store (L2, $C2POOL_REPLAY_STORE_LTC).
+    add_executable(ltc_walk_replay_test
+        merged_payout_hash_memo_replay_test.cpp
+        walk_replay_test.cpp
+    )
+    target_link_libraries(ltc_walk_replay_test PRIVATE
+        GTest::gtest_main GTest::gtest
+        core ltc
+        c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage ltc_coin pool)
+    target_compile_definitions(ltc_walk_replay_test PRIVATE
+        LTC_REPLAY_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ltc_sharechain_topology_mainnet_20261127.txt")
+    gtest_add_tests(ltc_walk_replay_test "" AUTO)
 endif()
 
 if (BUILD_TESTING)
@@ -576,6 +897,89 @@ if (BUILD_TESTING)
     add_executable(ltc_g3a_populated_test g3a_populated_block_regtest_test.cpp)
     target_include_directories(ltc_g3a_populated_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/btclibs)
     add_test(NAME LtcG3aPopulated COMMAND ltc_g3a_populated_test)
+endif()
+
+if (BUILD_TESTING AND GTest_FOUND AND NOT MSVC)
+    # ltc_mweb_zkp_kat: the vendored secp256k1-zkp
+    # (src/impl/ltc/third_party/secp256k1-zkp) and the system libsecp256k1 in
+    # one binary. Its own executable, listed in build.yml.
+    #   mweb_zkp_kat_test.cpp: the vendored library verifies the bulletproofs
+    #     of the MWEB outputs of mainnet block 3200603 with litecoind's call.
+    #   mweb_zkp_two_library_test.cpp (+ _zkp.cpp): both libraries verify and
+    #     sign a fixed ECDSA vector, and each name resolves to its own library.
+    # The vendored library's globals carry the c2pool_zkp_ prefix (checked by
+    # nm when it is built), which is what lets the two share a binary. Not
+    # built with MSVC: the library has no MSVC build in CI and its nm check
+    # cannot run there.
+    add_executable(ltc_mweb_zkp_kat
+        mweb_zkp_kat_test.cpp
+        mweb_zkp_two_library_test.cpp
+        mweb_zkp_two_library_zkp.cpp)
+    target_include_directories(ltc_mweb_zkp_kat PRIVATE ${SECP256K1_INCLUDE_DIRS})
+    target_link_libraries(ltc_mweb_zkp_kat PRIVATE
+        ltc_secp256k1_zkp ${SECP256K1_LIBRARIES} ${CMAKE_DL_LIBS}
+        GTest::gtest_main GTest::gtest)
+    # The symbol-resolution case reads the system library's file name with
+    # dladdr, which needs it to be a shared library. PIC so that the address
+    # of a shared-library function is its address in that library.
+    set(_zkp_sys_shared 0)
+    if (SECP256K1_LIBRARIES MATCHES "\\.(so|dylib)(\\.[0-9]+)*$")
+        set(_zkp_sys_shared 1)
+    endif()
+    target_compile_definitions(ltc_mweb_zkp_kat PRIVATE
+        C2POOL_ZKP_SYSTEM_SECP256K1_SHARED=${_zkp_sys_shared})
+    set_target_properties(ltc_mweb_zkp_kat PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    # mweb_native_kat_test.cpp: the vendored libmw (../mweb_native) on
+    # mainnet MWEB blocks (ltc_mweb_native_fixtures.hpp), in the same binary
+    # as c2pool's btclibs, whose HexStr and EncodeBase64 have the names of
+    # Litecoin code inside the libmw object. Linux only, as that object.
+    # mweb_p2_native_kat_test.cpp: MWEB P2's libmw steps on the same blocks,
+    # and the peg-check port against libmw's own BlockValidator (C-2).
+    if (TARGET ltc_mweb_native)
+        target_sources(ltc_mweb_zkp_kat PRIVATE mweb_native_kat_test.cpp mweb_p2_native_kat_test.cpp)
+        target_link_libraries(ltc_mweb_zkp_kat PRIVATE ltc_mweb_native btclibs)
+        # The libmw object's symbol checks (G1, G2, G4), run on the built
+        # object as well as when it is made.
+        add_test(NAME LtcMwebNativeSymbols
+                 COMMAND ${CMAKE_COMMAND} ${LTC_MWEB_NATIVE_CHECK_ARGS})
+    endif()
+    gtest_add_tests(ltc_mweb_zkp_kat "" AUTO)
+endif()
+
+# The advisory libmw check of MWEB block copies (#2137): the advisor
+# (../coin/mweb_advisor.hpp) and its helper process (../mweb_check), end to
+# end. Built where the helper is (Linux, glibc 2.34+); listed in build.yml
+# with c2pool-ltc-mweb-check.
+#   ltc_mweb_check_test_helper: a stand-in helper for each way a helper can
+#     fail; it links the production first statements and no libmw.
+#   ltc_mweb_advisor_kat: mweb_advisor_kat_test.cpp, the real helper on
+#     mainnet MWEB blocks and the test helper's kinds.
+#   LtcMwebNoLibmwInNode: c2pool-ltc defines no libmw facade symbol and no
+#     zkp symbol, and needs no such library.
+if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
+    add_executable(ltc_mweb_check_test_helper mweb_check_test_helper.cpp)
+    target_link_libraries(ltc_mweb_check_test_helper PRIVATE ltc_mweb_check_prologue)
+    ltc_mweb_check_drop_forced_include(ltc_mweb_check_test_helper)
+
+    add_executable(ltc_mweb_advisor_kat mweb_advisor_kat_test.cpp)
+    target_link_libraries(ltc_mweb_advisor_kat PRIVATE
+        GTest::gtest_main GTest::gtest
+        core ltc
+        c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage ltc_coin pool)
+    add_dependencies(ltc_mweb_advisor_kat c2pool-ltc-mweb-check ltc_mweb_check_test_helper)
+    target_compile_definitions(ltc_mweb_advisor_kat PRIVATE
+        LTC_MWEB_CHECK_BIN="$<TARGET_FILE:c2pool-ltc-mweb-check>"
+        LTC_MWEB_CHECK_TEST_HELPER="$<TARGET_FILE:ltc_mweb_check_test_helper>"
+        LTC_MAIN_LTC_CPP="${CMAKE_SOURCE_DIR}/src/c2pool/main_ltc.cpp"
+        LTC_IMPL_LTC_DIR="${CMAKE_SOURCE_DIR}/src/impl/ltc")
+    gtest_add_tests(ltc_mweb_advisor_kat "" AUTO)
+
+    add_test(NAME LtcMwebNoLibmwInNode
+             COMMAND ${CMAKE_COMMAND}
+                 -DNM=${CMAKE_NM} -DREADELF=${CMAKE_READELF}
+                 -DBIN=$<TARGET_FILE:c2pool-ltc>
+                 -DFACADE=${CMAKE_SOURCE_DIR}/src/impl/ltc/mweb_native/facade.symbols
+                 -P ${CMAKE_SOURCE_DIR}/src/impl/ltc/mweb_check/check_no_libmw.cmake)
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────

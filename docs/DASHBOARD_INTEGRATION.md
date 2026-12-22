@@ -21,7 +21,7 @@ custom dashboard, or scraping pool metrics.
 - **Format:** read endpoints return `application/json` (the `/web/*` helpers
   back the bundled dashboard and may return HTML/JSON as noted).
 - **Method:** the public stats/read API is `GET`-only. Mutating routes live
-  under `/control/*` and `/api/admin/*` and are access-gated (see below).
+  under `/api/admin/*` and are access-gated (see below).
 - **CORS:** set `--cors-origin <origin>` (YAML `cors_origin`) to emit an
   `Access-Control-Allow-Origin` header for cross-origin dashboards.
 - **Availability:** the dashboard + REST API are served in `integrated`,
@@ -50,7 +50,7 @@ custom dashboard, or scraping pool metrics.
 |----------|---------|
 | `/current_payouts` | Current PPLNS payout distribution |
 | `/pplns/current` | PPLNS window snapshot |
-| `/pplns/miner/<address>` | PPLNS share/weight for one address |
+| `/pplns/miner/<address>` | PPLNS share/weight for one address. For an unknown miner: `400` with `{"error":"invalid_address"}` if the address is not 1–128 characters of `[0-9A-Za-z]`, else `404` with `{"error":"miner_not_found"}` |
 | `/miner_payouts/<address>` | Payout history/estimate for one address |
 | `/payout_addr`, `/payout_addrs` | Configured payout address(es) |
 
@@ -64,6 +64,9 @@ custom dashboard, or scraping pool metrics.
 | `/miner_thresholds` | Minimum viable hashrate and dust range |
 | `/stratum_security` | Stratum connection/security posture |
 | `/users`, `/user_stales`, `/stale_rates` | Per-user list and stale-share rates |
+
+### `/miner_thresholds` keys
+On the share-chain (v36) lanes, `block_subsidy` (the current block template's coinbase value) and `min_payout` (`block_subsidy / chain_length`, where `chain_length` is the share chain's length in shares, returned in the same reply) are in the node's own coin, printed as JSON decimal numbers in whole coins (the smallest unit divided by 10^8). Until the node has a block template, `block_subsidy` is a fixed `1.5625`. The older keys `block_subsidy_ltc` and `min_payout_ltc` carry the same values and are deprecated aliases. A v37 (Path B) node also answers this route; the formula above does not describe v37 payouts.
 
 ## Blocks & luck
 
@@ -101,7 +104,6 @@ custom dashboard, or scraping pool metrics.
 | `/peer_list`, `/peer_addresses` | Connected sharechain peers |
 | `/peer_versions`, `/peer_txpool_sizes` | Peer protocol versions / mempool sizes |
 | `/pings` | Peer latency |
-| `/ban_stats` | P2P ban statistics |
 | `/api/coin_peers` | Parent-coin daemon peer info |
 | `/api/node_topology` | Sharechain topology graph |
 | `/p2p_stats` | Per-message-type p2p wire counters + tx-pool and embedded-timestamp gauges |
@@ -165,11 +167,12 @@ is not switched on by any code path in-tree; the counters are the mechanism.
 
 ---
 
-## Explorer integration (loopback, opt-in)
+## Explorer integration (direct local requests only)
 
 For feeding an **external block explorer**, c2pool exposes a Bitcoin-RPC-style
-subset under `/api/explorer/`. These are **loopback-only** (127.0.0.1) and
-require `explorer: true` in the config:
+subset under `/api/explorer/`. These answer **direct local requests only**
+(see "Direct local requests" in the README). On c2pool-ltc they are on by
+default; `explorer: false` or `--no-explorer` turns them off:
 
 | Endpoint | Returns |
 |----------|---------|
@@ -182,11 +185,10 @@ adopted (`bestchainlock`, or `unavailable.bestchainlock` before any), and the
 loopback `/api/tx-inject/ledger` lists the node's own tracked injects; both
 are specified in `docs/design/miner-tx-injection.md` §4.7.
 
-Enable and point the bundled explorer at them:
+Point the bundled explorer at them:
 
 ```yaml
 # config
-explorer: true
 explorer_url: "http://localhost:9090"
 explorer_depth_ltc: 288      # blocks to retain (LTC)
 explorer_depth_doge: 1440    # blocks to retain (DOGE)
@@ -224,17 +226,24 @@ block_explorer_prefix:   "https://your-explorer.example.com/block/"
 tx_explorer_prefix:      "https://your-explorer.example.com/tx/"
 ```
 
-- **Analytics:** set `--analytics-id G-XXXXXXXXXX` (YAML `analytics_id`) to
-  inject a measurement snippet into the dashboard `</head>`.
+- **Analytics:** set `--analytics-id G-XXXXXXXXXX` (settings key
+  `web.analytics_id`; LTC YAML `analytics_id`) on any coin binary; off by
+  default. Every HTML page then shows a small Accept / Decline bar; nothing is
+  loaded from Google before Accept, and only after Accept are GA4 page views
+  sent, with addresses and query strings stripped. Pass the same flag to `explorer/explorer.py` for its pages. The
+  operator who enables it is responsible for their own privacy notice. See the
+  README section "Google Analytics tag".
 
 ---
 
 ## Control & admin endpoints
 
-Mutating and administrative routes exist under `/control/*` (e.g.
-`/control/mining/start`, `/stop`, `/restart`, `/ban`, `/unban`) and
-`/api/admin/*` (`/api/admin/pool/…`, `/api/admin/coin/…`). These change node
-state and are **not** part of the read-only integration surface — treat them as
-operator-only and keep them off any public binding. Consult
-`src/core/web_server.cpp` for their exact contracts before wiring automation to
-them.
+Mutating and administrative routes exist under `/api/admin/*`
+(`/api/admin/pool/…`, `/api/admin/coin/…`). These change node state and are
+**not** part of the read-only integration surface — treat them as operator-only
+and keep them off any public binding. Consult `src/core/web_server.cpp` for
+their exact contracts before wiring automation to them.
+
+`/control/mining/start`, `/stop`, `/restart`, `/ban`, `/unban` and
+`/ban_stats` are removed (#1981); a request for them gets the same answer as
+any unknown path. `/control/*` stays behind the auth-token / local-only gate.

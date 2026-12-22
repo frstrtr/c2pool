@@ -9,9 +9,9 @@
 /// height — the tip never advances and is_synced() stays false forever
 /// (issue #980). This parser recovers the AuxPoW proof: fed the raw 'headers'
 /// payload (via NodeP2P::set_raw_headers_sink), it returns each entry as a base
-/// BlockHeaderType PLUS the parsed std::optional<AuxPow>, so the host can call
-/// add_auxpow_header (proof-verified admission) for merge-mined entries and
-/// add_header (own-PoW admission) for plain ones.
+/// BlockHeaderType PLUS the parsed std::optional<AuxPow> (WireHeader), which
+/// HeaderChain::add_headers takes as one message: proof-verified admission for
+/// merge-mined entries, own-PoW admission for plain ones.
 ///
 /// Wire layout per 'headers' entry (Namecoin CBlock header serialization):
 ///   CPureBlockHeader (80 bytes)       — standard Bitcoin-form header
@@ -44,13 +44,6 @@ namespace coin {
 inline bool is_auxpow_version(int64_t version) {
     return (version & 0x100) != 0;
 }
-
-/// One parsed 'headers' entry: the 80-byte base header and, iff the version
-/// flags AuxPoW, the merge-mining proof that backs it.
-struct WireHeader {
-    BlockHeaderType        header;
-    std::optional<AuxPow>  auxpow;
-};
 
 /// Parse a Namecoin P2P 'headers' message payload into (header, optional AuxPoW)
 /// entries. Returns entries that parsed cleanly; a truncated tail is dropped

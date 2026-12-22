@@ -3,6 +3,7 @@
 #include "share.hpp"
 
 #include <core/uint256.hpp>
+#include <core/log_text.hpp>
 #include <core/random.hpp>
 #include <core/common.hpp>
 
@@ -17,8 +18,8 @@ void Legacy::handle_message(std::unique_ptr<RawMessage> rmsg, peer_ptr peer)
         result = m_handler.parse(rmsg);
     } catch (const std::exception& ec)
     {
-        LOG_WARNING << "Failed to parse message '" << rmsg->m_command << "' from "
-                    << peer->addr().to_string() << ": " << ec.what();
+        LOG_WARNING << "Failed to parse message '" << core::log_text(rmsg->m_command) << "' from "
+                    << peer->addr().to_string() << ": " << core::log_text(ec.what(), 512);
         return;
     }
 
@@ -28,8 +29,8 @@ void Legacy::handle_message(std::unique_ptr<RawMessage> rmsg, peer_ptr peer)
     }
     catch (const std::exception& ec)
     {
-        LOG_WARNING << "Handler error for '" << rmsg->m_command << "' from "
-                    << peer->addr().to_string() << ": " << ec.what();
+        LOG_WARNING << "Handler error for '" << core::log_text(rmsg->m_command) << "' from "
+                    << peer->addr().to_string() << ": " << core::log_text(ec.what(), 512);
         return;
     }
 }
@@ -52,6 +53,10 @@ void Legacy::HANDLER(addrs)
 
 void Legacy::HANDLER(addrme)
 {
+    // One-link records: the link's first addrme is its node's listen address
+    // (a later one may be a relayed loopback peer's).
+    ::pool::link::on_addrme(m_link_records, peer, msg->m_port);
+
     // #1716 (sibling half of #882): the loopback HOST address, not the loopback
     // NETWORK address. The LTC canonical, p2pool-merged-v36 p2p.py:295, compares
     // `host == 127.0.0.1`, and so does the Actual generation
@@ -314,16 +319,15 @@ void Legacy::HANDLER(remember_tx)
         auto it = m_known_txs.find(tx_hash);
         if (it != m_known_txs.end())
         {
-            // p2pool parity: charge the packed size and drop the peer over cap.
-            // Nothing but this peer's own forget_tx ever erased from the map, so
-            // without the charge one peer could grow it without limit.
+            // p2pool p2p.py: the entry is charged its packed size with witness
+            // plus 100 bytes; a peer whose set reaches the cap is disconnected.
             peer->remember_tx(tx_hash, it->second,
                               static_cast<std::int64_t>(pack(coin::TX_WITH_WITNESS(it->second)).size()));
             if (peer->remembered_txs_over_cap())
             {
                 LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
                             << " exceeded remembered_txs cap ("
-                            << peer->m_remembered_txs_size << " > "
+                            << peer->m_remembered_txs_size << " >= "
                             << ltc::Peer::MAX_REMEMBERED_TXS_SIZE
                             << " bytes) — disconnecting";
                 close_connection(peer->addr());
@@ -354,7 +358,7 @@ void Legacy::HANDLER(remember_tx)
         {
             LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
                         << " exceeded remembered_txs cap ("
-                        << peer->m_remembered_txs_size << " > "
+                        << peer->m_remembered_txs_size << " >= "
                         << ltc::Peer::MAX_REMEMBERED_TXS_SIZE
                         << " bytes) — disconnecting";
             close_connection(peer->addr());

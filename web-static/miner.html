@@ -359,6 +359,12 @@
         .hash-link:hover {
             text-decoration: underline;
         }
+        span.hash-link {
+            color: var(--text);
+        }
+        span.hash-link:hover {
+            text-decoration: none;
+        }
         
         .status-badge {
             padding: 4px 8px;
@@ -708,6 +714,19 @@
         let currentPeriod = 'hour';
         let minerAddress = null;
         let currency_info = {};
+
+        // Explorer links come only from /web/currency_info. No prefix: plain
+        // text, never another chain's explorer.
+        function explorerLinkOrText(href, text) {
+            var el = document.createElement(href ? 'a' : 'span');
+            if (href) { el.href = href; el.target = '_blank'; }
+            el.textContent = text;
+            return el;
+        }
+        function mergedAddressHref(addr) {
+            var p = currency_info.merged_child_address_explorer_url_prefix;
+            return (p && addr) ? p + encodeURIComponent(addr) : null;
+        }
         
         // Get miner address from URL
         function getMinerAddress() {
@@ -808,7 +827,10 @@
                 // Update header
                 const addrDiv = document.getElementById('miner_address');
                 var displayAddr = stats.address || minerAddress;
-                addrDiv.innerHTML = '<a href="' + (currency_info.address_explorer_url_prefix || '') + displayAddr + '" target="_blank">' + displayAddr + '</a>';
+                addrDiv.textContent = '';
+                addrDiv.appendChild(explorerLinkOrText(
+                    currency_info.address_explorer_url_prefix ? currency_info.address_explorer_url_prefix + displayAddr : null,
+                    displayAddr));
                 
                 // Update status indicator
                 var statusIndicator = document.getElementById('status_indicator');
@@ -869,11 +891,8 @@
                                 var dogeSpan = document.createElement('span');
                                 dogeSpan.textContent = '🐕 ';
                                 mergedAddrDiv.appendChild(dogeSpan);
-                                var addrLink = document.createElement('a');
-                                addrLink.href = 'https://blockchair.com/dogecoin/address/' + encodeURIComponent(mp.address);
-                                addrLink.target = '_blank';
+                                var addrLink = explorerLinkOrText(mergedAddressHref(mp.address), mp.address);
                                 addrLink.style.cssText = 'color: #c3a634; text-decoration: none;';
-                                addrLink.textContent = mp.address;
                                 mergedAddrDiv.appendChild(addrLink);
                                 var symbolSpan = document.createElement('span');
                                 symbolSpan.style.cssText = 'font-size: 0.75rem; color: #8888a0;';
@@ -900,11 +919,9 @@
                             var addrLabelDiv = document.createElement('div');
                             addrLabelDiv.className = 'stat-label';
                             addrLabelDiv.style.cssText = 'font-size: 0.7rem; margin-top: 5px;';
-                            var addrLink2 = document.createElement('a');
-                            addrLink2.href = 'https://blockchair.com/dogecoin/address/' + encodeURIComponent(mp.address);
-                            addrLink2.target = '_blank';
+                            var addrLink2 = explorerLinkOrText(mergedAddressHref(mp.address),
+                                mp.address.substring(0, 12) + '...' + mp.address.substring(mp.address.length - 4));
                             addrLink2.style.cssText = 'color: var(--primary);';
-                            addrLink2.textContent = mp.address.substring(0, 12) + '...' + mp.address.substring(mp.address.length - 4);
                             addrLabelDiv.appendChild(addrLink2);
                             card.appendChild(addrLabelDiv);
                             mergedGrid.appendChild(card);
@@ -1020,13 +1037,10 @@
                     
                     // Block Hash
                     var tdHash = document.createElement('td');
-                    var hashLink = document.createElement('a');
-                    hashLink.className = 'hash-link';
-                    hashLink.href = block.explorer_url || '#';
-                    hashLink.target = '_blank';
                     var hash = block.pow_hash || block.block_hash || '-';
+                    var hashLink = explorerLinkOrText(block.explorer_url || null, hash.substring(0, 16) + '...');
+                    hashLink.className = 'hash-link';
                     hashLink.title = 'POW Hash: ' + hash;
-                    hashLink.textContent = hash.substring(0, 16) + '...';
                     tdHash.appendChild(hashLink);
                     tr.appendChild(tdHash);
                     
@@ -1109,11 +1123,8 @@
                     
                     // Block Hash (link to explorer)
                     const tdHash = document.createElement('td');
-                    const hashLink = document.createElement('a');
+                    const hashLink = explorerLinkOrText(block.explorer_url || null, block.block_hash.substring(0, 16) + '...');
                     hashLink.className = 'hash-link';
-                    hashLink.href = block.explorer_url || '#';
-                    hashLink.target = '_blank';
-                    hashLink.textContent = block.block_hash.substring(0, 16) + '...';
                     tdHash.appendChild(hashLink);
                     tr.appendChild(tdHash);
                     

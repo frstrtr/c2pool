@@ -38,6 +38,8 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <map>
 #include <optional>
 #include <utility>
@@ -559,6 +561,40 @@ TEST(DashCoinStateMaintainer, ReorgWipeZerosSmlCurrencyHashAndHeight) {
     EXPECT_EQ(st.sml_current_hash(), uint256::ZERO);
 }
 
+// The reorg wipe and the full snapshot after it keep the quorum manager's
+// retained (recently rotated-out) quorums that isdlock pass 2 verifies with.
+TEST(DashCoinStateMaintainer, ReorgWipeAndSnapshotKeepRetainedQuorums) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    m.on_mnlistdiff(diff_with_seed(uint256::ZERO, raw256(0x54), 1518654,
+                                   111'000'000LL, sml_entry(0x40)));
+    ASSERT_TRUE(st.have_sml());
+
+    // Seed a retired entry directly: one rotated quorum in, then out.
+    constexpr uint8_t kIs = 103;
+    uint256 qh;
+    qh.data()[0] = 0xA0;
+    qh.data()[31] = 0x5a;
+    dash::coin::vendor::CFinalCommitment c;
+    c.llmqType = kIs;
+    c.quorumHash = qh;
+    dash::coin::vendor::QuorumTail in;
+    in.newQuorums.push_back(c);
+    st.qmgr().apply(in);
+    dash::coin::vendor::QuorumTail out;
+    out.deletedQuorums.emplace_back(kIs, qh);
+    st.qmgr().apply(out);
+    ASSERT_EQ(st.qmgr().retired_entries().size(), 1u);
+
+    m.on_sml_reorg();
+    EXPECT_EQ(st.qmgr().retired_entries().size(), 1u) << "the reorg wipe emptied the retained set";
+
+    m.on_mnlistdiff(diff_with_seed(uint256::ZERO, raw256(0x56), 1518656,
+                                   111'000'000LL, sml_entry(0x42)));
+    ASSERT_TRUE(st.have_sml()) << "the cold snapshot re-establishes the SML";
+    EXPECT_EQ(st.qmgr().retired_entries().size(), 1u) << "the ZERO-base snapshot emptied the retained set";
+}
+
 // The payee-desync / apply-gap path (on_block_connected -> wipe) is a PAYEE
 // wipe, not an SML wipe. It must leave the SML currency hash UNTOUCHED — the
 // SML axis stays valid and its hash keeps describing it accurately, so the
@@ -797,6 +833,318 @@ TEST(DashCoinStateMaintainer, DiffPhaseReRequestFiresBoundedThenDefersToDemote) 
     // boundary) — it never promoted into a dmn-stale serve. The clamped re-ask
     // only tries to heal the stall sooner; the demote gate is untouched.
     EXPECT_TRUE(m.tip_body_pending());
+}
+
+// Orphan h=2584571 (mainnet 2026-12-07): the tip-change getmnlistd got no
+// answer and the mempool was quiet, so no maintainer event ran the re-ask
+// check; it fired 27 s late, and the rigs hashed on the old tip meanwhile.
+// on_clock_tick() (main_dash: once a second) must fire the same re-ask at the
+// configured ~4 s with NO mempool, mnlistdiff or tip events at all.
+TEST(DashCoinStateMaintainer, ClockTickFiresSmlReRequestWithoutAnyEvent) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    m.set_body_first_serve_tip(true);
+    m.set_tip_body_overdue_secs(30);
+
+    int64_t now = 2000;
+    m.set_now_fn([&now]() { return now; });
+
+    std::vector<std::pair<uint256, uint256>> reqs;
+    std::vector<int64_t> req_times;
+    m.set_on_sml_rerequest(
+        [&reqs, &req_times, &now](const uint256& base, const uint256& target) {
+            reqs.emplace_back(base, target);
+            req_times.push_back(now);
+        });
+
+    arm_cp_and_payee_at(st, PREV_HASH, H - 1);
+    st.set_have_sml(true);
+    st.set_sml_current_hash(raw256(0xCD));
+    m.on_new_tip(H - 1, PREV_HASH, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER,
+                 CURTIME, VERSION);
+    ASSERT_TRUE(m.tip_body_pending()) << "SML one behind the tip holds it pending";
+
+    // Only the clock from here on: no on_mempool_tx, on_mnlistdiff or
+    // on_new_tip call, exactly the quiet-mempool case of 2026-12-07.
+    for (now = 2001; now <= 2010; ++now) m.on_clock_tick();
+
+    ASSERT_EQ(reqs.size(), 1u)
+        << "one re-ask inside the first 10 s, driven by the tick alone";
+    EXPECT_GE(req_times[0], 2004) << "not before min_quiet (4 s)";
+    EXPECT_LE(req_times[0], 2006) << "within a tick or two of min_quiet";
+    EXPECT_EQ(reqs[0].first,  raw256(0xCD)) << "base = where the SML is";
+    EXPECT_EQ(reqs[0].second, PREV_HASH)    << "target = the header tip";
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// K6 (the tip ask plan; K1-K5, K7, K8 and their b-d cases are in
+// test_dash_tip_mnlistdiff_auth.cpp): the SmlResyncWatchdog timeout re-ask
+// takes its base from the plan, like every other tip ask.
+//   (a) held block off the best chain, the reply to the full list ask is
+//       lost: the re-ask repeats that ask (ZERO base, same target) at about
+//       4, 12 and 28 s, and does not extend the 30 s hold;
+//   (b) held block above the header tip: no re-ask at all;
+//   (c) held block off the best chain, a second header tip T2 arrives while
+//       the full list ask for T1 is outstanding: the tip ask for T2 is held
+//       back, and so is the watchdog's re-ask for T2. One goes out for T2
+//       only after the hold of the T1 ask has ended;
+//   (d) as (c), but a solicited reply for T2 is refused while the T1 ask is
+//       outstanding: the refusal re-ask restarts the hold with target T2,
+//       and the watchdog's re-asks for T2 go out from then on.
+// ════════════════════════════════════════════════════════════════════════
+struct TipAskWatchdogRig {
+    NodeCoinState st;
+    CoinStateMaintainer m{st};
+    int64_t now{5000};
+    uint32_t best_height{0};
+    std::map<uint32_t, uint256> best;                 // best-chain header hash by height
+    std::vector<std::pair<uint256, uint256>> reqs;    // (base, target) of each timeout re-ask
+    std::vector<int64_t> req_times;
+
+    TipAskWatchdogRig() {
+        m.set_body_first_serve_tip(true);
+        m.set_tip_body_overdue_secs(30);
+        m.set_now_fn([this]() { return now; });
+        m.set_tip_header_root_fn([this](const uint256& bh, uint32_t h) {
+            std::optional<dash::coin::HeldHeader> at;
+            if (auto it = best.find(h); it != best.end())
+                at = dash::coin::HeldHeader{it->second, uint256::ZERO};
+            return dash::coin::classify_tip_header(best_height, h, bh, at);
+        });
+        m.set_on_sml_rerequest([this](const uint256& base, const uint256& target) {
+            reqs.emplace_back(base, target);
+            req_times.push_back(now);
+        });
+    }
+    TipAskWatchdogRig(const TipAskWatchdogRig&) = delete;
+    TipAskWatchdogRig& operator=(const TipAskWatchdogRig&) = delete;
+
+    void hold_header(uint32_t h, const uint256& hash) {
+        best[h] = hash;
+        if (h > best_height) best_height = h;
+    }
+    // The warm restore: an SML current at (at, height).
+    void restore(const uint256& at, uint32_t height) {
+        st.set_have_sml(true);
+        st.set_sml_current_hash(at);
+        m.restore_sml_height(height);
+    }
+    // A header tip change the way main_dash drives it; returns the plan of
+    // its tip ask.
+    dash::coin::TipAskPlan new_tip(uint32_t height, const uint256& hash) {
+        hold_header(height, hash);
+        arm_cp_and_payee_at(st, hash, height);
+        m.on_new_tip(height, hash, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER,
+                     CURTIME, VERSION);
+        m.on_header_tip_changed();
+        return m.next_tip_ask(hash);
+    }
+    // Only the 1 s clock, up to and including second `t`.
+    void tick_to(int64_t t) {
+        while (now < t) {
+            ++now;
+            m.on_clock_tick();
+        }
+    }
+};
+
+TEST(DashTipMnlistdiffAuth, K6a_TimeoutReaskRepeatsTheOutstandingFullAsk) {
+    using Kind = dash::coin::TipAskPlan::Kind;
+    TipAskWatchdogRig r;
+    r.restore(raw256(0xCD), H - 2);
+    r.hold_header(H - 2, raw256(0xEE));   // another header at the held height
+    const int64_t t0 = r.now;
+    const dash::coin::TipAskPlan first = r.new_tip(H - 1, PREV_HASH);
+    ASSERT_EQ(first.kind, Kind::Full);
+    ASSERT_TRUE(first.base.IsNull());
+    ASSERT_TRUE(r.m.tip_body_pending());
+
+    r.tick_to(t0 + 3);
+    EXPECT_TRUE(r.reqs.empty()) << "not before min_quiet (4 s)";
+    r.tick_to(t0 + 10);
+    ASSERT_EQ(r.reqs.size(), 1u);
+    EXPECT_TRUE(r.reqs[0].first.IsNull()) << "ZERO base, not the held block";
+    EXPECT_EQ(r.reqs[0].second, PREV_HASH);
+    r.tick_to(t0 + 20);
+    ASSERT_EQ(r.reqs.size(), 2u);
+    EXPECT_TRUE(r.reqs[1].first.IsNull());
+    EXPECT_EQ(r.reqs[1].second, PREV_HASH);
+    r.tick_to(t0 + 29);
+    ASSERT_EQ(r.reqs.size(), 3u);
+    EXPECT_TRUE(r.reqs[2].first.IsNull());
+    EXPECT_EQ(r.reqs[2].second, PREV_HASH);
+    EXPECT_GE(r.req_times[2], t0 + 28);
+    EXPECT_TRUE(r.m.tip_full_ask_outstanding());
+    {
+        const auto& c = r.m.tip_diff_auth_counters();
+        EXPECT_EQ(c.asks_full_off_best_chain, 4u);
+        EXPECT_EQ(c.asks_full_held_back, 0u);
+    }
+
+    // The repeats did not extend the hold: it ends 30 s after the first ask.
+    r.tick_to(t0 + CoinStateMaintainer::kTipFullAskHoldSec);
+    EXPECT_EQ(r.reqs.size(), 3u);
+    EXPECT_FALSE(r.m.tip_full_ask_outstanding());
+    EXPECT_EQ(r.m.next_tip_ask(PREV_HASH).kind, Kind::Full);
+}
+
+TEST(DashTipMnlistdiffAuth, K6b_TimeoutReaskSkippedWhileHeldAboveHeaderTip) {
+    using Kind = dash::coin::TipAskPlan::Kind;
+    TipAskWatchdogRig r;
+    r.restore(raw256(0xCD), H + 5);
+    const int64_t t0 = r.now;
+    ASSERT_EQ(r.new_tip(H - 1, PREV_HASH).kind, Kind::Skip);
+    ASSERT_TRUE(r.m.tip_body_pending());
+    r.tick_to(t0 + 40);
+    EXPECT_TRUE(r.reqs.empty()) << "no re-ask from a held block above the header tip";
+    const auto& c = r.m.tip_diff_auth_counters();
+    EXPECT_GE(c.asks_skipped_above_tip, 2u) << "the tip ask and at least one watchdog re-ask";
+    EXPECT_EQ(c.asks_full_off_best_chain, 0u);
+
+    // Contrast: the headers reach the held block, and the re-ask is the
+    // incremental one from it.
+    r.hold_header(H + 5, raw256(0xCD));
+    const uint256 tip = raw256(0xD1);
+    ASSERT_EQ(r.new_tip(H + 6, tip).kind, Kind::Incremental);
+    const int64_t t1 = r.now;
+    r.tick_to(t1 + 10);
+    ASSERT_EQ(r.reqs.size(), 1u);
+    EXPECT_EQ(r.reqs[0].first, raw256(0xCD));
+    EXPECT_EQ(r.reqs[0].second, tip);
+}
+
+TEST(DashTipMnlistdiffAuth, K6c_TimeoutReaskForANewTipHeldBackWhileAFullAskIsOutstanding) {
+    using Kind = dash::coin::TipAskPlan::Kind;
+    TipAskWatchdogRig r;
+    r.restore(raw256(0xCD), H - 2);
+    r.hold_header(H - 2, raw256(0xEE));   // another header at the held height
+    const int64_t t0 = r.now;
+    ASSERT_EQ(r.new_tip(H - 1, PREV_HASH).kind, Kind::Full);   // T1
+
+    r.tick_to(t0 + 10);
+    ASSERT_EQ(r.reqs.size(), 1u) << "the same-target re-ask for T1";
+    EXPECT_EQ(r.reqs[0].second, PREV_HASH);
+
+    const uint256 t2 = raw256(0xB7);
+    EXPECT_EQ(r.new_tip(H, t2).kind, Kind::Skip) << "T2 while the T1 ask is outstanding";
+    ASSERT_TRUE(r.m.tip_body_pending());
+    r.tick_to(t0 + CoinStateMaintainer::kTipFullAskHoldSec - 1);
+    EXPECT_EQ(r.reqs.size(), 1u) << "no full list ask for T2 from the watchdog";
+    EXPECT_TRUE(r.m.tip_full_ask_outstanding());
+    {
+        const auto& c = r.m.tip_diff_auth_counters();
+        EXPECT_EQ(c.asks_full_off_best_chain, 2u) << "the T1 tip ask and its one repeat";
+        EXPECT_GE(c.asks_full_held_back, 2u) << "the T2 tip ask and the watchdog's T2 re-ask";
+    }
+
+    // The hold of the T1 ask has ended: the watchdog's next re-ask for T2 is
+    // sent with the ZERO base and starts the hold for T2.
+    r.tick_to(t0 + 60);
+    ASSERT_EQ(r.reqs.size(), 2u);
+    EXPECT_TRUE(r.reqs[1].first.IsNull());
+    EXPECT_EQ(r.reqs[1].second, t2);
+    EXPECT_GE(r.req_times[1], t0 + CoinStateMaintainer::kTipFullAskHoldSec);
+    EXPECT_EQ(r.m.next_tip_ask(t2).kind, Kind::Skip) << "that ask is outstanding now";
+}
+
+// K6d: a refusal re-ask restarts the hold and moves it to the refused block.
+// The held block is off the best chain; the full list ask for T1 starts the
+// hold at t0. T2 arrives at t0+10 and its tip ask is held back. At t0+12 a
+// solicited reply for T2 is refused: its re-ask (ZERO base, target T2) is
+// not held back and restarts the hold at t0+12 with target T2. From then on
+// the watchdog's re-asks for T2 are sent (same target), the hold is still
+// outstanding at t0+30, where the T1 hold would have ended, and it ends at
+// t0+42.
+TEST(DashTipMnlistdiffAuth, K6d_RefusalReaskRestartsTheHoldForTheRefusedBlock) {
+    using Kind = dash::coin::TipAskPlan::Kind;
+    const int64_t hold = CoinStateMaintainer::kTipFullAskHoldSec;
+    TipAskWatchdogRig r;
+    std::vector<std::pair<uint256, uint256>> refusal_asks;   // (base, target)
+    std::vector<int64_t> refusal_times;
+    r.m.set_on_tip_refusal_reask(
+        [&r, &refusal_asks, &refusal_times](const uint256& base, const uint256& target,
+                                            const std::string&) {
+            refusal_asks.emplace_back(base, target);
+            refusal_times.push_back(r.now);
+        });
+    r.restore(raw256(0xCD), H - 2);
+    r.hold_header(H - 2, raw256(0xEE));   // another header at the held height
+    const int64_t t0 = r.now;
+    ASSERT_EQ(r.new_tip(H - 1, PREV_HASH).kind, Kind::Full);   // T1: the hold starts at t0
+    r.tick_to(t0 + 10);
+    ASSERT_EQ(r.reqs.size(), 1u) << "the same-target re-ask for T1";
+
+    const uint256 t2 = raw256(0xB8);
+    ASSERT_EQ(r.new_tip(H, t2).kind, Kind::Skip) << "T2 while the T1 ask is outstanding";
+    ASSERT_TRUE(r.m.tip_body_pending());
+    r.tick_to(t0 + 12);
+    ASSERT_EQ(r.reqs.size(), 1u);
+
+    // A solicited reply for T2 that is refused (it carries no cbTx).
+    CSimplifiedMNListDiff refused;
+    refused.blockHash = t2;
+    r.m.on_mnlistdiff(refused);
+    ASSERT_EQ(r.m.tip_diff_auth_counters().refused_unproven, 1u);
+    ASSERT_EQ(refusal_asks.size(), 1u);
+    EXPECT_TRUE(refusal_asks[0].first.IsNull()) << "ZERO base";
+    EXPECT_EQ(refusal_asks[0].second, t2);
+    EXPECT_EQ(refusal_times[0], t0 + 12);
+    EXPECT_TRUE(r.m.tip_full_ask_outstanding());
+
+    // The watchdog's re-asks for T2 go out inside what was the T1 hold.
+    r.tick_to(t0 + hold);
+    ASSERT_EQ(r.reqs.size(), 3u) << "the T1 re-ask and two re-asks for T2";
+    for (size_t i = 1; i < r.reqs.size(); ++i) {
+        EXPECT_TRUE(r.reqs[i].first.IsNull());
+        EXPECT_EQ(r.reqs[i].second, t2);
+        EXPECT_LT(r.req_times[i], t0 + hold) << "not held back by the T1 hold";
+    }
+    EXPECT_TRUE(r.m.tip_full_ask_outstanding()) << "restarted at t0+12, not ended at t0+30";
+    EXPECT_EQ(r.m.next_tip_ask(t2).kind, Kind::Skip);
+    {
+        const auto& c = r.m.tip_diff_auth_counters();
+        EXPECT_EQ(c.solicited_rerequests, 1u);
+        EXPECT_EQ(c.asks_full_held_back, 2u) << "the T2 tip ask and the one at t0+30";
+        EXPECT_EQ(c.asks_full_off_best_chain, 5u)
+            << "T1 tip ask, its repeat, the refusal re-ask, two repeats for T2";
+    }
+
+    // The restarted hold ends kTipFullAskHoldSec after the refusal re-ask.
+    r.tick_to(t0 + 12 + hold - 1);
+    EXPECT_TRUE(r.m.tip_full_ask_outstanding());
+    r.tick_to(t0 + 12 + hold);
+    EXPECT_FALSE(r.m.tip_full_ask_outstanding());
+    EXPECT_EQ(r.m.next_tip_ask(t2).kind, Kind::Full);
+}
+
+// main_dash.cpp must actually run the tick and the second tip ask; the unit
+// KATs above prove nothing if the wiring is dropped. Comments are stripped.
+TEST(DashCoinStateMaintainer, MainDashWiresClockTickAndSecondTipAsk) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto tick   = code.find("maintainer->on_clock_tick()");
+    const auto rearm  = code.find("maint_clock_timer.async_wait(*maint_clock_tick)");
+    ASSERT_NE(tick, std::string::npos) << "the 1 s maintainer tick is not wired";
+    ASSERT_NE(rearm, std::string::npos) << "the maintainer tick is never armed";
+    EXPECT_NE(code.find("maint_clock_timer.expires_after(std::chrono::seconds(1))"),
+              std::string::npos)
+        << "the maintainer tick must re-arm every 1 s";
+    // The handler re-arms BEFORE it ticks, so an exception from the tick
+    // cannot stop the clock (the first async_wait is the one in the handler).
+    EXPECT_LT(rearm, tick) << "re-arm the timer before calling on_clock_tick()";
+    // The second tip ask only at the live tip (not during header catch-up).
+    EXPECT_NE(code.find("if (send_ask && hc->is_synced())\n"
+                        "                        cp->send_getmnlistd_second(ask.base, new_tip)"),
+              std::string::npos)
+        << "the tip-change path must ask a second peer, and only when synced";
 }
 
 // H-7 base-continuity: once the SML is current at block A, an INCREMENTAL diff
@@ -1141,6 +1489,84 @@ TEST(DashCoinStateMaintainer, OnNewChainlockRejectedWhenVerifierSaysNo) {
     m.on_new_chainlock(1500000, uint256::ZERO, sig);
     EXPECT_EQ(st.best_cl_height(), 1500000);
     EXPECT_EQ(dirty, 1);
+}
+
+// A ChainLock reaches the header chain (main_dash: HeaderChain::
+// apply_verified_chainlock, which may move the tip to the locked block) only
+// once the verifier accepted it: no verifier, or a failed check, moves no tip.
+TEST(DashCoinStateMaintainer, OnlyAVerifiedChainlockReachesTheHeaderChain) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    std::vector<std::pair<int32_t, uint256>> sunk;
+    m.set_on_verified_chainlock(
+        [&sunk](int32_t h, const uint256& bh) { sunk.emplace_back(h, bh); });
+    const uint256 locked = raw256(0x5C);
+    std::array<uint8_t, 96> sig{}; sig[0] = 0x11;
+
+    m.on_new_chainlock(1500000, locked, sig);
+    EXPECT_TRUE(sunk.empty()) << "no verifier: the tip does not move";
+
+    bool accept = false;
+    int calls = 0;
+    m.set_chainlock_verify_fn(
+        [&accept, &calls](int32_t, const uint256&, const std::array<uint8_t, 96>&) {
+            ++calls;
+            return accept;
+        });
+    m.on_new_chainlock(1500000, locked, sig);
+    EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(sunk.empty()) << "a bad signature: the tip does not move";
+
+    accept = true;
+    m.on_new_chainlock(1500000, locked, sig);
+    ASSERT_EQ(sunk.size(), 1u);
+    EXPECT_EQ(sunk[0].first, 1500000);
+    EXPECT_EQ(sunk[0].second, locked);
+
+    // A lock below the one verified is not checked again and goes nowhere.
+    m.on_new_chainlock(1499999, raw256(0x5D), sig);
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(sunk.size(), 1u);
+}
+
+// main_dash hands a verified ChainLock to the header chain. Comments are
+// stripped.
+TEST(DashCoinStateMaintainer, MainDashHandsAVerifiedChainlockToTheHeaderChain) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto sink = code.find("maintainer->set_on_verified_chainlock(");
+    ASSERT_NE(sink, std::string::npos) << "the verified ChainLock is not wired";
+    const auto apply = code.find("hc->apply_verified_chainlock(", sink);
+    ASSERT_NE(apply, std::string::npos) << "the sink does not reach the header chain";
+    EXPECT_LT(apply - sink, 400u) << "the sink's own body applies it";
+}
+
+// main_dash sends the first repeats of an empty-list ask through the re-ask
+// that strikes nobody (CoinClient::send_getmnlistd_reask_no_strike).
+TEST(DashCoinStateMaintainer, MainDashSendsTheFirstEmptyListRepeatsWithoutAStrike) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto hook = code.find("maintainer->set_on_sml_rerequest_no_strike(");
+    ASSERT_NE(hook, std::string::npos) << "the no-strike re-ask is not wired";
+    const auto send = code.find("cp->send_getmnlistd_reask_no_strike(", hook);
+    ASSERT_NE(send, std::string::npos) << "the hook does not reach the no-strike re-ask";
+    EXPECT_LT(send - hook, 300u) << "the hook's own body sends it";
 }
 
 // H-1 (PR #780): a malformed quorum tail must NOT be papered over. It heals like
@@ -2385,6 +2811,354 @@ TEST(DashCoinStateMaintainer, ReorgUndoDiscardsHeldPoolDerivedAboveTheForkPoint)
     EXPECT_EQ(m.serve_tip_height(), H - 1);
 }
 
+// ════════════════════════════════════════════════════════════════════════
+// THE BLOCK-COMMITTED CHAINLOCK AT THE SERVE TIP (the publication-height switch).
+//
+// Block H's coinbase records the ChainLock it committed. Under
+// BestClPolicy::ConsensusExact the gate needs the record of block H-1 -- the
+// block the template builds ON -- and refuses `bestcl-tip-cbtx-stale` for a
+// record of any other block. Written at the derived block's own height,
+// block H's record lands while the serve tip is still H-1 (another axis holds
+// the promotion), and the gate refuses until the promotion with value =
+// threshold + 1. With the switch on, the record and the best-CL adoption from
+// the same coinbase are held beside the credit pool and published by the
+// same promotion. dashd derives all three at pindexPrev.
+// ════════════════════════════════════════════════════════════════════════
+namespace {
+// A CbTx block that pays `payee` and commits a ChainLock at
+// (height - 1 - cl_diff) with an all-`sig_byte` signature.
+BlockType make_paid_cl_block(uint32_t height, int64_t credit_pool,
+                             const std::vector<unsigned char>& payee,
+                             uint32_t cl_diff, uint8_t sig_byte) {
+    dash::coin::vendor::CCbTx cb;
+    cb.nVersion = dash::coin::vendor::CCbTx::VERSION_CLSIG_AND_BALANCE;
+    cb.nHeight  = static_cast<int32_t>(height);
+    cb.creditPoolBalance = credit_pool;
+    cb.bestCLHeightDiff  = cl_diff;
+    cb.bestCLSignature.fill(sig_byte);
+    BlockType blk;
+    blk.m_txs.push_back(make_spend(raw256(0x92), 0, 500000000, height));
+    blk.m_txs[0].version = 3;
+    blk.m_txs[0].type = 5;
+    blk.m_txs[0].extra_payload = dash::coin::encode_cbtx(cb);
+    blk.m_txs[0].vout[0].scriptPubKey.m_data = payee;
+    bind_block(blk);
+    return blk;
+}
+
+// The same cbTx as make_paid_cl_block, carried by an incremental mnlistdiff.
+CSimplifiedMNListDiff diff_with_cl(const uint256& base, const uint256& block,
+                                   int32_t cb_height, int64_t credit_pool,
+                                   uint32_t cl_diff, uint8_t sig_byte) {
+    CSimplifiedMNListDiff d;
+    d.baseBlockHash = base;
+    d.blockHash     = block;
+    d.mnList = {sml_entry(0x40)};
+    dash::coin::vendor::CCbTx cb;
+    cb.nVersion = dash::coin::vendor::CCbTx::VERSION_CLSIG_AND_BALANCE;
+    cb.nHeight  = cb_height;
+    cb.creditPoolBalance = credit_pool;
+    cb.bestCLHeightDiff  = cl_diff;
+    cb.bestCLSignature.fill(sig_byte);
+    d.cbTx.version = 3;
+    d.cbTx.type    = 5;
+    d.cbTx.extra_payload = dash::coin::encode_cbtx(cb);
+    return d;
+}
+
+// Block H-1 commits a ChainLock at H-3, block H one at H-1.
+constexpr int32_t kCl1 = static_cast<int32_t>(H) - 3;
+constexpr int32_t kCl2 = static_cast<int32_t>(H) - 1;
+
+struct ClHoldScenario {
+    BlockType b1;
+    BlockType b2;
+    uint256   h1;
+    uint256   h2;
+    int64_t   bal1{111'000'000LL};
+    int64_t   bal2{0};
+};
+
+// Serve tip H-1 (header + body), SML current at H-1, ConsensusExact. Then
+// header H; with `body` the tip body H lands too and the SML axis holds the
+// promotion. `arm` is the publication-height switch.
+ClHoldScenario drive_cl_hold(NodeCoinState& st, CoinStateMaintainer& m,
+                             bool arm, bool body = true) {
+    ClHoldScenario s;
+    m.set_body_first_serve_tip(true);
+    m.set_credit_pool_publish_at_serve_tip(arm);
+    st.set_require_fresh_credit_pool(true);
+    st.set_bestcl_policy(dash::coin::BestClPolicy::ConsensusExact);
+    m.on_mn_list_update(single_mn(p2pkh_script(0x30)));
+
+    s.b1 = make_paid_cl_block(H - 1, s.bal1, p2pkh_script(0x30), 1, 0x41);
+    s.h1 = block_hash_of(s.b1);
+    m.on_new_tip(H - 1, s.h1, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER,
+                 CURTIME, VERSION);
+    m.on_block_connected(s.b1, H - 1);
+    EXPECT_EQ(m.serve_tip_height(), H - 1);
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H) - 1);
+    EXPECT_EQ(st.best_cl_height(), kCl1);
+    st.set_sml_current_hash(s.h1);
+
+    s.bal2 = next_balance(st, s.bal1, H);
+    s.b2 = make_paid_cl_block(H, s.bal2, p2pkh_script(0x30), 0, 0x42);
+    s.h2 = block_hash_of(s.b2);
+    m.on_new_tip(H, s.h2, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER,
+                 CURTIME, VERSION);
+    if (body) m.on_block_connected(s.b2, H);
+    return s;
+}
+
+void promote_to(NodeCoinState& st, CoinStateMaintainer& m, const uint256& h) {
+    st.set_sml_current_hash(h);
+    m.on_new_tip(H, h, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER, CURTIME,
+                 VERSION);
+}
+}  // namespace
+
+// CHARACTERIZATION of the default (switch off): master's behaviour, kept
+// until an operator arms the switch. Block H's record is written while the
+// serve tip is H-1 and the gate refuses with value = threshold + 1.
+TEST(DashCoinStateMaintainer, ChainLockRecordAtBlockHeightByDefault) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    auto s = drive_cl_hold(st, m, /*arm=*/false);
+    (void)s;
+    ASSERT_EQ(m.serve_tip_height(), H - 1) << "the SML axis holds promotion";
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H));
+    EXPECT_EQ(st.best_cl_height(), kCl2);
+    const auto d = st.bestcl_decline();
+    ASSERT_TRUE(d.has_value());
+    EXPECT_EQ((*d)[0], "bestcl-tip-cbtx-stale");
+    EXPECT_EQ((*d)[1], std::to_string(H)) << "value = threshold + 1";
+    EXPECT_EQ((*d)[2], std::to_string(H - 1));
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), -1)
+        << "nothing is held with the switch off";
+}
+
+// THE FIX, body path. The record and the best-CL adoption stay at block H-1's
+// while the serve tip is H-1, and the promotion to H publishes block H's.
+TEST(DashCoinStateMaintainer, ChainLockRecordHeldAtTheServeTipUntilPromotion) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    auto s = drive_cl_hold(st, m, /*arm=*/true);
+    ASSERT_EQ(m.serve_tip_height(), H - 1);
+    ASSERT_TRUE(m.tip_body_pending());
+
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H) - 1)
+        << "the record follows the serve tip, not the folded block";
+    EXPECT_EQ(st.tip_cbtx_cl_height(), kCl1);
+    EXPECT_EQ(st.best_cl_height(), kCl1) << "the best-CL adoption is held too";
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H));
+    EXPECT_FALSE(st.bestcl_decline().has_value());
+    {
+        const auto d = st.describe_decline();
+        EXPECT_TRUE(d.viable) << "cause=" << d.cause << " value=" << d.value
+                              << " threshold=" << d.threshold;
+        WorkSelection sel = st.select_work([]() { return DashWorkData{}; });
+        EXPECT_EQ(sel.source, WorkSource::Embedded);
+        EXPECT_EQ(sel.work.m_height, H) << "H-1-based work while the body window is open";
+    }
+
+    promote_to(st, m, s.h2);
+    ASSERT_EQ(m.serve_tip_height(), H);
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H));
+    EXPECT_EQ(st.tip_cbtx_cl_height(), kCl2);
+    EXPECT_EQ(st.best_cl_height(), kCl2);
+    EXPECT_EQ(st.best_cl_provenance(), dash::coin::ClProvenance::ChainCommitted);
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), -1)
+        << "nothing left held after publication";
+    EXPECT_FALSE(st.bestcl_decline().has_value());
+    EXPECT_TRUE(st.describe_decline().viable);
+}
+
+// THE FIX, mnlistdiff path: the tip diff for H lands before the tip body (the
+// payee cursor holds the promotion). Its cbTx goes through the same rule.
+TEST(DashCoinStateMaintainer, TipDiffChainLockRecordHeldUntilTheBodyPromotes) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    auto s = drive_cl_hold(st, m, /*arm=*/true, /*body=*/false);
+    m.on_mnlistdiff(diff_with_cl(s.h1, s.h2, static_cast<int32_t>(H), s.bal2, 0, 0x42));
+    ASSERT_EQ(st.sml_current_hash(), s.h2) << "the tip diff applied";
+    ASSERT_EQ(m.serve_tip_height(), H - 1) << "the payee cursor holds promotion";
+
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H) - 1);
+    EXPECT_EQ(st.best_cl_height(), kCl1);
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H));
+    EXPECT_FALSE(st.bestcl_decline().has_value());
+
+    m.on_block_connected(s.b2, H);
+    ASSERT_EQ(m.serve_tip_height(), H) << "the body promotes";
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H));
+    EXPECT_EQ(st.tip_cbtx_cl_height(), kCl2);
+    EXPECT_EQ(st.best_cl_height(), kCl2);
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), -1);
+}
+
+// A promotion publishes only the record of the block it promotes: a held
+// record for another block at the same height stays held, and the gate
+// refuses on the new tip until that block's own record arrives.
+TEST(DashCoinStateMaintainer, HeldChainLockRecordForAnotherBlockIsNotPublished) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    auto s = drive_cl_hold(st, m, /*arm=*/true);
+    ASSERT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H));
+
+    // A competing block Y at H whose credit pool, payee cursor and SML are
+    // current, with no body folded for it.
+    const uint256 hy = raw256(0x6B);
+    st.set_credit_pool(s.bal2, hy, static_cast<int32_t>(H));
+    promote_to(st, m, hy);
+    ASSERT_EQ(m.serve_tip_height(), H) << "promoted to Y";
+
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H) - 1)
+        << "block H's record (another hash) must not be published for Y";
+    EXPECT_EQ(st.best_cl_height(), kCl1);
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H))
+        << "a slot for another block is left alone";
+    const auto d = st.bestcl_decline();
+    ASSERT_TRUE(d.has_value());
+    EXPECT_EQ((*d)[0], "bestcl-tip-cbtx-stale") << "fail closed until Y's record";
+}
+
+// A diff for the serve-tip block itself is written at once: nothing is held
+// for a block at the serve tip.
+TEST(DashCoinStateMaintainer, ServeTipBlockChainLockRecordIsWrittenAtOnce) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    m.set_body_first_serve_tip(true);
+    m.set_credit_pool_publish_at_serve_tip(true);
+    st.set_require_fresh_credit_pool(true);
+    st.set_bestcl_policy(dash::coin::BestClPolicy::ConsensusExact);
+    m.on_mn_list_update(single_mn(p2pkh_script(0x30)));
+    // A block without a coinbase cbTx: the serve tip exists, no record yet.
+    BlockType b1;
+    b1.m_txs.push_back(make_spend(raw256(0x93), 0, 500000000, H - 1));
+    b1.m_txs[0].vout[0].scriptPubKey.m_data = p2pkh_script(0x30);
+    bind_block(b1);
+    const uint256 h1 = block_hash_of(b1);
+    m.on_new_tip(H - 1, h1, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER,
+                 CURTIME, VERSION);
+    st.set_credit_pool(111'000'000LL, h1, static_cast<int32_t>(H) - 1);
+    m.on_block_connected(b1, H - 1);
+    ASSERT_EQ(m.serve_tip_height(), H - 1);
+    ASSERT_EQ(st.tip_cbtx_at_height(), 0);
+
+    m.on_mnlistdiff(diff_with_cl(uint256::ZERO, h1, static_cast<int32_t>(H) - 1,
+                                 111'000'000LL, 1, 0x41));
+    ASSERT_EQ(st.sml_current_hash(), h1);
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), -1)
+        << "a block at the serve tip is not held";
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H) - 1);
+    EXPECT_EQ(st.best_cl_height(), kCl1);
+    EXPECT_FALSE(st.bestcl_decline().has_value());
+}
+
+// A late body of an older block is written through and leaves the held
+// record alone: the next promotion still publishes it.
+TEST(DashCoinStateMaintainer, LateOlderBodyLeavesTheHeldChainLockRecord) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    auto s = drive_cl_hold(st, m, /*arm=*/true);
+    ASSERT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H));
+
+    auto b0 = make_paid_cl_block(H - 2, 110'000'000LL, p2pkh_script(0x30), 2, 0x40);
+    m.on_block_connected(b0, H - 2);
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H))
+        << "only a held value replaces the slot";
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H) - 1)
+        << "an older block never rolls the record back";
+
+    promote_to(st, m, s.h2);
+    if (m.serve_tip_height() == H) {
+        EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H));
+        EXPECT_EQ(st.tip_cbtx_cl_height(), kCl2);
+    }
+}
+
+// The best-CL guard is evaluated at publication: a BLS-verified ChainLock
+// adopted while block H's record was held is not rolled back to the older
+// committed one.
+TEST(DashCoinStateMaintainer, PublicationDoesNotRollBackANewerVerifiedChainLock) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    auto s = drive_cl_hold(st, m, /*arm=*/true);
+    m.set_chainlock_verify_fn(
+        [](int32_t, const uint256&, const std::array<uint8_t, 96>&) { return true; });
+    std::array<uint8_t, 96> sig{};
+    sig.fill(0x55);
+    m.on_new_chainlock(static_cast<int32_t>(H), s.h2, sig);
+    ASSERT_EQ(st.best_cl_height(), static_cast<int32_t>(H));
+    ASSERT_EQ(st.best_cl_provenance(), dash::coin::ClProvenance::BlsVerified);
+
+    promote_to(st, m, s.h2);
+    ASSERT_EQ(m.serve_tip_height(), H);
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H));
+    EXPECT_EQ(st.tip_cbtx_cl_height(), kCl2) << "the record is block H's";
+    EXPECT_EQ(st.best_cl_height(), static_cast<int32_t>(H))
+        << "the newer verified ChainLock stays the best";
+    EXPECT_EQ(st.best_cl_provenance(), dash::coin::ClProvenance::BlsVerified);
+}
+
+// Both rollback paths drop the held record beside the held credit pool.
+TEST(DashCoinStateMaintainer, ColdWipeDiscardsTheHeldChainLockRecord) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    auto s = drive_cl_hold(st, m, /*arm=*/true);
+    (void)s;
+    ASSERT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H));
+    m.on_sml_reorg();
+    ASSERT_EQ(st.credit_pool_height(), -1) << "the cold wipe path ran";
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), -1)
+        << "a record derived on the dropped branch is not carried across";
+}
+
+TEST(DashCoinStateMaintainer, ForkPointUndoDiscardsTheHeldChainLockRecord) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    m.set_full_block_buffer(true);
+    auto s = drive_cl_hold(st, m, /*arm=*/true);
+    ASSERT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H));
+    m.set_chain_hash_at_height_fn(
+        [&](uint32_t h) -> std::optional<uint256> {
+            if (h == H - 1) return s.h1;
+            if (h == H) return raw256(0xEE);
+            return std::nullopt;
+        });
+    m.on_sml_reorg();
+    ASSERT_EQ(st.credit_pool_height(), static_cast<int32_t>(H) - 1)
+        << "the undo path ran (fork point H-1)";
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), -1);
+}
+
+// main_dash parses both names of the switch into the one flag that reaches
+// the maintainer. Comments are stripped.
+TEST(DashCoinStateMaintainer, MainDashParsesBothNamesOfThePublicationSwitch) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto set = code.find("embedded_creditpool_publish_at_serve_tip = true;");
+    ASSERT_NE(set, std::string::npos);
+    const auto from = set > 400 ? set - 400 : 0;
+    const std::string parse = code.substr(from, set - from);
+    EXPECT_NE(parse.find("\"--embedded-creditpool-publish-at-serve-tip\""),
+              std::string::npos);
+    EXPECT_NE(parse.find("\"--embedded-publish-at-serve-tip\""), std::string::npos)
+        << "the new name must set the same flag";
+    EXPECT_NE(code.find("maintainer->set_credit_pool_publish_at_serve_tip(\n"
+                        "            embedded_creditpool_publish_at_serve_tip);"),
+              std::string::npos)
+        << "the flag must reach the maintainer";
+}
+
 // Legacy default pinned: with body-first NOT enabled, on_new_tip promotes the
 // serve tip immediately (header-first) — byte-identical pre-split behaviour
 // for every existing posture (KATs, dashd-RPC/ZMQ tip feed with no body feed).
@@ -2969,4 +3743,57 @@ TEST(DashCoinStateMaintainer, CurrentSmlStillReconcilesAFreshSnapshot) {
     EXPECT_FALSE(it->second.isValid)
         << "an SML current AT the snapshot height is authoritative and its "
            "ban must land";
+}
+
+// main_dash.cpp must run the unknown-input class limits and log the pool
+// limit gauges on the mempool stats tick, and serve them in the explorer
+// mempool info; the Mempool KATs prove nothing if that wiring is dropped.
+// Comments are stripped.
+TEST(DashMempoolLimitsWiring, MainDashRunsTheClassLimitsAndServesTheGauges) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto timer = code.find("mempool_ingest_timer->start(30,");
+    ASSERT_NE(timer, std::string::npos) << "the 30 s mempool stats tick is gone";
+    const auto end = code.find("});", timer);
+    ASSERT_NE(end, std::string::npos);
+    const std::string tick = code.substr(timer, end - timer);
+    EXPECT_NE(tick.find("mempool().maintain_unknown_class()"), std::string::npos)
+        << "the tick must run the unknown-input class limits";
+    EXPECT_NE(tick.find("mempool().limit_stats_line()"), std::string::npos)
+        << "the tick must log the pool limit gauges";
+    EXPECT_NE(code.find("{\"limits\", [&] {"), std::string::npos)
+        << "the explorer mempool info must carry the limit gauges";
+    EXPECT_NE(code.find("mp->limit_stats()"), std::string::npos);
+}
+
+// The explorer mempool info must serve the min relay fee and dust refusal
+// counts with the other limit gauges. Comments are stripped.
+TEST(DashMempoolLimitsWiring, MainDashServesTheMinFeeAndDustRefusals) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto limits = code.find("{\"limits\", [&] {");
+    ASSERT_NE(limits, std::string::npos) << "the explorer limit gauges are gone";
+    const auto end = code.find("}()},", limits);
+    ASSERT_NE(end, std::string::npos);
+    const std::string block = code.substr(limits, end - limits);
+    EXPECT_NE(block.find("{\"refused_min_fee\", ls.refused_min_fee}"), std::string::npos)
+        << "the limit gauges must serve the min relay fee refusals";
+    EXPECT_NE(block.find("{\"refused_dust\", ls.refused_dust}"), std::string::npos)
+        << "the limit gauges must serve the dust refusals";
 }

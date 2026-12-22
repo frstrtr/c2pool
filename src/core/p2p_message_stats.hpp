@@ -196,6 +196,20 @@ struct P2PMessageStats
     std::atomic<std::uint32_t> ts_clip_upper_bound{0};    // 2*SHARE_PERIOD - 1
     std::atomic<std::int64_t>  sharechain_updated_at{0};  // unix seconds, 0 = never
 
+    // DELIVERABLE 4 — inbound-share accounting (observe-only). -1 = this lane
+    // does not publish it (rendered as JSON null). The two counters are
+    // cumulative since start: share objects the sharechain adopted from peer
+    // batches, and share objects freed because nothing adopted them. The
+    // entries/bytes pairs are the wire bytes held for adopted shares not yet
+    // verified (pending) and for verified ones (cache).
+    std::atomic<std::int64_t>  ingest_shares_adopted{-1};
+    std::atomic<std::int64_t>  ingest_shares_freed{-1};
+    std::atomic<std::int64_t>  raw_share_pending_entries{-1};
+    std::atomic<std::int64_t>  raw_share_pending_bytes{-1};
+    std::atomic<std::int64_t>  raw_share_cache_entries{-1};
+    std::atomic<std::int64_t>  raw_share_cache_bytes{-1};
+    std::atomic<std::int64_t>  ingest_updated_at{0};      // unix seconds, 0 = never
+
     // Debug-gated per-message trace. OFF by default and never enabled by any
     // code path in-tree — an operator flips it deliberately. The counters, not
     // logs, are the hot-path mechanism.

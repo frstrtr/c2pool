@@ -14,7 +14,9 @@
 #include <impl/ltc/coin/p2p_node.hpp>
 #include <impl/ltc/coin/node_interface.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <deque>
 #include <map>
 #include <set>
 #include <memory>
@@ -318,21 +320,39 @@ public:
         }
     }
 
+    /// Tests only: called on each new slot's driver before it dials (the dial
+    /// interval, a handle to the driver). It runs under m_mutex (connect_peer),
+    /// so it must not call back into the broadcaster.
+    using SlotConfigurator = std::function<void(ltc::coin::p2p::NodeP2P<BroadcasterConfig>&)>;
+    void set_slot_configurator(SlotConfigurator f) { m_slot_configurator = std::move(f); }
+
     void stop()
     {
         m_running = false;
         m_maintenance_timer.cancel();
         m_peer_manager.stop();
         std::lock_guard<std::mutex> lock(m_mutex);
+        // A slot still dialing is kept alive by its pending connect (slot_life):
+        // stop its driver, so it never dials again. stop() runs on the
+        // io_context's thread or after its loop has returned (each main runs
+        // the ioc on its main thread and stops or destroys the broadcaster
+        // after the loop), so the drivers' timers are touched without a post.
+        for (auto& [key, peer] : m_peers)
+            if (peer) peer->node_p2p.stop();
         m_peers.clear();
     }
 
-    /// Broadcast full block to ALL connected peers in parallel (parent chain).
+    /// Broadcast full block to ALL handshaked peers in parallel (parent
+    /// chain). A slot without a completed handshake (a dial in flight, or a
+    /// peer that has not answered version/verack) is skipped and not
+    /// counted: the block never reaches it.
     void submit_block(ltc::coin::BlockType& block)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         int sent = 0, failed = 0;
         for (auto& [key, peer] : m_peers) {
+            if (!peer->node_p2p.is_handshake_complete())
+                continue;
             try {
                 peer->node_p2p.submit_block(block);
                 m_peer_manager.record_broadcast_success(key);
@@ -348,16 +368,23 @@ public:
                  << sent << "/" << (sent + failed) << " peers";
     }
 
-    /// Broadcast raw block bytes to ALL connected peers (parent chain).
-    /// Relay a raw block to every connected peer. Returns the number of peers
-    /// the block was successfully sent to (0 => NOT broadcast). Embedded aux
-    /// backends rely on this count to honour the never-silent-drop invariant
-    /// (#162): a found block that reached 0 peers must surface as a failure.
+    /// Broadcast raw block bytes to ALL handshaked peers (parent chain).
+    /// Relay a raw block to every peer with a completed handshake: a slot
+    /// without one (a dial in flight, or a peer that has not answered
+    /// version/verack) is skipped and not counted. Returns the number of
+    /// peers the block was successfully sent to (0 => NOT broadcast).
+    /// Embedded aux backends rely on this count to honour the
+    /// never-silent-drop invariant (#162): a found block that reached 0
+    /// peers must surface as a failure.
     size_t submit_block_raw(const std::vector<unsigned char>& block_bytes)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        int sent = 0, failed = 0;
+        int sent = 0, failed = 0, no_handshake = 0;
         for (auto& [key, peer] : m_peers) {
+            if (!peer->node_p2p.is_handshake_complete()) {
+                ++no_handshake;
+                continue;
+            }
             try {
                 peer->node_p2p.submit_block_raw(block_bytes);
                 m_peer_manager.record_broadcast_success(key);
@@ -370,8 +397,10 @@ public:
             }
         }
         if (sent + failed == 0) {
-            LOG_WARNING << "[" << m_symbol << "] Raw block broadcast: NO PEERS connected!"
-                        << " Block (" << block_bytes.size() << " bytes) NOT relayed.";
+            LOG_WARNING << "[" << m_symbol << "] Raw block broadcast: NO PEERS to relay to ("
+                        << m_peers.size() << " slot(s), " << no_handshake
+                        << " without a handshake). Block (" << block_bytes.size()
+                        << " bytes) NOT relayed.";
         } else {
             LOG_INFO << "[" << m_symbol << "] Raw block broadcast to "
                      << sent << "/" << (sent + failed) << " peers ("
@@ -380,12 +409,16 @@ public:
         return static_cast<size_t>(sent);
     }
 
-    /// Send inv announcement to ALL connected peers (merged chain relay).
+    /// Send inv announcement to ALL handshaked peers (merged chain relay).
+    /// A slot without a completed handshake is skipped and not counted
+    /// (the rule of the block sends above).
     void send_block_inv(const uint256& block_hash)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         int sent = 0;
         for (auto& [key, peer] : m_peers) {
+            if (!peer->node_p2p.is_handshake_complete())
+                continue;
             try {
                 peer->node_p2p.send_block_inv(block_hash);
                 m_peer_manager.record_broadcast_success(key);
@@ -397,6 +430,90 @@ public:
         if (sent > 0) {
             LOG_INFO << "[" << m_symbol << "] Block inv sent to " << sent << " peers";
         }
+    }
+
+    /// How long a dropped peer's address is not dialed (Core discourages a
+    /// peer it punished), and how many such addresses are kept (the oldest
+    /// goes first).
+    static constexpr std::chrono::hours DISCOURAGE_FOR{24};
+    static constexpr size_t MAX_DISCOURAGED = 1000;
+
+    /// Drop the peer `key`: it sent a tx whose scripts fail under the
+    /// mandatory flags (Core MaybePunishNodeForTx). Its address is not dialed
+    /// for DISCOURAGE_FOR (every dial goes through connect_peer), and it is
+    /// disconnected if connected. Dropped again, an address goes to the back
+    /// of the eviction order. Never the local daemon's slot; a peer the
+    /// operator named (connect-only) is neither discouraged nor disconnected,
+    /// only logged: Litecoin Core 0.21.4 MaybeDiscourageAndDisconnect
+    /// (net_processing.cpp:4162-4166, a manual peer), Dogecoin Core 1.14.9
+    /// SendRejectsAndCheckIfBanned (net_processing.cpp:2811-2814, an addnode
+    /// peer). Call on the broadcaster's io_context.
+    void drop_peer(const std::string& key)
+    {
+        if (m_local_daemon && m_local_daemon->to_string() == key)
+            return;
+        bool connected = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (manual_peer(key)) {
+                LOG_WARNING << "[" << m_symbol << "] Not dropping manually connected peer " << key
+                            << " (a tx it sent fails under the mandatory script flags)";
+                return;
+            }
+            auto [it, fresh] = m_discouraged.insert_or_assign(key, std::chrono::steady_clock::now() + DISCOURAGE_FOR);
+            if (!fresh)
+                m_discouraged_order.erase(std::find(m_discouraged_order.begin(), m_discouraged_order.end(), key));
+            m_discouraged_order.push_back(key);
+            while (m_discouraged_order.size() > MAX_DISCOURAGED) {
+                m_discouraged.erase(m_discouraged_order.front());
+                m_discouraged_order.pop_front();
+            }
+            connected = m_peers.count(key) != 0;
+        }
+        if (connected)
+            disconnect_peer(key);
+    }
+
+    /// Whether `key` is not dialed now (drop_peer, within DISCOURAGE_FOR).
+    bool is_discouraged(const std::string& key) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return discouraged_locked(key);
+    }
+
+    /// The local daemon's slot key ("host:port") while that slot has
+    /// completed a handshake (a daemon of this chain answered); nullopt with
+    /// no local daemon configured, or before (or after) its handshake.
+    std::optional<std::string> live_local_daemon_key() const
+    {
+        if (!m_local_daemon)
+            return std::nullopt;
+        const std::string key = m_local_daemon->to_string();
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_peers.find(key);
+        if (it != m_peers.end() && it->second && it->second->node_p2p.is_handshake_complete())
+            return key;
+        return std::nullopt;
+    }
+
+    /// The coin peers this broadcaster uses (/api/coin_peers in-use sets):
+    /// "connected", every slot now (the broadcaster makes outbound
+    /// connections only); "pinned", the local daemon and the connect-only
+    /// peers, connected or not.
+    nlohmann::json peers_in_use() const
+    {
+        nlohmann::json connected = nlohmann::json::array();
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (const auto& [key, peer] : m_peers)
+                connected.push_back(key);
+        }
+        nlohmann::json pinned = nlohmann::json::array();
+        if (m_local_daemon)
+            pinned.push_back(m_local_daemon->to_string());
+        for (const auto& addr : m_peer_manager.config().connect_only)
+            pinned.push_back(addr.to_string());
+        return nlohmann::json{{"connected", std::move(connected)}, {"pinned", std::move(pinned)}};
     }
 
     int connected_count() const
@@ -621,6 +738,10 @@ private:
         auto addr = endpoint.to_net_service();
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            if (discouraged_locked(key)) {
+                LOG_DEBUG_COIND << "[" << m_symbol << "] connect_peer: " << key << " is discouraged (drop_peer)";
+                return;
+            }
             if (m_peers.count(key)) {
                 LOG_DEBUG_COIND << "[" << m_symbol << "] connect_peer: already connected to " << key;
                 return;
@@ -750,7 +871,13 @@ private:
             if (m_request_mempool) {
                 peer->node_p2p.enable_mempool_request();
             }
+            // The local daemon's txs are taken without a matching request
+            // (its BIP35 answer can outrun the request set).
+            if (m_local_daemon && *m_local_daemon == endpoint)
+                peer->node_p2p.set_takes_unrequested_txs(true);
 
+            if (m_slot_configurator)
+                m_slot_configurator(peer->node_p2p);
             peer->node_p2p.connect(addr);
 
             // Send getaddr after connection for peer discovery
@@ -768,7 +895,12 @@ private:
         LOG_INFO << "[" << m_symbol << "] Disconnecting P2P peer: " << key;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            m_peers.erase(key);
+            if (auto it = m_peers.find(key); it != m_peers.end()) {
+                // A pending connect keeps the slot alive (slot_life): its
+                // driver is stopped so it never dials again.
+                if (it->second) it->second->node_p2p.stop();
+                m_peers.erase(it);
+            }
         }
         m_peer_manager.notify_disconnected(key);
     }
@@ -839,6 +971,24 @@ private:
     mutable std::mutex m_mutex;
     std::map<std::string, std::shared_ptr<BroadcastPeer>> m_peers;
     bool m_running{true};
+    // Addresses not dialed until their time (drop_peer; m_mutex), oldest first.
+    std::map<std::string, std::chrono::steady_clock::time_point> m_discouraged;
+    std::deque<std::string> m_discouraged_order;
+
+    // A peer the operator named (PeerManagerConfig::connect_only).
+    bool manual_peer(const std::string& key) const
+    {
+        for (const auto& addr : m_peer_manager.config().connect_only)
+            if (auto ep = PeerEndpoint::from(addr); ep && ep->to_string() == key)
+                return true;
+        return false;
+    }
+
+    bool discouraged_locked(const std::string& key) const
+    {
+        auto it = m_discouraged.find(key);
+        return it != m_discouraged.end() && std::chrono::steady_clock::now() < it->second;
+    }
 
     BlockCallback        m_on_new_block;
     TxCallback           m_on_new_tx;
@@ -857,6 +1007,7 @@ private:
     RawHeadersParser     m_raw_headers_parser;
     RawHeadersSink       m_raw_headers_sink;        // NMC AuxPoW header-feed (optional)
     RawBlockParser       m_raw_block_parser;
+    SlotConfigurator     m_slot_configurator;
     BlockLogQuiet        m_block_log_quiet;
     bool                 m_request_mempool{false};  // BIP 35 mempool sync
 };

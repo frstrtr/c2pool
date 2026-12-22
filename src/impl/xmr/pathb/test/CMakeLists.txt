@@ -38,6 +38,7 @@
 #   v37_xmr_coinbase_reserve_kat     N(B) at Z/2; the two written forms are equal
 #   xmr_coinbase_output_gate_kat     N rule caps outputs; in-bin cut; cap 10000
 #   xmr_window_split_kat             q_i = floor(R w_i / W), Sum(vout) == R
+#   v37_xmr_window_independent_kat   window + split against a second, independent Python calculation
 #   v37_xmr_coinbase_output_order_kat  hf16 by identity ascending; no fee output; hf17 Ko order, equal Ko
 #   v37_xmr_coinbase_extra_layout_kat  hf16 PBX1 extra 74 B; miner tx weighed; hf17 extra; mainnet sample
 #   v37_xmr_bin_fold_kat             fold at f, seal D_fin 0, late push REFUSED
@@ -54,6 +55,8 @@
 # Slice S3b-2 KAT (pathb_miner_tx.hpp, pathb_coinbase_split.hpp; unwired):
 #   v37_xmr_pathb_miner_tx_kat       mainnet blocks 3755897 / 3755902 / 3774472 byte for byte;
 #                                    canonical miner tx self-golden; KeyCache; #12 outcomes
+#   v37_xmr_wallet_side_kat          the miner's wallet (gen_wallet_side.py) finds and spends
+#                                    every output of build_miner_tx_hf16; login texts
 #
 # Slice S4 (the ratchet activation module; pathb_ratchet_activation.hpp,
 # pathb_lane_rules.hpp, pathb_hello.hpp; unwired) KATs:
@@ -96,6 +99,7 @@
 # tools/ci/check_test_target_allowlist.py, so every target below is listed by
 # hand in BOTH `--target` lists of .github/workflows/build.yml.
 # gen_pathb_golden.py regenerates the side_data_v3 and ratchet-state golden vectors.
+# gen_wallet_side.py regenerates v37_xmr_wallet_side_cases.hpp.
 # ─────────────────────────────────────────────────────────────────────────────
 
 if (BUILD_TESTING)
@@ -129,6 +133,7 @@ if (BUILD_TESTING)
             v37_xmr_coinbase_reserve_kat
             xmr_coinbase_output_gate_kat
             xmr_window_split_kat
+            v37_xmr_window_independent_kat
             v37_xmr_coinbase_output_order_kat
             v37_xmr_coinbase_extra_layout_kat
             v37_xmr_bin_fold_kat
@@ -141,6 +146,7 @@ if (BUILD_TESTING)
             v37_xmr_pathb_coinbase_kat
             v37_xmr_pathb_e2e_kat
             v37_xmr_pathb_miner_tx_kat
+            v37_xmr_wallet_side_kat
             v37_xmr_epoch_kat
             xmr_epoch_tally_kat
             v37_xmr_ballot_kat
@@ -206,15 +212,24 @@ if (BUILD_TESTING)
             LABELS slow FIXTURES_REQUIRED v37_xmr_pathb_node_join_kat_shards)
     # v37_xmr_pathb_node_kat runs as the shards v37_xmr_pathb_node_kat_s0 .. _s3 (--shard=i/4); the test
     # v37_xmr_pathb_node_kat gathers their results (--gather=4) and requires them as a fixture.
+    # Each shard holds a RESOURCE_LOCK named after itself; v37_xmr_relay_discovery_kat (src/c2pool/v37/test) holds all
+    # four, so it never runs while a shard runs. The names are listed in the GLOBAL property V37_PATHB_NODE_KAT_LOCKS.
     set(_node_shards 0 1 2 3)
     list(LENGTH _node_shards _node_n)
     set(_node_out ${CMAKE_CURRENT_BINARY_DIR}/v37_xmr_pathb_node_kat.result)
+    set(_node_kat_locks)
     foreach(_node_shard IN LISTS _node_shards)
         add_test(NAME v37_xmr_pathb_node_kat_s${_node_shard}
                 COMMAND v37_xmr_pathb_node_kat --shard=${_node_shard}/${_node_n} --out=${_node_out})
         set_tests_properties(v37_xmr_pathb_node_kat_s${_node_shard} PROPERTIES
-                LABELS slow COST 390 FIXTURES_SETUP v37_xmr_pathb_node_kat_shards)
+                LABELS slow COST 390 FIXTURES_SETUP v37_xmr_pathb_node_kat_shards
+                RESOURCE_LOCK v37_xmr_pathb_node_kat_s${_node_shard})
+        list(APPEND _node_kat_locks v37_xmr_pathb_node_kat_s${_node_shard})
     endforeach()
+    # Shard 0 runs meterpace alone (its weight in the section table); its TIMEOUT is derived from its measured time
+    # under ASan and UBSan. The other shards keep CTest's default.
+    set_tests_properties(v37_xmr_pathb_node_kat_s0 PROPERTIES TIMEOUT 3240)
+    set_property(GLOBAL PROPERTY V37_PATHB_NODE_KAT_LOCKS ${_node_kat_locks})
     add_test(NAME v37_xmr_pathb_node_kat COMMAND v37_xmr_pathb_node_kat --gather=${_node_n} --out=${_node_out})
     set_tests_properties(v37_xmr_pathb_node_kat PROPERTIES
             LABELS slow FIXTURES_REQUIRED v37_xmr_pathb_node_kat_shards)

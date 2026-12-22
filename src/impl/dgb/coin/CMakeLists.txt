@@ -10,6 +10,7 @@ set(dgb_coin_impl
     rpc.hpp rpc.cpp
     rpc_conf.hpp
     rpc_request.hpp
+    gbt_poller.hpp gbt_poller.cpp
     softfork_check.hpp
     p2p_connection.hpp p2p_connection.cpp
     p2p_node.cpp p2p_node.hpp
@@ -36,4 +37,4 @@ set(dgb_coin_interface
 
 add_library(dgb_coin ${dgb_coin_interface} ${dgb_coin_impl})
 
-target_link_libraries(dgb_coin core nlohmann_json::nlohmann_json)
+target_link_libraries(dgb_coin core dgb_pow nlohmann_json::nlohmann_json)   # dgb_pow: the five algos' PoW (header_sample_build)

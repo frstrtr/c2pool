@@ -37,6 +37,11 @@ struct TipAdvance
     uint8_t  address_p2sh_version{0};
     uint32_t curtime{0};
     uint32_t version{0};
+    // mtp_at_tip is over the full 11-header window of the tip. When false
+    // (e.g. right after a cold start) the template's mintime is 0: no submit
+    // floor from an MTP over fewer headers, which can be later than the
+    // network's. mtp_at_tip keeps its other uses (lock-time cutoff, MNHF).
+    bool     mtp_window_complete{true};
 };
 
 /// Header/think path payload: a block was connected to the active chain. The
@@ -135,17 +140,19 @@ struct Node
     // maintainer seeds forward. CoinStateMaintainer::on_mnlistdiff subscribes.
     Event<coin::vendor::CSimplifiedMNListDiff> new_mnlistdiff;
 
-    // SPV A1 (parity audit): fires when dashd announces a ChainLock has
-    // been aggregated for a block. Carries {block_hash, height}.
-    // Consumers (e.g. block-find submit handler) can consult
-    // m_chainlocked_blocks to know whether a found block is now
-    // irreversible.
+    // SPV A1 (parity audit): fires when a peer relays a ChainLock for a
+    // block. Carries {block_hash, height} exactly as received: the signature
+    // is NOT verified at this point, so a consumer must not keep per-message
+    // state from it. There is deliberately no store of received ChainLocks
+    // here: a peer can relay any number of distinct ones, so such a store
+    // would grow without bound. The only state taken from a ChainLock is the
+    // single best one the maintainer adopts AFTER its signature verifies
+    // (new_chainlock_sig below -> on_new_chainlock).
     Event<std::pair<uint256, int32_t>> new_chainlock;
-    std::map<uint256, int32_t> chainlocked_blocks; // block_hash -> height
 
     // ChainLock reception WITH the recovered 96-byte threshold signature. The
     // clsig wire message carries {height, block_hash, sig(96B)}; new_chainlock
-    // above intentionally drops the sig (it only feeds the finalization map).
+    // above intentionally drops the sig.
     // The daemonless CCbTx path needs the sig itself: bestCLSignature is a
     // committed field of the type-5 coinbase payload, so the maintainer adopts
     // the freshest observed ChainLock's height + sig via on_new_chainlock.
@@ -173,6 +180,10 @@ struct Node
         uint256                                       cycle_hash;
         std::array<uint8_t, 96>                       sig{};
         uint256                                       inv_hash;    // SerializeHash(payload), diag only
+        std::string                                   peer;        // the peer that delivered it ("" = unknown)
+        // Asked for by the lock drain (CoinClient LOCK DRAIN): its tx is not
+        // asked for (CoinStateMaintainer::on_new_isdlock `ask_for_tx`).
+        bool                                          from_drain{false};
     };
     Event<IsdLockEvent> new_isdlock;
 
@@ -243,6 +254,7 @@ struct Node
         std::vector<uint8_t> vch_sig;
         uint256              sig_hash;      // govobject_signature_hash
         std::string          peer_key;      // session that delivered it
+        int64_t              time{0};       // nTime: creation time (trigger rate check)
     };
     Event<GovObjectRecord> new_govobject;
 

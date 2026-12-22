@@ -140,8 +140,8 @@ struct Rig {
 
 chain::RawShare raw(uint64_t type, const Bytes& wire) { return chain::RawShare(type, PackStream(wire)); }
 
-// The same wire with `pad` trailing bytes: still parses (the loader ignores
-// trailing bytes), so only a size cap can refuse it before X11.
+// The same wire with `pad` bytes after the share's end. The size caps refuse
+// it before any parsing; the loader would refuse it too.
 chain::RawShare padded(uint64_t type, Bytes wire, std::size_t pad)
 {
     wire.resize(wire.size() + pad, 0x00);
@@ -275,7 +275,7 @@ TEST(DashSharePrecheck, OversizeV36ShareDroppedBeforeX11)
     const Bytes w = wire_of(sh[0].share);
 
     Rig rig(p, SharechainConfig::data_subdir(false));
-    // Parses on every revision: the padding is trailing bytes.
+    // The per-share cap applies to the raw contents size, before parsing.
     rig.actual().handle_message(
         dash::message_shares::make_raw(std::vector<chain::RawShare>{padded(36, w, 65536)}), rig.peer);
     rig.pump();

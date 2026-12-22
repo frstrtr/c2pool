@@ -51,7 +51,11 @@ concurrency:
 
 jobs:
   evaluate:
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
+    # GitHub-hosted for every event: gh/jq/openssl against the REST API only,
+    # no checkout. check_suite and pull_request_target never matched the old
+    # fork-fallback test, so every evaluation used to take a c2pool-build
+    # runner.
+    runs-on: ubuntu-24.04
     steps:
       - name: Evaluate gate and merge if green and authorized
         env:

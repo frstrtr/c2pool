@@ -45,7 +45,7 @@ struct SharechainConfig
     static constexpr uint32_t SPREAD                    = 10;     // blocks
     static constexpr uint32_t MINIMUM_PROTOCOL_VERSION  = 1700;   // protocol v1700 floor (COLD accept-all; oracle dash.py:23)
 
-    // ── v36 crossing protocol versions (c2pool v36-native — NOT oracle-derived) ──
+    // ── v36 protocol versions (c2pool v36-native — NOT oracle-derived) ──────────
     // The DASH oracle (frstrtr/p2pool-dash) has NO NEW_MINIMUM_PROTOCOL_VERSION and
     // NO advertised-capability field; MINIMUM_PROTOCOL_VERSION is the static 1700 net
     // constant. The two values below are c2pool v36-native choices made at the ratchet
@@ -56,16 +56,19 @@ struct SharechainConfig
     //     =3500 and matches the cross-coin v36 protocol lineage (ltc advertises 3600 for
     //     v36 capability). The accept floor is NEVER set to this statically — that was the
     //     v36 min-proto-3600 transition regression (a hard cut that blocked pre-v36 peers
-    //     from joining). It is reached ONLY by the work-weighted 95% AutoRatchet
-    //     (auto_ratchet.hpp), so a node still JOINS at the cold 1700 floor and ratchets UP.
+    //     from joining). Only the work-weighted 95% auto-ratchet (node.cpp
+    //     apply_min_protocol_ratchet, auto_ratchet.hpp) lifts the floor to it, and the
+    //     ratchet runs only on a best share of share type >= 36. The public sharechain is
+    //     share type 16, so its floor stays at the cold 1700; the isolated v36 network
+    //     starts at ISOLATED_V36_PROTOCOL_VERSION (3601), above this target.
     //
-    //   ADVERTISED_PROTOCOL_VERSION (3600): the protocol version a v36-capable DASH node
-    //     puts on the wire in its version handshake. Required for ratchet COHERENCE: once
-    //     two nodes ratchet their accept floor to 3600 they must each advertise >= 3600 or
-    //     they would reject each other. Backward-compatible: legacy p2pool-dash peers accept
-    //     any version >= their own 1700 floor, so advertising 3600 pre-crossing rejects
-    //     nobody and does NOT prematurely negotiate the "actual" (v36) protocol path
-    //     (handle_version gates that on the accept floor being ratcheted, not on the advert).
+    //   ADVERTISED_PROTOCOL_VERSION (3600): the protocol version a DASH node on the public
+    //     sharechain puts on the wire in its version handshake (PUBLIC_PROFILE below). It
+    //     is >= NEW_MINIMUM_PROTOCOL_VERSION, so two nodes whose accept floor is 3600 admit
+    //     each other. p2pool-dash peers accept any version >= their own 1700 floor, so
+    //     advertising 3600 rejects nobody and does NOT negotiate the "actual" (v36)
+    //     protocol path (handle_version gates that on the accept floor being ratcheted,
+    //     not on the advert).
     static constexpr uint32_t NEW_MINIMUM_PROTOCOL_VERSION = 3600;  // AutoRatchet TARGET floor (v36-native)
     static constexpr uint32_t ADVERTISED_PROTOCOL_VERSION  = 3600;  // v36-capability advert (>= target floor)
 
@@ -757,13 +760,14 @@ inline void apply_sharechain_identity(SharechainConfig::NamedNetwork named,
 // (SharechainConfig::V36_P2P_PORT);
 // IP literals, so dialing needs no DNS. An explicit --addnode/--connect
 // replaces the whole list.
+//
+// No public v36 seed nodes yet: the list is empty, and a node started with
+// --net dash-v36 and no --addnode/--connect says so at startup. A seed set
+// comes with a public v36 deployment, as its own change.
 // ---------------------------------------------------------------------------
 inline std::vector<std::string> v36_network_seed_hosts()
 {
-    return {
-        "158.220.92.171:8998",   // dash.voidbind.com
-        "109.123.238.32:8998",   // Singapore
-    };
+    return {};
 }
 
 // ---------------------------------------------------------------------------
@@ -776,12 +780,13 @@ inline std::vector<std::string> v36_network_seed_hosts()
 // is ever added. (A learned-peer book from another identity cannot leak in:
 // addrs.json lives under SharechainConfig::data_subdir(), which is
 // identity-scoped.)
-// DASH has no separate regtest identity (--regtest maps onto testnet), so the
-// regtest arm is kept for signature parity and passed false by main_dash.
+// DASH has no separate regtest identity (--regtest maps onto testnet); the
+// regtest arm is the isolated (no seed) mode main_dash takes under --offline
+// with no --addnode/--connect (dash/network_plan.hpp).
 // ---------------------------------------------------------------------------
 enum class SharechainBootstrapMode {
     ExplicitPeers,        // --addnode/--connect given: dial ONLY those
-    RegtestIsolated,      // (unused on DASH; BTC parity)
+    RegtestIsolated,      // --offline, no explicit peers: 0 seeds
     CustomNetSuppressed,  // custom --network-id, no explicit peers: 0 public seeds
     PublicDefault,        // public net, no explicit peers: compiled defaults (none today)
     V36NetworkSeeds,      // --net dash-v36, no explicit peers: v36_network_seed_hosts() only

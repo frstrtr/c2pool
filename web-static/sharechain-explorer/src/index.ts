@@ -38,6 +38,8 @@ export {
   type NegotiateResult,
   type StreamSubscription,
   type WireBlockMarkers,
+  type WireFoundBlockRow,
+  type WireMergedBlockRow,
 } from './transport/types.js';
 export {
   createHttpTransport,

@@ -138,6 +138,16 @@ struct CompactReceiveVerdict
     const char* reason{""};
 };
 
+// Dash Core vExtraTxnForCompact: recent unknown-input and refused txs a
+// compact block is matched against after the pool (InitData's extra_txn).
+// `snapshot` gives the ring as (instance hash, tx); `hits` hears how many
+// slots it filled. An empty snapshot fn = no ring.
+struct CompactExtraTxn {
+    std::function<std::vector<std::pair<uint256, vendor::CTransactionRef>>()> snapshot;
+    std::function<void(size_t)> hits;
+    explicit operator bool() const { return static_cast<bool>(snapshot); }
+};
+
 class CompactBlockReceiver
 {
 public:
@@ -163,7 +173,11 @@ public:
 
         auto pdb = std::make_unique<vendor::PartiallyDownloadedBlock>(
             m_mempool, m_max_block_size);
-        const auto st = pdb->InitData(cmpct, {});
+        std::vector<std::pair<uint256, vendor::CTransactionRef>> extra;
+        if (m_extra) extra = m_extra.snapshot();
+        const auto st = pdb->InitData(cmpct, extra);
+        if (st == vendor::READ_STATUS_OK && m_extra.hits && pdb->ExtraTxnHits() > 0)
+            m_extra.hits(pdb->ExtraTxnHits());
         if (st == vendor::READ_STATUS_INVALID) {
             v.kind = CompactReceiveVerdict::Kind::Reject;
             v.reason = "cmpctblock InitData invalid";
@@ -251,6 +265,10 @@ public:
         m_mempool = std::move(mempool);
     }
     bool has_mempool_provider() const { return static_cast<bool>(m_mempool); }
+    // The extra ring the next cmpctblock is matched against after the pool
+    // (or none, with an empty CompactExtraTxn). Same rule as the provider.
+    void set_extra_txn(CompactExtraTxn extra) { m_extra = std::move(extra); }
+    bool has_extra_txn() const { return static_cast<bool>(m_extra); }
 
     size_t parked_count() const { return m_parked.size(); }
     bool has_parked(const std::string& peer) const
@@ -315,6 +333,7 @@ private:
     }
 
     vendor::MempoolShortIdProvider m_mempool;
+    CompactExtraTxn m_extra;
     size_t m_max_block_size;
     std::map<Key, Parked> m_parked;
     uint64_t m_seq{0};

@@ -263,8 +263,11 @@ public:
 
     // Handle a parsed "login" request: allocate extra_nonce + rpc_id, build the
     // first job, reply with build_login_ok. Returns false to drop the client.
+    // With no_job given, a first job that cannot be built sends no reply: *no_job
+    // is set and true is returned (the caller keeps the login). Without it, the
+    // error "No job available" is sent, as before.
     bool handle_login(XmrStratumSession& s, std::uint32_t req_id,
-                      std::string_view login);
+                      std::string_view login, bool* no_job = nullptr);
 
     // Handle a parsed "submit" request. Two-stage, mirroring p2pool: (1) fast
     // synchronous field/job checks + optional network-block fast path; (2) the

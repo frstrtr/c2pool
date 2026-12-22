@@ -425,6 +425,9 @@ public:
     // there is no m_on_merged_block_check (present in btc for the DOGE aux leg).
     // Fired when a share passes verification (LevelDB known_verified persistence).
     std::function<void(const uint256&)> m_on_share_verified;
+    // Fired when verify_share() refuses a share (attempt_verify's catch): the
+    // node drops what it held for the share pending verification.
+    std::function<void(const uint256&)> m_on_share_verify_failed;
     // Fired when a verified share meets the BCH block target (found block).
     std::function<void(const uint256&)> m_on_block_found;
     // Fired for every verified share with its difficulty + miner script
@@ -522,14 +525,16 @@ public:
         }
         catch (const std::exception& e)
         {
+            if (m_on_share_verify_failed)
+                m_on_share_verify_failed(share_hash);
             // Counter for log throttling only — p2pool retries every think().
             auto& cnt = m_verify_fail_count[share_hash];
             ++cnt;
             if (cnt <= 3 || cnt % 10 == 0)
                 LOG_WARNING << "attempt_verify FAILED (" << cnt
-                            << ") for " << share_hash.ToString().substr(0,16)
+                            << ") for " << share_hash.ToString()
                             << " acc_height=" << acc_height
-                            << " last=" << (last.IsNull() ? "null" : last.ToString().substr(0,16))
+                            << " last=" << (last.IsNull() ? "null" : last.ToString())
                             << " error: " << e.what();
             return false;
         }
@@ -1541,16 +1546,26 @@ public:
         std::map<std::vector<unsigned char>, double> result;
         uint64_t sum = 0;
 
+        // The weights are keyed by address (python share.address). Each
+        // address gets its own floor-rounded amount, as python pays it; two
+        // addresses for one script are summed here because this map is keyed
+        // by script (what that script receives). An address equal to python's
+        // donation_address is paid inside the donation output.
+        const auto& net = pool_v35_net();
+        const std::vector<unsigned char> donation_key(net.donation_address.begin(),
+                                                      net.donation_address.end());
         if (!total_weight.IsNull())
         {
-            for (const auto& [script, weight] : weights)
+            for (const auto& [key, weight] : weights)
             {
                 // V35: 99.5% to PPLNS — subsidy * 199 * weight / (200 * total_weight)
                 // Reference: data.py line 924
                 uint64_t amount = (uint288(subsidy) * uint288(199) * weight / (uint288(200) * total_weight)).GetLow64();
-                if (amount > 0)
+                if (amount > 0 && key != donation_key)
                 {
-                    result[script] = static_cast<double>(amount);
+                    auto script = v35_address_to_script(
+                        std::string_view(reinterpret_cast<const char*>(key.data()), key.size()), net);
+                    result[script] += static_cast<double>(amount);
                     sum += amount;
                 }
             }
@@ -1641,8 +1656,9 @@ private:
                     auto att = chain::target_to_average_attempts(target);
                     delta.total_weight = att * 65535;
                     delta.total_donation_weight = att * static_cast<uint32_t>(obj->m_donation);
-                    auto addr_bytes = get_share_script(obj);
-                    delta.weights[addr_bytes] = att * static_cast<uint32_t>(65535 - obj->m_donation);
+                    // Pre-v36 (flat) PPLNS is keyed by python's share.address,
+                    // not by script: two strings for one script stay two keys.
+                    delta.weights[v35_pplns_key(obj)] = att * static_cast<uint32_t>(65535 - obj->m_donation);
                 });
                 return delta;
             },

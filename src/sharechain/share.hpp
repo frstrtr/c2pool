@@ -100,7 +100,18 @@ public:
             throw std::invalid_argument("ShareVariants::unpack -- version unsupported!");
         
         auto share = LoadMethods[version]();
-        share.Unserialize(is);
+        // The object is heap-allocated above and nobody owns it until this
+        // returns: a stream that ends early or a field that fails to read
+        // throws out of Unserialize, so free it before passing the throw on.
+        try
+        {
+            share.Unserialize(is);
+        }
+        catch (...)
+        {
+            share.destroy();
+            throw;
+        }
 
         return share;
     }

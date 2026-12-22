@@ -25,6 +25,7 @@
 #include <core/uint256.hpp>
 #include <core/log.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -341,14 +342,20 @@ public:
         return m_store.remove(make_block_key(height));
     }
 
-    /// Prune raw blocks below (tip_height - keep_depth).
+    /// Prune raw blocks below (tip_height - keep_depth). The first call after
+    /// open (or reset) also removes every body an earlier run left below that
+    /// height (remove_raw_blocks_below).
     uint32_t prune_raw_blocks(uint32_t tip_height, uint32_t keep_depth) {
         if (tip_height <= keep_depth) return 0;
         uint32_t prune_below = tip_height - keep_depth;
-        // Skip already-pruned range on first call (same fix as UTXOViewCache::prune_undo)
         if (m_oldest_block_height == 0 && prune_below > 0) {
+            const uint32_t swept = remove_raw_blocks_below(prune_below);
             m_oldest_block_height = prune_below;
-            return 0;
+            if (swept > 0) {
+                LOG_INFO << "[UTXO-DB] Pruned " << swept << " raw blocks below height "
+                         << prune_below << " (keep_depth=" << keep_depth << ", first prune)";
+            }
+            return swept;
         }
         constexpr uint32_t MAX_PRUNE_BATCH = 500;
         uint32_t end = std::min(prune_below, m_oldest_block_height + MAX_PRUNE_BATCH);
@@ -363,6 +370,34 @@ public:
                      << end << " (keep_depth=" << keep_depth << ")";
         }
         return pruned;
+    }
+
+    /// Remove every stored raw block below `floor`, in one batch. Keys are
+    /// 'F' + big-endian height, so one pass over one snapshot, from the lowest
+    /// key up to the first key at or above `floor`, finds them all: one seek,
+    /// then the stored keys in order (each step loads the block that holds its
+    /// value). Only the keys found are removed. Returns the bodies removed.
+    uint32_t remove_raw_blocks_below(uint32_t floor) {
+        std::vector<std::string> found;
+        const bool scanned = m_store.for_each_prefix_at(m_store.snapshot(), "F",
+            [&found, floor](std::string_view key, std::string_view) {
+                if (key.size() != 5)
+                    return true;   // not a block key
+                const uint32_t h = (uint32_t(uint8_t(key[1])) << 24) | (uint32_t(uint8_t(key[2])) << 16)
+                                 | (uint32_t(uint8_t(key[3])) << 8) | uint32_t(uint8_t(key[4]));
+                if (h >= floor)
+                    return false;  // the rest are in the window
+                found.emplace_back(key);
+                return true;
+            });
+        if (!scanned || found.empty())
+            return 0;
+        auto batch = m_store.create_batch();
+        for (const auto& k : found)
+            batch.remove(k);
+        if (!batch.commit())
+            return 0;
+        return static_cast<uint32_t>(found.size());
     }
 
     // ── Re-anchor (wipe) ────────────────────────────────────────────────

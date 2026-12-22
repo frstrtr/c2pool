@@ -29,6 +29,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <future>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -129,6 +131,25 @@ struct IoThread
         if (thread.joinable()) thread.join();
     }
 };
+
+// Runs fn on the io thread of `ioc` and waits for it to finish, rethrowing what
+// it threw. For node entry points that assert they run on the IO thread
+// (NodeImpl::is_io_thread). `ioc` must be running, e.g. under an IoThread.
+template <typename Fn>
+void run_on_io(boost::asio::io_context& ioc, Fn&& fn)
+{
+    std::promise<void> done;
+    auto finished = done.get_future();
+    boost::asio::post(ioc, [&] {
+        try {
+            fn();
+            done.set_value();
+        } catch (...) {
+            done.set_exception(std::current_exception());
+        }
+    });
+    finished.get();
+}
 
 struct Frame
 {

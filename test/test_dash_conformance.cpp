@@ -876,18 +876,18 @@ TEST(DashConformanceVersionNeg, PlainCountAndWeightVsOutOfBandKat) {
         << "v36 weight != CPython KAT (3x diff1 work)";
 }
 
-// 60% SUCCESSOR switch gate, PPLNS-WEIGHTED exact-rational semantics (D1 /
-// F10 685669e9). KAT booleans from CPython have_w*100 >= total_w*60 (no floor).
-// The 4/7 case now REJECTS (400 < 420) where the prior plain-floor gate cleared
-// it (thr=floor(4.2)=4) -- the exact divergence D1 standardizes away.
+// 60% SUCCESSOR switch gate, PPLNS-WEIGHTED, oracle floor form (#1944):
+// p2pool-merged-v36 data.py:1492 rejects iff have < sum*60//100. KAT booleans
+// from CPython `not (have < total*60//100)`. The 4/7 case ACCEPTS: the threshold
+// is floor(4.2) = 4 (the cross-multiplied 400 >= 420 would reject it).
 TEST(DashConformanceVersionNeg, SuccessorGuard60PercentWeightedKat) {
     using dash::version_negotiation::successor_switch_allowed;
     EXPECT_TRUE (successor_switch_allowed({{36u, uint288(6u)},  {16u, uint288(4u)}},  36u)); // 6/10 = 60%
     EXPECT_FALSE(successor_switch_allowed({{36u, uint288(5u)},  {16u, uint288(5u)}},  36u)); // 5/10 = 50%
     EXPECT_TRUE (successor_switch_allowed({{36u, uint288(60u)}, {16u, uint288(40u)}}, 36u)); // 60/100 = 60%
     EXPECT_FALSE(successor_switch_allowed({{36u, uint288(59u)}, {16u, uint288(41u)}}, 36u)); // 59/100 = 59%
-    EXPECT_FALSE(successor_switch_allowed({{36u, uint288(4u)},  {16u, uint288(3u)}},  36u)); // 4/7: 400 < 420 -> reject
-    EXPECT_FALSE(successor_switch_allowed({{36u, uint288(3u)},  {16u, uint288(4u)}},  36u)); // 3/7: 300 < 420 -> reject
+    EXPECT_TRUE (successor_switch_allowed({{36u, uint288(4u)},  {16u, uint288(3u)}},  36u)); // 4/7: 4 >= floor(4.2)=4 -> accept
+    EXPECT_FALSE(successor_switch_allowed({{36u, uint288(3u)},  {16u, uint288(4u)}},  36u)); // 3/7: 3 <  4 -> reject
     EXPECT_FALSE(successor_switch_allowed({}, 36u));                                          // empty
 }
 
@@ -913,9 +913,18 @@ TEST(DashConformanceVersionNeg, CrossingSuccessorFloor85Kat) {
     EXPECT_TRUE (successor_switch_allowed(w70, 36u, false)); // post-crossing: clears (delegates)
     EXPECT_FALSE(successor_switch_allowed(w70, 36u, true));  // crossing: 70 < 85 -> DENY (fork-safe)
 
-    // 85% boundary: exact rational, floor cleared at exactly 85%.
-    EXPECT_TRUE (successor_switch_allowed(w85, 36u, true));  // 8500 >= 8500
-    EXPECT_FALSE(successor_switch_allowed(w84, 36u, true));  // 8400 <  8500 -> deny
+    // 85% boundary, T=100 (85*T a multiple of 100: floor and exact agree).
+    EXPECT_TRUE (successor_switch_allowed(w85, 36u, true));  // 85 >= 85
+    EXPECT_FALSE(successor_switch_allowed(w84, 36u, true));  // 84 <  85 -> deny
+
+    // 85% boundary, T=7 (#1944): oracle p2pool-dash data.py:392 threshold is
+    // 7*85//100 = floor(5.95) = 5, so have=5 ACCEPTS and have=4 rejects.
+    const std::map<uint64_t, uint288> w5of7 = {{36u, uint288(5u)}, {16u, uint288(2u)}};
+    const std::map<uint64_t, uint288> w4of7 = {{36u, uint288(4u)}, {16u, uint288(3u)}};
+    EXPECT_TRUE (successor_switch_allowed(w5of7, 36u, true));  // 5 >= 5 -> accept
+    EXPECT_FALSE(successor_switch_allowed(w4of7, 36u, true));  // 4 <  5 -> deny
+    // The unified 60% gate at T=7: threshold floor(4.2) = 4, so 4/7 clears there.
+    EXPECT_TRUE (successor_switch_allowed(w4of7, 36u, false));
 
     // Above the floor: both gates agree.
     EXPECT_TRUE (successor_switch_allowed(w90, 36u, true));
@@ -933,6 +942,30 @@ TEST(DashConformanceVersionNeg, CrossingSuccessorFloor85Kat) {
     for (const auto* w : {&w50, &w70, &w85, &w90})
         EXPECT_EQ(successor_switch_allowed(*w, 36u, false),
                   successor_switch_allowed(*w, 36u));
+}
+
+// #1944: both successor gates equal the oracle expression for every tally of
+// T = 1..200 equal-weight shares, every have = 0..T. The oracle rejects iff
+//   have < T*pct//100     (p2pool-dash data.py:392 pct=85; merged-v36 data.py:1492 pct=60)
+// Written here with plain integers as the oracle writes it, independent of uint288.
+TEST(DashConformanceVersionNeg, SuccessorGatesMatchOracleFloorTable) {
+    using dash::version_negotiation::successor_switch_allowed;
+    int split_60 = 0, split_85 = 0;  // cases where floor and cross-multiplied differ
+    for (uint64_t T = 1; T <= 200; ++T) {
+        for (uint64_t have = 0; have <= T; ++have) {
+            const std::map<uint64_t, uint288> w = {{36u, uint288(have)}, {16u, uint288(T - have)}};
+            const bool oracle_60 = !(have < T * 60 / 100);
+            const bool oracle_85 = !(have < T * 85 / 100);
+            ASSERT_EQ(successor_switch_allowed(w, 36u), oracle_60) << "T=" << T << " have=" << have;
+            ASSERT_EQ(successor_switch_allowed(w, 36u, false), oracle_60) << "T=" << T << " have=" << have;
+            ASSERT_EQ(successor_switch_allowed(w, 36u, true), oracle_85) << "T=" << T << " have=" << have;
+            split_60 += oracle_60 != (have * 100 >= T * 60);
+            split_85 += oracle_85 != (have * 100 >= T * 85);
+        }
+    }
+    // The table covers the boundary cases where the two forms disagree (T=7 is one).
+    EXPECT_GT(split_60, 0);
+    EXPECT_GT(split_85, 0);
 }
 
 // v36 activation gate, exact-rational 95% on the work-weighted tally. KAT
@@ -1019,14 +1052,14 @@ TEST(DashConformanceVersionNeg, SwitchClassifier5CaseKat) {
 }
 
 // === dash::verify_share: the WIRED accept-path entry (not the isolated
-// primitives above, and not the orphan verify_version_transition the S8-prep
-// KAT used). Proves the version-boundary gate fires through the SAME combined
-// entry a node calls -- closing the enforcement hole where the gate had ZERO
-// accept-path consumers. verify_init=false because Phase 1 (X11 PoW/hash_link)
-// runs in the node thread pool; these cases lock the Phase-2 chain-context
-// WIRING. The init-composition case below proves Phase 1 is wired too. CHAIN_LENGTH (CL) is small (20) so the [9/10..10/10] tail window is
-// reachable in a synthetic chain; the exact 60%/95% floors are pinned by the
-// isolation KATs above, so these lock the WIRING, not the thresholds.
+// primitives above). Phase 2 is the Share.check() share-type rule
+// (p2pool-dash data.py:341-358): a share whose parent has the same share type
+// is admitted; desired_version is not read. verify_init=false because Phase 1 (X11 PoW/hash_link) runs in the node
+// thread pool; these cases lock the Phase-2 chain-context WIRING. The
+// init-composition case below proves Phase 1 is wired too. CHAIN_LENGTH (CL)
+// is small (20) so the [9/10..10/10] tail window is reachable in a synthetic
+// chain. The type-change refusal is pinned by DashV36LiveVariant.
+// MixedTypeChainImpossibleOnBothProfiles.
 namespace {
 // Build a uniform run of `count` shares (all `version`/`bits`) on a fresh chain
 // and return the tip hash. The candidate is added separately by each test.
@@ -1041,7 +1074,8 @@ constexpr uint64_t CL = 20;  // synthetic CHAIN_LENGTH for the gate window
 core::CoinParams kVgParams;  // accept-entry param (unused when verify_init=false)
 }  // namespace
 
-// Same-version share is never a boundary -> always admitted (data.py:382).
+// Same vote as the parent, same type -> admitted (data.py:345 type(self) is
+// type(previous_share)).
 TEST(DashConformanceVersionWiring, SameVersionAdmitted) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x10);
@@ -1050,62 +1084,44 @@ TEST(DashConformanceVersionWiring, SameVersionAdmitted) {
     EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
 }
 
-// Upgrade boundary with fewer than CHAIN_LENGTH ancestors -> rejected
-// ("switch without enough history"). data.py:385-387.
-TEST(DashConformanceVersionWiring, UpgradeWithoutHistoryRejected) {
+// desired_version 36 on a same-type parent with fewer than CHAIN_LENGTH
+// ancestors -> admitted (data.py:345).
+TEST(DashConformanceVersionWiring, VoteRaiseWithoutHistoryAdmitted) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x11);
     uint256 tip = build_uniform(sc, 5, 16, BITS_DIFF1, A);  // < CL ancestors
-    add_versioned(sc, 0x81, tip, 36, BITS_DIFF1, A);        // v16 -> v36 upgrade
-    try {
-        dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false);
-        FAIL() << "expected throw on upgrade without enough history";
-    } catch (const std::invalid_argument& e) {
-        EXPECT_NE(std::string(e.what()).find("enough history"), std::string::npos);
-    }
+    add_versioned(sc, 0x81, tip, 36, BITS_DIFF1, A);        // vote 16 -> 36
+    EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
 }
 
-// Upgrade boundary, history present, tail window already on the successor
-// version -> admitted (>=60% plain successor votes). data.py:388-393.
+// A vote raise with history, the tail window already voting 36 -> admitted.
 TEST(DashConformanceVersionWiring, UpgradeWithSuccessorMajorityAdmitted) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x12);
     uint256 tip = build_uniform(sc, 22, 36, BITS_DIFF1, A);   // tail window = v36
     uint256 prev = add_versioned(sc, 0x82, tip, 16, BITS_DIFF1, A);  // a lone v16 prev
-    add_versioned(sc, 0x83, prev, 36, BITS_DIFF1, A);         // v16 -> v36 upgrade
+    add_versioned(sc, 0x83, prev, 36, BITS_DIFF1, A);         // desired_version 16 -> 36
     EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
 }
 
-// Upgrade boundary, history present, but the tail window has NO successor votes
-// -> rejected ("without enough hash power upgraded"). data.py:392.
-TEST(DashConformanceVersionWiring, UpgradeWithoutSuccessorVotesRejected) {
+// desired_version 36 with history and no 36 votes in the tail window ->
+// admitted (data.py:345).
+TEST(DashConformanceVersionWiring, VoteRaiseWithoutSuccessorVotesAdmitted) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x13);
-    uint256 tip = build_uniform(sc, 22, 16, BITS_DIFF1, A);   // tail window = all v16
-    add_versioned(sc, 0x84, tip, 36, BITS_DIFF1, A);          // v16 -> v36 upgrade
-    try {
-        dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false);
-        FAIL() << "expected throw on upgrade without successor votes";
-    } catch (const std::invalid_argument& e) {
-        EXPECT_NE(std::string(e.what()).find("hash power upgraded"),
-                  std::string::npos);
-    }
+    uint256 tip = build_uniform(sc, 22, 16, BITS_DIFF1, A);   // tail window = all 16
+    add_versioned(sc, 0x84, tip, 36, BITS_DIFF1, A);          // vote 16 -> 36
+    EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
 }
 
-// Obsolescence gate: a pre-v36 share whose CHAIN_LENGTH lookbehind is already
-// >=95% WEIGHTED v36 -> rejected ("share version too old"). Mirrors btc
-// should_punish_version; consumes the WEIGHTED tally (work.py v36_active).
-TEST(DashConformanceVersionWiring, StalePreV36ShareRejected) {
+// desired_version 16 on a chain whose CHAIN_LENGTH lookbehind votes 36 ->
+// admitted (data.py:345).
+TEST(DashConformanceVersionWiring, VoteBelow36OnV36VotingChainAdmitted) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x14);
-    uint256 tip = build_uniform(sc, 22, 36, BITS_DIFF1, A);   // lookbehind = all v36
-    add_versioned(sc, 0x85, tip, 16, BITS_DIFF1, A);          // stale v16 on v36 tip
-    try {
-        dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false);
-        FAIL() << "expected throw on stale pre-v36 share";
-    } catch (const std::invalid_argument& e) {
-        EXPECT_NE(std::string(e.what()).find("too old"), std::string::npos);
-    }
+    uint256 tip = build_uniform(sc, 22, 36, BITS_DIFF1, A);   // lookbehind = all 36
+    add_versioned(sc, 0x85, tip, 16, BITS_DIFF1, A);          // vote 16 on it
+    EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
 }
 
 // Genesis / no-parent share is admitted unconditionally (nothing to gate).
@@ -1114,6 +1130,74 @@ TEST(DashConformanceVersionWiring, GenesisShareAdmitted) {
     const uint160 A = miner_h160(0x15);
     add_versioned(sc, 0x86, uint256(), 36, BITS_DIFF1, A);    // null prev_hash
     EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
+}
+
+// #1944 on a real chain: a desired_version 16 -> 36 share whose [9/10..10/10]
+// tail window (CL=20 -> 2 shares) holds 1 of 2 successor votes. The shares use
+// bits 0x2100ffff (target 0xffff << 240), whose work is exactly 1, so the
+// weighted tally equals the vote count: have = 1, total = 2. Floor threshold
+// floor(2*60/100) = floor(2*85/100) = 1, so both gates accept, as the oracle
+// does (1 < 1 is false); the cross-multiplied form rejected it (100 < 120,
+// 100 < 170). With diff-1 shares (work ~2^32 each) the same 1-of-2 window is
+// 1*W < floor(1.2*W) and rejects under both forms, which is why the unit-work
+// bits are used here. The share itself is admitted by verify_share (share-type
+// rule, data.py:345).
+namespace { constexpr uint32_t BITS_UNIT_WORK = 0x2100ffffu; }
+TEST(DashConformanceVersionWiring, UpgradeAtFloorBoundaryAdmitted) {
+    SyntheticChain sc;
+    const uint160 A = miner_h160(0x16);
+    // 22 shares with one v36 among v16: the tip's window is the 2 shares
+    // ending 18 back (CL*9/10 = 18, CL/10 = 2), i.e. indexes 3 and 2.
+    uint256 prev = uint256();
+    for (int i = 0; i < 22; ++i) {
+        const uint64_t v = (i == 3) ? 36u : 16u;
+        prev = add_versioned(sc, static_cast<uint8_t>(0xa0 + i), prev, v, BITS_UNIT_WORK, A);
+    }
+    auto win = dash::version_negotiation::negotiation_window(sc.chain, prev, CL);
+    ASSERT_TRUE(win.has_value());
+    ASSERT_EQ(win->dist, 2u);
+    auto weights = dash::version_negotiation::get_desired_version_weights(sc.chain, win->start_hash, win->dist);
+    ASSERT_TRUE(weights.contains(36u) && weights.contains(16u))
+        << "fixture: the window must hold one v36 and one v16 vote";
+    ASSERT_TRUE(weights[36u] == uint288(1u)) << "fixture: unit-work bits must weigh 1";
+    ASSERT_TRUE(weights[16u] == uint288(1u)) << "fixture: unit-work bits must weigh 1";
+    EXPECT_TRUE(dash::version_negotiation::successor_switch_allowed(weights, 36u));
+    EXPECT_TRUE(dash::version_negotiation::successor_switch_allowed(weights, 36u, /*crossing_active=*/true));
+    EXPECT_TRUE(dash::version_negotiation::successor_switch_allowed(weights, 36u, /*crossing_active=*/false));
+    add_versioned(sc, 0xc0, prev, 36, BITS_UNIT_WORK, A);      // desired_version 16 -> 36
+    EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
+}
+
+// #1944 total == 0: the gates reject an empty tally (the oracle would accept
+// 0 < 0). A window from negotiation_window is never empty: it exists only when
+// CHAIN_LENGTH ancestors exist, and then holds CHAIN_LENGTH/10 >= 1 shares, each
+// with work >= 1, so total > 0 at every height from CL up.
+TEST(DashConformanceVersionWiring, EmptyTallyUnreachableAfterHistoryCheck) {
+    using namespace dash::version_negotiation;
+    EXPECT_FALSE(successor_switch_allowed({}, 36u));
+    EXPECT_FALSE(successor_switch_allowed({}, 36u, true));
+    EXPECT_FALSE(successor_switch_allowed({}, 36u, false));
+
+    // Real networks: the window is never empty.
+    EXPECT_GE(dash::SharechainConfig::CHAIN_LENGTH / 10, 1u);
+    EXPECT_GE(dash::SharechainConfig::TESTNET_CHAIN_LENGTH / 10, 1u);
+
+    SyntheticChain sc;
+    const uint160 A = miner_h160(0x17);
+    uint256 prev = uint256();
+    for (int n = 1; n <= static_cast<int>(CL) + 5; ++n) {
+        prev = add_versioned(sc, static_cast<uint8_t>(0xd0 + n), prev, 16, BITS_DIFF1, A);
+        auto win = negotiation_window(sc.chain, prev, CL);
+        if (n < static_cast<int>(CL)) {
+            EXPECT_FALSE(win.has_value()) << "n=" << n;   // no window below CL ancestors
+            continue;
+        }
+        ASSERT_TRUE(win.has_value()) << "n=" << n;
+        uint288 total(0);
+        for (const auto& [v, w] : get_desired_version_weights(sc.chain, win->start_hash, win->dist))
+            total += w;
+        EXPECT_TRUE(total > uint288(0)) << "empty window tally at n=" << n;
+    }
 }
 
 // Phase-1 composition: with verify_init=true the combined entry runs
@@ -1135,12 +1219,11 @@ TEST(DashConformanceVersionWiring, InitPhaseComposedAndRejectsBeforeGate) {
 }
 
 // ── Accept-path SEAM: dash::admit_chain_relative (chain_admit.hpp) ───────────
-// The DashConformanceVersionWiring group above proves the gate primitive
-// (verify_version_transition). These prove the FIRST src/ CONSUMER seam routes
-// through to that gate: dash::admit_chain_relative — the single call the S8 node
-// run-loop / launcher --run share-receive path makes after share_init_verify.
-// Before chain_admit.hpp the gate had ZERO src/ consumers (test-only). These
-// lock the consumer boundary; the 60%/95% floors stay pinned by the KATs above.
+// The DashConformanceVersionWiring group above proves the rule through
+// verify_share. These prove the FIRST src/ CONSUMER seam routes through to the
+// same rule: dash::admit_chain_relative — the single call the S8 node run-loop /
+// launcher --run share-receive path makes after share_init_verify.
+// desired_version is not read through the seam either.
 TEST(DashChainAdmitSeam, AdmitsSameVersionThroughSeam) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x16);
@@ -1149,44 +1232,31 @@ TEST(DashChainAdmitSeam, AdmitsSameVersionThroughSeam) {
     EXPECT_NO_THROW(dash::admit_chain_relative(*sc.pool.back(), sc.chain, CL));
 }
 
-// Seam rejects a stale pre-v36 share once the lookbehind is >=95% weighted v36
-// (routes to the obsolescence arm of the gate).
-TEST(DashChainAdmitSeam, RejectsStalePreV36ThroughSeam) {
+// Seam admits a vote of 16 on a chain whose lookbehind votes 36.
+TEST(DashChainAdmitSeam, AdmitsVoteBelow36ThroughSeam) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x17);
     uint256 tip = build_uniform(sc, 22, 36, BITS_DIFF1, A);
-    add_versioned(sc, 0x91, tip, 16, BITS_DIFF1, A);  // stale v16 on v36 tip
-    try {
-        dash::admit_chain_relative(*sc.pool.back(), sc.chain, CL);
-        FAIL() << "expected seam to reject stale pre-v36 share";
-    } catch (const std::invalid_argument& e) {
-        EXPECT_NE(std::string(e.what()).find("too old"), std::string::npos);
-    }
+    add_versioned(sc, 0x91, tip, 16, BITS_DIFF1, A);  // vote 16 on an all-36 tip
+    EXPECT_NO_THROW(dash::admit_chain_relative(*sc.pool.back(), sc.chain, CL));
 }
 
-// Seam rejects an upgrade boundary lacking CHAIN_LENGTH history (routes to the
-// successor-guard arm; no-history short-circuit throws "enough history").
-TEST(DashChainAdmitSeam, RejectsUpgradeWithoutHistoryThroughSeam) {
+// Seam admits a vote raise lacking CHAIN_LENGTH history.
+TEST(DashChainAdmitSeam, AdmitsVoteRaiseWithoutHistoryThroughSeam) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x18);
     uint256 tip = build_uniform(sc, 5, 16, BITS_DIFF1, A);  // < CL ancestors
-    add_versioned(sc, 0x92, tip, 36, BITS_DIFF1, A);        // v16 -> v36 upgrade
-    try {
-        dash::admit_chain_relative(*sc.pool.back(), sc.chain, CL);
-        FAIL() << "expected seam to reject upgrade without enough history";
-    } catch (const std::invalid_argument& e) {
-        EXPECT_NE(std::string(e.what()).find("enough history"), std::string::npos);
-    }
+    add_versioned(sc, 0x92, tip, 36, BITS_DIFF1, A);        // vote 16 -> 36
+    EXPECT_NO_THROW(dash::admit_chain_relative(*sc.pool.back(), sc.chain, CL));
 }
 
-// Seam admits an upgrade boundary whose tail window already carries the
-// successor version (>=60% successor votes) — the gate's admit path.
+// Seam admits a vote raise whose tail window already votes 36.
 TEST(DashChainAdmitSeam, AdmitsSuccessorMajorityThroughSeam) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x19);
     uint256 tip = build_uniform(sc, 22, 36, BITS_DIFF1, A);          // tail = v36
     uint256 prev = add_versioned(sc, 0x93, tip, 16, BITS_DIFF1, A);  // lone v16 prev
-    add_versioned(sc, 0x94, prev, 36, BITS_DIFF1, A);                // v16 -> v36 upgrade
+    add_versioned(sc, 0x94, prev, 36, BITS_DIFF1, A);                // desired_version 16 -> 36
     EXPECT_NO_THROW(dash::admit_chain_relative(*sc.pool.back(), sc.chain, CL));
 }
 

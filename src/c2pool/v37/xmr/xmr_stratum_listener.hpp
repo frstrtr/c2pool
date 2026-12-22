@@ -535,6 +535,9 @@ private:
         std::chrono::steady_clock::time_point since;
         std::chrono::steady_clock::time_point noted;   // last "still PARKED" log line
         std::chrono::steady_clock::time_point pinged;  // last parked keepalive sent
+        // The template id at which the login's own job read last found no job; 0: none (a first park). A template id
+        // is never 0.
+        std::uint32_t failed_tid = 0;
     };
 
     struct Client {
@@ -954,7 +957,13 @@ private:
             const std::string pass  = params["pass"].as_string();
             const std::string agent = params["agent"].as_string();
             if (s.logged_in()) { close_client(cid, "duplicate login"); return; }   // p2pool semantics
-            if (c->parked)     { close_client(cid, "login while a login is pending"); return; }
+            if (c->parked) {
+                // A login sent while a first park waits is closed. A login sent while parked after a failed own job
+                // read is the client's retry: the park is dropped (its request id is not answered) and the request
+                // goes on as a new login.
+                if (c->parked->failed_tid == 0) { close_client(cid, "login while a login is pending"); return; }
+                c->parked.reset();
+            }
             if (login.empty()) {
                 send_line(cid, strat::StratumDialect::build_error(req_id, "Missing login"));
                 close_client(cid, "empty login");
@@ -1018,7 +1027,9 @@ private:
         }
 
         if (method == "getjob") {
-            // Legacy CryptoNote-stratum request: acknowledge, then push a job.
+            // Legacy CryptoNote-stratum request: acknowledge; then the served-template gate: a session that does not
+            // hold m_seen_tid is pushed one job and then holds it; a session that holds it is pushed nothing (no
+            // template read, no job built). At most one job per session per template id from getjob.
             if (!s.logged_in()) {
                 send_line(cid, strat::StratumDialect::build_error(req_id, "Unauthenticated"));
                 return;
@@ -1028,15 +1039,19 @@ private:
                 return;
             }
             send_line(cid, strat::StratumDialect::build_status_ok(req_id));
-            if (Client* cl = live(cid); cl && push_job(*cl)) m_stats.job_pushes.fetch_add(1, std::memory_order_relaxed);
+            bool holds = false;
+            if (Client* cl = live(cid); cl && m_seen_tid != 0 && push_job(*cl, m_seen_tid, &holds))
+                m_stats.job_pushes.fetch_add(1, std::memory_order_relaxed);
             return;
         }
 
         send_line(cid, strat::StratumDialect::build_error(req_id, "Unknown method"));
     }
 
+    // `from`: the park this try was taken from (its times go to a re-park after a failed own job read); none for a
+    // login request.
     void do_login(std::uint64_t cid, std::uint32_t req_id, const std::string& login,
-                  const std::string& agent) {
+                  const std::string& agent, const ParkedLogin* from = nullptr) {
         Client* c = live(cid);
         if (!c) return;
         strat::XmrStratumSession& s = *c->session;
@@ -1056,15 +1071,29 @@ private:
             }
             // STRATUM-RESUME: never let handle_login answer "No job available" --
             // that reply leaves xmrig idle on an open connection for good. A login
-            // whose template vanished since the peek is parked again instead.
+            // whose template vanished since the peek is parked again instead, and so
+            // is a login whose own job read then finds no job (below).
             if (!m_templates.get_job(0, probe)) {
                 c->parked = ParkedLogin{req_id, login, agent, t, t, t};
                 log("client " + std::to_string(cid) + " login RE-PARKED: the template source has no job right now");
                 return;
             }
+            m_seen_tid = probe.template_id;   // the served-template gate's id (getjob)
             if (m_login_reply_hook) m_server.set_login_extra(m_login_reply_hook(c->vote));
             m_bind_vote = c->vote;
-            ok = m_server.handle_login(s, req_id, login);
+            bool no_job = false;
+            ok = m_server.handle_login(s, req_id, login, &no_job);
+            if (ok && no_job) {
+                // The session's own job read found no job after the probe found one (the template moved, or the
+                // job's build failed): no reply; parked again under the probe's template id and tried again at
+                // another template id. A try taken from the parked set keeps that park's times.
+                c->parked = from ? ParkedLogin{req_id, login, agent, from->since, from->noted, from->pinged}
+                                 : ParkedLogin{req_id, login, agent, t, t, t};
+                c->parked->failed_tid = probe.template_id;
+                log("client " + std::to_string(cid) + " login RE-PARKED: no job at template " +
+                    std::to_string(probe.template_id) + " (no reply; tried again at another template id)");
+                return;
+            }
         }
         if (!ok) {
             close_client(cid, "login refused by server");
@@ -1080,21 +1109,45 @@ private:
                 (ls.custom_diff ? " custom_diff=" + std::to_string(*ls.custom_diff) : "") +
                 " agent='" + log_clip(agent, m_opts.max_log_field) + "' -> first job sent");
         } else {
-            // Race: template vanished between the peek and handle_login; the
-            // server already answered "No job available" and xmrig will retry.
+            // Not reached while the report is requested above: a login with no job
+            // is parked there, and the server's other failures return false.
             log("client " + std::to_string(cid) + " login answered 'No job available'");
         }
     }
 
-    // Answer every parked login now that a template exists.
-    void flush_parked() {
-        std::vector<std::tuple<std::uint64_t, std::uint32_t, std::string, std::string>> todo;
+    // Answer the parked logins now that a template exists (template id `tid`): every first park, and with `moved`
+    // also every login parked after a failed own job read at another template id than `tid`. Each taken park goes
+    // with its try (its times kept on a re-park).
+    void flush_parked(std::uint32_t tid, bool moved) {
+        std::vector<std::pair<std::uint64_t, ParkedLogin>> todo;
         for (auto& [cid, c] : m_clients) {
             if (c.dead || !c.parked) continue;
-            todo.emplace_back(cid, c.parked->req_id, c.parked->login, c.parked->agent);
+            const std::uint32_t f = c.parked->failed_tid;
+            const bool take = f == 0 || (moved && f != tid);
+            if (!take) continue;
+            todo.emplace_back(cid, *c.parked);
             c.parked.reset();
         }
-        for (auto& [cid, rid, login, agent] : todo) do_login(cid, rid, login, agent);
+        for (auto& [cid, p] : todo) do_login(cid, p.req_id, p.login, p.agent, &p);
+    }
+
+    // In a template signal's turn, after the turn's own steps: one more try for each login parked after a failed own
+    // job read at another template id than the last one this thread saw (read once, here). A login parked again by
+    // one of these tries waits for the next signal.
+    void retry_failed_parks() {
+        const std::uint32_t seen = m_seen_tid;
+        std::vector<std::pair<std::uint64_t, ParkedLogin>> todo;
+        for (auto& [cid, c] : m_clients) {
+            if (c.dead || !c.parked) continue;
+            const std::uint32_t f = c.parked->failed_tid;
+            if (f == 0 || f == seen) continue;
+            todo.emplace_back(cid, *c.parked);
+            c.parked.reset();
+        }
+        if (todo.empty()) return;
+        log("template " + std::to_string(seen) + ": trying " + std::to_string(todo.size()) +
+            " login(s) parked after a failed job read");
+        for (auto& [cid, p] : todo) do_login(cid, p.req_id, p.login, p.agent, &p);
     }
 
     // STRATUM-RESUME (idle tick, listener thread). A parked login is kept open
@@ -1103,11 +1156,16 @@ private:
     // logged in during a lane suspension never mined again after the resume.
     // Here: (a) a periodic "still PARKED" note (parked_login_ttl_ms) and a
     // keepalive line (parked_keepalive_ms) so the miner's login-response timer
-    // never drops the connection, and (b) if
+    // never drops the connection, and (b) while a first park waits, if
     // the lane is not suspended and the template source has a job again, the
     // parked logins are completed now (login_ok + job), even when no
     // notify_new_template() arrives (a transient template gap that ends on the
-    // SAME template id is never signalled). Only parked logins are served here:
+    // SAME template id is never signalled); a login parked after a failed own
+    // job read is taken there only at another template id than its failed one,
+    // and does not start this re-probe by itself. (c) In a template signal's
+    // turn, after the turn's reads and (b): one more try for each login parked
+    // after a failed own job read at another template id than the last one this
+    // thread saw. Only parked logins are served here:
     // logged-in sessions are never re-pushed by the tick (no job storm).
     void service_parked() {
         const auto now = this->now();
@@ -1115,7 +1173,7 @@ private:
         const auto ping_every = std::chrono::milliseconds(m_opts.parked_keepalive_ms);
         static constexpr std::string_view kParkedKeepalive =
             "{\"id\":0,\"jsonrpc\":\"2.0\",\"error\":null,\"result\":{\"status\":\"KEEPALIVED\"}}\n";
-        std::size_t parked = 0;
+        std::size_t parked = 0, waiting = 0;
         for (auto& [cid, c] : m_clients) {
             if (c.dead || !c.parked) continue;
             if (m_opts.parked_keepalive_ms > 0 && now - c.parked->pinged >= ping_every) {
@@ -1123,6 +1181,7 @@ private:
                 if (!send_line(cid, kParkedKeepalive) || c.dead || !c.parked) continue;   // closed on a send failure
             }
             ++parked;
+            if (c.parked->failed_tid == 0) ++waiting;   // a first park: it starts the re-probe below
             if (m_opts.parked_login_ttl_ms > 0 && now - c.parked->noted >= every) {
                 c.parked->noted = now;
                 const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - c.parked->since).count();
@@ -1131,14 +1190,23 @@ private:
                     "): kept open, served on the first template");
             }
         }
-        if (parked == 0 || m_lane_suspended.load(std::memory_order_acquire)) return;
+        if (waiting != 0 && !m_lane_suspended.load(std::memory_order_acquire)) reprobe_parked(parked);
+        if (m_signal_turn_tid != 0) {   // a template signal's turn
+            if (!m_lane_suspended.load(std::memory_order_acquire)) retry_failed_parks();
+            m_signal_turn_tid = 0;
+        }
+    }
+
+    // (b) of service_parked: the template source has a job again: complete the parked logins it may serve.
+    void reprobe_parked(std::size_t parked) {
         strat::TemplateJob peek;
         if (!m_templates.get_job(0, peek)) return;
+        m_seen_tid = peek.template_id;   // the served-template gate's id (getjob)
         if (m_hook) m_hook(peek);   // seed prefetch before the first job, as on the template push
         update_submit_rate(peek);   // VARDIFF: retarget the budget to this tip's lane window
         log("template available again (template " + std::to_string(peek.template_id) + "): serving " +
             std::to_string(parked) + " parked login(s)");
-        flush_parked();
+        flush_parked(peek.template_id, true);
     }
 
     // R-C rework-2: the SUSPEND edge, on the listener thread. Withdraw the job:
@@ -1171,6 +1239,8 @@ private:
             log("template signal received but the template source has no job");
             return;
         }
+        m_seen_tid = peek.template_id;   // the served-template gate's id (getjob)
+        m_signal_turn_tid = peek.template_id;   // service_parked tries the logins parked after a failed job read
         if (m_hook) m_hook(peek);   // seed prefetch (may take seconds; miners idle meanwhile)
         update_submit_rate(peek);   // VARDIFF: retarget the budget to this tip's lane window
 
@@ -1180,7 +1250,8 @@ private:
         for (auto& [cid, c] : m_clients)
             if (!c.dead && c.session && c.session->logged_in()) already.push_back(cid);
 
-        flush_parked();
+        // First parks only: a login parked after a failed own job read is tried in this turn's service_parked.
+        flush_parked(peek.template_id, false);
 
         std::size_t pushed = 0, current = 0;
         for (std::uint64_t cid : already) {
@@ -1203,16 +1274,8 @@ private:
     //
     // STRATUM-RESUME: the template push passes its template id; a session that
     // already holds that template (served_tid) is not pushed it again (*holds).
-    bool push_job(Client& c) {
-        std::lock_guard<std::mutex> g(m_gate_mtx);
-        if (m_lane_suspended.load(std::memory_order_acquire)) {
-            m_stats.suspended_push_refused.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        m_bind_vote = c.vote;
-        m_server.broadcast_job(*c.session);
-        return true;
-    }
+    // getjob passes m_seen_tid (the served-template gate): every lane-job push is
+    // gated by its template id.
     bool push_job(Client& c, std::uint32_t tid, bool* holds) {
         {
             std::lock_guard<std::mutex> g(m_gate_mtx);
@@ -1224,6 +1287,7 @@ private:
             m_bind_vote = c.vote;
             m_server.broadcast_job(*c.session);
         }
+        // Recorded also when broadcast_job built no job (a getjob included); the next template id serves the session.
         c.served_tid = tid;
         return true;
     }
@@ -1442,6 +1506,12 @@ private:
 
     std::map<std::uint64_t, Client> m_clients;   // listener thread only
     std::uint64_t            m_next_cid = 0;
+    // Listener thread only: the template id of the last successful template read on this thread (the template
+    // push's peek, a login's probe, the idle-tick re-probe); 0: none yet (getjob pushes nothing).
+    std::uint32_t            m_seen_tid = 0;
+    // Listener thread only: set by a template signal's turn where its peek answered (the peek's id), cleared by that
+    // turn's service_parked after its tries of the logins parked after a failed job read; 0: not a signal's turn.
+    std::uint32_t            m_signal_turn_tid = 0;
 
     AtomicStats              m_stats;
     mutable std::mutex       m_log_mtx;

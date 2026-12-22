@@ -26,6 +26,7 @@
 #include <cassert>
 #include <cstdint>
 #include <limits>
+#include <tuple>
 
 // Portable 128-bit intermediate for muldiv on compilers without __int128 (MSVC).
 // Header-only; boost is already a c2pool dependency (conan + system libboost).
@@ -161,6 +162,20 @@ public:
     uint64_t GetBlockSize() const { return blockSize; }
     uint64_t GetControlBlockSize() const { return controlBlockSize; }
     uint64_t GetElasticBufferSize() const { return elasticBufferSize; }
+
+    // 1:1 BCHN State::ToTuple / State::FromTuple: the three fields as a plain
+    // tuple, so a node can store a State and load it back unchanged. Accessors
+    // only; the control function below is untouched.
+    std::tuple<uint64_t, uint64_t, uint64_t> ToTuple() const {
+        return {blockSize, controlBlockSize, elasticBufferSize};
+    }
+    static State FromTuple(const std::tuple<uint64_t, uint64_t, uint64_t>& t) {
+        State s;
+        s.blockSize         = std::get<0>(t);
+        s.controlBlockSize  = std::get<1>(t);
+        s.elasticBufferSize = std::get<2>(t);
+        return s;
+    }
 
     // Advance state to block N+1 given its size. 1:1 BCHN State::NextBlockState.
     State NextBlockState(const Config& config, const uint64_t nextBlockSize) const {

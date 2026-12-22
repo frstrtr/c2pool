@@ -67,6 +67,19 @@ inline vendor::MempoolShortIdProvider make_mempool_short_id_provider(const Mempo
 // CompactChainView): lookups only, the compact path never adds a header.
 // Holds `chain` by raw pointer: bind it through CompactChainViewBinding when
 // the client can outlive the chain.
+// Dash Core vExtraTxnForCompact from the Mempool's ring (unknown-input and
+// refused txs, Mempool::EXTRA_TXN_RING), read after the pool; slots it fills
+// count into the Mempool's cmpct_extra_hits.
+inline CompactExtraTxn make_mempool_extra_txn(const Mempool* mp)
+{
+    CompactExtraTxn x;
+    if (!mp)
+        return x;
+    x.snapshot = [mp]() { return mp->extra_txn_snapshot(); };
+    x.hits = [mp](size_t n) { mp->note_cmpct_extra_hits(n); };
+    return x;
+}
+
 inline CompactChainView make_header_chain_compact_view(const HeaderChain* chain)
 {
     CompactChainView v;
@@ -98,7 +111,7 @@ inline CompactChainView make_header_chain_compact_view(const HeaderChain* chain)
 //
 // The client is held weakly. If it is already gone, there is nothing to take
 // out. Client needs set_compact_mempool_provider(MempoolShortIdProvider)
-// (CoinClient, p2p_client.hpp). bind/unbind/destructor run on the client's io
+// and set_compact_extra_txn(CompactExtraTxn) (CoinClient, p2p_client.hpp). bind/unbind/destructor run on the client's io
 // thread or after its io loop has stopped, the same rule as the setter.
 template <class Client>
 class CompactMempoolBinding
@@ -117,13 +130,16 @@ public:
         if (!client)
             return;
         client->set_compact_mempool_provider(make_mempool_short_id_provider(&mp));
+        client->set_compact_extra_txn(make_mempool_extra_txn(&mp));
         m_client = client;
     }
 
     void unbind()
     {
-        if (auto c = m_client.lock())
+        if (auto c = m_client.lock()) {
             c->set_compact_mempool_provider(nullptr);
+            c->set_compact_extra_txn(CompactExtraTxn{});
+        }
         m_client.reset();
     }
 

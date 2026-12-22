@@ -8,6 +8,12 @@ name: CI Required
 on:
   pull_request:
     branches: [master]
+  # Merge queue: the four required gate contexts (dash-g1, dash-g3a, bch-g3a,
+  # bch-g3b) must report on the queue's merge_group run. Their called workflows
+  # skip their job there (a skipped job reports success under its full
+  # "caller / job" name); the other lanes are not required and are skipped here.
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -21,14 +27,17 @@ concurrency:
 
 jobs:
   param-catalog-tripwire:
+    if: github.event_name != 'merge_group'
     uses: ./.github/workflows/param-catalog-tripwire.yml
     secrets: inherit
   # proto/ Python harness corpus: exit + stamp + golden-drift gates. Cheap
   # (seconds, stdlib-only) so it runs on every PR to master, unconditionally.
   proto-harness:
+    if: github.event_name != 'merge_group'
     uses: ./.github/workflows/proto-harness.yml
     secrets: inherit
   coin-matrix:
+    if: github.event_name != 'merge_group'
     uses: ./.github/workflows/coin-matrix.yml
     secrets: inherit
   dash-g1:
@@ -38,6 +47,7 @@ jobs:
     uses: ./.github/workflows/dash-gate-g3a-regtest-block-production.yml
     secrets: inherit
   dgb-phase-b:
+    if: github.event_name != 'merge_group'
     uses: ./.github/workflows/dgb-phase-b-smoke.yml
     secrets: inherit
   bch-g3a:
@@ -47,6 +57,7 @@ jobs:
     uses: ./.github/workflows/bch-gate-g3b-genuine-activation.yml
     secrets: inherit
   btc-daemonless-smoke:
+    if: github.event_name != 'merge_group'
     uses: ./.github/workflows/btc-embedded-standalone-smoke.yml
     secrets: inherit
 

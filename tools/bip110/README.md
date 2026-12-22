@@ -111,5 +111,6 @@ done
   in-flight share).
 - The 3060 is LHR, but LHR only throttles Ethash (memory-hard). BLAKE2b is
   compute-bound, so LHR does not apply.
-- Generate **real** payout addresses before PPLNS-split economics matter — do
-  not reuse the BIP-173 test-vector address for shares you care about.
+- Mine only to an address whose key you hold. Never use a test-vector address
+  (e.g. the BIP-173 example `bc1qw508d6...`): its private key is public, and
+  bots sweep anything paid to it.

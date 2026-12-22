@@ -489,13 +489,21 @@ struct CompactBlockReconstructionResult {
 /// Compute the SHA256d Merkle root over a block's transaction vector (txid-based).
 /// Mirrors template_builder::compute_merkle_root; kept self-contained here so this
 /// lightweight wire header need not pull the heavy template_builder include chain.
-inline uint256 ComputeTxMerkleRoot(const std::vector<MutableTransaction>& txs) {
+/// `mutated` (optional): set when a row has two equal hashes at a pair
+/// position, the rule of core::coin::merkle_root_of; txs_commit_to refuses
+/// a mutated root (Core CheckBlock: bad-txns-duplicate).
+inline uint256 ComputeTxMerkleRoot(const std::vector<MutableTransaction>& txs, bool* mutated = nullptr) {
+    if (mutated) *mutated = false;
     if (txs.empty()) return uint256::ZERO;
     std::vector<uint256> hashes;
     hashes.reserve(txs.size());
     for (const auto& tx : txs)
         hashes.push_back(compute_txid(tx));
     while (hashes.size() > 1) {
+        if (mutated)
+            for (size_t i = 0; i + 1 < hashes.size(); i += 2)
+                if (hashes[i] == hashes[i + 1])
+                    *mutated = true;
         if (hashes.size() & 1u)
             hashes.push_back(hashes.back());  // duplicate last for odd count
         std::vector<uint256> next;
@@ -521,10 +529,29 @@ inline std::vector<unsigned char> mweb_for_reconstruction(const CompactBlock& cb
     return cb.mweb_raw;
 }
 
-/// The header commits to these transactions. Checked on every block message
-/// before anything trusts it, as ReconstructBlock does for compact blocks.
+/// The header's Merkle root commits to these transactions as Core's
+/// CheckBlock requires: the first is the coinbase and no other is
+/// (bad-cb-missing, bad-cb-multiple), and the root over the txids matches
+/// and is not mutated (bad-txnmrklroot, bad-txns-duplicate).
+inline bool txs_commit_to(const std::vector<MutableTransaction>& txs, const uint256& merkle_root) {
+    // Core CTransaction::IsCoinBase: one input, the null prevout.
+    auto coinbase = [](const MutableTransaction& tx) {
+        return tx.vin.size() == 1 && tx.vin[0].prevout.hash.IsNull() && tx.vin[0].prevout.index == 0xffffffff;
+    };
+    if (txs.empty() || !coinbase(txs.front()))
+        return false;
+    for (size_t i = 1; i < txs.size(); ++i)
+        if (coinbase(txs[i]))
+            return false;
+    bool mutated = false;
+    return ComputeTxMerkleRoot(txs, &mutated) == merkle_root && !mutated;
+}
+
+/// The header commits to these transactions (txs_commit_to). Checked on
+/// every block message before anything trusts it, as ReconstructBlock does
+/// for compact blocks.
 inline bool block_merkle_ok(const BlockType& block) {
-    return ComputeTxMerkleRoot(block.m_txs) == block.m_merkle_root;
+    return txs_commit_to(block.m_txs, block.m_merkle_root);
 }
 
 /// Attempt to reconstruct a full block from a compact block + known transactions.
@@ -606,7 +633,7 @@ inline CompactBlockReconstructionResult ReconstructBlock(
         // header Merkle root is the ONLY backstop (Core tolerates mempool-based
         // reconstruction only because of it) -- verify BEFORE delivery, and on
         // mismatch DISCARD so the caller falls back to a full getdata/getblocktxn.
-        if (ComputeTxMerkleRoot(txs) != cb.header.m_merkle_root) {
+        if (!txs_commit_to(txs, cb.header.m_merkle_root)) {
             result.complete = false;
             result.merkle_mismatch = true;
             return result;
@@ -648,7 +675,7 @@ inline CompactBlockReconstructionResult FillBlockFromBlocktxn(
         }
         txs[idx] = missing_txs[i];
     }
-    if (ComputeTxMerkleRoot(txs) != cb.header.m_merkle_root) {
+    if (!txs_commit_to(txs, cb.header.m_merkle_root)) {
         result.merkle_mismatch = true;
         return result;
     }

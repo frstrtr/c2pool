@@ -29,25 +29,23 @@
 //   broadcast_and_mark() — the F2 marking policy: broadcast_share() may mark a
 //     share "already shared" only AFTER a peer actually accepted it. Marking the
 //     whole chain-walk up front (the pre-fix pattern) loses every share in a
-//     batch that send_shares then abandons — the gate skipped it, the tracker
-//     try_to_lock missed, or there were no peers — because the de-dup set then
-//     breaks the walk forever and nothing re-pushes it.
+//     batch that send_shares then abandons — the gate skipped it, or there were
+//     no peers — because the de-dup set then breaks the walk forever and nothing
+//     re-pushes it.
 //
 //   readvertise_and_record() — DGB-ONLY. The marking discipline for the
-//     advertise-only ROOT-2 re-push, which is DGB's LIVE path (see below).
+//     advertise-only ROOT-2 re-push (see below).
 //
-// DGB REACHABILITY — differs from btc/bch; read this before trusting the file.
-//   main_dgb.cpp binds NO create/mint-share fn, so dgb::NodeImpl::broadcast_share
-//   and notify_local_share have ZERO callers repo-wide: DGB never mints a local
-//   share today (tracked as #884). The live DGB path into send_shares is
-//   readvertise_best_share() (ROOT-2 re-advert, on best-change and on a timer),
-//   which re-pushes PEER-RECEIVED shares and deliberately bypasses the de-dup
-//   set. Therefore, on DGB:
-//     partition_backable()     — LIVE (send_shares, reached via readvertise)
-//     readvertise_and_record() — LIVE (readvertise_best_share)
-//     broadcast_and_mark()     — PRE-WIRED; dead until #884 binds the mint seam.
-//   Anything asserting the DGB gate through a locally-minted share broadcast is
-//   exercising a path production never takes.
+// DGB REACHABILITY. Two paths reach send_shares on DGB:
+//   - broadcast_share(): every locally minted share. The main_dgb.cpp mint path
+//     (#884) calls it once the tracker lock it minted under is released.
+//   - readvertise_best_share() (ROOT-2 re-advert, on best-change and on a
+//     timer): re-pushes the head, PEER-RECEIVED shares included, and
+//     deliberately bypasses the de-dup set.
+//   So, on DGB:
+//     partition_backable()     — send_shares, on both paths
+//     broadcast_and_mark()     — broadcast_share
+//     readvertise_and_record() — readvertise_best_share
 //
 // NOTE (de-dup): the same primitives now exist per-coin (btc/dgb/bch/dash) while
 // the LTC lane hoists all_txs_backable into src/core/. Once both land, these
@@ -170,7 +168,7 @@ inline std::size_t partition_backable(std::vector<Share>& shares,
 // only the hashes that reached at least one peer. Returns that count.
 //
 // The pre-fix code marked the whole chain-walk before calling send_shares, so a
-// batch abandoned by every peer (gate skip, try_to_lock miss, empty peer set)
+// batch abandoned by every peer (gate skip, empty peer set)
 // stayed marked forever: the next broadcast_share walk breaks on the first
 // marked hash and the share is never re-pushed. That is silent, permanent share
 // loss with no retry path — a PPLNS-credit loss for whoever mined it.
@@ -195,10 +193,10 @@ inline std::size_t broadcast_and_mark(MarkedSet& marked, Peers& peers,
     return actually_sent.size();
 }
 
-// Advertise-only ROOT-2 re-push (readvertise_best_share) — DGB's LIVE marking
-// path. Offers `to_send` to every peer via `send`, which reports what it
-// ACTUALLY wrote, and records that report — never the offered batch — through
-// `record(peer, sent)`. A peer that received nothing gets NO record at all.
+// Advertise-only ROOT-2 re-push (readvertise_best_share); broadcast_and_mark
+// above is the mint path's. Offers `to_send` to every peer via `send`, which
+// reports what it ACTUALLY wrote, and records that report — never the offered
+// batch — through `record(peer, sent)`. A peer that received nothing gets NO record at all.
 // Returns the number of peers reached.
 //
 // Why the recording rule is reward-critical and not cosmetic: m_last_broadcast_to

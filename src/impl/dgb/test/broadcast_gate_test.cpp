@@ -2,29 +2,19 @@
 // ---------------------------------------------------------------------------
 // F3 tx-completeness broadcast gate + broadcast marking discipline — DGB KATs.
 //
-// READ FIRST — DGB REACHABILITY. DGB is NOT symmetric with btc/bch here, and
-// these KATs are deliberately scoped to the path production actually takes:
+// DGB REACHABILITY. Two paths reach send_shares on DGB:
+//   - broadcast_share(): every locally minted share. The main_dgb.cpp mint
+//     path (#884) calls it once the tracker lock it minted under is released.
+//   - readvertise_best_share() (ROOT-2 re-advert, fired on best-change and on
+//     a timer): re-pushes the head, PEER-RECEIVED shares included, and
+//     deliberately bypasses the broadcast de-dup set.
 //
-//   main_dgb.cpp binds NO create/mint-share fn, so dgb::NodeImpl::broadcast_share
-//   and notify_local_share have ZERO callers repo-wide — DGB never mints a local
-//   share today (tracked as #884). The LIVE DGB path into send_shares is
-//   readvertise_best_share() (ROOT-2 re-advert, fired on best-change and on a
-//   timer), which re-pushes PEER-RECEIVED shares and deliberately bypasses the
-//   broadcast de-dup set.
+//   partition_backable()     (send_shares, on both paths)
+//   readvertise_and_record() (readvertise_best_share)
+//   broadcast_and_mark()     (broadcast_share)
 //
-//   LIVE on DGB:      partition_backable()     (send_shares, via readvertise)
-//                     readvertise_and_record() (readvertise_best_share)
-//   PRE-WIRED, dead:  broadcast_and_mark()     (broadcast_share; #884)
-//
-// So the reward-critical assertions below drive readvertise_and_record, NOT
-// broadcast_and_mark. A DGB test that proved the gate by broadcasting a locally
-// minted share would be exercising a path production never takes — the exact
-// shape of the LTC #873 miss, where both the test AND its negative control
-// passed against an unreachable function.
-//
-// The pre-wired broadcast_and_mark coverage is kept but named
-// DgbBroadcastMarkingPrewired_NotReachedToday so a reader cannot mistake it for
-// live protection; it exists so the seam is correct on the day #884 lands.
+// The DgbBroadcastMarking cases drive broadcast_and_mark; the
+// DgbReadvertiseRecording cases drive readvertise_and_record.
 //
 // Rides the already-allowlisted dgb_share_test executable — no build.yml
 // --target allowlist change, no NOT_BUILT sentinel risk.
@@ -212,13 +202,11 @@ TEST(DgbReadvertiseRecording, EmptyOfferIsANoOp)
     EXPECT_EQ(records, 0u);
 }
 
-// ============ PRE-WIRED (NOT REACHED ON DGB TODAY — see #884) ===============
-// broadcast_and_mark backs dgb::NodeImpl::broadcast_share, which has zero
-// callers because main_dgb.cpp binds no mint seam. These KATs pin the seam so it
-// is correct the day #884 binds it; they assert NOTHING about DGB today. The
-// live equivalents are the DgbReadvertiseRecording cases above.
+// ============ broadcast_and_mark (broadcast_share, the mint path's) ==========
+// broadcast_and_mark backs dgb::NodeImpl::broadcast_share, which the
+// main_dgb.cpp mint path (#884) calls for every locally minted share.
 
-TEST(DgbBroadcastMarkingPrewired_NotReachedToday, NothingMarkedWhenNoPeerAccepted)
+TEST(DgbBroadcastMarking, NothingMarkedWhenNoPeerAccepted)
 {
     std::set<uint256> marked;
     std::map<uint64_t, FakePeer> peers{{1, {}}, {2, {}}};
@@ -231,7 +219,7 @@ TEST(DgbBroadcastMarkingPrewired_NotReachedToday, NothingMarkedWhenNoPeerAccepte
     EXPECT_TRUE(marked.empty());
 }
 
-TEST(DgbBroadcastMarkingPrewired_NotReachedToday, OnlyAcceptedHashesAreMarked)
+TEST(DgbBroadcastMarking, OnlyAcceptedHashesAreMarked)
 {
     std::set<uint256> marked;
     std::map<uint64_t, FakePeer> peers{{1, {{S1}}}, {2, {{S1, S3}}}};

@@ -29,6 +29,15 @@ on:
   pull_request:
     branches: [dash-spv-embedded]
 
+concurrency:
+  # Reused from CI Required, github.workflow is the CALLER name, so the group
+  # is scoped to that caller run (run_id) and superseding is left to the
+  # parent ci-required-<ref> group. Direct runs share a per-ref group and a
+  # newer run cancels the older one; a master push gets a per-commit group
+  # and is never cancelled.
+  group: dash-gate-g3a-regtest-block-production-${{ github.ref }}-${{ github.workflow == 'DASH gate G3a — populated-regtest block-production' && (github.ref == 'refs/heads/master' && github.sha || 'direct') || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 env:
   # Fail-fast on a stalled git HTTP transfer instead of hanging to the job
   # timeout. Our WAN uplink stalls ~12% of codeload fetches (they neither
@@ -40,6 +49,9 @@ env:
 jobs:
   g3a-regtest-block-production:
     name: DASH gate G3a — populated-regtest block-production
+    # Skipped on the merge queue's merge_group run (called from ci-required.yml);
+    # the skip reports success under the required "caller / job" context.
+    if: github.event_name != 'merge_group'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v6

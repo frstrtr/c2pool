@@ -1,6 +1,200 @@
 # Changelog
 
+## Release summaries
+
+One line per release, newest first. The full notes of each release are on
+its page under [Releases](https://github.com/frstrtr/c2pool/releases).
+
+- **[v0.2.12.21](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.21)** — v0.2.12.20 plus three changes. DASH: the script check result of a pool transaction is kept between template builds. Recommended for every Dash node. LTC + DOGE: the pool's passes after a block look coins up without the pool lock, and the pool's limits count witness bytes and entries.
+- **[v0.2.12.20](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.20)** — Received shares are bounded: on LTC, DGB, BIP110 and Dash a share's contents end where the share ends, and on BTC, BCH, DGB, BIP110 and Dash a received share the share chain does not adopt is freed. BTC, LTC and BIP110 refuse a share whose segwit_data is the none-value. DASH: a tip masternode list diff is applied only once its coinbase transaction is proven against the best-chain header (`--coin-sml-auth`, default `strict`). BCH and DGB keep up to 20 coin peers. The LTC explorer is on by default. The web routes `/control/mining/*` and `/ban_stats` are removed. Recommended for every mainnet node.
+- **[v0.2.12.19](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.19)** — All coins: a stratum login whose payout address (or a merged-chain address) pays a key whose private key is public, or the all-zero hash, is refused; the JSON-RPC methods getwork, submitwork, getblocktemplate, getblockcandidate, submitblock, mining.submit and setmessageblob answer direct local clients only (remote miners use stratum). Embedded header chains (BTC, BIP110, NMC, BCH, LTC, DOGE, DASH) store a header only if its chain has at least the tip's total work less the work of 144 of the tip's blocks; BCH, LTC, DOGE and DASH also store a header only if its time is later than the median time past and at most 7200 s ahead of the clock (BTC: both rules; BIP110: the 7200 s rule). LTC + DOGE: a relayed transaction joins a template only after Core's CheckTransaction and its script checks pass; LTC with no daemon RPC: `submitblock` checks the block's proof of work before it records or relays it. DASH: verified InstantSend locks are kept until the confirming block is ChainLocked. BIP110: a v2 header whose flags set bit 4 has the block time nTime + time_offset. DGB: share versions 35 (36 with `--v36-ratchet`). LTC, BTC, BCH, DGB, BIP110: one share-chain link per peer node; BTC + BIP110: up to 20 coin peers, one outbound per network group (BTC: without `--bitcoind`).
+- **[v0.2.12.18](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.18)** — All coins: stratum logins parse as in p2pool; an optional TLS stratum port (`--stratum-tls`, Linux packages); faster SHA-256 on x86-64 Linux and macOS where the CPU supports it. LTC + DASH: work with no usable payout address pays 50% node owner / 50% donation by default (`--redistribute split`; `--redistribute pplns` keeps the PPLNS spread). DASH: a node that runs with `--coin-rpc` must be on this release or later before Dash Core v24 activates. DGB: shares match the python DigiByte (Scrypt) P2Pool network; BCH: shares follow the BCH P2Pool network, and a won block with transactions carries the right merkle root; upgrade every DGB node together, and every BCH node together. BTC + BIP110: up to 8 coin peers (BTC: without `--bitcoind`).
+- **[v0.2.12.16](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.16)** — BTC + BIP110: header requests carry a full block locator, and header sync recovers when the peer stops relaying blocks (BTC: without `--bitcoind`). Dashboard: the BTC coin-peer card shows the connected peer and the other public candidates; a found block with no known miner (LTC, DOGE, BTC, Dash) shows under the donation address; a multi-pool deployment can list its stratum endpoints by region.
+- **[v0.2.12.15](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.15)** — LTC/DOGE miner page: the merged-mining panel lists the miner's merged blocks, and LTC blocks recorded before v0.2.12.7 count for their miner. BTC: found blocks are kept across restarts, and `--import-found-blocks` as on LTC. DASH: previous-cycle InstantSend locks keep verifying through a reorg.
+- **[v0.2.12.14](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.14)** — All coins: the read-only web API can also answer on the stratum port (`--stratum-http`, off by default), and the web port answers `HEAD`. Dashboard: local hashrate counts only sessions that are currently submitting. DASH: the superblock payment total is checked against the budget at every step.
+- **[v0.2.12.13](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.13)** — DASH: the masternode list resumes after a header-store reset (the first start on this version is a cold start); the mainnet header chain follows the built-in anchor; share-chain block solutions below the network's minimum time are not relayed. LTC/DOGE: imported found blocks take the source node's measured effort.
+- **[v0.2.12.12.2](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.12.2)** — LTC + DOGE: the embedded header chains accept the genesis header only into a header store that has no tip yet; check the LTC and DOGE header stores once after upgrading (steps in the release notes). Dashboard: Discovered Merged Blocks links the parent hash to the parent-chain explorer only when its parent height is known. Recommended for every LTC/DOGE node.
+- **[v0.2.12.12.1](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.12.1)** — DASH: a header-chain robustness fix. Recommended for every Dash node.
+- **[v0.2.12.12](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.12)** — DASH: InstantSend locks are checked against recently rotated quorums, and templates follow InstantSend locks; lower CPU with provider transactions in the template; share-chain block solutions are relayed at the network's difficulty only; a won block is not held back when the local Dash Core does not answer.
+- **[v0.2.12.11](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.11)** — DASH: lower CPU and no io-loop stalls when serving masternode special transactions; a found block recorded without a height no longer stays "pending"; chainz links on the dashboard.
+- **[v0.2.12.10](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.10)** — Stratum (all coins): no difficulty runaway after a restart, and the `d=N` / `+N` miner password options. LTC: dead stratum connections no longer fill the miner cap; `--import-found-blocks` restores the found-block history from another node. DASH: `--listen HOST:PORT` binds HOST; shorter tracker lock holds.
+- **[v0.2.12.9](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.9)** — All coins: dashboard luck is based on effort, and pool luck over a period is blocks found ÷ blocks expected with a 95% interval. LTC: Best Share shows your own miners' best hash. DASH: a new node keeps working through the Dash Core v24 activation; `--connect` is connect-only; `c2pool-dash` now requires dashbls.
+- **[v0.2.12.8](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.8)** — All coins: a fresh node no longer aborts while it looks up DNS seeds; source-archive builds show their real version; `--version` on LTC and BTC. Dashboard: an interactive PPLNS view.
+- **[v0.2.12.7](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.7)** — LTC: `--fee` pays the node owner the configured fee (v0.2.12–v0.2.12.6 paid about 1/12 of it), and a smaller miner's shares count at their full weight next to a bigger miner. DASH: on a node with several miners, each submission is judged by its own job's share target (a smaller miner could keep as little as 1/30 of its shares). LTC dashboard: one found block shows as the same row on every node, and merged blocks appear only under Merged Mining Blocks. Linux packages run without `start.sh`.
+- **[v0.2.12.6](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.6)** — LTC + DASH: a share that solves a block wins its head race against an equal-work sibling, as in p2pool. Dashboard fixes.
+- **[v0.2.12.5](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.5)** — DASH: superblock trigger votes are re-synced right before the superblock, for the Dash Core 24.0.1 voting change. Upgrade before superblock 2,575,480.
+- **[v0.2.12.4](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.4)** — LTC: a restarted node reconnects to the live share chain; share-store fixes for all coins; the dashboard shows whether each merged (DOGE) payout address was given by the miner or derived from the LTC address; universal macOS packages again (Apple Silicon + Intel).
+- **[v0.2.12.3](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.3)** — LTC: a node serves every share it holds (no gaps for peers after a dropped connection); the node fee is taken at exactly the configured rate. DASH: compact-block (BIP 152) receive, superblock governance sync, block bodies checked against the header including the v24 asset-unlock root. macOS packages in this release are Apple Silicon only; universal again from the next release.
+- **[v0.2.12.2](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.2)** — LTC: the built-in bootstrap list holds V36 share-chain nodes only.
+- **[v0.2.12.1](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.1)** — LTC + merged mining: [share version 3601](README.md#share-version-3601-flag-day), active since 2026-11-13 00:00:00 UTC. Nodes older than v0.2.12.1 and Python p2pool are no longer on the LTC share chain. Several aux chains at once, job-time payouts. (v0.2.12 had an earlier date, 2026-11-11 12:00 UTC: do not run it.)
+- **[v0.2.11.1](https://github.com/frstrtr/c2pool/releases/tag/v0.2.11.1)** — DASH: Dash Core 24 hard fork support in the daemon-less node (every v24 transaction type in templates); LTC fix for a coinbase that could burn the block reward under load.
+- The Python p2pool implementations ([p2pool-dash](https://github.com/frstrtr/p2pool-dash), [p2pool-merged-v36](https://github.com/frstrtr/p2pool-merged-v36)) are no longer maintained. All updates, including security fixes and Dash Core 24 support, ship only in c2pool.
+
 ## [Unreleased]
+
+### --offline on every coin: no discovery, no seeds, only named peers (#1674)
+- `--offline` (alias `--no-discovery`; also the settings key
+  `coin_p2p.offline` on every binary except c2pool-bip110, which reads no
+  settings file; the command line wins) now exists on c2pool (LTC),
+  c2pool-btc, c2pool-bch and c2pool-dash as on c2pool-dgb and c2pool-bip110:
+  - no coin or merged-chain peer discovery (DNS, fixed or HTTP seeds, the
+    peer table, getpeerinfo);
+  - no default sharechain seed;
+  - the sharechain dials only the peers you name, never an address learned
+    from a peer or kept in addrs.json:
+    - c2pool: `-n` (or `seed_nodes` in the `--config` file);
+    - c2pool-btc: `--sharechain-addnode`, `--p2pool`;
+    - c2pool-dgb, c2pool-bch, c2pool-bip110: `--sharechain-addnode`;
+    - c2pool-dash: `--addnode`, `--connect`;
+  - no public-IP probe.
+- Named coin peers and daemons are still dialed. c2pool-btc without
+  `--bitcoind`, c2pool-bch `--pool` without `--peer`, and c2pool-dash with
+  the embedded arm but no `--coin-p2p-connect` exit with an error under
+  `--offline`.
+- Each node logs one `offline:` line. `/node_info` reports `p2p_port` 0 when
+  no sharechain listener is bound.
+- **Behaviour change:** with `--offline` no sharechain listener is bound
+  unless its port is given explicitly: `--p2pool-port` (LTC),
+  `--sharechain-port` (BTC, DGB), `--listen` (DASH). Dash Core's `-connect`
+  likewise sets `-listen=0` unless `-listen` is given.
+  - On DGB and BIP110 `--offline` used to keep the listener.
+  - BCH and BIP110 have no sharechain port flag, so under `--offline` they
+    never listen.
+  - For a LAN pair, give the listening node its port, or drop `--offline` on
+    the listening side.
+
+### Unattributable work now pays 50% node owner / 50% donation (was spread over PPLNS)
+- `--redistribute split`, the new default (LTC with its merged chains, and
+  DASH): a share of work the node cannot attribute to a payout address (an
+  empty, invalid, other-coin or P2WSH/P2TR login naming no merged address;
+  the job sent right after `mining.subscribe`, built before the
+  login, whose shares can arrive after the authorize) pays the node owner
+  (`--node-owner-address`; on LTC else `--address`) with donation 32768/65535
+  instead of `--give-author`'s.
+  PPLNS splits each share's weight by its own donation field, so the owner and
+  the donation get half of it each, on LTC and on every merged chain (the
+  owner's merged address: `--node-owner-merged-address` for DOGE, else the
+  owner's key converted; a P2SH owner key is not converted, that chain's half
+  goes to the donation; an address the login names for a chain stays). Every
+  such share, deterministically; no consensus change.
+- Attributable work is never halved (p2pool's case 4, extended): a login
+  whose LTC address is invalid, empty, another coin's, or P2WSH/P2TR, and that
+  names a merged address (comma or slash form, a re-authorize of the same LTC
+  address, `mining.set_merged_addresses` after the authorize or before the
+  first authorize of a new connection) of a configured chain on this network
+  in P2PKH or P2SH form is paid on LTC to that address's key (DOGE's, else the
+  lowest configured chain's), with the node's donation, its merged addresses
+  as given. An address set while another login was accepted never counts.
+  Split applies only to a login naming no usable address.
+- Qt launcher: a saved pplns is no longer applied; re-select it if you want
+  it. A saved fee, boost or donate is kept; split is not passed on.
+- Without a usable node-owner address the owner half cannot be paid: the node
+  keeps the old `pplns` behaviour (a hybrid spec: its other terms), said once
+  at startup. `pplns`, `fee`, `boost` and `donate` are unchanged and still
+  selectable.
+- DGB is unchanged (`--redistribute` stays opt-in); a DGB spec naming `split`
+  is warned about and binds no policy.
+
+### --stratum-tls: a stratum listener that speaks TLS (stratum+ssl://)
+- On plain Stratum V1 a miner cannot verify who sends it work: anything on the
+  path can pose as the pool and take the hashrate. `--stratum-tls [HOST:]PORT`
+  (every coin; settings key `stratum.tls_bind`, LTC YAML `stratum_tls`) opens
+  a second stratum listener that speaks TLS, for firmware that connects with
+  `stratum+ssl://` and verifies the pool's certificate. `PORT` alone binds the
+  plain stratum listener's address. It needs `--stratum-tls-cert FILE` (PEM,
+  the full chain; `stratum.tls_cert`, `stratum_tls_cert`) and
+  `--stratum-tls-key FILE` (PEM, no passphrase; `stratum.tls_key`,
+  `stratum_tls_key`). Default: off; without the flags nothing changes.
+- A TLS connection is an ordinary session of the same stratum server after the
+  handshake: the same JSON-RPC, vardiff and limits, the caps counted together
+  with the plain port and keyed on the real remote address, the same refusal
+  log, drain mode, miner list and dashboard rows.
+- TLS 1.2 and 1.3 only (TLS 1.2 suites: ECDHE with AES-GCM or
+  ChaCha20-Poly1305), no compression, no renegotiation, no session
+  resumption, no client certificates. A handshake not done 10 s after the
+  accept, or one that fails, closes the connection; failures are counted and
+  logged at most once a minute.
+- The certificate and key are read again when either file's modification time
+  or size changes (checked at each new connection) and on SIGHUP. New
+  connections use the new pair, open ones keep theirs; a pair that does not
+  load is logged and the last good one stays in use.
+- New TLS connections are limited before the handshake: 200/s from all
+  addresses (burst 400), 5/s from one address or IPv6 /64 (burst 20), at most
+  32 handshakes in progress (8 per address); the per-address rate and burst
+  and both handshake limits are settings (`--stratum-tls-rate-per-ip`,
+  `--stratum-tls-burst-per-ip`, `--stratum-tls-handshakes`,
+  `--stratum-tls-handshakes-per-ip`; keys `stratum.tls_*`). Over a limit:
+  closed at the accept, counted, logged rate-limited per address (IPv6 /64).
+  At the handshake limit the oldest handshake in progress 1.5 s or more is
+  evicted for the new connection. No byte 3 s after the accept: closed. The
+  plain port is not limited. An ECDSA P-256 certificate is recommended.
+- HTTP on the stratum port (`--stratum-http`) stays on the plain port.
+- `--version` names `tls=on` or `tls=off` on every binary.
+- An incomplete set of flags, a host that is not an IP address, or a
+  certificate or key that does not load is refused at start.
+- Build: CMake option `C2POOL_STRATUM_TLS` (OpenSSL >= 1.1.1 via
+  `find_package(OpenSSL)`). Not set: ON on Linux when OpenSSL is found, OFF on
+  macOS and Windows. `C2POOL_STRATUM_TLS_STATIC_OPENSSL` (default ON) links
+  the static libraries, so no binary gains a shared-library dependency. A
+  build without TLS refuses the three flags.
+
+### With --stratum-http on, the REST API answers on the stratum port too
+- python p2pool served its web API on the worker port, and tools written
+  for p2pool may read `http://host:<worker port>/global_stats` there.
+  c2pool's stratum port answered such a request with a stratum "Invalid JSON"
+  error and logged `Error processing Stratum message: ... parse_error`.
+- When `--stratum-http` is on, the stratum port hands a connection whose
+  first line is an HTTP request line (empty lines before it are skipped) to
+  the web server's own
+  request handler, on the web server's HTTP thread: same routes, JSON and
+  headers as the web port. It is strictly read-only there: GET and HEAD
+  (other methods 405), every local-only, token-gated or state-changing route
+  answers 403 whatever the address or `?token=`, the event stream
+  (`/sharechain/stream`) answers 405, and the connection closes after one
+  response. A stratum line, or
+  anything else, takes the stratum path exactly as before, also when it
+  arrives in pieces.
+- An HTTP connection is not a miner session (not in the session count, the
+  miner list or the notify fan-out), but while it is open it counts toward
+  `max_stratum_connections` and the per-IP cap, and the stratum handshake
+  deadline, counted from the accept, ends it: nothing is read or written at or
+  after it, and at it the stratum side shuts the connection down; the slot is
+  released when the HTTP side closes the connection. The response write is
+  also closed at write start + the web idle timeout (30 s by default; 30 s when
+  that timeout is 0), whichever comes first. A 503 written by the stratum
+  side is closed at the handshake deadline or 30 s after it starts.
+- A bounded number of stratum-port HTTP requests is in progress at once, in
+  total and per address; others are answered 503
+  (`{"error":"busy, try again later"}`) and close at once:
+  `--stratum-http-budget N` (settings key `stratum.http_budget`, LTC YAML
+  `stratum_http_budget`; default 16) in total, at most
+  `max_stratum_connections` - 1 (0 = every HTTP request on the stratum port is
+  answered 503), and `--stratum-http-per-ip N` (`stratum.http_per_ip`,
+  `stratum_http_per_ip`; default 6) from one address, one /64 for IPv6
+  (0 = no limit below the budget). The startup line names the values in
+  force.
+  At most one info line per minute,
+  `HTTP request on stratum port from <ip>: GET /global_stats -> 200`; the
+  requests in between are counted and summarised with the first request
+  after the minute. Failed requests (malformed, cut off) get the same
+  treatment as one warning line per minute instead of one each.
+- `--stratum-http=true|false|auto` on every coin (settings key
+  `stratum.http`, the same values, also on/off/yes/no/1/0; anything else is
+  refused with a warning and leaves the setting as it was), default `false`;
+  `auto`: on when the web server binds `::`, binds `0.0.0.0` and the stratum
+  listener an IPv4 address, or binds the stratum listener's own non-loopback
+  address; off when it binds loopback only (a reverse proxy in front decides
+  what is public), binds one LAN or VPN address while the stratum port binds
+  wider, binds `0.0.0.0` while the stratum port binds IPv6, or is disabled. `auto`
+  cannot see a firewall, a cloud security group or a container that
+  publishes only the stratum port: on a node whose web port is closed that
+  way, do not use `auto`; keep `--stratum-http=false` (the default). Forced on without a web server, an HTTP
+  request gets a 503. The startup log names the result, e.g.
+  `stratum HTTP: ON (web bound to 0.0.0.0)` or
+  `stratum HTTP: OFF (web bound to 10.8.0.1, stratum to 0.0.0.0)`.
+- HEAD now works on the web port as well (it answered 405), except on the
+  routes that change state on GET (`/control/*`, `/api/admin/*`) and
+  `/sharechain/stream`, which answer HEAD with 405.
 
 ### Linux packages: the binary starts without start.sh
 - `c2pool-<coin>` in the Linux tarball now loads its bundled libraries from

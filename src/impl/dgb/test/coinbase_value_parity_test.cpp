@@ -71,7 +71,7 @@ namespace {
 
 // Header nVersion with the Scrypt algo nibble (PRIMARY default | Scrypt==0) --
 // identical to dgb_embedded_coin_node_test.
-constexpr int32_t SCRYPT = 2 | DGB_BLOCK_VERSION_SCRYPT;
+constexpr int32_t SCRYPT = 0x20000002 | DGB_BLOCK_VERSION_SCRYPT;   // >= 4: no bad-version at the era heights
 
 // The LIVE CoinParams indirection -- byte-identical to params.hpp p.subsidy_func
 // and dgb_work_source_test's fixture (dgb::CoinParams::subsidy = oracle SSOT).

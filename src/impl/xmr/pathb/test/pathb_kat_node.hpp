@@ -36,6 +36,29 @@ struct Msg {
     std::vector<std::uint8_t> frame;
 };
 
+// A template as the serve pass sets it: an Ok template gets the carried list of the tick at its tip (carried_step:
+// on the best tip one build; off it the list is voided and the template has none, so make_job gives no job).
+inline pb::PathbTemplate listed(pb::PathbNode& n, pb::PathbTemplate t) {
+    if (t.status != pb::TemplateStatus::Ok) return t;
+    const pb::PathbNode::CarriedStep st = n.carried_step(t.tip, t.h);
+    if (st.tip_is_best) t.carried = st.set;
+    return t;
+}
+
+// The seed the harness's seed_of answers for every parent (Harness::io); a KAT's job network takes it.
+inline pb::Hash32 kat_seed() { return seq32(0x99); }
+// The harness's seed_of as a function (every node built on Harness::io answers kat_seed for every parent).
+inline std::optional<pb::Hash32> kat_seed_of(const pb::Hash32&) { return kat_seed(); }
+
+using SeedOf = std::function<std::optional<pb::Hash32>(const pb::Hash32&)>;  // a node's seed_of
+
+// A job made outside a job source, given the seed its node's seed_of answers for the job's parent: the value a job
+// source writes into the job at issue, which the node checks its own share against. No job or no seed_of: unchanged.
+inline std::optional<pb::PathbJob> job_seeded(std::optional<pb::PathbJob> j, const SeedOf& seed_of) {
+    if (j && seed_of) j->seed = seed_of(j->body.blob.prev_id);
+    return j;
+}
+
 struct Harness {
     const KatNet& net;
     std::uint64_t mon_tip = kPoolH + 1;   // the follower's main-chain tip height
@@ -62,6 +85,9 @@ struct Harness {
     std::optional<std::uint64_t> headers_frame;         // P-14 (default: the frame buffer)
     std::uint64_t serve_cap = UINT64_MAX;               // P-48's lower fixed cap
     std::uint64_t pending_cap = 0;                      // P-09 (0: the default)
+    bool mon_synced = true;                             // the Monero view synced (the launch order's input)
+    std::map<std::size_t, pb::LaunchSign> launch_signs;  // what a node's directory says of a chain it held (default: None)
+    std::vector<SeedOf> seed_ofs;                       // each node's seed_of, kept beside the node (keep_seed_of)
 
     explicit Harness(const KatNet& n) : net(n) {}
 
@@ -109,7 +135,7 @@ struct Harness {
         pb::PathbNodeIo o;
         o.monero = mon;
         o.resolve_pr = [this, mon](const pb::Hash32& p_r) { return resolve(*mon, p_r); };
-        o.seed_of = [](const pb::Hash32&) -> std::optional<pb::Hash32> { return seq32(0x99); };
+        o.seed_of = [](const pb::Hash32&) -> std::optional<pb::Hash32> { return kat_seed(); };
         o.verify = [this](const pb::HashingBlob& b, std::uint64_t d, const pb::Hash32& seed) {
             ++rx_calls;
             now += verify_cost_s;
@@ -140,7 +166,22 @@ struct Harness {
             for (std::size_t j = 0; j < nodes.size(); ++j)
                 if (j != self && (!except || *except != j)) q.push_back(Msg{self, j, f});
         };
+        o.monero_synced = [this] { return mon_synced; };
+        o.launch_sign = [this, self] {
+            const auto it = launch_signs.find(self);
+            return it == launch_signs.end() ? pb::LaunchSign::None : it->second;
+        };
+        keep_seed_of(self, o.seed_of);
         return o;
+    }
+    // Node i's seed_of: io() keeps its own; a builder that changes a node's seed_of keeps the one the node gets.
+    void keep_seed_of(std::size_t i, SeedOf f) {
+        if (seed_ofs.size() <= i) seed_ofs.resize(i + 1);
+        seed_ofs[i] = std::move(f);
+    }
+    // A job of node i made outside a job source, with the seed node i's seed_of answers for its parent.
+    std::optional<pb::PathbJob> seeded(std::size_t i, std::optional<pb::PathbJob> j) const {
+        return job_seeded(std::move(j), i < seed_ofs.size() ? seed_ofs[i] : SeedOf{});
     }
 
     std::size_t add(const pb::EpochTable& T, bool launch = false, std::uint64_t J = 1152, bool persist = false) {
@@ -196,9 +237,9 @@ struct Harness {
     }
 
     std::optional<pb::PathbJob> job(std::size_t i, std::size_t payee, std::uint32_t en = 0) {
-        const pb::PathbTemplate t = nodes[i]->make_template(now);
+        const pb::PathbTemplate t = listed(*nodes[i], nodes[i]->make_template(now));
         if (t.status != pb::TemplateStatus::Ok) return std::nullopt;
-        return nodes[i]->make_job(t, session(payee, en));
+        return seeded(i, nodes[i]->make_job(t, session(payee, en)));
     }
 
     // Node i mines one share on its best tip (its own hash: zero meets any d).

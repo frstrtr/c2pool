@@ -369,6 +369,90 @@ TEST_F(RatchetExplainLine, B_SingleOrigin_NamedWhenAllYesVotesTraceToOneExternal
     EXPECT_EQ(ar.state(), RatchetState::VOTING);
 }
 
+// --- RESTART: shares reloaded from LevelDB ----------------------------------
+// A share reloaded at startup carries ltc::restored_share_origin() (node.cpp):
+// no stored origin. Its vote counts; it adds no origin. Before, the marker
+// counted as one more distinct peer, so a lone node passed the distinct-origin
+// bar after any restart: its reloaded votes ("database") plus its new mints
+// (self) were two origins.
+namespace {
+// `count` YES-voting V36 shares; share i (0 = oldest) has origin `origin_of(i)`.
+template <class OriginOf>
+uint256 build_chain_with_origins(ltc::ShareTracker& tracker, int32_t count, size_t salt, OriginOf origin_of)
+{
+    uint256 prev;
+    prev.SetNull();
+    for (int32_t i = 0; i < count; ++i) {
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), "%zx",
+                      static_cast<size_t>((salt << 20) + 0x5100 + static_cast<size_t>(i)));
+        const uint256 h = hx(buf);
+        auto* sh = new ltc::MergedMiningShare();
+        sh->m_hash = h;
+        if (i == 0) sh->m_prev_hash.SetNull(); else sh->m_prev_hash = prev;
+        sh->m_desired_version = static_cast<uint64_t>(TARGET_VERSION);
+        sh->m_bits     = 0x1e0ffff0;
+        sh->m_max_bits = 0x1e0ffff0;
+        sh->peer_addr  = origin_of(i);
+        ltc::ShareType st;
+        st = sh;
+        tracker.add(st);
+        prev = h;
+    }
+    return prev;
+}
+} // namespace
+
+TEST_F(RatchetExplainLine, B_SingleOrigin_RestoredVotesPlusOwnMintsAreOneOrigin)
+{
+    // A restart: the oldest 380 YES-votes were reloaded from LevelDB, the
+    // newest 20 are this node's own mints (default peer_addr). One origin.
+    ltc::ShareTracker tracker;
+    auto tip = build_chain_with_origins(tracker, 400, 11, [](int32_t i) {
+        return i < 380 ? ltc::restored_share_origin() : NetService{};
+    });
+
+    AutoRatchet ar("", TARGET_VERSION);
+    const std::string out = evaluate(ar, tracker, tip);
+
+    EXPECT_NE(out.find("blocked-by=single-origin"), std::string::npos) << out;
+    EXPECT_NE(out.find("vote=100% (need 95)"), std::string::npos) << out;
+    EXPECT_NE(out.find("distinct_origins=1 (need 2)"), std::string::npos)
+        << "the restored marker is no peer origin: " << out;
+    EXPECT_EQ(ar.state(), RatchetState::VOTING);
+}
+
+TEST_F(RatchetExplainLine, B_SingleOrigin_AllRestoredIsNoOrigin)
+{
+    // Only reloaded shares in the window (the moment after startup).
+    ltc::ShareTracker tracker;
+    auto tip = build_chain_with_origins(tracker, 400, 12, [](int32_t) { return ltc::restored_share_origin(); });
+
+    AutoRatchet ar("", TARGET_VERSION);
+    const std::string out = evaluate(ar, tracker, tip);
+
+    EXPECT_NE(out.find("blocked-by=single-origin"), std::string::npos) << out;
+    EXPECT_NE(out.find("distinct_origins=0 (need 2)"), std::string::npos) << out;
+    EXPECT_EQ(ar.state(), RatchetState::VOTING);
+}
+
+TEST_F(RatchetExplainLine, B_AllFourPass_RestoredVotesSelfAndOneLivePeerActivate)
+{
+    // Reloaded votes (no origin), own mints (self) and one live peer: two
+    // origins, so the restored votes still count toward the 95%.
+    ltc::ShareTracker tracker;
+    auto tip = build_chain_with_origins(tracker, 400, 13, [](int32_t i) {
+        if (i < 380) return ltc::restored_share_origin();
+        return i % 2 == 0 ? NetService{} : NetService{"203.0.113.9", 9333};
+    });
+
+    AutoRatchet ar("", TARGET_VERSION);
+    const std::string out = evaluate(ar, tracker, tip);
+
+    EXPECT_EQ(out.find("blocked-by="), std::string::npos) << out;
+    EXPECT_NE(ar.state(), RatchetState::VOTING) << out;
+}
+
 // --- NEGATIVE TWIN ---------------------------------------------------------
 TEST_F(RatchetExplainLine, B_AllFourPass_NoBlockedLineAndItActivates)
 {

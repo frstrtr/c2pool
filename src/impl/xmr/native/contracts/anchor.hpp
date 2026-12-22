@@ -180,6 +180,7 @@ enum class AnchorStatus : std::uint8_t {
     Fenced,              // the anchor sits at a fork this build does not implement
     CheckpointBelow,     // a copied checkpoint sits below H_a
     OutputSetShape,      // a format-2 committed set's counts/roots are inconsistent
+    SeedIdMismatch,      // the seed id at the anchor's own height is not the anchor block's id
 };
 
 inline const char* to_string(AnchorStatus s) noexcept {
@@ -193,6 +194,7 @@ inline const char* to_string(AnchorStatus s) noexcept {
         case AnchorStatus::Fenced:          return "Fenced";
         case AnchorStatus::CheckpointBelow: return "CheckpointBelow";
         case AnchorStatus::OutputSetShape:  return "OutputSetShape";
+        case AnchorStatus::SeedIdMismatch:  return "SeedIdMismatch";
     }
     return "?";
 }
@@ -236,6 +238,16 @@ inline AnchorStatus anchor_self_check(const AnchorBundle& b, XmrNet net, std::st
             why = "anchor seed height " + std::to_string(s.first)
                 + " is not an epoch boundary at or below " + std::to_string(b.height);
             return AnchorStatus::SeedMisaligned;
+        }
+    }
+    // A seed entry at the anchor's own height names the anchor block itself, so
+    // the id it carries must be the anchor block's id. An entry at any other
+    // height is not compared here.
+    for (const auto& s : b.seed_ids) {
+        if (s.first == b.height && s.second != b.id) {
+            why = "anchor seed id at the anchor height " + std::to_string(b.height)
+                + " is not the anchor block's id";
+            return AnchorStatus::SeedIdMismatch;
         }
     }
     for (std::size_t i = 1; i < b.difficulty_window.size(); ++i) {

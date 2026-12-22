@@ -29,12 +29,16 @@
 #include <core/log.hpp>
 
 #include <nlohmann/json.hpp>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace ltc
 {
@@ -114,16 +118,15 @@ public:
     //
     // #930 required only >= 1 distinct NON-self author, which still let a window
     // whose YES-votes ALL trace to a SINGLE origin activate the ratchet alone:
-    //   - a 100%-self window (contabo "72.25% on a ~100%-self window" incident)
-    //     — closed by #930; and
+    //   - a window whose YES-votes are all the node's own — closed by #930; and
     //   - a supermajority authored by ONE entity and injected through a SINGLE
     //     peer connection, arriving with one non-self peer_addr — NOT closed by
     //     #930, because one distinct non-self author cleared its bar of 1.
     // Counting self as an origin and requiring >= 2 distinct origins closes BOTH:
     // no single author/origin (local or one relay) can reach the threshold alone.
     //
-    // 2 = the tightest bar that still permits the intended 2-node prod crossing
-    // (voidbind + G2 dest): each node sees its own YES-votes (self origin) plus
+    // 2 = the tightest bar that still permits a crossing between two nodes:
+    // each node sees its own YES-votes (self origin) plus
     // the peer's relayed YES-votes (one non-self origin) = 2 distinct origins.
     // LIMITATION (unchanged from #930): origins are counted by transient
     // reception address, so a determined single operator holding N addresses can
@@ -139,8 +142,32 @@ public:
         load();
     }
 
-    RatchetState state() const { return state_; }
+    RatchetState state() const
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return state_;
+    }
     int64_t target_version() const { return target_version_; }
+    /// OBSERVABILITY: shares counted toward CONFIRMED while ACTIVATED.
+    int32_t confirm_count() const
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return confirm_count_;
+    }
+    /// OBSERVABILITY: how many times the state file was written (one per
+    /// transition; 0 without a state file path).
+    uint64_t save_count() const
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return save_count_;
+    }
+    /// OBSERVABILITY: the state file said ACTIVATED without the
+    /// distinct-origin marker, and the ratchet started in VOTING.
+    bool discarded_pre_origin_state() const
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return discarded_pre_origin_state_;
+    }
 
     /// OBSERVABILITY ONLY — pure, side-effect-free, no consensus surface.
     ///
@@ -170,33 +197,52 @@ public:
         return RatchetBlocker::NONE;
     }
 
+    using Pair = std::pair<int64_t, int64_t>;   // (share_version, desired_version)
+
+    /// One evaluation at a share of the chain (a step): its pair, and whether
+    /// it differs from the pair before this step (last_pair()).
+    struct StepResult {
+        Pair pair;
+        bool changed = false;
+    };
+
     /// Determine which share version to produce based on network state.
     /// Returns (share_version, desired_version_to_vote).
     ///
     /// current_version: the version we're currently producing (e.g. 36)
     /// target_version: the version we want to upgrade to (e.g. 37)
+    ///
+    /// The node steps only through ltc::ratchet_step (ratchet_entry.hpp), at
+    /// its best share read under the tracker guard passed here.
     std::pair<int64_t, int64_t> get_share_version(
         ShareTracker& tracker,
         const uint256& best_share_hash)
+    {
+        return step(tracker, best_share_hash).pair;
+    }
+
+    /// get_share_version, and whether the pair changed. A call with no chain
+    /// (null or unknown hash) is not a step: it records nothing.
+    StepResult step(ShareTracker& tracker, const uint256& best_share_hash)
     {
         const int64_t current_version = target_version_ - 1; // e.g. 36
         const uint32_t chain_length = PoolConfig::chain_length();
         const uint32_t confirmation_window = chain_length * CONFIRMATION_MULTIPLIER;
 
-        // No chain — use persisted state for bootstrap
-        if (best_share_hash.IsNull() ||
-            !tracker.chain.contains(best_share_hash) ||
-            tracker.chain.get_height(best_share_hash) < 1)
+        // No chain — use persisted state for bootstrap. The chain depth is
+        // walked once and serves the sampling below too.
+        // p2pool uses tracker.get_height() (chain depth) for both sampling
+        // and confirmation counting. This matches data.py:2488,2576.
+        const int32_t height = (best_share_hash.IsNull() || !tracker.chain.contains(best_share_hash))
+            ? 0 : tracker.chain.get_height(best_share_hash);
+        if (height < 1)
         {
-            if (state_ == RatchetState::CONFIRMED)
-                return {target_version_, target_version_};
-            return {current_version, target_version_};
+            if (state() == RatchetState::CONFIRMED)
+                return {{target_version_, target_version_}, false};
+            return {{current_version, target_version_}, false};
         }
 
         // Count votes and actual new-format shares in window.
-        // p2pool uses tracker.get_height() (chain depth) for both sampling
-        // and confirmation counting. This matches data.py:2488,2576.
-        int32_t height = tracker.chain.get_height(best_share_hash);
         int32_t sample = std::min(height, static_cast<int32_t>(chain_length));
 
         int32_t target_votes = 0;   // shares voting desired_version >= target
@@ -211,6 +257,10 @@ public:
         // so reading it here is consensus-neutral (see the ACTIVATE branch note).
         // All local YES-votes collapse to ONE self origin; each distinct non-self
         // peer_addr is one more. The gate below requires >= MIN_DISTINCT_ORIGINS.
+        // A share reloaded from LevelDB (restored_share_origin()) has no stored
+        // origin: its vote counts, but it adds no origin, neither self nor a
+        // peer. Counting the restored marker as a peer gave a lone node two
+        // origins after a restart: its reloaded votes plus its new mints.
         std::set<NetService> nonself_voting_authors;
         bool self_yes_present = false;
 
@@ -231,7 +281,7 @@ public:
                                            obj->peer_addr == NetService{});
                     if (is_local)
                         self_yes_present = true;
-                    else
+                    else if (!(obj->peer_addr == ltc::restored_share_origin()))
                         nonself_voting_authors.insert(obj->peer_addr);
                 }
                 else if (newest_nonsignal_depth < 0) {
@@ -244,71 +294,195 @@ public:
 
         if (total == 0)
         {
-            if (state_ == RatchetState::CONFIRMED)
-                return {target_version_, target_version_};
-            return {current_version, target_version_};
+            if (state() == RatchetState::CONFIRMED)
+                return {{target_version_, target_version_}, false};
+            return {{current_version, target_version_}, false};
         }
 
         int vote_pct = (target_votes * 100) / total;
         int share_pct = (target_shares * 100) / total;
         bool full_window = (total >= static_cast<int32_t>(chain_length));
 
-        // --- State transitions ---
+        // Distinct origins = self (one origin if any local YES-vote) + each
+        // distinct non-self peer_addr among the YES-votes.
+        const int distinct_origins =
+            static_cast<int>(nonself_voting_authors.size()) +
+            (self_yes_present ? 1 : 0);
+
+        // The tail guard reads the tracker, so it is measured before the
+        // ratchet lock is taken, when the state read here is VOTING and
+        // conditions (1) and (2) hold. If the state changes before the lock
+        // is taken and reads VOTING there without a measurement, the tail
+        // counts as not measured: no activation in that evaluation.
+        TailMeasure tail;
+        if (state() == RatchetState::VOTING && full_window && vote_pct >= ACTIVATION_THRESHOLD)
+            tail = measure_tail(tracker, best_share_hash, chain_length, newest_nonsignal_depth);
+
+        // State transitions: the ratchet state is read and updated under
+        // state_mutex_, which is taken last and released before any log line
+        // is written (nothing is called out while it is held but save()).
+        PendingLog pending;
+        StepResult result;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            const Pair before = last_pair_locked();
+            result.pair = transition_locked(pending, height, total, vote_pct, share_pct, full_window,
+                                            distinct_origins, tail, chain_length, confirmation_window,
+                                            current_version);
+            result.changed = (result.pair != before);
+            last_pair_ = result.pair;
+            stepped_ = true;
+            step_pending_.store(false, std::memory_order_relaxed);
+        }
+        pending.emit();
+        return result;
+    }
+
+    /// The pair of the last step, for readers (dashboards, the PPLNS
+    /// pre-computation); never for a job. Before the first step: the pair a
+    /// step gives in the loaded state with a chain present, VOTING ->
+    /// (target-1, target), ACTIVATED and CONFIRMED -> (target, target).
+    Pair last_pair() const
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return last_pair_locked();
+    }
+
+    /// A sample was not taken (the tracker was busy): owed until the next step.
+    void set_step_pending() { step_pending_.store(true, std::memory_order_relaxed); }
+    bool step_pending() const { return step_pending_.load(std::memory_order_relaxed); }
+
+private:
+    // The tail guard's measurement (condition (3)) and its observability.
+    struct TailMeasure {
+        RatchetTail state = RatchetTail::NOT_MEASURED;
+        bool ok = false;
+        int pct = -1;           // -1 => not measured => printed as n/a
+        int32_t eta_shares = -1; // -1 => not computable => omitted
+    };
+
+    // Log lines produced under state_mutex_, written after it is released.
+    struct PendingLog {
+        std::vector<std::pair<bool, std::string>> lines;   // (warning, text)
+        template <typename... A>
+        void info(const A&... a) { lines.emplace_back(false, cat(a...)); }
+        template <typename... A>
+        void warn(const A&... a) { lines.emplace_back(true, cat(a...)); }
+        void emit() const
+        {
+            for (const auto& [warning, text] : lines) {
+                if (warning) LOG_WARNING << text;
+                else         LOG_INFO << text;
+            }
+        }
+        template <typename... A>
+        static std::string cat(const A&... a)
+        {
+            std::ostringstream os;
+            (os << ... << a);
+            return os.str();
+        }
+    };
+
+    TailMeasure measure_tail(ShareTracker& tracker, const uint256& best_share_hash,
+                             uint32_t chain_length, int32_t newest_nonsignal_depth) const
+    {
+        TailMeasure m;
+        // Tail guard: oldest 10% of window must have >= 60% signaling
+        // (jtoomim rule). Prevents activation before the entire PPLNS
+        // window has transitioned — p2pool check() rejects V36 shares
+        // when the oldest 10% has < 60% signaling.
+        // WORK-WEIGHTED tail guard (mint<->accept coupling). The
+        // consensus accept gate (share_check step 2 / p2pool check()
+        // data.py:1399) keys the 60% switch rule off
+        // get_desired_version_counts, which in canonical p2pool
+        // (data.py:2651) weights each share by
+        // target_to_average_attempts(target) -- i.e. WORK, not a flat
+        // head-count. AutoRatchet must evaluate the SAME work-weighted
+        // 60% rule over the SAME [9/10*CL, CL] window before it
+        // activates; otherwise a 95%-by-COUNT activation can outrun the
+        // 60%-by-WORK accept gate under heterogeneous hashrate, the node
+        // mints a V36 boundary share that every peer rejects, and the
+        // crossing wedges. The weighted tally makes activation strictly
+        // imply the accept gate, so a minted boundary share can never be
+        // rejected.
+        uint32_t tail_start = (chain_length * 9) / 10;
+        uint32_t tail_size  = chain_length / 10;
+        auto tail_ancestor = tracker.chain.get_nth_parent_key(best_share_hash, tail_start);
+        auto tail_weights = tracker.get_desired_version_weights(tail_ancestor, tail_size);
+
+        // mapped_type is the work-weight accumulator (uint288); default 0.
+        decltype(tail_weights)::mapped_type tail_target{}, tail_total{};
+        for (auto& [ver, w] : tail_weights) {
+            tail_total = tail_total + w;
+            if (static_cast<int64_t>(ver) >= target_version_)
+                tail_target = tail_target + w;
+        }
+        // Canonical: counts.get(VERSION,0) < sum(counts)*60//100
+        m.ok = !(tail_target * uint32_t(100) < tail_total * uint32_t(SWITCH_THRESHOLD));
+
+        // --- OBSERVABILITY ONLY from here to the end -------------------------
+        m.state = m.ok ? RatchetTail::PASS : RatchetTail::FAIL;
+        // Largest p in [0,100] with tail_target*100 >= tail_total*p, i.e.
+        // the floor'd work-weighted signalling percentage of the tail.
+        // uint288 has no division, and this only runs once conditions (1)
+        // and (2) already hold, so a 101-step descent is free. Measured
+        // whether the guard passes or fails — `n/a` is reserved for the
+        // case where the tail was genuinely never looked at.
+        m.pct = 0;
+        if (!tail_total.IsNull()) {
+            for (int p = 100; p >= 0; --p) {
+                if (!(tail_target * uint32_t(100) < tail_total * uint32_t(p))) {
+                    m.pct = p;
+                    break;
+                }
+            }
+        }
+        if (!m.ok) {
+            // ETA: how many further shares until the tail window has
+            // rolled entirely past today's non-signalling shares.
+            //
+            // The tail is always depths [tail_start, tail_start+tail_size)
+            // from the tip. A share now at depth d sits at depth d+k after
+            // k new shares, so it has LEFT the tail once
+            // k >= tail_start + tail_size - d. Every share currently
+            // shallower than the tail will still pass through it, so the
+            // binding one is the SHALLOWEST non-signalling share, at depth
+            // newest_nonsignal_depth. Hence:
+            //
+            //     eta_shares = (tail_start + tail_size) - newest_nonsignal_depth
+            //
+            // ASSUMPTION, stated in the log as `<=`: every share minted
+            // from here on signals the target. It is therefore an UPPER
+            // bound — the 60%-by-work gate can clear earlier, since it
+            // needs 60%, not 100%. If the sample holds no non-signalling
+            // share at all the number is not derivable and we print none
+            // rather than a guess.
+            const int32_t tail_end = static_cast<int32_t>(tail_start + tail_size);
+            if (newest_nonsignal_depth >= 0 && newest_nonsignal_depth < tail_end)
+                m.eta_shares = tail_end - newest_nonsignal_depth;
+        }
+        return m;
+    }
+
+    // The VOTING / ACTIVATED / CONFIRMED step, with state_mutex_ held: reads
+    // and writes the ratchet state, writes the state file on a transition, and
+    // queues its log lines in `pending`.
+    std::pair<int64_t, int64_t> transition_locked(PendingLog& pending, int32_t height, int32_t total,
+                                                  int vote_pct, int share_pct, bool full_window,
+                                                  int distinct_origins, const TailMeasure& tail,
+                                                  uint32_t chain_length, uint32_t confirmation_window,
+                                                  int64_t current_version)
+    {
         auto old_state = state_;
 
         if (state_ == RatchetState::VOTING)
         {
-            // OBSERVABILITY scratch — carried out of the (possibly skipped)
-            // measurement branch so the single explain-line below always has
-            // the numbers that justify whatever it names.
-            RatchetTail tail_state = RatchetTail::NOT_MEASURED;
-            int tail_pct = -1;          // -1 => not measured => printed as n/a
-            int32_t eta_shares = -1;    // -1 => not computable => omitted
-            // Distinct origins = self (one origin if any local YES-vote) + each
-            // distinct non-self peer_addr among the YES-votes.
-            const int distinct_origins_obs =
-                static_cast<int>(nonself_voting_authors.size()) +
-                (self_yes_present ? 1 : 0);
-
             if (full_window && vote_pct >= ACTIVATION_THRESHOLD)
             {
-                // Tail guard: oldest 10% of window must have >= 60% signaling
-                // (jtoomim rule). Prevents activation before the entire PPLNS
-                // window has transitioned — p2pool check() rejects V36 shares
-                // when the oldest 10% has < 60% signaling.
-                // WORK-WEIGHTED tail guard (mint<->accept coupling). The
-                // consensus accept gate (share_check step 2 / p2pool check()
-                // data.py:1399) keys the 60% switch rule off
-                // get_desired_version_counts, which in canonical p2pool
-                // (data.py:2651) weights each share by
-                // target_to_average_attempts(target) -- i.e. WORK, not a flat
-                // head-count. AutoRatchet must evaluate the SAME work-weighted
-                // 60% rule over the SAME [9/10*CL, CL] window before it
-                // activates; otherwise a 95%-by-COUNT activation can outrun the
-                // 60%-by-WORK accept gate under heterogeneous hashrate, the node
-                // mints a V36 boundary share that every peer rejects, and the
-                // crossing wedges. The weighted tally makes activation strictly
-                // imply the accept gate, so a minted boundary share can never be
-                // rejected.
-                uint32_t tail_start = (chain_length * 9) / 10;
-                uint32_t tail_size  = chain_length / 10;
-                auto tail_ancestor = tracker.chain.get_nth_parent_key(best_share_hash, tail_start);
-                auto tail_weights = tracker.get_desired_version_weights(tail_ancestor, tail_size);
-
-                // mapped_type is the work-weight accumulator (uint288); default 0.
-                decltype(tail_weights)::mapped_type tail_target{}, tail_total{};
-                for (auto& [ver, w] : tail_weights) {
-                    tail_total = tail_total + w;
-                    if (static_cast<int64_t>(ver) >= target_version_)
-                        tail_target = tail_target + w;
-                }
-                // Canonical: counts.get(VERSION,0) < sum(counts)*60//100
-                bool tail_ok = !(tail_target * uint32_t(100) < tail_total * uint32_t(SWITCH_THRESHOLD));
-
                 // --- Distinct-origin precondition (#920, extends #930) ------
                 // Refuse to ACTIVATE on a window whose YES-votes all trace to a
-                // SINGLE origin. #930's mode-2 guard closed the 100%-self case
-                // (the contabo "72.25% on a ~100%-self window" incident) by
+                // SINGLE origin. #930's mode-2 guard closed the 100%-self case by
                 // requiring >= 1 distinct NON-self author, but left the general
                 // hole open: a supermajority authored by ONE entity and injected
                 // through a SINGLE peer connection arrives with one non-self
@@ -324,58 +498,14 @@ public:
                 // ratchet state — so a stricter activation can only DELAY our own
                 // mint, never change the validity or work of any existing share.
                 //
-                // FAIL-SAFE: after a restart mid-VOTING, reconstructed shares may
-                // carry an empty peer_addr and transiently understate distinct
-                // origins — that DELAYS activation, never causes a false one.
-                const int distinct_origins =
-                    static_cast<int>(nonself_voting_authors.size()) +
-                    (self_yes_present ? 1 : 0);
+                // FAIL-SAFE: after a restart mid-VOTING, shares reloaded from
+                // LevelDB carry ltc::restored_share_origin() and add no origin,
+                // so distinct origins are transiently understated until live
+                // YES-votes arrive -- that DELAYS activation, never causes a
+                // false one.
                 const bool multi_origin = distinct_origins >= MIN_DISTINCT_ORIGINS;
 
-                // --- OBSERVABILITY ONLY from here to the `if (!tail_ok)` ------
-                tail_state = tail_ok ? RatchetTail::PASS : RatchetTail::FAIL;
-                // Largest p in [0,100] with tail_target*100 >= tail_total*p, i.e.
-                // the floor'd work-weighted signalling percentage of the tail.
-                // uint288 has no division, and this only runs once conditions (1)
-                // and (2) already hold, so a 101-step descent is free. Measured
-                // whether the guard passes or fails — `n/a` is reserved for the
-                // case where the tail was genuinely never looked at.
-                tail_pct = 0;
-                if (!tail_total.IsNull()) {
-                    for (int p = 100; p >= 0; --p) {
-                        if (!(tail_target * uint32_t(100) < tail_total * uint32_t(p))) {
-                            tail_pct = p;
-                            break;
-                        }
-                    }
-                }
-                if (!tail_ok) {
-                    // ETA: how many further shares until the tail window has
-                    // rolled entirely past today's non-signalling shares.
-                    //
-                    // The tail is always depths [tail_start, tail_start+tail_size)
-                    // from the tip. A share now at depth d sits at depth d+k after
-                    // k new shares, so it has LEFT the tail once
-                    // k >= tail_start + tail_size - d. Every share currently
-                    // shallower than the tail will still pass through it, so the
-                    // binding one is the SHALLOWEST non-signalling share, at depth
-                    // newest_nonsignal_depth. Hence:
-                    //
-                    //     eta_shares = (tail_start + tail_size) - newest_nonsignal_depth
-                    //
-                    // ASSUMPTION, stated in the log as `<=`: every share minted
-                    // from here on signals the target. It is therefore an UPPER
-                    // bound — the 60%-by-work gate can clear earlier, since it
-                    // needs 60%, not 100%. If the sample holds no non-signalling
-                    // share at all the number is not derivable and we print none
-                    // rather than a guess.
-                    const int32_t tail_end = static_cast<int32_t>(tail_start + tail_size);
-                    if (newest_nonsignal_depth >= 0 && newest_nonsignal_depth < tail_end)
-                        eta_shares = tail_end - newest_nonsignal_depth;
-                }
-                // --- end observability ---------------------------------------
-
-                if (!tail_ok) {
+                if (!tail.ok) {
                     // Don't transition yet — explained by the single line below.
                 }
                 else if (!multi_origin) {
@@ -392,10 +522,10 @@ public:
                 confirm_count_ = retroactive;
                 last_seen_height_ = height;
 
-                LOG_INFO << "[AutoRatchet] VOTING -> ACTIVATED ("
-                         << vote_pct << "% of " << total << " shares vote V"
-                         << target_version_ << ", window=" << chain_length
-                         << ", retroactive=" << retroactive << ")";
+                pending.info("[AutoRatchet] VOTING -> ACTIVATED (",
+                             vote_pct, "% of ", total, " shares vote V",
+                             target_version_, ", window=", chain_length,
+                             ", retroactive=", retroactive, ")");
 
                 // Skip to CONFIRMED if chain is already deep enough
                 if (retroactive >= static_cast<int32_t>(confirmation_window) &&
@@ -403,10 +533,10 @@ public:
                 {
                     state_ = RatchetState::CONFIRMED;
                     confirmed_at_ = now_seconds();
-                    LOG_INFO << "[AutoRatchet] VOTING -> CONFIRMED (retroactive: "
-                             << retroactive << " >= " << confirmation_window << ")";
+                    pending.info("[AutoRatchet] VOTING -> CONFIRMED (retroactive: ",
+                                 retroactive, " >= ", confirmation_window, ")");
                 }
-                save();
+                save(pending);
                 } // else (tail guard passed)
             }
 
@@ -419,9 +549,9 @@ public:
             if (state_ == RatchetState::VOTING)
             {
                 const RatchetBlocker blocker = first_unmet(
-                    full_window, vote_pct, tail_state, distinct_origins_obs);
-                log_voting_block(blocker, total, chain_length, vote_pct, tail_pct,
-                                 distinct_origins_obs, eta_shares);
+                    full_window, vote_pct, tail.state, distinct_origins);
+                log_voting_block(pending, blocker, total, chain_length, vote_pct, tail.pct,
+                                 distinct_origins, tail.eta_shares);
             }
         }
         else if (state_ == RatchetState::ACTIVATED)
@@ -434,9 +564,9 @@ public:
                 activated_height_ = 0;
                 confirm_count_ = 0;
                 last_seen_height_ = 0;
-                LOG_INFO << "[AutoRatchet] ACTIVATED -> VOTING ("
-                         << vote_pct << "% < " << DEACTIVATION_THRESHOLD << "% threshold)";
-                save();
+                pending.info("[AutoRatchet] ACTIVATED -> VOTING (",
+                             vote_pct, "% < ", DEACTIVATION_THRESHOLD, "% threshold)");
+                save(pending);
             }
             else if (activated_height_ > 0)
             {
@@ -446,24 +576,21 @@ public:
                     confirm_count_ += (height - last_seen_height_);
                 last_seen_height_ = height;
 
-                {
-                    static int ac_log = 0;
-                    if (ac_log++ % 20 == 0)
-                        LOG_INFO << "[AutoRatchet] ACTIVATED: vote=" << vote_pct
-                                 << "% share=" << share_pct << "% full=" << (full_window ? "True" : "False")
-                                 << " height=" << height
-                                 << " confirm=" << confirm_count_ << "/" << confirmation_window;
-                }
+                if (activated_log_count_++ % 20 == 0)
+                    pending.info("[AutoRatchet] ACTIVATED: vote=", vote_pct,
+                                 "% share=", share_pct, "% full=", (full_window ? "True" : "False"),
+                                 " height=", height,
+                                 " confirm=", confirm_count_, "/", confirmation_window);
 
                 if (confirm_count_ >= static_cast<int32_t>(confirmation_window) &&
                     share_pct >= ACTIVATION_THRESHOLD)
                 {
                     state_ = RatchetState::CONFIRMED;
                     confirmed_at_ = now_seconds();
-                    LOG_INFO << "[AutoRatchet] ACTIVATED -> CONFIRMED ("
-                             << confirm_count_ << " cumulative shares, "
-                             << share_pct << "% V" << target_version_ << ")";
-                    save();
+                    pending.info("[AutoRatchet] ACTIVATED -> CONFIRMED (",
+                                 confirm_count_, " cumulative shares, ",
+                                 share_pct, "% V", target_version_, ")");
+                    save(pending);
                 }
             }
         }
@@ -472,16 +599,16 @@ public:
             // CONFIRMED is permanent, but respect network consensus
             if (full_window && vote_pct < DEACTIVATION_THRESHOLD)
             {
-                LOG_WARNING << "[AutoRatchet] CONFIRMED but network is "
-                            << (100 - vote_pct) << "% old version — following consensus";
+                pending.warn("[AutoRatchet] CONFIRMED but network is ",
+                             (100 - vote_pct), "% old version — following consensus");
                 return {current_version, target_version_};
             }
         }
 
         if (old_state != state_)
         {
-            LOG_INFO << "[AutoRatchet] State: " << ratchet_state_str(old_state)
-                     << " -> " << ratchet_state_str(state_);
+            pending.info("[AutoRatchet] State: ", ratchet_state_str(old_state),
+                         " -> ", ratchet_state_str(state_));
         }
 
         // Output
@@ -491,6 +618,7 @@ public:
             return {current_version, target_version_};
     }
 
+public:
     // F10: validate_version_switch was removed — it was dead (0 callers) and
     // diverged from canonical p2pool (it weighted by flat COUNT with a `>=`
     // sum, vs canonical's PPLNS-weighted EXACT-version 60% rule). The single
@@ -512,6 +640,11 @@ public:
 private:
     std::string state_file_;
     int64_t target_version_;
+
+    // Guards every member below: get_share_version runs from several threads
+    // under the shared tracker lock. Taken last, never held while the tracker
+    // is read or a log line is written.
+    mutable std::mutex state_mutex_;
     RatchetState state_ = RatchetState::VOTING;
     int64_t activated_at_ = 0;
     int32_t activated_height_ = 0;
@@ -525,10 +658,29 @@ private:
     RatchetBlocker last_blocker_ = RatchetBlocker::NONE;
     bool blocker_logged_once_ = false;
     int evals_since_block_log_ = 0;
+    int activated_log_count_ = 0;   // the ACTIVATED progress line, every 20th evaluation
+    uint64_t save_count_ = 0;       // state file writes
+    bool discarded_pre_origin_state_ = false;   // load() turned a pre-#920 ACTIVATED into VOTING
+    Pair last_pair_{0, 0};          // the pair of the last step (stepped_)
+    bool stepped_ = false;
 
-    /// OBSERVABILITY ONLY. Emits at most one line naming exactly ONE blocking
+    // A skipped sample (not guarded by state_mutex_).
+    std::atomic<bool> step_pending_{false};
+
+    // With state_mutex_ held.
+    Pair last_pair_locked() const
+    {
+        if (stepped_)
+            return last_pair_;
+        if (state_ == RatchetState::VOTING)
+            return {target_version_ - 1, target_version_};
+        return {target_version_, target_version_};
+    }
+
+    /// OBSERVABILITY ONLY. Queues at most one line naming exactly ONE blocking
     /// condition, always carrying the measured value AND its threshold.
-    void log_voting_block(RatchetBlocker blocker,
+    /// Called with state_mutex_ held.
+    void log_voting_block(PendingLog& pending, RatchetBlocker blocker,
                           int32_t total, uint32_t chain_length,
                           int vote_pct, int tail_pct,
                           int distinct_origins,
@@ -574,7 +726,7 @@ private:
                 line << " eta<=" << h.str() << "h";
             }
         }
-        LOG_INFO << line.str();
+        pending.info(line.str());
     }
 
     static int64_t now_seconds()
@@ -583,34 +735,67 @@ private:
             std::chrono::system_clock::now().time_since_epoch()).count();
     }
 
+    // The state file records the distinct-origin bar it was written under
+    // ("min_distinct_origins", on every save). A file without it, or with a
+    // lower bar, was written before the rule (#920): its ACTIVATED may rest on
+    // YES-votes of one origin, so it loads as VOTING with the activation and
+    // the count cleared, and the window is evaluated again. Its CONFIRMED is
+    // kept. Every field is read before any is committed: a file that does not
+    // parse, or holds a field of the wrong type, leaves the ratchet in VOTING.
+    // Called from the constructor only.
     void load()
     {
         if (state_file_.empty()) return;
+        RatchetState state = RatchetState::VOTING;
+        int64_t activated_at = 0, confirmed_at = 0;
+        int32_t activated_height = 0, confirm_count = 0;
+        bool discarded = false;
         try {
             std::ifstream f(state_file_);
             if (!f.is_open()) return;
             nlohmann::json j;
             f >> j;
-            std::string s = j.value("state", "voting");
-            if (s == "activated") state_ = RatchetState::ACTIVATED;
-            else if (s == "confirmed") state_ = RatchetState::CONFIRMED;
-            else state_ = RatchetState::VOTING;
-            activated_at_ = j.value("activated_at", int64_t(0));
-            activated_height_ = j.value("activated_height", int32_t(0));
-            confirmed_at_ = j.value("confirmed_at", int64_t(0));
-            confirm_count_ = j.value("confirm_count", int32_t(0));
-            LOG_INFO << "[AutoRatchet] Loaded state: " << ratchet_state_str(state_)
-                     << " (target=V" << target_version_
-                     << " confirmed_at=" << confirmed_at_
-                     << " confirm_count=" << confirm_count_ << ")";
+            const std::string s = j.value("state", "voting");
+            if (s == "activated") state = RatchetState::ACTIVATED;
+            else if (s == "confirmed") state = RatchetState::CONFIRMED;
+            activated_at = j.value("activated_at", int64_t(0));
+            activated_height = j.value("activated_height", int32_t(0));
+            confirmed_at = j.value("confirmed_at", int64_t(0));
+            confirm_count = j.value("confirm_count", int32_t(0));
+            const int bar = j.value("min_distinct_origins", 0);
+            if (state == RatchetState::ACTIVATED && bar < MIN_DISTINCT_ORIGINS) {
+                state = RatchetState::VOTING;
+                activated_at = 0;
+                activated_height = 0;
+                confirmed_at = 0;
+                confirm_count = 0;
+                discarded = true;
+            }
         } catch (const std::exception& e) {
-            LOG_WARNING << "[AutoRatchet] Failed to load state: " << e.what();
+            LOG_WARNING << "[AutoRatchet] Failed to load state (starting in VOTING): " << e.what();
+            return;
         }
+        state_ = state;
+        activated_at_ = activated_at;
+        activated_height_ = activated_height;
+        confirmed_at_ = confirmed_at;
+        confirm_count_ = confirm_count;
+        discarded_pre_origin_state_ = discarded;
+        if (discarded)
+            LOG_WARNING << "[AutoRatchet] state file " << state_file_
+                        << " says activated without min_distinct_origins >= "
+                        << MIN_DISTINCT_ORIGINS << " (#920): starting in VOTING";
+        LOG_INFO << "[AutoRatchet] Loaded state: " << ratchet_state_str(state_)
+                 << " (target=V" << target_version_
+                 << " confirmed_at=" << confirmed_at_
+                 << " confirm_count=" << confirm_count_ << ")";
     }
 
-    void save()
+    // Called with state_mutex_ held.
+    void save(PendingLog& pending)
     {
         if (state_file_.empty()) return;
+        ++save_count_;
         try {
             nlohmann::json j;
             switch (state_) {
@@ -623,11 +808,12 @@ private:
             j["confirmed_at"] = confirmed_at_;
             j["confirm_count"] = confirm_count_;
             j["target_version"] = target_version_;
+            j["min_distinct_origins"] = MIN_DISTINCT_ORIGINS;
 
             std::ofstream f(state_file_);
             f << j.dump(2);
         } catch (const std::exception& e) {
-            LOG_WARNING << "[AutoRatchet] Failed to save state: " << e.what();
+            pending.warn("[AutoRatchet] Failed to save state: ", e.what());
         }
     }
 };

@@ -661,6 +661,74 @@ static void test_load_anchor() {
 }
 
 // ---------------------------------------------------------------------------
+// 4b) the seed entry at the anchor's own height
+// ---------------------------------------------------------------------------
+// A seed entry at the anchor's own height names the anchor block itself, so the
+// only id it may carry is the anchor block's. The synthetic bundle is moved
+// onto the epoch height it already names as its seed height, which puts its one
+// seed entry at the anchor height; the windows keep the lengths that height
+// requires.
+static void test_anchor_seed() {
+    AnchorBundle other = make_valid_bundle();
+    other.height = other.seed_ids[0].first;
+    other.digest = anchor_digest(other);
+    AnchorBundle same = other;
+    same.seed_ids[0].second = same.id;
+    same.digest = anchor_digest(same);
+
+    const AnchorWindowLengths need = anchor_expected_rows(same.height);
+    check(same.height % SEEDHASH_EPOCH_BLOCKS == 0 && same.seed_ids.size() == 1
+              && same.seed_ids[0].first == same.height
+              && same.difficulty_window.size() == need.difficulty
+              && same.short_term_weights.size() == need.short_term
+              && same.long_term_weights.size() == need.long_term,
+          "the bundle sits on an epoch height with its one seed entry there and full windows");
+    check(other.seed_ids[0].second != other.id,
+          "the second bundle's entry at the anchor height is another block's id");
+
+    // The entry is the anchor block's id: a pass.
+    expect_status(same, AnchorStatus::Ok, "a seed entry at the anchor height with the anchor id");
+
+    // The entry is another id: refused under its own status, with its own text.
+    expect_status(other, AnchorStatus::SeedIdMismatch,
+                  "a seed entry at the anchor height with another id");
+    {
+        std::string why;
+        (void)anchor_self_check(other, XmrNet::Stagenet, why);
+        check(why == "anchor seed id at the anchor height " + std::to_string(other.height)
+                         + " is not the anchor block's id",
+              "the refusal says which height and what is wrong there");
+    }
+
+    // The same bundle through the loader: its form is accepted, its meaning is
+    // refused, and the caller is left holding nothing.
+    const std::string path = "xmr_anchor_kat_seed_id.inc";
+    if (!write_file(path, write_anchor_inc(other, "kat seed-id bundle"))) {
+        check(false, "the KAT can write its seed-id bundle");
+        return;
+    }
+    {
+        AnchorBundle got;
+        const AnchorLoadResult r = load_anchor_detailed(path, XmrNet::Stagenet, got);
+        check(!r.ok && r.parse == AnchorParse::Ok && r.status == AnchorStatus::SeedIdMismatch,
+              "the loader accepts the file's form and refuses its meaning");
+        check(got.height == 0 && got.long_term_weights.empty(),
+              "a refused load leaves the caller holding nothing");
+    }
+    {
+        AnchorBundle got;
+        std::string why;
+        check(!load_anchor(path, XmrNet::Stagenet, got, why),
+              "a bundle whose seed entry at the anchor height carries another id does not load");
+        check(why.find("SeedIdMismatch") != std::string::npos,
+              "and the refusal names its own status");
+        check(got.height == 0 && got.long_term_weights.empty(),
+              "and the caller is again left holding nothing");
+    }
+    std::remove(path.c_str());
+}
+
+// ---------------------------------------------------------------------------
 // 5) generate_anchor against a model daemon
 // ---------------------------------------------------------------------------
 namespace {
@@ -881,6 +949,7 @@ int main() {
     test_format2();
     test_young_chain();
     test_load_anchor();
+    test_anchor_seed();
     test_generate_anchor();
     test_embedded_stagenet();
 

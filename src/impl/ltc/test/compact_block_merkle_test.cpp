@@ -84,6 +84,7 @@ std::vector<MutableTransaction> sample_block_txs()
     std::vector<MutableTransaction> txs;
     for (int i = 0; i < 4; ++i)
         txs.push_back(make_tx(5000 + i, static_cast<uint32_t>(i)));
+    txs[0].vin[0].prevout.index = 0xffffffff;   // the coinbase (the null prevout)
     return txs;
 }
 
@@ -147,4 +148,50 @@ TEST(CompactBlockMerkle, NonSegwitTxIdPathsAgree)
     auto result = ReconstructBlock(cb, known_by_txid);
     ASSERT_TRUE(result.complete);
     EXPECT_FALSE(result.merkle_mismatch);
+}
+
+// The txs must be the ones the header commits to as Core's CheckBlock
+// requires: a list with a duplicated tail ([cb,a,b] sent as [cb,a,b,b]) has
+// the same Merkle root but is mutated; a list without the coinbase first, or
+// with a second one, does not commit. None is delivered.
+TEST(CompactBlockMerkle, AMutatedOrCoinbaseLessListIsNotDelivered)
+{
+    auto txs = sample_block_txs();
+    txs.resize(3);                                            // [cb, a, b]
+    BlockHeaderType header;
+    header.SetNull();
+    header.m_merkle_root = ComputeTxMerkleRoot(txs);
+    EXPECT_TRUE(ltc::coin::txs_commit_to(txs, header.m_merkle_root));
+
+    auto dup = txs;
+    dup.push_back(txs[2]);                                    // [cb, a, b, b]
+    bool mutated = false;
+    EXPECT_EQ(ComputeTxMerkleRoot(dup, &mutated), header.m_merkle_root) << "the same root";
+    EXPECT_TRUE(mutated);
+    EXPECT_FALSE(ltc::coin::txs_commit_to(dup, header.m_merkle_root));
+    const auto r = ReconstructBlock(BuildCompactBlock(header, dup), known_by_wtxid(dup));
+    EXPECT_FALSE(r.complete) << "a mutated list was delivered";
+
+    std::vector<MutableTransaction> no_cb(txs.begin() + 1, txs.end());
+    EXPECT_FALSE(ltc::coin::txs_commit_to(no_cb, ComputeTxMerkleRoot(no_cb))) << "no coinbase first";
+    auto two_cb = txs;
+    two_cb.push_back(txs[0]);
+    two_cb.back().vin[0].sequence = 7;                        // another coinbase
+    EXPECT_FALSE(ltc::coin::txs_commit_to(two_cb, ComputeTxMerkleRoot(two_cb))) << "a second coinbase";
+
+    // 6 txs as 8 ([t0..t5, t4, t5]): the same root, the equal pair one level up.
+    std::vector<MutableTransaction> six;
+    for (int i = 0; i < 6; ++i)
+        six.push_back(make_tx(7000 + i, static_cast<uint32_t>(10 + i)));
+    six[0].vin[0].prevout.index = 0xffffffff;
+    auto eight = six;
+    eight.push_back(six[4]);
+    eight.push_back(six[5]);
+    bool m6 = true, m8 = false;
+    const uint256 root6 = ComputeTxMerkleRoot(six, &m6);
+    EXPECT_EQ(ComputeTxMerkleRoot(eight, &m8), root6);
+    EXPECT_FALSE(m6);
+    EXPECT_TRUE(m8);
+    EXPECT_TRUE(ltc::coin::txs_commit_to(six, root6));
+    EXPECT_FALSE(ltc::coin::txs_commit_to(eight, root6));
 }

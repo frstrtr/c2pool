@@ -257,4 +257,85 @@ TEST(PplnsPayoutSplitInvariance, HelperEqualsLegacyInlineBattery)
     }
 }
 
+// ============================================================================
+// The [-4000:] cut at 4001 payees. Payee k (k = 1..4001) carries weight k,
+// total T = 4001*4002/2 = 8006001; the subsidy (block subsidy + fees) is a
+// multiple of T, so every amount is exact. The donation is subsidy minus ALL
+// window payouts, taken before the cut; the coinbase claims subsidy minus the
+// value of the payouts cut.
+// ============================================================================
+
+Script p2pkh_of(uint32_t k)
+{
+    Script s{0x76, 0xa9, 0x14};
+    for (int i = 0; i < 20; ++i)
+        s.push_back(i < 4 ? static_cast<unsigned char>((k >> (8 * i)) & 0xff) : 0x00);
+    s.push_back(0x88);
+    s.push_back(0xac);
+    return s;
+}
+
+constexpr uint32_t kPayees = 4001;
+
+std::pair<std::map<Script, uint288>, uint64_t> weights_1_to_4001()
+{
+    std::map<Script, uint288> w;
+    uint64_t total = 0;
+    for (uint32_t k = 1; k <= kPayees; ++k) {
+        w[p2pkh_of(k)] = uint288(k);
+        total += k;
+    }
+    return {w, total};
+}
+
+uint64_t coinbase_total(const dgb::coin::PplnsPayoutSplit& r)
+{
+    uint64_t sum = r.donation_amount;
+    for (const auto& [s, a] : r.payout_outputs) sum += a;
+    return sum;
+}
+
+// V36: payee k gets 1000*k; the >=1 sat floor takes 1 from payee 4001 into the
+// donation. The cut keeps 4000 payouts and drops payee 1 (1000).
+TEST(PplnsPayoutSplit, V36CutAt4001PayeesLeavesTheCutValueInNoOutput)
+{
+    auto [w, total] = weights_1_to_4001();
+    ASSERT_EQ(total, 8006001u);
+    const uint64_t subsidy = 1000 * total;
+
+    auto r = dgb::coin::compute_pplns_payout_split(
+        w, uint288(total), subsidy, /*use_v36*/true, /*finder*/{});
+
+    ASSERT_EQ(r.payout_outputs.size(), dgb::coin::PPLNS_MAX_OUTPUTS);
+    EXPECT_EQ(r.payout_outputs.front(), (std::pair<Script, uint64_t>{p2pkh_of(2), 2000}));
+    EXPECT_EQ(r.payout_outputs.back(), (std::pair<Script, uint64_t>{p2pkh_of(4001), 4000999}));
+    for (const auto& [s, a] : r.payout_outputs)
+        EXPECT_NE(s, p2pkh_of(1));
+    EXPECT_EQ(r.donation_amount, 1u);
+    EXPECT_EQ(coinbase_total(r), subsidy - 1000u);
+}
+
+// V35: payee k gets 199*k; the finder (payee 4001) adds subsidy/200 = T. All
+// window payouts sum to the subsidy: donation 0. The donation takes one of
+// the 4000 places: 3999 payouts, payees 1 and 2 (199 + 398) cut.
+TEST(PplnsPayoutSplit, V35CutAt4001PayeesKeeps3999AndLeavesTheCutValueInNoOutput)
+{
+    auto [w, total] = weights_1_to_4001();
+    const uint64_t subsidy = 200 * total;
+
+    auto r = dgb::coin::compute_pplns_payout_split(
+        w, uint288(total), subsidy, /*use_v36*/false, /*finder*/p2pkh_of(4001));
+
+    ASSERT_EQ(r.payout_outputs.size(), dgb::coin::PPLNS_MAX_OUTPUTS - 1);
+    EXPECT_EQ(r.payout_outputs.front(), (std::pair<Script, uint64_t>{p2pkh_of(3), 597}));
+    EXPECT_EQ(r.payout_outputs.back(),
+              (std::pair<Script, uint64_t>{p2pkh_of(4001), 199u * 4001u + total}));
+    for (const auto& [s, a] : r.payout_outputs) {
+        EXPECT_NE(s, p2pkh_of(1));
+        EXPECT_NE(s, p2pkh_of(2));
+    }
+    EXPECT_EQ(r.donation_amount, 0u);
+    EXPECT_EQ(coinbase_total(r), subsidy - (199u + 398u));
+}
+
 } // namespace

@@ -62,6 +62,7 @@ static NMCChainParams params_pinned()
     NMCChainParams p = NMCChainParams::mainnet();
     p.aux_chain_id = 1;
     p.auxpow_activation_height = 19200;  // TEST-only pin
+    p.pow_limit.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");   // headers the test mines
     return p;
 }
 
@@ -74,6 +75,13 @@ static BlockHeaderType plain_header(const uint256& prev, uint32_t bits,
     h.m_bits           = bits;
     h.m_nonce          = nonce;
     h.m_timestamp      = ts;
+    // Its own proof of work meets its bits (the header chain checks it at
+    // every height): the nonce is searched from `nonce` up.
+    const uint256 target = chain::bits_to_target(bits);
+    for (uint32_t n = nonce; n < nonce + 50000000u; ++n) {
+        h.m_nonce = n;
+        if (!(nmc::coin::pow_hash(h) > target)) break;
+    }
     return h;
 }
 
@@ -169,9 +177,9 @@ TEST(NmcTemplateBuild, SeededChainYieldsWorkData)
     // Seed a small chain with a recent timestamp so the tip is "fresh".
     auto now = static_cast<uint32_t>(std::time(nullptr));
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, 0x1d00ffffu, 1, now - 100);
+    BlockHeaderType g = plain_header(z, 0x2000ffffu, 1, now - 100);
     ASSERT_TRUE(chain.add_header(g));
-    BlockHeaderType c = plain_header(block_hash(g), 0x1d00ffffu, 2, now - 50);
+    BlockHeaderType c = plain_header(block_hash(g), 0x2000ffffu, 2, now - 50);
     ASSERT_TRUE(chain.add_header(c));
     ASSERT_EQ(chain.height(), 1u);
 
@@ -187,13 +195,15 @@ TEST(NmcTemplateBuild, SeededChainYieldsWorkData)
               static_cast<int64_t>(get_block_subsidy(2u)));
     EXPECT_TRUE(d.at("transactions").is_array());
     EXPECT_EQ(d.at("transactions").size(), 0u);
-    // bits hex is 8 lowercase hex chars; tip carried 0x1d00ffff which is below
+    // bits hex is 8 lowercase hex chars; tip carried 0x2000ffff which is below
     // the retarget interval so next_bits == tip_bits.
-    EXPECT_EQ(d.at("bits").get<std::string>(), std::string("1d00ffff"));
-    // Version floored to the BIP9 base.
-    EXPECT_GE(static_cast<uint32_t>(d.at("version").get<int>()),
-              TemplateBuilder::BIP9_BASE_VERSION);
-    EXPECT_EQ(d.at("rules"), nlohmann::json::array({"segwit"}));
+    EXPECT_EQ(d.at("bits").get<std::string>(), std::string("2000ffff"));
+    // Version as namecoin-core's CreateNewBlock sets it: base version 4,
+    // chain id 1 from bit 16, no AuxPoW flag (the aux header gets it), and
+    // not the tip's version (the seeded tip is version 1).
+    EXPECT_EQ(static_cast<uint32_t>(d.at("version").get<int>()), 0x00010004u);
+    // Height 2 is below the mainnet SegwitHeight (475000): no segwit rule.
+    EXPECT_EQ(d.at("rules"), nlohmann::json::array());
 }
 
 TEST(NmcTemplateBuild, StaleTipReportsNotSynced)
@@ -204,7 +214,7 @@ TEST(NmcTemplateBuild, StaleTipReportsNotSynced)
     HeaderChain chain(params_pinned());
     Mempool pool;
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, 0x1d00ffffu, 1, /*ts=*/1000000);  // ancient
+    BlockHeaderType g = plain_header(z, 0x2000ffffu, 1, /*ts=*/1000000);  // ancient
     ASSERT_TRUE(chain.add_header(g));
     EXPECT_FALSE(chain.is_synced());
     auto wd = TemplateBuilder::build_template(chain, pool, /*is_testnet=*/false);
@@ -233,9 +243,9 @@ static void seed_synced_chain(HeaderChain& chain, uint256& tip_hash_out)
 {
     auto now = static_cast<uint32_t>(std::time(nullptr));
     uint256 z; z.SetNull();
-    BlockHeaderType g = plain_header(z, 0x1d00ffffu, 1, now - 100);
+    BlockHeaderType g = plain_header(z, 0x2000ffffu, 1, now - 100);
     ASSERT_TRUE(chain.add_header(g));
-    BlockHeaderType c = plain_header(block_hash(g), 0x1d00ffffu, 2, now - 50);
+    BlockHeaderType c = plain_header(block_hash(g), 0x2000ffffu, 2, now - 50);
     ASSERT_TRUE(chain.add_header(c));
     tip_hash_out = block_hash(c);
 }
@@ -263,8 +273,8 @@ TEST(NmcAuxChainEmbedded, SyncedChainYieldsAuxWork)
     EXPECT_EQ(work.coinbase_value, get_block_subsidy(2u));
     EXPECT_EQ(work.prev_block_hash, tip_hash.GetHex());
 
-    // Dual-target: aux PoW target re-derived INDEPENDENTLY from bits 0x1d00ffff.
-    uint256 expected_target; expected_target.SetCompact(0x1d00ffffu);
+    // Dual-target: aux PoW target re-derived INDEPENDENTLY from bits 0x2000ffff.
+    uint256 expected_target; expected_target.SetCompact(0x2000ffffu);
     EXPECT_EQ(work.target, expected_target);
     EXPECT_FALSE(work.target == uint256::ZERO);
 

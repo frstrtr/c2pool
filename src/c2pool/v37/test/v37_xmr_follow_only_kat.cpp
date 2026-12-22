@@ -392,7 +392,7 @@ void equiv() {
                 const pb::FollowerBranchView& view = *h.views[0];
                 const std::uint64_t b = view.weights_at(mon_block(m))->base_reward;
                 h.txs = vec.make(b);
-                const pb::PathbTemplate t = h[0].make_template(h.now);
+                const pb::PathbTemplate t = listed(h[0], h[0].make_template(h.now));
                 const pb::FollowTemplateIo io = record_io(h, view, m);
                 const pb::FollowRecord r = pb::follow_template_record(io, fill);
                 const std::string tag = "equiv " + vec.name + (fill ? " fill" : "") + " m=H+" + std::to_string(m - kPoolH) + ": ";

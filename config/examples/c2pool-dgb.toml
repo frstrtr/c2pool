@@ -61,6 +61,7 @@
 [dgb.coin_p2p]
 discover = true             # daemonless DigiByte peer discovery; default false. Must be exactly true (lower case)
 # producer_target = "127.0.0.1:12024"   # one explicit digibyted P2P endpoint HOST:PORT for the embedded coin feed (CLI --coin-daemon); default none
+# exclusive = false         # the coin peer pool dials only the producer_target pin (CLI --coin-p2p-exclusive); default false: the pin, kept connected outside the target, and up to 20 discovered peers. Must be exactly true (lower case)
 
 [dgb.sharechain]
 listen = "0.0.0.0:5024"     # sharechain (pool P2P) listener; default port 5024. Only the PORT part is used
@@ -68,19 +69,23 @@ no_p2p_relay = false        # true = do not relay won blocks over the embedded c
 
 [dgb.web]
 port = 8084                 # dashboard TCP port, bound on 0.0.0.0; default 0 (off). For a loopback-only bind use the CLI: --http 127.0.0.1:8084
+# explorer = true            # with port set: the read-only /api/explorer for explorer/explorer.py --c2pool, answering direct local requests only, with the bodies of at most the last 288 blocks received kept in memory; default on. CLI --explorer / --no-explorer wins
+# external_ip = "pool.example.com"   # public IP or host name shown in /node_info and the dashboard Stratum URL (behind NAT); default: looked up once at start. CLI --external-ip wins
+# analytics_id = "G-XXXXXXXXXX"   # Google Analytics: GA4 page views only after the visitor accepts the consent bar, addresses and query strings stripped; you need your own privacy notice. Default "" (off). CLI --analytics-id wins
 
 [dgb.embedded]
-# serve_mempool_txs = true    # embedded fee-proof lane. Unset (default) = fee-proof lane ON, Stratum job commit OFF; true = also arm the job-commit lever (inert in this release); false = opt out of both
+# serve_mempool_txs = true    # embedded fee-proof lane (S1). Unset (default) or true = ON; false = opt out (then serve_mempool_body stays off too). It does not arm serve_mempool_body
+# serve_mempool_body = true   # S2: Stratum jobs carry the fee-proven mempool body (CLI --embedded-serve-mempool-body). Default off; only true arms it; needs the fee-proof lane. No tx is served until the announce quorum is wired
 
 [dgb.daemon_rpc]
 # submit_endpoint = "127.0.0.1:14022"                # external digibyted RPC endpoint for submitblock (CLI --coin-rpc); default none
 # auth_file = "/home/<user>/.digibyte/digibyte.conf" # file holding rpcuser/rpcpassword for that RPC (CLI --coin-rpc-auth); default ~/.digibyte/digibyte.conf
 
 [dgb.money]
-# give_author_pct = 0.1                        # [money] author donation, percent 0-100; default 0.1
+# give_author_pct = 0.1                        # [money] author donation, percent 0-100; default 0.1 while minting V35 shares, 0.5 from the first V36 share; a value set here is used for every share version, V36 included
 # node_owner_fee_pct = 1.0                     # [money] node-owner fee, percent 0-100; default 0 (off); needs node_owner_address
 # node_owner_address = "<your-DGB-address>"    # [money] operator payout identity for the fee and for redistribute = "fee"; default none
-# redistribute = "pplns"                       # [money] where shares of an empty or invalid login go: pplns, fee, boost, donate, or a mix such as "boost:70,donate:20"; default pplns
+# redistribute = "pplns"                       # [money] where shares of an empty or invalid login go: pplns, fee, boost, donate, or a mix such as "boost:70,donate:20"; default pplns (split is not available on DGB yet: warned, no policy bound)
 
 [gate]
 # money_ack_hash = "<64-hex output of: c2pool-dgb --settings THIS_FILE --ack-money-settings>"   # needed only when a [money] key is uncommented

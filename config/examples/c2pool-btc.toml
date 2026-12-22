@@ -72,6 +72,8 @@ bind = "0.0.0.0:9334"       # Stratum (miner) listener [HOST:]PORT; default off 
 
 [btc.web]
 port = 8083                 # dashboard TCP port, bound on 0.0.0.0; default 0 (off). For a loopback-only bind use the CLI: --http 127.0.0.1:8083
+# external_ip = "pool.example.com"   # public IP or host name shown in /node_info and the dashboard Stratum URL (behind NAT); default: looked up once at start. CLI --external-ip wins
+# analytics_id = "G-XXXXXXXXXX"   # Google Analytics: GA4 page views only after the visitor accepts the consent bar, addresses and query strings stripped; you need your own privacy notice. Default "" (off). CLI --analytics-id wins
 
 [btc.daemon_rpc]
 # Leave these commented out for the daemonless posture.
@@ -80,7 +82,7 @@ port = 8083                 # dashboard TCP port, bound on 0.0.0.0; default 0 (o
 # auth_file = "/home/<user>/.bitcoin/bitcoin.conf"   # file holding rpcuser/rpcpassword for that RPC (CLI --coin-rpc-auth); default ~/.bitcoin/bitcoin.conf
 
 [btc.money]
-# give_author_pct = 0.1                        # [money] author donation, percent 0-100; default 0.1
+# give_author_pct = 0.1                        # [money] author donation, percent 0-100; default 0.1 while minting V35 shares, 0.5 from the first V36 share; a value set here is used for every share version, V36 included
 # node_owner_fee_pct = 1.0                     # [money] node-owner fee, percent 0-100; default 0 (off); needs node_owner_address
 # node_owner_address = "<your-BTC-address>"    # [money] where the node-owner fee is paid (P2PKH/P2SH/P2WPKH); default none
 

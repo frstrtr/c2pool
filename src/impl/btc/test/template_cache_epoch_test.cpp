@@ -68,7 +68,6 @@ int main() {
     //     across repeated mining.notify against an unchanged mempool.
     (void)mp.size();
     (void)mp.all_txids();
-    (void)mp.get_sorted_txs(4'000'000);
     (void)mp.get_sorted_txs_with_fees(4'000'000);
     (void)mp.get_entry(btc::coin::compute_txid(make_tx(2)));
     check(mp.epoch() == e2, "pure reads do NOT bump epoch (no false cache miss)");

@@ -132,17 +132,18 @@ project's position, and the verifiable state of the source, is:
 - **It is a voluntary donation, not a mandatory or protocol-enforced fee.** It is
   expressed as an ordinary committed payout split, never as a consensus rule that
   punishes, rejects, or penalizes work that omits it.
-- **The default is small: 0.1%.** This is defined as a single, plain, editable
-  source constant — `constexpr double kAuthorFeeDefaultPct = 0.1;` in
+- **The default is small: 0.5%**, and 0.1% on BTC, BCH and DGB while they mint
+  V35 shares. These are two plain, editable source constants in
   [`src/core/author_fee.hpp`](src/core/author_fee.hpp) (the single source of
-  truth shared by every coin lane).
+  truth shared by every coin lane): `constexpr double kAuthorFeeDefaultPct = 0.5;`
+  and, for a share below V36, `constexpr double kAuthorFeePreV36DefaultPct = 0.1;`.
 - **It is trivially removable or adjustable.** An operator can change or zero it
   by any of:
   - the command-line flag **`--give-author PCT`** (alias `--dev-donation`), where
     `PCT = 0` removes the donation entirely (a value of `0` is explicitly
     supported and produces no donation output);
   - the config-file key **`money.give_author_pct`**; or
-  - editing the plain source constant above and recompiling.
+  - editing the plain source constants above and recompiling.
 - **It is not hardcoded behind obfuscation, anti-debug, or tamper protection, and
   it is not protocol-punished.** The value is stored and computed in the clear.
 

@@ -115,6 +115,10 @@ export interface CoinPplnsDescriptor {
   /** Default palette per spec §4.3 if left undefined. */
   mergedChains: readonly MergedChainDescriptor[];
   versionBadges: VersionBadgeConfig;
+  /** Set for a coin whose share version is the network's (DASH): badges
+   *  named after the live version the node reports (coinForSnapshot).
+   *  `versionBadges` applies until a version is reported. */
+  liveVersionBadges?: (live: number) => VersionBadgeConfig;
   /** Hashrate formatter — pure, no units in code paths. Default formats
    *  raw H/s as k/M/G/T with 2 decimals. */
   formatHashrate?: (hps: number) => string;

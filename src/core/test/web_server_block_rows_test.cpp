@@ -29,8 +29,13 @@
 
 #include <nlohmann/json.hpp>
 
+#include <boost/asio/io_context.hpp>
+
 #include <core/uint256.hpp>
 #include <core/web_server.hpp>
+#include <core/donation.hpp>
+#include <core/address_utils.hpp>
+#include <c2pool/merged/merged_mining.hpp>
 
 using core::MiningInterface;
 
@@ -271,6 +276,139 @@ TEST(FoundBlockRows, MinerPayoutsMatchThePayeeNotTheSpelling)
     EXPECT_EQ(mi.rest_miner_payouts(kMiner)["blocks_found"].get<int>(), 0);
 }
 
+// /merged_miner_payouts/<addr> (the miner page's merged panel) lists the aux
+// blocks this miner's shares found, in the aux coin; the parent page keeps
+// the parent blocks only.
+TEST(FoundBlockRows, MergedMinerPayoutsListTheMinersAuxBlocks)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    record_the_find(mi);
+    const auto st = mi.rest_merged_miner_payouts(kMiner);
+    ASSERT_EQ(st["blocks_found"].get<int>(), 1) << st.dump(1);
+    ASSERT_EQ(st["blocks"].size(), 1u);
+    EXPECT_EQ(st["symbol"].get<std::string>(), "DOGE");
+    const auto& b = st["blocks"][0];
+    EXPECT_EQ(b["block_hash"].get<std::string>(), kDogeBlock);
+    EXPECT_EQ(b["symbol"].get<std::string>(), "DOGE");
+    EXPECT_EQ(b["block_height"].get<uint64_t>(), kDogeHeight);
+    EXPECT_NEAR(b["block_reward"].get<double>(), 10001.17205332, 1e-6);
+    EXPECT_EQ(b["explorer_url"].get<std::string>(),
+              "https://blockchair.com/dogecoin/block/" + kDogeBlock);
+    EXPECT_NEAR(st["total_estimated_rewards"].get<double>(), 10001.17205332, 1e-6);
+
+    EXPECT_EQ(mi.rest_merged_miner_payouts("LLd7gHqnEkaYahJ3s4gGuR7Qqps9pqQtYi")
+                  ["blocks_found"].get<int>(), 0);
+    EXPECT_EQ(mi.rest_miner_payouts(kMiner)["blocks_found"].get<int>(), 1);
+}
+
+// A row a pre-fix binary recorded from a v36 share holds the share's pubkey
+// hash as uint160::GetHex (the 20 script bytes reversed). It still counts for
+// the address paying that hash, P2PKH or P2WPKH; the bytes in script order
+// name nobody.
+TEST(FoundBlockRows, MinerPayoutsCountPreFixPubkeyHashRows)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    std::vector<unsigned char> h(20);
+    for (size_t i = 0; i < h.size(); ++i) h[i] = static_cast<unsigned char>(0x10 + 7 * i);
+    std::vector<unsigned char> p2pkh{0x76, 0xa9, 0x14};
+    p2pkh.insert(p2pkh.end(), h.begin(), h.end());
+    p2pkh.push_back(0x88);
+    p2pkh.push_back(0xac);
+    std::vector<unsigned char> p2wpkh{0x00, 0x14};
+    p2wpkh.insert(p2wpkh.end(), h.begin(), h.end());
+    const std::string legacy = core::script_to_address(p2pkh, "", 0x30, 0x32);   // L...
+    const std::string bech   = core::script_to_address(p2wpkh, "ltc", 0x30, 0x32);
+    ASSERT_EQ(legacy[0], 'L');
+
+    static const char* kHex = "0123456789abcdef";
+    std::string reversed, forward;
+    for (size_t i = 0; i < 20; ++i) {
+        const unsigned char r = h[19 - i], f = h[i];
+        reversed += kHex[r >> 4]; reversed += kHex[r & 0x0f];
+        forward  += kHex[f >> 4]; forward  += kHex[f & 0x0f];
+    }
+    ASSERT_EQ(MiningInterface::found_block_miner_display(reversed), "");
+
+    const std::string b1 = "7777777777777777777777777777777777777777777777777777777777770011";
+    const std::string b2 = "7777777777777777777777777777777777777777777777777777777777770012";
+    mi.record_found_block(3204796, uint256S(b1), 1793436566, "LTC", reversed, b1,
+                          0.0, 0.0, 0.0, 625000000,
+                          MiningInterface::BlockAuthorship::sharechain_peer);
+    mi.record_found_block(3204797, uint256S(b2), 1793436666, "LTC", forward, b2,
+                          0.0, 0.0, 0.0, 625000000,
+                          MiningInterface::BlockAuthorship::sharechain_peer);
+
+    const auto st = mi.rest_miner_payouts(legacy);
+    EXPECT_EQ(st["blocks_found"].get<int>(), 1) << st.dump(1);
+    ASSERT_EQ(st["blocks"].size(), 1u);
+    EXPECT_EQ(st["blocks"][0]["block_hash"].get<std::string>(), b1);
+    EXPECT_EQ(mi.rest_miner_payouts(bech)["blocks_found"].get<int>(), 1) << bech;
+    EXPECT_EQ(mi.rest_miner_payouts(kMiner)["blocks_found"].get<int>(), 0);
+
+    EXPECT_TRUE(MiningInterface::found_block_miner_pays(reversed, legacy));
+    EXPECT_FALSE(MiningInterface::found_block_miner_pays(forward, legacy));
+    EXPECT_FALSE(MiningInterface::found_block_miner_pays(reversed, kMiner));
+}
+
+// A row with no known miner is shown and counted under the parent coinbase's
+// donation address; a pre-fix pubkey-hash row under the payee a PPLNS
+// distribution named for that hash.
+TEST(FoundBlockRows, UnknownMinerRowsShowTheDonationAddress)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    const std::vector<unsigned char> donation(core::donation::COMBINED_DONATION_SCRIPT.begin(),
+                                              core::donation::COMBINED_DONATION_SCRIPT.end());
+    mi.set_donation_script(donation);
+    const std::string donation_addr = core::script_to_address(donation, true, false);
+    ASSERT_FALSE(donation_addr.empty());
+
+    // The payee behind a pre-fix row: P2PKH of h, stored as h reversed.
+    std::vector<unsigned char> h(20);
+    for (size_t i = 0; i < h.size(); ++i) h[i] = static_cast<unsigned char>(0x21 + 3 * i);
+    std::vector<unsigned char> p2pkh{0x76, 0xa9, 0x14};
+    p2pkh.insert(p2pkh.end(), h.begin(), h.end());
+    p2pkh.push_back(0x88);
+    p2pkh.push_back(0xac);
+    const std::string payee = core::script_to_address(p2pkh, true, false);
+    static const char* kHex = "0123456789abcdef";
+    std::string reversed, script_hex;
+    for (size_t i = 0; i < 20; ++i) {
+        const unsigned char r = h[19 - i];
+        reversed += kHex[r >> 4]; reversed += kHex[r & 0x0f];
+    }
+    for (unsigned char c : p2pkh) { script_hex += kHex[c >> 4]; script_hex += kHex[c & 0x0f]; }
+
+    const std::string b1 = "7777777777777777777777777777777777777777777777777777777777770021";
+    const std::string b2 = "7777777777777777777777777777777777777777777777777777777777770022";
+    mi.record_found_block(3160570, uint256S(b1), 1786832375, "LTC", "", b1,
+                          0.0, 0.0, 0.0, 625000000,
+                          MiningInterface::BlockAuthorship::sharechain_peer);
+    mi.record_found_block(3204796, uint256S(b2), 1793436566, "LTC", reversed, b2,
+                          0.0, 0.0, 0.0, 625000000,
+                          MiningInterface::BlockAuthorship::sharechain_peer);
+
+    // Before any PPLNS distribution names the payee, both rows are unknown.
+    auto recent = mi.rest_recent_blocks();
+    EXPECT_EQ(find_row(recent, "hash", b1)["miner"].get<std::string>(), donation_addr);
+    EXPECT_EQ(find_row(recent, "hash", b2)["miner"].get<std::string>(), donation_addr);
+
+    mi.set_cached_pplns_outputs({{script_hex, 100000000}});
+    recent = mi.rest_recent_blocks();
+    EXPECT_EQ(find_row(recent, "hash", b1)["miner"].get<std::string>(), donation_addr);
+    EXPECT_EQ(find_row(recent, "hash", b2)["miner"].get<std::string>(), payee);
+    // Marked as a stand-in, not a donation payout.
+    EXPECT_TRUE(find_row(recent, "hash", b1)["miner_unknown"].get<bool>());
+    EXPECT_FALSE(find_row(recent, "hash", b2)["miner_unknown"].get<bool>());
+
+    const auto don = mi.rest_miner_payouts(donation_addr);
+    EXPECT_EQ(don["blocks_found"].get<int>(), 1) << don.dump(1);
+    EXPECT_EQ(mi.rest_miner_payouts(payee)["blocks_found"].get<int>(), 1);
+    EXPECT_EQ(mi.rest_miner_payouts(kMiner)["blocks_found"].get<int>(), 0);
+}
+
 // Requirement 3: rows persisted by the old binaries restore without harm and
 // render the facts they can, null where they cannot.
 TEST(FoundBlockRows, PreFixRowsRenderHonestly)
@@ -336,4 +474,225 @@ TEST(FoundBlockRows, PreFixRowsRenderHonestly)
 
     // ... and the finder's DOGE row is on the merged list.
     EXPECT_TRUE(find_row(mi.rest_recent_merged_blocks(), "pow_hash", kDogeBlock).is_object());
+}
+
+// ── #946 block detail on /recent_merged_blocks ──────────────────────────────
+// A merged row carries tx_count, block_reward (the coinbase value in whole
+// coins) and confirmations under the names /recent_blocks gives a parent row:
+// the ledger row's values, the merged manager's coinbase value for a block
+// only it holds, null where the node holds none.
+
+namespace {
+
+const std::string kDogePeerBlock = "da2714c8e3c4d17214ea4c9daa7d079df8682acbcfea0d9c6068da56e6490001";
+const std::string kDogeNoValue   = "da2714c8e3c4d17214ea4c9daa7d079df8682acbcfea0d9c6068da56e6490002";
+constexpr uint64_t kDogeValue    = 1000117205332ULL;   // 10001.17205332 DOGE
+
+// A peer-learned DOGE block: the merged manager's record only.
+c2pool::merged::DiscoveredMergedBlock peer_doge(const std::string& hash, int height,
+                                                uint64_t coinbase_value)
+{
+    c2pool::merged::DiscoveredMergedBlock d;
+    d.chain_id = 98;
+    d.symbol = "DOGE";
+    d.height = height;
+    d.block_hash = hash;
+    d.parent_hash = kLtcBlock;
+    d.timestamp = 1794498400 + height % 100;
+    d.accepted = true;
+    d.verdict = "accepted";
+    d.coinbase_value = coinbase_value;
+    d.is_local = false;
+    d.miner = kMiner;
+    return d;
+}
+
+// The detail field `key` of a row: present (possibly null), never absent.
+const nlohmann::json& detail(const nlohmann::json& row, const char* key)
+{
+    static const nlohmann::json absent = "<absent>";
+    return row.contains(key) ? row.at(key) : absent;
+}
+
+} // namespace
+
+// The finder's own DOGE block: the ledger row's three fields, as they grow.
+TEST(FoundBlockRows, MergedRowServesTheLedgersBlockDetail)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    record_the_find(mi);
+
+    auto row = find_row(mi.rest_recent_merged_blocks(), "pow_hash", kDogeBlock);
+    ASSERT_TRUE(row.is_object());
+    ASSERT_TRUE(detail(row, "block_reward").is_number()) << row.dump(1);
+    EXPECT_NEAR(detail(row, "block_reward").get<double>(), 10001.17205332, 1e-8);
+    EXPECT_TRUE(detail(row, "tx_count").is_null()) << "no body seen yet: null, not 0";
+    ASSERT_TRUE(detail(row, "confirmations").is_number()) << row.dump(1);
+    EXPECT_EQ(detail(row, "confirmations").get<uint32_t>(), 0u) << "pending";
+
+    // The block body is seen; the DOGE chain holds the block 12 deep.
+    mi.set_found_block_body(kDogeBlock, std::string(64, 'c'), 37u);
+    mi.add_chain_verify_fn("DOGE", [](const std::string& h) { return h == kDogeBlock ? 12 : 0; });
+    ASSERT_EQ(mi.run_block_verification_now(kDogeBlock), 12);
+
+    row = find_row(mi.rest_recent_merged_blocks(), "pow_hash", kDogeBlock);
+    ASSERT_TRUE(row.is_object());
+    ASSERT_TRUE(detail(row, "tx_count").is_number()) << row.dump(1);
+    EXPECT_EQ(detail(row, "tx_count").get<uint32_t>(), 37u);
+    EXPECT_EQ(detail(row, "confirmations").get<uint32_t>(), 12u);
+    EXPECT_NEAR(detail(row, "block_reward").get<double>(), 10001.17205332, 1e-8);
+
+    // The same values /found_block/<hash> serves for that ledger row.
+    const auto fb = mi.rest_found_block(kDogeBlock);
+    ASSERT_TRUE(fb.is_object());
+    EXPECT_EQ(detail(row, "tx_count"), fb.at("tx_count"));
+    EXPECT_EQ(detail(row, "block_reward"), fb.at("block_reward"));
+    EXPECT_EQ(detail(row, "confirmations"), fb.at("confirmations"));
+}
+
+// A block only the merged manager holds (learned from a peer's share): its
+// coinbase value; no tx count and no confirmation count are held for it.
+TEST(FoundBlockRows, PeerLearnedMergedRowServesTheManagersValueOnly)
+{
+    boost::asio::io_context ioc;
+    c2pool::merged::MergedMiningManager mm{ioc};
+    mm.add_discovered_block(peer_doge(kDogePeerBlock, 6454801, kDogeValue));
+    mm.add_discovered_block(peer_doge(kDogeNoValue, 6454802, 0));
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    mi.set_merged_mining_manager(&mm);
+
+    const auto rows = mi.rest_recent_merged_blocks();
+    const auto v = find_row(rows, "pow_hash", kDogePeerBlock);
+    ASSERT_TRUE(v.is_object()) << rows.dump(1);
+    ASSERT_TRUE(detail(v, "block_reward").is_number()) << v.dump(1);
+    EXPECT_NEAR(detail(v, "block_reward").get<double>(), 10001.17205332, 1e-8);
+    EXPECT_TRUE(detail(v, "tx_count").is_null()) << v.dump(1);
+    EXPECT_TRUE(detail(v, "confirmations").is_null())
+        << "no count is held for it: null, never 0 or one read off verified";
+
+    const auto n = find_row(rows, "pow_hash", kDogeNoValue);
+    ASSERT_TRUE(n.is_object());
+    EXPECT_TRUE(detail(n, "block_reward").is_null()) << "no value held: null, not 0";
+    EXPECT_TRUE(detail(n, "tx_count").is_null());
+    EXPECT_TRUE(detail(n, "confirmations").is_null());
+    mi.set_merged_mining_manager(nullptr);
+}
+
+// Both hold the block: the ledger row's value wins (as on
+// /merged_miner_payouts); a ledger row with no value takes the manager's.
+TEST(FoundBlockRows, MergedRowValueIsTheLedgersThenTheManagers)
+{
+    boost::asio::io_context ioc;
+    c2pool::merged::MergedMiningManager mm{ioc};
+    mm.add_discovered_block(peer_doge(kDogeBlock, static_cast<int>(kDogeHeight), 999));
+    mm.add_discovered_block(peer_doge(kDogeNoValue, 6454802, kDogeValue));
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    mi.set_merged_mining_manager(&mm);
+    record_the_find(mi);                                     // ledger value kDogeValue
+    mi.record_merged_found_block("DOGE", 6454802, kDogeNoValue, /*accepted=*/false, 0);   // no value
+
+    const auto rows = mi.rest_recent_merged_blocks();
+    const auto own = find_row(rows, "pow_hash", kDogeBlock);
+    ASSERT_TRUE(own.is_object());
+    ASSERT_TRUE(detail(own, "block_reward").is_number()) << own.dump(1);
+    EXPECT_NEAR(detail(own, "block_reward").get<double>(), 10001.17205332, 1e-8);
+    const auto fill = find_row(rows, "pow_hash", kDogeNoValue);
+    ASSERT_TRUE(fill.is_object());
+    ASSERT_TRUE(detail(fill, "block_reward").is_number()) << fill.dump(1);
+    EXPECT_NEAR(detail(fill, "block_reward").get<double>(), 10001.17205332, 1e-8);
+    EXPECT_EQ(detail(fill, "confirmations").get<uint32_t>(), 0u) << "a ledger row: its count";
+    mi.set_merged_mining_manager(nullptr);
+}
+
+// The parent route is untouched: the merged block's detail changes nothing
+// on /recent_blocks, whose row keeps its own three values.
+TEST(FoundBlockRows, MergedDetailLeavesTheParentRowAlone)
+{
+    boost::asio::io_context ioc;
+    c2pool::merged::MergedMiningManager mm{ioc};
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    mi.set_merged_mining_manager(&mm);
+    record_the_find(mi);
+    const double now = 1794500000.0;
+    const auto before = mi.rest_recent_blocks_at(now);
+
+    mm.add_discovered_block(peer_doge(kDogePeerBlock, 6454801, kDogeValue));
+    mi.set_found_block_body(kDogeBlock, std::string(64, 'c'), 37u);
+    mi.add_chain_verify_fn("DOGE", [](const std::string& h) { return h == kDogeBlock ? 12 : 0; });
+    ASSERT_EQ(mi.run_block_verification_now(kDogeBlock), 12);
+
+    const auto after = mi.rest_recent_blocks_at(now);
+    EXPECT_EQ(before, after) << before.dump(1) << "\n---\n" << after.dump(1);
+    ASSERT_EQ(after.size(), 1u);
+    const auto& p = after[0];
+    EXPECT_EQ(p.at("hash").get<std::string>(), kLtcBlock);
+    EXPECT_NEAR(p.at("block_reward").get<double>(), 6.25549157, 1e-8);
+    EXPECT_TRUE(p.at("tx_count").is_null());
+    EXPECT_EQ(p.at("confirmations").get<uint32_t>(), 0u);
+    mi.set_merged_mining_manager(nullptr);
+}
+
+// The ledger row's verdict and coinbase txid ride the merged row as
+// /recent_blocks serves them for a parent row: `status`, `coinbase_txid`.
+// `verified` stays the manager's word (accepted), which a ledger verdict can
+// contradict; `status` is the ledger's. A block only the manager holds has
+// neither: null.
+TEST(FoundBlockRows, MergedRowServesTheLedgersStatusAndCoinbaseTxid)
+{
+    boost::asio::io_context ioc;
+    c2pool::merged::MergedMiningManager mm{ioc};
+    auto accepted = peer_doge(kDogeBlock, static_cast<int>(kDogeHeight), kDogeValue);
+    accepted.is_local = true;                      // the manager's record of our own submit
+    mm.add_discovered_block(accepted);
+    mm.add_discovered_block(peer_doge(kDogePeerBlock, 6454801, kDogeValue));
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    mi.set_merged_mining_manager(&mm);
+    record_the_find(mi);
+
+    auto own = find_row(mi.rest_recent_merged_blocks(), "pow_hash", kDogeBlock);
+    ASSERT_TRUE(own.is_object());
+    ASSERT_TRUE(detail(own, "status").is_string()) << own.dump(1);
+    EXPECT_EQ(detail(own, "status").get<std::string>(), "pending");
+    EXPECT_TRUE(detail(own, "coinbase_txid").is_null()) << "no body seen yet";
+
+    const std::string txid(64, 'c');
+    mi.set_found_block_body(kDogeBlock, txid, 37u);
+    // The DOGE chain does not hold it: the ledger calls it orphaned, while
+    // the manager's verified (the daemon took the submit) stays true.
+    mi.add_chain_verify_fn("DOGE", [](const std::string&) { return -1; });
+    ASSERT_EQ(mi.run_block_verification_now(kDogeBlock), -1);
+    own = find_row(mi.rest_recent_merged_blocks(), "pow_hash", kDogeBlock);
+    EXPECT_EQ(detail(own, "status").get<std::string>(), "orphaned");
+    EXPECT_EQ(detail(own, "verified"), nlohmann::json(true));
+    ASSERT_TRUE(detail(own, "coinbase_txid").is_string()) << own.dump(1);
+    EXPECT_EQ(detail(own, "coinbase_txid").get<std::string>(), txid);
+    const auto fb = mi.rest_found_block(kDogeBlock);
+    EXPECT_EQ(detail(own, "status"), fb.at("status"));
+    EXPECT_EQ(detail(own, "coinbase_txid"), fb.at("coinbase_txid"));
+
+    const auto peer = find_row(mi.rest_recent_merged_blocks(), "pow_hash", kDogePeerBlock);
+    ASSERT_TRUE(peer.is_object());
+    EXPECT_TRUE(detail(peer, "status").is_null()) << peer.dump(1);
+    EXPECT_TRUE(detail(peer, "coinbase_txid").is_null()) << peer.dump(1);
+    mi.set_merged_mining_manager(nullptr);
+}
+
+// A P2TR finder's row stored in its earlier spelling (the bech32 checksum
+// constant) still counts under the finder after the encoder writes the
+// BIP350 spelling (bech32m): the stored string reads to the same script.
+TEST(FoundBlockRows, AStoredEarlierP2trSpellingStillMatchesItsFinder)
+{
+    const std::string earlier = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7hd";
+    const std::string bip350  = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0";
+    EXPECT_TRUE(MiningInterface::found_block_miner_pays(earlier, bip350));
+    EXPECT_TRUE(MiningInterface::found_block_miner_pays(bip350, earlier));
+    EXPECT_TRUE(MiningInterface::found_block_miner_pays(earlier, earlier));
+    // Another key: no match.
+    EXPECT_FALSE(MiningInterface::found_block_miner_pays(
+        earlier, "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c"));
 }

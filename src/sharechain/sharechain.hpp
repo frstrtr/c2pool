@@ -3,6 +3,7 @@
 
 #include "skip_list.hpp"
 #include "tracker_view.hpp"
+#include <atomic>
 #include <unordered_map>
 #include <unordered_set>
 #include <set>
@@ -123,6 +124,7 @@ public:
         m_tails.clear();
         m_skip_list.clear();
         m_view.clear();
+        bump_generation();
     }
 
 public:
@@ -203,6 +205,16 @@ private:
     // Height is MUTABLE — cache updated when shares are removed.
     chain::TrackerView<hash_t, uint288, hasher_t> m_view;
 
+    // Test-only: get_chain's bounds check by a full get_height walk, as before
+    // has_depth (set_legacy_get_chain_bound_for_test).
+    bool m_legacy_get_chain_bound{false};
+
+    // Structural generation (generation()). Every member that changes
+    // m_shares, m_reverse, m_heads or m_tails calls bump_generation() (pinned
+    // by chain_generation_test.cpp).
+    std::atomic<uint64_t> m_generation{0};
+    void bump_generation() { m_generation.fetch_add(1, std::memory_order_release); }
+
     void calculate_head_tail(hash_t head, hash_t tail, index_t* /*index*/)
     {
         // C++ implementation of the p2pool sharechain add() logic.
@@ -252,6 +264,7 @@ private:
         // Step 4 (p2pool lines 274-275): Update heads map.
         for (auto& h : heads_set)
             m_heads[h] = resolved_tail;
+        bump_generation();
 
         // Diagnostic: log first 200 additions to verify case distribution.
         static int add_log_count = 0;
@@ -281,6 +294,7 @@ public:
         // The null key is needed for tail pruning: clean_tracker Step 3 calls
         // reverse.find(tail) where tail may be the genesis share's null prev_hash.
         m_reverse[share->m_prev_hash].insert(share->m_hash);
+        bump_generation();
 
         // p2pool DistanceSkipList: no explicit build needed at add time.
         // Skip pointers are built lazily during get_nth_parent queries.
@@ -501,6 +515,13 @@ public:
             m_parent_skip_list = &parent->m_skip_list;
     }
 
+    /// A counter that changes whenever the chain's structure changes: a share
+    /// added (add), removed (remove, trim) or all dropped (clear_unowned).
+    /// Equal values read under one lock discipline mean the same shares with
+    /// the same links. Read with acquire; changed with release, under the
+    /// owner's exclusive lock.
+    uint64_t generation() const { return m_generation.load(std::memory_order_acquire); }
+
     
     class Iterator
     {
@@ -599,9 +620,44 @@ public:
         }
     };
 
+    /// True iff the walk from `hash` along prev links passes at least n shares
+    /// that are present: the predicate `!(n > get_height(hash))`, computed by
+    /// walking at most n steps instead of the whole chain.
+    ///
+    /// Same value for every input. get_height(hash) is min(L, size()+1), where
+    /// L is the number of leading positions of the walk that are non-null and
+    /// present (L is unbounded only on a prev-link cycle, where get_height's
+    /// guard stops at size()+1). For n <= size() the predicate is n <= L, which
+    /// is exactly "the first n positions are non-null and present". For
+    /// n > size() the old expression is evaluated as it was (a full walk, its
+    /// cycle guard and stderr line included): no acyclic walk is that long.
+    bool has_depth(const hash_t& hash, uint64_t n)
+    {
+        if (n > static_cast<uint64_t>(m_shares.size()))
+            return !(n > static_cast<uint64_t>(get_height(hash)));
+        hash_t cur = hash;
+        for (uint64_t i = 0; i < n; ++i)
+        {
+            if (cur.IsNull())
+                return false;
+            auto it = m_shares.find(cur);
+            if (it == m_shares.end())
+                return false;
+            cur = it->second.index->tail;
+        }
+        return true;
+    }
+
+    /// The previous bounds check, kept for the differential tests (old against
+    /// new code in one process). Production never sets it.
+    void set_legacy_get_chain_bound_for_test(bool on) { m_legacy_get_chain_bound = on; }
+
     ChainView get_chain(const hash_t& hash, uint64_t n)
     {
-        if (n > get_height(hash))
+        const bool too_short = m_legacy_get_chain_bound
+            ? (n > static_cast<uint64_t>(get_height(hash)))
+            : !has_depth(hash, n);
+        if (too_short)
         {
             throw std::invalid_argument("n > height for this hash in get_chain!");
         }
@@ -685,6 +741,7 @@ public:
                 m_shares.erase(it);
             }
         }
+        bump_generation();
 
         if (evicted_hashes)
             evicted_hashes->insert(evicted_hashes->end(), to_remove.begin(), to_remove.end());
@@ -698,8 +755,8 @@ public:
     bool remove(const hash_t& hash, bool owns_data = true)
     {
         // ── DIAG: bucket-chain capture at entry ──
-        // Purpose: on a future clean_tracker freeze (contabo 2026-04-21 hit a
-        // 40s spin inside unordered_map::_M_find_before_node at bucket 2332),
+        // Purpose: on a future clean_tracker freeze (one was a 40 s spin
+        // inside unordered_map::_M_find_before_node at bucket 2332),
         // we need to see the hashtable's shape at each remove attempt. If a
         // bucket starts with a very long chain, it is suspect for either a
         // cycle or pathological clustering. Cheap (O(1)) and only fires inside
@@ -866,6 +923,7 @@ public:
             it->second.share.destroy();
         delete idx;
         m_shares.erase(it);
+        bump_generation();
 
         // ── DIAG: remove wall time. Anything over 50 ms inside a single
         // remove() on a healthy chain is suspect and worth capturing.
