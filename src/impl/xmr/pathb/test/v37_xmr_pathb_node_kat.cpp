@@ -4240,11 +4240,15 @@ void tipwake() {
     hear(j, tj);
     wire.connect(0, 2);
     wire.run();
+    // J can have moves before it: a receipt A re-offers names a tip J does not hold, and J places the carriers it asks for
+    // beside its failed store. The adoption is one move more, told as its step ends
     const std::uint64_t before = tj.n;
+    const bool behind = best(j) != best(a);
     const std::optional<pb::JoinStep> step = j.relay->join_step();
+    const std::uint64_t told = tj.n - before;
     wire.run();
-    check(before == 0 && step && step->switched && best(j) == best(a) && tj.n >= 1,
-          "tipwake: an adoption is told (" + std::to_string(before) + " before it, " + std::to_string(tj.n) + " after)");
+    check(behind && step && step->switched && best(j) == best(a) && told == 1,
+          "tipwake: an adoption is told (" + std::to_string(before) + " before it, " + std::to_string(told) + " by it)");
     check(!ta.held && !tb.held && !tj.held, "tipwake: it is told with the node lock let go");
 
     // a loop on a thread of its own, as the daemon's: it rests half a minute, and looks at a peer's new carrier at once
