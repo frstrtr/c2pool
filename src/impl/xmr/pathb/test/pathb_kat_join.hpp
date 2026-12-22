@@ -22,6 +22,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "impl/xmr/pathb/pathb_join.hpp"
@@ -122,6 +123,8 @@ struct JoinerEnv {
     std::set<pb::Hash32> hidden;        // P_r the follower does not hold until fetched
     std::set<pb::Hash32> unservable;    // hidden P_r no peer serves (FB_GETCTX not resolved)
     std::uint64_t ctx_fetches = 0;
+    std::uint64_t ms = 0;               // the test's time (JoinInputs::now_ms)
+    bool level = true;                  // the node's Monero view is level
     pb::JoinInputs in;
 
     explicit JoinerEnv(const KatNet& n, std::uint64_t journal = pb::admit_j0(pb::kRuledLaneParams))
@@ -159,6 +162,8 @@ struct JoinerEnv {
             hidden.erase(id);
             return mon.block(id).has_value();
         };
+        in.now_ms = [this] { return ms; };
+        in.monero_level = [this] { return level; };
     }
     JoinerEnv(const JoinerEnv&) = delete;
 };
@@ -181,6 +186,9 @@ struct KatServer final : pb::JoinLink {
     std::uint64_t now = 0;              // the server's clock
     std::uint64_t step_s = 1;           // seconds per request
     std::uint64_t last_timeout = 0;
+    std::uint64_t reply_ms = 0;         // the time a reply takes: on the server's clock (take_spent_ms) and in `time`
+    std::uint64_t* time = nullptr;      // the test's time (JoinerEnv::ms)
+    std::uint64_t spent_ms = 0;
     // forging / withholding
     std::function<void(const pb::Hash32& stop, pb::ChainHeaders&)> on_headers;
     std::function<void(const std::vector<pb::Hash32>& ids, pb::CarrierFrames&)> on_bodies;
@@ -198,6 +206,7 @@ struct KatServer final : pb::JoinLink {
     KatServer(KatNode& node, std::uint64_t peer) : n(&node), id(peer) {}
 
     std::uint64_t peer() const override { return id; }
+    std::uint64_t take_spent_ms() override { return std::exchange(spent_ms, 0); }
 
     pb::Hash32 best_id() const { return top ? at_pos(*n, *top) : n->store.best_tip(); }
     std::uint64_t best_pos() const { return n->node(best_id()).pos; }
@@ -220,6 +229,8 @@ struct KatServer final : pb::JoinLink {
     void tick() {
         ++requests;
         now += step_s;
+        spent_ms += reply_ms;
+        if (time != nullptr) *time += reply_ms;
         if (stall_after != 0 && requests > stall_after) throw StallError();
         if (before) before(*this);
     }
@@ -486,6 +497,7 @@ inline const char* end_name(pb::AttemptEnd e) {
         case pb::AttemptEnd::OutOfScope: return "OutOfScope";
         case pb::AttemptEnd::Known: return "Known";
         case pb::AttemptEnd::NodeInternal: return "NodeInternal";
+        case pb::AttemptEnd::Lesser: return "Lesser";
     }
     return "?";
 }

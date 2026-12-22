@@ -4255,6 +4255,198 @@ void waitset() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// turns: an attempt in two turns (JoinAttempt::headers_turn, bodies_turn), each server on its own clock: the verdict on
+// headers, the difficulty of each header, bodies from another server that showed the same headers.
+// ---------------------------------------------------------------------------
+// n's best chain at the positions from .. to, as a finished attempt counts it.
+pb::BoundWork counted(const KatNode& n, std::uint64_t from, std::uint64_t to) {
+    pb::BoundWork w;
+    for (std::uint64_t x = from; x <= to; ++x) {
+        const pb::CarrierNode* c = n.tree.find(at_pos(n, x));
+        w.add(c->h, c->d);
+    }
+    return w;
+}
+pb::JoinAttempt::Best best_of(const pb::BoundWork& w) {
+    pb::JoinAttempt::Best b;
+    b.work = &w;
+    return b;  // the tip id zero: an equal sum stays with it
+}
+std::string turn_desc(const std::optional<pb::AttemptReport>& r) {
+    return r ? ": " + rep_desc(*r) : std::string(": the list is held");
+}
+
+void turns() {
+    JoinNet net(900);
+    KatNode a(net, kJ0);
+    const std::uint64_t L = 3 * kBatch;
+    grow(a, L);
+    const std::uint64_t d = a.P.d_min;
+    const auto clock = [] {
+        pb::ServerClock c;
+        c.headers = kFirst;
+        return c;
+    };
+    // no best so far: no verdict, the list waits for its bodies; its limit is its own chain's requests
+    {
+        JoinerEnv je(net);
+        KatServer s(a, 311);
+        s.reply_ms = 1000;
+        pb::ServerClock c = clock();
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        const std::optional<pb::AttemptReport> h = att.headers_turn(s.best_id(), c, {});
+        check(!h && s.header_requests == 1 && s.body_requests == 0 && c.list_held && c.headers == 1 && c.rest == L / kBatch
+                      && c.spent_ms == 1000 && att.top() == L && same_profile(att.stated(), counted(a, 1, L)),
+              "turns: a header list with nothing to compare with is held: one page, then " + std::to_string(c.rest) +
+                      " body requests; its stated work is the chain's" + turn_desc(h));
+        const pb::AttemptReport r = att.bodies_turn({{&s, &c}});
+        check(r.end == pb::AttemptEnd::Completed && r.state && r.state->tip() == at_pos(a, L) && r.L == L
+                      && same_profile(*r.state->bound_work(), att.stated()) && c.spent_ms == 1000 * s.requests,
+              "turns: its bodies' turn completes at L; the finished work is what the headers stated: " + rep_desc(r));
+    }
+    // a verdict on headers: lesser than the best so far, no body asked; the very sum is no more either
+    for (const std::uint64_t more : {std::uint64_t{1}, std::uint64_t{0}}) {
+        JoinerEnv je(net);
+        KatServer s(a, 312);
+        pb::ServerClock c = clock();
+        pb::BoundWork best = counted(a, 1, L);
+        if (more != 0) best.add(best.lowest().value_or(0), d);
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        const std::optional<pb::AttemptReport> h = att.headers_turn(s.best_id(), c, best_of(best));
+        check(h && h->end == pb::AttemptEnd::Lesser && s.body_requests == 0 && s.bucket_requests == 0,
+              "turns: a list that counts no more than the best is released on its headers, no body asked" + turn_desc(h));
+    }
+    // a young chain is judged when its position 1 is held, not on the pages above it: the best counts more than the top
+    // page's heights and less than the chain
+    {
+        JoinerEnv je(net);
+        const std::uint64_t header = 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
+        je.in.headers_frame_bytes = pb::kJoinHeadersFrameHead + kBatch * header;  // a page: one batch of headers
+        KatServer s(a, 313);
+        s.max_size_frame = je.in.headers_frame_bytes;
+        pb::ServerClock c = clock();
+        pb::BoundWork best;
+        best.add(kLaneB0, d);
+        for (std::uint64_t i = 0; i < 2 * kBatch; ++i) best.add(a.node(at_pos(a, L)).h, d);
+        const pb::BoundWork page = counted(a, 2 * kBatch + 1, L), whole = counted(a, 1, L);
+        const pb::Hash32 tip = at_pos(a, L);
+        check(!pb::candidate_replaces(page, tip, best, {}) && pb::candidate_replaces(whole, tip, best, {}),
+              "turns (young): setup (the top page counts less than the best, the chain more)");
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        const std::optional<pb::AttemptReport> h = att.headers_turn(s.best_id(), c, best_of(best));
+        check(!h && s.header_requests == 3 && c.headers == 3,
+              "turns (young): no verdict before position 1 is held: the chain counts more, its list is held" + turn_desc(h));
+    }
+    // a header that states more than its window's difficulty: the hash at the stated one passes, the list does not
+    {
+        JoinerEnv je(net);
+        KatServer s(a, 314);
+        s.on_headers = [&](const pb::Hash32&, pb::ChainHeaders& out) { out.headers.back().own.side.t_origin += d; };
+        pb::ServerClock c = clock();
+        const pb::BoundWork best = counted(a, 1, L);
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        const std::optional<pb::AttemptReport> h = att.headers_turn(s.best_id(), c, best_of(best));
+        check(h && h->end == pb::AttemptEnd::Header && h->row == pb::RowId::R8 && h->at == L && s.body_requests == 0,
+              "turns: a list that counts more by a raised difficulty ends at that header, no body asked" + turn_desc(h));
+    }
+    // bodies from another server that showed the same headers: each request on the clock of the server it went to; a body
+    // that is not its header is charged to the server that sent it
+    {
+        KatNode o(net, kJ0);
+        ChainShape other;
+        other.nonce0 = 710000;
+        grow(o, L, other);
+        JoinerEnv je(net);
+        KatServer own(a, 321), bad(a, 322), good(a, 323), far(o, 324);
+        pb::ServerClock c1 = clock(), c2 = clock(), c3 = clock(), c4 = clock();
+        pb::JoinAttempt att(je.in, own, kP53, nullptr), at2(je.in, bad, kP53, nullptr), at3(je.in, good, kP53, nullptr),
+                at4(je.in, far, kP53, nullptr);
+        const bool held = !att.headers_turn(own.best_id(), c1, {}) && !at2.headers_turn(bad.best_id(), c2, {})
+                          && !at3.headers_turn(good.best_id(), c3, {}) && !at4.headers_turn(far.best_id(), c4, {});
+        check(held && at2.shows(att, att.bodies_from()) && at3.shows(att, att.bodies_from()) && !at4.shows(att, att.bodies_from()),
+              "turns: two servers show the same headers, a third another chain's");
+        own.reply_ms = 1000;
+        bad.reply_ms = 2000;
+        good.reply_ms = 3000;
+        own.carriers_withheld = [](std::uint64_t pos) { return pos > kBatch; };
+        bad.on_bodies = [](const std::vector<pb::Hash32>&, pb::CarrierFrames& out) {
+            if (!out.bodies.empty()) ++out.bodies.back().own.side.t_origin;
+        };
+        const pb::AttemptReport r = att.bodies_turn({{&own, &c1}, {&bad, &c2}, {&good, &c3}});
+        check(r.end == pb::AttemptEnd::Completed && r.what.empty() && r.at_fault == std::vector<std::uint64_t>{322},
+              "turns: the bodies one server withholds come from another; the server that sent a wrong one is at fault: " +
+                      rep_desc(r));
+        check(own.body_requests == 2 && bad.body_requests == 1 && good.body_requests == 2 && c1.spent_ms == 2 * 1000
+                      && c2.spent_ms == 2000 && c3.spent_ms == 2 * 3000,
+              "turns: each server is charged its own requests (" + std::to_string(own.body_requests) + ", " +
+                      std::to_string(bad.body_requests) + ", " + std::to_string(good.body_requests) + ")");
+        const pb::AttemptReport q = att.bodies_turn({{&own, &c1}, {&bad, &c2}});
+        check(q.end == pb::AttemptEnd::Contradiction && q.at_fault == std::vector<std::uint64_t>{322} && q.server == 321,
+              "turns: with no other server left the end is charged to the sender, not to the chain's first server: " +
+                      rep_desc(q));
+    }
+    // a server whose clock is spent is asked nothing
+    {
+        JoinerEnv je(net);
+        KatServer s(a, 331);
+        s.reply_ms = kP53 * 1000;
+        pb::ServerClock c = clock();
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        const bool held = !att.headers_turn(s.best_id(), c, {});
+        c.spent_ms = c.limit_ms(kP53) - kP53 * 1000;  // one request left
+        const pb::AttemptReport r = att.bodies_turn({{&s, &c}});
+        check(held && r.end == pb::AttemptEnd::NotServed && r.clock_spent && s.body_requests == 1,
+              "turns: at its limit the server is asked nothing more: " + rep_desc(r));
+    }
+}
+
+// spanverdict: the verdict on headers of a chain that is not young. It counts the positions above x1, and is read once it
+// is sure that the attempt cannot turn to the young path, which counts others.
+void spanverdict() {
+    JoinNet net(900);
+    KatNode a(net, kJ0);
+    // the shortest pool in which the lowest prefix record has a sealed bin (12 carriers a height), by pre_start: H at
+    // x0 - 1 - J_0 is F + (F + Fresh) - 1 above b0
+    const std::uint64_t F = a.P.open_bins, fr = F + a.P.fresh_max;
+    const std::uint64_t L = 12 * (F + fr - 1) + 1 + kJ0 + (kSpan - 1) + kNrt;
+    grow(a, L);
+    const auto run = [&](std::uint64_t top, bool young, const pb::BoundWork& best, KatServer& s) {
+        JoinerEnv je(net);
+        s.top = top;
+        pb::ServerClock c;
+        c.headers = kFirst;
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        att.set_force_young(young);
+        return att.headers_turn(s.best_id(), c, best_of(best));
+    };
+    // L of the chain: the fallback is closed
+    {
+        const pb::SpanBounds b = span_of(L, h_pos).bounds;
+        pb::BoundWork best = counted(a, b.x1 + 1, L);
+        best.add(best.lowest().value_or(0), a.P.d_min);
+        KatServer s(a, 341);
+        const std::optional<pb::AttemptReport> h = run(L, false, best, s);
+        const std::uint64_t pages = pb::ceil_div(L + 1 - (b.x0 - kNrt), kJ0);
+        check(!b.young && h && h->end == pb::AttemptEnd::Lesser && s.header_requests == pages && s.body_requests == 0,
+              "spanverdict: lesser over the positions above x1: released after the pages down to x0 - N_rt (" +
+                      std::to_string(s.header_requests) + ")" + turn_desc(h));
+    }
+    // a pool below that length: its attempt can turn to the young path and count [1, L]: the span's sum releases nobody.
+    // The best: the span's own sum, and one carrier at b0, where only [1, L] is compared
+    {
+        const std::uint64_t T = 4600;
+        const pb::SpanBounds b = span_of(T, h_pos).bounds;
+        pb::BoundWork best = counted(a, b.x1 + 1, T);
+        best.add(kLaneB0, a.P.d_min);
+        KatServer s(a, 342), y(a, 343);
+        const std::optional<pb::AttemptReport> h = run(T, false, best, s);
+        check(!b.young && !h, "spanverdict: where the young path can follow, the span's sum releases nobody" + turn_desc(h));
+        const std::optional<pb::AttemptReport> f = run(T, true, best, y);
+        check(!f, "spanverdict: a pair marked for the young path counts [1, L]: more than that best" + turn_desc(f));
+    }
+}
+
 int main(int argc, char** argv) {
     return run_sections("v37_xmr_joiner_kat",
                         {
@@ -4284,6 +4476,8 @@ int main(int argc, char** argv) {
                                 {"wpre", wpre, 30},              // W over the retarget prefix; an input W cannot decide
                                 {"chainrose", chainrose, 1},     // an estimate: two young chains, two attempts
                                 {"waitset", waitset, 1},         // an estimate: no chain
+                                {"turns", turns, 2},             // an estimate: two young chains, some twelve turns
+                                {"spanverdict", spanverdict, 90},  // an estimate: 6,804 positions grown, three header lists
                         },
                         argc, argv);
 }
