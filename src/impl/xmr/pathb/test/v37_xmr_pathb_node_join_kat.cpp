@@ -3899,7 +3899,8 @@ void waitown() {
 }
 
 // A launch order on an empty store: the best chain is kept while a silent server holds the comparison, then every server
-// leaves. The order does not count: no first carrier of a second pool. The limits pass, and the kept chain is taken.
+// leaves. The order does not count: no first carrier of a second pool. The limits pass, and the kept chain is taken, in a
+// step without an attempt; a frame the relay holds at that moment is judged later, and the store gets its mark then.
 void waitlaunch() {
     WaitRig w;
     const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
@@ -3947,12 +3948,47 @@ void waitlaunch() {
     const pb::LoadResult l = pb::pathb_load(*w.kv, w.net.pool_id, w.net.rules_g, load_inputs(w.net, kJ));
     check(l.fault == pb::StoreFault::None && l.state && l.state->tree.best().pos == 0,
           "waitlaunch: the store of that moment loads as an empty one");
+    // a copy of H's tip in the relay's hands until past the limit
+    const std::uint64_t judged_s = w.h.now + 2 * left;
+    w.relay->test_park(77, *pb::encode_fc_carrier(0, *H->bodies.get(H->store.best_tip()), pb::kRuledLaneParams.r_max),
+                       judged_s * 1000);
     for (int i = 0; i < 80 && !(st && st->switched); ++i) {
         w.second();
         st = w.step();
     }
-    check(st && st->switched && st->sw.uncompared == 1 && w.node().tree().best().id == H->store.best_tip(),
+    check(st && st->switched && !st->report && st->sw.uncompared == 1 && w.h.now < judged_s
+                  && w.node().tree().best().id == H->store.best_tip(),
           "waitlaunch: the server that left holds the node to its limit, then the kept chain is taken");
+    const bool marked = w.node().caught_up() || w.kv->data.count(pb::store_keys::caught(0)) != 0;
+    for (int i = 0; i < 80 && !w.node().caught_up(); ++i) w.second();
+    check(!marked && w.node().caught_up() && w.h.now >= judged_s && w.kv->data.count(pb::store_keys::caught(0)) != 0,
+          "waitlaunch: the store gets its mark when that frame is judged");
+}
+
+// The bootstrap list: its address is dialled when a comparison begins, also where the book has no place to dial it. It
+// answers nobody: the server linked then is compared.
+void waitboot() {
+    WaitRig w;
+    const std::unique_ptr<KatNode> H = chain_of(w.net, 3 * kBatch, 870000);
+    const std::uint64_t hh = w.serve(*H);
+    const bool started = w.start(true, [](pb::PathbRelayOptions& o) {
+        o.join_min_peers = 1;
+        o.discovery = true;
+        o.max_outbound = 0;  // the book dials nobody
+        o.seeds = {{kHostX, kPort}};
+    });
+    w.links.connect(hh);
+    w.links.run();
+    for (int i = 0; i < 3; ++i) w.second();
+    const bool none = w.links.dials.empty();
+    std::optional<pb::JoinStep> st = w.step();
+    const bool waits = st && st->comparing && !st->report && w.node().joiner().servers().members() == 0;
+    w.second();
+    for (int i = 0; i < 3 && !(st && st->switched); ++i) st = w.step();
+    check(started && none && waits, "waitboot: setup (the bootstrap address is not dialled before the comparison)");
+    check(w.links.dials == std::vector<std::string>{at_port(kHostX)} && st && st->switched && st->sw.servers == 1
+                  && w.node().tree().best().id == H->store.best_tip(),
+          "waitboot: it is dialled once the comparison begins; nobody answers: the server linked then is compared");
 }
 
 // The set by address. The owner lists F, H and X; X answers nobody. H linked in by itself, with the port of its address in
@@ -4095,6 +4131,7 @@ int main(int argc, char** argv) {
                                 {"waitbehind", waitbehind, 1},
                                 {"waitown", waitown, 1},
                                 {"waitlaunch", waitlaunch, 1},
+                                {"waitboot", waitboot, 1},
                                 {"waitset", waitset, 1},
                                 {"waitfallback", waitfallback, 1},
                         },

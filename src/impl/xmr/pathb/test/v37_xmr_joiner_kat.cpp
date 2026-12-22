@@ -4138,9 +4138,10 @@ void wpre() {
 }
 
 // ---------------------------------------------------------------------------
-// chainrose: a node with no chain begins an attempt, and its own chain rises while the first FC_GETHEADERS is out. The
-// attempt reads that chain where it records L: a tip it holds ends the attempt, and a lesser candidate does not replace
-// it. The chains are young: two and three body batches long.
+// chainrose: a node with no chain begins an attempt, and its own chain rises while the first FC_GETHEADERS is out, or
+// later, while the bodies are asked. The attempt reads that chain where it records L: a tip it holds ends the attempt, and
+// a lesser candidate does not replace it; one that rose later is read at the end. The chains are young: two and three body
+// batches long.
 // ---------------------------------------------------------------------------
 const std::uint64_t kBatch = 1 + pb::kRuledLaneParams.r_max;  // one FC_GETCARRIER
 
@@ -4151,14 +4152,18 @@ void chainrose() {
     other.nonce0 = 700000;
     grow(a, 2 * kBatch);
     grow(o, 3 * kBatch, other);
-    for (const bool same : {true, false}) {
-        const std::string tag = same ? "chainrose (the own chain holds L)" : "chainrose (the own chain counts more)";
+    enum class Rise { HoldsL, CountsMore, Later };
+    for (const Rise rise : {Rise::HoldsL, Rise::CountsMore, Rise::Later}) {
+        const bool same = rise == Rise::HoldsL, later = rise == Rise::Later;
+        const std::string tag = same    ? "chainrose (the own chain holds L)"
+                                : later ? "chainrose (the own chain counts more, risen while the bodies are asked)"
+                                        : "chainrose (the own chain counts more)";
         FullChain own(same ? a : o);
         KatServer s(a, 301);
         JoinerEnv je(net);
         pb::Joiner j(je.in, kP53);
         s.before = [&](KatServer& k) {
-            if (k.header_requests == 0) j.set_own_chain(&own);
+            if (later ? k.header_requests == 1 && k.body_requests == 0 : k.header_requests == 0) j.set_own_chain(&own);
         };
         j.offer(s.best_id(), s);
         check(j.a() == nullptr, tag + ": no chain when the attempt begins");
@@ -4168,9 +4173,13 @@ void chainrose() {
             check(r && r->end == pb::AttemptEnd::OutOfScope && r->what == "L held by A" && s.body_requests == 0,
                   tag + ": the attempt ends at the first reply, no body asked" + what);
         } else {
-            check(r && r->end == pb::AttemptEnd::Completed && r->a_profile_read && r->a_profile
-                          && same_profile(*r->a_profile, *own.bound_work()),
-                  tag + ": the attempt completes with that chain's bound work read" + what);
+            if (later)
+                check(r && r->end == pb::AttemptEnd::Completed && !r->a_profile_read,
+                      tag + ": the attempt completes, that chain not read by it" + what);
+            else
+                check(r && r->end == pb::AttemptEnd::Completed && r->a_profile_read && r->a_profile
+                              && same_profile(*r->a_profile, *own.bound_work()),
+                      tag + ": the attempt completes with that chain's bound work read" + what);
             check(!j.last_switch().adopted && !j.last_switch().replaced,
                   tag + ": the lesser candidate does not replace it");
         }
@@ -4725,7 +4734,8 @@ void compare() {
               "compare: a later chain that counts the wait's time does not replace the best one: its new headers are "
               "counted first" + c.str());
     }
-    // a chain that forks above the best one's x1: no node holds that best yet, so the two sums decide
+    // a chain that forks above the best one's x1, its server linked after the best completed: no node holds that best yet,
+    // so the two sums decide
     {
         auto fork = std::make_unique<KatNode>(*F), base = std::make_unique<KatNode>(*F);
         ChainShape more, other;
@@ -4735,10 +4745,13 @@ void compare() {
         grow(*base, 1, other);
         Comparing c(net);
         KatServer b(*base, 511), l(*fork, 512);
+        c.j.listed_tried(false);
         c.up(b);
+        const bool early = c.run(1000);
         c.up(l);
+        c.j.listed_tried(true);
         const bool over = c.run(kLong);
-        check(over && c.count(512, pb::AttemptEnd::Completed) == 1 && c.took(*fork),
+        check(!early && over && c.count(512, pb::AttemptEnd::Completed) == 1 && c.took(*fork),
               "compare: a fork above the best chain's x1 is decided by the sums" + c.str());
     }
     // two servers of one chain, one a carrier further: the second is the best one further on, no body is asked of it
