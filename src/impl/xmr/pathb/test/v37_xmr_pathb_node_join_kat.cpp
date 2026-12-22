@@ -35,6 +35,13 @@
 //              not counted against the carrier;
 //   partition  a fork below the server's header floor (a server at its P-51
 //              floors): in scope without a header below x0(L') - N_rt (E-82);
+//   splitrows  a pool that climbed back from a pause, then a split deeper than
+//              the journal: over the Monero rows its floor keeps the node joins
+//              the heavier branch; over the rows of its root's window alone the
+//              attempt ends on the block of a header;
+//   joinagain  over the Monero rows a joined node keeps, a new node makes the
+//              same join again; with the lowest of them gone it cannot: no row
+//              more is kept than that join reads;
 //   x1         a joined node: a fork at or below x1 (above the journal base)
 //              takes the joiner path by a body and by headers;
 //   reask      E-72: claimed leaves asked again after a switch by the
@@ -144,13 +151,48 @@ double secs_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// A PathbNode serving a KatNode's chain (its tree, store, AR and bodies).
-std::unique_ptr<pb::PathbNode> server_from(Harness& h, const KatNode& n, std::uint64_t J, std::size_t self) {
+// The Monero rows as one node's index keeps them: the net's, and after from(floor) none below `floor`. A block under
+// them is on the main chain and no peer brings it back.
+struct KeptRows {
+    KatMoneroRows rows;
+    pb::FollowerBranchView view{rows};
+
+    explicit KeptRows(const KatNet& net) : rows(net.rows) {}
+    KeptRows(const KeptRows&) = delete;
+    KeptRows& operator=(const KeptRows&) = delete;
+
+    void from(std::uint64_t floor) {
+        rows.anchor_row = rows.rows.at(mon_block(floor));
+        rows.below.clear();
+        for (auto it = rows.rows.begin(); it != rows.rows.end();) {
+            if (it->second.height >= floor) {
+                ++it;
+                continue;
+            }
+            rows.w.erase(it->first);
+            it = rows.rows.erase(it);
+        }
+    }
+    // The harness's io of node `self`, over these rows.
+    pb::PathbNodeIo io(Harness& h, std::size_t self) const {
+        pb::PathbNodeIo o = h.io(self);
+        const pb::FollowerBranchView* mon = &view;
+        const Harness* at = &h;
+        o.monero = mon;
+        o.resolve_pr = [at, mon](const pb::Hash32& p_r) { return at->resolve(*mon, p_r); };
+        return o;
+    }
+};
+
+// A PathbNode serving a KatNode's chain (its tree, store, AR and bodies); `kept`: the Monero rows it has, if not all.
+std::unique_ptr<pb::PathbNode> server_from(Harness& h, const KatNode& n, std::uint64_t J, std::size_t self,
+                                           const KeptRows* kept = nullptr) {
     pb::LoadedState st{kat_head(*n.net), n.tree, n.store, n.ar, n.bodies, 0, 0, {}};
     st.caught_up = true;
     for (const auto& [id, ref] : n.net->book.refs) st.refs[id] = ref;
     st.refs[n.net->author_id] = n.net->author;
-    return std::make_unique<pb::PathbNode>(h.config(n.T, true, J), h.io(self), std::move(st), nullptr);
+    return std::make_unique<pb::PathbNode>(h.config(n.T, true, J), kept ? kept->io(h, self) : h.io(self), std::move(st),
+                                           nullptr);
 }
 
 // A lane digest without its cum_work and AR fields (a joined tree counts work from its root; its AR starts at the
@@ -288,11 +330,12 @@ struct Joining {
     std::size_t j = 0;
     std::unique_ptr<KatTransport> tr;
 };
-Joining joining_node(Harness& h, const KatNet& net, std::uint64_t J) {
+Joining joining_node(Harness& h, const KatNet& net, std::uint64_t J, const KeptRows* kept = nullptr) {
     Joining o;
     h.kvs.push_back(std::make_unique<MemoryKv>());
     o.j = h.nodes.size();
-    h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(net), false, J), h.io(o.j), h.kvs.back().get(),
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(net), false, J),
+                                                      kept ? kept->io(h, o.j) : h.io(o.j), h.kvs.back().get(),
                                                       pb::PathbNode::LoadFailed{}));
     o.tr = std::make_unique<KatTransport>(h, o.j);
     h[o.j].set_join_transport(o.tr.get());
@@ -716,6 +759,115 @@ void omitownspan() {
     check(held && r.admit.verdict == pb::AdmitVerdict::AdmitCarrier && cb.carried.empty() && r.omitted == 0,
           "omitownspan: a pending copy of c's own receipt with a tip below x1: c is not charged for it (" +
                   std::to_string(r.omitted) + ")");
+}
+
+// ---------------------------------------------------------------------------
+// splitrows: 1,000 shares two Monero blocks apart (the way back from a pause), then 4,000 level ones; the node prunes at
+// the default depth, and Monero is so far ahead that its index holds no row but those from the node's floor up
+// (monero_rows_floor). The heavier branch forks one position below its journal's base, so the node has to join it. The
+// join asks for the headers down to position 1, and for the Monero block of each. The rows of the root's window alone
+// begin above them.
+void splitrows() {
+    const auto t0 = std::chrono::steady_clock::now();
+    constexpr std::uint64_t CLIMB = 1000, L = CLIMB + 4000, FORK = L - kJ - 1, TOP = L + 120;
+    ChainShape sa, sb;
+    sa.hof = sb.hof = climb_shape(0, CLIMB);
+    sb.nonce0 = 7400000;
+    const JoinNet net(rows_for(sa.hof, TOP));
+    KatNode a(net, kJ);
+    grow(a, FORK, sa);
+    KatNode b(a);
+    grow(a, L - FORK, sa);
+    grow(b, TOP - FORK, sb);
+    struct Went {
+        std::uint64_t root = 0, floor = 0;
+        bool joiner = false, followed = false;
+        std::string text = "no attempt";
+        std::optional<pb::Hash32> waits_on;
+    };
+    // `whole`: the rows of the node's floor; else those of its root's window alone
+    const auto went = [&](bool whole) {
+        Went o;
+        KeptRows kept(net);
+        Harness h(net);
+        h.nodes.push_back(server_from(h, a, kJ, 0, &kept));
+        h.nodes.push_back(server_from(h, b, kJ, 1));
+        KatTransport tr(h, 0);
+        tr.prune = true;
+        h[0].set_join_transport(&tr);
+        h.mon_tip = sa.hof(TOP) + 1;
+        o.root = h[0].prune(h.now).root;
+        o.floor = whole ? h[0].monero_rows_floor().value_or(0) : sa.hof(o.root) - pb::DIFFICULTY_BLOCKS_COUNT;
+        kept.from(o.floor);
+        (void)h.hello(0, 1);
+        o.joiner = headers_first(h, 0, 1, at_pos(a, FORK), b.store.best_tip()).kind ==
+                   pb::PathbNode::HeadersOutcome::Kind::JoinerPath;
+        h.q.clear();
+        const pb::JoinStep st = h[0].run_join();
+        if (st.report) {
+            o.text = rep_desc(*st.report);
+            o.waits_on = st.report->unresolved_pr;
+            o.followed = st.report->end == pb::AttemptEnd::Completed && st.sw.replaced &&
+                         h[0].tree().best().id == b.store.best_tip();
+        }
+        return o;
+    };
+    const Went all = went(true);
+    check(all.root > 0 && all.floor < sa.hof(1) && all.joiner && all.followed,
+          "splitrows: after a climb of 1,000 shares and 4,000 level ones the node joins the heavier branch over the rows it "
+          "keeps (root " + std::to_string(all.root) + ", rows from b0 - " + std::to_string(kLaneB0 - all.floor) + "): " + all.text);
+    const Went window = went(false);
+    check(window.root == all.root && window.floor > sa.hof(1) && window.joiner && !window.followed &&
+                  window.text.find("a header's P_r not resolved") != std::string::npos && window.waits_on &&
+                  net.rows.block(*window.waits_on) && net.rows.block(*window.waits_on)->height < window.floor,
+          "splitrows: the control: over the rows of its root's window alone (from b0 + " +
+                  std::to_string(window.floor - kLaneB0) + ") the attempt ends on a header's Monero block under them: " + window.text);
+    std::printf("  splitrows: %.1f s\n", secs_since(t0));
+}
+
+// ---------------------------------------------------------------------------
+// joinagain: a node joined at 6,000 in a pool that climbed from its share 1,512 to its share 2,664, so that the claimed
+// prefix lies under the climb and the root on top of it. Its first record is the prefix's start; the join read one header
+// more, two blocks lower. A new node over the rows the joined one keeps makes the same join; without the lowest of them it
+// does not.
+void joinagain() {
+    const auto t0 = std::chrono::steady_clock::now();
+    constexpr std::uint64_t L = 6000, FROM = 1512;
+    ChainShape sa;
+    sa.hof = climb_shape(FROM, kJ);
+    const JoinNet net(rows_for(sa.hof, L));
+    KatNode a(net, kJ);
+    grow(a, L, sa);
+    KeptRows whole(net), less(net);  // they outlive the nodes that read them
+    std::vector<std::unique_ptr<KatTransport>> links;
+    Harness h(net);
+    const Joined jd = join_at(h, net, a, kJ);
+    check(jd.ok && !h[jd.jn.j].joined()->young, "joinagain: joined at 6,000 (not young)");
+    if (!jd.ok) return;
+    const pb::PathbNode& n = h[jd.jn.j];
+    const std::uint64_t first = n.store().first_record_pos(), root = n.tree().genesis().pos;
+    const std::uint64_t floor = n.monero_rows_floor().value_or(0);
+    check(first == 360 && sa.hof(first - 1) + pb::kFreshMax == sa.hof(first) && floor == sa.hof(first - 1) - 1 &&
+                  floor < sa.hof(root) - pb::DIFFICULTY_BLOCKS_COUNT,
+          "joinagain: the joined node keeps the rows from the Monero block of the header below its first record (position " +
+                  std::to_string(first) + ", rows from b0 + " + std::to_string(floor - kLaneB0) + ", the root " +
+                  std::to_string(root) + ")");
+    const auto again = [&](const KeptRows& kept, std::string& text) {
+        Joining jn = joining_node(h, net, kJ, &kept);
+        h.hello(jn.j, jd.s);
+        const pb::JoinStep st = h[jn.j].run_join();
+        text = st.report ? rep_desc(*st.report) : std::string("no attempt");
+        links.push_back(std::move(jn.tr));
+        return st.switched && h[jn.j].tree().best().id == a.store.best_tip();
+    };
+    std::string with, without;
+    whole.from(floor);
+    less.from(floor + 1);
+    const bool made = again(whole, with), short_of_one = again(less, without);
+    check(made, "joinagain: a new node over those rows makes the same join: " + with);
+    check(!short_of_one && without.find("a header's P_r not resolved") != std::string::npos,
+          "joinagain: with the lowest of them gone it does not: " + (short_of_one ? std::string("it did") : without));
+    std::printf("  joinagain: %.1f s\n", secs_since(t0));
 }
 
 // ---------------------------------------------------------------------------
@@ -3458,6 +3610,8 @@ int main(int argc, char** argv) {
                                 {"deep", deep, 46},
                                 {"partition", partition, 55},
                                 {"omitownspan", omitownspan, 28},
+                                {"splitrows", splitrows, 50},
+                                {"joinagain", joinagain, 60},
                                 {"x1", x1, 82},
                                 {"reask", reask, 25},
                                 {"adoptbelow", adoptbelow, 27},

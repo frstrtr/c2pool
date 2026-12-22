@@ -422,7 +422,7 @@ if (BUILD_TESTING)
     add_test(NAME xmr_native_reorg_follow_kat COMMAND xmr_native_reorg_follow_kat)
 
     # xmr_native_rows_save_measure: a program to run by hand, no test -- how long a save of the chain image holds the
-    # index's lock at 2,048, 22,432 and 263,632 rows. Its numbers are the machine's, so it is not registered, it is not
+    # index's lock at 2,048 to 332,597 rows. Its numbers are the machine's, so it is not registered, it is not
     # part of ALL and no CI list builds it.
     # ci-allowlist-exempt: xmr_native_rows_save_measure  -- a measurement run by hand, no verdict
     find_package(Threads REQUIRED)
