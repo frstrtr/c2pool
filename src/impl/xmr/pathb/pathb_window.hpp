@@ -11,16 +11,18 @@
 //
 //   window(bins, D_net, B, f_spend, N, author): whole bins back from the block's
 //     OWN tip until the raw work reaches COVERAGE x D_net (D_net u128, compared
-//     in U256), never past W_max per entry ((W + w_b) x f_spend <= B x
-//     min(d_min, d_min(b))), no decay; when the newest bin alone fails W_max it
-//     is cut by carrier position while W_kept x f_spend <= B x d_min(kept)
-//     (R-12); then the N rule (drop the oldest bin while payees > N; one bin
+//     in U256), never past W_max ((W + w_b) x f_spend <= B x min(d_own,
+//     d_own(b)), d_own the lowest work of the chain's own shares, 0 where none
+//     stands: no bound), no decay; when the newest bin with a share of the
+//     chain's own fails W_max it is cut by carrier position while W_kept x
+//     f_spend <= B x d_own(kept), its newest own share always kept (R-12);
+//     then the N rule (drop the oldest bin while payees > N; one bin
 //     left -> cut by carrier position, newest first then id ascending). Payees
 //     counted for N: the identities whose total weight after shares (miner +
 //     owner + author parts, before merge-back) is > 0 (R-13). [C38, C13, K09,
 //     K11a, rulings 15/19]
-//   A bin is OPEN (its live entries) or SEALED (its L1 bucket: raw_sum, d_min,
-//     rows); both give the same window (ruling 20 Q-K). The bins are read
+//   A bin is OPEN (its live entries) or SEALED (its L1 bucket: raw_sum, d_min =
+//     the bin's d_own, rows); both give the same window (ruling 20 Q-K). The bins are read
 //     newest first from a source that may name a bin it does not hold
 //     (MissingBucket / MissingEntries): the window is then not evaluated.
 //   shares: w_owner = floor(work x p / 10000), w_author = floor(work x ga /
@@ -115,25 +117,26 @@ struct Window {
 
 namespace detail_win {
 
+// The lower of two bounds of the chain's own shares; 0: no share of the chain's own (K02 keeps every work above 0).
+inline constexpr std::uint64_t lower_own(std::uint64_t a, std::uint64_t b) noexcept {
+    return a == 0 ? b : b == 0 ? a : std::min(a, b);
+}
+
 inline bool bin_empty(const WinBin& b) { return b.sealed != nullptr ? b.sealed->rows.empty() : b.entries.empty(); }
 
-// Raw live-work sum and the smallest live receipt-entry work of a bin (a sealed
-// bin: its bucket's raw_sum and d_min).
-inline void bin_stats(const WinBin& b, Work& raw_sum, std::uint64_t& d_min) {
+// Raw live-work sum of a bin and the lowest work of the chain's own shares in it (0: none stands in the bin); a
+// carried receipt counts in the sum alone (a sealed bin: its bucket's raw_sum and d_min).
+inline void bin_stats(const WinBin& b, Work& raw_sum, std::uint64_t& d_own) {
     if (b.sealed != nullptr) {
         raw_sum = b.sealed->raw_sum;
-        d_min = b.sealed->d_min;
+        d_own = b.sealed->d_min;
         return;
     }
     raw_sum = Work{};
-    d_min = 0;
-    bool first = true;
+    d_own = 0;
     for (const WinEntry& e : b.entries) {
         raw_sum += Work(e.work);
-        if (first || e.work < d_min) {
-            d_min = e.work;
-            first = false;
-        }
+        if (e.own) d_own = lower_own(d_own, e.work);
     }
 }
 
@@ -312,9 +315,9 @@ inline void sort_newest_first(std::vector<WinEntry>& e) {
     });
 }
 
-// W_max over a prefix: W x f_spend <= B x d_min.
-inline bool within_w_max(const Work& W, std::uint64_t d_min, std::uint64_t B, std::uint64_t f_spend) {
-    return !(wide::mul_u64_u64(B, d_min) < wide::mul_u256_u64(W, f_spend));
+// W_max over a prefix: W x f_spend <= B x d_own; a prefix without a share of the chain's own (0) has no bound.
+inline bool within_w_max(const Work& W, std::uint64_t d_own, std::uint64_t B, std::uint64_t f_spend) {
+    return d_own == 0 || !(wide::mul_u64_u64(B, d_own) < wide::mul_u256_u64(W, f_spend));
 }
 
 }  // namespace detail_win
@@ -347,9 +350,12 @@ struct WinSelect {
 };
 
 // step 1 of window(): select whole bins back to COVERAGE x D_net, never past
-// W_max per entry ((W + w_b) x f_spend <= B x min(d_min, d_min(b))), no decay.
-// The newest non-empty bin failing W_max on its own is cut by carrier position
-// while W_kept x f_spend <= B x d_min(kept) (R-12). pull() yields the next bin.
+// W_max ((W + w_b) x f_spend <= B x min(d_own, d_own(b)), over the chain's own
+// shares), no decay. A bin without one sets no bound: its work counts, and the
+// bins above the newest bin with one stay in. That bin failing W_max is cut by
+// carrier position while W_kept x f_spend <= B x d_own(kept) (R-12); its newest
+// own share is kept, also when it alone fails: the cut never empties a window.
+// pull() yields the next bin.
 template <class Pull>
 inline WinSelect select_window_bins_from(Pull&& pull, DNet D_net, std::uint64_t B, std::uint64_t f_spend) {
     Work coverage_target;
@@ -357,8 +363,7 @@ inline WinSelect select_window_bins_from(Pull&& pull, DNet D_net, std::uint64_t 
     for (std::uint64_t i = 0; i < kCoverage; ++i) coverage_target += d_net;
     WinSelect out;
     Work cum;              // running raw work == running W
-    std::uint64_t d_min_g = 0;
-    bool have_dmin = false;
+    std::uint64_t d_own_g = 0;  // the lowest of the chain's own shares read so far (0: none yet)
     for (;;) {
         if (!(cum < coverage_target)) break;  // reached coverage
         BinPull p = pull();
@@ -373,38 +378,40 @@ inline WinSelect select_window_bins_from(Pull&& pull, DNet D_net, std::uint64_t 
         WinBin& b = p.bin;
         if (detail_win::bin_empty(b)) continue;
         Work bin_raw;
-        std::uint64_t bin_dmin = 0;
-        detail_win::bin_stats(b, bin_raw, bin_dmin);
+        std::uint64_t bin_own = 0;
+        detail_win::bin_stats(b, bin_raw, bin_own);
         const Work W_new = cum + bin_raw;
-        const std::uint64_t dmin_new = have_dmin ? std::min(d_min_g, bin_dmin) : bin_dmin;
-        // W_max per entry: (W + w_b) x f_spend <= B x min(d_min, d_min(b)).
-        if (!detail_win::within_w_max(W_new, dmin_new, B, f_spend)) {
-            if (out.bins.empty()) {  // the newest bin alone fails W_max: cut it (R-12)
+        const std::uint64_t own_new = detail_win::lower_own(d_own_g, bin_own);  // a bin without one: unchanged
+        // W_max: (W + w_b) x f_spend <= B x min(d_own, d_own(b)).
+        if (!detail_win::within_w_max(W_new, own_new, B, f_spend)) {
+            if (d_own_g == 0) {  // the newest bin with a share of the chain's own fails W_max: cut it (R-12)
                 if (b.sealed != nullptr) {
                     out.status = WinStatus::SealedCut;
                     out.missing_bin = b.bin;
+                    out.bins.clear();
                     return out;
                 }
                 std::vector<WinEntry>& e = b.entries;
                 detail_win::sort_newest_first(e);
-                Work W;
+                Work W = cum;  // the bins above it stay in
                 std::uint64_t d = 0;
                 std::size_t keep = 0;
                 for (std::size_t i = 0; i < e.size(); ++i) {
+                    const bool newest_own = e[i].own && d == 0;
                     W += Work(e[i].work);
-                    d = i == 0 ? e[i].work : std::min(d, e[i].work);
-                    if (!detail_win::within_w_max(W, d, B, f_spend)) break;  // monotone in the prefix
-                    keep = i + 1;
+                    if (e[i].own) d = detail_win::lower_own(d, e[i].work);
+                    const bool within = detail_win::within_w_max(W, d, B, f_spend);  // monotone in the prefix
+                    if (within || newest_own) keep = i + 1;
+                    if (!within) break;
                 }
-                e.resize(keep);
-                if (keep > 0) out.bins.push_back(std::move(b));
+                e.resize(keep);  // >= 1: the entries down to the newest own share are always kept
+                out.bins.push_back(std::move(b));
             }
             break;
         }
         out.bins.push_back(std::move(b));
         cum = W_new;
-        d_min_g = dmin_new;
-        have_dmin = true;
+        d_own_g = own_new;
     }
     return out;
 }

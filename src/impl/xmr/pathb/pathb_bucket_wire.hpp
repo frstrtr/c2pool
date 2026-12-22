@@ -63,7 +63,8 @@
 //     leaf_index = bin - b0 < leaf_count;
 //     bin_lo == b0 + leaf_index;
 //     the MMR proof of its LeafPayload verifies;
-//     rows_total <= raw_sum / d_min, rows_total == 0 iff raw_sum == 0;
+//     d_min <= raw_sum; rows_total <= raw_sum / K02, rows_total == 0 iff
+//       raw_sum == 0;
 //     rows_total equal on every page of the bin;
 //     row_first + n_rows <= rows_total, n_rows > 0 unless rows_total == 0
 //   the frame's row identities == its reference identities (no missing, no stray)
@@ -494,12 +495,13 @@ inline std::set<Hash32> row_identities(const std::vector<BucketRow>& rows) {
     return ids;
 }
 
-// rows_total against the LeafPayload: 0 iff raw_sum is 0; otherwise d_min > 0 and
-// 1 <= rows_total <= raw_sum / d_min (each row holds a live receipt of work >= d_min).
+// rows_total against the LeafPayload: 0 iff raw_sum is 0; otherwise d_min <= raw_sum and
+// 1 <= rows_total <= raw_sum / K02 (each row holds a live receipt, and no receipt's work is under the lane's least
+// difficulty K02; the payload's own d_min bounds the chain's own shares alone, 0 where none stands in the bin).
 inline bool rows_total_ok(const L1Bucket& payload, std::uint32_t rows_total) {
     if (payload.raw_sum.is_zero()) return rows_total == 0;
-    if (payload.d_min == 0 || rows_total == 0) return false;
-    return !(wide::mul_u256_u64(payload.raw_sum, 1) < wide::mul_u256_u64(Work(payload.d_min), rows_total));
+    if (rows_total == 0 || payload.raw_sum < Work(payload.d_min)) return false;
+    return !(wide::mul_u256_u64(payload.raw_sum, 1) < wide::mul_u256_u64(Work(kRuledLaneParams.d_min), rows_total));
 }
 
 // ---------------------------------------------------------------------------
@@ -537,7 +539,7 @@ enum class BucketsFault : std::uint8_t {
     BinRange,      // an entry beyond bin_hi
     LeafIndex,     // bin below b0 or not a leaf at leaf_count; bin_lo != b0 + leaf_index
     Proof,         // the MMR proof of the LeafPayload fails
-    RowsTotal,     // rows_total against raw_sum / d_min
+    RowsTotal,     // rows_total against raw_sum / K02, d_min against raw_sum
     Order,         // the entry is not the server's next (bin, row_first)
     PageConflict,  // rows_total differs between pages of one bin
     PageRange,     // row_first + n_rows > rows_total, or an empty page of a non-empty bin

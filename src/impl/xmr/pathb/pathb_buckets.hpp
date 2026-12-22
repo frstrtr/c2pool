@@ -195,11 +195,13 @@ inline L1Bucket seal_bucket(std::uint64_t bin, const std::vector<BucketRow>& row
 //   group); comp_root == comp_root(rows); raw_sum == sum of
 //   (w_miner + w_owner + w_author) over the rows (exact: p + give_author_bp
 //   <= 10000 at #2); miner_count == the number of distinct row.miner, rows
-//   whose w_miner is 0 included; empty <=> no rows <=> raw_sum 0 <=> d_min 0
-//   <=> miner_count 0; rows x d_min <= raw_sum (every row holds at least one
-//   live receipt of work >= d_min).
-// d_min itself is not a function of the rows (it is the smallest live receipt
-// work of the bin), so only its bound is checked here.
+//   whose w_miner is 0 included; empty <=> no rows <=> raw_sum 0 <=>
+//   miner_count 0; empty => d_min 0; d_min <= raw_sum (the share it is read
+//   from stands in the bin). A bucket with rows and d_min 0: only carried
+//   receipts stand in the bin, it sets no bound on the window.
+// d_min itself is not a function of the rows (it is the lowest work of the
+// chain's own shares in the bin; a row may hold a receipt below it), so only
+// its bound is checked here.
 // ---------------------------------------------------------------------------
 inline std::uint64_t miner_count_of(const std::vector<BucketRow>& rows) {
     std::set<Hash32> miners;
@@ -213,7 +215,7 @@ inline Work rows_weight_sum(const std::vector<BucketRow>& rows) {
     return sum;
 }
 
-enum class BucketFault : std::uint8_t { None, BinRange, RowOrder, CompRoot, RawSum, MinerCount, Empty, RowBound };
+enum class BucketFault : std::uint8_t { None, BinRange, RowOrder, CompRoot, RawSum, MinerCount, Empty, OwnBound };
 
 inline BucketFault bucket_check(const L1Bucket& b) {
     if (b.bin_lo != b.bin_hi) return BucketFault::BinRange;
@@ -223,10 +225,9 @@ inline BucketFault bucket_check(const L1Bucket& b) {
     if (b.raw_sum != rows_weight_sum(b.rows)) return BucketFault::RawSum;
     if (b.miner_count != miner_count_of(b.rows)) return BucketFault::MinerCount;
     const bool empty = b.rows.empty();
-    if (b.raw_sum.is_zero() != empty || (b.d_min == 0) != empty || (b.miner_count == 0) != empty)
+    if (b.raw_sum.is_zero() != empty || (b.miner_count == 0) != empty || (empty && b.d_min != 0))
         return BucketFault::Empty;
-    if (!empty && wide::mul_u256_u64(b.raw_sum, 1) < wide::mul_u256_u64(Work(b.d_min), b.rows.size()))
-        return BucketFault::RowBound;
+    if (b.raw_sum < Work(b.d_min)) return BucketFault::OwnBound;
     return BucketFault::None;
 }
 

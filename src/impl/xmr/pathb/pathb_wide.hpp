@@ -13,7 +13,7 @@
 //
 //   split      : q_i = floor(R x w_i / W), R u64, w_i / W U256 -> R x w_i in
 //                U320, quotient <= R (fits u64), remainder < W (fits U256).
-//   W_max      : (W + w_b) x f_spend  <=  B x min(d_min, d_min(b)), both U320.
+//   W_max      : (W + w_b) x f_spend  <=  B x min(d_own, d_own(b)), both U320.
 //   merge-back : w_X x B  <  W x f_spend, both U320.
 //
 // Header-only. Not included by any running component; included by its KATs only.
