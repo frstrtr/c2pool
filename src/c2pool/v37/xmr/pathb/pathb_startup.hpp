@@ -165,7 +165,8 @@ inline std::optional<std::string> fee_sum_refusal(std::uint32_t owner_fee_bp, st
 
 // One port given for the relay and for the miners: "" or the refusal, before anything starts: the second of the two could
 // never be opened. Two addresses may share a port number; 0.0.0.0 takes it on every address, and port 0 is any free one.
-// Hosts given by name are compared as they are written.
+// Hosts given by name are compared as they are written. Both listeners open IPv4 addresses only; what this does not see,
+// the bind decides later.
 inline std::string one_port_refusal(const std::string& relay_host, std::uint16_t relay_port, const std::string& miners_host,
                                     std::uint16_t miners_port) {
     if (relay_port == 0 || relay_port != miners_port) return {};
