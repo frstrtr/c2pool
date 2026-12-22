@@ -2497,6 +2497,20 @@ void latejoin() {
                       ja->tree->best().rs.epoch_cur == 1 && !two.j->queue().excluded(so.id) && !two.j->queue().excluded(sa.id),
               "cform_back: a heavier chain of the release is there as well: it states epoch 1, is read with the full table, "
               "and wins" + tail(two));
+        // the old chain is the heavier of the two, and its pair is the first one tried
+        so.top = 8500;
+        OneJoin three = back({&so, &sa});
+        three.r = three.j->run_next();
+        const pb::Hash32 th = at_pos(o, 8500);
+        const bool first = three.j->adopted() != nullptr && three.j->adopted()->tip() == th;
+        three.r = three.j->run_next();
+        const pb::JoinedState* jo = three.j->adopted();
+        check(first && three.r && three.r->end == pb::AttemptEnd::Completed && three.r->tip == ta && jo != nullptr &&
+                      jo->tip() == th && digest_of(*jo, th) == digest_of(o, th) && jo->tree->epoch_table().attempts.empty() &&
+                      jo->tree->best().rs.epoch_cur == 0 && !three.j->queue().excluded(so.id) &&
+                      !three.j->queue().excluded(sa.id),
+              "cform_back: the old chain is the heavier of the two and is read first: the release's chain is read to its end "
+              "and does not win; the node stays with the old chain and the older table" + tail(three));
     }
     // an activated node and a heavier old chain (8,500 to its 4,900, forking at 1,000, below its journal base)
     {

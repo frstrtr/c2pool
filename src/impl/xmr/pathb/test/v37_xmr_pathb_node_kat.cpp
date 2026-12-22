@@ -129,6 +129,11 @@
 //                chain reaches more than 96 Monero heights beyond its tip, at a
 //                height the attempt checked, not one a HELLO claims; no node at
 //                or past the activation position;
+//   late_comparison  what a comparison at that position leaves behind: nothing
+//                once it is over (the own chain kept, or the joiner's turn),
+//                its clock gone with an adoption; a node that compares and does
+//                not wait takes no peer's carrier for a stop and keeps a
+//                comparison that got an empty page;
 //   open_link_moved_peer  a waiting node follows its linked peers: the newest
 //                carrier of each is the stop of the comparison with it, on the
 //                clock of its asks; a peer gone over to the new rules ends it;
@@ -548,6 +553,7 @@ struct PathbNodeTestAccess {
         n.pending_.erase_if([](const PendingReceipt&) { return true; });
     }
     static const HeaderIndex& headers(const PathbNode& n) { return *n.headers_; }
+    static bool seen(const PathbNode& n, std::uint64_t p) { return n.seen_.count(p) != 0; }  // shown by a comparison
     static std::uint64_t max_settle_depth(const PathbNode& n) { return n.max_settle_depth_; }
     static std::size_t closed(const PathbNode& n) { return n.closed_.size(); }
     static std::size_t abandoned(const PathbNode& n) { return n.abandoned_.size(); }
@@ -9100,8 +9106,11 @@ void on_time_node_activates() {
         const std::uint64_t n = r.old_chain(F, 45000);
         r.w.reconnect(r.o.node, r.j.node);
         for (int i = 0; i < 3; ++i) r.second();
-        check(r.ok && n == pb::ceil_div(F, step) && !r.h[r.j.node].hold_state().late && r.status() == pb::TemplateStatus::Ok,
-              "on_time_node_activates: " + std::to_string(F) + " heights beyond 23: J gives jobs for 24");
+        const bool shown = r.h[r.j.node].shows_other_side(r.w.id(r.j.node, r.o.node));
+        check(r.ok && n == pb::ceil_div(F, step) && shown && !r.h[r.j.node].hold_state().late
+                      && r.status() == pb::TemplateStatus::Ok,
+              "on_time_node_activates: a checked page shows the old epoch at 24 and " + std::to_string(F)
+                      + " heights beyond 23: J gives jobs for 24");
         check(mine_on(r.h, r.w, r.j.node, 1, 45900) && r.h[r.j.node].tree().best().pos == r.y
                       && r.h[r.j.node].ar().rows().size() == 1 && r.h[r.j.node].ar().rows()[0].h_act == r.y,
               "on_time_node_activates: J's share at 24 is placed and activates the new rules");
@@ -9342,6 +9351,97 @@ void late_joiner_hold() {
           "late_joiner_hold: a node at 24 with the new rules works on though the old chain is 97 heights beyond it: it is "
           "past the position");
     for (std::size_t j = servers; j < h.nodes.size(); ++j) h[j].set_join_transport(nullptr);
+}
+
+// late_comparison: header pages delivered one by one to nodes whose tip is 23. J starts from the old chain at 23; server 0
+// holds that chain to 33, server 1 another chain of 23 carriers at greater Monero heights, which the joiner's rule
+// prefers to J's, server 2 a third one of 20. S has left the old chain after 4 and keeps a short journal, so that its
+// fork from server 0's chain lies below its journal base.
+void late_comparison() {
+    using K = pb::PathbNode::HeadersOutcome::Kind;
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t step = pb::kRuledLaneParams.fresh_max, w = kVoteRp.window, y = pb::window_h_act(kVoteRp, 0);
+    ChainShape votes;  // window 0 votes for epoch 1
+    votes.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(x / kVoteRp.window == 0 ? 1 : 0, false);
+    };
+    ChainShape other = votes;
+    other.nonce0 = 7300000;
+    ChainShape higher = other;
+    higher.hof = [step](std::uint64_t x) { return kLaneB0 + step * x; };
+    KatNode at23(net, kPruneJ, kVoteRp);
+    grow(at23, y - 1, votes);
+    KatNode old(at23);
+    grow(old, 2 * w, votes);
+    KatNode heavier(net, kPruneJ, kVoteRp);
+    grow(heavier, y - 1, higher);
+    KatNode shorter(net, kPruneJ, kVoteRp);
+    grow(shorter, y - 4, other);
+    const std::uint64_t depth = y - 1 - 2 * w;  // the base at 10
+    KatNode side(net, depth, kVoteRp);
+    grow(side, w - 1, votes);
+    const pb::Hash32 fork = side.tree.best().id;
+    grow(side, y - w, other);
+    Harness h(net);
+    h.nodes.push_back(node_from(h, old, kPruneJ, 0));
+    h.nodes.push_back(node_from(h, heavier, kPruneJ, 1));
+    h.nodes.push_back(node_from(h, shorter, kPruneJ, 2));
+    const std::size_t j = 3, s = 4;
+    h.nodes.push_back(late_node_from(h, at23, with, kPruneJ, j));
+    h.nodes.push_back(late_node_from(h, side, with, depth, s));
+    h.mon_tip = at23.tree.best().H;
+    KatTransport tj(h, j), ts(h, s);
+    h[j].set_join_transport(&tj);
+    h[s].set_join_transport(&ts);
+    (void)h.hello(j, 0);
+    (void)h.hello(j, 2);
+    (void)h.hello(s, 0);
+    check(old.tree.find(fork) != nullptr && side.store.base_pos() > w - 1 && side.tree.best().pos == y - 1,
+          "late_comparison: set-up: S left the old chain at 4, below its journal base");
+    const auto status = [&h](std::size_t n) { return h[n].make_template(h.now).status; };
+    // node n asks server p for one page of at most `max` headers after `from`, up to the server's tip, and judges it
+    const auto page = [&h](std::size_t n, std::size_t p, const pb::Hash32& from, std::uint64_t max) {
+        h.q.clear();
+        if (!h[n].request_headers(p, from, h[p].tree().best().id, static_cast<std::uint16_t>(max), h.now) || h.q.empty())
+            return K::Unsolicited;
+        const std::vector<std::vector<std::uint8_t>> reply = h[p].serve_getheaders(n, h.q.front().frame, h.now).frames;
+        h.q.clear();
+        return reply.empty() ? K::Unsolicited : h[n].on_headers(p, reply.front(), h.now).kind;
+    };
+    const K first = page(j, 0, at23.tree.best().id, w);
+    const pb::Hash32 top = old.tree.best().id;
+    (void)h[j].on_carrier(0, *pb::encode_fc_carrier(0, *old.bodies.get(top), 16));
+    check(first == K::Continue && status(j) == pb::TemplateStatus::LateCheck && !h[j].hold_state().late
+                  && h[j].deferred().holds_id(top) && h[j].moved_to().empty(),
+          "late_comparison: J compares and does not wait: the newest carrier of its peer, parked with an unknown parent, is no "
+          "stop");
+    const K empty = h[j].on_headers(0, *pb::encode_fc_headers(pb::HeadersReply{0, 0, {}}, 1u << 22), h.now).kind;
+    check(empty == K::Paused && h[j].comparison_paused(0),
+          "late_comparison: J does not wait: a page with no header pauses its comparison, which goes on from there later");
+    const K kept = page(j, 2, net.pool_id, y);
+    check(kept == K::Keep && !pb::PathbNodeTestAccess::seen(h[j], 2),
+          "late_comparison: the comparison with a lighter chain ends with J's own chain kept: nothing of it stays shown");
+    const K deep = page(s, 0, fork, y);
+    check(deep == K::JoinerPath && status(s) == pb::TemplateStatus::Ok,
+          "late_comparison: a heavier branch that forks below the journal base is the joiner's: what its page showed at 24 "
+          "holds no job back");
+    const bool held = status(j) == pb::TemplateStatus::LateCheck;
+    h.now += h[j].late_check_limit_s();
+    (void)h[j].tick(h.now);
+    const bool ran_out = status(j) == pb::TemplateStatus::Ok;
+    h.q.clear();
+    (void)h.hello(j, 1);
+    (void)h[j].offer_empty_store_tip(1);
+    const pb::JoinStep st = h[j].run_join();
+    const bool adopted = st.switched && h[j].tree().best().id == heavier.tree.best().id;
+    const K anew = page(j, 0, net.pool_id, y + w);
+    check(held && ran_out && adopted && (anew == K::FetchBodies || anew == K::Continue)
+                  && status(j) == pb::TemplateStatus::LateCheck,
+          "late_comparison: an adoption ends the clock of the comparisons before it: at 23 again, on another chain, J gives no "
+          "job for a limit of its own" + (st.report ? ": " + rep_desc(*st.report) : std::string()));
+    h[j].set_join_transport(nullptr);
+    h[s].set_join_transport(nullptr);
 }
 
 // open_link_moved_peer, the header path: O's old chain goes on while J waits. Each ask names O's newest carrier, and the
@@ -26631,6 +26731,7 @@ int main(int argc, char** argv) {
                                 // 4,680 grown carriers to below's 16,800
                                 {"memory_passed", memory_passed, 31},
                                 {"late_joiner_hold", late_joiner_hold, 1},
+                                {"late_comparison", late_comparison, 1},
                                 {"open_link_moved_peer", open_link_moved_peer, 3},
                                 {"hp_stale", hp_stale, 0},
                                 {"hp_tipkeep", hp_tipkeep, 2},

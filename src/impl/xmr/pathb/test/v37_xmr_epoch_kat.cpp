@@ -908,6 +908,13 @@ void passed_position() {
         fixed.attempts[0].kind = pb::kKindFixed;
         check(!pb::other_side_of_vote(Q, U.S, sn.pos, 0, 1, fixed) && !pb::vote_side(Q, U.S, sn.pos - 1, U.ar, fixed),
               "13 other_epoch_deferred: an epoch that a fixed position brought has no other side");
+        const pb::EpochTable twice = release({vote(Q, 1, kR1, 0), vote(Q, 2, kQ2, 150)});
+        pb::RatchetState second = U.S;  // a chain that took the second vote's rules as well
+        second.epoch_cur = 2;
+        const std::uint64_t h2 = pb::window_h_act(Q, twice.attempts[1].start / Q.window);
+        check(pb::other_side_of_vote(Q, second, h2, 1, 2, twice) && !pb::other_side_of_vote(Q, second, h2, 0, 2, twice),
+              "13 other_epoch_deferred: at the second vote's position the epoch before it is the other side's, a number two "
+              "below is none");
     }
     // two level-1 windows: a node that comes after the first one's activation position and before the second one's
     {
