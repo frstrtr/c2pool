@@ -24,7 +24,10 @@
 //         default give the same answers; a DEFER is not stored; the entry
 //         carries mmr_root_at(t), not the best tip's root; WindowAt bound to
 //         (t, v);
-//   (v)   D_net u128: D_net = 2^64 takes every bin.
+//   (v)   D_net u128: D_net = 2^64 takes every bin;
+//   (vi)  two sealed bins whose raw work passes 2^256 in sum: the older one is
+//         past W_max and left out, the window ends before it; a sum of 2^256 - 1
+//         is taken, one more is not.
 // ---------------------------------------------------------------------------
 #include <cstdint>
 #include <limits>
@@ -355,6 +358,54 @@ static void s3b_dnet_u128() {
     check(pb::select_window_bins(bins, pb::DNet{1} << 64, kB, 1).size() == 3, "(v) select at D_net 2^64: 3 bins");
 }
 
+// (vi) the running W and the next bin's raw work: a sum that does not fit 256 bits is past W_max.
+static pb::Work limbs(std::uint64_t l3, std::uint64_t l2, std::uint64_t l1, std::uint64_t l0) {
+    pb::Work w;
+    w.v = {l0, l1, l2, l3};
+    return w;
+}
+static pb::L1Bucket one_row(std::uint64_t bin, std::uint64_t miner, const pb::Work& work) {
+    pb::BucketRow r;
+    r.miner = id_of(miner);
+    r.w_miner = work;
+    return pb::seal_bucket(bin, {r}, work, 1, pb::kRuledLaneParams.d_min);
+}
+static void window_sum_fits() {
+    const std::uint64_t all = ~std::uint64_t{0};
+    const pb::L1Bucket newest = one_row(11, 2, pb::Work(600000));
+    const auto eval = [&newest](const pb::L1Bucket& older, std::uint64_t B, std::uint64_t f) {
+        std::vector<pb::WinBin> bins(2);
+        bins[0].bin = newest.bin_lo;
+        bins[0].sealed = &newest;
+        bins[1].bin = older.bin_lo;
+        bins[1].sealed = &older;
+        return pb::window_from(pb::ListedBins{bins}, kHugeDnet, B, f, 3747, pb::Hash32{});
+    };
+    // the pool's own spend floor: 600,000 + (2^256 - 100,000)
+    const pb::L1Bucket far_above = one_row(10, 1, limbs(all, all, all, all - 99999));
+    check(pb::bucket_consistent(newest) && pb::bucket_consistent(far_above), "(vi) both buckets pass bucket_check");
+    const pb::WinEval e = eval(far_above, kB, pb::f_spend(kB, 300000, 16));
+    check(e.status == pb::WinStatus::Ok && e.read == 2 && e.oldest_bin == 11 && e.window.W == pb::Work(600000)
+                  && e.window.weight.size() == 1 && e.window.weight.count(id_of(2)) == 1,
+          "(vi) W 600,000 and a bin of 2^256 - 100,000: the bin is left out, the window stays Ok");
+    const std::vector<pb::SplitOutput> outs = pb::split(kB, e.window);
+    check(outs.size() == 1 && outs[0].amount == kB, "(vi) ... and pays R to its one payee");
+    // both sides of the limit, with no spend floor (B 1, f_spend 0) so that W_max itself cuts nothing
+    const pb::L1Bucket fills = one_row(10, 1, limbs(all, all, all, all - 600000));
+    const pb::WinEval at = eval(fills, 1, 0);
+    check(at.status == pb::WinStatus::Ok && at.oldest_bin == 10 && at.window.W == limbs(all, all, all, all)
+                  && at.window.weight.size() == 2,
+          "(vi) the largest sum that fits, 2^256 - 1: both bins taken");
+    pb::Work root_sum;
+    pb::window_root(at.window, &root_sum);
+    check(root_sum == limbs(all, all, all, all), "(vi) ... and the window_root sum is W");
+    const pb::L1Bucket one_more = one_row(10, 1, limbs(all, all, all, all - 599999));
+    const pb::WinEval past = eval(one_more, 1, 0);
+    check(past.status == pb::WinStatus::Ok && past.oldest_bin == 11 && past.window.W == pb::Work(600000)
+                  && past.window.weight.size() == 1,
+          "(vi) one more, 2^256: the older bin is left out");
+}
+
 int main() {
     const pb::Hash32 author{};          // zero author: donation merges back
     const std::uint64_t B = 600000000000ull;  // 6e11
@@ -420,6 +471,7 @@ int main() {
     run_part("s3b_window_cache", s3b_window_cache);
     run_part("s3b_dnet_u128", s3b_dnet_u128);
     run_part("s4w_winflags", s4w_winflags);
+    run_part("window_sum_fits", window_sum_fits);
 
     return finish("xmr_window_kat");
 }
