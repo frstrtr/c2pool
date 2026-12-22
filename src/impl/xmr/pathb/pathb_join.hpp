@@ -1240,6 +1240,7 @@ public:
     AttemptReport bodies_turn(std::vector<Source> sources) {
         src_ = std::move(sources);
         cur_ = 0;
+        side_ = 0;
         rep_ = AttemptReport{};
         rep_.server = link().peer();
         rep_.candidate = kept_.candidate;
@@ -1356,9 +1357,11 @@ private:
     void blame(std::uint64_t peer) {
         if (src_.size() > 1) rep_.at_fault.push_back(peer);
     }
-    // A request the chain asks for beside the counted ones (a side branch, a bucket on demand).
+    // A request the chain asks for beside the counted ones (a side branch, a bucket on demand): counted in this attempt, so
+    // that the server's limit is what one attempt at its chain needs, however often one is made.
     void one_more() {
-        if (ServerClock* c = src_[cur_].clock) c->one_more();
+        ++side_;
+        if (ServerClock* c = src_[cur_].clock) c->needs(rest_requests() + side_);
     }
     BucketsFetch fetch_buckets(const BucketsAnchor& anchor, const AtHeader& at, std::uint64_t lo, std::uint64_t hi) {
         for (;;) {
@@ -2496,6 +2499,7 @@ private:
     bool compares_ = false;
     bool verdict_read_ = false;
     std::uint64_t served_ = 0;             // header pages served
+    std::uint64_t side_ = 0;               // requests of this attempt beside the counted ones (one_more)
     std::map<Hash32, std::uint64_t> sent_by_;  // the server of each body held
 };
 

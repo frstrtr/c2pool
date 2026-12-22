@@ -59,11 +59,12 @@ struct ServerClock {
     // The list is held: it took `served` requests, and `more` follow.
     void list(std::uint64_t served, std::uint64_t more) noexcept {
         headers = list_held ? std::max(headers, served) : served;
-        rest = std::max(rest, more);
+        needs(more);
         list_held = true;
     }
-    // A request its chain asks for beside the counted ones.
-    void one_more() noexcept { ++rest; }
+    // `more` requests beside the headers, of one whole attempt at its chain: the counted ones, and those that attempt was
+    // asked for beside them. The limit is the most that one attempt needs; an attempt made again adds nothing.
+    void needs(std::uint64_t more) noexcept { rest = std::max(rest, more); }
 };
 
 class JoinServers {

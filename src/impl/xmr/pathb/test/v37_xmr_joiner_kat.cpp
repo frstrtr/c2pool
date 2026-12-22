@@ -4262,8 +4262,9 @@ void waitset() {
         c.list(9, 201);
         check(c.limit_ms(kP53) == 210 * ms, "waitset: with its list held: 9 header requests and 201 more, 2,310 s");
         c.list(5, 100);
-        c.one_more();
-        check(c.limit_ms(kP53) == 211 * ms, "waitset: a later list of the same server lowers no limit");
+        c.needs(202);
+        c.needs(202);
+        check(c.limit_ms(kP53) == 211 * ms, "waitset: a later list lowers no limit; the same need again raises none");
     }
 }
 
@@ -4625,6 +4626,38 @@ void compare() {
         const bool over = c.run(kLong);
         check(over && h.requests == 1 + 3 && c.took(*H),
               "compare: a short first chain does not limit a longer one: the honest server has its own requests" + c.str());
+    }
+    // a chain whose span names two side branches: each attempt asks for both, and its limit is what one attempt needs. The
+    // server answers all of it at once and holds back the bodies after them, again and again: it is released at that limit
+    {
+        KatNode a(net, kJ0);
+        ChainShape sh;
+        sh.nonce0 = 900000;
+        grow(a, 10, sh);
+        std::vector<pb::ReceiptBodyV3> named;
+        bool placed = true;
+        for (const std::uint64_t x : {std::uint64_t{7}, std::uint64_t{6}}) {  // a side carrier on each, a receipt on it
+            const pb::Hash32 fork = at_pos(a, x);
+            const pb::CarrierBodyV3 s = carrier_on(a, fork, a.node(fork).h, {}, x % 4, 901000 + x);
+            placed = placed && admit_place(a, s).placed;
+            const pb::Hash32 sid = pb::receipt_id(s.own);
+            named.push_back(body_on(a, sid, a.node(sid).h, 7, 902000 + x));
+        }
+        placed = placed && admit_place(a, carrier_on(a, a.store.best_tip(), h_pos(11), named, 3, 903000)).placed;
+        grow(a, 3 * k - 11, sh);
+        check(placed && a.store.tip_pos() == 3 * k && a.bodies.get(at_pos(a, 11))->carried.size() == 2,
+              "compare (side branches): setup (a carrier with two receipts, each on a side branch of its own)");
+        Comparing c(net);
+        KatServer m(a, 443), f(*F, 444);
+        m.carriers_withheld = [k](std::uint64_t pos) { return pos > k; };
+        c.up(m);
+        c.up(f);
+        const bool over = c.run(kLong);
+        // one page, the three body batches, the two side branches; each attempt costs its pause
+        const std::uint64_t need = 1 + 3 + 2;
+        check(over && c.count(443, pb::AttemptEnd::NotServed) == need && m.header_requests == need * (1 + 2) && c.took(*F),
+              "compare: the side branches an attempt names again raise no limit: released after " + std::to_string(need) +
+                      " attempts (" + std::to_string(m.header_requests) + " header requests)" + c.str());
     }
     // replies without content that come at once: the pause is on the clock, the server is released at its limit
     {
