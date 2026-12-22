@@ -20,6 +20,7 @@
 //
 //   cmake --build <dir> --target xmr_native_output_parts_measure
 //   <dir>/src/impl/xmr/native/test/xmr_native_output_parts_measure [--dir <d>] [blocks ...]
+//   ... --dir <d> --files <output_set.bin> <anchor.inc> <snapshot>.outset
 //
 // The blocks given, or 65203 (an anchor of three months) and 262800 (a year), each
 // with blocks of two shapes: 44 outputs and 41 key images, the average of all of
@@ -27,6 +28,11 @@
 // its blocks with RingCT outputs alone, which is nearer to today's. A year takes
 // some 6 GB of memory while every block is in the heap, and 2 GB of the directory,
 // "." by default; the files are removed again.
+//
+// --files does the same with the output set of a node, off its files alone: the
+// output-set file it was seeded with, the anchor that file belongs to, and an
+// overlay a build without parts wrote. The three are only read. No node is started
+// and nobody is dialled. The chain index and its image are not in it.
 // ---------------------------------------------------------------------------
 
 #include <sys/resource.h>
@@ -38,6 +44,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <string>
@@ -48,8 +56,10 @@
 #include <malloc.h>
 #endif
 
+#include "impl/xmr/native/anchor/xmr_anchor_codec.hpp"
 #include "impl/xmr/native/chain/xmr_chain_index.hpp"
 #include "impl/xmr/native/chain/xmr_output_set.hpp"
+#include "impl/xmr/native/contracts/anchor.hpp"
 #include "impl/xmr/native/node/xmr_chain_snapshot_store.hpp"
 #include "impl/xmr/native/node/xmr_output_parts.hpp"
 #include "impl/xmr/native/node/xmr_synced_file.hpp"
@@ -145,11 +155,17 @@ bool read_whole(const std::string& path, std::vector<std::uint8_t>& out) {
     return static_cast<bool>(f);
 }
 
-// A start: the overlay and its parts from the disk into an empty set. That set; null: it went wrong, and was said.
-std::unique_ptr<ChainOutputSet> measure_start(const std::string& path, const std::string& set_digest, const char* what) {
+// The set a start begins with: empty, or seeded from an anchor's output-set file. null: it went wrong, and was said.
+using Fresh = std::function<std::unique_ptr<ChainOutputSet>()>;
+
+// A start: the overlay and its parts from the disk into a set of `fresh`. That set; null: it went wrong, and was said.
+// The seeding itself is not in the times.
+std::unique_ptr<ChainOutputSet> measure_start(const std::string& path, const Fresh& fresh, const std::string& set_digest,
+                                              const char* what) {
+    auto s = fresh();
+    if (!s) return nullptr;
     const double before = heap_mb();
     auto t0 = Clock::now();
-    auto s = std::make_unique<ChainOutputSet>(0);
     std::string why = "the overlay cannot be read";
     std::vector<std::uint8_t> ovl;
     std::vector<ChainOutputSet::PartRef> listed;
@@ -172,24 +188,19 @@ std::unique_ptr<ChainOutputSet> measure_start(const std::string& path, const std
     return s;
 }
 
-bool measure(std::uint64_t blocks, const Shape& shape, const std::string& path) {
-    std::printf("%llu blocks since the anchor, of %llu outputs and %llu key images each\n", static_cast<unsigned long long>(blocks),
-                static_cast<unsigned long long>(shape.outputs), static_cast<unsigned long long>(shape.key_images));
-    std::mt19937_64 r(blocks);
-    const double before = heap_mb();
-    auto s = std::make_unique<ChainOutputSet>(0);
-    if (!feed(*s, blocks, shape, r)) { std::printf("  a block did not connect\n"); return false; }
+// All of it with the set `s`, whose blocks since the anchor are in the heap; `before`: the heap before it was made.
+bool measure_set(std::unique_ptr<ChainOutputSet> s, double before, const Fresh& fresh, const std::string& path) {
     const auto  d = s->set_digest();
     const std::string digest(reinterpret_cast<const char*>(d.data()), d.size());
     std::printf("  memory, all blocks in the heap:  %8.1f MB of heap (the process: %.1f MB at the most so far)\n", heap_mb() - before,
                 peak_mb());
     if (!measure_save(*s, path, "all blocks in the heap")) return false;
     s.reset();
-    s = measure_start(path, digest, "all blocks replayed");   // and goes on with the set of that start
+    s = measure_start(path, fresh, digest, "all blocks replayed");   // and goes on with the set of that start
     if (!s) return false;
 
     const std::size_t  rows  = ChainIndexOptions{}.row_retention;
-    const std::uint64_t last = blocks + 1 > rows ? blocks + 1 - rows : 0;
+    const std::uint64_t tip = s->tip_height(), last = tip + 1 > rows ? tip + 1 - rows : 0;
     std::vector<double> copies, takes;
     rt::SyncedFileSys sys;
     const auto t0 = Clock::now();
@@ -224,10 +235,12 @@ bool measure(std::uint64_t blocks, const Shape& shape, const std::string& path) 
     std::printf("  memory, final blocks in parts:   %8.1f MB of heap\n", heap_mb() - before);
     if (!measure_save(*s, path, "final blocks in parts")) return false;
     {   // what a relayed transaction asks: a ring member and a key image, anywhere in the set
+        std::mt19937_64 r(tip);
+        const std::uint64_t first = s->first_output_index(), held = s->frontier() - first;
         std::vector<OutputRecord> out;
         std::uint64_t spent = 0;
         auto t = Clock::now();
-        for (int i = 0; i < ASKED; ++i) (void)s->resolve(0, {r() % s->frontier()}, out);
+        for (int i = 0; held != 0 && i < ASKED; ++i) (void)s->resolve(0, {first + r() % held}, out);
         const double ring = ms_since(t);
         t = Clock::now();
         for (int i = 0; i < ASKED; ++i) spent += s->is_spent(random_hash(r)) ? 1 : 0;
@@ -235,11 +248,59 @@ bool measure(std::uint64_t blocks, const Shape& shape, const std::string& path) 
                     static_cast<unsigned long long>(spent));
     }
     s.reset();
-    s = measure_start(path, digest, "parts and new blocks");
+    s = measure_start(path, fresh, digest, "parts and new blocks");
     (void)rt::sweep_output_parts(path, {}, rt::SnapshotPairSave::Done, "", sys);
     sys.remove(rt::snapshot_overlay_path(path));
     std::printf("  the process: %.1f MB at the most so far\n", peak_mb());
     return s != nullptr;
+}
+
+bool measure(std::uint64_t blocks, const Shape& shape, const std::string& path) {
+    std::printf("%llu blocks since the anchor, of %llu outputs and %llu key images each\n", static_cast<unsigned long long>(blocks),
+                static_cast<unsigned long long>(shape.outputs), static_cast<unsigned long long>(shape.key_images));
+    std::mt19937_64 r(blocks);
+    const double before = heap_mb();
+    auto s = std::make_unique<ChainOutputSet>(0);
+    if (!feed(*s, blocks, shape, r)) { std::printf("  a block did not connect\n"); return false; }
+    return measure_set(std::move(s), before, [] { return std::make_unique<ChainOutputSet>(0); }, path);
+}
+
+// The same off a node's own files: the output-set file, its anchor, and an overlay without parts.
+bool measure_files(const std::string& set_file, const std::string& anchor_file, const std::string& overlay_file,
+                   const std::string& path) {
+    std::ifstream af(anchor_file, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(af)), std::istreambuf_iterator<char>());
+    AnchorBundle anchor;
+    std::string  why = "it is empty or cannot be read";
+    if (text.empty() || parse_anchor_inc(text, anchor, why) != AnchorParse::Ok) {
+        std::printf("the anchor %s: %s\n", anchor_file.c_str(), why.c_str());
+        return false;
+    }
+    const Fresh fresh = [&]() -> std::unique_ptr<ChainOutputSet> {
+        const auto t0 = Clock::now();
+        auto s = std::make_unique<ChainOutputSet>(0);
+        std::string w;
+        if (!s->reset_base(anchor.rct_output_count) || !s->seed_from_snapshot_file(set_file, anchor, w)) {
+            std::printf("  the output-set file: %s\n", w.c_str());
+            return nullptr;
+        }
+        std::printf("  the output-set file seeded in %.1f ms\n", ms_since(t0));
+        return s;
+    };
+    auto s = fresh();
+    if (!s) return false;
+    const double before = heap_mb();
+    std::vector<std::uint8_t> file;
+    if (!read_whole(overlay_file, file) || file.size() < 32) { std::printf("  cannot read %s\n", overlay_file.c_str()); return false; }
+    file.erase(file.begin(), file.begin() + 32);   // the digest of the chain image it belongs to
+    if (!s->load_overlay(file, why)) {   // with parts in its list it says so
+        std::printf("  %s: %s\n", overlay_file.c_str(), why.c_str());
+        return false;
+    }
+    std::printf("%s: %llu blocks since the anchor, up to height %llu\n", overlay_file.c_str(),
+                static_cast<unsigned long long>(s->overlay_block_count()), static_cast<unsigned long long>(s->tip_height()));
+    file = std::vector<std::uint8_t>();
+    return measure_set(std::move(s), before, fresh, path);
 }
 
 } // namespace
@@ -249,8 +310,13 @@ int main(int argc, char** argv) {
     std::vector<std::uint64_t> sizes;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dir") == 0 && i + 1 < argc) { dir = argv[++i]; continue; }
+        if (std::strcmp(argv[i], "--files") == 0 && i + 3 < argc)
+            return measure_files(argv[i + 1], argv[i + 2], argv[i + 3], dir + "/xmr_output_parts_measure.snap") ? 0 : 1;
         const std::uint64_t n = std::strtoull(argv[i], nullptr, 10);
-        if (n == 0) { std::printf("usage: %s [--dir <d>] [blocks ...]\n", argv[0]); return 2; }
+        if (n == 0) {
+            std::printf("usage: %s [--dir <d>] [blocks ...] | --dir <d> --files <output_set.bin> <anchor.inc> <snapshot>.outset\n", argv[0]);
+            return 2;
+        }
         sizes.push_back(n);
     }
     if (sizes.empty()) sizes = {65203, 262800};
