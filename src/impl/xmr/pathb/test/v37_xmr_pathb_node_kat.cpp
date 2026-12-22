@@ -10694,8 +10694,8 @@ std::unique_ptr<pb::PathbNode> late_node_from(Harness& h, const KatNode& n, cons
 // heights: it was off for a day; it waits at 20. L starts from `own` and meets the chain at 96, whose server's HELLO claims
 // more: it works on. P starts from the release's chain at 24, 97 heights below the same old chain: past the position there
 // is nothing to wait for. Then empty stores that compare their servers' chains while the chain of `own` rises at them: the
-// same answers, at once, while another server still holds the comparison; and where the old chain's end came first, no job
-// before the answer.
+// same answers, at once, while another server still holds the comparison; and where the old chain's end came first, the
+// answer comes before the first job.
 void late_joiner_hold() {
     const JoinNet net(900);
     const pb::EpochTable with = vote_table(net);
@@ -10836,13 +10836,14 @@ void late_joiner_hold() {
         const pb::JoinStep one = h[c].run_join();
         const bool at_hold = one.report && one.report->vote_at == y && one.comparing && !h[c].hold_state().late;
         const bool risen = rises(c);
-        check(at_hold && risen && h[c].gate_held() && status(c) == pb::TemplateStatus::CatchingUp,
-              "late_joiner_hold (compares, the old chain's end first): no job on the chain that rose before the next step");
+        const bool asked = !h[c].hold_state().late && status(c) == pb::TemplateStatus::LateWait && h[c].hold_state().late;
+        check(at_hold && risen && h[c].comparing() && asked && h[c].hold_state().late_h == y,
+              "late_joiner_hold (compares, the old chain's end first): the first job on the chain that rose asks: the node "
+              "waits, and no job comes");
         const pb::JoinStep two = h[c].run_join();
         check(two.sw.compared && two.sw.kept && !h[c].comparing() && h[c].hold_state().late
                       && h[c].hold_state().late_h == y && status(c) == pb::TemplateStatus::LateWait,
-              "late_joiner_hold (compares, the old chain's end first): that step asks, though it ends the comparison too: "
-              "the node waits");
+              "late_joiner_hold (compares, the old chain's end first): the node still waits when the comparison is over");
     }
     for (std::size_t j = servers; j < h.nodes.size(); ++j) h[j].set_join_transport(nullptr);
 }

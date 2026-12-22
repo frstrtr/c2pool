@@ -5048,8 +5048,8 @@ void compare() {
         const bool early = c.run(1000);
         c.j.set_own_chain(&full);
         check(c.j.own_leads() == heavier, std::string("compare: the best chain counts ") + (heavier ? "less" : "more") +
-                                                  " than the own chain that rose: work on that one " +
-                                                  (heavier ? "goes on" : "waits"));
+                                                  " than the own chain that rose: " +
+                                                  (heavier ? "that one leads" : "it does not lead"));
         const bool over = c.run(kLong);
         const pb::SwitchReport& sw = c.j.last_switch();
         check(!early && over && sw.compared
@@ -5058,7 +5058,7 @@ void compare() {
               std::string("compare: the own chain that rose meanwhile counts ") + (heavier ? "more: it stays" : "less: replaced") +
                       c.str());
     }
-    // work on that own chain goes on beside a server that shows nothing, and waits once its headers count more
+    // that own chain leads beside a server that shows nothing, and no more once that server's headers count more
     {
         const std::unique_ptr<KatNode> own = young_chain(net, k, 830000);
         FullChain full(*own);

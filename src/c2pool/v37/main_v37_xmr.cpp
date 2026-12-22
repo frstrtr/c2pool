@@ -1904,7 +1904,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.rests_on_claims = n.rests_on_claims();
             const pb::Joiner::WaitState cw = n.comparison();
             v.comparison = pb::ComparisonStatus{cw.stands, cw.tries,  cw.level,     cw.servers,
-                                                cw.open,   cw.best_L, cw.at_most_s, cw.own_leads};
+                                                cw.open,   cw.best_L, cw.at_most_s, cw.own_leads,
+                                                cw.own};
             v.pending = n.pending().size();
             v.deferred = n.deferred().size();
             for (const pb::PendingReceipt* r : n.pending().all()) {

@@ -942,8 +942,8 @@ public:
         if (joiner_->begin()) offer_servers();
         return !begun && joiner_->servers().begun();
     }
-    // The comparison goes on: nothing of a server's chain is taken, no job is given but on a chain of the node's own that no
-    // server showed more than (gate_holds), no launch order counts.
+    // The comparison goes on: nothing of a server's chain is taken, a node without a chain gives no job (gate_holds), no
+    // launch order counts. A node whose own chain rose meanwhile gives jobs on it beside the comparison.
     bool comparing() const { return joiner_->waits(); }
     Joiner::WaitState comparison() const { return joiner_->wait_state(); }
 
@@ -991,11 +991,7 @@ public:
         }
         for (const std::uint64_t peer : left_) joiner_->disconnect(peer);  // re-queued pairs of a gone server
         left_.clear();
-        // a turn of the comparison ended at a passed vote's hold: a node whose own chain rose meanwhile keeps its jobs while
-        // it compares (gate_holds), so it is asked now whether it waits below that vote, as where nothing is compared. Before
-        // the hand-over, which forgets that end; an adoption ends the wait
-        if (has_own_chain())
-            if (const std::optional<Joiner::VoteEnd> v = joiner_->take_vote_end()) late_hold(v->at, v->h);
+        own_vote_end();  // before the hand-over, which forgets that end; an adoption ends the wait
         if (joiner_->hand_over()) out.sw = joiner_->last_switch();
         const bool ncu_before = not_caught_up_;
         if (out.sw.adopted || out.sw.replaced) out.switched = adopt(out.batch_written, out.sw.compared);
@@ -1768,6 +1764,7 @@ public:
         if (hold(cfg_.rp, tip.rs, tip.pos, table())) return status(t, TemplateStatus::Hold);
         // at the activation position of a passed vote: is there a pool that went past it with the old rules? Every job
         // comes from an Ok template, so it is asked here for all of them
+        own_vote_end();
         late_question();
         if (late_) return status(t, TemplateStatus::LateWait);
         if (late_checking()) return status(t, TemplateStatus::LateCheck);
@@ -3704,6 +3701,13 @@ private:
         if (has_own_chain() && vote_h <= tree_->best().H + cfg_.p.open_bins) return;
         late_mark(vote_at, has_own_chain() ? vote_h : 0);
     }
+    // A turn of the comparison ended at a passed vote's hold, and the node has a chain of its own, on which it gives jobs
+    // meanwhile (gate_holds): does it wait below that vote, as where nothing is compared? Asked in that turn's own step,
+    // and before a job, where the chain rose after it.
+    void own_vote_end() {
+        if (!has_own_chain()) return;
+        if (const std::optional<Joiner::VoteEnd> v = joiner_->take_vote_end()) late_hold(v->at, v->h);
+    }
     // The mark: the node waits below h_act (0: no such position; a best tip at or past it: no wait). It goes when the
     // best tip reaches h_act, when the node is level with h, the checked height it was taken for (0: an empty store, never
     // asked again), or when a joined state is adopted; nothing of it is stored.
@@ -4846,7 +4850,7 @@ private:
     }
     // What else holds the gate at a store not caught up. Meanwhile the frames in hand use none of their time up.
     bool other_hold() const {
-        return at_first_position() || first_round_open_ || delivery_hold() || (comparing() && !joiner_->own_leads());
+        return at_first_position() || first_round_open_ || delivery_hold();
     }
     // The count of that wait, at each tick after the gate's other timers: the time in which frames in hand alone hold.
     // An interval counts only if the tick before it saw them alone too, so a long pass of the node's own in which they
@@ -4867,11 +4871,12 @@ private:
     // join attempt holds nothing (E-194 (vii)): its pair is such a claim until it ends, and the node's miners work on
     // meanwhile, as at a node that has caught up. If the attempt's chain is adopted, the node's own shares since the fork
     // are lost with the chain they stand on.
-    // While a node without a chain compares its servers' chains the gate holds whatever else says. Only a chain of its own
-    // that rose meanwhile, and that no server showed more than, has the rules below, as where nothing is compared: K_NCU,
-    // which ends no sooner than the comparison (drain_done), then holds nothing by itself.
+    // While a node without a chain compares its servers' chains the gate holds whatever else says. A chain of its own that
+    // rose meanwhile has the rules below, as where nothing is compared, also where a server showed more: the comparison
+    // goes on beside the jobs, and rule (4) decides at its end alone (Joiner::hand_over). K_NCU, which ends no sooner than
+    // the comparison (drain_done), then holds nothing by itself.
     bool gate_holds() const {
-        if (comparing() && !joiner_->own_leads()) return true;
+        if (comparing() && !has_own_chain()) return true;
         if (!gate_applies()) return false;
         if (first_round_open_ || delivery_hold()) return true;
         if (hand_waits()) return true;              // frames in hand, at an old tip, for their time

@@ -322,8 +322,10 @@ chain is stored or named to other nodes, your miners stay connected and get no
 job, and the status block has a line `comparing: ...`. List the pool nodes you
 trust: one honest node on the list is enough for its chain to be compared.
 In the first hours of a pool it is different: its nodes still give every share
-from the first one, so the node can verify a whole chain itself meanwhile. It
-gives jobs on that chain as long as no peer shows one with more work.
+from the first one, so the node can verify a whole chain itself meanwhile. From
+then on it gives jobs on that chain and compares beside them. If it takes a peer's
+chain in the end, the shares your miners found since the two chains parted count
+no more.
 
 How long: a few minutes with peers that answer well. A peer that answers slowly,
 or not at all, holds the node until it used the time its own chain needs: the
@@ -346,8 +348,9 @@ After it the node catches up with what the pool did meanwhile
 shares that came in meanwhile and are not checked yet, unless the newest share of
 the node's own chain is more than two Monero blocks behind: then a job could not
 find a Monero block any more, and the node waits for those shares, 11 s at most in
-all. The time in which it checks them itself does not count. A `--pathb-launch`
-order does not count while the node compares.
+all. The time in which it checks them itself does not count. When a peer offers
+another chain later, the node compares it beside the jobs, however long that peer
+takes. A `--pathb-launch` order does not count while the node compares.
 
 Open `STRATUM_PORT` to your miners and `RELAY_LISTEN` to the other pool
 nodes. The node opens no levin listen port. It only dials out: to
