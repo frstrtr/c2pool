@@ -162,9 +162,9 @@ Step3(s, y) == IF (y + 1) % L = 0
                                        ELSE s.J[1]],
                               !.all = 0, !.y1 = 0, !.y2 = 0]
                ELSE s
-\* the state a node takes (ratchet_state_takeable): no kept or remembered level above 1 and y2 = 0. The code asks more of it, all true
-\* of every state reached here by Step1 to Step3: y1 <= all, all within what the window's positions can hold, zero at a
-\* window's last position, the epoch within a ballot's bits
+\* the state a node takes (ratchet_state_takeable): no kept or remembered level above 1 and y2 = 0. The code asks more of
+\* it, all true of every state reached here by Step1 to Step3: y1 <= all, all within what the window's positions can hold,
+\* zero at a window's last position, the epoch within a ballot's bits
 Takeable(s) == (\A i \in 1..WR + NW : s.J[i] <= 1) /\ s.y2 = 0
 
 \* in S_{y-1}, J[i] is the level of grid window KK(y, i)
