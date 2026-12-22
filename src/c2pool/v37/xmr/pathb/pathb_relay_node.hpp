@@ -1560,6 +1560,62 @@ private:
         t.hello_seen = false;
         t.hello_timed_out = false;
     }
+    // The line of a link: whether it has gone, and its id (an id is not used again).
+    using Line = std::pair<bool, std::uint64_t>;
+    // What waits under one cap that all links share, by line: per line its turns, in order. A link that is up has a line of
+    // its own, on the accept side one at each place, and those that have gone count as one line together. So there is one
+    // line more than there are links, whoever comes and goes. With too many waiting the longest line gives one: a sender
+    // pushes out its own first, and nobody's while their line is the shorter one. When those gone have the most together,
+    // the longest among them gives: one that left little does not pay for one that left much. At a tie between them and a
+    // link that is up that link gives: it can send again. Of equal lines the one whose first turn stands before the others'.
+    // Every step is a search in a tree; none passes over the lines.
+    template <class Turn>
+    class Lines {
+    public:
+        std::size_t size() const { return n_[0] + n_[1]; }
+        void add(const Line& l, const Turn& t) {
+            change(l, [&t](std::set<Turn>& s) { s.insert(t); });
+        }
+        void remove(const Line& l, const Turn& t) {
+            change(l, [&t](std::set<Turn>& s) { s.erase(t); });
+        }
+        // The turns of the line that gives; null: nothing waits.
+        const std::set<Turn>* longest() const {
+            const std::size_t most = ranks_[0].empty() ? 0 : ~std::get<0>(*ranks_[0].begin());
+            const bool gone = n_[1] > most;
+            if (ranks_[gone].empty()) return nullptr;
+            return &lines_.at(Line{gone, std::get<2>(*ranks_[gone].begin())});
+        }
+        // A link has gone: its turns, now a line of those gone. One step for each, once in its life.
+        std::set<Turn> link_gone(std::uint64_t link) {
+            std::set<Turn> left;
+            const auto l = lines_.find(Line{false, link});
+            if (l == lines_.end()) return left;
+            left = l->second;
+            change(Line{false, link}, [](std::set<Turn>& s) { s.clear(); });
+            change(Line{true, link}, [&left](std::set<Turn>& s) { s.insert(left.begin(), left.end()); });
+            return left;
+        }
+
+    private:
+        using Rank = std::tuple<std::size_t, Turn, std::uint64_t>;  // (~ its length, its first turn, its link)
+        template <class F>
+        void change(const Line& l, F&& f) {
+            std::set<Turn>& s = lines_[l];
+            std::set<Rank>& ranks = ranks_[l.first];
+            if (!s.empty()) ranks.erase(Rank{~s.size(), *s.begin(), l.second});
+            n_[l.first] -= s.size();
+            f(s);
+            n_[l.first] += s.size();
+            if (s.empty())
+                lines_.erase(l);
+            else
+                ranks.insert(Rank{~s.size(), *s.begin(), l.second});
+        }
+        std::map<Line, std::set<Turn>> lines_;  // no empty line
+        std::set<Rank> ranks_[2];               // of the links that are up, of those gone: the first is the longest line
+        std::size_t n_[2] = {0, 0};             // ... and how many turns they have
+    };
     struct Job {
         enum class Kind : std::uint8_t { Carrier, Receipt } kind = Kind::Carrier;
         std::uint64_t peer = 0;
@@ -1577,6 +1633,7 @@ private:
         // is outside the caps of the parks and the queues. No id: any other job
         Hash32 own_id{};
         std::uint64_t tag = 0;
+        Line line{};  // the line it stands on, or stood on last (line_of)
         bool own() const { return own_id != Hash32{}; }
     };
     // A receipt that waits here, as it stands in the re-offer to a peer: the oldest origin bin first.
@@ -1586,66 +1643,48 @@ private:
         bool own = false;     // this node's own
         bool operator<(const Offer& o) const { return h != o.h ? h < o.h : id < o.id; }
     };
-    // Peers' jobs in the order they run, each on the line of its link (line_of): a link that is up has a line of its own, on
-    // the accept side one at each place, and those that have gone have one together. So there is one line more than there
-    // are links, whoever comes and goes. With too many jobs the longest line gives one: a sender pushes out its own first,
-    // and nobody's while their line is the shorter one. The one that goes is the oldest of that line; of receipts the last
-    // (`last_goes`): a peer offers them oldest origin bin first (after_hello) and what it sends live is of the newest bins,
-    // so the last has the most time left, and it is given again (gap_locked). A peer that sends in another order loses by
-    // it on its own line alone.
+    // Peers' jobs in the order they run, each on the line of its link (line_of). With too many the line that gives (Lines)
+    // loses its oldest; of receipts its last (`last_goes`): a peer offers them oldest origin bin first (after_hello) and
+    // what it sends live is of the newest bins, so the last has the most time left, and it is given again (gap_locked). A
+    // peer that sends in another order loses by it on its own line alone.
     class JobLines {
     public:
         explicit JobLines(bool last_goes = false) : last_goes_(last_goes) {}
-        static constexpr std::uint64_t kGone = 0;  // the line of the links that have gone (a link's id is never 0)
-        struct Place {
-            std::uint64_t line = 0;
-            Job job;
-        };
-        using Turns = std::map<std::int64_t, Place>;
+        using Turns = std::map<std::int64_t, Job>;
         bool empty() const { return jobs_.empty(); }
         std::size_t size() const { return jobs_.size(); }
         Turns::const_iterator begin() const { return jobs_.begin(); }
         Turns::const_iterator end() const { return jobs_.end(); }
         const Job* find(const std::vector<std::uint8_t>& frame) const {
-            for (const auto& [turn, at] : jobs_)
-                if (at.job.frame == frame) return &at.job;
+            for (const auto& [turn, j] : jobs_)
+                if (j.frame == frame) return &j;
             return nullptr;
         }
-        void push_back(std::uint64_t line, Job&& j) { put(++last_, line, std::move(j)); }
-        void push_front(std::uint64_t line, Job&& j) { put(--first_, line, std::move(j)); }
+        void push_back(Line line, Job&& j) { put(++last_, line, std::move(j)); }
+        void push_front(Line line, Job&& j) { put(--first_, line, std::move(j)); }
         // Every way out of here: the job leaves its line too.
-        Place take(Turns::const_iterator it) {
-            const auto l = lines_.find(it->second.line);
-            l->second.erase(it->first);
-            if (l->second.empty()) lines_.erase(l);
+        Job take(Turns::const_iterator it) {
+            lines_.remove(it->second.line, it->first);
             auto node = jobs_.extract(it);
             return std::move(node.mapped());
         }
-        // One pass over the lines, none over the jobs. Of equal lines the one whose oldest job stands before the others'.
         void drop_from_longest() {
-            auto top = lines_.begin();
-            for (auto it = lines_.begin(); it != lines_.end(); ++it) {
-                const std::size_t n = it->second.size(), most = top->second.size();
-                if (n > most || (n == most && *it->second.begin() < *top->second.begin())) top = it;
-            }
-            if (top != lines_.end()) (void)take(jobs_.find(last_goes_ ? *top->second.rbegin() : *top->second.begin()));
+            const std::set<std::int64_t>* l = lines_.longest();
+            if (l != nullptr) (void)take(jobs_.find(last_goes_ ? *l->rbegin() : *l->begin()));
         }
-        // A link has gone: its jobs keep their turns, on the line of those gone.
-        void link_gone(std::uint64_t line) {
-            const auto l = lines_.find(line);
-            if (l == lines_.end()) return;
-            for (const std::int64_t turn : l->second) jobs_.at(turn).line = kGone;
-            lines_[kGone].merge(l->second);
-            lines_.erase(l);
+        // A link has gone: its jobs keep their turns.
+        void link_gone(std::uint64_t link) {
+            for (const std::int64_t turn : lines_.link_gone(link)) jobs_.at(turn).line.first = true;
         }
 
     private:
-        void put(std::int64_t turn, std::uint64_t line, Job&& j) {
-            jobs_.emplace(turn, Place{line, std::move(j)});
-            lines_[line].insert(turn);
+        void put(std::int64_t turn, Line line, Job&& j) {
+            j.line = line;
+            lines_.add(line, turn);
+            jobs_.emplace(turn, std::move(j));
         }
-        Turns jobs_;                                             // by turn
-        std::map<std::uint64_t, std::set<std::int64_t>> lines_;  // per line the turns of its jobs; no empty line
+        Turns jobs_;                 // by turn
+        Lines<std::int64_t> lines_;  // the turns by line
         std::int64_t first_ = 0, last_ = 0;
         bool last_goes_;
     };
@@ -2007,7 +2046,10 @@ private:
                     meter_.link_down(src, static_cast<std::uint64_t>(now_ns()));
                 }
             }
-            if (had) release_src_(src);
+            if (had) {
+                release_src_(src);
+                lines_gone_(p);
+            }
             return;
         }
         if (over) {
@@ -2027,6 +2069,11 @@ private:
         else if (last)
             dos_.release(src, now_ns());
     }
+    // A link has gone, its record removed before (line_of): what it left in the queues stands among the lines of those gone.
+    void lines_gone_(std::uint64_t p) {
+        std::lock_guard<std::mutex> lk(vmtx_);
+        for (JobLines* q : {&carrier_q_, &receipt_q_, &parked_}) q->link_gone(p);
+    }
     // `had`: this down event removed the peer's record (the meter counted the link down there).
     void on_peer_down(std::uint64_t p, std::uint64_t src, bool had) {
         if (had) release_src_(src);
@@ -2035,8 +2082,8 @@ private:
             strikes_by_peer_.erase(p);
             valid_.erase(p);
             claim_budget_.forget(p);
-            for (JobLines* q : {&carrier_q_, &receipt_q_, &parked_}) q->link_gone(p);
         }
+        lines_gone_(p);
         tickets_peer_gone(p);
         {
             std::lock_guard<std::mutex> lk(rmtx_);
@@ -2189,9 +2236,9 @@ private:
     // Under vmtx_: the peers' carriers and their receipts wait apart, each kind up to verify_queue_max: neither pushes the
     // other out.
     JobLines& queue_of(const Job& j) { return j.kind == Job::Kind::Carrier ? carrier_q_ : receipt_q_; }
-    // Under vmtx_ (pmtx_ is taken inside it here, never the other way round): a job's line in JobLines. A link's record
-    // leaves peers_ before its lines are joined to those gone (on_peer_down), so no job stays on the line of a gone link.
-    std::uint64_t line_of(const Job& j) const { return peer_known(j.peer) ? j.peer : JobLines::kGone; }
+    // Under vmtx_ (pmtx_ is taken inside it here, never the other way round): a job's line. A link's record leaves peers_
+    // before what it left goes to the lines of those gone (lines_gone_), so nothing stays on a line as if its link were up.
+    Line line_of(const Job& j) const { return Line{!peer_known(j.peer), j.peer}; }
     bool queued_locked() const { return !carrier_q_.empty() || !receipt_q_.empty() || !own_q_.empty(); }
     void park_job(Job j, std::uint64_t not_before_ms) {
         std::lock_guard<std::mutex> lk(vmtx_);
@@ -2212,9 +2259,9 @@ private:
         const std::uint64_t t = now_ms();
         for (auto it = parked_.begin(); it != parked_.end();) {
             const auto at = it++;
-            if (at->second.job.not_before_ms > t) continue;
-            JobLines::Place due = parked_.take(at);
-            queue_of(due.job).push_front(due.line, std::move(due.job));
+            if (at->second.not_before_ms > t) continue;
+            Job due = parked_.take(at);
+            queue_of(due).push_front(due.line, std::move(due));
         }
         for (auto it = own_retry_.begin(); it != own_retry_.end();) {
             if (it->not_before_ms <= t) {
@@ -2237,7 +2284,7 @@ private:
         }
         carrier_turn_ = !carrier_q_.empty() && (receipt_q_.empty() || !carrier_turn_);
         JobLines& q = carrier_turn_ ? carrier_q_ : receipt_q_;
-        return q.take(q.begin()).job;
+        return q.take(q.begin());
     }
     void verify_loop() {
         while (running_) {

@@ -424,6 +424,9 @@
 //                receipt is taken at once and carried, theirs go;
 //   linegone     the jobs of a link that has gone count too: theirs go, not
 //                the receipt of the only-link miner;
+//   gonelines    the links that have gone count as one line; when it gives,
+//                the longest among them pays; a tie with a link that is up,
+//                and one between two that are up;
 //   kindlines    carriers and receipts wait apart: neither pushes the other
 //                out of a full queue; a carrier that comes last is judged
 //                after one receipt at the most;
@@ -14563,7 +14566,7 @@ void ctxgate() {
 }
 
 // ---------------------------------------------------------------------------
-// The lines of a full verify queue (PathbRelayNode::JobLines). A, whose queue takes four jobs of a kind and whose list of
+// The lines of a full verify queue (PathbRelayNode::JobLines, Lines). A, whose queue takes four jobs of a kind, whose list of
 // jobs without a token takes four, is the only link of B, a maker, who has a receipt q that nobody else has; Z is A's other
 // peer. `known`: five receipts that all three have. B's frames with receipts are kept on their way (`frame`), and the legs
 // hand them to A themselves, before A runs what it has.
@@ -14619,6 +14622,15 @@ struct OnlyLink {
     std::uint64_t drops() { return relay().stats().verify_queue_drops.load(); }
     static std::vector<std::uint8_t> frame_of(const std::vector<pb::ReceiptBodyV3>& rs) {
         return *pb::encode_fb_receipts(0, rs, pb::kRuledLaneParams);
+    }
+    // The frame of job k (below ten) on A's list of jobs without a token, and whether exactly the jobs `ks` are there.
+    static std::vector<std::uint8_t> job(std::uint8_t k) {
+        return std::vector<std::uint8_t>{pb::kOpFcCarrier, pb::kFrameVersion1, 0, 0, 0, 0, k};
+    }
+    bool parked(const std::set<int>& ks) {
+        bool ok = relay().parked_size() == ks.size();
+        for (int k = 0; k < 10; ++k) ok = ok && relay().parked_has(job(static_cast<std::uint8_t>(k))) == (ks.count(k) != 0);
+        return ok;
     }
     // Monero goes on and A's next carrier reaches B, which gives A what that carrier shows missing: q, in `frame`.
     bool carrier(std::uint32_t nonce) {
@@ -14695,6 +14707,47 @@ void linegone() {
           "linegone: the jobs of a link that has gone stay and count: one of them makes room for the only-link miner's "
           "receipt (" + std::to_string(left) + ", then " + std::to_string(waiting) + " jobs wait, " + std::to_string(gone) +
                   " dropped)");
+}
+
+// gonelines: who pays for the links that have gone, on the list of jobs without a token (four). B left one job there, the
+// oldest, and Z two; Z is back on a new link. (a) Its second job there: those gone have three together, more than Z has now,
+// and the longest among them gives, Z's old line; B's job stays. (b) B is back with one: those gone have two and so has Z:
+// the link that is up gives. (c) One gone with a job, Z and B two each: of the two the one whose first job stands before.
+void gonelines() {
+    const KatNet net;
+    {
+        OnlyLink r(net);
+        if (!r.ok) {
+            check(false, "gonelines: setup");
+            return;
+        }
+        pb::PathbRelayNode& ra = r.relay();
+        ra.test_park(r.from_b(), OnlyLink::job(0));
+        ra.test_park(r.from_z(), OnlyLink::job(1));
+        ra.test_park(r.from_z(), OnlyLink::job(2));
+        r.w.links[0]->disconnect(r.from_b());
+        r.w.links[0]->disconnect(r.from_z());
+        r.w.reconnect(0, 2);
+        r.w.run();
+        ra.test_park(r.from_z(), OnlyLink::job(3));
+        ra.test_park(r.from_z(), OnlyLink::job(4));
+        check(ra.peer_known(r.from_z()) && r.parked({0, 2, 3, 4}),
+              "gonelines (a): the links that have gone are the most together: the longest of them gives, not the one that "
+              "left one job");
+        r.w.reconnect(0, 1);
+        r.w.run();
+        ra.test_park(r.from_b(), OnlyLink::job(5));
+        check(ra.peer_known(r.from_b()) && r.parked({0, 2, 4, 5}),
+              "gonelines (b): those gone and a link that is up have as many: the one that is up gives");
+    }
+    OnlyLink r(net);
+    pb::PathbRelayNode& ra = r.relay();
+    ra.test_park(r.from_z(), OnlyLink::job(0));
+    r.w.links[0]->disconnect(r.from_z());
+    r.w.reconnect(0, 2);
+    r.w.run();
+    for (std::uint8_t k = 1; k < 5; ++k) ra.test_park(k < 3 ? r.from_z() : r.from_b(), OnlyLink::job(k));
+    check(r.ok && r.parked({0, 2, 3, 4}), "gonelines (c): of two equal lines the one whose first job stands before gives");
 }
 
 // kindlines: a peer's carriers and its receipts wait apart, up to the queue's length each, and are taken in turn. (a) A
@@ -31450,6 +31503,7 @@ int main(int argc, char** argv) {
                                 {"ctxgate", ctxgate, 1},
                                 {"onlylink", onlylink, 0},
                                 {"linegone", linegone, 0},
+                                {"gonelines", gonelines, 0},
                                 {"kindlines", kindlines, 0},
                                 {"parklines", parklines, 0},
                                 {"parkidx", parkidx, 0},
