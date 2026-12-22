@@ -437,6 +437,11 @@ public:
         PathbNodeIo out = std::move(io);
         out.send = [this](std::uint64_t peer, const std::vector<std::uint8_t>& f) { node_send(peer, f); };
         out.ask_room = [this](std::uint64_t peer) { return ask_room(peer); };
+        out.given_again = [this](std::uint64_t peer, const Hash32& id, std::uint64_t h) {
+            std::lock_guard<std::mutex> lk(omtx_);
+            const auto it = given_.find(peer);
+            return it != given_.end() && given_since(it->second, id, h);
+        };
         out.flood = [this](const std::vector<std::uint8_t>& f, std::optional<std::uint64_t> except) { node_flood(f, except); };
         out.fetch_context = [this](const Hash32& id, std::uint64_t timeout_s) { return fetch_context(id, timeout_s); };
         auto rx = std::move(out.verify);
@@ -2750,7 +2755,12 @@ private:
     // (NodeEventResult::gap): that peer gets them again (run_effects), each at most once a Monero block. Every way a
     // receipt is dropped at a peer's door says nothing, so this is where it is seen; the carrier is proven work, so one
     // frame answers it. Relay policy, never a verdict on the peer. given_ keeps what a link got and at which block, for
-    // the receipts that still wait here: it is never larger than the pending set, and goes with the link.
+    // receipts that wait here: at each gap those that wait no more leave it, so it is no larger than the pending set is
+    // at that moment; between two gaps it may name some that left. It goes with the link.
+    static bool given_since(const std::map<Hash32, std::uint64_t>& given, const Hash32& id, std::uint64_t h) {
+        const auto it = given.find(id);
+        return it != given.end() && it->second >= h;
+    }
     void gap_locked(std::uint64_t peer, const std::vector<Hash32>& gap, std::uint64_t h, Effects& fx) {
         if (gap.empty() || peer == PathbNode::kOwnPeer || !peer_known(peer)) return;
         const PendingSet& pending = node_->pending();
@@ -2765,10 +2775,9 @@ private:
                     it = given.erase(it);
             }
             for (const Hash32& id : gap) {
-                if (!pending.holds(id)) continue;  // placed or sealed by this very carrier
-                const auto [at, first] = given.try_emplace(id, h);
-                if (!first && at->second >= h) continue;
-                at->second = h;
+                // placed or sealed by this very carrier; given for another one that this event placed
+                if (!pending.holds(id) || given_since(given, id, h)) continue;
+                given[id] = h;
                 ids.push_back(id);
             }
         }

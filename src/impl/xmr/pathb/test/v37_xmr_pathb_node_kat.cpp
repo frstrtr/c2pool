@@ -369,6 +369,9 @@
 //                Monero block, until it has room;
 //   gapbound     more than twelve carriers a Monero block: the record holds
 //                only receipts that still wait;
+//   gapbehind    a receipt behind a frame's worth of older ones that the peer
+//                does not take: given at the next carrier of the same Monero
+//                block;
 //   gapsealed    given again to a peer whose chain has closed its bin:
 //                refused at R21, no strike, no ban;
 //   carriedorder E3's carried list byte for byte equal to a full std::sort
@@ -9525,6 +9528,43 @@ void gapbound() {
                                     std::to_string(frames) + " frames)");
     check(ok && carried && b.relay->given_size() == 1,
           "gapbound: the record holds only receipts that still wait here (" + std::to_string(b.relay->given_size()) + ")");
+}
+
+// gapbehind: B holds seventeen receipts of block H, a frame's worth, and one of block H + 1; A has none of them. On block
+// H + 2 A's carrier shows them missing: B gives the seventeen, and A does not take them (the frame is lost). A's next
+// carrier of the same block: B gives the younger one, which was not given at that block. A holds it, and its third carrier
+// carries it and shows nothing more to give.
+void gapbehind() {
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    KatRelay b = kat_relay(h, w, table0(net), true);
+    w.connect(0, 1);
+    w.run();
+    const std::uint32_t frame = static_cast<std::uint32_t>(pb::kRuledLaneParams.r_max + 1);
+    bool ok = mine_on(h, w, a.node, 1, 1800);
+    for (std::uint32_t k = 0; k < frame; ++k) ok = ok && lone_receipt(h, w, b.node, a.node, 1810 + 2 * k).ok;
+    h.tick_monero();
+    const Lone y = lone_receipt(h, w, b.node, a.node, 1860);
+    ok = ok && y.ok && h[b.node].pending().size() == frame + 1;
+    const pb::PathbRelayStats& st = b.relay->stats();
+    std::size_t frames = 0;
+    w.edit = receipts_dropped(b.node, a.node, frames);
+    h.tick_monero();
+    const std::uint64_t r0 = st.gap_offered.load();
+    ok = ok && mine_on(h, w, a.node, 1, 1870);
+    const std::uint64_t r1 = st.gap_offered.load() - r0;
+    w.edit = nullptr;
+    ok = ok && mine_on(h, w, a.node, 1, 1871);
+    const std::uint64_t r2 = st.gap_offered.load() - r0;
+    const bool there = h[a.node].pending().size() == 1 && h[a.node].pending().holds(y.id);
+    ok = ok && mine_on(h, w, a.node, 1, 1872);
+    const std::uint64_t r3 = st.gap_offered.load() - r0;
+    check(ok && frames == 1 && r1 == frame && r2 == frame + 1 && there && r3 == r2 && best_carries(h, a.node, y.id)
+                  && h[b.node].pending().size() == frame,
+          "gapbehind: a receipt behind seventeen older ones that the peer did not take is given at the next carrier of the same "
+          "Monero block, and carried (given " + std::to_string(r1) + ", " + std::to_string(r2) + ", " + std::to_string(r3) + ")");
 }
 
 // gapsealed: B's frame with the receipt is on its way while A's chain goes on until it has closed the receipt's bin: A
@@ -30848,6 +30888,7 @@ int main(int argc, char** argv) {
                                 {"gapgone", gapgone, 0},
                                 {"gapatcap", gapatcap, 0},
                                 {"gapbound", gapbound, 0},
+                                {"gapbehind", gapbehind, 0},
                                 {"gapsealed", gapsealed, 0},
                                 {"carriedorder", carriedorder, 4},
                                 {"carriedkeys", carriedkeys, 0},

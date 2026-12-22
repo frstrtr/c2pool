@@ -192,6 +192,9 @@ struct PathbNodeIo {
     std::function<bool(const Hash32& id, std::uint64_t timeout_s)> fetch_context;
     // the asks `peer` may take now: the relay's asked record of this node's own asks (unset: no bound)
     std::function<std::size_t(std::uint64_t peer)> ask_room;
+    // the relay's record: `peer` was given this waiting receipt again at Monero block h or at a later one (unset: none
+    // was); read by omissions_of
+    std::function<bool(std::uint64_t peer, const Hash32& id, std::uint64_t h)> given_again;
     // the Monero view synced: the native index's sync state (unset: synced). Read by the launch order at every template at
     // the first position, and by join_waits_for_monero
     std::function<bool()> monero_synced;
@@ -4073,7 +4076,7 @@ private:
         // a peer's carrier's omissions at its parent, counted at its first placement (a copy of a placed carrier: none);
         // what they show missing is given again to a peer that sent it unasked
         const bool unasked = relayed && !solicited;
-        const Omissions om = peer != kOwnPeer && tree_->find(r.id) == nullptr ? omissions_of(r, unasked) : Omissions{};
+        const Omissions om = peer != kOwnPeer && tree_->find(r.id) == nullptr ? omissions_of(r, unasked, peer) : Omissions{};
         NodeStore ns{*store_, faults_};
         WriteResult w = place_admitted(*tree_, ns, *ar_, *bodies_, r, &alarm_);
         out.write = w.outcome;
@@ -4429,16 +4432,18 @@ private:
     // when a copy with its id holds another tip (a joined node does not run #12 for a tip below x1, D35)
     // (carried_omissions; S2.3 #14).
     // THE GAP (`gap` asked for): those of them that the carrier's maker can be missing for good, the oldest bins first, at
-    // most one FB_RECEIPTS frame of them: of a Monero block below the carrier's own (a newer one may be on its way). A FULL
+    // most one FB_RECEIPTS frame of them: of a Monero block below the carrier's own (a newer one may be on its way), and
+    // not given to `peer` at that block already: so receipts that the peer cannot take stand before no younger one. A FULL
     // list shows a gap too: E3's order takes the oldest bins first, so a list in that order leaves out no receipt of a bin
     // older than its newest one; it counts no omission. Its walk starts at the oldest bin held and ends at that newest bin
-    // or with the frame full: some R_MAX steps when the maker holds what this node holds.
+    // or with the frame full: some R_MAX steps when the maker holds what this node holds, and one for each receipt given
+    // at this block.
     struct Omissions {
         std::uint64_t count = 0;  // the omission log's
         std::vector<Hash32> gap;
         std::uint64_t h = 0;      // the carrier's own Monero block
     };
-    Omissions omissions_of(const AdmitResult& a, bool gap = true) {
+    Omissions omissions_of(const AdmitResult& a, bool gap = true, std::uint64_t peer = 0) {
         Omissions out;
         const CarrierBodyV3& c = *a.carrier;
         const bool full = c.carried.size() >= cfg_.p.r_max;
@@ -4477,7 +4482,9 @@ private:
             carried_stats_.walked_copied += w.walked.size();
             if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) return true;  // Boundary, Closure, not held
             if (!full) known.push_back(p.id);
-            if (out.gap.size() < most && p.h < below && listed.count(p.id) == 0) out.gap.push_back(p.id);
+            if (out.gap.size() < most && p.h < below && listed.count(p.id) == 0 &&
+                !(io_.given_again && io_.given_again(peer, p.id, h_c)))
+                out.gap.push_back(p.id);
             return !full || out.gap.size() < most;
         });
         out.count = carried_omissions(carried, known);
