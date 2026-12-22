@@ -452,6 +452,16 @@ public:
             a.seq   = chain_entries_accepted_;
             for (std::size_t i = 1; i < e.ids.size(); ++i) {
                 if (rows_.contains(e.ids[i]) || alt_.contains(e.ids[i])) { ++a.held; continue; }
+                // The first block we lack stands below the reorganisation horizon, and every id after it stands on it:
+                // no switch can take this chain, so nothing of it is asked for.
+                if (a.wanted == 0 && beyond_horizon_locked_(base + i - 1)) {
+                    a.deep = e.ids.size() - i;
+                    a.fork = base + i - 1;
+                    a.below = rows_.tip_height() - a.fork;
+                    ++deep_answers_;
+                    note_beyond_horizon_locked_(a.fork, e.ids.back(), base + e.ids.size() - 1);
+                    break;
+                }
                 if (wanted_.size() >= MAX_SPAN_IDS) continue;
                 wanted_.push_back(e.ids[i]);
                 wanted_heights_.push_back(base + i);
@@ -698,6 +708,16 @@ public:
     std::uint64_t source_dropped() const {
         std::lock_guard<std::mutex> lk(mu_);
         return source_dropped_;
+    }
+    // Blocks of Monero peers not judged because their parent lies more than max_reorg_depth below the tip, and chain
+    // answers of which nothing was asked for the same reason.
+    std::uint64_t deep_refused() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return deep_refused_;
+    }
+    std::uint64_t deep_answers() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return deep_answers_;
     }
 
     // The alt store: its bytes now, the most it held, and its caps (blocks, bytes).
@@ -1148,10 +1168,13 @@ public:
         std::size_t   held   = 0;      // of which a row or an alternative block
         std::size_t   wanted = 0;      // of which wanted
         std::size_t   detached = 0;    // of which wanted with a body only in the entry cache
+        std::size_t   deep   = 0;      // of which not asked for: the chain leaves ours below the reorganisation horizon
+        std::uint64_t fork   = 0;      // deep: the height of the last block the two chains share here
+        std::uint64_t below  = 0;      // deep: how far that block was below our tip (not part of the content)
         std::uint64_t seq    = 0;      // answers accepted (chain_entries_accepted)
         bool same_content(const ChainAnswer& o) const {
             return peer == o.peer && split == o.split && ids == o.ids && held == o.held && wanted == o.wanted
-                && detached == o.detached;
+                && detached == o.detached && deep == o.deep && fork == o.fork;
         }
     };
     struct SyncTelemetry {
@@ -1161,6 +1184,7 @@ public:
         std::uint64_t chain_entries = 0, chain_entries_refused = 0;
         std::size_t   want = 0, detached = 0, refetch_list = 0;
         std::uint64_t parked = 0, unsolicited = 0, unproven_bytes = 0;
+        std::uint64_t deep_refused = 0, deep_answers = 0;
         bool          own_fork_tracking = false;
         std::uint64_t own_fork_base_h = 0, own_fork_since_ms = 0;
         std::optional<std::uint64_t> peers_common;
@@ -1184,6 +1208,8 @@ public:
         x.parked             = orphans_;
         x.unsolicited        = unsolicited_dropped_;
         x.unproven_bytes     = alt_.unverified_bytes();
+        x.deep_refused       = deep_refused_;
+        x.deep_answers       = deep_answers_;
         x.own_fork_tracking  = own_fork_tracking_;
         x.own_fork_base_h    = own_fork_base_h_;
         x.own_fork_since_ms  = own_fork_since_ms_;
@@ -1654,6 +1680,29 @@ private:
         const bool parent_resolved = main_parent ? true : alt_parent->resolved;
         r.height = parent_height + 1;
 
+        // A held block that passed the gate keeps its verdict when it arrives again: its id commits to the bytes that
+        // were hashed, and its branch gives it the same difficulty. No key, no hash.
+        const AltBlock* held_block = alt_.find(r.id);
+        const bool      proven     = held_block && held_block->resolved && held_block->pow_verified;
+
+        // THE REORGANISATION HORIZON. A block of a Monero peer that we do not hold and whose parent lies more than
+        // max_reorg_depth below the tip is on a branch no switch can take (the switch refuses it as TooDeep): it is
+        // turned away before its key and its hash. No strike: an honest peer may be on that chain. A block that comes
+        // without a peer (our own, or one the relay proved for a receipt's or a carrier's context) is judged at any
+        // depth.
+        if (peer && !held_block && beyond_horizon_locked_(parent_height)) {
+            ++deep_refused_;
+            if (asked_for) {
+                note_beyond_horizon_locked_(parent_height, r.id, r.height);
+                drop_want_locked_(r.id);
+            }
+            r.outcome = OfferOutcome::Rejected;
+            r.why     = "its parent is " + std::to_string(rows_.tip_height() - parent_height)
+                      + " blocks below the tip, beyond the reorganisation horizon "
+                      + std::to_string(opts_.max_reorg_depth) + "; not judged";
+            return r;
+        }
+
         // The difficulty this block had to beat, on ITS branch.
         U128 difficulty{};
         if (!branch_difficulty_locked_(prev, parent_height, rules, difficulty, why)) {
@@ -1708,8 +1757,13 @@ private:
         }
 
         // Proof of work, at that difficulty, with the seed from its own branch.
-        const PowGate::Result pw =
-            gate_.check(r.height, prev, ev.input.identity.hashing_blob, difficulty);
+        PowGate::Result pw;
+        if (proven) {
+            pw.verdict  = PowVerdict::Accept;
+            pw.pow_hash = held_block->pow_hash;
+        } else {
+            pw = gate_.check(r.height, prev, ev.input.identity.hashing_blob, difficulty, is_best_tip_locked_(prev));
+        }
         r.pow = pw.verdict;
         if (pw.verdict == PowVerdict::BelowTarget) {
             r.outcome    = OfferOutcome::Rejected;
@@ -1802,6 +1856,7 @@ private:
                 b.resolved       = true;
                 b.own_mined      = own_mined;
                 b.pow_verified   = pow_ok;  // its proof of work passed the gate (proven work, as a resolved park)
+                b.pow_hash       = pw.pow_hash;
                 b.adoptable      = false;   // no bodies, so nothing is judgeable yet
                 b.entry          = std::move(entry);
                 b.has_entry      = true;
@@ -1832,6 +1887,7 @@ private:
         b.resolved       = parent_resolved;
         if (parent_resolved) b.cumulative_difficulty = u128_add(parent_cumdiff, difficulty);
         b.pow_verified   = pow_ok;
+        b.pow_hash       = pw.pow_hash;
         b.adoptable      = pow_ok || pw.verdict == PowVerdict::Skipped;
         b.own_mined      = own_mined;
         b.entry          = std::move(entry);
@@ -2054,6 +2110,7 @@ private:
                 const Hash child_id = c.id;
                 if (!alt_.contains(child_id) && from_dropped(c.source)) continue;  // dropped with its source
                 if (c.resolved && c.adoptable) { stack.push_back(child_id); continue; }
+                const bool proven = c.resolved && c.pow_verified;   // it waits for its bodies alone: as on arrival
                 c.height = height + 1;
                 std::string why;
                 U128 d{};
@@ -2073,8 +2130,14 @@ private:
                 // through the gate. Now that the difficulty is known it goes
                 // through -- so a branch fed to us bottom-up out of junk dies
                 // here, rather than at the moment it would have been adopted.
-                const PowGate::Result pw =
-                    gate_.check(c.height, c.prev_id, ev.input.identity.hashing_blob, d);
+                PowGate::Result pw;
+                if (proven) {
+                    pw.verdict  = PowVerdict::Accept;
+                    pw.pow_hash = c.pow_hash;
+                } else {
+                    pw = gate_.check(c.height, c.prev_id, ev.input.identity.hashing_blob, d,
+                                     is_best_tip_locked_(c.prev_id));
+                }
                 if (pw.verdict == PowVerdict::BelowTarget) {
                     const PeerRef src = c.source;
                     penalize_locked_(&src, PeerFault::BadPow,
@@ -2086,6 +2149,7 @@ private:
                     continue;
                 }
                 c.pow_verified = pow_verdict_is_verified(pw.verdict);
+                c.pow_hash     = pw.pow_hash;
                 c.adoptable    = c.pow_verified || pw.verdict == PowVerdict::Skipped;
                 // Resolved and adoptable is not connectable: a fluffy push parked
                 // before its parent landed holds the blob and NOT the
@@ -2485,6 +2549,7 @@ private:
         b.cumulative_difficulty = rr.row.cumulative_difficulty;
         b.resolved              = true;
         b.pow_verified          = rr.row.pow_verified;
+        b.pow_hash              = rr.pow_hash;
         b.adoptable             = true;   // it was on the best chain a moment ago
         b.own_mined             = rr.own_mined;
         b.entry                 = ce.entry;
@@ -3112,6 +3177,49 @@ private:
     void remember_refetch_(const Hash& id) {
         if (!contains_hash_(refetch_, id)) refetch_.push_back(id);
         while (refetch_.size() > 256) refetch_.erase(refetch_.begin());
+    }
+
+    // `id` is no longer asked for: it leaves the refetch list, and the want list with every id after it (one chain
+    // answer, so they stand on it).
+    void drop_want_locked_(const Hash& id) {
+        erase_hash_(refetch_, id);
+        const auto it = std::find(wanted_.begin(), wanted_.end(), id);
+        const auto n  = static_cast<std::size_t>(it - wanted_.begin());
+        wanted_.resize(n);
+        wanted_heights_.resize(n);
+    }
+
+    bool is_best_tip_locked_(const Hash& id) const {
+        const RowRecord* tip = rows_.tip();
+        return tip && tip->row.id == id;
+    }
+
+    // Does a branch on a block at `height` leave the best chain deeper than a switch goes? The switch's own bound
+    // (max_reorg_depth, "more than").
+    bool beyond_horizon_locked_(std::uint64_t height) const {
+        return !rows_.empty() && height + opts_.max_reorg_depth < rows_.tip_height();
+    }
+
+    // A chain we asked for leaves ours beyond the horizon: a record for the operator. Its work was not checked, so it
+    // is no alarm, and it takes no room from the switches: while the journal's newest record is one of these, no other
+    // is added (the counters and the answer line go on).
+    void note_beyond_horizon_locked_(std::uint64_t fork_height, const Hash& top, std::uint64_t top_height) {
+        const auto& kept = journal_.records();
+        if (!kept.empty() && kept.back().seq == deep_noted_) return;
+        const RowRecord* tip = rows_.tip();
+        ReorgRecord rec;
+        rec.old_tip    = tip->row.id;
+        rec.old_height = tip->row.height;
+        rec.old_cumulative_difficulty = tip->row.cumulative_difficulty;
+        rec.new_tip     = top;
+        rec.new_height  = top_height;
+        rec.fork_height = fork_height;
+        rec.depth       = rec.old_height - fork_height;
+        deep_noted_ = journal_.refuse(
+            rec, ReorgRefusal::TooDeep,
+            "a peer's chain leaves ours " + std::to_string(rec.depth) + " blocks below the tip, beyond the bounded "
+            "horizon " + std::to_string(opts_.max_reorg_depth) + "; not judged, not asked for again", /*judged=*/false);
+        ++chain_refusals_;
     }
 
     static void erase_hash_(std::vector<Hash>& v, const Hash& h) {
@@ -3893,6 +4001,9 @@ private:
     std::vector<Hash> wanted_;
     std::uint64_t unsolicited_dropped_ = 0;   // unproven blocks refused: not requested
     std::uint64_t source_dropped_      = 0;   // unproven blocks dropped with a source whose block failed its PoW
+    std::uint64_t deep_refused_        = 0;   // peers' blocks not judged: their parent is beyond the horizon
+    std::uint64_t deep_answers_        = 0;   // chain answers of which nothing was asked, for the same reason
+    std::uint64_t deep_noted_          = 0;   // the journal's last record of such a chain (its seq; 0: none)
     std::vector<std::uint64_t> wanted_heights_;   // parallel to wanted_
     std::vector<Hash> refetch_;
     std::vector<Hash> booking_wanted_;            // COLD-BOOT: bodies the booking asked back (bounded)

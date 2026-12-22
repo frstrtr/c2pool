@@ -63,8 +63,14 @@
 //                   below its resume point.
 //   I  KEPT CAP -- the kept file's rows bounded by (k_alt + 1) +
 //                   alt_max_blocks: at the cap it loads, one above is refused.
+//   J  HORIZON   -- a peer's block whose parent lies deeper than
+//                   max_reorg_depth is not judged and not asked for again; one
+//                   that comes without a peer is. A held block that passed the
+//                   gate is not hashed again. On the default row count the
+//                   deepest judged parent needs no key beyond the two held.
 //   D  BOUNDS    -- the relaxation buys no new powers. Deeper than
-//                   max_reorg_depth is refused and journaled; equal work
+//                   max_reorg_depth is refused and journaled (a branch that
+//                   came without a peer, so that it was judged); equal work
 //                   against our own block is KEPT (D-14) and the rival is held
 //                   so the accounting can see the race; a lighter branch never
 //                   switches.
@@ -651,7 +657,8 @@ static void test_walk_to_fork() {
 // D. the bounds the relaxation must not move
 // =============================================================================
 static void test_bounds() {
-    // --- deeper than the horizon: refused and journaled ----------------------
+    // --- deeper than the horizon: refused and journaled. The branch comes
+    //     without a peer; from a peer it is not judged (section J) --------------
     {
         Rig f(8, /*max_reorg=*/2);
         ChainIndex& idx = *f.idx;
@@ -661,7 +668,7 @@ static void test_bounds() {
 
         std::vector<BlockEntry> br = build_branch(idx, fork_id, fork_height, 6, /*salt_base=*/31);
         for (std::size_t i = 0; i < br.size(); ++i)
-            (void)idx.offer_block(&f.them, br[i], /*own_mined=*/false);
+            (void)idx.offer_block(nullptr, br[i], /*own_mined=*/false);
 
         checkf(f.tip_id() == our_tip,
                "bounds: a branch 4 below the tip was adopted with max_reorg_depth 2");
@@ -1472,6 +1479,186 @@ static void test_kept_cap() {
     fs::remove_all(dir);
 }
 
+// =============================================================================
+// J. the reorganisation horizon, and a held block that arrives again
+// =============================================================================
+static std::size_t too_deep_records(const ChainIndex& idx) {
+    std::size_t n = 0;
+    for (const ReorgRecord& r : idx.journal().records())
+        if (r.refusal == ReorgRefusal::TooDeep) ++n;
+    return n;
+}
+
+// heldnotjudged. The rival of the tip, held, arrives three times more: no hash, no key. Its child takes the tip; the
+// block that lost arrives again: no hash either.
+static void test_held_not_judged() {
+    Rig f(8);
+    ChainIndex& idx = *f.idx;
+    const Hash lost = f.main_ids[7];
+    const std::vector<BlockEntry> br = build_branch(idx, f.main_ids[6], 7, 2, /*salt_base=*/61);
+    const OfferResult first = idx.offer_block(&f.them, br[0], false);
+    const std::uint64_t h1 = f.mv.hashes, k1 = f.mv.rekeys;
+    OfferResult again;
+    for (int i = 0; i < 3; ++i) again = idx.offer_block(&f.them, br[0], false);
+    checkf(first.outcome == OfferOutcome::StoredAsAlt && again.outcome == OfferOutcome::StoredAsAlt
+               && again.pow == PowVerdict::Accept && idx.holds_verified(id_of(br[0])) && f.mv.hashes == h1
+               && f.mv.rekeys == k1,
+           "heldnotjudged: a held block three times more: %s, %llu hashes and %llu keys (0 and 0)",
+           to_string(again.outcome), static_cast<unsigned long long>(f.mv.hashes - h1),
+           static_cast<unsigned long long>(f.mv.rekeys - k1));
+    const OfferResult won = idx.offer_block(&f.them, br[1], false);
+    const std::uint64_t h2 = f.mv.hashes;
+    const std::optional<BlockEntry> old = idx.get_block_entry(lost, false);
+    const OfferResult back = old ? idx.offer_block(&f.them, *old, false) : OfferResult{};
+    checkf(won.outcome == OfferOutcome::Reorged && h2 == h1 + 1 && old && back.outcome == OfferOutcome::StoredAsAlt
+               && f.mv.hashes == h2 && f.tip_id() == id_of(br[1]),
+           "heldnotjudged: its child took the tip (%s, %llu hash (1)); the block that lost again: %s, %llu hashes (0)",
+           to_string(won.outcome), static_cast<unsigned long long>(h2 - h1), to_string(back.outcome),
+           static_cast<unsigned long long>(f.mv.hashes - h2));
+}
+
+// deepunjudged, ctxdeepjudged. A horizon of 2 under a tip at 8. A peer's block on the block at 6 is judged and held.
+// One on the block at 5 is not: no hash, no key, no strike, not held, counted, and nothing in the journal, for nobody
+// asked for it. The same block without a peer is judged and held.
+static void test_deep_unjudged() {
+    Rig f(8, /*max_reorg=*/2);
+    ChainIndex& idx = *f.idx;
+    const BlockEntry at2 = build_branch(idx, f.main_ids[5], 6, 1, /*salt_base=*/71)[0];
+    const BlockEntry at3 = build_branch(idx, f.main_ids[4], 5, 1, /*salt_base=*/72)[0];
+    const std::uint64_t h0 = f.mv.hashes, k0 = f.mv.rekeys;
+    const OfferResult r2 = idx.offer_block(&f.them, at2, false);
+    const std::uint64_t h1 = f.mv.hashes;
+    const OfferResult r3 = idx.offer_block(&f.them, at3, false);
+    checkf(r2.outcome == OfferOutcome::StoredAsAlt && h1 == h0 + 1,
+           "deepunjudged: a block whose parent is 2 below the tip, horizon 2: %s, %llu hash (1)", to_string(r2.outcome),
+           static_cast<unsigned long long>(h1 - h0));
+    checkf(r3.outcome == OfferOutcome::Rejected && !r3.peer_fault && f.fetcher.penalties.empty()
+               && !idx.have_block(id_of(at3)) && f.mv.hashes == h1 && f.mv.rekeys == k0 && idx.deep_refused() == 1
+               && idx.sync_telemetry().deep_refused == 1 && idx.journal().refused() == 0 && idx.journal().alarms() == 0,
+           "deepunjudged: one whose parent is 3 below: %s (%s), %zu strikes, %llu hashes (0), %llu counted (1), %llu "
+           "journal records (0)", to_string(r3.outcome), r3.why.c_str(), f.fetcher.penalties.size(),
+           static_cast<unsigned long long>(f.mv.hashes - h1), static_cast<unsigned long long>(idx.deep_refused()),
+           static_cast<unsigned long long>(idx.journal().refused()));
+    const OfferResult rc = idx.offer_block(nullptr, at3, false);
+    checkf(rc.outcome == OfferOutcome::StoredAsAlt && f.mv.hashes == h1 + 1 && idx.holds_verified(id_of(at3)),
+           "ctxdeepjudged: the same block without a peer: %s, %llu hash (1)", to_string(rc.outcome),
+           static_cast<unsigned long long>(f.mv.hashes - h1));
+}
+
+// deepwantends. What this node asked for and the horizon turns away is asked for no more, and the owner can read it.
+// (a) A chain answer that leaves our chain at 4 under a tip at 8, horizon 2: nothing of it is asked for; one TooDeep
+// record with its fork and depth, no alarm; the same answer again, and one that leaves at 5: counted, no second record.
+// (b) An answer that leaves at 6 is asked for; our tip moves to 9; its first block arrives: turned away, and it and the
+// two after it leave the want list. (c) The same with its child parked first. The refetch list's part is in the chain
+// index test (N3): a block that comes without its transactions.
+static void test_deep_want_ends() {
+    {
+        Rig f(8, /*max_reorg=*/2);
+        ChainIndex& idx = *f.idx;
+        const std::vector<BlockEntry> br = build_branch(idx, f.main_ids[3], 4, 3, /*salt_base=*/81);
+        const std::vector<Hash> ids{id_of(br[0]), id_of(br[1]), id_of(br[2])};
+        want(idx, f.them, f.main_ids[3], 4, ids);
+        const std::size_t asked1 = idx.refetch_wanted().size();
+        const ChainIndex::ChainAnswer a = idx.last_chain_answer();
+        want(idx, f.them, f.main_ids[3], 4, ids);
+        want(idx, f.them, f.main_ids[4], 5, {id_of(build_branch(idx, f.main_ids[4], 5, 1, /*salt_base=*/88)[0])});
+        bool words = false;
+        for (const ReorgRecord& r : idx.journal().records())
+            words = words || (r.refusal == ReorgRefusal::TooDeep && r.fork_height == 4 && r.depth == 4
+                              && r.new_tip == ids[2] && r.new_height == 7);
+        checkf(asked1 == 0 && idx.refetch_wanted().empty() && a.deep == 3 && a.wanted == 0 && a.fork == 4
+                   && a.below == 4,
+               "deepwantends: an answer that leaves our chain 4 below the tip, horizon 2: %zu asked for (0), %zu not "
+               "asked for (3), fork %llu (4)", asked1, a.deep, static_cast<unsigned long long>(a.fork));
+        checkf(words && too_deep_records(idx) == 1 && idx.journal().alarms() == 0 && idx.deep_answers() == 3
+                   && idx.sync_telemetry().deep_answers == 3,
+               "deepwantends: three such answers: %zu TooDeep records (1), %llu alarms (0), %llu answers counted (3)",
+               too_deep_records(idx), static_cast<unsigned long long>(idx.journal().alarms()),
+               static_cast<unsigned long long>(idx.deep_answers()));
+    }
+    for (const bool child_first : {false, true}) {
+        Rig f(8, /*max_reorg=*/2);
+        ChainIndex& idx = *f.idx;
+        const std::vector<BlockEntry> br = build_branch(idx, f.main_ids[5], 6, 3, /*salt_base=*/84);
+        const std::vector<Hash> ids{id_of(br[0]), id_of(br[1]), id_of(br[2])};
+        want(idx, f.them, f.main_ids[5], 6, ids);
+        const std::size_t asked = idx.refetch_wanted().size();
+        if (child_first) (void)idx.offer_block(&f.them, br[1], false);   // parked
+        (void)idx.offer_block(nullptr, Rig::block_for(f.tip_id(), 9, agc_at(idx, 8), 0, 0), /*own_mined=*/true);
+        const std::uint64_t h1 = f.mv.hashes;
+        const OfferResult r = idx.offer_block(&f.them, br[0], false);
+        const std::size_t left = idx.refetch_wanted().size();
+        checkf(asked == 3 && f.tip_height() == 9 && r.outcome == OfferOutcome::Rejected && !r.peer_fault
+                   && f.mv.hashes == h1 && left == 0 && idx.sync_telemetry().refetch_list == 0,
+               "deepwantends: %s, our tip at 9: the first block of a chain that leaves at 6 is %s; %zu still asked (0)",
+               child_first ? "its child parked first" : "nothing parked", to_string(r.outcome), left);
+        checkf(too_deep_records(idx) == 1 && idx.journal().alarms() == 0 && idx.deep_refused() == 1,
+               "deepwantends: %s: %zu TooDeep records (1), %llu alarms (0)",
+               child_first ? "its child parked first" : "nothing parked", too_deep_records(idx),
+               static_cast<unsigned long long>(idx.journal().alarms()));
+    }
+}
+
+// nextbestonly, at the index. The tip stands ten blocks inside the lag window, the verifier holds no key. A rival of
+// the tip: its own key alone. Our block on the tip: the next epoch's key after it.
+static void test_next_key_for_the_best_tip() {
+    const std::uint64_t tip = SEEDHASH_EPOCH_BLOCKS + 10;
+    Rig f(tip);
+    ChainIndex& idx = *f.idx;
+    ModelVerifier fresh;
+    LightVerifierPowSource<ModelVerifier> src(fresh);
+    idx.pow_gate().set_source(src);
+    const Hash own = genesis_row().id, next = f.main_ids[SEEDHASH_EPOCH_BLOCKS - 1];
+    const Hash below_tip = f.main_ids[static_cast<std::size_t>(tip) - 2];
+    const BlockEntry rival = build_branch(idx, below_tip, tip - 1, 1, /*salt_base=*/95)[0];
+    const OfferResult alt = idx.offer_block(&f.them, rival, false);
+    const std::uint64_t k1 = fresh.rekeys;
+    const bool held1 = fresh.seed_resident(next);
+    (void)idx.offer_block(nullptr, Rig::block_for(f.tip_id(), tip + 1, agc_at(idx, tip), 0, 0), /*own_mined=*/true);
+    checkf(alt.outcome == OfferOutcome::StoredAsAlt && k1 == 1 && !held1 && f.tip_height() == tip + 1
+               && fresh.rekeys == 2 && fresh.seed_resident(own) && fresh.seed_resident(next),
+           "nextbestonly: a rival of the tip %s: %llu keys built (1), the next epoch's %d (0); a block on the tip: "
+           "%llu (2)", to_string(alt.outcome), static_cast<unsigned long long>(k1), held1 ? 1 : 0,
+           static_cast<unsigned long long>(fresh.rekeys));
+}
+
+// fencemasterrows. What the horizon changes on the default row count (2,048 rows): no key. A chain of 2,800 blocks has
+// had two built, for the epochs of 0 and 2,048, and holds both. Blocks without a peer are judged as deep as their
+// difficulty can be computed: 1,313 below the tip (735 rows under it) and no deeper; the deepest one names one of the
+// two keys. From a peer the block 720 below is judged, the one 721 below is not.
+static void test_fence_on_default_rows() {
+    const std::uint64_t tip = 2800;
+    Rig f(tip);
+    ChainIndex& idx = *f.idx;
+    const std::uint64_t keys0 = f.mv.rekeys;
+    const std::uint64_t reach = ChainIndexOptions{}.row_retention - DIFFICULTY_BLOCKS_COUNT;
+    const auto on = [&](std::uint64_t below, std::uint8_t salt) {
+        const std::uint64_t h = tip - below;
+        return build_branch(idx, f.main_ids[static_cast<std::size_t>(h - 1)], h, 1, salt)[0];
+    };
+    const std::uint64_t h0 = f.mv.hashes;
+    const OfferResult c720 = idx.offer_block(nullptr, on(720, 91), false);
+    const OfferResult c721 = idx.offer_block(nullptr, on(721, 91), false);
+    const OfferResult deepest = idx.offer_block(nullptr, on(reach, 91), false);
+    const std::uint64_t h1 = f.mv.hashes;
+    const OfferResult deeper = idx.offer_block(nullptr, on(reach + 1, 91), false);
+    checkf(keys0 == 2 && c720.outcome == OfferOutcome::StoredAsAlt && c721.outcome == OfferOutcome::StoredAsAlt
+               && deepest.outcome == OfferOutcome::StoredAsAlt && h1 == h0 + 3 && f.mv.rekeys == keys0,
+           "fencemasterrows: judged without a peer 720, 721 and %llu below the tip: %llu hashes (3), %llu keys (2)",
+           static_cast<unsigned long long>(reach), static_cast<unsigned long long>(h1 - h0),
+           static_cast<unsigned long long>(f.mv.rekeys));
+    checkf(reach == 1313 && deeper.outcome == OfferOutcome::Rejected && f.mv.hashes == h1,
+           "fencemasterrows: one deeper, %llu below: %s (%s)", static_cast<unsigned long long>(reach + 1),
+           to_string(deeper.outcome), deeper.why.c_str());
+    const OfferResult p720 = idx.offer_block(&f.them, on(720, 92), false);
+    const std::uint64_t h2 = f.mv.hashes;
+    const OfferResult p721 = idx.offer_block(&f.them, on(721, 92), false);
+    checkf(p720.outcome == OfferOutcome::StoredAsAlt && h2 == h1 + 1 && p721.outcome == OfferOutcome::Rejected
+               && f.mv.hashes == h2 && f.mv.rekeys == keys0 && idx.deep_refused() == 1,
+           "fencemasterrows: from a peer 720 below %s, 721 below %s; %llu keys (2)", to_string(p720.outcome),
+           to_string(p721.outcome), static_cast<unsigned long long>(f.mv.rekeys));
+}
+
 int main() {
     test_young_window();
     test_follow_after_race_loss();
@@ -1487,6 +1674,11 @@ int main() {
     test_kept_blobs();
     test_alt_classes();
     test_alt_bytes_lower_only();
+    test_held_not_judged();
+    test_deep_unjudged();
+    test_deep_want_ends();
+    test_next_key_for_the_best_tip();
+    test_fence_on_default_rows();
 
     std::printf("xmr_native_reorg_follow_kat: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;

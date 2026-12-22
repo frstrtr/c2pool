@@ -39,7 +39,10 @@
 // tip re-keys ONCE per epoch, off the hot path, and never stalls a block. This
 // gate owns that schedule: it resolves the seed for a height THROUGH THE BRANCH
 // being verified (an alt branch across an epoch edge has its own seed, monerod
-// blockchain.cpp does the same), prefetches the pair when the lag window opens,
+// blockchain.cpp does the same), keys the block's own seed before its hash when
+// no slot holds it, and the next epoch's seed once the lag window is open, only
+// after the hash of a block on the best chain's tip was accepted: a block whose
+// work is not known yet never makes the node build a key it does not need itself,
 // and counts every re-key so the telemetry can prove the "one per epoch" claim.
 //
 // WHAT IS NOT HERE. No RandomX. This header has no dependency on librandomx and
@@ -248,9 +251,10 @@ public:
 
     // `parent_id` identifies the branch: for a candidate at `height`, the seed
     // block is at rx_seedheight(height), which is at or below the parent.
+    // `extends_best`: the parent is the best chain's tip.
     Result check(std::uint64_t height, const Hash& parent_id,
                  const std::vector<std::uint8_t>& hashing_blob,
-                 const U128& difficulty) {
+                 const U128& difficulty, bool extends_best = true) {
         Result r;
 
         const SeedPair pair = seed_pair_for_height(height);
@@ -262,14 +266,17 @@ public:
         }
         r.seed = *seed;
 
-        // Prefetch. The next epoch's key is asked for only inside the lag
-        // window, which is the whole point of the 64-block lag: by then the key
-        // block is buried and its id cannot change under a shallow reorg.
+        // The next epoch's key is asked for only inside the lag window, which is
+        // the whole point of the 64-block lag: by then the key block is buried
+        // and its id cannot change under a shallow reorg.
         std::optional<Hash> next;
         if (pair.in_lag_window) next = lookup_(pair.next_seed_height, parent_id);
+        const bool next_held = next && source_->seed_resident(*next);
 
-        if (!source_->seed_resident(*seed) || (next && !source_->seed_resident(*next))) {
-            if (!source_->prefetch(*seed, next)) {
+        // BEFORE THE HASH: the block's own key alone. A next key that is held
+        // already is named, so the slot it sits in is not the one that goes.
+        if (!source_->seed_resident(*seed)) {
+            if (!source_->prefetch(*seed, next_held ? next : std::optional<Hash>{})) {
                 r.verdict = PowVerdict::VerifierDown;
                 return r;
             }
@@ -284,6 +291,15 @@ public:
             case PowVerdict::BelowTarget: ++failed_;   break;
             case PowVerdict::SeedMissing: ++seed_misses_; break;
             default: break;
+        }
+
+        // AFTER IT, on accepted work: the next epoch's key, for a block on the
+        // best chain's tip (an alternative does not need it before it is the
+        // best chain). A build that fails leaves this verdict as it is; the next
+        // such block asks again.
+        if (r.verdict == PowVerdict::Accept && extends_best && next && !next_held && source_->prefetch(*seed, next)) {
+            r.rekeyed = true;
+            ++rekeys_;
         }
         return r;
     }

@@ -982,6 +982,31 @@ void test_f5_telemetry() {
                         != std::string::npos,
                     "OF-14f the chain-answer line: %s", ans.c_str());
     }
+    {   // OF-14g what the owner reads of a peer's chain that leaves ours below the reorganisation horizon
+        native::ChainIndex::SyncTelemetry x;
+        x.tip_height = 5000;
+        x.deep_refused = 3;
+        x.deep_answers = 2;
+        x.last_answer.peer = "198.51.100.1:38080";
+        x.last_answer.ids = 900;
+        x.last_answer.deep = 900;
+        x.last_answer.fork = 4100;
+        x.last_answer.below = 900;
+        native::rt::SyncDriver::Stats st;
+        st.stalled = true;
+        const std::string status = native::rt::format_native_sync(st, x, 2000);
+        const std::string stall = native::rt::format_native_sync_stall(st, x);
+        const std::string ans = native::rt::format_native_sync_answer(x.last_answer);
+        const std::string words = "that chain leaves ours at height 4100, 900 blocks below our tip: this node does not "
+                                  "go back that far, 900 blocks are not asked for";
+        kat::checkf(status.find(" deep=3/2 ") != std::string::npos, "OF-14g the status line: %s", status.c_str());
+        kat::checkf(stall.find("NO PROGRESS") != std::string::npos && stall.find(words) != std::string::npos,
+                    "OF-14g the no-progress line: %s", stall.c_str());
+        kat::checkf(ans.find(words) != std::string::npos, "OF-14g the chain-answer line: %s", ans.c_str());
+        x.last_answer.deep = 0;
+        kat::checkf(native::rt::format_native_sync_stall(st, x).find("leaves ours") == std::string::npos,
+                    "OF-14g a chain within the horizon: nothing said of it");
+    }
 }
 
 // F3b: an own block the guard abandoned that a peer's chain brings back to the
