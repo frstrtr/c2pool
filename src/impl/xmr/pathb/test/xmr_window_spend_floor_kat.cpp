@@ -696,6 +696,8 @@ void outs_units() {
                       && a.window.weight.count(id_of(7401)) == 0 && a.window.weight.at(id_of(1)) == pb::Work(100),
               "outputs: with 7,498 the oldest bin leaves, its 97 miners with it, and 7,401 are paid ("
                       + std::to_string(a.window.weight.size()) + ")");
+        check(a.oldest_selected == b.oldest_bin && b.oldest_selected == b.oldest_bin,
+              "outputs: the window still names the oldest bin it was cut from");
         std::uint64_t sum = 0;
         for (const pb::SplitOutput& o : pb::split(kTail, a.window)) sum += o.amount;
         check(sum == kTail, "outputs: the shorter window pays out the whole reward");
