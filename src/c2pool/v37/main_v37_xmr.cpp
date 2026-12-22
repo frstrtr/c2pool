@@ -1487,11 +1487,13 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     }
     GatedShareSink sink(rx, jobs, *arm);
     std::atomic<std::uint64_t> own_shares{0}, own_placed{0}, own_pending{0}, own_other{0}, own_below_d{0}, own_stale{0};
-    // the own share path: on_own_share under the node lock; a RandomX failure keeps the share (job, nonce, pow hash)
-    // and the serve loop runs it again until it is placed or it no longer waits (own_share_waits)
+    std::atomic<std::uint64_t> own_waited{0}, own_late{0}, own_lost{0};  // waited for an input; of them counted; not counted
+    // the own share path: PathbRelayNode::own_share (on_own_share under the node lock; one that waits for an input is
+    // parked and run again by the relay); a RandomX failure keeps the share (job, nonce, pow hash) and the serve loop
+    // runs it again until it is placed or it no longer waits (own_share_waits)
     pb::OwnShareRunner own_runner(
             [&relay](const pb::OwnShare& o) {
-                return relay->with_node([&](pb::PathbNode& n) { return n.on_own_share(o.job, o.nonce, o.pow_hash); });
+                return relay->own_share(o.job, o.nonce, o.pow_hash);
             },
             [&jobs, &relay](const pb::OwnShare& o) {
                 const std::optional<std::uint64_t> best = relay->with_node([](pb::PathbNode& n) { return n.best_record(); });
@@ -1501,10 +1503,30 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 std::lock_guard<std::mutex> lk(relay_log_mtx);
                 relay_log.push_back("ALARM: " + l);
             });
+    const auto own_line = [&](std::string l) {
+        std::lock_guard<std::mutex> lk(relay_log_mtx);
+        relay_log.push_back(std::move(l));
+    };
+    const auto own_not_counted = [&](const pb::Hash32& id, const std::string& why) {
+        own_line("own share " + hex_of(id).substr(0, 12) + " NOT COUNTED: " + why);
+    };
     const auto count_own = [&](const pb::NodeEventResult& r) {
         if (r.action == pb::NodeAction::Placed || r.action == pb::NodeAction::Switched) own_placed.fetch_add(1);
         else if (r.action == pb::NodeAction::Pending) own_pending.fetch_add(1);
+        else if (r.action == pb::NodeAction::Parked) own_waited.fetch_add(1);  // its end comes with take_own_ends
         else own_other.fetch_add(1);
+        if (!r.own_refused.empty()) own_not_counted(r.own_id, r.own_refused);
+    };
+    // the own shares whose end came after their submit: once per pass and at the stop
+    const auto own_ends = [&] {
+        for (const pb::PathbNode::OwnEnd& e : relay->take_own_ends()) {
+            if (e.why.empty()) {
+                own_late.fetch_add(1);
+                continue;
+            }
+            own_lost.fetch_add(1);
+            own_not_counted(e.id, e.why);
+        }
     };
     sink.set_on_share([&](const strat::AcceptedShare& s) {
         const std::optional<pb::IssuedJob> j = jobs.issued(s.template_id, s.extra_nonce, s.arrival);
@@ -1818,6 +1840,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                     [&] { relay->on_monero_tip(); });
         }
         for (const pb::NodeEventResult& r : own_runner.run_kept()) count_own(r);  // the kept own shares
+        own_ends();
         if (inject_pump) inject_pump();
         if (publisher) publisher->tick();
         if (g_relay_partition_req.exchange(false) && g_relay_partition_s) {
@@ -2127,7 +2150,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             if (const std::optional<std::string> sl = pb::template_seeds_line(seed_counts)) std::printf("%s\n", sl->c_str());
             std::printf("  switches: re-pended=%llu carried=%llu sealed-pending=%llu evicted=%llu watched=%zu lost=%llu "
                         "joiner-switches=%llu joiner-lost=%llu joiner-adopted=%llu own-carriers=%llu own-orphaned=%llu "
-                        "carry-bins=%llu/%llu/%llu/%llu carry-bins-max=%llu repend-skipped=%llu\n",
+                        "carry-bins=%llu/%llu/%llu/%llu carry-bins-max=%llu repend-skipped=%llu repend-waits=%llu "
+                        "no-body=%llu\n",
                         static_cast<unsigned long long>(nv.sw.repended), static_cast<unsigned long long>(nv.sw.carried),
                         static_cast<unsigned long long>(nv.sw.sealed_pending), static_cast<unsigned long long>(nv.sw.evicted),
                         nv.repend_watched, static_cast<unsigned long long>(nv.sw.lost),
@@ -2140,7 +2164,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(nv.sw.carry_bins[2]),
                         static_cast<unsigned long long>(nv.sw.carry_bins[3]),
                         static_cast<unsigned long long>(nv.sw.carry_bins_max),
-                        static_cast<unsigned long long>(nv.sw.repend_skipped));
+                        static_cast<unsigned long long>(nv.sw.repend_skipped),
+                        static_cast<unsigned long long>(nv.sw.repend_waits),
+                        static_cast<unsigned long long>(nv.sw.no_body));
             std::printf("  open-state: placements=%llu bytes=%llu evaluated=%llu\n",
                         static_cast<unsigned long long>(nv.open.placements), static_cast<unsigned long long>(nv.open.bytes),
                         static_cast<unsigned long long>(nv.open_evaluated));
@@ -2159,7 +2185,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             }
             const o2::StratumListenerStats ls = listener.stats();
             std::printf("  stratum: conns=%llu active=%llu logins=%llu parked=%llu shares=%llu rejected=%llu "
-                        "own receipts=%llu (carrier %llu, pending %llu, other %llu, below d %llu, stale %llu) "
+                        "own receipts=%llu (carrier %llu, pending %llu, other %llu, below d %llu, stale %llu, waited %llu, "
+                        "of them counted %llu, not counted later %llu) "
                         "demoted=%llu (live %llu, dead %llu, sealed %llu, evicted %llu, watched %zu) jobs=%llu "
                         "min-diff=%llu gate=%s preview-mismatch=%llu drop=%llu list-seq=%llu reissues=%llu drops=%llu\n",
                         static_cast<unsigned long long>(ls.connections), static_cast<unsigned long long>(ls.active),
@@ -2168,6 +2195,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(own_shares.load()), static_cast<unsigned long long>(own_placed.load()),
                         static_cast<unsigned long long>(own_pending.load()), static_cast<unsigned long long>(own_other.load()),
                         static_cast<unsigned long long>(own_below_d.load()), static_cast<unsigned long long>(own_stale.load()),
+                        static_cast<unsigned long long>(own_waited.load()), static_cast<unsigned long long>(own_late.load()),
+                        static_cast<unsigned long long>(own_lost.load()),
                         static_cast<unsigned long long>(nv.demoted.own), static_cast<unsigned long long>(nv.demoted.live),
                         static_cast<unsigned long long>(nv.demoted.dead), static_cast<unsigned long long>(nv.demoted.sealed),
                         static_cast<unsigned long long>(nv.demoted.evicted), nv.demoted_watched,
@@ -2389,9 +2418,19 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     };
     sops.stop_listener = [&] { listener.stop(); };
     sops.stop_keyer = [&] { rxio.keyer->stop(); };
-    sops.stop_relay = [&] { relay->stop(); };
+    sops.stop_relay = [&] {
+        relay->stop();
+        own_ends();
+        if (const std::size_t n = relay->own_waiting(); n != 0)
+            own_line("own shares: " + std::to_string(n) + " NOT COUNTED: they wait for an input and this node stops");
+    };
     sops.save = [&] {
         rows_saver.last();  // after a running save; before the native node goes, whose index a save reads
+        {
+            std::lock_guard<std::mutex> lk(relay_log_mtx);
+            for (const std::string& l : relay_log) std::printf("  %s\n", l.c_str());
+            relay_log.clear();
+        }
         for (const std::string& l : listener.drain_log()) std::printf("  [stratum] %s\n", l.c_str());
     };
     sops.p2p_first = p2p_first;

@@ -285,6 +285,15 @@
 //                the rest;
 //   ownrxrun     the own share path: RandomX fails on an own share: kept, no
 //                exit, placed by the re-run; a stale kept share dropped;
+//   ownwait      an own share that waits for an input over two relays: as a
+//                receipt and as a carrier it parks as a peer's object, asks a
+//                peer, is run again when the input is held and counts; the
+//                peers' parks full it stays and takes no place; its bin closed,
+//                or refused by the second run: its end named with its tag; a
+//                RandomX failure of the second run: run again;
+//   ownputback   a switch over two relays: a receipt whose Monero parent is
+//                not held goes to the park and is put back later; a carrier
+//                without a body is counted by its own word;
 //   relayp40     P-40: one HELLO tail, no join attempt; two, the attempt runs;
 //   relayp50     P-50: 1 + R_MAX relayed claim-leaf alarms kept, one more drops
 //                the link (no ban, no token); solicited ones not counted;
@@ -511,6 +520,7 @@ namespace c2pool::xmr::pathb {
 struct PathbNodeTestAccess {
     static void add_pending(PathbNode& n, PendingReceipt r) { n.pending_.add(std::move(r)); }
     static void add_peer(PathbNode& n, std::uint64_t p) { n.peers_[p] = HelloTail{}; }  // a peer past HELLO
+    static void drop_body(PathbNode& n, const Hash32& id) { n.bodies_->erase(id); }
     static std::vector<ReceiptBodyV3> carried(PathbNode& n, std::uint64_t x, std::uint64_t h) {
         (void)x;
         return n.carried_build(n.tree().best().id, h)->bodies;
@@ -769,7 +779,8 @@ void racelate() {
 
 // ---------------------------------------------------------------------------
 // raceskip: a sibling race on two Monero heights (each sibling on its own P_r); the losing sibling's P_r is no longer
-// held when the loser switches (BadServed): the re-pend step skips its receipt: repend-skipped 1, re-pended 0, lost 0.
+// held when the loser switches (BadServed): the re-pend step puts its receipt aside for the relay's receipt park:
+// repend-waits 1, repend-skipped 0, re-pended 0, lost 0, the body handed over once.
 void raceskip() {
     const KatNet net;
     Harness h(net);
@@ -793,10 +804,13 @@ void raceskip() {
     const pb::PathbNode::SwitchCounts& sc = h[lnode].switch_counts();
     check(pr_loser != pr_winner && sw.action == pb::NodeAction::Switched && h[lnode].tree().best().id == winner,
           "raceskip: the siblings on two P_r; the loser switches to the winner");
-    check(sc.repend_skipped == 1 && sc.repended == 0 && sc.lost == 0 && !h[lnode].pending().holds(loser),
-          "raceskip: the losing receipt whose P_r is not held is skipped (repend-skipped " +
-                  std::to_string(sc.repend_skipped) + ", re-pended " + std::to_string(sc.repended) + ", lost " +
-                  std::to_string(sc.lost) + ")");
+    const std::vector<pb::ReceiptBodyV3> aside = h[lnode].take_unheld();
+    check(sc.repend_waits == 1 && sw.waits == 1 && sc.repend_skipped == 0 && sc.repended == 0 && sc.lost == 0 &&
+                  sc.no_body == 0 && !h[lnode].pending().holds(loser) && aside.size() == 1 &&
+                  pb::receipt_id(aside[0]) == loser && h[lnode].take_unheld().empty(),
+          "raceskip: the losing receipt whose P_r is not held is put aside for the receipt park (repend-waits " +
+                  std::to_string(sc.repend_waits) + ", repend-skipped " + std::to_string(sc.repend_skipped) + ", re-pended " +
+                  std::to_string(sc.repended) + ", lost " + std::to_string(sc.lost) + ")");
 }
 
 // ---------------------------------------------------------------------------
@@ -2112,6 +2126,17 @@ void tokens() {
         check(a1 && a2 && !a3 && !ps.holds(seq32(3)) && ps.size() == 2, "tokens: the oldest-bin newcomer evicted: add false");
         const bool a4 = ps.add(rec(4, 7));
         check(a4 && !ps.holds(seq32(1)) && ps.holds(seq32(2)) && ps.holds(seq32(4)), "tokens: the oldest bin goes first");
+        // the node's own ones: outside the cap, never evicted
+        pb::PendingSet po(1);
+        pb::PendingReceipt m1 = rec(5, 1), m2 = rec(6, 2);
+        m1.own = m2.own = true;
+        const bool o1 = po.add(m1), o2 = po.add(m2), p1 = po.add(rec(7, 9)), p2 = po.add(rec(8, 3));
+        check(o1 && o2 && p1 && !p2 && po.size() == 3 && po.holds(seq32(7)),
+              "tokens: the node's own pending receipts take no place of the others' (cap 1: one of theirs beside two own)");
+        po.erase(seq32(5));
+        const bool p3 = po.add(rec(9, 10));
+        check(p3 && po.size() == 2 && po.holds(seq32(6)) && po.holds(seq32(9)) && !po.holds(seq32(7)),
+              "tokens: over the cap one of the others goes, never an own one of an older bin");
     }
 }
 
@@ -9786,6 +9811,258 @@ void ownrxrun() {
     h.throw_pow.clear();
 }
 
+// Two relays: A (its node with the pending cap `cap`; 0: the default) and B; the Monero blocks in `hidden` are held by
+// neither at that moment (the resolve of a P_r answers Missing).
+struct OwnWait {
+    Harness h;
+    FakeWire w;
+    std::set<pb::Hash32> hidden;
+    KatRelay a, b;
+    bool ok = true;
+    OwnWait(const KatNet& net, std::uint64_t cap)
+        : h(net),
+          a(kat_relay(h, w, table0(net), true, false, nullptr,
+                      [cap](pb::PathbNodeConfig& c) { if (cap != 0) c.pending_cap = cap; }, hide())),
+          b(kat_relay(h, w, table0(net), false, false, nullptr, nullptr, hide())) {
+        w.connect(0, 1);
+        w.run();
+        ok = mine_on(h, w, a.node, 1, 800);
+    }
+    std::function<void(pb::PathbNodeIo&)> hide() {
+        return [this](pb::PathbNodeIo& io) {
+            const auto inner = io.resolve_pr;
+            io.resolve_pr = [inner, this](const pb::Hash32& p) { return hidden.count(p) != 0 ? pb::PrInfo{} : inner(p); };
+        };
+    }
+    pb::PathbNode& na() { return h[a.node]; }
+    pb::PathbNode& nb() { return h[b.node]; }
+    // A job of A for extra nonce en whose tip A then leaves behind by a carrier on another Monero parent.
+    std::optional<pb::PathbJob> behind(std::uint32_t en) {
+        const std::optional<pb::PathbJob> j = h.job(a.node, 2, en);
+        h.tick_monero();
+        ok = ok && j && mine_on(h, w, a.node, 1, en + 1) && na().tree().best().id != j->tip &&
+             na().bodies().get(na().tree().best().id)->own.blob.prev_id != j->body.blob.prev_id;
+        return j;
+    }
+    static pb::Hash32 id_of(const pb::PathbJob& j, std::uint32_t nonce) {
+        pb::ReceiptBodyV3 r = j.body;
+        r.blob.nonce = nonce;
+        return pb::receipt_id(r);
+    }
+    // The Monero blocks are held again: the follower's event, and what it sets running.
+    void held() {
+        hidden.clear();
+        a.relay->on_monero_tip();
+        w.run();
+    }
+};
+
+// ownwait: an own share that waits for its Monero parent (PathbRelayNode::own_share).
+//   receipt   its job behind the best tip: a receipt; it parks (P-09 = 1), its context is wanted from B, and once the
+//             parent is held it is hashed, pending at A and at B, its end "counts" with its tag;
+//   caps      B's receipts over that park's cap of one push each other out, never the own one, which takes no place;
+//   carrier   its job on the best tip: it waits in the deferred store outside the cap P-47, then extends the best chain;
+//   moved     the same, the best tip moved meanwhile: it goes in as a receipt;
+//   sealed    the parent never held: at its bin's end a receipt and a carrier leave, each end named with its tag;
+//   refused   the second run finds a bad hash: its end named, nobody struck or banned;
+//   failure   RandomX fails in the second run: run again after the parked retry, then it counts.
+void ownwait() {
+    const KatNet net;
+    const pb::Hash32 zero{};
+    {  // receipt, caps
+        OwnWait r(net, 1);
+        const std::optional<pb::PathbJob> j = r.behind(810);
+        if (!r.ok || !j) {
+            check(false, "ownwait: setup (a job behind the best tip)");
+            return;
+        }
+        const pb::Hash32 id = OwnWait::id_of(*j, 810);
+        pb::PathbRelayNode& ra = *r.a.relay;
+        r.hidden.insert(j->body.blob.prev_id);
+        const std::uint64_t calls = r.na().verify_calls();
+        const pb::NodeEventResult res = ra.own_share(*j, 810, zero, 7);
+        r.w.run();
+        check(res.action == pb::NodeAction::Parked && res.own_id == id && res.own_refused.empty() && ra.parked_receipts() == 1 &&
+                      ra.own_waiting() == 1 && ra.parked_receipt_asks() == 1 && ra.stats().ctx_wanted.load() == 1 &&
+                      !r.na().pending().holds(id) && ra.take_own_ends().empty(),
+              "ownwait: an own receipt whose Monero parent is not held parks as a peer's, that block is wanted from a peer, "
+              "and it has no end yet");
+        for (const std::uint8_t k : {std::uint8_t{0x5e}, std::uint8_t{0x5f}}) {
+            pb::ReceiptBodyV3 junk = j->body;
+            junk.side.tip.fill(k);
+            ra.receive(2, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{junk}, pb::kRuledLaneParams));
+            r.w.run();
+        }
+        check(ra.parked_receipts() == 2 && ra.own_waiting() == 1 && ra.stats().parked_receipt_drops.load() == 1,
+              "ownwait: two receipts of a peer over the park's cap of one: one of theirs goes, the own one stays beside the "
+              "other (parked " + std::to_string(ra.parked_receipts()) + ")");
+        r.held();
+        const std::vector<pb::PathbNode::OwnEnd> ends = ra.take_own_ends();
+        check(r.na().pending().holds(id) && r.nb().pending().holds(id) && r.na().verify_calls() == calls + 1 &&
+                      ends.size() == 1 && ends[0].id == id && ends[0].tag == 7 && ends[0].why.empty() && ra.own_waiting() == 0,
+              "ownwait: once the block is held the own receipt is hashed, pending here and at the peer, and counts, with its "
+              "tag");
+        const std::optional<pb::PathbJob> k = r.behind(820);
+        const pb::NodeEventResult more = k ? ra.own_share(*k, 820, zero, 8) : pb::NodeEventResult{};
+        check(r.ok && k && more.action == pb::NodeAction::Pending && r.na().pending().holds(OwnWait::id_of(*k, 820)) &&
+                      (r.na().pending().holds(id) || r.na().store().view_at(r.na().tree().best().id).placed_open(id)),
+              "ownwait: with the pending set's cap of one a second own receipt is kept, the first pending or carried");
+    }
+    for (const bool moved : {false, true}) {  // carrier, moved
+        OwnWait r(net, 0);
+        r.h.tick_monero();
+        const std::optional<pb::PathbJob> j = r.h.job(r.a.node, 2, 830);
+        if (!r.ok || !j) {
+            check(false, "ownwait: setup (a job on the best tip)");
+            return;
+        }
+        const pb::Hash32 id = OwnWait::id_of(*j, 830);
+        pb::PathbRelayNode& ra = *r.a.relay;
+        r.hidden.insert(j->body.blob.prev_id);
+        const pb::NodeEventResult res = ra.own_share(*j, 830, zero, 9);
+        r.w.run();
+        const bool waits = res.action == pb::NodeAction::Parked && res.own_parked && r.na().own_deferred() == 1 &&
+                           r.na().deferred().size() == 0 && ra.parked_receipts() == 0 && ra.own_waiting() == 1 &&
+                           ra.stats().ctx_wanted.load() == 1;
+        if (moved) {
+            r.h.tick_monero();
+            r.ok = mine_on(r.h, r.w, r.a.node, 1, 840);
+        }
+        r.held();
+        const std::vector<pb::PathbNode::OwnEnd> ends = ra.take_own_ends();
+        const bool counts = ends.size() == 1 && ends[0].id == id && ends[0].tag == 9 && ends[0].why.empty() &&
+                            r.na().own_deferred() == 0 && ra.own_waiting() == 0;
+        if (moved)
+            check(r.ok && waits && counts && r.na().tree().find(id) == nullptr && r.na().pending().holds(id) &&
+                          r.nb().pending().holds(id),
+                  "ownwait: an own carrier that waited while the best tip moved goes in as a receipt, pending here and at the "
+                  "peer");
+        else
+            check(waits && counts && r.na().tree().best().id == id && r.nb().tree().best().id == id,
+                  "ownwait: an own carrier waits outside the deferred store's cap and extends the best chain here and at the "
+                  "peer once its Monero parent is held");
+    }
+    {  // sealed
+        OwnWait r(net, 0);
+        const std::optional<pb::PathbJob> j = r.behind(850);
+        r.h.tick_monero();
+        const std::optional<pb::PathbJob> c = r.h.job(r.a.node, 2, 860);
+        if (!r.ok || !j || !c) {
+            check(false, "ownwait: setup (two jobs whose parents are never held)");
+            return;
+        }
+        pb::PathbRelayNode& ra = *r.a.relay;
+        r.hidden = {j->body.blob.prev_id, c->body.blob.prev_id};
+        const bool two = ra.own_share(*j, 850, zero, 11).action == pb::NodeAction::Parked &&
+                         ra.own_share(*c, 860, zero, 12).action == pb::NodeAction::Parked && ra.own_waiting() == 2;
+        r.w.run();
+        const std::uint64_t F = r.na().config().p.open_bins;
+        std::map<std::uint64_t, std::string> why;
+        std::size_t early = 0;
+        for (int i = 0; r.ok && i < 80 && why.size() < 2; ++i) {
+            r.h.tick_monero(r.na().config().p.fresh_max);
+            r.ok = mine_on(r.h, r.w, r.a.node, 1, 870 + static_cast<std::uint32_t>(i));
+            r.h.now += 1;
+            ra.tick();
+            r.w.run();
+            const std::uint64_t H = r.na().best_record().value_or(0);
+            for (const pb::PathbNode::OwnEnd& e : ra.take_own_ends()) {
+                why[e.tag] = e.why;
+                if (H < (e.tag == 11 ? j->h : c->h) + F) ++early;
+            }
+        }
+        check(two && r.ok && early == 0 && why.size() == 2 && why[11] == pb::PathbNode::kOwnSealed &&
+                      why[12] == pb::PathbNode::kOwnSealed && ra.own_waiting() == 0 && r.na().own_deferred() == 0,
+              "ownwait: an own receipt and an own carrier whose parent never comes wait until their bin closes; each end is "
+              "named with its tag");
+    }
+    for (const bool refused : {true, false}) {  // refused, failure
+        OwnWait r(net, 0);
+        const std::optional<pb::PathbJob> j = r.behind(950);
+        if (!r.ok || !j) {
+            check(false, "ownwait: setup (a job behind the best tip, the second run)");
+            return;
+        }
+        const pb::Hash32 id = OwnWait::id_of(*j, 950);
+        pb::PathbRelayNode& ra = *r.a.relay;
+        r.hidden.insert(j->body.blob.prev_id);
+        const bool waits = ra.own_share(*j, 950, zero, 13).action == pb::NodeAction::Parked;
+        r.w.run();
+        (refused ? r.h.bad_pow : r.h.throw_pow).insert(id);
+        r.held();
+        if (refused) {
+            const std::vector<pb::PathbNode::OwnEnd> ends = ra.take_own_ends();
+            check(waits && ends.size() == 1 && ends[0].tag == 13 && ends[0].why.find("refused by the pool's rules") == 0 &&
+                          !r.na().pending().holds(id) && ra.own_waiting() == 0 && ra.stats().bans.load() == 0 &&
+                          ra.strikes_of(2) == 0,
+                  "ownwait: a second run that refuses the share ends it, named; nobody is struck or banned (" +
+                          (ends.empty() ? std::string("no end") : ends[0].why) + ")");
+        } else {
+            const bool again = ra.own_waiting() == 1 && ra.take_own_ends().empty() && !r.na().pending().holds(id);
+            r.h.now += 1;  // past the parked retry
+            r.w.run();
+            const std::vector<pb::PathbNode::OwnEnd> ends = ra.take_own_ends();
+            check(waits && again && r.na().pending().holds(id) && ends.size() == 1 && ends[0].why.empty() && ends[0].tag == 13,
+                  "ownwait: a RandomX failure in the second run keeps the share, and the next run counts it");
+        }
+    }
+}
+
+// ownputback: a race of A's and B's carriers on two Monero parents; the loser switches. aside: the losing carrier's
+// parent is not held at that moment: its receipt goes to the loser's receipt park as an own one, and is pending at both
+// once the parent is held; bodyless: the losing carrier's body is not held: counted as such in the result's counts and
+// in the switch line, and its end is named.
+void ownputback() {
+    const KatNet net;
+    for (const bool bodyless : {false, true}) {
+        const std::string leg = std::string("ownputback (") + (bodyless ? "bodyless" : "aside") + "): ";
+        OwnWait r(net, 0);
+        r.w.edit = [](FakeWire::Msg& m) { m.f.clear(); };
+        bool ok = r.ok && mine_on(r.h, r.w, r.a.node, 2, 900);
+        r.h.tick_monero();
+        ok = ok && mine_on(r.h, r.w, r.b.node, 3, 901);
+        r.w.edit = nullptr;
+        const pb::Hash32 ca = r.na().tree().best().id, cb = r.nb().tree().best().id;
+        const std::size_t lnode = ca < cb ? r.b.node : r.a.node, wnode = ca < cb ? r.a.node : r.b.node;
+        pb::PathbRelayNode& rl = ca < cb ? *r.b.relay : *r.a.relay;
+        const pb::Hash32 loser = ca < cb ? cb : ca, winner = ca < cb ? ca : cb;
+        const pb::Hash32 pr_loser = r.h[lnode].bodies().get(loser)->own.blob.prev_id;
+        ok = ok && ca != cb && pr_loser != r.h[wnode].bodies().get(winner)->own.blob.prev_id;
+        const std::vector<std::uint8_t> frame = *pb::encode_fc_carrier(0, *r.h[wnode].bodies().get(winner), 16);
+        if (bodyless)
+            pb::PathbNodeTestAccess::drop_body(r.h[lnode], loser);
+        else
+            r.hidden.insert(pr_loser);
+        std::map<std::size_t, std::vector<std::string>> lines;
+        g_relay_lines = &lines;
+        r.w.q.push_back(FakeWire::Msg{wnode, lnode, frame});
+        r.w.run();
+        g_relay_lines = nullptr;
+        const pb::PathbNode::SwitchCounts sc = r.h[lnode].switch_counts();
+        const std::string want = std::string("re-pended 0, lost 0, no body ") + (bodyless ? "1" : "0") + " (";
+        std::size_t said = 0;
+        for (const std::string& l : lines[lnode]) said += l.find("switch by the journal: " + want) != std::string::npos ? 1 : 0;
+        const bool switched = ok && r.h[lnode].tree().best().id == winner && sc.switches == 1 && said == 1 &&
+                              !r.h[lnode].pending().holds(loser);
+        if (bodyless) {
+            const std::vector<pb::PathbNode::OwnEnd> ends = rl.take_own_ends();
+            check(switched && sc.no_body == 1 && sc.repend_waits == 0 && rl.parked_receipts() == 0 && ends.size() == 1 &&
+                          ends[0].id == loser && ends[0].why.find("its body is not held") != std::string::npos,
+                  leg + "the undone carrier whose body is not held is counted by its own word, in the counts and in the "
+                        "switch line, and its end is named");
+            continue;
+        }
+        const bool aside = sc.repend_waits == 1 && sc.no_body == 0 && rl.parked_receipts() == 1 && rl.own_waiting() == 1;
+        r.hidden.clear();
+        rl.on_monero_tip();
+        r.w.run();
+        const std::vector<pb::PathbNode::OwnEnd> ends = rl.take_own_ends();
+        check(switched && aside && r.na().pending().holds(loser) && r.nb().pending().holds(loser) && ends.size() == 1 &&
+                      ends[0].id == loser && ends[0].why.empty() && rl.own_waiting() == 0,
+              leg + "the losing receipt whose Monero parent is not held at the switch waits in the receipt park and is "
+                    "pending at both nodes once it is held");
+    }
+}
 
 // ---------------------------------------------------------------------------
 // relayp40: P-40: a load-failed node J holding the HELLO tail of one peer queues its tip and attempts nothing (a wait
@@ -26088,6 +26365,8 @@ int main(int argc, char** argv) {
                                 {"relayreoffercap", relayreoffercap, 0},
                                 {"relayrxbind2", relayrxbind2, 0},
                                 {"ownrxrun", ownrxrun, 0},
+                                {"ownwait", ownwait, 1},
+                                {"ownputback", ownputback, 0},
                                 {"relayp40", relayp40, 0},
                                 {"relayp50", relayp50, 0},
                                 {"relayjoint", relayjoint, 2},
