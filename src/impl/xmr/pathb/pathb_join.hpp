@@ -3105,7 +3105,9 @@ private:
     }
     // The best chain changes: each list that did not complete is compared with it, with no request. h_f belongs to the
     // pair of chains (candidate_replaces), so one that counted less than the old best can count more than the new one: its
-    // server is asked again, while its clock lasts.
+    // server is asked again, while its clock lasts. A list that is the best chain itself, further on or further back, is
+    // released: one further back (read before the best one's) is a part of the best chain, and its bodies would be read a
+    // second time for nothing.
     void take_best(AttemptReport& rep, const std::string& addr) {
         BestChain b;
         b.addr = addr;
@@ -3120,7 +3122,7 @@ private:
         for (auto& [at, l] : lists_) {
             JoinServers::Server* s = servers_.at(at);
             if (l.completed || s == nullptr) continue;
-            const bool same = l.att->goes_on_from(*best_->list);
+            const bool same = l.att->goes_on_from(*best_->list) || best_->list->goes_on_from(*l.att);
             const bool more = !same && beats_best(l.work, l.att->tip());
             if (more && s->done) {
                 s->done = false;
