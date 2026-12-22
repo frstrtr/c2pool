@@ -11,7 +11,10 @@
 // (R 10, w 1 / 2 -> 3 / 7; R 100, w 1 / 1 / 5 -> 14 / 14 / 72; 40 random
 // windows against a u128 reference); fees shared in proportion to work (two R
 // values, no key change); the smallest output >= f_spend when N does not bind
-// and R >= B.
+// and R >= B. A window no bucket check has seen: no outputs when its weights
+// reach W only modulo 2^256, or when W is 0; weights of 2^256 - 1 in sum are
+// paid. A bucket whose row carries an owner share without an owner passes its
+// check, and its window has no outputs.
 // ---------------------------------------------------------------------------
 #include <algorithm>
 #include <cstdint>
@@ -45,6 +48,73 @@ static std::uint64_t sum_amounts(const std::vector<pb::SplitOutput>& o) {
     std::uint64_t s = 0;
     for (const auto& x : o) s += x.amount;
     return s;
+}
+
+static pb::Work limbs(std::uint64_t l3, std::uint64_t l2, std::uint64_t l1, std::uint64_t l0) {
+    pb::Work w;
+    w.v = {l0, l1, l2, l3};
+    return w;
+}
+
+// A window written by hand: the i-th weight to identity i + 1.
+static pb::Window by_hand(const std::vector<pb::Work>& weights, const pb::Work& W) {
+    pb::Window w;
+    for (std::size_t i = 0; i < weights.size(); ++i) w.weight[id_of(i + 1)] = weights[i];
+    w.W = W;
+    return w;
+}
+
+// ---- a window no bucket check has seen ----
+static void unchecked_windows() {
+    const std::uint64_t top = std::uint64_t{1} << 63, all = ~std::uint64_t{0};
+    const std::uint64_t R = 600000000000ull;
+    check(pb::split(R, by_hand({limbs(top, 0, 0, 200000), limbs(top, 0, 0, 300000)}, pb::Work(500000))).empty(),
+          "weights of 2^255 + 200,000 and 2^255 + 300,000 in a W of 500,000: no outputs");
+    check(pb::split(R, by_hand({limbs(all, all, all, all - 99999), pb::Work(600000)}, pb::Work(500000))).empty(),
+          "weights of 2^256 - 100,000 and 600,000 in a W of 500,000: no outputs");
+    const pb::Work half = limbs(top, 0, 0, 0);  // 2^255
+    check(pb::split(R, by_hand({half, half, half}, half)).empty(),
+          "three weights equal to a W of 2^255: no outputs");
+    // W + 2^256 in all, each weight below W: at R 1 the amounts 1 / 0 / 0 would add up to R
+    check(pb::split(1, by_hand({limbs(all, all, all, all - 1), half, limbs(top, 0, 0, 1)},
+                               limbs(all, all, all, all)))
+                  .empty(),
+          "three weights below W, W + 2^256 in sum, R 1: no outputs");
+    // both sides of the limit
+    const std::vector<pb::SplitOutput> full = pb::split(
+            R, by_hand({limbs(top, 0, 0, 200000), limbs(all >> 1, all, all, all - 200000)}, limbs(all, all, all, all)));
+    check(full.size() == 2 && full[0].amount == 300000000000ull && full[1].amount == 300000000000ull,
+          "weights of 2^256 - 1 in sum: both paid, 300,000,000,000 each");
+    check(pb::split(R, by_hand({limbs(top, 0, 0, 200000), limbs(all >> 1, all, all, all - 199999)}, pb::Work{}))
+                  .empty(),
+          "weights of 2^256 in sum, W 0: no outputs");
+    // a quotient beyond 64 bits: a weight of 0 in a W of 0, at the largest R
+    check(pb::split(all, by_hand({pb::Work{}}, pb::Work{})).empty(), "one weight of 0, W 0, R 2^64 - 1: no outputs");
+}
+
+// ---- a row without an owner that carries an owner share: its bucket adds up, its window does not ----
+static void ownerless_share() {
+    pb::BucketRow a, b;
+    a.miner = id_of(1);
+    a.w_miner = pb::Work(100000);
+    a.w_owner = pb::Work(40000);
+    b.miner = id_of(2);
+    b.owner = id_of(9);
+    b.w_miner = pb::Work(100000);
+    const auto no_split = [&](std::uint64_t owner_share, std::uint64_t B, std::uint64_t f_spend) {
+        b.w_owner = pb::Work(owner_share);
+        const pb::L1Bucket k =
+                pb::seal_bucket(7, {a, b}, pb::Work(240000 + owner_share), 2, pb::kRuledLaneParams.d_min);
+        std::vector<pb::WinBin> bins(1);
+        bins[0].bin = 7;
+        bins[0].sealed = &k;
+        const pb::Window w = pb::window(bins, 1, B, f_spend, 3747, pb::Hash32{});
+        return pb::bucket_consistent(k) && !w.weight.empty() && w.W == pb::Work(240000 + owner_share)
+               && pb::split(600000000000ull, w).empty();
+    };
+    check(no_split(20000, 1, 0), "an owner share of 40,000 without an owner, no merge-back: no outputs");
+    check(no_split(5000, 1000000000000ull, 60000000000ull),
+          "an owner share of 40,000 without an owner, the other owner merged back: no outputs");
 }
 
 int main() {
@@ -188,6 +258,9 @@ int main() {
         for (const auto& o : outs) smallest = o.amount < smallest ? o.amount : smallest;
         check(smallest >= f, "smallest output >= f_spend when N does not bind and R >= B");
     }
+
+    unchecked_windows();
+    ownerless_share();
 
     return finish("xmr_window_split_kat");
 }

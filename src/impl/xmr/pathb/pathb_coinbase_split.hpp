@@ -21,8 +21,9 @@
 //     (empty_finder_only != no payees); finder-only only on
 //     Window.empty_finder_only; IdentityGuard when the receipt's payee
 //     identity does not match its reference; NodeInternal when side_data_v3
-//     does not encode, the window weights != W, the keys are not derivable or
-//     the assembly fails; Mismatch / Match from the fold. [C41]
+//     does not encode, split gives no outputs (the weights do not add up to W,
+//     or the amounts would not to R), the keys are not derivable or the
+//     assembly fails; Mismatch / Match from the fold. [C41]
 //   hf >= 17 (format only): two equal Ko -> Unbuildable (carrot_order_refusal).
 //   admission #13: window_root == window_root(window); mmr_root == the node's MMR
 //     root; BAN on a mismatch. roots_ok_at reads both from the WindowAt bound
@@ -65,7 +66,7 @@ struct WindowAt {
 };
 
 // The hf-16 vouts of R over a non-empty window: split(R, w), payee identity
-// ascending (memcmp). Empty when the window weights != W.
+// ascending (memcmp). Empty when split gives no outputs.
 inline std::vector<SplitOutput> hf16_outputs(std::uint64_t R, const Window& w) {
     std::vector<SplitOutput> outs = split(R, w);
     std::sort(outs.begin(), outs.end(), [](const SplitOutput& a, const SplitOutput& b) { return a.payee < b.payee; });
@@ -120,7 +121,7 @@ inline CanonicalTx canonical_miner_tx(const ReceiptBodyV3& r, const WindowAt& at
         }
         const std::vector<SplitOutput> outs = hf16_outputs(r.reward_total, w);
         if (outs.empty()) {
-            out.stop = CoinbaseCheck::NodeInternal;  // window weights != W
+            out.stop = CoinbaseCheck::NodeInternal;  // no split of this window
             return out;
         }
         ids.reserve(outs.size());
