@@ -132,6 +132,10 @@
 //   late_least_header  the same with an old chain whose newest header alone
 //                stands that high and states the least difficulty: the node
 //                waits, and its next attempt adopts a linked release's chain;
+//   late_level   a node with a chain, marked for a height, follows that chain
+//                and is level with it: the mark ends and the question decides,
+//                jobs at 96 Monero heights beyond, the wait at 97; so does a
+//                mark the question itself set;
 //   late_comparison  what a comparison at that position leaves behind: nothing
 //                once it is over (the own chain kept, or the joiner's turn),
 //                its clock gone with an adoption; a node that compares and does
@@ -9425,6 +9429,97 @@ void late_least_header() {
                   && h[j].ar().rows().size() == 1 && h[j].make_template(h.now).status == pb::TemplateStatus::Ok,
           "late_least_header: the next attempt adopts the linked release's chain and the wait is over");
     h[j].set_join_transport(nullptr);
+}
+
+// late_level: J starts from its own chain at 20. The old chain gains one Monero height at 21 and has it to 23; from 24 on it
+// states the old epoch and rises as fast as the rules allow: at 71 (server 0) it stands 97 heights above J's tip and 96
+// above its own carrier at 23, at 72 (server 1) one more. J's joiner marks it for the 97. J then gets that chain's
+// carriers up to 23, as a node that follows its peers' headers does: from 21 on it is level with that height and the mark
+// ends. At 23 the question decides: jobs with server 0's page, the wait with server 1's. That mark carries its height as
+// well: a carrier at 23 two heights up takes the best tip, and J is level again.
+void late_level() {
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t F = pb::kRuledLaneParams.open_bins, step = pb::kRuledLaneParams.fresh_max;
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0), at20 = y - 4;
+    ChainShape votes;  // window 0 votes for epoch 1
+    votes.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(x / kVoteRp.window == 0 ? 1 : 0, false);
+    };
+    ChainShape other = votes;
+    other.nonce0 = 7300000;
+    KatNode own(net, kPruneJ, kVoteRp);
+    grow(own, at20, other);
+    votes.hof = [y, step, at20](std::uint64_t x) {
+        return x <= at20 ? h_pos(x) : h_pos(at20) + 1 + (x < y ? 0 : step * (x + 1 - y));
+    };
+    KatNode at22(net, kPruneJ, kVoteRp);
+    grow(at22, y - 2, votes);
+    KatNode at23(at22);
+    grow(at23, 1, votes);
+    KatNode even(at23);
+    grow(even, F / step, votes);
+    KatNode beyond(even);
+    ChainShape one = votes;
+    const std::uint64_t top = even.tree.best().H + 1;
+    one.hof = [top](std::uint64_t) { return top; };
+    grow(beyond, 1, one);
+    const std::uint64_t H = own.tree.best().H;
+    check(at23.tree.best().H == H + 1 && even.tree.best().H == H + F + 1 && beyond.tree.best().H == H + F + 2,
+          "late_level: set-up: the old chain 97 Monero heights beyond J's own tip and 96 beyond its carrier at 23");
+    Harness h(net);
+    h.nodes.push_back(node_from(h, even, kPruneJ, 0));
+    h.nodes.push_back(node_from(h, beyond, kPruneJ, 1));
+    const std::size_t j = 2;
+    h.nodes.push_back(late_node_from(h, own, with, kPruneJ, j));
+    h.mon_tip = at23.tree.best().H;
+    KatTransport tr(h, j);
+    h[j].set_join_transport(&tr);
+    (void)h.hello(j, 0);
+    (void)h.hello(j, 1);
+    (void)h[j].offer_empty_store_tip(0);
+    const pb::JoinStep st = h[j].run_join();
+    h[j].set_join_transport(nullptr);
+    const auto status = [&] { return h[j].make_template(h.now).status; };
+    const bool marked = st.report && st.report->end == pb::AttemptEnd::NotServed && st.report->vote_h == H + F + 1
+                        && h[j].hold_state().late && status() == pb::TemplateStatus::LateWait;
+    check(marked, "late_level: J, at 20, is marked for a height 97 beyond its tip and waits");
+    if (!marked) return;
+    bool waits20 = true;
+    for (std::uint64_t x = 1; x < y; ++x) {
+        (void)h[j].on_carrier(0, *pb::encode_fc_carrier(0, *even.bodies.get(at_pos(even, x)), 16));
+        if (x <= at20) waits20 = waits20 && h[j].hold_state().late;
+    }
+    const auto page = [&](std::size_t s) {  // the server's headers after J's tip, in one page
+        h.q.clear();
+        if (!h[j].request_headers(s, h[j].tree().best().id, h[s].tree().best().id, static_cast<std::uint16_t>(kPruneJ), h.now)
+            || h.q.empty())
+            return false;
+        const std::vector<std::vector<std::uint8_t>> reply = h[s].serve_getheaders(j, h.q.front().frame, h.now).frames;
+        h.q.clear();
+        if (reply.empty()) return false;
+        (void)h[j].on_headers(s, reply.front(), h.now);
+        return h[j].shows_other_side(s);
+    };
+    const bool followed = waits20 && h[j].tree().best().id == at23.tree.best().id && !h[j].hold_state().late;
+    check(followed && page(0) && !h[j].hold_state().late && status() == pb::TemplateStatus::Ok,
+          "late_level: J follows the chain to 23 and is level with that height: the mark ends, and with 96 heights beyond 23 "
+          "the question gives jobs");
+    check(page(1) && h[j].hold_state().late && h[j].hold_state().late_h == y && status() == pb::TemplateStatus::LateWait,
+          "late_level: with 97 heights beyond 23 the question makes J wait");
+    // a carrier at 23 on the same parent, two heights up, that the fork choice prefers: the same work, a lower id
+    pb::CarrierBodyV3 up;
+    bool lower = false;
+    for (std::uint64_t n = 1; n <= 512 && !lower; ++n) {
+        up = carrier_on(at22, at22.tree.best().id, at22.tree.best().H + step, {}, 1, 49200 + n,
+                        [](pb::ReceiptBodyV3& b) { b.side.ballot = pb::make_ballot(0, false); });
+        lower = pb::receipt_id(up.own) < at23.tree.best().id;
+    }
+    h.mon_tip = at22.tree.best().H + step;
+    (void)h[j].on_carrier(0, *pb::encode_fc_carrier(0, up, 16));
+    check(lower && h[j].tree().best().id == pb::receipt_id(up.own) && !h[j].hold_state().late
+                  && status() == pb::TemplateStatus::Ok,
+          "late_level: the best tip at 23 two heights up is level with the height of the question's mark: J gives jobs again");
 }
 
 // late_comparison: header pages delivered one by one to nodes whose tip is 23. J starts from the old chain at 23; server 0
@@ -26933,6 +27028,7 @@ int main(int argc, char** argv) {
                                 {"memory_passed", memory_passed, 31},
                                 {"late_joiner_hold", late_joiner_hold, 1},
                                 {"late_least_header", late_least_header, 1},
+                                {"late_level", late_level, 1},
                                 {"late_comparison", late_comparison, 1},
                                 {"late_limit", late_limit, 1},
                                 {"open_link_moved_peer", open_link_moved_peer, 3},

@@ -2732,6 +2732,7 @@ private:
     struct LateWait {
         std::uint64_t h_act = 0;
         std::uint64_t since_s = 0;
+        std::uint64_t h = 0;  // the mark: the checked Monero height it was taken for (0: an empty store's, or the clock)
     };
     struct HeaderRequest {
         Hash32 fork{};  // the held carrier the branch forks from
@@ -3435,7 +3436,9 @@ private:
         late_open_ = false;
         if (rests_on_claims()) return;
         const CarrierNode& b = tree_->best();
-        if (late_ && b.pos >= late_->h_act) {  // the best tip is at or past the marked position: the wait is over
+        // the wait is over when the best tip is at or past the marked position, or when the height a node with a chain was
+        // marked for is no more than open_bins above that chain now: it is level, and the question decides as for any other
+        if (late_ && (b.pos >= late_->h_act || (late_->h != 0 && late_->h <= b.H + cfg_.p.open_bins))) {
             late_.reset();
             paused_.clear();  // the comparisons were made against the tip below it
             moved_to_.clear();
@@ -3445,7 +3448,7 @@ private:
         for (const auto& [peer, s] : seen_) {
             if (!s.states(x, b.rs.epoch_cur)) continue;
             if (s.h > b.H + cfg_.p.open_bins) {
-                late_mark(x);
+                late_mark(x, s.h);
                 return;
             }
             late_open_ = late_open_ || s.open;
@@ -3455,18 +3458,20 @@ private:
     }
     // The joiner's attempt ended at the hold: the server's chain went past the activation position vote_at of a passed
     // vote with the old rules. A node without a chain of its own waits at once. A node with one waits when that chain
-    // reaches more than open_bins Monero heights beyond its own best tip, at the height the attempt checked (vote_h): it
-    // was off for longer than its peers keep its tip, they serve it no header page, and it would come to vote_at alone.
-    // Else it works on; at the position before vote_at late_question asks. A HELLO's height is a claim and stops no node.
+    // reaches more than open_bins Monero heights beyond its own best tip, at the height the attempt checked (vote_h): it is
+    // that far behind, and at work it could come to vote_at alone, whether its peers still serve it header pages or not.
+    // Else it works on; at the position before vote_at late_question asks. The mark of a node with a chain carries that
+    // height, so it ends when the node is level with it. A HELLO's height is a claim and stops no node.
     void late_hold(const AttemptReport& r) {
         if (has_own_chain() && r.vote_h <= tree_->best().H + cfg_.p.open_bins) return;
-        late_mark(r.vote_at);
+        late_mark(r.vote_at, has_own_chain() ? r.vote_h : 0);
     }
     // The mark: the node waits below h_act (0: no such position; a best tip at or past it: no wait). It goes when the
-    // best tip reaches h_act or a joined state is adopted; nothing of it is stored.
-    void late_mark(std::uint64_t h_act) {
+    // best tip reaches h_act, when the node is level with h, the checked height it was taken for (0: an empty store, never
+    // asked again), or when a joined state is adopted; nothing of it is stored.
+    void late_mark(std::uint64_t h_act, std::uint64_t h) {
         if (late_ || h_act == 0 || tree_->best().pos >= h_act) return;
-        late_ = LateWait{h_act, clock_s_};
+        late_ = LateWait{h_act, clock_s_, h};
         late_open_ = false;
     }
     // The checked branch, followed as far as the tree holds it, ends where a vote takes effect: the state of its last
