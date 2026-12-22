@@ -53,6 +53,12 @@
 //        saw (SR10k). Real Path B job source with a stub make function; the
 //        legs set the order through the session binder, a template source that
 //        forwards to the job source, and the template hook.
+//   SF1  five shares of one miner on one job over one connection, five
+//        nonces, the template replaced after the second: each is answered OK
+//        and reaches the sink on that job; so does a sixth when three
+//        templates have come since; when four have, the job is gone and a
+//        share on it is refused. Real Path B job source, a verifier whose
+//        every hash meets the share's difficulty.
 // Stub verifier (no RandomX), no monerod. Ephemeral loopback port.
 // Nonzero exit on any failure.
 // ===========================================================================
@@ -63,6 +69,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -788,6 +795,127 @@ int main() {
 
         for (int fd : {fa, fb, fc, fdd, fe, ff, fg, fhq, fhp, fiq, fim, fj, fk}) ::close(fd);
         L10.stop();
+    }
+    // ── SF1: five shares of one miner on one job ──
+    {
+        pb::PathbJobSource jsF([](const pb::PathbTemplate& t, const pb::PathbSession&) -> std::optional<pb::PathbJob> {
+            pb::PathbJob j;   // as SR10's stub
+            j.body.blob.major = 16;
+            j.body.blob.minor = 16;
+            j.body.blob.timestamp = 1700000000ull + t.h;
+            std::copy(t.p_r.begin(), t.p_r.end(), j.body.blob.prev_id.begin());
+            j.body.blob.tree_root.fill(0x5a);
+            j.body.blob.tx_count = 1;
+            j.h = t.h;
+            j.d = t.d;
+            return j;
+        });
+        struct MeetsAll final : strat::IPowVerifier {
+            bool randomx_hash(const std::uint8_t*, std::size_t, std::uint64_t,
+                              const std::array<std::uint8_t, strat::HASH_SIZE>&,
+                              std::array<std::uint8_t, strat::HASH_SIZE>& out, bool) override {
+                out.fill(0);
+                return true;
+            }
+            bool meets_target(const std::array<std::uint8_t, strat::HASH_SIZE>&, std::uint64_t) const override { return true; }
+        } vF;
+        // what reaches the sink: each share, and whether its job is still given out for own shares then
+        struct Taken final : strat::IShareSink {
+            explicit Taken(const pb::PathbJobSource& s) : source(s) {}
+            const pb::PathbJobSource& source;
+            mutable std::mutex mu;
+            std::vector<strat::AcceptedShare> got;
+            std::size_t issued = 0;
+            void on_accepted_share(const strat::AcceptedShare& a) override {
+                std::lock_guard<std::mutex> g(mu);
+                got.push_back(a);
+                issued += source.issued(a.template_id, a.extra_nonce).has_value() ? 1 : 0;
+            }
+            void submit_network_block(std::uint32_t, std::uint32_t, std::uint32_t) override {}
+            // `n` shares, all counted, all on the first one's template and extra nonce, each with a nonce of its own
+            bool one_job(std::size_t n) const {
+                std::lock_guard<std::mutex> g(mu);
+                bool ok = got.size() == n && issued == n;
+                for (std::size_t i = 0; ok && i < got.size(); ++i) {
+                    ok = got[i].template_id == got[0].template_id && got[i].extra_nonce == got[0].extra_nonce;
+                    for (std::size_t k = 0; ok && k < i; ++k) ok = got[k].nonce != got[i].nonce;
+                }
+                return ok;
+            }
+        } sF(jsF);
+        auto next_template = [&jsF, h = std::uint64_t{4000}]() mutable {
+            pb::PathbTemplate t;
+            t.status = pb::TemplateStatus::Ok;
+            t.h = ++h;
+            t.hf = 16;
+            t.d = 16;
+            t.p_r.fill(0x31);
+            pb::JobNetwork net;
+            net.seed = t.p_r;   // a job needs a seed; no difficulty: no Monero block here
+            jsF.set_template(t, net);
+        };
+        next_template();
+        c2pool::v37n::xmr::o2::StratumListenerOptions oF;   // the budgets as shipped
+        oF.bind_host = lo.bind_host; oF.bind_port = 0;
+        c2pool::v37n::xmr::o2::StratumListener LF(jsF, vF, sF, oF);
+        LF.set_session_binder([&jsF](std::uint32_t en, const std::string&, const std::optional<std::uint32_t>&) {
+            jsF.bind(en, pb::PathbSession{});
+        });
+        if (std::string e = LF.bind(); !e.empty()) { check("SF1 bind", false, e); return 1; }
+        LF.start();
+        const int fdF = connect_to(LF.bound_port());
+        send_line(fdF, kLogin);
+        const std::string loginF = read_line(fdF, 3000), key = "\"job_id\":\"";
+        const std::size_t at = loginF.find(key);
+        const std::string jobF = at == std::string::npos
+                                         ? std::string()
+                                         : loginF.substr(at + key.size(), loginF.find('"', at + key.size()) - at - key.size());
+        // the next line that holds `what`; job pushes come between the answers
+        const auto line_with = [fdF](const std::string& what) {
+            const auto until = Clock::now() + std::chrono::seconds(10);
+            while (Clock::now() < until) {
+                const std::string l = read_line(fdF, 3000);
+                if (l == "<EOF>" || l.find(what) != std::string::npos) return l;
+            }
+            return std::string();
+        };
+        const auto submit = [&](int id, int nonce) {
+            char hexed[16];
+            std::snprintf(hexed, sizeof hexed, "%08x", static_cast<unsigned>(nonce));
+            const std::string l = R"({"id":)" + std::to_string(id) +
+                                  R"(,"jsonrpc":"2.0","method":"submit","params":{"id":"1","job_id":")" + jobF +
+                                  R"(","nonce":")" + hexed + R"(","result":")" + std::string(64, '0') + R"("}})" + "\n";
+            (void)!::send(fdF, l.data(), l.size(), MSG_NOSIGNAL);   // a closed connection is an answer that does not come
+            return line_with("\"id\":" + std::to_string(id) + ",");
+        };
+        const auto replaced = [&] {   // a new template, and its job at the miner
+            next_template();
+            LF.notify_new_template();
+            return line_with("\"method\":\"job\"") != "<EOF>";
+        };
+        const auto answered_ok = [](const std::string& l) { return l.find("\"status\":\"OK\"") != std::string::npos; };
+        bool all_ok = !jobF.empty();
+        std::string wrong;
+        for (int k = 0; k < 5; ++k) {
+            if (k == 2) all_ok = replaced() && all_ok;   // the first of them has moved the pool's tip
+            const std::string r = submit(10 + k, 1 + k);
+            if (!answered_ok(r)) { all_ok = false; wrong += " " + std::to_string(k + 1) + ":'" + first_line(r) + "'"; }
+        }
+        const auto stF = LF.stats();
+        check("SF1 five shares on one job, five nonces, the template replaced after the second: each answered OK, none a "
+              "duplicate or stale, all five at the sink on that job",
+              all_ok && sF.one_job(5) && stF.submits_duplicate == 0 && stF.rejected_submits == 0,
+              wrong.empty() ? std::string("no wrong answer") : "wrong:" + wrong);
+        const bool more = replaced() && replaced();
+        const std::string r6 = submit(20, 6);
+        check("SF1 a sixth on it when three templates have come since: answered OK and counted",
+              more && answered_ok(r6) && sF.one_job(6), "'" + first_line(r6) + "'");
+        const bool fourth = replaced();
+        const std::string r7 = submit(21, 7);
+        check("SF1 one more when four have: the job is gone, the share is refused and does not reach the sink",
+              fourth && has_error(r7) && sF.one_job(6), "'" + first_line(r7) + "'");
+        ::close(fdF);
+        LF.stop();
     }
     std::printf("  timing: cold-boot first job %ld ms, resume a2 %ld ms / b %ld ms, gap-end %ld ms\n", dA, dA2, dB, dC);
     std::printf("== %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
