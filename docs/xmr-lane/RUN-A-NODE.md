@@ -732,8 +732,8 @@ The lines to watch:
 | `status: up=... monero=<h> best pos=<n> id=... cum_work=... pending=... template=ok` | `monero` is the Monero tip, `best pos` the position of the best carrier, `pending` the receipts waiting for a carrier |
 | `time: t=<unix ms>` | the line after `status: up=`: the node's wall clock when it printed the status block, in Unix milliseconds |
 | `roots: tip=<16 hex>` | the line after `time: t=`: the tip of the current template; `window_root` and `mmr_root` on `status: up=` are that tip's (`-`: no template). The web view's `roots_tip` is the same tip. |
-| `behind Monero: the pool's newest share is on Monero block ...` | the pool stood still, or its hash rate fell, and its shares stand more than two blocks below the Monero tip. The pool goes on and climbs back, two blocks a share at most. Until it has caught up no Monero block can be found; the shares made until then are recorded and paid by the blocks found after that. No line: the pool is level with Monero. |
-| `template=defer (...) the pool's newest share is on Monero block ...` | this node does not hold the Monero rows under that share and gives no work. The line says which rows it has and what to do ([Restart and resume](#9-restart-and-resume)). |
+| `behind Monero: the newest share this node holds is on Monero block ...` | that share stands more than two blocks below the Monero tip. After a restart this is usual for a while: the node has not taken the newer shares yet. If it stays, the pool stood still or its hash rate fell. A pool climbs back by itself, two blocks a share at most. Until it is level no Monero block can be found; the recorded shares are paid by the blocks found after that. No line: level with Monero. |
+| `template=defer (...) the newest share this node holds is on Monero block ...` | this node does not have the Monero rows under that share, or their weights, and gives no work. The line says what is missing and what to do ([Restart and resume](#9-restart-and-resume)). |
 | `template <n>: tip=... x=... h=... d=... R=... n_tx=...` | a new template: the carrier tip it builds on, the Monero height `h`, the pool's `d`, the reward `R`, the transactions |
 | `found h=... id=... landed=...` | a Monero block found on this node's job |
 | `relay: peers in= out= ready= ... hello ok= rej= ...` | relay links to other pool nodes. `ready` should equal your peer count. |
@@ -783,17 +783,24 @@ then, about half a megabyte of memory a day. A node that was off all that time
 takes them from its chain snapshot, so keep `--native-snapshot-path`.
 
 One chain snapshot file belongs to one pool. Another pool on the same file, or
-`--follow-only`, lets the old rows go. Nothing is lost by it: when the status line
-says that the pool's newest share needs rows this node does not have, stop the
-node, move the snapshot file aside and start it again. It walks from its anchor
-and keeps them.
+`--follow-only`, lets the old rows go. No share is lost by it, but the node gives
+no work until it has them again: when the `template=defer` line says that rows or
+their weights are missing, stop the node, move the snapshot file aside and start
+it again. It walks from its anchor and keeps them.
 
 The anchor must lie at least 60 blocks below the Monero block of the pool's newest
-share. A new release has a newer anchor. If the pool stood still when it came out,
-that anchor can be too new: each release carries the anchor before it too, with
-its output-set file. Start one node with those two (`--native-anchor <file>
---native-output-set <file>`); the other nodes wait and take the pool's chain from
-it.
+share. A new release has a newer anchor, and a chain snapshot made with another
+anchor is not read. If the pool stood still when the release came out, its anchor
+can be too new. Each release therefore carries the anchor before it too, with that
+anchor's output-set file. What a node does then depends on what it has:
+
+| This node | What it does with the new anchor | When it goes on |
+|---|---|---|
+| has this pool's store: it was in the pool before | gives no work; its `template=defer` line says that its walk begins too late | when you stop it and start it with the older anchor and its file: `--native-anchor <file> --native-output-set <file>`. Its old chain snapshot fits that anchor again if the new release has not written over it; if it has, the node walks. **Every** node with a store needs this. Left as it is it gives no work for thousands of the pool's shares. |
+| is new to this pool | waits, and asks its peers for the pool's chain | by itself, about a day and a half after the pool is level with Monero again: a node that joins reads some 3,340 shares back and the 735 Monero blocks under the oldest of them, and all of these must lie above its anchor. With the older anchor it joins as soon as its walk is done. |
+
+Once the pool is level again and has gone on for two days, start the nodes with the
+new anchor as usual.
 
 The follower keeps its Monero rows across a restart in the node's data
 directory: `row_weights`, `row_weights_kept` (the rows within 720 blocks of the tip,
