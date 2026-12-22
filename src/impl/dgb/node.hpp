@@ -568,6 +568,11 @@ public:
 
     /// Broadcast a locally-generated (or newly-received) share to all peers.
     void broadcast_share(const uint256& share_hash);
+    // LevelDB: the row of a share, and a locally created share stored like a
+    // received one (caller holds the tracker lock). False: not stored.
+    static c2pool::storage::SharechainStorage::ShareBatchEntry share_db_entry(ShareType& share,
+                                                                               const chain::RawShare* raw);
+    bool persist_local_share(const uint256& hash);
 
     /// Start downloading shares from a peer, beginning at `target_hash`.
     /// Recursively fetches parents until the chain is connected or CHAIN_LENGTH reached.

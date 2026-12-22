@@ -2142,6 +2142,11 @@ int run_node(const core::CoinParams& params, bool testnet,
                         LOG_WARNING << "[DGB-MINT] create_local_share threw: " << e.what();
                         return uint256();
                     }
+                    // Into LevelDB like a received share, before any peer has it: a restart
+                    // then reloads our own shares too.
+                    if (!share_hash.IsNull() && !p2p_node.persist_local_share(share_hash))
+                        LOG_WARNING << "[DGB-MINT] share " << share_hash.GetHex().substr(0, 16)
+                                    << " not stored (no LevelDB): only peers can give it back after a restart";
                     // #2250: every minted share, with its DOA verdict (read by
                     // mining_submit before this lock) and the byte it carries.
                     if (!share_hash.IsNull())
