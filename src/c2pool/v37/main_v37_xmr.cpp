@@ -655,7 +655,8 @@ static int run_follow_only(XmrNodeConfig& cfg, const PathbFlags& pf) {
     };
     io.now_s = now_s;
     AltBytes alt_bytes;
-    pb::RowsSaver rows_saver([&rows](std::string& w) { return rows.save(w); }, [](const std::string& w) {
+    // while the node keeps a snapshot it could not take, its rows' weights stay as well
+    pb::RowsSaver rows_saver([&rows, nn](std::string& w) { return nn->keeps_a_snapshot() || rows.save(w); }, [](const std::string& w) {
         std::printf("follow-only: row weights %s\n", w.c_str());
     });
     io.idle = [&]() {
@@ -1164,9 +1165,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         // the follower's rows, once for every way out from here on: each stops the backend, which writes the chain image.
         // row_weights (every main-chain row the index holds) and row_weights_kept with its blobs. The image alone brings
         // back the weights of its last blocks only, and the next start needs those of the blocks below the starting block
-        // too
+        // too. While the node keeps a snapshot it could not take, those of that one stay
         std::string w;
-        const bool saved = rows.save(w);  // in place and `w` not empty: the directory could not be synced
+        const bool saved = nn->keeps_a_snapshot() || rows.save(w);  // in place and `w` not empty: the directory could not be synced
         if (!saved || !w.empty()) std::printf("follower: row weights save%s: %s\n", saved ? "d, but" : " FAILED", w.c_str());
     }
     if (so.stopped) {
@@ -1750,7 +1751,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     const std::uint64_t prune_every_s = 60;
     const std::uint64_t save_every_s = 60;
     // the follower rows' periodic save, off this thread; declared after the rows and the native node, so it ends first
-    pb::RowsSaver rows_saver([&rows](std::string& w) { return rows.save(w); }, [](const std::string& w) {
+    pb::RowsSaver rows_saver([&rows, nn](std::string& w) { return nn->keeps_a_snapshot() || rows.save(w); }, [](const std::string& w) {
         std::printf("follower: row weights %s\n", w.c_str());
     });
     LaneSuspendState lane_state;

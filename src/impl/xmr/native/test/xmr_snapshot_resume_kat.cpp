@@ -118,7 +118,7 @@
 //                    cannot give one back, is not used any more: ring checks go
 //                    off, the log names the block, once.
 //   M  NO MEMORY  -- a start that finds no memory for the image or for the
-//                    overlay says which and goes on from its root.
+//                    overlay says so and goes on from its root.
 //   N  THE PARTS ON THE DISK -- saves that make parts, the first from the file
 //                    of a build that made none, then over the deepest switch the
 //                    index allows: a cut before every call, and then before every
@@ -147,6 +147,14 @@
 //                    next save, and one that was taken away while the node ran is
 //                    there again after it. A set left behind the chain gives no
 //                    part.
+//   P  KEPT       -- a pair that a start could not take for want of memory, or
+//                    because the image, the overlay or a part could not be opened
+//                    or read just then, stays on the disk with its parts: no save
+//                    of the walk, the clean stop's neither, takes its place, and
+//                    the next start resumes with it. It goes when the walk stands
+//                    as high, when the next start cannot take it either, and at
+//                    once when its bytes are wrong. A small file is the sign
+//                    between the two starts.
 //
 // No sockets are dialled (the node is configured with no peers and no seeds),
 // no daemon is contacted, and no RandomX is linked: the PoW gate is driven by a
@@ -951,16 +959,19 @@ void test_anchor_resume_is_behind_gate4() {
 // ===========================================================================
 // The image file and the boot overlay beside it (`<path>.outset`: sha256 of the image, then the fixture set's
 // overlay), as a node's save writes them.
-bool write_pair(const std::string& path, GenesisChain& src, const std::vector<std::uint8_t>& image) {
+bool write_pair(const std::string& path, const native::ChainOutputSet& outs, const std::vector<std::uint8_t>& image) {
     std::vector<std::uint8_t> ovl;
     std::string               why;
-    if (!src.outs.serialize_overlay(ovl, why)) return false;
+    if (!outs.serialize_overlay(ovl, why)) return false;
     native::anchor_hash::Sha256 h;
     h.update(image.data(), image.size());
     const std::array<std::uint8_t, 32> d = h.finish();
     std::vector<std::uint8_t> ofile(d.begin(), d.end());
     ofile.insert(ofile.end(), ovl.begin(), ovl.end());
     return write_file(path, rt::encode_snapshot_envelope(regtest_genesis_key(), image)) && write_file(path + ".outset", ofile);
+}
+bool write_pair(const std::string& path, GenesisChain& src, const std::vector<std::uint8_t>& image) {
+    return write_pair(path, src.outs, image);
 }
 
 rt::NativeNodeConfig node_cfg(const std::string& snap_path) {
@@ -2085,7 +2096,7 @@ bool save_pair(const std::string& path, const PairBytes& p, ModelSys& sys, std::
 }
 
 void forget(const std::string& path) {   // every name a save of `path` uses
-    for (const char* s : {"", ".tmp", ".outset", ".outset.tmp", ".outset.next", ".outset.next.tmp"}) {
+    for (const char* s : {"", ".tmp", ".outset", ".outset.tmp", ".outset.next", ".outset.next.tmp", ".kept", ".kept.tmp"}) {
         std::error_code ec;
         std::filesystem::remove(path + s, ec);
     }
@@ -2800,7 +2811,7 @@ void test_node_no_memory_for_a_file() {
         }
         const bool failed = failing_alloc::disarm();
         const std::vector<std::string> log = node.take_log();
-        kat::checkf(laid && failed && started && !threw && log_has(log, ("cannot take in " + name).c_str()),
+        kat::checkf(laid && failed && started && !threw && log_has(log, ("cannot take in the snapshot at " + path).c_str()),
                     "nomem: a start with no memory for the %s goes on and says so (threw %d, %s)",
                     overlay ? "overlay" : "image", threw ? 1 : 0, start_why.c_str());
         const rt::NodeStatus st = started ? node.status() : rt::NodeStatus{};
@@ -3233,6 +3244,18 @@ void test_the_parts_at_every_cut() {
 // ===========================================================================
 // O. THE NODE AND ITS PARTS
 // ===========================================================================
+// Blocks more on the fixture's chain, in the fixture and in the node. false: one of them did not connect.
+bool go_on(GenesisChain& chain, rt::NativeNode& node, std::uint64_t blocks) {
+    bool ok = true;
+    for (std::uint64_t i = 0; i < blocks; ++i) {
+        const std::uint64_t h = chain.tip_height() + 1;
+        const BlockEntry    e = GenesisChain::block_for(chain.tip_id(), h, agc_at(chain.idx, h - 1));
+        ok = chain.idx.offer_block(nullptr, e, true).outcome == OfferOutcome::Connected
+             && node.index().offer_block(nullptr, e, true).outcome == OfferOutcome::Connected && ok;
+    }
+    return ok;
+}
+
 void test_node_makes_parts() {
     const std::string path = "snapres_kat_nodeparts.snap";
     constexpr std::uint64_t kLong = 20;   // four parts and four blocks over them, at kRows rows
@@ -3248,17 +3271,7 @@ void test_node_makes_parts() {
         c.row_retention = rows;
         return c;
     };
-    // Blocks more on the fixture's chain, in the fixture and in the node.
-    const auto go_on = [&](rt::NativeNode& node, std::uint64_t blocks) {
-        bool ok = true;
-        for (std::uint64_t i = 0; i < blocks; ++i) {
-            const std::uint64_t h = src.tip_height() + 1;
-            const BlockEntry    e = GenesisChain::block_for(src.tip_id(), h, agc_at(src.idx, h - 1));
-            ok = src.idx.offer_block(nullptr, e, true).outcome == OfferOutcome::Connected
-                 && node.index().offer_block(nullptr, e, true).outcome == OfferOutcome::Connected && ok;
-        }
-        return ok;
-    };
+    const auto on = [&](rt::NativeNode& node, std::uint64_t blocks) { return go_on(src, node, blocks); };
     // The blocks of each part the files list, in order, when the files hold the set of the fixture's chain; empty: no.
     const auto parts_on_disk = [&] {
         std::vector<std::uint64_t> blocks;
@@ -3307,10 +3320,10 @@ void test_node_makes_parts() {
                     "nodeparts: the next start resumes with the parts and makes none anew (%s)", start_why.c_str());
         const std::string stray = rt::output_part_prefix(path) + "1-of-another-chain";
         const bool        laid  = write_file(stray, genesis_blob());
-        const bool        two   = go_on(node, 2) && node.save_snapshot_now("no part is due") && parts_on_disk() == Blocks(4, kRows);
+        const bool        two   = on(node, 2) && node.save_snapshot_now("no part is due") && parts_on_disk() == Blocks(4, kRows);
         kat::checkf(two && laid && !std::filesystem::exists(stray) && log_has(node.take_log(), "1 files of parts it does not list"),
                     "nodeparts: a save with no part due lists the ones there are, and what nobody lists goes (%s)", why.c_str());
-        const bool one = go_on(node, 1) && node.save_snapshot_now("one part is due");
+        const bool one = on(node, 1) && node.save_snapshot_now("one part is due");
         const std::vector<std::string> said = node.take_log();
         kat::checkf(one && parts_on_disk() == Blocks(5, kRows) && log_has(said, "[snapshot] 1 part of 4 final"),
                     "nodeparts: with its last block final the next part is made, and the files are the set of the chain (%s)",
@@ -3335,7 +3348,7 @@ void test_node_makes_parts() {
                             "nodeparts: a release that keeps more rows resumes over parts of the old number (%s)", start_why.c_str());
                 kat::checkf(node.index().final_height() == 5 * kRows, "nodeparts: what lies in them stays final for it (%llu)",
                             (unsigned long long)node.index().final_height());
-                laid = go_on(node, 4 * kRows) && laid;
+                laid = on(node, 4 * kRows) && laid;
             }
             node.stop();
         }
@@ -3413,18 +3426,188 @@ void test_node_makes_parts() {
         // part, for a set left behind the chain may hold other blocks than the chain does
         forget(path);
         std::vector<std::uint8_t> img;
-        GenesisChain   at(kLong + 2), on(kLong + 2 + 2 * kRows);   // four parts and six blocks over them; two parts' worth more
+        GenesisChain   at(kLong + 2), more(kLong + 2 + 2 * kRows);   // four parts and six blocks over them; two parts' worth more
         const bool     laid = at.idx.save_snapshot(img, why) && write_pair(path, at, img);
         rt::NativeNode node(cfg(kRows));
         std::string    start_why;
         const bool     started = laid && node.start(start_why) && log_has(node.take_log(), "[snapshot] RESUMED");
         const std::vector<std::string> before = part_files(path);
-        const bool     alone = on.idx.save_snapshot(img, why) && node.index().load_snapshot(img, why)
+        const bool     alone = more.idx.save_snapshot(img, why) && node.index().load_snapshot(img, why)
                            && node.index().final_height() >= kLong;
         (void)node.save_snapshot_now("a set left behind");
         kat::checkf(started && alone && before.size() == kLong / kRows - 1 && part_files(path) == before,
                     "nodeparts: a set that is not at the index's tip gives no part (%llu files, then %llu: %s%s)",
                     (unsigned long long)before.size(), (unsigned long long)part_files(path).size(), start_why.c_str(), why.c_str());
+        node.stop();
+    }
+    forget(path);
+}
+
+// ===========================================================================
+// P. A PAIR THAT COULD NOT BE TAKEN NOW
+// ===========================================================================
+void test_node_keeps_what_it_could_not_take() {
+    namespace fs = std::filesystem;
+    const std::string path = "snapres_kat_kept.snap";
+    const std::string overlay = rt::snapshot_overlay_path(path), sign = rt::snapshot_kept_path(path);
+    constexpr std::uint64_t kHigh = 3 * kRows;   // two parts and four blocks over them
+    GenesisChain              src(kHigh);
+    std::vector<std::uint8_t> image;
+    std::string               why;
+    // A set of the same blocks, the newest with so many outputs that its overlay is larger than anything else a start
+    // asks memory for (part M's measure): it can be made to find none for that file alone.
+    const std::size_t      large = native::MAX_CHAIN_ENTRY_IDS * sizeof(Hash);
+    native::ChainOutputSet outs(0);
+    bool fed = src.idx.save_snapshot(image, why);
+    for (std::uint64_t h = 1; h <= kHigh; ++h) {
+        native::BlockTxEvent ev;
+        ev.height             = h;
+        ev.block_id           = src.ids[static_cast<std::size_t>(h - 1)];
+        ev.first_output_index = outs.frontier();
+        ev.outputs.resize(h == kHigh ? large / sizeof(native::OutputRecord) : 1);
+        for (native::OutputRecord& o : ev.outputs) {
+            o.pubkey = tagged(h, 0, 1);
+            o.height = h;
+        }
+        fed = outs.on_block_connected(ev) && fed;
+    }
+    rt::NativeNodeConfig cfg = node_cfg(path);
+    cfg.row_retention = kRows;
+    cfg.boot          = rt::BootMode::LocalGenesis;   // so that the node can walk without a peer
+    std::map<std::string, std::vector<std::uint8_t>> files;   // the pair and its parts, as a clean stop leaves them
+    {
+        forget(path);
+        fed = write_pair(path, outs, image) && fed;
+        rt::NativeNode node(cfg);
+        std::string    start_why;
+        fed = node.start(start_why) && log_has(node.take_log(), "[snapshot] RESUMED") && fed;
+        node.stop();
+        for (const std::string& f : part_files(path)) files[f] = read_file(f);
+        fed = files.size() == 2 && fed;
+        files[path]    = read_file(path);
+        files[overlay] = read_file(overlay);
+    }
+    kat::checkf(fed && !fs::exists(sign), "kept: the fixture: a pair with two parts (%llu files: %s)", (unsigned long long)files.size(),
+                why.c_str());
+    if (!fed) { forget(path); return; }
+    {   // the height of a kept image: off its first bytes, the depth of the tip over the base counted
+        const std::size_t               n = native::ChainIndex::IMAGE_HEAD;
+        const std::vector<std::uint8_t> head(image.begin(), image.begin() + static_cast<std::ptrdiff_t>(n));
+        const std::vector<std::uint8_t> on_disk = rt::snapshot_image_head(path, n);
+        kat::check(image_u64(image, kImageDepthOff) == kHigh && native::ChainIndex::image_tip_height(head) == kHigh
+                       && native::ChainIndex::image_tip_height(on_disk) == kHigh && !native::ChainIndex::image_tip_height({}),
+                   "kept: the height an image stands at is read off its first bytes");
+    }
+    const std::string first_part = files.lower_bound(rt::output_part_prefix(path))->first;
+    const auto lay = [&] {
+        forget(path);
+        for (const auto& f : files) (void)write_file(f.first, f.second);
+    };
+    const auto as_they_were = [&](const std::string& but) {   // every file but the one the leg spoiled
+        bool same = true;
+        for (const auto& f : files) same = same && (f.first == but || read_file(f.first) == f.second);
+        return same;
+    };
+    const auto walked_pair = [&](GenesisChain& walk) {   // the files are the walk's own set, and nothing else is left
+        native::ChainOutputSet    set(0);
+        std::vector<std::uint8_t> img;
+        return set_from(path, set, img, why) && set.set_digest() == walk.outs.set_digest()
+               && part_files(path) == listed_files(path, set) && !fs::exists(sign);
+    };
+    std::error_code ec;
+
+    enum class How { NoMemory, NotOpened, NotRead };
+    struct Cause { const char* what; std::string name; How how; };
+    const Cause causes[] = {{"finds no memory for the overlay", "", How::NoMemory},
+                            {"cannot open the image", path, How::NotOpened},
+                            {"cannot open the overlay", overlay, How::NotOpened},
+                            {"cannot open a part", first_part, How::NotOpened},
+                            {"cannot read a part", first_part, How::NotRead}};
+    for (const Cause& c : causes) {
+        lay();
+        if (c.how != How::NoMemory) fs::remove(c.name, ec);
+        if (c.how == How::NotOpened) fs::create_symlink(c.name, c.name, ec);   // a link to itself is there and does not open
+        if (c.how == How::NotRead) fs::create_directory(c.name, ec);           // a directory opens and does not read
+        {
+            GenesisChain   walk(0);
+            rt::NativeNode node(cfg);
+            std::string    start_why;
+            bool           started = false;
+            if (c.how == How::NoMemory) failing_alloc::arm(large / 2);
+            try {
+                started = node.start(start_why);
+            } catch (const std::exception& e) {
+                start_why = e.what();
+            }
+            const bool failed  = c.how != How::NoMemory || failing_alloc::disarm();
+            const std::vector<std::string> log = node.take_log();
+            const bool went = go_on(walk, node, kRows + 1) && node.save_snapshot_now("below it");
+            kat::checkf(started && failed && !log_has(log, "[snapshot] RESUMED") && log_has(log, "[snapshot] KEPT: ") && fs::exists(sign)
+                            && node.keeps_a_snapshot(),   // what its owner saves beside a snapshot waits too
+                        "kept: a start that %s keeps the pair and says so (%s)", c.what, start_why.c_str());
+            kat::checkf(went && as_they_were(c.name), "kept: no save of its walk takes the pair's place (it %s)", c.what);
+            node.stop();
+            kat::checkf(as_they_were(c.name) && fs::exists(sign), "kept: nor does its clean stop (it %s)", c.what);
+        }
+        if (c.how != How::NoMemory) {
+            fs::remove(c.name, ec);
+            (void)write_file(c.name, files[c.name]);
+        }
+        rt::NativeNode again(cfg);
+        std::string    start_why;
+        const bool     started = again.start(start_why);
+        kat::checkf(started && log_has(again.take_log(), ("[snapshot] RESUMED at height " + std::to_string(kHigh)).c_str())
+                            && !fs::exists(sign) && !again.keeps_a_snapshot(),
+                    "kept: the next start takes it, its parts too (after one that %s: %s)", c.what, start_why.c_str());
+        again.stop();
+    }
+    {   // the walk stands as high: only then does a save take its place
+        lay();
+        fs::remove(first_part, ec);
+        fs::create_symlink(first_part, first_part, ec);
+        GenesisChain   walk(0);
+        rt::NativeNode node(cfg);
+        std::string    start_why;
+        const bool     below = node.start(start_why) && go_on(walk, node, kHigh - 1) && node.save_snapshot_now("one below it")
+                           && as_they_were(first_part) && fs::exists(sign);
+        const bool     level = go_on(walk, node, 1) && node.save_snapshot_now("as high");
+        kat::checkf(below && level && walked_pair(walk) && !node.keeps_a_snapshot()
+                        && log_has(node.take_log(), "as high as the snapshot that was kept"),
+                    "kept: a walk that stands as high takes its place, and its parts go (%s%s)", start_why.c_str(), why.c_str());
+        node.stop();
+    }
+    {   // the next start cannot take it either
+        lay();
+        fs::remove(first_part, ec);
+        fs::create_symlink(first_part, first_part, ec);
+        std::string start_why;
+        bool        once = false;
+        {
+            rt::NativeNode node(cfg);
+            once = node.start(start_why) && log_has(node.take_log(), "[snapshot] KEPT: ");
+            node.stop();
+        }
+        GenesisChain   walk(0);
+        rt::NativeNode node(cfg);
+        const bool     twice = node.start(start_why) && log_has(node.take_log(), "could not take the snapshot either")
+                               && !node.keeps_a_snapshot();
+        const bool     went  = go_on(walk, node, kRows + 1) && node.save_snapshot_now("after a second look");
+        kat::checkf(once && twice && went && walked_pair(walk), "kept: no longer than to the next start: its saves take the place (%s%s)",
+                    start_why.c_str(), why.c_str());
+        node.stop();
+    }
+    {   // bytes that are wrong are not worth keeping
+        lay();
+        std::vector<std::uint8_t> bad = files[first_part];
+        bad[bad.size() / 2] ^= 0x01;
+        (void)write_file(first_part, bad);
+        GenesisChain   walk(0);
+        rt::NativeNode node(cfg);
+        std::string    start_why;
+        const bool     started = node.start(start_why) && !log_has(node.take_log(), "[snapshot] KEPT: ") && !fs::exists(sign);
+        const bool     went    = go_on(walk, node, kRows + 1) && node.save_snapshot_now("over a damaged one");
+        kat::checkf(started && went && walked_pair(walk), "kept: a pair with a damaged part is not kept (%s%s)", start_why.c_str(),
+                    why.c_str());
         node.stop();
     }
     forget(path);
@@ -3456,5 +3639,6 @@ int main() {
     test_node_no_memory_for_a_file();
     test_the_parts_at_every_cut();
     test_node_makes_parts();
+    test_node_keeps_what_it_could_not_take();
     return kat::report("xmr_native_snapshot_resume_kat");
 }

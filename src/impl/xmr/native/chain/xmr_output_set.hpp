@@ -984,9 +984,10 @@ public:
         std::vector<ReadyPart> none;
         return load_overlay(blob.data(), blob.size(), none, why);
     }
-    // What the caller of the load below knows of the bytes.
+    // What the caller of the load below knows of the bytes, and learns beside `why`.
     struct LoadNote {
         bool digest_checked = false;   // overlay_parts() has compared them with their digest: not done again
+        bool no_memory      = false;   // out: an allocation failed, which says nothing about the bytes
     };
     // An overlay over the parts it lists (overlay_parts), each made ready from its file. An allocation that fails on the
     // way is a refusal as any other: the set is back at the bare anchor snapshot, and `why` says it.
@@ -1006,6 +1007,7 @@ public:
             ok = whole && load_overlay_locked_(blob, size, parts, why);
         } catch (const std::exception& e) {
             why = std::string("the overlay cannot be taken in: ") + e.what();
+            if (note != nullptr) note->no_memory = true;
         }
         if (!ok) rollback_to_snapshot_locked_();
         return ok;

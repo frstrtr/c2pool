@@ -45,8 +45,9 @@
 //                     refusal leaves the set at the bare anchor snapshot (so the
 //                     node can fall back to the from-anchor re-walk).
 //   E  NO MEMORY   -- an allocation that fails while an overlay is loaded is a
-//                     refusal as any other: nothing is thrown, the set is back
-//                     where it was, and it loads the same overlay when asked again.
+//                     refusal as any other: nothing is thrown, the caller is told
+//                     that the bytes may be good, the set is back where it was, and
+//                     it loads the same overlay when asked again.
 //   F  PARTS       -- a set whose final blocks went into parts answers every
 //                     question as one that keeps each block in the heap: over an
 //                     anchor snapshot and without one, while the chain goes on,
@@ -420,6 +421,18 @@ static void part_failed_allocation(std::mt19937_64& r) {
                && back.output_leaf_count() == 0 && tip_h(back) == 0 && ovl_blocks(back) == 0,
            "PART E: an allocation that fails in a load is a refusal and leaves the set empty (threw %d, %zu blocks: %s)",
            threw ? 1 : 0, ovl_blocks(back), why.c_str());
+    // the same with the note: an overlay with a byte changed is not one that finds no memory
+    ChainOutputSet::LoadNote short_of, wrong;
+    std::vector<ChainOutputSet::ReadyPart> none;
+    std::vector<std::uint8_t> bad = ovl;
+    if (!bad.empty()) bad[bad.size() / 2] ^= 0x01;
+    failing_alloc::arm(MANY * sizeof(OutputRecord));
+    try {
+        (void)back.load_overlay(ovl.data(), ovl.size(), none, why, &short_of);
+    } catch (const std::exception&) {
+    }
+    checkf(failing_alloc::disarm() && short_of.no_memory && !back.load_overlay(bad.data(), bad.size(), none, why, &wrong)
+               && !wrong.no_memory, "PART E: and the caller is told that it was the memory, and not the bytes");
     loaded = false;
     try {
         loaded = saved && ovl_load(back, ovl, why);

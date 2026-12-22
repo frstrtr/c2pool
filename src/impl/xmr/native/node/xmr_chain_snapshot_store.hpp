@@ -497,6 +497,32 @@ SnapshotPairSave write_snapshot_pair(const std::string& path, const SnapshotKey&
     return finish_snapshot_pair(path, why, unsynced, sys) ? SnapshotPairSave::Done : SnapshotPairSave::LastStepOpen;
 }
 
+// ---------------------------------------------------------------------------
+// A PAIR THAT COULD NOT BE TAKEN NOW. A start that finds no memory for the pair, or
+// cannot open or read one of its files, has learned nothing about their bytes, and
+// the walk it begins must not take their place with its first save. The pair stays,
+// with its parts, until the walk stands as high, or until the next start has looked
+// at it again: when that one cannot take it either, its saves go on as ever. The
+// file `<path>.kept` is the word from the one start to the other; it goes when the
+// pair is taken or a save takes its place. There is one set of names, so there is
+// one such pair at the most, and it costs no room beside the parts the walk makes.
+// A pair whose bytes are wrong is not kept.
+// ---------------------------------------------------------------------------
+inline std::string snapshot_kept_path(const std::string& path) { return path + ".kept"; }
+
+// The first bytes of the image in the envelope at `path`, `n` of them, as they stand; fewer when the file is shorter or
+// cannot be read.
+inline std::vector<std::uint8_t> snapshot_image_head(const std::string& path, std::size_t n) {
+    constexpr std::size_t kHead = 8 + 8 + 8 + 8 + 32 + 8;   // the envelope before its image
+    std::vector<std::uint8_t> head(kHead + n);
+    std::ifstream f(path, std::ios::binary);
+    f.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
+    const std::size_t got = static_cast<std::size_t>(std::max<std::streamsize>(f.gcount(), 0));
+    if (got <= kHead) return {};
+    return std::vector<std::uint8_t>(head.begin() + static_cast<std::ptrdiff_t>(kHead),
+                                     head.begin() + static_cast<std::ptrdiff_t>(got));
+}
+
 // The log's line about a directory that cannot be synced: said once, not at every save.
 class SnapshotUnsyncedLine {
 public:

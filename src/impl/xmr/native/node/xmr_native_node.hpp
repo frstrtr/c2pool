@@ -86,12 +86,14 @@
 #include <functional>
 #include <iterator>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -940,7 +942,12 @@ public:
         // Every failure below is the same failure -- carry on from the anchor,
         // or from the genesis seed -- which is why none of them returns false.
         if (!cfg_.snapshot_path.empty()) {
-            load_snapshot_();
+            try {
+                load_snapshot_();
+            } catch (const std::exception& e) {
+                load_threw_(e.what());
+            }
+            keep_pair_();
             // The final blocks the set took in with its overlay go into parts here, and not in the first save: an
             // overlay of a build that made none holds every block since the anchor. This thread is the one writer
             // of these files until the loop below runs, and no miner is served yet.
@@ -1031,6 +1038,10 @@ public:
         }
         return s;
     }
+
+    // This start keeps the pair it could not take: the walk behind this index is in no snapshot, and what the owner
+    // saves beside one, the weights of its rows, is not to take the place of the kept pair's either. From any thread.
+    bool keeps_a_snapshot() const noexcept { return snap_keeps_.load(); }
 
     std::vector<TipRecord> tips() const {
         std::lock_guard<std::mutex> lk(rec_mu_);
@@ -2114,37 +2125,33 @@ private:
         if (!line.empty()) note_(line);
     }
 
-    // The two files of a pair, each read whole on the start's thread. An allocation that fails there ends in a reason,
-    // as a file that is damaged does, and not in the end of the process: the node then goes on from its root.
+    // The two files of a pair, each read whole on the start's thread. A file that cannot be opened or read now leaves
+    // its word in snap_not_now_ (keep_pair_).
     //
     // The image at the snapshot path, decoded. false: `why`; `refused` tells a file that is there and is not taken from
     // one that is not there.
     bool read_image_(std::vector<std::uint8_t>& image, std::string& why, bool& refused) {
         refused = false;
-        try {
-            std::vector<std::uint8_t> file;
-            if (!read_snapshot_file(cfg_.snapshot_path, file, why)) {
-                snap_unread_ = snapshot_image_unread(cfg_.snapshot_path);
-                return false;
-            }
-            refused = !decode_snapshot_envelope(file, snapshot_key_(), image, why);
-        } catch (const std::exception& e) {
-            refused = true;
-            why = "cannot take in " + cfg_.snapshot_path + ": " + e.what();
+        std::vector<std::uint8_t> file;
+        if (!read_snapshot_file(cfg_.snapshot_path, file, why)) {
+            snap_unread_ = snapshot_image_unread(cfg_.snapshot_path);
+            if (snap_unread_) snap_not_now_ = why;
+            return false;
         }
+        refused = !decode_snapshot_envelope(file, snapshot_key_(), image, why);
         return !refused;
     }
     // The overlay's file at `from`. false with an empty `why`: there is none to open.
-    static bool read_overlay_(const std::string& from, std::vector<std::uint8_t>& out, std::string& why) {
+    bool read_overlay_(const std::string& from, std::vector<std::uint8_t>& out, std::string& why) {
         why.clear();
         std::ifstream f(from, std::ios::binary);
-        if (!f) return false;
-        try {
-            out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-        } catch (const std::exception& e) {
-            why = "cannot take in " + from + ": " + e.what();
+        if (!f) {
+            std::error_code ec;
+            if (std::filesystem::exists(from, ec) || ec) snap_not_now_ = why = "cannot open " + from;
+            return false;
         }
-        return why.empty();
+        out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        return true;
     }
     // The overlay in `ofile`, behind its binding, laid on the bare set with the parts it lists: each part's file is
     // read against its digest and mapped on this thread, before the set is asked for anything. false: `why`, and the
@@ -2152,21 +2159,84 @@ private:
     bool lay_overlay_(const std::vector<std::uint8_t>& ofile, std::string& why) {
         const std::uint8_t* d = ofile.data() + 32;
         const std::size_t   n = ofile.size() - 32;
-        bool ok = false;
-        try {
-            std::vector<ChainOutputSet::PartRef> listed;
-            if (!ChainOutputSet::overlay_parts(d, n, listed, why)) return false;
-            std::vector<ChainOutputSet::ReadyPart> parts(listed.size());
-            for (std::size_t i = 0; i < listed.size(); ++i)
-                if (!open_output_part(cfg_.snapshot_path, listed[i], parts[i], why)) return false;
-            ChainOutputSet::LoadNote note;
-            note.digest_checked = true;
-            verify_loop_.call([&] { ok = outputs_.load_overlay(d, n, parts, why, &note); });
-        } catch (const std::exception& e) {
-            why = std::string("the overlay cannot be taken in: ") + e.what();
+        std::vector<ChainOutputSet::PartRef> listed;
+        if (!ChainOutputSet::overlay_parts(d, n, listed, why)) return false;
+        std::vector<ChainOutputSet::ReadyPart> parts(listed.size());
+        for (std::size_t i = 0; i < listed.size(); ++i) {
+            bool not_now = false;
+            if (open_output_part(cfg_.snapshot_path, listed[i], parts[i], why, &not_now)) continue;
+            if (not_now) snap_not_now_ = why;
+            return false;
         }
+        ChainOutputSet::LoadNote note;
+        note.digest_checked = true;
+        bool ok = false;
+        verify_loop_.call([&] { ok = outputs_.load_overlay(d, n, parts, why, &note); });
+        if (note.no_memory) snap_not_now_ = why;
         return ok;
     }
+    // What the load of a start throws on the start's own thread: an allocation or a read that failed. The index is as
+    // it was, for its image is installed on the verify loop, after all of this; or it has resumed, and only a line of
+    // the log is missing.
+    void load_threw_(const std::string& what) {
+        const auto t = index_.tip();
+        if (t && outputs_.overlay_block_count() != 0 && t->id == outputs_.tip_id()) return;
+        outputs_.drop_overlay();
+        snap_not_now_ = "cannot take in the snapshot at " + cfg_.snapshot_path + ": " + what;
+        note_("[snapshot] REFUSED: " + snap_not_now_ + "; starting from the "
+            + (cfg_.boot == BootMode::Anchor ? "confirmed anchor" : "genesis") + " (re-walk)");
+    }
+
+    // After the load of a start: A PAIR THAT COULD NOT BE TAKEN NOW (xmr_chain_snapshot_store.hpp).
+    void keep_pair_() {
+        const std::string sign = snapshot_kept_path(cfg_.snapshot_path);
+        SyncedFileSys     sys;
+        std::error_code   ec;
+        snap_sign_ = std::filesystem::exists(sign, ec);
+        if (snap_not_now_.empty()) {   // taken, or its bytes are wrong, or there is none
+            drop_kept_sign_();
+            return;
+        }
+        if (snap_sign_) {
+            say_("[snapshot] " + snap_not_now_ + "; the start before this one could not take the snapshot either: the next "
+                 "save takes its place");
+            return;
+        }
+        const std::optional<std::uint64_t> at =
+            ChainIndex::image_tip_height(snapshot_image_head(cfg_.snapshot_path, ChainIndex::IMAGE_HEAD));
+        snap_kept_ = at.value_or(std::numeric_limits<std::uint64_t>::max());
+        snap_keeps_ = true;
+        const std::string word = "A start of this node could not take the snapshot beside this file: " + snap_not_now_
+            + ".\nThe next start looks at it once more. The node removes this file itself.\n";
+        std::string why;
+        snap_sign_ = write_snapshot_file(sign, std::vector<std::uint8_t>(word.begin(), word.end()), why, sys);
+        say_("[snapshot] KEPT: " + snap_not_now_ + "; the snapshot" + (at ? " of height " + std::to_string(*at) : std::string())
+             + " stays on the disk with its parts: no save takes its place until this walk stands as high, and the next start "
+               "looks at it once more");
+    }
+    void drop_kept_sign_() {
+        if (!snap_sign_) return;
+        SyncedFileSys sys;
+        sys.remove(snapshot_kept_path(cfg_.snapshot_path));
+        snap_sign_ = false;
+    }
+    // A save asks: true, and it writes the parts of the walk and no pair, while a kept one stands higher.
+    bool pair_is_kept_(const char* occasion) {
+        if (!snap_kept_) return false;
+        const auto          t  = index_.tip();
+        const std::uint64_t at = t ? t->height : 0;
+        if (t && at >= *snap_kept_) {
+            snap_kept_.reset();
+            snap_keeps_ = false;
+            say_("[snapshot] the walk stands at height " + std::to_string(at) + ", as high as the snapshot that was kept: it is replaced");
+            return false;
+        }
+        write_parts_(occasion);
+        say_("[snapshot] not written (" + std::string(occasion) + "): a higher one is kept for the next start; the walk stands at height "
+            + std::to_string(at));
+        return true;
+    }
+
     // "N <what>[, M parts of them on the disk]": the blocks the output set holds.
     std::string blocks_held_(const char* what) const {
         const std::size_t parts = outputs_.parts().size();
@@ -2283,6 +2353,8 @@ private:
 
     // save_snapshot() takes the index's own lock, so it needs no hop.
     void save_snapshot_(const char* occasion) {
+        if (pair_is_kept_(occasion)) return;
+        drop_kept_sign_();
         std::vector<std::uint8_t> image;
         std::string why;
         // First the last step of an earlier save, if a cut left it open: while it cannot be made nothing is written.
@@ -2731,6 +2803,10 @@ private:
     std::uint64_t                     snap_off_loop_ = 0;               // saves run off the snapshot's loop (rec_mu_)
     bool                              snap_unread_ = false;             // the last look at the pair could not read it
     SnapshotUnsyncedLine              snap_unsynced_;                   // (both: the start, then the snapshot's loop)
+    std::string                       snap_not_now_;                    // why this start could not take the pair now
+    std::optional<std::uint64_t>      snap_kept_;                       // the height below which no save replaces it
+    bool                              snap_sign_ = false;               // its sign is on the disk (all three as above)
+    std::atomic<bool>                 snap_keeps_{false};               // snap_kept_ has a height (keeps_a_snapshot)
     // COLD-BOOT-3: event-queue overflow / backpressure evidence (rec_mu_; the
     // atomic mirrors the queue size for the index's download hold).
     std::atomic<std::size_t>          chain_events_n_{0};

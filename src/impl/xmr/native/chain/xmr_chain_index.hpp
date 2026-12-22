@@ -1455,6 +1455,21 @@ public:
         return ok;
     }
 
+    // The height the tip of an image stands at, from its first IMAGE_HEAD bytes: magic, version, network, the anchor's
+    // height and id, the height of the base, the depth of the tip over it. nullopt: they are not an image's. The digest
+    // at the image's end is not looked at: good for a word about a file that cannot be loaded, not for more.
+    static constexpr std::size_t IMAGE_HEAD = 6 * 8 + 32;
+    static std::optional<std::uint64_t> image_tip_height(const std::vector<std::uint8_t>& head) {
+        Reader r{head.data(), head.size()};
+        if (r.u64() != SNAPSHOT_MAGIC || r.u64() != SNAPSHOT_VERSION) return std::nullopt;
+        (void)r.u64();
+        (void)r.u64();
+        (void)r.hash();
+        const std::uint64_t base = r.u64(), depth = r.u64();
+        if (r.bad) return std::nullopt;
+        return base + depth;
+    }
+
 private:
     using Key = std::string;
 
