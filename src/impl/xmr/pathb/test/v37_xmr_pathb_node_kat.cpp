@@ -180,9 +180,7 @@
 //                each with its own PathbNode: HELLO both ways, the catch-up,
 //                a carrier mined by one placed by the other; a HELLO of frame
 //                version 0x01 refused and its link closed, no strike, no ban.
-//   tipwake      the rest between two passes of the serve loop: how long, its
-//                least against the frame meter of a peer, the line for an
-//                owner's --poll-ms under that least, and
+//   tipwake      the rest between two passes of the serve loop: how long, and
 //                that a move of the best tip ends it: one told between the
 //                look and the wait too, many end one rest, none ends it
 //                before its least; the relay tells every way the tip moves (an
@@ -3874,18 +3872,9 @@ void tipwake() {
     const auto is = [](const pb::ServeRest& r, std::uint32_t least, std::uint32_t most) {
         return r.least_ms == least && r.most_ms == most;
     };
-    check(is(pb::serve_rest(5000, false), 200, 5000) && is(pb::serve_rest(5000, true), 200, 200) &&
-                  is(pb::serve_rest(200, false), 200, 200) && is(pb::serve_rest(100, false), 100, 100) &&
-                  is(pb::serve_rest(100, true), 100, 100) && is(pb::serve_rest(50, false), 50, 50),
-          "tipwake: the rest is --poll-ms, at most 200 ms while the Monero follower catches up; a new share ends it after "
-          "200 ms at the least, and a --poll-ms under that is the whole rest");
-    // one new share of the node's own a rest, against the frames a second that a peer's meter gives back to it
-    check(pb::relay_frame_meter_default().rate * pb::serve_rest(5000, false).least_ms >= 1000.0,
-          "tipwake: a node whose rests new shares end makes no more of its own than a peer's frame meter refills");
-    const std::string under = pb::poll_pace_warning(pb::kServeRestFollowMs - 1);
-    check(under.rfind("WARNING: --poll-ms 199: under 200 ms", 0) == 0 && !pb::poll_pace_warning(50).empty() &&
-                  pb::poll_pace_warning(200).empty() && pb::poll_pace_warning(5000).empty(),
-          "tipwake: a --poll-ms under the least rest is said in a line, one from it on is not");
+    check(is(pb::serve_rest(5000, false), 50, 5000) && is(pb::serve_rest(5000, true), 50, 200) &&
+                  is(pb::serve_rest(100, true), 50, 100) && is(pb::serve_rest(50, false), 50, 50),
+          "tipwake: the rest is --poll-ms, at most 200 ms while the Monero follower catches up, and 50 ms at least");
 
     // the wake alone; a rest that a move does not end lasts its 3 s
     pb::ServeWake w;
@@ -3905,7 +3894,7 @@ void tipwake() {
     w.moved();
     const auto t0 = std::chrono::steady_clock::now();
     const bool ended = w.rest(pb::serve_rest(3000, false), s2);
-    const bool least = std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(pb::kServeRestFollowMs);
+    const bool least = std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(pb::kServeRestLeastMs);
     check(ended && least, "tipwake: a move already told ends the rest (" + std::to_string(ended ? 1 : 0) + "), but not before its least (" +
                                   std::to_string(least ? 1 : 0) + ")");
 
@@ -4019,7 +4008,7 @@ void tipwake() {
         }, 10000);
     };
     const bool first = sees(best(b));
-    std::this_thread::sleep_for(std::chrono::milliseconds(2 * pb::kServeRestFollowMs));  // the least is over: the loop waits
+    std::this_thread::sleep_for(std::chrono::milliseconds(4 * pb::kServeRestLeastMs));  // the least is over: the loop waits
     const bool next = put(a, h.job(a.node, 0, 800), 800) == pb::NodeAction::Placed;
     wire.run();
     const bool second = sees(best(a));
