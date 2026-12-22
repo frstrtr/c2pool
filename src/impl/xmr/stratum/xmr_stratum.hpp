@@ -71,8 +71,8 @@ struct TemplateJob {
     std::array<std::uint8_t, HASH_SIZE> seed_hash{};
     std::optional<std::array<std::uint8_t, HASH_SIZE>> next_seed_hash;
     std::uint8_t monero_major_version = 0;           // for the CARROT fence
-    bool withdrawn = false;                          // rebuild_blob, rebuild_submit: a share on it is stale (its template withdrawn;
-                                                     // a network block on it is still submitted)
+    bool withdrawn = false;                          // rebuild_blob: its template is withdrawn (a network block on it is still
+                                                     // submitted; whether a share on it counts: share_counts)
 };
 
 class ITemplateSource {
@@ -94,12 +94,13 @@ public:
     // here and by every withdrawal; no clock. The host takes a number when it has read a submit's whole line and hands
     // it on with the submit. A source that keeps no order answers 0.
     virtual std::uint64_t arrival() { return 0; }
-    // rebuild_blob for a submit that came as number `arrival` (0: no number): out.withdrawn says that a share that came
-    // then does not count.
-    virtual bool rebuild_submit(std::uint32_t template_id, std::uint32_t extra_nonce, std::uint64_t arrival,
-                                TemplateJob& out) {
+    // Does a share on `job` (as rebuild_blob gave it) that came as number `arrival` (0: no number) count now? Asked once
+    // per submit, after its hash and after its network block, if any, has been handed on: a source may wait for a lock
+    // here, and no network block waits for it.
+    virtual bool share_counts(const TemplateJob& job, std::uint32_t extra_nonce, std::uint64_t arrival) {
+        (void)extra_nonce;
         (void)arrival;
-        return rebuild_blob(template_id, extra_nonce, out);
+        return !job.withdrawn;
     }
 
     // How many distinct extra_nonce values this template can serve (p2pool

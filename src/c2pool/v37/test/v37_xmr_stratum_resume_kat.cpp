@@ -61,12 +61,16 @@
 //   SR12 the suspend edge over the job source. Held: a submit in its
 //        verification, a queued one and one its socket still holds: the first
 //        two count, the third by the late rule, and the Monero block of each
-//        goes out. The launch order over: none counts, no Monero block, the two
-//        not verified yet are refused unhashed.
+//        goes out. The launch order over: none counts, no Monero block; the one
+//        in its verification is answered "Stale share" as well, the two not
+//        verified yet are refused unhashed.
 //   SR13 a job that later templates without a job do not push out: a share on
 //        it is answered OK after four of them and counts; with its RandomX key
 //        no longer held it is answered "Couldn't check PoW" and the session
 //        lives on, unbanned.
+//   SR14 a Monero block found on a withdrawn job goes to the sink before the
+//        late rule is asked whether its share counts: a rule that waits holds
+//        no block up.
 // Stub verifier (no RandomX), no monerod. Ephemeral loopback port.
 // Nonzero exit on any failure.
 // ===========================================================================
@@ -952,7 +956,7 @@ int main() {
         };
         for (const Leg& g : {Leg{"held, the late rule says yes", pb::TakenBack::Passing, true, 3, 3, 3, 0, 0, 0},
                              Leg{"held, the late rule says no", pb::TakenBack::Passing, false, 2, 3, 3, 0, 0, 1},
-                             Leg{"the launch order over", pb::TakenBack::Over, true, 0, 0, 1, 1, 1, 2}}) {
+                             Leg{"the launch order over", pb::TakenBack::Over, true, 0, 0, 1, 0, 1, 3}}) {
             pb::PathbJobSource js12(stub_make);
             js12.set_late_rule([&g](const pb::Hash32&) { return g.late; });
             const pb::PathbTemplate t12 = stub_template(42);
@@ -1034,6 +1038,42 @@ int main() {
               "r3='" + r3.substr(0, 90) + "' r4='" + r4.substr(0, 60) + "'");
         ::close(c);
         L13.stop();
+    }
+    // ── SR14: a Monero block waits for no late rule ─────────────────────────
+    {
+        pb::PathbJobSource js14(stub_make);
+        HeldVerifier v14;
+        JobSink s14(js14);
+        std::atomic<int> asked{0}, block_first{0};
+        js14.set_late_rule([&](const pb::Hash32&) {
+            ++asked;
+            if (comes_true([&] { return s14.blocks.load() == 1; })) ++block_first;   // it waits for the block, not for ever
+            return true;
+        });
+        const pb::PathbTemplate t14 = stub_template(42);
+        (void)js14.set_template(t14, stub_network(t14, 1000));   // as in SR12: every hash is a Monero block too
+        c2pool::v37n::xmr::o2::StratumListenerOptions o14;
+        o14.bind_host = "127.0.0.1"; o14.bind_port = 0;
+        c2pool::v37n::xmr::o2::StratumListener L14(js14, v14, s14, o14);
+        L14.set_session_binder([&js14](std::uint32_t en, const std::string&, const std::optional<std::uint32_t>&) {
+            js14.bind(en, pb::PathbSession{});
+        });
+        if (std::string e = L14.bind(); !e.empty()) { check("SR14 bind", false, e); return 1; }
+        L14.start();
+        const int c = connect_to(L14.bound_port());
+        send_line(c, kLogin);
+        const std::string jid = job_id_of(read_line(c, 3000));
+        js14.clear();
+        send_line(c, submit_line(2, jid, 1));   // read after the withdrawal
+        const bool counted = comes_true([&] { return s14.counted.load() == 1; });
+        const std::string r2 = read_line(c, 3000);
+        check("SR14 a Monero block found on a withdrawn job is at the sink before the late rule answers for its share, and the "
+              "share counts by that answer",
+              !jid.empty() && counted && asked.load() == 2 && block_first.load() == 2 && ok_to(r2, 2) && s14.stale.load() == 0,
+              "asked " + std::to_string(asked.load()) + ", the block first " + std::to_string(block_first.load()) + ", r2='" +
+                  r2.substr(0, 60) + "'");
+        ::close(c);
+        L14.stop();
     }
     std::printf("  timing: cold-boot first job %ld ms, resume a2 %ld ms / b %ld ms, gap-end %ld ms\n", dA, dA2, dB, dC);
     std::printf("== %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);

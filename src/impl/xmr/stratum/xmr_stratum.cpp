@@ -385,7 +385,7 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
     // Rebuild the byte-identical blob for (template_id, extra_nonce). If the
     // template is gone the share is stale.
     TemplateJob tj;
-    if (!m_templates.rebuild_submit(sj.template_id, sj.extra_nonce, arrival, tj)) {
+    if (!m_templates.rebuild_blob(sj.template_id, sj.extra_nonce, tj)) {
         return m_transport.send_line(
             s.client_id(),
             StratumDialect::build_error(req_id,
@@ -420,9 +420,9 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
     if (network_block) {
         m_sink.submit_network_block(sj.template_id, ps.nonce, sj.extra_nonce);
     }
-    // a withdrawn template, and the share does not count by the order of the two: it is stale (its network block, if
-    // any, went out above)
-    if (tj.withdrawn) {
+    // the share does not count (its template was withdrawn, by the order of the two): it is stale. Asked here, after the
+    // hash and after its network block, if any, went out above: the answer may wait for a lock
+    if (!m_templates.share_counts(tj, sj.extra_nonce, arrival)) {
         return m_transport.send_line(
             s.client_id(),
             StratumDialect::build_error(req_id,

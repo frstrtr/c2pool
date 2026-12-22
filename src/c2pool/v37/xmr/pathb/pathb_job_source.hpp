@@ -24,16 +24,17 @@
 //                 hold no seed (its Monero parent's seed not held)
 //   give_seed     the seed of a held template that has none, found later:
 //                 written under the template's own id (no new id)
-//   rebuild_blob  the issued job's hashing blob; rebuild_submit: the same for
-//                 a submit, by the arrival rule
+//   rebuild_blob  the issued job's hashing blob, and whether its template is
+//                 withdrawn; under this source's own lock only
 //   network_job   an issued job for a Monero block (the exact gate, the
 //                 publish arms' candidate, the found line)
 //   issued        an issued job for the node's own share: none when the share
 //                 does not count by the arrival rule
 //   clear()       the template withdrawn; the issued jobs stay for a Monero
 //                 block found on them, for own shares by the arrival rule
-// THE ARRIVAL RULE (share_counts, its one place; asked by the stratum's
-// rebuild_submit, main's share sink and the runner of the kept own shares):
+// THE ARRIVAL RULE (share_counts, its one place; asked by the stratum after a
+// submit's hash and after its Monero block went out, by main's share sink and
+// by the runner of the kept own shares):
 //   * one counter orders the submits (arrival(): the listener takes a number
 //     when it has read a submit's whole line) and the withdrawals (clear());
 //     no clock;
@@ -216,6 +217,19 @@ public:
         }
         return late_ && late_(p_r);
     }
+    // The same for a submit on an issued job: false when the job is not held any more. The late rule may wait for the
+    // node, so the stratum asks after the hash and after the job's Monero block went out.
+    bool share_counts(const ::v37::xmr::stratum::TemplateJob& job, std::uint32_t extra_nonce,
+                      std::uint64_t arrival) override {
+        Hash32 p_r{};
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const auto it = jobs_.find({job.template_id, extra_nonce});
+            if (it == jobs_.end()) return false;
+            p_r = it->second.p_r;
+        }
+        return share_counts(job.template_id, p_r, arrival);
+    }
     bool has_template() const {
         std::lock_guard<std::mutex> lk(mu_);
         return tpl_.has_value();
@@ -326,22 +340,15 @@ public:
         return true;
     }
 
-    // A share with no number (as one that came after the withdrawal).
+    // An issued job for a submit, while it is held; withdrawn: its template is. No late rule here: nothing but this
+    // source's own lock stands before the hash and before a Monero block found on the job.
     bool rebuild_blob(std::uint32_t template_id, std::uint32_t extra_nonce,
                       ::v37::xmr::stratum::TemplateJob& out) override {
-        return rebuild_submit(template_id, extra_nonce, 0, out);
-    }
-    bool rebuild_submit(std::uint32_t template_id, std::uint32_t extra_nonce, std::uint64_t arrival,
-                        ::v37::xmr::stratum::TemplateJob& out) override {
-        Hash32 p_r{};
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            const auto it = jobs_.find({template_id, extra_nonce});
-            if (it == jobs_.end()) return false;
-            fill(it->second, out);
-            p_r = it->second.p_r;
-        }
-        out.withdrawn = !share_counts(template_id, p_r, arrival);  // a found block only; an own share on it is stale
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = jobs_.find({template_id, extra_nonce});
+        if (it == jobs_.end()) return false;
+        fill(it->second, out);
+        out.withdrawn = template_id <= final_ || withdrawn_at_locked(template_id) != 0;
         return true;
     }
 

@@ -21028,11 +21028,11 @@ std::uint32_t stub_job(pb::PathbJobSource& js, const pb::PathbTemplate& t, std::
     return js.get_job(en, o) && !o.blob.empty() ? tid : 0u;
 }
 // Does a share that came as number `arrival` on job (tid, en) count: 1 or 0 as the sink (issued) and the stratum
-// (rebuild_submit) both say; -1: they differ.
+// (rebuild_blob, then share_counts) both say; -1: they differ.
 int share_word(pb::PathbJobSource& js, std::uint32_t tid, std::uint32_t en, std::uint64_t arrival) {
     ::v37::xmr::stratum::TemplateJob o;
     const bool sink = js.issued(tid, en, arrival).has_value();
-    const bool stratum = js.rebuild_submit(tid, en, arrival, o) && !o.withdrawn;
+    const bool stratum = js.rebuild_blob(tid, en, o) && js.share_counts(o, en, arrival);
     return sink == stratum ? (sink ? 1 : 0) : -1;
 }
 
