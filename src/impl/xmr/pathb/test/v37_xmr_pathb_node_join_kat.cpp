@@ -3741,6 +3741,30 @@ void secondhello() {
                   std::to_string(w.node().joiner().queue().size()) + ")");
 }
 
+// bucketclock: only the abandon timeout shows the end of a bucket reply: that wait is on the clock of the server asked, with
+// the reply's own time; a header page is the server's to its frame.
+void bucketclock() {
+    WaitRig w;
+    KatNode a(w.net, kJ);
+    grow(a, 2 * kBatch);
+    const std::uint64_t p = w.serve(a);
+    const bool started = w.start(true);
+    w.links.connect_all();
+    w.links.run();
+    const std::uint64_t T = w.node().config().abandon_timeout_s;
+    auto* l = const_cast<pb::PathbJoinLink*>(w.node().join_link(p));
+    check(started && l != nullptr, "bucketclock: setup (a server past HELLO)");
+    if (l == nullptr) return;
+    (void)l->take_spent_ms();
+    const pb::ChainHeaders h = l->headers(pb::Hash32{}, kBatch, T);
+    const std::uint64_t page = l->take_spent_ms();
+    const pb::BucketFrames b = l->buckets(pb::GetBuckets{0, a.store.best_tip(), kLaneB0, kLaneB0}, T);
+    const std::uint64_t bucket = l->take_spent_ms();
+    check(h.status == pb::LinkStatus::Served && page == 0 && b.frames.size() == 1 && bucket == T * 1000,
+          "bucketclock: a bucket reply that came at once costs its server the abandon timeout, a header page nothing (" +
+                  std::to_string(bucket) + ", " + std::to_string(page) + " ms)");
+}
+
 // ---------------------------------------------------------------------------
 // waitnode: a node without a chain behind the relay compares its servers' chains before it takes one. F is a false chain
 // of 2 k carriers, H the honest one of 3 k (k: one body batch).
@@ -4127,6 +4151,7 @@ int main(int argc, char** argv) {
                                 {"viiwaitg1", viiwaitg1, 30},
                                 {"viialarm", viialarm, 45},
                                 {"secondhello", secondhello, 1},  // an estimate: one young chain
+                                {"bucketclock", bucketclock, 1},  // an estimate: one young chain
                                 {"waitlisted", waitlisted, 1},    // estimates: young chains, a few attempts each
                                 {"waitbehind", waitbehind, 1},
                                 {"waitown", waitown, 1},

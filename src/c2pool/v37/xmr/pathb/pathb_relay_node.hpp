@@ -4428,8 +4428,8 @@ private:
     }
     // The reply frames of a ticket: FC_HEADERS one frame; FC_CARRIER at most n frames; each within timeout_s of the
     // one before (the first of the send); FC_BUCKETS until timeout_s passes with no frame. A closed ticket: none.
-    // took_ms_: how long its server took, from the send to its last frame (FC_BUCKETS: the wait for a frame that may
-    // follow is this node's); no frame, or fewer than asked: to the end of the timeout, whenever that is seen.
+    // took_ms_: how long its server took, from the send to its last frame; no frame, fewer than asked, or FC_BUCKETS, whose
+    // end only the timeout shows: to the end of the timeout, whenever that is seen.
     std::vector<std::vector<std::uint8_t>> ticket_collect(std::uint64_t id, std::uint64_t timeout_s) {
         const JoinRelease rel(*this);
         std::vector<std::vector<std::uint8_t>> out;
@@ -4443,18 +4443,17 @@ private:
         const auto whole = [this](const Ticket& t) {
             return (t.op == kOpFcHeaders && std::any_of(t.frames.begin(), t.frames.end(),
                                                         [&](const auto& fr) { return fr.size() <= headers_frame_; }))
-                   || (t.op == kOpFcCarrier && t.n > 0 && t.frames.size() >= t.n)
-                   || (t.op == kOpFcBuckets && !t.frames.empty());
+                   || (t.op == kOpFcCarrier && t.n > 0 && t.frames.size() >= t.n);
         };
         for (;;) {
             const auto it = tickets_.find(id);
             if (it == tickets_.end()) return out;
             Ticket& t = it->second;
-            const bool full = whole(t) && t.op != kOpFcBuckets;
+            const bool full = whole(t);
             const std::uint64_t now = now_ms();
             const std::uint64_t deadline = t.last_ms + timeout_s * 1000;
             if (t.closed || full || now >= deadline || !running_) {
-                took(t, whole(t) && !t.closed);
+                took(t, full && !t.closed);
                 if (!t.closed) out = std::move(t.frames);
                 finish_ticket_locked(it);
                 return out;
