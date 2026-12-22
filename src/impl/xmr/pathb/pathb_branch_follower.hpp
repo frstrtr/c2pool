@@ -34,7 +34,7 @@
 // Genesis (I-4): when h(P_t) < K_A, A_t is the genesis row and agc_after is the
 // genesis row's own already_generated_coins (the genesis coinbase).
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

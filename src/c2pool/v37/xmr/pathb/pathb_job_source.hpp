@@ -32,6 +32,8 @@
 //                 does not count by the arrival rule
 //   clear()       the template withdrawn; the issued jobs stay for a Monero
 //                 block found on them, for own shares by the arrival rule
+//   pause()       the template set aside while the node compares (LateCheck): no
+//                 new job; the issued jobs are not withdrawn
 // THE ARRIVAL RULE (share_counts, its one place; asked by the stratum after a
 // submit's hash and after its Monero block went out, by main's share sink and
 // by the runner of the kept own shares):
@@ -43,6 +45,8 @@
 //   * one that came after it counts too while the late rule says so (main's:
 //     late_share_counts: a Monero block on that job is still possible and the
 //     node can judge now);
+//   * a job set aside (pause) is not withdrawn: every share on it counts, whenever
+//     it came, and the late rule is not asked. A later clear() withdraws it as any;
 //   * neither counts once the job was withdrawn for good (TakenBack::Final: the
 //     node's data is broken, its state rests on claims, the launch order's
 //     jobs), and of a launch order that is over (Over) the jobs themselves go.
@@ -105,14 +109,20 @@ enum class TakenBack : std::uint8_t {
     Final,    // none counts any more; a Monero block found on one of the jobs still goes out
     Over,     // the launch order cannot count again: the jobs go, no Monero block on one is taken either
 };
-// The kind of a template status that withdraws the template.
-inline TakenBack taken_back(TemplateStatus s) noexcept {
+// The kind of a template status that withdraws the template. `first_position`: the node's best tip is the first position,
+// so the jobs given out are the launch order's.
+inline TakenBack taken_back(TemplateStatus s, bool first_position = false) noexcept {
     switch (s) {
         case TemplateStatus::Hold:         // rules this build does not have: a job of before is right at its own tip
         case TemplateStatus::ForkFuse:     // the same for Monero's rules
         case TemplateStatus::NoPathbPeer:
         case TemplateStatus::CatchingUp:
         case TemplateStatus::Defer: return TakenBack::Passing;
+        // the node waits for a pool with the new rules: a job of before is right at its own tip, and the node keeps a share
+        // on it as a receipt (PathbNode::own_share_in). At the first position the job was the launch order's, and another
+        // pool has begun
+        case TemplateStatus::LateWait: return first_position ? TakenBack::Final : TakenBack::Passing;
+        case TemplateStatus::LateCheck: return TakenBack::Passing;  // it only sets the template aside (pause)
         // broken data; a state that rests on claims (a share whose tip the taken over chain does not hold would be
         // deferred, not judged); the first position without an order that counts; the program ends
         case TemplateStatus::Poisoned:
@@ -282,6 +292,12 @@ public:
             p_r = it->second.job.p_r;
         }
         return share_counts(job.template_id, p_r, arrival);
+    }
+    // The template set aside: no new job. The issued jobs of the kept templates stay good for own shares and for a
+    // Monero block; the node judges such a share when it comes (on_own_share). A later clear() withdraws them as ever.
+    void pause() {
+        std::lock_guard<std::mutex> lk(mu_);
+        tpl_.reset();
     }
     bool has_template() const {
         std::lock_guard<std::mutex> lk(mu_);

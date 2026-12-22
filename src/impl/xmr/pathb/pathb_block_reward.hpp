@@ -46,8 +46,7 @@
 //       <= 2 Z (penalty zone); fit_reward on the whole set; no fixed point:
 //       drop the last penalty-zone candidate and repeat.
 //
-// Integer functions only. Header-only. Not included by any running component;
-// included by its KATs only.
+// Integer functions only. Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

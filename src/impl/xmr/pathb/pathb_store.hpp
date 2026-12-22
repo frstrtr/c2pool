@@ -16,10 +16,10 @@
 //                  | b32 genesis_id | u64 H(0) | b32 G | u64 best_pos | b32 best_id
 //                  | u64 journal_base | u64 first_pos | u64 root_pos
 //                  | u64 base_pos | u64 base_leaf_count | u8 n | n x peak
-//                  | S_base[134]
+//                  | S_base[160]
 //   15 K_PCARRIER  v37s:pcar:<chain>:<pos %020u>
 //                  b32 id | b32 parent | u64 pos | u64 h | u64 d
-//                  | u128 cum_work | u64 H | u8 has_state | S_x[134]
+//                  | u128 cum_work | u64 H | u8 has_state | S_x[160]
 //                  | u8 kind (0 none, 1 carrier body, 2 header) | u32 len
 //                  | bytes | u16 n | n x (u64 bin | u64 p_own | u8 live)
 //   16 K_AR        v37s:ar:<chain>:<h_act %020u>    u16 e | u64 h_act | b32 digest
@@ -50,14 +50,14 @@
 //                  floors.sides (the lowest of P-51's body floor, the view
 //                  horizon base_pos - J_0, --pathb-side-keep and an open join
 //                  hold), plus those placed since the last prune step; each
-//                  row at most 256 + 17 x 17 + FRAME_CAP = 16,074 bytes at hf
+//                  row at most 282 + 17 x 17 + FRAME_CAP = 16,100 bytes at hf
 //                  16 (the fixed fields, 1 + R_MAX = 17 placements of 17
 //                  bytes, the body at most FRAME_CAP = 15,529). With k side
 //                  carriers per position over n = L + 1 - floors.sides
-//                  positions: at most k x n x 16,074 bytes. At the defaults
+//                  positions: at most k x n x 16,100 bytes. At the defaults
 //                  P-51's body floor binds: n >= 4,489 on a mature chain
-//                  (k x 72.2 MB), up to about 5,640 on a young chain
-//                  (k x 90.7 MB).)
+//                  (k x 72.3 MB), up to about 5,640 on a young chain
+//                  (k x 90.8 MB).)
 //   22 K_CAUGHT    v37s:caught:<chain>              (no field)
 //                  (the store caught up; absent: it has not, a store of an
 //                  earlier version included. Written in the batch of the
@@ -103,11 +103,21 @@
 //        an unpruned joined store) or a position in (root_pos, s2) whose row
 //        holds one is a Phase1 fault; the store restored with entry_floor f
 //        (after phase 2 at most entry_floor_limit(), else a Phase2 fault);
+//        the tree restored at root_pos .. q0 - 1 with each stored S, which
+//        must be takeable (ratchet_state_takeable; else a State fault there);
 //        phase 2 (q0 .. tip): every position placed again
 //        as a live node places it (tree, BinStore, rs_step_at, AR), its
 //        stored S, d, cum_work, H, live flags, mmr_root and AR row compared
 //        (a joined store: the bins at or below H(x0 - 1) + Fresh sealed from
 //        the served buckets its lane records hold, as in the join);
+//    5a. the tip's S shows no activation position of the own attempt's passed
+//        vote below tip + 1 (passed_h_act, the kept and the remembered levels,
+//        under the node's own table; else a Passed fault at the tip): that
+//        chain went past it without activating. Nothing is written before it;
+//        the result names that position and the epoch the chain kept, also
+//        where step 5 ends on it (the replay activates, the stored state did
+//        not). A node's start (pathb_load_own_chain) then loads once more with
+//        the older table and goes on with its chain;
 //     6. the lane records at or beyond leaf_count deleted (one batch);
 //     7. K_BWORK: each key names its own height (the bound work below the
 //        floor; absent: none); K_BLO at least 1 and at most tip + 1, present
@@ -118,9 +128,10 @@
 //        row whose parent the tree holds is placed as a side carrier (the
 //        tree, the BinStore while its fork is at or above the journal base,
 //        the body), its stored d, H, cum_work and S compared; a row that does
-//        not place is skipped.
+//        not place is skipped, and so is a row restored from its values whose
+//        S is not takeable.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 
@@ -856,6 +867,8 @@ enum class StoreFault : std::uint8_t {
     Poisoned,   // the store's poison mark: a write failed before the last stop
     Work,       // a K_BWORK / K_BCLAIM record torn, not under its key or (K_BCLAIM) out of range; a K_BLO torn, out of
                 // range, or absent (joined); a K_CAUGHT torn
+    State,      // a restored position's S is not a state a node takes there (ratchet_state_takeable): refused
+    Passed,     // the chain went past the activation position of the own attempt's passed vote without activating
 };
 
 struct LoadInputs {
@@ -890,7 +903,7 @@ inline constexpr std::uint8_t kPhase1Root = 1;
 
 struct LoadResult {
     StoreFault fault = StoreFault::None;
-    std::uint64_t at = 0;    // the position a Records / Phase1 / Phase2 fault names
+    std::uint64_t at = 0;    // the position a Records / Phase1 / Phase2 / State / Passed fault names
     // the check of that position that failed; of Phase1: 1 (kPhase1Root) the tree root can hold a placement of a bin
     // >= f, 2 a row below s2 holds one, 3 the body, its id or its parent link, 4 the receipts_root fold, 5 the number
     // of stored placements
@@ -899,6 +912,13 @@ struct LoadResult {
     // smaller depth passes it too); none: no depth does. The store is as it was: that check comes before every write
     // of the load
     std::optional<std::uint64_t> depth_max;
+    // The chain went past the activation position of the own table's passed vote without its rules: that position and
+    // the epoch the chain kept.
+    struct PastVote {
+        std::uint64_t h_act = 0;
+        std::uint16_t epoch = 0;
+    };
+    std::optional<PastVote> past_vote;
     std::optional<LoadedState> state;
 };
 
@@ -928,8 +948,10 @@ inline Placement placement_from(const ReceiptBodyV3& r, const StoredPlacement& s
 //     while its fork is at or above the journal base); the tree only otherwise, or when the BinStore cannot place it
 //     again, as a running node holds a side carrier once BinStore::prune dropped its delta;
 //   - a row without them (written once its delta had left the BinStore): restored in the tree from its values.
-// A row that does not place, or would become the best tip, is skipped (its partial placement undone).
-inline bool load_side_carriers(PathbKv& kv, std::uint32_t chain, const LaneParams& p, LoadedState& st) {
+// A row that does not place, or would become the best tip, is skipped (its partial placement undone); so is a row
+// without placements whose S is not takeable (ratchet_state_takeable): the state is refused, the load goes on.
+inline bool load_side_carriers(PathbKv& kv, std::uint32_t chain, const LaneParams& p, const RatchetParams& rp,
+                               LoadedState& st) {
     std::vector<std::pair<std::string, std::string>> rows;
     if (!kv.for_each_prefix(store_keys::pside_prefix(chain), [&rows](const std::string& k, const std::string& v) {
             rows.emplace_back(k, v);
@@ -1004,6 +1026,10 @@ inline bool load_side_carriers(PathbKv& kv, std::uint32_t chain, const LaneParam
             rn.receipts_root = b->own.side.receipts_root;
             rn.ballot = b->own.side.ballot;
             rn.rs = decode_ratchet_state(*c.state);
+            if (!ratchet_state_takeable(rn.rs, StateAt{rp, p.r_max, c.pos})) {
+                ++st.side_skipped;
+                continue;
+            }
             ok = tree.restore_side(rn);
         }
         const CarrierNode* n = ok ? tree.find(c.id) : nullptr;
@@ -1285,6 +1311,7 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
         n.d = c.d;
         n.cum_work = c.cum_work;
         n.rs = decode_ratchet_state(*c.state);
+        if (!ratchet_state_takeable(n.rs, StateAt{in.rp, p.r_max, x})) return fail(StoreFault::State, x);
         if (const CarrierBodyV3* b = bodies.get(c.id)) {
             n.receipts_root = b->own.side.receipts_root;
             n.ballot = b->own.side.ballot;
@@ -1342,8 +1369,17 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
         tree->mark_bodies(c.id);
         const CarrierNode* n = tree->find(c.id);
         if (n == nullptr || n->d != c.d || n->H != c.H || !(n->cum_work == c.cum_work) || !c.state
-            || encode_ratchet_state(n->rs) != *c.state || tree->best().id != c.id)
+            || encode_ratchet_state(n->rs) != *c.state || tree->best().id != c.id) {
+            // the replay took the rules of a passed vote here, the stored chain kept its epoch
+            if (n != nullptr && n->activation && c.state) {
+                const std::uint16_t kept = decode_ratchet_state(*c.state).epoch_cur;
+                const Deployment* d = own_attempt(in.T, n->activation->epoch);
+                if (d != nullptr && d->kind == kKindVote && std::uint32_t{kept} + 1 == n->activation->epoch
+                    && n->activation->h_act == x)
+                    out.past_vote = LoadResult::PastVote{x, kept};
+            }
             return fail(StoreFault::Phase2, x, 8);
+        }
         const LaneView pv = store->view_at(c.parent);
         if (!pv.ok() || pv.mmr_root_at(pv.pos()) != b->own.side.mmr_root) return fail(StoreFault::Phase2, x, 9);
         if (n->activation) {
@@ -1357,6 +1393,12 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
     if (store->head().root != ll.head.root || store->best_tip() != H.best_id) return fail(StoreFault::Phase2, tip);
     // the floor at the replayed tip: at most the P-37 limit (equal: the same anchor)
     if (store->entry_floor() > store->entry_floor_limit()) return fail(StoreFault::Phase2, tip);
+    // 5a. a chain that went past an activation position of the own table's passed vote without activating: not
+    // resumed under this table
+    if (const std::optional<std::uint64_t> y = passed_h_act(in.rp, tree->best().rs, tip + 1, in.T)) {
+        out.past_vote = LoadResult::PastVote{*y, tree->best().rs.epoch_cur};
+        return fail(StoreFault::Passed, tip);
+    }
     // the lane records at or beyond leaf_count (3.4 step 2): deleted
     if (!ll.cleanup.ops.empty() && !commit_lane_batch(kv, ll.cleanup)) return fail(StoreFault::Lane);
 
@@ -1422,10 +1464,24 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
         st.caught_up = cu.status == KvRead::Status::Value && decode_caught(cu.value);
     }
     // 9. K_PSIDE (a scan LevelDB cannot read: Scan; no row is a load failure)
-    if (!load_side_carriers(kv, in.chain, p, st)) return fail(StoreFault::Scan);
+    if (!load_side_carriers(kv, in.chain, p, in.rp, st)) return fail(StoreFault::Scan);
     out.state.emplace(std::move(st));
     out.fault = StoreFault::None;
     return out;
+}
+
+// The load at a node's start. A store whose chain went past the activation position of the own table's passed vote
+// without its rules is loaded once more, with the older table: the node goes on with its chain, and the result still
+// names the position and the epoch. Any other fault stands, and so does a fault of the second load.
+inline LoadResult pathb_load_own_chain(PathbKv& kv, const Hash32& dir_pool_id, const Hash32& dir_rules_g,
+                                       const LoadInputs& in) {
+    LoadResult first = pathb_load(kv, dir_pool_id, dir_rules_g, in);
+    if (!first.past_vote) return first;
+    LoadInputs older = in;
+    older.T = older_table(in.T, first.past_vote->epoch);
+    LoadResult second = pathb_load(kv, dir_pool_id, dir_rules_g, older);
+    second.past_vote = first.past_vote;
+    return second;
 }
 
 }  // namespace c2pool::xmr::pathb

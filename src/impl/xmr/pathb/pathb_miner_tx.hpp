@@ -31,7 +31,7 @@
 // hf >= 17 (format only): miner outputs by Ko strictly ascending (memcmp); two
 // equal Ko have no order.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

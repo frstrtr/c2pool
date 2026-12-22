@@ -39,7 +39,7 @@
 // reward R to the receipt's own payee. Its outcome (CoinbaseCheck) enters the
 // admission tail below.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // Pulls Keccak (xmr_coin) and the v37 sha256d; link xmr_coin.
 // ---------------------------------------------------------------------------
 #pragma once

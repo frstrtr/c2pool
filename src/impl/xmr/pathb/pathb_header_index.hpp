@@ -35,7 +35,7 @@
 //   (n = 0 when none); FC_GETCARRIER only for a placed carrier; never an
 //   unbound HeaderIndex variant or body set.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

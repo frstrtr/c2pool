@@ -699,10 +699,10 @@ The miner does **not** move while this node is up but has no work to give (the
 log says `template: none`). The node keeps its miners connected then and sends
 a new job as soon as it has a template. Work on the job it took back still
 counts while the reason passes by itself (no peer, catching up, a missing
-input), a Monero block on that job can still win, and the node can check the
-share. Such a block can still win while the node knows of one newer Monero
-block at most; with two it cannot. Any other share on that job is answered
-`Stale share`.
+input, a wait for a pool with the new rules), a Monero block on that job can
+still win, and the node can check the share. Such a block can still win while
+the node knows of one newer Monero block at most; with two it cannot. Any other
+share on that job is answered `Stale share`.
 
 If that lasts, put the second node first in the miner's list, or stop this
 node: its miners then move on. A stopped node does not catch up with the
@@ -767,7 +767,7 @@ The lines to watch:
 | `status: up=... monero=<h> best pos=<n> id=... cum_work=... pending=... template=ok` | `monero` is the Monero tip, `best pos` the position of the best carrier, `pending` the receipts waiting for a carrier |
 | `time: t=<unix ms>` | the line after `status: up=`: the node's wall clock when it printed the status block, in Unix milliseconds |
 | `roots: tip=<16 hex>` | the line after `time: t=`: the tip of the current template; `window_root` and `mmr_root` on `status: up=` are that tip's (`-`: no template). The web view's `roots_tip` is the same tip. |
-| `behind Monero: the newest share this node holds is on Monero block ...` | that share stands more than two blocks below the Monero tip. After a restart this is usual for a while: the node has not taken the newer shares yet. If it stays, the pool stood still or is slow, or this node has no pool peer or says `template=defer`. A pool climbs back by itself, two blocks a share at most. Until it is level no Monero block can be found; the recorded shares are paid by the blocks found after that. No line: level with Monero. |
+| `behind Monero: the newest share this node holds is on Monero block ...` | that share stands more than two blocks below the Monero tip. After a restart this is usual for a while: the node has not taken the newer shares yet. If it stays, the pool stood still or is slow, or this node has no pool peer or says `template=defer`. A pool climbs back by itself, two blocks a share at most. Until it is level no Monero block can be found; the recorded shares are paid by the blocks found after that. No line: level with Monero, or the node says `Waiting since ...` instead ([Restart and resume](#9-restart-and-resume)). |
 | `template=defer (...) the newest share this node holds is on Monero block ...` | this node does not have the Monero rows under that share, or their weights, and gives no work. The line says what is missing and what to do ([Restart and resume](#9-restart-and-resume)). |
 | `template <n>: tip=... x=... h=... d=... R=... n_tx=...` | a new template: the carrier tip it builds on, the Monero height `h`, the pool's `d`, the reward `R`, the transactions |
 | `found h=... id=... landed=...` | a Monero block found on this node's job |
@@ -860,6 +860,42 @@ anchor's output-set file. What a node does then depends on what it has:
 Once the pool is level again and has gone on for two days, start the nodes with the
 new anchor as usual.
 
+A start that prints `store: the pool's rules changed at position <H> and this
+store's chain kept the old ones (epoch <e>): the node goes on with its chain,
+the miners keep their work` is a node updated late. The chain in its store
+went past the position where the new release changes the pool's rules, and did
+not change them. The node loads that chain with the older rules and goes on
+with it. If it meets a heavier chain that took the new rules, it moves to that
+chain by itself. If the second load fails as well, the start prints
+`store: ... load failed (fault ...)`: the node gives miners no jobs and joins a
+peer's chain, and the store stays on disk as it is until then.
+
+A node that prints `Waiting since <time> UTC, miners get no jobs: new pool rules
+were due, and the pool this node found went on with the old ones` is late for
+the pool's change of rules, and the pool it found did not take that change. It
+keeps its chain, follows the pool's headers and gives its miners no jobs, so
+that no share is made on a chain nobody else mines. A pool with the new rules
+ends the wait by itself, without a restart. If the pool stays with the old
+rules, install the next program or the old one again. The line stands in every
+status print until the wait ends. Nothing of it is stored: a restarted node
+looks again. An empty node waits at once, with `--pathb-launch` too: that pool's
+chain has begun. So does a node whose own chain lies more than 96 Monero
+heights behind that pool's, because it was off for long. A node level with the
+pool gives jobs up to the position of the change.
+At that position a node may also give no jobs
+(`template=comparing with a pool that kept the old rules`) while it counts how
+far the other chain goes, up to a limit of 22 seconds by default (two more
+replies of the other node, each with `--pathb-abandon-timeout`, 11 seconds by
+default; more replies where the node's own chain once had more shares in those
+heights than two of them hold). If that chain goes no further than 96 Monero
+heights, or the limit runs out first, the node goes on with the new rules, at
+the latest one refresh of its job loop after the limit.
+
+In both cases the node still takes a share on a job it gave before and keeps it
+for a later carrier of its chain. If it goes over to the chain of a pool with the
+new rules instead, the log says for each such share `this node took over another
+chain of the pool` ([Shares that do not count](#72-shares-that-do-not-count)).
+
 The follower keeps its Monero rows across a restart in the node's data
 directory: `row_weights`, `row_weights_kept` (the rows within 720 blocks of the tip,
 off the main chain too, and off it those the pool still needs, because its newest
@@ -897,8 +933,10 @@ accepts it (`landed=own-index`).
 ```
 
 **The regtest K30 set.** `--pathb-regtest-k30 <L,GRACE,TIMEOUT>` sets the
-regtest rig's K30 values; the pool identity's G follows from it. Any other
-network refuses it: `REFUSED: --pathb-regtest-k30 is regtest only`.
+regtest rig's K30 values; the pool identity's G follows from it. A set whose
+kept windows (floor((GRACE - 1) / L) + 1) exceed 4 or whose vote windows
+(floor(TIMEOUT / L)) exceed 26 is refused at start. Any other network refuses
+it: `REFUSED: --pathb-regtest-k30 is regtest only`.
 
 ## 11. Mainnet
 

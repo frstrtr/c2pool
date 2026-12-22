@@ -28,7 +28,7 @@
 //   The bucket assembly of a join is BucketsAssembly (pathb_bucket_wire.hpp)
 //   driven by JoinBuckets (pathb_join.hpp).
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

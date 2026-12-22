@@ -26,7 +26,7 @@
 // FORMAT (OVH 61, OUT 84 + V) is specified and tested; at hf >= 17 the lane
 // FORK-FUSEs for the amount (amount_fork_fused(hf) == true) and builds nothing.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 
