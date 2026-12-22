@@ -527,6 +527,12 @@ public:
     /// txs stay unverified), the one running finishes and its result is not
     /// applied. Idempotent; the destructor calls it first.
     void stop_script_worker() {
+        request_stop_script_worker();
+        if (m_worker.joinable() && m_worker.get_id() != std::this_thread::get_id())
+            m_worker.join();
+    }
+    /// The first half of stop_script_worker(): returns at once.
+    void request_stop_script_worker() {
         {
             std::lock_guard<std::mutex> lock(m_job_mu);
             m_worker_stop.store(true);
@@ -537,8 +543,22 @@ public:
         }
         m_job_cv.notify_all();
         m_idle_cv.notify_all();
-        if (m_worker.joinable() && m_worker.get_id() != std::this_thread::get_id())
-            m_worker.join();
+    }
+    /// stop_script_worker() with a limit: false when the check that runs is not
+    /// done by `until`. The worker still runs then, and only the end of the
+    /// process ends it: the destructor would wait for it. A worker that runs no
+    /// check starts none after the request, so it is joined whatever `until` is.
+    bool stop_script_worker_until(std::chrono::steady_clock::time_point until) {
+        request_stop_script_worker();
+        if (!m_worker.joinable() || m_worker.get_id() == std::this_thread::get_id())
+            return true;
+        {
+            std::unique_lock<std::mutex> lock(m_job_mu);
+            if (!m_idle_cv.wait_until(lock, until, [this] { return !m_job_running; }))
+                return false;
+        }
+        m_worker.join();
+        return true;
     }
     std::thread::id script_worker_id() const { return m_worker_id.load(); }
     bool script_worker_stopping() const { return m_worker_stop.load(); }

@@ -204,6 +204,10 @@ public:
     // Stops the I/O thread: a running helper is killed and reaped there,
     // queued jobs end not checked. Safe to call twice.
     void stop() noexcept;
+    /// The first half of stop(): returns at once.
+    void request_stop() noexcept;
+    /// stop() with a limit: false when the I/O thread has not ended by `until`.
+    bool stop_until(std::chrono::steady_clock::time_point until) noexcept;
 
     bool available() const noexcept { return m_available.load(); }
     MwebAdvisorStats snapshot() const;
@@ -327,6 +331,7 @@ private:
     std::atomic<bool> m_disabled{false};
     int m_event = -1;
     std::thread m_thread;
+    std::atomic<bool> m_io_done{false};   // io_main() has returned
     std::mutex m_stop_mu;
 
     // Queue mutex: the queue and the per-hash table. Held only to pop, to

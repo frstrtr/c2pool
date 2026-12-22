@@ -1241,6 +1241,12 @@ TEST(LtcRoundSegments, MainLtcStoreWatcherFlushAndShutdownDrain)
     EXPECT_LT(joined, flush) << "the shutdown save runs after the compute thread is joined";
     EXPECT_LT(joined, drain) << "the shutdown drain runs before the compute thread is joined";
     EXPECT_LT(gave_up, drain) << "the shutdown drain runs with a worker still running";
+    // The stores' writes and closes begin after the last worker is joined and
+    // before the first flush: the watchdog ends the process only before that.
+    const auto closing = shutdown.find("g_shutdown_watch.stores_closing();");
+    ASSERT_NE(closing, std::string::npos) << "the watchdog can cut a store's close";
+    EXPECT_LT(gave_up, closing);
+    EXPECT_LT(closing, drain);
     EXPECT_LT(drain, flush) << "the shutdown drain runs after the accumulator is saved";
     const auto stat_log = shutdown.find("web_server.get_mining_interface()->save_stat_log();");
     const auto store_flush = shutdown.find("if(shutdown_flush)shutdown_flush();");

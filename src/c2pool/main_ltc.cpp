@@ -40,6 +40,7 @@
 #include <c2pool/storage/the_checkpoint.hpp>
 #include <core/pack.hpp>
 #include <core/worker_pools.hpp>
+#include <core/shutdown_watch.hpp>
 #include <core/host_port.hpp>
 #include <core/filesystem.hpp>
 #include <core/settings_cli.hpp>          // M0b control-plane wiring
@@ -468,26 +469,11 @@ static void log_shutdown_signal()
         LOG_INFO << "Received signal " << g_shutdown_signal.load() << ", initiating shutdown...";
 }
 
-// The shutdown's watchdog: started when the main loop ends. If the process
-// is still running SHUTDOWN_DEADLINE later (a join that never returns, a
-// destructor blocked behind a worker), it exits: status 0 once every store
-// was closed (only the exit-time teardown hung), 1 before.
-static std::atomic<bool> g_shutdown_stores_closed{false};
-static constexpr auto SHUTDOWN_DEADLINE = std::chrono::seconds(20);
-static void start_shutdown_watchdog()
-{
-    std::thread([]() {
-        const auto until = std::chrono::steady_clock::now() + SHUTDOWN_DEADLINE;
-        while (std::chrono::steady_clock::now() < until)
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        const bool closed = g_shutdown_stores_closed.load();
-        LOG_ERROR << "Shutdown still running after "
-                  << std::chrono::duration_cast<std::chrono::seconds>(SHUTDOWN_DEADLINE).count()
-                  << " s (" << (closed ? "stores closed; exit-time teardown blocked" : "stores not closed")
-                  << "): exiting now";
-        std::_Exit(closed ? 0 : 1);
-    }).detach();
-}
+// The shutdown's watchdog (core/shutdown_watch.hpp), started when the main
+// loop ends. It never ends the process while the stores close.
+static core::ShutdownWatch g_shutdown_watch;
+// Destructors and statics after the last store has closed: status 0 past it.
+static constexpr auto TEARDOWN_LIMIT = std::chrono::seconds(20);
 
 /// --ltc-connect / --doge-connect: each HOST[:PORT] (`port` when absent) as
 /// a connect-only dial target (c2pool::merged::PeerManagerConfig::connect_only).
@@ -2814,6 +2800,12 @@ int main(int argc, char* argv[]) {
         http_port = stratum_port + 1;
     }
     
+    // Every way out of the block below closes the stores first, an early
+    // return and an exception too.
+    struct StoresClosedMark {
+        ~StoresClosedMark() { g_shutdown_watch.stores_closed(); }
+    } stores_closed_mark;
+
     try {
         boost::asio::io_context ioc;
         
@@ -3016,7 +3008,28 @@ int main(int argc, char* argv[]) {
             // further down register their part through these hooks.
             constexpr auto POOLS_DEADLINE = std::chrono::seconds(3);
             constexpr auto COMPUTE_DEADLINE = std::chrono::seconds(10);
-            std::function<void()> shutdown_stop_merged;  // merged peers, the MM poll, the DOGE lanes' stopping
+            // The checks that one thread each runs: the MWEB check's helper and
+            // the script workers of the two pools. All are told to stop, then
+            // share this one limit.
+            constexpr auto CHECKS_DEADLINE = std::chrono::seconds(3);
+            // One fetch of the MWEB extension poller: its stop() waits for it.
+            static constexpr auto MWEB_EXT_FETCH_TIMEOUT = std::chrono::milliseconds(3000);
+            // Steps 1 and 2 of the shutdown, each at its own bound, one after
+            // the other. Past the sum a step without one hangs, and the watch
+            // ends the process. A service manager's stop timeout has to be
+            // longer; the shortest we know of is 30 s.
+            constexpr std::chrono::milliseconds STOPPING_LIMIT =
+                MWEB_EXT_FETCH_TIMEOUT   // the poller
+                + POOLS_DEADLINE         // the block relays
+                + CHECKS_DEADLINE        // the MWEB check, the script workers
+                + POOLS_DEADLINE         // the header pools
+                + POOLS_DEADLINE         // the DOGE full set's lane
+                + POOLS_DEADLINE         // the LTC full set's lane
+                + COMPUTE_DEADLINE;      // the sharechain's compute thread
+            static_assert(STOPPING_LIMIT < std::chrono::seconds(30));
+            // Merged peers, the DOGE pool's script worker, the MM poll, the DOGE
+            // lanes' stopping. False: that worker is not done by the time given.
+            std::function<bool(std::chrono::steady_clock::time_point)> shutdown_stop_merged;
             std::function<bool(std::chrono::milliseconds)> shutdown_join_lane;     // the DOGE full lane's pool
             std::function<bool(std::chrono::milliseconds)> shutdown_join_compute;  // the sharechain compute thread
             std::function<void()> shutdown_flush;        // the full set's height, the sharechain's flush
@@ -3034,7 +3047,7 @@ int main(int argc, char* argv[]) {
                     return;
                 shutdown_ran = true;
                 log_shutdown_signal();
-                start_shutdown_watchdog();
+                g_shutdown_watch.start({STOPPING_LIMIT, TEARDOWN_LIMIT});
                 // 1. No new work: the HTTP API and stratum, the coin peers (no
                 //    more blocks, headers or txs), the merged-mining poll, the
                 //    MWEB extension's getblocktemplate poller.
@@ -3055,10 +3068,16 @@ int main(int argc, char* argv[]) {
                     embedded_broadcaster->stop();
                 // The MWEB check (#2137): a running helper is killed and reaped,
                 // queued checks end not checked; a post after this starts none.
-                if (mweb_advisor)
-                    mweb_advisor->stop();
-                if (shutdown_stop_merged)
-                    shutdown_stop_merged();
+                // The LTC pool's script worker is told to stop here too and is
+                // joined in step 2, the DOGE pool's with shutdown_stop_merged.
+                const auto checks_until = std::chrono::steady_clock::now() + CHECKS_DEADLINE;
+                std::vector<std::string> checks_running;
+                if (embedded_pool)
+                    embedded_pool->request_stop_script_worker();
+                if (mweb_advisor && !mweb_advisor->stop_until(checks_until))
+                    checks_running.push_back("MWEB check");
+                if (shutdown_stop_merged && !shutdown_stop_merged(checks_until))
+                    checks_running.push_back("DOGE script check");
                 ltc_full->stopping = true;
                 // 2. The workers: the header pools and the DOGE full lane's
                 //    pool drop their queued tasks and are joined (the lanes end
@@ -3070,10 +3089,10 @@ int main(int argc, char* argv[]) {
                 // a worker past its deadline.
                 if (!block_relays_done)
                     still_running.push_back("block relay");
-                // The LTC pool's script worker (the DOGE pool's stops with
-                // shutdown_stop_merged): pending checks dropped, joined.
-                if (embedded_pool)
-                    embedded_pool->stop_script_worker();
+                still_running.insert(still_running.end(), checks_running.begin(), checks_running.end());
+                // The LTC pool's script worker: pending checks dropped, joined.
+                if (embedded_pool && !embedded_pool->stop_script_worker_until(checks_until))
+                    still_running.push_back("LTC script check");
                 if (shutdown_join_lane && !shutdown_join_lane(POOLS_DEADLINE))
                     still_running.push_back("DOGE full set");
                 if (ltc_full_pool && !core::stop_and_join_within(ltc_full_pool, POOLS_DEADLINE))
@@ -3090,6 +3109,9 @@ int main(int argc, char* argv[]) {
                               << "; exiting without closing the stores";
                     std::_Exit(1);
                 }
+                // From here on the stores are written and closed: no exit until
+                // the last one is.
+                g_shutdown_watch.stores_closing();
                 // #1830: the round records still pending get their segments
                 // now. A report is on the queue's list as soon as report()
                 // returns, so every report made until the compute thread was
@@ -3607,7 +3629,7 @@ int main(int argc, char* argv[]) {
                     auto ext_state = std::make_shared<ExtDeliverState>();
                     ltc_mweb_ext_poller = std::make_unique<ltc::coin::mweb_ext::MwebExtPoller>(
                         [ext_ep]() {
-                            return ltc::coin::mweb_ext::fetch_gbt(ext_ep, std::chrono::milliseconds(3000));
+                            return ltc::coin::mweb_ext::fetch_gbt(ext_ep, MWEB_EXT_FETCH_TIMEOUT);
                         },
                         [src = ltc_mweb_ext_src.get(), ext_state, alive = ltc_mweb_ext_alive,
                          chain = embedded_chain.get(), ext_ep, &web_server, &ioc](
@@ -8872,15 +8894,17 @@ int main(int argc, char* argv[]) {
             // lane can run. The DB the explorer reads DOGE blocks from follows
             // the set (doge::coin::UtxoFullState).
             auto doge_full = std::make_shared<doge::coin::UtxoFullState>();
-            shutdown_stop_merged = [&merged_broadcasters, &mm_manager, &doge_pool, doge_full]() {
+            shutdown_stop_merged = [&merged_broadcasters, &mm_manager, &doge_pool, doge_full](
+                                       std::chrono::steady_clock::time_point checks_until) {
                 for (auto& [chain_id, b] : merged_broadcasters)
                     if (b)
                         b->stop();
-                if (doge_pool)
-                    doge_pool->stop_script_worker();   // pending checks dropped, joined
+                // Pending checks dropped, joined.
+                const bool checks_done = !doge_pool || doge_pool->stop_script_worker_until(checks_until);
                 if (mm_manager)
                     mm_manager->stop();
                 doge_full->stopping = true;
+                return checks_done;
             };
             shutdown_join_lane = [&doge_full_pool](std::chrono::milliseconds d) {
                 return !doge_full_pool || core::stop_and_join_within(doge_full_pool, d);
@@ -12685,7 +12709,7 @@ int main(int argc, char* argv[]) {
             log_shutdown_signal();
         }
         
-        g_shutdown_stores_closed = true;
+        g_shutdown_watch.stores_closed();
         LOG_INFO << "c2pool shutdown complete";
         
     } catch (const std::exception& e) {

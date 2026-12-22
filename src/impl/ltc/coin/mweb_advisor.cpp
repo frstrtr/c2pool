@@ -244,7 +244,7 @@ void MwebAdvisor::maybe_recheck(const MwebHash& block_hash, std::string_view pee
     }
 }
 
-void MwebAdvisor::stop() noexcept
+void MwebAdvisor::request_stop() noexcept
 {
     try {
         {
@@ -252,6 +252,35 @@ void MwebAdvisor::stop() noexcept
             m_stopping.store(true);
         }
         signal_event();
+    } catch (...) {
+    }
+}
+
+bool MwebAdvisor::stop_until(std::chrono::steady_clock::time_point until) noexcept
+{
+    request_stop();
+    try {
+        {
+            std::lock_guard<std::mutex> sl(m_stop_mu);
+            if (!m_thread.joinable())
+                return true;
+        }
+        while (!m_io_done.load()) {
+            if (std::chrono::steady_clock::now() >= until)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    } catch (...) {
+        return false;
+    }
+    stop();   // joins a thread that has ended
+    return true;
+}
+
+void MwebAdvisor::stop() noexcept
+{
+    request_stop();
+    try {
         std::lock_guard<std::mutex> sl(m_stop_mu);
         if (m_thread.joinable() && m_thread.get_id() != std::this_thread::get_id())
             m_thread.join();
@@ -644,7 +673,10 @@ MwebAdvisor::MwebAdvisor(Config cfg)
         seed_saved();
     } catch (...) {
     }
-    m_thread = std::thread([this] { io_main(); });
+    m_thread = std::thread([this] {
+        io_main();
+        m_io_done.store(true);
+    });
     m_available.store(true);
 }
 
