@@ -8,8 +8,9 @@
 // documented local-only.
 //
 // These routes answer only a direct local request: loopback peer AND no
-// X-Forwarded-For / Forwarded / X-Real-IP header. A query parameter never
-// opens them.
+// X-Forwarded-For / Forwarded / X-Real-IP header, whose Host names this
+// machine and whose Origin and Sec-Fetch-Site, when present, are this
+// origin's own (core/web_local_auth.hpp). A query parameter never opens them.
 //
 // The JSON-RPC methods the explorer callbacks back (getblockchaininfo,
 // getblockhash, getblock, getmempoolinfo, getrawmempool) answer from them
@@ -36,6 +37,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include "log_record_capture.hpp"
+
+#include <core/web_local_auth.hpp>
 #include <core/web_server.hpp>
 #include <core/config_endpoint.hpp>
 #include <core/settings_file.hpp>
@@ -53,6 +57,20 @@ using namespace c2pool::settings;
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
 
+// A header with this value is left out of the request.
+const std::string kNone = "(none)";
+
+void set_headers(http::fields& req, const Headers& headers)
+{
+    req.set(http::field::host, "127.0.0.1");
+    for (const auto& [name, value] : headers) {
+        if (value == kNone)
+            req.erase(name);
+        else
+            req.set(name, value);
+    }
+}
+
 // One loopback request through the real server.
 http::response<http::string_body> send(uint16_t port, http::verb method, const std::string& target,
                                        const Headers& headers, const std::string& body = {})
@@ -62,9 +80,7 @@ http::response<http::string_body> send(uint16_t port, http::verb method, const s
     sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
 
     http::request<http::string_body> req{method, target, 11};
-    req.set(http::field::host, "127.0.0.1");
-    for (const auto& [name, value] : headers)
-        req.set(name, value);
+    set_headers(req, headers);
     req.body() = body;
     req.prepare_payload();
     http::write(sock, req);
@@ -102,9 +118,7 @@ http::response<http::empty_body> send_head(uint16_t port, const std::string& tar
     tcp::socket sock(ioc);
     sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
     http::request<http::empty_body> req{http::verb::head, target, 11};
-    req.set(http::field::host, "127.0.0.1");
-    for (const auto& [name, value] : headers)
-        req.set(name, value);
+    set_headers(req, headers);
     http::write(sock, req);
     beast::flat_buffer buffer;
     http::response_parser<http::empty_body> parser;
@@ -201,6 +215,160 @@ void publish_config()
     ce::publish_resolved(rc, c2pool::catalog::C_DASH, "/tmp/x.toml");
 }
 
+// A server with every local-only route wired. calls counts the callbacks run.
+struct LocalServer {
+    net::io_context ioc;
+    std::unique_ptr<core::WebServer> ws;
+    std::atomic<int> calls{0};
+    uint16_t port = 0;
+
+    template <typename Configure>
+    explicit LocalServer(Configure&& configure)
+    {
+        publish_config();
+        ce::set_control_token(kControlToken);
+        ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
+        ws->set_stratum_port(0);
+        auto* mi = ws->get_mining_interface();
+        wire_all_admin(mi, calls);
+        const auto ok = [this]() {
+            ++calls;
+            return nlohmann::json{{"ok", true}};
+        };
+        mi->set_config_fns([ok]() { return ok(); }, [ok]() { return ok(); });
+        mi->set_config_apply_fn([ok](const std::string&) { return ok(); });
+        mi->set_tx_inject_submit_fn([ok](const std::string&) { return ok(); });
+        mi->set_tx_inject_validate_fn([ok](const std::string&) { return ok(); });
+        mi->set_mempool_entry_fn([ok](std::string) { return ok(); });
+        mi->set_utxo_scan_fn([ok](const std::string&, const std::atomic<bool>&) { return ok(); });
+        mi->set_explorer_chaininfo_fn([ok](const std::string&) { return ok(); });
+        mi->set_explorer_rawmempool_fn([ok](const std::string&, bool, uint32_t) { return ok(); });
+        mi->set_explorer_enabled(true);
+        configure(*ws);
+        ws->start();
+        port = ws->bound_port();
+    }
+    LocalServer() : LocalServer([](core::WebServer&) {}) {}
+    ~LocalServer()
+    {
+        ws->stop();
+        ce::clear_control_token();
+    }
+
+    static constexpr const char* kControlToken = "local-only-test-control-token";
+};
+
+// Every local-only REST route.
+struct Route {
+    http::verb method;
+    std::string target;
+    std::string body;
+};
+const std::vector<Route>& local_only_routes()
+{
+    static const std::vector<Route> routes = [] {
+        const std::string inject =
+            nlohmann::json{{"control_token", LocalServer::kControlToken}, {"raw_tx", "00"}}.dump();
+        std::vector<Route> out = {
+            {http::verb::get, "/web/log", {}},
+            {http::verb::get, "/logs/export?scope=all&format=csv", {}},
+            {http::verb::get, "/control/x", {}},
+            {http::verb::get, "/mempool_entry?txid=" + std::string(64, 'a'), {}},
+            {http::verb::get, "/api/tx-inject-status", {}},
+            {http::verb::get, "/api/tx-inject/ledger", {}},
+            {http::verb::get, "/api/utxo/scan?script=51", {}},
+            {http::verb::get, "/api/config", {}},
+            {http::verb::get, "/api/config/schema", {}},
+            {http::verb::get, "/api/explorer/getblockchaininfo", {}},
+            {http::verb::post, "/api/config/apply", "{}"},
+            {http::verb::post, "/api/tx-inject/submit", inject},
+            {http::verb::post, "/api/tx-inject/validate", inject},
+        };
+        for (const auto& t : kAdminListRoutes)
+            out.push_back({http::verb::get, t, {}});
+        for (const auto& t : kStateChangingAdminRoutes)
+            out.push_back({http::verb::post, t, {}});
+        return out;
+    }();
+    return routes;
+}
+
+int status_of(uint16_t port, const Route& r, const Headers& headers = {})
+{
+    return send(port, r.method, r.target, headers, r.body).result_int();
+}
+
+// Every route refuses a request with `headers` (403) and runs no callback.
+void expect_all_refused(LocalServer& s, const Headers& headers)
+{
+    const int before = s.calls.load();
+    for (const auto& r : local_only_routes())
+        EXPECT_EQ(status_of(s.port, r, headers), 403) << r.target;
+    EXPECT_EQ(s.calls.load(), before) << "a refused request never reaches the node";
+}
+
+// Every route answers a request with `headers`. /api/utxo/scan answers 429
+// when it was asked a moment ago.
+void expect_all_served(LocalServer& s, const Headers& headers)
+{
+    for (const auto& r : local_only_routes()) {
+        const int st = status_of(s.port, r, headers);
+        EXPECT_TRUE(st == 200 || (st == 429 && r.target.rfind("/api/utxo/scan", 0) == 0))
+            << r.target << ": " << st;
+    }
+}
+
+// The JSON-RPC methods that hand out or take proof of work; rpc_refused():
+// a call with `headers` was refused as not direct local.
+const std::vector<std::pair<std::string, std::string>> kPowMethods = {
+    {"getwork", "[]"},
+    {"submitwork", R"(["00","00","00"])"},
+    {"getblocktemplate", "[]"},
+    {"submitblock", R"(["00"])"},
+    {"mining.submit", R"(["user","job","00000000","00000000","00000000"])"},
+};
+std::string rpc_error(uint16_t port, const std::string& method, const std::string& params,
+                      const Headers& headers)
+{
+    const auto res = nlohmann::json::parse(post_body(
+        port, R"({"jsonrpc":"2.0","id":1,"method":")" + method + R"(","params":)" + params + "}", headers));
+    return res.contains("error") ? res["error"].value("message", "") : "";
+}
+bool rpc_refused(uint16_t port, const std::string& method, const std::string& params,
+                 const Headers& headers)
+{
+    return rpc_error(port, method, params, headers).find("answers direct local clients") != std::string::npos;
+}
+
+// A request sent as written.
+int raw_status(uint16_t port, const std::string& raw)
+{
+    net::io_context ioc;
+    tcp::socket sock(ioc);
+    sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
+    net::write(sock, net::buffer(raw));
+    beast::flat_buffer buffer;
+    http::response<http::string_body> res;
+    http::read(sock, buffer, res);
+    return res.result_int();
+}
+
+std::size_t count_in(const std::vector<std::string>& records, const std::string& needle)
+{
+    std::size_t n = 0;
+    for (const auto& r : records)
+        n += r.find(needle) != std::string::npos;
+    return n;
+}
+std::size_t count_records(const core::test::LogRecordCapture& log, const std::string& needle)
+{
+    return count_in(log.records(), needle);
+}
+std::size_t count_warnings(const core::test::LogRecordCapture& log, const std::string& needle)
+{
+    return count_in(log.warnings(), needle);
+}
+
 http::fields with_header(const std::string& name, const std::string& value)
 {
     http::fields f;
@@ -239,6 +407,9 @@ TEST(WebLocalOnly, LoopbackPeerBehindProxyIsNotLocal)
     EXPECT_FALSE(core::is_direct_local_request(lo, with_header("X-Forwarded-Host", "pool.example")));
     EXPECT_FALSE(core::is_direct_local_request(lo, with_header("X-Forwarded-Proto", "https")));
     EXPECT_FALSE(core::is_direct_local_request(lo, with_header("Via", "1.1 caddy")));
+    for (const char* name : {"X-Forwarded-Server", "X-Original-Forwarded-For", "X-Client-IP",
+                             "True-Client-IP", "CF-Connecting-IP", "Fastly-Client-IP"})
+        EXPECT_FALSE(core::is_direct_local_request(lo, with_header(name, "203.0.113.7"))) << name;
     // Even a proxy that forwards a loopback client is still a proxy.
     EXPECT_FALSE(core::is_direct_local_request(lo, with_header("X-Forwarded-For", "127.0.0.1")));
     EXPECT_FALSE(core::is_direct_local_request(lo, with_header("X-Forwarded-For", "")));
@@ -381,6 +552,185 @@ TEST(WebLocalOnly, MempoolEntryProbeIsDirectLocalOnly)
             << h.first;
     }
     EXPECT_TRUE(seen.empty()) << "a refused request never reaches the node";
+}
+
+// ── Host, Origin and Sec-Fetch-Site ────────────────────────────────────────
+
+TEST(WebLocalOnly, LocalHostHeaderForms)
+{
+    const std::vector<std::string> none;
+    for (const char* h : {"localhost", "LocalHost", "localhost:8080", "localhost:", "127.0.0.1",
+                          "127.0.0.1:40123", "127.0.1.1", "127.255.255.254:1", "[::1]", "[::1]:8080",
+                          "[0:0:0:0:0:0:0:1]:8080"})
+        EXPECT_TRUE(core::is_local_host_header(h, none)) << h;
+    for (const char* h : {"", ":8080", "pool.example", "localhost.pool.example", "localhost.", "xlocalhost",
+                          "127.0.0.1.pool.example", "127.0.0.1:80:80", "127.0.0.1:x", "127.0.0.1:123456",
+                          "127.1", "127.0.0.01", "0177.0.0.1", "2130706433", "0x7f.0.0.1", "128.0.0.1",
+                          "10.0.0.5", "0.0.0.0", "::1", "[::1", "[::1]x", "[::]", "[::1%lo]", "[2001:db8::1]",
+                          "[::ffff:127.0.0.1]", "user@localhost", "localhost/x", "localhost ", "[localhost]"})
+        EXPECT_FALSE(core::is_local_host_header(h, none)) << h;
+}
+
+TEST(WebLocalOnly, WebLocalHostNames)
+{
+    std::vector<std::string> hosts;
+    for (const char* n : {"Node.Lan", "10.8.0.1", "fd00::5", "[fd00:0::6]", "my_node", "node.lan"})
+        EXPECT_TRUE(core::add_web_local_host(n, hosts)) << n;
+    EXPECT_EQ(hosts, (std::vector<std::string>{"node.lan", "10.8.0.1", "[fd00::5]", "[fd00::6]", "my_node"}));
+    for (const char* n : {"", "node.lan:8080", "[fd00::5]:80", "http://node.lan", "*", "a b", "node/x",
+                          "[node]", "fd00::5%eth0"})
+        EXPECT_FALSE(core::add_web_local_host(n, hosts)) << n;
+    EXPECT_EQ(hosts.size(), 5u);
+    for (const char* h : {"node.lan", "NODE.lan:8080", "10.8.0.1:1", "[fd00::5]:80", "[fd00:0:0::6]"})
+        EXPECT_TRUE(core::is_local_host_header(h, hosts)) << h;
+    for (const char* h : {"x.node.lan", "node", "10.8.0.2", "[fd00::7]"})
+        EXPECT_FALSE(core::is_local_host_header(h, hosts)) << h;
+}
+
+TEST(WebLocalOnly, SameHttpOrigin)
+{
+    EXPECT_TRUE(core::is_same_http_origin("http://127.0.0.1:8080", "127.0.0.1:8080"));
+    EXPECT_TRUE(core::is_same_http_origin("HTTP://LocalHost", "localhost"));
+    for (const char* o : {"", "null", "http://", "127.0.0.1:8080", "https://127.0.0.1:8080",
+                          "http://127.0.0.1:9090", "http://127.0.0.1", "http://127.0.0.1:8080/",
+                          "http://pool.example", "http://127.0.0.1:8080.pool.example"})
+        EXPECT_FALSE(core::is_same_http_origin(o, "127.0.0.1:8080")) << o;
+}
+
+TEST(WebLocalOnly, LocalOnlyRoutesCheckHostName)
+{
+    LocalServer s([](core::WebServer& w) {
+        core::WebLocalAuthSettings settings;
+        ASSERT_TRUE(core::add_web_local_host("node.example", settings.hosts));
+        w.set_local_auth(settings);
+    });
+    for (const char* host : {"other.example", "x.example", "x.example:8080", "203.0.113.7"}) {
+        SCOPED_TRACE(host);
+        expect_all_refused(s, {{"Host", host}});
+    }
+    {
+        SCOPED_TRACE("no Host");
+        expect_all_refused(s, {{"Host", kNone}});
+    }
+    for (const char* host : {"localhost:18080", "127.0.0.1:40123", "127.0.1.1", "[::1]:8080",
+                             "node.example", "Node.Example:8080"}) {
+        SCOPED_TRACE(host);
+        expect_all_served(s, {{"Host", host}});
+    }
+    // Two Host headers: refused.
+    EXPECT_EQ(raw_status(s.port, "GET /api/config HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\n\r\n"), 403);
+    EXPECT_EQ(raw_status(s.port, "GET /api/config HTTP/1.1\r\nHost: localhost\r\nHost: other.example\r\n\r\n"), 403);
+    // A public route answers any Host.
+    EXPECT_EQ(get_status(s.port, "/local_stats", {{"Host", "other.example"}}), 200);
+    // The refusal says why.
+    EXPECT_NE(get_body(s.port, "/api/config", {{"Host", "other.example"}}).find("--web-local-host"),
+              std::string::npos);
+}
+
+TEST(WebLocalOnly, LocalOnlyRoutesNeedSameOrigin)
+{
+    LocalServer s;
+    const std::string host = "127.0.0.1:8080";
+    const std::vector<Headers> refused = {
+        {{"Host", host}, {"Origin", "http://other.example"}},
+        {{"Host", host}, {"Origin", "https://127.0.0.1:8080"}},
+        {{"Host", host}, {"Origin", "http://127.0.0.1:9090"}},
+        {{"Host", host}, {"Origin", "null"}},
+        {{"Host", host}, {"Origin", ""}},
+        {{"Host", host}, {"Sec-Fetch-Site", "cross-site"}},
+        {{"Host", host}, {"Sec-Fetch-Site", "same-site"}},
+        {{"Host", host}, {"Origin", "http://" + host}, {"Sec-Fetch-Site", "same-site"}},
+        {{"Host", host}, {"Origin", "http://other.example"}, {"Sec-Fetch-Site", "same-origin"}},
+    };
+    for (const auto& h : refused) {
+        SCOPED_TRACE(h.back().first + ": " + h.back().second);
+        expect_all_refused(s, h);
+    }
+    const std::vector<Headers> served = {
+        {{"Host", host}},
+        {{"Host", host}, {"Origin", "http://" + host}},
+        {{"Host", host}, {"Origin", "http://" + host}, {"Sec-Fetch-Site", "same-origin"}},
+        {{"Host", host}, {"Sec-Fetch-Site", "same-origin"}},
+        {{"Host", host}, {"Sec-Fetch-Site", "none"}},
+    };
+    for (const auto& h : served) {
+        SCOPED_TRACE(h.back().first + ": " + h.back().second);
+        expect_all_served(s, h);
+    }
+}
+
+TEST(WebLocalOnly, PowMethodsCheckHostOrigin)
+{
+    LocalServer s;
+    for (const auto& [method, params] : kPowMethods) {
+        SCOPED_TRACE(method);
+        EXPECT_FALSE(rpc_refused(s.port, method, params, {}));
+        EXPECT_FALSE(rpc_refused(s.port, method, params, {{"Host", "localhost:9332"}}));
+        for (const auto& h : Headers{{"Host", "other.example"}, {"Host", "x.example"}, {"Host", kNone},
+                                     {"Origin", "http://other.example"}, {"Origin", "null"},
+                                     {"Sec-Fetch-Site", "cross-site"}, {"Sec-Fetch-Site", "same-site"},
+                                     {"X-Forwarded-For", "203.0.113.7"}})
+            EXPECT_TRUE(rpc_refused(s.port, method, params, {h})) << h.first << ": " << h.second;
+    }
+}
+
+// The error names the rule the request fails; a client that is not direct
+// local is sent to stratum.
+TEST(WebLocalOnly, PowMethodErrorNamesTheRule)
+{
+    LocalServer s;
+    const std::string only = " answers direct local clients only";
+    const std::string host_rule =
+        ": Host must be localhost, a 127.0.0.0/8 address, [::1] or a --web-local-host name";
+    for (const auto& [method, params] : kPowMethods) {
+        SCOPED_TRACE(method);
+        for (const std::string& host : {std::string("0.0.0.0:8080"), std::string("rig.example:9332"), kNone})
+            EXPECT_EQ(rpc_error(s.port, method, params, {{"Host", host}}), method + only + host_rule) << host;
+        EXPECT_EQ(rpc_error(s.port, method, params, {{"Origin", "null"}}),
+                  method + only + ": Origin and Sec-Fetch-Site must be this origin's own");
+        EXPECT_EQ(rpc_error(s.port, method, params, {{"Host", "rig.example"}, {"X-Forwarded-For", "203.0.113.7"}}),
+                  method + only + "; remote miners use stratum");
+    }
+    EXPECT_EQ(rpc_error(s.port, "getblockcandidate", "[]", {{"Host", kNone}}),
+              "getblockcandidate" + only + host_rule);
+}
+
+TEST(WebLocalOnly, RefusedLoopbackHostLoggedOnce)
+{
+    LocalServer s;
+    core::test::LogRecordCapture log;
+    const std::string line = "web: refused a loopback request with ";
+    const std::string rule =
+        ": Host must be localhost, a 127.0.0.0/8 address, [::1] or a --web-local-host name (logged once)";
+    // None of these is a direct local request refused for its Host.
+    get_status(s.port, "/api/config");
+    get_status(s.port, "/local_stats", {{"Host", "other.example"}});
+    get_status(s.port, "/api/config", {{"Host", "other.example"}, {"X-Forwarded-For", "203.0.113.7"}});
+    get_status(s.port, "/api/config", {{"Origin", "null"}});
+    EXPECT_EQ(count_records(log, line), 0u);
+
+    get_status(s.port, "/api/config", {{"Host", "x.example"}});
+    EXPECT_EQ(count_warnings(log, line + "Host x.example" + rule), 1u);
+    get_status(s.port, "/web/log", {{"Host", "y.example"}});
+    rpc_refused(s.port, "getwork", "[]", {{"Host", "z.example"}});
+    EXPECT_EQ(count_records(log, line), 1u);
+    // A request with no Host, and one with two, have a line of their own.
+    for (int i = 0; i < 2; ++i) {
+        rpc_refused(s.port, "getwork", "[]", {{"Host", kNone}});
+        EXPECT_EQ(count_warnings(log, line + "no Host header" + rule), 1u);
+        EXPECT_EQ(count_records(log, line), 2u + i);
+        raw_status(s.port, "GET /api/config HTTP/1.1\r\nHost: localhost\r\nHost: x.example\r\n\r\n");
+        EXPECT_EQ(count_records(log, line + "2 Host headers" + rule), 1u);
+        EXPECT_EQ(count_records(log, line), 3u);
+    }
+
+    // A JSON-RPC method counts too.
+    LocalServer t;
+    rpc_refused(t.port, "getinfo", "[]", {{"Host", "y.example"}});
+    EXPECT_EQ(count_records(log, line), 3u) << "a public method";
+    rpc_refused(t.port, "getwork", "[]", {{"Host", "z.\xc3\xa9.example"}});
+    EXPECT_EQ(count_records(log, line), 4u);
+    EXPECT_EQ(count_records(log, line + "Host z.\\xc3\\xa9.example" + rule), 1u) << "escaped";
 }
 
 // ── Admin routes that change state: POST only ──────────────────────────────

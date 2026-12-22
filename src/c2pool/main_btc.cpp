@@ -104,6 +104,7 @@
 #include <core/stratum_server.hpp>
 #include <core/address_utils.hpp>       // core::address_to_script (node-owner fee destination)
 #include <core/analytics_tag.hpp>        // --analytics-id / web.analytics_id
+#include <core/web_local_auth.hpp>       // --web-local-host
 #include <core/web_server.hpp>          // H-STATS.944: operator dashboard + graph_db persist
 #include <btclibs/util/strencodings.h>
 
@@ -207,6 +208,8 @@ static void print_usage()
         "                  consent bar; only after a visitor accepts are GA4 page views\n"
         "                  sent, with addresses and query strings stripped. You are\n"
         "                  responsible for your own privacy notice.\n"
+        "  --web-local-host NAME  also accept NAME as a local Host on local-only\n"
+        "                  routes (repeatable; default localhost, 127.0.0.0/8, [::1]).\n"
         "  --explorer / --no-explorer  with --http: the read-only /api/explorer\n"
         "                  that explorer/explorer.py --coin btc --c2pool reads,\n"
         "                  answering direct local requests only, plus the block\n"
@@ -549,6 +552,14 @@ int main(int argc, char* argv[])
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
                 std::cerr << "bad value: --analytics-id " << argv[i]
                           << " (expected a Google Analytics measurement ID, G-XXXXXXXXXX)\n";
+                return 1;
+            }
+        }
+        else if (arg == "--web-local-host" && i + 1 < argc)   // core/web_local_auth.hpp
+        {
+            if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
+                std::cerr << "bad value: --web-local-host " << argv[i]
+                          << " (expected a host name or an IP address, no port)\n";
                 return 1;
             }
         }
@@ -3290,6 +3301,7 @@ int main(int argc, char* argv[])
         mi->set_dashboard_always_ready(true);
         web_server->set_dashboard_dir("web-static");
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
+        web_server->set_local_auth(core::web_local_auth_setting());   // --web-local-host
 
         // D-BTC dashboard feeds (integrator 2026-08-03): mirror of D-BCH
         // (PR #1055) into the live MiningInterface the H-STATS.944 seam already

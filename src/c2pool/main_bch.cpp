@@ -56,6 +56,7 @@
 #include <core/stratum_http.hpp>           // --stratum-http (the web API on the stratum port)
 #include <core/stratum_tls.hpp>            // --stratum-tls (the TLS stratum listener)
 #include <core/analytics_tag.hpp>          // --analytics-id / web.analytics_id
+#include <core/web_local_auth.hpp>         // --web-local-host
 #include <impl/bch/catalog_defaults.hpp>  // M0b L0 compiled defaults
 
 #include <cstdlib>
@@ -136,6 +137,9 @@ void print_banner(const char* argv0)
         << "                            are GA4 page views sent, with addresses and query\n"
         << "                            strings stripped. You are responsible for your own\n"
         << "                            privacy notice.\n"
+        << "  --web-local-host NAME     also accept NAME as a local Host on local-only\n"
+        << "                            routes (repeatable; default localhost,\n"
+        << "                            127.0.0.0/8, [::1])\n"
         << "  --stratum-http[=true|false|auto]  also answer the web API (GET/HEAD,\n"
         << "                            read-only) on the stratum port, as python p2pool\n"
         << "                            did on its worker port; default false; auto =\n"
@@ -1026,6 +1030,13 @@ int main(int argc, char** argv)
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
                 std::cerr << "bad value: --analytics-id " << argv[i]
                           << " (expected a Google Analytics measurement ID, G-XXXXXXXXXX)\n";
+                return 1;
+            }
+        }
+        else if (std::strcmp(argv[i], "--web-local-host") == 0 && i + 1 < argc) {   // core/web_local_auth.hpp
+            if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
+                std::cerr << "bad value: --web-local-host " << argv[i]
+                          << " (expected a host name or an IP address, no port)\n";
                 return 1;
             }
         }

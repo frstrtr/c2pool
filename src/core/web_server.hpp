@@ -188,6 +188,21 @@ private:
     void send_response(http::response<http::string_body> response);
     void handle_error(beast::error_code ec, char const* what);
     bool is_direct_local() const;
+    // Why this request does not pass as a local one (core/web_local_auth.hpp);
+    // None when it does:
+    // - pow_refusal(): direct local, and Host, Origin and Sec-Fetch-Site pass.
+    //   The JSON-RPC methods that hand out or take proof of work need this.
+    // - admin_refusal(): what every other local-only route and method needs,
+    //   and what a viewer needs to see peer addresses unmasked.
+    LocalRefusal pow_refusal() const;
+    LocalRefusal admin_refusal() const;
+    bool admin_ok() const { return admin_refusal() == LocalRefusal::None; }
+    // Answer 403 with `body` (a JSON object), and "reason" for a direct local
+    // client.
+    void refuse_local_only(http::response<http::string_body> response, const char* body);
+    // Log a direct local request refused for its Host, once per server each for
+    // no, one and more Host headers.
+    void note_refused_host(LocalRefusal why) const;
     // Test access (core_test).
     friend struct HttpSessionTestAccess;
 };
@@ -195,7 +210,9 @@ private:
 /// True when an HTTP request came straight from this host: the peer address
 /// is loopback and the request has no reverse-proxy forwarding header
 /// (X-Forwarded-For, Forwarded, X-Real-IP, X-Forwarded-Host,
-/// X-Forwarded-Proto). A reverse proxy on the same host connects from
+/// X-Forwarded-Proto, Via, X-Forwarded-Server, X-Original-Forwarded-For,
+/// X-Client-IP, True-Client-IP, CF-Connecting-IP, Fastly-Client-IP). A
+/// reverse proxy on the same host connects from
 /// 127.0.0.1, so a loopback peer alone does not mean a local user. Caddy's
 /// reverse_proxy adds X-Forwarded-For, -Proto and -Host by default; nginx
 /// adds none unless configured
@@ -413,6 +430,10 @@ public:
     StratumHttpHandler stratum_http_handler();
     /// The stratum server's own StratumServer (null when not started).
     StratumServer* get_stratum_server() const { return stratum_server_.get(); }
+
+    /// The local-only routes: `settings` as the command line gave them
+    /// (web_local_auth_setting()). Call before start().
+    void set_local_auth(const WebLocalAuthSettings& settings);
 
     // Dashboard directory for static file serving
     void set_dashboard_dir(const std::string& dir);

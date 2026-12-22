@@ -160,12 +160,23 @@ void MiningInterface::stop_background()
 void MiningInterface::setup_methods()
 {
     // Core mining methods - explicitly cast to MethodHandle
-    // The methods that hand out or take work, and setmessageblob, answer direct
-    // local clients only (loopback, no proxy headers).
-    const auto require_direct_local = [](const char* method, const char* hint = "; remote miners use stratum") {
+    // The methods that hand out or take work answer direct local clients only
+    // (HttpSession::pow_refusal); getblockcandidate and setmessageblob answer what
+    // passes HttpSession::admin_ok.
+    const auto refuse_not_local = [](const char* method, const char* hint) {
+        const std::string rule(local_refusal_reason(t_direct_local_refusal));
+        throw jsonrpccxx::JsonRpcException(-1, std::string(method) + " answers direct local clients only"
+                                                   + (rule.empty() ? hint : ": " + rule));
+    };
+    const auto require_direct_local = [refuse_not_local](const char* method) {
+        t_local_only_method = true;
         if (!t_direct_local_request)
-            throw jsonrpccxx::JsonRpcException(-1, std::string(method)
-                                                   + " answers direct local clients only" + hint);
+            refuse_not_local(method, "; remote miners use stratum");
+    };
+    const auto require_local_admin = [refuse_not_local](const char* method, const char* hint = "") {
+        t_local_only_method = true;
+        if (!t_local_admin_request)
+            refuse_not_local(method, hint);
     };
     Add("getwork", jsonrpccxx::MethodHandle([this, require_direct_local](const nlohmann::json& params) -> nlohmann::json {
         require_direct_local("getwork");
@@ -249,8 +260,8 @@ void MiningInterface::setup_methods()
         return validate_coinbase(params[0]);
     }));
     
-    Add("getblockcandidate", jsonrpccxx::MethodHandle([this, require_direct_local](const nlohmann::json& params) -> nlohmann::json {
-        require_direct_local("getblockcandidate");
+    Add("getblockcandidate", jsonrpccxx::MethodHandle([this, require_local_admin](const nlohmann::json& params) -> nlohmann::json {
+        require_local_admin("getblockcandidate", "; remote miners use stratum");
         return getblockcandidate(params);
     }));
     
@@ -262,8 +273,8 @@ void MiningInterface::setup_methods()
         return getminerstats();
     }));
 
-    Add("setmessageblob", jsonrpccxx::MethodHandle([this, require_direct_local](const nlohmann::json& params) -> nlohmann::json {
-        require_direct_local("setmessageblob", "");
+    Add("setmessageblob", jsonrpccxx::MethodHandle([this, require_local_admin](const nlohmann::json& params) -> nlohmann::json {
+        require_local_admin("setmessageblob");
         if (params.empty()) {
             throw jsonrpccxx::JsonRpcException(-1, "setmessageblob requires hex blob parameter");
         }
@@ -282,10 +293,11 @@ void MiningInterface::setup_methods()
     // object naming the blocking condition when it cannot answer; forward it
     // verbatim rather than flattening it to a zero or an empty string.
     // The explorer callbacks answer here only as on /api/explorer: the
-    // explorer is on and the request is direct local (loopback, no proxy
-    // headers). Otherwise each method gives its not-enabled answer.
+    // explorer is on and the request passes HttpSession::admin_ok. Otherwise
+    // each method gives its not-enabled answer.
     const auto explorer_rpc_ok = [this]() {
-        return is_explorer_enabled() && t_direct_local_request;
+        t_local_only_method = true;
+        return is_explorer_enabled() && t_local_admin_request;
     };
     Add("getblockchaininfo", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
         if (has_coin_chain_query_fn())
@@ -16217,6 +16229,13 @@ void WebServer::set_pplns_fn(MiningInterface::pplns_fn_t fn)
 void WebServer::set_merged_mining_manager(c2pool::merged::MergedMiningManager* mgr)
 {
     mining_interface_->set_merged_mining_manager(mgr);
+}
+
+void WebServer::set_local_auth(const WebLocalAuthSettings& settings)
+{
+    WebLocalAuth auth;
+    auth.hosts = settings.hosts;
+    mining_interface_->set_web_local_auth(std::move(auth));
 }
 
 void WebServer::set_dashboard_dir(const std::string& dir)

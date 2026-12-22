@@ -219,7 +219,7 @@ inline Response exchange(const std::string& addr, uint16_t port, const std::stri
 inline std::string request(const std::string& method, const std::string& target,
                            const std::string& extra_headers = {}, const std::string& body = {})
 {
-    std::string r = method + " " + target + " HTTP/1.1\r\nHost: test\r\n" + extra_headers;
+    std::string r = method + " " + target + " HTTP/1.1\r\nHost: localhost\r\n" + extra_headers;
     if (!body.empty() || method == "POST")
         r += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
     return r + "\r\n" + body;

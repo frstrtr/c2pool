@@ -5,6 +5,8 @@
 // web server: core/web_server.hpp includes this header, and the stratum
 // server includes only this one.
 
+#include <algorithm>
+#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -44,6 +46,7 @@
 #include <core/graph_history.hpp>
 #include <core/pool_luck.hpp>
 #include <core/template_refresh.hpp>
+#include <core/web_local_auth.hpp>
 
 // Forward declaration for merged mining integration
 namespace c2pool { namespace merged { class MergedMiningManager; } }
@@ -132,13 +135,23 @@ public:
     // read-only, for local cross-checks; over JSON-RPC only to a direct local
     // request (t_direct_local_request). Any other chain: the node's own.
     nlohmann::json getblocktemplate(const nlohmann::json& params = nlohmann::json::array(), const std::string& request_id = "");
-    // Set by the HTTP session around a JSON-RPC call from a direct local
-    // client (loopback, no proxy headers).
-    // Inline with its constant initializer: every TU accesses it directly,
+    // Set by the HTTP session around a JSON-RPC call:
+    // - t_direct_local_request: a direct local request whose Host, Origin and
+    //   Sec-Fetch-Site pass (HttpSession::pow_refusal). It opens the methods that
+    //   hand out or take proof of work.
+    // - t_direct_local_refusal: which of those rules it fails; the method's
+    //   error names the rule to a direct local client.
+    // - t_local_admin_request: HttpSession::admin_ok. It opens every other
+    //   local-only method.
+    // - t_local_only_method: a method that asked for either was called.
+    // Inline with their constant initializers: every TU accesses them directly,
     // with no thread_local wrapper (_ZTW/_ZTH). Through the wrapper, GCC 13's
     // -fsanitize=null check read the flags of an `add x@gottpoff(%rip)` that
     // ld relaxes to a flagless `lea`, and UBSan reported a store to null.
     inline static thread_local bool t_direct_local_request = false;
+    inline static thread_local LocalRefusal t_direct_local_refusal = LocalRefusal::NotDirect;
+    inline static thread_local bool t_local_admin_request = false;
+    inline static thread_local bool t_local_only_method = false;
     // The aux chain a getblocktemplate params names, if not the node's own.
     std::optional<std::string> aux_template_chain(const nlohmann::json& params) const;
     // `solved_header_hex`: the 80-byte header (hex) whose proof of work the
@@ -2862,6 +2875,21 @@ public:
     void set_cors_origin(const std::string& origin) { m_cors_origin = origin; }
     const std::string& get_cors_origin() const { return m_cors_origin; }
 
+    // The local-only routes (core/web_local_auth.hpp). Set before the web
+    // server starts: its HTTP thread reads it without a lock.
+    void set_web_local_auth(WebLocalAuth auth) { m_web_local_auth = std::move(auth); }
+    const WebLocalAuth& web_local_auth() const { return m_web_local_auth; }
+    /// True once each for no, one and more Host headers: the first direct local
+    /// request refused for them is logged.
+    bool first_refused_host(std::size_t host_headers)
+    {
+        return !m_refused_host_logged[std::min<std::size_t>(host_headers, 2)].exchange(true);
+    }
+private:
+    WebLocalAuth m_web_local_auth;
+    std::array<std::atomic<bool>, 3> m_refused_host_logged{};
+public:
+
     // Dashboard static file serving directory
     void set_dashboard_dir(const std::string& dir) { m_dashboard_dir = dir; }
     const std::string& get_dashboard_dir() const { return m_dashboard_dir; }
@@ -2985,7 +3013,7 @@ public:
 
     // ── Runtime admin callbacks (pool peer bans + whitelist) ─────────────
     // Dispatched to NodeImpl on the io_context thread via thread_safe_wrap.
-    // All endpoints gated by loopback-only check in process_request.
+    // All endpoints gated by HttpSession::admin_ok in process_request.
     using admin_list_bans_fn_t        = std::function<nlohmann::json()>;
     using admin_ban_ip_fn_t           = std::function<nlohmann::json(const std::string& ip, int duration_sec)>;
     using admin_unban_ip_fn_t         = std::function<nlohmann::json(const std::string& ip)>;

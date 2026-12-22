@@ -182,6 +182,7 @@
 #include <impl/dash/round_segment_wiring.hpp>     // #1830 the DASH round queue, removal watcher, save timer
 #include <c2pool/storage/the_checkpoint.hpp>   // TheCheckpointStore — #159 (G9) DASH parity wiring (inert until merged mining)
 #include <core/analytics_tag.hpp>              // --analytics-id / web.analytics_id
+#include <core/web_local_auth.hpp>             // --web-local-host
 #include <core/web_server.hpp>                 // core::WebServer — the EXISTING c2pool dashboard (same wiring main_ltc.cpp uses)
 #include <impl/dash/enhanced_node.hpp>         // dash::EnhancedDashNode — core::IMiningNode the WebServer ctor takes
 #include <impl/dash/share_messages.hpp>        // dash::unpack_share_messages — signed transitional-blob DISPLAY+VERIFY feed
@@ -748,6 +749,7 @@ void print_banner(const char* argv0)
         << "           [--stratum [HOST:]PORT] [--coin-p2p-connect HOST:PORT]... [--coin-p2p-discover]\n"
         << "           [--web-port PORT] [--web-host ADDR] [--dashboard-dir PATH]\n"
         << "           [--analytics-id ID]\n"
+        << "           [--web-local-host NAME]...\n"
         << "           [--stratum-http[=true|false|auto]]\n"
         << "           [--stratum-http-budget N] [--stratum-http-per-ip N]\n"
         << "           [--stratum-start-difficulty N]\n"
@@ -972,6 +974,8 @@ void print_banner(const char* argv0)
         << "        every HTML page it serves shows a consent bar; only after a visitor\n"
         << "        accepts are GA4 page views sent, with addresses and query strings\n"
         << "        stripped. You are responsible for your own privacy notice.\n"
+        << "        --web-local-host NAME: also accept NAME as a local Host on\n"
+        << "        local-only routes (repeatable; default localhost, 127.0.0.0/8, [::1]).\n"
         << "        --stratum-http[=true|false|auto] also answers that API (GET/HEAD,\n"
         << "        read-only) on the stratum port, as python p2pool did on its\n"
         << "        worker port (trackers poll host:<stratum>/global_stats); default\n"
@@ -2521,6 +2525,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
 
         web_server->set_dashboard_dir(dashboard_dir);
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
+        web_server->set_local_auth(core::web_local_auth_setting());   // --web-local-host
         // Explicitly DISABLE the WebServer's own stratum acceptor. Its ctor
         // defaults stratum_port_ to (web_port + 10) (web_server.cpp:8330/8344/
         // 8358) and start() binds it unconditionally when non-zero
@@ -14825,6 +14830,13 @@ int main(int argc, char** argv)
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
                 std::cout << "c2pool-dash: bad value: --analytics-id " << argv[i]
                           << " (expected a Google Analytics measurement ID, G-XXXXXXXXXX)\n";
+                return 2;
+            }
+        }
+        else if (std::strcmp(argv[i], "--web-local-host") == 0 && i + 1 < argc) {   // core/web_local_auth.hpp
+            if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
+                std::cout << "c2pool-dash: bad value: --web-local-host " << argv[i]
+                          << " (expected a host name or an IP address, no port)\n";
                 return 2;
             }
         }

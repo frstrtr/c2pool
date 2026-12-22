@@ -76,6 +76,7 @@
 #include <core/stratum_server.hpp>
 #include <core/web_server.hpp>              // shared coin-generic dashboard + /node_info
 #include <core/analytics_tag.hpp>           // --analytics-id
+#include <core/web_local_auth.hpp>          // --web-local-host
 #include <core/filesystem.hpp>             // config_path() for graph_db stats persistence
 #include <core/log.hpp>
 #include <core/param_catalog.hpp>           // M0b catalog: C_BIP110 / BIN_BIP110
@@ -151,6 +152,8 @@ void print_banner(const char* argv0)
         "                       a consent bar; only after a visitor accepts are GA4\n"
         "                       page views sent, with addresses and query strings\n"
         "                       stripped. You are responsible for your own privacy notice.\n"
+        "  --web-local-host NAME  also accept NAME as a local Host on local-only routes\n"
+        "                       (repeatable; default localhost, 127.0.0.0/8, [::1])\n"
         "  --stratum-http[=true|false|auto]  also answer the web API (GET/HEAD,\n"
         "                       read-only) on the stratum port, as python p2pool did\n"
         "                       on its worker port; default false; auto = on when\n"
@@ -1953,6 +1956,7 @@ int run_embedded(bool coin_p2p_discover,
         // commit.
         web_server->set_dashboard_dir(dashboard_dir);
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
+        web_server->set_local_auth(core::web_local_auth_setting());   // --web-local-host
         // Fees for the Node fee card and local_stats.author_fee_percent.
         // With --bip110-sharechain the shares carry --give-author
         // (share_donation, sharechain_wiring.hpp) and the node fee is --fee.
@@ -3076,6 +3080,13 @@ int main(int argc, char** argv)
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
                 std::fprintf(stderr, "bad value: --analytics-id %s (expected a Google Analytics "
                                      "measurement ID, G-XXXXXXXXXX)\n", argv[i]);
+                return 1;
+            }
+        }
+        else if (arg == "--web-local-host" && i + 1 < argc) {   // core/web_local_auth.hpp
+            if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
+                std::fprintf(stderr, "bad value: --web-local-host %s (expected a host name or an IP "
+                                     "address, no port)\n", argv[i]);
                 return 1;
             }
         }

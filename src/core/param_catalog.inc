@@ -510,6 +510,15 @@ C2P_PARAM("web.analytics_id", WebOps, STRING, LIVE, C_ALL, LIT, "", NONE, "Googl
   C2P_ALIAS("web.analytics_id", BIN_BCH, "--analytics-id", VALUE)
   C2P_ALIAS("web.analytics_id", BIN_BIP110, "--analytics-id", VALUE)
 
+// Command line only (repeatable), so not a settings-file key.
+C2P_PARAM("web.local_host", WebOps, STRING, COMPILE_TIME_READONLY, C_ALL, LIT, "", NONE, "also accept NAME as a local Host on local-only routes (repeatable; default localhost, 127.0.0.0/8, [::1]); command line only")
+  C2P_ALIAS("web.local_host", BIN_DASH, "--web-local-host", VALUE)
+  C2P_ALIAS("web.local_host", BIN_LTC, "--web-local-host", VALUE)
+  C2P_ALIAS("web.local_host", BIN_BTC, "--web-local-host", VALUE)
+  C2P_ALIAS("web.local_host", BIN_DGB, "--web-local-host", VALUE)
+  C2P_ALIAS("web.local_host", BIN_BCH, "--web-local-host", VALUE)
+  C2P_ALIAS("web.local_host", BIN_BIP110, "--web-local-host", VALUE)
+
 C2P_PARAM("global.rss_limit_mb", Global, INT64, LIVE, C_LTC, LIT, "4000", NONE, "RSS limit MB (abort over)")
   C2P_ALIAS("global.rss_limit_mb", BIN_LTC, "--rss-limit-mb", VALUE)
 

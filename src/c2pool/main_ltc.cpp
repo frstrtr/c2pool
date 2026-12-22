@@ -54,6 +54,7 @@
 #include <core/uint256.hpp>
 #include <core/web_server.hpp>
 #include <core/analytics_tag.hpp>         // --analytics-id / web.analytics_id
+#include <core/web_local_auth.hpp>        // --web-local-host
 #include <core/hash.hpp>
 #include <core/address_utils.hpp>
 #include <core/config.hpp>
@@ -775,7 +776,9 @@ void print_help() {
     std::cout << "  --analytics-id ID         Google Analytics (GA4) measurement ID, G-XXXXXXXXXX; off by default.\n";
     std::cout << "                            Every HTML page then shows a consent bar; only after a visitor\n";
     std::cout << "                            accepts are GA4 page views sent, with addresses and query\n";
-    std::cout << "                            strings stripped. You are responsible for your own privacy notice.\n\n";
+    std::cout << "                            strings stripped. You are responsible for your own privacy notice.\n";
+    std::cout << "  --web-local-host NAME     Also accept NAME as a local Host on local-only routes (repeatable;\n";
+    std::cout << "                            default localhost, 127.0.0.0/8, [::1])\n\n";
 
     std::cout << "BLOCKCHAIN SUPPORT:\n";
     std::cout << "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n";
@@ -2086,6 +2089,14 @@ int main(int argc, char* argv[]) {
             cli_explicit.insert("analytics_id");
             continue;
         }
+        if (arg == "--web-local-host" && i + 1 < argc) {   // core/web_local_auth.hpp
+            if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
+                LOG_ERROR << "Bad value: --web-local-host " << argv[i]
+                          << " (expected a host name or an IP address, no port)";
+                return 1;
+            }
+            continue;
+        }
         // Seed node: -n HOST:PORT or [V6]:PORT (p2pool compat)
         if (arg == "-n" && i + 1 < argc) {
             const std::string seed = argv[++i];
@@ -3306,6 +3317,7 @@ int main(int argc, char* argv[]) {
             web_server.set_dashboard_dir(dashboard_dir);
             if (!analytics_id.empty())
                 web_server.set_analytics_id(analytics_id);
+            web_server.set_local_auth(core::web_local_auth_setting());   // --web-local-host
             if (explorer_enabled) {
                 web_server.set_explorer_enabled(true);
                 if (!explorer_url.empty())

@@ -104,6 +104,7 @@
 #include <core/stratum_server.hpp>
 #include <core/web_server.hpp>     // H-STATS.944: operator dashboard + graph_db persist
 #include <core/analytics_tag.hpp>  // --analytics-id / web.analytics_id
+#include <core/web_local_auth.hpp>  // --web-local-host
 #include <core/sha256_init.hpp>    // core::init_sha256 (SHA-256 implementation + self-test)
 #include <core/thread_stack_floor.hpp>  // core::ensure_thread_stack_floor (8 MiB thread stacks)
 #include <btclibs/util/strencodings.h>
@@ -208,6 +209,7 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "       [--stratum-tls-rate-per-ip R] [--stratum-tls-burst-per-ip N]\n"
         << "       [--stratum-tls-handshakes N] [--stratum-tls-handshakes-per-ip N]\n"
         << "       [--analytics-id ID] [--external-ip ADDR]\n"
+        << "       [--web-local-host NAME ...]\n"
         << "       [--data-dir PATH] [--dev-relax-algo-softforks]\n"
         << "       [--coin-p2p-discover] [--coin-p2p-exclusive] [--offline|--no-discovery]\n"
         << "       [--explorer|--no-explorer]\n\n"
@@ -263,6 +265,8 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "        every HTML page --http serves shows a consent bar; only after a visitor\n"
         << "        accepts are GA4 page views sent, with addresses and query strings\n"
         << "        stripped. You are responsible for your own privacy notice.\n"
+        << "        --web-local-host NAME: also accept NAME as a local Host on\n"
+        << "        local-only routes (repeatable; default localhost, 127.0.0.0/8, [::1]).\n"
         << "        Embedded P2P won-block relay + external digibyted\n"
         << "        RPC fallback land in the next slices.\n"
         << "        --regtest-force-won-share (regtest-ONLY; requires\n"
@@ -2662,6 +2666,7 @@ int run_node(const core::CoinParams& params, bool testnet,
         mi->set_dashboard_always_ready(true);
         web_server->set_dashboard_dir("web-static");
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
+        web_server->set_local_auth(core::web_local_auth_setting());   // --web-local-host
         // Fees for /local_stats and /fee: the node-owner fee armed above, and
         // the donation of the shares the node mints now (core::author_fee_pct
         // of the version it mints).
@@ -3589,6 +3594,13 @@ int main(int argc, char** argv)
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
                 std::cerr << "bad value: --analytics-id " << argv[i]
                           << " (expected a Google Analytics measurement ID, G-XXXXXXXXXX)\n";
+                return 1;
+            }
+        }
+        else if (std::strcmp(argv[i], "--web-local-host") == 0 && i + 1 < argc) {   // core/web_local_auth.hpp
+            if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
+                std::cerr << "bad value: --web-local-host " << argv[i]
+                          << " (expected a host name or an IP address, no port)\n";
                 return 1;
             }
         }
