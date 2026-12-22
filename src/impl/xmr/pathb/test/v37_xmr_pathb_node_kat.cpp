@@ -429,7 +429,8 @@
 //                and one between two that are up;
 //   kindlines    carriers and receipts wait apart: neither pushes the other
 //                out of a full queue; a carrier that comes last is judged
-//                after one receipt at the most;
+//                after one receipt at the most, a receipt behind carriers
+//                after one of them;
 //   parklines    the full list of jobs without a token drops the oldest of
 //                the longest line, a gone link's jobs counted;
 //   relayrxbind2 one walk placed a walked carrier, then the bind of the next
@@ -14751,8 +14752,9 @@ void gonelines() {
 }
 
 // kindlines: a peer's carriers and its receipts wait apart, up to the queue's length each, and are taken in turn. (a) A
-// carrier with five receipts of the same link behind it. (b) B's frame with q and five carriers of the same link behind it.
-// (c) Five new receipts and then a carrier: it pushes none out and is hashed after one of them at the most.
+// carrier with five receipts of the same link behind it. (b) B's frame with q and five carriers of the same link behind it:
+// q is hashed after one of them at the most. (c) Five new receipts and then a carrier: it pushes none out and is hashed
+// after one of them at the most.
 void kindlines() {
     const KatNet net;
     OnlyLink r(net);
@@ -14787,13 +14789,21 @@ void kindlines() {
         }
         const std::size_t waiting = ra.verify_queue_size();
         const std::uint64_t gone = r.drops() - d;
+        r.judged.clear();
         r.w.run();
-        std::size_t placed = 0;
-        for (const SiblingFrame& c : cs) placed += r.na().tree().find(c.id) != nullptr ? 1 : 0;
+        const auto at = std::find(r.judged.begin(), r.judged.end(), r.q.id);
+        std::size_t placed = 0, before = 0;
+        for (const SiblingFrame& c : cs) {
+            placed += r.na().tree().find(c.id) != nullptr ? 1 : 0;
+            before += std::find(r.judged.begin(), at, c.id) != at ? 1 : 0;
+        }
         check(ok && waiting == 5 && gone == 1 && placed == 4 && r.na().pending().holds(r.q.id),
               "kindlines (b): carriers over the queue's length push out no receipt, not one of their own link before them (" +
                       std::to_string(waiting) + " jobs wait, " + std::to_string(gone) + " dropped, " + std::to_string(placed) +
                       " carriers placed)");
+        check(at != r.judged.end() && before <= 1,
+              "kindlines (b): a receipt before a full queue of carriers is judged after one of them at the most (" +
+                      std::to_string(before) + ")");
     }
     {
         const std::optional<pb::PathbJob> j = r.h.job(r.a.node, 2, 2600);
@@ -14823,7 +14833,8 @@ void kindlines() {
 }
 
 // parklines: the list of jobs that wait for a token. B has one there and Z four: Z's oldest goes. Z's link goes and B has a
-// second one: the oldest that Z left goes.
+// second one: the oldest that Z left goes. Then a job of Z's comes there although its link has gone: it counts with those
+// that Z left, and it counts before one goes: these are the most again, and the oldest of them goes, none of B's.
 void parklines() {
     const KatNet net;
     OnlyLink r(net);
@@ -14832,19 +14843,19 @@ void parklines() {
         return;
     }
     pb::PathbRelayNode& ra = r.relay();
-    const auto job = [](std::uint8_t k) {
-        return std::vector<std::uint8_t>{pb::kOpFcCarrier, pb::kFrameVersion1, 0, 0, 0, 0, k};
-    };
     const std::uint64_t lb = r.from_b(), lz = r.from_z();
-    ra.test_park(lb, job(0));
-    for (std::uint8_t k = 1; k < 5; ++k) ra.test_park(lz, job(k));
-    const bool first = ra.parked_size() == 4 && ra.parked_has(job(0)) && !ra.parked_has(job(1)) && ra.parked_has(job(4));
+    ra.test_park(lb, OnlyLink::job(0));
+    for (std::uint8_t k = 1; k < 5; ++k) ra.test_park(lz, OnlyLink::job(k));
+    const bool first = r.parked({0, 2, 3, 4});
     r.w.links[0]->disconnect(lz);
-    ra.test_park(lb, job(5));
-    const bool second = ra.parked_size() == 4 && ra.parked_has(job(0)) && !ra.parked_has(job(2)) && ra.parked_has(job(5));
+    ra.test_park(lb, OnlyLink::job(5));
+    const bool second = r.parked({0, 3, 4, 5});
+    ra.test_park(lz, OnlyLink::job(6));
+    const bool third = r.parked({0, 4, 5, 6});
     check(first, "parklines: the full list of jobs without a token drops the oldest of the link that has the most there");
-    check(second && ra.stats().rx_park_drops.load() == 2,
-          "parklines: what a link that has gone left there counts, and goes first when it is the most (" +
+    check(second, "parklines: what a link that has gone left there counts, and goes first when it is the most");
+    check(third && ra.stats().rx_park_drops.load() == 3,
+          "parklines: a job that comes there after its link has gone counts with those the link left, before one goes (" +
                   std::to_string(ra.stats().rx_park_drops.load()) + " dropped)");
 }
 
