@@ -818,7 +818,8 @@ The lines to watch:
 | `relay: peers in= out= ready= ... hello ok= rej= ...` | relay links to other pool nodes. `ready` should equal your peer count. |
 | `stratum: conns= ... own receipts=` | miner connections and the shares this node booked |
 | `miners' door: not checked busy= ... bans= ... refused banned= no-place=` | since the start: shares that went unchecked, connections that were banned or refused ([what a miner is told](#73-what-a-miner-is-told-and-when-it-is-turned-away)). `busy` grows: the miners send more than this node can check. `no-place` grows: all places are taken. |
-| `receipts: waiting own= others= ... oldest= blocks old ...` | receipts that wait for a place in a carrier, this node's own and the others'. One that finds no place within 96 Monero blocks is lost; `oldest` says how near that is. The numbers after `dropped at the peers' door` count what this node did not take from its peers. |
+| `receipts: waiting own= others= ... oldest= blocks old ...` | receipts that wait for a place in a carrier, this node's own and the others'. One that finds no place within 96 Monero blocks is lost; `oldest` says how near that is. The numbers after `dropped at the peers' door` count what this node did not take from its peers. A receipt dropped so is no loss by itself: a peer that holds it gives it again once a carrier shows it missing. |
+| `omissions: total= peers= given-again=` | receipts that the peers' carriers left out although they had room, and receipts this node gave to a peer again because a carrier of it showed them missing |
 | `txpool: gate= ... warm=` | the transaction pool gate and the warm latch after a restart |
 | `follower: rows= recorded= events ...` | the Monero chain index |
 | `wire RPC to monerod: TOTAL=0` | monerod RPC calls made. It stays 0 in this setup. |
