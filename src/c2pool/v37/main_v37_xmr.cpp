@@ -1113,6 +1113,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     const pb::StartupResult& sr = so.result;
     if (!sr.ok()) {
         std::printf("REFUSED: %s\n", sr.why.c_str());
+        // the follower's rows before the backend's stop writes the chain image: row_weights (every main-chain row the index
+        // holds) and row_weights_kept with its blobs. The image alone brings back the weights of its last blocks only, and
+        // the next start needs those of the blocks below the starting block too
+        std::string w;
+        if (!rows.save(w)) std::printf("follower: row weights save FAILED: %s\n", w.c_str());
         backend->stop();
         return 2;
     }
