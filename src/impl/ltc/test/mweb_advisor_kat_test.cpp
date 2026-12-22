@@ -1228,7 +1228,11 @@ TEST_F(MwebAdvisorKat, K27_IoThreadExceptions)
             EXPECT_FALSE(pid_alive(g->reaped[0]));
             EXPECT_EQ(g->bad_pid, 0);
         }
-        EXPECT_EQ(open_fd_count(), fds_idle) << "the job's fds are closed";
+        // Waited for, not read once: the warning of this job is the process's
+        // first log line, and the I/O thread writes it after the count above.
+        // Its time conversion opens /etc/localtime for a moment.
+        EXPECT_TRUE(wait_for([&] { return open_fd_count() == fds_idle; }, milliseconds(5'000)))
+            << "the job's fds are closed: " << open_fd_count() << " open, " << fds_idle << " before the job";
         // A later copy of that hash posts: its entry was erased.
         a.post(c.post, tag_from("peer-b"), c.raw);
         ASSERT_TRUE(wait_results(a, 1));
