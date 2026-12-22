@@ -74,6 +74,7 @@ struct WinEntry {
     std::uint16_t give_author_bp = 0;  // donation basis points (K16)
     std::uint64_t position = 0;  // carrier position (in-bin cut key)
     Hash32 id{};                 // receipt id (in-bin cut tiebreak)
+    bool own = true;             // the chain's own share: the entry of its placing carrier; false: a carried receipt
 };
 
 struct WinBin {

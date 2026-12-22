@@ -170,6 +170,8 @@ struct Placement {
     std::optional<XmrKeyRef> owner_ref;
 };
 
+// The entry is the chain's own share iff the placement is its placing carrier's (id == carrier): the carrier stands in
+// the chain at the difficulty the chain asked for; every other placement is a carried receipt.
 inline WinEntry win_entry_of(const Placement& x) {
     WinEntry e;
     e.miner = x.payee;
@@ -179,6 +181,7 @@ inline WinEntry win_entry_of(const Placement& x) {
     e.give_author_bp = x.give_author_bp;
     e.position = x.q;
     e.id = x.id;
+    e.own = x.id == x.carrier;
     return e;
 }
 
