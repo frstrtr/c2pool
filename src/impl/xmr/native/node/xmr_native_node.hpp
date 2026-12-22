@@ -422,6 +422,9 @@ struct NodeStatus {
     bool                         txpool_warm       = false;
     std::string                  txpool_warm_why;          // "complement" / "timeout" / ""
     std::uint64_t                txpool_warm_after_ms = 0; // gate open -> warm
+    // Whether the output set resolves rings: off on a format-1 anchor, and from the moment it
+    // could not follow the chain (output_set_left_behind_).
+    bool                         rings_resolve     = false;
     std::uint64_t                complement_rounds = 0;    // answers admitted
     std::uint64_t                complement_txs    = 0;    // txs in those answers
     std::uint64_t                rpc_calls = 0;
@@ -683,11 +686,18 @@ public:
             // the producer captured them (below-anchor history excepted); with
             // none captured it still advances key images. Both are set updates
             // under their own mutexes, and flush_events_ holds no index lock.
+            //
+            // The set's answer is read: a block it does not take, or cannot give
+            // back, leaves it behind the chain, and its numbering is wrong from
+            // there on.
             if (ev.kind == BlockTxEvent::Kind::Connected) {
-                outputs_.on_block_connected(ev);
+                if (!outputs_.on_block_connected(ev))
+                    output_set_left_behind_("did not take the block at height " + std::to_string(ev.height));
                 txpool_.on_block_connected(ev);
             } else {
-                outputs_.on_block_disconnected(ev);
+                if (!outputs_.on_block_disconnected(ev))
+                    output_set_left_behind_("cannot give back the block at height " + std::to_string(ev.height)
+                                            + ", which left the chain");
                 txpool_.note_block_disconnected(ev);
             }
             // TXPOOL-RESUME-2: the output set now holds the index tip, so rings
@@ -970,6 +980,7 @@ public:
         s.txpool_gate_open = tx_gate_.load();
         s.txpool_tip_known  = txpool_.tip_known();
         s.txpool_warm       = pool_warm_.load();
+        s.rings_resolve     = outputs_.resolution_enabled();
         s.complement_rounds = tx_sink_.complement_rounds();
         s.complement_txs    = tx_sink_.complement_txs();
         {
@@ -2451,6 +2462,20 @@ private:
         if (log_.size() > 4096) log_.erase(log_.begin());
     }
 
+    // The output set is not the chain's any more. No ring is resolved against it from here on (a ring
+    // resolved wrong would be held against the peer that sent it), no snapshot pairs with it (its tip is not
+    // the index's), and the next start loads or walks a whole one. Said once, where the operator reads: the
+    // pool daemon drains log_ only at its start.
+    void output_set_left_behind_(const std::string& what) {
+        outputs_.disable_resolution();
+        if (outset_behind_.exchange(true)) return;
+        const std::string line = "[output-set] ALARM: the output set " + what
+            + "; ring checks are OFF until the next start, and no snapshot is taken with it";
+        note_(line);
+        std::printf("[native] %s\n", line.c_str());
+        std::fflush(nullptr);
+    }
+
     void note_resumed_(std::uint64_t tip) {
         const std::uint64_t base = index_.anchor_height();   // the resumed view's base row
         std::lock_guard<std::mutex> lk(rec_mu_);
@@ -2498,6 +2523,7 @@ private:
     // the same connected-block stream as the pool. Declared BEFORE txpool_ so
     // it outlives it (the pool borrows a pointer to it). See start().
     ChainOutputSet outputs_;
+    std::atomic<bool> outset_behind_{false};   // it refused a block of the chain (output_set_left_behind_)
     RelayedTxPool  txpool_;
     TxSinkLoop     tx_sink_;
     tmpl::NativeMinerDataSource native_src_;

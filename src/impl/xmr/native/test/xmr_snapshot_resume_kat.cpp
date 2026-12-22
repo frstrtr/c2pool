@@ -114,6 +114,9 @@
 //                    ask ends without an answer inside gate 4's own bound, as
 //                    a poll the caller goes on from; the rows, the boot and
 //                    gate 4 stay as they were.
+//   L  LEFT BEHIND -- an output set that does not take a block of the chain, or
+//                    cannot give one back, is not used any more: ring checks go
+//                    off, the log names the block, once.
 //
 // No sockets are dialled (the node is configured with no peers and no seeds),
 // no daemon is contacted, and no RandomX is linked: the PoW gate is driven by a
@@ -2675,6 +2678,59 @@ void test_node_block_ask() {
     std::remove((path + ".outset").c_str());
 }
 
+// ===========================================================================
+// L. AN OUTPUT SET THAT IS LEFT BEHIND THE CHAIN
+// ===========================================================================
+void test_node_output_set_left_behind() {
+    GenesisChain              src;
+    std::vector<std::uint8_t> image;
+    std::string               why;
+    if (!src.idx.save_snapshot(image, why)) {
+        kat::checkf(false, "behind: the fixture could not be snapshotted (%s)", why.c_str());
+        return;
+    }
+    const std::string path = "snapres_kat_behind.snap";
+    for (const bool gives_back : {false, true}) {
+        forget(path);
+        rt::NativeNode node(node_cfg(path));
+        std::string    start_why;
+        const bool     started = node.start(start_why);                    // nothing on the disk: the set is empty
+        const bool     loaded  = node.index().load_snapshot(image, why);   // the index moves, the output set does not
+        const bool     before  = node.status().rings_resolve;
+        (void)node.take_log();
+        // Two blocks more: over the tip, or over its parent, so that the tip leaves the chain.
+        const std::uint64_t at   = gives_back ? kChainHeight : kChainHeight + 1;
+        Hash                prev = src.ids[static_cast<std::size_t>(at - 2)];
+        bool                gone = true;
+        for (std::uint64_t h = at; h < at + 2; ++h) {
+            const std::uint64_t agc = agc_at(h - 1 <= kChainHeight ? src.idx : node.index(), h - 1);
+            const BlockEntry    e   = make_block(kRegMajor, kRegMajor, /*timestamp=*/120 * h, prev,
+                                                 static_cast<std::uint32_t>(h * 31), h, base_at(agc), gives_back ? 1 : 0);
+            const OfferResult   r   = node.index().offer_block(nullptr, e, /*own_mined=*/true);
+            gone = gone && r.outcome != OfferOutcome::Rejected;
+            prev = id_of(e);
+        }
+        const auto tip = node.index().tip();
+        kat::checkf(started && loaded && before && gone && tip && tip->height == at + 1 && tip->id == prev,
+                    "behind: the fixture: the index follows both blocks (%s%s)", start_why.c_str(), why.c_str());
+        const std::string says = gives_back
+            ? "the output set cannot give back the block at height " + std::to_string(at)
+            : "the output set did not take the block at height " + std::to_string(at);
+        std::size_t said = 0;
+        bool        first = false;
+        for (const std::string& l : node.take_log()) {
+            if (l.find("[output-set] ALARM") == std::string::npos) continue;
+            first = said++ == 0 && l.find(says) != std::string::npos;
+        }
+        kat::checkf(first && said == 1, "behind: the log says once that %s (said %llu)", says.c_str(),
+                    (unsigned long long)said);
+        kat::checkf(!node.status().rings_resolve, "behind: no ring is resolved against a set that %s",
+                    gives_back ? "still holds a block the chain gave up" : "lacks a block of the chain");
+        node.stop();
+    }
+    forget(path);
+}
+
 int main() {
     test_fixture();
     test_genesis_resume();
@@ -2697,5 +2753,6 @@ int main() {
     test_node_pair_on_the_disk();
     test_node_calls_before_it_writes_a_snapshot();
     test_node_block_ask();
+    test_node_output_set_left_behind();
     return kat::report("xmr_native_snapshot_resume_kat");
 }
