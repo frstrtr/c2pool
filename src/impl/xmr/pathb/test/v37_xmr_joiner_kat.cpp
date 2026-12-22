@@ -2357,7 +2357,15 @@ void latejoin() {
         return sh;
     };
     KatNode o(net, kJ0, rp), c(net, kJ0, rp), a(net, kJ0, rp, T);
-    grow(o, 8500, voted({0, 4}));
+    grow(o, 2999, voted({0, 4}));
+    KatNode neither(o);  // o's chain to 2,999, then the new epoch at 3,000 and the old one again above it
+    grow(o, 8500 - 2999, voted({0, 4}));
+    ChainShape once = voted({0, 4});
+    once.tweak = [old = once.tweak](pb::ReceiptBodyV3& r, std::uint64_t x) {
+        old(r, x);
+        if (x == 3000) r.side.rules_epoch = 1;
+    };
+    grow(neither, 4600 - 2999, once);
     grow(c, 4600, voted({1}));
     ChainShape up;  // the release's chain: activated at 1,499
     up.tweak = [h0](pb::ReceiptBodyV3& r, std::uint64_t x) {
@@ -2488,6 +2496,15 @@ void latejoin() {
                       js->tree->epoch_table().attempts.empty() && js->tree->best().rs.epoch_cur == 0,
               "cform_back: only the old chain is there: the first attempt reads it with the older table and adopts it" +
                       tail(one));
+        // the epoch never falls along a chain: one that states the new epoch at 3,000 and the old one above it keeps to neither
+        // side. It is read with the older table; the full one says that 3,000 states the vote's other side
+        KatServer sn(neither, 259);
+        OneJoin mix = back({&sn});
+        mix.r = mix.j->run_next();
+        check(at_pos(neither, 2999) == at_pos(o, 2999) && at_pos(neither, 3000) != at_pos(o, 3000) && waits(mix, sn) &&
+                      mix.r->span.x1 + 1 < 3000 && mix.r->at == 3000,
+              "cform_back: a chain that takes the new epoch and leaves it again is not adopted: the attempt ends where it "
+              "states the other side's epoch, not served, no token, the server kept" + tail(mix));
         so.top = 4600;
         sa.top = 4900;
         OneJoin two = back({&so, &sa});
@@ -5170,7 +5187,7 @@ int main(int argc, char** argv) {
                                 {"d1", d1, 41},
                                 {"fastpool", fastpool, 22},
                                 {"ratchet", ratchet, 24},
-                                {"latejoin", latejoin, 115},  // an estimate from ratchet: 18,000 positions grown, 2 joins replayed
+                                {"latejoin", latejoin, 125},  // an estimate from ratchet: 19,600 positions grown, 3 joins replayed
                                 {"jc1", jc1, 156},  // ruling 53: V1, V5, V16
                                 {"jc2", jc2, 281},  // ruling 53: V2, V2b, V3, V15
                                 {"jc3", jc3, 183},  // ruling 53: V4, V6, V14
