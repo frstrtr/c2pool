@@ -482,8 +482,16 @@
 //                that clears or is neither an attempt nor a check);
 //   latecheck_share  a pass that ends at LateCheck gives no new job; a share
 //                on the job given before is kept as a receipt, never placed
-//                at the vote's position, its Monero block submitted; a later
-//                Defer withdraws the job;
+//                at the vote's position, its Monero block submitted; so is a
+//                share found while the comparison goes on, and the late rule
+//                is not asked; a later Defer withdraws the job;
+//   late_wait_share  the late wait withdraws the jobs for a passing reason: a
+//                share of before is a receipt, a later one by the late rule;
+//                the node goes over to a pool with the new rules: each of them
+//                gets its word, and the miners a new job;
+//   late_own_again  an own share that waited for its Monero block and comes
+//                back while the node compares is a receipt, no carrier at the
+//                vote's position; a later carrier of the node takes it along;
 //   servedecision the pass's decisions as tables (due, tick, the gate preview);
 //   mineorder    --mine hits queued before a pass are judged before its
 //                tick, on the last tick's list; the template is set after;
@@ -10502,14 +10510,16 @@ void memory_passed() {
 
 // A node of the late legs that starts from the chain `n`, with the table `T`, no launch flag and the journal depth J.
 std::unique_ptr<pb::PathbNode> late_node_from(Harness& h, const KatNode& n, const pb::EpochTable& T, std::uint64_t J,
-                                              std::size_t self) {
+                                              std::size_t self, const std::function<void(pb::PathbNodeIo&)>& tweak = {}) {
     pb::LoadedState st{kat_head(*n.net), n.tree, n.store, n.ar, n.bodies, 0, 0, {}};
     for (const auto& [id, ref] : n.net->book.refs) st.refs[id] = ref;
     st.refs[n.net->author_id] = n.net->author;
     st.caught_up = true;  // as node_from: else the catch-up's gate answers before the late node's rules are asked
     pb::PathbNodeConfig cfg = h.config(T, false, J);
     cfg.rp = kVoteRp;
-    return std::make_unique<pb::PathbNode>(cfg, h.io(self), std::move(st), nullptr);
+    pb::PathbNodeIo io = h.io(self);
+    if (tweak) tweak(io);
+    return std::make_unique<pb::PathbNode>(cfg, std::move(io), std::move(st), nullptr);
 }
 
 // late_joiner_hold: the joiner's attempt ends where the server's chain states the old epoch at 24. Two servers of one old
@@ -11377,6 +11387,59 @@ void older_table_joins() {
                   && tip_epoch(h, d) == std::optional<std::uint16_t>(0),
           "older_table_joins: D's miner's share on the adopted chain is placed, epoch 0");
     h[d].set_join_transport(nullptr);
+}
+
+// late_own_again: J stands at 23 and gave its miner a job for 24. Its share comes while the node does not hold the job's
+// Monero block: the carrier waits. Then a peer's header page shows the old epoch at 24 and the comparison is open when the
+// block is there and the share comes back. It is asked the same question as at its first run: it is a receipt, no carrier
+// stands at 24. The comparison ends at its limit, and J's next carrier takes the new rules and that receipt along.
+void late_own_again() {
+    using K = pb::PathbNode::HeadersOutcome::Kind;
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t w = kVoteRp.window, y = pb::window_h_act(kVoteRp, 0);
+    KatNode at23(net, kPruneJ, kVoteRp);
+    grow(at23, y - 1, old_chain());
+    KatNode old(at23);
+    grow(old, 2 * w, old_chain());
+    Harness h(net);
+    const std::size_t o = 0, j = 1;
+    bool hidden = false;  // J does not hold the Monero blocks
+    h.nodes.push_back(node_from(h, old, kPruneJ, o));
+    h.nodes.push_back(late_node_from(h, at23, with, kPruneJ, j, [&hidden](pb::PathbNodeIo& io) {
+        io.resolve_pr = [&hidden, inner = io.resolve_pr](const pb::Hash32& p) { return hidden ? pb::PrInfo{} : inner(p); };
+    }));
+    h.mon_tip = at23.tree.best().H;
+    (void)h.hello(j, o);
+    const std::optional<pb::PathbJob> job = h.job(j, 1, 51200);
+    hidden = true;
+    const pb::NodeEventResult first = job ? h[j].on_own_share(*job, 51200, pb::Hash32{}) : pb::NodeEventResult{};
+    hidden = false;
+    const std::optional<pb::PathbNode::OwnNote> waits = h[j].own_note(first.own_id);
+    check(job && first.action == pb::NodeAction::Parked && first.own_parked && h[j].own_deferred() == 1 && waits
+                  && !waits->counts && h[j].tree().best().pos == y - 1,
+          "late_own_again: set-up: J's miner found a carrier for 24, it waits for its Monero block");
+    if (!first.own_parked) return;
+    h.q.clear();
+    const bool asked = h[j].request_headers(o, at23.tree.best().id, h[o].tree().best().id, static_cast<std::uint16_t>(w), h.now)
+                       && !h.q.empty();
+    const std::vector<std::vector<std::uint8_t>> page =
+            asked ? h[o].serve_getheaders(j, h.q.front().frame, h.now).frames : std::vector<std::vector<std::uint8_t>>{};
+    h.q.clear();
+    const bool open = !page.empty() && h[j].on_headers(o, page.front(), h.now).kind == K::Continue
+                      && h[j].make_template(h.now).status == pb::TemplateStatus::LateCheck;
+    const std::optional<pb::ParkedFrame> f = h[j].take_parked(*first.own_parked);
+    const pb::NodeEventResult again = f ? h[j].own_carrier_again(f->frame) : pb::NodeEventResult{};
+    const std::optional<pb::PathbNode::OwnNote> now = h[j].own_note(first.own_id);
+    check(open && f && again.action == pb::NodeAction::Pending && h[j].tree().best().pos == y - 1 && h[j].own_carriers() == 0
+                  && h[j].own_deferred() == 0 && h[j].pending().size() == 1 && now && now->counts,
+          "late_own_again: it comes back while J compares: a receipt that counts, no carrier at 24");
+    h.now += h[j].late_check_limit_s();
+    (void)h[j].tick(h.now);
+    const pb::NodeEventResult next = h.mine(j, 2, 51210, /*deliver=*/false);
+    check(next.action == pb::NodeAction::Placed && h[j].tree().best().pos == y && h[j].ar().rows().size() == 1
+                  && h[j].pending().size() == 0,
+          "late_own_again: after the limit J's next carrier takes the new rules at 24 and that receipt along");
 }
 
 // open_link_moved_peer, the header path: O's old chain goes on while J waits. Each ask names O's newest carrier, and the
@@ -25688,11 +25751,22 @@ void latecheck_share() {
                   && h[r.j.node].own_carriers() == 0 && h[r.j.node].tree().best().pos == r.y - 1,
           "latecheck_share: two shares on the job given before are kept as receipts and none is placed at 24; the Monero "
           "block among them is submitted");
+    std::uint64_t asked = 0;  // the late rule says no whenever it is asked
+    rig.js.set_late_rule([&asked](const pb::Hash32&) {
+        ++asked;
+        return false;
+    });
+    rig.late.push_back(RigHit{tid, 6, /*network=*/false, /*share=*/true});
+    rig.late_pop();
+    check(rig.stale == 0 && asked == 0 && rig.results.size() == 3 && rig.results[2].action == pb::NodeAction::Pending
+                  && h[r.j.node].pending().size() == 3,
+          "latecheck_share: a share found while the comparison goes on, on a job set aside, counts and is a receipt: the job "
+          "is not withdrawn, the late rule is not asked");
     const std::uint64_t over = h.now + h[r.j.node].late_check_limit_s() + 1;
     while (h.now < over) r.second();
     rig.queue.push_back(RigHit{tid, 3, /*network=*/false, /*share=*/true});
     (void)rig.pass(in_attempt(false));
-    check(rig.stale == 0 && rig.results.size() == 3 && rig.results[2].action == pb::NodeAction::Placed
+    check(rig.stale == 0 && rig.results.size() == 4 && rig.results[3].action == pb::NodeAction::Placed
                   && h[r.j.node].own_carriers() == 1 && h[r.j.node].tree().best().pos == r.y
                   && h[r.j.node].ar().rows().size() == 1,
           "latecheck_share: after the limit a share on that same job is placed at 24 and activates the new rules");
@@ -25709,6 +25783,85 @@ void latecheck_share() {
                   && rig.stale == stale + 1 && rig.net_submitted == sent + 2 && rig.results.size() == kept + 1,
           "latecheck_share: a pass that ends at Defer after it withdraws the job: a share found before it is kept as a "
           "receipt, one found after it is stale, the Monero block of each is submitted");
+}
+
+// late_wait_share: J, whose own chain ends at 20, gave its miner a job for 21. Its joiner meets the old chain 97 Monero
+// heights beyond: J waits. The pass withdraws the job for a reason that passes and closes the lane: a hit found before it
+// is kept as a receipt; one found after it is stale while the late rule says no, and a receipt once it says yes. The next
+// attempt adopts the release's chain: each of the two receipts gets the word that the node took over another chain, the
+// lane opens and the miner has a job for that chain.
+void late_wait_share() {
+    using Lane = ::c2pool::v37n::xmr::LaneSuspendState;
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t F = pb::kRuledLaneParams.open_bins, step = pb::kRuledLaneParams.fresh_max;
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0);
+    KatNode own(net, kPruneJ, kVoteRp), old(net, kPruneJ, kVoteRp), release(net, kPruneJ, kVoteRp, with);
+    grow(own, y - 4, old_chain(h_pos, 7300000));
+    const std::uint64_t H = own.tree.best().H;
+    const HOf far = [=](std::uint64_t x) { return x < y ? h_pos(x) : std::min(H + step * (x + 1 - y), H + F + 1); };
+    grow(old, y + F / step, old_chain(far));
+    ChainShape up;  // the release's chain, no higher than `own`
+    up.hof = [y](std::uint64_t x) { return h_pos(std::min(x, y - 1)); };
+    up.tweak = [y](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(1, false);
+        if (x >= y) b.side.rules_epoch = 1;
+    };
+    grow(release, y + kVoteRp.window, up);
+    Harness h(net);
+    h.nodes.push_back(node_from(h, old, kPruneJ, 0));
+    h.nodes.push_back(late_node_from(h, release, with, kPruneJ, 1));
+    const std::size_t j = 2;
+    h.nodes.push_back(late_node_from(h, own, with, kPruneJ, j));
+    h.mon_tip = H;
+    KatTransport tr(h, j);
+    h[j].set_join_transport(&tr);
+    PassRig rig(h, j);
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    const std::uint32_t tid = rig.mine_job();
+    (void)h.hello(j, 0);
+    (void)h.hello(j, 1);
+    (void)h[j].offer_empty_store_tip(0);
+    (void)h[j].offer_empty_store_tip(1);
+    const pb::JoinStep one = h[j].run_join();
+    check(p1.action == pb::TickAction::SetTemplate && tid != 0 && old.tree.best().H == H + F + 1 && one.report
+                  && one.report->server == 0 && one.report->vote_at == y && h[j].hold_state().late,
+          "late_wait_share: set-up: J, at 20, gave a job for 21 and found the old chain 97 heights beyond: it waits");
+    bool yes = false;
+    rig.js.set_late_rule([&yes](const pb::Hash32&) { return yes; });
+    rig.queue.push_back(RigHit{tid, 1, /*network=*/false, /*share=*/true});
+    const pb::ServePassOut p2 = rig.pass(in_attempt(true));
+    const bool closed = p2.tmpl == pb::PassTemplate::Cleared && rig.status == pb::TemplateStatus::LateWait && rig.clears == 1
+                        && rig.pauses == 0 && !rig.js.has_template() && rig.lane.causes == Lane::kLate && rig.gate.suspended;
+    const bool before = rig.stale == 0 && rig.results.size() == 1 && rig.results[0].action == pb::NodeAction::Pending;
+    check(closed && before && h[j].tree().best().pos == y - 4,
+          "late_wait_share: the pass closes the lane and withdraws the job; a share found before it is kept as a receipt");
+    rig.late.push_back(RigHit{tid, 2, /*network=*/false, /*share=*/true});
+    rig.late_pop();
+    const bool no = rig.stale == 1 && rig.results.size() == 1;
+    yes = true;
+    rig.late.push_back(RigHit{tid, 3, /*network=*/false, /*share=*/true});
+    rig.late_pop();
+    check(no && rig.stale == 1 && rig.results.size() == 2 && rig.results.back().action == pb::NodeAction::Pending
+                  && h[j].pending().size() == 2 && h[j].take_own_ends().empty(),
+          "late_wait_share: one found after it counts by the late rule alone: stale while it says no, a receipt once it says yes");
+    const pb::JoinStep two = h[j].run_join();
+    const std::vector<pb::PathbNode::OwnEnd> ends = h[j].take_own_ends();
+    std::size_t told = 0;
+    for (const pb::PathbNode::OwnEnd& e : ends) told += e.why == "this node took over another chain of the pool" ? 1 : 0;
+    check(two.switched && h[j].tree().best().id == release.tree.best().id && h[j].pending().size() == 0 && ends.size() == 2
+                  && told == 2,
+          "late_wait_share: the next attempt adopts the release's chain: each of the two receipts gets its word (" +
+                  std::to_string(told) + " of 2)");
+    (void)rig.pass(in_attempt(false));
+    const std::uint32_t next = rig.mine_job();
+    rig.queue.push_back(RigHit{next, 4, /*network=*/false, /*share=*/true});
+    (void)rig.pass(in_attempt(true));
+    check(rig.status == pb::TemplateStatus::Ok && rig.lane.causes == 0 && !rig.gate.suspended && next != 0 && next != tid
+                  && rig.results.size() == 3 && rig.results.back().action == pb::NodeAction::Placed
+                  && tip_epoch(h, j) == std::optional<std::uint16_t>(1),
+          "late_wait_share: the lane is open again, the miner's job on that chain gives a carrier with epoch 1");
+    h[j].set_join_transport(nullptr);
 }
 
 // late_launch: E, an empty store whose owner gave the launch order, has a job at the first position out. Then it finds a
@@ -30125,6 +30278,7 @@ int main(int argc, char** argv) {
                                 {"late_launch", late_launch, 0},
                                 {"late_least_header", late_least_header, 1},
                                 {"late_level", late_level, 1},
+                                {"late_own_again", late_own_again, 0},
                                 {"late_comparison", late_comparison, 1},
                                 {"late_limit", late_limit, 1},
                                 {"late_limit_dense", late_limit_dense, 2},
@@ -30262,6 +30416,7 @@ int main(int argc, char** argv) {
                                 {"keptreissue", keptreissue, 0},
                                 {"onebuild", onebuild, 0},
                                 {"latecheck_share", latecheck_share, 1},
+                                {"late_wait_share", late_wait_share, 1},
                                 {"servedecision", servedecision, 0},
                                 {"mineorder", mineorder, 0},
                                 {"minegate", minegate, 0},
