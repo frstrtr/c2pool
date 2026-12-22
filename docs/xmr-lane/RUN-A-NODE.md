@@ -750,11 +750,14 @@ proxies may answer such a line in another way.
 A miner whose connection breaks does not lose the shares that had reached
 this node by then: they are still checked, after those of the connected miners,
 only the reply is missing. This holds while the node runs and still keeps their
-job, within the limits that
-every connection has for its submits, and up to a total of waiting shares of
-all closed connections: by default 6,144, that is 256 connections times
-`--stratum-submit-burst` (24). The log says how many went over that. What is
-not checked when the node stops is lost; the log gives the number.
+job, within the limits that every connection has for its submits, and up to a
+total of waiting shares of all closed connections: by default 6,144, that is 256
+connections times `--stratum-submit-burst` (24). The log says how many went over
+that. What is not checked when the node stops is lost; the log gives the number.
+
+A share that claims a Monero block goes over these limits: when a connection
+ends, one such share of it is kept and checked even when nothing else of it has
+room any more, for up to 256 connections at a time.
 
 ### 7.3 What a miner is told, and when it is turned away
 
@@ -768,10 +771,10 @@ not checked when the node stops is lost; the log gives the number.
 | `Invalid job id` | the connection was never given such a job |
 
 A share that proves its work costs the miner nothing at the door, however fast
-such shares come. A good share answered `Stale share` costs nothing either when the
-node still kept its job as it came: not when it is late by the pool's rules, and
-not when its job went while it waited to be checked. Nor does one the node could
-not check. A share that claims a Monero block is checked first.
+such shares come. A good share answered `Stale share` costs nothing in the budget
+either, if the node still kept its job when the share came. One that comes later
+than that does. A share the node could not check costs nothing. A share that
+claims a Monero block is checked first.
 
 The node closes a connection and refuses its address for 120 seconds
 (`--stratum-ban-seconds`) for these reasons only:
@@ -797,7 +800,7 @@ only one. As the **second** entry it closes its connection at every error answer
 `Busy` and `Stale share` among them, and is back after `retry-pause` (5 seconds).
 What had reached the node is still checked, but only when no connected miner has
 a share waiting, and while the node keeps its job. A node that gets more shares
-than it can check never comes to it, except to a share that claims a Monero block.
+than it can check never comes to it, except to shares that claim a Monero block.
 So put the node a miner should use first in its list. [What miner programs
 do](miner-programs.md) has the details.
 
