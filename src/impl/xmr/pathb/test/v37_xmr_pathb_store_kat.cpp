@@ -2117,6 +2117,80 @@ void cheap_share() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// (shortened) a window with more payouts than its bound, in stores that hold bodies: the node that wrote the chain, the
+// same node restarted, and a second one with another journal and a side branch, first with every bin open, then with all
+// but the newest sealed. 48 shares, six on a Monero block, and 8 carried receipts: 21 payouts, 12 of them of miners who
+// keep nothing (5 % to one of three owners, the rest to the author) and whom the count, 12 payees, does not know. The
+// parameters are the test's own: B / f_spend = 120, so the floor is 8,484 where a share is 18,180 and an owner has 3,636.
+void shortened() {
+    const KatNet net(1000000000000ull);
+    pb::WindowParams wp;
+    wp.d_net = pb::DNet{1} << 100;
+    wp.B = 600000000000ull;
+    wp.f_spend = wp.B / 120;
+    wp.N = 14;
+    wp.outs_fit = 15;
+    wp.author = net.author_id;
+    const auto gives = [&](pb::ReceiptBodyV3& r, std::uint64_t miner) {  // ids 0 .. 11 keep nothing, 20 .. 22 are the owners
+        if (miner >= 12 && miner < 20) return;
+        r.side.give_author_bp = miner >= 20 ? 10000 : 9500;
+        if (miner >= 20) return;
+        r.side.fee_rate_bp = 500;
+        r.side.owner = net.ids[20 + miner % 3];
+        r.owner = net.refs[20 + miner % 3];
+    };
+    KatStoreNode a(net, 64);
+    KatNode b(net, 128);
+    bool ok = true;
+    const auto step = [&](std::uint64_t x, std::uint64_t h, std::uint64_t miner, std::optional<std::uint64_t> receipt_of) {
+        const pb::Hash32 tip = a.n.tree.best().id;
+        std::vector<pb::ReceiptBodyV3> carried;
+        if (receipt_of) {
+            carried.push_back(scaffold_receipt(a.n, tip, h, *receipt_of, 8900 + x));
+            gives(carried[0], *receipt_of);
+        }
+        pb::CarrierBodyV3 c = scaffold_carrier(a.n, tip, h, 0x8a, x, miner, carried);
+        gives(c.own, miner);
+        ok = ok && c.own.side.t_origin == pb::kDMin && a.place(c).outcome == pb::WriteOutcome::Extended
+             && place_direct(b, c).outcome == pb::WriteOutcome::Extended;
+    };
+    for (std::uint64_t x = 1; ok && x <= 48; ++x) {
+        const std::uint64_t bin = (x - 1) / 6, slot = (x - 1) % 6;
+        const std::uint64_t miner = slot == 2 && bin < 4 ? 8 + bin : slot == 3 ? 20 + bin % 3 : 12 + bin;
+        step(x, kLaneB0 + 2 + bin, miner, slot == 1 ? std::optional<std::uint64_t>(bin) : std::nullopt);
+        if (x == 40)  // the second node also holds a share beside the chain
+            ok = ok && place_direct(b, scaffold_carrier(b, *b.store.best_at(38), kLaneB0 + 8, 0x8b, 1, 5, {})).outcome
+                               == pb::WriteOutcome::SideBranch;
+    }
+    check(ok, "shortened: 48 shares of 18,180 on two nodes");
+    if (!ok) return;
+    const auto same = [&](std::uint64_t oldest, std::size_t payees, const std::string& what) {
+        const pb::Hash32 tip = a.n.tree.best().id;
+        pb::WindowParams open = wp;
+        open.outs_fit = 0;
+        const pb::TipWindow u = pb::tip_window(a.n.store, tip, open, 16), w = pb::tip_window(a.n.store, tip, wp, 16);
+        check(u.ok() && u.window->weight.size() == 21 && !u.n_dropped_bins && u.window->merged_back,
+              "shortened: " + what + ": 21 payouts without the bound");
+        check(w.ok() && w.window->weight.size() == payees && w.oldest_bin == kLaneB0 + oldest && w.outs_dropped_bins
+                      && !w.outs_cut_position,
+              "shortened: " + what + ": the bins below b0 + " + std::to_string(oldest) + " leave, "
+                      + std::to_string(w.ok() ? w.window->weight.size() : 0) + " are paid");
+        const pb::TipWindow wb = pb::tip_window(b.store, tip, wp, 16);
+        check(wb.ok() && wb.window_root == w.window_root && wb.mmr_root == w.mmr_root, "shortened: " + what + ": a second node has the same window");
+        MemoryKv kv = a.kv;
+        const Reloaded r = reload(net, kv, 64);
+        check(r.n.has_value(), "shortened: " + what + ": restarted: " + why(r.r));
+        const pb::TipWindow wr = r.n ? pb::tip_window(r.n->store, tip, wp, 16) : pb::TipWindow{};
+        check(wr.ok() && wr.window_root == w.window_root && wr.mmr_root == w.mmr_root && wr.oldest_bin == w.oldest_bin,
+              "shortened: " + what + ": the restarted node has the same window");
+    };
+    same(4, 15, "every bin open");
+    step(49, kLaneB0 + 109, 12, std::nullopt);
+    check(ok, "shortened: a share 100 Monero blocks above");
+    if (ok) same(5, 13, "sealed");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2158,5 +2232,6 @@ int main(int argc, char** argv) {
     run("ebyoung", eb::young_pool);
     run("ebratchet", eb::ratchet);
     run("cheapshare", cheap_share);
+    run("shortened", shortened);
     return finish("v37_xmr_pathb_store_kat");
 }
