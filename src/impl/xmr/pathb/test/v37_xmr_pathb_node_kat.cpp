@@ -14050,9 +14050,13 @@ void catchjoin() {
         rj.tick();
         w.run();
     }
+    // the join worker goes on beside the ticks, as in the node: J holds A's tip by its catch-up, and the comparison ends when
+    // A, its one server, shows that tip; until then no catch-up ends
     for (int k = 0; k < 3; ++k) {
         h.now += 1;
         rj.tick();
+        w.run();
+        (void)rj.join_step();
         w.run();
     }
     std::printf("  catchjoin: J at %llu of %llu; caught up %d; releases %llu; attempts %llu\n",
@@ -20626,6 +20630,7 @@ void adoptdrain() {
 void gateadopt() {
     const KatNet net;
     Harness h(net);
+    h.program_headers_frame();  // C is asked to its limit: 6 requests, 66 s
     FakeWire w;
     std::set<pb::Hash32> hidden;
     const HiddenRows hrows(net.rows, hidden);
@@ -20718,6 +20723,7 @@ void gateadopt() {
 void adoptdefer() {
     const KatNet net;
     Harness h(net);
+    h.program_headers_frame();  // C is asked to its limit: 6 requests, 66 s
     FakeWire w;
     std::set<pb::Hash32> hidden;
     const HiddenRows hrows(net.rows, hidden);
@@ -28027,6 +28033,7 @@ struct AdoptRig {
     AdoptRig(std::uint32_t nonce, const std::function<void(pb::PathbNodeIo&)>& pre,
              const std::function<void(pb::PathbNodeIo&)>& post)
         : h(net), hrows(net.rows, hidden), hview(hrows) {
+        h.program_headers_frame();  // C is asked to its limit: 6 requests, 66 s
         a = kat_relay(h, w, table0(net), true);
         for (int i = 0; i < 8; ++i) {
             if (i % 3 == 0) h.tick_monero();
@@ -28098,11 +28105,31 @@ struct AdoptRig {
     pb::PathbRelayNode& rj() { return *j.relay; }
     pb::PathbNode& nj() { return h[j.node]; }
     std::size_t n_lines() const { return caught_of(lines, j.node).size(); }
+    // The turns of J's comparison until A's chain is the best so far: A's headers, and C asked in vain; then A's bodies.
+    std::optional<pb::JoinStep> steps_to_best() {
+        std::optional<pb::JoinStep> st;
+        for (int k = 0; k < 3 && !nj().comparison().best_L; ++k) st = rj().join_step();
+        return st;
+    }
+    // C leaves, so nobody names a tip beyond A's. It is still in the comparison, away: J's steps, one a second, until its
+    // limit passed and A's chain is taken.
+    std::optional<pb::JoinStep> steps_without_c() {
+        w.links[jwire]->disconnect(w.id(jwire, 2));
+        w.run();
+        std::optional<pb::JoinStep> st;
+        for (int k = 0; k < 100 && !(st && st->switched); ++k) {
+            h.now += 1;
+            st = rj().join_step();
+            w.run();
+        }
+        return st;
+    }
 };
 
 // viislow (RC 11.6 item 1): gateadopt's setup without its parked frame (X shown again before the attempt); A answers
-// every joiner request slowly, each frame P-53 - 1 s after the one before (or after the request). Read inside the
-// attempt after A's first frame; the attempt adopts, and K_NCU ends at the adoption (nothing in hand): templates resume.
+// every joiner request slowly, each frame P-53 - 1 s after the one before (or after the request). J compares A's chain
+// with C's: read inside its turns after A's first frame. C leaves when A's chain is the best so far; its limit passes, A's
+// chain is taken, and K_NCU ends at the adoption (nothing in hand, no peer names a tip beyond): templates resume.
 void viislow() {
     AdoptRig r(2900, nullptr, nullptr);
     if (!r.ok) {
@@ -28140,24 +28167,29 @@ void viislow() {
         return true;
     });
     const std::uint64_t t0 = r.h.now;
-    const std::optional<pb::JoinStep> st = r.rj().join_step();
+    const std::optional<pb::JoinStep> sb = r.steps_to_best();
+    const std::uint64_t slow_s = r.h.now - t0;
     r.rj().set_drive([&w = r.w] { return w.step(); });
     r.w.run();
-    const bool adopted = st && st->switched && st->sw.adopted && n.joined() != nullptr;
+    const bool best = sb && !sb->switched && n.comparison().best_L == std::optional<std::uint64_t>(8);
+    const std::optional<pb::JoinStep> st = r.steps_without_c();
+    const bool adopted = best && st && st->switched && st->sw.adopted && n.joined() != nullptr;
     std::printf("  viislow: offered %d; C's first round ended %d; frames %d over %llu s (each P-53 - 1 s apart); in the "
                 "attempt: %s; adopted %d; caught up %d; gate open %d\n",
-                r.offered ? 1 : 0, r.round_over ? 1 : 0, frames, (unsigned long long)(r.h.now - t0), in.str().c_str(),
+                r.offered ? 1 : 0, r.round_over ? 1 : 0, frames, (unsigned long long)slow_s, in.str().c_str(),
                 adopted ? 1 : 0, n.caught_up() ? 1 : 0, gate_open(r.h, r.j.node) ? 1 : 0);
     check(r.ok && r.offered && r.round_over && frames >= 2 && adopted,
-          "viislow: setup (A's tip offered; C's first round ended; replies P-53 - 1 s apart; the attempt adopts)");
+          "viislow: setup (A's tip offered; C's first round ended; replies P-53 - 1 s apart; A's chain is taken once C "
+          "is over)");
     check(in.held_alone(static_cast<int>(frames - 1) * static_cast<int>(p53 - 2)),
           "viislow: held by (vii) alone (" + in.str() + ")");
     check(n.caught_up() && gate_open(r.h, r.j.node), "viislow: K_NCU ends at the adoption; templates resume");
 }
 
-// viiadopt (RC 11.6 item 5, the hand-over half): gateadopt's setup; read inside the attempt after A's first frame; a
-// frame of A parked at the attempt's last drive call (run again 30 s later); then K_NCU's end due with the frame in hand,
-// the drain done before the tick, the caught-up line at the tick.
+// viiadopt (RC 11.6 item 5, the hand-over half): gateadopt's setup; read inside J's turns after A's first frame; a frame
+// of A parked at the last drive call of A's bodies' turn, run again 90 s later: C leaves then, its limit passes, and A's
+// chain is taken before that. Then K_NCU's end due with the frame in hand (no peer names a tip beyond), the drain done
+// before the tick, the caught-up line at the tick.
 void viiadopt() {
     AdoptRig r(3100, nullptr, nullptr);
     if (!r.ok) {
@@ -28178,18 +28210,19 @@ void viiadopt() {
         if (got && r.rj().open_tickets() > 0) in.read(r.h, r.j.node);
         if (!parked && r.asked_n > 0 && carriers >= r.asked_n) {  // the attempt's last request answered
             parked = true;
-            r.rj().test_park(r.w.id(AdoptRig::jwire, 0), *pb::encode_fc_carrier(0, *r.bt, 16), (r.h.now + 30) * 1000);
+            r.rj().test_park(r.w.id(AdoptRig::jwire, 0), *pb::encode_fc_carrier(0, *r.bt, 16), (r.h.now + 90) * 1000);
         }
         return true;
     });
-    const std::optional<pb::JoinStep> st = r.rj().join_step();
+    (void)r.steps_to_best();
     r.rj().set_drive([&w = r.w] { return w.step(); });
     r.w.run();
+    const std::optional<pb::JoinStep> st = r.steps_without_c();
     const bool adopted = st && st->switched && st->sw.adopted && n.joined() != nullptr;
     const bool due = n.adopt_due() && !n.caught_up() && r.n_lines() == 0;
     const bool held_in_hand = !n.drain_done() && !gate_open(r.h, r.j.node);
     bool window = false, held_window = false;
-    for (int secs = 0; secs < 45 && r.n_lines() == 0; ++secs) {
+    for (int secs = 0; secs < 100 && r.n_lines() == 0; ++secs) {
         r.h.now += 1;
         r.rj().tick();
         r.w.run();
@@ -28282,7 +28315,9 @@ void viiwaitg2() {
 
 // viiwait g3 (RC 11.6 item 4; DESIGN-VII v4): gateadopt's setup without its parked frame, X left hidden: the attempt's
 // check (3) waits in fetch_context(X) its full timeout (P-53, the node lock released), J's tick and a read each second;
-// the wait returns false, the attempt ends NotServed on X (the pair waits on it), and the hold ends with it.
+// the wait returns false, the attempt ends NotServed on X (the pair waits on it), and that attempt's hold ends with it.
+// The comparison goes on with C and holds the gate; C says nothing to its limit, no chain is left to compare, and nothing
+// holds any more: C's claim alone opens the gate.
 struct ViiG3 {
     bool on = false, ret = true;
     int calls = 0;
@@ -28319,7 +28354,7 @@ void viiwaitg3() {
         got = true;
         last = r.h.now;
     };
-    ViiReads in, after;
+    ViiReads in, after, end;
     r.rj().set_drive([&] {
         if (r.w.step()) return true;
         if (!in_att) return false;
@@ -28339,18 +28374,26 @@ void viiwaitg3() {
     after.read(r.h, r.j.node);
     const bool ns_x = st && st->report && st->report->end == pb::AttemptEnd::NotServed && st->report->unresolved_pr &&
                       *st->report->unresolved_pr == r.X;
+    int turns = 0;
+    for (; turns < 6 && n.comparing(); ++turns) {  // C asked, each time in vain
+        (void)r.rj().join_step();
+        r.w.run();
+    }
+    end.read(r.h, r.j.node);
     std::printf("  viiwait g3: offered %d; C's first round ended %d; fetch_context calls %d (X %d), waited %llu s, "
                 "returned %d; reads in the wait: %s, at or past P-53 after A's last frame %d; the attempt %s; after it: "
-                "%s; pairs %zu\n",
+                "%s; after C's %d turns: %s; pairs %zu\n",
                 r.offered ? 1 : 0, r.round_over ? 1 : 0, g.calls, g.id == r.X ? 1 : 0, (unsigned long long)(g.t1 - g.t0),
                 g.ret ? 1 : 0, in.str().c_str(), late, vii_end_text(st).c_str(), after.str().c_str(),
-                n.joiner().queue().size());
+                turns, end.str().c_str(), n.joiner().queue().size());
     check(r.ok && r.offered && r.round_over && g.calls == 1 && g.id == r.X && g.t1 - g.t0 == p53 && !g.ret && ns_x,
           "viiwait g3: setup (fetch_context entered once for X, ran P-53 to its deadline and returned false; the "
           "attempt ended NotServed with unresolved_pr X)");
     check(in.held_alone(static_cast<int>(p53)) && late >= 1,
           "viiwait g3: held by (vii) alone across fetch_context (" + in.str() + ", past P-53 " + std::to_string(late) + ")");
-    check(after.all_open(1) && !n.caught_up(), "viiwait g3: the attempt's end ends the hold (" + after.str() + ")");
+    check(after.held_alone(1) && !n.comparing() && end.all_open(1) && !n.caught_up(),
+          "viiwait g3: the comparison with C holds after the attempt's end (" + after.str() + "); with C over nothing holds (" +
+                  end.str() + ")");
 }
 
 }  // namespace

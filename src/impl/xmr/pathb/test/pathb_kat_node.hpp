@@ -83,6 +83,10 @@ struct Harness {
     std::uint64_t delivered = 0;
     std::optional<pb::BucketWirePolicy> bucket_policy;  // P-39, P-41, P-42 (default: the defaults)
     std::optional<std::uint64_t> headers_frame;         // P-14 (default: the frame buffer)
+    // P-14 as the program sets it. In the default frame here, the carrier frame (16,073 B), a page holds 16 headers: a server
+    // that shows nothing then holds a comparison for the smallest span at that page, 209 requests, where the program's
+    // node waits for 6.
+    void program_headers_frame() { headers_frame = pb::transport_ceiling(16, 300000); }
     std::uint64_t serve_cap = UINT64_MAX;               // P-48's lower fixed cap
     std::uint64_t pending_cap = 0;                      // P-09 (0: the default)
     bool mon_synced = true;                             // the Monero view synced (the launch order's input)
