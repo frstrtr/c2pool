@@ -3647,7 +3647,12 @@ struct WaitRig {
     std::size_t r = 0;
     MemoryKv* kv = nullptr;
     std::vector<std::string> lines;  // the relay's log
+    // The frames of a server that is late: its first reply held back, and every later frame of it behind that one, since a
+    // link keeps their order. (The relay pairs the header replies of a link with its requests in order; a reply that never
+    // came on a link that goes on would leave each later one to the request before.)
+    std::map<std::uint64_t, std::vector<std::vector<std::uint8_t>>> late;
 
+    WaitRig() { h.program_headers_frame(); }  // a silent server holds a comparison for 6 requests, 66 s
     ~WaitRig() {
         if (relay) relay->stop();
     }
@@ -3657,6 +3662,15 @@ struct WaitRig {
         h.nodes.push_back(server_from(h, a, kJ, s));
         links.servers.push_back(s);
         return links.servers.size();
+    }
+    // From the reply in the hands of `edit` on, the server behind `peer` is late; then its frames come.
+    void hold_back(std::uint64_t peer) { late.try_emplace(peer); }
+    void let_come(std::uint64_t peer) {
+        if (const auto l = late.find(peer); l != late.end()) {
+            for (std::vector<std::uint8_t>& f : l->second) links.inbox.emplace_back(peer, std::move(f));
+            late.erase(l);
+        }
+        links.run();
     }
     // The server behind `peer` places the carriers of `a` it does not hold.
     void follow(std::uint64_t peer, const KatNode& a) {
@@ -3674,6 +3688,10 @@ struct WaitRig {
                 if (links.mute.count(p) == 0) out.push_back(links.hello_of(p));
             }
             if (edit) edit(p, req, out);
+            if (const auto l = late.find(p); l != late.end()) {
+                for (std::vector<std::uint8_t>& f : out) l->second.push_back(std::move(f));
+                out.clear();
+            }
         };
         pb::PathbRelayOptions o;
         o.threads = false;
@@ -3849,8 +3867,8 @@ void waitbehind() {
     WaitRig w;
     const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
     const std::uint64_t hh = w.serve(*H), m = w.serve(*F);
-    w.edit = [m](std::uint64_t p, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
-        if (p == m && joiner_page(req)) out.clear();  // this server answers no page of the joiner
+    w.edit = [&w, m](std::uint64_t p, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>&) {
+        if (p == m && joiner_page(req)) w.hold_back(m);  // this server answers no page of the joiner, and nothing after one
     };
     const bool started = w.start(true);
     w.links.connect_all();
@@ -3880,6 +3898,7 @@ void waitbehind() {
           "waitbehind: no job on the tip that is as old as the comparison, no mark in the adoption batch (status " +
                   std::to_string(static_cast<int>(s0)) + ")");
     w.edit = nullptr;
+    w.let_come(m);  // it answers after all: the joiner's pages, too late for their requests, then the catch-up's
     for (int i = 0; i < 60 && !w.node().caught_up(); ++i) w.second();
     check(w.node().tree().best().id == H->store.best_tip() && w.node().caught_up() && w.kv->data.count(mark) != 0,
           "waitbehind: the node catches up to the tip its peers name now, then the store gets its mark (" +
@@ -3900,7 +3919,7 @@ void waitown() {
         if (p == a && req[0] == pb::kOpFcGetCarrier && !silent && !at_bodies) at_bodies = w.node().gate_held();
         if (p != a || req[0] != pb::kOpFcGetHeaders) return;
         if (joiner_page(req)) {
-            if (silent) out.clear();
+            if (silent) w.hold_back(a);
         } else {
             out = {*pb::encode_fc_headers(pb::HeadersReply{0, 0, {}}, 1u << 22)};  // nothing after position 0
         }
@@ -3923,6 +3942,7 @@ void waitown() {
           "waitown: jobs on the chain it verified itself while A shows nothing, and no mark in the store (status " +
                   std::to_string(static_cast<int>(w.status())) + ")");
     silent = false;
+    w.let_come(a);  // the page of before, too late for its request
     for (int i = 0; i < 6 && !(st && st->switched); ++i) st = w.step();
     check(at_bodies == std::optional<bool>(true), "waitown: no job once A's headers count more, while its bodies come");
     check(st && st->switched && st->sw.compared && st->sw.replaced && w.node().tree().best().id == H->store.best_tip(),
@@ -4129,7 +4149,12 @@ void waitfallback() {
             w.links.connect(after);
         }
     };
-    for (int i = 0; i < 4 && !(st && st->switched); ++i) st = w.step();
+    std::uint64_t rx = 0;  // the comparison's hashes: after it the catch-up toward F's tip hashes F's headers
+    for (int i = 0; i < 4 && !(st && st->switched); ++i) {
+        st = w.relay->join_step();
+        rx = w.h.rx_calls - rx0;
+        w.links.run();
+    }
     check(started && waits && linked == 3 && w.links.dials.size() == 1,
           "waitfallback: setup (two servers linked; while the listed address is not tried nobody is asked)");
     check(after != 0 && st && st->switched && st->sw.servers == 2 && w.node().tree().best().id == H->store.best_tip(),
@@ -4141,9 +4166,8 @@ void waitfallback() {
         blobs.insert(pb::receipt_id(c->own));
         for (const pb::ReceiptBodyV3& rc : c->carried) blobs.insert(pb::receipt_id(rc));
     }
-    check(w.h.rx_calls - rx0 <= blobs.size(), "waitfallback: the same headers over two links are hashed once (" +
-                                                      std::to_string(w.h.rx_calls - rx0) + " of " +
-                                                      std::to_string(blobs.size()) + ")");
+    check(rx <= blobs.size(), "waitfallback: the same headers over two links are hashed once (" + std::to_string(rx) + " of " +
+                                      std::to_string(blobs.size()) + ")");
 }
 
 }  // namespace
