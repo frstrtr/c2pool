@@ -943,7 +943,8 @@ public:
         if (joiner_->begin()) offer_servers();
         return !begun && joiner_->servers().begun();
     }
-    // The comparison goes on: nothing of a server's chain is taken, no job is given, no launch order counts.
+    // The comparison goes on: nothing of a server's chain is taken, no job is given but on a chain of the node's own that no
+    // server showed more than (gate_holds), no launch order counts.
     bool comparing() const { return joiner_->waits(); }
     Joiner::WaitState comparison() const { return joiner_->wait_state(); }
 
@@ -4815,16 +4816,17 @@ private:
     // attempt kept, or an adoption), until K_NCU ends. Before K_NCU ends it opens only where a claim alone opens it: a
     // HELLO catch-up still open toward a tip the node does not hold, nothing delivered and nothing in hand. A join
     // attempt open whose server has delivered in it holds too (E-194 (vii)); a claim opens the gate only after it.
-    // While a node without a chain compares its servers' chains the gate holds whatever else says, for a chain of its own
-    // that rose meanwhile too: that one is compared at the end.
+    // While a node without a chain compares its servers' chains the gate holds whatever else says. Only a chain of its own
+    // that rose meanwhile, and that no server showed more than, has the rules below, as where nothing is compared: K_NCU,
+    // which ends no sooner than the comparison (drain_done), then holds nothing by itself.
     bool gate_holds() const {
-        if (comparing()) return true;
+        if (comparing() && !joiner_->own_leads()) return true;
         if (!gate_applies()) return false;
         if (first_round_open_ || delivery_hold()) return true;
         if (!nothing_in_hand()) return true;        // frames in hand
         if (ncu_due_ != NcuDue::None) return true;  // a kept attempt or an adoption, until K_NCU ends
         if (join_hold()) return true;               // a join attempt open, its server delivered in it
-        return !claim_open();                       // until K_NCU ends, but for a claim-only open catch-up
+        return !claim_open() && !comparing();       // until K_NCU ends, but for a claim-only open catch-up
     }
     // E-194 (vii): a join attempt is open (its pair taken and not yet applied) and a frame answering one of its own
     // requests arrived (the caller's mark); it ends with the attempt.

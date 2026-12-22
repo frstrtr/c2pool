@@ -3790,7 +3790,8 @@ bool joiner_page(const std::vector<std::uint8_t>& req) {
 // The status block's line for a comparison, as the program builds it.
 std::string status_line(const pb::PathbNode& n) {
     const pb::Joiner::WaitState w = n.comparison();
-    return pb::status_comparison_line({w.stands, w.tries, w.level, w.servers, w.open, w.best_L, w.at_most_s}).value_or("none");
+    return pb::status_comparison_line({w.stands, w.tries, w.level, w.servers, w.open, w.best_L, w.at_most_s, w.own_leads})
+            .value_or("none");
 }
 
 // The owner lists F and H. H's link is up and its HELLO late: the first completed chain, F, waits in memory. Nothing of it
@@ -3887,13 +3888,16 @@ void waitbehind() {
 
 // An empty store: A serves nothing from position 0, so its tip goes to the joiner, and it answers no page there. B comes
 // later with a chain that the catch-up places: a chain of the node's own, above the first position. While A holds the
-// comparison no job stands on it and the store gets no mark. A answers: its greater chain replaces the own one.
+// comparison and shows nothing, the jobs go on as where nothing is compared (the claim of A's HELLO alone holds none), and
+// the store gets no mark. A answers: its headers count more, no job while its bodies come, and its chain replaces the own one.
 void waitown() {
     WaitRig w;
     const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
     const std::uint64_t a = w.serve(*H), b = w.serve(*F);
     bool silent = true;
+    std::optional<bool> at_bodies;  // the gate at A's first body request
     w.edit = [&, a](std::uint64_t p, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
+        if (p == a && req[0] == pb::kOpFcGetCarrier && !silent && !at_bodies) at_bodies = w.node().gate_held();
         if (p != a || req[0] != pb::kOpFcGetHeaders) return;
         if (joiner_page(req)) {
             if (silent) out.clear();
@@ -3910,14 +3914,17 @@ void waitown() {
     w.links.connect(b);
     w.links.run();
     for (int i = 0; i < 8 && w.node().tree().best().pos == 0; ++i) w.second();
-    for (int i = 0; i < 3; ++i) w.second();
+    for (int i = 0; i < 30 && w.node().gate_held(); ++i) w.second();
     check(started && begins && w.node().tree().best().id == F->store.best_tip() && w.node().comparing(),
           "waitown: setup (the comparison waits for A; B's chain is the node's own by the catch-up)");
-    check(w.status() == pb::TemplateStatus::CatchingUp && w.node().gate_held() && !w.node().caught_up()
-                  && w.kv->data.count(pb::store_keys::caught(0)) == 0,
-          "waitown: no job on a chain of its own while the comparison goes on, and no mark in the store");
+    check(!w.node().gate_held() && w.status() != pb::TemplateStatus::CatchingUp && !w.node().caught_up()
+                  && w.kv->data.count(pb::store_keys::caught(0)) == 0
+                  && status_line(w.node()).find("works on a chain it verified itself") != std::string::npos,
+          "waitown: jobs on the chain it verified itself while A shows nothing, and no mark in the store (status " +
+                  std::to_string(static_cast<int>(w.status())) + ")");
     silent = false;
     for (int i = 0; i < 6 && !(st && st->switched); ++i) st = w.step();
+    check(at_bodies == std::optional<bool>(true), "waitown: no job once A's headers count more, while its bodies come");
     check(st && st->switched && st->sw.compared && st->sw.replaced && w.node().tree().best().id == H->store.best_tip(),
           "waitown: rule (4) decides against that chain at the end: the greater one replaces it");
 }

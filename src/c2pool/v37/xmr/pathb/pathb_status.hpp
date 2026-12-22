@@ -168,14 +168,15 @@ struct ComparisonStatus {
     std::size_t open = 0;
     std::optional<std::uint64_t> best_pos;
     std::uint64_t at_most_s = 0;
+    bool own_leads = false;  // a chain it verified itself from the first position on; no server showed more
 };
 inline std::optional<std::string> status_comparison_line(const ComparisonStatus& c) {
     using status_detail::u;
     if (!c.stands) return std::nullopt;
-    std::string s = status_detail::fmt(
-            "  comparing: this node has not taken a chain of the pool yet and gives no job: it compares the chains of %zu "
-            "server(s) first, %zu of them still to go",
-            c.servers, c.open);
+    std::string s = c.own_leads
+            ? "  comparing: this node works on a chain it verified itself from the first position, no server showed more so far"
+            : "  comparing: this node has not taken a chain of the pool yet and gives no job";
+    s += status_detail::fmt(": it compares the chains of %zu server(s) first, %zu of them still to go", c.servers, c.open);
     if (c.best_pos) s += status_detail::fmt("; the greatest chain so far ends at position %llu", u(*c.best_pos));
     if (c.tries)
         s += "; an address of its lists is not tried yet";

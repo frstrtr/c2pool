@@ -321,6 +321,9 @@ the best one so far. Then it takes the best one, once. Until then nothing of any
 chain is stored or named to other nodes, your miners stay connected and get no
 job, and the status block has a line `comparing: ...`. List the pool nodes you
 trust: one honest node on the list is enough for its chain to be compared.
+In the first hours of a pool it is different: its nodes still give every share
+from the first one, so the node can verify a whole chain itself meanwhile. It
+gives jobs on that chain as long as no peer shows one with more work.
 
 How long: a few minutes with peers that answer well. A peer that answers slowly,
 or not at all, holds the node until it used the time its own chain needs: the

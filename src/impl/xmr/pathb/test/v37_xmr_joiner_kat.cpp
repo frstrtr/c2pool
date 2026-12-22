@@ -4943,6 +4943,9 @@ void compare() {
         c.up(m);
         const bool early = c.run(1000);
         c.j.set_own_chain(&full);
+        check(c.j.own_leads() == heavier, std::string("compare: the best chain counts ") + (heavier ? "less" : "more") +
+                                                  " than the own chain that rose: work on that one " +
+                                                  (heavier ? "goes on" : "waits"));
         const bool over = c.run(kLong);
         const pb::SwitchReport& sw = c.j.last_switch();
         check(!early && over && sw.compared
@@ -4950,6 +4953,31 @@ void compare() {
                                   : sw.replaced && !sw.kept && c.took(*F)),
               std::string("compare: the own chain that rose meanwhile counts ") + (heavier ? "more: it stays" : "less: replaced") +
                       c.str());
+    }
+    // work on that own chain goes on beside a server that shows nothing, and waits once its headers count more
+    {
+        const std::unique_ptr<KatNode> own = young_chain(net, k, 830000);
+        FullChain full(*own);
+        Comparing c(net);
+        KatServer m(*H, 545);
+        bool quiet = true;
+        std::optional<bool> at_bodies;
+        m.on_headers = [&](const pb::Hash32& stop, pb::ChainHeaders& out) {
+            if (quiet) silent(stop, out);
+        };
+        m.on_bodies = [&](const std::vector<pb::Hash32>&, pb::CarrierFrames&) {
+            if (!at_bodies) at_bodies = c.j.own_leads();
+        };
+        c.up(m);
+        const bool early = c.run(1000);
+        const bool none = c.j.own_leads();
+        c.j.set_own_chain(&full);
+        const bool leads = c.j.own_leads();
+        quiet = false;
+        const bool over = c.run(kLong);
+        check(!early && !none && leads && at_bodies == std::optional<bool>(false) && over && c.j.last_switch().replaced
+                      && c.took(*H),
+              "compare: an own chain leads while a server shows nothing, not while its headers count more" + c.str());
     }
     // the headers a server shows above the best chain's L decide nothing against a chain of the node's own, whose carriers
     // the node holds: that chain is the best one further on, or another one that counts more than the best at its L

@@ -1903,7 +1903,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.launch = n.launch_reason();
             v.rests_on_claims = n.rests_on_claims();
             const pb::Joiner::WaitState cw = n.comparison();
-            v.comparison = pb::ComparisonStatus{cw.stands, cw.tries, cw.level, cw.servers, cw.open, cw.best_L, cw.at_most_s};
+            v.comparison = pb::ComparisonStatus{cw.stands, cw.tries,  cw.level,     cw.servers,
+                                                cw.open,   cw.best_L, cw.at_most_s, cw.own_leads};
             v.pending = n.pending().size();
             v.deferred = n.deferred().size();
             for (const pb::PendingReceipt* r : n.pending().all()) {
