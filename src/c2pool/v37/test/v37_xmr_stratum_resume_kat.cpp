@@ -71,6 +71,12 @@
 //   SR14 a Monero block found on a withdrawn job goes to the sink before the
 //        late rule is asked whether its share counts: a rule that waits holds
 //        no block up.
+//   SR15 the life of a job by time: five templates pushed one after another,
+//        and a share and a Monero block on the job before them are taken; once
+//        three times --poll-ms have passed the next job takes that one, a share
+//        on it is answered "Invalid job id", and one on a younger job is OK. A
+//        job the source dropped before the session was given its next one:
+//        "Stale share".
 // Stub verifier (no RandomX), no monerod. Ephemeral loopback port.
 // Nonzero exit on any failure.
 // ===========================================================================
@@ -149,6 +155,9 @@ struct ArmedSource final : strat::ITemplateSource {
     }
     bool rebuild_blob(std::uint32_t template_id, std::uint32_t extra_nonce, strat::TemplateJob& out) override {
         return js_.rebuild_blob(template_id, extra_nonce, out);
+    }
+    bool holds_job(std::uint32_t template_id, std::uint32_t extra_nonce) override {
+        return js_.holds_job(template_id, extra_nonce);
     }
     std::uint32_t max_extra_nonces() const override { return js_.max_extra_nonces(); }
 
@@ -1074,6 +1083,75 @@ int main() {
                   r2.substr(0, 60) + "'");
         ::close(c);
         L14.stop();
+    }
+    // ── SR15: the life of a job by time ─────────────────────────────────────
+    {
+        std::atomic<std::uint64_t> now15{0};
+        const std::uint64_t life = pb::PathbJobSource::job_life_ms(1000);
+        pb::PathbJobSource js15(stub_make);
+        js15.set_job_life(life, pb::PathbJobSource::job_ids_most(1000, 10), [&now15] { return now15.load(); });
+        const pb::PathbTemplate t15 = stub_template(45);
+        const auto next = [&] { (void)js15.set_template(t15, stub_network(t15, 1000)); };   // as in SR12
+        next();
+        HeldVerifier v15;
+        JobSink s15(js15);
+        c2pool::v37n::xmr::o2::StratumListenerOptions o15;
+        o15.bind_host = "127.0.0.1"; o15.bind_port = 0;
+        c2pool::v37n::xmr::o2::StratumListener L15(js15, v15, s15, o15);
+        L15.set_session_binder([&js15](std::uint32_t en, const std::string&, const std::optional<std::uint32_t>&) {
+            js15.bind(en, pb::PathbSession{});
+        });
+        if (std::string e = L15.bind(); !e.empty()) { check("SR15 bind", false, e); return 1; }
+        L15.start();
+        const int c = connect_to(L15.bound_port());
+        send_line(c, kLogin);
+        const std::string old = job_id_of(read_line(c, 3000));
+        const auto pushed = [&] {   // the next template, its job read from the connection
+            next();
+            L15.notify_new_template();
+            return job_id_of(read_line(c, 3000));
+        };
+        std::string first, last;
+        bool given = !old.empty();
+        for (int i = 0; i < 5; ++i) {
+            ++now15;                                         // the first newer job at 1
+            last = pushed();
+            if (i == 0) first = last;
+            given = given && !last.empty();
+        }
+        send_line(c, submit_line(2, old, 1));
+        const std::string r2 = read_line(c, 3000);
+        check("SR15 five templates one after another: a share and a Monero block on the job before them are taken",
+              given && ok_to(r2, 2) && s15.counted.load() == 1 && s15.blocks.load() == 1 && s15.stale.load() == 0 &&
+                  s15.blocks_gone.load() == 0,
+              "r2='" + r2.substr(0, 80) + "' counted " + std::to_string(s15.counted.load()) + ", blocks " +
+                  std::to_string(s15.blocks.load()));
+        now15 = 1 + life;
+        const std::string j7 = pushed();
+        send_line(c, submit_line(3, old, 2));
+        const std::string r3 = read_line(c, 3000);
+        send_line(c, submit_line(4, first, 3));
+        const std::string r4 = read_line(c, 3000);
+        check("SR15 its time over, the next job takes it: a share on it is answered \"Invalid job id\", one on the job after it OK",
+              !j7.empty() && r3.find("\"id\":3,") != std::string::npos && r3.find("Invalid job id") != std::string::npos &&
+                  ok_to(r4, 4) && s15.counted.load() == 2 && s15.blocks.load() == 2,
+              "r3='" + r3.substr(0, 90) + "' r4='" + r4.substr(0, 60) + "'");
+        now15 = 1 + 2 * life;                                // the time of the fifth is over: the job after it came at 1 + life
+        for (std::uint32_t k = 0; k < pb::PathbJobSource::kKeptTemplates; ++k) {   // jobs the session is not given
+            next();
+            js15.bind(100 + k, pb::PathbSession{});
+            strat::TemplateJob tj;
+            (void)js15.get_job(100 + k, tj);
+        }
+        send_line(c, submit_line(5, last, 4));
+        const std::string r5 = read_line(c, 3000);
+        const auto st = L15.stats();
+        check("SR15 a job the source dropped before the session got its next one: \"Stale share\"; the session lives, no ban",
+              r5.find("\"id\":5,") != std::string::npos && r5.find("Stale share") != std::string::npos && st.closed == 0 &&
+                  st.bans == 0 && s15.stale.load() == 0 && s15.counted.load() == 2,
+              "r5='" + r5.substr(0, 90) + "'");
+        ::close(c);
+        L15.stop();
     }
     std::printf("  timing: cold-boot first job %ld ms, resume a2 %ld ms / b %ld ms, gap-end %ld ms\n", dA, dA2, dB, dC);
     std::printf("== %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);

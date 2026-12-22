@@ -369,6 +369,10 @@
 //                it drops it no more, nor does the job source's memory; one
 //                that came after the withdrawal leaves, and one whose bin
 //                closed;
+//   joblife      an issued job lives by time and by the newer ones, whatever
+//                the pace of the templates; the bound of ids; the launch order
+//                over; what a kept job holds of its own, and that it is given
+//                back as it was issued;
 //   canjudge     whether the node can judge an own share now, with its words:
 //                a sound node yes; one whose store failed a write and one that
 //                rests on claims no;
@@ -22365,6 +22369,178 @@ void arrivalkept() {
           "arrivalkept: a kept share leaves when its bin closes at the best chain, not a block earlier; its end is named");
 }
 
+// joblife: how long an issued job lives (PathbJobSource::set_job_life), over a clock of the test, at a --poll-ms of 5 s.
+//   fast    five templates inside one least rest: a share and a Monero block on the job before them are taken;
+//   end     ... until three times --poll-ms after the first of them, and the next template then takes it, not the
+//           younger ones;
+//   few     its time long over, but one newer job too few: it stays;
+//   pace    a template at each least rest: the bound of ids takes nothing, every job lives its time;
+//   bound   with a longer --poll-ms it takes the oldest first and counts it, not before the time of the default; a share
+//           on that job is no more taken, and the reason is named;
+//   over    the launch order over: the jobs go at once, whatever their time;
+//   whole   two miners' jobs of one template with 16 carried receipts and a full block: each is given back as it was
+//           issued, and keeps less of its own than its block blob or its carried list;
+//   parts   the outputs that all jobs of a template have are kept once; a job with others of its own keeps them.
+void joblife() {
+    const std::uint64_t life = pb::PathbJobSource::job_life_ms(5000);
+    const std::size_t most = pb::PathbJobSource::job_ids_most(5000, pb::kServeRestLeastMs);
+    constexpr std::size_t kNewer = pb::PathbJobSource::kKeptTemplates;
+    std::uint64_t now = 0;
+    const auto clock = [&now] { return now; };
+    {
+        pb::PathbJobSource js(slot_make(nullptr));
+        js.set_job_life(life, most, clock);
+        const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
+        std::uint32_t t3 = 0;
+        for (std::uint32_t k = 0; k <= kNewer; ++k) {  // the first at 10 ms, the last at 50
+            now += 10;
+            const std::uint32_t t = stub_job(js, slot_template(1), 10 + k);
+            if (k == 1) t3 = t;
+        }
+        ::c2pool::v37n::xmr::submit::BlockCandidate c;
+        check(now == pb::kServeRestLeastMs && t1 != 0 && share_word(js, t1, 9, js.arrival()) == 1 &&
+                      js.network_job(t1, 9).has_value() && js.candidate(t1, 9, c) && c.height == slot_template(1).h,
+              "joblife: five templates inside one rest: a share and a Monero block on the job before them are taken");
+        now = 10 + life - 1;
+        (void)stub_job(js, slot_template(1), 20);
+        const bool held = js.holds_job(t1, 9);
+        now = 10 + life;
+        (void)stub_job(js, slot_template(1), 21);
+        check(life == 3 * std::uint64_t{5000} && held && !js.holds_job(t1, 9) && !js.network_job(t1, 9) &&
+                      share_word(js, t1, 9, js.arrival()) == 0 && t3 != 0 && share_word(js, t3, 11, js.arrival()) == 1,
+              "joblife: a job is kept until three times --poll-ms after the first newer one (" + std::to_string(held ? 1 : 0) +
+                      "), then the next template takes it and not the younger ones");
+        js.clear(pb::TakenBack::Over);
+        check(!js.network_job(t3, 11) && js.jobs_kept() == 0,
+              "joblife: the launch order over: the jobs go at once, whatever their time");
+    }
+    {
+        now = 0;
+        pb::PathbJobSource js(slot_make(nullptr));
+        js.set_job_life(life, most, clock);
+        const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
+        for (std::uint32_t k = 0; k + 1 < kNewer; ++k) {
+            now += life;
+            (void)stub_job(js, slot_template(1), 10 + k);
+        }
+        const bool few = share_word(js, t1, 9, js.arrival()) == 1 && js.network_job(t1, 9).has_value();
+        (void)stub_job(js, slot_template(1), 20);
+        check(few && !js.network_job(t1, 9),
+              "joblife: its time over, a job stays until kKeptTemplates newer ones were given (" + std::to_string(few ? 1 : 0) +
+                      ")");
+    }
+    {
+        now = 0;
+        pb::PathbJobSource js(slot_make(nullptr));
+        js.set_job_life(life, most, clock);
+        for (std::uint32_t k = 0; k < 2 * most; ++k) {
+            if (k != 0) now += pb::kServeRestLeastMs;
+            (void)stub_job(js, slot_template(1), 100 + k);
+        }
+        // the newest, and those whose first newer one is younger than the life
+        const std::size_t want = static_cast<std::size_t>(life / pb::kServeRestLeastMs) + 1;
+        check(js.jobs_kept() == want && js.cut_early() == 0,
+              "joblife: a template at each least rest: every job lives its time, the bound takes none (" +
+                      std::to_string(js.jobs_kept()) + " kept, " + std::to_string(js.cut_early()) + " cut)");
+    }
+    {
+        now = 0;
+        pb::PathbJobSource js(slot_make(nullptr));
+        js.set_job_life(2 * life, most, clock);
+        std::uint32_t first = 0, second = 0;
+        for (std::uint32_t k = 0; k < most; ++k) {
+            if (k != 0) now += pb::kServeRestLeastMs;
+            const std::uint32_t t = stub_job(js, slot_template(1), 100 + k);
+            if (k == 0) first = t;
+            if (k == 1) second = t;
+        }
+        const bool all = js.jobs_kept() == most && js.cut_early() == 0 && js.holds_job(first, 100);
+        now += pb::kServeRestLeastMs;
+        (void)stub_job(js, slot_template(1), 100 + static_cast<std::uint32_t>(most));
+        const std::uint64_t lived = now - pb::kServeRestLeastMs;  // since the first newer one
+        ::v37::xmr::stratum::TemplateJob o;
+        check(all && js.jobs_kept() == most && js.cut_early() == 1 && !js.rebuild_blob(first, 100, o) &&
+                      !js.network_job(first, 100) && share_word(js, second, 101, js.arrival()) == 1 && lived >= life &&
+                      pb::job_refusal(js, first, 100, "") == std::string("its job is not kept any more"),
+              "joblife: a longer --poll-ms: past " + std::to_string(most) + " ids the oldest job goes first, counted (" +
+                      std::to_string(js.cut_early()) + ") and named, after " + std::to_string(lived) + " ms");
+    }
+    {
+        const KatNet net;
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true);
+        for (int i = 0; i < 6; ++i) {
+            h.tick_monero();
+            h.mine(a, 1 + i % 3, 70 + i);
+        }
+        h.txs.clear();
+        std::vector<pb::PathbJob> jobs;
+        for (std::uint32_t k = 0; k < 17; ++k) jobs.push_back(*h.job(a, k + 2, 600 + k));
+        h.mine(a, 1, 90);
+        for (std::uint32_t k = 0; k < 17; ++k) (void)h[a].on_own_share(jobs[k], 600 + k, pb::Hash32{});
+        h.txs = blob_txs(240, 1400, 37, 0x60);
+        std::map<std::uint32_t, pb::PathbJob> made;  // as make_job gave them
+        pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) {
+            std::optional<pb::PathbJob> j = h[a].make_job(t, ss);
+            std::uint32_t en = 0;
+            for (std::size_t i = 0; i < pb::kExtraNonceBytes; ++i) en |= std::uint32_t{ss.extra_nonce[i]} << (8 * i);
+            if (j) made[en] = *j;
+            return j;
+        });
+        const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
+        const std::uint32_t tid = js.set_template(t, kat_job_network());
+        bool whole = t.status == pb::TemplateStatus::Ok, small = whole;
+        std::size_t own = 0, blob = 0, carried = 0;
+        for (std::uint32_t en = 12; en < 14; ++en) {
+            js.bind(en, h.session(en - 10, en));
+            ::v37::xmr::stratum::TemplateJob o;
+            whole = whole && js.get_job(en, o) && made.count(en) == 1;
+        }
+        for (std::uint32_t en = 12; whole && en < 14; ++en) {
+            const std::optional<pb::IssuedJob> j = js.network_job(tid, en);
+            const pb::PathbJob& m = made[en];
+            whole = j && j->job.body == m.body && j->job.carried == m.carried && j->job.miner_tx.outs == m.miner_tx.outs &&
+                    j->job.miner_tx.extra == m.miner_tx.extra && j->job.miner_tx.prefix == m.miner_tx.prefix &&
+                    j->job.miner_tx.tx_hash == m.miner_tx.tx_hash &&
+                    j->block_blob == pb::job_block_blob(m, j->hashing_blob, j->nonce_offset, t.txs) && m.carried.size() == 16 &&
+                    j->n_outputs == m.miner_tx.outs.size() && !m.miner_tx.prefix.empty();
+            own = js.kept_bytes(tid, en);
+            blob = j ? j->block_blob.size() : 0;
+            carried = m.carried.size() * sizeof(pb::ReceiptBodyV3);
+            small = small && own != 0 && own < blob && own < carried;
+        }
+        check(whole, "joblife: two miners' jobs of one template: each is given back as it was issued, its block blob too");
+        check(whole && small, "joblife: ... and keeps " + std::to_string(own) + " B of its own (its block blob " +
+                                      std::to_string(blob) + " B, its carried list " + std::to_string(carried) + " B)");
+    }
+    {
+        const pb::PathbJobSource::MakeJob stub = slot_make(nullptr);
+        std::size_t n_outs = 0;
+        pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) {
+            std::optional<pb::PathbJob> j = stub(t, ss);
+            for (std::size_t i = 0; j && i < most; ++i) {
+                pb::MinerOut m;
+                m.amount = i;
+                m.key = seq32(ss.extra_nonce[0] == 11 ? 0x77 : 0x76);  // the third job's outputs are its own
+                j->miner_tx.outs.push_back(m);
+            }
+            if (j) n_outs = j->miner_tx.outs.size() * sizeof(pb::MinerOut);
+            return j;
+        });
+        const std::uint32_t tid = stub_job(js, slot_template(1), 9);
+        ::v37::xmr::stratum::TemplateJob o;
+        for (std::uint32_t en = 10; en < 12; ++en) {
+            js.bind(en, pb::PathbSession{});
+            (void)js.get_job(en, o);
+        }
+        const std::optional<pb::IssuedJob> x = js.network_job(tid, 10), y = js.network_job(tid, 11);
+        check(x && y && x->job.miner_tx.outs.size() == most && y->job.miner_tx.outs.size() == most &&
+                      x->job.miner_tx.outs[0].key == seq32(0x76) && y->job.miner_tx.outs[0].key == seq32(0x77) &&
+                      js.kept_bytes(tid, 9) < n_outs && js.kept_bytes(tid, 10) < n_outs && js.kept_bytes(tid, 11) > n_outs,
+              "joblife: the outputs that all jobs of a template have are kept once, a job with others of its own keeps them");
+    }
+}
+
 // canjudge: PathbNode::can_judge_own, one half of the serve loop's late rule, and the words of cannot_judge: a sound
 // node; a node whose store failed a write (its own share is refused with those words); a node after a load failure (its
 // state rests on claims).
@@ -27685,6 +27861,7 @@ int main(int argc, char** argv) {
                                 {"orderedstop", orderedstop, 0},
                                 {"arrivalrule", arrivalrule, 0},
                                 {"arrivalkept", arrivalkept, 0},
+                                {"joblife", joblife, 0},
                                 {"canjudge", canjudge, 0},
                                 {"laterule", laterule, 0},
                                 {"jobring", jobring, 1},

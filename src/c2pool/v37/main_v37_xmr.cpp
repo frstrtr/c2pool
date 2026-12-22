@@ -1327,6 +1327,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     io.sign_chain = [&sign]() { return sign.held(); };
 
     // ---- the Path B relay node (one node lock for every PathbNode call) ----
+    const std::uint32_t poll_ms = std::max<std::uint32_t>(cfg.poll_ms, pb::kServeRestLeastMs);
     pb::PathbRelayOptions ro;
     if (g_relay_ctx_block_cap) {   // P-13 raised: the floor is blob_cap_ctx at the node's view
         const std::uint64_t floor = pb::blob_cap_ctx(hf, tipw->z_child).value_or(0);
@@ -1492,6 +1493,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     pb::PathbJobSource jobs([&relay](const pb::PathbTemplate& t, const pb::PathbSession& s) {
         return relay->with_node([&](pb::PathbNode& n) { return n.make_job(t, s); });
     });
+    // an issued job lives by time too: a new share of the pool makes a new template at once, and a share or a Monero
+    // block found on the job of before needs its time to arrive
+    jobs.set_job_life(pb::PathbJobSource::job_life_ms(poll_ms),
+                      pb::PathbJobSource::job_ids_most(XmrNodeConfig{}.poll_ms, pb::kServeRestLeastMs),
+                      pb::RelayClock::system().mono_ms);
     // a share found after its job was withdrawn for a passing reason counts while a Monero block on that job is still
     // possible, by the work of the chains the native index knows, and the node can judge the share now
     jobs.set_late_rule([nn, &relay](const pb::Hash32& p_r) {
@@ -1802,7 +1808,6 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::signal(SIGTERM, on_sigint);
 
     // ---- serve_pathb: follower pump -> best tip and hold() -> the template -> job withdrawal -> status / web ----
-    const std::uint32_t poll_ms = std::max<std::uint32_t>(cfg.poll_ms, pb::kServeRestLeastMs);
     const std::uint64_t refresh_every_s = std::max<std::uint64_t>(cfg.native_backlog_refresh_s, 1);
     const std::uint64_t prune_every_s = 60;
     const std::uint64_t save_every_s = 60;
@@ -2336,7 +2341,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         "own receipts=%llu (carrier %llu, pending %llu, other %llu, below d %llu, stale %llu, waited %llu, "
                         "of them counted %llu, not counted later %llu) "
                         "demoted=%llu (live %llu, dead %llu, sealed %llu, evicted %llu, watched %zu) jobs=%llu "
-                        "min-diff=%llu gate=%s preview-mismatch=%llu drop=%llu list-seq=%llu reissues=%llu drops=%llu\n",
+                        "min-diff=%llu gate=%s preview-mismatch=%llu drop=%llu list-seq=%llu reissues=%llu drops=%llu "
+                        "jobs-kept=%zu jobs-cut-early=%llu\n",
                         static_cast<unsigned long long>(ls.connections), static_cast<unsigned long long>(ls.active),
                         static_cast<unsigned long long>(ls.logins), static_cast<unsigned long long>(ls.parked_logins),
                         static_cast<unsigned long long>(ls.accepted_shares), static_cast<unsigned long long>(ls.rejected_submits),
@@ -2353,7 +2359,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(serve_state.gate_mismatch),
                         static_cast<unsigned long long>(serve_state.drop_mismatch),
                         static_cast<unsigned long long>(nv.carried_seq), static_cast<unsigned long long>(serve_state.reissues),
-                        static_cast<unsigned long long>(serve_state.drops));
+                        static_cast<unsigned long long>(serve_state.drops), jobs.jobs_kept(),
+                        static_cast<unsigned long long>(jobs.cut_early()));
             if (miners_port.later())
                 std::printf("  %s\n",
                             pb::miners_port_later_line(cfg.stratum_bind_host, cfg.stratum_bind_port,
