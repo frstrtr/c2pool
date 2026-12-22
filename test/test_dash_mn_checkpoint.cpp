@@ -7137,11 +7137,11 @@ TEST(DashMnCheckpointBudgets, AClampedBudgetIsAnnouncedOncePerBridgeNotOncePerPu
     using Lane = MnCheckpointLane;
     BridgeHarness h;
     h.auto_deliver = false;
-    const uint32_t kWide = 80000;      // 8+800 / 8+320 / 4+80 -- all three clamp
+    const uint32_t kWide = 160000;     // 8+1600 / 8+640 / 4+160 -- all three clamp
     fill_headers(h, kAnchorHeight, kAnchorHeight + kWide + 2000);
     h.tip = kAnchorHeight + 1;
 
-    h.lane.set_max_bridge_blocks(100000);   // the knob the ceilings guard
+    h.lane.set_max_bridge_blocks(200000);   // the knob the ceilings guard
     h.lane.arm(good_checkpoint());
     h.lane.pump();
     ASSERT_EQ(h.lane.budget_ceiling_warnings(), 0u);
