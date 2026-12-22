@@ -1154,10 +1154,12 @@ public:
         st_ = std::make_unique<JoinedState>(in_, link_.peer());  // its own tree, store, AR, index and caches
         if (!fetch_top()) return finish();
         // 3.3 step 2a: L held by A ends the attempt before any further fetch (any node of A's tree)
+        read_chain();
         if (a_ != nullptr && rep_.L != 0 && a_->holds(rep_.tip)) return end(AttemptEnd::OutOfScope, "L held by A");
         if (known_ && known_(rep_.tip)) return end(AttemptEnd::Known, "a completed candidate not attempted again");
         if (!scope_on_page()) return finish();  // the fork of L with A's best chain, from the first reply on
         if (!bounds()) return finish();  // pages headers to the retarget-prefix start x0(L') - N_rt (the retarget-prefix floor)
+        read_chain();
         if (a_ != nullptr && !in_scope()) return finish();  // no candidate header on A's chain down to that floor
         if (!build()) return finish();
         if (!replay()) return finish();
@@ -1173,8 +1175,23 @@ public:
     void set_force_young(bool y) noexcept { force_young_ = y; }
     // The pair's root-evidence mark: a fork at or above A's root and below its base needs E-78's condition (W).
     void set_root_evidence(bool r) noexcept { root_evidence_ = r; }
+    // The caller's A of the moment. An attempt waits for replies while the node goes on, and a node that had no chain
+    // when the attempt began can hold one before the reply is here: A is asked again where L is recorded and before each
+    // test that reads it.
+    void set_chain(std::function<const AdoptedChain*()> f) { chain_ = std::move(f); }
 
 private:
+    // A as it stands now, with its bound work the first time an attempt that holds L sees one.
+    void read_chain() {
+        if (chain_) a_ = chain_();
+        if (a_ == nullptr || rep_.a_profile_read || !l_read_) return;
+        rep_.a_profile = a_->bound_work();
+        rep_.a_profile_read = true;
+    }
+    void read_l() {
+        l_read_ = true;
+        read_chain();
+    }
     // ---- the result ----
     AttemptReport finish() { return std::move(rep_); }
     bool fail(AttemptEnd e, const std::string& what) {
@@ -1358,19 +1375,13 @@ private:
             rep_.L = 0;
             rep_.tip = in_.pool_id;
             lo_pos_ = 1;
-            if (a_ != nullptr) {
-                rep_.a_profile = a_->bound_work();
-                rep_.a_profile_read = true;
-            }
+            read_l();
             return true;
         }
         rep_.L = r.first_pos + r.headers.size() - 1;
         rep_.tip = receipt_id(r.headers.back().own);
         // A's bound work in the step that records L
-        if (a_ != nullptr) {
-            rep_.a_profile = a_->bound_work();
-            rep_.a_profile_read = true;
-        }
+        read_l();
         if (short_headers(r, max, rep_.L)) return fail(AttemptEnd::NotServed, "a short FC_HEADERS reply");
         if (r.first_pos == 0) return fail(AttemptEnd::NotServed, "a header at position 0");
         if (!take_headers(r, std::nullopt)) return false;
@@ -1391,7 +1402,10 @@ private:
     // of a vote A holds (other_side). If no candidate header lies on A's
     // chain down to the floor, the fork is below it and the candidate is in
     // scope (rule (4) decides).
-    bool scope_on_page() { return a_ == nullptr || scope_scan(); }
+    bool scope_on_page() {
+        read_chain();
+        return a_ == nullptr || scope_scan();
+    }
     bool scope_scan() {
         if (scope_done_ || rep_.L == 0) return true;  // decided, or an empty / position-0 candidate
         const std::uint64_t hi = scope_lo_ == 0 ? rep_.L + 1 : scope_lo_;
@@ -2128,6 +2142,8 @@ private:
     JoinLink& link_;
     std::uint64_t timeout_;
     const AdoptedChain* a_;
+    std::function<const AdoptedChain*()> chain_;  // the caller's A of the moment (unset: a_ stands)
+    bool l_read_ = false;                         // L is recorded: A's bound work may be read
     std::function<void(JoinedState&, std::uint64_t)> on_step_;
     std::function<bool(const Hash32&)> known_;
     JoinBuckets jb_;
@@ -2249,6 +2265,7 @@ public:
             if (li == links_.end()) continue;
             running_ = *p;
             JoinAttempt att(in_, *li->second, timeout_, a(), on_step_);
+            att.set_chain([this] { return a(); });
             att.set_known([this](const Hash32& tip) { return known_.count(tip) != 0; });
             att.set_force_young(p->young);
             att.set_root_evidence(p->root_evidence);
@@ -2309,7 +2326,8 @@ private:
             return;
         }
         const std::shared_ptr<const BoundWork> c = rep.state->bound_work();
-        const std::shared_ptr<const BoundWork> ap = rep.a_profile ? rep.a_profile : std::make_shared<const BoundWork>();
+        // a chain that came after the attempt's last look at A: its bound work of now, never an empty one
+        const std::shared_ptr<const BoundWork> ap = rep.a_profile_read ? rep.a_profile : a()->bound_work();
         const Hash32 a_tip = a()->tip();
         if (candidate_replaces(*c, rep.tip, *ap, a_tip)) {
             switch_.replaced = true;

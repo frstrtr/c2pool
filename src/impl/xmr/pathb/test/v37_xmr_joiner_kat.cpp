@@ -4137,6 +4137,47 @@ void wpre() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// chainrose: a node with no chain begins an attempt, and its own chain rises while the first FC_GETHEADERS is out. The
+// attempt reads that chain where it records L: a tip it holds ends the attempt, and a lesser candidate does not replace
+// it. The chains are young: two and three body batches long.
+// ---------------------------------------------------------------------------
+const std::uint64_t kBatch = 1 + pb::kRuledLaneParams.r_max;  // one FC_GETCARRIER
+
+void chainrose() {
+    JoinNet net(rows_for(4 * kBatch));
+    KatNode a(net, kJ0), o(net, kJ0);
+    ChainShape other;
+    other.nonce0 = 700000;
+    grow(a, 2 * kBatch);
+    grow(o, 3 * kBatch, other);
+    for (const bool same : {true, false}) {
+        const std::string tag = same ? "chainrose (the own chain holds L)" : "chainrose (the own chain counts more)";
+        FullChain own(same ? a : o);
+        KatServer s(a, 301);
+        JoinerEnv je(net);
+        pb::Joiner j(je.in, kP53);
+        s.before = [&](KatServer& k) {
+            if (k.header_requests == 0) j.set_own_chain(&own);
+        };
+        j.offer(s.best_id(), s);
+        check(j.a() == nullptr, tag + ": no chain when the attempt begins");
+        const std::optional<pb::AttemptReport> r = j.run_next();
+        const std::string what = r ? ": " + rep_desc(*r) : std::string(": no attempt");
+        if (same) {
+            check(r && r->end == pb::AttemptEnd::OutOfScope && r->what == "L held by A" && s.body_requests == 0,
+                  tag + ": the attempt ends at the first reply, no body asked" + what);
+        } else {
+            check(r && r->end == pb::AttemptEnd::Completed && r->a_profile_read && r->a_profile
+                          && same_profile(*r->a_profile, *own.bound_work()),
+                  tag + ": the attempt completes with that chain's bound work read" + what);
+            check(!j.last_switch().adopted && !j.last_switch().replaced,
+                  tag + ": the lesser candidate does not replace it");
+        }
+        check(j.a() == &own && j.adopted() == nullptr, tag + ": the node keeps its own chain");
+    }
+}
+
 int main(int argc, char** argv) {
     return run_sections("v37_xmr_joiner_kat",
                         {
@@ -4164,6 +4205,7 @@ int main(int argc, char** argv) {
                                 {"forgedlive", forgedlive, 60},  // ruling 62 (E-195), E-73: a substituted tip, both liveness values
                                 {"wcond", wcond, 10},            // W: E-78's condition at a root-evidence pair
                                 {"wpre", wpre, 30},              // W over the retarget prefix; an input W cannot decide
+                                {"chainrose", chainrose, 1},     // an estimate: two young chains, two attempts
                         },
                         argc, argv);
 }
