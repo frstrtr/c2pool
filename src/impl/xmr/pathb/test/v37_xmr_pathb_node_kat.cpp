@@ -9348,7 +9348,8 @@ void gapback() {
 }
 
 // gaptwo: M - N - F, the receipt at M only. F's carrier reaches M through N: M gives the receipt to N, the link that
-// brought it; N takes it in and floods it on, so F holds it and F's next carrier carries it.
+// brought it; N takes it in and floods it on, so F holds it and F's next carrier carries it. Z, M's other neighbour, got
+// that carrier from M and showed nothing: M gives it nothing.
 void gaptwo() {
     const KatNet net;
     Harness h(net);
@@ -9356,8 +9357,10 @@ void gaptwo() {
     KatRelay m = kat_relay(h, w, table0(net), true);
     KatRelay n = kat_relay(h, w, table0(net), true);
     KatRelay f = kat_relay(h, w, table0(net), true);
+    KatRelay z = kat_relay(h, w, table0(net), true);
     w.connect(0, 1);
     w.connect(1, 2);
+    w.connect(0, 3);
     w.run();
     bool ok = mine_on(h, w, n.node, 1, 1200);
     const Lone q = lone_receipt(h, w, m.node, n.node, 1210);
@@ -9365,11 +9368,12 @@ void gaptwo() {
     h.tick_monero();
     ok = ok && mine_on(h, w, f.node, 1, 1220);
     const bool there = h[n.node].pending().holds(q.id) && h[f.node].pending().holds(q.id);
+    const bool aside = h[z.node].tree().best().id == h[f.node].tree().best().id && !h[z.node].pending().holds(q.id);
     ok = ok && mine_on(h, w, f.node, 1, 1221);
-    check(ok && there && best_carries(h, f.node, q.id) && m.relay->stats().gap_offers.load() == 1
+    check(ok && there && aside && best_carries(h, f.node, q.id) && m.relay->stats().gap_offers.load() == 1
                   && n.relay->stats().gap_offers.load() == 0,
           "gaptwo: a receipt held by its maker alone, two links from the miner, comes back through the node between and is "
-          "carried");
+          "carried; only the link that brought the carrier is given it");
 }
 
 // gapasked: B holds a receipt that A lacks. A's carrier c1 is lost on the way; c2, a Monero block later, is parked at B,
