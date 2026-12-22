@@ -20,7 +20,7 @@
 //                       never asked for, and a bin it needs is never skipped.
 //   win_bins_at(store, t)  every bin of t down to b0 (or the first one missing).
 //   window_params(in, v)   B = B(A_t); f_spend(B, M(A_t), v); N(B) = n_rule(Z(A_t),
-//                       v, B); D_net(t).
+//                       v, B); outs_fit = outputs_fit(Z(A_t), v, B); D_net(t).
 //   tip_window(store, t, params, v)  window(t, v), window_root, sum and
 //                       mmr_root_at(t) on t's chain; or the DEFER that stopped it.
 //   evaluate_window_at(store, t, P_t, mon, v, author)  the inputs read on P_t's
@@ -139,6 +139,7 @@ struct WindowParams {
     std::uint64_t B = 0;         // B(A_t)
     std::uint64_t f_spend = 0;   // f_spend(B(A_t), M(A_t), v)
     std::uint64_t N = 0;         // N(B) = n_rule(Z(A_t), v, B(A_t))
+    std::uint64_t outs_fit = 0;  // the outputs a block holds for certain: outputs_fit(Z(A_t), v, B(A_t))
     Hash32 author{};             // the donation identity (K16)
 };
 
@@ -148,6 +149,7 @@ inline WindowParams window_params(const WindowInputs& in, std::uint8_t v, const 
     p.B = in.weights.base_reward;
     p.f_spend = f_spend(p.B, in.weights.fee_median, v);
     p.N = n_rule(in.weights.zone, v, p.B);
+    p.outs_fit = outputs_fit(in.weights.zone, v, p.B);
     p.author = author;
     return p;
 }
@@ -225,7 +227,7 @@ inline TipWindow tip_window(const BinStore& s, const Hash32& t, const WindowPara
         return out;
     }
     const Hash32 mmr_root = view.mmr_root_at(view.pos());
-    WinEval e = window_from(src, wp.d_net, wp.B, wp.f_spend, wp.N, wp.author);
+    WinEval e = window_from(src, wp.d_net, wp.B, wp.f_spend, wp.N, wp.author, wp.outs_fit);
     out.bins_read = e.read;
     out.oldest_bin = e.oldest_bin;
     out.oldest_selected = e.oldest_selected;
