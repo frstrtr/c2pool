@@ -1009,6 +1009,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::filesystem::create_directories(follower_dir, ec);
     pb::PathbFollowerRows rows((follower_dir / "row_weights").string());
     apply_alt_max_blocks(cfg, rows, "follower");
+    rows.keep_for_pool(0, std::nullopt);  // no kept row goes before the node has said which ones its pool needs
     {
         std::string why;
         if (!rows.load(why, unix_now_s())) std::printf("follower: %s -- starting with an empty table\n", why.c_str());
@@ -1760,6 +1761,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         std::uint64_t pos = 0;
         std::uint64_t base = 0;  // the lowest fork its own switch rewinds to
         std::optional<std::uint64_t> rows_floor;  // the lowest Monero height the pool can still need here
+        std::optional<pb::Hash32> best_parent;    // the Monero block its newest share was made on
         std::string cum_work;
         pb::PathbNode::HoldState hold{};
         bool poisoned = false;
@@ -1794,6 +1796,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.pos = b.pos;
             v.base = n.rewind_base();
             v.rows_floor = n.monero_rows_floor();
+            v.best_parent = n.best_monero_parent();
             v.cum_work = u128_dec(b.cum_work.lo, b.cum_work.hi);
             v.hold = n.hold_state();
             v.poisoned = n.poisoned();
@@ -1884,7 +1887,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 
         // 2. the best tip and hold()
         const NodeView nv = node_view(now);
-        pb::pool_rows_pass(nn->index(), nv.rows_floor);
+        pb::pool_rows_pass(nn->index(), rows, nv.rows_floor, nv.best_parent);
         if (nv.sign_refused) {  // the store holds a carrier and the launch sign could not say so: the program ends
             std::printf("%s\n", pb::launch_sign_refused_line(sign).c_str());
             sign_refused = true;

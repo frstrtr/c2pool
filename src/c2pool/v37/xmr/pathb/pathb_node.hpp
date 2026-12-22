@@ -628,6 +628,9 @@ public:
         const std::uint64_t back_dfin = std::max(tip > fin ? tip - fin : 0, first);
         return rows_floor(cfg_.p, v.record(back_j), v.record(back_dfin));
     }
+    // The Monero block the pool's newest share here was made on (P_t of the best tip); none: its body is not held. The
+    // keeper of the rows reads it: that block can have lost its race since, and then no main-chain row stands for it.
+    std::optional<Hash32> best_monero_parent() const { return prev_of(tree_->best().id); }
     bool poisoned() const noexcept { return poisoned_; }
     // The store holds a carrier above the first position and the launch sign could not say so (PathbNodeIo::sign_chain)
     // while a launch order can count on this node (launch_sign_needed).

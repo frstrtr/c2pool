@@ -524,10 +524,15 @@ inline std::uint64_t first_rows_floor(const LaneParams& p, LaneNet net, std::uin
 }
 
 // One pass of the pool's rows, in the serve loop beside follower_pump: the node's floor of this pass
-// (PathbNode::monero_rows_floor) to the index that keeps the rows. None: the floor in force stays.
-template <class Index>
-inline void pool_rows_pass(Index& index, const std::optional<std::uint64_t>& floor) {
-    if (floor) index.set_rows_floor(*floor);
+// (PathbNode::monero_rows_floor) to the index that keeps the main chain's rows, then the floor the index has in force,
+// with the Monero parent of the pool's newest share (PathbNode::best_monero_parent), to the follower rows, which keep the
+// ones off the main chain. No floor of this pass: what is in force stays.
+template <class Index, class Rows>
+inline void pool_rows_pass(Index& index, Rows& rows, const std::optional<std::uint64_t>& floor,
+                           const std::optional<Hash32>& parent) {
+    if (!floor) return;
+    index.set_rows_floor(*floor);
+    rows.keep_for_pool(index.rows_floor(), parent);
 }
 
 // When the miners' port of a start opens. A start whose Monero rows did not hold the starting block at the first look goes

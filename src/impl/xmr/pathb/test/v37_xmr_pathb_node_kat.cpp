@@ -48,6 +48,8 @@
 //                the identity as typed; while the shares climb and while they
 //                stand; with a deeper journal asked for; at a joined store's
 //                first record; an identity that does not parse keeps every row;
+//                what a pass of the serve loop says to the index and to the
+//                rows off the main chain;
 //   joinserve    the serving side of a join: join_serve_floors at the best
 //                tip ({0, 0} on the young chain); an attempt's first request
 //                holds its floors while new items at or below its L follow
@@ -1400,6 +1402,34 @@ void rowsfloor() {
                       floor_of(b) == floor_of(a),
               "rowsfloor: with every share at one height the floor is that record less 97 and less 735 on both (" +
                       std::to_string(floor_of(a)) + ", record " + std::to_string(H) + ")");
+    }
+    {   // one pass of the serve loop: the node's floor to the index, then the floor the index has in force and the Monero
+        // parent of the newest share to the rows off the main chain
+        struct Index {
+            std::optional<std::uint64_t> floor = 500;
+            void set_rows_floor(std::uint64_t h) { floor = std::max(*floor, h); }
+            std::optional<std::uint64_t> rows_floor() const { return floor; }
+        } index;
+        struct Rows {
+            std::optional<std::uint64_t> floor;
+            std::optional<pb::Hash32> parent;
+            int said = 0;
+            void keep_for_pool(std::optional<std::uint64_t> f, const std::optional<pb::Hash32>& on) {
+                floor = f;
+                parent = on;
+                ++said;
+            }
+        } rows;
+        const std::optional<pb::Hash32> on = mon_block(kPoolH);
+        pb::pool_rows_pass(index, rows, std::nullopt, on);
+        const bool silent = rows.said == 0 && index.floor == 500;
+        pb::pool_rows_pass(index, rows, 700, on);
+        const bool up = index.floor == 700 && rows.floor == 700 && rows.parent == on;
+        pb::pool_rows_pass(index, rows, 600, on);
+        check(silent && up && index.floor == 700 && rows.floor == 700 && rows.said == 2,
+              "rowsfloor: a pass says the node's floor to the index, and the floor in force with the share's parent to the "
+              "rows off the main chain; without a floor it says nothing (silent " + std::to_string(silent ? 1 : 0) + ", up " +
+                      std::to_string(up ? 1 : 0) + ")");
     }
     // a joined store: its first record lies above tip - J
     KatStoreNode sn(net, 64);
