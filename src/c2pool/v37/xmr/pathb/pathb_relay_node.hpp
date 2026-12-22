@@ -470,6 +470,17 @@ public:
                 static_cast<double>(c.pending_cap != 0 ? c.pending_cap : relay_horizons(c.p).pending_cap));
         claim_budget_ = ClaimAlarmBudget(p_, o_.claim_alarm_rate_milli.value_or(0));
     }
+    // Before start(): called after every hold of the node lock that moved the best tip, whatever moved it: a carrier
+    // placed, a switch, an adoption, an own share. Once a hold, on the thread that held it, the node lock let go before;
+    // that thread can hold locks of its own, so the hook may take none but its own. The serve loop's wake
+    // (pathb_serve_wake.hpp).
+    void set_on_best_moved(std::function<void()> f) {
+        const NodeGuard g(*this);
+        if (node_ != nullptr) best_told_ = node_->tree().best().id;
+        on_best_moved_ = std::move(f);
+    }
+    // This thread holds the node lock (the KATs).
+    bool holds_node() const noexcept { return t_node_held == this; }
     // The context source; its RandomX call leaves every exception as RandomxFailure (node-internal).
     void set_ctx_source(PathbCtxSource s) {
         if (s.rx)
@@ -1588,13 +1599,25 @@ private:
             t_node_held = &r;
         }
         ~NodeGuard() {
+            const bool moved = r.best_moved_locked();
             t_join_relay = prev;
             t_node_held = prev_held;
             r.lock_.unlock();
+            if (moved) r.on_best_moved_();
         }
         NodeGuard(const NodeGuard&) = delete;
         NodeGuard& operator=(const NodeGuard&) = delete;
     };
+    // Under the node lock, as a hold of it ends: the best tip is not the one told last (set_on_best_moved). Every hold
+    // ends here, so no way of moving it is left out; what a join's hold moved before one of its pauses (JoinRelease) is
+    // told by the next hold that ends.
+    bool best_moved_locked() noexcept {
+        if (!on_best_moved_ || node_ == nullptr) return false;
+        const Hash32& id = node_->tree().best().id;
+        if (id == best_told_) return false;
+        best_told_ = id;
+        return true;
+    }
     // Lets the node lock go while the join worker waits or hashes; takes it again after.
     struct JoinRelease {
         PathbRelayNode& r;
@@ -5231,7 +5254,9 @@ private:
     std::uint16_t header_max_ = 1;
 
     RelayNodeLock lock_;  // the node lock
+    std::function<void()> on_best_moved_;  // set_on_best_moved, before start()
     // owned by the node lock
+    Hash32 best_told_{};  // the best tip on_best_moved_ was called for last
     std::map<Missing, std::set<Hash32>> parked_by_cause_;
     std::map<std::pair<Missing, Hash32>, std::set<Hash32>> parked_ctx_;  // Monero-input DEFERs by (cause, id)
     std::uint64_t swept_frames_record_ = 0;

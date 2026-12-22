@@ -179,6 +179,13 @@
 //                each with its own PathbNode: HELLO both ways, the catch-up,
 //                a carrier mined by one placed by the other; a HELLO of frame
 //                version 0x01 refused and its link closed, no strike, no ban.
+//   tipwake      the rest between two passes of the serve loop: how long, and
+//                that a move of the best tip ends it: one told between the
+//                look and the wait too, many end one rest, none ends it
+//                before its least; the relay tells every way the tip moves (an
+//                own share, a catch-up, a carrier, a switch, an adoption), with
+//                the node lock let go; a loop on a thread of its own looks at a
+//                new tip long before its rest is over.
 //   relayp15     P-15: the default capacity P-09; a first-seen receipt counts
 //                one, a duplicate none; above the budget a frame is DROPPED,
 //                no strike, no ban, the link kept; refilled at (1 + R_MAX) / T;
@@ -495,6 +502,7 @@
 #include "c2pool/v37/xmr/pathb/pathb_own_share.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_job_source.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_serve_pass.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_serve_wake.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_template_network.hpp"
 #include "c2pool/v37/xmr/xmr_lane_resume_fresh.hpp"
 #include "c2pool/v37/xmr/xmr_lane_suspend_state.hpp"
@@ -3791,6 +3799,148 @@ void relaysmoke() {
                                                  "), its link closed, no strike, no ban");
     rb.stop();
     ra.stop();
+}
+
+// ---------------------------------------------------------------------------
+// The serve loop's rest ends when the best tip moves (pathb_serve_wake.hpp).
+void tipwake() {
+    // how long it rests
+    const auto is = [](const pb::ServeRest& r, std::uint32_t least, std::uint32_t most) {
+        return r.least_ms == least && r.most_ms == most;
+    };
+    check(is(pb::serve_rest(5000, false), 50, 5000) && is(pb::serve_rest(5000, true), 50, 200) &&
+                  is(pb::serve_rest(100, true), 50, 100) && is(pb::serve_rest(50, false), 50, 50),
+          "tipwake: the rest is --poll-ms, at most 200 ms while the Monero follower catches up, and 50 ms at least");
+
+    // the wake alone; a rest that a move does not end lasts its 3 s
+    pb::ServeWake w;
+    const pb::ServeRest rest{0, 3000};
+    const std::uint64_t s0 = w.seen();
+    w.moved();  // after the look, before the wait
+    const bool between = w.rest(rest, s0);
+    const std::uint64_t s1 = w.seen();
+    for (int i = 0; i < 300; ++i) w.moved();
+    const bool many = w.rest(rest, s1);
+    const bool more = w.rest(pb::ServeRest{0, 1}, w.seen());
+    check(between && many && !more,
+          "tipwake: a move told between the look and the wait ends the rest (" + std::to_string(between ? 1 : 0) +
+                  "); 300 moves end one rest (" + std::to_string(many ? 1 : 0) + ") and leave none for the next (" +
+                  std::to_string(more ? 1 : 0) + ")");
+    const std::uint64_t s2 = w.seen();
+    w.moved();
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ended = w.rest(pb::serve_rest(3000, false), s2);
+    const bool least = std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(pb::kServeRestLeastMs);
+    check(ended && least, "tipwake: a move already told ends the rest (" + std::to_string(ended ? 1 : 0) + "), but not before its least (" +
+                                  std::to_string(least ? 1 : 0) + ")");
+
+    // who tells it: the relay, after each hold of the node lock that moved the best tip
+    const KatNet net;
+    Harness h(net);
+    FakeWire wire;
+    KatRelay a = kat_relay(h, wire, table0(net), true);
+    KatRelay b = kat_relay(h, wire, table0(net), true);
+    struct Told {
+        std::uint64_t n = 0;
+        bool held = false;
+    } ta, tb, tj;
+    const auto hear = [](KatRelay& k, Told& t) {
+        k.relay->set_on_best_moved([r = k.relay.get(), &t] {
+            ++t.n;
+            t.held = t.held || r->holds_node();
+        });
+    };
+    hear(a, ta);
+    hear(b, tb);
+    const auto best = [](KatRelay& k) { return k.relay->with_node([](pb::PathbNode& n) { return n.tree().best().id; }); };
+    const auto put = [](KatRelay& k, const std::optional<pb::PathbJob>& j, std::uint32_t nonce) {
+        return k.relay->with_node([&](pb::PathbNode& n) {
+            return j ? n.on_own_share(*j, nonce, pb::Hash32{}).action : pb::NodeAction::None;
+        });
+    };
+    bool mined = true;
+    for (std::uint32_t i = 0; i < 40; ++i) {
+        if (i % 12 == 0) h.tick_monero();
+        mined = mined && put(a, h.job(a.node, i % 5, 100 + i), 100 + i) == pb::NodeAction::Placed;
+    }
+    const std::uint64_t own = ta.n;
+    (void)best(a);
+    const std::optional<pb::PathbJob> j1 = h.job(a.node, 0, 500), j2 = h.job(a.node, 1, 501);  // two on one tip
+    const bool carrier = put(a, j1, 500) == pb::NodeAction::Placed;
+    const std::uint64_t after = ta.n;
+    const bool receipt = put(a, j2, 501) == pb::NodeAction::Pending;
+    check(mined && own == 40 && carrier && after == 41 && receipt && ta.n == 41,
+          "tipwake: the relay tells each own share that became the best tip (" + std::to_string(own) + " of 40), no look (" +
+                  std::to_string(after) + " after one more) and no share that became a receipt (" + std::to_string(ta.n) + ")");
+
+    wire.connect(0, 1);
+    wire.run();
+    const std::uint64_t caught = tb.n;
+    const bool level = best(b) == best(a);
+    const bool one = put(a, h.job(a.node, 2, 600), 600) == pb::NodeAction::Placed;
+    wire.run();
+    check(level && caught >= 1 && caught <= 41 && one && best(b) == best(a) && tb.n == caught + 1,
+          "tipwake: a peer's catch-up of 41 shares is told (" + std::to_string(caught) + "), at most once a share, and one carrier "
+          "more once (" + std::to_string(tb.n) + ")");
+
+    b.relay->with_node([](pb::PathbNode& n) {
+        n.note_caught_up();
+        return 0;
+    });
+    const std::uint64_t a1 = ta.n, b1 = tb.n;
+    const std::optional<pb::PathbJob> ja = h.job(a.node, 3, 700), jb = h.job(b.node, 4, 701);  // two siblings
+    const bool both = put(a, ja, 700) == pb::NodeAction::Placed && put(b, jb, 701) == pb::NodeAction::Placed;
+    const bool apart = best(a) != best(b);
+    wire.run();
+    check(both && apart && best(a) == best(b) && ta.n - a1 + tb.n - b1 == 3,
+          "tipwake: two siblings and the switch of the node whose own lost: three moves told (" +
+                  std::to_string(ta.n - a1 + tb.n - b1) + ")");
+
+    KatRelay j = kat_relay(h, wire, table0(net), false, true, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; });
+    hear(j, tj);
+    wire.connect(0, 2);
+    wire.run();
+    const std::uint64_t before = tj.n;
+    const std::optional<pb::JoinStep> step = j.relay->join_step();
+    wire.run();
+    check(before == 0 && step && step->switched && best(j) == best(a) && tj.n >= 1,
+          "tipwake: an adoption is told (" + std::to_string(before) + " before it, " + std::to_string(tj.n) + " after)");
+    check(!ta.held && !tb.held && !tj.held, "tipwake: it is told with the node lock let go");
+
+    // a loop on a thread of its own, as the daemon's: it rests half a minute, and looks at a peer's new carrier at once
+    pb::ServeWake wake;
+    b.relay->set_on_best_moved([&wake] { wake.moved(); });
+    std::atomic<bool> stop{false};
+    std::mutex lm;
+    pb::Hash32 looked{};
+    std::thread loop([&] {
+        while (!stop.load()) {
+            const std::uint64_t moves = wake.seen();
+            const pb::Hash32 id = best(b);
+            {
+                std::lock_guard<std::mutex> lk(lm);
+                looked = id;
+            }
+            (void)wake.rest(pb::serve_rest(30000, false), moves);
+        }
+    });
+    const auto sees = [&](const pb::Hash32& id) {
+        return wait_for([&] {
+            std::lock_guard<std::mutex> lk(lm);
+            return looked == id;
+        }, 10000);
+    };
+    const bool first = sees(best(b));
+    std::this_thread::sleep_for(std::chrono::milliseconds(4 * pb::kServeRestLeastMs));  // the least is over: the loop waits
+    const bool next = put(a, h.job(a.node, 0, 800), 800) == pb::NodeAction::Placed;
+    wire.run();
+    const bool second = sees(best(a));
+    stop = true;
+    wake.moved();
+    loop.join();
+    check(first && next && second,
+          "tipwake: a loop that rests 30 s has looked at the tip (" + std::to_string(first ? 1 : 0) +
+                  ") and at a peer's next carrier at once (" + std::to_string(second ? 1 : 0) + ")");
 }
 
 // ---------------------------------------------------------------------------
@@ -26411,6 +26561,7 @@ int main(int argc, char** argv) {
                                 {"relaybudget", relaybudget, 0},
                                 {"relayfetch", relayfetch, 0},
                                 {"relaysmoke", relaysmoke, 0},
+                                {"tipwake", tipwake, 0},
                                 {"relayq", relayq, 0},
                                 {"relayindex", relayindex, 0},
                                 {"relayp15", relayp15, 0},

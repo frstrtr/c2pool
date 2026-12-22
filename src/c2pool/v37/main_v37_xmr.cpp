@@ -99,6 +99,7 @@
 #include "xmr/pathb/pathb_job_source.hpp"
 #include "xmr/pathb/pathb_own_share.hpp"
 #include "xmr/pathb/pathb_serve_pass.hpp"
+#include "xmr/pathb/pathb_serve_wake.hpp"
 #include "xmr/pathb/pathb_template_network.hpp"
 #include "xmr/pathb/xmr_pathb_store.hpp"
 
@@ -1346,6 +1347,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::mutex relay_log_mtx;
     std::deque<std::string> relay_log;
     pb::CarrierLinks links;
+    pb::ServeWake wake;  // ends the serve loop's rest when the best tip moves; told by the relay, so it outlives it
     auto relay = std::make_unique<pb::PathbRelayNode>(ro, links, pb::RelayClock::system(), [&](const std::string& l) {
         std::lock_guard<std::mutex> lk(relay_log_mtx);
         if (relay_log.size() >= 4096) relay_log.pop_front();
@@ -1380,6 +1382,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         return 2;
     }
     relay->attach(*node);
+    relay->set_on_best_moved([&wake] { wake.moved(); });
     {
         pb::PathbCtxSource cs;
         cs.block_blob = pb::served_ctx_blob(
@@ -1730,7 +1733,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::signal(SIGTERM, on_sigint);
 
     // ---- serve_pathb: follower pump -> best tip and hold() -> the template -> job withdrawal -> status / web ----
-    const std::uint32_t poll_ms = std::max<std::uint32_t>(cfg.poll_ms, 50);
+    const std::uint32_t poll_ms = std::max<std::uint32_t>(cfg.poll_ms, pb::kServeRestLeastMs);
     const std::uint64_t refresh_every_s = std::max<std::uint64_t>(cfg.native_backlog_refresh_s, 1);
     const std::uint64_t prune_every_s = 60;
     const std::uint64_t save_every_s = 60;
@@ -1888,6 +1891,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         }
 
         // 2. the best tip and hold()
+        const std::uint64_t moves = wake.seen();  // before the look: a move after it ends this pass's rest
         const NodeView nv = node_view(now);
         pb::pool_rows_pass(nn->index(), rows, nv.rows_floor, nv.best_parent);
         if (nv.sign_refused) {  // the store holds a carrier and the launch sign could not say so: the program ends
@@ -2474,9 +2478,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             g_web->publish(std::move(w));
         }
 
-        // 7. the cadence: fast while the follower catches up
+        // 7. the cadence: --poll-ms, faster while the follower catches up; a new best tip ends the rest
         const bool catching_up = chain.catchup_held && chain.catchup_held();
-        std::this_thread::sleep_for(std::chrono::milliseconds(catching_up ? std::min<std::uint32_t>(poll_ms, 200) : poll_ms));
+        (void)wake.rest(pb::serve_rest(poll_ms, catching_up), moves);
     }
 
     // ---- teardown ----
