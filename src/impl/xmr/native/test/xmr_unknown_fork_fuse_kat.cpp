@@ -258,9 +258,10 @@ struct Chain {
     std::uint64_t                         tip_h   = 0;
     std::uint64_t                         tip_agc = 0;
 
-    Chain() {
+    explicit Chain(std::uint64_t max_reorg = ChainIndexOptions{}.max_reorg_depth) {
         opts.net         = XmrNet::Regtest;
         opts.require_pow = true;
+        opts.max_reorg_depth = max_reorg;
         idx = std::make_unique<ChainIndex>(opts, src);
         const ChainRow g = genesis_row();
         idx->seed_direct(g, {DifficultyRow{g.timestamp, g.cumulative_difficulty}},
@@ -1107,7 +1108,7 @@ std::unique_ptr<rt::SyncDriver> make_driver(fakes::FakeFetcher& fetcher, Chain& 
         [&ch] { return ch.idx->refetch_wanted(); }, rt::SyncDriver::RefetchFn{},
         rt::SyncDriverConfig{}
 #if defined(C2POOL_XMR_SYNC_UNPRODUCTIVE_BACKOFF)
-        , [&ch](const PeerRef& p) { return ch.idx->unknown_fork_peer_flagged(p); }
+        , [&ch](const PeerRef& p) { return ch.idx->unproductive_peer(p); }
 #endif
     );
 }
@@ -1358,6 +1359,119 @@ void test_f2_storm_and_lag() {
 #endif
 }
 
+// F3. THE HEAVIER CHAIN THAT IS OF NO USE. Two peers: one claims the most work, and its chain leaves ours beyond the
+// reorganisation horizon (1 here); the other mines a block every 60 s, and a block reaches us only by its chain
+// answer. (a) The heavier one's answers show it: they begin at our block 1. (b) They hide it: they begin at our tip and
+// name a block that stands on our block 1. Either way that peer is asked on the back-off only (5 s doubling to 300 s),
+// the other one's chain is walked in between, and nobody is penalised. The mark ends (a) at an answer of that peer
+// within the horizon, (b) at a block of it that connects.
+void test_f3_deep_chain_peer() {
+    for (const bool hides : {false, true}) {
+        const char* const what = hides ? "hidden" : "shown";
+        Chain ch(/*max_reorg=*/1);
+        fakes::FakeFetcher fetcher;
+        ch.idx->set_fetcher(&fetcher);
+        const PeerRef honest = peer(73), deep = peer(74);
+        HonestChain hc;
+        hc.from_h = ch.tip_h; hc.from_id = ch.tip_id; hc.agc = ch.tip_agc;
+        const auto row1 = ch.idx->by_height(1);
+        const Hash id1 = row1 ? row1->id : Hash{};
+        std::vector<std::pair<Hash, BlockEntry>> named;   // (b): the blocks the heavier peer named
+
+        const std::uint64_t t0 = 14'000'000;
+        auto drv = make_driver(fetcher, ch);
+        std::vector<std::uint64_t> deep_asks;
+        std::size_t chain_to_honest = 0, max_lag = 0, fc = 0, oc = 0;
+        for (std::uint64_t t = t0; t < t0 + 20 * MIN_MS; t += 500) {
+            const std::uint64_t k = (t - t0) / 500;
+            if (k % 120 == 60) hc.mine();
+            PeerSyncData hs;
+            hs.current_height        = hc.tip_h() + 1;
+            hs.cumulative_difficulty = u128_of(hc.tip_h() + 1, 0);
+            hs.top_id                = hc.tip_id();
+            hs.top_version           = IMPL;
+            PeerSyncData ds          = hs;
+            ds.current_height        = our_tip_h(ch) + 11;
+            ds.cumulative_difficulty = u128_of(1ull << 40, 0);
+            fetcher.peer_table = {{deep, ds}, {honest, hs}};
+            drv->tick(t);
+            for (; fc < fetcher.chain_requests.size(); ++fc) {
+                const std::uint64_t h = our_tip_h(ch);
+                ChainEntry e;
+                if (fetcher.chain_requests[fc].peer.addr == deep.addr) {
+                    deep_asks.push_back(t);
+                    e.start_height = hides ? h : 1;
+                    e.total_height = h + 11;
+                    e.ids = {hides ? our_tip_id(ch) : id1, tag_id(0xF3000000ull + k)};
+                    if (hides) {
+                        BlockEntry x = make_block(IMPL, IMPL, GENESIS_TS + 240, id1,
+                                                  0x5000u + static_cast<std::uint32_t>(k), 2, base_at(0));
+                        e.ids[1] = id_of(x);
+                        named.emplace_back(e.ids[1], std::move(x));
+                    }
+                    ch.idx->on_chain_entry(deep, std::move(e));
+                } else {
+                    ++chain_to_honest;
+                    e.start_height = h;
+                    e.ids = {our_tip_id(ch)};
+                    for (std::uint64_t j = h + 1; j <= hc.tip_h(); ++j) e.ids.push_back(hc.ids[j - hc.from_h - 1]);
+                    e.total_height = h + e.ids.size();
+                    ch.idx->on_chain_entry(honest, std::move(e));
+                }
+            }
+            for (; oc < fetcher.object_requests.size(); ++oc) {
+                const auto rq = fetcher.object_requests[oc];
+                const bool from_deep = rq.peer.addr == deep.addr;
+                std::vector<BlockEntry> blocks;
+                std::vector<Hash>       missed;
+                for (const Hash& id : rq.ids) {
+                    const BlockEntry* b = from_deep ? nullptr : hc.find(id);
+                    if (from_deep)
+                        for (const auto& l : named) if (l.first == id) b = &l.second;
+                    if (b) blocks.push_back(*b);
+                    else missed.push_back(id);
+                }
+                ch.idx->on_objects(from_deep ? deep : honest, std::move(blocks), std::move(missed), hc.tip_h() + 1);
+            }
+            const std::uint64_t ours = our_tip_h(ch);
+            const std::size_t   lag  = hc.tip_h() > ours ? static_cast<std::size_t>(hc.tip_h() - ours) : 0;
+            max_lag = std::max(max_lag, lag);
+        }
+        std::uint64_t longest = 0;
+        for (std::size_t i = 1; i < deep_asks.size(); ++i)
+            longest = std::max(longest, deep_asks[i] - deep_asks[i - 1]);
+        const std::uint64_t refused = ch.idx->deep_refused(), unasked = ch.idx->deep_answers();
+        std::printf("F3 %s: 20 min, honest %zu blocks: our tip %llu vs %llu, max lag=%zu; REQUEST_CHAIN heavier=%zu "
+                    "(longest pause %llu s) other=%zu; not judged %llu, answers not asked for %llu; penalties=%zu\n",
+                    what, hc.blocks.size(), static_cast<unsigned long long>(our_tip_h(ch)),
+                    static_cast<unsigned long long>(hc.tip_h()), max_lag, deep_asks.size(),
+                    static_cast<unsigned long long>(longest / 1000), chain_to_honest,
+                    static_cast<unsigned long long>(refused), static_cast<unsigned long long>(unasked),
+                    fetcher.penalties.size());
+        kat::checkf(max_lag <= 3, "F3 %s: the node follows the other peer's chain (max lag %zu)", what, max_lag);
+        kat::checkf(!deep_asks.empty() && deep_asks.size() <= 12 && longest >= 300'000,
+                    "F3 %s: the heavier peer is asked on the back-off only: %zu asks in 20 min (<= 12), the longest "
+                    "pause %llu s (300)", what, deep_asks.size(), static_cast<unsigned long long>(longest / 1000));
+        kat::checkf((hides ? refused : unasked) > 0 && ch.idx->unproductive_peer(deep)
+                        && !ch.idx->unproductive_peer(honest) && !ch.idx->unknown_fork_peer_flagged(deep)
+                        && fetcher.penalties.empty(),
+                    "F3 %s: the heavier peer is backed off, the other is not; nobody penalised (%zu)", what,
+                    fetcher.penalties.size());
+        hc.mine();
+        const OfferResult r = ch.idx->offer_block(&deep, hc.blocks.back(), false);
+        const bool after_block = ch.idx->unproductive_peer(deep);
+        ChainEntry e;
+        e.start_height = our_tip_h(ch);
+        e.total_height = e.start_height + 1;
+        e.ids = {our_tip_id(ch)};
+        ch.idx->on_chain_entry(deep, std::move(e));
+        const bool after_answer = ch.idx->unproductive_peer(deep);
+        kat::checkf(r.outcome == OfferOutcome::Connected && after_block == !hides && !after_answer,
+                    "F3 %s: a block of that peer connects: backed off %d (%d); an answer of it within the horizon: %d (0)",
+                    what, after_block ? 1 : 0, hides ? 0 : 1, after_answer ? 1 : 0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1372,5 +1486,6 @@ int main() {
     test_e4_no_rerequest();
     test_f1_honest_id_not_held();
     test_f2_storm_and_lag();
+    test_f3_deep_chain_peer();
     return kat::report("xmr_native_unknown_fork_fuse_kat");
 }

@@ -468,6 +468,8 @@ public:
                 ++a.wanted;
                 if (detached_body_locked_(e.ids[i])) ++a.detached;
             }
+            if (a.deep > 0) deep_peer_locked_(p).answer = a.fork;
+            else if (const auto d = deep_peers_.find(a.peer); d != deep_peers_.end()) d->second.answer.reset();
             last_answer_ = a;
         }
         flush_events_();
@@ -1064,6 +1066,18 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return uf_peers_flagged_.count(peer_key_(p)) != 0;
     }
+    // The sync driver's back-off predicate: a peer whose heavier claim is of no use to this node, by an above-version
+    // block (unknown_fork_peer_flagged) or by a chain that leaves ours beyond the reorganisation horizon. Such a peer
+    // is asked for its chain on the back-off only, so the others are asked in between.
+    bool          unproductive_peer(const PeerRef& p) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        const std::string key = peer_key_(p);
+        if (uf_peers_flagged_.count(key) != 0) return true;
+        const auto it = deep_peers_.find(key);
+        if (it == deep_peers_.end()) return false;
+        const auto deep = [this](const std::optional<std::uint64_t>& h) { return h && beyond_horizon_locked_(*h); };
+        return deep(it->second.answer) || deep(it->second.block);
+    }
     std::size_t   unknown_fork_peers_flagged() const { std::lock_guard<std::mutex> lk(mu_); return uf_peers_flagged_.size(); }
     bool          unknown_fork_id_known(const Hash& id) const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1478,6 +1492,8 @@ private:
             && (r.outcome == OfferOutcome::Connected || r.outcome == OfferOutcome::Reorged
                 || r.outcome == OfferOutcome::StoredAsAlt))
             uf_peers_flagged_.erase(peer_key_(*peer));
+        if (peer && (r.outcome == OfferOutcome::Connected || r.outcome == OfferOutcome::Reorged))
+            if (const auto d = deep_peers_.find(peer_key_(*peer)); d != deep_peers_.end()) d->second.block.reset();
         return r;
     }
 
@@ -1693,6 +1709,7 @@ private:
         if (peer && !held_block && beyond_horizon_locked_(parent_height)) {
             ++deep_refused_;
             if (asked_for) {
+                deep_peer_locked_(*peer).block = parent_height;
                 note_beyond_horizon_locked_(parent_height, r.id, r.height);
                 drop_want_locked_(r.id);
             }
@@ -3189,6 +3206,19 @@ private:
         wanted_heights_.resize(n);
     }
 
+    // A peer whose chain leaves ours beyond the horizon, and the height where. By its chain answer: until an answer of
+    // it does not. By a block asked for that it served and the horizon turned away: until a block of it connects, for
+    // its answers did not show it. Read only while that height is still beyond the horizon.
+    struct DeepPeer {
+        std::optional<std::uint64_t> answer;
+        std::optional<std::uint64_t> block;
+    };
+    DeepPeer& deep_peer_locked_(const PeerRef& p) {
+        const std::string key = peer_key_(p);
+        if (deep_peers_.size() >= UF_FLAGGED_CAP && deep_peers_.count(key) == 0) deep_peers_.erase(deep_peers_.begin());
+        return deep_peers_[key];
+    }
+
     bool is_best_tip_locked_(const Hash& id) const {
         const RowRecord* tip = rows_.tip();
         return tip && tip->row.id == id;
@@ -4044,6 +4074,7 @@ private:
     mutable std::uint64_t                uf_refetch_held_ = 0;   // want-list ids held back
     std::string                          wanted_src_;            // FORK-FUSE-3: who announced wanted_
     std::map<std::string, std::uint64_t> uf_peers_flagged_;      // FORK-FUSE-3: peer -> above-version blocks since its last connecting v16 block
+    std::map<std::string, DeepPeer>      deep_peers_;            // by peer, at most UF_FLAGGED_CAP
     bool          synced_             = false;
     bool          forced_synced_      = false;
     bool          synced_forced_ever_ = false;

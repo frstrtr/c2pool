@@ -1599,8 +1599,9 @@ static void test_deep_want_ends() {
     }
 }
 
-// nextbestonly, at the index. The tip stands ten blocks inside the lag window, the verifier holds no key. A rival of
-// the tip: its own key alone. Our block on the tip: the next epoch's key after it.
+// nextbestonly, at the index. The tip stands ten blocks inside the lag window, the verifier holds no key. A branch of
+// two that ends level with the tip, its second block first: both judged, their own key alone. A rival of the tip: no
+// other key. Our block on the tip: the next epoch's key after it.
 static void test_next_key_for_the_best_tip() {
     const std::uint64_t tip = SEEDHASH_EPOCH_BLOCKS + 10;
     Rig f(tip);
@@ -1609,6 +1610,17 @@ static void test_next_key_for_the_best_tip() {
     LightVerifierPowSource<ModelVerifier> src(fresh);
     idx.pow_gate().set_source(src);
     const Hash own = genesis_row().id, next = f.main_ids[SEEDHASH_EPOCH_BLOCKS - 1];
+    const Hash two_below = f.main_ids[static_cast<std::size_t>(tip) - 3];
+    const std::vector<BlockEntry> br = build_branch(idx, two_below, tip - 2, 2, /*salt_base=*/97);
+    want(idx, f.them, two_below, tip - 2, {id_of(br[0]), id_of(br[1])});
+    const OfferResult child = idx.offer_block(&f.them, br[1], false);
+    const OfferResult root = idx.offer_block(&f.them, br[0], false);
+    checkf(child.outcome == OfferOutcome::ParkedOrphan && root.outcome == OfferOutcome::StoredAsAlt
+               && idx.holds_verified(id_of(br[1])) && fresh.hashes == 2 && fresh.rekeys == 1
+               && !fresh.seed_resident(next),
+           "nextbestonly: a parked child of an alternative, then its parent: %llu hashes (2), %llu keys built (1), the "
+           "next epoch's %d (0)", static_cast<unsigned long long>(fresh.hashes),
+           static_cast<unsigned long long>(fresh.rekeys), fresh.seed_resident(next) ? 1 : 0);
     const Hash below_tip = f.main_ids[static_cast<std::size_t>(tip) - 2];
     const BlockEntry rival = build_branch(idx, below_tip, tip - 1, 1, /*salt_base=*/95)[0];
     const OfferResult alt = idx.offer_block(&f.them, rival, false);

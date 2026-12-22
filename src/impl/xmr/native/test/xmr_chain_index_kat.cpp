@@ -52,9 +52,10 @@
 //                        listed for a bodies fetch and is not peeled by a failed
 //                        switch; a held parent keeps its children's edges; a
 //                        block that waits for its bodies is hashed once; a held
-//                        block is judged again beyond the horizon while its
-//                        proof of work is unchecked; a parent asked for again
-//                        that the horizon turns away is asked for no more.
+//                        block is judged again while its proof of work is
+//                        unchecked, beyond the horizon and when its parent
+//                        comes again; a parent asked for again that the horizon
+//                        turns away is asked for no more.
 //
 // The blocks are built here, byte by byte, in monerod's block format: that is
 // what lets the test drive REAL stagenet header values (timestamps, versions,
@@ -2002,8 +2003,8 @@ static void test_l9_bodies_missing_class() {
 }
 
 // N1. A BLOCK THAT WAITS FOR ITS BODIES IS HASHED ONCE. A, bodiless, stands on the tip T: NeedsBodies, one hash. A
-// second peer pushes it: no hash, still waiting. A heavier branch then takes the tip from T, and T arrives again: T and
-// A, both proven, are not hashed again.
+// second peer pushes it: no hash, still waiting. A branch of three from T's parent then takes the tip (its second block
+// has only the work of T and A), and T arrives again: T and A, both proven, are not hashed again.
 static void test_n1_bodiless_hashed_once() {
     Fixture f(6);
     ChainIndex& idx = *f.idx;
@@ -2025,8 +2026,10 @@ static void test_n1_bodiless_hashed_once() {
            has_id(idx.bodies_wanted(), id_of(A)) ? 1 : 0);
     const BlockEntry R1 = f.sibling(f.main_ids[4], h - 1, /*salt=*/92, reward);
     const BlockEntry R2 = f.sibling(id_of(R1), h, /*salt=*/93, reward);
+    const BlockEntry R3 = f.sibling(id_of(R2), h + 1, /*salt=*/94, reward);
     idx.offer_block(&p5, R1, false);
-    const OfferResult rr = idx.offer_block(&p5, R2, false);
+    idx.offer_block(&p5, R2, false);
+    const OfferResult rr = idx.offer_block(&p5, R3, false);
     const std::optional<BlockEntry> T = idx.get_block_entry(tip, false);
     const std::uint64_t h2 = f.mv.hashes;
     const OfferResult rt = T ? idx.offer_block(&p6, *T, false) : OfferResult{};
@@ -2083,6 +2086,49 @@ static void test_n2_deep_held_judged() {
            static_cast<unsigned long long>(idx.deep_refused()));
 }
 
+// N2b. childheld: A HELD CHILD KEEPS ITS VERDICT ONLY IF ITS WORK PASSED. On the seeded tip the best chain has two
+// blocks; R stands on the first, proven; X on R was asked for and is held, its proof of work not checkable. R arrives
+// again: no hash for R, one for X. It passes: X's branch, the heavier one, takes the tip. It fails: X goes and its
+// sender is struck.
+static void test_n2b_held_child_judged() {
+    for (const PowVerdict v : {PowVerdict::Accept, PowVerdict::BelowTarget}) {
+        ScriptedPowSource pow;
+        ChainIndexOptions o;
+        o.net = XmrNet::Stagenet;
+        ChainIndex idx(o, pow);
+        seed_stagenet(idx);
+        fakes::FakeFetcher fetcher;
+        idx.set_fetcher(&fetcher);
+        const PeerRef p4 = peer(4), p5 = peer(5);
+        const auto block = [&](const Hash& prev, std::uint64_t height, std::uint32_t nonce) {
+            const G::GoldenHeader& hdr = header_at(height);
+            return make_block(hdr.major_version, hdr.minor_version, hdr.timestamp, prev, nonce, height,
+                              idx.view().state().expected_base_reward());
+        };
+        const std::uint64_t h = G::TEST_FIRST;
+        const BlockEntry E0 = block(stagenet_seed_row().id, h, 31), E1 = block(id_of(E0), h + 1, 32);
+        const BlockEntry R = block(id_of(E0), h + 1, 33), X = block(id_of(R), h + 2, 34);
+        idx.offer_block(&p5, E0, false);
+        idx.offer_block(&p5, E1, false);
+        const OfferResult r1 = idx.offer_block(&p5, R, false);
+        pow.verdict = PowVerdict::SeedMissing;
+        want(idx, p4, id_of(R), h + 1, {id_of(X)});
+        const OfferResult rx = idx.offer_block(&p4, X, false);
+        const bool held = idx.have_block(id_of(X)) && !idx.holds_verified(id_of(X)) && idx.tip()->id == id_of(E1);
+        pow.verdict = v;
+        const std::uint64_t v0 = pow.verifies;
+        idx.offer_block(&p5, R, false);
+        const std::uint64_t n = pow.verifies - v0;
+        const bool passed = v == PowVerdict::Accept;
+        const std::size_t struck = strikes_of(fetcher, p4);
+        checkf(r1.outcome == OfferOutcome::StoredAsAlt && rx.outcome == OfferOutcome::StoredAsAlt && held && n == 1
+                   && (passed ? idx.tip()->id == id_of(X) && struck == 0 : !idx.have_block(id_of(X)) && struck == 1),
+               "childheld: a held child of a proven block, unchecked, its parent again: %llu hashes (1); %s: held %d, on "
+               "the best chain %d, its sender struck %zu", static_cast<unsigned long long>(n), to_string(v),
+               idx.have_block(id_of(X)) ? 1 : 0, idx.tip()->id == id_of(X) ? 1 : 0, struck);
+    }
+}
+
 // N3. deepwantends, the refetch list: A PARENT ASKED FOR AGAIN THAT THE HORIZON TURNS AWAY IS ASKED FOR NO MORE. With a
 // horizon of 2, C, asked for, is parked and names its parent P, which stands two below the tip; the best chain grows by
 // one; P is pushed without its transactions. It is not judged, and it is on no list any more.
@@ -2116,6 +2162,7 @@ static void test_n3_deep_parent_leaves_the_refetch_list() {
 int main() {
     test_n1_bodiless_hashed_once();
     test_n2_deep_held_judged();
+    test_n2b_held_child_judged();
     test_n3_deep_parent_leaves_the_refetch_list();
     test_l1_unasked_orphan_refused();
     test_l4_wanted_beyond_window();

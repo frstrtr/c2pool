@@ -42,7 +42,8 @@
 // blockchain.cpp does the same), keys the block's own seed before its hash when
 // no slot holds it, and the next epoch's seed once the lag window is open, only
 // after the hash of a block on the best chain's tip was accepted: a block whose
-// work is not known yet never makes the node build a key it does not need itself,
+// work is not known yet makes the node build its own key at most (after a start
+// inside an epoch that can be the key of the epoch before, once),
 // and counts every re-key so the telemetry can prove the "one per epoch" claim.
 //
 // WHAT IS NOT HERE. No RandomX. This header has no dependency on librandomx and

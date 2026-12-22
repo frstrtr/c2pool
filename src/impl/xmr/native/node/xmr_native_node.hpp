@@ -844,9 +844,10 @@ public:
             [this] { return index_.refetch_wanted(); },
             [this] { return index_.bodies_wanted(); },   // #1680: stranded fluffy parks
             dcfg,
-            // FORK-FUSE-3: a peer that sent an above-version block is backed
-            // off for chain requests and gets no want-list batch.
-            [this](const PeerRef& p) { return index_.unknown_fork_peer_flagged(p); });
+            // FORK-FUSE-3: a peer that sent an above-version block, or whose
+            // chain leaves ours beyond the reorganisation horizon, is backed off
+            // for chain requests and gets no want-list batch.
+            [this](const PeerRef& p) { return index_.unproductive_peer(p); });
 
         // --- threads ----------------------------------------------------------
         running_ = true;
@@ -2276,8 +2277,7 @@ private:
     }
 
     // The sync telemetry's edge lines (verify thread): a no-progress raise or
-    // clear, and a chain answer that names blocks we hold, a detached block or
-    // blocks not asked for, when its content changed (a plain catch-up answer names none).
+    // clear, and a chain answer worth one (chain_answer_noted).
     void sync_edges_() {
         const SyncDriver::Stats& ds = driver_->stats();
         if (ds.stall_edges + ds.stall_clears != sync_edges_seen_) {
@@ -2285,7 +2285,7 @@ private:
             note_(format_native_sync_stall(ds, index_.sync_telemetry()));
         }
         const ChainIndex::ChainAnswer a = index_.last_chain_answer();
-        if (a.seq != 0 && (a.held > 0 || a.detached > 0 || a.deep > 0) && !a.same_content(last_answer_noted_)) {
+        if (chain_answer_noted(a, last_answer_noted_)) {
             last_answer_noted_ = a;
             note_(format_native_sync_answer(a));
         }

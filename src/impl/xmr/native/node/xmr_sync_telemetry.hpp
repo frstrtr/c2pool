@@ -94,6 +94,12 @@ inline std::string format_native_sync_stall(const SyncDriver::Stats& d, const Ch
     return d.stalled ? buf + format_beyond_horizon(x.last_answer) : std::string(buf);
 }
 
+// Is a chain answer worth a line? It names blocks we hold, a detached block or blocks not asked for, and its content is
+// not that of the answer noted last (a plain catch-up answer names none).
+inline bool chain_answer_noted(const ChainIndex::ChainAnswer& a, const ChainIndex::ChainAnswer& last) {
+    return a.seq != 0 && (a.held > 0 || a.detached > 0 || a.deep > 0) && !a.same_content(last);
+}
+
 // The edge line of a chain answer whose content changed.
 inline std::string format_native_sync_answer(const ChainIndex::ChainAnswer& a) {
     char buf[256];

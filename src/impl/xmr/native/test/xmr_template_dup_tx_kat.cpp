@@ -1003,6 +1003,15 @@ void test_f5_telemetry() {
         kat::checkf(stall.find("NO PROGRESS") != std::string::npos && stall.find(words) != std::string::npos,
                     "OF-14g the no-progress line: %s", stall.c_str());
         kat::checkf(ans.find(words) != std::string::npos, "OF-14g the chain-answer line: %s", ans.c_str());
+        x.last_answer.seq = 1;   // such an answer holds nothing of ours and is noted, once while it stays the same
+        const native::ChainIndex::ChainAnswer none;
+        native::ChainIndex::ChainAnswer plain;
+        plain.seq = 1;
+        plain.wanted = 5;
+        kat::checkf(native::rt::chain_answer_noted(x.last_answer, none)
+                        && !native::rt::chain_answer_noted(x.last_answer, x.last_answer)
+                        && !native::rt::chain_answer_noted(plain, none),
+                    "OF-14g the chain-answer line is printed for such an answer, once, and for no plain one");
         x.last_answer.deep = 0;
         kat::checkf(native::rt::format_native_sync_stall(st, x).find("leaves ours") == std::string::npos,
                     "OF-14g a chain within the horizon: nothing said of it");
