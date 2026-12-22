@@ -21,11 +21,12 @@
 //   cmake --build <dir> --target xmr_native_output_parts_measure
 //   <dir>/src/impl/xmr/native/test/xmr_native_output_parts_measure [--dir <d>] [blocks ...]
 //
-// The blocks given, or 65203 (an anchor of three months) and 262800 (a year), in
-// blocks of 44 outputs and 41 key images each, the average of Monero's past up to
-// the pinned mainnet snapshot. A year takes some 4 GB of memory while every block
-// is in the heap, and 1.5 GB of the directory, "." by default; the files are
-// removed again.
+// The blocks given, or 65203 (an anchor of three months) and 262800 (a year), each
+// with blocks of two shapes: 44 outputs and 41 key images, the average of all of
+// Monero's past up to the pinned mainnet snapshot, and 64 and 61, the average of
+// its blocks with RingCT outputs alone, which is nearer to today's. A year takes
+// some 6 GB of memory while every block is in the heap, and 2 GB of the directory,
+// "." by default; the files are removed again.
 // ---------------------------------------------------------------------------
 
 #include <sys/resource.h>
@@ -57,8 +58,9 @@ using namespace c2pool::xmr::native;
 
 namespace {
 
-constexpr std::size_t OUTPUTS = 44, KEY_IMAGES = 41;   // of one block
-constexpr int         SAVES = 5, ASKED = 10000;
+struct Shape { std::size_t outputs, key_images; };   // of one block
+constexpr Shape SHAPES[] = {{44, 41}, {64, 61}};
+constexpr int   SAVES = 5, ASKED = 10000;
 
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
@@ -89,19 +91,19 @@ Hash random_hash(std::mt19937_64& r) {
     return h;
 }
 
-bool feed(ChainOutputSet& s, std::uint64_t blocks, std::mt19937_64& r) {
+bool feed(ChainOutputSet& s, std::uint64_t blocks, const Shape& shape, std::mt19937_64& r) {
     for (std::uint64_t h = s.tip_height() + 1, last = h + blocks; h < last; ++h) {
         BlockTxEvent ev;
         ev.height             = h;
         ev.block_id           = random_hash(r);
         ev.first_output_index = s.frontier();
-        ev.outputs.resize(OUTPUTS);
+        ev.outputs.resize(shape.outputs);
         for (OutputRecord& o : ev.outputs) {
             o.pubkey     = random_hash(r);
             o.commitment = random_hash(r);
             o.height     = h;
         }
-        ev.key_images.resize(KEY_IMAGES);
+        ev.key_images.resize(shape.key_images);
         for (Hash& k : ev.key_images) k = random_hash(r);
         if (!s.on_block_connected(ev)) return false;
     }
@@ -157,7 +159,9 @@ std::unique_ptr<ChainOutputSet> measure_start(const std::string& path, const std
     for (std::size_t i = 0; ok && i < listed.size(); ++i) ok = rt::open_output_part(path, listed[i], parts[i], why);
     const double files = ms_since(t0);
     t0 = Clock::now();
-    ok = ok && s->load_overlay(ovl.data(), ovl.size(), parts, why);
+    ChainOutputSet::LoadNote note;
+    note.digest_checked = true;
+    ok = ok && s->load_overlay(ovl.data(), ovl.size(), parts, why, &note);
     const double set = ms_since(t0);
     parts.clear();
     ovl = std::vector<std::uint8_t>();
@@ -168,12 +172,13 @@ std::unique_ptr<ChainOutputSet> measure_start(const std::string& path, const std
     return s;
 }
 
-bool measure(std::uint64_t blocks, const std::string& path) {
-    std::printf("%llu blocks since the anchor\n", static_cast<unsigned long long>(blocks));
+bool measure(std::uint64_t blocks, const Shape& shape, const std::string& path) {
+    std::printf("%llu blocks since the anchor, of %llu outputs and %llu key images each\n", static_cast<unsigned long long>(blocks),
+                static_cast<unsigned long long>(shape.outputs), static_cast<unsigned long long>(shape.key_images));
     std::mt19937_64 r(blocks);
     const double before = heap_mb();
     auto s = std::make_unique<ChainOutputSet>(0);
-    if (!feed(*s, blocks, r)) { std::printf("  a block did not connect\n"); return false; }
+    if (!feed(*s, blocks, shape, r)) { std::printf("  a block did not connect\n"); return false; }
     const auto  d = s->set_digest();
     const std::string digest(reinterpret_cast<const char*>(d.data()), d.size());
     std::printf("  memory, all blocks in the heap:  %8.1f MB of heap (the process: %.1f MB at the most so far)\n", heap_mb() - before,
@@ -250,6 +255,7 @@ int main(int argc, char** argv) {
     }
     if (sizes.empty()) sizes = {65203, 262800};
     for (const std::uint64_t n : sizes)
-        if (!measure(n, dir + "/xmr_output_parts_measure.snap")) return 1;
+        for (const Shape& shape : SHAPES)
+            if (!measure(n, shape, dir + "/xmr_output_parts_measure.snap")) return 1;
     return 0;
 }
