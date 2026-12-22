@@ -183,7 +183,8 @@ private:
     void close_socket();
     void process_request();
     // The status line and headers every response carries (server, content
-    // type, CORS when configured, security headers).
+    // type, CORS when configured and the target is not local-only, security
+    // headers).
     http::response<http::string_body> base_response(http::status status) const;
     void send_response(http::response<http::string_body> response);
     void handle_error(beast::error_code ec, char const* what);

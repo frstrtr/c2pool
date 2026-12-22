@@ -23,7 +23,9 @@ custom dashboard, or scraping pool metrics.
 - **Method:** the public stats/read API is `GET`-only. Mutating routes live
   under `/api/admin/*` and are access-gated (see below).
 - **CORS:** set `--cors-origin <origin>` (YAML `cors_origin`) to emit an
-  `Access-Control-Allow-Origin` header for cross-origin dashboards.
+  `Access-Control-Allow-Origin` header for cross-origin dashboards. Local-only
+  routes (see [Control & admin endpoints](#control--admin-endpoints)) never
+  send it.
 - **Availability:** the dashboard + REST API are served in `integrated`,
   `solo`, and `custodial` modes (not in `sharechain` relay-only mode).
 

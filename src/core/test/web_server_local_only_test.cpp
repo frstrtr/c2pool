@@ -659,6 +659,57 @@ TEST(WebLocalOnly, LocalOnlyRoutesNeedSameOrigin)
     }
 }
 
+TEST(WebLocalOnly, LocalOnlyRoutesSendNoCorsHeaders)
+{
+    LocalServer s([](core::WebServer& w) { w.get_mining_interface()->set_cors_origin("*"); });
+    const auto cors_headers = [](const auto& res) {
+        int n = 0;
+        for (const auto& f : res)
+            n += beast::iequals(f.name_string().substr(0, 15), "Access-Control-");
+        return n;
+    };
+    const Headers xff{{"X-Forwarded-For", "203.0.113.7"}};
+    const Headers from_page{{"Origin", "http://127.0.0.1"}};
+    for (const auto& r : local_only_routes()) {
+        SCOPED_TRACE(r.target);
+        const auto served = send(s.port, r.method, r.target, from_page, r.body);
+        EXPECT_NE(served.result_int(), 403);
+        EXPECT_EQ(cors_headers(served), 0) << "served";
+        const auto refused = send(s.port, r.method, r.target, xff, r.body);
+        EXPECT_EQ(refused.result_int(), 403);
+        EXPECT_EQ(cors_headers(refused), 0) << "refused";
+        const auto options = send(s.port, http::verb::options, r.target, from_page);
+        EXPECT_EQ(options.result_int(), 403) << "OPTIONS";
+        EXPECT_EQ(cors_headers(options), 0) << "OPTIONS";
+        EXPECT_EQ(cors_headers(send_head(s.port, r.target)), 0) << "HEAD";
+    }
+    // A public route carries them as before.
+    EXPECT_EQ(cors_headers(fetch(s.port, "/local_stats", {})), 3);
+    const auto preflight = send(s.port, http::verb::options, "/local_stats", {});
+    EXPECT_EQ(preflight.result_int(), 200);
+    EXPECT_EQ(cors_headers(preflight), 3);
+    EXPECT_EQ(std::string(preflight[http::field::access_control_allow_headers]), "Content-Type");
+
+    // JSON-RPC: an answer a local-only method had a part in, served or
+    // refused, alone or in a batch, carries none; a public method's does.
+    const auto rpc = [&](const std::string& body, const Headers& h) {
+        return cors_headers(send(s.port, http::verb::post, "/", h, body));
+    };
+    const std::string info = R"({"jsonrpc":"2.0","id":1,"method":"getinfo","params":[]})";
+    const std::string blob = R"({"jsonrpc":"2.0","id":2,"method":"setmessageblob","params":[""]})";
+    const std::string mempool = R"({"jsonrpc":"2.0","id":3,"method":"getrawmempool","params":[false]})";
+    const std::string work = R"({"jsonrpc":"2.0","id":4,"method":"getwork","params":[]})";
+    for (const Headers& h : {Headers{}, xff}) {
+        EXPECT_EQ(rpc(info, h), 3);
+        EXPECT_EQ(rpc("[" + info + "," + info + "]", h), 3);
+        for (const auto& local : {blob, mempool, work}) {
+            EXPECT_EQ(rpc(local, h), 0) << local;
+            EXPECT_EQ(rpc("[" + info + "," + local + "]", h), 0) << local;
+        }
+    }
+    EXPECT_EQ(rpc(info, {}), 3) << "a later request is not marked";
+}
+
 TEST(WebLocalOnly, PowMethodsCheckHostOrigin)
 {
     LocalServer s;

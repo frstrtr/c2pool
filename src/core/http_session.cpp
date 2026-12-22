@@ -317,6 +317,20 @@ static std::string query_param(const std::string& raw_target, const std::string&
     return {};
 }
 
+// A target (without its query) that only local requests are answered on
+// (HttpSession::admin_ok): it carries no CORS header, whatever the answer.
+static bool is_local_only_path(std::string_view path)
+{
+    for (std::string_view prefix : {"/control/", "/api/admin/", "/api/explorer/", "/api/tx-inject/"})
+        if (path.substr(0, prefix.size()) == prefix)
+            return true;
+    for (std::string_view p : {"/web/log", "/logs/export", "/mempool_entry", "/api/tx-inject-status",
+                               "/api/utxo/scan", "/api/config", "/api/config/schema", "/api/config/apply"})
+        if (path == p)
+            return true;
+    return false;
+}
+
 // The /api/admin/* routes that change node state: they answer POST only.
 static bool is_state_changing_admin_path(std::string_view path)
 {
@@ -527,6 +541,13 @@ bool HttpSession::is_direct_local() const
     return is_direct_local_request(ep.address(), request_);
 }
 
+// The request's target without its query string.
+static std::string_view target_path(const http::request<http::string_body>& request)
+{
+    const std::string_view target(request.target().data(), request.target().size());
+    return target.substr(0, target.find('?'));
+}
+
 // Every value the request has for the header `name`.
 static std::vector<std::string_view> header_values(const http::fields& headers, beast::string_view name)
 {
@@ -664,9 +685,10 @@ http::response<http::string_body> HttpSession::base_response(http::status status
     response.set(http::field::server, mining_interface_->get_pool_version());
     response.set(http::field::content_type, "application/json");
 
-    // CORS — only set if operator configured an origin
+    // CORS — only set if operator configured an origin, never on a local-only
+    // target.
     const auto& cors_origin = mining_interface_->get_cors_origin();
-    if (!cors_origin.empty()) {
+    if (!cors_origin.empty() && !is_local_only_path(target_path(request_))) {
         response.set(http::field::access_control_allow_origin, cors_origin);
         // The stratum port answers GET and HEAD only.
         response.set(http::field::access_control_allow_methods,
@@ -708,8 +730,11 @@ void HttpSession::process_request()
         std::string response_body;
 
         if (request_.method() == http::verb::options) {
-            // Handle CORS preflight
-            response_body = "";
+            // Handle CORS preflight; a local-only target has none to answer.
+            if (is_local_only_path(target_path(request_))) {
+                response.result(http::status::forbidden);
+                response_body = R"({"error":"local-only"})";
+            }
         }
         else if (request_.method() == http::verb::get || head_request_
                  || (is_admin_path && request_.method() == http::verb::post)) {
@@ -1824,9 +1849,23 @@ void HttpSession::process_request()
 
             // What the local-only methods answer to (MiningInterface::
             // t_direct_local_request, t_local_admin_request).
+            // An answer that a local-only method had a part in carries no
+            // CORS header.
             struct LocalScope {
-                LocalScope(LocalRefusal pow, bool admin) { set(pow, admin); }
-                ~LocalScope() { set(LocalRefusal::NotDirect, false); }
+                http::response<http::string_body>& response;
+                LocalScope(http::response<http::string_body>& r, LocalRefusal pow, bool admin) : response(r)
+                {
+                    set(pow, admin);
+                }
+                ~LocalScope()
+                {
+                    if (MiningInterface::t_local_only_method)
+                        for (auto h : {http::field::access_control_allow_origin,
+                                       http::field::access_control_allow_methods,
+                                       http::field::access_control_allow_headers})
+                            response.erase(h);
+                    set(LocalRefusal::NotDirect, false);
+                }
                 static void set(LocalRefusal pow, bool admin)
                 {
                     MiningInterface::t_direct_local_request = pow == LocalRefusal::None;
@@ -1836,7 +1875,7 @@ void HttpSession::process_request()
                 }
             };
             const LocalRefusal why = pow_refusal();
-            LocalScope local_scope(why, admin_ok());
+            LocalScope local_scope(response, why, admin_ok());
             response_body = mining_interface_->HandleRequest(request_body);
             if (MiningInterface::t_local_only_method)
                 note_refused_host(why);
