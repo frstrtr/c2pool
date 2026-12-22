@@ -1147,14 +1147,23 @@ void test_g_one_block() {
         const bool minority = c.idx->one_block_can_win(p_id);
         tell(c, c.pb, h + 2, w2);
         const bool majority = !c.idx->one_block_can_win(p_id);
-        for (const PeerRef& gone : {c.pa, c.pb, pc}) c.idx->on_peer_gone(gone);
-        const bool none = c.idx->one_block_can_win(p_id);
-        c.idx->on_objects(c.pa, {}, {}, h + 2);   // a peer's words of its height: tip + 1
-        const bool told1 = c.idx->one_block_can_win(p_id);
-        c.idx->on_objects(c.pa, {}, {}, h + 3);
-        const bool told2 = !c.idx->one_block_can_win(p_id);
         kat::check(ready && minority && majority, "OB-7 the peers' words count by the synced flag's vote: one of three does not decide");
-        kat::check(none && told1 && told2, "OB-8 with no peer connected the highest height ever told stands for them");
+        for (const PeerRef& gone : {c.pa, c.pb, pc}) c.idx->on_peer_gone(gone);
+        kat::check(!synced(c) && !c.idx->one_block_can_win(p_id),
+                   "OB-10 the peers that told two blocks above in their sync data are gone: their word stays, out of reach");
+    }
+    {
+        Chain c;
+        const bool ready = at_parent(c);
+        tell(c, c.pa, h + 1, w1);      // in sync data, and gone
+        c.idx->on_peer_gone(c.pa);
+        const bool told1 = c.idx->one_block_can_win(p_id);
+        c.idx->on_objects(c.pa, {}, {}, h + 2);   // with a block message: a height is the tip's + 1
+        const bool told2 = c.idx->one_block_can_win(p_id);
+        c.idx->on_objects(c.pa, {}, {}, h + 3);
+        const bool told3 = !c.idx->one_block_can_win(p_id);
+        kat::check(ready && told1 && told2 && told3,
+                   "OB-8 with no peer connected the highest height ever told stands for them: one above is a race, two are not");
     }
     {
         // A branch of proven work whose first block lacks a transaction body: held beside the tip, not adopted.
