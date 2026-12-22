@@ -660,6 +660,19 @@ static void parts_of_one_boot(std::mt19937_64& r, const char* boot, std::uint64_
         m.back().bytes[1 + 8 + 8 + 32 + 8 + static_cast<std::size_t>(m.back().outputs) * 80 + 8] ^= 1;
         refused("a part with a leaf that is not the set's", m);
     }
+    {   // the list itself with two parts exchanged and its digest made again: what they hold does not run on
+        auto m = made;
+        std::swap(m[2], m[3]);
+        std::vector<std::uint8_t> sealed(ovl.begin(), ovl.end() - 32);
+        const auto third = sealed.begin() + 280 + 8 + 2 * 48;   // behind the head, their number, and two of them
+        std::swap_ranges(third, third + 48, third + 48);
+        ChainOutputSet::seal_overlay(sealed);
+        const auto  s = fresh();
+        std::string w;
+        const bool  ok = load_with_parts(*s, sealed, m, w);
+        checkf(!ok && w.find("does not follow the blocks below it") != std::string::npos,
+               "PART F %s: a list with two parts exchanged, sealed again, is refused for their heights (%s)", boot, w.c_str());
+    }
     ChainOutputSet::ReadyPart ready;
     MadePart cut = made.back(), longer = made.back();
     cut.bytes.pop_back();

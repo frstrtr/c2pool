@@ -190,9 +190,10 @@ bool measure(std::uint64_t blocks, const std::string& path) {
     const auto t0 = Clock::now();
     const rt::OutputPartsMade made = rt::write_due_parts(
         path,
-        [&](ChainOutputSet::PartDraft& draft, std::string&) {
+        [&] { return last; },
+        [&](std::uint64_t height, ChainOutputSet::PartDraft& draft, std::string&) {
             const auto t = Clock::now();
-            const bool due = s->copy_part(last, rows, draft);
+            const bool due = s->copy_part(height, rows, draft);
             if (due) copies.push_back(ms_since(t));
             return due;
         },
@@ -202,6 +203,7 @@ bool measure(std::uint64_t blocks, const std::string& path) {
             takes.push_back(ms_since(t));
             return taken;
         },
+        [&]() -> std::uint64_t { return s->overlay_room(); },
         sys);
     const double all = ms_since(t0);
     if (!made.why.empty()) { std::printf("  parts: %s\n", made.why.c_str()); return false; }

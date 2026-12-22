@@ -81,6 +81,7 @@
 #include <cstdio>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -2224,19 +2225,26 @@ private:
     // loop that connects blocks two short turns; its leaves, its digest and its file are made on this thread.
     void write_parts_(const char* occasion) {
         const std::size_t            blocks = index_.row_retention();
-        std::optional<std::uint64_t> final_height;
         SyncedFileSys                sys;
+        const OutputPartsMade gone = write_gone_parts(cfg_.snapshot_path, outputs_.served_parts(), sys);
+        note_unsynced_(gone.unsynced);
+        if (gone.parts != 0)
+            say_("[snapshot] " + std::to_string(gone.parts) + (gone.parts == 1 ? " part" : " parts")
+                + " of the output set had lost the file beside " + cfg_.snapshot_path + ": written again (" + occasion + ")");
+        if (!gone.why.empty())
+            say_("[snapshot] ALARM: a part of the output set has lost its file and it was not written again (" + std::string(occasion)
+                + "): " + gone.why + "; the next start will walk again");
         const OutputPartsMade made = write_due_parts(
             cfg_.snapshot_path,
-            [&](ChainOutputSet::PartDraft& draft, std::string& why) {
+            [&] { return index_.final_height(); },
+            [&](std::uint64_t height, ChainOutputSet::PartDraft& draft, std::string& why) {
                 bool due = false;
                 verify_loop_.call([&] {
                     try {
-                        // The height first, the tips behind it: a set at the index's tip holds the chain's own
-                        // blocks, and what was final before that look is final. A set left behind is never there.
-                        if (!final_height) final_height = index_.final_height();
+                        // A set at the index's tip holds the chain's own blocks, and what was final before this look is
+                        // final. A set left behind is never there.
                         const auto t = index_.tip();
-                        due = t && t->id == outputs_.tip_id() && outputs_.copy_part(*final_height, blocks, draft);
+                        due = t && t->id == outputs_.tip_id() && outputs_.copy_part(height, blocks, draft);
                     } catch (const std::exception& e) {
                         why = e.what();
                         due = false;
@@ -2254,6 +2262,12 @@ private:
                     }
                 });
                 return taken;
+            },
+            [&]() -> std::uint64_t {
+                // the new image stands beside the old one, and is about as large
+                std::error_code ec;
+                const std::uintmax_t image = std::filesystem::file_size(cfg_.snapshot_path, ec);
+                return outputs_.overlay_room() + (ec ? 0 : static_cast<std::uint64_t>(image));
             },
             sys);
         note_unsynced_(made.unsynced);

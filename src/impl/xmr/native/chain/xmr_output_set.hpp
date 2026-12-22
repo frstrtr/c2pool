@@ -700,6 +700,19 @@ public:
         for (const Part& p : parts_) out.push_back(p.ref);
         return out;
     }
+    // The same with the bytes each is served from.
+    std::vector<std::pair<PartRef, FileBytes>> served_parts() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<std::pair<PartRef, FileBytes>> out;
+        out.reserve(parts_.size());
+        for (const Part& p : parts_) out.emplace_back(p.ref, p.file);
+        return out;
+    }
+    // About what the blocks of the heap take on the disk, in an overlay or in the parts they go into.
+    std::size_t overlay_room() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return overlay_room_locked_();
+    }
     // The highest block a part holds; 0: there is no part.
     std::uint64_t parts_end_height() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -908,7 +921,7 @@ public:
             return false;
         }
         std::vector<std::uint8_t> p;
-        p.reserve(256 + parts_.size() * PART_ROW + outputs_.size() * OUT_ROW + spent_.size() * 32 + undo_.size() * 80);
+        p.reserve(overlay_room_locked_());
         put_u64(p, OVERLAY_MAGIC);
         put_u64(p, parts_.empty() ? OVERLAY_VER : OVERLAY_VER_PARTS);
         put_u64(p, base_);
@@ -1009,6 +1022,9 @@ public:
     }
 
 private:
+    std::size_t overlay_room_locked_() const {
+        return OVERLAY_HEAD + 64 + parts_.size() * PART_ROW + outputs_.size() * OUT_ROW + spent_.size() * 32 + undo_.size() * 80;
+    }
     static void put_h32_(std::vector<std::uint8_t>& s, const bytes32& h) {
         s.insert(s.end(), h.begin(), h.end());
     }

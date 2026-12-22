@@ -8,37 +8,34 @@
 // ---------------------------------------------------------------------------
 // src/impl/xmr/native/node/xmr_output_parts.hpp
 //
-// THE PARTS ON THE DISK: the final blocks of the output set, each part a file of
-// its own beside the overlay that lists it (chain/xmr_output_set.hpp says what a
-// part is, node/xmr_chain_snapshot_store.hpp what the pair is):
+// THE PARTS ON THE DISK (chain/xmr_output_set.hpp says what a part is,
+// node/xmr_chain_snapshot_store.hpp what the pair is), each beside the overlay
+// that lists it:
 //
 //   <snapshot>.outset.part-<first height>-<sha256 of the file>
 //
-// The name carries the whole digest, so no file that an overlay lists is ever
-// written over by other bytes; the same blocks give the same name and bytes.
+// The same blocks give the same name and bytes, so no listed file is ever
+// written over by others.
 //
 // ONE ORDER, the one of the pair with a step before and a step behind it:
 //
-//   1  each part that is due: written, synced, its directory synced; then the
-//      set serves it from the file and lets its blocks go
+//   1  a part whose file is gone is written again; each part that is due is
+//      written, synced, its directory synced, and then served from the file
 //   2  the pair, whose overlay lists the parts
-//   3  every file of this prefix that this overlay does not list is removed
+//   3  every file of this prefix that this overlay does not list is removed, and
+//      only behind a pair that is done and whose directory was synced: until
+//      then a power cut may bring the older overlay back, with parts of its own
 //
-// A cut in 1 leaves the pair as it was, and at the most files that nobody lists;
-// from the switch in 2 on the new overlay is the pair's, and each part it lists
-// is on the disk. 3 comes only behind a pair that is done and whose directory was
-// synced: until then a power cut may bring the older overlay back, which lists
-// parts of its own. What a cut before or in 3 leaves goes with the next save.
+// So at every cut each part that the overlay in place lists is on the disk; what
+// nobody lists goes with the next save. A part that cannot be written ends step 1
+// and nothing else: its blocks stay in the overlay.
 //
-// A part that cannot be written ends step 1 and nothing else: its blocks stay in
-// the heap, the overlay has them, and the next save tries again.
+// THE ROOM. Parts are begun only when the disk has room for them and for the pair
+// behind them: a part that is served is mapped, and a mapped file gives no room
+// back when it is removed, so nothing could be undone behind a pair that failed.
 //
 // ONE WRITER, the pair's own: the start's thread before the snapshot's loop runs,
-// then that loop. Only it removes files of this prefix.
-//
-// A part is read through once, against its digest, before it is mapped: a file
-// that is gone, cut short, damaged or another one is a reason in the log and a
-// walk from the root, and so is one the disk cannot read.
+// then that loop.
 //
 // SCOPE FENCE (standing XMR-lane rule): src/impl/xmr/ only. One node's own files.
 //
@@ -73,30 +70,50 @@ inline std::string output_part_path(const std::string& path, const ChainOutputSe
     return output_part_prefix(path) + std::to_string(ref.first_height) + "-" + anchor_codec::to_hex(ref.sha256);
 }
 
-// The part `ref` of the snapshot at `path`, its bytes compared with its digest, mapped and made ready for the set.
-// false: `why` names the file. O(the part).
-inline bool open_output_part(const std::string& path, const ChainOutputSet::PartRef& ref, ChainOutputSet::ReadyPart& out,
-                             std::string& why) {
-    const std::string name = output_part_path(path, ref);
-    {
-        std::ifstream f(name, std::ios::binary);
-        if (!f) { why = "cannot open the part " + name; return false; }
-        anchor_hash::Sha256 h;
-        std::array<char, BUFSIZ> buf;
-        while (f) {
-            f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-            const std::streamsize n = f.gcount();
-            if (n <= 0) break;
-            h.update(reinterpret_cast<const std::uint8_t*>(buf.data()), static_cast<std::size_t>(n));
-        }
-        if (f.bad()) { why = "cannot read the part " + name; return false; }
-        if (h.finish() != ref.sha256) {
-            why = "the part " + name + " is cut short or damaged: its bytes do not give the digest in its name";
-            return false;
-        }
+enum class PartRead {
+    Sound,     // its bytes give its digest
+    Damaged,   // they do not: it is cut short, changed, or another file
+    Gone,      // there is no such file
+    NotNow     // it could not be opened or read now, which says nothing of its bytes
+};
+
+// One pass over the file `name` against the digest its name ends in. `why` names the file unless it is Sound.
+inline PartRead read_output_part(const std::string& name, const Hash& sha256, std::string& why) {
+    std::ifstream f(name, std::ios::binary);
+    if (!f) {
+        std::error_code ec;
+        const bool there = std::filesystem::exists(name, ec);
+        why = "cannot open the part " + name;
+        return there || ec ? PartRead::NotNow : PartRead::Gone;
     }
+    anchor_hash::Sha256 h;
+    std::array<char, BUFSIZ> buf;
+    while (f) {
+        f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize n = f.gcount();
+        if (n <= 0) break;
+        h.update(reinterpret_cast<const std::uint8_t*>(buf.data()), static_cast<std::size_t>(n));
+    }
+    if (f.bad()) { why = "cannot read the part " + name; return PartRead::NotNow; }
+    if (h.finish() == sha256) return PartRead::Sound;
+    why = "the part " + name + " is cut short or damaged: its bytes do not give the digest in its name";
+    return PartRead::Damaged;
+}
+
+// The part `ref` of the snapshot at `path`, read through against its digest first (a mapping that cannot be read ends
+// the process, a file that cannot is a reason), then mapped and made ready for the set. false: `why` names the file,
+// and `not_now` is set when it could not be opened, read or mapped now.
+inline bool open_output_part(const std::string& path, const ChainOutputSet::PartRef& ref, ChainOutputSet::ReadyPart& out,
+                             std::string& why, bool* not_now = nullptr) {
+    const std::string name = output_part_path(path, ref);
+    const PartRead    read = read_output_part(name, ref.sha256, why);
+    if (not_now != nullptr) *not_now = read == PartRead::NotNow;
+    if (read != PartRead::Sound) return false;
     ChainOutputSet::FileBytes bytes;
-    if (!ChainOutputSet::map_file(name, "the part", bytes, why)) return false;
+    if (!ChainOutputSet::map_file(name, "the part", bytes, why)) {
+        if (not_now != nullptr) *not_now = true;
+        return false;
+    }
     std::string refused;
     if (!ChainOutputSet::ready_part(ref, std::move(bytes), out, refused)) {
         why = "the part " + name + " is not used: " + refused;
@@ -112,13 +129,41 @@ struct OutputPartsMade {
     std::string   unsynced;   // as write_snapshot_file()
 };
 
-// Step 1. `copy(draft, why)` copies the next part that is due out of the set (false: none is, or `why` says what
-// failed); `take(part, why)` hands it back to the set. Each is one short turn of the set; everything between them is
-// done without it. An allocation that fails is a step that failed.
-template <class Sys, class Copy, class Take>
-OutputPartsMade write_due_parts(const std::string& path, Copy copy, Take take, Sys& sys) {
+// Step 1 for the parts the set serves: a file that is gone is written again from the bytes still mapped, when they are
+// the ones of its digest. An allocation that fails is a step that failed, here and below.
+template <class Sys>
+OutputPartsMade write_gone_parts(const std::string& path,
+                                 const std::vector<std::pair<ChainOutputSet::PartRef, ChainOutputSet::FileBytes>>& served,
+                                 Sys& sys) {
     OutputPartsMade made;
     try {
+        for (const auto& [ref, file] : served) {
+            const std::string name = output_part_path(path, ref);
+            std::error_code ec;
+            if (std::filesystem::exists(name, ec) || ec) continue;
+            const std::vector<std::uint8_t> bytes(file.data.get(), file.data.get() + file.size);
+            anchor_hash::Sha256 h;
+            h.update(bytes.data(), bytes.size());
+            if (h.finish() != ref.sha256) { made.why = "what is served of the part " + name + " is damaged"; continue; }
+            if (!write_snapshot_file(name, bytes, made.why, sys, &made.unsynced)) return made;
+            ++made.parts;
+            made.bytes += bytes.size();
+        }
+    } catch (const std::exception& e) {
+        made.why = e.what();
+    }
+    return made;
+}
+
+// Step 1 for the parts that are due at `final_height()`, which is asked once: a walk that goes on meanwhile does not
+// keep a save from its pair. `copy(height, draft, why)` copies the next one out of the set (false: none is due, or `why`
+// says what failed); `take(part, why)` hands it back. Each is one short turn of the set; everything between them is done
+// without it. `behind()`: the room this part, those after it and the pair behind them take.
+template <class Sys, class Height, class Copy, class Take, class Behind>
+OutputPartsMade write_due_parts(const std::string& path, Height final_height, Copy copy, Take take, Behind behind, Sys& sys) {
+    OutputPartsMade made;
+    try {
+        const std::uint64_t height = final_height();
         for (;;) {
             ChainOutputSet::PartRef   ref;
             ChainOutputSet::ReadyPart part;
@@ -127,7 +172,13 @@ OutputPartsMade write_due_parts(const std::string& path, Copy copy, Take take, S
                 std::vector<std::uint8_t> bytes;
                 {
                     ChainOutputSet::PartDraft draft;
-                    if (!copy(draft, made.why)) return made;
+                    if (!copy(height, draft, made.why)) return made;
+                    const std::uint64_t need = behind(), room = sys.room(path);
+                    if (room < need) {
+                        made.why = "the disk has room for " + std::to_string(room) + " bytes, the parts and the snapshot behind "
+                                   "them take " + std::to_string(need);
+                        return made;
+                    }
                     if (!ChainOutputSet::part_bytes(draft, bytes, ref, made.why)) return made;
                 }
                 if (!write_snapshot_file(output_part_path(path, ref), bytes, made.why, sys, &made.unsynced)) return made;
