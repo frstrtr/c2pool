@@ -519,7 +519,7 @@ inline void follower_pump(const Chain& chain, const Rows& rows) {
 //   - a job to give: the job source holds a template and the RandomX seed of its Monero parent, whatever the template came
 //     from. Without the seed a login gets no job;
 //   - a Monero view that is level with its peers. The node's own template source has no template before that. A monerod's
-//     template can come earlier, on the pool's old tip: a share on it could find no Monero block.
+//     template can come earlier, on an old Monero block: a share on it could find no Monero block.
 // Until then the port is closed and the miners work at their next pool. Once open it stays open, with a job or without one.
 // A start whose row was held at the first look opens it at once.
 class MinersPort {
