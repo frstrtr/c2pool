@@ -22735,8 +22735,9 @@ void onebuild() {
 // latecheck_share: J of LateRig, at 23, gives its miner a job for 24. Then a comparison opens: O's first header page shows
 // the old epoch there and no other page comes, so the pass's template step ends at LateCheck. No new job; the miner's two
 // hits on the job it had, one of them a Monero block, are kept as receipts, no carrier of them is placed at 24, and the
-// block is submitted. A pass that ends at Defer after it withdraws the job: a hit is stale as a share, its block is still
-// submitted.
+// block is submitted. Once the comparison's limit has run out a hit on that same job is placed at 24: the question is
+// answered as for a new job. A pass that ends at Defer after it withdraws the job: a hit is stale as a share, its block is
+// still submitted.
 void latecheck_share() {
     LateRig r(/*short_pages=*/true);
     Harness& h = r.h;
@@ -22767,10 +22768,18 @@ void latecheck_share() {
                   && h[r.j.node].own_carriers() == 0 && h[r.j.node].tree().best().pos == r.y - 1,
           "latecheck_share: two shares on the job given before are kept as receipts and none is placed at 24; the Monero "
           "block among them is submitted");
+    const std::uint64_t over = h.now + h[r.j.node].late_check_limit_s() + 1;
+    while (h.now < over) r.second();
+    rig.queue.push_back(RigHit{tid, 3, /*network=*/false, /*share=*/true});
+    (void)rig.pass(in_attempt(false));
+    check(rig.stale == 0 && rig.results.size() == 3 && rig.results[2].action == pb::NodeAction::Placed
+                  && h[r.j.node].own_carriers() == 1 && h[r.j.node].tree().best().pos == r.y
+                  && h[r.j.node].ar().rows().size() == 1,
+          "latecheck_share: after the limit a share on that same job is placed at 24 and activates the new rules");
     const std::uint64_t stale = rig.stale, sent = rig.net_submitted;
     const std::size_t kept = rig.results.size();
     rig.script = pb::TemplateStatus::Defer;
-    rig.queue.push_back(RigHit{tid, 3, /*network=*/true, /*share=*/true});
+    rig.queue.push_back(RigHit{tid, 4, /*network=*/true, /*share=*/true});
     const pb::ServePassOut p3 = rig.pass(in_attempt(false));
     check(p3.tmpl == pb::PassTemplate::Cleared && rig.js.rebuild_blob(tid, kRigMine, job) && job.withdrawn
                   && rig.stale == stale + 1 && rig.net_submitted == sent + 1 && rig.results.size() == kept,

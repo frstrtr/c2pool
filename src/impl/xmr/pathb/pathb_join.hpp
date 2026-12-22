@@ -2200,9 +2200,9 @@ public:
     };
     std::optional<Attempted> attempt_next() {
         for (;;) {
-            // The first attempt that finds the own chain on the old side of a passed vote fixes turns_: the servers with a
-            // pair queued at that moment, each for one first turn. Nobody adds to them, no new connection and no later
-            // server; the first attempt that finds the own chain there no more drops them
+            // The first attempt with a pair queued that finds the own chain on the old side of a passed vote fixes turns_:
+            // the servers that have a pair at that moment, a waiting one too, each for one first turn. Nobody adds to them,
+            // no new connection and no later server; the first attempt that finds the own chain there no more drops them
             const std::optional<VoteSide> v = a() != nullptr ? a()->vote() : std::nullopt;
             if (!v || !v->older) turns_.reset();
             else if (!turns_ && queue_.size() != 0) {

@@ -654,10 +654,12 @@ lies more than 96 Monero heights behind that pool's, because it was off for
 long. A node level with the pool gives jobs up to the position of the change.
 At that position a node may also give no jobs
 (`template=comparing with a pool that kept the old rules`) while it counts how
-far the other chain goes, up to a limit of 22 seconds (two more replies of the
-other node, each with `--pathb-abandon-timeout`, 11 seconds); if that chain
-goes no further than 96 Monero heights, or the limit runs out first, it goes on
-with the new rules.
+far the other chain goes, up to a limit of 22 seconds by default (two more
+replies of the other node, each with `--pathb-abandon-timeout`, 11 seconds by
+default; more replies where the node's own chain once had more shares in those
+heights than two of them hold). If that chain goes no further than 96 Monero
+heights, or the limit runs out first, the node goes on with the new rules, at
+the latest one refresh of its job loop after the limit.
 
 The follower keeps its Monero rows across a restart in the node's data
 directory: `row_weights`, `row_weights_kept` (the rows within 720 blocks of the tip,

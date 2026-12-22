@@ -2561,6 +2561,32 @@ void latejoin() {
         check(plain == s2.id && next(later) == s3.id && next(later) == s2.id && next(later) == s1.id,
               "first_turns: dropped when the own chain is on the old side no more; found there again, the servers queued then "
               "have one each, by their claims");
+        OneJoin early = back({});
+        const std::uint64_t nobody = next(early);
+        offer(early, s1, 1);
+        offer(early, s2, 2);
+        check(nobody == 0 && next(early) == s2.id,
+              "first_turns: an attempt with no pair queued fixes nobody: the servers offered after it have their first turns");
+        // s4 serves its headers; the newest one's Monero block is one this node does not hold and nobody serves. Its first
+        // attempt runs before the own chain is found on the old side, and its pair waits on that block from then on
+        KatServer s4(o, 258);
+        s4.top = 4600;
+        OneJoin waits_on = back({});
+        const pb::Hash32 missing = o.bodies.get(at_pos(o, 4600))->own.blob.prev_id;
+        waits_on.je->hidden.insert(missing);
+        waits_on.je->unservable.insert(missing);
+        offer(waits_on, s4, 4);
+        offer(waits_on, s1, 1);
+        own.release = &none;
+        const std::uint64_t before = next(waits_on);
+        own.release = &T;
+        const std::size_t ready = waits_on.j->queue().ready();
+        offer(waits_on, s2, 2);
+        const std::uint64_t passed_over = next(waits_on);
+        (void)waits_on.j->release_waits(std::nullopt);
+        check(before == s4.id && ready == 1 && passed_over == s2.id && next(waits_on) == s4.id,
+              "first_turns: a pair that waits on a Monero block is passed over and keeps its server's turn: once the block may "
+              "be there, the greatest claim is next");
     }
     // an activated node and a heavier old chain (8,500 to its 4,900, forking at 1,000, below its journal base)
     {
