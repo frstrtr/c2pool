@@ -20972,7 +20972,7 @@ const char* action_name(pb::TickAction x) {
 //   waits     the view not synced, less than 60 deep: withdrawn, no suspend; then 63 deep: the lane suspends, and stays
 //             so for a reason that can pass until the order counts;
 //   before    a share handed over before the pass that suspends or withdraws: placed; the next pass goes on above the
-//             first position, no suspend;
+//             first position, no suspend; a share that is a Monero block goes out too;
 //   chain     the pool's chain arrives while the lane is suspended: it stays so until a template is built there; while
 //             the jobs are withdrawn: the lane stays open;
 //   idle      a node that waits and never gave a job suspends nothing.
@@ -21145,6 +21145,22 @@ void launchjob() {
                       && h[l].tree().best().pos == 1,
               "launchjob: a share handed over before the pass that suspends is placed, and the node goes on above the first "
               "position");
+        h.q.clear();
+    }
+    {  // before, a share that is a Monero block
+        const std::size_t l = launcher();
+        PassRig rig(h, l);
+        deep(62);
+        rig.pass(in_attempt(false));
+        const std::uint32_t tid = rig.mine_job();
+        deep(63);
+        rig.on_hit(RigHit{tid, 4522, true, true});
+        const bool placed = rig.results.size() == 1 && rig.results.back().action == pb::NodeAction::Placed;
+        rig.pass(in_attempt(true));
+        check(tid != 0 && placed && rig.net_submitted == 1 && rig.net_stale == 0 && open(rig) && rig.lane.n_suspend == 0
+                      && h[l].tree().best().pos == 1 && h[l].tree().best().h == kLaneB0 + 62,
+              "launchjob: a Monero block found on a first job once the start is 63 deep, before the pass that suspends: it "
+              "goes out, and its share begins the pool, 62 above the start");
         h.q.clear();
     }
     {  // before, an order that waits: a node with a store
