@@ -468,7 +468,9 @@ regtest, one that stands less than 60 above it. There is no strike. A program
 from before this rule makes one two blocks above it, so every node of a new pool
 needs a program with the rule. The two programs do not link; each logs
 `HELLO REFUSED: LANE_RULES_MISMATCH refused field=fresh_max -> drop`. Update
-the older one.
+the older one. A peer named with `--relay-peer` is dialled again after 1 to 16
+seconds, and the line comes each time, until the older program is updated or the
+address is taken out.
 
 If the order stops counting before the first carrier is made, the node takes
 its jobs back, and one `launch:` log line names the reason:
