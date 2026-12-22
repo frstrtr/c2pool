@@ -124,6 +124,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "c2pool/v37/xmr/pathb/pathb_relay_node.hpp"
@@ -3908,18 +3909,35 @@ void waitbehind() {
 // An empty store: A serves nothing from position 0, so its tip goes to the joiner, and it answers no page there. B comes
 // later with a chain that the catch-up places: a chain of the node's own, above the first position. While A holds the
 // comparison and shows nothing, the jobs go on as where nothing is compared (the claim of A's HELLO alone holds none), and
-// the store gets no mark. A answers: its headers count more, no job while its bodies come, and its chain replaces the own one.
+// the store gets no mark. A answers, one batch of headers a page: with the first one here and its turn open that delivery
+// alone holds the jobs (E-194 (vii)); its headers count more, no job while its bodies come, and its chain replaces the own
+// one.
 void waitown() {
     WaitRig w;
     const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
     const std::uint64_t a = w.serve(*H), b = w.serve(*F);
     bool silent = true;
     std::optional<bool> at_bodies;  // the gate at A's first body request
+    int pages = 0;                  // A's header pages asked since it answers
+    bool page_due = false, leads = false;
+    NjViiReads in_turn;  // the gate while A's second page is on its way
     w.edit = [&, a](std::uint64_t p, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
         if (p == a && req[0] == pb::kOpFcGetCarrier && !silent && !at_bodies) at_bodies = w.node().gate_held();
         if (p != a || req[0] != pb::kOpFcGetHeaders) return;
         if (joiner_page(req)) {
-            if (silent) w.hold_back(a);
+            if (silent) {
+                w.hold_back(a);
+                return;
+            }
+            for (std::vector<std::uint8_t>& f : out) {  // the newest batch of the page
+                pb::HeadersReply r;
+                if (!pb::decode_fc_headers(f, 0, 1u << 22, pb::kRuledLaneParams, r).ok() || r.headers.size() <= kBatch) continue;
+                const std::size_t cut = r.headers.size() - kBatch;
+                r.headers.erase(r.headers.begin(), r.headers.begin() + static_cast<std::ptrdiff_t>(cut));
+                r.first_pos += cut;
+                f = *pb::encode_fc_headers(r, 1u << 22);
+            }
+            page_due = ++pages == 2;
         } else {
             out = {*pb::encode_fc_headers(pb::HeadersReply{0, 0, {}}, 1u << 22)};  // nothing after position 0
         }
@@ -3943,7 +3961,18 @@ void waitown() {
                   std::to_string(static_cast<int>(w.status())) + ")");
     silent = false;
     w.let_come(a);  // the page of before, too late for its request
+    w.relay->set_drive([&] {
+        if (std::exchange(page_due, false)) {
+            leads = w.node().joiner().own_leads();
+            in_turn.read(w.h, w.r);
+        }
+        return w.links.step();
+    });
     for (int i = 0; i < 6 && !(st && st->switched); ++i) st = w.step();
+    w.relay->set_drive([&w] { return w.links.step(); });
+    check(leads && in_turn.held_alone(1),
+          "waitown: held by (vii) alone while the own chain leads and A's turn is open, its first page here (" +
+                  in_turn.str() + ")");
     check(at_bodies == std::optional<bool>(true), "waitown: no job once A's headers count more, while its bodies come");
     check(st && st->switched && st->sw.compared && st->sw.replaced && w.node().tree().best().id == H->store.best_tip(),
           "waitown: rule (4) decides against that chain at the end: the greater one replaces it");
