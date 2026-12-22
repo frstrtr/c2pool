@@ -44,6 +44,9 @@
 //                     over an already-advanced set are all REFUSED, and every
 //                     refusal leaves the set at the bare anchor snapshot (so the
 //                     node can fall back to the from-anchor re-walk).
+//   E  NO MEMORY   -- an allocation that fails while an overlay is loaded is a
+//                     refusal as any other: nothing is thrown, the set is back
+//                     where it was, and it loads the same overlay when asked again.
 //
 // RED ON THE BASE: before the fix ChainOutputSet has no overlay persistence;
 // the helpers below detect that at compile time and the KAT FAILS at run time
@@ -86,6 +89,8 @@
 #include "impl/xmr/native/contracts/types.hpp"
 #include "impl/xmr/native/rct/xmr_clsag_verify.hpp"
 #include "impl/xmr/native/txpool/xmr_tx_decode.hpp"
+
+#include "xmr_failing_alloc.hpp"
 
 #include <dirent.h>
 
@@ -362,6 +367,49 @@ static void part_unseeded(std::mt19937_64& r) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// PART E -- AN ALLOCATION THAT FAILS. The last block of the overlay carries more outputs than all blocks below it, so
+// its rows are the one request of that size the load makes, with the blocks below it already taken in.
+// ---------------------------------------------------------------------------
+static void part_failed_allocation(std::mt19937_64& r) {
+    const std::uint64_t H = 60;
+    const std::size_t   MANY = 400;
+    ChainOutputSet live(0);
+    for (std::uint64_t h = 1; h <= H; ++h) {
+        std::vector<OutputRecord> outs(h == H ? MANY : 1 + r() % 3);
+        for (auto& o : outs) {
+            o.pubkey = rnd_hash(r); o.commitment = rnd_hash(r);
+            o.unlock_time = 0; o.height = h;
+        }
+        checkf(live.on_block_connected(block(h, live.frontier(), id_of(h), std::move(outs), {rnd_hash(r)})),
+               "PART E fixture: connect %llu", (unsigned long long)h);
+    }
+    std::vector<std::uint8_t> ovl;
+    std::string why;
+    const bool saved = ovl_save(live, ovl, why);
+    checkf(saved, "PART E: the overlay is saved: %s", why.c_str());
+    ChainOutputSet back(0);
+    bool loaded = false, threw = false;
+    failing_alloc::arm(MANY * sizeof(OutputRecord));
+    try {
+        loaded = saved && ovl_load(back, ovl, why);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    const bool failed = failing_alloc::disarm();
+    checkf(failed && !threw && !loaded && !why.empty() && back.output_count() == 0 && back.spent_count() == 0
+               && back.output_leaf_count() == 0 && tip_h(back) == 0 && ovl_blocks(back) == 0,
+           "PART E: an allocation that fails in a load is a refusal and leaves the set empty (threw %d, %zu blocks: %s)",
+           threw ? 1 : 0, ovl_blocks(back), why.c_str());
+    loaded = false;
+    try {
+        loaded = saved && ovl_load(back, ovl, why);
+    } catch (const std::exception&) {
+    }
+    checkf(loaded && back.set_digest() == live.set_digest(), "PART E: asked again, the same set loads the same overlay: %s",
+           why.c_str());
+}
+
 static int run_kat() {
     std::mt19937_64 r(0x0e71'a7ee'0000'0001ULL);
     const std::uint64_t BASE = 1000, H = 400;
@@ -558,6 +606,7 @@ static int run_kat() {
     }
 
     part_unseeded(r);
+    part_failed_allocation(r);
 
     std::remove(path.c_str());
     std::remove(path2.c_str());

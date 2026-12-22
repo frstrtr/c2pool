@@ -117,6 +117,8 @@
 //   L  LEFT BEHIND -- an output set that does not take a block of the chain, or
 //                    cannot give one back, is not used any more: ring checks go
 //                    off, the log names the block, once.
+//   M  NO MEMORY  -- a start that finds no memory for the image or for the
+//                    overlay says which and goes on from its root.
 //
 // No sockets are dialled (the node is configured with no peers and no seeds),
 // no daemon is contacted, and no RandomX is linked: the PoW gate is driven by a
@@ -160,6 +162,7 @@
 #include "impl/xmr/native/node/xmr_native_node.hpp"
 #include "impl/xmr/native/node/xmr_synced_file.hpp"
 #include "impl/xmr/native/p2p/chain_seeds.hpp"
+#include "xmr_failing_alloc.hpp"
 #include "xmr_p2p_kat_util.hpp"
 
 namespace native = c2pool::xmr::native;
@@ -2731,6 +2734,51 @@ void test_node_output_set_left_behind() {
     forget(path);
 }
 
+// ===========================================================================
+// M. A START THAT FINDS NO MEMORY FOR ONE OF THE TWO FILES
+// ===========================================================================
+void test_node_no_memory_for_a_file() {
+    GenesisChain              src;
+    std::vector<std::uint8_t> image;
+    std::string               why;
+    if (!src.idx.save_snapshot(image, why)) {
+        kat::checkf(false, "nomem: the fixture could not be snapshotted (%s)", why.c_str());
+        return;
+    }
+    const std::string path = "snapres_kat_nomem.snap";
+    // The file is made longer than anything else a start asks memory for: by the ids of one full chain entry.
+    const std::size_t pad = native::MAX_CHAIN_ENTRY_IDS * sizeof(Hash);
+    for (const bool overlay : {false, true}) {
+        forget(path);
+        const std::string name = overlay ? rt::snapshot_overlay_path(path) : path;
+        bool              laid = write_pair(path, src, image);
+        std::vector<std::uint8_t> file = read_file(name);
+        file.resize(file.size() + pad);
+        laid = laid && write_file(name, file);
+        rt::NativeNode node(node_cfg(path));
+        std::string    start_why;
+        bool           started = false, threw = false;
+        failing_alloc::arm(pad / 2);   // a file read piece by piece grows its room by doubling
+        try {
+            started = node.start(start_why);
+        } catch (const std::exception& e) {
+            threw     = true;
+            start_why = e.what();
+        }
+        const bool failed = failing_alloc::disarm();
+        const std::vector<std::string> log = node.take_log();
+        kat::checkf(laid && failed && started && !threw && log_has(log, ("cannot take in " + name).c_str()),
+                    "nomem: a start with no memory for the %s goes on and says so (threw %d, %s)",
+                    overlay ? "overlay" : "image", threw ? 1 : 0, start_why.c_str());
+        const rt::NodeStatus st = started ? node.status() : rt::NodeStatus{};
+        kat::checkf(started && st.sync.header_frontier == 0 && !st.boot.booted && !log_has(log, "[snapshot] RESUMED"),
+                    "nomem: and is on its boot path, with no memory for the %s (frontier %llu)",
+                    overlay ? "overlay" : "image", (unsigned long long)st.sync.header_frontier);
+        node.stop();
+    }
+    forget(path);
+}
+
 int main() {
     test_fixture();
     test_genesis_resume();
@@ -2754,5 +2802,6 @@ int main() {
     test_node_calls_before_it_writes_a_snapshot();
     test_node_block_ask();
     test_node_output_set_left_behind();
+    test_node_no_memory_for_a_file();
     return kat::report("xmr_native_snapshot_resume_kat");
 }

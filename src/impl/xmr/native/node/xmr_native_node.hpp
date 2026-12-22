@@ -2103,8 +2103,40 @@ private:
         if (!line.empty()) note_(line);
     }
 
+    // The two files of a pair, each read whole on the start's thread. An allocation that fails there ends in a reason,
+    // as a file that is damaged does, and not in the end of the process: the node then goes on from its root.
+    //
+    // The image at the snapshot path, decoded. false: `why`; `refused` tells a file that is there and is not taken from
+    // one that is not there.
+    bool read_image_(std::vector<std::uint8_t>& image, std::string& why, bool& refused) {
+        refused = false;
+        try {
+            std::vector<std::uint8_t> file;
+            if (!read_snapshot_file(cfg_.snapshot_path, file, why)) {
+                snap_unread_ = snapshot_image_unread(cfg_.snapshot_path);
+                return false;
+            }
+            refused = !decode_snapshot_envelope(file, snapshot_key_(), image, why);
+        } catch (const std::exception& e) {
+            refused = true;
+            why = "cannot take in " + cfg_.snapshot_path + ": " + e.what();
+        }
+        return !refused;
+    }
+    // The overlay's file at `from`. false with an empty `why`: there is none to open.
+    static bool read_overlay_(const std::string& from, std::vector<std::uint8_t>& out, std::string& why) {
+        why.clear();
+        std::ifstream f(from, std::ios::binary);
+        if (!f) return false;
+        try {
+            out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        } catch (const std::exception& e) {
+            why = "cannot take in " + from + ": " + e.what();
+        }
+        return why.empty();
+    }
+
     void load_snapshot_() {
-        std::vector<std::uint8_t> file;
         std::string why;
         // When an output-set was seeded (--native-output-set), that set is
         // numbered from the anchor's base and cannot be re-seated to a resumed
@@ -2118,15 +2150,10 @@ private:
             load_snapshot_with_output_set_();
             return;
         }
-        if (!read_snapshot_file(cfg_.snapshot_path, file, why)) {
-            snap_unread_ = snapshot_image_unread(cfg_.snapshot_path);
-            note_("[snapshot] no resume (" + why + "); starting from the "
-                + (cfg_.boot == BootMode::Anchor ? "confirmed anchor" : "genesis"));
-            return;
-        }
         std::vector<std::uint8_t> image;
-        if (!decode_snapshot_envelope(file, snapshot_key_(), image, why)) {
-            note_("[snapshot] REFUSED: " + why + "; starting from the "
+        bool refused = false;
+        if (!read_image_(image, why, refused)) {
+            note_((refused ? "[snapshot] REFUSED: " + why : "[snapshot] no resume (" + why + ")") + "; starting from the "
                 + (cfg_.boot == BootMode::Anchor ? "confirmed anchor" : "genesis"));
             return;
         }
@@ -2286,20 +2313,18 @@ private:
         const Hash bind = snapshot_image_digest(image);
         const std::string from = overlay_of_image_(bind);
         std::vector<std::uint8_t> ofile;
-        {
-            std::ifstream f(from, std::ios::binary);
-            if (!f) return false;
-            ofile.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        std::string load_why;
+        if (!read_overlay_(from, ofile, load_why)) {
+            if (!load_why.empty()) note_("[snapshot] output-set overlay refused: " + load_why);
+            return false;
         }
         if (ofile.size() < 32 || !std::equal(bind.begin(), bind.end(), ofile.begin())) {
             note_("[snapshot] output-set overlay at " + from
                 + " is not bound to this image");
             return false;
         }
-        const std::vector<std::uint8_t> ovl(ofile.begin() + 32, ofile.end());
         bool ok = false;
-        std::string load_why;
-        verify_loop_.call([&] { ok = outputs_.load_overlay(ovl, load_why); });
+        verify_loop_.call([&] { ok = outputs_.load_overlay(ofile.data() + 32, ofile.size() - 32, load_why); });
         if (!ok) {
             note_("[snapshot] output-set overlay refused: " + load_why);
             return false;
@@ -2344,29 +2369,25 @@ private:
     // the confirmed anchor, and the node re-walks from the anchor as before.
     void load_snapshot_with_output_set_() {
         const std::string fallback = "; booting from the confirmed anchor (re-walk)";
-        std::vector<std::uint8_t> file, image;
+        std::vector<std::uint8_t> image;
         std::string why;
-        if (!read_snapshot_file(cfg_.snapshot_path, file, why)) {
-            snap_unread_ = snapshot_image_unread(cfg_.snapshot_path);
-            note_("[snapshot] no resume (" + why + ")" + fallback);
-            return;
-        }
-        if (!decode_snapshot_envelope(file, snapshot_key_(), image, why)) {
-            note_("[snapshot] REFUSED: " + why + fallback);
+        bool refused = false;
+        if (!read_image_(image, why, refused)) {
+            note_((refused ? "[snapshot] REFUSED: " + why : "[snapshot] no resume (" + why + ")") + fallback);
             return;
         }
         const Hash bind = snapshot_image_digest(image);
         const std::string from = overlay_of_image_(bind);
         std::vector<std::uint8_t> ofile;
-        {
-            std::ifstream f(from, std::ios::binary);
-            if (!f) {
+        std::string load_why;
+        if (!read_overlay_(from, ofile, load_why)) {
+            if (load_why.empty())
                 note_("[snapshot] resume REFUSED: no output-set overlay at " + from
                     + " (an output-set was seeded; the chain image alone cannot resume it)"
                     + fallback);
-                return;
-            }
-            ofile.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            else
+                note_("[snapshot] resume REFUSED: " + load_why + fallback);
+            return;
         }
         if (ofile.size() < 32) {
             note_("[snapshot] resume REFUSED: output-set overlay is truncated" + fallback);
@@ -2377,10 +2398,8 @@ private:
                   "image (a stale or foreign overlay)" + fallback);
             return;
         }
-        const std::vector<std::uint8_t> ovl(ofile.begin() + 32, ofile.end());
         bool ok = false;
-        std::string load_why;
-        verify_loop_.call([&] { ok = outputs_.load_overlay(ovl, load_why); });
+        verify_loop_.call([&] { ok = outputs_.load_overlay(ofile.data() + 32, ofile.size() - 32, load_why); });
         if (!ok) {
             note_("[snapshot] resume REFUSED: output-set overlay does not verify: " + load_why
                 + fallback);

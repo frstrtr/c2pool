@@ -93,6 +93,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -683,6 +684,11 @@ public:
     }
 
     bool load_overlay(const std::vector<std::uint8_t>& blob, std::string& why) {
+        return load_overlay(blob.data(), blob.size(), why);
+    }
+    // The same from bytes the caller holds. An allocation that fails on the way is a refusal as any other: the set is
+    // back at the bare anchor snapshot, and `why` says it.
+    bool load_overlay(const std::uint8_t* blob, std::size_t size, std::string& why) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!undo_.empty() || !outputs_.empty() || !spent_.empty()
             || out_peaks_.leaf_count != snap_.out_peaks.leaf_count
@@ -691,7 +697,12 @@ public:
             why = "output set has already advanced past its anchor snapshot";
             return false;
         }
-        const bool ok = load_overlay_locked_(blob, why);
+        bool ok = false;
+        try {
+            ok = load_overlay_locked_(blob, size, why);
+        } catch (const std::exception& e) {
+            why = std::string("the overlay cannot be taken in: ") + e.what();
+        }
         if (!ok) rollback_to_snapshot_locked_();
         return ok;
     }
@@ -731,10 +742,10 @@ private:
         tip_id_     = snap_.tip_id;
     }
 
-    bool load_overlay_locked_(const std::vector<std::uint8_t>& blob, std::string& why) {
-        if (blob.size() < 32) { why = "overlay is truncated (shorter than its digest)"; return false; }
-        const std::size_t len = blob.size() - 32;
-        const std::uint8_t* d = blob.data();
+    bool load_overlay_locked_(const std::uint8_t* blob, std::size_t size, std::string& why) {
+        if (size < 32) { why = "overlay is truncated (shorter than its digest)"; return false; }
+        const std::size_t len = size - 32;
+        const std::uint8_t* d = blob;
         {
             const bytes32 dg = ::v37::sha256d(d, len);
             if (std::memcmp(dg.data(), d + len, 32) != 0) {
