@@ -1109,6 +1109,7 @@ std::unique_ptr<rt::SyncDriver> make_driver(fakes::FakeFetcher& fetcher, Chain& 
         rt::SyncDriverConfig{}
 #if defined(C2POOL_XMR_SYNC_UNPRODUCTIVE_BACKOFF)
         , [&ch](const PeerRef& p) { return ch.idx->unproductive_peer(p); }
+        , [&ch](const PeerRef& p) { return ch.idx->unknown_fork_peer_flagged(p); }
 #endif
     );
 }
@@ -1472,6 +1473,116 @@ void test_f3_deep_chain_peer() {
     }
 }
 
+// F4. WHO HID IT. The horizon is 1 again. (a) A peer's answer names X, which stands on our block 1; another peer serves
+// X: the one that named it is marked, the one that served it is not. (b) The answer names X's child, which comes first
+// and is parked, so X is asked for as its parent: nobody is marked for X. Nobody is penalised.
+void test_f4_mark_goes_to_the_namer() {
+    for (const bool as_parent : {false, true}) {
+        Chain ch(/*max_reorg=*/1);
+        fakes::FakeFetcher fetcher;
+        ch.idx->set_fetcher(&fetcher);
+        const PeerRef namer = peer(75), server = peer(76);
+        const auto row1 = ch.idx->by_height(1);
+        const Hash id1 = row1 ? row1->id : Hash{};
+        const BlockEntry x = make_block(IMPL, IMPL, GENESIS_TS + 240, id1, 0x6001u, 2, base_at(0));
+        const BlockEntry child = make_block(IMPL, IMPL, GENESIS_TS + 360, id_of(x), 0x6002u, 3, base_at(0));
+        ChainEntry e;
+        e.start_height = ch.tip_h;
+        e.total_height = ch.tip_h + 2;
+        e.ids = {ch.tip_id, id_of(as_parent ? child : x)};
+        ch.idx->on_chain_entry(namer, std::move(e));
+        if (as_parent) (void)ch.idx->offer_block(&server, child, false);
+        const bool asked = contains_id(ch.idx->refetch_wanted(), id_of(x));
+        const OfferResult r = ch.idx->offer_block(&server, x, false);
+        const bool m_namer = ch.idx->unproductive_peer(namer), m_server = ch.idx->unproductive_peer(server);
+        kat::checkf(asked && r.outcome == OfferOutcome::Rejected && ch.idx->deep_refused() == 1 && m_namer == !as_parent
+                        && !m_server && fetcher.penalties.empty(),
+                    "F4 a deep block %s, served by another peer: the namer backed off %d (%d), the server %d (0)",
+                    as_parent ? "asked for as a parent" : "named by one peer", m_namer ? 1 : 0, as_parent ? 0 : 1,
+                    m_server ? 1 : 0);
+    }
+}
+
+// F5. NOBODY TO ASK IN BETWEEN. (alone) The only peer's chain leaves ours beyond the horizon for 10 minutes, then it is
+// back on one that extends ours by three blocks: it is asked again within chain_request_timeout_ms, as a peer without a
+// mark is, and its blocks connect. (two) A second such peer, with a heavier claim, stays too deep: the two are asked in
+// turn. (above) The only peer sends above-version blocks: the back-off stands for it.
+void test_f5_every_peer_waits() {
+    enum class Kind { Alone, Two, Above };
+    for (const Kind kind : {Kind::Alone, Kind::Two, Kind::Above}) {
+        const bool above = kind == Kind::Above;
+        const char* const what = above ? "above" : kind == Kind::Two ? "two" : "alone";
+        Chain ch(/*max_reorg=*/1);
+        fakes::FakeFetcher fetcher;
+        ch.idx->set_fetcher(&fetcher);
+        const PeerRef only = peer(77), heavier = peer(78);
+        HonestChain hc;
+        hc.from_h = ch.tip_h; hc.from_id = ch.tip_id; hc.agc = ch.tip_agc;
+        for (int i = 0; i < 3; ++i) hc.mine();
+        const auto row1 = ch.idx->by_height(1);
+        const Hash id1 = row1 ? row1->id : Hash{};
+        if (above) (void)ch.idx->offer_block(&only, ch.next_v17(), false);
+
+        const std::uint64_t t0 = 15'000'000, back = t0 + 10 * MIN_MS;
+        auto drv = make_driver(fetcher, ch);
+        std::size_t asks = 0, fc = 0, oc = 0;
+        std::uint64_t again = 0;   // the first ask once the peer is back
+        for (std::uint64_t t = t0; t < back + 2 * MIN_MS; t += 500) {
+            PeerSyncData s;
+            s.current_height        = our_tip_h(ch) + 11;
+            s.cumulative_difficulty = u128_of(1ull << 40, 0);
+            s.top_version           = above ? FUTURE : IMPL;
+            fetcher.peer_table = {{only, s}};
+            if (kind == Kind::Two) {
+                s.cumulative_difficulty = u128_of(1ull << 41, 0);
+                fetcher.peer_table.push_back({heavier, s});
+            }
+            drv->tick(t);
+            for (; fc < fetcher.chain_requests.size(); ++fc) {
+                const std::uint64_t h = our_tip_h(ch);
+                ChainEntry e;
+                e.start_height = h;
+                e.total_height = h + 11;
+                e.ids = {our_tip_id(ch)};
+                const bool from_only = fetcher.chain_requests[fc].peer.addr == only.addr;
+                if (t < back) ++asks;
+                else if (from_only && again == 0) again = t;
+                if (!above && (t < back || !from_only)) {
+                    e.start_height = 1;
+                    e.ids = {id1, tag_id(0xF5000000ull + t)};
+                } else if (!above) {
+                    for (std::uint64_t j = h + 1; j <= hc.tip_h(); ++j) e.ids.push_back(hc.ids[j - hc.from_h - 1]);
+                }
+                ch.idx->on_chain_entry(from_only ? only : heavier, std::move(e));
+            }
+            for (; oc < fetcher.object_requests.size(); ++oc) {
+                const auto rq = fetcher.object_requests[oc];
+                std::vector<BlockEntry> blocks;
+                std::vector<Hash>       missed;
+                for (const Hash& id : rq.ids) {
+                    if (const BlockEntry* b = hc.find(id)) blocks.push_back(*b);
+                    else missed.push_back(id);
+                }
+                ch.idx->on_objects(rq.peer, std::move(blocks), std::move(missed), our_tip_h(ch) + 11);
+            }
+        }
+        const std::uint64_t wait = again == 0 ? 0 : (again - back) / 1000;
+        std::printf("F5 %s: asks in 10 min %zu; back, asked again after %llu s; our tip %llu vs %llu; penalties=%zu\n",
+                    what, asks, static_cast<unsigned long long>(wait), static_cast<unsigned long long>(our_tip_h(ch)),
+                    static_cast<unsigned long long>(hc.tip_h()), fetcher.penalties.size());
+        if (above)
+            kat::checkf(asks <= 10 && ch.idx->unproductive_peer(only) && fetcher.penalties.empty(),
+                        "F5 %s: the only peer sends above-version blocks: asked on the back-off, %zu times in 10 min "
+                        "(<= 10)", what, asks);
+        else
+            kat::checkf(again != 0 && wait <= (kind == Kind::Two ? 42 : 21) && our_tip_h(ch) == hc.tip_h()
+                            && !ch.idx->unproductive_peer(only) && fetcher.penalties.empty(),
+                        "F5 %s: a peer back on a chain we can take: asked %d (1), after %llu s, our tip %llu (%llu)",
+                        what, again != 0 ? 1 : 0, static_cast<unsigned long long>(wait),
+                        static_cast<unsigned long long>(our_tip_h(ch)), static_cast<unsigned long long>(hc.tip_h()));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1487,5 +1598,7 @@ int main() {
     test_f1_honest_id_not_held();
     test_f2_storm_and_lag();
     test_f3_deep_chain_peer();
+    test_f4_mark_goes_to_the_namer();
+    test_f5_every_peer_waits();
     return kat::report("xmr_native_unknown_fork_fuse_kat");
 }

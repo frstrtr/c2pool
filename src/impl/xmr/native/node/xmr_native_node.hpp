@@ -847,7 +847,8 @@ public:
             // FORK-FUSE-3: a peer that sent an above-version block, or whose
             // chain leaves ours beyond the reorganisation horizon, is backed off
             // for chain requests and gets no want-list batch.
-            [this](const PeerRef& p) { return index_.unproductive_peer(p); });
+            [this](const PeerRef& p) { return index_.unproductive_peer(p); },
+            [this](const PeerRef& p) { return index_.unknown_fork_peer_flagged(p); });
 
         // --- threads ----------------------------------------------------------
         running_ = true;

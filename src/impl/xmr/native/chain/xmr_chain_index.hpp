@@ -468,7 +468,7 @@ public:
                 ++a.wanted;
                 if (detached_body_locked_(e.ids[i])) ++a.detached;
             }
-            if (a.deep > 0) deep_peer_locked_(p).answer = a.fork;
+            if (a.deep > 0) deep_peer_locked_(a.peer).answer = a.fork;
             else if (const auto d = deep_peers_.find(a.peer); d != deep_peers_.end()) d->second.answer.reset();
             last_answer_ = a;
         }
@@ -1709,7 +1709,9 @@ private:
         if (peer && !held_block && beyond_horizon_locked_(parent_height)) {
             ++deep_refused_;
             if (asked_for) {
-                deep_peer_locked_(*peer).block = parent_height;
+                // The peer that named it hid the depth, not the one that serves it: marked when the id is of its list,
+                // nobody is for a parent asked for again.
+                if (contains_hash_(wanted_, r.id)) deep_peer_locked_(wanted_src_).block = parent_height;
                 note_beyond_horizon_locked_(parent_height, r.id, r.height);
                 drop_want_locked_(r.id);
             }
@@ -3206,15 +3208,14 @@ private:
         wanted_heights_.resize(n);
     }
 
-    // A peer whose chain leaves ours beyond the horizon, and the height where. By its chain answer: until an answer of
-    // it does not. By a block asked for that it served and the horizon turned away: until a block of it connects, for
-    // its answers did not show it. Read only while that height is still beyond the horizon.
+    // A peer (peer_key_) whose chain leaves ours beyond the horizon, and the height where. By its chain answer: until
+    // an answer of it does not. By a block its answer named that the horizon turned away, whoever served it: until a
+    // block of that peer connects, for its answers did not show it. Read only while that height is still beyond it.
     struct DeepPeer {
         std::optional<std::uint64_t> answer;
         std::optional<std::uint64_t> block;
     };
-    DeepPeer& deep_peer_locked_(const PeerRef& p) {
-        const std::string key = peer_key_(p);
+    DeepPeer& deep_peer_locked_(const std::string& key) {
         if (deep_peers_.size() >= UF_FLAGGED_CAP && deep_peers_.count(key) == 0) deep_peers_.erase(deep_peers_.begin());
         return deep_peers_[key];
     }
