@@ -2596,7 +2596,6 @@ private:
         return valid_bucket_locked(p).tokens;
     }
 
-    // What follows an admission outcome outside the node lock.
     // A frame taken out of the node to be run again, with the note of its own share (none: a peer's frame).
     struct Taken {
         ParkedFrame f;
@@ -2609,6 +2608,7 @@ private:
         if (t.f.peer == PathbNode::kOwnPeer) t.own = node_->own_note(t.f.id);
         return t;
     }
+    // What follows an admission outcome outside the node lock.
     struct Effects {
         bool join = false;
         std::set<Missing> rerun;                            // causes whose parked frames run again

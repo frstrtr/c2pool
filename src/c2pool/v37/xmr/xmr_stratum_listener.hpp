@@ -1031,24 +1031,25 @@ private:
     }
 
     // The last read of a connection before its close: what was read before and not dispatched yet, with the number of its
-    // own read; then the bytes its socket already holds, up to the inbound cap of do_read and never past it. A session
-    // that is not logged in has no submit.
+    // own read; then the bytes its socket already holds, up to the inbound cap of do_read and never past it. They are
+    // read from every connection (a close over unread bytes resets it, and a reply on its way could be lost); a session
+    // that is not logged in has no submit among them.
     void last_read(Client& c) {
-        if (c.session->logged_in() && take_read(c)) {
-            const std::size_t cap = inbound_cap();
-            char buf[8192];
-            while (c.rbuf.size() < cap) {
-                const ssize_t n = ::recv(c.fd, buf, std::min(sizeof(buf), cap - c.rbuf.size()), 0);
-                if (n > 0) {
-                    c.rbuf.append(buf, static_cast<std::size_t>(n));
-                    c.arrived = m_templates.arrival();
-                    continue;
-                }
-                if (n < 0 && errno == EINTR) continue;
-                break;   // nothing more now, or the peer is gone: what it sent before counts
+        const bool takes = c.session->logged_in() && take_read(c);
+        if (!takes) c.rbuf.clear();
+        const std::size_t cap = inbound_cap();
+        char buf[8192];
+        while (c.rbuf.size() < cap) {
+            const ssize_t n = ::recv(c.fd, buf, std::min(sizeof(buf), cap - c.rbuf.size()), 0);
+            if (n > 0) {
+                c.rbuf.append(buf, static_cast<std::size_t>(n));
+                c.arrived = m_templates.arrival();
+                continue;
             }
-            (void)take_read(c);
+            if (n < 0 && errno == EINTR) continue;
+            break;   // nothing more now, or the peer is gone: what it sent before counts
         }
+        if (takes) (void)take_read(c);
         std::string().swap(c.rbuf);
         c.scan_pos = 0;
         c.served = 0;
