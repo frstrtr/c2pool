@@ -1910,7 +1910,7 @@ struct WaitRig {
     std::function<void(std::size_t pause)> step;
     std::size_t stop_after = 100;
 
-    std::size_t drains = 0, checks = 0, confirmed = 0, pauses = 0, begins = 0, polls = 0, firsts = 0;
+    std::size_t drains = 0, checks = 0, confirmed = 0, pauses = 0, begins = 0, polls = 0, firsts = 0, ends = 0;
     pb::GenesisSpec asked_for;
     std::vector<std::string> lines, said;
 
@@ -1936,7 +1936,8 @@ struct WaitRig {
                     firsts += first ? 1 : 0;
                     lines.push_back(pb::start_line(r));
                 },
-                [this](const std::string& l) { said.push_back(l); }});
+                [this](const std::string& l) { said.push_back(l); },
+                [this] { ++ends; }});
     }
     // The Monero tip at each pause, in turn.
     void tips(std::vector<std::uint64_t> t) {
@@ -2050,6 +2051,18 @@ void startwait() {
                   std::string("startwait: a stop while the peers are asked ends the start at the next pause (") +
                           (below ? "below the rows" : "during the walk") + ")");
         }
+    }
+    {  // the end of the wait ends an ask that is still open
+        WaitRig walked(true), stopped(true), answered(true);
+        for (WaitRig* w : {&walked, &stopped, &answered}) w->s.tip = kPoolH - 1;
+        walked.answers = stopped.answers = {pending};
+        answered.answers = {yes};
+        for (WaitRig* w : {&walked, &answered}) w->tips({kPoolH + deep});
+        stopped.stop_after = 2;
+        const pb::StartOutcome passes = walked.go(), stops = stopped.go(), known = answered.go();
+        check(passes.result.ok() && walked.ends == 1 && stops.stopped && stopped.ends == 1 && known.result.ok()
+                      && answered.ends == 0,
+              "startwait: the walk or a stop ends the wait before the peers have answered: the ask ends with it, once");
     }
     {  // a raw identity has no id to ask for
         WaitRig w(false);

@@ -374,6 +374,14 @@ public:
         ask_missed_.clear();
         return block_ask_;
     }
+    // The ask is over, answered or not: the peers' later answers go to the
+    // index alone again, and none is parsed here a second time. An ask that
+    // nobody ends is ended by its own bound, and only while it is polled.
+    void end_block_ask() {
+        block_ask_.disarm();
+        std::lock_guard<std::mutex> lk(mu_);
+        ask_missed_.clear();
+    }
     const AnchorNetworkConfirm& block_ask() const noexcept { return block_ask_; }
     // The peers whose answer named the asked block as one they do not hold.
     std::vector<std::string> take_ask_missed() {

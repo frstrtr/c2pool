@@ -1477,7 +1477,7 @@ public:
     // walk to follow keeps following it, and a stop signal ends the ask. Both
     // run on the verify thread, where request_objects belongs and where the
     // answers arrive (as run_anchor_confirm_). No ask begun, or a node that is
-    // stopping: NoAnswer.
+    // stopping: NoAnswer. end_block_ask ends an ask that is still open.
     // -----------------------------------------------------------------------
     void begin_block_ask(std::uint64_t height, const Hash& id) {
         verify_loop_.call([&] {
@@ -1497,6 +1497,12 @@ public:
             if (asker_) a = asker_->poll();
         });
         return a;
+    }
+    void end_block_ask() {
+        verify_loop_.call([&] {
+            asker_.reset();
+            boot_.end_block_ask();
+        });
     }
 
     // C5, for the consumer that actually found a block. Null before start().

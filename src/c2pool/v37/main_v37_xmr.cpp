@@ -1138,7 +1138,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             [](const std::string& l) {
                 std::printf("%s\n", l.c_str());
                 std::fflush(nullptr);
-            }});
+            },
+            [nn] { nn->end_block_ask(); }});
     {
         // the follower's rows, once for every way out from here on: each stops the backend, which writes the chain image.
         // row_weights (every main-chain row the index holds) and row_weights_kept with its blobs. The image alone brings

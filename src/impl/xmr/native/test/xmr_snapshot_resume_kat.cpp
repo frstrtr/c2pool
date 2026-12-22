@@ -1752,6 +1752,10 @@ void test_node_block_ask() {
             kat::checkf(a.state == rt::BlockAskState::NoAnswer && a.asked == 0,
                         "ask: with no peer to ask it ends without an answer, by its own bound (state %d, asked %llu)",
                         static_cast<int>(a.state), (unsigned long long)a.asked);
+            node.begin_block_ask(1, src.ids.front());
+            node.end_block_ask();
+            kat::check(node.poll_block_ask().state == rt::BlockAskState::NoAnswer,
+                       "ask: an ask that its caller ended is over at once, with no bound to wait for");
             const rt::NodeStatus st = node.status();
             kat::check(st.boot.booted && st.boot.anchor.state == rt::AnchorConfirmState::Disarmed
                            && node.index().tip() && node.index().tip()->id == src.tip_id(),
