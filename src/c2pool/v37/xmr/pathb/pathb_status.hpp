@@ -166,8 +166,8 @@ struct ReceiptsStatus {
     std::optional<std::uint64_t> oldest_bin; // the Monero block of the oldest one (none: none waits)
     std::uint64_t record = 0;                // the Monero block of the pool's newest share here
     std::uint64_t evicted = 0;               // others' receipts that went over the cap
-    // dropped at the peers' door: frames over the frame meter, objects over the peer's rate of valid ones, the front of a
-    // full verify queue, jobs that waited too many for a token or for RandomX, for a missing input, for a RandomX key
+    // dropped at the peers' door: frames over the frame meter, objects over the peer's rate of valid ones, jobs over a full
+    // verify queue, jobs that waited too many for a token or for RandomX, for a missing input, for a RandomX key
     std::uint64_t frames = 0, objects = 0, queue = 0, parked = 0, input = 0, key = 0;
 };
 inline std::string receipts_line(const ReceiptsStatus& v) {

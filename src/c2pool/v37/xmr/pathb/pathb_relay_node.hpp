@@ -164,7 +164,7 @@ struct PathbRelayOptions {
     std::optional<std::uint64_t> claim_alarm_rate_milli;  // P-50 refill, milli-alarms per second
     // P-40: the HELLO tails (connected peers past HELLO) a join attempt waits for
     std::size_t join_min_peers = kJoinMinPeersDefault;
-    // the verify pool
+    // the verify pool; verify_queue_max: of the peers' carriers that wait, and of their receipts, each (JobLines)
     std::size_t verify_threads = 1;
     std::size_t verify_queue_max = 4096;
     std::size_t parked_max = kRuledLaneParams.open_bins * (1 + kRuledLaneParams.r_max);  // --relay-parked-max
@@ -258,8 +258,8 @@ struct PathbRelayStats {
     std::atomic<std::uint64_t> pre_hello_dropped{0}, unknown_opcodes{0}, malformed{0}, wrong_chain{0};
     std::atomic<std::uint64_t> strikes{0}, bans{0}, drops{0}, addr_bans{0}, banned_src_dropped{0};
     std::atomic<std::uint64_t> queue_dropped{0}, rx_deferred{0}, verify_threads{0};
-    // queue_dropped by its places: the front of a full verify queue, the oldest of the full list of jobs that wait for a
-    // token or for RandomX (the jobs held for a key: seed_held_evicted, seed_held_expired)
+    // queue_dropped by its places: a full verify queue, the full list of jobs that wait for a token or for RandomX, of each
+    // the oldest job of the longest line (JobLines; the jobs held for a key: seed_held_evicted, seed_held_expired)
     std::atomic<std::uint64_t> verify_queue_drops{0}, rx_park_drops{0};
     std::atomic<std::uint64_t> flood_frames{0}, reoffer_frames{0}, catchup_requests{0}, empty_store_offers{0};
     std::atomic<std::uint64_t> root_evidence_offers{0};  // root-evidence pairs queued (a pruned full node's root reply)
@@ -852,7 +852,7 @@ public:
             {
                 std::lock_guard<std::mutex> lk(vmtx_);
                 due_parked_locked();
-                while (!vq_.empty() || !own_q_.empty()) jobs.push_back(next_job_locked());
+                while (queued_locked()) jobs.push_back(next_job_locked());
                 vbusy_ += jobs.size();
             }
             for (Job& j : jobs) {
@@ -929,9 +929,7 @@ public:
     }
     bool parked_has(const std::vector<std::uint8_t>& frame) const {
         std::lock_guard<std::mutex> lk(vmtx_);
-        for (const Job& j : parked_)
-            if (j.frame == frame) return true;
-        return false;
+        return parked_.find(frame) != nullptr;
     }
     // The jobs held for a seed's keying (`seed`: for that seed only).
     std::size_t seed_held(const std::optional<Hash32>& seed = std::nullopt) const {
@@ -989,10 +987,8 @@ public:
     }
     std::optional<std::uint64_t> test_job_src(const std::vector<std::uint8_t>& frame) const {
         std::lock_guard<std::mutex> lk(vmtx_);
-        for (const Job& j : vq_)
-            if (j.frame == frame) return j.src;
-        for (const Job& j : parked_)
-            if (j.frame == frame) return j.src;
+        for (const JobLines* q : {&carrier_q_, &receipt_q_, &parked_})
+            if (const Job* j = q->find(frame)) return j->src;
         for (const auto& [s, dq] : seed_held_)
             for (const SeedHeld& h : dq)
                 if (h.job.frame == frame) return h.job.src;
@@ -1395,7 +1391,7 @@ public:
     }
     std::size_t verify_queue_size() const {
         std::lock_guard<std::mutex> lk(vmtx_);
-        return vq_.size();
+        return carrier_q_.size() + receipt_q_.size();
     }
     std::size_t open_tickets() const {
         std::lock_guard<std::mutex> lk(kmtx_);
@@ -1580,6 +1576,64 @@ private:
         Hash32 own_id{};
         std::uint64_t tag = 0;
         bool own() const { return own_id != Hash32{}; }
+    };
+    // Peers' jobs in the order they run, each on the line of its link (line_of): a link that is up has a line of its own, on
+    // the accept side one at each place, and those that have gone have one together. So there is one line more than there
+    // are links, whoever comes and goes. With too many jobs the oldest of the longest line goes: a sender pushes out its own
+    // first, and nobody's while their line is the shorter one.
+    class JobLines {
+    public:
+        static constexpr std::uint64_t kGone = 0;  // the line of the links that have gone (a link's id is never 0)
+        struct Place {
+            std::uint64_t line = 0;
+            Job job;
+        };
+        using Turns = std::map<std::int64_t, Place>;
+        bool empty() const { return jobs_.empty(); }
+        std::size_t size() const { return jobs_.size(); }
+        Turns::const_iterator begin() const { return jobs_.begin(); }
+        Turns::const_iterator end() const { return jobs_.end(); }
+        const Job* find(const std::vector<std::uint8_t>& frame) const {
+            for (const auto& [turn, at] : jobs_)
+                if (at.job.frame == frame) return &at.job;
+            return nullptr;
+        }
+        void push_back(std::uint64_t line, Job&& j) { put(++last_, line, std::move(j)); }
+        void push_front(std::uint64_t line, Job&& j) { put(--first_, line, std::move(j)); }
+        // Every way out of here: the job leaves its line too.
+        Place take(Turns::const_iterator it) {
+            const auto l = lines_.find(it->second.line);
+            l->second.erase(it->first);
+            if (l->second.empty()) lines_.erase(l);
+            auto node = jobs_.extract(it);
+            return std::move(node.mapped());
+        }
+        // One pass over the lines, none over the jobs. Of equal lines the one whose oldest job stands before the others'.
+        void drop_from_longest() {
+            auto top = lines_.begin();
+            for (auto it = lines_.begin(); it != lines_.end(); ++it) {
+                const std::size_t n = it->second.size(), most = top->second.size();
+                if (n > most || (n == most && *it->second.begin() < *top->second.begin())) top = it;
+            }
+            if (top != lines_.end()) (void)take(jobs_.find(*top->second.begin()));
+        }
+        // A link has gone: its jobs keep their turns, on the line of those gone.
+        void link_gone(std::uint64_t line) {
+            const auto l = lines_.find(line);
+            if (l == lines_.end()) return;
+            for (const std::int64_t turn : l->second) jobs_.at(turn).line = kGone;
+            lines_[kGone].merge(l->second);
+            lines_.erase(l);
+        }
+
+    private:
+        void put(std::int64_t turn, std::uint64_t line, Job&& j) {
+            jobs_.emplace(turn, Place{line, std::move(j)});
+            lines_[line].insert(turn);
+        }
+        Turns jobs_;                                             // by turn
+        std::map<std::uint64_t, std::set<std::int64_t>> lines_;  // per line the turns of its jobs; no empty line
+        std::int64_t first_ = 0, last_ = 0;
     };
     static constexpr std::size_t kRependLogIds = 16;  // the re-pended ids named on one re-pend offer line
     static constexpr std::uint8_t kSeedKeyFailsMax = 2;  // a held job's count at which it is dropped
@@ -1967,6 +2021,7 @@ private:
             strikes_by_peer_.erase(p);
             valid_.erase(p);
             claim_budget_.forget(p);
+            for (JobLines* q : {&carrier_q_, &receipt_q_, &parked_}) q->link_gone(p);
         }
         tickets_peer_gone(p);
         {
@@ -2107,15 +2162,23 @@ private:
         }
         {
             std::lock_guard<std::mutex> lk(vmtx_);
-            if (vq_.size() >= o_.verify_queue_max) {
-                vq_.pop_front();
+            JobLines& q = queue_of(j);
+            q.push_back(line_of(j), std::move(j));  // it counts on its line before one goes
+            if (q.size() > o_.verify_queue_max) {
+                q.drop_from_longest();  // no penalty
                 st_.queue_dropped++;
                 st_.verify_queue_drops++;
             }
-            vq_.push_back(std::move(j));
         }
         vcv_.notify_one();
     }
+    // Under vmtx_: the peers' carriers and their receipts wait apart, each kind up to verify_queue_max: neither pushes the
+    // other out.
+    JobLines& queue_of(const Job& j) { return j.kind == Job::Kind::Carrier ? carrier_q_ : receipt_q_; }
+    // Under vmtx_ (pmtx_ is taken inside it here, never the other way round): a job's line in JobLines. A link's record
+    // leaves peers_ before its lines are joined to those gone (on_peer_down), so no job stays on the line of a gone link.
+    std::uint64_t line_of(const Job& j) const { return peer_known(j.peer) ? j.peer : JobLines::kGone; }
+    bool queued_locked() const { return !carrier_q_.empty() || !receipt_q_.empty() || !own_q_.empty(); }
     void park_job(Job j, std::uint64_t not_before_ms) {
         std::lock_guard<std::mutex> lk(vmtx_);
         j.not_before_ms = not_before_ms;
@@ -2123,22 +2186,21 @@ private:
             own_retry_.push_back(std::move(j));
             return;
         }
-        if (parked_.size() >= o_.parked_max && !parked_.empty()) {
-            parked_.pop_front();  // the oldest goes: no penalty
+        if (o_.parked_max == 0) return;
+        parked_.push_back(line_of(j), std::move(j));
+        if (parked_.size() > o_.parked_max) {
+            parked_.drop_from_longest();  // no penalty
             st_.queue_dropped++;
             st_.rx_park_drops++;
         }
-        if (o_.parked_max > 0) parked_.push_back(std::move(j));
     }
     void due_parked_locked() {
         const std::uint64_t t = now_ms();
         for (auto it = parked_.begin(); it != parked_.end();) {
-            if (it->not_before_ms <= t) {
-                vq_.push_front(std::move(*it));
-                it = parked_.erase(it);
-            } else {
-                ++it;
-            }
+            const auto at = it++;
+            if (at->second.job.not_before_ms > t) continue;
+            JobLines::Place due = parked_.take(at);
+            queue_of(due.job).push_front(due.line, std::move(due.job));
         }
         for (auto it = own_retry_.begin(); it != own_retry_.end();) {
             if (it->not_before_ms <= t) {
@@ -2149,13 +2211,19 @@ private:
             }
         }
     }
-    // Under vmtx_, with a job queued: the next one: while both queues have one, one of each in turn.
+    // Under vmtx_, with a job queued: the next one. While the node's own work and the peers' both have one, one of each in
+    // turn; of the peers', while a carrier and a receipt wait, one of each in turn.
     Job next_job_locked() {
         own_turn_ = !own_turn_;
-        std::deque<Job>& q = own_q_.empty() || (!vq_.empty() && !own_turn_) ? vq_ : own_q_;
-        Job j = std::move(q.front());
-        q.pop_front();
-        return j;
+        const bool peers = !carrier_q_.empty() || !receipt_q_.empty();
+        if (!own_q_.empty() && (!peers || own_turn_)) {
+            Job j = std::move(own_q_.front());
+            own_q_.pop_front();
+            return j;
+        }
+        carrier_turn_ = !carrier_q_.empty() && (receipt_q_.empty() || !carrier_turn_);
+        JobLines& q = carrier_turn_ ? carrier_q_ : receipt_q_;
+        return q.take(q.begin()).job;
     }
     void verify_loop() {
         while (running_) {
@@ -2163,10 +2231,10 @@ private:
             {
                 std::unique_lock<std::mutex> lk(vmtx_);
                 vcv_.wait_for(lk, std::chrono::milliseconds(200),
-                              [&] { return !vq_.empty() || !own_q_.empty() || !running_; });
+                              [&] { return queued_locked() || !running_; });
                 if (!running_) break;
                 due_parked_locked();
-                if (vq_.empty() && own_q_.empty()) continue;
+                if (!queued_locked()) continue;
                 j = next_job_locked();
                 ++vbusy_;
             }
@@ -2486,7 +2554,7 @@ private:
         {
             std::lock_guard<std::mutex> lk(vmtx_);
             if (seed_resident_ && seed_resident_(seed)) {  // keyed meanwhile: runs now
-                vq_.push_back(std::move(j));
+                queue_of(j).push_back(line_of(j), std::move(j));
             } else if (o_.parked_max == 0) {
                 st_.queue_dropped++;
                 return;
@@ -2538,7 +2606,7 @@ private:
                     ++expired;
                     continue;
                 }
-                vq_.push_front(std::move(h.job));
+                queue_of(h.job).push_front(line_of(h.job), std::move(h.job));
                 ++n;
             }
         }
@@ -2557,7 +2625,7 @@ private:
         if (s == seed_held_.end()) return 0;
         std::size_t n = 0;
         for (SeedHeld& h : s->second) {
-            vq_.push_front(std::move(h.job));
+            queue_of(h.job).push_front(line_of(h.job), std::move(h.job));
             ++n;
         }
         seed_held_.erase(s);
@@ -3212,8 +3280,8 @@ private:
         bucket_stalled_ = true;
     }
     // The frames parked for these causes, and those marked for a re-walk, run again (each a new job of its sender).
-    // A parked receipt whose cause resolved is due; the due receipts run again, the oldest first, at most the verify
-    // queue's free room at a time (no queued job dropped for them); the rest stay parked and due for the next tick.
+    // A parked receipt whose cause resolved is due; the due receipts run again, the oldest first, at most the free room of
+    // the receipts' verify queue at a time (no queued job dropped for them); the rest stay parked and due for the next tick.
     // A Monero input's cause: every (cause, id) key runs again whatever the input (the KAT hook; the follower's events
     // and a resolved context take rerun_ready_ctx).
     void rerun_parked(const std::vector<Missing>& causes) {
@@ -3274,7 +3342,7 @@ private:
         std::vector<Taken> again;
         std::vector<Job> again_receipts;
         std::size_t rewalked = 0;
-        std::size_t room = verify_room();
+        const std::size_t room = verify_room();
         {
             const NodeGuard g(*this);
             for (const Hash32& d : ds) {
@@ -3290,7 +3358,6 @@ private:
                 rewalked = rw.size();
                 for (ParkedFrame& f : rw) again.push_back(taken_locked(std::move(f)));
             }
-            room = room > again.size() ? room - again.size() : 0;
             take_due_receipts_locked(room, again_receipts);
         }
         st_.rewalks += rewalked;
@@ -3303,7 +3370,7 @@ private:
             enqueue_job(std::move(j));
         }
     }
-    // The due receipts left by a re-run (the tick): the next ones, at most the verify queue's free room.
+    // The due receipts left by a re-run (the tick): the next ones, at most the free room of their verify queue.
     void rerun_due_receipts() {
         std::vector<Job> again_receipts;
         const std::size_t room = verify_room();
@@ -3319,7 +3386,7 @@ private:
     }
     std::size_t verify_room() const {
         std::lock_guard<std::mutex> lk(vmtx_);
-        return vq_.size() < o_.verify_queue_max ? o_.verify_queue_max - vq_.size() : 0;
+        return receipt_q_.size() < o_.verify_queue_max ? o_.verify_queue_max - receipt_q_.size() : 0;
     }
     // ---- DEFERred receipts (SPEC DEFER: parked, run again when the missing data arrive) ----
     // A parked receipt's key: its one-body frame's digest (the park, its asks, its index and its due entry).
@@ -3866,7 +3933,7 @@ private:
     bool inbound_idle() const {
         if (rx_events_.load() != 0) return false;
         std::lock_guard<std::mutex> lk(vmtx_);
-        return vq_.empty() && parked_.empty() && seed_held_n_ == 0 && vbusy_.load() == 0;
+        return carrier_q_.empty() && receipt_q_.empty() && parked_.empty() && seed_held_n_ == 0 && vbusy_.load() == 0;
     }
     // Under the node lock and cumtx_: a catch-up handed to the joiner (an empty reply from position 0, JoinerPath)
     // whose tip is still not held and whose (tip, server) pair lives; a held one ended by its done test, one whose pair
@@ -5637,13 +5704,14 @@ private:
     std::set<std::uint64_t> inflight_;  // peers with a posted event in flight (emtx_)
     std::deque<std::function<void()>> events_;
 
-    mutable std::mutex vmtx_;  // verify queue, parked list, the budget, the strikes
+    mutable std::mutex vmtx_;  // verify queues, parked list, the budget, the strikes
     std::condition_variable vcv_;
-    std::deque<Job> vq_;
-    std::deque<Job> parked_;
+    JobLines carrier_q_, receipt_q_;  // the peers' verify queue, each kind up to verify_queue_max
+    JobLines parked_;                 // the peers' jobs that wait for a token or for RandomX, up to parked_max
     std::deque<Job> own_q_;      // the node's own work to run again (run_own): no cap, never dropped
     std::deque<Job> own_retry_;  // ... after a RandomX failure, each at its time
-    bool own_turn_ = false;      // the verify workers take from vq_ and own_q_ in turn
+    bool own_turn_ = false;      // the verify workers take the peers' jobs and own_q_'s in turn
+    bool carrier_turn_ = false;  // ... and of the peers' the last one taken was a carrier
     struct SeedHeld {
         std::uint64_t seq = 0;
         Job job;
@@ -5658,7 +5726,7 @@ private:
     std::mutex nkmtx_;                                     // fold_wait_, join_wait_seed_ (a leaf lock)
     std::map<std::uint64_t, Hash32> fold_wait_;            // a catch-up comparison stopped on a seed not keyed
     std::optional<Hash32> join_wait_seed_;                 // a join attempt ended on a seed not keyed
-    std::atomic<std::size_t> vbusy_{0};        // verify jobs taken from vq_ and still running (taken under vmtx_)
+    std::atomic<std::size_t> vbusy_{0};        // verify jobs taken from their queue and still running (taken under vmtx_)
     std::atomic<std::int64_t> rx_events_{0};   // owner events of received frames posted and not run yet (E-193)
     std::atomic<bool> caught_due_{false};      // every HELLO catch-up ended; K_CAUGHT waits for the drain (E-193)
     std::atomic<bool> defer_ends_{false};      // test_defer_ends
