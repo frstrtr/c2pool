@@ -26,6 +26,8 @@
 #include <thread>
 #include <chrono>
 #ifndef _WIN32
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #else
@@ -1562,6 +1564,166 @@ TEST(BroadcasterReputation, FieldsCarryNoAddress)
     EXPECT_EQ(r["source"], "dns_seed");
     EXPECT_DOUBLE_EQ(r["success_pct"].get<double>(), 50.0);
 }
+
+// Every source has its own name on the row.
+TEST(BroadcasterReputation, EachSourceHasItsName)
+{
+    const std::vector<std::pair<PeerInfo::Source, std::string>> names{
+        {PeerInfo::Source::coind, "coind"},
+        {PeerInfo::Source::addr_crawl, "addr_crawl"},
+        {PeerInfo::Source::manual, "manual"},
+        {PeerInfo::Source::dns_seed, "dns_seed"},
+        {PeerInfo::Source::fixed_seed, "fixed_seed"},
+    };
+    for (const auto& [source, name] : names) {
+        PeerInfo p;
+        p.source = source;
+        EXPECT_EQ(peer_reputation_json(p)["source"], name);
+    }
+}
+
+// The row's score is the one peer selection sorts by (compute_score(), with
+// its source, success rate and age terms), not the stored base score.
+TEST(BroadcasterReputation, ScoreIsTheSelectionScore)
+{
+    PeerInfo p;
+    p.source = PeerInfo::Source::addr_crawl;
+    p.score = 7;
+    p.first_seen = p.last_seen = std::chrono::steady_clock::now();
+    p.record_success();
+    p.record_failure();
+    ASSERT_NE(p.compute_score(), p.score);
+    EXPECT_EQ(peer_reputation_json(p)["score"], p.compute_score());
+}
+
+// get_peer_info() adds a peer's reputation to that peer's row and keeps the
+// row's own fields: the sends of the broadcaster itself move sent and
+// success_pct, the counts of the peer DB are shown after a restart of the
+// peer manager, and a slot the peer manager does not know has no reputation
+// field.
+TEST(BroadcasterReputation, PeerInfoRowCarriesThePeersReputation)
+{
+    FakeCoinPeer peer(bcast_handshake());
+    RelayCountRig rig(peer);
+    ASSERT_TRUE(rig.until([&] { return rig.handshaked(); }, std::chrono::milliseconds(20000)))
+        << "the peer never completed its handshake";
+    const auto row = [&] {
+        const auto rows = rig.on_io([&] { return rig.bc->get_peer_info(); });
+        EXPECT_EQ(rows.size(), 1u) << rows.dump();
+        const auto r = rows.empty() ? nlohmann::json::object() : rows[0];
+        EXPECT_EQ(r.value("addr", ""), rig.key);
+        EXPECT_EQ(r.value("subver", ""), "/fake:0.21/");
+        EXPECT_EQ(r.value("connected", false), true);
+        EXPECT_EQ(r.value("inbound", true), false);
+        return r;
+    };
+
+    // The local daemon's slot, before and after one relayed block.
+    auto r = row();
+    EXPECT_EQ(r.value("protected", false), true) << r.dump();
+    EXPECT_EQ(r.value("source", ""), "manual");
+    EXPECT_EQ(r.value("sent", -1), 0);
+    EXPECT_FALSE(r.contains("success_pct")) << r.dump();
+    EXPECT_FALSE(r.contains("score")) << r.dump();
+    ASSERT_EQ(rig.relay(std::vector<unsigned char>(80, 0x00)), 1u);
+    r = row();
+    EXPECT_EQ(r.value("sent", -1), 1);
+    EXPECT_DOUBLE_EQ(r.value("success_pct", -1.0), 100.0);
+
+    // The same peer from the peer DB, not protected.
+    nlohmann::json saved = nlohmann::json::object();
+    saved["protected"] = false;
+    saved["source"] = static_cast<int>(PeerInfo::Source::dns_seed);
+    saved["broadcast_successes"] = 2;
+    saved["broadcast_failures"] = 1;
+    nlohmann::json db = nlohmann::json::object();
+    db["peers"][rig.key] = saved;
+    rig.on_io([&] {
+        rig.bc->peer_manager().stop();
+        std::ofstream(rig.dir / "peers_LTC.json") << db.dump();
+        rig.bc->peer_manager().start();
+    });
+    r = row();
+    EXPECT_EQ(r.value("protected", true), false) << r.dump();
+    EXPECT_TRUE(r.contains("score")) << r.dump();
+    EXPECT_EQ(r.value("source", ""), "dns_seed");
+    EXPECT_EQ(r.value("sent", -1), 3);
+    EXPECT_DOUBLE_EQ(r.value("success_pct", -1.0), 66.7);
+
+    // The peer manager drops it after its last attempt; the slot is still there.
+    rig.on_io([&] {
+        auto& pm = rig.bc->peer_manager();
+        for (int i = 0; i < pm.config().max_connection_attempts; ++i)
+            pm.notify_disconnected(rig.key);
+        pm.prune_dead_peers();
+    });
+    ASSERT_EQ(rig.on_io([&] { return rig.bc->peer_manager().peer_count(); }), 0u);
+    r = row();
+    for (const char* k : {"protected", "score", "source", "sent", "success_pct"})
+        EXPECT_FALSE(r.contains(k)) << k << " " << r.dump();
+}
+
+#ifndef _WIN32
+// reputation_snapshot() while the peer manager is busy with a save: it does
+// not wait, and returns the last snapshot it took, which is empty before the
+// first one. The save is held inside its write: the file it writes is a FIFO
+// (hence no Windows run), and the peers fill it past any pipe buffer.
+TEST(BroadcasterReputation, SnapshotDoesNotWaitForASave)
+{
+    const auto dir = std::filesystem::temp_directory_path()
+        / ("c2pool-reputation-busy-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    boost::asio::io_context ioc;
+    PeerManagerConfig cfg;
+    cfg.max_peers = 2000;
+    CoinPeerManager pm(ioc, "LTC", dir.string(), cfg);
+    const int peers = 1000;   // each in its own /16; about 300 bytes a peer
+    for (int i = 0; i < peers; ++i)
+        pm.add_discovered_peer(NetService(std::to_string(60 + i / 250) + "." + std::to_string(i % 250) + ".32.1", 9333));
+    ASSERT_EQ(pm.peer_count(), static_cast<size_t>(peers));
+    const std::string key = "60.0.32.1:9333";
+
+    using Snapshot = std::map<std::string, nlohmann::json>;
+    // The snapshot taken while a save holds the peer manager's lock.
+    const auto snapshot_during_save = [&](Snapshot& out) {
+        const std::string fifo = (dir / "peers_LTC.json.tmp").string();
+        ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+        const int fd = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
+        ASSERT_GE(fd, 0);
+        std::thread save([&] { pm.stop(); });
+        pollfd p{fd, POLLIN, 0};
+        const bool writing = ::poll(&p, 1, 60000) == 1;
+        auto snap = std::async(std::launch::async, [&] { return pm.reputation_snapshot(); });
+        const bool returned = snap.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
+        // Read the rest, so the save ends.
+        std::vector<char> buf(65536);
+        while (::poll(&p, 1, 60000) == 1) {
+            const auto n = ::read(fd, buf.data(), buf.size());
+            if (n == 0) break;
+        }
+        save.join();
+        ::close(fd);
+        out = snap.get();
+        EXPECT_TRUE(writing) << "the save never reached its write";
+        EXPECT_TRUE(returned) << "the snapshot waited for the save";
+    };
+
+    Snapshot busy;
+    snapshot_during_save(busy);
+    EXPECT_TRUE(busy.empty()) << "no snapshot was taken before the save";
+
+    const Snapshot first = pm.reputation_snapshot();
+    ASSERT_EQ(first.size(), static_cast<size_t>(peers));
+    EXPECT_EQ(first.at(key)["sent"], 0);
+
+    pm.record_broadcast_success(key);
+    snapshot_during_save(busy);
+    EXPECT_TRUE(busy == first) << "not the last snapshot taken: " << busy.size() << " peers";
+    EXPECT_EQ(pm.reputation_snapshot().at(key)["sent"], 1);
+    std::filesystem::remove_all(dir);
+}
+#endif
 
 int main(int argc, char** argv)
 {
