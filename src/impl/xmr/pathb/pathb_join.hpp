@@ -1061,6 +1061,9 @@ struct AttemptReport {
     std::optional<Missing> missing;
     std::uint64_t vote_at = 0;             // NotServed at the hold: the activation position of the passed vote where the
                                            // candidate states the old epoch (0: none)
+    std::uint64_t vote_h = 0;              // ... and the Monero height the candidate reaches: its newest header's, whose
+                                           // P_r the follower holds (header check (3)) and whose RandomX hash meets the
+                                           // difficulty it states (check (5)); never a height a peer claims
     AdmitVerdict verdict = AdmitVerdict::Defer;
     std::uint32_t strike = 0;              // tokens of computed rows on the server's own bytes
     std::uint64_t alarms = 0;              // local alarms raised (claims, node-internal)
@@ -1991,6 +1994,7 @@ private:
                     break;
                 case Missing::Hold:
                     rep_.vote_at = vote_at(it.c);
+                    rep_.vote_h = rec(rep_.L).value_or(0);
                     return fail(AttemptEnd::NotServed, "an H_hold DEFER");
                 default: return fail(AttemptEnd::NotServed, "a DEFER the attempt cannot resolve");
             }

@@ -124,6 +124,11 @@
 //                the jobs back for its limit only, one clock for two peers;
 //   memory_passed  the same wait from a joiner's attempt: it ends when the old
 //                chain went past the memory of the vote, and at an adoption;
+//   late_joiner_hold  whom a joiner's end at the hold makes wait: a node with
+//                no chain of its own always; one with a chain only when the old
+//                chain reaches more than 96 Monero heights beyond its tip, at a
+//                height the attempt checked, not one a HELLO claims; no node at
+//                or past the activation position;
 //   open_link_moved_peer  a waiting node follows its linked peers: the newest
 //                carrier of each is the stop of the comparison with it, on the
 //                clock of its asks; a peer gone over to the new rules ends it;
@@ -9169,7 +9174,7 @@ void open_page_never_answered() {
 
 // memory_passed: J, an empty store whose table lists the vote, finds only the old chain; its joiner's attempt ends at the
 // hold. J waits at once; when the old chain went past the memory of the vote J joins it and the wait is over. A second
-// node's wait ends at an adoption whose tip lies below 24.
+// node's wait ends at an adoption whose tip lies below 24; the next attempt at the old chain does not bring it back.
 void memory_passed() {
     const JoinNet net(900);
     const pb::EpochTable with = vote_table(net);
@@ -9219,8 +9224,124 @@ void memory_passed() {
               name + (passes ? "the old chain went past the memory of the vote: J joins it with its own table, no restart"
                              : "the wait ends with the adoption")
                       + (st2.report ? ": " + rep_desc(*st2.report) : std::string()));
+        if (!passes) {
+            const pb::JoinStep st3 = h[j].run_join();
+            check(st3.report && st3.report->end == pb::AttemptEnd::NotServed && st3.report->vote_at == y
+                          && !h[j].hold_state().late && h[j].make_template(h.now).status != pb::TemplateStatus::LateWait,
+                  name + "the old chain, a few heights beyond the adopted tip, is tried again and ends at the hold again: "
+                         "the node has a chain of its own now and works on"
+                          + (st3.report ? ": " + rep_desc(*st3.report) : std::string()));
+        }
         h[j].set_join_transport(nullptr);
     }
+}
+
+// A node of the late legs that starts from the chain `n`, with the table `T`, no launch flag and the journal depth J.
+std::unique_ptr<pb::PathbNode> late_node_from(Harness& h, const KatNode& n, const pb::EpochTable& T, std::uint64_t J,
+                                              std::size_t self) {
+    pb::LoadedState st{kat_head(*n.net), n.tree, n.store, n.ar, n.bodies, 0, 0, {}};
+    for (const auto& [id, ref] : n.net->book.refs) st.refs[id] = ref;
+    st.refs[n.net->author_id] = n.net->author;
+    pb::PathbNodeConfig cfg = h.config(T, false, J);
+    cfg.rp = kVoteRp;
+    return std::make_unique<pb::PathbNode>(cfg, h.io(self), std::move(st), nullptr);
+}
+
+// late_joiner_hold: the joiner's attempt ends where the server's chain states the old epoch at 24. Two servers of one old
+// chain, whose tips reach 96 and 97 Monero heights beyond the tip of `own`, another chain at 20; a third server of an old
+// chain that is hardly past 24. E, an empty store, meets that one and waits. D starts from `own` and meets the chain at 97
+// heights: it was off for a day; it waits at 20. L starts from `own` and meets the chain at 96, whose server's HELLO claims
+// more: it works on. P starts from the release's chain at 24, 97 heights below the same old chain: past the position there
+// is nothing to wait for.
+void late_joiner_hold() {
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t F = pb::kRuledLaneParams.open_bins, step = pb::kRuledLaneParams.fresh_max;
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0);
+    ChainShape votes;  // window 0 votes for epoch 1; from 24 on the heights rise as fast as the rules allow
+    votes.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(x / kVoteRp.window == 0 ? 1 : 0, false);
+    };
+    KatNode past(net, kPruneJ, kVoteRp);
+    grow(past, y + kVoteRp.window, votes);  // twelve positions a height
+    votes.hof = [y, step](std::uint64_t x) { return x < y ? h_pos(x) : h_pos(y - 1) + step * (x + 1 - y); };
+    KatNode at96(net, kPruneJ, kVoteRp);
+    grow(at96, y - 1 + F / step, votes);
+    KatNode at97(at96);
+    ChainShape more = votes;
+    const std::uint64_t top = at96.tree.best().H + 1;
+    more.hof = [top](std::uint64_t) { return top; };
+    grow(at97, 1, more);
+    ChainShape other = votes;
+    other.nonce0 = 7300000;
+    KatNode own(net, kPruneJ, kVoteRp);
+    grow(own, y - 4, other);
+    ChainShape up;  // the release's chain up to 24, no higher than `own`
+    up.tweak = [y](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(1, false);
+        if (x >= y) b.side.rules_epoch = 1;
+    };
+    up.hof = [y](std::uint64_t x) { return h_pos(std::min(x, y - 1)); };
+    KatNode release(net, kPruneJ, kVoteRp, with);
+    grow(release, y, up);
+    const std::uint64_t H = own.tree.best().H;
+    check(at96.tree.best().H == H + F && at97.tree.best().H == H + F + 1 && release.tree.best().H == H
+                  && past.tree.best().H < kLaneB0 + F && release.ar.rows().size() == 1 && at97.ar.rows().empty(),
+          "late_joiner_hold: set-up: the old chain's two tips 96 and 97 Monero heights beyond the nodes' own");
+    Harness h(net);
+    h.nodes.push_back(node_from(h, at96, kPruneJ, 0));
+    h.nodes.push_back(node_from(h, at97, kPruneJ, 1));
+    h.nodes.push_back(node_from(h, past, kPruneJ, 2));
+    const std::size_t servers = h.nodes.size();
+    h.mon_tip = H;
+    std::deque<KatTransport> links;
+    // the node of the chain `from` (none: an empty store) hears server s, whose HELLO claims `claim` heights more than its
+    // chain has, and runs one attempt; `ended`: at the hold of 24, the height that server's chain reaches in the report
+    const auto meets = [&](const KatNode* from, std::size_t s, std::uint64_t claim, bool& ended) {
+        const std::size_t j = h.nodes.size();
+        if (from != nullptr) {
+            h.nodes.push_back(late_node_from(h, *from, with, kPruneJ, j));
+        } else {
+            pb::PathbNodeConfig cfg = h.config(with, false);
+            cfg.rp = kVoteRp;
+            h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(j)));
+        }
+        links.emplace_back(h, j);
+        h[j].set_join_transport(&links.back());
+        pb::PathbHello hello = h[s].our_hello(1000 + s, 0);
+        hello.tail.best_h += claim;
+        (void)h[j].on_hello(s, *pb::encode_pathb_hello(hello), h[j].our_hello(1000 + j, 0));
+        (void)h[j].offer_empty_store_tip(s);
+        const pb::JoinStep st = h[j].run_join();
+        ended = st.report && st.report->end == pb::AttemptEnd::NotServed && st.report->vote_at == y
+                && st.report->vote_h == h[s].tree().best().H && !st.switched;
+        return j;
+    };
+    bool ended = false;
+    const std::size_t e = meets(nullptr, 2, 0, ended);
+    check(ended && h[e].hold_state().late && h[e].hold_state().late_h == y && h[e].tree().best().pos == 0
+                  && h[e].make_template(h.now).status == pb::TemplateStatus::LateWait,
+          "late_joiner_hold: a node with no chain of its own waits at once, however few heights the old chain has");
+    const std::size_t d = meets(&own, 1, 0, ended);
+    check(ended && h[d].hold_state().late && h[d].hold_state().late_h == y && h[d].tree().best().pos == y - 4
+                  && h[d].make_template(h.now).status == pb::TemplateStatus::LateWait && !h.job(d, 1, 49000),
+          "late_joiner_hold: a node that was off for a day, its own chain at 20 and the old one 97 heights beyond it, waits "
+          "there and gives no job");
+    const std::size_t l = meets(&own, 0, F, ended);
+    const bool first = ended && !h[l].hold_state().late && h[l].make_template(h.now).status == pb::TemplateStatus::Ok;
+    const bool placed = h.mine(l, 1, 49000, /*deliver=*/false).action == pb::NodeAction::Placed;
+    h.q.clear();
+    const pb::JoinStep again = h[l].run_join();
+    check(first && placed && h[l].tree().best().pos == y - 3 && again.report && again.report->vote_at == y
+                  && !h[l].hold_state().late && h[l].make_template(h.now).status == pb::TemplateStatus::Ok,
+          "late_joiner_hold: a node at 20 with the old chain 96 heights beyond it keeps its jobs and places its share, though "
+          "its joiner ends at the hold twice and the server's HELLO claims more heights");
+    const std::size_t p = meets(&release, 1, 0, ended);
+    check(ended && !h[p].hold_state().late && h[p].tree().best().pos == y && h[p].tree().best().rs.epoch_cur == 1
+                  && h[p].make_template(h.now).status == pb::TemplateStatus::Ok,
+          "late_joiner_hold: a node at 24 with the new rules works on though the old chain is 97 heights beyond it: it is "
+          "past the position");
+    for (std::size_t j = servers; j < h.nodes.size(); ++j) h[j].set_join_transport(nullptr);
 }
 
 // open_link_moved_peer, the header path: O's old chain goes on while J waits. Each ask names O's newest carrier, and the
@@ -26509,6 +26630,7 @@ int main(int argc, char** argv) {
                                 {"open_page_never_answered", open_page_never_answered, 1},
                                 // 4,680 grown carriers to below's 16,800
                                 {"memory_passed", memory_passed, 31},
+                                {"late_joiner_hold", late_joiner_hold, 1},
                                 {"open_link_moved_peer", open_link_moved_peer, 3},
                                 {"hp_stale", hp_stale, 0},
                                 {"hp_tipkeep", hp_tipkeep, 2},

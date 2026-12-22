@@ -903,9 +903,9 @@ public:
             }
             watch_own_carriers();
         }
-        // the attempt ended where its candidate states the old epoch at a passed vote's activation position: a node
-        // below it waits
-        if (out.report && !out.switched && out.report->end == AttemptEnd::NotServed) late_mark(out.report->vote_at);
+        // the attempt ended where its candidate states the old epoch at a passed vote's activation position: does a node
+        // below it wait?
+        if (out.report && !out.switched && out.report->end == AttemptEnd::NotServed) late_hold(*out.report);
         // a completed attempt whose candidate rule (4) did not take: the node keeps its own chain, and a store not
         // caught up (K_NCU) is caught up (the store gets K_CAUGHT) once its drain is done (E-193; else the
         // caller's finish_kept)
@@ -1523,6 +1523,7 @@ public:
         bool late = false;          // the node waits for a pool with the new rules (late_mark)
         std::uint64_t late_h = 0;   // ... below this activation position
         std::uint64_t late_s = 0;   // ... since so many seconds
+        std::uint64_t late_from = 0;  // ... from this second of the node's clock: another one, another wait
     };
     HoldState hold_state() const {
         const CarrierNode& b = tree_->best();
@@ -1535,6 +1536,7 @@ public:
             s.late = true;
             s.late_h = late_->h_act;
             s.late_s = clock_s_ - late_->since_s;
+            s.late_from = late_->since_s;
         }
         return s;
     }
@@ -2010,7 +2012,7 @@ public:
             r.fold = std::move(pz->second);
             paused_.erase(pz);
             // a late node: the peer's chain moved on; the comparison goes on to its newest carrier
-            if (const auto m = moved_to_.find(peer); late_ && m != moved_to_.end()) r.fold->stop = m->second;
+            if (const auto m = moved_to_.find(peer); m != moved_to_.end()) r.fold->stop = m->second;
             r.fork = r.fold->seed;
             r.from = r.fold->last;
             r.stop = r.fold->stop;
@@ -2055,8 +2057,11 @@ public:
     bool late_checking() const {
         return late_open_ && late_clock_ && clock_s_ < late_clock_->since_s + late_check_limit_s();
     }
-    // ... the limit: the header pages that hold open_bins Monero heights, at most journal_depth headers each, each with
-    // the abandon timeout.
+    // ... the limit: the header pages that hold open_bins Monero heights at journal_depth headers a page, each with the
+    // abandon timeout. Every depth a node starts with gives one page: the least one (journal_depth_refusal) is no less
+    // than the positions of open_bins heights, and a header request asks for the node's own depth. A frame can hold fewer
+    // headers than that (encode_fc_headers packs whole headers up to the frame's size); from the node's own tip the page
+    // that started the clock and this one more reach past those heights then as well.
     std::uint64_t late_check_limit_s() const {
         return ceil_div(positions_for_heights(cfg_.p, cfg_.p.open_bins), std::max<std::uint64_t>(cfg_.journal_depth, 1))
                * cfg_.abandon_timeout_s;
@@ -3294,9 +3299,11 @@ private:
     // own (an empty store at position 0 and a load failure have none).
     void refresh_own_chain() {
         if (!joiner_ || joined_ != nullptr) return;
-        const bool own = !load_failed_ && tree_->best().pos > 0;
-        joiner_->set_own_chain(own ? &own_chain_ : nullptr);
+        joiner_->set_own_chain(has_own_chain() ? &own_chain_ : nullptr);
     }
+    // A chain of its own: the best tip above position 0, on the store's chain or on an adopted one; a load failure has
+    // none. It is the joiner's A.
+    bool has_own_chain() const noexcept { return !load_failed_ && tree_->best().pos > 0; }
 
     // A joined store, in its session (the adopted state) or after a restart (K_BLO).
     bool joined_store() const noexcept { return joined_ != nullptr || resumed_x1_.has_value(); }
@@ -3418,7 +3425,7 @@ private:
         late_open_ = false;
         if (rests_on_claims()) return;
         const CarrierNode& b = tree_->best();
-        if (late_ && b.pos >= late_->h_act) {  // a chain with the new rules took the node past that position
+        if (late_ && b.pos >= late_->h_act) {  // the best tip is at or past the marked position: the wait is over
             late_.reset();
             paused_.clear();  // the comparisons were made against the tip below it
             moved_to_.clear();
@@ -3436,8 +3443,17 @@ private:
         // one clock for the node and this position: another page, a pause or another peer does not start it again
         if (late_open_ && (!late_clock_ || late_clock_->h_act != x)) late_clock_ = LateWait{x, clock_s_};
     }
-    // The mark: the node, below h_act, waits there (0: no such position). It goes when the best tip passes h_act or a
-    // joined state is adopted; nothing of it is stored.
+    // The joiner's attempt ended at the hold: the server's chain went past the activation position vote_at of a passed
+    // vote with the old rules. A node without a chain of its own waits at once. A node with one waits when that chain
+    // reaches more than open_bins Monero heights beyond its own best tip, at the height the attempt checked (vote_h): it
+    // was off for longer than its peers keep its tip, they serve it no header page, and it would come to vote_at alone.
+    // Else it works on; at the position before vote_at late_question asks. A HELLO's height is a claim and stops no node.
+    void late_hold(const AttemptReport& r) {
+        if (has_own_chain() && r.vote_h <= tree_->best().H + cfg_.p.open_bins) return;
+        late_mark(r.vote_at);
+    }
+    // The mark: the node waits below h_act (0: no such position; a best tip at or past it: no wait). It goes when the
+    // best tip reaches h_act or a joined state is adopted; nothing of it is stored.
     void late_mark(std::uint64_t h_act) {
         if (late_ || h_act == 0 || tree_->best().pos >= h_act) return;
         late_ = LateWait{h_act, clock_s_};

@@ -492,6 +492,20 @@ int main() {
         check("LS15 while a node waits as a late one the launch order says nothing: one cause, and the lane stays closed",
               one && o1.suspend_edge && !o2.suspend_edge && !o2.resume_edge && o2.added == S::kLate &&
               o2.cleared == S::kLaunchOver && S::names(o2.causes) == "late", "names=" + S::names(o2.causes));
+        // the time of the wait, as the loop asks for it once per pass
+        S w;
+        const std::uint64_t t = 1803909900;
+        const bool began = w.late_wait(true, 1, 2, t + 2) && w.late_since == t;
+        const bool goes_on = !w.late_wait(true, 1, 3, t + 4) && w.late_since == t;
+        const bool anew = w.late_wait(true, 9, 1, t + 11) && w.late_since == t + 10;  // another wait since the last pass
+        const bool over = !w.late_wait(false, 0, 0, t + 12) && w.late_since == 0;
+        const bool next = w.late_wait(true, 9, 4, t + 14) && w.late_since == t + 10;
+        check("LS15 the time of the wait: taken when it begins, kept while it goes on",
+              began && goes_on && over && next,
+              "began/goes on/over/next=" + std::to_string(began) + "/" + std::to_string(goes_on) + "/" +
+              std::to_string(over) + "/" + std::to_string(next));
+        check("LS15 the time of the wait: a wait that ended and began again between two passes has its own", anew,
+              "since=" + std::to_string(w.late_since));
     }
     std::printf("== %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
     return fails ? 1 : 0;

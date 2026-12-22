@@ -1663,7 +1663,6 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     pb::TemplateLineState tline;  // the status and reason the template line last changed to (template_change_line)
     bool last_unverified_claims = false;
     bool template_kept = false, fork_fuse = false;
-    std::uint64_t late_since = 0;  // the late node's wait began (unix seconds; 0: none)
     std::uint64_t templates = 0, tip_extends = 0, tip_reorgs = 0, tip_orphans = 0, prunes = 0;
     pb::TemplateSeedCounts seed_counts;  // templates set with no seed, and on a branch's seed
     pb::PathbNode::PruneReport last_prune{};
@@ -1907,12 +1906,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                             pb::launch_reason_text(nv.launch).c_str());
             const LaneSuspendState::Edge edge =
                     lane_state.update(nv.hold.hold, fork_fuse, launch_state == LaunchJobs::Over, nv.hold.late);
-            if (edge.added & LaneSuspendState::kLate) {
-                late_since = unix_now_s() - nv.hold.late_s;
-                std::printf("%s\n", LaneSuspendState::late_line(late_since).c_str());
-            } else if (!nv.hold.late) {
-                late_since = 0;
-            }
+            if (lane_state.late_wait(nv.hold.late, nv.hold.late_from, nv.hold.late_s, unix_now_s()))
+                std::printf("%s\n", LaneSuspendState::late_line(lane_state.late_since).c_str());
             if (edge.suspend_edge || edge.resume_edge)
                 std::printf("lane %s: causes=%s (epoch %u, H_hold %llu)\n", edge.suspend_edge ? "SUSPEND" : "RESUME",
                             LaneSuspendState::names(edge.causes).c_str(), static_cast<unsigned>(nv.hold.epoch_cur),
@@ -2125,7 +2120,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             std::printf("%s\n", pb::status_roots_line(cur ? &cur->tip : nullptr).c_str());
             if (const std::optional<std::string> jl = pb::journal_depth_line(nv.pos, nv.base, depth_asked))
                 std::printf("%s\n", jl->c_str());
-            if (late_since != 0) std::printf("%s\n", LaneSuspendState::late_line(late_since).c_str());
+            if (lane_state.late_since != 0)
+                std::printf("%s\n", LaneSuspendState::late_line(lane_state.late_since).c_str());
             if (nv.poisoned || fork_fuse || template_kept || nv.coinbase_internal != 0 || nv.hold.hold)
                 std::printf("  ALARM:%s%s%s%s%s\n", nv.poisoned ? " store-poisoned(no template; the joiner path at the next start)" : "",
                             fork_fuse ? " fork-fuse" : "", template_kept ? " template-kept" : "",
@@ -2351,7 +2347,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             w.pathb.pending_ids = nv.pending_ids;
             w.pathb.repended_last_switch = nv.sw.last_repended;
             w.pathb.switches = nv.sw.switches;
-            w.pathb.template_status = late_since != 0 ? LaneSuspendState::late_line(late_since) : template_status_name(tstatus);
+            w.pathb.template_status = lane_state.late_since != 0 ? LaneSuspendState::late_line(lane_state.late_since)
+                                                                 : template_status_name(tstatus);
             w.pathb.hold = nv.hold.hold;
             w.pathb.fork_fuse = fork_fuse;
             w.pathb.template_kept = template_kept;

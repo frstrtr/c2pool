@@ -78,6 +78,8 @@ struct LaneSuspendState {
 
     unsigned      causes = 0;
     std::uint64_t n_hold = 0, n_fork_fuse = 0, n_launch_over = 0, n_late = 0, n_resume = 0, n_suspend = 0;
+    std::uint64_t late_since = 0;   // the wait of the late cause began (unix seconds; 0: no wait)
+    std::uint64_t late_from = 0;    // ... at this second of the node's clock
 
     bool suspended() const { return causes != 0; }
 
@@ -111,6 +113,20 @@ struct LaneSuspendState {
         if (c & kLaunchOver) add("launch-order-over");
         if (c & kLate)     add("late");
         return s.empty() ? "-" : s;
+    }
+
+    // The late node's wait as the node counts it, once per pass: `from` the second of the node's clock it began at,
+    // `waited` its seconds so far, `now` unix seconds. True: a wait began, its line is due. A wait that ended and began
+    // again between two passes has another `from`: its time is taken anew.
+    bool late_wait(bool late, std::uint64_t from, std::uint64_t waited, std::uint64_t now) {
+        if (!late) {
+            late_since = 0;
+            return false;
+        }
+        if (late_since != 0 && from == late_from) return false;
+        late_from = from;
+        late_since = now - waited;
+        return true;
     }
 
     // The owner's line of the late cause; `since`: the time the wait began, unix seconds.
