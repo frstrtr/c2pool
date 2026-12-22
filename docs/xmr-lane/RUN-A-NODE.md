@@ -839,18 +839,21 @@ others are taken as before, so the node may go on: it loses a part of the fees. 
 restart costs more: the next start walks from the anchor, and miners get no
 work from this node before that is over. Choose when, and look at the disk first.
 
-A key image is compared in all its 32 bytes. In a part known to be damaged eight
-that are the same are enough for "spent". By that rule the node asks once more
-about every transaction it holds, at once: `[output-set] the transactions held
-were asked about once more: N spend what is spent and are dropped`. When N is not
-0, a fresh template and fresh jobs go out on the spot, and a Monero block found on
-an older job with one of them is not sent, for every Monero node would refuse it.
-Shares on older jobs count as before.
+A damaged part lets no second spend into a block. The node keeps the first eight
+bytes of every key image of the parts in memory and refuses a transaction that
+has one with the same eight, in every part, damaged or not (`ki_spent` in the
+`txpool:` line). Once in some 10^12 key images that hits an honest one: this node
+then goes without its fee, and the rest of the network takes the transaction.
 
 How soon such damage is found: a round over all parts takes as many saves as
 there are parts, about 11 hours with a year of them at the default interval, and
 longer with a larger `--native-snapshot-every`. With `0` the node looks at one
-part, at its stop.
+part, at its stop. A transaction with a key image that begins like one of a part
+and goes on otherwise has that part read at the next save. Until damage is found an
+honest transaction with a ring member in a damaged row looks wrong, and the peer
+that sent it is dropped.
+With the pinned anchor its output-set file is read against its digest at every
+start. It is not read again while the node runs.
 
 **The same command works at any pool age.** The node keeps at least the last 2,048
 Monero blocks as rows, about 2.8 days. While the pool's starting block is among
