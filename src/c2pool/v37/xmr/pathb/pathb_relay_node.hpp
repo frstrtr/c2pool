@@ -560,6 +560,7 @@ public:
                 t.host = h;
                 t.port = pt;
                 targets_.push_back(t);
+                listed_[rly::peer_key(h, pt)] = Listed{h, pt};
             }
         }
         if (o_.discovery) {
@@ -572,6 +573,10 @@ public:
             book_.load(o_.book_load, now);
             for (const auto& [h, pt] : o_.seeds) book_.learn(h, pt, now, now);
             book_.take_dirty();
+            std::lock_guard<std::mutex> lk(tmtx_);
+            for (const auto& [h, pt] : o_.seeds)
+                if (const std::string k = rly::peer_key(h, pt); self_keys_.count(k) == 0)
+                    listed_.emplace(k, Listed{h, pt});
         }
         disc_slow_ms_ = disc_saved_ms_ = live_tick_ms_ = now_ms();
         if (o_.threads) {
@@ -1535,6 +1540,30 @@ private:
         t.next_try_ms = now_ms() + static_cast<std::uint64_t>(prehello_delay_s(t)) * 1000;
         t.hello_seen = false;
         t.hello_timed_out = false;
+        note_tried_locked(rly::peer_key(t.host, t.port));
+    }
+    // An address of the owner's list or of the bootstrap list. A node without a chain waits, before it takes one, until
+    // each was tried once (JoinServers).
+    struct Listed {
+        std::string host;
+        std::uint16_t port = 0;
+        bool tried = false;  // its server passed HELLO, on whoever's link; or a dial failed, a link to it ended, or it is
+                             // this node itself
+    };
+    void note_tried_locked(const std::string& key) {
+        if (const auto it = listed_.find(key); it != listed_.end()) it->second.tried = true;
+    }
+    // A node that dials nobody (set_dialing) tries none.
+    bool all_listed_tried() const {
+        if (!dialing_ && !partitioned_) return true;
+        std::lock_guard<std::mutex> lk(tmtx_);
+        return std::all_of(listed_.begin(), listed_.end(), [](const auto& kv) { return kv.second.tried; });
+    }
+    // The address of a link's server: the one this node dialled, or an accepted link's host with the port its HELLO
+    // announces. That port is a claim; the server counts as a listed one where host and port are both the listed ones.
+    static std::string server_addr(const HelloLink& l, std::uint16_t listen) {
+        if (!l.out_host.empty()) return rly::peer_key(l.out_host, l.out_port);
+        return l.remote_ip.empty() || listen == 0 ? std::string() : rly::peer_key(l.remote_ip, listen);
     }
     struct Job {
         enum class Kind : std::uint8_t { Carrier, Receipt } kind = Kind::Carrier;
@@ -3454,14 +3483,24 @@ private:
         HelloCheck c;
         bool join = false;
         const bool again = hello_ok(p);  // a second HELLO on the link: its tail changes nothing (PathbNode::on_hello)
+        const PathbHelloDecode d = decode_pathb_hello(f);
         {
             const NodeGuard g(*this);
             ours = node_->our_hello(nonce_, links_.listen_port());
             c = node_->on_hello(p, f, ours, again);
+            if (c.verdict == HelloVerdict::Accept && d.error == HelloError::None && !again) {
+                const std::string addr = server_addr(link, d.hello.listen_port);
+                bool listed = false;
+                {
+                    std::lock_guard<std::mutex> lk(tmtx_);
+                    listed = listed_.count(addr) != 0;
+                    note_tried_locked(addr);
+                }
+                node_->join_server(p, addr, listed, !link.out_host.empty());
+            }
             join = node_->joiner().queue().ready() > 0;
         }
         if (join) signal_join();
-        const PathbHelloDecode d = decode_pathb_hello(f);
         if (c.verdict != HelloVerdict::Accept || d.error != HelloError::None) {
             hello_refused(p, f, c, d, link);
             return;
@@ -4182,22 +4221,33 @@ private:
     std::optional<JoinStep> run_one_join() {
         JoinAttempted t;
         std::map<std::uint64_t, std::uint32_t> before, after;
+        std::string begins;
         {
             const NodeGuard g(*this, true);
             if (!running_ || node_->poisoned()) return std::nullopt;
+            node_->join_listed_tried(all_listed_tried());
             const bool queued = node_->joiner().queue().ready() != 0;  // pairs waiting on a P_r are not attempted
-            if (!queued && !reask_due_) return std::nullopt;
+            const bool compares = node_->comparing();  // a turn of the comparison may be due, or its end
+            if (!queued && !reask_due_ && !compares) return std::nullopt;
             // P-40: a queued pair is attempted once HELLO tails of at least join_min_peers peers name the candidates, and at
-            // a node on the old side of a passed vote once its Monero view is level
-            const bool tails = ready_peers().size() >= o_.join_min_peers && !node_->join_waits_for_monero();
+            // a node on the old side of a passed vote once its Monero view is level. The count is asked until the first
+            // chain completed: the pairs named then are attempted whatever it is later
+            const bool tails = (ready_peers().size() >= o_.join_min_peers || node_->comparison().best_L.has_value())
+                               && !node_->join_waits_for_monero();
             if (queued && !tails) st_.join_waits++;
             if (!reask_due_ && !tails) return std::nullopt;
             reask_due_ = false;
             before = link_strikes_locked();
-            if (queued && tails) st_.join_attempts++;
+            if (queued && tails && !compares) st_.join_attempts++;
+            if (tails && node_->begin_comparison()) {
+                dial_listed_ = true;
+                begins = comparison_begins_locked();
+            }
             t = node_->attempt_join(tails);
+            if (compares && t.attempt) st_.join_attempts++;
             after = link_strikes_locked();
         }
+        if (!begins.empty()) log(begins);
         // an undecodable reply frame of the attempt's server: one strike each (the link counted it)
         for (const auto& [p, n] : after) {
             const auto b = before.find(p);
@@ -4223,6 +4273,7 @@ private:
                 {
                     const NodeGuard g(*this);
                     r = node_->apply_join(std::move(sh->t));
+                    applied_locked(r);
                 }
                 std::lock_guard<std::mutex> lk(sh->m);
                 sh->s = std::move(r);
@@ -4236,10 +4287,7 @@ private:
         } else {
             const NodeGuard g(*this);
             s = node_->apply_join(std::move(t));
-        }
-        if (s->switched) {  // an adoption: the catch-ups' deferrals and waiting requests go
-            std::lock_guard<std::mutex> lk(cumtx_);
-            drop_all_catchup_asks_locked();
+            applied_locked(*s);
         }
         if (s->report) {
             const AttemptReport& rep = *s->report;
@@ -4248,7 +4296,15 @@ private:
                 ", tokens " + std::to_string(rep.strike) +
                 (rep.side_needs > 0 ? ", side branches " + std::to_string(rep.side_needs) : std::string()) +
                 (rep.what.empty() ? "" : ": " + rep.what) + ")" +
-                (s->switched ? " -> adopted, lost " + std::to_string(s->sw.lost) : ""));
+                (s->switched && !s->sw.compared ? " -> adopted, lost " + std::to_string(s->sw.lost) : ""));
+        }
+        if (s->sw.compared)
+            log("relay: the comparison is over: " + std::to_string(s->sw.servers) + " server(s), " +
+                std::to_string(s->sw.uncompared) + " of them without a verdict; " +
+                (s->switched ? "the chain up to position " + std::to_string(s->sw.L) + " is taken, lost " + std::to_string(s->sw.lost)
+                             : "this node's own chain counts more than the one up to position " + std::to_string(s->sw.L) + " and stays"));
+        // the end of a comparison can come with no attempt in the step: a server that was away spent its clock
+        if (s->report || s->sw.compared) {
             if (s->caught_up) {
                 st_.caught_up_at_ms = now_ms();
                 std::string at;
@@ -4269,18 +4325,23 @@ private:
                 const NodeGuard g(*this);
                 if (node_->kept_due() || node_->adopt_due()) kept_due_ = true;  // its drain first (E-193)
             }
+        }
+        if (s->report) {
+            const AttemptReport& rep = *s->report;
             if (rep.side_needs > 0) {
                 st_.join_side_attempts++;
                 if (rep.end == AttemptEnd::Completed) st_.join_side_completed++;
                 if (rep.end == AttemptEnd::NotServed) st_.join_side_not_served++;
             }
             if (s->report->strike > 0) {
-                strike(s->report->server, s->report->strike, false);
+                strike(rep.at_fault.empty() ? rep.server : rep.at_fault.back(), s->report->strike, false);
                 st_.join_strikes += s->report->strike;
             }
             // a RandomX failure in the attempt: node-internal, the alarm; no token; the pair re-queued, tried again as
-            // after a non-service
-            if (s->report->end == AttemptEnd::NotServed || s->report->end == AttemptEnd::NodeInternal)
+            // after a non-service. In a comparison the pause is the server's: none while another one can be asked
+            if (s->comparing)
+                join_not_before_ms_ = now_ms() + s->pause_ms;
+            else if (s->report->end == AttemptEnd::NotServed || s->report->end == AttemptEnd::NodeInternal)
                 join_not_before_ms_ = now_ms() + abandon_s_ * 1000;
             if (s->report->end == AttemptEnd::NodeInternal) {
                 if (s->report->not_keyed) {  // no alarm: the next attempt when the seed is keyed
@@ -4295,12 +4356,36 @@ private:
                 }
             }
         }
+        if (s->comparing && s->report) signal_join();  // the next turn
         {  // the attempt's end: a hand-over whose pair it ended (excluded, gone, not queued again) holds nothing
             const NodeGuard g(*this);
             std::lock_guard<std::mutex> lk(cumtx_);
             caught_up_locked();
         }
         return s;
+    }
+    // Under the node lock: the line at the start of a comparison (PathbNode::begin_comparison).
+    std::string comparison_begins_locked() const {
+        const Joiner::WaitState w = node_->comparison();
+        return "relay: this node has no chain yet: it compares the chains of its servers before it takes one, and gives no "
+               "job meanwhile: " + std::to_string(w.servers) + " server(s)" +
+               (w.tries ? " so far, listed addresses not tried yet," : ",") + " " + std::to_string(w.incoming_only) +
+               " of them known only by an incoming link";
+    }
+    // Under the node lock, in the hold that applied a join step: an adoption drops the catch-ups' deferrals and waiting
+    // requests; the end of a comparison starts a catch-up toward each tip the peers name now, as a HELLO does. In the same
+    // hold, so that nothing finds the store without a catch-up open and calls it caught up.
+    void applied_locked(const JoinStep& r) {
+        std::lock_guard<std::mutex> lk(cumtx_);
+        if (r.switched) drop_all_catchup_asks_locked();
+        for (const auto& [p, tip] : r.named) {
+            handed_over_.erase(p);
+            Catchup& c = catchup_[p];
+            c = Catchup{};
+            c.tip = tip;
+            caught_due_ = false;
+            catchup_ask_locked(p, c);
+        }
     }
 
     // ---- the tickets (JoinTransport) ----
@@ -4601,6 +4686,20 @@ private:
         const std::set<std::string> aliased = o_.discovery ? linked_node_keys() : std::set<std::string>{};
         {
             std::lock_guard<std::mutex> lk(tmtx_);
+            // a comparison began: a bootstrap address not tried yet is dialled now (one link, as a learned one); the book
+            // dials it only while places are free
+            if (dial_listed_.exchange(false))
+                for (const auto& kv : listed_) {
+                    const Listed& l = kv.second;
+                    bool held = l.tried;
+                    for (const Target& t : targets_) held = held || (t.host == l.host && t.port == l.port);
+                    if (held) continue;
+                    Target t;
+                    t.host = l.host;
+                    t.port = l.port;
+                    t.learned = true;
+                    targets_.push_back(t);
+                }
             const std::uint64_t now = now_ms();
             for (std::size_t i = 0; i < targets_.size(); ++i) {
                 Target& t = targets_[i];
@@ -4614,6 +4713,7 @@ private:
                 if (t.pid == 0 && now >= t.next_try_ms) {
                     const std::string k = rly::peer_key(t.host, t.port);
                     if (linked.count(k) != 0 || aliased.count(k) != 0) {
+                        if (aliased.count(k) != 0) note_tried_locked(k);  // its node is linked, under another address
                         t.next_try_ms = now + 5000;
                         if (t.learned) t.used = true;
                         continue;
@@ -4641,6 +4741,7 @@ private:
             dial_port_ = 0;
             const bool hello_now = pid != 0 && hello_ok(pid);
             std::lock_guard<std::mutex> lk(tmtx_);
+            if (pid == 0 || !links_.has_peer(pid)) note_tried_locked(rly::peer_key(host, port));
             if (i >= targets_.size()) continue;
             Target& t = targets_[i];
             if (pid != 0) {
@@ -4769,7 +4870,8 @@ private:
             }
             if (done_any || caught_due_.load()) caught_up_locked();
             if (kept_due_.load()) kept_locked();
-            join = (node_->joiner().queue().ready() > 0 || reask_due_) && now_ms() >= join_not_before_ms_;
+            join = (node_->joiner().queue().ready() > 0 || reask_due_ || node_->comparing())
+                   && now_ms() >= join_not_before_ms_;
         }
         {
             const NodeGuard g(*this);
@@ -4899,6 +5001,7 @@ private:
         for (Target& t : targets_)
             if (!t.self && (t.pid == p || (!oh.empty() && t.host == oh && t.port == op))) {
                 t.self = true;
+                note_tried_locked(rly::peer_key(t.host, t.port));
                 if (t.learned) t.used = true;
                 log("relay: dial target " + rly::peer_key(t.host, t.port) + " is THIS node -> never dialed again");
             }
@@ -5599,6 +5702,8 @@ private:
 
     mutable std::mutex tmtx_;  // dial targets, deferred drops
     std::vector<Target> targets_;
+    std::map<std::string, Listed> listed_;    // the owner's list and the bootstrap list, by address (tmtx_)
+    std::atomic<bool> dial_listed_{false};    // a comparison began: the listed addresses not tried yet are dialled
     std::vector<NetDrop> to_drop_;
 
     mutable std::mutex kmtx_;  // tickets

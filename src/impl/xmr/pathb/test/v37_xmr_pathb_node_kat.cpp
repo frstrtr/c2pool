@@ -20546,9 +20546,11 @@ void adoptdrain() {
 // gateadopt (E-194 (vi)): an adoption hands over to (vi) with no open read in between. adoptdrain's setup (J empty, not
 // caught up; its catch-up toward A DEFERs on a hidden P_r; A's tip offered after kCtxTtlMs; the P_r shown again; a
 // frame of A parked at J's relay, run again 30 s later) with a third peer C (its own carrier on position 1) whose and
-// J's FC_GETHEADERS are never answered: J's catch-up toward C stays open (a claim). A due end of K_NCU is tried only at
-// the tick (test_defer_ends). Reads: after the adoption (the frame in hand), and after the pump that judged the frame,
-// before the tick (the drain done, K_NCU's end due): held in both; at the tick the caught-up line, K_NCU ended.
+// J's FC_GETHEADERS are never answered: J's catch-up toward C stays open (a claim). J compares A's chain with C's: C
+// answers nothing to its limit, and A's chain is taken at the end. The adopted chain is as old as that comparison, so J
+// catches up toward the tips its peers name before K_NCU ends: C names one that J does not hold. Reads: after the
+// adoption (the frame in hand): held, no end due; once the frame is judged: C's claim alone, which opens the gate as at
+// any start, K_NCU kept; C gone: the caught-up line, K_NCU ended.
 void gateadopt() {
     const KatNet net;
     Harness h(net);
@@ -20602,32 +20604,38 @@ void gateadopt() {
         w.run();
     }
     const bool adopted = st && st->switched && st->sw.adopted && h[j.node].joined() != nullptr;
-    const bool due = h[j.node].adopt_due() && !h[j.node].caught_up() && caught_of(lines, j.node).empty();
+    const bool open_end = !h[j.node].adopt_due() && !h[j.node].caught_up() && caught_of(lines, j.node).empty();
     const bool held_in_hand = !h[j.node].drain_done() && !gate_open(h, j.node);
     const bool claim = !h[j.node].holds_tip(tip_c);
-    bool window = false, held_window = false;
-    for (int secs = 0; secs < 45 && caught_of(lines, j.node).empty(); ++secs) {
+    bool window = false, open_window = false;
+    for (int secs = 0; secs < 45 && !window; ++secs) {
         h.now += 1;
         rj.tick();
-        w.run();  // the parked frame runs at its time; K_NCU's end waits for the next tick
-        if (!window && h[j.node].drain_done() && h[j.node].adopt_due()) {
-            window = true;
-            held_window = !gate_open(h, j.node);
-        }
+        w.run();  // the parked frame runs at its time
+        window = h[j.node].drain_done();
     }
+    open_window = window && gate_open(h, j.node) && !h[j.node].caught_up() && caught_of(lines, j.node).empty();
+    w.links[1]->disconnect(w.id(1, 2));  // C leaves: its claim with it
+    w.run();
+    h.now += 1;
+    rj.tick();
+    w.run();
     w.edit = nullptr;
     g_relay_lines = nullptr;
     const std::vector<std::string> cl = caught_of(lines, j.node);
     const std::optional<CaughtLine> cline = cl.size() == 1 ? parse_caught(cl[0]) : std::nullopt;
-    std::printf("  gateadopt: offered %d; adopted %d; due %d; held in hand %d; C's claim open %d; the window (drain "
-                "done, the end due) seen %d held %d; line %s; caught up %d\n",
-                offered ? 1 : 0, adopted ? 1 : 0, due ? 1 : 0, held_in_hand ? 1 : 0, claim ? 1 : 0, window ? 1 : 0,
-                held_window ? 1 : 0, cl.empty() ? "none" : cl[0].c_str(), h[j.node].caught_up() ? 1 : 0);
-    check(offered && adopted && claim, "gateadopt: setup (A's tip adopted with a frame in hand; C's catch-up open)");
-    check(due && held_in_hand, "gateadopt: after the adoption, the frame in hand: K_NCU's end due, the gate held");
-    check(window && held_window, "gateadopt: the drain done, K_NCU's end due before the tick: the gate held");
+    std::printf("  gateadopt: offered %d; adopted %d; no end due %d; held in hand %d; C's claim open %d; the drain done "
+                "%d, the gate then open by the claim %d; line %s; caught up %d\n",
+                offered ? 1 : 0, adopted ? 1 : 0, open_end ? 1 : 0, held_in_hand ? 1 : 0, claim ? 1 : 0, window ? 1 : 0,
+                open_window ? 1 : 0, cl.empty() ? "none" : cl[0].c_str(), h[j.node].caught_up() ? 1 : 0);
+    check(offered && adopted && claim && st->sw.compared && st->sw.uncompared == 1,
+          "gateadopt: setup (A's tip adopted with a frame in hand, C silent to its limit; C's catch-up open)");
+    check(open_end && held_in_hand,
+          "gateadopt: after the adoption, the frame in hand: the gate held; K_NCU's end is not due while a peer names a tip "
+          "J does not hold");
+    check(open_window, "gateadopt: the frame judged: C's claim alone opens the gate, K_NCU kept, no line");
     check(cline && cline->form == kCaughtDone && h[j.node].caught_up() && gate_open(h, j.node),
-          "gateadopt: the caught-up line at the tick; K_NCU ended, the gate open");
+          "gateadopt: C gone: the caught-up line; K_NCU ended, the gate open");
 }
 
 // adoptdefer (an adoption: the catch-ups' deferrals go, a tip request's stay): gateadopt's setup (J empty, not caught
