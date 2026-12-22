@@ -41,18 +41,22 @@ namespace coin {
 /// a legacy accrual view: anchor unknown, not strict.
 ///
 /// Value: u8 version (1) | u32 LE anchor_height | u32 LE best_height |
-///        u8 flags (bit 0 strict, bit 1 synced) | u64 LE coins
+///        u8 flags (bit 0 strict, bit 1 synced, bit 2 ordered) | u64 LE coins
 struct SyncState {
     static constexpr uint32_t ANCHOR_UNKNOWN = 0xFFFFFFFFu;
     static constexpr uint8_t  VERSION = 1;
     static constexpr uint8_t  FLAG_STRICT = 1;
     static constexpr uint8_t  FLAG_SYNCED = 2;
+    static constexpr uint8_t  FLAG_ORDERED = 4;
     static constexpr size_t   SIZE = 1 + 4 + 4 + 1 + 8;
 
     uint32_t anchor_height{ANCHOR_UNKNOWN};  // first height whose coins the set holds (0 = from genesis)
     uint32_t best_height{0};                 // mirrors 'B'
     uint8_t  strict{0};                      // 1 = connect refuses an unknown input (full mode)
     uint8_t  synced{0};                      // 1 = the set has reached the header chain's tip once
+    uint8_t  ordered{0};                     // 1 = a partial set that misses no block since anchor_height.
+                                             // A build that does not know the flag drops it with its first
+                                             // write, so its presence says nobody else wrote to the set.
     uint64_t coins{0};                       // coins in the set (counted by the connects since anchor 0)
 
     /// The record exists (the set knows its anchor).
@@ -65,7 +69,8 @@ struct SyncState {
             v[1 + i] = static_cast<uint8_t>(anchor_height >> (8 * i));
             v[5 + i] = static_cast<uint8_t>(best_height >> (8 * i));
         }
-        v[9] = static_cast<uint8_t>((strict ? FLAG_STRICT : 0) | (synced ? FLAG_SYNCED : 0));
+        v[9] = static_cast<uint8_t>((strict ? FLAG_STRICT : 0) | (synced ? FLAG_SYNCED : 0) |
+                                    (ordered ? FLAG_ORDERED : 0));
         for (int i = 0; i < 8; ++i)
             v[10 + i] = static_cast<uint8_t>(coins >> (8 * i));
         return v;
@@ -84,6 +89,7 @@ struct SyncState {
         }
         s.strict = (v[9] & FLAG_STRICT) ? 1 : 0;
         s.synced = (v[9] & FLAG_SYNCED) ? 1 : 0;
+        s.ordered = (v[9] & FLAG_ORDERED) ? 1 : 0;
         for (int i = 0; i < 8; ++i)
             s.coins |= uint64_t(v[10 + i]) << (8 * i);
         *this = s;
