@@ -10,7 +10,8 @@
 //        attempt or a check
 //   3a   an attempt: make_template (no carried list); a status other than Ok
 //        and NoTemplate (or no source snapshot) clears the job source here,
-//        before the drain
+//        before the drain; LateCheck, a reason that passes, only pauses it
+//        (the issued jobs stay good for own shares)
 //   3a'  the lane state updated once from this pass's HOLD / FORK-FUSE
 //   drain  the --mine hits queued so far: dropped when the gate this pass
 //        computes is closed (lane_gate_preview, the held template read after
@@ -37,6 +38,8 @@
 //                                           attempt: also the source's epoch)
 //   make_template(JobNetwork&) -> PathbTemplate   3a; its network values
 //   clear()                                 the job source withdrawn
+//   pause()                                 optional: the job source paused
+//                                           at LateCheck (unset: clear())
 //   lane_update(), lane_suspended() -> bool the lane state
 //   listener_suspended() -> bool            the listener's gate before step 4
 //   view_best() -> Hash32                   the pass's node view's best tip
@@ -93,6 +96,7 @@ struct ServePassOps {
     std::function<void(ServeDue)> reset_clock;
     std::function<PathbTemplate(JobNetwork&)> make_template;
     std::function<void()> clear;
+    std::function<void()> pause;  // optional
     std::function<void()> lane_update;
     std::function<bool()> lane_suspended;
     std::function<bool()> listener_suspended;
@@ -126,7 +130,12 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
                    : made->status == TemplateStatus::NoTemplate ? PassTemplate::NoTemplate
                                                                 : PassTemplate::Cleared;
         st.last = out.tmpl;
-        if (out.tmpl == PassTemplate::Cleared) ops.clear();
+        if (out.tmpl == PassTemplate::Cleared) {
+            if (made->status == TemplateStatus::LateCheck && ops.pause)  // a reason that passes: the jobs stay good
+                ops.pause();
+            else
+                ops.clear();
+        }
     }
 
     // 3a': the lane state, once per pass

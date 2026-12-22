@@ -1836,9 +1836,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 
         // 3. the serve pass (pathb_serve_pass.hpp). 3a: the template (E2) without the carried list, at a new best tip,
         //    a Monero tip, the source's prev_id, or (behind the refresh throttle) the source's epoch or no template
-        //    held; a status other than Ok and NoTemplate clears the job source. 3a': the lane state (HOLD,
-        //    FORK-FUSE, a launch order that cannot count again); a launch order that waits clears the job source.
-        //    The --mine hits drained under the gate this pass computes. 3b: one carried-list tick (one
+        //    held; a status other than Ok and NoTemplate clears the job source (LateCheck pauses it). 3a': the lane state
+        //    (HOLD, FORK-FUSE, a launch order that cannot count again, a late node's wait); a launch order that waits
+        //    clears the job source. The --mine hits drained under the gate this pass computes. 3b: one carried-list tick (one
         //    build) on the template made this pass, or on the held one on a NoTemplate pass or a check (the throttle
         //    passed, nothing else due): the made template set with its list, the held one re-issued when its list
         //    changed; a subject off the best tip voids the list (a made template is dropped, the next pass attempts).
@@ -1893,6 +1893,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             return t;
         };
         ops.clear = [&] { jobs.clear(); };
+        ops.pause = [&] { jobs.pause(); };
         ops.lane_update = [&] {
             const LaunchJobs launch_was = launch_state;
             launch_state = launch_jobs(launch_was, nv.first_position, nv.launch == pb::LaunchReason::Counts,

@@ -31,6 +31,8 @@
 //                 template was withdrawn (clear())
 //   clear()       the template withdrawn; the issued jobs stay for a Monero
 //                 block found on them, withdrawn for own shares
+//   pause()       the template set aside for a reason that passes: no new
+//                 job; the issued jobs stay good, for own shares as well
 // Issued jobs are kept for the last kKeptTemplates templates (a found block's
 // job lives as long): a stratum session's job ring (JOBS_RING) names jobs of at
 // most that many templates. The sessions held are the binds whose get_job has
@@ -144,6 +146,12 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         tpl_.reset();
         withdrawn_.insert(kept_.begin(), kept_.end());
+    }
+    // The template set aside: no new job. The issued jobs of the kept templates stay good for own shares and for a
+    // Monero block; the node judges such a share when it comes (on_own_share). A later clear() withdraws them as ever.
+    void pause() {
+        std::lock_guard<std::mutex> lk(mu_);
+        tpl_.reset();
     }
     bool has_template() const {
         std::lock_guard<std::mutex> lk(mu_);

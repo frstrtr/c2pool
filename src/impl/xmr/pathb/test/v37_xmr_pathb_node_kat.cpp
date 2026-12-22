@@ -354,6 +354,10 @@
 //                the list still changes, old shares are receipts;
 //   onebuild     at most one carried-list build per pass (none on a pass
 //                that clears or is neither an attempt nor a check);
+//   latecheck_share  a pass that ends at LateCheck gives no new job; a share
+//                on the job given before is kept as a receipt, never placed
+//                at the vote's position, its Monero block submitted; a later
+//                Defer withdraws the job;
 //   servedecision the pass's decisions as tables (due, tick, the gate preview);
 //   mineorder    --mine hits queued before a pass are judged before its
 //                tick, on the last tick's list; the template is set after;
@@ -21546,6 +21550,8 @@ const char* status_word(pb::TemplateStatus s) {
         case pb::TemplateStatus::Poisoned: return "poisoned";
         case pb::TemplateStatus::RestsOnClaims: return "rests-on-claims";
         case pb::TemplateStatus::Hold: return "hold";
+        case pb::TemplateStatus::LateWait: return "late-wait";
+        case pb::TemplateStatus::LateCheck: return "late-check";
         case pb::TemplateStatus::ForkFuse: return "fork-fuse";
         case pb::TemplateStatus::Defer: return "defer";
         case pb::TemplateStatus::NoTemplate: return "no-template";
@@ -21576,8 +21582,8 @@ struct PassRig {
     std::function<void()> on_drain;            // after the drained hits: an admission between the pass's holds
     std::optional<bool> gate_fresh;            // the gate's fresh in place of the held template's
     pb::OwnShareRunner runner;
-    std::uint64_t made = 0, clears = 0, ticks = 0, notifies = 0, own_calls = 0, stale = 0, net_submitted = 0,
-                  net_stale = 0, dropped = 0;
+    std::uint64_t made = 0, clears = 0, pauses = 0, ticks = 0, notifies = 0, own_calls = 0, stale = 0,
+                  net_submitted = 0, net_stale = 0, dropped = 0;
     std::uint32_t tid_at_drain = 0;
     std::vector<pb::NodeEventResult> results;
     std::chrono::steady_clock::time_point drained_at{}, passed_at{};
@@ -21671,11 +21677,16 @@ struct PassRig {
             ++clears;
             js.clear();
         };
+        o.pause = [this] {
+            ++pauses;
+            js.pause();
+        };
         o.lane_update = [this] {
+            const bool waits = h[a].hold_state().late;
             launch_state = ::c2pool::v37n::xmr::launch_jobs(launch_state, nv_first, nv_counts, nv_again, job_out,
-                                                            status == pb::TemplateStatus::Ok);
+                                                            status == pb::TemplateStatus::Ok, waits);
             if (::c2pool::v37n::xmr::launch_jobs_gone(launch_state) && js.has_template()) js.clear();
-            (void)lane.update(hold, fork_fuse, launch_state == LaunchJobs::Over);
+            (void)lane.update(hold, fork_fuse, launch_state == LaunchJobs::Over, waits);
         };
         o.lane_suspended = [this] { return lane.suspended(); };
         o.listener_suspended = [this] { return gate.lane_suspended(); };
@@ -22400,6 +22411,52 @@ void onebuild() {
     check(p5.tmpl == pb::PassTemplate::Cleared && p5.subject == pb::TickSubject::None && b5 == b4 &&
                   rig.ticks == ticks3 && rig.n().carried_seq() == seq3 && !rig.js.has_template(),
           "onebuild: a pass whose template step clears: builds + " + std::to_string(b5 - b4) + " (0), no tick, seq unchanged");
+}
+
+// latecheck_share: J of LateRig, at 23, gives its miner a job for 24. Then a comparison opens: O's first header page shows
+// the old epoch there and no other page comes, so the pass's template step ends at LateCheck. No new job; the miner's two
+// hits on the job it had, one of them a Monero block, are kept as receipts, no carrier of them is placed at 24, and the
+// block is submitted. A pass that ends at Defer after it withdraws the job: a hit is stale as a share, its block is still
+// submitted.
+void latecheck_share() {
+    LateRig r(/*short_pages=*/true);
+    Harness& h = r.h;
+    PassRig rig(h, r.j.node);
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    const std::uint32_t tid = rig.mine_job();
+    (void)r.old_chain(pb::kRuledLaneParams.open_bins + 1, 49100);
+    std::uint64_t pages = 0;
+    r.w.edit = [&](FakeWire::Msg& m) {
+        if (m.to == r.j.node && !m.f.empty() && m.f[0] == pb::kOpFcHeaders && ++pages > 1) m.f.clear();
+    };
+    r.w.reconnect(r.o.node, r.j.node);
+    for (int i = 0; i < 60 && r.status() != pb::TemplateStatus::LateCheck; ++i) r.second();
+    const bool open = r.ok && p1.action == pb::TickAction::SetTemplate && tid != 0
+                      && r.status() == pb::TemplateStatus::LateCheck && h[r.j.node].tree().best().pos == r.y - 1;
+    check(open, "latecheck_share: set-up: J, at 23, gave a job for 24; the comparison that shows the old epoch there is open");
+    if (!open) return;
+    rig.queue.push_back(RigHit{tid, 1, /*network=*/false, /*share=*/true});
+    rig.queue.push_back(RigHit{tid, 2, /*network=*/true, /*share=*/true});
+    const pb::ServePassOut p2 = rig.pass(in_attempt(true));
+    check(p2.tmpl == pb::PassTemplate::Cleared && rig.status == pb::TemplateStatus::LateCheck && rig.pauses == 1
+                  && rig.clears == 0 && !rig.js.has_template() && rig.mine_job() == 0,
+          "latecheck_share: the pass ends at LateCheck: the template is set aside and no new job is given");
+    ::v37::xmr::stratum::TemplateJob job;
+    check(rig.js.rebuild_blob(tid, kRigMine, job) && !job.withdrawn && rig.stale == 0 && rig.net_submitted == 1
+                  && rig.net_stale == 0 && rig.results.size() == 2 && rig.results[0].action == pb::NodeAction::Pending
+                  && rig.results[1].action == pb::NodeAction::Pending && h[r.j.node].pending().size() == 2
+                  && h[r.j.node].own_carriers() == 0 && h[r.j.node].tree().best().pos == r.y - 1,
+          "latecheck_share: two shares on the job given before are kept as receipts and none is placed at 24; the Monero "
+          "block among them is submitted");
+    const std::uint64_t stale = rig.stale, sent = rig.net_submitted;
+    const std::size_t kept = rig.results.size();
+    rig.script = pb::TemplateStatus::Defer;
+    rig.queue.push_back(RigHit{tid, 3, /*network=*/true, /*share=*/true});
+    const pb::ServePassOut p3 = rig.pass(in_attempt(false));
+    check(p3.tmpl == pb::PassTemplate::Cleared && rig.js.rebuild_blob(tid, kRigMine, job) && job.withdrawn
+                  && rig.stale == stale + 1 && rig.net_submitted == sent + 1 && rig.results.size() == kept,
+          "latecheck_share: a pass that ends at Defer after it withdraws the job: a share on it is stale, a Monero block is "
+          "still submitted");
 }
 
 // servedecision: the pass's decisions (pathb_serve_decision.hpp) as tables. Due: each of the 256 inputs against the
@@ -26845,6 +26902,7 @@ int main(int argc, char** argv) {
                                 {"oldjobshare", oldjobshare, 0},
                                 {"keptreissue", keptreissue, 0},
                                 {"onebuild", onebuild, 0},
+                                {"latecheck_share", latecheck_share, 1},
                                 {"servedecision", servedecision, 0},
                                 {"mineorder", mineorder, 0},
                                 {"minegate", minegate, 0},
