@@ -755,6 +755,50 @@ all closed connections: by default 6,144, that is 256 connections times
 `--stratum-submit-burst` (24). The log says how many went over that. What is
 not checked when the node stops is lost; the log gives the number.
 
+### 7.3 What a miner is told, and when it is turned away
+
+| Answer to a share | What it means |
+|---|---|
+| `OK` | its hash meets the difficulty of the job (section 7.2) |
+| `Stale share` | it came too late: its job is too old, or was taken back and no longer counts |
+| `Busy: share not checked` | more shares of this connection waited than the node keeps (24). The oldest one goes unchecked, the newest are checked first |
+| `Couldn't check PoW` | this node could not compute the hash |
+| `Low diff share`, `Duplicate share` | the hash does not meet the difficulty; the same share came twice |
+| `Invalid job id` | the connection was never given such a job |
+
+A share that proves its work costs the miner nothing at the door, however fast
+such shares come. This is so for a share answered `Stale share` too, when its
+job is still kept and its hash meets the difficulty, and for one the node could
+not check. A share that claims a Monero block is checked first.
+
+The node closes a connection and refuses its address for 120 seconds
+(`--stratum-ban-seconds`) for these reasons only:
+
+- submits that prove nothing: 24 of them, and one more every 5 seconds, are
+  answered (`--stratum-submit-burst`; the hash is too weak, or the job is
+  unknown or no longer kept); the next one is not;
+- three bad shares in a row (`Low diff share`, `Duplicate share`);
+- no login within 5 seconds;
+- a submit that cannot be read.
+
+Miners behind one address share such a ban: the ones that are connected stay,
+a new connection from that address is refused until the ban ends. A mining proxy
+is one connection: what one of its miners sends counts for all of them.
+
+When the connection's 24 places are full and 24 of its shares went unchecked
+since the last answer from a check, the node reads nothing more from it until
+the next one. The shares wait in the network buffers; nothing is closed.
+
+XMRig (read at version 6.27.0) goes on mining at any of these answers but
+`Invalid job id` while this node is the first entry in its `pools` list, or the
+only one. As the **second** entry it closes its connection at every error answer,
+`Busy` and `Stale share` among them, and is back after `retry-pause` (5 seconds).
+What had reached the node is still checked. So put the node a miner should use
+first in its list. [What miner programs do](miner-programs.md) has the details.
+
+A node has 256 places for miners. One more connection is closed without an
+answer; the log says so once a status period and the status block counts them.
+
 ## 8. Read the status block
 
 Every `--status-every` seconds the node prints a block of lines to its log.
@@ -773,6 +817,8 @@ The lines to watch:
 | `found h=... id=... landed=...` | a Monero block found on this node's job |
 | `relay: peers in= out= ready= ... hello ok= rej= ...` | relay links to other pool nodes. `ready` should equal your peer count. |
 | `stratum: conns= ... own receipts=` | miner connections and the shares this node booked |
+| `miners' door: not checked busy= ... bans= ... refused banned= no-place=` | since the start: shares that went unchecked, connections that were banned or refused ([what a miner is told](#73-what-a-miner-is-told-and-when-it-is-turned-away)). `busy` grows: the miners send more than this node can check. `no-place` grows: all places are taken. |
+| `receipts: waiting own= others= ... oldest= blocks old ...` | receipts that wait for a place in a carrier, this node's own and the others'. One that finds no place within 96 Monero blocks is lost; `oldest` says how near that is. The numbers after `dropped at the peers' door` count what this node did not take from its peers. |
 | `txpool: gate= ... warm=` | the transaction pool gate and the warm latch after a restart |
 | `follower: rows= recorded= events ...` | the Monero chain index |
 | `wire RPC to monerod: TOTAL=0` | monerod RPC calls made. It stays 0 in this setup. |
