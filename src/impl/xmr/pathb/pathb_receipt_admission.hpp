@@ -327,7 +327,7 @@ struct TailResult {
 //   Unbuildable  no canonical coinbase by rule (equal Ko at hf >= 17): REFUSE,
 //                no token, no ban
 //   IdentityGuard the payee identity does not match its reference (ID-1): BAN
-//   NodeInternal side_data_v3 does not encode, the window weights != W, the
+//   NodeInternal side_data_v3 does not encode, the window has no split, the
 //                keys are not derivable or the assembly fails: local alarm +
 //                DEFER, no token (E-46); any value outside this list reads as
 //                NodeInternal

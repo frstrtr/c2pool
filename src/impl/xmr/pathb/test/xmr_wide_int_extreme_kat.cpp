@@ -6,12 +6,15 @@
 // ---------------------------------------------------------------------------
 // xmr_wide_int_extreme_kat (pathb_wide.hpp / pathb_window.hpp, C30, C35): the
 // wide-integer paths at their extremes. R = 2^64-1 with one payee of weight
-// 2^255-1 and W = 2^255-1; 10,000 payees of weight 2^64-1; N(B) at Z = 2^32-1;
-// the W_max and merge-back U320 compares at f_spend = 2^63 and d_min = 2^64-1.
+// 2^255-1 and W = 2^255-1, and of weight and W 2^256-1; the largest quotient
+// that fits 64 bits, the next one and a division by 0; 10,000 payees of weight
+// 2^64-1; N(B) at Z = 2^32-1; the W_max and merge-back U320 compares at
+// f_spend = 2^63 and d_min = 2^64-1.
 // These paths never clamp or wrap: the U320 products are EXACT, as the C35
 // width-law review requires of the money path.
 // ---------------------------------------------------------------------------
 #include <cstdint>
+#include <optional>
 
 #include "impl/xmr/pathb/pathb_emission.hpp"
 #include "impl/xmr/pathb/pathb_wide.hpp"
@@ -52,6 +55,12 @@ int main() {
         w.W = w255();
         const auto outs = pb::split(~std::uint64_t{0}, w);
         check(outs.size() == 1 && outs[0].amount == ~std::uint64_t{0}, "R = 2^64-1 to one payee of weight W");
+        // the largest W: 2^256-1
+        w.weight[id_of(1)].v.fill(~std::uint64_t{0});
+        w.W.v.fill(~std::uint64_t{0});
+        const auto top = pb::split(~std::uint64_t{0}, w);
+        check(top.size() == 1 && top[0].amount == ~std::uint64_t{0},
+              "R = 2^64-1 to one payee of weight W = 2^256-1");
     }
 
     // 10,000 payees each of weight 2^64-1: Sum(vout) == R exactly.
@@ -76,16 +85,32 @@ int main() {
             const std::uint64_t W = (rng.next() % 1000000) + 1;
             const std::uint64_t w = rng.below(W + 1);
             pb::Work rem;
-            const std::uint64_t q = pb::wide::divmod_u320_u256(
+            const std::optional<std::uint64_t> q = pb::wide::divmod_u320_u256(
                     pb::wide::mul_u256_u64(pb::Work(w), R), pb::Work(W), rem);
             const u128 prod = static_cast<u128>(R) * w;
-            if (q != static_cast<std::uint64_t>(prod / W) || rem.v[0] != static_cast<std::uint64_t>(prod % W)
+            if (!q || *q != static_cast<std::uint64_t>(prod / W) || rem.v[0] != static_cast<std::uint64_t>(prod % W)
                 || rem.v[1] || rem.v[2] || rem.v[3]) {
                 check(false, "divmod_u320_u256 matches __int128");
                 break;
             }
         }
         check(true, "divmod exact over 20000 random (R, w<=W)");
+    }
+
+    // divmod: a quotient that fits 64 bits, or none.
+    {
+        pb::Work den, rem, want;
+        den.v[3] = 1;  // 2^192
+        want.v = {~std::uint64_t{0}, ~std::uint64_t{0}, ~std::uint64_t{0}, 0};
+        pb::wide::U320 num;
+        num.v = {~std::uint64_t{0}, ~std::uint64_t{0}, ~std::uint64_t{0}, ~std::uint64_t{0}, 0};
+        const std::optional<std::uint64_t> last = pb::wide::divmod_u320_u256(num, den, rem);
+        check(last && *last == ~std::uint64_t{0} && rem == want,
+              "divmod: 2^256-1 over 2^192 is 2^64-1, remainder 2^192-1");
+        num.v = {0, 0, 0, 0, 1};
+        check(!pb::wide::divmod_u320_u256(num, den, rem), "divmod: 2^256 over 2^192 is 2^64: no quotient");
+        check(!pb::wide::divmod_u320_u256(pb::wide::mul_u64_u64(1, 1), pb::Work{}, rem),
+              "divmod: over 0: no quotient");
     }
 
     // N(B) at Z = 2^32-1 computes without overflow.

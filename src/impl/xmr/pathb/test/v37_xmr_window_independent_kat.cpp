@@ -14,6 +14,13 @@
 // order, and an empty window to be finder-only (R to the receipt payee, which
 // the coinbase builder pays).
 //
+// Every vector runs a second time with its bins sealed: each bucket passes
+// bucket_check, and the window of the buckets pays the same listed amounts. A
+// vector whose newest bin alone is above W_max or N has no such window: a sealed
+// bin is not cut by carrier position. The vector with entry work at the top of
+// u64 also has its window_root fixed: the value was computed outside this code
+// from the leaf and node byte forms of pathb_window.hpp.
+//
 // A vector whose entry work or D_net does not fit the C++ input types
 // (WinEntry.work u64, DNet u128) is reported as SKIP and counted; it is not a
 // pass.
@@ -25,6 +32,7 @@
 #include <string>
 #include <vector>
 
+#include "impl/xmr/pathb/pathb_bin_store.hpp"  // seal_from_entries
 #include "impl/xmr/pathb/pathb_emission.hpp"
 #include "impl/xmr/pathb/pathb_window.hpp"
 #include "pathb_kat_check.hpp"
@@ -159,6 +167,48 @@ int main() {
             check(listed, tag + "payee " + std::to_string(id) + " paid " + std::to_string(a) +
                                   " by pathb, absent from the independent vector");
         }
+        // The root of the largest entry values, computed outside this code (python, hashlib): five payees ascending with the
+        // weights
+        //   54     0xf95810624dd2f1aa
+        //   55     0xf95810624dd2f1a9
+        //   56     0x7fdf3b645a1cac0e
+        //   900001 0xccccccccccccccc
+        //   900002 0xa3d70a3d70a3d5
+        // leaf = sha256d(0x06 | id 32 | weight LE 32), node = sha256d(0x07 | left | its sum LE 32 | right | its sum LE 32),
+        // a node without a partner goes up as it is.
+        const pb::Hash32 root = pb::window_root(w);
+        if (std::strcmp(c.name, "u64_extreme_work") == 0)
+            check(hex(root.data(), root.size()) == "940a58cec22d5be12cbff61fbe62f29049883f3458b659d28b1e1deb8b7c7f60",
+                  tag + "window_root");
+
+        // The same bins sealed.
+        std::vector<pb::L1Bucket> buckets;
+        buckets.reserve(bins.size());
+        std::vector<pb::WinBin> sealed(bins.size());
+        bool passed = true;
+        for (std::size_t b = 0; b < bins.size(); ++b) {
+            buckets.push_back(pb::seal_from_entries(bins[b].bin, bins[b].entries));
+            passed = passed && pb::bucket_check(buckets[b]) == pb::BucketFault::None;
+            sealed[b].bin = bins[b].bin;
+            sealed[b].sealed = &buckets[b];
+        }
+        check(passed, tag + "sealed: every bucket passes bucket_check");
+        pb::detail_win::PayeeCount newest(author);
+        if (!bins.empty()) newest.add_bin(bins[0]);
+        const bool newest_cut = std::strcmp(c.stop, "wmax-newest-cut") == 0 || newest.count() > N;
+        const pb::WinEval es = pb::window_from(pb::ListedBins{sealed}, d_net, c.B, c.f_spend, N, author);
+        check(es.status == (newest_cut ? pb::WinStatus::SealedCut : pb::WinStatus::Ok),
+              tag + "sealed: a window unless the newest bin has to be cut");
+        if (es.status != pb::WinStatus::Ok) continue;
+        check(es.window.W == w.W && es.window.weight == w.weight && pb::window_root(es.window) == root,
+              tag + "sealed: W, the weights and the window_root of the open bins");
+        std::map<std::uint64_t, std::uint64_t> listed, paid;
+        for (std::size_t i = 0; i < c.n_expect; ++i) listed[c.expect[i].payee] = c.expect[i].amount;
+        if (es.window.empty_finder_only)
+            paid[c.receipt_payee] = c.R;
+        else
+            for (const pb::SplitOutput& o : pb::split(c.R, es.window)) paid[num_of(o.payee)] = o.amount;
+        check(paid == listed, tag + "sealed: the amounts of the independent vector");
     }
     std::printf("v37_xmr_window_independent_kat: %d vectors compared, %d skipped (not representable)\n", compared,
                 skipped);
