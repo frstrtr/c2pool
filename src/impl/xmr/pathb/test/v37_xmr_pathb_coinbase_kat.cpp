@@ -25,7 +25,7 @@
 // or DEFER (tip unknown); the receipt's own entry at 9990 + 10 / 10000 + 0:
 // weights sum to W, Sum(vout) == R, miner weight 0 at 10000 + 0. A window
 // holding an entry above 10000 has no split and no canonical coinbase
-// (NodeInternal: DEFER); an
+// (NodeInternal: DEFER), nor has one whose weights reach W only modulo 2^256; an
 // hf-17 receipt is REFUSED (Fused) with no token and RandomX not called.
 // ---------------------------------------------------------------------------
 #include <cstdint>
@@ -529,6 +529,26 @@ int main() {
             const Verdict vu = admit(h, w_bad, 16);
             check(vu.v == pb::AdmitVerdict::Defer && !vu.rx,
                   "undefined window, tree_root from the zero leaf -> DEFER (node-internal) before RandomX");
+        }
+
+        // (e) weights of 2^256 - 100,000 and 600,000 in a W of 500,000: equal to W
+        // modulo 2^256 only. No split, so no canonical coinbase.
+        {
+            pb::Window w_mod;
+            pb::Work near_top;
+            near_top.v.fill(~std::uint64_t{0});
+            near_top.v[0] -= 99999;
+            w_mod.weight[id_of(1)] = near_top;
+            w_mod.weight[id_of(2)] = pb::Work(600000);
+            w_mod.W = pb::Work(500000);
+            check(weights_sum(w_mod) == w_mod.W && pb::split(R, w_mod).empty(),
+                  "weights equal to W modulo 2^256: split has no outputs");
+            pb::ReceiptBodyV3 h = make_body(3, false, 0x70);
+            check(check12(h, w_mod, 16) == pb::CoinbaseCheck::NodeInternal,
+                  "weights equal to W modulo 2^256: NodeInternal");
+            commit_hash(h, pb::Hash32{});
+            const Verdict vm = admit(h, w_mod, 16);
+            check(vm.v == pb::AdmitVerdict::Defer && !vm.rx, "weights equal to W modulo 2^256: DEFER before RandomX");
         }
     }
 

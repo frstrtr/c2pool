@@ -6,13 +6,22 @@
 // ---------------------------------------------------------------------------
 // src/impl/xmr/pathb/pathb_wide.hpp
 // Path B, slice S3: the wide-integer paths of the payout window (D2.13; C30,
-// C35). Weights / raw bin sums / the window total W are ::v37::U256 (< 2^84 in
-// practice, asserted < 2^255); the products the split and the W_max / merge-back
-// tests form reach 320 bits, so a 5-limb U320 holds them EXACTLY (no clamping
-// on a money path; the products are exact and never wrap).
+// C35). Weights / raw bin sums / the window total W are ::v37::U256. Built from
+// live entries they are sums of 64-bit works and stay far below 2^256. A bucket
+// taken from another node or read from the own store holds 256-bit values as
+// they were given; what holds those is checked, each sum with its carry seen
+// (add_fits):
+//   bucket_check             the weights of a bucket's rows add up to raw_sum;
+//   select_window_bins_from  W + w_b fits 256 bits and is within W_max;
+//   split                    the payee weights add up to W, the amounts to R.
+// The products the split and the W_max / merge-back tests form reach 320 bits,
+// so a 5-limb U320 holds them EXACTLY for every U256 and u64 (no clamping on a
+// money path; the products are exact and never wrap).
 //
 //   split      : q_i = floor(R x w_i / W), R u64, w_i / W U256 -> R x w_i in
-//                U320, quotient <= R (fits u64), remainder < W (fits U256).
+//                U320; quotient <= R (fits u64) while w_i <= W, which holds in
+//                a window whose weights add up to W (weights_sum_to_W);
+//                remainder < W (fits U256).
 //   W_max      : (W + w_b) x f_spend  <=  B x min(d_min, d_min(b)), both U320.
 //   merge-back : w_X x B  <  W x f_spend, both U320.
 //
@@ -23,6 +32,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include "sharechain/v37/v37_fixed.hpp"  // ::v37::U256 (4 x u64 limbs, little-endian)
 
@@ -36,6 +46,13 @@ using Work = ::v37::U256;
 namespace wide {
 
 using u128 = unsigned __int128;
+
+// sum += x; false when the sum does not fit 256 bits (it then holds the low 256
+// of them): the low bits are below x exactly when a carry was lost.
+inline bool add_fits(Work& sum, Work x) noexcept {
+    sum += x;
+    return !(sum < x);
+}
 
 // 320-bit unsigned, 5 x u64 limbs, little-endian. Exact for every product the
 // window forms: U256 (< 2^256) x u64 (< 2^64) < 2^320.
@@ -51,7 +68,7 @@ struct U320 {
             v[i] = static_cast<std::uint64_t>(s);
             c = s >> 64;
         }
-        return *this;  // callers keep every term < 2^320 (asserted by the width law)
+        return *this;  // modulo 2^320: the window compares products and adds none
     }
     friend U320 operator+(U320 a, const U320& b) noexcept { a += b; return a; }
     friend bool operator==(const U320& a, const U320& b) noexcept { return a.v == b.v; }
@@ -86,17 +103,17 @@ inline U320 mul_u64_u64(std::uint64_t a, std::uint64_t b) noexcept {
     return out;
 }
 
-// floor(num / den) returned as u64, with the remainder (< den, so a Work), for
-// the exact split. Precondition (asserted by the caller's width law): the true
-// quotient fits u64 (num = R x w_i, w_i <= W = den, so quotient <= R <= 2^64-1).
+// floor(num / den) as u64, with the remainder (< den, so a Work), for the exact
+// split; nullopt when the quotient does not fit 64 bits, and over den 0. In the
+// split num = R x w_i and den = W: with w_i <= W the quotient is at most R.
 // Schoolbook binary long division; the running remainder stays < den < 2^256 and
-// is carried in a 6th limb head so (rem << 1) never loses a bit. den != 0.
-inline std::uint64_t divmod_u320_u256(const U320& num, const Work& den, Work& rem_out) noexcept {
+// is held in 5 limbs, so (rem << 1) never loses a bit.
+inline std::optional<std::uint64_t> divmod_u320_u256(const U320& num, const Work& den, Work& rem_out) noexcept {
     // remainder held as 5 limbs (< 2^256, but (rem<<1) can touch bit 256).
     std::array<std::uint64_t, 5> rem{0, 0, 0, 0, 0};
     std::array<std::uint64_t, 5> d{den.v[0], den.v[1], den.v[2], den.v[3], 0};
     std::uint64_t q = 0;
-    bool hi = false;  // set iff a quotient bit at index >= 64 is 1 (a width-law bug)
+    bool hi = false;  // set iff a quotient bit at index >= 64 is 1
     auto rem_ge_d = [&]() noexcept {
         for (int i = 4; i >= 0; --i)
             if (rem[i] != d[i]) return rem[i] > d[i];
@@ -123,7 +140,8 @@ inline std::uint64_t divmod_u320_u256(const U320& num, const Work& den, Work& re
     Work r;
     r.v[0] = rem[0]; r.v[1] = rem[1]; r.v[2] = rem[2]; r.v[3] = rem[3];
     rem_out = r;
-    return hi ? ~std::uint64_t{0} : q;  // hi can only fire on a width-law violation
+    if (hi) return std::nullopt;
+    return q;
 }
 
 }  // namespace wide

@@ -12,10 +12,11 @@
 //   window(bins, D_net, B, f_spend, N, author): whole bins back from the block's
 //     OWN tip until the raw work reaches COVERAGE x D_net (D_net u128, compared
 //     in U256), never past W_max per entry ((W + w_b) x f_spend <= B x
-//     min(d_min, d_min(b))), no decay; when the newest bin alone fails W_max it
-//     is cut by carrier position while W_kept x f_spend <= B x d_min(kept)
-//     (R-12); then the N rule (drop the oldest bin while payees > N; one bin
-//     left -> cut by carrier position, newest first then id ascending). Payees
+//     min(d_min, d_min(b)); a W + w_b that does not fit 256 bits is past it), no
+//     decay; when the newest bin alone fails W_max it is cut by carrier position
+//     while W_kept x f_spend <= B x d_min(kept) (R-12); then the N rule (drop the
+//     oldest bin while payees > N; one bin left -> cut by carrier position,
+//     newest first then id ascending). Payees
 //     counted for N: the identities whose total weight after shares (miner +
 //     owner + author parts, before merge-back) is > 0 (R-13). [C38, C13, K09,
 //     K11a, rulings 15/19]
@@ -29,8 +30,9 @@
 //     parts, before merge-back) has w_X x B(A_t) < W x f_spend returns its owner /
 //     author share to the contributing receipts' miners; W constant. [K11b, 24 K-1]
 //   split(R, w): q_i = floor(R w_i / W), largest remainder, ties by identity
-//     ascending, Sum(vout) == R exactly; no outputs when the weights do not
-//     sum to W. [K29a, C07, C21]
+//     ascending, Sum(vout) == R exactly; no outputs unless the weights add up to
+//     W with no carry lost, every quotient fits 64 bits and the amounts add up
+//     to R. [K29a, C07, C21]
 //   window_root: Merkle-SUM, leaf = (sha256d(0x06 || payee || LE256(w)), w),
 //     node sums bound into the hash (0x07). [S3.2]
 //
@@ -43,6 +45,7 @@
 #include <cstdint>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <utility>
 #include <vector>
@@ -79,7 +82,7 @@ struct WinEntry {
 struct WinBin {
     std::uint64_t bin = 0;  // origin bin h(r); newest bins come first in the list
     std::vector<WinEntry> entries;     // open bin: live receipt entries only
-    const L1Bucket* sealed = nullptr;  // sealed bin: its bucket (raw_sum, d_min, rows); entries empty
+    const L1Bucket* sealed = nullptr;  // sealed bin: its bucket, one that passed bucket_check; entries empty
 };
 
 // shares of one receipt's raw work (S3.1 item 10). The shares are defined iff
@@ -155,7 +158,12 @@ inline std::vector<BucketRow> rows_of(const std::vector<WinEntry>& entries) {
 }
 
 // The rows of a set of bins: open entries after shares and sealed bucket rows,
-// aggregated by (miner, owner); W = their raw work.
+// aggregated by (miner, owner); W = their raw work. Over the bins the selection
+// took, no sum here, in resolve_rows or in window_root loses a carry: W is the
+// selection's own sum of these bins or a part of it, and W x f_spend <= B x d_min
+// (W_max) holds it below 2^128; the weights of a bucket add up to its raw_sum
+// (bucket_check), an entry adds three u64 shares, and each sum below takes a
+// weight once.
 inline std::vector<BucketRow> rows_of_bins(const std::vector<WinBin>& bins, Work& W) {
     std::map<std::pair<Hash32, Hash32>, BucketRow> by;
     W = Work{};
@@ -347,6 +355,9 @@ struct WinSelect {
 
 // step 1 of window(): select whole bins back to COVERAGE x D_net, never past
 // W_max per entry ((W + w_b) x f_spend <= B x min(d_min, d_min(b))), no decay.
+// W + w_b is formed with its carry seen: a sum that does not fit 256 bits is past
+// W_max (B x d_min is below 2^128, f_spend is at least 1), so the bin is left out
+// and the window ends before it, as at any bin past W_max.
 // The newest non-empty bin failing W_max on its own is cut by carrier position
 // while W_kept x f_spend <= B x d_min(kept) (R-12). pull() yields the next bin.
 template <class Pull>
@@ -374,10 +385,11 @@ inline WinSelect select_window_bins_from(Pull&& pull, DNet D_net, std::uint64_t 
         Work bin_raw;
         std::uint64_t bin_dmin = 0;
         detail_win::bin_stats(b, bin_raw, bin_dmin);
-        const Work W_new = cum + bin_raw;
+        Work W_new = cum;
+        const bool fits = wide::add_fits(W_new, bin_raw);  // always for the first bin (cum 0)
         const std::uint64_t dmin_new = have_dmin ? std::min(d_min_g, bin_dmin) : bin_dmin;
         // W_max per entry: (W + w_b) x f_spend <= B x min(d_min, d_min(b)).
-        if (!detail_win::within_w_max(W_new, dmin_new, B, f_spend)) {
+        if (!fits || !detail_win::within_w_max(W_new, dmin_new, B, f_spend)) {
             if (out.bins.empty()) {  // the newest bin alone fails W_max: cut it (R-12)
                 if (b.sealed != nullptr) {
                     out.status = WinStatus::SealedCut;
@@ -511,25 +523,31 @@ inline Window window(const std::vector<WinBin>& bins_newest_first, DNet D_net, s
 // ---------------------------------------------------------------------------
 // split(R, window) (S3.4 `split`; K29a, C07, C21): q_i = floor(R w_i / W) in
 // U320, largest remainder, ties by payee identity ascending, Sum(vout) == R.
-// A window whose weights do not sum to W (an entry with p + give_author_bp >
-// 10000) has no split: no outputs.
+// It relies on no check made before it. No outputs (the caller's NodeInternal)
+// unless
+//   the payee weights add up to W with no carry lost, so each is at most W (they
+//     do not in a window holding an entry with p + give_author_bp > 10000);
+//   every quotient fits 64 bits;
+//   the amounts add up to R exactly.
 // ---------------------------------------------------------------------------
 struct SplitOutput {
     Hash32 payee{};
     std::uint64_t amount = 0;
 };
 
-// The payee weights sum to W exactly (merge-back only moves weight).
+// The payee weights sum to W exactly, no carry lost (merge-back only moves
+// weight): then every weight is at most W.
 inline bool weights_sum_to_W(const Window& w) {
     Work sum;
-    for (const auto& [payee, wt] : w.weight) sum += wt;
+    for (const auto& [payee, wt] : w.weight)
+        if (!wide::add_fits(sum, wt)) return false;
     return sum == w.W;
 }
 
 inline std::vector<SplitOutput> split(std::uint64_t R, const Window& w) {
     std::vector<SplitOutput> out;
     if (w.weight.empty()) return out;       // empty window -> finder-only (caller)
-    if (!weights_sum_to_W(w)) return out;   // shares undefined: no split
+    if (!weights_sum_to_W(w)) return out;   // shares undefined, or a weight above W: no split
     struct Row {
         Hash32 payee;
         Work w;
@@ -541,11 +559,12 @@ inline std::vector<SplitOutput> split(std::uint64_t R, const Window& w) {
     std::uint64_t assigned = 0;
     for (const auto& [payee, wt] : w.weight) {  // std::map -> identity ascending
         Work rem;
-        const std::uint64_t q = wide::divmod_u320_u256(wide::mul_u256_u64(wt, R), w.W, rem);
-        assigned += q;
-        rows.push_back({payee, wt, q, rem});
+        const std::optional<std::uint64_t> q = wide::divmod_u320_u256(wide::mul_u256_u64(wt, R), w.W, rem);
+        if (!q) return out;  // beyond 64 bits (W 0): no split
+        assigned += *q;
+        rows.push_back({payee, wt, *q, rem});
     }
-    std::uint64_t deficit = R - assigned;  // 0 <= deficit < count (structural)
+    std::uint64_t deficit = R - assigned;  // 0 <= deficit < count: the weights add up to W
     // largest remainder: rank by remainder desc, ties by identity ascending
     // (rows are already in identity order, so a stable sort keeps the tie order).
     std::vector<std::size_t> order(rows.size());
@@ -556,6 +575,9 @@ inline std::vector<SplitOutput> split(std::uint64_t R, const Window& w) {
         ++rows[order[j]].q;
         --deficit;
     }
+    wide::u128 paid = 0;  // the amounts add up to R exactly, or there is no split
+    for (const Row& r : rows) paid += r.q;
+    if (paid != R) return out;
     for (const Row& r : rows) out.push_back({r.payee, r.q});  // identity order
     return out;
 }
