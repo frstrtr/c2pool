@@ -332,9 +332,13 @@ number of requests times 11 s (`--pathb-abandon-timeout`). A silent one: 6 reque
 pool, about 68 min for a usual one, for each address, one after another. An
 address that nobody answers at costs up to 13 s. When no address of the lists
 answers, the node compares the pool nodes that are linked at that moment. The
-line `comparing: ...` gives the time left at most. While the node's Monero view
-is still syncing, a chain that waits for a Monero block has no limit. A restart
-begins the comparison again.
+line `comparing: ...` gives the time left at most: that of the peers still to go,
+one after another, as far as they showed their chains. On top come the checks this
+machine makes itself, the addresses not tried yet, and a last look at the newest
+shares of a peer already compared, before another chain replaces its. While the
+node's Monero view is still syncing, a chain that waits for a Monero block has no
+limit. A restart begins the comparison again. An address can be a name: the node
+behind it counts as listed also where it linked in by itself.
 
 After it the node catches up with what the pool did meanwhile
 (`template=catching up ...`), and then the first job comes. A `--pathb-launch`
@@ -795,7 +799,7 @@ The lines to watch:
 | `time: t=<unix ms>` | the line after `status: up=`: the node's wall clock when it printed the status block, in Unix milliseconds |
 | `roots: tip=<16 hex>` | the line after `time: t=`: the tip of the current template; `window_root` and `mmr_root` on `status: up=` are that tip's (`-`: no template). The web view's `roots_tip` is the same tip. |
 | `behind Monero: the newest share this node holds is on Monero block ...` | that share stands more than two blocks below the Monero tip. After a restart this is usual for a while: the node has not taken the newer shares yet. If it stays, the pool stood still or is slow, or this node has no pool peer or says `template=defer`. A pool climbs back by itself, two blocks a share at most. Until it is level no Monero block can be found; the recorded shares are paid by the blocks found after that. No line: level with Monero, or the node says `Waiting since ...` instead ([Restart and resume](#9-restart-and-resume)). |
-| `comparing: this node has not taken a chain of the pool yet ...` | a node new to the pool, or one whose store did not load, compares the chains of its peers before it takes one ([Before you start](#5-before-you-start)). The line says how many are left and for how long at most. The log line `relay: the comparison is over: ...` ends it. |
+| `comparing: this node has not taken a chain of the pool yet ...` | a node new to the pool, or one whose store did not load, compares the chains of its peers before it takes one ([Before you start](#5-before-you-start)). The line says how many are left and for how long at most, or that the node works on a chain it verified itself meanwhile. The log line `relay: the comparison is over: ...` ends it. |
 | `template=defer (...) the newest share this node holds is on Monero block ...` | this node does not have the Monero rows under that share, or their weights, and gives no work. The line says what is missing and what to do ([Restart and resume](#9-restart-and-resume)). |
 | `template <n>: tip=... x=... h=... d=... R=... n_tx=...` | a new template: the carrier tip it builds on, the Monero height `h`, the pool's `d`, the reward `R`, the transactions |
 | `found h=... id=... landed=...` | a Monero block found on this node's job |

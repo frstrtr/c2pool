@@ -159,7 +159,8 @@ inline std::optional<std::string> status_behind_line(std::uint64_t share_on, std
 
 // serve_pathb's status block, while a node without a chain compares its servers' chains (Joiner::WaitState): how many, how
 // many are left, the greatest chain so far, and the time that is left at most: each server's own limit less what it used,
-// one after another. A limit is known as far as the server showed its chain.
+// one after another. A limit is known as far as the server showed its chain. Not in it: this node's own hashing, the
+// addresses not tried yet, and the headers asked again of a server that has its verdict (Joiner::raise_best), on its clock.
 struct ComparisonStatus {
     bool stands = false;
     bool tries = false;  // an address of the lists was not tried yet
@@ -183,7 +184,9 @@ inline std::optional<std::string> status_comparison_line(const ComparisonStatus&
     else if (!c.level)
         s += "; its Monero view is not level, and a server's chain that waits for that has no limit";
     else
-        s += status_detail::fmt("; %llu s more at most, as far as those servers showed their chains", u(c.at_most_s));
+        s += status_detail::fmt("; %llu s more at most, as far as those servers showed their chains; this node's own checks and "
+                                "a last look at the newest shares of those already compared come on top",
+                                u(c.at_most_s));
     return s;
 }
 
