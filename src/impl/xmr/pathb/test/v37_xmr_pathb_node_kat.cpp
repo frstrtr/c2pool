@@ -1596,6 +1596,18 @@ void startup() {
     a.owner_fee_bp = 0xFFFFFFFFu;
     a.give_author_bp = 2;
     check(step(a) == pb::StartupStep::FeeSum, "startup (1): a sum past 2^32 is not wrapped");
+    {  // the relay's port and the miners' port
+        constexpr std::uint16_t port = 9991, next = 9992;
+        const std::string here = "127.0.0.1", other = "127.0.0.2", every = "0.0.0.0";
+        const std::string one = pb::one_port_refusal(here, port, here, port);
+        check(one.find("127.0.0.1:9991") != std::string::npos && !pb::one_port_refusal(every, port, here, port).empty()
+                      && !pb::one_port_refusal(here, port, every, port).empty(),
+              "startup: one port given for the relay and the miners, on one address or on every address: refused");
+        check(pb::one_port_refusal(here, port, here, next).empty() && pb::one_port_refusal(every, port, here, next).empty()
+                      && pb::one_port_refusal(other, port, here, port).empty()
+                      && pb::one_port_refusal(every, 0, every, 0).empty(),
+              "startup: two ports, two addresses with one port number, or any free port for both: not refused");
+    }
     a = base();
     a.journal_depth = 1151;
     a.buffers.frame = 1;  // also refused, later

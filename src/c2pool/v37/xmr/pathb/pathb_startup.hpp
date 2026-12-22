@@ -163,6 +163,19 @@ inline std::optional<std::string> fee_sum_refusal(std::uint32_t owner_fee_bp, st
     return "--node-owner-fee-pct + --give-author-pct = " + std::to_string(fee_sum) + " bp, above 10000 bp";
 }
 
+// One port given for the relay and for the miners: "" or the refusal, before anything starts: the second of the two could
+// never be opened. Two addresses may share a port number; 0.0.0.0 takes it on every address, and port 0 is any free one.
+// Hosts given by name are compared as they are written.
+inline std::string one_port_refusal(const std::string& relay_host, std::uint16_t relay_port, const std::string& miners_host,
+                                    std::uint16_t miners_port) {
+    if (relay_port == 0 || relay_port != miners_port) return {};
+    const auto every = [](const std::string& h) { return h == "0.0.0.0"; };
+    if (relay_host != miners_host && !every(relay_host) && !every(miners_host)) return {};
+    const std::string p = ":" + std::to_string(relay_port);
+    return "--relay-listen " + relay_host + p + " and the miners' port " + miners_host + p +
+           " (--stratum-bind-host, --stratum-port) are one port: the relay and the miners each need their own";
+}
+
 // A start whose own store vouches for a starting block that its Monero rows do not hold.
 inline std::string start_vouched_line(const StartupResult& r) {
     return "start: this node's Monero rows (" + (r.oldest ? std::to_string(*r.oldest) : std::string("none")) + " to " +
