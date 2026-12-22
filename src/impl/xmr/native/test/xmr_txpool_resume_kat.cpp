@@ -47,13 +47,6 @@
 //                output set holds the index tip.
 //
 // D/E/F are RED on 826898d2 (TXPOOL-RESUME) and GREEN on the fix.
-//
-//   G  DROP      A part of the output set can be found damaged after a
-//                transaction that spends what it had seen spent was let in. The
-//                pool then asks the spent view once more for every key image it
-//                holds: what is spent goes, the rest stays, the next template is
-//                without it, and a block of ours that still carries it is
-//                called invalid by the check that comes before it is sent.
 
 #include <atomic>
 #include <cstdint>
@@ -221,7 +214,6 @@ struct Chain {
 class RingSource final : public native::IRingMemberSource, public native::ISpentKeyImageView {
 public:
     std::map<std::uint64_t, native::OutputRecord> outs;
-    std::vector<Hash>                             spent;
     bool resolve(std::uint64_t amount, const std::vector<std::uint64_t>& abs,
                  std::vector<native::OutputRecord>& out) const override {
         if (amount != 0) return false;
@@ -233,11 +225,7 @@ public:
         }
         return true;
     }
-    bool is_spent(const Hash& ki) const override {
-        for (const Hash& s : spent)
-            if (s == ki) return true;
-        return false;
-    }
+    bool is_spent(const Hash&) const override { return false; }
 };
 
 Hash hash_hex(const char* hex) {
@@ -609,52 +597,6 @@ void test_f_hold(Golden& g) {
 #endif
 }
 
-// ===========================================================================
-void test_g_drop_spent(Golden& g) {
-    std::printf("== G. drop: the spent view learns that a part is damaged, and the pool asks once more ==\n");
-    Chain c;
-    if (!c.ok) return;
-    RingSource view = g.rings;   // the output set's answers; they change below
-    RelayedTxPool pool;
-    pool.set_input_consensus_sources(&view, &view);
-    (void)seat_tip_(pool, kAnchorHeight);
-    pool.set_synced(true);
-    (void)pool.on_relayed(peer(1), g.blobs, /*fluff=*/true);
-    native::tmpl::NativeTemplatePolicy pol;
-    pol.band_div = 0;
-    native::tmpl::NativeMinerDataSource source(*c.idx, pool, pol, &pool);
-    std::string why;
-    // 1: the next template lists it; 0: it does not; -1: there is no template
-    const auto listed = [&](const Hash& id) {
-        const auto md = source.snapshot(&why);
-        if (!md) return -1;
-        for (const auto& t : md->tx_backlog)
-            if (t.id == id) return 1;
-        return 0;
-    };
-    const Hash a = g.ids[0], b = g.ids[1];
-    const bool held = listed(a) == 1 && listed(b) == 1;
-    const std::vector<Hash> before = pool.drop_spent();
-    const std::vector<Hash> kis    = pool.key_images_of(a);
-    if (!kis.empty()) view.spent.push_back(kis.back());
-    const std::vector<Hash> gone = pool.drop_spent();
-    kat::checkf(held && before.empty() && !kis.empty() && gone == std::vector<Hash>(1, a) && pool.key_images_of(a).empty()
-                    && !pool.key_images_of(b).empty(),
-                "G1 the transaction that spends what is spent goes, and one that touches nothing of it stays (%zu gone: %s)",
-                gone.size(), why.c_str());
-    kat::checkf(listed(a) == 0 && listed(b) == 1, "G2 the next template is without it and has the other (%s)", why.c_str());
-
-    // What the relay and the index ask before a block of ours goes out: one from a job that was given out before.
-    const auto tip = c.idx->view().tip();
-    std::vector<Hash> mined, spent;
-    const bool clean = tip && c.idx->probe_mined(tip->id, {a, b}, {}, mined, spent) && mined.empty() && spent.empty();
-    c.idx->never_mine(gone);
-    const bool asked = tip && c.idx->probe_mined(tip->id, {a, b}, {}, mined, spent);
-    kat::checkf(clean && asked && mined == gone && spent.empty(),
-                "G3 a block of ours that carries it is called invalid before it is sent, one with the other is not (%zu named)",
-                mined.size());
-}
-
 }  // namespace
 
 int main() {
@@ -667,7 +609,6 @@ int main() {
         test_d_credit();
         test_e_regain();
         test_f_hold(g);
-        test_g_drop_spent(g);
     }
     return kat::report("xmr_native_txpool_resume_kat");
 }

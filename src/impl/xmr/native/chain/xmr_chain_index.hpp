@@ -814,15 +814,6 @@ public:
     // How many tx ids / key images the mined oracle currently covers.
     std::size_t mined_tx_count() const { std::lock_guard<std::mutex> lk(mu_); return mined_tx_.size(); }
 
-    // Transactions no valid block can carry any more: they spend what was spent further back than the oracle's own
-    // record goes (RelayedTxPool::drop_spent). From here on the oracle answers for them as for one mined at height 0:
-    // no template takes one, and a block of ours that carries one, found on a job that was out before, is neither
-    // sent nor built on (the hygiene checks here and in the block relay).
-    void never_mine(const std::vector<Hash>& ids) {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (const Hash& id : ids) mined_tx_.emplace(key_(id), 0);
-    }
-
     // --- IChainServing -------------------------------------------------------------------
     PeerSyncData our_sync_data() const override {
         std::lock_guard<std::mutex> lk(mu_);

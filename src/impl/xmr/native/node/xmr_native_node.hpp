@@ -1046,11 +1046,6 @@ public:
     // save has put a pair of the walk there. From any thread.
     bool keeps_a_snapshot() const noexcept { return snap_keeps_.load(); }
 
-    // How many transactions the relayed pool let go because a damaged part of the output set had passed them
-    // (drop_spent_). A template made before the last of them may list one: who gives out jobs makes it anew when this
-    // number moves. From any thread.
-    std::uint64_t spent_dropped() const noexcept { return spent_dropped_.load(); }
-
     std::vector<TipRecord> tips() const {
         std::lock_guard<std::mutex> lk(rec_mu_);
         return tips_;
@@ -2309,25 +2304,8 @@ private:
         }
         try {
             read_parts_again(cfg_.snapshot_path, outputs_, looked_at_, [this](const std::string& line) { say_(line); });
-            drop_spent_();
         } catch (const std::exception&) {   // the next save looks again
         }
-    }
-
-    // A part was found damaged since the last look: before that, a transaction that spends once more what a key image
-    // of this part had spent was let in, and a block with it is one every Monero node refuses. So the pool asks once
-    // more about all it holds; what goes is never mined here, whatever job a block was found on; and the owner of the
-    // jobs makes fresh ones (spent_dropped).
-    void drop_spent_() {
-        const std::size_t damaged = outputs_.damaged_parts();
-        if (damaged == damaged_seen_) return;
-        const std::vector<Hash> gone = txpool_.drop_spent();
-        index_.never_mine(gone);
-        spent_dropped_ += gone.size();
-        damaged_seen_ = damaged;
-        say_("[output-set] the transactions held were asked about once more: " + std::to_string(gone.size())
-             + " spend what is spent and are dropped"
-             + (gone.empty() ? "" : "; a fresh template and fresh jobs follow, and a block found on an older job with one is not sent"));
     }
 
     // The first step of a save and the last of a start's load (step 1 of xmr_output_parts.hpp): the final blocks the
@@ -2851,8 +2829,6 @@ private:
     bool                              snap_sign_ = false;               // its sign is on the disk (all four as above)
     std::atomic<bool>                 snap_keeps_{false};               // it is still there (keeps_a_snapshot)
     std::size_t                       looked_at_ = 0;                   // parts read again so far (the snapshot's loop)
-    std::size_t                       damaged_seen_ = 0;                // damaged parts the pool was asked for (the same loop)
-    std::atomic<std::uint64_t>        spent_dropped_{0};                // what it let go for them (spent_dropped)
     // COLD-BOOT-3: event-queue overflow / backpressure evidence (rec_mu_; the
     // atomic mirrors the queue size for the index's download hold).
     std::atomic<std::size_t>          chain_events_n_{0};
