@@ -587,7 +587,9 @@ log says `template: none`). The node keeps its miners connected then and sends
 a new job as soon as it has a template. Work on the job it took back still
 counts while the reason passes by itself (no peer, catching up, a missing
 input), a Monero block on that job can still win, and the node can check the
-share. Any other share on it is answered `Stale share`.
+share. Such a block can still win while the node knows of one newer Monero
+block at most; with two it cannot. Any other share on that job is answered
+`Stale share`.
 
 If that lasts, put the second node first in the miner's list, or stop this
 node: its miners then move on. A stopped node does not catch up with the
@@ -595,9 +597,10 @@ network, so start it again later.
 
 ### 7.2 Shares that do not count
 
-A share is checked before it is answered. The pool's rules judge it after
-that, sometimes later: when a missing block has arrived, or when a carrier
-places it. If it does not count in the end, the log says so, one line each:
+A share is checked before it is answered. `OK` says that its hash meets the
+difficulty of the job, no more. The pool's rules judge it before that answer
+goes out, or later when it waits for a missing block; then a carrier has to
+place it. If it does not count in the end, the log says so, one line each:
 
 `client 7 share NOT COUNTED: <reason> (<which share>)`
 
@@ -606,7 +609,7 @@ places it. If it does not count in the end, the log says so, one line each:
 | `its job was withdrawn`, `its job is not kept any more` | the share came too late for its job |
 | `too old for its place in the pool's chain`, `its block height is closed in the pool's chain` | the pool's chain went on without it |
 | `below the pool's share difficulty`, `refused by the pool's rules (row R..)` | the rules do not accept it |
-| `this node's data is broken`, `this node is still taking over the pool's chain`, `this node took over another chain of the pool`, `the chain switched and its body is not held` | this node cannot count it. With broken data, restart the node. |
+| `this node's data is broken`, `this node is still taking over the pool's chain`, `this node took over another chain of the pool`, `the chain switched and its body is not held`, `this node stops`, `this node could not judge it` | this node cannot count it. With broken data, restart the node. |
 
 With `--stratum-tell-not-counted` the miner gets the same reason in its own
 log, `Share not counted: <reason>.`, once per connection and reason until a
@@ -614,8 +617,12 @@ share counts again. No reply changes and no connection is closed. It is off
 because it was read in the code of XMRig 6.27.0 only: other miner programs and
 proxies may answer such a line in another way.
 
-A miner whose connection breaks loses no share that this node had already
-read: such shares are still checked, only the reply is missing.
+A miner whose connection breaks does not lose the shares that had reached
+this node by then: they are still checked, only the reply is missing. This
+holds while the node runs and still keeps their job, within the limits that
+every connection has for its submits, and for up to 6,144 waiting shares of
+all closed connections together (the log says how many went over that). What
+is not checked when the node stops is lost; the log gives the number.
 
 ## 8. Read the status block
 
