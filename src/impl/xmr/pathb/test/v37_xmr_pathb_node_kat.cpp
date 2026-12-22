@@ -17,7 +17,8 @@
 //                receipt; the next carriers carry it (no uncles; credited at
 //                its origin bin), 1 bin after the switch (carry-bins);
 //   racelate     the same, carried 3 bins after the switch (the 3+ bucket);
-//   raceskip     the loser's P_r not held at its switch: repend-skipped 1;
+//   raceskip     the loser's P_r not held at its switch: its receipt put aside
+//                for the receipt park (repend-waits 1);
 //   carriage     17 carriable pending receipts: the first 16 in the canonical
 //                order; a carriable receipt is carried by default (R2); the 16
 //                carried receipts of other payees counted foreign-carried;
@@ -332,6 +333,9 @@
 //                it drops it no more, nor does the job source's memory; one
 //                that came after the withdrawal leaves, and one whose bin
 //                closed;
+//   canjudge     whether the node can judge an own share now, with its words:
+//                a sound node yes; one whose store failed a write and one that
+//                rests on claims no;
 //   jobring      the ring of jobs: ids that give no job push none out, four
 //                newer ones that gave a job or stand at a higher Monero height
 //                do; two builds at once, the slow one last; every order of six
@@ -21201,6 +21205,35 @@ void arrivalkept() {
           "arrivalkept: a kept share leaves when its bin closes at the best chain, not a block earlier; its end is named");
 }
 
+// canjudge: PathbNode::can_judge_own, one half of the serve loop's late rule, and the words of cannot_judge: a sound
+// node; a node whose store failed a write (its own share is refused with those words); a node after a load failure (its
+// state rests on claims).
+void canjudge() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true);
+    for (int i = 0; i < 3; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 90 + static_cast<std::uint32_t>(i));
+    }
+    const std::optional<pb::PathbJob> j = h.job(a, 1, 95);
+    const bool sound = h[a].can_judge_own();
+    h[a].faults().fail_switch = true;
+    const pb::NodeEventResult r = h.mine(a, 1, 94);
+    const std::string broken = "this node's data is broken";
+    const pb::NodeEventResult later = j ? h[a].on_own_share(*j, 95, pb::Hash32{}, 3) : pb::NodeEventResult{};
+    check(sound && j && r.action == pb::NodeAction::NodeInternal && h[a].poisoned() && !h[a].can_judge_own() &&
+                  h[a].cannot_judge() == broken && r.own_refused == broken && later.own_refused == broken && later.own_tag == 3,
+          "canjudge: a sound node can judge an own share; one whose store failed a write cannot, and says so for the share");
+    h.kvs.push_back(std::make_unique<MemoryKv>());
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(table0(net), false), h.io(h.nodes.size()), h.kvs.back().get(),
+                                                      pb::PathbNode::LoadFailed{}));
+    const pb::PathbNode& c = *h.nodes.back();
+    check(c.rests_on_claims() && !c.can_judge_own() &&
+                  c.cannot_judge() == std::string("this node is still taking over the pool's chain"),
+          "canjudge: a node whose state rests on claims cannot judge an own share");
+}
+
 // jobring: the ring of jobs (PathbJobSource).
 //   none     a job on t1, then four ids that give no job at the same Monero height: a share on t1 counts and a Monero
 //            block on it is put together; withdrawn after that, a later share is stale and the block stays;
@@ -26406,6 +26439,7 @@ int main(int argc, char** argv) {
                                 {"orderedstop", orderedstop, 0},
                                 {"arrivalrule", arrivalrule, 0},
                                 {"arrivalkept", arrivalkept, 0},
+                                {"canjudge", canjudge, 0},
                                 {"jobring", jobring, 1},
                                 {"listwithdraw", listwithdraw, 0},
                                 {"listquiet", listquiet, 0},
