@@ -144,9 +144,8 @@ struct PathbNodeConfig {
     RatchetParams rp = kRuledRatchetParams;
     std::uint64_t journal_depth = 0;  // P-01 (floor J_0, journal_depth_refusal): the depth the node runs with
     // The --journal-depth asked, when the store carried less at the start (0, or at most journal_depth: nothing more):
-    // own_body_horizon and monero_rows_floor alone read it, so that the prune leaves a later start what it needs to load
-    // at that depth, and the Monero rows what it needs to judge there. No journal, frame, request, template or verdict
-    // does.
+    // own_body_horizon alone reads it, so that the prune leaves a later start what it needs to load at that depth; the
+    // Monero rows follow what the prune leaves (monero_rows_floor). No journal, frame, request, template or verdict does.
     std::uint64_t prune_for_depth = 0;
     RelayBuffers buffers{};           // P-10, P-11
     std::uint64_t headers_frame_bytes = 0;  // P-14: one FC_HEADERS frame
@@ -156,7 +155,8 @@ struct PathbNodeConfig {
     std::uint64_t pending_cap = 0;          // P-09 (0: relay_horizons(p).pending_cap)
     std::uint64_t waiting_cap = 0;          // P-47 (0: waiting_cap_default())
     // P-51: positions kept through the best tip (absent: the P-51 default, join_serve_floors); a value below the
-    // node's own horizon is raised to it
+    // node's own horizon is raised to it. None of them keeps a Monero row: a node that keeps every body of the pool has
+    // the same Monero rows as one that prunes (monero_rows_floor)
     std::optional<std::uint64_t> body_keep;    // --pathb-body-keep: carrier bodies, tree nodes
     std::optional<std::uint64_t> header_keep;  // --pathb-header-keep: carrier headers
     std::optional<std::uint64_t> side_keep;    // --pathb-side-keep: side headers, side views
@@ -610,27 +610,27 @@ public:
         const std::uint64_t f1 = cfg_.p.open_bins > 0 ? cfg_.p.open_bins - 1 : 0;
         return h > f1 ? h - f1 : 0;
     }
-    // The lowest Monero height whose row the windows of a frame this node may still judge read:
-    //   the oldest such carrier stands on the journal's base, L - J (own_chain_judged); J the larger of the depth the
-    //   node runs with and prune_for_depth;
-    //   a carrier on a parent of record H carries receipts of the open bins, H - (F - 1) at the lowest, made on tips up to
-    //   Fresh blocks lower: H - (F + Fresh - 1);
-    //   the window of each of those tips reads its own DIFFICULTY_BLOCKS_COUNT rows (rows_floor, at that one record: the
-    //   best tip's own record lies higher and decides nothing).
-    // A receipt made on a side branch brings that branch's own carriers to be judged (CarrierRole::Closure); it forks up to
-    // J_0 below the carrier's parent, and in a long climb their windows can read rows below this floor.
-    // It stands while the pool makes no share and climbs with its shares, so the rows it asks for are as many as the pool
-    // is behind Monero, and more. A store whose first record lies above L - J (a young chain, a joined one) is read there:
-    // it holds no carrier below it, so no frame's tip and no window lies there. None: no view of the best tip held.
+    // The lowest Monero height whose row this node keeps for its pool: the rows go as deep as the pool's blocks it holds.
+    //   The windows. A window is read at a tip whose body is held, and reads the DIFFICULTY_BLOCKS_COUNT rows under it.
+    //   The lowest body held is the root's, the tree's lowest node: L - J - J_0 or below in a store that was pruned, x0 - 1
+    //   in a joined one, position 0 in a young one. So this holds the rows of the oldest carrier still judged, of the
+    //   receipts it carries, of the side branches they were made on (CarrierRole::Closure), of a page of headers from the
+    //   root up, and of the span of a join at L.
+    //   The headers of a join. It resolves the Monero block of every header down to the record under its prefix start
+    //   (pre_start's read_lo): that block's own row, no window. The store's first record lies at or below read_lo in a
+    //   store that was pruned (prune_floors) and at most one position above it in a joined one; the header below stands up
+    //   to Fresh blocks lower. A header of record H stands on block H - 1. In a pool that climbed two blocks a share this
+    //   is the lower of the two, and without it the node could not join another branch for hours after the climb.
+    // --pathb-body-keep and --pathb-header-keep keep no row: with one of them it is the floor the prune would have left
+    // without them (rows_floor_no_flags_).
+    // It stands while the pool makes no share, and rises where the prune raises the root, so the rows it asks for are as
+    // many as the pool is behind Monero, and more; a join served from here holds the root, and them, while it lasts
+    // (JoinServeHold). None: no view of the best tip held.
     //   Node policy: the caller keeps the Monero rows by it, and no frame, template or verdict reads it. A row held too
-    // long costs memory; a row let go too early leaves its frames deferred.
+    // long costs memory; a row let go too early leaves its frames deferred, or a heavier branch out of reach.
     std::optional<std::uint64_t> monero_rows_floor() const {
-        const LaneView v = store_->view_at(store_->best_tip());
-        if (!v.ok()) return std::nullopt;
-        const std::uint64_t tip = v.pos(), first = store_->first_record_pos();
-        const std::uint64_t J = std::max(store_->journal_depth(), cfg_.prune_for_depth);
-        const std::uint64_t oldest = v.record(std::max(tip > J ? tip - J : 0, first));
-        return rows_floor(cfg_.p, oldest, oldest);
+        if (rows_floor_no_flags_) return rows_floor_no_flags_;
+        return rows_floor_of(tree_->genesis().pos, store_->first_record_pos());
     }
     // The Monero block the pool's newest share here was made on (P_t of the best tip); none: its body is not held. The
     // keeper of the rows reads it: that block can have lost its race since, and then no main-chain row stands for it.
@@ -1870,6 +1870,12 @@ public:
         std::uint64_t sides = 0;    // side headers, side views
     };
     PruneFloors prune_floors(std::uint64_t now_s) {
+        return prune_floors(now_s, cfg_.body_keep, cfg_.header_keep, cfg_.side_keep);
+    }
+    // The same with the three flags as given here.
+    PruneFloors prune_floors(std::uint64_t now_s, const std::optional<std::uint64_t>& body_keep,
+                             const std::optional<std::uint64_t>& header_keep,
+                             const std::optional<std::uint64_t>& side_keep) {
         PruneFloors f;
         const std::uint64_t tip = store_->tip_pos();
         const JoinServeFloors p51 = serve_floors_now();
@@ -1877,9 +1883,9 @@ public:
             if (!n) return dflt;
             return tip + 1 > *n ? tip + 1 - *n : 0;
         };
-        f.bodies = kept(cfg_.body_keep, p51.bodies);
-        f.records = kept(cfg_.header_keep, p51.headers);
-        f.sides = kept(cfg_.side_keep, p51.bodies);
+        f.bodies = kept(body_keep, p51.bodies);
+        f.records = kept(header_keep, p51.headers);
+        f.sides = kept(side_keep, p51.bodies);
         if (const std::optional<JoinServeFloors> h = held_floors(now_s)) {
             f.bodies = std::min(f.bodies, h->bodies);
             f.records = std::min(f.records, h->headers);
@@ -1937,6 +1943,11 @@ public:
         if (stopped() || load_failed_ || attempting_) return out;
         out.floors = prune_floors(now_s);
         out.floors_set = true;
+        if (cfg_.body_keep || cfg_.header_keep) {  // the Monero rows as if neither were given (monero_rows_floor)
+            const PruneFloors d = prune_floors(now_s, std::nullopt, std::nullopt, std::nullopt);
+            const std::uint64_t at = std::max(d.records, out.first);
+            rows_floor_no_flags_ = rows_floor_of(std::max({d.bodies, out.root, at}), at);
+        }
         const std::uint64_t held_first = std::max(out.first, head_.first_pos);
         const std::uint64_t root = std::max(out.floors.bodies, out.root);
         const std::uint64_t first = std::min(std::max(out.floors.records, held_first), root);
@@ -2844,6 +2855,21 @@ private:
             ++it;
         }
         return out;
+    }
+
+    // monero_rows_floor for a tree whose lowest node is at `root` and a store whose first record is at `first` (at or
+    // above the first one held). rows_floor's second record is the best tip's, for the receipts of the bins open there. It
+    // decides only in a chain that spans fewer blocks than the open bins: from the first floor of a start
+    // (first_rows_floor) the floor comes up to position 0's own window with it.
+    std::optional<std::uint64_t> rows_floor_of(std::uint64_t root, std::uint64_t first) const {
+        const LaneView v = store_->view_at(store_->best_tip());
+        if (!v.ok()) return std::nullopt;
+        const std::uint64_t tip = v.pos(), fin = seal_depth(cfg_.p), fresh = cfg_.p.fresh_max;
+        const std::uint64_t windows =
+                rows_floor(cfg_.p, v.record(root), v.record(std::max(tip > fin ? tip - fin : 0, first)));
+        const std::uint64_t h_first = v.record(first);
+        const std::uint64_t headers = h_first > fresh + 1 ? h_first - fresh - 1 : 0;
+        return std::min(windows, headers);
     }
 
     // The node's own body horizon at the best tip L: min(s(L), L - P-04 + 1), s(L) = one position below the first
@@ -4114,6 +4140,9 @@ private:
     BucketServeBudget budget_;
     PathbKv* kv_ = nullptr;
     StoreHead head_;
+    // With --pathb-body-keep or --pathb-header-keep: the Monero rows' floor the last prune step would have left without
+    // them. It outlives a switch of the chain: the floor in force at the caller has it already and never falls.
+    std::optional<std::uint64_t> rows_floor_no_flags_;
     // The store's mark that it caught up (K_CAUGHT), into the caller's batch. Never while the best tip is the first
     // position.
     void put_caught_up(LaneBatch& b) const { b.put(store_keys::caught(cfg_.record_chain), encode_caught()); }

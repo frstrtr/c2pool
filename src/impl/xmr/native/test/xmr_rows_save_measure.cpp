@@ -9,13 +9,17 @@
 // src/impl/xmr/native/test/xmr_rows_save_measure.cpp
 //
 // How long a save of the chain image holds the index's lock, by the number of
-// rows the index keeps. A pool node keeps one row for each Monero block since
-// its pool's newest share, so a pool that stands still for a month has 22,432
-// of them and one that stands for a year 263,632; the image is written whole,
-// under the lock, every five minutes. Beside it: how long another thread that
-// asks the index for its tip waits meanwhile, what the follower rows' save
-// takes (the serve loop's own time, once a minute, the index's lock taken once
-// a row), and what the next start takes to load the image.
+// rows the index keeps. A pool node keeps one row for each Monero block its
+// pool is behind: 21,600 for a pool that stood still for a month, 262,800 for a
+// year. To these come the rows under the pool blocks it holds: 1,221 at twelve
+// shares to a Monero block, 13,297 after thousands of shares two blocks apart,
+// 69,797 there with --journal-depth 15744. So 22,432 stands for a month and
+// 263,632 for a year at twelve shares a block, within 389 rows, and 332,597 is
+// the most a year can ask for. The image is written whole, under the lock,
+// every five minutes. Beside it: how long another thread that asks the index
+// for its tip waits meanwhile, what the follower rows' save takes (the serve
+// loop's own time, once a minute, the index's lock taken once a row), and what
+// the next start takes to load the image.
 //
 // A program to run by hand, on the machine in question. It judges nothing: its
 // numbers are the machine's, so it is no test, it is not registered with ctest
@@ -24,7 +28,7 @@
 //   cmake --build <dir> --target xmr_native_rows_save_measure
 //   <dir>/src/impl/xmr/native/test/xmr_native_rows_save_measure [rows ...]
 //
-// The rows given, or 2048 22432 263632, ascending; about 1 kB of memory a row.
+// The rows given, or 2048 22432 263632 332597, ascending; about 1 kB of memory a row.
 // ---------------------------------------------------------------------------
 
 #include <unistd.h>
@@ -209,7 +213,7 @@ bool measure(Walk& w, std::uint64_t n) {
 int main(int argc, char** argv) {
     std::vector<std::uint64_t> sizes;
     for (int i = 1; i < argc; ++i) sizes.push_back(std::strtoull(argv[i], nullptr, 10));
-    if (sizes.empty()) sizes = {2048, 22432, 263632};
+    if (sizes.empty()) sizes = {2048, 22432, 263632, 332597};
     std::sort(sizes.begin(), sizes.end());
     const std::filesystem::path dir =
         std::filesystem::temp_directory_path() / ("xmr_rows_save_measure_" + std::to_string(::getpid()));

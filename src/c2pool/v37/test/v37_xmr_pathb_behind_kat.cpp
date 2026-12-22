@@ -42,13 +42,14 @@
 //                   store is opened: from its chain image, and without one, from
 //                   the boot row, with neither image nor row weights.
 //   R  THE RISE     a journal of 64 and 158 shares: a climb to the Monero tip,
-//                   two days of pause, a climb of 92 shares. The floor rises with
-//                   the shares, and the index lets the rows under it go. What the
-//                   node may still judge has its rows all the same: the window of
-//                   a tip 97 blocks under the record J back has its last row and
-//                   no row more; and a heavier branch that forks on the oldest
-//                   parent still judged, whose first carrier carries a receipt
-//                   made on that tip, is judged, placed and adopted.
+//                   two days of pause, a climb of 92 shares. The rows go as deep
+//                   as the pool blocks held, and none here is let go: the floor
+//                   comes up to the window of position 0, and the index lets the
+//                   rows under it go. That window has its last row and no row
+//                   more; and a heavier branch that forks on the oldest parent
+//                   still judged, whose first carrier carries a receipt made on a
+//                   tip 97 blocks under it, is judged, placed and adopted. A store
+//                   that is cut, and its rows, are v37_xmr_pathb_node_kat's.
 //   O  THE ORPHAN   the newest share stands on a Monero block that lost its
 //                   race, then two days without a share and a restart: no walk
 //                   brings that block back, the kept rows do. The next share is
@@ -273,12 +274,13 @@ pb::PathbNodeConfig config(const pathb_kat::KatNet& net, const Chain& c, bool la
 }
 // How far the pool's newest share stands behind the Monero tip.
 std::uint64_t behind(const Monero& m, const pb::PathbNode& n) { return m.tip() + 1 - n.tree().best().h; }
-// The floor by its words, not by the function under test. A frame's parent lies J back at the lowest; it can carry a
-// receipt on a tip 97 blocks under that parent's record; that tip's window reads 735 rows.
+// The floor by its words, not by the function under test. No store of this test is ever cut, so the lowest pool block
+// held is position 0's, and its window reads the 735 rows under its record. The first floor lies 97 rows lower, as for the
+// receipts of the bins open at a tip on that record; it comes up as the newest share leaves those bins behind.
 std::uint64_t floor_due(const pb::PathbNode& n) {
     const pb::LaneView v = n.store().view_at(n.store().best_tip());
-    const std::uint64_t J = n.store().journal_depth();
-    return v.record(v.pos() > J ? v.pos() - J : 0) - (pb::kOpenBins + pb::kFreshMax - 1) - pb::DIFFICULTY_BLOCKS_COUNT;
+    const std::uint64_t open = v.record(v.pos()) - (pb::kOpenBins + pb::kFreshMax - 1);
+    return std::min(v.record(0), open) - pb::DIFFICULTY_BLOCKS_COUNT;
 }
 // The oldest row an index holds at the tip `m` under that floor: the boot row until the count lets rows go.
 std::uint64_t oldest_due(std::uint64_t m, std::uint64_t floor) {
@@ -491,7 +493,7 @@ void pause(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem::
     }
 }
 
-// ---- R: the floor rises with the shares ------------------------------------------
+// ---- R: the floor comes up to the lowest pool block held ---------------------------
 void rise(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem::path& dir) {
     constexpr std::uint64_t DEEP = 64;                                  // the journal of node a
     constexpr std::uint64_t UNDER = pb::kOpenBins + pb::kFreshMax - 1;  // 97: a carried receipt's tip under its carrier's parent
@@ -538,16 +540,15 @@ void rise(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem::p
           "rise: at every share the index holds exactly the rows from the floor up, and the floor has risen with the shares (the "
           "first wrong share " + std::to_string(rows_bad) + ", now from " + std::to_string(one.oldest()) + ")");
 
-    // the lowest tip whose window a may still read, and the one before it, two blocks lower
-    const auto rows_of = [&](std::uint32_t x) {
-        const pb::CarrierBodyV3* body = a.bodies().get(ids[x]);
+    // the lowest tip whose window a may still read, position 0 on the pool's starting block, and one block lower
+    const auto rows_of = [&](std::uint64_t height) {
         pb::WindowInputs in;
-        return body != nullptr && one.view.window_inputs(body->own.blob.prev_id, MAJOR, in).selected();
+        return one.view.window_inputs(c.ids[height - ROOT], MAJOR, in).selected();
     };
-    const bool low = rows_of(LATE), under = rows_of(LATE - 1);
-    check(low && !under, "rise: the window of the tip 97 blocks under the record J back has its rows (" +
-                                 std::to_string(low ? 1 : 0) + "), that of the share before it has lost its last ones (" +
-                                 std::to_string(under ? 1 : 0) + ")");
+    const bool low = rows_of(POOL_H), under = rows_of(POOL_H - 1);
+    check(low && !under, "rise: the window of the lowest pool block held, position 0, has its rows (" +
+                                 std::to_string(low ? 1 : 0) + "), and there is no row more: one block lower the last one is "
+                                 "gone (" + std::to_string(under ? 1 : 0) + ")");
 
     // b stands on PARENT: it carries the late receipt, and goes on alone for longer than a did
     const bool in_hand = !late.empty() && b.on_receipt_body(0, late).action == pb::NodeAction::Pending;
