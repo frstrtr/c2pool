@@ -204,6 +204,9 @@ python3 explorer/explorer.py \
   --web-port 9090
 ```
 
+It reads the node token from `~/.c2pool/web-admin.token`; for a node run with
+`--data-dir DIR`, add `--c2pool-token-file DIR/web-admin.token`.
+
 Then browse `http://localhost:9090/`. The explorer shows block details, decoded
 coinbase scripts, and THE commitment proofs for c2pool-found blocks, and links
 out to a public explorer (default Blockchair) for anything outside the stored

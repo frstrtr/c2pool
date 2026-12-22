@@ -95,6 +95,22 @@ RUN_CWD="$work/cwd" run "relative --settings, run elsewhere" off --settings s/my
 RUN_CWD="$work/cwd" run "relative --data-dir, run elsewhere" off --data-dir dd
 run "no settings file" started@127.0.0.1
 
+# explorer.py gets the node token's file: <data dir>/web-admin.token.
+token() {
+    local name=$1 expect=$2; shift 2
+    local got
+    got=$(cd "$work/cwd" && HOME="$work/home" C2POOL_DRY_RUN=1 bash "$work/start.sh" "$@" 2>&1 \
+              | sed -n 's/^explorer:.* --c2pool-token-file \([^ ]*\).*/\1/p')
+    if [ "$got" = "$expect" ]; then
+        echo "ok   $name: $got"
+    else
+        echo "FAIL $name: token file '$got', want '$expect'"; fail=1
+    fi
+}
+token "default data dir" "$work/home/.c2pool/web-admin.token"
+token "--data-dir DIR, token file" "$work/data/web-admin.token" --data-dir "$work/data"
+token "relative --data-dir, token file" "$work/data/web-admin.token" --data-dir data
+
 # explorer.py takes --host and binds it.
 ex="$(dirname "$start_sh")/explorer/explorer.py"
 if [ -f "$ex" ]; then

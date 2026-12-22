@@ -27,6 +27,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -37,7 +38,8 @@
 #include <vector>
 
 #ifndef _WIN32
-#include <unistd.h>   // geteuid
+#include <sys/wait.h>   // WEXITSTATUS
+#include <unistd.h>     // geteuid
 #endif
 
 #include <boost/asio/ip/address.hpp>
@@ -56,6 +58,10 @@
 #include <core/config_endpoint.hpp>
 #include <core/settings_file.hpp>
 #include <core/param_catalog.hpp>
+
+#ifndef C2POOL_SRC_ROOT
+#error "C2POOL_SRC_ROOT must be defined for the in-tree client KAT"
+#endif
 
 namespace {
 
@@ -1335,6 +1341,115 @@ TEST(WebLocalOnly, TokenFileNotServed)
         }
     }
 }
+
+#ifndef _WIN32
+// scripts/c2pool-admin and explorer/explorer.py read the token file and send
+// the token.
+TEST(WebLocalOnly, InTreeClientsSendTheNodeToken)
+{
+    const std::filesystem::path repo = std::filesystem::path(C2POOL_SRC_ROOT).parent_path();
+    const auto run = [](const std::string& cmd, std::string& out) {
+        out.clear();
+        FILE* p = ::popen((cmd + " 2>&1").c_str(), "r");
+        if (!p)
+            return -1;
+        char buf[512];
+        for (std::size_t n; (n = std::fread(buf, 1, sizeof(buf), p)) > 0;)
+            out.append(buf, n);
+        const int st = ::pclose(p);
+        return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    };
+    std::string out;
+    if (run("command -v bash && command -v curl && command -v python3", out) != 0)
+        GTEST_SKIP() << "needs bash, curl and python3";
+
+    TempDir d;
+    write_file(d.token_file(), core::test::kNodeToken + "\n");
+    write_file(d.path / "other.token", std::string(64, 'f') + "\n");
+    // 127.1 is this host too, but no name the clients take for it.
+    LocalServer s([](core::WebServer& w) { core::test::give_node_token(w, {"127.1"}); });
+    const std::string port = ":" + std::to_string(s.port);
+    const std::string url = "http://127.0.0.1" + port;
+
+    const auto admin = [&](const std::string& token_file, const std::string& args) {
+        return run("http_proxy=http://127.0.0.1:1 C2POOL_HTTP_URL=" + url + " C2POOL_TOKEN_FILE='"
+                       + (d.path / token_file).string() + "' bash '" + (repo / "scripts/c2pool-admin").string()
+                       + "' " + args, out);
+    };
+    for (const char* args : {"bans list", "ban 203.0.113.7 60", "unban 203.0.113.7", "whitelist list",
+                             "whitelist add 203.0.113.7:9326", "whitelist remove 203.0.113.7:9326",
+                             "peers list", "peers drop 203.0.113.7", "peers dial 203.0.113.7:9326",
+                             "coin peers list ltc", "coin peer add ltc 203.0.113.7:9333"}) {
+        EXPECT_EQ(admin("web-admin.token", args), 0) << args << ": " << out;
+        EXPECT_EQ(admin("other.token", args), 22) << args;
+        EXPECT_NE(out.find("send the token in <data-dir>/web-admin.token"), std::string::npos) << out;
+        EXPECT_EQ(admin("missing.token", args), 22) << args;
+        EXPECT_EQ(out.find(core::test::kNodeToken), std::string::npos) << out;
+    }
+    EXPECT_EQ(s.calls.load(), 7) << "each change reached the node once";
+
+    // The default file, ~/.c2pool/web-admin.token, is for a URL that names
+    // this host; for any other one the file must be given.
+    std::filesystem::create_directories(d.path / "home" / ".c2pool");
+    std::filesystem::copy_file(d.token_file(), d.path / "home" / ".c2pool" / "web-admin.token");
+    const auto admin_default = [&](const std::string& to, const std::string& token_file) {
+        return run("env -u C2POOL_TOKEN_FILE HOME='" + (d.path / "home").string() + "' C2POOL_HTTP_URL='" + to
+                       + "' " + token_file + " bash '" + (repo / "scripts/c2pool-admin").string()
+                       + "' ban 203.0.113.7", out);
+    };
+    for (const std::string& to : {url, "http://LocalHost" + port, "127.0.0.1" + port})
+        EXPECT_EQ(admin_default(to, ""), 0) << to << ": " << out;
+    EXPECT_EQ(s.calls.load(), 10);
+    for (const std::string& to : {"http://127.1" + port, "http://127.0.0.1@127.1" + port,
+                                  "http://localhost.example" + port, "http://192.0.2.1" + port,
+                                  "http://127.0.0.1" + port + "@127.1" + port}) {
+        EXPECT_EQ(admin_default(to, ""), 2) << to;
+        EXPECT_NE(out.find("set C2POOL_TOKEN_FILE"), std::string::npos) << out;
+    }
+    EXPECT_EQ(s.calls.load(), 10) << "nothing was sent";
+    EXPECT_EQ(admin_default("http://127.1" + port, "C2POOL_TOKEN_FILE='" + d.token_file().string() + "'"), 0) << out;
+    EXPECT_EQ(s.calls.load(), 11);
+
+    const auto explorer = [&](const std::string& home, const std::string& args,
+                              const std::string& to = "http://127.0.0.1") {
+        return run("HOME='" + (d.path / home).string() + "' http_proxy=http://127.0.0.1:1 python3 -B -c \""
+                   "import sys; sys.path.insert(0, sys.argv[1]); import explorer; "
+                   "print(explorer.C2PoolClient(sys.argv[2] + '/api/explorer', 'ltc', *sys.argv[3:])"
+                   ".call('getblockchaininfo'))\" '" + (repo / "explorer").string() + "' " + to + port + args, out);
+    };
+    const int before = s.calls.load();
+    EXPECT_EQ(explorer("nohome", " '" + d.token_file().string() + "'"), 0) << out;
+    EXPECT_EQ(explorer("home", ""), 0) << out;   // the default file
+    EXPECT_EQ(s.calls.load(), before + 2);
+    // As above: the default file is for a URL that names this host.
+    EXPECT_NE(explorer("home", "", "http://127.1"), 0);
+    EXPECT_EQ(s.calls.load(), before + 2);
+    EXPECT_EQ(explorer("home", " '" + d.token_file().string() + "'", "http://127.1"), 0) << out;
+    EXPECT_EQ(s.calls.load(), before + 3);
+    EXPECT_NE(explorer("nohome", ""), 0);
+    EXPECT_NE(explorer("home", " '" + (d.path / "other.token").string() + "'"), 0);
+    EXPECT_EQ(s.calls.load(), before + 3);
+
+    // It says why the node refused it, once.
+    const auto alive = [&](const std::string& to, const std::string& token_file) {
+        run("python3 -B -c \"import sys; sys.path.insert(0, sys.argv[1]); import explorer; "
+            "c = explorer.C2PoolClient(sys.argv[2] + '/api/explorer', 'ltc', sys.argv[3]); "
+            "print(c.is_alive(), c.is_alive())\" '" + (repo / "explorer").string() + "' " + to + " '"
+                + (d.path / token_file).string() + "'", out);
+        return out;
+    };
+    EXPECT_EQ(alive(url, "web-admin.token"), "True True\n");
+    const std::string answered = "c2pool-ltc: the node answered 403: ";
+    alive(url, "other.token");
+    EXPECT_NE(out.find(answered + "send the token in <data-dir>/web-admin.token (HTTP Basic, any user name); "
+                       "give its token with --c2pool-token-file <data-dir>/web-admin.token\n"),
+              std::string::npos) << out;
+    EXPECT_EQ(out.find(answered), out.rfind(answered)) << "once: " << out;
+    alive("http://127.0.1" + port, "web-admin.token");
+    EXPECT_NE(out.find(answered + "Host must be localhost, a 127.0.0.0/8 address, [::1] or a "
+                       "--web-local-host name\n"), std::string::npos) << out;
+}
+#endif
 
 // --web-local-auth and web.local_auth.
 TEST(WebLocalOnly, WebLocalAuthValues)

@@ -39,7 +39,9 @@ Usage:
     python3 explorer.py --coin dash --rpc-host 127.0.0.1 --rpc-port 9998 \
                         --rpc-user user --rpc-pass pass
 
-    # Against a running c2pool node's explorer API:
+    # Against a running c2pool node's explorer API. It needs the node token,
+    # read from ~/.c2pool/web-admin.token, or, for a node run with --data-dir,
+    # from --c2pool-token-file DIR/web-admin.token:
     python3 explorer.py --coin dash --c2pool http://127.0.0.1:8080/api/explorer
 
     # Back-compat: legacy LTC + DOGE two-chain mode (unchanged defaults):
@@ -61,6 +63,7 @@ import time
 import traceback
 import urllib.request
 import urllib.error
+import urllib.parse
 from base64 import b64encode
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -606,12 +609,35 @@ class RpcClient:
         return None, None
 
 
-class C2PoolClient:
-    """Client adapter for c2pool's explorer REST API."""
+def default_c2pool_token_file():
+    """The node token of a c2pool node run without --data-dir."""
+    if os.name == "nt":
+        return os.path.join(os.environ.get("APPDATA") or ".", "c2pool", "web-admin.token")
+    return os.path.join(os.environ.get("HOME") or ".", ".c2pool", "web-admin.token")
 
-    def __init__(self, base_url, chain):
+
+def is_loopback_url(url):
+    """True when the URL names this host: localhost, 127.0.0.0/8 or [::1]."""
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host in ("localhost", "::1") or re.fullmatch(r"127(\.\d{1,3}){3}", host) is not None
+
+
+class C2PoolClient:
+    """Client adapter for c2pool's explorer REST API.
+
+    /api/explorer needs the node token (HTTP Basic, any user name). It is read
+    from token_file on every request, so a node that starts later, or a
+    replaced token, needs no restart here. With no token_file the default one
+    is used, for a URL that names this host only.
+    """
+
+    def __init__(self, base_url, chain, token_file=None):
         self.base_url = base_url.rstrip('/')
         self.chain = chain  # coin id, e.g. "dash", "ltc", "doge"
+        self.token_file = token_file
+        if token_file is None and is_loopback_url(base_url):
+            self.token_file = default_c2pool_token_file()
+        self._refusal_shown = False
         self.url = base_url  # for status display
         self.label = f"c2pool-{chain}"
 
@@ -637,16 +663,49 @@ class C2PoolClient:
         else:
             raise ValueError(f"Unknown method: {method}")
 
+    # The token goes to the node only: not to a proxy, not after a redirect.
+    _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
     def _get(self, path, timeout=10):
         url = self.base_url + path
         req = urllib.request.Request(url)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        token = self._token()
+        if not token:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode())
+        req.add_unredirected_header(
+            "Authorization", "Basic " + b64encode(f":{token}".encode()).decode())
+        with self._opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode())
+
+    def _token(self):
+        try:
+            with open(self.token_file) as f:
+                return f.read().strip()
+        except (OSError, TypeError, ValueError):
+            return ""
+
+    @staticmethod
+    def _refusal(error):
+        """Why the node refused: its "reason", and what to do for the token."""
+        try:
+            reason = str(json.loads(error.read(4096).decode()).get("reason") or "")
+        except Exception:
+            reason = ""
+        text = ": " + reason if reason.isprintable() and reason else ""
+        if not text or "send the token" in reason:
+            text += "; give its token with --c2pool-token-file <data-dir>/web-admin.token"
+        return text
 
     def is_alive(self):
         try:
             self.call("getblockchaininfo", timeout=3)
             return True
+        except urllib.error.HTTPError as e:
+            if e.code == 403 and not self._refusal_shown:
+                self._refusal_shown = True
+                print(f"{self.label}: the node answered 403" + self._refusal(e), file=sys.stderr)
+            return False
         except Exception:
             return False
 
@@ -2397,6 +2456,9 @@ def main():
     parser.add_argument("--rpc-pass", default=None, help="Coin daemon RPC password")
     parser.add_argument("--rpc-cookie", default=None, help="Path to a bitcoin-style .cookie file (overrides user/pass)")
     parser.add_argument("--c2pool", default=None, help="c2pool explorer API URL (e.g. http://127.0.0.1:8080/api/explorer)")
+    parser.add_argument("--c2pool-token-file", default=None, metavar="FILE",
+                        help="The c2pool node's token for its explorer API: <data-dir>/web-admin.token "
+                             "(default: ~/.c2pool/web-admin.token, for a c2pool URL on this host)")
 
     # Back-compat: legacy LTC + DOGE two-chain mode (unchanged defaults)
     parser.add_argument("--ltc-host", default="192.168.86.26", help="[legacy] Litecoin RPC host")
@@ -2453,7 +2515,7 @@ def main():
 
         if args.c2pool:
             # c2pool explorer API — coin from --coin or /web/currency_info symbol.
-            tmp = C2PoolClient(args.c2pool, coin_id or "coin")
+            tmp = C2PoolClient(args.c2pool, coin_id or "coin", args.c2pool_token_file)
             if not coin_id:
                 sym = (tmp.currency_info().get("symbol", "") or "").lower()
                 for cid, prof in COIN_PROFILES.items():
@@ -2463,7 +2525,7 @@ def main():
             if not coin_id:
                 print("ERROR: could not detect coin from c2pool node; pass --coin explicitly.")
                 sys.exit(2)
-            rpc = C2PoolClient(args.c2pool, coin_id)
+            rpc = C2PoolClient(args.c2pool, coin_id, args.c2pool_token_file)
         else:
             host = args.rpc_host or "127.0.0.1"
             user = args.rpc_user
@@ -2490,7 +2552,7 @@ def main():
     else:
         # Legacy LTC + DOGE two-chain mode (regression-preserving defaults).
         if args.ltc_c2pool:
-            ltc_rpc = C2PoolClient(args.ltc_c2pool, "ltc")
+            ltc_rpc = C2PoolClient(args.ltc_c2pool, "ltc", args.c2pool_token_file)
         else:
             ltc_rpc = RpcClient(args.ltc_host, args.ltc_port, args.ltc_user, args.ltc_pass, "LTC")
         coins["ltc"] = {"rpc": ltc_rpc, "profile": COIN_PROFILES["ltc"]}
@@ -2498,7 +2560,7 @@ def main():
 
         if not args.no_doge:
             if args.doge_c2pool:
-                doge_rpc = C2PoolClient(args.doge_c2pool, "doge")
+                doge_rpc = C2PoolClient(args.doge_c2pool, "doge", args.c2pool_token_file)
             else:
                 doge_rpc = RpcClient(args.doge_host, args.doge_port, args.doge_user, args.doge_pass, "DOGE")
             coins["doge"] = {"rpc": doge_rpc, "profile": COIN_PROFILES["doge"]}

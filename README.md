@@ -1567,7 +1567,7 @@ use `auto`; keep `--stratum-http=false` (the default). The startup log says whic
 
 `getwork`, `submitwork`, `getblocktemplate`, `submitblock` and `mining.submit` need the first three rules only, no token. The `/api/admin/*` routes that change state answer `POST` only. No answer on these routes carries a CORS header, with or without `--cors-origin`. The dashboard sends no token, so a browser on the node's host shows peer addresses masked too.
 
-`scripts/c2pool-admin` and `explorer/explorer.py` read the token file themselves (`C2POOL_TOKEN_FILE`, `--c2pool-token-file`). For a remote node, forward the port (`ssh -L 8080:127.0.0.1:8080 user@host`; any local port works) and give them a copy of the token file. `--web-local-auth loopback` (settings key `web.local_auth`) drops the token rule; it is removed in the next release.
+`scripts/c2pool-admin` and `explorer/explorer.py` read `~/.c2pool/web-admin.token` themselves. For another file, or a URL that does not name this host, give the file with `C2POOL_TOKEN_FILE` or `--c2pool-token-file`. When they run as another user than the node, give them a copy of the file that their user can read (the node's own file stays mode 0600), and copy it again after you replace the token. For a remote node, forward the port (`ssh -L 8080:127.0.0.1:8080 user@host`; any local port works) and give them a copy of the token file. `--web-local-auth loopback` (settings key `web.local_auth`) drops the token rule; it is removed in the next release.
 
 **TLS stratum (`stratum+ssl://`).** On a plain stratum connection a miner
 cannot tell who sends it work: anything on the path (a hijacked route or DNS
@@ -2330,20 +2330,20 @@ runs an XMR node (src: scripts/xmr-node/c2pool-xmr.service:15). The units
 below start each binary with the flags `start.sh` gives it (src:
 start.sh:59-99), plus `--data-dir` and `--node-owner-address`, which
 `start.sh` passes through from its own arguments (src: start.sh:16, 146,
-218); `c2pool-dash` also gets an `--addnode` peer (see its unit), and the
+226); `c2pool-dash` also gets an `--addnode` peer (see its unit), and the
 dashboard is bound to the loopback address (see **Dashboard** below). Every flag used is parsed by that binary's `main_<coin>.cpp` (cited per
 unit).
 
 What the units take from the source:
 
 - **Working directory.** `start.sh` runs the node from the package directory
-  (src: start.sh:267-269): `c2pool-btc`, `-dgb`, `-bch` and `-bip110` serve
+  (src: start.sh:277-279): `c2pool-btc`, `-dgb`, `-bch` and `-bip110` serve
   the dashboard from `web-static` relative to the working directory (src:
   src/c2pool/main_btc.cpp:3211, src/c2pool/main_dgb.cpp:2637,
   src/impl/bch/pool_entrypoint.hpp:1061, src/c2pool/main_bip110.cpp:1909).
   Hence `WorkingDirectory=`.
 - **Libraries.** `start.sh` puts the package's `lib/` on `LD_LIBRARY_PATH`
-  (src: start.sh:270). Hence `Environment=LD_LIBRARY_PATH=`.
+  (src: start.sh:280). Hence `Environment=LD_LIBRARY_PATH=`.
 - **Run mode.** Without `--run`, `c2pool-dgb`, `c2pool-bip110` and
   `c2pool-dash` run their self-test and exit (src: start.sh:85, 95;
   README.md:1842). `c2pool-bch` runs the pool only with `--pool`, which needs
@@ -2412,12 +2412,12 @@ What the units take from the source:
   close stratum to miners too. Its unit keeps the default (0.0.0.0); keep
   port 8080 closed in the firewall.
 - **Explorer.** `start.sh` also starts `explorer/explorer.py` for `ltc`,
-  `dash` and `bip110` (src: start.sh:156-160, 271-273); these units do not.
+  `dash` and `bip110` (src: start.sh:164-168, 281-283); these units do not.
   To keep it, set `ExecStart=/opt/c2pool-<coin>/start.sh <extra flags>`
   instead (it picks the coin from the binary in its directory, src:
-  start.sh:51): `start.sh` appends your flags to its own (src: start.sh:218) and
+  start.sh:51): `start.sh` appends your flags to its own (src: start.sh:226) and
   replaces itself with the node (`exec`), so systemd still tracks
-  the node as the main process (src: start.sh:274).
+  the node as the main process (src: start.sh:284).
 
 Not from the source, ordinary systemd choices: `User=`, `After=` /
 `Wants=network-online.target`, `Restart=on-failure`, `WantedBy=`, the
@@ -2761,7 +2761,9 @@ explorer_url: "http://localhost:9090"
 ```
 
 ```bash
-# Run the explorer UI against c2pool's API
+# Run the explorer UI against c2pool's API. It reads the node token from
+# ~/.c2pool/web-admin.token; for a node run with --data-dir DIR, add
+# --c2pool-token-file DIR/web-admin.token
 python3 explorer/explorer.py --ltc-c2pool http://127.0.0.1:8080/api/explorer --web-port 9090
 ```
 

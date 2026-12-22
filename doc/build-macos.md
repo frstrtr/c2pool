@@ -172,8 +172,7 @@ No litecoind or dogecoind required.
 
 # Terminal 2: explorer (after c2pool is ready)
 python3 explorer/explorer.py \
-    --ltc-host 127.0.0.1 --ltc-port 8080 \
-    --ltc-user c2pool --ltc-pass c2pool \
+    --ltc-c2pool http://127.0.0.1:8080/api/explorer \
     --web-port 9090 --no-doge
 ```
 
