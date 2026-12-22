@@ -6,7 +6,8 @@
 # code libmw uses (uint256, HexStr, ParseHex, memory_cleanse, Logger...),
 # with other bodies. A plain static link would merge them by name, and one
 # side would run the other's code. So libmw is built as ONE relocatable
-# object whose only global symbols are the functions of mweb_native.hpp:
+# object whose only global symbols are the functions of mweb_native.hpp,
+# mweb_state.hpp and mweb_tx.hpp:
 #   1. ltc_mweb_native_units: every source compiled with hidden visibility
 #      and -fno-gnu-unique, against the vendored headers, the stubs, fmt
 #      and the zkp headers only, with c2pool_zkp_prefix.h forced in;
@@ -60,13 +61,47 @@ add_custom_target(ltc_mweb_native_manifest DEPENDS ${MWN_MANIFEST_STAMP})
 # libmw/src minus the wallet (not vendored), and the three Core sources
 # libmw calls into. blake3's C files are #included by crypto/Hasher.cpp.
 file(GLOB_RECURSE MWN_LIBMW_SOURCES CONFIGURE_DEPENDS ${LTC_SRC}/libmw/src/*.cpp)
+# Litecoin Core's connect and disconnect of one MWEB block and the formats
+# it reads, for mweb_state.cpp (the MWEB state).
+set(MWN_CORE_BLOCK_SOURCES
+    ${LTC_SRC}/arith_uint256.cpp
+    ${LTC_SRC}/chain.cpp
+    ${LTC_SRC}/coins.cpp
+    ${LTC_SRC}/crypto/sha256.cpp
+    ${LTC_SRC}/crypto/siphash.cpp
+    ${LTC_SRC}/mweb/mweb_node.cpp
+    ${LTC_SRC}/primitives/block.cpp
+    ${LTC_SRC}/primitives/transaction.cpp
+    ${LTC_SRC}/script/script.cpp)
+# Its relay checks and its script interpreter, for mweb_tx.cpp.
+set(MWN_CORE_TX_SOURCES
+    ${LTC_SRC}/consensus/tx_check.cpp
+    ${LTC_SRC}/consensus/tx_verify.cpp
+    ${LTC_SRC}/crypto/hmac_sha512.cpp
+    ${LTC_SRC}/crypto/ripemd160.cpp
+    ${LTC_SRC}/crypto/sha1.cpp
+    ${LTC_SRC}/crypto/sha512.cpp
+    ${LTC_SRC}/hash.cpp
+    ${LTC_SRC}/mweb/mweb_policy.cpp
+    ${LTC_SRC}/policy/feerate.cpp
+    ${LTC_SRC}/policy/policy.cpp
+    ${LTC_SRC}/pubkey.cpp
+    ${LTC_SRC}/script/interpreter.cpp
+    ${LTC_SRC}/script/script_error.cpp
+    ${LTC_SRC}/script/standard.cpp
+    ${LTC_SRC}/util/moneystr.cpp)
 add_library(ltc_mweb_native_units OBJECT EXCLUDE_FROM_ALL
     ${MWN_LIBMW_SOURCES}
     ${LTC_SRC}/support/cleanse.cpp
     ${LTC_SRC}/uint256.cpp
     ${LTC_SRC}/util/strencodings.cpp
+    ${MWN_CORE_BLOCK_SOURCES}
+    ${MWN_CORE_TX_SOURCES}
     stubs/core_stubs.cpp
-    mweb_native.cpp)
+    stubs/core_node_stubs.cpp
+    mweb_native.cpp
+    mweb_state.cpp
+    mweb_tx.cpp)
 add_dependencies(ltc_mweb_native_units ltc_mweb_native_manifest)
 set_target_properties(ltc_mweb_native_units PROPERTIES
     CXX_STANDARD 14
@@ -115,9 +150,13 @@ target_compile_definitions(ltc_mweb_native_units PRIVATE
 # Upstream code, built as upstream builds it: its warnings are not c2pool's,
 # and its asserts stay on in every build type (Litecoin refuses NDEBUG,
 # compat/assumptions.h:17).
+# -fno-sanitize=bool, for sanitizer builds: moving a file map that was never
+# mapped copies a bool nobody has set (mio/mmap.hpp:1012). It is read after
+# a map() only, which sets it (:1060, :1099, :1161).
 target_compile_options(ltc_mweb_native_units PRIVATE
     -w
     -UNDEBUG
+    -fno-sanitize=bool
     -fno-gnu-unique
     -include ${LTC_ZKP}/c2pool_zkp_prefix.h)
 

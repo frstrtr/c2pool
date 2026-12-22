@@ -765,6 +765,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         mempool_memory_bounds_test.cpp
         mempool_final_tx_test.cpp
         mempool_mweb_admission_test.cpp
+        mempool_mweb_entries_test.cpp
         mempool_relay_quorum_test.cpp
         mempool_script_verify_test.cpp
         relay_peer_wiring_test.cpp
@@ -953,7 +954,8 @@ endif()
 #   ltc_mweb_check_test_helper: a stand-in helper for each way a helper can
 #     fail; it links the production first statements and no libmw.
 #   ltc_mweb_advisor_kat: mweb_advisor_kat_test.cpp, the real helper on
-#     mainnet MWEB blocks and the test helper's kinds.
+#     mainnet MWEB blocks and the test helper's kinds;
+#     mweb_state_client_kat_test.cpp, the node's side of the state process.
 #   LtcMwebNoLibmwInNode: c2pool-ltc defines no libmw facade symbol and no
 #     zkp symbol, and needs no such library.
 if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
@@ -961,7 +963,7 @@ if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
     target_link_libraries(ltc_mweb_check_test_helper PRIVATE ltc_mweb_check_prologue)
     ltc_mweb_check_drop_forced_include(ltc_mweb_check_test_helper)
 
-    add_executable(ltc_mweb_advisor_kat mweb_advisor_kat_test.cpp)
+    add_executable(ltc_mweb_advisor_kat mweb_advisor_kat_test.cpp mweb_state_client_kat_test.cpp)
     target_link_libraries(ltc_mweb_advisor_kat PRIVATE
         GTest::gtest_main GTest::gtest
         core ltc
@@ -980,6 +982,157 @@ if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
                  -DBIN=$<TARGET_FILE:c2pool-ltc>
                  -DFACADE=${CMAKE_SOURCE_DIR}/src/impl/ltc/mweb_native/facade.symbols
                  -P ${CMAKE_SOURCE_DIR}/src/impl/ltc/mweb_check/check_no_libmw.cmake)
+endif()
+
+# ltc_mweb_state_kat: the MWEB state (../mweb_native/mweb_state.hpp) on
+# chains of generated blocks (#2137, P3). It links the objects the libmw
+# object is made of, not that object, so that the tests can use libmw; it
+# holds no c2pool library. Listed in build.yml.
+#   mweb_state_kat_test.cpp: connect, undo, reorgs, flushes that end at
+#     every step, wrong stored data, refusals. --wrap: it counts the calls
+#     that reach the disk and ends a child process at each of them.
+#   mweb_state_server_test.cpp: the helper's state mode, on the helper.
+#   mweb_tx_kat_test.cpp: Core's relay checks of one transaction
+#     (../mweb_native/mweb_tx.hpp); mweb_tx_server_test.cpp: the helper's
+#     transaction mode, on the helper.
+#   mweb_core_tests_test.cpp: libmw's own tests of its tree, leafset, coins
+#     view and blocks, unmodified, on the state's store (mweb_core_shim/).
+if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
+    set(_libmw_test ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/litecoin/src/libmw/test)
+    file(GLOB _libmw_test_files CONFIGURE_DEPENDS
+        ${_libmw_test}/tests/node/*.cpp ${_libmw_test}/tests/mmr/*.cpp ${_libmw_test}/tests/db/*.cpp)
+    # The first needs Core's merkle and block code as well, the second a
+    # database iterator, which nothing the state calls does.
+    list(FILTER _libmw_test_files EXCLUDE REGEX "/Test_(BlockValidator|LeafDB)\\.cpp$")
+    set(_libmw_test_cases 0)
+    foreach(_f IN LISTS _libmw_test_files)
+        file(STRINGS ${_f} _cases REGEX "^BOOST_AUTO_TEST_CASE")
+        list(LENGTH _cases _n)
+        math(EXPR _libmw_test_cases "${_libmw_test_cases} + ${_n}")
+    endforeach()
+    add_executable(ltc_mweb_state_kat
+        mweb_state_kat_test.cpp
+        mweb_state_server_test.cpp
+        mweb_tx_kat_test.cpp
+        mweb_tx_server_test.cpp
+        mweb_power_cut_env.cpp
+        mweb_core_tests_test.cpp
+        ${_libmw_test_files}
+        ${_libmw_test}/framework/src/TxBuilder.cpp
+        ${_libmw_test}/framework/src/models/Tx.cpp
+        $<TARGET_OBJECTS:ltc_mweb_native_units>)
+    set_source_files_properties(${_libmw_test_files}
+        ${_libmw_test}/framework/src/TxBuilder.cpp ${_libmw_test}/framework/src/models/Tx.cpp
+        PROPERTIES COMPILE_OPTIONS "-w")
+    set_source_files_properties(mweb_power_cut_env.cpp PROPERTIES COMPILE_OPTIONS "-fno-rtti")
+    set_target_properties(ltc_mweb_state_kat PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    # Litecoin's headers, never c2pool's: many have the same names.
+    set_property(TARGET ltc_mweb_state_kat PROPERTY INCLUDE_DIRECTORIES
+        ${CMAKE_CURRENT_SOURCE_DIR}/mweb_core_shim)
+    target_include_directories(ltc_mweb_state_kat SYSTEM PRIVATE
+        ${_libmw_test}/framework/include
+        $<TARGET_PROPERTY:ltc_mweb_native_units,INCLUDE_DIRECTORIES>)
+    ltc_mweb_check_drop_forced_include(ltc_mweb_state_kat)
+    target_compile_definitions(ltc_mweb_state_kat PRIVATE
+        HAVE_CONFIG_H FMT_HEADER_ONLY MWEB_CORE_TEST_CASES=${_libmw_test_cases}
+        MWEB_CHECK_HELPER="$<TARGET_FILE:c2pool-ltc-mweb-check>")
+    add_dependencies(ltc_mweb_state_kat c2pool-ltc-mweb-check)
+    # -fno-sanitize=bool: as for the objects (../mweb_native/CMakeLists.txt).
+    target_compile_options(ltc_mweb_state_kat PRIVATE
+        -UNDEBUG -fno-sanitize=bool -include ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/secp256k1-zkp/c2pool_zkp_prefix.h)
+    target_link_options(ltc_mweb_state_kat PRIVATE
+        -Wl,--wrap=fdatasync,--wrap=fsync,--wrap=truncate,--wrap=remove,--wrap=unlink,--wrap=rename)
+    target_link_libraries(ltc_mweb_state_kat PRIVATE
+        ltc_mweb_state_store ltc_secp256k1_zkp GTest::gtest_main GTest::gtest)
+    if(TARGET Boost::headers)
+        target_link_libraries(ltc_mweb_state_kat PRIVATE Boost::headers)
+    endif()
+    gtest_add_tests(TARGET ltc_mweb_state_kat
+                    SOURCES mweb_state_kat_test.cpp mweb_state_server_test.cpp mweb_tx_kat_test.cpp
+                            mweb_tx_server_test.cpp mweb_core_tests_test.cpp)
+endif()
+
+# mempool_mweb_reference_test.cpp (share_test): the LTC pool against
+# Litecoin Core's own, CTxMemPool of v0.21.5.8 (txmempool.cpp, unmodified),
+# with the same txs, made by libmw's test framework, and the same blocks.
+# The Litecoin side (mweb_pool_ref/) is one object made as the libmw object
+# is (../mweb_native/CMakeLists.txt): hidden visibility, one relocatable
+# object, and only the functions in pool_ref.symbols global, so that
+# Litecoin's names (uint256, CTransaction...) never meet c2pool's.
+if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT AND TARGET share_test)
+    set(_ltc_src ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/litecoin/src)
+    set(_mwn_dir ${CMAKE_CURRENT_SOURCE_DIR}/../mweb_native)
+    add_library(ltc_mweb_pool_ref_units OBJECT EXCLUDE_FROM_ALL
+        mweb_pool_ref/pool_ref.cpp
+        ${_ltc_src}/txmempool.cpp
+        ${_ltc_src}/libmw/test/framework/src/TxBuilder.cpp
+        ${_ltc_src}/libmw/test/framework/src/models/Tx.cpp)
+    set_target_properties(ltc_mweb_pool_ref_units PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        POSITION_INDEPENDENT_CODE ON
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
+    # Litecoin's headers, never c2pool's: many have the same names.
+    set_property(TARGET ltc_mweb_pool_ref_units PROPERTY INCLUDE_DIRECTORIES
+        ${_ltc_src}/libmw/test/framework/include
+        $<TARGET_PROPERTY:ltc_mweb_native_units,INCLUDE_DIRECTORIES>)
+    if(TARGET Boost::headers)
+        target_link_libraries(ltc_mweb_pool_ref_units PRIVATE Boost::headers)
+    endif()
+    ltc_mweb_check_drop_forced_include(ltc_mweb_pool_ref_units)
+    target_compile_definitions(ltc_mweb_pool_ref_units PRIVATE HAVE_CONFIG_H FMT_HEADER_ONLY)
+    # As for the libmw object (../mweb_native/CMakeLists.txt).
+    target_compile_options(ltc_mweb_pool_ref_units PRIVATE
+        -w
+        -UNDEBUG
+        -fno-sanitize=bool
+        -fno-gnu-unique
+        -include ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/secp256k1-zkp/c2pool_zkp_prefix.h)
+
+    # G4: the libmw object's list and mweb_pool_ref/undefined.allow, joined.
+    file(READ ${_mwn_dir}/undefined.allow _pr_allow)
+    file(READ ${CMAKE_CURRENT_SOURCE_DIR}/mweb_pool_ref/undefined.allow _pr_allow_more)
+    set(_pr_allow_file ${CMAKE_CURRENT_BINARY_DIR}/ltc_mweb_pool_ref_undefined.allow)
+    file(CONFIGURE OUTPUT ${_pr_allow_file} CONTENT "${_pr_allow}${_pr_allow_more}" @ONLY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        ${_mwn_dir}/undefined.allow ${CMAKE_CURRENT_SOURCE_DIR}/mweb_pool_ref/undefined.allow)
+
+    set(_pr_merged ${CMAKE_CURRENT_BINARY_DIR}/ltc_mweb_pool_ref_merged.o)
+    set(_pr_local ${CMAKE_CURRENT_BINARY_DIR}/ltc_mweb_pool_ref_local.o)
+    set(_pr_object ${CMAKE_CURRENT_BINARY_DIR}/ltc_mweb_pool_ref.o)
+    add_custom_command(
+        OUTPUT ${_pr_object}
+        COMMAND ${CMAKE_LINKER} -r --force-group-allocation -o ${_pr_merged}
+                $<TARGET_OBJECTS:ltc_mweb_pool_ref_units>
+                $<TARGET_OBJECTS:ltc_mweb_native_units>
+        COMMAND ${CMAKE_OBJCOPY} --localize-hidden
+                --keep-global-symbols=${CMAKE_CURRENT_SOURCE_DIR}/mweb_pool_ref/pool_ref.symbols
+                ${_pr_merged} ${_pr_local}
+        COMMAND ${CMAKE_COMMAND}
+                -DNM=${CMAKE_NM}
+                -DMERGED=${_pr_merged}
+                -DOBJ=${_pr_local}
+                -DFACADE=${CMAKE_CURRENT_SOURCE_DIR}/mweb_pool_ref/pool_ref.symbols
+                -DUNDEFINED_ALLOW=${_pr_allow_file}
+                -P ${_mwn_dir}/check_symbols.cmake
+        COMMAND ${CMAKE_COMMAND} -E copy ${_pr_local} ${_pr_object}
+        DEPENDS ltc_mweb_pool_ref_units ltc_mweb_native_units
+                $<TARGET_OBJECTS:ltc_mweb_pool_ref_units>
+                $<TARGET_OBJECTS:ltc_mweb_native_units>
+                ${CMAKE_CURRENT_SOURCE_DIR}/mweb_pool_ref/pool_ref.symbols
+                ${_pr_allow_file}
+                ${_mwn_dir}/check_symbols.cmake
+        COMMENT "mweb_pool_ref: one object, pool_ref.symbols only (G1, G2, G4)"
+        COMMAND_EXPAND_LISTS
+        VERBATIM)
+    set_source_files_properties(${_pr_object} PROPERTIES
+        EXTERNAL_OBJECT TRUE
+        GENERATED TRUE)
+    target_sources(share_test PRIVATE mempool_mweb_reference_test.cpp ${_pr_object})
+    target_link_libraries(share_test PRIVATE ltc_secp256k1_zkp)
+    gtest_add_tests(TARGET share_test SOURCES mempool_mweb_reference_test.cpp)
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────

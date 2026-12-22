@@ -350,7 +350,8 @@ TEST(LtcMempoolMwebAdmission, EveryRefusalCode)
     // refuses it: doge_mempool_validity_test.cpp). The sigop bound, the
     // recent refusals and the script checks need a view and script checks
     // on: mempool_script_verify_test.cpp. mempool_full needs a full pool:
-    // mempool_memory_bounds_test.cpp.
+    // mempool_memory_bounds_test.cpp. What a tx with an MWEB part meets in
+    // the pool: mempool_mweb_entries_test.cpp.
     for (int c = 0; c < Code::count; ++c) {
         const auto code = static_cast<Code>(c);
         const uint64_t want = (code == Code::mweb_pegin || code == Code::mweb_pegout
@@ -358,6 +359,10 @@ TEST(LtcMempoolMwebAdmission, EveryRefusalCode)
                                || code == Code::unexpected_witness
                                || code == Code::too_many_sigops || code == Code::recent_reject
                                || code == Code::verify_backlog || code == Code::mempool_full
+                               || code == Code::mempool_conflict
+                               || code == Code::too_long_mempool_chain
+                               || code == Code::mweb_kernel_in_mempool
+                               || code == Code::mweb_output_in_mempool
                                || code == Code::mandatory_script_verify_flag_failed
                                || code == Code::non_mandatory_script_verify_flag_failed) ? 0u : 1u;
         EXPECT_EQ(st.by_code[c].load(), want) << Mempool::reject_code_name(code);

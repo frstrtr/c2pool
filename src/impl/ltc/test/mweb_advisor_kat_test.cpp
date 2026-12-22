@@ -2863,9 +2863,13 @@ TEST(MwebAdvisorSourcePin, P2_IncludeAllowList)
     const std::string dir = LTC_IMPL_LTC_DIR;
     const std::set<std::string> allowed{
         "\"mweb_advisor.hpp\"", "\"mweb_p2.hpp\"", "\"../mweb_check/mweb_check_protocol.hpp\"",
-        "<core/log.hpp>", "<nlohmann/json.hpp>"};
+        "\"mweb_process.hpp\"", "\"mweb_state_client.hpp\"", "\"../mweb_check/mweb_state_protocol.hpp\"",
+        "\"mweb_check_protocol.hpp\"", "\"mweb_wire.hpp\"", "<core/log.hpp>", "<nlohmann/json.hpp>"};
     for (const char* f : {"/coin/mweb_p2.hpp", "/coin/mweb_advisor.hpp", "/coin/mweb_advisor.cpp",
-                          "/coin/mweb_advisor_json.hpp", "/mweb_check/mweb_check_protocol.hpp"}) {
+                          "/coin/mweb_advisor_json.hpp", "/coin/mweb_process.hpp", "/coin/mweb_process.cpp",
+                          "/coin/mweb_state_client.hpp", "/coin/mweb_state_client.cpp",
+                          "/mweb_check/mweb_check_protocol.hpp", "/mweb_check/mweb_state_protocol.hpp",
+                          "/mweb_check/mweb_wire.hpp"}) {
         SCOPED_TRACE(f);
         std::istringstream in(read_file(dir + f));
         ASSERT_FALSE(in.str().empty());
