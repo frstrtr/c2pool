@@ -68,7 +68,7 @@
 //   startlook    the look at the node's own store before it is opened for use;
 //   launchorder  does the launch order count: each condition alone, both
 //                ends of the launch day, a raw identity, the order of the
-//                reasons;
+//                reasons, the age of the newest Monero block;
 //   deep         (e) on BinStore + S + AR (D37): a fork at journal depth J
 //                switches by the journal; at J + 1 (below the journal base)
 //                its bodies DEFER (OwnChainDeep, 0 tokens) and its headers
@@ -376,7 +376,8 @@
 //                that counts, and every reason why it does not, as the node
 //                reads them at each template; two empty nodes that see each
 //                other; the waiting node takes the first carrier; the
-//                starting block's row trimmed;
+//                starting block's row trimmed; the age of the newest Monero
+//                block by the node's clock;
 //   launchjob    a job at the first position when the launch order stops
 //                counting: withdrawn with every session kept for a reason that
 //                passes, the lane suspended for one that does not, and when
@@ -2194,6 +2195,8 @@ void launchorder() {
     check(with([](pb::LaunchInputs& in) { in.sign = pb::LaunchSign::SetAside; }) == R::StoreSetAside,
           "launchorder: a store of the pool set aside");
     check(with([](pb::LaunchInputs& in) { in.synced = false; }) == R::NotSynced, "launchorder: the Monero view not synced");
+    check(with([](pb::LaunchInputs& in) { in.tip_recent = false; }) == R::TipOld,
+          "launchorder: the newest Monero block too old by the node's clock");
     check(with([](pb::LaunchInputs& in) { in.depth.reset(); }) == R::BlockNotHeld,
           "launchorder: the starting block not on the node's Monero chain");
     check(with([](pb::LaunchInputs& in) { in.peer_tip = true; }) == R::PeerTip,
@@ -2218,6 +2221,8 @@ void launchorder() {
                   && raw([](pb::LaunchInputs& in) { in.synced = false; }) == R::NotSynced
                   && raw([](pb::LaunchInputs& in) { in.peer_tip = true; }) == R::PeerTip,
           "launchorder: every other condition holds for a raw identity");
+    check(raw([](pb::LaunchInputs& in) { in.tip_recent = false; }) == R::Counts,
+          "launchorder: a raw identity counts at any age of the newest Monero block");
     // the first failing condition in order
     pb::LaunchInputs none;
     std::vector<R> seen;
@@ -2232,15 +2237,32 @@ void launchorder() {
     none.synced = true;
     none.derived = true;
     none.peer_tip = true;
+    none.tip_recent = false;
+    seen.push_back(pb::launch_order(none));
+    none.tip_recent = true;
     seen.push_back(pb::launch_order(none));
     none.depth = pb::kLaunchDepthLast;
     seen.push_back(pb::launch_order(none));
-    check(seen == std::vector<R>{R::NotGiven, R::NotFirstPosition, R::SignHeld, R::NotSynced, R::BlockNotHeld, R::PeerTip},
+    check(seen == std::vector<R>{R::NotGiven, R::NotFirstPosition, R::SignHeld, R::NotSynced, R::TipOld, R::BlockNotHeld,
+                                 R::PeerTip},
           "launchorder: the reason is the first condition that fails");
     std::set<std::string> texts;
     for (int r = 0; r <= static_cast<int>(R::PeerTip); ++r) texts.insert(pb::launch_reason_text(static_cast<R>(r)));
     check(texts.size() == static_cast<std::size_t>(R::PeerTip) + 1 && texts.count("?") == 0,
           "launchorder: every reason has a text of its own");
+    // the age of the newest Monero block (launch_tip_recent), and what the log and the status say of it
+    constexpr std::uint64_t limit = ::c2pool::xmr::native::CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT;
+    const std::uint64_t stamp = mon_ts(kMonTop);
+    check(pb::launch_tip_recent(stamp, stamp) && pb::launch_tip_recent(stamp, stamp + limit)
+                  && !pb::launch_tip_recent(stamp, stamp + limit + 1) && !pb::launch_tip_recent(0, stamp),
+          "launchorder: a block is recent up to Monero's own clock tolerance behind the node's clock, and not one second more");
+    check(pb::launch_tip_recent(stamp, stamp - 1) && pb::launch_tip_recent(stamp, stamp - limit)
+                  && pb::launch_tip_recent(stamp, 0),
+          "launchorder: a block ahead of the node's clock is recent");
+    const std::string old_text = pb::launch_reason_text(R::TipOld);
+    check(has(old_text, "the launch order waits") && has(old_text, std::to_string(limit) + " s old by this node's clock")
+                  && has(old_text, "may itself be behind the network"),
+          "launchorder: the status says that the newest Monero block is too old, by whose clock, and what may be wrong");
 }
 
 // ---------------------------------------------------------------------------
@@ -12753,6 +12775,8 @@ void keep_rows_from(pb::PathbNodeIo& io, std::uint64_t oldest) {
 //             block at the starting height: no;
 //   trimmed   the starting block below the oldest row held: past the launch day the order is too late, inside it the
 //             order does not count; the starting block as the oldest row counts; no row and none older: not held;
+//   age       the newest Monero block by the node's clock: recent or ahead of it the order counts, older it waits and counts
+//             again with the next block; a raw identity at any age; above the first position the age stops nothing;
 //   raw       a raw identity: at any depth;
 //   loaded    a store loaded at the first position waits without the order;
 //   meet      two chains begun at the first position meet: the lighter one's receipts are pending again, one of them with
@@ -12891,6 +12915,42 @@ void launchwait() {
         }
         check(never, "launchwait: the row trimmed inside the launch day: the order does not count at any of its depths");
         check(held, "launchwait: the starting block as the oldest row held: the order counts on the launch day");
+    }
+    {  // age
+        Harness h(net);
+        h.mon_tip = kPoolH + pb::kLaunchDepthFirst;
+        std::uint64_t stamp = mon_ts(h.mon_tip), clock = stamp;
+        const auto node = [&](pb::GenesisForm form) {
+            const std::size_t i = h.nodes.size();
+            pb::PathbNodeConfig cfg = h.config(table0(net), true);
+            cfg.identity.form = form;
+            pb::PathbNodeIo io = h.io(i);
+            io.monero_tip_time = [&stamp]() -> std::optional<std::uint64_t> { return stamp; };
+            io.unix_now = [&clock] { return clock; };
+            h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, std::move(io)));
+            return i;
+        };
+        const std::size_t l = node(pb::GenesisForm::Derived), r = node(pb::GenesisForm::Raw);
+        constexpr std::uint64_t limit = ::c2pool::xmr::native::CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT;
+        const bool fresh = builds(h, l);
+        clock = stamp + limit;
+        const bool at_limit = builds(h, l);
+        clock = stamp + limit + 1;
+        const bool old = waits(h, l, R::TipOld), raw = builds(h, r);
+        stamp = clock;  // the next block
+        const bool again = builds(h, l);
+        clock = stamp - limit;
+        const bool ahead = builds(h, l);
+        check(fresh && at_limit, "launchwait: the newest Monero block recent by the node's clock: the order counts");
+        check(old && again, "launchwait: the newest Monero block too old: the order waits, and counts again with the next one");
+        check(ahead, "launchwait: the newest Monero block ahead of the node's clock: the order counts");
+        check(raw, "launchwait: a raw identity counts at any age of the newest Monero block");
+        clock = stamp;
+        const pb::NodeEventResult first = h.mine(l, 1, 4380, false);
+        h.q.clear();
+        clock = stamp + limit + 1;
+        check(first.action == pb::NodeAction::Placed && builds(h, l),
+              "launchwait: above the first position the age of the newest Monero block stops nothing");
     }
     {  // raw, loaded
         Harness h(net);
@@ -21190,12 +21250,13 @@ void launchjob() {
         bool ok = true;
         for (int k = 0; k <= static_cast<int>(R::PeerTip); ++k) {
             const R r = static_cast<R>(k);
-            const bool want = r == R::Counts || r == R::NotSynced || r == R::TooEarly || r == R::PeerTip;
+            const bool want = r == R::Counts || r == R::NotSynced || r == R::TipOld || r == R::TooEarly || r == R::PeerTip;
             ok = ok && pb::launch_can_count_again(r) == want && pb::launch_reason_text(r) != "?";
             seen += " " + std::to_string(k) + ":" + (pb::launch_can_count_again(r) ? "again" : "over");
         }
         check(ok && pb::launch_reason_text(static_cast<R>(static_cast<int>(R::PeerTip) + 1)) == "?",
-              "launchjob: the reasons that pass by themselves: not synced, less than 60 deep, a peer names a chain:" + seen);
+              "launchjob: the reasons that pass by themselves: not synced, the newest Monero block too old, less than 60 "
+              "deep, a peer names a chain:" + seen);
     }
     {  // depth
         const std::size_t l = launcher();
