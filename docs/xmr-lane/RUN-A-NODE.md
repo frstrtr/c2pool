@@ -748,8 +748,9 @@ because it was read in the code of XMRig 6.27.0 only: other miner programs and
 proxies may answer such a line in another way.
 
 A miner whose connection breaks does not lose the shares that had reached
-this node by then: they are still checked, only the reply is missing. This
-holds while the node runs and still keeps their job, within the limits that
+this node by then: they are still checked, after those of the connected miners,
+only the reply is missing. This holds while the node runs and still keeps their
+job, within the limits that
 every connection has for its submits, and up to a total of waiting shares of
 all closed connections: by default 6,144, that is 256 connections times
 `--stratum-submit-burst` (24). The log says how many went over that. What is
@@ -762,13 +763,14 @@ not checked when the node stops is lost; the log gives the number.
 | `OK` | its hash meets the difficulty of the job (section 7.2) |
 | `Stale share` | it came too late: its job is too old, or was taken back and no longer counts |
 | `Busy: share not checked` | more shares of this connection waited than the node keeps (24). The oldest one goes unchecked, the newest are checked first |
-| `Couldn't check PoW` | this node could not compute the hash |
+| `Couldn't check PoW` | this node could not compute the hash. The same share may come again |
 | `Low diff share`, `Duplicate share` | the hash does not meet the difficulty; the same share came twice |
 | `Invalid job id` | the connection was never given such a job |
 
 A share that proves its work costs the miner nothing at the door, however fast
-such shares come. This is so for a share answered `Stale share` too, when its
-job is still kept and its hash meets the difficulty, and for one the node could
+such shares come. A good share answered `Stale share` costs nothing either when the
+node still kept its job as it came: not when it is late by the pool's rules, and
+not when its job went while it waited to be checked. Nor does one the node could
 not check. A share that claims a Monero block is checked first.
 
 The node closes a connection and refuses its address for 120 seconds
@@ -776,7 +778,7 @@ The node closes a connection and refuses its address for 120 seconds
 
 - submits that prove nothing: 24 of them, and one more every 5 seconds, are
   answered (`--stratum-submit-burst`; the hash is too weak, or the job is
-  unknown or no longer kept); the next one is not;
+  unknown or no longer kept as the submit comes); the next one is not;
 - three bad shares in a row (`Low diff share`, `Duplicate share`);
 - no login within 5 seconds;
 - a submit that cannot be read.
@@ -793,8 +795,11 @@ XMRig (read at version 6.27.0) goes on mining at any of these answers but
 `Invalid job id` while this node is the first entry in its `pools` list, or the
 only one. As the **second** entry it closes its connection at every error answer,
 `Busy` and `Stale share` among them, and is back after `retry-pause` (5 seconds).
-What had reached the node is still checked. So put the node a miner should use
-first in its list. [What miner programs do](miner-programs.md) has the details.
+What had reached the node is still checked, but only when no connected miner has
+a share waiting, and while the node keeps its job. A node that gets more shares
+than it can check never comes to it, except to a share that claims a Monero block.
+So put the node a miner should use first in its list. [What miner programs
+do](miner-programs.md) has the details.
 
 A node has 256 places for miners. One more connection is closed without an
 answer; the log says so once a status period and the status block counts them.
