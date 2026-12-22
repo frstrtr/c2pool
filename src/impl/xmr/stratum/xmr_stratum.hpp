@@ -71,7 +71,7 @@ struct TemplateJob {
     std::array<std::uint8_t, HASH_SIZE> seed_hash{};
     std::optional<std::array<std::uint8_t, HASH_SIZE>> next_seed_hash;
     std::uint8_t monero_major_version = 0;           // for the CARROT fence
-    bool withdrawn = false;                          // rebuild_blob: the template is withdrawn (a share is stale;
+    bool withdrawn = false;                          // rebuild_blob, rebuild_submit: a share on it is stale (its template withdrawn;
                                                      // a network block on it is still submitted)
 };
 
@@ -89,6 +89,18 @@ public:
     // overload taking template_id in on_share_found (L1071).
     virtual bool rebuild_blob(std::uint32_t template_id, std::uint32_t extra_nonce,
                               TemplateJob& out) = 0;
+
+    // THE ORDER of a submit and of the withdrawal of its template: one counter of the source, moved on by every call
+    // here and by every withdrawal; no clock. The host takes a number when it has read a submit's whole line and hands
+    // it on with the submit. A source that keeps no order answers 0.
+    virtual std::uint64_t arrival() { return 0; }
+    // rebuild_blob for a submit that came as number `arrival` (0: no number): out.withdrawn says that a share that came
+    // then does not count.
+    virtual bool rebuild_submit(std::uint32_t template_id, std::uint32_t extra_nonce, std::uint64_t arrival,
+                                TemplateJob& out) {
+        (void)arrival;
+        return rebuild_blob(template_id, extra_nonce, out);
+    }
 
     // How many distinct extra_nonce values this template can serve (p2pool
     // BlobsData::m_numClientsExpected). Bounds a single broadcast batch.
@@ -143,6 +155,7 @@ struct AcceptedShare {
     bool is_network_block = false;       // cleared the Monero mainchain target
     std::string worker;                  // from the login string
     std::string address;                 // raw base58; descriptor boundary downstream
+    std::uint64_t arrival = 0;           // the submit's number (ITemplateSource::arrival); 0: none
 };
 
 class IShareSink {
@@ -273,8 +286,9 @@ public:
     // synchronous field/job checks + optional network-block fast path; (2) the
     // authoritative RandomX recompute + target check via the seams; then reply
     // OK or the specific error. Returns false to drop the client.
+    // `arrival`: the submit's number (ITemplateSource::arrival; 0: none).
     bool handle_submit(XmrStratumSession& s, std::uint32_t req_id,
-                       const SubmitFields& fields);
+                       const SubmitFields& fields, std::uint64_t arrival = 0);
 
     // Broadcast a fresh template to all logged-in sessions (p2pool on_block ->
     // on_blobs_ready). The host supplies the live session list; each gets a

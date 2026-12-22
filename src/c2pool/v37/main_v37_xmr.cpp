@@ -1407,6 +1407,13 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     pb::PathbJobSource jobs([&relay](const pb::PathbTemplate& t, const pb::PathbSession& s) {
         return relay->with_node([&](pb::PathbNode& n) { return n.make_job(t, s); });
     });
+    // a share found after its job was withdrawn for a passing reason counts while a Monero block on that job can still
+    // win (its parent is our Monero tip and passes the test a found block meets) and the node can judge the share now
+    jobs.set_late_rule([nn, &relay](const pb::Hash32& p_r) {
+        const auto tip = nn->index().tip();
+        return tip && tip->id == p_r && nn->index().network_parent_publishable(p_r) &&
+               relay->with_node([](pb::PathbNode& n) { return n.can_judge_own(); });
+    });
     struct FoundLine {
         std::string line;
         xweb::XmrWebFound web;
@@ -1481,12 +1488,15 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     GatedShareSink sink(rx, jobs, *arm);
     std::atomic<std::uint64_t> own_shares{0}, own_placed{0}, own_pending{0}, own_other{0}, own_below_d{0}, own_stale{0};
     // the own share path: on_own_share under the node lock; a RandomX failure keeps the share (job, nonce, pow hash)
-    // and the serve loop runs it again until it is placed or its job is no longer issued
+    // and the serve loop runs it again until it is placed or it no longer waits (own_share_waits)
     pb::OwnShareRunner own_runner(
             [&relay](const pb::OwnShare& o) {
                 return relay->with_node([&](pb::PathbNode& n) { return n.on_own_share(o.job, o.nonce, o.pow_hash); });
             },
-            [&jobs](const pb::OwnShare& o) { return jobs.issued(o.template_id, o.extra_nonce).has_value(); },
+            [&jobs, &relay](const pb::OwnShare& o) {
+                const std::optional<std::uint64_t> best = relay->with_node([](pb::PathbNode& n) { return n.best_record(); });
+                return pb::own_share_waits(jobs, o, best, pb::kRuledLaneParams.open_bins);
+            },
             [&](const std::string& l) {
                 std::lock_guard<std::mutex> lk(relay_log_mtx);
                 relay_log.push_back("ALARM: " + l);
@@ -1497,7 +1507,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         else own_other.fetch_add(1);
     };
     sink.set_on_share([&](const strat::AcceptedShare& s) {
-        const std::optional<pb::IssuedJob> j = jobs.issued(s.template_id, s.extra_nonce);
+        const std::optional<pb::IssuedJob> j = jobs.issued(s.template_id, s.extra_nonce, s.arrival);
         if (g_web) g_web->on_share(static_cast<double>(j ? j->d : 0), s.address, s.worker);
         if (!j) {
             own_stale.fetch_add(1, std::memory_order_relaxed);
@@ -1511,7 +1521,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         }
         own_shares.fetch_add(1, std::memory_order_relaxed);
         if (const std::optional<pb::NodeEventResult> r =
-                    own_runner.submit(pb::own_share_of(s.template_id, s.extra_nonce, *j, s.nonce, s.pow_hash)))
+                    own_runner.submit(pb::own_share_of(s.template_id, s.extra_nonce, *j, s.nonce, s.pow_hash, s.arrival)))
             count_own(*r);
     });
 
@@ -1762,11 +1772,16 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     };
 
     // the --mine hit path (the drain of step 3 and step 5, and the ordered stop's hit run): a Monero block to the exact
-    // gate, a share or a block to the own-share hook (miner_hit_to_sink); defined before the loop for the teardown
+    // gate, a share or a block to the own-share hook (miner_hit_to_sink); defined before the loop for the teardown.
+    // A hit comes when this loop takes it from the miner; those taken at the head of a pass (mine_found) came before
+    // the pass withdraws a job
 #if defined(V37_XMR_O2_WITH_RANDOMX)
-    const auto on_hit = [&](const mine::MinerHit& h) {
-        pb::miner_hit_to_sink(sink, h, cfg.payout_address, mine_blocks, mine_hits);
+    std::deque<mine::MinerHit> mine_found;
+    std::uint64_t mine_found_at = 0;
+    const auto on_hit_at = [&](const mine::MinerHit& h, std::uint64_t arrival) {
+        pb::miner_hit_to_sink(sink, h, cfg.payout_address, mine_blocks, mine_hits, arrival);
     };
+    const auto on_hit = [&](const mine::MinerHit& h) { on_hit_at(h, jobs.arrival()); };
 #endif
 
     AltBytes alt_bytes;
@@ -1838,6 +1853,13 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         //    passed, nothing else due): the made template set with its list, the held one re-issued when its list
         //    changed; a subject off the best tip voids the list (a made template is dropped, the next pass attempts).
         //    4: the lane gate (logins park while it is closed).
+#if defined(V37_XMR_O2_WITH_RANDOMX)
+        if (cpu_miner) {
+            mine::MinerHit h;
+            while (cpu_miner->pop_hit(h)) mine_found.push_back(h);
+            mine_found_at = jobs.arrival();
+        }
+#endif
         std::string why;
         const bool resolved = backend->source().resolve(&why);
         const native::MinerDataEpoch ep = backend->source().epoch();
@@ -1887,14 +1909,16 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             }
             return t;
         };
-        ops.clear = [&] { jobs.clear(); };
+        ops.clear = [&] { jobs.clear(pb::taken_back(tstatus)); };
         ops.lane_update = [&] {
             const LaunchJobs launch_was = launch_state;
             launch_state = launch_jobs(launch_was, nv.first_position, nv.launch == pb::LaunchReason::Counts,
                                        pb::launch_can_count_again(nv.launch), launch_job_out,
                                        tstatus == pb::TemplateStatus::Ok);
-            // as after a DEFER: no new job, a share on an old one is stale, a Monero block on it still goes out
-            if (launch_jobs_gone(launch_state) && jobs.has_template()) jobs.clear();
+            // no new job, and no share on an old one counts; a Monero block on it still goes out while the order waits,
+            // and is refused once the order is over
+            if (launch_jobs_gone(launch_state) && (jobs.has_template() || launch_state != launch_was))
+                jobs.clear(launch_state == LaunchJobs::Over ? pb::TakenBack::Over : pb::TakenBack::Final);
             if (launch_state == LaunchJobs::Withdrawn && launch_was != LaunchJobs::Withdrawn)
                 std::printf("launch: the jobs at the first position are withdrawn: %s; the miners stay connected and "
                             "get work when the order counts again or the pool's chain is here\n",
@@ -1927,14 +1951,19 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         ops.drain = [&](bool closed) {
 #if defined(V37_XMR_O2_WITH_RANDOMX)
             if (!cpu_miner) return;
-            mine::MinerHit h;
             std::size_t dropped = 0;
-            while (cpu_miner->pop_hit(h)) {
+            const auto hand = [&](const mine::MinerHit& h, std::uint64_t arrival) {
                 if (closed)
                     ++dropped;
                 else
-                    on_hit(h);
+                    on_hit_at(h, arrival);
+            };
+            while (!mine_found.empty()) {
+                hand(mine_found.front(), mine_found_at);
+                mine_found.pop_front();
             }
+            mine::MinerHit h;
+            while (cpu_miner->pop_hit(h)) hand(h, jobs.arrival());
             if (dropped != 0) {
                 mine_gate_dropped += dropped;
                 std::printf("  [cpu-miner] %zu hits dropped: lane gate closed\n", dropped);

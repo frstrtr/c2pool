@@ -626,6 +626,7 @@ private:
         std::size_t empty_run = 0;         // consecutive blank lines seen so far
         std::size_t scan_pos = 0;          // rbuf bytes already scanned for '\n' (partial line)
         std::size_t served = 0;            // rbuf bytes already dispatched (do_read's pass; 0 between two passes)
+        std::uint64_t arrived = 0;         // the source's number (ITemplateSource::arrival) taken after its last read
         std::optional<ParkedLogin> parked; // login waiting for the first template
         std::unique_ptr<strat::XmrStratumSession> session;
         std::optional<std::uint32_t> vote;  // the session's stated vote (login hook)
@@ -643,7 +644,11 @@ private:
         double tokens = 0;                           // submit budget
         std::chrono::steady_clock::time_point tokens_at{};
         int score = 0;
-        struct Pending { std::uint32_t req_id = 0; strat::SubmitFields f; };
+        struct Pending {
+            std::uint32_t req_id = 0;
+            strat::SubmitFields f;
+            std::uint64_t arrival = 0;               // the read that ended its line
+        };
         std::deque<Pending> pending;                 // submits awaiting verification
         std::set<std::pair<std::uint32_t, std::uint32_t>> seen;   // (job id, nonce) submitted
         std::deque<std::pair<std::uint32_t, std::uint32_t>> seen_order;
@@ -966,7 +971,11 @@ private:
         char buf[8192];
         while (c.rbuf.size() < cap) {
             const ssize_t n = ::recv(c.fd, buf, std::min(sizeof(buf), cap - c.rbuf.size()), 0);
-            if (n > 0) { c.rbuf.append(buf, static_cast<std::size_t>(n)); continue; }
+            if (n > 0) {
+                c.rbuf.append(buf, static_cast<std::size_t>(n));
+                c.arrived = m_templates.arrival();
+                continue;
+            }
             if (n < 0 && errno == EINTR) continue;
             break;   // nothing more now, or the peer is gone: what it sent before counts
         }
@@ -1079,6 +1088,7 @@ private:
             const ssize_t n = ::recv(c->fd, buf, sizeof(buf), 0);
             if (n > 0) {
                 c->rbuf.append(buf, static_cast<std::size_t>(n));
+                c->arrived = m_templates.arrival();   // the lines it ends came now
                 if (c->rbuf.size() > inbound_cap()) {
                     close_client(cid, "inbound backlog too large");
                     return;
@@ -1602,7 +1612,7 @@ private:
                 c.seen_order.pop_front();
             }
         }
-        c.pending.push_back(Client::Pending{req_id, std::move(f)});
+        c.pending.push_back(Client::Pending{req_id, std::move(f), c.arrived});
         ++m_pending_total;
         const std::uint64_t depth = c.pending.size();
         if (depth > m_stats.pending_max.load(std::memory_order_relaxed))
@@ -1656,14 +1666,14 @@ private:
         it->second.pending.pop_front();
         --m_pending_total;
         if (kept) --m_kept_total;
-        verify_submit(cid, job.req_id, job.f);
+        verify_submit(cid, job.req_id, job.f, job.arrival);
         if (Client* c = held(cid); c && c->stopped && c->pending.empty()) c->dead = true;   // its last one: reap() erases it
     }
 
     // With the connection closed the submit is verified, and its share and Monero block go to the sink, as with it
     // open: the session (its jobs, its login) is the entry's. Only the reply, the score and the ban are the
     // connection's: none is left, so a malformed or low-difficulty submit just leaves the queue.
-    void verify_submit(std::uint64_t cid, std::uint32_t req_id, const strat::SubmitFields& f) {
+    void verify_submit(std::uint64_t cid, std::uint32_t req_id, const strat::SubmitFields& f, std::uint64_t arrival) {
         Client* c = held(cid);
         if (!c) return;
         if (m_lane_suspended.load(std::memory_order_acquire)) {   // suspended while it waited in the queue
@@ -1675,7 +1685,7 @@ private:
         c->last_reply_error = false;
         c->last_reply_msg.clear();
         const bool was_closed = c->stopped;   // no reply can fail then: false says malformed
-        if (!m_server.handle_submit(*c->session, req_id, f)) {
+        if (!m_server.handle_submit(*c->session, req_id, f, arrival)) {
             if (was_closed) {
                 m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
                 log("client " + std::to_string(cid) + " submit REJECTED: malformed fields");

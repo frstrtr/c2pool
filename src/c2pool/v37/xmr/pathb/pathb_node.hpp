@@ -849,6 +849,10 @@ public:
         if (joined_ != nullptr) return joined_->claims().rests_on_claims();
         return load_failed_;
     }
+    // The node judges an own share by the rules now: its store took every write and its launch sign was not refused
+    // (stopped), and its state does not rest on claims: there a share whose tip the adopted chain does not hold would
+    // be deferred. A missing input is no "no": the share waits for it.
+    bool can_judge_own() const noexcept { return !stopped() && !rests_on_claims(); }
 
     // One step of the joiner, in two halves (C-10). attempt_join runs on the
     // join worker: the E-72 re-ask's FC_GETBUCKETS after a switch by the

@@ -315,6 +315,14 @@
 //                more, the keyer, the relay, the save, the re-announce again,
 //                the native node last; the two waits with no value named as
 //                not run;
+//   arrivalrule  a share against the withdrawal of its job: one that came
+//                before counts, one that came after only by the late rule and
+//                for a reason that passes; the launch order over: the job is
+//                gone; one mark per withdrawal, a build under way included;
+//   arrivalkept  an own share kept for a RandomX failure: a withdrawal after
+//                it drops it no more, nor does the job source's memory; one
+//                that came after the withdrawal leaves, and one whose bin
+//                closed;
 //   listwithdraw a change of the carried list (the tick: changed, seq + 1)
 //                withdraws the jobs of the earlier list: their shares are
 //                receipts (own demoted, watched); the re-issued template's
@@ -20457,7 +20465,8 @@ bool same_but_list(const pb::PathbTemplate& x, const pb::PathbTemplate& y) {
 // FORK-FUSE, the template step's status in place of make_template's when scripted (the source's Defer, the node's
 // HOLD, FORK-FUSE, NoTemplate), and the serve loop's --mine hit path: a Monero block counted submitted when its job is
 // held for the network (network_job), a share or a block run as an own share (the own-share runner) when its job is
-// issued for own shares, else stale. The pow hash of every hit is zero (it meets any d).
+// issued for own shares, else stale. The hits queued before a pass came before it withdraws a job, a later one comes
+// when it is taken (the serve loop's two numbers). The pow hash of every hit is zero (it meets any d).
 struct RigGate {
     bool suspended = false;
     bool lane_suspended() const { return suspended; }
@@ -20506,6 +20515,7 @@ struct PassRig {
     pb::ServePassState st;
     std::deque<RigHit> queue;                  // the miner's hits queued before the drain
     std::deque<RigHit> late;                   // hits found after the drain (step 5)
+    std::uint64_t queue_at = 0;                // the number of those queued before the pass
     std::function<void()> on_drain;            // after the drained hits: an admission between the pass's holds
     std::optional<bool> gate_fresh;            // the gate's fresh in place of the held template's
     pb::OwnShareRunner runner;
@@ -20538,7 +20548,9 @@ struct PassRig {
               return h[a].make_job(t, s);
           }),
           runner([this](const pb::OwnShare& o) { return h[a].on_own_share(o.job, o.nonce, o.pow_hash); },
-                 [this](const pb::OwnShare& o) { return js.issued(o.template_id, o.extra_nonce).has_value(); }) {
+                 [this](const pb::OwnShare& o) {
+                     return pb::own_share_waits(js, o, h[a].best_record(), pb::kRuledLaneParams.open_bins);
+                 }) {
         js.bind_own(kRigMine, h.session(1, kRigMine));
     }
     pb::PathbNode& n() { return h[a]; }
@@ -20549,17 +20561,17 @@ struct PassRig {
         if (!js.get_job(kRigMine, tj) || tj.blob.empty()) return 0;
         return tj.template_id;
     }
-    void on_hit(const RigHit& x) {
+    void on_hit(const RigHit& x, std::uint64_t arrival = 0) {
         if (x.network) ++(js.network_job(x.template_id, kRigMine) ? net_submitted : net_stale);
         if (!x.share && !x.network) return;
-        const std::optional<pb::IssuedJob> j = js.issued(x.template_id, kRigMine);
+        const std::optional<pb::IssuedJob> j = js.issued(x.template_id, kRigMine, arrival);
         if (!j) {
             ++stale;
             return;
         }
         ++own_calls;
         if (const std::optional<pb::NodeEventResult> r =
-                    runner.submit(pb::own_share_of(x.template_id, kRigMine, *j, x.nonce, pb::Hash32{})))
+                    runner.submit(pb::own_share_of(x.template_id, kRigMine, *j, x.nonce, pb::Hash32{}, arrival)))
             results.push_back(*r);
     }
     std::optional<pb::Hash32> seed_read(const pb::Hash32& p_r) {
@@ -20602,12 +20614,14 @@ struct PassRig {
         };
         o.clear = [this] {
             ++clears;
-            js.clear();
+            js.clear(pb::taken_back(status));
         };
         o.lane_update = [this] {
+            const LaunchJobs was = launch_state;
             launch_state = ::c2pool::v37n::xmr::launch_jobs(launch_state, nv_first, nv_counts, nv_again, job_out,
                                                             status == pb::TemplateStatus::Ok);
-            if (::c2pool::v37n::xmr::launch_jobs_gone(launch_state) && js.has_template()) js.clear();
+            if (::c2pool::v37n::xmr::launch_jobs_gone(launch_state) && (js.has_template() || launch_state != was))
+                js.clear(launch_state == LaunchJobs::Over ? pb::TakenBack::Over : pb::TakenBack::Final);
             (void)lane.update(hold, fork_fuse, launch_state == LaunchJobs::Over);
         };
         o.lane_suspended = [this] { return lane.suspended(); };
@@ -20623,7 +20637,7 @@ struct PassRig {
                 if (closed)
                     ++dropped;
                 else
-                    on_hit(x);
+                    on_hit(x, queue_at);
             }
             if (on_drain) on_drain();
             drained_at = std::chrono::steady_clock::now();
@@ -20659,6 +20673,7 @@ struct PassRig {
     // One pass: the node view's best tip, then the pass.
     pb::ServePassOut pass(const pb::ServeDueIn& in) {
         nv_best = h[a].tree().best().id;
+        queue_at = js.arrival();
         nv_first = h[a].at_first_position();
         const pb::LaunchReason why = h[a].launch_reason();
         nv_counts = why == pb::LaunchReason::Counts;
@@ -20675,7 +20690,7 @@ struct PassRig {
         while (!late.empty()) {
             const RigHit x = late.front();
             late.pop_front();
-            on_hit(x);
+            on_hit(x, js.arrival());
         }
     }
 };
@@ -20711,6 +20726,178 @@ const char* action_name(pb::TickAction x) {
         case pb::TickAction::VoidDrop: return "void+drop";
     }
     return "?";
+}
+
+// A stub job of template t for extra nonce en on js (slot_make): the template id, 0 when none was given.
+std::uint32_t stub_job(pb::PathbJobSource& js, const pb::PathbTemplate& t, std::uint32_t en) {
+    const std::uint32_t tid = js.set_template(t, kat_job_network());
+    js.bind(en, pb::PathbSession{});
+    ::v37::xmr::stratum::TemplateJob o;
+    return js.get_job(en, o) && !o.blob.empty() ? tid : 0u;
+}
+// Does a share that came as number `arrival` on job (tid, en) count: 1 or 0 as the sink (issued) and the stratum
+// (rebuild_submit) both say; -1: they differ.
+int share_word(pb::PathbJobSource& js, std::uint32_t tid, std::uint32_t en, std::uint64_t arrival) {
+    ::v37::xmr::stratum::TemplateJob o;
+    const bool sink = js.issued(tid, en, arrival).has_value();
+    const bool stratum = js.rebuild_submit(tid, en, arrival, o) && !o.withdrawn;
+    return sink == stratum ? (sink ? 1 : 0) : -1;
+}
+
+// arrivalrule: the one rule that says whether a share on a job given out still counts (PathbJobSource::share_counts).
+//   before   a share that came before the withdrawal counts after it; one that came after does not, nor one with no
+//            number; the job stays for a Monero block;
+//   late     one that came after counts while the late rule says yes, asked for the job's own Monero parent;
+//   reasons  each template status that withdraws: a passing one keeps the share of before and asks the late rule; one
+//            that does not pass keeps neither, whatever the late rule says, and so does a passing one that turns into it;
+//   over     the launch order over: the job is gone, for a Monero block too, and one whose build ends later is not kept;
+//   marks    a job keeps the moment of its first withdrawal when later templates are withdrawn;
+//   making   a job whose build ends after the withdrawal is withdrawn.
+void arrivalrule() {
+    {  // before, late
+        pb::PathbJobSource js(slot_make(nullptr));
+        const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
+        const std::uint64_t early = js.arrival();
+        const int open = share_word(js, t1, 9, early);
+        js.clear();
+        const std::uint64_t after = js.arrival();
+        check(t1 != 0 && open == 1 && share_word(js, t1, 9, early) == 1 && js.network_job(t1, 9) && !js.has_template(),
+              "arrivalrule: a share that came before its job was withdrawn counts after it");
+        check(after > early && share_word(js, t1, 9, after) == 0 && share_word(js, t1, 9, 0) == 0,
+              "arrivalrule: one that came after it does not count without a late rule, nor one with no number");
+        bool yes = true;
+        std::vector<pb::Hash32> asked;
+        js.set_late_rule([&](const pb::Hash32& p) {
+            asked.push_back(p);
+            return yes;
+        });
+        const int late = share_word(js, t1, 9, after);
+        const bool parent = asked.size() == 2 && asked[0] == slot_template(1).p_r && asked[1] == asked[0];
+        yes = false;
+        check(late == 1 && parent && share_word(js, t1, 9, after) == 0 && share_word(js, t1, 9, early) == 1,
+              "arrivalrule: one that came after counts while the late rule says yes for its job's Monero parent");
+    }
+    {  // reasons
+        using S = pb::TemplateStatus;
+        std::string wrong;
+        for (const S st : {S::Hold, S::ForkFuse, S::NoPathbPeer, S::CatchingUp, S::Defer, S::Poisoned, S::RestsOnClaims,
+                           S::WaitingForChain, S::SignRefused}) {
+            pb::PathbJobSource js(slot_make(nullptr));
+            js.set_late_rule([](const pb::Hash32&) { return true; });
+            const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
+            const std::uint64_t early = js.arrival();
+            js.clear(pb::taken_back(st));
+            const std::uint64_t after = js.arrival();
+            const int want = st == S::Hold || st == S::ForkFuse || st == S::NoPathbPeer || st == S::CatchingUp || st == S::Defer;
+            const bool first = t1 != 0 && share_word(js, t1, 9, early) == want && share_word(js, t1, 9, after) == want;
+            js.clear(pb::TakenBack::Final);  // the data breaks while the job is withdrawn
+            const bool then = share_word(js, t1, 9, early) == 0 && share_word(js, t1, 9, after) == 0;
+            if (!first || !then || !js.network_job(t1, 9)) wrong += std::string(" ") + status_word(st);
+        }
+        check(wrong.empty(),
+              "arrivalrule: held, fork-fuse, no peer, catching up, a missing input: a share of before counts and a later one "
+              "by the late rule; broken data, a state on claims, a launch order that waits, a refused sign: none counts, a "
+              "Monero block stays possible; wrong:" + (wrong.empty() ? std::string(" none") : wrong));
+    }
+    {  // over
+        pb::PathbJobSource* self = nullptr;
+        bool over = false;
+        const pb::PathbJobSource::MakeJob base = slot_make(nullptr);
+        pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& s) {
+            if (over) self->clear(pb::TakenBack::Over);
+            return base(t, s);
+        });
+        self = &js;
+        js.set_late_rule([](const pb::Hash32&) { return true; });
+        const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
+        const std::uint64_t early = js.arrival();
+        js.clear(pb::TakenBack::Over);
+        const bool gone = t1 != 0 && share_word(js, t1, 9, early) == 0 && !js.network_job(t1, 9);
+        over = true;
+        const std::uint32_t t2 = stub_job(js, slot_template(2), 9);
+        const bool making = t2 != 0 && !js.network_job(t2, 9) && !js.has_template();
+        over = false;
+        const std::uint32_t t3 = stub_job(js, slot_template(3), 9);
+        check(gone && making && t3 != 0 && share_word(js, t3, 9, js.arrival()) == 1,
+              "arrivalrule: the launch order over: its jobs are gone for a share and for a Monero block, one still being built "
+              "too; a later template's job counts");
+    }
+    {  // marks
+        pb::PathbJobSource js(slot_make(nullptr));
+        const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
+        const std::uint64_t early = js.arrival();
+        js.clear();
+        const std::uint64_t between = js.arrival();
+        const std::uint32_t t2 = stub_job(js, slot_template(2), 9);
+        const std::uint64_t on_t2 = js.arrival();
+        const int open = share_word(js, t2, 9, on_t2);
+        js.clear();
+        check(t1 != 0 && t2 != 0 && open == 1 && share_word(js, t1, 9, early) == 1 && share_word(js, t1, 9, between) == 0 &&
+                      share_word(js, t2, 9, on_t2) == 1,
+              "arrivalrule: a job withdrawn once keeps that moment when a later template is withdrawn");
+    }
+    {  // making
+        pb::PathbJobSource* self = nullptr;
+        const pb::PathbJobSource::MakeJob base = slot_make(nullptr);
+        pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& s) {
+            self->clear();
+            return base(t, s);
+        });
+        self = &js;
+        const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
+        check(t1 != 0 && js.network_job(t1, 9) && share_word(js, t1, 9, js.arrival()) == 0,
+              "arrivalrule: a job whose build ends after the withdrawal is withdrawn, kept for a Monero block");
+    }
+}
+
+// arrivalkept: the own shares kept for a RandomX failure inside the node (own_share_waits, the serve loop's rule for
+// them): one that came before its job was withdrawn stays until it has run, also when the job source has dropped that
+// job; one that came after leaves; one whose bin closed at the best chain leaves.
+void arrivalkept() {
+    pb::PathbJobSource js(slot_make(nullptr));
+    bool down = true;
+    std::vector<std::uint32_t> ran;
+    std::optional<std::uint64_t> best;  // H(L) of the best chain
+    pb::OwnShareRunner runner(
+            [&](const pb::OwnShare& o) -> pb::NodeEventResult {
+                if (down) throw pb::RandomxFailure("kat: RandomX down");
+                ran.push_back(o.nonce);
+                return pb::NodeEventResult{};
+            },
+            [&](const pb::OwnShare& o) { return pb::own_share_waits(js, o, best, pb::kRuledLaneParams.open_bins); });
+    const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
+    const std::optional<pb::IssuedJob> j = js.network_job(t1, 9);
+    if (!j) {
+        check(false, "arrivalkept: setup (a job)");
+        return;
+    }
+    const auto keep = [&](std::uint32_t nonce, std::uint64_t arrival) {
+        (void)runner.submit(pb::own_share_of(t1, 9, *j, nonce, pb::Hash32{}, arrival));
+    };
+    keep(1, js.arrival());
+    js.clear();
+    keep(2, js.arrival());
+    const std::size_t two = runner.kept();
+    (void)runner.run_kept();
+    check(two == 2 && runner.kept() == 1 && runner.stats().stale == 1,
+          "arrivalkept: of two kept shares the one that came after the withdrawal leaves, the one of before stays (kept " +
+                  std::to_string(runner.kept()) + ", stale " + std::to_string(runner.stats().stale) + ")");
+    for (std::uint32_t k = 0; k < pb::PathbJobSource::kKeptTemplates; ++k) (void)stub_job(js, slot_template(2 + k), 10 + k);
+    (void)runner.run_kept();
+    const bool stays = !js.network_job(t1, 9) && runner.kept() == 1;
+    down = false;
+    (void)runner.run_kept();
+    check(stays && ran == std::vector<std::uint32_t>{1} && runner.kept() == 0 && runner.stats().rerun_done == 1,
+          "arrivalkept: it waits on when the job source has dropped its job, and runs once when RandomX hashes again");
+    down = true;
+    keep(3, js.arrival());
+    best = j->h + pb::kRuledLaneParams.open_bins - 1;
+    (void)runner.run_kept();
+    const bool open = runner.kept() == 1;
+    best = j->h + pb::kRuledLaneParams.open_bins;
+    (void)runner.run_kept();
+    check(open && runner.kept() == 0 && runner.stats().stale == 2,
+          "arrivalkept: a kept share leaves when its bin closes at the best chain, not a block earlier");
 }
 
 // launchjob: a job at the first position when the launch order stops counting (launch_jobs, the serve loop's pass driven
@@ -21515,9 +21702,9 @@ void mineorder() {
 // on every pass of these legs. FORK-FUSE this pass (its template step): dropped and counted, no own share, no Monero
 // block submitted. The held resume (the cause cleared, no template on the best tip): dropped. The resume (this pass's
 // Ok template on the best tip): the queued Monero block SUBMITTED. HOLD this pass (from an open lane): dropped. A pass
-// whose template step clears with the lane open: the share stale (no own share). One that clears on a resume: the
-// queued Monero block dropped. With the listener gate closed and the lane open, a pass that runs no template step and
-// holds its template on the best tip: open, the Monero block submitted, no mismatch. A gate forced held on such a pass:
+// whose template step clears with the lane open: the queued share came before and is judged. One that clears on a resume:
+// the queued Monero block dropped. With the listener gate closed and the lane open, a pass that runs no template step
+// and holds its template on the best tip: open, the Monero block submitted, no mismatch. A gate forced held on such a pass:
 // a gate mismatch (not a drop pass).
 void minegate() {
     const KatNet net;
@@ -21581,16 +21768,16 @@ void minegate() {
                   "), none submitted, no own share; preview == gate (closed)");
     rig.hold = false;
     const pb::ServePassOut pR = rig.pass(in_attempt(false));  // the resume
-    // a clearing template step with the lane open: the share is stale (the clear before the drain)
+    // a clearing template step with the lane open: the share came before the clear (the drain is after it)
     tid = rig.mine_job();
     rig.queue.push_back(RigHit{tid, 2041, false, true});
     s = snap();
     rig.script = pb::TemplateStatus::Defer;
     const pb::ServePassOut pc = rig.pass(in_attempt(true));
     check(pR.action == pb::TickAction::SetTemplate && !pR.gate_closed && tid != 0 && !pc.preview_closed && !pc.mismatch &&
-                  rig.stale == s.stale + 1 && rig.own_calls == s.own,
-          "minegate: a pass whose template step clears (lane open): the queued share stale (" +
-                  std::to_string(rig.stale - s.stale) + "), no own share");
+                  rig.stale == s.stale && rig.own_calls == s.own + 1,
+          "minegate: a pass whose template step clears (lane open): the queued share came before it and is judged (" +
+                  std::to_string(rig.own_calls - s.own) + " own share), none stale");
     // a clearing template step on a resume: the queued Monero block dropped
     rig.hold = true;
     rig.script = pb::TemplateStatus::Hold;
@@ -25763,6 +25950,8 @@ int main(int argc, char** argv) {
                                 {"minerwithdraw", minerwithdraw, 0},
                                 {"minerflush", minerflush, 0},
                                 {"orderedstop", orderedstop, 0},
+                                {"arrivalrule", arrivalrule, 0},
+                                {"arrivalkept", arrivalkept, 0},
                                 {"listwithdraw", listwithdraw, 0},
                                 {"listquiet", listquiet, 0},
                                 {"listonly", listonly, 0},
