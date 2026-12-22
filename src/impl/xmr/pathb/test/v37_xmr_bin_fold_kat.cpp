@@ -38,6 +38,9 @@ static pb::Hash32 rep(std::uint8_t b) { pb::Hash32 h{}; h.fill(b); return h; }
 //   V7  reorg across a fold: leaf popped, a different leaf re-sealed, a fresh
 //       store reproduces leaf_count, mmr_root and the bucket bytes
 //   V8  bucket cross-check against the rows
+//   V8b the rows' weights add up to raw_sum with no carry lost: the largest sum
+//       that fits (2^256 - 1) is taken, one of 2^256 or more is refused, also
+//       when the bucket is read from the own store
 //   V9  sibling race with a shared receipt and an orphan re-carry: both admitted
 //   V10 at J = J_0 (2 J_0 + 9 positions): a fork J_0 below the tip rewinds;
 //       J_0 + 1: held and read (view horizon), switch_best Deep; 2 J_0: held;
@@ -49,6 +52,7 @@ static pb::Hash32 rep(std::uint8_t b) { pb::Hash32 h{}; h.fill(b); return h; }
 //   V11 side-branch seal: the side view's mmr_root_at == a fresh node's root
 //   P-2 miner_count = distinct row.miner, rows with w_miner 0 included
 // ---------------------------------------------------------------------------
+#include <algorithm>
 #include <exception>
 #include <optional>
 #include <stdexcept>
@@ -369,6 +373,63 @@ static void s3b_store_vectors() {
         bad.bin_hi = bad.bin_lo + 1;
         check(pb::bucket_check(bad) == pb::BucketFault::BinRange, "V8 bin_lo != bin_hi fails");
         check(pb::bucket_consistent(pb::seal_from_entries(kB0, {})), "V8 the empty bucket is consistent");
+    });
+
+    // ---- V8b the rows' weights add up to raw_sum, no carry lost ----
+    run_vector("V8b the rows' weights add up to raw_sum, no carry lost", [&] {
+        const std::uint64_t top = std::uint64_t{1} << 63, all = ~std::uint64_t{0};
+        const auto limbs = [](std::uint64_t l3, std::uint64_t l2, std::uint64_t l1, std::uint64_t l0) {
+            pb::Work w;
+            w.v = {l0, l1, l2, l3};
+            return w;
+        };
+        const auto row = [](std::uint8_t miner, const pb::Work& w_miner) {
+            pb::BucketRow r;
+            r.miner = rep(miner);
+            r.w_miner = w_miner;
+            return r;
+        };
+        // A bucket of these rows: every other field as bucket_check recomputes it, raw_sum as given.
+        const auto made = [](std::vector<pb::BucketRow> rows, const pb::Work& raw_sum) {
+            std::sort(rows.begin(), rows.end(), pb::row_key_less);
+            return pb::seal_bucket(kB0, rows, raw_sum, pb::miner_count_of(rows), pb::kRuledLaneParams.d_min);
+        };
+        const pb::L1Bucket two = made({row(0x31, limbs(top, 0, 0, 200000)), row(0x32, limbs(top, 0, 0, 300000))},
+                                      pb::Work(500000));
+        check(pb::bucket_check(two) == pb::BucketFault::RawSum,
+              "V8b two rows of 2^255 + x (2^256 + 500,000), raw_sum 500,000: refused");
+        const pb::L1Bucket above = made({row(0x31, limbs(all, all, all, all - 99999)), row(0x32, pb::Work(600000))},
+                                        pb::Work(500000));
+        check(pb::bucket_check(above) == pb::BucketFault::RawSum,
+              "V8b rows of 2^256 - 100,000 and 600,000, raw_sum 500,000: refused");
+        pb::BucketRow by_author = row(0x31, limbs(top, 0, 0, 0));
+        by_author.w_author = limbs(top, 0, 0, 500000);
+        const pb::L1Bucket one_author = made({by_author}, pb::Work(500000));
+        check(pb::bucket_check(one_author) == pb::BucketFault::RawSum,
+              "V8b one row, miner 2^255 + author 2^255 + 500,000, raw_sum 500,000: refused");
+        pb::BucketRow by_owner = row(0x31, limbs(top, 0, 0, 0));
+        by_owner.owner = rep(0x51);
+        by_owner.w_owner = limbs(top, 0, 0, 500000);
+        check(pb::bucket_check(made({by_owner}, pb::Work(500000))) == pb::BucketFault::RawSum,
+              "V8b one row, miner 2^255 + owner 2^255 + 500,000, raw_sum 500,000: refused");
+        // both sides of the limit
+        const pb::L1Bucket full = made({row(0x31, limbs(top, 0, 0, 200000)),
+                                        row(0x32, limbs(all >> 1, all, all, all - 200000))},
+                                       limbs(all, all, all, all));
+        check(pb::bucket_check(full) == pb::BucketFault::None, "V8b the largest sum that fits, 2^256 - 1: taken");
+        const pb::L1Bucket over = made({row(0x31, limbs(top, 0, 0, 200000)),
+                                        row(0x32, limbs(all >> 1, all, all, all - 199999))},
+                                       pb::Work{});
+        check(pb::bucket_check(over) == pb::BucketFault::RawSum, "V8b one more, 2^256, raw_sum 0: refused");
+        // the record of the own store
+        const auto read_back = [](const pb::L1Bucket& b) {
+            pb::SealedBin sb;
+            sb.bucket = b;
+            return pb::decode_bleaf(pb::encode_bleaf(sb), 0, kB0).has_value();
+        };
+        check(read_back(full), "V8b from the own store: the bucket of 2^256 - 1 is read");
+        check(!read_back(two) && !read_back(above) && !read_back(one_author),
+              "V8b from the own store: the buckets with a lost carry are not read");
     });
 
     // ---- P-2 miner_count (ruling 31) ----

@@ -2590,7 +2590,9 @@
                      and "Broadcasts / Success / Failed" showed a found-block count
                      (hardcoded 0 on the non-merged path). /broadcaster_status has no
                      broadcast success/failure counter, so both cards are removed
-                     rather than left structurally unable to go red. -->
+                     rather than left structurally unable to go red.
+                     #2602: per-peer Sent / Success % (LTC, DOGE) are table columns
+                     below; a lane that records no send outcome shows "–". -->
                 <div class="stats-grid broadcaster-stats" style="margin-bottom: 15px; grid-template-columns: repeat(2, 1fr);">
                     <div class="stat-card" style="padding: 12px;">
                         <div class="stat-label">Connections</div>
@@ -2611,6 +2613,10 @@
                                 <th>Version</th>
                                 <th>Height</th>
                                 <th>Uptime</th>
+                                <th>Score</th>
+                                <th>Source</th>
+                                <th>Sent</th>
+                                <th>Success %</th>
                             </tr>
                         </thead>
                         <tbody id="broadcaster_peers_tbody">
@@ -6378,7 +6384,7 @@
                     d3.select('#broadcaster_peers_tbody').selectAll('tr').remove();
                     var tr = d3.select('#broadcaster_peers_tbody').append('tr');
                     tr.append('td')
-                        .attr('colspan', '4')
+                        .attr('colspan', '8')
                         .style('text-align', 'center')
                         .style('color', 'var(--text-muted)')
                         .text('Embedded node not enabled');
@@ -6403,7 +6409,7 @@
                 if (connectedPeers.length === 0) {
                     var tr = d3.select('#broadcaster_peers_tbody').append('tr');
                     tr.append('td')
-                        .attr('colspan', '4')
+                        .attr('colspan', '8')
                         .style('text-align', 'center')
                         .style('color', 'var(--text-muted)')
                         .text('No peers connected');
@@ -6422,7 +6428,25 @@
                 tr.append('td').text(function(p) { return p.subver || '-'; });
                 tr.append('td').text(function(p) { return p.startingheight || '-'; });
                 tr.append('td').text(function(p) { return format_duration(p.conntime || 0); });
+                tr.each(function(p) {
+                    var row = d3.select(this);
+                    broadcasterReputationCells(p).forEach(function(c) { row.append('td').text(c); });
+                });
             });
+        }
+
+        // #2602 broadcaster reputation cells: Score, Source, Sent, Success %.
+        // A field the lane does not report is "–" (never a 0 that was not
+        // measured); the configured local daemon shows PROTECTED, no score.
+        function broadcasterReputationCells(p) {
+            var dash = '\u2013';
+            var has = function(k) { return p[k] !== undefined && p[k] !== null; };
+            return [
+                p.protected === true ? 'PROTECTED' : (has('score') ? String(p.score) : dash),
+                has('source') ? String(p.source) : dash,
+                has('sent') ? String(p.sent) : dash,
+                has('success_pct') ? Number(p.success_pct).toFixed(1) + '%' : dash
+            ];
         }
         
         function loadMergedBroadcasterStats() {
@@ -6563,7 +6587,7 @@
                         
                         var thead = table.append('thead');
                         var headerRow = thead.append('tr');
-                        ['ADDRESS', 'VERSION', 'HEIGHT', 'UPTIME'].forEach(function(h) {
+                        ['ADDRESS', 'VERSION', 'HEIGHT', 'UPTIME', 'SCORE', 'SOURCE', 'SENT', 'SUCCESS %'].forEach(function(h) {
                             headerRow.append('th')
                                 .style('text-align', 'left')
                                 .style('padding', '8px')
@@ -6597,6 +6621,9 @@
                                 tr.append('td').style('padding', '8px').text(p.subver || '-');
                                 tr.append('td').style('padding', '8px').text(p.startingheight || '-');
                                 tr.append('td').style('padding', '8px').text(format_duration(p.conntime || 0));
+                                broadcasterReputationCells(p).forEach(function(c) {
+                                    tr.append('td').style('padding', '8px').text(c);
+                                });
                             });
                             
                             // Update show more button

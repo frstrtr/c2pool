@@ -492,6 +492,10 @@ if(BUILD_TESTING)
     # (BCH_NODE_SRC, BCH_NODE_HPP_SRC, BCH_POOL_ENTRYPOINT_SRC above). main()
     # calls run_best_share_hash_lock_checks().
     target_sources(bch_embedded_block_broadcast_test PRIVATE best_share_hash_lock_test.cpp)
+    # A minted share is in the store when it is made (own_share_store_test.cpp):
+    # the process that made it is killed and the store opened again. Same
+    # target; main() calls run_own_share_store_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE own_share_store_test.cpp)
     # m_known_txs across threads (known_txs_reconstruct_race_test.cpp): the real
     # remember_tx handlers race reconstruct_won_block (build with
     # -fsanitize=thread for the race report) + source pins that every write and

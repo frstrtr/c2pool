@@ -192,10 +192,14 @@ inline L1Bucket seal_bucket(std::uint64_t bin, const std::vector<BucketRow>& row
 // Bucket consistency (P-2 = ruling 31; E-8; E-11). A sealed bucket's
 // committed fields are functions of its rows:
 //   bin_lo == bin_hi; rows strictly ascending by miner||owner (one row per
-//   group); comp_root == comp_root(rows); raw_sum == sum of
-//   (w_miner + w_owner + w_author) over the rows (exact: p + give_author_bp
-//   <= 10000 at #2); miner_count == the number of distinct row.miner, rows
-//   whose w_miner is 0 included; empty <=> no rows <=> raw_sum 0 <=> d_min 0
+//   group); comp_root == comp_root(rows); raw_sum == the sum of
+//   (w_miner + w_owner + w_author) over the rows with no carry lost (exact for
+//   entries: p + give_author_bp <= 10000 at #2). A sum that does not fit 256
+//   bits equals no raw_sum, so every weight of a consistent bucket, and every
+//   sum of its weights, is at most raw_sum. How large raw_sum itself may be is
+//   not checked here: the window holds it to W_max.
+//   miner_count == the number of distinct row.miner, rows whose w_miner is 0
+//   included; empty <=> no rows <=> raw_sum 0 <=> d_min 0
 //   <=> miner_count 0; rows x d_min <= raw_sum (every row holds at least one
 //   live receipt of work >= d_min).
 // d_min itself is not a function of the rows (it is the smallest live receipt
@@ -207,9 +211,12 @@ inline std::uint64_t miner_count_of(const std::vector<BucketRow>& rows) {
     return miners.size();
 }
 
-inline Work rows_weight_sum(const std::vector<BucketRow>& rows) {
+// The sum of the rows' weights; nullopt when it does not fit 256 bits.
+inline std::optional<Work> rows_weight_sum(const std::vector<BucketRow>& rows) {
     Work sum;
-    for (const BucketRow& r : rows) sum += r.w_miner + r.w_owner + r.w_author;
+    for (const BucketRow& r : rows)
+        for (const Work* x : {&r.w_miner, &r.w_owner, &r.w_author})
+            if (!wide::add_fits(sum, *x)) return std::nullopt;
     return sum;
 }
 
@@ -220,7 +227,8 @@ inline BucketFault bucket_check(const L1Bucket& b) {
     for (std::size_t i = 1; i < b.rows.size(); ++i)
         if (!row_key_less(b.rows[i - 1], b.rows[i])) return BucketFault::RowOrder;
     if (b.comp_root_v != comp_root(b.rows)) return BucketFault::CompRoot;
-    if (b.raw_sum != rows_weight_sum(b.rows)) return BucketFault::RawSum;
+    const std::optional<Work> sum = rows_weight_sum(b.rows);
+    if (!sum || b.raw_sum != *sum) return BucketFault::RawSum;
     if (b.miner_count != miner_count_of(b.rows)) return BucketFault::MinerCount;
     const bool empty = b.rows.empty();
     if (b.raw_sum.is_zero() != empty || (b.d_min == 0) != empty || (b.miner_count == 0) != empty)

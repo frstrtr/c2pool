@@ -552,6 +552,10 @@ public:
     /// last such height. Counted once per height (templates rebuild).
     uint64_t v24_payout_list_declines() const { return m_v24_payout_list_declines.load(); }
     uint32_t v24_payout_list_last_height() const { return m_v24_payout_list_last_h.load(); }
+    /// Heights the embedded arm declined because the payee was not certain
+    /// until the next block (cause mn-payee-uncertain), and the last of them.
+    uint64_t payee_uncertain_declines() const { return m_payee_uncertain_declines.load(); }
+    uint32_t payee_uncertain_last_height() const { return m_payee_uncertain_last_h.load(); }
     V24State v24_state_for(uint32_t height) const
     {
         return m_v24_state_fn ? m_v24_state_fn(height) : dash::coin::v24_state(m_v24_net, height);
@@ -1897,6 +1901,13 @@ public:
                               ? std::to_string(m_mnstates.last_applied_height())
                               : std::string("n/a"),
                           std::to_string(m_prev_height));
+        // Mirror of the viability clause mn-payee-uncertain: the payee of
+        // this height is not certain until the next block settles it.
+        if (m_require_resolvable_payee)
+            if (auto protx = mn_payee_uncertain_at_tip())
+                return reject("emit-mn-payee-uncertain",
+                              "protx=" + protx->GetHex().substr(0, 12),
+                              "settled-by-next-block");
         // Incident h=2516595 (bad-cb-payee) mirror of the viability clause:
         // a template whose scheduled MN has an UNPROVEN operator-reward
         // split must never reach a miner, even via a cached template or a
@@ -2850,6 +2861,27 @@ private:
                        std::to_string(m_mnstates.entries().size())
                            + "-entries-none-payable",
                        "expected-payee-in-SML@h=" + std::to_string(next_h));
+        else if (const auto unsure = m_require_resolvable_payee
+                     ? mn_payee_uncertain_at_tip() : std::optional<uint256>{}) {
+            // The masternode at the head of the payment queue may already
+            // stand further back (MNState::laterPlaces): then this height pays
+            // somebody else, and a template with a guessed payee loses a won
+            // block. The next block names its payee and settles it.
+            d = refuse("mn-payee-uncertain",
+                       "protx=" + unsure->GetHex().substr(0, 12),
+                       "settled-by-next-block");
+            if (m_payee_uncertain_last_h.exchange(next_h) != next_h) {
+                m_payee_uncertain_declines.fetch_add(1);
+                LOG_WARNING << "[EMBED-GATE] h=" << next_h
+                            << " REFUSE embedded template: payee not certain until"
+                               " the next block. Masternode "
+                            << unsure->GetHex().substr(0, 16)
+                            << " stands first in the payment queue, but it may have"
+                               " been PoSe-banned and revived unseen and then stands"
+                               " further back. Embedded work is back with the next"
+                               " block.";
+            }
+        }
         else if (m_require_provable_payout_split) {
             // Incident h=2516595 (bad-cb-payee): serving a height whose
             // scheduled MN carries an UNPROVEN operator-reward split builds
@@ -3015,6 +3047,20 @@ private:
         return *expected;
     }
 
+
+    /// The masternode at the head of the payment queue while a later place is
+    /// still possible for it (MnStateMachine::uncertain_payee), or nullopt when
+    /// the payee of this height is certain. Same no-payment-due carve-out as
+    /// mn_payee_resolvable_at_tip().
+    std::optional<uint256> mn_payee_uncertain_at_tip() const {
+        if (m_mnstates.entries().empty()) return std::nullopt;
+        const uint32_t next_h = m_prev_height + 1;
+        const int64_t reward = compute_dash_block_reward_post_v20(next_h);
+        const int64_t platform_reward =
+            compute_dash_platform_reward_post_v20_mn_rr(next_h, m_mn_rr_height);
+        if (compute_dash_mn_payment_post_v20(reward) - platform_reward <= 0) return std::nullopt;
+        return m_mnstates.uncertain_payee();
+    }
 
     // Incident h=2516595 (bad-cb-payee): the scheduled payee's operator-
     // reward split must be PROVEN before the embedded arm may build the
@@ -3253,6 +3299,8 @@ private:
     BitsAtTimeFn m_bits_at_time_fn;               // testnet min-difficulty bits (unset on mainnet)
     mutable std::atomic<uint64_t> m_v24_payout_list_declines{0};
     mutable std::atomic<uint32_t> m_v24_payout_list_last_h{0};
+    mutable std::atomic<uint64_t> m_payee_uncertain_declines{0};
+    mutable std::atomic<uint32_t> m_payee_uncertain_last_h{0};
     int      m_mn_min_confirmations{DASH_MN_MIN_CONFIRMATIONS_MAINNET}; // network nMasternodeMinimumConfirmations (rollover projection)
     uint256  m_credit_pool_current_hash;     // block hash the credit-pool seed is current at
     int32_t  m_credit_pool_height{-1};       // seed cbTx's OWN height (-1 = never seeded)

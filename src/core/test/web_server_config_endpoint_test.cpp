@@ -813,6 +813,76 @@ TEST(ConfigEndpointHttp, SliceBSubmitTimeoutIs5xxNotHang) {
     ce::clear_control_token();
 }
 
+// The server stops while a request waits for the producer io_context: stop()
+// ends the wait. At a node's shutdown the thread that calls stop() is the one
+// that ran that io_context, so nothing would ever answer the request.
+TEST(ConfigEndpointHttp, StopEndsARequestThatWaitsForTheProducer) {
+    reset_apply_state();
+    ce::publish_resolved(dash_snapshot(), c2pool::catalog::C_DASH, "/tmp/x.toml");
+    ce::set_control_token("tok-stop");
+
+    net::io_context ioc;
+    net::io_context producer;   // never run, as after the main loop's end
+    auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
+    ws->set_stratum_port(0);
+    auto* mi = ws->get_mining_interface();
+    mi->set_config_fns([]() { return ce::resolved_config_json(); },
+                       []() { return ce::catalog_schema_json(); });
+    mi->set_io_context(&producer);
+    mi->set_tx_inject_submit_fn([](const std::string&) -> nlohmann::json {
+        return nlohmann::json{{"ok", true}, {"http_status", 200}};
+    });
+    ws->start();
+    const auto port = ws->bound_port();
+
+    auto client = std::async(std::launch::async, [port]() {
+        try {
+            int status = 0;
+            nlohmann::json b = {{"control_token", "tok-stop"}, {"raw_tx", "0100000000"}};
+            do_request(port, http::verb::post, "/api/tx-inject/submit", status, b.dump());
+        } catch (const std::exception&) {
+            // The connection ends with the server.
+        }
+    });
+    ASSERT_EQ(client.wait_for(std::chrono::seconds(1)), std::future_status::timeout)
+        << "the request must be waiting for the producer when the server stops";
+
+    const auto t0 = std::chrono::steady_clock::now();
+    ws->stop();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    EXPECT_LT(ms, 2000) << "stop() waited for a dispatch nothing serves";
+
+    // A call that starts after the stop is refused and never runs, even if the
+    // producer io_context runs once more. Both overloads.
+    producer.poll();   // the request that waited: posted before the stop
+    producer.restart();
+    std::atomic<int> ran{0};
+    std::string what_value, what_void;
+    std::thread later([&]() {
+        try {
+            mi->thread_safe_wrap(std::function<int(int)>([&](int v) { ++ran; return v; }))(1);
+        } catch (const std::exception& e) {
+            what_value = e.what();
+        }
+        try {
+            // <int>: the void overload (a bare call would also match the other)
+            mi->thread_safe_wrap<int>(std::function<void(int)>([&](int) { ++ran; }))(1);
+        } catch (const std::exception& e) {
+            what_void = e.what();
+        }
+    });
+    later.join();
+    EXPECT_NE(what_value.find("stopping"), std::string::npos) << what_value;
+    EXPECT_NE(what_void.find("stopping"), std::string::npos) << what_void;
+    EXPECT_EQ(producer.poll(), 0u) << "a refused call was posted";
+    EXPECT_EQ(ran.load(), 0);
+
+    ws.reset();
+    client.wait();
+    ce::clear_control_token();
+}
+
 // N3 (c2wallet Scan & Plan): POST /api/tx-inject/validate, the dry run of the
 // submit. Unwired: 503. Wired: the submit's rules — direct-local only (a
 // forwarded header is refused), the control token (403, the fn untouched) —

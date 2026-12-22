@@ -76,7 +76,7 @@ int32_t read_oom_score_adj() noexcept
 
 } // namespace
 
-Ready run_first_statements(int argc, char** argv) noexcept
+Ready run_first_statements(int argc, char** argv, int nice_value) noexcept
 {
     // 1. Parent death. PDEATHSIG first, so the getppid() check covers the
     //    time since the spawn.
@@ -138,7 +138,7 @@ Ready run_first_statements(int argc, char** argv) noexcept
     }
 
     // 6. The check gives way to the node.
-    setpriority(PRIO_PROCESS, 0, 19);
+    setpriority(PRIO_PROCESS, 0, nice_value);
 
     // 7. A write to a closed socket returns EPIPE instead of a signal.
     signal(SIGPIPE, SIG_IGN);
@@ -150,8 +150,8 @@ Ready run_first_statements(int argc, char** argv) noexcept
     getrlimit(RLIMIT_CORE, &core);
     ready.core_limit = static_cast<uint64_t>(core.rlim_cur);
     errno = 0;
-    const int nice_value = getpriority(PRIO_PROCESS, 0);
-    ready.nice = errno == 0 ? nice_value : INT32_MIN;
+    const int nice_now = getpriority(PRIO_PROCESS, 0);
+    ready.nice = errno == 0 ? nice_now : INT32_MIN;
     ready.oom_score_adj = read_oom_score_adj();
     (void)version;  // the node compares the version `ready` sends
     return ready;

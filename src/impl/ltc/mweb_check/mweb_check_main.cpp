@@ -5,14 +5,23 @@
 // `ready`, reads one request on fd 3, replies, and exits. Anything that
 // ends this process (an abort, a signal, the address-space cap) ends one
 // job, never the node.
+//
+// With `--state <dir>` after those arguments it is the process that holds
+// the MWEB state (mweb_state_server.hpp): one for the node's lifetime. With
+// `--tx` it is the process that checks transactions (mweb_tx_server.hpp).
 #include "mweb_check_prologue.hpp"
 #include "mweb_check_protocol.hpp"
+#include "mweb_state_protocol.hpp"
+#include "mweb_state_server.hpp"
+#include "mweb_tx_protocol.hpp"
+#include "mweb_tx_server.hpp"
 
 #include "../mweb_native/mweb_native.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -151,10 +160,35 @@ Reply run_job(const RequestHeader& req, const std::vector<uint8_t>& bytes, const
     return rep;
 }
 
+// A busy host must not turn into timeouts, so not V1's 19.
+constexpr int kStateNice = 10;
+
+// argv: [0]-[3] as the first statements read them, [4] --state, [5] the
+// directory, [6] --fresh or nothing.
+int state_main(int argc, char** argv)
+{
+    const bool fresh = argc == 7 && std::strcmp(argv[6], "--fresh") == 0;
+    if (argc != 6 && !fresh) return kExitUsage;
+    Ready process = run_first_statements(4, argv, kStateNice);
+    process.version = state::kStateProtocolVersion;
+    return serve_state(kJobFd, argv[5], fresh, process);
+}
+
+// argv: [0]-[3] as above, [4] --tx.
+int tx_main(int argc, char** argv)
+{
+    if (argc != 5) return kExitUsage;
+    Ready process = run_first_statements(4, argv);
+    process.version = tx::kTxProtocolVersion;
+    return serve_transactions(kJobFd, process);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
 {
+    if (argc > 4 && std::strcmp(argv[4], "--tx") == 0) _exit(tx_main(argc, argv));
+    if (argc > 4 && std::strcmp(argv[4], "--state") == 0) _exit(state_main(argc, argv));
     run_prologue(argc, argv);
 
     uint8_t header[kRequestHeaderSize];

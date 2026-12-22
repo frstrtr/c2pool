@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "mweb_advisor.hpp"
+#include "mweb_process.hpp"
 
 #include <core/log.hpp>
 
@@ -15,9 +16,7 @@
 #if defined(__linux__) && defined(LTC_MWEB_HAVE_ADDCLOSEFROM)
 #define LTC_MWEB_ADVISOR_SPAWN 1
 #include <csignal>
-#include <fcntl.h>
 #include <poll.h>
-#include <spawn.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -244,7 +243,7 @@ void MwebAdvisor::maybe_recheck(const MwebHash& block_hash, std::string_view pee
     }
 }
 
-void MwebAdvisor::stop() noexcept
+void MwebAdvisor::request_stop() noexcept
 {
     try {
         {
@@ -252,6 +251,35 @@ void MwebAdvisor::stop() noexcept
             m_stopping.store(true);
         }
         signal_event();
+    } catch (...) {
+    }
+}
+
+bool MwebAdvisor::stop_until(std::chrono::steady_clock::time_point until) noexcept
+{
+    request_stop();
+    try {
+        {
+            std::lock_guard<std::mutex> sl(m_stop_mu);
+            if (!m_thread.joinable())
+                return true;
+        }
+        while (!m_io_done.load()) {
+            if (std::chrono::steady_clock::now() >= until)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    } catch (...) {
+        return false;
+    }
+    stop();   // joins a thread that has ended
+    return true;
+}
+
+void MwebAdvisor::stop() noexcept
+{
+    request_stop();
+    try {
         std::lock_guard<std::mutex> sl(m_stop_mu);
         if (m_thread.joinable() && m_thread.get_id() != std::this_thread::get_id())
             m_thread.join();
@@ -601,29 +629,6 @@ int sys_wait(int pid, int* status, int options)
     return static_cast<int>(::waitpid(static_cast<pid_t>(pid), status, options));
 }
 
-bool resource_errno(int e)
-{
-    return e == EMFILE || e == ENFILE || e == EAGAIN || e == ENOMEM;
-}
-
-// The four fds of a spawn must not be 0-3, the child's targets.
-int lift_fd(int fd)
-{
-    if (fd >= 4) return fd;
-    const int n = ::fcntl(fd, F_DUPFD_CLOEXEC, 4);
-    const int saved = errno;
-    ::close(fd);
-    errno = saved;
-    return n;
-}
-
-std::string status_text(int status)
-{
-    if (WIFEXITED(status)) return "exit " + std::to_string(WEXITSTATUS(status));
-    if (WIFSIGNALED(status)) return "signal " + std::to_string(WTERMSIG(status));
-    return "status " + std::to_string(status);
-}
-
 } // namespace
 
 MwebAdvisor::MwebAdvisor(Config cfg)
@@ -644,7 +649,10 @@ MwebAdvisor::MwebAdvisor(Config cfg)
         seed_saved();
     } catch (...) {
     }
-    m_thread = std::thread([this] { io_main(); });
+    m_thread = std::thread([this] {
+        io_main();
+        m_io_done.store(true);
+    });
     m_available.store(true);
 }
 
@@ -920,7 +928,7 @@ void MwebAdvisor::run_job(Job& job)
     };
 
     const auto exit_text = [&]() -> std::string {
-        return have_status ? status_text(exit_status) : std::string("unknown");
+        return have_status ? mweb_status_text(exit_status) : std::string("unknown");
     };
 
     const auto set_last_exit = [&]() {
@@ -979,82 +987,19 @@ void MwebAdvisor::run_job(Job& job)
 
     // ── Spawn ──
     const auto t_spawn = Clock::now();
-    int spawn_errno = 0;
-    {
-        const std::string pid_arg = std::to_string(::getpid());
-        const std::string cap_arg = std::to_string(m_cfg.as_cap);
-        const std::string ver_arg = std::to_string(static_cast<unsigned>(mc::kProtocolVersion));
-        char* argv[] = {const_cast<char*>(m_cfg.helper_path.c_str()), const_cast<char*>(pid_arg.c_str()),
-                        const_cast<char*>(cap_arg.c_str()), const_cast<char*>(ver_arg.c_str()), nullptr};
-        // The helper gets an empty environment: nothing it reads comes
-        // from the node's.
-        char* envp[] = {nullptr};
-        int sv[2] = {-1, -1};
-        int ep[2] = {-1, -1};
-        const auto close_all = [&]() {
-            for (int fd : {sv[0], sv[1], ep[0], ep[1]})
-                if (fd >= 0) ::close(fd);
-        };
-        int rc = 0;
-        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
-            rc = errno;
-        } else if (::pipe2(ep, O_CLOEXEC) != 0) {
-            rc = errno;
-        } else {
-            for (int* fd : {&sv[0], &sv[1], &ep[0], &ep[1]}) {
-                *fd = lift_fd(*fd);
-                if (*fd < 0 && rc == 0) rc = errno;
-            }
-        }
-        if (rc == 0) {
-            posix_spawn_file_actions_t fa;
-            posix_spawnattr_t at;
-            rc = ::posix_spawn_file_actions_init(&fa);
-            if (rc == 0) {
-                rc = ::posix_spawnattr_init(&at);
-                if (rc == 0) {
-                    sigset_t all, none;
-                    sigfillset(&all);
-                    sigdelset(&all, SIGKILL);
-                    sigdelset(&all, SIGSTOP);
-                    sigemptyset(&none);
-                    if (rc == 0) rc = ::posix_spawn_file_actions_adddup2(&fa, sv[1], mc::kJobFd);
-                    if (rc == 0) rc = ::posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
-                    if (rc == 0) rc = ::posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
-                    if (rc == 0) rc = ::posix_spawn_file_actions_adddup2(&fa, ep[1], 2);
-                    if (rc == 0) rc = ::posix_spawn_file_actions_addclosefrom_np(&fa, mc::kJobFd + 1);
-                    if (rc == 0)
-                        rc = ::posix_spawnattr_setflags(
-                            &at, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
-                    if (rc == 0) rc = ::posix_spawnattr_setpgroup(&at, 0);
-                    if (rc == 0) rc = ::posix_spawnattr_setsigdefault(&at, &all);
-                    if (rc == 0) rc = ::posix_spawnattr_setsigmask(&at, &none);
-                    pid_t pid = -1;
-                    if (rc == 0) rc = ::posix_spawn(&pid, m_cfg.helper_path.c_str(), &fa, &at, argv, envp);
-                    if (rc == 0) {
-                        r.pid = static_cast<int>(pid);
-                        r.reaped = false;
-                    }
-                    ::posix_spawnattr_destroy(&at);
-                }
-                ::posix_spawn_file_actions_destroy(&fa);
-            }
-        }
-        if (rc == 0) {
-            // The child's ends close at once, so a dead helper gives EOF.
-            ::close(sv[1]);
-            ::close(ep[1]);
-            r.sock = sv[0];
-            r.err = ep[0];
-            ::fcntl(r.sock, F_SETFL, ::fcntl(r.sock, F_GETFL) | O_NONBLOCK);
-            ::fcntl(r.err, F_SETFL, ::fcntl(r.err, F_GETFL) | O_NONBLOCK);
-        } else {
-            close_all();
-            spawn_errno = rc;
-        }
+    MwebProcess started;
+    const int spawn_errno = spawn_mweb_process(
+        {m_cfg.helper_path, std::to_string(::getpid()), std::to_string(m_cfg.as_cap),
+         std::to_string(static_cast<unsigned>(mc::kProtocolVersion))},
+        started);
+    if (spawn_errno == 0) {
+        r.pid = started.pid;
+        r.reaped = false;
+        r.sock = started.sock;
+        r.err = started.err;
     }
     if (spawn_errno != 0) {
-        if (resource_errno(spawn_errno)) {
+        if (mweb_resource_errno(spawn_errno)) {
             // Peers can push the node toward its fd limit: counted apart,
             // never a start failure.
             kill_reap();

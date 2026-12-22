@@ -80,6 +80,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -345,6 +346,12 @@ struct NativeNodeConfig {
     // A row sink on the chain index (ChainIndex::subscribe_rows), registered
     // before the boot so the seeded and restored rows reach it too. Empty: none.
     ChainIndex::RowSink      row_sink;
+    // Called before a snapshot is written: what its blocks need on the disk
+    // beside it (the follower rows) goes there first. It runs on the snapshot's
+    // own loop, after the capture, with the node's index; what it throws is said
+    // and the snapshot is written all the same. Not called for an image without
+    // its overlay: that one resumes nothing. Empty: none.
+    std::function<void(const ChainIndex&)> before_snapshot;
     std::size_t              verify_queue   = 4096;
     std::size_t              txpool_queue   = 2048;
 
@@ -914,8 +921,8 @@ public:
         // or from the genesis seed -- which is why none of them returns false.
         if (!cfg_.snapshot_path.empty()) {
             load_snapshot_();
-            snap_armed_ = true;
             snap_loop_.start();
+            snap_armed_ = true;
             snap_next_ms_ = now_ms_() + cfg_.snapshot_every_s * 1000;
         }
 
@@ -928,7 +935,11 @@ public:
         // A CLEAN stop is the one moment the on-disk image can be made exactly
         // current, so it is taken before anything is torn down. Armed only
         // after gate 4 settled (see start()), so a refused start never writes.
-        if (snap_armed_ && !cfg_.snapshot_path.empty()) save_snapshot_("clean stop");
+        // It runs on the snapshot's own loop, after the saves already asked for
+        // there, and is waited for here: the verify loop it calls into is
+        // stopped below, not before it.
+        if (snap_armed_ && !save_snapshot_now("clean stop"))
+            snap_log_(false, "[snapshot] not written (clean stop): the snapshot loop does not run");
         snap_loop_.stop();
         tick_.cancel();
         if (pool_) pool_->stop();
@@ -1439,11 +1450,19 @@ public:
     // How many events the feed has produced since start, whether or not anyone
     // drained them. A tip driver that produced nothing and a consumer that
     // dropped everything look identical without this.
-    // COLD-BOOT-2 (D4a): snapshot saves written / failed since start (+ the last failure).
-    struct SnapshotStats { std::uint64_t ok = 0, failed = 0; std::string last_failure; };
+    // COLD-BOOT-2 (D4a): snapshot saves written / failed since start (+ the last failure). `off_loop`: the saves that
+    // ran on another thread than the snapshot's own loop; 0 says that no two saves can have met.
+    struct SnapshotStats { std::uint64_t ok = 0, failed = 0; std::string last_failure; std::uint64_t off_loop = 0; };
     SnapshotStats snapshot_stats() const {
         std::lock_guard<std::mutex> lk(rec_mu_);
-        return SnapshotStats{snap_ok_, snap_failed_, snap_last_fail_};
+        return SnapshotStats{snap_ok_, snap_failed_, snap_last_fail_, snap_off_loop_};
+    }
+
+    // Asks for a snapshot save and waits for its end. It runs on the snapshot's own loop, after the saves asked for
+    // before it. false: that loop does not run (no snapshot path, before start() is through, after stop()) and nothing
+    // was asked for. Not from the snapshot's loop or the verify loop.
+    bool save_snapshot_now(const char* occasion) {
+        return snap_loop_.call([this, occasion] { save_on_loop_(occasion); });
     }
 
     std::uint64_t mainchain_events_seen() const {
@@ -1463,6 +1482,46 @@ public:
         std::lock_guard<std::mutex> lk(rec_mu_);
         o.resumed = resumed_; o.base = resumed_base_; o.tip = resumed_tip_;
         return o;
+    }
+
+    // -----------------------------------------------------------------------
+    // A START'S ASK for one block (xmr_chain_boot.hpp, BlockAsker): does a
+    // block with this id exist at this height, asked from the Monero peers by
+    // its id. For a pool node whose pool began below the rows this node holds,
+    // or above its walk. The bound is gate 4's (cfg_.anchor_confirm); gate 4,
+    // the index and the snapshot key are not touched by it.
+    //
+    // begin_block_ask starts a new ask, poll_block_ask goes on with it and says
+    // what has come: a poll and not a wait, so a start that also has its own
+    // walk to follow keeps following it, and a stop signal ends the ask. Both
+    // run on the verify thread, where request_objects belongs and where the
+    // answers arrive (as run_anchor_confirm_). No ask begun, or a node that is
+    // stopping: NoAnswer. end_block_ask ends an ask that is still open.
+    // -----------------------------------------------------------------------
+    void begin_block_ask(std::uint64_t height, const Hash& id) {
+        verify_loop_.call([&] {
+            if (!pool_) return;   // not started
+            asker_ = std::make_unique<BlockAsker>(boot_, *pool_, cfg_.anchor_confirm,
+                                                  [this] { return now_ms_(); }, height, id);
+        });
+        note_("[start] asking the Monero peers for block " + anchor_codec::to_hex(id) + " at height "
+              + std::to_string(height) + ": up to " + std::to_string(cfg_.anchor_confirm.peers) + " peer(s), "
+              + std::to_string(cfg_.anchor_confirm.per_peer_ms) + " ms each, "
+              + std::to_string(cfg_.anchor_confirm.timeout_ms) + " ms in total");
+    }
+    BlockAsk poll_block_ask() {
+        BlockAsk a;
+        a.state = BlockAskState::NoAnswer;
+        verify_loop_.call([&] {
+            if (asker_) a = asker_->poll();
+        });
+        return a;
+    }
+    void end_block_ask() {
+        verify_loop_.call([&] {
+            asker_.reset();
+            boot_.end_block_ask();
+        });
     }
 
     // C5, for the consumer that actually found a block. Null before start().
@@ -1627,7 +1686,7 @@ private:
             // on the verify thread that is connecting blocks.
             if (snap_armed_ && cfg_.snapshot_every_s != 0 && now >= snap_next_ms_) {
                 snap_next_ms_ = now + cfg_.snapshot_every_s * 1000;
-                snap_loop_.post([this] { save_snapshot_("periodic"); });
+                snap_loop_.post([this] { save_on_loop_("periodic"); });
             }
             arm_tick_();
         });
@@ -1999,7 +2058,34 @@ private:
     // The post-anchor output-set overlay lives NEXT TO the chain snapshot, in
     // its own file: the anchor snapshot (--output-set) is a read-only, pinned
     // input and is never written, and the index envelope keeps its format.
-    std::string overlay_path_() const { return cfg_.snapshot_path + ".outset"; }
+    std::string overlay_path_() const { return snapshot_overlay_path(cfg_.snapshot_path); }
+
+    // Where the overlay of the image on the disk is (both loads ask here): under its own name, or under the name its
+    // save gave it before the switch, when that save was cut before its last step. That step is made first; when it
+    // cannot be made, this start takes the overlay where it is and the next save makes it. An image that has no
+    // overlay: the own name, and the load says what is wrong there.
+    std::string overlay_of_image_(const Hash& digest) {
+        const SnapshotOverlay at = snapshot_overlay_of(cfg_.snapshot_path, digest);
+        snap_unread_ = at == SnapshotOverlay::Unread;
+        if (at != SnapshotOverlay::Waiting) return overlay_path_();
+        const std::string next = snapshot_overlay_next_path(cfg_.snapshot_path);
+        SyncedFileSys sys;
+        std::string why, unsynced;
+        const bool finished = finish_snapshot_pair(cfg_.snapshot_path, why, unsynced, sys);
+        note_unsynced_(unsynced);
+        if (finished) {
+            note_("[snapshot] finished the last step of an earlier save: " + next + " is now " + overlay_path_());
+            return overlay_path_();
+        }
+        note_("[snapshot] " + why + "; this start takes the overlay where it is, the next save makes that step");
+        return next;
+    }
+
+    // A directory that cannot be synced: the log says it once. On the start's thread before snap_loop_ runs, then there.
+    void note_unsynced_(const std::string& unsynced) {
+        const std::string line = snap_unsynced_.once(unsynced);
+        if (!line.empty()) note_(line);
+    }
 
     void load_snapshot_() {
         std::vector<std::uint8_t> file;
@@ -2017,6 +2103,7 @@ private:
             return;
         }
         if (!read_snapshot_file(cfg_.snapshot_path, file, why)) {
+            snap_unread_ = snapshot_image_unread(cfg_.snapshot_path);
             note_("[snapshot] no resume (" + why + "); starting from the "
                 + (cfg_.boot == BootMode::Anchor ? "confirmed anchor" : "genesis"));
             return;
@@ -2028,33 +2115,74 @@ private:
             return;
         }
         // Every boot writes the output set it built beside the image (the boot overlay); with it the resume keeps
-        // ring resolution. Without a usable one (an image of a build that wrote none, a crash between the two
-        // writes, a torn file) the image is not resumed: the boot starts from its root and re-walks, so the set is
-        // built again and the next save writes the image with its overlay.
+        // ring resolution. Without a usable one (an image of a build that wrote none, an overlay of another image, a
+        // torn file) the image is not resumed: the boot starts from its root and re-walks, so the set is built again
+        // and the next save writes the image with its overlay.
         if (resume_with_boot_overlay_(image)) return;
         note_("[snapshot] no resume: no output-set overlay usable with " + cfg_.snapshot_path + "; starting from the "
             + (cfg_.boot == BootMode::Anchor ? "confirmed anchor" : "genesis")
             + " (re-walk; the next save writes the image with its output-set overlay)");
     }
 
-    // Called on snap_loop_ (periodic) or on the caller's thread (clean stop).
-    // save_snapshot() takes the index's own lock, so neither needs a hop.
+    // ONE WRITER: every save runs through here, on snap_loop_ (the periodic one, the clean stop's, one asked for by
+    // save_snapshot_now), so no two of them meet on one file name. What a save throws ends that save, not the process:
+    // the pair on the disk is whole at every point of it.
+    void save_on_loop_(const char* occasion) {
+        if (std::this_thread::get_id() != snap_loop_.thread_id()) {
+            std::lock_guard<std::mutex> lk(rec_mu_);
+            ++snap_off_loop_;
+        }
+        try {
+            save_snapshot_(occasion);
+        } catch (const std::exception& e) {
+            snap_log_(false, std::string("[snapshot] not written (") + occasion + "): " + e.what());
+        }
+    }
+
+    // save_snapshot() takes the index's own lock, so it needs no hop.
     void save_snapshot_(const char* occasion) {
         std::vector<std::uint8_t> image;
         std::string why;
+        // First the last step of an earlier save, if a cut left it open: while it cannot be made nothing is written.
+        {
+            SyncedFileSys sys;
+            bool finished = false;
+            std::string unsynced;
+            const bool settled = settle_snapshot_pair(cfg_.snapshot_path, snapshot_key_(), finished, snap_unread_, why,
+                                                      unsynced, sys);
+            note_unsynced_(unsynced);
+            if (!settled) {
+                snap_log_(false, std::string("[snapshot] not written (") + occasion + "): " + why
+                    + "; what is on the disk is kept");
+                return;
+            }
+            if (finished)
+                note_("[snapshot] finished the last step of an earlier save: its overlay is now " + overlay_path_());
+        }
+        std::string unpaired;
         if (outputs_.has_anchor_snapshot()) {
-            save_snapshot_with_output_set_(occasion);
+            save_snapshot_with_output_set_(occasion, unpaired);
             return;
         }
         // every other boot: the image and the output set it built since the boot (the boot overlay), together
-        if (save_snapshot_with_output_set_(occasion)) return;
+        if (save_snapshot_with_output_set_(occasion, unpaired)) return;
         if (!index_.save_snapshot(image, why)) {
             snap_log_(false, std::string("[snapshot] not written (") + occasion + "): " + why);
             return;
         }
+        // An image without its overlay resumes nothing: it never takes the place of a pair.
+        if (snapshot_pair_on_disk(cfg_.snapshot_path, snapshot_key_())) {
+            snap_log_(false, std::string("[snapshot] not written (") + occasion + "): " + unpaired
+                + "; the image alone resumes nothing, the pair on the disk is kept");
+            return;
+        }
         const std::vector<std::uint8_t> file =
             encode_snapshot_envelope(snapshot_key_(), image);
-        if (!write_snapshot_file(cfg_.snapshot_path, file, why)) {
+        SyncedFileSys sys;
+        std::string unsynced;
+        const bool in_place = write_snapshot_file(cfg_.snapshot_path, file, why, sys, &unsynced);
+        note_unsynced_(unsynced);
+        if (!in_place) {
             snap_log_(false, std::string("[snapshot] WRITE FAILED (") + occasion + "): " + why);
             return;
         }
@@ -2062,39 +2190,35 @@ private:
             + cfg_.snapshot_path + " (" + occasion + ")");
     }
 
-    // sha256 of the decoded chain image: what the overlay file is bound to.
-    static Hash image_digest_(const std::vector<std::uint8_t>& image) {
-        anchor_hash::Sha256 h;
-        h.update(image.data(), image.size());
-        const std::array<std::uint8_t, 32> d = h.finish();
-        Hash out{};
-        std::copy(d.begin(), d.end(), out.begin());
-        return out;
-    }
-
     // The output-set flavour of save_snapshot_(). The chain image and the
     // overlay are captured TOGETHER on the verify thread -- the thread that
     // connects blocks and feeds outputs_ synchronously -- so both describe the
     // same tip; the save is refused (the previous pair kept) if they do not.
-    // The overlay file is written FIRST and carries sha256(image): a crash
-    // between the two writes leaves an overlay bound to an image that is not
-    // on disk, which the load refuses (re-walk), never a mismatched pair.
-    bool save_snapshot_with_output_set_(const char* occasion) {
+    // The overlay file carries sha256(image) and is written FIRST, beside the
+    // old one; the image's rename is the switch (THE PAIR,
+    // xmr_chain_snapshot_store.hpp): a cut at any point leaves the old pair or
+    // the new one. false: no pair could be taken, and `why` says why not.
+    bool save_snapshot_with_output_set_(const char* occasion, std::string& why) {
         std::vector<std::uint8_t> image, ovl;
-        std::string why;
         bool ok = false;
         std::uint64_t idx_h = 0, set_h = 0;
+        // The capture is the save's largest allocation and runs on the loop that connects blocks: what it throws is
+        // caught there and ends this save.
         verify_loop_.call([&] {
-            const auto t = index_.tip();
-            if (!t) { why = "the index has no tip"; return; }
-            idx_h = t->height;
-            set_h = outputs_.tip_height();
-            if (!index_.save_snapshot(image, why)) return;
-            if (t->height != set_h || t->id != outputs_.tip_id()) {
-                why = "output-set overlay tip does not match the index tip";
-                return;
+            try {
+                const auto t = index_.tip();
+                if (!t) { why = "the index has no tip"; return; }
+                idx_h = t->height;
+                set_h = outputs_.tip_height();
+                if (!index_.save_snapshot(image, why)) return;
+                if (t->height != set_h || t->id != outputs_.tip_id()) {
+                    why = "output-set overlay tip does not match the index tip";
+                    return;
+                }
+                ok = outputs_.serialize_overlay(ovl, why);
+            } catch (const std::exception& e) {
+                why = e.what();
             }
-            ok = outputs_.serialize_overlay(ovl, why);
         });
         if (!ok) {
             if (outputs_.has_anchor_snapshot())
@@ -2103,26 +2227,38 @@ private:
                     + std::to_string(set_h) + ")");
             return false;
         }
-        const Hash bind = image_digest_(image);
+        const Hash bind = snapshot_image_digest(image);
         std::vector<std::uint8_t> ofile;
         ofile.reserve(ovl.size() + 32);
         ofile.insert(ofile.end(), bind.begin(), bind.end());
         ofile.insert(ofile.end(), ovl.begin(), ovl.end());
-        if (!write_snapshot_file(overlay_path_(), ofile, why)) {
-            snap_log_(false, std::string("[snapshot] WRITE FAILED (") + occasion + "): " + why);
-            return true;
-        }
         const std::vector<std::uint8_t> file =
             encode_snapshot_envelope(snapshot_key_(), image);
-        if (!write_snapshot_file(cfg_.snapshot_path, file, why)) {
-            snap_log_(false, std::string("[snapshot] WRITE FAILED (") + occasion + "): " + why);
+        // The capture has given its loop back: no block waits for this, nor for the files below.
+        std::string before;
+        if (cfg_.before_snapshot) {
+            try {
+                cfg_.before_snapshot(index_);
+            } catch (const std::exception& e) {
+                before = std::string("; what goes to the disk before it FAILED: ") + e.what();
+            }
+        }
+        SyncedFileSys sys;
+        std::string unsynced;
+        const SnapshotPairSave saved = write_snapshot_pair(cfg_.snapshot_path, snapshot_key_(), ofile, file, why, unsynced,
+                                                           sys);
+        note_unsynced_(unsynced);
+        if (saved == SnapshotPairSave::Failed) {
+            snap_log_(false, std::string("[snapshot] WRITE FAILED (") + occasion + "): " + why + before);
             return true;
         }
         snap_log_(true, std::string("[snapshot] wrote ") + std::to_string(file.size()) + " bytes to "
             + cfg_.snapshot_path + " + " + std::to_string(ofile.size())
             + " bytes output-set overlay (" + std::to_string(outputs_.overlay_block_count())
             + (outputs_.has_anchor_snapshot() ? " post-anchor blocks" : " blocks since the boot")
-            + ", tip " + std::to_string(set_h) + ") (" + occasion + ")");
+            + ", tip " + std::to_string(set_h) + ") (" + occasion + ")"
+            + (saved == SnapshotPairSave::LastStepOpen ? "; its last step is the next save's: " + why : std::string())
+            + before);
         return true;
     }
 
@@ -2131,15 +2267,16 @@ private:
     // overlay (absent, bound to another image, refused); the set is left empty and the caller re-walks from the
     // boot's root. True: handled (resumed, or the image refused).
     bool resume_with_boot_overlay_(const std::vector<std::uint8_t>& image) {
+        const Hash bind = snapshot_image_digest(image);
+        const std::string from = overlay_of_image_(bind);
         std::vector<std::uint8_t> ofile;
         {
-            std::ifstream f(overlay_path_(), std::ios::binary);
+            std::ifstream f(from, std::ios::binary);
             if (!f) return false;
             ofile.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
         }
-        const Hash bind = image_digest_(image);
         if (ofile.size() < 32 || !std::equal(bind.begin(), bind.end(), ofile.begin())) {
-            note_("[snapshot] output-set overlay at " + overlay_path_()
+            note_("[snapshot] output-set overlay at " + from
                 + " is not bound to this image");
             return false;
         }
@@ -2194,6 +2331,7 @@ private:
         std::vector<std::uint8_t> file, image;
         std::string why;
         if (!read_snapshot_file(cfg_.snapshot_path, file, why)) {
+            snap_unread_ = snapshot_image_unread(cfg_.snapshot_path);
             note_("[snapshot] no resume (" + why + ")" + fallback);
             return;
         }
@@ -2201,11 +2339,13 @@ private:
             note_("[snapshot] REFUSED: " + why + fallback);
             return;
         }
+        const Hash bind = snapshot_image_digest(image);
+        const std::string from = overlay_of_image_(bind);
         std::vector<std::uint8_t> ofile;
         {
-            std::ifstream f(overlay_path_(), std::ios::binary);
+            std::ifstream f(from, std::ios::binary);
             if (!f) {
-                note_("[snapshot] resume REFUSED: no output-set overlay at " + overlay_path_()
+                note_("[snapshot] resume REFUSED: no output-set overlay at " + from
                     + " (an output-set was seeded; the chain image alone cannot resume it)"
                     + fallback);
                 return;
@@ -2216,7 +2356,6 @@ private:
             note_("[snapshot] resume REFUSED: output-set overlay is truncated" + fallback);
             return;
         }
-        const Hash bind = image_digest_(image);
         if (!std::equal(bind.begin(), bind.end(), ofile.begin())) {
             note_("[snapshot] resume REFUSED: output-set overlay is bound to a different chain "
                   "image (a stale or foreign overlay)" + fallback);
@@ -2344,7 +2483,7 @@ private:
     // Started only when a snapshot path is configured. A third loop rather than
     // a hop onto one of the two above: a save serializes the index and writes a
     // file, and neither the socket thread nor the block-application thread
-    // should ever wait on a disk.
+    // should ever wait on a disk. Every save runs on it, the clean stop's too.
     WorkerLoop     snap_loop_{"snapshot", 8};
     ChainIndex     index_;
     ChainBoot      boot_;
@@ -2388,6 +2527,7 @@ private:
     std::unique_ptr<relay::LevinBlockRelay>          block_relay_;
     std::unique_ptr<parity::ParityOracle>            oracle_;
     std::unique_ptr<SyncDriver>                      driver_;
+    std::unique_ptr<BlockAsker>                      asker_;   // a start's ask (verify thread)
     std::uint64_t                                    sync_edges_seen_ = 0;   // verify thread
     ChainIndex::ChainAnswer                          last_answer_noted_{};   // verify thread
 
@@ -2419,6 +2559,9 @@ private:
     std::vector<node::MainchainEvent> chain_events_;
     std::uint64_t                     chain_events_seen_ = 0;
     std::uint64_t                     snap_ok_ = 0, snap_failed_ = 0;   // COLD-BOOT-2: snapshot saves (rec_mu_)
+    std::uint64_t                     snap_off_loop_ = 0;               // saves run off the snapshot's loop (rec_mu_)
+    bool                              snap_unread_ = false;             // the last look at the pair could not read it
+    SnapshotUnsyncedLine              snap_unsynced_;                   // (both: the start, then the snapshot's loop)
     // COLD-BOOT-3: event-queue overflow / backpressure evidence (rec_mu_; the
     // atomic mirrors the queue size for the index's download hold).
     std::atomic<std::size_t>          chain_events_n_{0};

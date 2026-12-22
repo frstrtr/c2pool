@@ -193,15 +193,29 @@ inline std::string parse_genesis_from(std::string_view arg, GenesisSpec& out) {
     return {};
 }
 
-// The derived form against the node's own Monero chain: `hash_at_h` the block
-// id its view holds at H (nullopt: not held), `tip` the chain's best height.
-// "" = the inputs are on this chain and H is at least d_conf deep.
-inline std::string genesis_chain_refusal(const GenesisSpec& g, const std::optional<Hash32>& hash_at_h,
-                                         std::uint64_t tip, std::uint64_t d_conf = kGenesisMinDepth) {
-    if (!hash_at_h)
-        return "genesis: this chain view does not hold height " + std::to_string(g.height) + " (tip " +
-               std::to_string(tip) + "): the block hash cannot be checked";
-    if (*hash_at_h != g.block_hash)
+// Where the starting block's height lies on the main-chain rows a node's
+// Monero view holds. The view keeps a bounded number of rows and walks up to
+// the network's tip, so no row at H says nothing about the block there.
+enum class StartRow : std::uint8_t {
+    Held,     // the view holds a row at H
+    Above,    // the view has not come to H yet
+    Trimmed,  // H lies below the oldest row held: its row left, or the view began above it
+};
+
+// `held`: the view answered a row at `height`. `oldest`: the height of its
+// oldest row, read after that answer (none: no row at all). A height at or
+// above the oldest row with no row is one the view reaches later.
+inline StartRow start_row_of(bool held, std::uint64_t height, const std::optional<std::uint64_t>& oldest) noexcept {
+    if (held) return StartRow::Held;
+    return oldest && height < *oldest ? StartRow::Trimmed : StartRow::Above;
+}
+
+// The derived form against the row its node's Monero view holds at H:
+// `hash_at_h` that row's block id, `tip` the chain's best height. "" = the
+// inputs are on this chain and H is at least d_conf deep.
+inline std::string genesis_chain_refusal(const GenesisSpec& g, const Hash32& hash_at_h, std::uint64_t tip,
+                                         std::uint64_t d_conf = kGenesisMinDepth) {
+    if (hash_at_h != g.block_hash)
         return "genesis: block " + pid_detail::hex(g.block_hash) + " is not height " + std::to_string(g.height) +
                " on this chain";
     const std::uint64_t depth = tip >= g.height ? tip - g.height : 0;

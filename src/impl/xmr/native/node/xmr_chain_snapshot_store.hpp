@@ -45,6 +45,11 @@
 // tampered ANCHOR is refused by gate 4 before this file is ever opened. There
 // is no flag here that turns either check off.
 //
+// THE IMAGE HAS A PARTNER. A resume also needs the output-set overlay that was
+// taken with the image, a second file. A save switches the two by one rename
+// (THE PAIR, at the end of this file), so every cut of a save leaves one whole
+// pair on the disk.
+//
 // SCOPE FENCE (standing XMR-lane rule): src/impl/xmr/ only. No consensus
 // digest, no src/sharechain/v37.
 //
@@ -52,16 +57,20 @@
 // ---------------------------------------------------------------------------
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "impl/xmr/native/anchor/xmr_anchor_sha256.hpp"
 #include "impl/xmr/native/contracts/types.hpp"
+#include "impl/xmr/native/node/xmr_synced_file.hpp"
 
 namespace c2pool::xmr::native::rt {
 
@@ -105,6 +114,13 @@ inline std::uint64_t get_u64(const std::uint8_t* p) {
     std::uint64_t v = 0;
     for (int i = 0; i < 8; ++i) v |= static_cast<std::uint64_t>(p[i]) << (8 * i);
     return v;
+}
+
+// A directory that is there already is not an error; one that cannot be made shows at the open.
+inline void make_parent_dir(const std::string& path) {
+    const std::filesystem::path p(path);
+    std::error_code ec;
+    if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
 }
 
 } // namespace snapshot_detail
@@ -200,16 +216,19 @@ inline bool decode_snapshot_envelope(const std::vector<std::uint8_t>& in,
 
 // ---------------------------------------------------------------------------
 // Disk. Reading is bounded before the bytes are taken; writing goes through a
-// sibling temporary and a rename so that a crash mid-write leaves either the
-// previous snapshot or none, never a half one. (A half one would be caught by
-// the digest anyway -- and would still have cost the operator the good file.)
+// synced sibling temporary and a rename so that a crash or a power cut mid-write
+// leaves the previous file or the new one, never a half one. (A half one would
+// be caught by the digest anyway -- and would still have cost the operator the
+// good file.)
 // ---------------------------------------------------------------------------
 inline bool read_snapshot_file(const std::string& path,
                                std::vector<std::uint8_t>& out,
                                std::string& why) {
     out.clear();
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) { why = "no snapshot at " + path; return false; }
+    const bool there = std::filesystem::exists(path, ec);
+    if (ec) { why = "cannot look at " + path + ": " + ec.message(); return false; }
+    if (!there) { why = "no snapshot at " + path; return false; }
     const std::uintmax_t sz = std::filesystem::file_size(path, ec);
     if (ec) { why = "cannot size " + path; return false; }
     if (sz == 0 || sz > kSnapshotMaxBytes) {
@@ -224,31 +243,266 @@ inline bool read_snapshot_file(const std::string& path,
     return true;
 }
 
+namespace snapshot_detail {
+
+// What a save goes on without.
+inline std::string unsynced_dir(const std::string& path, int err) {
+    return "cannot sync the directory of " + path + synced_file_errno_text(err);
+}
+
+} // namespace snapshot_detail
+
+// false: `why` names the step that failed, and `path` is the file it was. true:
+// the new file is in its place. `unsynced` is set when its directory could not
+// be synced (and is left as it is when it could): only a power cut may then
+// still bring the old one back.
+template <class Sys>
+bool write_snapshot_file(const std::string& path,
+                         const std::vector<std::uint8_t>& bytes,
+                         std::string& why, Sys& sys, std::string* unsynced = nullptr) {
+    snapshot_detail::make_parent_dir(path);
+    const std::string tmp = path + ".tmp";
+    const SyncedFileResult r = write_synced_file(path, bytes.data(), bytes.size(), sys);
+    switch (r.failed) {
+        case SyncedFileStep::None:    return true;
+        case SyncedFileStep::Open:    why = "cannot open " + tmp + " for writing"; break;
+        case SyncedFileStep::Write:   why = "short write on " + tmp + synced_file_errno_text(r.err); break;
+        case SyncedFileStep::Sync:    why = "cannot sync " + tmp + synced_file_errno_text(r.err); break;
+        case SyncedFileStep::Close:   why = "cannot close " + tmp + synced_file_errno_text(r.err); break;
+        case SyncedFileStep::Rename:  why = "cannot rename " + tmp + " onto " + path; break;
+        case SyncedFileStep::DirSync:
+            if (unsynced != nullptr) *unsynced = snapshot_detail::unsynced_dir(path, r.err);
+            return true;
+    }
+    if (r.err == ENOSPC)
+        why += "; a save needs room for a second image and a second overlay beside the ones on the disk";
+    return false;
+}
+
 inline bool write_snapshot_file(const std::string& path,
                                 const std::vector<std::uint8_t>& bytes,
                                 std::string& why) {
+    SyncedFileSys sys;
+    return write_snapshot_file(path, bytes, why, sys);
+}
+
+// ---------------------------------------------------------------------------
+// THE PAIR: the image at `path` and the output-set overlay taken with it, at
+// `<path>.outset`; the overlay's first 32 bytes are the sha256 of its image. A
+// save puts a new pair on the disk in three steps:
+//
+//   1  the new overlay, whole, at `<path>.outset.next`
+//   2  the new image over `path`                                 (the switch)
+//   3  `<path>.outset.next` over `<path>.outset`
+//
+// Until 2 the pair is the old image with `<path>.outset`; from 2 on it is the
+// new image with `<path>.outset.next`, until 3 gives the overlay its own name.
+// An image on the disk has its overlay under one of the two names, and a reader
+// takes the one that is bound to it.
+//
+// The directory is synced after 1, after 2 and after 3: the switch is on the
+// disk before the old overlay goes, and 3 is on the disk before the next save's
+// 1 takes the name `.next` again. A save therefore begins with
+// settle_snapshot_pair(): a 3 that an earlier save left open is made before
+// anything is written.
+//
+// A directory that cannot be synced (it refuses the call and its repetition)
+// does not end a save: the steps and their order stay, so a kill at any point
+// still leaves a whole pair, and `unsynced` says what is missing: a power cut
+// may then cost the snapshot. SnapshotUnsyncedLine has the words for the log.
+//
+// The room: both new files are on the disk beside both old ones before the first
+// old one goes, whatever the order of the steps; with less there is a moment with
+// no whole pair. No third overlay is there at any time: an overlay at `.next`
+// that belongs to no image is taken away before 1, and after a failed 2.
+// ---------------------------------------------------------------------------
+inline std::string snapshot_overlay_path(const std::string& path) { return path + ".outset"; }
+inline std::string snapshot_overlay_next_path(const std::string& path) { return snapshot_overlay_path(path) + ".next"; }
+
+// sha256 of the decoded image: what its overlay file begins with.
+inline Hash snapshot_image_digest(const std::vector<std::uint8_t>& image) {
+    anchor_hash::Sha256 h;
+    h.update(image.data(), image.size());
+    const std::array<std::uint8_t, 32> d = h.finish();
+    Hash out{};
+    std::copy(d.begin(), d.end(), out.begin());
+    return out;
+}
+
+namespace snapshot_detail {
+
+enum class Binding { No, Yes, Unread };   // Unread: a file may be there and could not be read now
+
+inline Binding overlay_binding(const std::string& overlay, const Hash& digest) {
     std::error_code ec;
-    const std::filesystem::path p(path);
-    if (p.has_parent_path()) {
-        std::filesystem::create_directories(p.parent_path(), ec);
-        ec.clear();   // a pre-existing directory is not an error, and the open below is the test
-    }
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) { why = "cannot open " + tmp + " for writing"; return false; }
-        f.write(reinterpret_cast<const char*>(bytes.data()),
-                static_cast<std::streamsize>(bytes.size()));
-        f.flush();
-        if (!f) { why = "short write on " + tmp; return false; }
-    }
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        why = "cannot rename " + tmp + " onto " + path;
+    const bool there = std::filesystem::exists(overlay, ec);
+    if (ec) return Binding::Unread;
+    if (!there) return Binding::No;
+    std::ifstream f(overlay, std::ios::binary);
+    if (!f) return Binding::Unread;
+    Hash head{};
+    if (!f.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size())))
+        return f.bad() ? Binding::Unread : Binding::No;   // No: it ends before that
+    return head == digest ? Binding::Yes : Binding::No;
+}
+
+} // namespace snapshot_detail
+
+enum class SnapshotOverlay {
+    None,      // neither name holds the overlay of this image
+    InPlace,   // `<path>.outset` does; or it cannot be read now and may, and what waits does not
+    Waiting,   // `<path>.outset.next` does: step 3 of its save was not made; or it cannot be read now and may, and the
+               // one in place does not
+    Unread     // neither can be read now: no proof that there is none
+};
+
+// One look at each file, and what the caller does rests on its last call of this alone.
+inline SnapshotOverlay snapshot_overlay_of(const std::string& path, const Hash& digest) {
+    using snapshot_detail::Binding;
+    const Binding own = snapshot_detail::overlay_binding(snapshot_overlay_path(path), digest);
+    if (own == Binding::Yes) return SnapshotOverlay::InPlace;
+    const Binding next = snapshot_detail::overlay_binding(snapshot_overlay_next_path(path), digest);
+    if (next == Binding::Yes) return SnapshotOverlay::Waiting;
+    if (own == Binding::Unread) return next == Binding::Unread ? SnapshotOverlay::Unread : SnapshotOverlay::InPlace;
+    return next == Binding::Unread ? SnapshotOverlay::Waiting : SnapshotOverlay::None;
+}
+
+// After a failed read of the image at `path`: one may be there all the same.
+inline bool snapshot_image_unread(const std::string& path) {
+    std::error_code ec;
+    const std::uintmax_t sz = std::filesystem::file_size(path, ec);
+    if (ec) return ec != std::errc::no_such_file_or_directory;
+    return sz != 0 && sz <= kSnapshotMaxBytes;
+}
+
+// The digest of the image at `path`, if it is one of this key's. false with `unread`: an image may be there and could
+// not be read now, which is no proof that there is none. O(the image).
+inline bool snapshot_digest_on_disk(const std::string& path, const SnapshotKey& key, Hash& digest, bool& unread,
+                                    std::string& why) {
+    unread = false;
+    std::vector<std::uint8_t> file, image;
+    if (!read_snapshot_file(path, file, why)) {
+        unread = snapshot_image_unread(path);
         return false;
     }
+    if (!decode_snapshot_envelope(file, key, image, why)) return false;
+    digest = snapshot_image_digest(image);
     return true;
 }
+
+// A whole pair of this key's is on the disk, the overlay under either name (or one of its files cannot be read now).
+inline bool snapshot_pair_on_disk(const std::string& path, const SnapshotKey& key) {
+    Hash digest{};
+    bool unread = false;
+    std::string why;
+    if (!snapshot_digest_on_disk(path, key, digest, unread, why)) return unread;
+    return snapshot_overlay_of(path, digest) != SnapshotOverlay::None;
+}
+
+// Step 3, when the overlay at `<path>.outset.next` is the one of the image at `path`, or may be and the one in place is
+// not. false: `why` says what failed; the pair is still whole, its overlay under `.next` as before. `unsynced`: as
+// write_snapshot_file().
+template <class Sys>
+bool finish_snapshot_pair(const std::string& path, std::string& why, std::string& unsynced, Sys& sys) {
+    const std::string overlay = snapshot_overlay_path(path), next = snapshot_overlay_next_path(path);
+    int err = sync_dir_of(path, sys);   // the switch first: a cut may have come before its own sync
+    if (err != 0) unsynced = snapshot_detail::unsynced_dir(path, err);
+    err = sys.rename_over(next, overlay);
+    if (err != 0) { why = "cannot rename " + next + " onto " + overlay + synced_file_errno_text(err); return false; }
+    err = sync_dir_of(path, sys);
+    if (err != 0) unsynced = snapshot_detail::unsynced_dir(path, err);
+    return true;
+}
+
+// The first act of every save. An overlay that waits for its step 3 gets it (`finished`), also when it cannot be read
+// now: the one in place was read then and is not the image's, so the rename costs nothing. One that was read and belongs
+// to no image here is taken away. The directory is synced (`unsynced`: as write_snapshot_file()).
+// When the image, or both overlays, cannot be read they are looked at once more, at once: one failed read costs nothing.
+// false: the caller writes nothing, because a new overlay at `<path>.outset.next` would take the place of the only one
+// the image on the disk has, or may have: the step could not be made, or that second look failed too. `unread` carries
+// this last case from one save to the next: what two saves in a row could not read is of no use to a start either, and
+// the save goes on.
+template <class Sys>
+bool settle_snapshot_pair(const std::string& path, const SnapshotKey& key, bool& finished, bool& unread,
+                          std::string& why, std::string& unsynced, Sys& sys) {
+    finished = false;
+    const bool unread_before = unread;
+    unread = false;
+    snapshot_detail::make_parent_dir(path);
+    const std::string next = snapshot_overlay_next_path(path);
+    std::error_code ec;
+    if (std::filesystem::exists(next, ec) || ec) {
+        Hash digest{};
+        std::string refused;
+        bool read = snapshot_digest_on_disk(path, key, digest, unread, refused);
+        if (unread) {
+            sys.look_again(path);
+            read = snapshot_digest_on_disk(path, key, digest, unread, refused);
+        }
+        if (read) {
+            SnapshotOverlay at = snapshot_overlay_of(path, digest);
+            if (at == SnapshotOverlay::Unread) {
+                sys.look_again(next);
+                at = snapshot_overlay_of(path, digest);   // both anew; no other look below
+            }
+            if (at == SnapshotOverlay::Waiting) {
+                finished = finish_snapshot_pair(path, why, unsynced, sys);
+                return finished;
+            }
+            unread = at == SnapshotOverlay::Unread;
+            refused = "cannot read either overlay";
+        }
+        if (unread && !unread_before) {
+            why = refused + ", and what waits at " + next + " may be the only overlay of the image (the next save goes on)";
+            return false;
+        }
+        if (!unread) sys.remove(next);   // read, and it belongs to no image here: its save was cut before the switch
+    }
+    const int err = sync_dir_of(path, sys);
+    if (err != 0) unsynced = snapshot_detail::unsynced_dir(path, err);
+    return true;
+}
+
+enum class SnapshotPairSave {
+    Failed,         // the pair on the disk is the old one
+    LastStepOpen,   // the new pair is on the disk; its step 3 is the next save's to make
+    Done
+};
+
+// Steps 1 to 3, after settle_snapshot_pair(). `overlay` begins with the digest of the image in `envelope`.
+template <class Sys>
+SnapshotPairSave write_snapshot_pair(const std::string& path, const SnapshotKey& key,
+                                     const std::vector<std::uint8_t>& overlay, const std::vector<std::uint8_t>& envelope,
+                                     std::string& why, std::string& unsynced, Sys& sys) {
+    const std::string next = snapshot_overlay_next_path(path);
+    if (!write_snapshot_file(next, overlay, why, sys, &unsynced)) return SnapshotPairSave::Failed;
+    if (!write_snapshot_file(path, envelope, why, sys, &unsynced)) {
+        // The new overlay has no image and gives its room back, but for one case: the image on the disk is the same one
+        // and has no other overlay.
+        Hash digest{};
+        bool unread = false;
+        std::string refused;
+        const bool read = snapshot_digest_on_disk(path, key, digest, unread, refused);
+        const SnapshotOverlay at = read ? snapshot_overlay_of(path, digest) : SnapshotOverlay::None;
+        if (!unread && at != SnapshotOverlay::Waiting && at != SnapshotOverlay::Unread) sys.remove(next);
+        return SnapshotPairSave::Failed;
+    }
+    return finish_snapshot_pair(path, why, unsynced, sys) ? SnapshotPairSave::Done : SnapshotPairSave::LastStepOpen;
+}
+
+// The log's line about a directory that cannot be synced: said once, not at every save.
+class SnapshotUnsyncedLine {
+public:
+    // Nothing when nothing is missing, or when it was said.
+    std::string once(const std::string& unsynced) {
+        if (said_ || unsynced.empty()) return {};
+        said_ = true;
+        return "[snapshot] " + unsynced + "; the saves go on without it: a kill costs nothing, a power cut may cost the "
+               "snapshot";
+    }
+
+private:
+    bool said_ = false;
+};
 
 } // namespace c2pool::xmr::native::rt

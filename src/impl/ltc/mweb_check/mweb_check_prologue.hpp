@@ -22,13 +22,13 @@ namespace mweb_check {
 //   4. not dumpable, RLIMIT_CORE 0;
 //   5. RLIMIT_AS at the cap (else exit 4); skipped in a sanitizer build and
 //      when VmSize already exceeds the cap, which `ready` reports;
-//   6. nice 19;
+//   6. nice `nice_value`;
 //   7. SIGPIPE ignored.
 // Every /proc/self write and the fd-directory read come before step 4:
 // once the process is not dumpable, its /proc/self files belong to root.
 // Returns the values `ready` reports; on a failure the process exits with
 // the step's status and this does not return.
-Ready run_first_statements(int argc, char** argv) noexcept;
+Ready run_first_statements(int argc, char** argv, int nice_value = 19) noexcept;
 
 // Step 8: sends `ready` on fd 3 (exit 8 when it cannot).
 void send_ready(const Ready& ready) noexcept;

@@ -180,6 +180,8 @@ struct PathbNodeIo {
     // the follower's main chain: its tip height and the block at a height
     std::function<std::optional<std::uint64_t>()> monero_tip;
     std::function<std::optional<Hash32>(std::uint64_t height)> monero_block_at;
+    // the height of the oldest main-chain row it holds (unset: not known); older rows are trimmed
+    std::function<std::optional<std::uint64_t>()> monero_oldest_row;
     // the template's candidate transactions, in the source's priority order
     std::function<std::vector<TemplateTx>()> tx_source;
     // a frame to one peer; a frame to every peer but `except` (relay policy)
@@ -192,8 +194,11 @@ struct PathbNodeIo {
     // the Monero view synced: the native index's sync state (unset: synced). Read by the launch order at every template at
     // the first position, and by join_waits_for_monero
     std::function<bool()> monero_synced;
-    // the launch order's other input, read there too: what the node's own directory says of a chain it held before (unset:
-    // nothing)
+    // the launch order's other inputs, read there too: the timestamp of the view's newest block and the node's clock, Unix
+    // seconds (one of them unset: the age is not judged); what the node's own directory says of a chain it held before
+    // (unset: nothing)
+    std::function<std::optional<std::uint64_t>()> monero_tip_time;
+    std::function<std::uint64_t()> unix_now;
     std::function<LaunchSign()> launch_sign;
     // writes into the node's own directory that it holds a chain of this pool (the launch sign), durable when it returns
     // true: called when the store holds a carrier above the first position, before a frame of that chain leaves the
@@ -1561,6 +1566,7 @@ public:
         if (!in.given || !in.first_position) return launch_order(in);
         in.sign = io_.launch_sign ? io_.launch_sign() : LaunchSign::None;
         in.synced = !io_.monero_synced || io_.monero_synced();
+        in.tip_recent = monero_tip_recent();
         in.derived = cfg_.identity.form == GenesisForm::Derived;
         if (in.derived) in.depth = starting_depth();
         in.peer_tip = hello_unheld();
@@ -4371,14 +4377,30 @@ private:
     }
     // The template gate's state: not caught up (K_NCU).
     bool gate_applies() const noexcept { return not_caught_up_; }
+    // The age of the newest Monero block, for the launch order alone. No tip: its own reason says so.
+    bool monero_tip_recent() const {
+        if (!io_.monero_tip_time || !io_.unix_now) return true;
+        const std::optional<std::uint64_t> t = io_.monero_tip_time();
+        return !t || launch_tip_recent(*t, io_.unix_now());
+    }
     // The depth of the pool's starting block on the node's Monero chain now; none: no tip, or that chain holds another
-    // block at its height, or none.
+    // block at its height, or none. A block below the oldest row held is one whose row was trimmed: its depth is known by
+    // its height alone, and it is given only past the launch day. So the arithmetic can end a launch order and never makes
+    // one count: 60 to 62 blocks deep is read from a held row with the right id.
     std::optional<std::uint64_t> starting_depth() const {
         const std::optional<std::uint64_t> tip = io_.monero_tip ? io_.monero_tip() : std::nullopt;
         if (!tip || !io_.monero_block_at) return std::nullopt;
-        const std::optional<Hash32> at = io_.monero_block_at(cfg_.identity.height);
-        if (!at || *at != cfg_.genesis_prev) return std::nullopt;
-        return starting_block_depth(*tip, cfg_.identity.height);
+        const std::uint64_t height = cfg_.identity.height;
+        const std::uint64_t depth = starting_block_depth(*tip, height);
+        const std::optional<Hash32> at = io_.monero_block_at(height);
+        if (!at) {
+            const std::optional<std::uint64_t> oldest = io_.monero_oldest_row ? io_.monero_oldest_row() : std::nullopt;
+            const bool trimmed = oldest && height < *oldest;
+            if (!trimmed || depth <= kLaunchDepthLast) return std::nullopt;
+            return depth;
+        }
+        if (*at != cfg_.genesis_prev) return std::nullopt;
+        return depth;
     }
     // The first round ends at its reply or at its request's P-53.
     void end_first_round() {

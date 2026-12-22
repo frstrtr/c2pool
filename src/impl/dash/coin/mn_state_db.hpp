@@ -128,6 +128,23 @@ struct MNState
     static constexpr uint8_t SPLIT_KNOWN   = 1;
     uint8_t                                        payoutSplitProvenance{SPLIT_UNKNOWN};
 
+    /// Later places in the payment queue that are still possible for this
+    /// masternode, as ascending heights. The place it stands at now is always
+    /// the earliest possible one (MnStateMachine::payee_score).
+    ///
+    /// A ProUpServTx revives a masternode only if it was PoSe-banned at that
+    /// moment, and a ban is never a transaction. Without the list of the block
+    /// before, both outcomes stay possible: the place it had, or the height of
+    /// the update. Paid blocks settle it (MnStateMachine::settle_payment).
+    ///
+    /// Memory only: not part of the row codec below. It travels with the entry
+    /// from the replay to the live set, and the bridge cursor record keeps it
+    /// as (proTxHash, height) pairs.
+    std::vector<uint32_t>                          laterPlaces;
+
+    /// False while more than one place in the queue is possible.
+    bool place_certain() const { return laterPlaces.empty(); }
+
     bool payout_split_provable() const
     {
         return payoutSplitProvenance == SPLIT_KNOWN;
@@ -234,6 +251,7 @@ struct MNState
             && platformP2PPort == r.platformP2PPort
             && platformHTTPPort == r.platformHTTPPort
             && payoutSplitProvenance == r.payoutSplitProvenance
+            && laterPlaces == r.laterPlaces
             && v24 == r.v24;
     }
 };

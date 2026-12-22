@@ -93,6 +93,7 @@
 #include <impl/dash/coin/v24_activation.hpp>        // the v24 switch of a mined block
 #include <impl/dash/coin/vendor/providertx.hpp>
 #include <impl/dash/coin/vendor/bls_verify.hpp>   // opkey_to_basic — canonical-BASIC store contract (#154 legacy<->basic ProUpReg)
+#include <impl/dash/coin/vendor/llmq_commitment.hpp>  // failed members of a quorum commitment
 #include <impl/dash/coin/vendor/simplifiedmns.hpp>
 #include <impl/bitcoin_family/coin/base_transaction.hpp>
 
@@ -190,10 +191,12 @@ public:
         // transaction; it has to be measured.
         //
         // revive_unmeasured: ProUpServTx applied for a masternode this set
-        //          holds and believes NOT banned, WITHOUT a masternode list
-        //          dated at the pre-block height to check that belief. The
-        //          revive outcome at this height is UNKNOWN — not "no
-        //          revive". NON-ZERO IS A BLIND SPOT, not a statistic.
+        //          holds and believes NOT banned, where no masternode list
+        //          settles that belief: none is dated at the pre-block height,
+        //          or a quorum commitment earlier in the same block names a
+        //          failed member. The outcome is UNKNOWN — not "no revive" —
+        //          so BOTH places in the queue stay possible for it
+        //          (MNState::laterPlaces) until paid blocks settle it.
         size_t revive_unmeasured{0};
         // The proTxHashes behind revive_unmeasured, so a caller can name them
         // instead of reporting a bare count.
@@ -204,7 +207,14 @@ public:
         //          measurement.
         size_t revive_declined_measured{0};
         size_t spent{0};       // collateral spent → MN removed
-        size_t paid{0};        // projected payee marked paid this block
+        size_t paid{0};        // the payee this block paid, marked paid
+        // Masternodes that stood in front of the paid one and were not paid:
+        // the block proves they stand at a later place (settle_payment).
+        size_t places_moved{0};
+        // The payment of this block fits several masternodes that could be its
+        // payee. Nothing is proven, so nobody is marked paid: every one of them
+        // gets this height as one more possible place.
+        bool payee_ambiguous{false};
         size_t total_after{0};
         // Duplicate / out-of-order delivery: height <= last applied height.
         // The WHOLE apply was skipped (no state mutation). A re-run of the
@@ -292,6 +302,16 @@ public:
         std::string refused;
     };
 
+    /// One masternode of the payment queue as it stood BEFORE a block: its
+    /// place, whether a later place is still possible for it, and the script
+    /// the block carries if this masternode is its payee.
+    struct QueueSlot {
+        uint256                    protx;
+        int                        place{0};
+        bool                       certain{true};
+        std::vector<unsigned char> script;
+    };
+
     /// ─────────────────────────────────────────────────────────────────────
     /// WHAT A MISMATCH LEAVES BEHIND, SO IT CAN BE RE-ASKED
     /// ─────────────────────────────────────────────────────────────────────
@@ -310,7 +330,7 @@ public:
     struct PendingPayeeAdjudication {
         bool                   present{false};
         uint32_t               height{0};
-        std::vector<uint256>   ranked;      ///< PRE-block DIP-3 queue, in order
+        std::vector<QueueSlot> ranked;      ///< PRE-block DIP-3 queue, in order
         std::optional<uint256> projected;   ///< ranked.front()
     };
     const PendingPayeeAdjudication& pending_payee_adjudication() const
@@ -376,7 +396,7 @@ public:
     /// installed SML is CURRENT AT (0 = unknown, which keeps the pre-gate
     /// behaviour for callers that do not track it).
     ///
-    /// Why this is load-bearing: recover_from_sml_ban() turns an attestation
+    /// Why this is load-bearing: settle_payment() turns an attestation
     /// into a PERMANENT exclusion. A STALE SML can attest isValid=false for a
     /// masternode that has since been revived; combined with a coincidental
     /// runner-up script match, that licenses a wrong permanent demotion and a
@@ -469,18 +489,18 @@ public:
         m_entries.clear();
         m_collateral_index.clear();
         m_last_applied_height = as_of_height;
+        m_loaded_at = as_of_height;
         // The ban-state measurement described the ENTRIES, not the machine.
         // Replacing the entries retires it: a fold dated at some height says
         // nothing about a set that was not the one it was folded into.
         m_ban_state_measured_at = 0;
+        m_ban_state_measured_before = 0;
         // A pending mismatch describes a queue that no longer exists once the
         // set is reloaded. Leaving it would let a re-armed lane re-adjudicate
         // an old height against a new set.
         m_pending = PendingPayeeAdjudication{};
-        // The unmeasured-revive ordering ledger describes THESE entries; a
-        // reload retires it for the same reason the ban-state measurement is
-        // retired above.
-        m_unmeasured_revive_at.clear();
+        // The possible places in the queue (MNState::laterPlaces) belong to the
+        // entries, so they come and go with them.
         for (auto& [h, st] : entries) {
             m_collateral_index[st.collateralOutpoint] = h;
             m_entries.emplace(h, std::move(st));
@@ -528,10 +548,17 @@ public:
     /// True when the ban state this machine holds was measured against a list
     /// dated at the block BEFORE `height` — i.e. the exact pre-block list
     /// dashcore consults when it decides whether a ProUpServTx revives.
+    ///
+    /// The list of `height` itself may already be in: at the tip it often
+    /// arrives before the block. What counts then is that the list before it
+    /// was the one of height-1.
     bool ban_state_measured_for(uint32_t height) const
     {
-        return m_ban_state_measured_at != 0
-            && m_ban_state_measured_at + 1 == height;
+        if (m_ban_state_measured_at == 0) return false;
+        if (m_ban_state_measured_at + 1 == height) return true;
+        return m_ban_state_measured_at == height
+            && m_ban_state_measured_before != 0
+            && m_ban_state_measured_before + 1 == height;
     }
 
     /// Declare the PoSe ban state of THIS set measured as-of `height` — the
@@ -550,25 +577,66 @@ public:
     /// here — it is REFUSED at reconstruct() before load() is ever called.
     void mark_ban_state_measured(uint32_t height)
     {
-        m_ban_state_measured_at = height;
+        m_ban_state_measured_at     = height;
+        m_ban_state_measured_before = 0;
     }
 
-    /// The unmeasured-revive ordering ledger, for the bridge cursor record.
-    const std::map<uint256, uint32_t>& unmeasured_revive_at() const
+    /// Could this transaction have PoSe-banned somebody? A quorum commitment
+    /// punishes every member it marks as failed (HandleQuorumCommitment). Which
+    /// masternodes those are needs the quorum's member list; that one failed is
+    /// enough here. A payload that does not parse counts as "yes".
+    static bool commitment_may_ban(const MutableTransaction& tx)
     {
-        return m_unmeasured_revive_at;
+        if (tx.type != vendor::CFinalCommitmentTxPayload::SPECIALTX_TYPE)
+            return false;
+        vendor::CFinalCommitmentTxPayload qc;
+        if (!vendor::parse_qfcommit_payload(tx.extra_payload, qc)) return true;
+        // Null commitment: no DKG result, nobody is punished.
+        if (qc.commitment.CountSigners() == 0 && qc.commitment.CountValidMembers() == 0)
+            return false;
+        return static_cast<size_t>(qc.commitment.CountValidMembers())
+            != qc.commitment.validMembers.size();
     }
 
-    /// Re-adopt the measurement ledgers a persisted record carried for the
-    /// SAME entries just load()ed from it (load() retires both because a new
-    /// set invalidates them; a resumed set is not a new set, so its own
-    /// ledgers come back with it).
+    /// Every place that is still possible for a masternode behind the one it
+    /// stands at, as (proTxHash, height) pairs, ascending per masternode. This
+    /// is how the bridge cursor record keeps MNState::laterPlaces.
+    static std::vector<std::pair<uint256, uint32_t>> later_places_of(
+        const std::map<uint256, MNState>& entries)
+    {
+        std::vector<std::pair<uint256, uint32_t>> out;
+        for (const auto& [h, st] : entries)
+            for (const uint32_t at : st.laterPlaces) out.emplace_back(h, at);
+        return out;
+    }
+    std::vector<std::pair<uint256, uint32_t>> later_places() const
+    {
+        return later_places_of(m_entries);
+    }
+
+    /// Masternodes with more than one possible place in the queue.
+    size_t uncertain_places() const
+    {
+        size_t n = 0;
+        for (const auto& [h, st] : m_entries)
+            if (!st.place_certain()) ++n;
+        return n;
+    }
+
+    /// Re-adopt what a persisted record carried for the SAME entries just
+    /// load()ed from it: the height its ban state was measured at, and the
+    /// possible later places. A resumed set must know what a continuous one
+    /// knows.
     void restore_measurement_ledgers(uint32_t ban_state_measured_at,
-                                     const std::vector<std::pair<uint256, uint32_t>>& revives)
+                                     const std::vector<std::pair<uint256, uint32_t>>& later)
     {
-        m_ban_state_measured_at = ban_state_measured_at;
-        m_unmeasured_revive_at.clear();
-        for (const auto& [h, at] : revives) m_unmeasured_revive_at[h] = at;
+        m_ban_state_measured_at     = ban_state_measured_at;
+        m_ban_state_measured_before = 0;
+        for (auto& [h, st] : m_entries) st.laterPlaces.clear();
+        for (const auto& [h, at] : later) {
+            auto it = m_entries.find(h);
+            if (it != m_entries.end()) add_later_place(it->second, at);
+        }
     }
 
     /// The proTxHashes in `block` whose revive outcome this machine cannot
@@ -577,9 +645,10 @@ public:
     ///
     /// Called BEFORE apply_block so a caller can go and measure — the cursor
     /// is standing exactly on height-1 at that moment, which is the one
-    /// position at which a fold for height-1 is valid. Empty means apply_block
-    /// will report revive_unmeasured == 0 for this block, and the two share
-    /// the predicate below so they cannot drift apart.
+    /// position at which a fold for height-1 is valid. The two share the
+    /// predicate below so they cannot drift apart. One case is not in here,
+    /// because no list can decide it: a commitment with a failed member earlier
+    /// in the same block (ApplyResult::revive_unmeasured).
     std::vector<uint256> unmeasured_revive_candidates(
         const dash::coin::BlockType& block, uint32_t height) const
     {
@@ -835,6 +904,47 @@ public:
         return ranked.front();
     }
 
+    /// The masternode at the head of the queue while a later place is still
+    /// possible for it, else nullopt. Then the payee of the next block is NOT
+    /// certain: it is this one, or it already stands further back and the
+    /// payee is somebody behind it. The next block names its payee and settles
+    /// it (settle_payment), so this lasts one block.
+    std::optional<uint256> uncertain_payee() const
+    {
+        const auto head = find_expected_payee();
+        if (!head) return std::nullopt;
+        auto it = m_entries.find(*head);
+        if (it == m_entries.end() || it->second.place_certain())
+            return std::nullopt;
+        return head;
+    }
+
+    /// The front of the payment queue, in order: the first `certain_max`
+    /// masternodes whose place is certain, and every uncertain one in front of
+    /// the last of them. With certain_max == 1 these are exactly the possible
+    /// payees of the next block: whoever stands first and is certain is paid,
+    /// unless an uncertain one before it really stands where it seems to.
+    ///
+    /// Nobody whose revive lies in `height`, the block to be paid, or behind
+    /// it: a list that arrived ahead of this block has revived it already, and
+    /// dashd pays from the list before the block.
+    std::vector<QueueSlot> queue_front(size_t certain_max, uint32_t height) const
+    {
+        std::vector<QueueSlot> out;
+        size_t certain = 0;
+        // That many entries hold `certain_max` certain ones, or are the queue.
+        for (const auto& h : rank_payee_candidates(certain_max + uncertain_places())) {
+            const MNState& st = m_entries.at(h);
+            if (st.nPoSeRevivedHeight >= height
+                && st.nPoSeRevivedHeight != std::numeric_limits<uint32_t>::max())
+                continue;
+            out.push_back(QueueSlot{h, payee_score(st), st.place_certain(),
+                                    st.first_payout_script()});
+            if (st.place_certain() && ++certain >= certain_max) break;
+        }
+        return out;
+    }
+
     // Dump entire current state for persistence (mn_state_db.write_all).
     std::vector<std::pair<uint256, MNState>> snapshot() const
     {
@@ -957,7 +1067,12 @@ public:
         // is dated at is the height up to which "not banned" means something.
         // Recorded before the walk so it holds even when nothing flipped —
         // "nothing flipped" is the most important case to be able to date.
+        // The date before it is kept for the block this list arrived ahead of
+        // (ban_state_measured_for).
+        if (m_ban_state_measured_at != current_height)
+            m_ban_state_measured_before = m_ban_state_measured_at;
         m_ban_state_measured_at = current_height;
+        std::vector<uint256> reopened;
         for (const auto& sml_entry : sml.mnList) {
             ++r.scanned;
             auto it = m_entries.find(sml_entry.proRegTxHash);
@@ -979,7 +1094,9 @@ public:
                 // flipping back to valid is the authoritative signal
                 // that the MN is back. Setting revivedHeight here
                 // closes the apply_block-revival-gate hole (Bug 14
-                // class) for implicit revivals.
+                // class) for implicit revivals. If the block with the
+                // ProUpServTx is still to come, it writes its own height
+                // over this one (note_service_update).
                 ++r.flipped_to_valid;
                 if (current_height > it->second.nPoSeRevivedHeight) {
                     it->second.nPoSeRevivedHeight = current_height;
@@ -994,12 +1111,21 @@ public:
                 // for the implicit case. Don't clobber a precise
                 // height with our approximation.
                 ++r.flipped_to_invalid;
+                it->second.laterPlaces.clear();   // out of the queue
+                if (payment_unproven(it->second, m_ban_state_measured_before))
+                    reopened.push_back(it->first);
                 if (it->second.nPoSeBanHeight == 0) {
                     it->second.nPoSeBanHeight = current_height;
                     ++r.ban_height_set;
                 }
             }
             it->second.isValid = sml_entry.isValid;
+        }
+        // After the walk, so that the queue holds only what this list calls
+        // valid.
+        for (const auto& h : reopened) {
+            const MNState& st = m_entries.at(h);
+            reopen_payment(h, st.first_payout_script(), st.nLastPaidHeight);
         }
         return r;
     }
@@ -1100,7 +1226,7 @@ public:
     /// candidate's scriptPayout must EXACTLY equal an output this block pays.
     /// A better-dated list buys a better attestation; it never buys a guess.
     ///
-    /// NO BUDGET IS SPENT. The budgeted walk (recover_from_sml_ban) is bounded
+    /// NO BUDGET IS SPENT. The budgeted case (the live SML, in apply_block) is bounded
     /// because it acts on the LIVE TIP list — an approximation, dated
     /// elsewhere, that could in principle license a wrong permanent demotion.
     /// This walk acts on a list whose merkle root is committed in the coinbase
@@ -1159,170 +1285,38 @@ public:
             return false;
         };
 
-        // ── ORDERING-REPAIR fast path. The exclusion walk only ever
-        // attributes to a RUNNER-UP, after demoting a banned head — it cannot
-        // accept a head that is itself the correct paid payee. But when the
-        // mismatch was a queue-ORDERING artifact (a ProUpServTx-revive applied
-        // with the ban unmeasured, since repaired and re-sorted by
-        // repair_unmeasured_revive_ordering()), the projected head is now the
-        // masternode dashd actually paid — there is nothing to exclude. If the
-        // (re-sorted) head's scriptPayout IS paid by this coinbase and the
-        // height-exact list does not attest it INVALID, attribute the payment
-        // to it directly, exactly as a clean apply_block pass-3 would. On a
-        // genuine PoSe-ban desync the head is NOT paid (that is why it
-        // mismatched), so this is skipped and the exclusion walk runs
-        // unchanged.
-        if (!m_pending.ranked.empty()) {
-            auto hit = m_entries.find(m_pending.ranked.front());
-            if (hit != m_entries.end()
-                && paid_in_cb(hit->second.first_payout_script())) {
-                const std::optional<bool> ha = attest(m_pending.ranked.front());
-                if (!ha.has_value() || *ha) {
-                    mark_paid_entry(hit, height);
-                    out.recovered = true;
-                    out.accepted  = m_pending.ranked.front();
-                    LOG_WARNING
-                        << "[MNS-SM] ON-DEMAND RE-ADJUDICATION h=" << height
-                        << ": the projected payee "
-                        << out.accepted->GetHex().substr(0, 16)
-                        << " is itself paid by this coinbase after the"
-                           " revive-height ORDERING repair re-sorted the queue"
-                           " — the mismatch was a queue-position artifact, not a"
-                           " ban. Payment attributed to it; no exclusion needed.";
-                    m_pending = PendingPayeeAdjudication{};
-                    return out;
-                }
-            }
-        }
-
-        const WalkOutcome w =
-            walk_to_paid_candidate(m_pending.ranked, attest, paid_in_cb);
-        if (!w.accepted) {
+        // The list just applied may have opened a place (reopen_payment).
+        note_open_places(m_pending.ranked, height);
+        const Settlement set =
+            settle_payment(m_pending.ranked, attest, paid_in_cb);
+        if (set.refusal) {
             out.refusal = std::string("the masternode list dated exactly at h=")
                         + std::to_string(height) + " does not license a repair: "
-                        + (w.refusal ? w.refusal : "no candidate accepted");
+                        + set.refusal;
             return out;
         }
 
-        const std::string demoted_hexes =
-            commit_walk_outcome(w, height,
-                                [this, height](Entries::iterator it) {
-                                    mark_paid_entry(it, height);
-                                });
+        commit_settlement(set, m_pending.ranked, height);
         out.recovered = true;
-        out.excluded  = w.demoted.size();
-        out.accepted  = w.accepted;
+        out.excluded  = set.excluded.size();
+        if (set.paid.size() == 1) out.accepted = m_pending.ranked[set.paid.front()].protx;
         LOG_WARNING << "[MNS-SM] ON-DEMAND PoSe RE-ADJUDICATION h=" << height
-                    << ": projected payee(s) [" << demoted_hexes
+                    << ": projected payee(s) [" << slot_names(m_pending.ranked, set.excluded)
                     << "] attested INVALID by the masternode list dated EXACTLY"
                        " at h=" << height << " (DIP-4 client-verified against"
                        " this block's own coinbase commitment) — excluded"
                        " for the rest of this replay with banHeight=" << height
                     << " (REVOCABLE: the entry is KEPT, so a later ProUpServTx"
-                       " revive reinstates it — see ApplyResult::revived)"
-                    << "; payment attributed to "
-                    << out.accepted->GetHex().substr(0, 16)
-                    << " whose scriptPayout matches this coinbase exactly. No"
+                       " revive reinstates it — see ApplyResult::revived); "
+                    << set.moved.size() << " masternode(s) in front moved to a"
+                       " later possible place; payment attributed to ["
+                    << slot_names(m_pending.ranked, set.paid)
+                    << "] whose payout script matches this coinbase exactly. No"
                        " demotion-walk budget was spent: this list is not an"
                        " approximation of the height it judges, it IS that"
                        " height.";
         m_pending = PendingPayeeAdjudication{};
         return out;
-    }
-
-    /// ─────────────────────────────────────────────────────────────────────
-    /// repair_unmeasured_revive_ordering — the ORDERING arm of the on-demand
-    /// PoSe repair (mainnet h=2516072, proTx f513574b70a029ef)
-    /// ─────────────────────────────────────────────────────────────────────
-    ///
-    /// readjudicate_payee re-decides EXCLUSION (ban/valid) and NEVER ORDERING.
-    /// A masternode revived by a ProUpServTx this machine applied while the
-    /// pre-block ban state was UNMEASURED keeps nPoSeRevivedHeight=0, so
-    /// payee_score() sorts it by its stale nLastPaidHeight — ~one queue length
-    /// too early — and it stays the projected head even after the height-exact
-    /// masternode list (correctly) attests it VALID. That is the fail-closed
-    /// WEDGE the exclusion-only re-adjudication cannot repair: the projected
-    /// candidate is attested valid, so nothing is demoted, and the mismatch
-    /// SURVIVES the fold.
-    ///
-    /// dashd's BuildNewListFromBlock applies CDeterministicMNState::Revive(h)
-    /// on a ProUpServTx whenever the masternode IsBanned() pre-block
-    /// (specialtxman.cpp:361-370), setting nPoSeRevivedHeight = the ProUpServTx
-    /// height. The masternode list dated EXACTLY at the mismatch height (the
-    /// one begin_ondemand_fold fetched and DIP-4 client-verified) IS dashd's
-    /// own answer to "was it banned when the revive landed": if it attests the
-    /// masternode VALID here, the revive DID happen, so we write the SAME
-    /// nPoSeRevivedHeight dashd wrote — the height we OBSERVED the ProUpServTx
-    /// at — and re-sort the pending queue. Nothing is guessed: the height is
-    /// recorded from the block, and it is applied only under height-exact
-    /// confirmation. A list that attests INVALID or is silent licenses nothing
-    /// (the exclusion walk owns that case). Returns the number of masternodes
-    /// whose ordering was repaired.
-    ///
-    /// Call BETWEEN apply_fold() and readjudicate_payee() on the on-demand
-    /// path: the fold reconciles ban/valid, this repairs the queue position,
-    /// and the walk then adjudicates against the queue dashd actually holds.
-    size_t repair_unmeasured_revive_ordering(
-        const vendor::CSimplifiedMNList& sml)
-    {
-        if (m_unmeasured_revive_at.empty()) return 0;
-        std::map<uint256, bool> attested;
-        for (const auto& e : sml.mnList) attested[e.proRegTxHash] = e.isValid;
-
-        size_t repaired = 0;
-        for (auto pit = m_unmeasured_revive_at.begin();
-             pit != m_unmeasured_revive_at.end(); ) {
-            const uint256& protx    = pit->first;
-            const uint32_t revive_h = pit->second;
-            auto ait = attested.find(protx);
-            auto eit = m_entries.find(protx);
-            // Repair ONLY when the height-exact list ATTESTS VALID (the revive
-            // really happened) AND we still hold the entry. Absent, invalid, or
-            // spent: leave the ledger entry and let the exclusion walk decide.
-            if (ait == attested.end() || !ait->second
-                || eit == m_entries.end()) { ++pit; continue; }
-            if (revive_h > eit->second.nPoSeRevivedHeight) {
-                eit->second.nPoSeRevivedHeight = revive_h;
-                eit->second.nPoSeBanHeight     = 0;
-                eit->second.isValid            = true;
-                ++repaired;
-                LOG_WARNING
-                    << "[MNS-SM] ORDERING REPAIR: proTx "
-                    << protx.GetHex().substr(0, 16)
-                    << " revived by a ProUpServTx at h=" << revive_h
-                    << " that this set applied with the ban UNMEASURED"
-                       " (nPoSeRevivedHeight stayed 0). The masternode list"
-                       " dated EXACTLY at the mismatch height attests it VALID,"
-                       " so the revive is confirmed: writing"
-                       " nPoSeRevivedHeight=" << revive_h
-                    << " (dashd's own value) and re-sorting the payee queue.";
-            }
-            pit = m_unmeasured_revive_at.erase(pit);
-        }
-
-        // Re-sort the PENDING queue by the corrected scores so the on-demand
-        // re-adjudication walks the queue dashd holds, not the mis-ordered one
-        // captured before the repair. The revived masternode drops to its true
-        // slot; the candidate dashd actually pays rises to the head.
-        if (repaired && m_pending.present) {
-            std::stable_sort(
-                m_pending.ranked.begin(), m_pending.ranked.end(),
-                [this](const uint256& a, const uint256& b) {
-                    auto ia = m_entries.find(a);
-                    auto ib = m_entries.find(b);
-                    const int sa = (ia == m_entries.end())
-                        ? std::numeric_limits<int>::max()
-                        : payee_score(ia->second);
-                    const int sb = (ib == m_entries.end())
-                        ? std::numeric_limits<int>::max()
-                        : payee_score(ib->second);
-                    return payee_order_before(sa, a, sb, b);
-                });
-            m_pending.projected = m_pending.ranked.empty()
-                ? std::optional<uint256>{}
-                : std::optional<uint256>{m_pending.ranked.front()};
-        }
-        return repaired;
     }
 
     // Process a single block. Mutates state per dashcore's
@@ -1410,16 +1404,16 @@ public:
         // this block's special txs; the mark lands after passes 1/2 (and
         // only if the MN survived them — newList.HasMN). Mirror exactly.
         //
-        // We keep the top-K queue, not just the winner. ranked[0] IS what
-        // find_expected_payee() returns, so the ordinary path is unchanged;
-        // the runners-up exist only for the SML-attested PoSe-ban recovery in
-        // pass 3, and are computed HERE, from the PRE-block state, because
-        // that is the list dashd projects from.
-        const std::vector<uint256> ranked =
-            rank_payee_candidates(kPayeeCandidates);
+        // We keep the front of the queue, not just the winner. ranked[0] IS
+        // what find_expected_payee() returns, so the ordinary path is
+        // unchanged; the rest is for a masternode whose place is not certain
+        // and for the SML-attested PoSe-ban recovery, both in pass 3. It is
+        // computed HERE, from the PRE-block state, because that is the list
+        // dashd projects from.
+        std::vector<QueueSlot> ranked = queue_front(kPayeeCandidates, height);
         const std::optional<uint256> projected =
             ranked.empty() ? std::optional<uint256>{}
-                           : std::optional<uint256>{ranked.front()};
+                           : std::optional<uint256>{ranked.front().protx};
         r.projected_payee = projected;
 
         // -- Pre-block payout snapshot (dashd payment ordering) ----
@@ -1429,24 +1423,18 @@ public:
         // txs are folded (deterministicmns.cpp BuildNewListFromBlock applies the
         // ProUpRegTx only afterwards). The pass-3 coinbase cross-check below must
         // therefore compare against that pre-block script, NOT the entry pass 1
-        // is about to rewrite. Capture it here, before pass 1 -- exactly as
-        // DmlFoldEngine::fold_block captures payee_script_pre (replay_fold_engine
-        // .hpp). Without it, when the projected payee's OWN ProUpRegTx rides the
+        // is about to rewrite. queue_front() has captured it for every slot,
+        // before pass 1 -- exactly as DmlFoldEngine::fold_block captures
+        // payee_script_pre (replay_fold_engine.hpp). Without it, when the
+        // projected payee's OWN ProUpRegTx rides the
         // very block it is paid in (mainnet h=2525714, proTx f5a49888...:
         // scriptPayout a7f7252d -> Xv4Ys1mi in-block, coinbase pays the pre-block
         // a7f7252d), pass 1 rewrites scriptPayout to Xv4Ys1mi and pass 3 no longer
         // finds the paid script -- a FALSE payee_desync that fail-closes the
         // daemonless bridge.
-        std::vector<unsigned char> projected_script_pre;
-        if (projected) {
-            auto ppit = m_entries.find(*projected);
-            // The script dashd's coinbase must carry for this payee — the
-            // operator's for a full (bps == 10000) operator split, the
-            // owner's otherwise (masternode/payments.cpp:65-79; see
-            // MNState::first_payout_script).
-            if (ppit != m_entries.end())
-                projected_script_pre = ppit->second.first_payout_script();
-        }
+        // The script dashd's coinbase must carry for a payee is the operator's
+        // for a full (bps == 10000) operator split, the owner's otherwise
+        // (masternode/payments.cpp:65-79; see MNState::first_payout_script).
 
         // Past the guards, so this block WILL be applied: any pending
         // re-adjudication belongs to an earlier height and is now unusable
@@ -1460,14 +1448,21 @@ public:
         // a block is whatever the miner included; dashcore handles
         // them in tx-list order via the if/else-if chain.
         const bool v24_on = v24_at(height);
+        // Dash Core applies the block's transactions in their order
+        // (RebuildListFromBlock). A quorum commitment punishes its failed
+        // members and may ban one, and a ProUpServTx behind it in the SAME
+        // block then revives it. The lists of the block before and of this one
+        // both say "valid", so no list shows it.
+        bool failed_member_before = false;
         for (size_t i = 1; i < block.m_txs.size(); ++i) {
             const auto& tx = block.m_txs[i];
+            if (commitment_may_ban(tx)) failed_member_before = true;
             if (v24_on) {
                 // Dash Core v24: every provider type, v3 payloads and
                 // shared masternodes (v24_state.hpp). The pre-scan has
                 // already dry-run each transition.
                 if ((tx.type >= 1 && tx.type <= 4) || tx_type_is_v24_provider(tx.type)) {
-                    if (!tx.extra_payload.empty()) apply_provider_tx_v24(tx, height, r);
+                    if (!tx.extra_payload.empty()) apply_provider_tx_v24(tx, height, failed_member_before, r);
                 }
                 continue;
             }
@@ -1606,55 +1601,10 @@ public:
                 // NONZERO banHeight and leaving the entry in place, precisely
                 // so this branch can undo it when the chain says so.
                 if (it->second.nPoSeBanHeight != 0) {
-                    it->second.nPoSeBanHeight   = 0;
-                    it->second.nPoSeRevivedHeight = height;
-                    it->second.isValid          = true;
+                    revive_entry(it->second, height);
                     ++r.revived;
-                } else if (ban_state_measured_for(height)) {
-                    // The gate is false and we KNOW it: a list dated exactly
-                    // at height-1 — the same pre-block list dashcore's
-                    // IsBanned() reads — attests this masternode not banned.
-                    // dashcore revives nothing here either. This zero is a
-                    // measurement, so it gets its own counter rather than
-                    // disappearing into `updated`.
-                    ++r.revive_declined_measured;
                 } else {
-                    // The gate is false and we DO NOT KNOW it. See
-                    // ApplyResult::revive_unmeasured. Nothing is guessed in
-                    // either direction — a guessed revive is as wrong as a
-                    // missed one, and both have been measured on mainnet.
-                    ++r.revive_unmeasured;
-                    r.revive_unmeasured_protx.push_back(ptx.proTxHash);
-                    // Remember WHERE dashd would have written nPoSeRevivedHeight
-                    // so the on-demand fold can reproduce it forward. dashd's
-                    // BuildNewListFromBlock sets it to THIS ProUpServTx height
-                    // (specialtxman.cpp:361-370); we cannot decide the gate now
-                    // (ban state unmeasured), but if a height-exact list later
-                    // attests this masternode VALID the revive DID happen, and
-                    // this is the height it happened at. This is the single
-                    // dashd write the unmeasured path drops — recorded, not
-                    // guessed, and applied only under height-exact confirmation.
-                    m_unmeasured_revive_at[ptx.proTxHash] = height;
-                    LOG_WARNING
-                        << "[MNS-SM] ProUpServTx h=" << height << " for proTx "
-                        << ptx.proTxHash.GetHex().substr(0, 16)
-                        << " applied as a plain service update: this set"
-                           " believes the masternode NOT PoSe-banned, but that"
-                           " belief was never measured — the last wholesale"
-                           " ban-state fold is dated h="
-                        << (m_ban_state_measured_at == 0
-                                ? std::string("NEVER")
-                                : std::to_string(m_ban_state_measured_at))
-                        << ", not h=" << (height == 0 ? 0u : height - 1)
-                        << ". A PoSe ban is consensus-computed, never a"
-                           " transaction, so a ban that starts AND ends"
-                           " between two folds is invisible to a block replay."
-                           " If dashd had it banned here it set"
-                           " nPoSeRevivedHeight=" << height
-                        << " and we did not, and every later projection puts"
-                           " it ~one queue length ahead of the chain. Fold a"
-                           " list dated at h=" << (height == 0 ? 0u : height - 1)
-                        << " BEFORE applying this block to decide it.";
+                    note_service_update(it, height, failed_member_before, r);
                 }
                 ++r.updated;
                 break;
@@ -1702,6 +1652,7 @@ public:
                     // script is now provably unset.
                     it->second.nPoSeBanHeight = height;
                     it->second.isValid        = false;
+                    it->second.laterPlaces.clear();   // out of the queue
                     it->second.netInfo        = vendor::LegacyNetService{};
                     it->second.scriptOperatorPayout.m_data.clear();
                     it->second.nRevocationReason =
@@ -1721,6 +1672,7 @@ public:
                 if (it == m_entries.end()) break;
                 it->second.nPoSeBanHeight   = height;
                 it->second.isValid          = false;
+                it->second.laterPlaces.clear();       // out of the queue
                 it->second.nRevocationReason = ptx.nReason;
                 // dashcore ResetOperatorFields (dmnstate.h): the revoked
                 // operator's service AND payout script go with the key —
@@ -1766,6 +1718,10 @@ public:
         // dashd's projected MN, so if it does not pay OURS, our queue has
         // desynced — report payee_desync, attribute nothing, and let the
         // caller fail closed + re-seed (never guess).
+        //
+        // The one exception is a masternode in front whose place is not
+        // certain (MNState::laterPlaces): that the block pays somebody behind
+        // it is then no desync but the answer. settle_payment() has the rule.
         if (projected && !block.m_txs.empty()) {
             // Exact script-equality against a coinbase output. Reused by the
             // recovery walk below — "the accepted candidate's script matches
@@ -1778,26 +1734,62 @@ public:
                 }
                 return false;
             };
-            auto mark_paid = [&](Entries::iterator it) {
-                mark_paid_entry(it, height);
-                ++r.paid;
-            };
-
-            auto it = m_entries.find(*projected);
             // Mirrors dashcore's newList.HasMN(payee->proRegTxHash): a
             // payee whose MN was removed by THIS block's passes 1/2 is
             // silently skipped (no mark, no desync).
-            if (it != m_entries.end()) {
-                // Cross-check the coinbase against the PRE-block payout
-                // (captured at pass 0), mirroring dashd GetBlockTxOuts.
-                if (paid_in_cb(projected_script_pre)) {
-                    mark_paid(it);
+            const bool payee_left =
+                ranked.front().certain && m_entries.count(*projected) == 0;
+            if (!payee_left) {
+                note_open_places(ranked, height);
+                // Cross-check the coinbase against the PRE-block payouts
+                // (captured at pass 0), mirroring dashd GetBlockTxOuts. The
+                // live SML is asked only if the payment does not fit.
+                const Settlement set = settle_payment(
+                    ranked,
+                    [this, height](const uint256& h) { return sml_attest(h, height); },
+                    paid_in_cb);
+                const bool over_budget = !set.refusal
+                    && m_sml_recovered_total + set.excluded.size() > m_sml_recovery_cap
+                    && !set.excluded.empty();
+                if (over_budget)
+                    LOG_WARNING << "[MNS-SM] SML BAN-RECOVERY REFUSED h=" << height
+                                << ": " << set.excluded.size()
+                                << " further exclusion(s) would exceed the"
+                                   " per-bridge cap of " << m_sml_recovery_cap
+                                << " (already used " << m_sml_recovered_total
+                                << ") — failing closed instead of overriding the"
+                                   " projection wholesale";
+                if (!set.refusal && !over_budget) {
+                    commit_settlement(set, ranked, height);
+                    r.places_moved    = set.moved.size();
+                    r.payee_ambiguous = set.paid.size() > 1;
+                    r.paid            = r.payee_ambiguous ? 0
+                        : m_entries.count(ranked[set.paid.front()].protx);
+                    r.sml_recovered   = set.excluded.size();
+                    m_sml_recovered_total += set.excluded.size();
+                    if (!set.excluded.empty())
+                        LOG_WARNING
+                            << "[MNS-SM] SML BAN-RECOVERY h=" << height
+                            << ": projected payee(s) ["
+                            << slot_names(ranked, set.excluded)
+                            << "] attested INVALID by the SML (consensus PoSe ban, not"
+                               " tx-visible) — excluded for the rest of this replay"
+                               " with banHeight=" << height
+                            << " (REVOCABLE: the entry is KEPT, so a later ProUpServTx"
+                               " revive reinstates it); payment attributed to ["
+                            << slot_names(ranked, set.paid)
+                            << "] whose payout script matches this coinbase exactly"
+                               " (bridge total " << m_sml_recovered_total << "/"
+                            << m_sml_recovery_cap << ")";
                     // The accepted coinbase also attests the paid MN's
                     // CURRENT operator-reward split — cross-check a KNOWN
                     // split / prove an UNKNOWN one (incident h=2516595).
-                    observe_payout_split(it, block, height, r);
-                } else if (!recover_from_sml_ban(ranked, height, paid_in_cb,
-                                                 mark_paid, r)) {
+                    if (set.paid.size() == 1 && set.excluded.empty()) {
+                        auto it = m_entries.find(ranked[set.paid.front()].protx);
+                        if (it != m_entries.end())
+                            observe_payout_split(it, block, height, r);
+                    }
+                } else {
                     r.payee_desync = true;
                     // Keep the PRE-block queue alive so a caller that goes and
                     // fetches a masternode list dated exactly at this height
@@ -2054,139 +2046,299 @@ private:
     }
 
     // ─────────────────────────────────────────────────────────────────────
-    // recover_from_sml_ban — the ONLY licensed alternative to payee_desync
+    // settle_payment — whom did this block pay?
     // ─────────────────────────────────────────────────────────────────────
     //
-    // A PoSe ban is applied by dashd's CDeterministicMNManager from consensus
-    // (accumulated MAX_PoSe_PENALTY), never as a special tx. apply_block walks
-    // special txs, so it is STRUCTURALLY incapable of seeing one: an MN banned
-    // after our snapshot/anchor was taken stays isValid=true in m_entries
-    // forever and keeps its place at the head of our payment queue. dashd
-    // skipped it; the block pays the NEXT eligible masternode; our pass-3
-    // cross-check sees a mismatch and reports payee_desync. On the checkpoint
-    // bridge that is terminal, so a single post-anchor ban permanently
-    // prevents the daemonless arm from ever publishing a masternode set.
+    // Every masternode stands at its EARLIEST possible place in the queue and
+    // carries the later places that are still possible (MNState::laterPlaces).
+    // `queue` is the front of that queue before the block (queue_front).
     //
-    // The SML is the only carrier of that ban, so it is the only thing that
-    // can license a repair. This walk requires, for EVERY step:
+    // 1. POSSIBLE PAYEES are the uncertain masternodes at the front and the
+    //    first certain one behind them, and nobody else. With a certain head
+    //    that is the head alone: the ordinary case.
+    // 2. THE BLOCK NAMES THE PAYEE BY ITS PAYMENT: the script of the pre-block
+    //    list must EXACTLY equal an output the block pays. Never a prefix,
+    //    never an address-family guess, never "the only unexplained output".
+    //    If exactly one possible payee fits, that one was paid. Everybody in
+    //    front of it was not, so each of them stands at its next possible place
+    //    behind it. The paid one then stands first by construction.
+    // 3. If the payment fits SEVERAL of them (a shared payout script), nothing
+    //    is proven. Each of them gets this height as one more possible place.
+    //    Only the first of them loses the place it had: either it was paid now,
+    //    or it stands behind the others.
+    // 4. A masternode that had to be paid and was not, with no later place
+    //    left, is either banned or our queue is wrong. Only an ATTESTED INVALID
+    //    excludes it. Absent from the list is not evidence. Attested valid is
+    //    counter-evidence. In both cases this is a real difference, and it is
+    //    refused.
     //
-    //   * the demoted candidate to be ATTESTED INVALID by the hook. Absent
-    //     from the SML is not evidence. Attested valid is counter-evidence
-    //     and stops the walk immediately.
-    //   * the accepted candidate's scriptPayout to EXACTLY equal an output
-    //     the block actually pays. Never a prefix, never an address-family
-    //     guess, never "the only unexplained output".
+    // Why step 4 exists: a PoSe ban is applied by dashd from consensus and
+    // never appears as a transaction, so apply_block is STRUCTURALLY incapable
+    // of seeing one. A masternode banned after our snapshot keeps its place at
+    // the head of our queue while dashd skips it.
     //
-    // If either cannot be satisfied at any step, the walk refuses and the
-    // caller reports payee_desync EXACTLY as before. There is no partial
-    // outcome: on refusal nothing is mutated.
+    // The exclusion is STANDING — it holds for every later block — but NOT
+    // IRREVOCABLE: the entry stays with a NONZERO ban height, so pass 1's
+    // ProUpServTx revival lifts it (mainnet e8626fcd… was excluded here and
+    // revived by a ProUpServTx at 2515219, inside the same bridge window).
     //
-    // On acceptance the demoted entries are flipped isValid=false with
-    // nPoSeBanHeight = height. The exclusion is STANDING — it holds for every
-    // later block of the replay — but it is NOT IRREVOCABLE, and the
-    // distinction is load-bearing. One-shot exclusion would be strictly
-    // wrong: the MN would return to the head of the queue at its next turn
-    // (~|MN set| blocks later — ~2068 on DASH mainnet) and desync the replay
-    // all over again. Equally, an exclusion that could never be lifted would
-    // be wrong in the other direction: the chain revives PoSe-banned
-    // masternodes inside a normal bridge window (mainnet e8626fcd… was
-    // excluded here and revived by a ProUpServTx at 2515219, well inside the
-    // same window). Keeping the ENTRY and marking it with a NONZERO ban
-    // height is what satisfies both: pass 1's ProUpServTx revival branch is
-    // gated on nPoSeBanHeight != 0, so a genuine revival lifts the exclusion
-    // and is counted (ApplyResult::revived). Deleting the entry, or excluding
-    // it with banHeight left at 0, would silently make the exclusion
-    // permanent in the literal sense.
-    //
-    // Returns true iff a payment was attributed (r.paid / r.sml_recovered
-    // updated); false means "no licensed repair" and the caller must desync.
-    /// The WALK ITSELF, with no opinion about where the attestations came
-    /// from. Two callers need identical stepping rules and identical refusal
-    /// semantics — the budgeted tip-SML walk below, and the on-demand
-    /// re-adjudication against a list dated exactly at the height. Two copies
-    /// of these rules would be two places for the acceptance evidence to rot.
-    ///
-    /// Mutates NOTHING. `refusal` names the FIRST rule that stopped it, so a
-    /// caller's fail-closed line can say which one rather than listing them.
-    struct WalkOutcome {
-        std::vector<uint256>   demoted;
-        std::optional<uint256> accepted;
-        const char*            refusal{nullptr};
+    // Three callers share these rules: the ordinary block, the same block with
+    // the live SML (budgeted), and the on-demand re-adjudication against a list
+    // dated exactly at the height. Two copies would be two places for the
+    // acceptance evidence to rot. Mutates NOTHING. `refusal` names the rule
+    // that stopped it.
+    struct Settlement {
+        std::vector<size_t>                      paid;      ///< fits, in queue order
+        std::vector<std::pair<size_t, uint32_t>> moved;     ///< slot -> its place now
+        std::vector<size_t>                      excluded;  ///< attested invalid
+        const char*                              refusal{nullptr};
     };
 
     template <typename AttestFn, typename PaidInCbFn>
-    WalkOutcome walk_to_paid_candidate(const std::vector<uint256>& ranked,
-                                       const AttestFn& attest,
-                                       const PaidInCbFn& paid_in_cb) const
+    Settlement settle_payment(const std::vector<QueueSlot>& queue,
+                              const AttestFn& attest,
+                              const PaidInCbFn& paid_in_cb) const
     {
-        WalkOutcome w;
-        if (ranked.size() < 2) {
-            w.refusal = "fewer than two payee candidates were ranked, so there"
-                        " is no runner-up to attribute the payment to";
-            return w;
+        Settlement s;
+        auto refuse = [&s](const char* why) { s.refusal = why; return s; };
+        std::vector<bool> out(queue.size(), false);
+        for (size_t end = 0;; ) {
+            // Up to and including the first certain one still in the queue.
+            while (end < queue.size() && (out[end] || !queue[end].certain)) ++end;
+            const size_t stop = std::min(end + 1, queue.size());
+            for (size_t i = 0; i < stop; ++i)
+                if (!out[i] && paid_in_cb(queue[i].script)) s.paid.push_back(i);
+            if (!s.paid.empty()) break;
+            // Nobody fits. The certain one had to be paid, unless it is banned.
+            if (end + 1 >= queue.size())
+                return refuse(queue.size() < 2
+                    ? "fewer than two payee candidates were ranked, so there"
+                      " is no runner-up to attribute the payment to"
+                    : "no candidate in the ranked queue has a scriptPayout"
+                      " this coinbase pays exactly");
+            const std::optional<bool> att = attest(queue[end].protx);
+            if (!att.has_value())
+                return refuse("the list has NO ENTRY for the projected candidate,"
+                              " and absent is never evidence of a ban");
+            if (*att)
+                return refuse("the list attests the projected candidate VALID —"
+                              " that is counter-evidence, not a missed ban");
+            out[end] = true;
+            s.excluded.push_back(end);
         }
-        for (size_t i = 0; i + 1 < ranked.size(); ++i) {
-            const std::optional<bool> att = attest(ranked[i]);
-            // nullopt (absent from the list) or true (attested valid): no
-            // licence to demote. Stop — this is a real desync.
-            if (!att.has_value()) {
-                w.refusal = "the list has NO ENTRY for the projected candidate,"
-                            " and absent is never evidence of a ban";
-                break;
+        const QueueSlot& first = queue[s.paid.front()];
+        for (size_t i = 0; i < s.paid.front(); ++i) {
+            if (out[i]) continue;
+            const auto at = place_behind(queue[i].protx, first);
+            if (!at) {
+                const std::optional<bool> att = attest(queue[i].protx);
+                if (!att.has_value() || *att)
+                    return refuse("a masternode in front of the paid one has no"
+                                  " later place left, and the list does not"
+                                  " attest it banned");
+                s.excluded.push_back(i);
+            } else if (*at != 0) {
+                s.moved.emplace_back(i, *at);
             }
-            if (*att) {
-                w.refusal = "the list attests the projected candidate VALID —"
-                            " that is counter-evidence, not a missed ban";
-                break;
-            }
-            w.demoted.push_back(ranked[i]);
-
-            auto nit = m_entries.find(ranked[i + 1]);
-            // The next candidate was removed by THIS block's passes 1/2
-            // (collateral spend / re-registration). We cannot test its script
-            // and the list cannot attest a departed MN, so refuse rather than
-            // skip over it.
-            if (nit == m_entries.end()) {
-                w.refusal = "the next ranked candidate was removed by this"
-                            " block's own special txs / collateral spends, so"
-                            " its script cannot be cross-checked";
-                break;
-            }
-            if (paid_in_cb(nit->second.first_payout_script())) {
-                w.accepted = ranked[i + 1];
-                w.refusal  = nullptr;
-                break;
-            }
-            // Not paid either — the loop's next iteration must independently
-            // earn the right to demote ranked[i+1] too.
         }
-        if (!w.accepted && !w.refusal) {
-            w.refusal = "no candidate in the ranked queue has a scriptPayout"
-                        " this coinbase pays exactly";
-        }
-        return w;
+        return s;
     }
 
-    /// Commit an accepted WalkOutcome: PERMANENT exclusions with a nonzero ban
-    /// height (so the ProUpServTx revival branch stays functional), then the
-    /// attribution. Returns the demoted hashes for the log line.
-    template <typename MarkPaidFn>
-    std::string commit_walk_outcome(const WalkOutcome& w, uint32_t height,
-                                    const MarkPaidFn& mark_paid)
+    /// The first place behind `slot` that is possible for `h`, a masternode
+    /// this block did not pay: 0 when it stands there already or left the queue
+    /// in this very block, nullopt when there is none.
+    std::optional<uint32_t> place_behind(const uint256& h, const QueueSlot& slot) const
     {
-        std::string demoted_hexes;
-        for (const auto& d : w.demoted) {
-            auto dit = m_entries.find(d);
-            if (dit != m_entries.end()) {
-                dit->second.isValid        = false;
-                dit->second.nPoSeBanHeight = height;
-            }
-            if (!demoted_hexes.empty()) demoted_hexes += ",";
-            demoted_hexes += d.GetHex().substr(0, 16);
+        auto it = m_entries.find(h);
+        if (it == m_entries.end() || !it->second.isValid) return 0u;
+        if (payee_order_before(slot.place, slot.protx, payee_score(it->second), h))
+            return 0u;
+        for (const uint32_t at : it->second.laterPlaces)
+            if (payee_order_before(slot.place, slot.protx, static_cast<int>(at), h))
+                return at;
+        return std::nullopt;
+    }
+
+    /// `queue` was taken before the block. If no list is dated there, a service
+    /// update IN the block says that its masternode may have been banned, so
+    /// its place before the block is not certain either. The same holds if the
+    /// block first gives it a new operator key: that ban is seen, and its
+    /// revive is exact, but a ban from before the block would stay unseen.
+    void note_open_places(std::vector<QueueSlot>& queue, uint32_t height) const
+    {
+        if (ban_state_measured_for(height)) return;
+        for (QueueSlot& q : queue) {
+            auto it = m_entries.find(q.protx);
+            if (it == m_entries.end()) continue;
+            if (!it->second.place_certain() || it->second.nPoSeRevivedHeight == height)
+                q.certain = false;
         }
-        auto ait = m_entries.find(*w.accepted);
-        if (ait != m_entries.end()) mark_paid(ait);
-        return demoted_hexes;
+    }
+
+    /// `who` is not known to have been in the queue when block `paid_at` was
+    /// paid to it: no list is dated at the block before, and by now a list says
+    /// it is banned, or it sent a service update. If it was banned then, the
+    /// payment was for the next masternode with the same payout script, which
+    /// was paid without our noticing. That block is one more possible place
+    /// for the masternodes of that script at the front of the queue, up to the
+    /// first one whose place is certain: it was payable then, so the payee
+    /// cannot stand behind it.
+    void reopen_payment(const uint256& who, const std::vector<unsigned char>& script,
+                        uint32_t paid_at)
+    {
+        for (const auto& h : rank_payee_candidates(1 + uncertain_places())) {
+            if (h == who) continue;
+            MNState& st = m_entries.at(h);
+            if (payee_score(st) >= static_cast<int>(paid_at)) break;
+            const bool last = st.place_certain();
+            if (st.first_payout_script() == script) add_later_place(st, paid_at);
+            if (last) break;
+        }
+    }
+    /// The last payment of `st` is not proven by a list: it lies after the
+    /// block behind the list of `since`. A set is loaded as it stands, so
+    /// without a list its own height counts.
+    bool payment_unproven(const MNState& st, uint32_t since) const
+    {
+        const uint32_t at = st.nLastPaidHeight;
+        if (since == 0) since = m_loaded_at;
+        return at != std::numeric_limits<uint32_t>::max() && at > since + 1;
+    }
+
+    /// Write an accepted Settlement into the set.
+    void commit_settlement(const Settlement& s, const std::vector<QueueSlot>& queue,
+                           uint32_t height)
+    {
+        for (const size_t i : s.excluded) {
+            auto it = m_entries.find(queue[i].protx);
+            if (it == m_entries.end()) continue;
+            it->second.isValid        = false;
+            it->second.nPoSeBanHeight = height;
+            it->second.laterPlaces.clear();
+        }
+        for (const auto& [i, at] : s.moved) {
+            auto it = m_entries.find(queue[i].protx);
+            if (it != m_entries.end()) stand_at(it->second, at);
+            LOG_INFO << "[MNS-SM] h=" << height << " did not pay "
+                     << queue[i].protx.GetHex().substr(0, 16) << " although it"
+                        " stood in front: its place in the payment queue is h="
+                     << at << " now, not h=" << queue[i].place;
+        }
+        if (s.paid.size() == 1) {
+            auto it = m_entries.find(queue[s.paid.front()].protx);
+            if (it != m_entries.end()) mark_paid_entry(it, height);
+            return;
+        }
+        for (const size_t i : s.paid) {
+            auto it = m_entries.find(queue[i].protx);
+            if (it != m_entries.end() && it->second.isValid)
+                add_later_place(it->second, height);
+        }
+        const auto at = place_behind(queue[s.paid[0]].protx, queue[s.paid[1]]);
+        auto it = m_entries.find(queue[s.paid[0]].protx);
+        if (it != m_entries.end() && at && *at != 0) stand_at(it->second, *at);
+        LOG_INFO << "[MNS-SM] h=" << height << " pays a script that "
+                 << s.paid.size() << " possible payees share ["
+                 << slot_names(queue, s.paid) << "]: their places in the payment"
+                    " queue stay open until a later block settles them";
+    }
+
+    static std::string slot_names(const std::vector<QueueSlot>& queue,
+                                  const std::vector<size_t>& which)
+    {
+        std::string out;
+        for (const size_t i : which) {
+            if (!out.empty()) out += ",";
+            out += queue[i].protx.GetHex().substr(0, 16);
+        }
+        return out;
+    }
+
+    /// Move a masternode to one of its later places. The queue orders by
+    /// max(last payment, revive height), so the place is written as the revive
+    /// height — which is what it is, unless rule 3 of settle_payment left a
+    /// possible payment there.
+    static void stand_at(MNState& st, uint32_t at)
+    {
+        st.nPoSeRevivedHeight = at;
+        auto& l = st.laterPlaces;
+        l.erase(l.begin(), std::upper_bound(l.begin(), l.end(), at));
+    }
+
+    /// One more place that is possible for `st`, behind the one it stands at.
+    static void add_later_place(MNState& st, uint32_t at)
+    {
+        if (static_cast<int>(at) <= payee_score(st)) return;
+        auto& l = st.laterPlaces;
+        const auto pos = std::lower_bound(l.begin(), l.end(), at);
+        if (pos == l.end() || *pos != at) l.insert(pos, at);
+    }
+
+    /// dashcore CDeterministicMNState::Revive.
+    static void revive_entry(MNState& st, uint32_t height)
+    {
+        st.nPoSeBanHeight     = 0;
+        st.nPoSeRevivedHeight = height;
+        st.isValid            = true;
+        st.laterPlaces.clear();
+    }
+
+    /// A ProUpServTx on a masternode this set does not hold as banned. Dash
+    /// Core revives only a banned one (specialtxman.cpp:361-370), so what it
+    /// did depends on a ban this set may not have seen.
+    void note_service_update(Entries::iterator it, uint32_t height,
+                             bool ban_possible_before, ApplyResult& r)
+    {
+        MNState& st = it->second;
+        // A list ahead of this block has already called it valid again
+        // (sync_validity_from_sml) and could only write its own height. The
+        // first service update after the ban is the revive, and this is it.
+        if (st.nPoSeRevivedHeight >= height
+            && st.nPoSeRevivedHeight != std::numeric_limits<uint32_t>::max()) {
+            revive_entry(st, height);
+            ++r.revived;
+            return;
+        }
+        const bool measured = ban_state_measured_for(height);
+        if (measured && !ban_possible_before) {
+            // The gate is false and we KNOW it: a list dated exactly at
+            // height-1 — the same pre-block list dashcore's IsBanned() reads —
+            // attests this masternode not banned. dashcore revives nothing
+            // here either. This zero is a measurement, so it gets its own
+            // counter rather than disappearing into `updated`.
+            ++r.revive_declined_measured;
+            return;
+        }
+        // The gate is false and we DO NOT KNOW it. Nothing is guessed in
+        // either direction — a guessed revive is as wrong as a missed one, and
+        // both have been measured on mainnet. Both places stay possible: the
+        // one it has, and the one dashd wrote if it was banned.
+        ++r.revive_unmeasured;
+        r.revive_unmeasured_protx.push_back(it->first);
+        add_later_place(st, height);
+        // A list ahead of this block says nothing about the blocks before it.
+        const uint32_t since = m_ban_state_measured_at < height
+            ? m_ban_state_measured_at : m_ban_state_measured_before;
+        if (!measured && payment_unproven(st, since))
+            reopen_payment(it->first, st.first_payout_script(), st.nLastPaidHeight);
+        LOG_WARNING
+            << "[MNS-SM] ProUpServTx h=" << height << " for proTx "
+            << it->first.GetHex().substr(0, 16)
+            << " applied as a plain service update: this set believes the"
+               " masternode NOT PoSe-banned, but "
+            << (measured
+                    ? std::string("a quorum commitment earlier in this block names"
+                                  " a failed member and may have banned it")
+                    : "that belief was never measured — the last wholesale"
+                      " ban-state fold is dated h="
+                      + (m_ban_state_measured_at == 0
+                             ? std::string("NEVER")
+                             : std::to_string(m_ban_state_measured_at))
+                      + ", not h=" + std::to_string(height == 0 ? 0u : height - 1))
+            << ". If dashd had it banned here it set nPoSeRevivedHeight=" << height
+            << ", so it has two possible places in the payment queue. It stands"
+               " at the earlier one until a paid block settles it, and no"
+               " template is served while it stands first.";
     }
 
     /// dashcore's payee mark (nLastPaidHeight + the EVO consecutive-payment
@@ -2201,53 +2353,7 @@ private:
         } else {
             it->second.nConsecutivePayments = 0;
         }
-    }
-
-    template <typename PaidInCbFn, typename MarkPaidFn>
-    bool recover_from_sml_ban(const std::vector<uint256>& ranked,
-                              uint32_t height,
-                              const PaidInCbFn& paid_in_cb,
-                              const MarkPaidFn& mark_paid,
-                              ApplyResult& r)
-    {
-        if (!m_sml_validity) return false;   // null hook → pre-hook behaviour
-
-        const WalkOutcome w = walk_to_paid_candidate(
-            ranked,
-            [this, height](const uint256& h) { return sml_attest(h, height); },
-            paid_in_cb);
-        if (!w.accepted) return false;
-        const std::vector<uint256>& demoted = w.demoted;
-
-        // Budget check LAST, so a refusal here mutates nothing either.
-        if (m_sml_recovered_total + demoted.size() > m_sml_recovery_cap) {
-            LOG_WARNING << "[MNS-SM] SML BAN-RECOVERY REFUSED h=" << height
-                        << ": " << demoted.size() << " further exclusion(s) would"
-                           " exceed the per-bridge cap of " << m_sml_recovery_cap
-                        << " (already used " << m_sml_recovered_total
-                        << ") — failing closed instead of overriding the"
-                           " projection wholesale";
-            return false;
-        }
-
-        const std::string demoted_hexes =
-            commit_walk_outcome(w, height, mark_paid);
-        const std::optional<uint256>& accepted = w.accepted;
-
-        r.sml_recovered        = demoted.size();
-        m_sml_recovered_total += demoted.size();
-        LOG_WARNING << "[MNS-SM] SML BAN-RECOVERY h=" << height
-                    << ": projected payee(s) [" << demoted_hexes
-                    << "] attested INVALID by the SML (consensus PoSe ban, not"
-                       " tx-visible) — excluded for the rest of this replay"
-                       " with banHeight=" << height
-                    << " (REVOCABLE: the entry is KEPT, so a later ProUpServTx"
-                       " revive reinstates it); payment attributed to "
-                    << accepted->GetHex().substr(0, 16)
-                    << " whose scriptPayout matches this coinbase exactly"
-                       " (bridge total " << m_sml_recovered_total << "/"
-                    << m_sml_recovery_cap << ")";
-        return true;
+        it->second.laterPlaces.clear();   // it was not banned: this is its place
     }
 
     Entries                                                             m_entries;
@@ -2372,6 +2478,7 @@ private:
     {
         if (e.nPoSeBanHeight == 0) e.nPoSeBanHeight = height;
         e.isValid = false;
+        e.laterPlaces.clear();   // out of the queue
     }
 
     /// Pass 1 for one provider tx of a DEPLOYMENT_V24 block: Dash Core v24
@@ -2379,7 +2486,8 @@ private:
     /// payee-model extras of the pre-v24 cases (operator-split provenance,
     /// the measured/unmeasured revive bookkeeping, the unknown-MN counter)
     /// are kept as they are there.
-    void apply_provider_tx_v24(const MutableTransaction& tx, uint32_t height, ApplyResult& r)
+    void apply_provider_tx_v24(const MutableTransaction& tx, uint32_t height,
+                               bool failed_member_before, ApplyResult& r)
     {
         auto log_error = [&](const char* what, const v24::Transition& t) {
             if (t.error)
@@ -2436,17 +2544,11 @@ private:
                 e.payoutSplitProvenance = MNState::SPLIT_UNKNOWN;
             if (e.nPoSeBanHeight != 0) {
                 if (v24::revive_allowed(e)) {
-                    e.nPoSeBanHeight = 0;
-                    e.nPoSeRevivedHeight = height;
-                    e.isValid = true;
+                    revive_entry(e, height);
                     ++r.revived;
                 }
-            } else if (ban_state_measured_for(height)) {
-                ++r.revive_declined_measured;
             } else {
-                ++r.revive_unmeasured;
-                r.revive_unmeasured_protx.push_back(p.proTxHash);
-                m_unmeasured_revive_at[p.proTxHash] = height;
+                note_service_update(it, height, failed_member_before, r);
             }
             ++r.updated;
             return;
@@ -2665,18 +2767,11 @@ private:
     // 0 = the ban state in this set has NEVER been measured against a dated
     // list; it is whatever the seed carried plus whatever transactions moved.
     uint32_t m_ban_state_measured_at{0};
-
-    // proTxHash -> ProUpServTx height for every revive this machine applied
-    // with the pre-block ban state UNMEASURED (apply_block case-2 else branch).
-    // dashd wrote nPoSeRevivedHeight = that height; we could not decide the
-    // gate, so nPoSeRevivedHeight stayed 0 and the projection drifted ~one
-    // queue length ahead. repair_unmeasured_revive_ordering() consumes this
-    // under height-exact confirmation. A stale ledger must not license a
-    // revive-height write, so it is persisted with the bridge cursor ONLY for
-    // records of this machine's own set (format v5) and re-adopted only with
-    // that same set; records built from another set carry none, and load()
-    // retires it, so a ledger never describes a set it was not written for.
-    std::map<uint256, uint32_t> m_unmeasured_revive_at;
+    // The height of the reconcile before that one (0 = none), for a list that
+    // arrives ahead of its block. See ban_state_measured_for().
+    uint32_t m_ban_state_measured_before{0};
+    // The as-of height of the set load() took (0 = unknown).
+    uint32_t m_loaded_at{0};
 
     /// Walk every ProUpServTx in a block, in tx order, handing the caller the
     /// proTxHash it names. The pre-scan and the apply BOTH go through here so

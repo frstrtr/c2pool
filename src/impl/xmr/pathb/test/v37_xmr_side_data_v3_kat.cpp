@@ -189,8 +189,16 @@ void pool_identity_cases() {
     check(pb::kGenesisMinDepth == 60, "the genesis depth is CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW = 60");
     check(pb::genesis_chain_refusal(g2, bh, 1060).empty(), "chain check: 60 deep ok");
     check(pb::genesis_chain_refusal(g2, bh, 1059) == "genesis: H is 59 deep, needs >= 60", "chain check: 59 deep refused");
-    check(!pb::genesis_chain_refusal(g2, seq32(0x11), 1060).empty() && !pb::genesis_chain_refusal(g2, std::nullopt, 1060).empty(),
-          "chain check: another hash at H, or H not held, refused");
+    check(!pb::genesis_chain_refusal(g2, seq32(0x11), 1060).empty(), "chain check: another hash at H refused");
+    // no row at H: which side of the rows it lies on
+    using SR = pb::StartRow;
+    check(pb::start_row_of(true, 1000, 1000) == SR::Held && pb::start_row_of(true, 1000, std::nullopt) == SR::Held,
+          "the starting block's row: a held one is held");
+    check(pb::start_row_of(false, 1000, 1001) == SR::Trimmed && pb::start_row_of(false, 1000, 1000) == SR::Above
+                  && pb::start_row_of(false, 1000, 999) == SR::Above,
+          "the starting block's row: no row and an older height than the oldest row: trimmed; at it or above it: not "
+          "reached yet");
+    check(pb::start_row_of(false, 1000, std::nullopt) == SR::Above, "the starting block's row: a view with no row: not reached yet");
 
     // the raw form: refused on mainnet with its text; the height required
     check(pb::raw_genesis_refusal(pb::LaneNet::Mainnet) == "mainnet: the pool genesis must be derived, use --pool-genesis-from",

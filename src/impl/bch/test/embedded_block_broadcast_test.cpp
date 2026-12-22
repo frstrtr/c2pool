@@ -98,6 +98,7 @@ int run_best_share_new_work_checks();  // best_share_new_work_test.cpp
 int run_think_best_change_notify_checks();   // think_best_change_notify_test.cpp
 int run_stale_report_checks();         // stale_report_kat_test.cpp (#2250)
 int run_best_share_hash_lock_checks(); // best_share_hash_lock_test.cpp
+int run_own_share_store_checks(); // own_share_store_test.cpp
 int run_known_txs_reconstruct_race_checks();   // known_txs_reconstruct_race_test.cpp
 int run_raw_share_bytes_checks();   // raw_share_bytes_kat_test.cpp
 int run_ingest_ownership_checks();  // ingest_ownership_kat_test.cpp
@@ -250,6 +251,7 @@ int main() {
     failures += run_stale_report_checks();
     // best_share_hash(): the tracker's reader discipline (LTC #2150 port).
     failures += run_best_share_hash_lock_checks();
+    failures += run_own_share_store_checks();
     // Raw share bytes: pending until verified, erased with the chain's copy.
     failures += run_raw_share_bytes_checks();
     // Inbound shares: freed unless the sharechain adopted them.

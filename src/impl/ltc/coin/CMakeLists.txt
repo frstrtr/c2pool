@@ -8,6 +8,8 @@ set(ltc_coin_impl
     node.hpp
     coin_node.hpp coin_node.cpp
     mweb_advisor.hpp mweb_advisor.cpp mweb_advisor_json.hpp
+    mweb_process.hpp mweb_process.cpp
+    mweb_state_client.hpp mweb_state_client.cpp
 )
 
 set(ltc_coin_interface
@@ -24,7 +26,7 @@ set(ltc_coin_interface
 add_library(ltc_coin OBJECT ${ltc_coin_interface} ${ltc_coin_impl})
 
 target_link_libraries(ltc_coin core nlohmann_json::nlohmann_json)
-# The MWEB advisor spawns its helper only with
+# The MWEB helper is started (mweb_process.cpp) only with
 # posix_spawn_file_actions_addclosefrom_np (checked in ../CMakeLists.txt).
 if(LTC_MWEB_HAVE_ADDCLOSEFROM)
     target_compile_definitions(ltc_coin PRIVATE LTC_MWEB_HAVE_ADDCLOSEFROM=1)

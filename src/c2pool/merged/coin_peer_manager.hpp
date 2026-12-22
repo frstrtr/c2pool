@@ -175,6 +175,40 @@ struct PeerInfo
     }
 };
 
+// ─── Broadcaster reputation for the dashboard (#2602) ────────────────────────
+inline const char* peer_source_name(PeerInfo::Source s)
+{
+    switch (s) {
+    case PeerInfo::Source::coind:      return "coind";
+    case PeerInfo::Source::addr_crawl: return "addr_crawl";
+    case PeerInfo::Source::manual:     return "manual";
+    case PeerInfo::Source::dns_seed:   return "dns_seed";
+    case PeerInfo::Source::fixed_seed: return "fixed_seed";
+    }
+    return "unknown";
+}
+
+/// The reputation fields of one coin peer row on /broadcaster_status and
+/// /merged_broadcaster_status. Display only; nothing here feeds peer
+/// selection. "protected": the configured local daemon; such a peer has no
+/// "score" (compute_score() returns a 999999 sentinel for it). "sent":
+/// block/tx sends recorded for the peer (successes + failures, kept in the
+/// peer db, so it survives a restart). "success_pct": successes / sent, one
+/// decimal, only when sent > 0. No field carries an address.
+inline nlohmann::json peer_reputation_json(const PeerInfo& p)
+{
+    nlohmann::json r = nlohmann::json::object();
+    r["protected"] = p.is_protected;
+    if (!p.is_protected)
+        r["score"] = p.compute_score();
+    r["source"] = peer_source_name(p.source);
+    const int sent = p.broadcast_successes + p.broadcast_failures;
+    r["sent"] = sent;
+    if (sent > 0)
+        r["success_pct"] = std::round(1000.0 * p.broadcast_successes / sent) / 10.0;
+    return r;
+}
+
 // ─── Peer manager configuration ──────────────────────────────────────────────
 struct PeerManagerConfig
 {
@@ -684,6 +718,26 @@ public:
         }
         s.unique_groups = static_cast<int>(groups.size());
         return s;
+    }
+
+    /// peer_reputation_json() of every known peer, by peer key. Read from the
+    /// HTTP thread: it never waits on m_mutex. When m_mutex is busy (a save,
+    /// a maintenance pass) it returns the last snapshot it took, which is
+    /// empty before the first one.
+    std::map<std::string, nlohmann::json> reputation_snapshot() const
+    {
+        std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            std::lock_guard<std::mutex> cache_lock(m_reputation_cache_mutex);
+            return m_reputation_cache;
+        }
+        std::map<std::string, nlohmann::json> out;
+        for (const auto& [key, peer] : m_peers)
+            out.emplace(key, peer_reputation_json(peer));
+        lock.unlock();
+        std::lock_guard<std::mutex> cache_lock(m_reputation_cache_mutex);
+        m_reputation_cache = out;
+        return out;
     }
 
     const std::string& symbol() const { return m_symbol; }
@@ -1374,6 +1428,9 @@ private:
     int  m_seed_paths_run{0};        // seed_paths_run() (test accessor)
 
     mutable std::mutex m_mutex;
+    /// Last reputation_snapshot() taken; returned when m_mutex is busy.
+    mutable std::mutex m_reputation_cache_mutex;
+    mutable std::map<std::string, nlohmann::json> m_reputation_cache;
     /// Bucketed new/tried address DB (dashd CAddrMan port). mutable:
     /// draws and samples only permute internal iteration state, and the
     /// DB carries its own lock (always taken AFTER m_mutex, never the

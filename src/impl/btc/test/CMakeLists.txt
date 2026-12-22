@@ -70,6 +70,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         self_connection_ban_test.cpp
         one_link_per_peer_test.cpp
         serve_from_storage_test.cpp
+        own_share_store_test.cpp
         share_remove_owns_data_test.cpp
         share_test.cpp
         stale_submit_classifier_test.cpp
