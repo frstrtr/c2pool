@@ -3299,6 +3299,67 @@ TEST(DashTipSml, reask_strikes_the_fold_carrier_not_the_second_tip_peer)
         << "the second tip peer must not be struck for the fold's silence";
 }
 
+// A tip ask sent again (the timeout re-ask) goes to a carrier not asked for
+// that block yet: the full list ask after a wipe goes to the primary, and its
+// repeat must not go back to it when it stayed silent.
+TEST(DashTipSml, tip_reask_goes_to_a_peer_not_asked_for_that_block)
+{
+    using dash::coin::AskPurpose;
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+    rig.handshake_services(3, SVC_FULL);
+    const auto& book = rig.client.tip_ask_book();
+    const uint256 t = hash_n(7900);
+
+    rig.client.send_getmnlistd(uint256::ZERO, t, AskPurpose::Tip);
+    ASSERT_TRUE(book.has_ask(t, PoolRig::peer_key(1)));
+    ASSERT_EQ(book.ask_count(), 1u);
+
+    rig.client.send_getmnlistd_reask(uint256::ZERO, t, AskPurpose::Tip);
+    EXPECT_EQ(book.ask_count(), 2u) << "the repeat went to a peer not asked before";
+    rig.client.send_getmnlistd_reask(uint256::ZERO, t, AskPurpose::Tip);
+    EXPECT_EQ(book.ask_count(), 3u);
+    for (int i = 1; i <= 3; ++i)
+        EXPECT_TRUE(book.has_ask(t, PoolRig::peer_key(i))) << "peer " << i;
+
+    // Every carrier was asked: the repeat still goes out.
+    const uint64_t before = rig.client.total_msgs_sent();
+    rig.client.send_getmnlistd_reask(uint256::ZERO, t, AskPurpose::Tip);
+    EXPECT_EQ(rig.client.total_msgs_sent() - before, 1u);
+}
+
+// The first repeats of a full list ask for an empty list do not strike the
+// carrier asked last; the striking re-ask does. Both go to a carrier not yet
+// asked for that block.
+TEST(DashTipSml, empty_list_reask_without_strike_leaves_the_carrier)
+{
+    using dash::coin::AskPurpose;
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+    rig.handshake_services(3, SVC_FULL);
+    const auto& book = rig.client.tip_ask_book();
+    const uint256 t = hash_n(7950);
+
+    const std::string x = rig.client.select_stateful_peer_key_for_test();
+    ASSERT_FALSE(x.empty());
+    rig.client.send_getmnlistd_reask_no_strike(uint256::ZERO, t);
+    rig.client.send_getmnlistd_reask_no_strike(uint256::ZERO, t);
+    for (int i = 1; i <= 3; ++i)
+        EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(PoolRig::peer_key(i)), 0)
+            << "attempts 1 and 2 strike nobody (peer " << i << ")";
+    EXPECT_EQ(book.ask_count(), 2u) << "each repeat went to a carrier not asked before";
+
+    // From attempt 3 the maintainer sends the striking re-ask: the carrier
+    // asked last (the second repeat's) is struck once.
+    rig.client.send_getmnlistd_reask(uint256::ZERO, t, AskPurpose::Tip);
+    int struck = 0;
+    for (int i = 1; i <= 3; ++i)
+        struck += rig.client.bulk_nonserver_strikes_for_test(PoolRig::peer_key(i));
+    EXPECT_EQ(struck, 1) << "attempt 3 strikes one carrier";
+}
+
 // Only a getmnlistd sent for the tip feed (AskPurpose::Tip) is recorded in
 // the tip ask book. A historical ask (member-set, fold or anchor snapshot) is
 // written to the peer and not recorded, through every send function.

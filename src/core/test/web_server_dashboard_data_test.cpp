@@ -23,11 +23,16 @@
 
 #include <core/web_server.hpp>
 #include <core/uint256.hpp>
+#include <core/donation.hpp>
+#include <core/author_fee.hpp>
+#include <btclibs/util/strencodings.h>
 
 #include <cctype>
 #include <cmath>
+#include <atomic>
 #include <map>
 #include <memory>
+#include <optional>
 #include <cstdio>
 #include <ctime>
 #include <string>
@@ -36,6 +41,7 @@
 #include <fstream>
 #include <iterator>
 #include <random>
+#include <span>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -363,16 +369,23 @@ TEST(DashboardData, LegacyProducerWithoutPaymentsTotalIsUnchanged)
 // THE INCIDENT: /fee returned the bare string "1.0" and /local_stats carried
 // fee=1.0 alongside donation_proportion=0.01 — two spellings of the same 1%
 // in two different units, with nothing naming either unit.
+//
+// donation_percent / donation_proportion restated the node-owner fee until
+// 2026-12-16; they are the AUTHOR fee now, as in p2pool (web.py:
+// donation_proportion = donation_percentage/100): the donation field of
+// this node's shares, 66/65535 for --give-author 0.1. The node-owner fee
+// stays in fee / fee_percent.
 TEST(DashboardData, FeeFieldsDeclareTheirUnits)
 {
     MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
                        c2pool::address::Blockchain::DASH);
     mi.set_pool_fee_percent(1.0);
+    mi.set_author_fee_percent(0.1);
     auto stats = mi.rest_local_stats();
     EXPECT_DOUBLE_EQ(stats["fee"].get<double>(), 1.0);            // legacy: percent
     EXPECT_DOUBLE_EQ(stats["fee_percent"].get<double>(), 1.0);    // named unit
-    EXPECT_DOUBLE_EQ(stats["donation_percent"].get<double>(), 1.0);
-    EXPECT_DOUBLE_EQ(stats["donation_proportion"].get<double>(), 0.01);
+    EXPECT_DOUBLE_EQ(stats["donation_percent"].get<double>(), 6600.0 / 65535.0);
+    EXPECT_DOUBLE_EQ(stats["donation_proportion"].get<double>(), 66.0 / 65535.0);
     EXPECT_EQ(stats["fee_units"].get<std::string>(), "percent");
 }
 
@@ -724,6 +737,247 @@ TEST(DashboardData, NodeFeeIsZeroNotAbsentWhenNothingIsMiningLocally)
     auto stats = mi.rest_local_stats();
     ASSERT_TRUE(stats.contains("node_fee"));
     EXPECT_DOUBLE_EQ(stats["node_fee"].get<double>(), 0.0);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 7b. The author fee has its own field, apart from the node-owner fee
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Live (2026-12-16): every fee field of /local_stats was the node-owner fee
+// (BTC --fee 0.1 --give-author 0: donation_percent 0.1), and no field carried
+// the author fee at all, though every share commits it.
+TEST(DashboardData, AuthorFeeHasItsOwnField)
+{
+    // (a) an author fee of 0.1% and no node-owner fee: 0.1% is committed as
+    // round(65535 * 0.1 / 100) = 66, i.e. 66/65535 = 0.1007095...%.
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::LITECOIN);
+        mi.set_pool_fee_percent(0.0);
+        mi.set_author_fee_percent(0.1);
+        auto stats = mi.rest_local_stats();
+        ASSERT_TRUE(stats.contains("author_fee_percent"));
+        EXPECT_NEAR(stats["author_fee_percent"].get<double>(), 6600.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_percent"].get<double>(), 6600.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_proportion"].get<double>(), 66.0 / 65535.0, 1e-14);
+        EXPECT_DOUBLE_EQ(stats["fee"].get<double>(), 0.0);
+        EXPECT_DOUBLE_EQ(stats["fee_percent"].get<double>(), 0.0);
+    }
+    // (b) a node-owner fee and no author fee (contabo BTC: --fee 0.1
+    // --give-author 0): the author fee is 0, the node fee stays in fee.
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::BITCOIN);
+        mi.set_pool_fee_percent(0.1);
+        mi.set_author_fee_percent(0.0);
+        auto stats = mi.rest_local_stats();
+        ASSERT_TRUE(stats.contains("author_fee_percent"));
+        EXPECT_NEAR(stats["author_fee_percent"].get<double>(), 0.0, 1e-12);
+        EXPECT_NEAR(stats["donation_percent"].get<double>(), 0.0, 1e-12);
+        EXPECT_NEAR(stats["donation_proportion"].get<double>(), 0.0, 1e-14);
+        EXPECT_DOUBLE_EQ(stats["fee"].get<double>(), 0.1);
+        EXPECT_DOUBLE_EQ(stats["fee_percent"].get<double>(), 0.1);
+    }
+    // (c) pool-wide: the donation output's share of the current PPLNS outputs
+    // (LTC /current_payouts, 2026-12-16: 0.00630115 of 6.25674383).
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::LITECOIN);
+        const auto donation = core::donation::get_donation_script(36);
+        const std::string miner_hex = "76a914" + std::string(40, '1') + "88ac";
+        const std::string donation_hex =
+            HexStr(std::span<const unsigned char>(donation.data(), donation.size()));
+        mi.set_donation_script(donation);
+        // No outputs: no number.
+        EXPECT_TRUE(mi.rest_global_stats()["pool_author_fee_percent"].is_null());
+        mi.set_cached_pplns_outputs({{miner_hex, 625044268ULL}, {donation_hex, 630115ULL}});
+        auto gs = mi.rest_global_stats();
+        ASSERT_TRUE(gs["pool_author_fee_percent"].is_number());
+        EXPECT_NEAR(gs["pool_author_fee_percent"].get<double>(), 0.1007097, 1e-6);
+        EXPECT_NEAR(gs["pool_author_fee_percent"].get<double>(),
+                    630115.0 * 100.0 / (625044268.0 + 630115.0), 1e-12);
+        // The pre-V36 P2PK donation is matched by its key's P2PKH address,
+        // the row /current_payouts shows it under.
+        const auto p2pk = core::donation::get_donation_script(35);
+        mi.set_donation_script(p2pk);
+        mi.set_cached_pplns_outputs(
+            {{miner_hex, 625044268ULL},
+             {HexStr(std::span<const unsigned char>(p2pk.data(), p2pk.size())), 630115ULL}});
+        EXPECT_NEAR(mi.rest_global_stats()["pool_author_fee_percent"].get<double>(),
+                    630115.0 * 100.0 / (625044268.0 + 630115.0), 1e-12);
+    }
+    // No donation script to find among the outputs: unknown, not 0.
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::LITECOIN);
+        mi.set_cached_pplns_outputs({{"76a914" + std::string(40, '1') + "88ac", 625044268ULL}});
+        EXPECT_TRUE(mi.rest_global_stats()["pool_author_fee_percent"].is_null());
+    }
+}
+
+// BTC, BCH and DGB with no --give-author: the shares' donation follows the
+// version the node mints (core::author_fee_pct), so the author fee shown is
+// asked at each read: 66/65535 while V35 shares are minted, 328/65535 from the
+// first V36 share, with no restart. An explicit --give-author shows the same
+// value at both versions. The function replaces set_author_fee_percent's.
+TEST(DashboardData, AuthorFeeFollowsTheMintedShareVersion)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::BITCOIN);
+    mi.set_author_fee_percent(2.5);   // overridden by the function below
+    std::atomic<int64_t> minted{35};
+    std::optional<double> give_author;   // unset: by share version
+    mi.set_author_fee_percent_fn([&minted, &give_author]() {
+        return core::author_fee_pct(give_author, minted.load());
+    });
+    const auto shown = [&mi]() { return mi.rest_local_stats(); };
+    {
+        auto stats = shown();
+        EXPECT_NEAR(stats["author_fee_percent"].get<double>(), 6600.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_percent"].get<double>(), 6600.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_proportion"].get<double>(), 66.0 / 65535.0, 1e-14);
+    }
+    minted = 36;   // the first V36 share
+    {
+        auto stats = shown();
+        EXPECT_NEAR(stats["author_fee_percent"].get<double>(), 32800.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_percent"].get<double>(), 32800.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_proportion"].get<double>(), 328.0 / 65535.0, 1e-14);
+    }
+    give_author = 0.3;   // --give-author 0.3: 197/65535 at both versions
+    for (int64_t v : {int64_t(35), int64_t(36)}) {
+        minted = v;
+        EXPECT_NEAR(shown()["author_fee_percent"].get<double>(), 19700.0 / 65535.0, 1e-12) << v;
+    }
+}
+
+namespace {
+
+std::string slurp_squashed(const std::string& rel)
+{
+    std::ifstream f(std::string(C2POOL_SRC_ROOT) + "/" + rel, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    EXPECT_FALSE(text.empty()) << "cannot read " << rel;
+    // Whitespace runs as one space, so a call split over lines matches.
+    std::string out;
+    bool ws = false;
+    for (char c : text) {
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+            ws = true;
+            continue;
+        }
+        if (ws && !out.empty())
+            out += ' ';
+        ws = false;
+        out += c;
+    }
+    return out;
+}
+
+std::size_t count_of(const std::string& hay, const std::string& needle)
+{
+    std::size_t n = 0;
+    for (auto p = hay.find(needle); p != std::string::npos; p = hay.find(needle, p + needle.size()))
+        ++n;
+    return n;
+}
+
+} // namespace
+
+// Every coin binary hands its web server the author fee its shares carry,
+// and BCH / DGB the node-owner fee they arm (they showed fee 0 with --fee).
+// BTC, BCH and DGB hand it as a function of the share version the node mints
+// (their donation follows it with no --give-author).
+// c2pool-bip110 without --bip110-sharechain pays --give-author to the
+// --node-owner-address: author fee 0 there, and that part in the node fee;
+// with no --node-owner-address nobody is paid a node fee.
+TEST(DashboardData, EveryCoinMainWiresItsFeesIntoItsWebServer)
+{
+    struct Lane {
+        const char* file;
+        const char* after;     // the web server / its MiningInterface exists
+        const char* author;    // the one author-fee call
+        const char* pool_fee;  // the one node-owner-fee call (nullptr: wired before)
+        const char* fee_rule;  // what the node-owner fee shown is (nullptr: the call says)
+    };
+    const Lane lanes[] = {
+        {"c2pool/main_ltc.cpp", "core::WebServer web_server(",
+         "web_server.get_mining_interface()->set_author_fee_percent(dev_donation);", nullptr, nullptr},
+        {"c2pool/main_dash.cpp", "web_server = std::make_unique<core::WebServer>(",
+         "web_server->get_mining_interface()->set_author_fee_percent(dev_donation);", nullptr, nullptr},
+        {"c2pool/main_btc.cpp", "mi->set_pool_fee_percent(node_owner_fee);",
+         "mi->set_author_fee_percent_fn([dev_donation, auto_ratchet]() { "
+         "return core::author_fee_pct(dev_donation, auto_ratchet->mint_version_peek()); });",
+         nullptr, nullptr},
+        {"impl/bch/pool_entrypoint.hpp", "auto* mi = web_server->get_mining_interface();",
+         "mi->set_author_fee_percent_fn([dev_donation, job_share_version]() { "
+         "return core::author_fee_pct(dev_donation, job_share_version->load(std::memory_order_relaxed)); });",
+         "mi->set_pool_fee_percent(armed_node_owner_fee);",
+         "armed_node_owner_fee = node_owner_fee;"},
+        {"c2pool/main_dgb.cpp", "auto* mi = web_server->get_mining_interface();",
+         "mi->set_author_fee_percent_fn([give_author_pct, dgb_versions]() { "
+         "return core::author_fee_pct(give_author_pct, dgb_versions->mint_version_peek()); });",
+         "mi->set_pool_fee_percent(armed_node_owner_fee);",
+         "armed_node_owner_fee = node_owner_fee;"},
+        {"c2pool/main_bip110.cpp", "web_server->set_dashboard_dir(dashboard_dir);",
+         "mi->set_author_fee_percent(sharechain_enabled ? share_donation * 100.0 / 65535.0 : 0.0);",
+         "mi->set_pool_fee_percent(sharechain_enabled ? node_owner_fee_pct : (donation_address.empty() "
+         "? 0.0 : node_owner_fee_pct + give_author_pct));",
+         nullptr},
+    };
+    for (const auto& l : lanes) {
+        const std::string m = slurp_squashed(l.file);
+        const auto after = m.find(l.after);
+        ASSERT_NE(after, std::string::npos) << l.file << ": " << l.after;
+        EXPECT_EQ(count_of(m, "set_author_fee_percent(") + count_of(m, "set_author_fee_percent_fn("), 1u)
+            << l.file;
+        const auto author = m.find(l.author);
+        ASSERT_NE(author, std::string::npos) << l.file << ": " << l.author;
+        EXPECT_GT(author, after) << l.file << ": the author fee is set before its web server exists";
+        if (l.pool_fee) {
+            EXPECT_EQ(count_of(m, "set_pool_fee_percent("), 1u) << l.file;
+            const auto pool_fee = m.find(l.pool_fee);
+            ASSERT_NE(pool_fee, std::string::npos) << l.file << ": " << l.pool_fee;
+            EXPECT_GT(pool_fee, after) << l.file;
+            if (l.fee_rule) {
+                const auto rule = m.find(l.fee_rule);
+                ASSERT_NE(rule, std::string::npos) << l.file << ": " << l.fee_rule;
+                EXPECT_EQ(count_of(m, l.fee_rule), 1u) << l.file;
+            }
+        }
+    }
+    // BCH / DGB: the fee shown is the one armed, set where the work source
+    // arms it.
+    for (const char* file : {"impl/bch/pool_entrypoint.hpp", "c2pool/main_dgb.cpp"}) {
+        const std::string m = slurp_squashed(file);
+        const auto armed = m.find("armed_node_owner_fee = node_owner_fee;");
+        ASSERT_NE(armed, std::string::npos) << file;
+        const auto arm = m.rfind("work_source->set_node_owner_fee(node_owner_fee,", armed);
+        ASSERT_NE(arm, std::string::npos) << file;
+        EXPECT_LT(armed - arm, 120u) << file << ": armed_node_owner_fee is set away from the arm";
+        EXPECT_EQ(count_of(m, "double armed_node_owner_fee = 0.0;"), 1u) << file;
+    }
+    // BIP110's sharechain shares carry the --give-author donation: the
+    // author fee shown is the share_donation both seams receive.
+    const std::string wiring = slurp_squashed("impl/bip110/stratum/sharechain_wiring.hpp");
+    EXPECT_NE(wiring.find("p.donation = donation; // the minted share carries the same"), std::string::npos);
+    EXPECT_NE(wiring.find("/* donation */ donation, // the job's ref_hash committed to it"), std::string::npos);
+    EXPECT_NE(slurp_squashed("c2pool/main_bip110.cpp")
+                  .find("const uint16_t share_donation = core::donation_percent_to_u16(give_author_pct);"),
+              std::string::npos);
+    // Without --bip110-sharechain the donation script is the
+    // --node-owner-address and --give-author is paid to it; the owner output
+    // falls back to that script (no node-owner script is ever set), so with
+    // no --node-owner-address there is none.
+    const std::string bip110 = slurp_squashed("c2pool/main_bip110.cpp");
+    EXPECT_EQ(count_of(bip110, "set_node_owner_script("), 0u);
+    EXPECT_NE(slurp_squashed("impl/bip110/stratum/work_source.cpp")
+                  .find("owner_script = !node_owner_script_.empty() ? node_owner_script_ : donation_script_;"),
+              std::string::npos);
+    const auto owner_don = bip110.find("auto donation_script = core::address_to_script(donation_address);");
+    ASSERT_NE(owner_don, std::string::npos);
+    EXPECT_NE(bip110.find("work_source->set_donation_script(donation_script);", owner_don), std::string::npos);
+    EXPECT_NE(bip110.find("work_source->set_give_author_ppm(give_author_ppm);"), std::string::npos);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

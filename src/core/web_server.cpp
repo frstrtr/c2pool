@@ -4771,6 +4771,10 @@ nlohmann::json MiningInterface::rest_global_stats()
     else
         result["min_difficulty"] = nullptr;
     result["network_block_difficulty"] = net_diff;
+    // The author fee the pool pays now: the donation output's share of the
+    // current PPLNS outputs. Pool-wide, so not /local_stats author_fee_percent
+    // (each share carries its own minter's donation).
+    result["pool_author_fee_percent"] = pool_author_fee_percent();
 
     // Additional fields
     result["network_hashrate"] = net_hashrate;
@@ -8369,17 +8373,33 @@ nlohmann::json MiningInterface::rest_local_stats()
         rest_version_signaling(cached_sc.is_null() ? nullptr : &cached_sc),
         m_cached_share_version));
 
-    result["donation_proportion"] = m_pool_fee_percent / 100.0;
-    result["fee"] = m_pool_fee_percent;  // percentage (e.g. 1.0)
+    // Two fees, as p2pool keeps them apart (web.py get_local_stats):
+    //   fee, fee_percent: the node-owner fee (--fee), percent;
+    //   donation_proportion, donation_percent: the AUTHOR fee
+    //   (--give-author; p2pool's donation_proportion =
+    //   donation_percentage/100), the donation field this node's shares
+    //   carry: donation_u16/65535, as a proportion and in percent.
+    // author_fee_percent is the author fee under its own name.
     // UNITS, stated (production node, 2026-08-05: the operator could not tell from the
     // payload whether fee=1.0 meant 1% or a proportion of 1.0 = 100%, because
     // the sibling donation_proportion IS a proportion where 1.0 would mean
-    // 100%). `fee` and /fee stay p2pool-compat percent; these two name their
-    // unit in the key so no consumer has to guess again. Same value, no
-    // semantic change.
-    result["fee_percent"]      = m_pool_fee_percent;          // 1.0 == 1%
-    result["donation_percent"] = m_pool_fee_percent;          // same 1% restated
-    result["fee_units"]        = "percent";
+    // 100%). `fee` and /fee stay p2pool-compat percent; the *_percent keys
+    // name their unit so no consumer has to guess again.
+    std::function<double()> author_fee_fn;
+    {
+        std::lock_guard<std::mutex> lk(m_author_fee_fn_mutex);
+        author_fee_fn = m_author_fee_percent_fn;
+    }
+    const uint16_t author_fee_u16 = author_fee_fn
+        ? core::donation_percent_to_u16(author_fee_fn())
+        : m_author_fee_u16.load(std::memory_order_relaxed);
+    const double author_fee_percent = author_fee_u16 * 100.0 / 65535.0;
+    result["fee"]                 = m_pool_fee_percent;           // 1.0 == 1%
+    result["fee_percent"]         = m_pool_fee_percent;           // 1.0 == 1%
+    result["donation_proportion"] = author_fee_u16 / 65535.0;     // 0.01 == 1%
+    result["donation_percent"]    = author_fee_percent;           // 1.0 == 1%
+    result["author_fee_percent"]  = author_fee_percent;           // 1.0 == 1%
+    result["fee_units"]           = "percent";
 
     // attempts_to_{share,block} — estimate from difficulty.
     // BTC-scale net difficulty (~1.26e14) times 2^32 is ~5.4e23, far beyond
@@ -8756,6 +8776,40 @@ std::string MiningInterface::found_block_row_miner(const std::string& stored, bo
         if (!p2pkh.empty()) addr = primary_script_to_address(p2pkh);
     }
     return addr;
+}
+
+nlohmann::json MiningInterface::pool_author_fee_percent()
+{
+    std::vector<unsigned char> donation;
+    {
+        std::lock_guard<std::mutex> lock(m_work_mutex);
+        donation = m_donation_script;
+    }
+    if (donation.empty())
+        return nullptr;
+    // The donation output's row key in /current_payouts: its address, a
+    // P2PK script by its key's P2PKH address, else the script's hex.
+    std::string key = primary_script_to_address(donation);
+    if (key.empty()) {
+        const auto p2pkh = p2pk_as_p2pkh(donation);
+        if (!p2pkh.empty()) key = primary_script_to_address(p2pkh);
+    }
+    if (key.empty())
+        key = HexStr(std::span<const unsigned char>(donation.data(), donation.size()));
+
+    const auto payouts = rest_current_payouts();
+    double total = 0.0, to_donation = 0.0;
+    for (auto it = payouts.begin(); it != payouts.end(); ++it) {
+        if (!it.value().is_number())
+            continue;
+        const double v = it.value().get<double>();
+        total += v;
+        if (it.key() == key)
+            to_donation += v;
+    }
+    if (!(total > 0.0))
+        return nullptr;
+    return to_donation * 100.0 / total;
 }
 
 namespace {
@@ -14798,6 +14852,17 @@ void MiningInterface::load_best_share_all_time()
 void MiningInterface::set_pool_fee_percent(double fee_percent)
 {
     m_pool_fee_percent = fee_percent;
+}
+
+void MiningInterface::set_author_fee_percent(double pct)
+{
+    m_author_fee_u16.store(core::donation_percent_to_u16(pct), std::memory_order_relaxed);
+}
+
+void MiningInterface::set_author_fee_percent_fn(std::function<double()> fn)
+{
+    std::lock_guard<std::mutex> lk(m_author_fee_fn_mutex);
+    m_author_fee_percent_fn = std::move(fn);
 }
 
 // Extract hash160 from any address type and return the address category.

@@ -32,11 +32,20 @@
 //                                       nodes on 127.0.0.1): one peer is reached
 //   ExplicitPeersKeepTheAddrBook        FAILS before the fix: run_pool cleared
 //                                       bch/addrs.json when pins were given
+//   OfflinePlan                         --offline (bch/network_plan.hpp): no
+//                                       coin discovery, seed, store dial or
+//                                       listener; without it nothing changes
+//   OfflineDialsOnlyThePins             a real io_context: with the offline
+//                                       plan the pin is dialed and an address
+//                                       in the book is not; without it, both
+//   OfflineWiring                       main_bch / standup_pool_run follow the
+//                                       plan (source order)
 //
 // HARNESS: plain int main()/CHECK; runs from the already-allowlisted
 // bch_embedded_block_broadcast_test executable (run_pool_dialer_redial_checks()).
 
 #include <impl/bch/config.hpp>
+#include <impl/bch/network_plan.hpp>
 #include <impl/bch/node.hpp>
 
 #include <core/filesystem.hpp>
@@ -251,6 +260,7 @@ public:
     LiveNode(boost::asio::io_context* ctx, bch::Config* cfg)
         : bch::NodeImpl(ctx, cfg), bch::Node(ctx, cfg) {}
     int dials = 0;
+    std::vector<NetService> dialed;   // every address dialed, in order
     bool pending(const NetService& a) const { return this->m_pending_outbound.contains(a); }
     size_t peer_count() const { return this->m_peers.size(); }
     bool knows(const NetService& a) const { return this->m_addrs.check(a); }
@@ -259,6 +269,7 @@ protected:
     void begin_outbound_dial(const NetService& addr) override
     {
         ++dials;
+        dialed.push_back(addr);
         bch::NodeImpl::begin_outbound_dial(addr);
     }
 };
@@ -555,6 +566,133 @@ void ExplicitPeersKeepTheAddrBook()
           "run_pool still seeds the bootstrap addresses");
 }
 
+// --offline: the plan (bch/network_plan.hpp).
+void OfflinePlan()
+{
+    for (bool discover : {false, true}) {
+        const auto on = bch::plan_network(bch::NetworkPlanInputs{discover, false});
+        CHECK(on.coin_discover == discover && on.sharechain_default_seeds && on.sharechain_store_dials
+                  && on.sharechain_listener && !on.discover_ignored,
+              "without --offline nothing changes (discover=" << discover << ")");
+        const auto off = bch::plan_network(bch::NetworkPlanInputs{discover, true});
+        CHECK(!off.coin_discover && !off.sharechain_default_seeds && !off.sharechain_store_dials
+                  && !off.sharechain_listener,
+              "--offline: no coin discovery, default seed, store dial or listener");
+        CHECK(off.discover_ignored == discover, "--coin-p2p-discover is reported as ignored");
+    }
+    // The default seed list is not used offline (run_pool passes isolated).
+    using bch::build_sharechain_bootstrap;
+    using bch::select_sharechain_bootstrap_mode;
+    CHECK(build_sharechain_bootstrap(select_sharechain_bootstrap_mode(false, /*isolated=*/true), {}).empty(),
+          "offline, no pin: no bootstrap address");
+    CHECK(build_sharechain_bootstrap(select_sharechain_bootstrap_mode(true, true), {{"127.0.0.1", 19349}}).size() == 1,
+          "offline: the pin only");
+    CHECK(!build_sharechain_bootstrap(select_sharechain_bootstrap_mode(false, false), {}).empty(),
+          "control: the default seeds without --offline");
+}
+
+// Run the node as standup_pool_run does with the plan of `offline`: one pin,
+// one address already in the book. Returns the node after its first dials.
+std::shared_ptr<LiveNode> stand_up(boost::asio::io_context& ioc, bch::Config& config, bool offline,
+                                   const NetService& pin, const NetService& stored)
+{
+    const auto plan = bch::plan_network(bch::NetworkPlanInputs{false, offline});
+    bch::seed_sharechain_bootstrap(*config.pool(), {{"127.0.0.1", pin.port()}},
+                                   /*isolated=*/!plan.sharechain_default_seeds);
+    auto node = std::make_shared<LiveNode>(&ioc, &config);
+    node->got_addr(stored, 0, core::timestamp());   // saved or gossiped
+    node->add_pinned_peer(pin);
+    node->set_target_outbound_peers(8);
+    if (!plan.sharechain_store_dials)
+        node->set_target_outbound_peers(0);
+    if (plan.sharechain_listener)
+        node->core::Server::listen_on("127.0.0.1", 0);
+    node->start_outbound_connections();
+    run_until(ioc, [&] { return node->dials >= 1 && !node->pending(pin); }, std::chrono::seconds(15));
+    return node;
+}
+
+void OfflineDialsOnlyThePins()
+{
+    const NetService pin{std::string("127.0.0.1"), closed_loopback_port()};
+    uint16_t sport = closed_loopback_port();
+    while (sport == pin.port()) sport = closed_loopback_port();
+    const NetService stored{std::string("127.0.0.1"), sport};
+    for (bool offline : {true, false}) {
+        PrivateDataDir dir;
+        bch::Config config("bch");
+        boost::asio::io_context ioc;
+        auto node = stand_up(ioc, config, offline, pin, stored);
+        CHECK(node->knows(stored), "the address is in the book");
+        size_t to_pin = 0, to_stored = 0;
+        for (const auto& a : node->dialed) {
+            to_pin += a == pin;
+            to_stored += a == stored;
+        }
+        CHECK(to_pin >= 1, "the pin is dialed (offline=" << offline << ")");
+        if (offline) {
+            CHECK(to_stored == 0, "--offline: no dial to an address in the book, " << to_stored);
+            CHECK(node->dialed.size() == to_pin, "--offline: the pin only, " << node->dialed.size() << " dial(s)");
+            CHECK(!node->core::Server::listen_port_or_none(), "--offline: no listener");
+        } else {
+            CHECK(to_stored == 1, "without --offline the book is dialed, " << to_stored);
+            CHECK(node->core::Server::listen_port_or_none().has_value(), "without --offline the node listens");
+        }
+        node->stop_for_teardown();
+        node.reset();
+        ioc.restart();
+        ioc.poll();
+    }
+}
+
+// main_bch and standup_pool_run follow the plan.
+void OfflineWiring()
+{
+    const std::string mb = slurp(BCH_MAIN_BCH_SRC);
+    REQUIRE(!mb.empty(), "read " << BCH_MAIN_BCH_SRC);
+    CHECK(mb.find("else if (std::strcmp(argv[i], \"--offline\") == 0 || std::strcmp(argv[i], \"--no-discovery\") == 0) offline = true;")
+              != std::string::npos, "both spellings parsed");
+    const auto plan = mb.find("const bch::NetworkPlan net_plan = bch::plan_network(bch::NetworkPlanInputs{coin_p2p_discover, offline});\n"
+                              "    if (net_plan.discover_ignored)");
+    const auto planned = mb.find("coin_p2p_discover = net_plan.coin_discover;", plan);
+    const auto gate = mb.find("if (want_pool && host.empty() && !coin_p2p_discover) {", plan);
+    CHECK(plan != std::string::npos && planned != std::string::npos && gate != std::string::npos && planned < gate,
+          "the coin-peer gate sees the planned discovery");
+    const auto overlay = mb.find("if (rc.file_set(\"coin_p2p.offline\") && rc.get_string(\"coin_p2p.offline\").value_or(\"\") == \"true\") offline = true;");
+    CHECK(overlay != std::string::npos && overlay < plan, "the settings-file key coin_p2p.offline is applied");
+    const auto run_pool = mb.find("int run_pool(");
+    REQUIRE(run_pool != std::string::npos, "run_pool found");
+    CHECK(mb.find("/*isolated=*/regtest || !net_plan.sharechain_default_seeds);", run_pool) != std::string::npos,
+          "run_pool: no default seed offline");
+    CHECK(mb.find("[pool] offline: coin P2P discovery off, no coin inbound listener", run_pool) != std::string::npos,
+          "the offline line");
+    CHECK(mb.find("bch::standup_pool_run(ioc, config, anchor_height, /*offline=*/offline,", run_pool) != std::string::npos,
+          "run_pool hands --offline to standup_pool_run");
+
+    const std::string ep = slurp(BCH_POOL_ENTRYPOINT_SRC);
+    REQUIRE(!ep.empty(), "read " << BCH_POOL_ENTRYPOINT_SRC);
+    CHECK(ep.find("uint32_t anchor_height,") < ep.find("bool offline,") && ep.find("bool offline =") == std::string::npos,
+          "standup_pool_run takes offline with no default");
+    const auto ep_plan = ep.find("const NetworkPlan net_plan = plan_network(NetworkPlanInputs{coin_p2p_discover, offline});");
+    const auto zero = ep.find("if (!net_plan.sharechain_store_dials)\n        node.set_target_outbound_peers(0);", ep_plan);
+    const auto guard = ep.find("if (net_plan.sharechain_listener)\n        node.core::Server::listen(PoolConfig::P2P_PORT);", ep_plan);
+    const auto start = ep.find("node.start_outbound_connections();");
+    CHECK(ep_plan != std::string::npos && zero != std::string::npos && guard != std::string::npos,
+          "standup_pool_run: store dials and the listener follow the plan");
+    CHECK(zero < start && guard < start, "both before the first dial");
+    const auto zero_call = ep.find("node.set_target_outbound_peers(0);", zero);
+    CHECK(ep.find("node.set_target_outbound_peers(", zero_call + 1) == std::string::npos,
+          "no target set after the offline zero");
+    const auto bind = ep.find("node.core::Server::listen(PoolConfig::P2P_PORT);");
+    CHECK(bind == ep.find("node.core::Server::listen(", guard)
+              && ep.find("node.core::Server::listen(", bind + 1) == std::string::npos,
+          "the one sharechain bind is the guarded one");
+    CHECK(ep.find("mi->set_p2p_port(node.core::Server::listen_port_or_none().value_or(0));") != std::string::npos,
+          "/node_info reports the bound sharechain port, 0 with none");
+    CHECK(ep.find("if (!is_regtest && !offline)\n            mi->auto_detect_external_info();") != std::string::npos,
+          "no public-IP probe under --offline (or --regtest)");
+}
+
 void run_case(const char* name, void (*fn)())
 {
     g_case_failures = 0;
@@ -586,5 +724,8 @@ int run_pool_dialer_redial_checks()
     run_case("StandupTearsDownBeforeTheDaemon", StandupTearsDownBeforeTheDaemon);
     run_case("PinRefusedStillReachesAGossipedPeer", PinRefusedStillReachesAGossipedPeer);
     run_case("ExplicitPeersKeepTheAddrBook", ExplicitPeersKeepTheAddrBook);
+    run_case("OfflinePlan", OfflinePlan);
+    run_case("OfflineDialsOnlyThePins", OfflineDialsOnlyThePins);
+    run_case("OfflineWiring", OfflineWiring);
     return g_failures;
 }

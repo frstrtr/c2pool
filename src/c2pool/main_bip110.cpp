@@ -71,6 +71,7 @@
 #include <core/target_utils.hpp>
 #include <core/found_block_lookups.hpp>
 #include <core/address_utils.hpp>
+#include <core/author_fee.hpp>              // donation_percent_to_u16 (--give-author)
 #include <core/netaddress.hpp>
 #include <core/stratum_server.hpp>
 #include <core/web_server.hpp>              // shared coin-generic dashboard + /node_info
@@ -79,7 +80,7 @@
 #include <core/log.hpp>
 #include <core/param_catalog.hpp>           // M0b catalog: C_BIP110 / BIN_BIP110
 #include <core/settings_file.hpp>           // M0b resolved-config (give_author / fee L0)
-#include <impl/bip110/catalog_defaults.hpp> // M0b L0 compiled defaults (author 0.1%)
+#include <impl/bip110/catalog_defaults.hpp> // M0b L0 compiled defaults (author 0.5%)
 
 #include <boost/asio.hpp>
 
@@ -135,7 +136,8 @@ void print_banner(const char* argv0)
         "  --coin-p2p-discover  discover NODE_BLAKE2B fork peers (DNS + fixed seeds)\n"
         "  --peer IP:PORT       add an explicit fork peer (repeatable)\n"
         "  --offline            no coin P2P discovery, no inbound :8333 listener, no\n"
-        "                       default sharechain beacon; only --peer and\n"
+        "                       default sharechain beacon, no sharechain :9337\n"
+        "                       listener (no flag gives its port); only --peer and\n"
         "                       --sharechain-addnode are dialed (alias --no-discovery).\n"
         "                       Without it, --run with no --peer turns discovery on\n"
         "  --fork-checkpoint    root the chain at the Knots 961640 checkpoint, for a\n"
@@ -270,13 +272,18 @@ int run_embedded(bool coin_p2p_discover,
                  const std::vector<std::pair<std::string, uint16_t>>& sharechain_addnodes,
                  bool explorer_enabled = true,
                  const std::string& coin_externalip = std::string(),
+                 const std::string& dashboard_dir = "web-static",
                  bool offline = false,
-                 const std::string& dashboard_dir = "web-static")
+                 // network_plan.hpp: false under --offline (no :9337 listener).
+                 bool sharechain_listener = true,
+                 // network_plan.hpp: true under --offline (dial only --sharechain-addnode).
+                 bool sharechain_named_only = false)
 {
     core::log::Logger::init();
     if (offline)
         LOG_INFO << "[EMB-BIP110] offline: coin P2P discovery off, no inbound listener, "
-                    "no default sharechain beacon (dialing only --peer / --sharechain-addnode)";
+                    "no default sharechain beacon, no sharechain listener "
+                    "(dialing only --peer / --sharechain-addnode)";
 
     LOG_INFO << "[EMB-BIP110] c2pool-bip110 " << C2POOL_VERSION
              << " starting — EMBEDDED daemonless BLAKE2b fork follower (mainnet)";
@@ -510,7 +517,7 @@ int run_embedded(bool coin_p2p_discover,
                        "no donation => work is REFUSED (burn guard), never zero-value.";
     }
 
-    // ── REWARD SPLIT: author/dev donation (give_author_pct, default 0.1%) +
+    // ── REWARD SPLIT: author/dev donation (give_author_pct, default 0.5%) +
     // node-owner fee (node_owner_fee_pct, default 0). Percent -> parts-per-million
     // (integer): 0.1% = 1000 ppm, 1% = 10000 ppm. llround keeps the ppm exact for
     // typical human inputs; the split itself is integer FLOOR division and the
@@ -527,6 +534,11 @@ int run_embedded(bool coin_p2p_discover,
              << give_author_ppm << " ppm) node-owner-fee=" << node_owner_fee_pct << "% ("
              << node_owner_fee_ppm << " ppm) — integer floor split, miner absorbs remainder"
              << (node_owner_fee_ppm > 0 ? "; owner+donation consolidated (single key)" : "");
+    // The donation field of every share this node mints (--bip110-sharechain).
+    const uint16_t share_donation = core::donation_percent_to_u16(give_author_pct);
+    if (sharechain_enabled)
+        LOG_INFO << "[EMB-BIP110] share donation: " << share_donation << "/65535 (--give-author "
+                 << give_author_pct << "%)";
 
     // ── M3 SHARECHAIN MINT (behind --bip110-sharechain; DEFAULT OFF) ─────────
     // With the flag OFF this block is skipped ENTIRELY: no bip110::pool::Node is
@@ -540,7 +552,8 @@ int run_embedded(bool coin_p2p_discover,
     // server, and ioc.run() (the lambda captures the raw node pointer; the
     // io_context drives its peers). WIRE-GENESIS FREEZE: params live in
     // params.hpp / config_pool.hpp (9337 / 8640 / SPREAD 3 / proto 3600 /
-    // donation u16 66) — DO NOT change them here and DO NOT default the flag ON;
+    // donation u16 328 by default) — DO NOT change them here and DO NOT default the flag ON;
+    // the donation is a field of each share, set by --give-author (share_donation);
     // the operator performs the explicit params-freeze checkpoint before enabling
     // it in production.
     std::unique_ptr<bip110::pool::Config> sharechain_cfg;
@@ -654,9 +667,20 @@ int run_embedded(bool coin_p2p_discover,
         }
 
         node_raw->set_target_outbound_peers(
-            sharechain_addnodes.empty() ? 4 : std::max<size_t>(1, sharechain_addnodes.size()));
+            bip110::coin::sharechain_outbound_target(sharechain_named_only, sharechain_addnodes.size()));
+        if (sharechain_named_only) {
+            // --offline: never an address learned from a peer or kept in addrs.json.
+            std::vector<NetService> named;
+            for (const auto& [h, p] : sharechain_addnodes)
+                named.emplace_back(h, p);
+            node_raw->set_outbound_named_only(std::move(named));
+        }
         node_raw->set_seed_escalation_enabled(false);                        // (4) federation/fresh — fail-safe
-        node_raw->core::Server::listen(bip110::pool::PoolConfig::P2P_PORT);   // 9337
+        // --offline: no sharechain listener (network_plan.hpp).
+        if (sharechain_listener)
+            node_raw->core::Server::listen(bip110::pool::PoolConfig::P2P_PORT);   // 9337
+        else
+            LOG_INFO << "[EMB-BIP110] sharechain NOT listening (--offline), outbound only";
 
         // M3 PR-C2 (job 2 — WON-SHARE robustness): wire the p2pool
         // best_share_var.changed.watch(broadcast_share) RE-SPREAD trigger
@@ -676,14 +700,28 @@ int run_embedded(bool coin_p2p_discover,
         // (2) MINT on the stratum submit path. Mirrors main_btc.cpp:2215-2411,
         // adapted to bip110 (164B v2 header; BLAKE2b compute_share_hash inside
         // create_local_share). Drops the EXCLUSIVE tracker lock BEFORE broadcast.
+        // #2250: this node's own minted shares and their fate (p2pool work.py
+        // my_share_hashes / my_doa_share_hashes / get_stale_counts). The ref
+        // hash reads it for the stale_info byte a job announces; every mint is
+        // recorded. Settled once a minute too, so an idle node (no job built)
+        // folds a share on the best chain before the tracker prunes it.
+        auto stale_ledger = std::make_shared<bip110::pool::stale::LocalStaleLedger>();
+        bip110::stratum::arm_stale_settle(std::make_shared<boost::asio::steady_timer>(ioc),
+                                          stale_ledger, node_raw);
         work_source->set_create_share_fn(
-            [node_raw](const std::vector<unsigned char>& full_coinbase,
+            [node_raw, stale_ledger, share_donation, ws = work_source.get()](const std::vector<unsigned char>& full_coinbase,
                        const std::vector<unsigned char>& header_164b,
                        const core::stratum::JobSnapshot&  job,
                        const std::vector<unsigned char>& payout_script) -> uint256
             {
+                // Dead on arrival: the block changed since the job (the core's
+                // own DOA comparison; p2pool work.py on_time).
+                const bool solve_doa = bip110::pool::stale::prevhash_changed(
+                    job.gbt_prevhash, ws->get_current_gbt_prevhash());
                 return bip110::stratum::mint_submitted_share(node_raw, full_coinbase, header_164b,
-                                                             job, payout_script);
+                                                             job, payout_script, share_donation,
+                                                             stale_ledger.get(),
+                                                             solve_doa);
             });
 
         // (6b) M3 PR-C: the coinbase's donation output (p2pool-canonical SECOND-
@@ -750,7 +788,7 @@ int run_embedded(bool coin_p2p_discover,
         //
         // Near-verbatim port of main_btc.cpp:1869-2125 with the bip110 v36 deltas:
         //   • share_version = desired_version = 36 (no AutoRatchet — v36 always)
-        //   • donation u16 = 66 (WIRE-GENESIS freeze, 0.1%; NOT btc's 50)
+        //   • donation u16 = share_donation (--give-author; default 328 = 0.5%)
         //   • no merged mining (merged_addresses / merged_coinbase_info empty)
         //   • segwit_data = a REAL SegwitData with the coinbase-only witness merkle
         //     root ZERO (merkle([0]), python v36 data.py:1090) — NOT the 0xff None-
@@ -763,14 +801,15 @@ int run_embedded(bool coin_p2p_discover,
         //     matching create_local_share's ordering (share_check.hpp:2256-2269) so
         //     the (bits,max_bits) the ref commits equal what peers derive.
         work_source->set_ref_hash_fn(
-            [node_raw](const uint256& prev_share_hash,
+            [node_raw, stale_ledger, share_donation](const uint256& prev_share_hash,
                        const std::vector<unsigned char>& scriptSig,
                        const std::vector<unsigned char>& payout_script,
                        uint64_t subsidy, uint32_t block_bits, uint32_t timestamp)
             -> core::stratum::RefHashResult
             {
                 return bip110::stratum::job_ref_hash(node_raw, prev_share_hash, scriptSig, payout_script,
-                                                     subsidy, block_bits, timestamp);
+                                                     subsidy, block_bits, timestamp, share_donation,
+                                                     stale_ledger.get());
             });
 
         LOG_INFO << "[EMB-BIP110] M3 PR-C ref-commitment wired (best_share + ref_hash;"
@@ -785,8 +824,9 @@ int run_embedded(bool coin_p2p_discover,
         // (6) IRREVERSIBLE first-outbound to the fresh federation sharechain.
         // Stays INSIDE the flag-ON block so it never runs by default.
         node_raw->start_outbound_connections();
-        LOG_INFO << "[EMB-BIP110] M3 sharechain MINT wired + node LIVE on :"
-                 << bip110::pool::PoolConfig::P2P_PORT
+        LOG_INFO << "[EMB-BIP110] M3 sharechain MINT wired + node LIVE "
+                 << (sharechain_listener ? "on :" + std::to_string(bip110::pool::PoolConfig::P2P_PORT)
+                                         : std::string("with no listener (--offline)"))
                  << " (--bip110-sharechain; prefix=" << bip110::pool::PoolConfig::prefix_hex()
                  << " proto=" << bip110::pool::PoolConfig::ADVERTISED_PROTOCOL_VERSION
                  << " share=v36) — outbound dialing started";
@@ -1886,7 +1926,7 @@ int run_embedded(bool coin_p2p_discover,
         mi->set_worker_port(stratum_port);
         // Sharechain peer port (LTC semantics): the live :9337 inbound listener
         // when the sharechain node exists, else 0 (M2 has no listener).
-        mi->set_p2p_port(sharechain_enabled
+        mi->set_p2p_port(sharechain_enabled && sharechain_listener
                              ? bip110::pool::PoolConfig::P2P_PORT : 0);
         // Self-advertised public IP for the miner-config URL + peer endpoint.
         // Without this /node_info emits external_ip "0.0.0.0" (the miner-config
@@ -1913,8 +1953,18 @@ int run_embedded(bool coin_p2p_discover,
         // commit.
         web_server->set_dashboard_dir(dashboard_dir);
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
-        // Node fee card — configured node-owner fee percent.
-        mi->set_pool_fee_percent(node_owner_fee_pct);
+        // Fees for the Node fee card and local_stats.author_fee_percent.
+        // With --bip110-sharechain the shares carry --give-author
+        // (share_donation, sharechain_wiring.hpp) and the node fee is --fee.
+        // Without it no share is minted, and the donation script is the
+        // --node-owner-address (above): --give-author is paid to the node
+        // owner, in one output with --fee (work_source.cpp
+        // build_connection_coinbase). The author gets nothing there, and the
+        // node owner gets --fee plus --give-author. With no
+        // --node-owner-address there is no owner output (no owner script, no
+        // donation script): nobody is paid a node fee.
+        mi->set_pool_fee_percent(sharechain_enabled ? node_owner_fee_pct : (donation_address.empty() ? 0.0 : node_owner_fee_pct + give_author_pct));
+        mi->set_author_fee_percent(sharechain_enabled ? share_donation * 100.0 / 65535.0 : 0.0);
 
         // Node topology card: embedded SPV follower state + the old StatusHttp
         // fork fields (blake2b_height / on_blake2b_chain) find their honest new
@@ -2948,9 +2998,9 @@ int main(int argc, char** argv)
     // ── REWARD SPLIT L0 (resolved config): author/dev donation percent and the
     // node-owner fee percent read from the settings catalog defaults (mirrors
     // main_ltc/main_dash). money.give_author_pct is a FROM_POOL_CONFIG row filled
-    // by impl/bip110/catalog_defaults.hpp (0.1%); money.node_owner_fee_pct is the
+    // by impl/bip110/catalog_defaults.hpp (0.5%); money.node_owner_fee_pct is the
     // LIT "0" catalog row seeded by seed_compiled_defaults. CLI flags below win. ──
-    double give_author_pct   = 0.1;   // HARD RULE: author-fee default = 0.1%
+    double give_author_pct   = core::kAuthorFeeDefaultPct;   // author-fee default = 0.5%
     double node_owner_fee_pct = 0.0;  // node-owner fee default = 0
     // M3 good-citizen mandate: include REAL network txs by default (never mine
     // coinbase-only EMPTY blocks while the fork network has pending txs). Money
@@ -2986,8 +3036,9 @@ int main(int argc, char** argv)
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--version") {   // tls=: the TLS stratum listener is built in (on) or not
-            std::printf("c2pool-bip110 %s tls=%s\n", C2POOL_VERSION, core::stratum_tls_supported() ? "on" : "off");
+        if (arg == "--version") {   // tls=: the TLS stratum listener is built in (on) or not; openssl=: the OpenSSL it links
+            std::printf("c2pool-bip110 %s tls=%s openssl=%s\n", C2POOL_VERSION, core::stratum_tls_supported() ? "on" : "off",
+                        core::stratum_tls_openssl_version().c_str());
             return 0;
         }
         if (arg == "--help" || arg == "-h") { print_banner(argv[0]); return 0; }
@@ -3122,7 +3173,8 @@ int main(int argc, char** argv)
                                                       explicit_peers.size(), sharechain_addnodes.size()});
         if (plan.discover_ignored)
             std::fprintf(stderr, "c2pool-bip110: --coin-p2p-discover is ignored with --offline\n");
-        return run_embedded(plan.discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip, offline, dashboard_dir);
+        return run_embedded(plan.discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip, dashboard_dir, offline,
+                            plan.sharechain_listener, plan.sharechain_named_only);
     }
 
     print_banner(argv[0]);

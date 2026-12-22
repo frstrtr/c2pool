@@ -5,6 +5,7 @@
 #include "share_tx_refs.hpp"          // bip110::pool::new_tx_hashes -- uniform gate probe (#880)
 #include "think_gate.hpp"             // think-slot protocol: acquire/release, owed clean
 #include "../coin/template_other_txs.hpp"  // deserialize_template_other_txs (GBT data[] -> MutableTransaction)
+#include "../coin/network_plan.hpp"         // named_outbound_candidates (--offline)
 
 #include <core/common.hpp>
 #include <core/log_text.hpp>
@@ -912,6 +913,10 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint
                         << (peer ? " to " + peer->addr().to_string() : std::string());
         return {};
     }
+
+    // No peer, nothing to write to: the code below dereferences it.
+    if (!peer)
+        return {};
 
     // Collect shares that exist in our chain (skip rejected)
     std::vector<ShareType> shares;
@@ -2126,7 +2131,10 @@ void NodeImpl::start_outbound_connections()
         }
 
         size_t needed = m_target_outbound_peers - outbound;
-        auto good_peers = get_good_peers(needed + 4);  // ask for a few extra in case some are already connected
+        // --offline: only the named peers; else the address store's best, a
+        // few extra in case some are already connected.
+        auto good_peers = m_outbound_named_only ? bip110::coin::named_outbound_candidates(m_outbound_named)
+                                                : get_good_peers(needed + 4);
 
         for (auto& ap : good_peers)
         {

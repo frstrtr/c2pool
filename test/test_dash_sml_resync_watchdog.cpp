@@ -212,16 +212,50 @@ TEST(DashSmlResyncWatchdog, NewTipRestartsTheBudget)
            "episode silences the watchdog for every block after it";
 }
 
-// ── A cold / reorg-wiped SML is NOT this watchdog's business ────────────────
+// ── observe() leaves a cold or wiped SML alone ──────────────────────────────
 // ZERO base means a FULL-snapshot re-seed, a different and much heavier
-// request with its own drivers (handshake, on_sml_reorg -> m_on_full_resync).
-// Re-asking for one here would duplicate a ~32 kB snapshot fetch.
+// request than a tip incremental. observe() never asks for one; an empty list
+// at a known tip goes through observe_empty() (below).
 TEST(DashSmlResyncWatchdog, ColdOrWipedSmlIsNeverReRequestedHere)
 {
     SmlResyncWatchdog w(fast());
     const uint256 tip = blk(0x11);
     EXPECT_FALSE(w.observe(tip, uint256::ZERO, 1000).has_value());
     EXPECT_FALSE(w.observe(tip, uint256::ZERO, 5000).has_value());
+    EXPECT_EQ(w.attempts(), 0u);
+}
+
+// ── An empty list at a known tip: the full list ask is repeated ─────────────
+// The same policy as a stuck incremental: nothing at the first sighting, one
+// request after min_quiet, then the back-off and the clamp. The request is the
+// full list (ZERO base) at the tip. A new tip starts a new pair; a null tip
+// resets.
+TEST(DashSmlResyncWatchdog, EmptyListAtAKnownTipIsAskedAgainWithTheSameBackoff)
+{
+    SmlResyncWatchdog w(fast());
+    const uint256 tip = blk(0x11);
+    EXPECT_FALSE(w.observe_empty(tip, 1000).has_value()) << "first sighting";
+    EXPECT_FALSE(w.observe_empty(tip, 1019).has_value()) << "inside min_quiet";
+    auto r = w.observe_empty(tip, 1020);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_TRUE(r->base.IsNull()) << "the full list";
+    EXPECT_EQ(r->target, tip);
+    EXPECT_EQ(r->attempt, 1u);
+    EXPECT_FALSE(w.observe_empty(tip, 1059).has_value()) << "back-off: 40 s after the first";
+    r = w.observe_empty(tip, 1060);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(r->attempt, 2u);
+
+    // A new tip: a new pair, first sighting again.
+    const uint256 tip2 = blk(0x12);
+    EXPECT_FALSE(w.observe_empty(tip2, 1061).has_value());
+    EXPECT_EQ(w.attempts(), 0u);
+    r = w.observe_empty(tip2, 1081);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(r->target, tip2);
+
+    // No tip: nothing, and the pair is gone.
+    EXPECT_FALSE(w.observe_empty(uint256::ZERO, 1200).has_value());
     EXPECT_EQ(w.attempts(), 0u);
 }
 

@@ -166,7 +166,7 @@ int main()
         check(!contains(argv, "--coin-magic") && !contains(argv, "--coin-p2p-magic"),
               "DASH default omits coin-magic override");
         check(!contains(argv, "--give-author"),
-              "DASH default omits --give-author (0.1%% binary default preserved)");
+              "DASH default omits --give-author (binary default preserved)");
         check(validate_percoin(dashDefault()).empty(),
               "DASH default (daemonless) is launchable");
         check(cmd == "./build/bin/c2pool-dash --run --stratum 3333 --web-port 8080 --listen 9339",

@@ -71,8 +71,9 @@ network, short buffers, missing peer support. "It builds" is not evidence.
 ## Reporting a security issue
 
 Do not open a public issue or PR for a vulnerability that could be used to
-misdirect funds or disrupt a running pool. Contact the maintainers privately
-first.
+misdirect funds or disrupt a running pool. Encrypt the report to the release
+key and send it by direct message to the bot https://t.me/c2pool_dev_bot.
+[SECURITY.md](SECURITY.md) gives the key, the gpg commands and what to include.
 
 ## What gets closed without detailed review
 

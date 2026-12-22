@@ -18,12 +18,20 @@ reproducible).
 - Ubuntu 24.04 LTS, x86_64, with a normal user that can use `sudo`.
 - Network access to `github.com`, `pypi.org` and `center2.conan.io`
   (Conan Center, where the dependency recipes and sources come from).
-- 8 GB RAM for `JOBS=4` (about 1.5 GB per compile job plus headroom).
-- 15 GB free disk in your home directory (source, Conan cache, build tree).
-- 30 to 60 minutes. The first run builds Boost and the other dependencies
-  from source. Later builds reuse the Conan cache and take a few minutes.
+- 8 GB RAM: enough for `JOBS=4` in steps 4 to 6 and for `TEST_JOBS=2` in
+  step 7, whose largest files need 3.2 GB for one compile job.
+- 15 GB free disk in your home directory. With prebuilt dependencies the whole
+  page used about 1.1 GB of it; building them from source needs more.
+- About 10 minutes for steps 1 to 6 on four cores, when Conan Center has
+  prebuilt dependencies for this profile (see step 4). The tests of step 7
+  take about an hour more, see [Resources](#resources).
 
-Run everything as your normal user, not as root. Only step 1 uses `sudo`.
+Run everything as your normal user, not as root. Only steps 1 and 7 use
+`sudo`.
+
+**Stop at the first command that fails.** A pasted block goes on after an
+error, and so do the blocks after it: they can end without an error message
+although nothing was built or tested. Each step says what it must print.
 
 ## 1. System packages (once)
 
@@ -76,14 +84,16 @@ full 40-character commit id. **No XMR node release tag exists yet.** Until
 one does, build the commit your pool operator names. Every node of one pool
 should run the same commit.
 
-Set both values, then clone. Use a full clone (not `--depth 1`): the version
+Set both values before you paste the block (`C2POOL_REF=...`, then
+`C2POOL_COMMIT=...`). Without them the block takes the commit this page was
+last tested with. Use a full clone (not `--depth 1`): the version
 string compiled into the binary is `git describe --tags --always --dirty`,
 so a shallow or tag-less clone gives a different binary.
 
 <!-- run -->
 ```sh
-C2POOL_REF="${C2POOL_REF:-09b85f856ad31a471c2128506ed346eb19bac9db}"
-C2POOL_COMMIT="${C2POOL_COMMIT:-09b85f856ad31a471c2128506ed346eb19bac9db}"
+C2POOL_REF="${C2POOL_REF:-c7c4a884ff93bcf0ae52ff7d3dc5a80ee99ddff0}"
+C2POOL_COMMIT="${C2POOL_COMMIT:-c7c4a884ff93bcf0ae52ff7d3dc5a80ee99ddff0}"
 git clone https://github.com/frstrtr/c2pool.git ~/c2pool
 cd ~/c2pool
 git checkout --detach "$C2POOL_REF"
@@ -108,15 +118,20 @@ git tag -v "$C2POOL_REF"      # GPG-signed tag
 git verify-commit HEAD        # or a signed commit
 ```
 
-At the time of writing the repository's tags are annotated but not signed,
-so `git tag -v` reports `no signature found`. Rely on the commit id then.
+Tag `v0.2.12.20` is signed with the key whose fingerprint is
+`99556F8DE6AD66057A1A10EC50AB1379285EFE76` (key id `50AB1379285EFE76`):
+`git tag -v v0.2.12.20` reports `Good signature` and that fingerprint.
+Use the full fingerprint or the key id with gpg; `99556F8D` alone is a
+fingerprint prefix, not a key id, and gpg does not find the key by it.
+Earlier tags are not all signed the same way, and many carry no
+signature; for an earlier tag, rely on the commit id.
 
 ## 4. Dependencies with Conan
 
 The profile `ci/conan/linux-gcc13.profile` in the tree pins the settings
 (Linux, x86_64, gcc 13, C++20, libstdc++11, Release). `conan.lock` pins the
-recipe revisions. `JOBS` is the number of parallel compile jobs: about
-1.5 GB RAM each.
+recipe revisions. `JOBS` is the number of parallel compile jobs in steps 4
+to 6: about 1.5 GB RAM each.
 
 <!-- run -->
 ```sh
@@ -128,11 +143,12 @@ conan install . -pr:a=ci/conan/linux-gcc13.profile --lockfile=conan.lock \
   --build=missing --output-folder=build -c tools.build:jobs="$JOBS"
 ```
 
-It ends with `Install finished successfully`. Conan fetches the recipes and
+It must end with `Install finished successfully`. If it does not, stop here:
+steps 5 to 8 need its result. Conan fetches the recipes and
 sources pinned by `conan.lock` from Conan Center. Where Conan Center has a
-prebuilt binary for this exact profile (in the measured run: Boost, LevelDB,
-yaml-cpp and others) it downloads it; the rest it builds here (for example
-gtest and ZeroMQ). Only Boost *headers* reach `c2pool-v37-xmr` (see
+prebuilt binary for this exact profile (in the measured runs: Boost, LevelDB,
+gtest and others) it downloads it; the rest it builds here (for example
+ZeroMQ). Only Boost *headers* reach `c2pool-v37-xmr` (see
 [REPRODUCIBLE-BUILD.md](REPRODUCIBLE-BUILD.md#what-an-outsider-must-match)),
 so no prebuilt Conan library ends up in the node binary. To build every
 dependency from source anyway, use `--build='*'` instead of
@@ -191,26 +207,34 @@ and the pinned snapshot heights and block ids. `NEEDED` lists only
 
 ## 7. Optional: run the XMR tests
 
-This builds every test whose name contains `xmr` (about 90 known-answer
-tests and self-checks) in a second build tree and runs them. The second tree
-uses Ninja, which compiles many test targets in parallel (with `make`, CMake
-builds a list of targets one after the other). It does not touch the
-release binary of step 5.
+This builds the test programs whose name contains `xmr` (168 programs, 186
+tests: some programs run as several tests) in a second build tree and runs
+them. The second tree uses Ninja, which compiles many test targets in
+parallel (with `make`, CMake builds a list of targets one after the other).
+It does not touch the release binary of step 5.
+
+`TEST_JOBS` is separate from `JOBS` because these files need more memory, up
+to 3.2 GB for one compile job. Keep 2 on a machine with 8 GB: with 4 jobs an
+8 GB machine ran out of memory. Use 4 with 16 GB.
 
 <!-- run -->
 ```sh
 sudo apt-get install -y --no-install-recommends ninja-build
 cd ~/c2pool
 export PATH="$HOME/c2pool-tools/bin:$PATH"
-JOBS="${JOBS:-4}"
+TEST_JOBS="${TEST_JOBS:-2}"
 cmake -S . -B build-tests -G Ninja -DCMAKE_TOOLCHAIN_FILE=build/conan_toolchain.cmake \
   -DCMAKE_BUILD_TYPE=Release -DXMR_BUILD_RANDOMX=ON
-XMR_TARGETS="$(ctest --test-dir build-tests -N -R 'xmr|v37_xmr' | awk '/Test +#/{print $3}')"
-cmake --build build-tests -j"$JOBS" --target $XMR_TARGETS
-ctest --test-dir build-tests -R 'xmr|v37_xmr' -j"$JOBS" --output-on-failure
+ctest --test-dir build-tests -N -R xmr | awk '/Test +#/{print $3}' | sort > build-tests/xmr-tests.txt
+cmake --build build-tests --target help | sed 's/:.*//' | sort > build-tests/all-targets.txt
+XMR_TARGETS="$(comm -12 build-tests/xmr-tests.txt build-tests/all-targets.txt)"
+cmake --build build-tests -j"$TEST_JOBS" --target $XMR_TARGETS
+ctest --test-dir build-tests -R xmr -j"$TEST_JOBS" --output-on-failure --no-tests=error
 ```
 
-The last line must end with `100% tests passed`.
+The summary must say `100% tests passed`. `No tests were found!!!` is not a
+pass: an earlier step failed. One test, `v37_xmr_pathb_regtest_smoke`, is
+listed as skipped when there is no `monerod` on the machine.
 
 ## 8. Install your own binary with the package scripts
 
@@ -309,7 +333,7 @@ the ones of step 6. Both are reproducible.
 | `conan install` builds Boost from source for a long time | No prebuilt binary matched (for example a different compiler). It works, it only takes longer (20+ minutes). Check that you used `-pr:a=ci/conan/linux-gcc13.profile`. |
 | `Could NOT find secp256k1` at configure | `libsecp256k1-dev` is missing. Rerun step 1. |
 | `Could not find toolchain file: build/conan_toolchain.cmake` | Step 4 did not finish, or it wrote to another `--output-folder`. |
-| `c++: fatal error: Killed signal terminated program cc1plus` | Out of memory. Set a lower `JOBS` (for example `JOBS=2`) and rerun the step. |
+| `c++: fatal error: Killed signal terminated program cc1plus` | Out of memory. Set a lower `JOBS` (step 7: `TEST_JOBS`), for example 1, and rerun the step. The machine can also stop answering instead of printing this. |
 | CMake complains that the compiler or generator changed | A stale `build/` from another setup. `rm -rf build` and redo steps 4 and 5. |
 | `--version` shows `-dirty` or an unexpected string | The tree is modified, the clone is shallow, or tags are missing. Use a fresh full clone (step 3). |
 | sha256 differs from a published release | See [step 9](#9-compare-with-a-published-release). Most often: a different OS image, compiler or binutils. |
@@ -317,26 +341,30 @@ the ones of step 6. Both are reproducible.
 
 ## Resources
 
-Measured in a clean `ubuntu:24.04` container on a 28-thread x86_64 host with
-`JOBS=6`, a warm network and an empty Conan cache:
+Measured on 2026-12-19 on a virtual machine with Ubuntu 24.04, 4 cores of an
+Intel Xeon E5-2690 v4 and 8 GB RAM, with `JOBS=4`, `TEST_JOBS=2` and an empty
+Conan cache. The page was followed twice, each time from an empty home
+directory:
 
 | Step | Time | Notes |
 |---|---|---|
-| 1. apt packages | about 5 min | depends on the mirror |
-| 3. clone | about 30 s | full clone, about 120 MB |
-| 4. `conan install` (empty cache) | 2 min 18 s | Boost prebuilt from Conan Center; gtest, ZeroMQ built |
-| 5. build `c2pool-v37-xmr` | 2 min 6 s | `JOBS=6` |
-| 7. XMR tests (`make` variant, targets built one after another) | 17 min 51 s, of which ctest 205 s | 125 of 125 tests passed |
-| whole run (steps 1 to 8) | 28 min (1687 s) | |
+| 1. apt packages | 26 s | first pass; depends on the mirror |
+| 2. Conan in a venv | 8 to 12 s | |
+| 3. clone | 20 s | full clone |
+| 4. `conan install` (empty cache) | 1 min 11 s | Boost prebuilt from Conan Center |
+| 5. build `c2pool-v37-xmr` | 6 min | `JOBS=4` |
+| 6. strip, check, hash | under 1 s | |
+| 7. XMR tests | 62 min, of which ctest 31 min | `TEST_JOBS=2`; 186 tests: 185 passed, 1 skipped |
+| 8. package and install | 10 s | |
 
-Peak memory of the whole container (cgroup `memory.peak`, page cache
-included): 4.8 GB with `JOBS=6`. Plan 8 GB RAM and 15 GB of free disk.
+Memory: of 7.9 GB, at least 2.9 GB stayed free in steps 1 to 6 and 2.5 GB in
+step 7. Disk: about 1.1 GB in the home directory (source and both build trees
+700 MB, Conan cache 300 MB, venv 33 MB, installed package 16 MB).
 
-Proof status: the run above used the same steps except step 7, which then
-built the test targets in `build/` with `make`; the Ninja form shown in step 7
-has not yet completed a clean run. The stripped binary of commit
-`09b85f856ad31a471c2128506ed346eb19bac9db` had sha256
-`095e625b90d050f17ad1f867f8e13e852bca01b392e48a5029370acc10f967c1`
-(unstripped `cd65ae1556e044b91acfbbf2eaa4bc50159371c4b23ea234199bba88d62d12e0`),
-and the packaged binary of step 8 had the same hash. A second clean run for a
-two-build comparison is still owed.
+Proof status: both passes built commit
+`c7c4a884ff93bcf0ae52ff7d3dc5a80ee99ddff0` and gave the same bytes. The
+stripped binary had sha256
+`e9f97cabb6830be7fd2446f9a4f54eb9948771254c936ab77200da28565dd3f5`
+(unstripped `f2b32536f5ec6ae7479da824ea436ce7619fc1640d32d28700f4fd6162d24911`),
+and the packaged binary of step 8 had the same hash. Both passes ran on the
+same machine; a build on a second machine has not been compared yet.

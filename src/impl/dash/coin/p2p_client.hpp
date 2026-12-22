@@ -3098,7 +3098,9 @@ public:
                                   const uint256& block_hash,
                                   dash::coin::AskPurpose purpose)
     {
-        PeerSession* p = next_stateful_peer();
+        PeerSession* p = purpose == dash::coin::AskPurpose::Tip
+                             ? next_stateful_peer_not_asked(block_hash)
+                             : next_stateful_peer();
         if (!p) {
             LOG_WARNING << "[COIN-P2P] getmnlistd(rotating) DROPPED (no peer):"
                         << " base=" << base_block_hash.GetHex()
@@ -3291,6 +3293,16 @@ public:
         reask_getmnlistd(base_block_hash, block_hash, purpose);
     }
 
+    /// The same tip re-ask without the strike: the first repeats of a full
+    /// list ask for an empty list (CoinStateMaintainer::reask_empty_list). A
+    /// carrier still sending a large list is not demoted for it; the re-ask
+    /// still goes to a carrier not yet asked for that block.
+    void send_getmnlistd_reask_no_strike(const uint256& base_block_hash,
+                                         const uint256& block_hash)
+    {
+        reask_getmnlistd(base_block_hash, block_hash, dash::coin::AskPurpose::Tip);
+    }
+
     /// The re-ask after the maintainer refused a solicited tip mnlistdiff
     /// (CoinStateMaintainer::refuse_tip_diff, at most
     /// kTipDiffRefusalsBeforeResync per header tip). The peer struck as a
@@ -3310,7 +3322,8 @@ public:
     }
 
     /// The re-ask shared by send_getmnlistd_reask and
-    /// send_getmnlistd_reask_refused (after their strike): the tracker, else
+    /// send_getmnlistd_reask_refused (after their strike) and
+    /// send_getmnlistd_reask_no_strike: the tracker, else
     /// K distinct-netgroup carriers at once, else one rotating carrier.
     void reask_getmnlistd(const uint256& base_block_hash,
                           const uint256& block_hash,
@@ -4367,6 +4380,23 @@ private:
             }
         }
         return getmnlistd_capable_fallback(m_primary);
+    }
+
+    /// The carrier of a tip ask sent again (the timeout re-ask): the next
+    /// round-robin carrier not yet asked for `target` (tip ask book), so a
+    /// repeat does not go back to a peer that left the ask unanswered. When
+    /// every carrier was asked, the first round-robin pick.
+    PeerSession* next_stateful_peer_not_asked(const uint256& target)
+    {
+        PeerSession* first = nullptr;
+        const std::size_t tries = m_pool.size() ? m_pool.size() : 1;
+        for (std::size_t k = 0; k < tries; ++k) {
+            PeerSession* p = next_stateful_peer();
+            if (!p) break;
+            if (!first) first = p;
+            if (!m_tip_ask_book.has_ask(target, p->key)) return p;
+        }
+        return first;
     }
 
     /// #154: the final m_primary fallback of the stateful selectors must itself
@@ -7096,8 +7126,9 @@ private:
 
     ADD_P2P_HANDLER(clsig)
     {
-        // ChainLock announcement — finalization signal. Fire the event seam;
-        // recording into chainlocked_blocks is state population (E2+).
+        // ChainLock announcement — finalization signal. Fire the event seam
+        // only; nothing per message is stored (the signature is unverified
+        // here — the maintainer adopts the best one after it verifies).
         LOG_INFO << "[" << m_chain_label << "] chainlock from "
                  << (m_active ? m_active->key : std::string("?"))
                  << ": height=" << msg->m_height

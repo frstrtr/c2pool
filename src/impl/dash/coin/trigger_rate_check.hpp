@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
-/// Per-masternode superblock trigger rate check, as in Dash Core v24.0.6:
-/// CRateCheckBuffer (governance/governance.h:63-150) and
+/// Per-masternode superblock trigger rate check, as in Dash Core v24.0.7:
+/// CRateCheckBuffer (governance/governance.h) and
 /// CGovernanceManager::MasternodeRateCheck / MasternodeRateUpdate
-/// (governance/governance.cpp:719-816).
+/// (governance/governance.cpp).
 ///
 /// For each masternode collateral outpoint dashd keeps the creation times of
 /// the last RATE_BUFFER_SIZE (5) triggers it took from that masternode. A new
@@ -21,10 +21,18 @@
 /// Since 24.0.6 the check also runs while dashd is still syncing
 /// (governance.cpp:760; 24.0.5 skipped it until the node was synced).
 ///
-/// Each trigger that passes and has a valid signature is added to its
-/// masternode's buffer before the trigger store's own rules run. A trigger
-/// the store then refuses (event height, parse) still counts
-/// (AddGovernanceObject, governance.cpp:353-356).
+/// Since v24.0.7 (3313adc4e) a trigger is added to its masternode's buffer
+/// only once the trigger store keeps it (AddGovernanceObjectInternal runs
+/// MasternodeRateUpdate after AddTrigger). Whether a trigger can be kept is
+/// settled before its signature is checked (CheckTrigger): one that cannot be
+/// parsed, or is not live at the tip (event height not a superblock height,
+/// more than two cycles ahead, or past its expiry), is dropped and not
+/// counted. CoinStateMaintainer calls check() and note() in that order.
+///
+/// Since v24.0.7 (c5b9fda3c) a trigger over the rate limit is still accepted
+/// when its orphan YES-FUNDING votes reach the funding threshold. Only the
+/// rate comparison is lifted: a creation time out of range is still refused.
+/// CoinStateMaintainer::orphan_votes_reach_funding_threshold decides that.
 ///
 /// dashd also keeps a per-masternode status flag (fStatusOK). It only decides
 /// whether the check runs before or after the signature check, so the verdict
@@ -35,9 +43,9 @@
 /// There is one buffer per masternode that had a trigger with a valid
 /// signature taken, so the masternode list bounds them.
 ///
-/// dashd processes an object once: a trigger its store refuses stays known as
-/// erased, so delivering it again changes nothing. Here a trigger refused for
-/// being too far ahead of the tip is checked again on a later delivery, so the
+/// dashd processes an object once: a trigger it keeps stays known, so
+/// delivering it again changes nothing. Here a trigger can be ingested again
+/// (held for a signature, or refused for the store being full), so the
 /// limiter remembers which objects it counted and counts each one once. That
 /// set keeps the last COUNTED_CAP objects.
 
@@ -157,8 +165,8 @@ public:
     /// COUNTED_CAP counted objects).
     bool counted(const uint256& object_hash) const { return m_counted.count(object_hash) != 0; }
 
-    /// MasternodeRateUpdate: count a trigger with a valid signature that passed
-    /// check(). An object already counted is not counted again.
+    /// MasternodeRateUpdate: count a kept trigger with a valid signature. An
+    /// object already counted is not counted again.
     void note(const Key& mn, int64_t time, const uint256& object_hash)
     {
         if (!m_counted.insert(object_hash).second) return;

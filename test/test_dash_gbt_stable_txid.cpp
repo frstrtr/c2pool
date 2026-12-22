@@ -570,7 +570,7 @@ TEST(DashGbtStableTxid, ProducerJobCacheMissesOnAResignedUnlock)
     build->frozen.coinbase_payload.assign(wd_old.m_coinbase_payload.begin(),
                                           wd_old.m_coinbase_payload.end());
     const auto t0 = std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
-    const ProducerJobCache::Key key{uint256S("11"), {0x76, 0xa9}};
+    const ProducerJobCache::Key key{uint256S("11"), {0x76, 0xa9}, std::nullopt};
 
     ProducerJobCache cache;
     cache.store(key, build, wd_old.m_previous_block, wd_old.m_height, t0);

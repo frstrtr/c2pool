@@ -24,6 +24,10 @@
 ///     with one trailing refresh so a second conflict inside the interval is
 ///     not dropped.
 ///
+/// The outpoints a tx is checked on are its LOCK INPUTS (lock_inputs below),
+/// as in Dash Core: the coins it spends, or for an asset unlock, which spends
+/// none, one outpoint derived from its withdrawal index.
+///
 /// Only BLS-VERIFIED islocks may drive either action. The unverified relay
 /// lane (any peer) must not: a forged lock could otherwise refuse templates or
 /// force clean_jobs notifies (an ASIC work flush) on demand.
@@ -32,15 +36,50 @@
 #include <impl/dash/coin/transaction.hpp>
 #include <core/uint256.hpp>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <set>
+#include <span>
 #include <utility>
 #include <vector>
 
 namespace dash::coin {
+
+/// The outpoint an islock on an asset unlock names (Dash Core v24.0.7
+/// instantsend::GetLockInputs, src/instantsend/lock.cpp:46-50):
+/// {SerializeHash(pair("plwdtx", index)), 0}, where index is the uint64 at
+/// payload offset 1 (GetAssetUnlockIndex, primitives/transaction.h:404-410).
+/// The preimage is 0x06 "plwdtx" u64LE(index), 15 bytes. Only for a tx with
+/// is_asset_unlock_payload(), whose payload size is fixed.
+template <typename TxT>
+std::pair<uint256, uint32_t> asset_unlock_lock_input(const TxT& tx)
+{
+    std::array<unsigned char, 15> pre{0x06, 'p', 'l', 'w', 'd', 't', 'x'};
+    std::copy_n(tx.extra_payload.begin() + 1, 8, pre.begin() + 7);
+    return {dash_sha256d(std::span<const unsigned char>(pre.data(), pre.size())), 0u};
+}
+
+/// The outpoints an islock on `tx` names (Dash Core v24.0.7
+/// instantsend::GetLockInputs, src/instantsend/lock.cpp:46-57): the synthetic
+/// outpoint for an asset unlock, otherwise every prevout. Dash Core checks a
+/// block's txs against known locks over these (validation.cpp:2833-2846,
+/// conflict-tx-lock).
+template <typename TxT>
+std::vector<std::pair<uint256, uint32_t>> lock_inputs(const TxT& tx)
+{
+    std::vector<std::pair<uint256, uint32_t>> out;
+    if (is_asset_unlock_payload(tx)) {
+        out.push_back(asset_unlock_lock_input(tx));
+        return out;
+    }
+    out.reserve(tx.vin.size());
+    for (const auto& vin : tx.vin) out.emplace_back(vin.prevout.hash, vin.prevout.index);
+    return out;
+}
 
 struct IslockConflict {
     size_t                       index{0};       // position in the body
@@ -49,8 +88,8 @@ struct IslockConflict {
     std::pair<uint256, uint32_t> outpoint;
 };
 
-/// First body tx that spends an outpoint `locked_txid_of(outpoint)` assigns to
-/// a DIFFERENT txid. `txids` is used when it lines up with `txs` (the ids the
+/// First body tx with a lock input (lock_inputs) that `locked_txid_of(outpoint)`
+/// assigns to a DIFFERENT txid. `txids` is used when it lines up with `txs` (the ids the
 /// header's merkle root commits); otherwise the id is computed. The id is only
 /// needed for a tx that spends a locked outpoint, so the common case (no lock
 /// on any input) never hashes.
@@ -63,8 +102,7 @@ first_islock_conflict(const std::vector<TxT>& txs, const std::vector<uint256>& t
     for (size_t i = 0; i < txs.size(); ++i) {
         const auto& tx = txs[i];
         std::optional<uint256> id;
-        for (const auto& vin : tx.vin) {
-            const std::pair<uint256, uint32_t> op{vin.prevout.hash, vin.prevout.index};
+        for (const auto& op : lock_inputs(tx)) {
             const std::optional<uint256> locked = locked_txid_of(op);
             if (!locked) continue;
             if (!id) id = ids_aligned ? txids[i] : dash_txid(MutableTransaction(tx));

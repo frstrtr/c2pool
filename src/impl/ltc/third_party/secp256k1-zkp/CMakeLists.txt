@@ -130,6 +130,15 @@ if(C2POOL_ZKP_HAVE_X86_64_ASM AND NOT _zkp_sanitized)
     target_compile_definitions(ltc_secp256k1_zkp_unit PRIVATE USE_ASM_X86_64=1)
 endif()
 
+# upstream/src/modules/schnorrsig/main_impl.h:444 checks
+# n_sigs < (size_t)(1 << 31): the shift reaches the sign bit of an int,
+# which GCC defines and UBSan's shift-base check reports at every batch
+# verify of a build whose C flags sanitize. Such builds turn off only that
+# check, only for this unit; upstream/ is unchanged.
+if(_zkp_sanitized AND NOT MSVC)
+    target_compile_options(ltc_secp256k1_zkp_unit PRIVATE -fno-sanitize=shift-base)
+endif()
+
 # Upstream C, built as upstream builds it: its own warnings are not c2pool's.
 if(MSVC)
     target_compile_options(ltc_secp256k1_zkp_unit PRIVATE /w)

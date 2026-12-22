@@ -32,9 +32,8 @@
 //                  (a joined store: a leaf it adopted as a claim, proved
 //                  against that at header; 3.7a, E-72)
 //   20 K_NCU       v37s:ncu:<chain>                 (no field)
-//                  (a store that started empty, not launched here, and has
-//                  not caught up yet: written in its first batch, deleted
-//                  when it catches up; an adoption's empty store holds none)
+//                  (written by earlier versions: no longer written or read;
+//                  deleted where a whole store is cleared)
 //   21 K_PSIDE     v37s:pside:<chain>:<id hex>      K_PCARRIER's fields, kind 21
 //                  (a placed carrier off the best chain, its body and
 //                  placements: written when it is placed as a side carrier
@@ -59,6 +58,13 @@
 //                  P-51's body floor binds: n >= 4,489 on a mature chain
 //                  (k x 72.2 MB), up to about 5,640 on a young chain
 //                  (k x 90.7 MB).)
+//   22 K_CAUGHT    v37s:caught:<chain>              (no field)
+//                  (the store caught up; absent: it has not, a store of an
+//                  earlier version included. Written in the batch of the
+//                  node's own carrier that extends the first position, in the
+//                  batch that ends a catch-up, and in an adoption's batch
+//                  when nothing the node received waits to be judged; never
+//                  while the best tip is the first position)
 //   The poison mark v37s:poison:<chain> (one byte): a store write failed.
 //   The directory of a store is named by its pool_id and G (store_dir_name).
 //
@@ -73,7 +79,8 @@
 //   deleted, those below root_pos header records, K_BWORK of the heights
 //   whose counted work the prune moved below the floor.
 //
-//   pathb_load (in order; any fault: the joiner path):
+//   pathb_load (in order; any fault: the joiner path, but a start may load the
+//   store once more at the depth a fault names, LoadResult::depth_max):
 //     0. no poison mark;
 //     1. K_PHEAD decodes and names the directory's pool_id and G (NoHead only
 //        when no key of the store exists; an unreadable K_PHEAD, or one absent
@@ -105,7 +112,7 @@
 //     7. K_BWORK: each key names its own height (the bound work below the
 //        floor; absent: none); K_BLO at least 1 and at most tip + 1, present
 //        in a joined store; K_BCLAIM: each key names its own bin;
-//     8. K_NCU: present (not caught up) or absent;
+//     8. K_CAUGHT: present (caught up) or absent (not caught up);
 //     9. K_PSIDE (a failed scan: Scan; no row is a load failure): each row
 //        decodes under its key (else moved aside); ascending by position, a
 //        row whose parent the tree holds is placed as a side carrier (the
@@ -147,10 +154,12 @@ inline constexpr std::uint8_t K_AR = 16;
 inline constexpr std::uint8_t K_BWORK = 17;
 inline constexpr std::uint8_t K_BLO = 18;
 inline constexpr std::uint8_t K_BCLAIM = 19;
-inline constexpr std::uint8_t K_NCU = 20;  // a node-local store layout kind, the next after K_BCLAIM; no chain byte,
-                                           // digest, frame or verdict reads it
+inline constexpr std::uint8_t K_NCU = 20;  // a node-local store layout kind of earlier versions, the next after
+                                           // K_BCLAIM; no longer written or read
 inline constexpr std::uint8_t K_PSIDE = 21;  // a node-local store layout kind, the next after K_NCU; no chain byte,
                                              // digest, frame or verdict reads it
+inline constexpr std::uint8_t K_CAUGHT = 22;  // a node-local store layout kind, the next after K_PSIDE; no chain byte,
+                                              // digest, frame or verdict reads it
 
 namespace store_keys {
 inline std::string phead(std::uint32_t c) { return "v37s:phead:" + lane_keys::chain_fmt(c); }
@@ -168,6 +177,7 @@ inline std::string pside_prefix(std::uint32_t c) { return "v37s:pside:" + lane_k
 inline std::string pside(std::uint32_t c, const Hash32& id) { return pside_prefix(c) + pid_detail::hex(id); }
 // a torn K_PSIDE row moved aside (kept, never read)
 inline std::string pside_aside_prefix(std::uint32_t c) { return "v37s:psideaside:" + lane_keys::chain_fmt(c) + ":"; }
+inline std::string caught(std::uint32_t c) { return "v37s:caught:" + lane_keys::chain_fmt(c); }
 // The poison mark: a store write failed; the next load is a load failure.
 inline std::string poison(std::uint32_t c) { return "v37s:poison:" + lane_keys::chain_fmt(c); }
 }  // namespace store_keys
@@ -452,15 +462,15 @@ inline std::optional<std::uint64_t> decode_blo(const std::string& v) {
     return lo;
 }
 
-inline std::string encode_ncu() {
+inline std::string encode_caught() {
     lane_rec::Writer w;
-    w.hdr(K_NCU);
+    w.hdr(K_CAUGHT);
     return w.s;
 }
 
-inline bool decode_ncu(const std::string& v) {
+inline bool decode_caught(const std::string& v) {
     lane_rec::Reader r(v);
-    return lane_rec::read_hdr(r, K_NCU) && r.done();
+    return lane_rec::read_hdr(r, K_CAUGHT) && r.done();
 }
 
 struct BclaimRecord {
@@ -746,7 +756,8 @@ inline std::vector<std::string> store_prefixes(std::uint32_t chain) {
     return {store_keys::phead(chain),        store_keys::pcarrier_prefix(chain), store_keys::ar_prefix(chain),
             lane_keys::bmmr(chain),          lane_keys::blhash_prefix(chain),    lane_keys::bleaf_prefix(chain),
             store_keys::bwork_prefix(chain), store_keys::blo(chain),            store_keys::bclaim_prefix(chain),
-            store_keys::ncu(chain),          store_keys::poison(chain),          store_keys::pside_prefix(chain)};
+            store_keys::ncu(chain),          store_keys::poison(chain),          store_keys::pside_prefix(chain),
+            store_keys::caught(chain)};
 }
 
 // The prune's K_PSIDE part at floors.sides: the rows at positions below `sides_floor`, and the rows of the carriers the
@@ -800,7 +811,7 @@ enum class StoreFault : std::uint8_t {
     Scan,       // the KV scan failed
     Poisoned,   // the store's poison mark: a write failed before the last stop
     Work,       // a K_BWORK / K_BCLAIM record torn, not under its key or (K_BCLAIM) out of range; a K_BLO torn, out of
-                // range, or absent (joined); a K_NCU torn
+                // range, or absent (joined); a K_CAUGHT torn
 };
 
 struct LoadInputs {
@@ -824,16 +835,26 @@ struct LoadedState {
     std::map<std::uint64_t, ::c2pool::xmr::native::U128> bound_below;  // K_BWORK: bound work below the floor, by height
     std::uint64_t bound_lo = 0;  // K_BLO: a joined store's x1 + 1 (0: count from the tree's root)
     std::map<std::uint64_t, BclaimRecord> claimed;  // K_BCLAIM: a joined store's adopted (claimed) leaves, by bin
-    bool not_caught_up = false;                     // K_NCU: the store started empty and has not caught up yet
+    bool caught_up = false;                         // K_CAUGHT: the store caught up (absent: it has not)
     std::size_t side_loaded = 0;   // K_PSIDE: side carriers placed again
     std::size_t side_skipped = 0;  // K_PSIDE: rows that did not place (parent not held, a check failed)
     std::size_t side_aside = 0;    // K_PSIDE: torn rows moved aside
 };
 
+// LoadResult::check of a Phase1 fault at the tree root.
+inline constexpr std::uint8_t kPhase1Root = 1;
+
 struct LoadResult {
     StoreFault fault = StoreFault::None;
     std::uint64_t at = 0;    // the position a Records / Phase1 / Phase2 fault names
-    std::uint8_t check = 0;  // the check of that position that failed (diagnostics)
+    // the check of that position that failed; of Phase1: 1 (kPhase1Root) the tree root can hold a placement of a bin
+    // >= f, 2 a row below s2 holds one, 3 the body, its id or its parent link, 4 the receipts_root fold, 5 the number
+    // of stored placements
+    std::uint8_t check = 0;
+    // set with kPhase1Root only: the largest journal depth at which this store's tree root passes that check (every
+    // smaller depth passes it too); none: no depth does. The store is as it was: that check comes before every write
+    // of the load
+    std::optional<std::uint64_t> depth_max;
     std::optional<LoadedState> state;
 };
 
@@ -1114,22 +1135,34 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
     // tip - J - J_0)
     const std::uint64_t root = q0 - 1;
     const std::uint64_t H_root = rec_at(root).H;
+    // the floor f and its inverse depth_max read the same values: 2 x (F + Fresh), J_0, the records from first_pos up
+    const std::uint64_t span2 = 2 * (p.open_bins + p.fresh_max);
+    const std::uint64_t j0 = journal_j0(p, kSealDepth);
     const std::uint64_t f = [&] {
-        const std::uint64_t span2 = 2 * (p.open_bins + p.fresh_max);
-        const std::uint64_t j0 = journal_j0(p, kSealDepth);
         const std::uint64_t back = in.journal_depth > UINT64_MAX - j0 ? UINT64_MAX : in.journal_depth + j0;
         const std::uint64_t at = tip > back ? tip - back : 0;
         const std::uint64_t a = rec_at(std::max(at, H.first_pos)).H;
         return std::max(H.h0, (a > span2 ? a - span2 : 0) + 1);
     }();
+    // The largest J whose floor lies above every bin the tree root can hold (H(root_pos) + Fresh < f): its anchor
+    // tip - J - J_0 is x_min, the lowest position from first_pos up with H(x) >= H(root_pos) + Fresh + 2 x (F + Fresh)
+    // (tip + 1 where no record has it). None: x_min above tip - J_0.
+    const auto depth_max = [&]() -> std::optional<std::uint64_t> {
+        const std::uint64_t x_min =
+                first_above(records, H.first_pos, H.first_pos, rec_at(H.root_pos).H + p.fresh_max + span2 - 1);
+        if (tip < j0 || x_min > tip - j0) return std::nullopt;
+        return tip - j0 - x_min;
+    };
     // s2: the first position above the tree root with H(x) >= f - Fresh
     const std::uint64_t s2 = f > p.fresh_max ? first_above(records, H.first_pos, H.root_pos + 1, f - p.fresh_max - 1)
                                              : std::max(H.root_pos + 1, H.first_pos);
     // the tree root (and the positions below it) may hold a placement of a bin >= f that phase 1 does not place
     // (an unpruned joined store: its positions below x0 hold no placements)
     const bool joined_unpruned = joined && rows[0].h_act == H.root_pos;
-    if (H.root_pos > 0 && !joined_unpruned && rec_at(H.root_pos).H + p.fresh_max >= f)
-        return fail(StoreFault::Phase1, H.root_pos);
+    if (H.root_pos > 0 && !joined_unpruned && rec_at(H.root_pos).H + p.fresh_max >= f) {
+        out.depth_max = depth_max();
+        return fail(StoreFault::Phase1, H.root_pos, kPhase1Root);
+    }
     std::vector<Placement> placements;
     CarrierBodies bodies;
     for (std::uint64_t x = std::max(H.root_pos, H.first_pos); x <= root; ++x) {
@@ -1140,17 +1173,17 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
             // a position in (root_pos, s2) holds no stored placement of a bin >= f
             if (x > H.root_pos)
                 for (const StoredPlacement& sp : c.placements)
-                    if (sp.bin >= f) return fail(StoreFault::Phase1, x);
+                    if (sp.bin >= f) return fail(StoreFault::Phase1, x, 2);
             continue;
         }
         // x > root_pos: its body, its id, its parent link and its receipts_root fold over S_{x-1}
-        if (!b || receipt_id(b->own) != c.id || b->own.side.tip != c.parent) return fail(StoreFault::Phase1, x);
+        if (!b || receipt_id(b->own) != c.id || b->own.side.tip != c.parent) return fail(StoreFault::Phase1, x, 3);
         std::vector<Hash32> carried;
         for (const ReceiptBodyV3& r : b->carried) carried.push_back(receipt_id(r));
         if (check_carried_fold(b->own.side.receipts_root, carried, decode_ratchet_state(*rec_at(x - 1).state))
             != FoldVerdict::Match)
-            return fail(StoreFault::Phase1, x);
-        if (c.placements.size() != b->carried.size() + 1) return fail(StoreFault::Phase1, x);
+            return fail(StoreFault::Phase1, x, 4);
+        if (c.placements.size() != b->carried.size() + 1) return fail(StoreFault::Phase1, x, 5);
         // the placements of the bins at or above the P-37 floor
         const auto held = [&](const StoredPlacement& sp) { return sp.bin >= f; };
         for (std::size_t k = 0; k < b->carried.size(); ++k)
@@ -1338,14 +1371,12 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
             st.claimed[c->bin] = *c;
         }
     }
-    // 8. K_NCU
+    // 8. K_CAUGHT
     {
-        const KvRead nc = kv.read(store_keys::ncu(in.chain));
-        if (nc.status == KvRead::Status::Error) return fail(StoreFault::Scan);
-        if (nc.status == KvRead::Status::Value) {
-            if (!decode_ncu(nc.value)) return fail(StoreFault::Work);
-            st.not_caught_up = true;
-        }
+        const KvRead cu = kv.read(store_keys::caught(in.chain));
+        if (cu.status == KvRead::Status::Error) return fail(StoreFault::Scan);
+        // a torn mark reads as no mark: the chain beside it is whole, the node waits for a peer as a store without it
+        st.caught_up = cu.status == KvRead::Status::Value && decode_caught(cu.value);
     }
     // 9. K_PSIDE (a scan LevelDB cannot read: Scan; no row is a load failure)
     if (!load_side_carriers(kv, in.chain, p, st)) return fail(StoreFault::Scan);

@@ -1411,11 +1411,11 @@ class Rig:
         p.stop()
         t = p.text()
         tmpl = re.findall(r"^template \d+: .*$", t, re.M)
-        none = re.findall(r"^template: none -- no Path B peer.*$", t, re.M)
+        none = re.findall(r"^template: none -- waiting for the pool's chain: no launch order on this node$", t, re.M)
         found = re.findall(r"^found h=.*$", t, re.M)
         self.res.check("solo", not tmpl and not found and bool(none),
                        "without --pathb-launch: %d template lines, %d found lines, '%s'" %
-                       (len(tmpl), len(found), none[0] if none else "no 'no Path B peer' line"))
+                       (len(tmpl), len(found), none[0] if none else "no 'waiting for the pool's chain' line"))
         argv, d = self.solo_argv(True, True)
         p = self.start("E", argv, cwd=d)
         self.nodes["E"] = p

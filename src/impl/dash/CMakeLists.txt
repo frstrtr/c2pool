@@ -115,16 +115,20 @@ target_link_libraries(dash core pool sharechain c2pool_storage dash_x11 btclibs 
 # Consensus-exact CheckInputScripts over the C1 fold view. dash_scriptcheck is
 # dashcore's OWN script interpreter (src/script/interpreter.cpp + script.cpp +
 # pubkey.cpp + primitives/transaction.cpp + the crypto/uint256/util leaves it
-# needs), vendored byte-for-byte under coin/vendor/dashscript/ and compiled as a
+# needs), vendored under coin/vendor/dashscript/ (which Dash Core release each
+# file came from, and every local edit, is in VENDOR.md there) and compiled as a
 # HIDDEN-VISIBILITY SHARED OBJECT that exports ONLY the pure-C c2pool_dash_*
 # entry points (c2pool_scriptcheck.h). Building it as a .so with
 # -fvisibility=hidden keeps every bitcoin-derived symbol (uint256, CScript,
 # CSHA256, ...) internal to the object, so it can never ODR-collide with
 # c2pool's own btclibs copies of the same names at the c2pool-dash final link.
-# Links the system libsecp256k1 c2pool already depends on (ECDSA CHECKSIG). The
-# ONLY consumers are c2pool-dash (via the --embedded-fold-checkscripts lambda in
-# main_dash.cpp, default-OFF) and the test_dash_mempool KAT; the shared LTC
-# launcher never links it. SAFE-ADDITIVE, src/impl/dash only.
+# Links the libsecp256k1 c2pool already depends on (ECDSA CHECKSIG). The
+# ONLY consumers are c2pool-dash (via the set_script_check lambda in
+# main_dash.cpp; on by default whenever an input-script source exists, i.e. the
+# --embedded-utxo view or the live fold (--embedded-fold-live), opt out with
+# --embedded-fold-checkscripts=false, see coin/checkscripts_policy.hpp) and the
+# test_dash_mempool KAT; the shared LTC launcher never links it. SAFE-ADDITIVE,
+# src/impl/dash only.
 set(_dash_scriptcheck_root ${CMAKE_CURRENT_SOURCE_DIR}/coin/vendor/dashscript)
 add_library(dash_scriptcheck SHARED
     ${_dash_scriptcheck_root}/c2pool_scriptcheck.cpp

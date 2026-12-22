@@ -54,6 +54,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <cstdio>
 #include <future>
 #include <map>
 #include <memory>
@@ -186,7 +187,8 @@ struct Source {
 // A deterministic producer job (the run-loop's mint path), so the producer
 // branch of build_connection_coinbase is served too.
 std::optional<DASHWorkSource::ProducerJob> stub_producer_job(
-    const uint256& prev_share, const std::vector<unsigned char>& script, const DashWorkData& wd)
+    const uint256& prev_share, const std::vector<unsigned char>& script, const DashWorkData& wd,
+    const std::optional<double>& /*desired_share_difficulty*/ = std::nullopt)
 {
     DASHWorkSource::ProducerJob pj;
     pj.gentx_bytes = {0x01, 0x00, 0x00, 0x00};
@@ -213,7 +215,10 @@ std::string sha256d_hex(const std::string& s)
 
 // One session's serve, exactly the three calls core::StratumSession::
 // send_notify_work makes, in its order. Every field of the result goes into
-// the digest; the tx bodies go in by content (never by address).
+// the digest; the tx bodies go in by content (never by address). The one
+// exception is the job's header time, which follows the clock
+// (DASHWorkSource::job_time): the template's time stands in the digest, and
+// serve_session checks that the job's is not below it.
 struct Serve {
     json tmpl;
     std::vector<std::string> branches;
@@ -227,6 +232,8 @@ Serve serve_session(const DASHWorkSource& ws, const uint256& prev_share, const s
     s.tmpl     = ws.get_current_work_template();
     s.branches = ws.get_stratum_merkle_branches();
     s.cbr      = ws.build_connection_coinbase(prev_share, en1, script, {});
+    if (s.cbr.snapshot.has_header)
+        EXPECT_GE(uint64_t{s.cbr.snapshot.curtime}, s.tmpl.value("curtime", uint64_t{0}));
     return s;
 }
 
@@ -239,7 +246,8 @@ std::string serve_digest(const Serve& s)
     const auto& sn = c.snapshot;
     o << "|cb1:" << c.coinb1 << "|cb2:" << c.coinb2 << "|held:" << c.held
       << "|hdr:" << sn.has_header << ',' << sn.gbt_prevhash << ',' << sn.header_version << ','
-      << sn.block_nbits_hex << ',' << sn.curtime << ',' << sn.height << "|sub:" << sn.subsidy
+      << sn.block_nbits_hex << ',' << s.tmpl.value("curtime", uint64_t{0}) << ',' << sn.height
+      << "|sub:" << sn.subsidy
       << "|seg:" << sn.segwit_active << "|mweb:" << sn.mweb << ',' << sn.mweb_active
       << "|deg:" << sn.degraded << "|wc:" << sn.witness_commitment_hex << ','
       << sn.witness_root.GetHex() << "|ref:" << sn.frozen_ref.ref_hash.GetHex() << ','
@@ -350,10 +358,20 @@ public:
         const std::vector<unsigned char>& script,
         const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged) const override
     {
-        auto r = DASHWorkSource::build_connection_coinbase(prev_share, en1, script, merged);
-        std::lock_guard<std::mutex> lk(mu_);
-        built_.push_back(Built{script, r.snapshot.height, r.snapshot.tx_data});
-        return r;
+        return record(script, DASHWorkSource::build_connection_coinbase(prev_share, en1, script, merged));
+    }
+
+    // The entry a stratum session's job comes through.
+    core::stratum::CoinbaseResult build_connection_coinbase_for(
+        const core::stratum::PayoutKey& login_key, const uint256& prev_share, const std::string& en1,
+        const std::vector<unsigned char>& script,
+        const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged,
+        const std::optional<uint16_t>& share_donation = std::nullopt,
+        const std::optional<double>& desired_share_difficulty = std::nullopt) const override
+    {
+        return record(script, DASHWorkSource::build_connection_coinbase_for(
+                                  login_key, prev_share, en1, script, merged, share_donation,
+                                  desired_share_difficulty));
     }
 
     std::vector<Built> built() const
@@ -363,6 +381,14 @@ public:
     }
 
 private:
+    core::stratum::CoinbaseResult record(const std::vector<unsigned char>& script,
+                                         core::stratum::CoinbaseResult r) const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        built_.push_back(Built{script, r.snapshot.height, r.snapshot.tx_data});
+        return r;
+    }
+
     mutable std::mutex mu_;
     mutable std::vector<Built> built_;
 };
@@ -498,7 +524,30 @@ public:
 
     // Everything the miner was sent, in order, except the job id (a process-
     // wide counter) and extranonce1 (likewise).
-    std::string wire_digest() const { return sha256d_hex(wire_); }
+    // The digest of everything sent. A job's header time follows the clock
+    // (DASHWorkSource::job_time), so the k-th job is digested with the time of
+    // the template it was built over, template_times[k]; its own must be later
+    // than that one's, and later than the job's before it.
+    std::string wire_digest(const std::vector<uint32_t>& template_times) const
+    {
+        EXPECT_EQ(template_times.size(), notifies.size());
+        std::string wire;
+        size_t k = 0;
+        unsigned long before = 0;
+        for (json line : wire_) {
+            if (line.is_array() && k < template_times.size()) {
+                const unsigned long own = std::stoul(line[6].get<std::string>(), nullptr, 16);
+                EXPECT_GT(own, template_times[k]) << "job " << k;
+                EXPECT_GT(own, before) << "job " << k;
+                before = own;
+                char hex[9];
+                std::snprintf(hex, sizeof hex, "%08x", template_times[k++]);
+                line[6] = hex;
+            }
+            wire += (line.is_array() ? "notify:" : "diff:") + line.dump() + "\n";
+        }
+        return sha256d_hex(wire);
+    }
 
     std::string extranonce1;
     std::vector<json> notifies;     // mining.notify params, in order
@@ -510,19 +559,19 @@ private:
         if (!j.contains("method") || !j.contains("params") || !j["params"].is_array()) return;
         if (j["method"] == "mining.set_difficulty" && !j["params"].empty()) {
             difficulties.push_back(j["params"][0].get<double>());
-            wire_ += "diff:" + j["params"][0].dump() + "\n";
+            wire_.push_back(j["params"][0]);
         } else if (j["method"] == "mining.notify" && j["params"].size() >= 9) {
             notifies.push_back(j["params"]);
             json p = j["params"];
             p.erase(p.begin());   // job id
-            wire_ += "notify:" + p.dump() + "\n";
+            wire_.push_back(std::move(p));
         }
     }
 
     asio::io_context io_;
     tcp::socket sock_;
     asio::streambuf buf_;
-    std::string wire_;
+    std::vector<json> wire_;        // each message in order: a difficulty, or a job without its id
 };
 
 struct WireSession {
@@ -695,7 +744,10 @@ TEST(DashP5SharedTxHex, WireServesMatchThePreP5GoldenPerSession)
         ASSERT_FALSE(c->difficulties.empty());
         start_diffs.insert(c->difficulties.back());
         ASSERT_EQ(c->notifies.size(), 6u);
-        digests.push_back(c->wire_digest());
+        // run_wire_walk: three jobs over A, then one each over B, C and D.
+        const uint32_t a = tmpl_A().m_curtime;
+        digests.push_back(c->wire_digest(
+            {a, a, a, tmpl_B().m_curtime, tmpl_C().m_curtime, tmpl_D().m_curtime}));
     }
     EXPECT_EQ(en1s.size(), 4u) << "each session has its own extranonce1";
     EXPECT_EQ(start_diffs.size(), 4u) << "each session has its own difficulty";
@@ -1092,7 +1144,7 @@ TEST(DashP5SharedTxHex, StoreBetweenCachedWorkAndFreezeKeepsBodiesWithBranches)
     (void)serve_once(ws);
     bool stored_mid_serve = false;
     ws.set_producer_job_fn([&](const uint256& prev, const std::vector<unsigned char>& script,
-                               const DashWorkData& wd) {
+                               const DashWorkData& wd, const std::optional<double>&) {
         if (!stored_mid_serve) {
             stored_mid_serve = true;
             src.set(tmpl_C());

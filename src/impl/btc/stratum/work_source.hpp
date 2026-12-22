@@ -119,14 +119,19 @@ public:
                                              uint32_t height)>;
 
     /// PPLNS payout query: walks back N shares from prev_share_hash and
-    /// returns {payout_script_bytes → satoshi_amount}. main_btc.cpp wires
-    /// this to a lambda that calls
-    /// `p2p_node->tracker().get_v35_expected_payouts(...)` under a
-    /// TrackerReadGuard. Caller responsibility: apply finder fee
-    /// (subsidy/200 to the miner's payout, deducted from donation).
-    /// Returning an empty map means the share tracker isn't ready yet
-    /// (cold start, no chain) — we then fall back to a single-output
-    /// coinbase (full subsidy → miner) and skip the OP_RETURN.
+    /// returns {payout_script_bytes → satoshi_amount}, the donation script's
+    /// entry included. main_btc.cpp wires this to a lambda that calls
+    /// `get_expected_payouts` (V36) or `get_v35_expected_payouts` (below V36)
+    /// under a TrackerReadGuard, after setting the version's donation script
+    /// (set_donation_script), which the job then pays. The work source adds
+    /// the finder fee (subsidy/200 to the miner's payout, deducted from
+    /// donation) only to a job whose share is below V36.
+    /// Throws: no job (the job is held); main_btc throws for a V36 job while
+    /// the sharechain is busy, and when the V36 payouts cannot be computed.
+    /// An empty map (no PPLNS source yet) gives a job below V36 a
+    /// single-output coinbase (full subsidy → miner); a V36 job is held (the
+    /// V36 map always holds the donation entry). A V36 job keeps the 4000
+    /// largest payouts, as the V36 rebuild.
     /// The job's merged scripts (chain id -> the aux script the stratum session
     /// resolved for its login), passed to both the ref and the mint so the
     /// share's V36 merged_addresses match the OP_RETURN ref
@@ -354,6 +359,9 @@ public:
     /// Jobs refused because their merkle branches do not fold to the root over
     /// their own transactions (job_merkle_check.hpp) (/local_stats).
     uint64_t jobs_refused_merkle() const { return jobs_refused_merkle_.load(std::memory_order_relaxed); }
+    /// Jobs held because their outputs do not sum to the coinbase value
+    /// (/local_stats).
+    uint64_t jobs_held_output_sum() const { return jobs_held_output_sum_.load(std::memory_order_relaxed); }
     /// Won blocks whose transactions' merkle root is not their header's
     /// (check_won_block_body, after the dispatch; logged only).
     uint64_t won_blocks_merkle_mismatch() const
@@ -392,11 +400,11 @@ public:
     /// is constructed.
     void set_best_share_hash_fn(std::function<uint256()> fn);
 
-    /// Wire the PPLNS payout-map producer. Called once at startup. May be
-    /// left unset, in which case build_connection_coinbase falls back to
-    /// a single-output coinbase paying the full subsidy to the miner
-    /// (degraded mode — no c2pool sharechain participation but valid BTC
-    /// blocks still produced).
+    /// Wire the PPLNS payout-map producer (see PplnsFn). Called once at
+    /// startup. May be left unset, in which case build_connection_coinbase
+    /// falls back to a single-output coinbase paying the full subsidy to the
+    /// miner (degraded mode — no c2pool sharechain participation but valid
+    /// BTC blocks still produced).
     void set_pplns_fn(PplnsFn fn);
 
     /// Wire the V35 author outputs (see V35OutputsFn). Called once at
@@ -613,6 +621,7 @@ private:
     mutable std::atomic<uint64_t> last_job_block_weight_{0};
     mutable std::atomic<uint64_t> submits_refused_extranonce_{0};
     mutable std::atomic<uint64_t> jobs_refused_merkle_{0};
+    mutable std::atomic<uint64_t> jobs_held_output_sum_{0};
     mutable std::atomic<uint64_t> won_blocks_merkle_mismatch_{0};
     // Rate limits on the refusal logs (steady-clock seconds of the last line;
     // kNeverLogged: none yet).
@@ -621,6 +630,7 @@ private:
     mutable std::atomic<int64_t> rebuild_log_at_{kNeverLogged};
     mutable std::atomic<int64_t> extranonce_log_at_{kNeverLogged};
     mutable std::atomic<int64_t> merkle_log_at_{kNeverLogged};
+    mutable std::atomic<int64_t> output_sum_log_at_{kNeverLogged};
     // The block a job makes (build_connection_coinbase_once): whether it fits
     // and, when it does not, what it measured.
     struct JobFit {

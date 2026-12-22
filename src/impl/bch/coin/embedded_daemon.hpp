@@ -72,6 +72,7 @@
 #include "chain_seeds.hpp"      // bch_dns_seeds / bch_fixed_seeds (tier 1 + 2 data)
 #include "coin_peer_manager.hpp" // BchCoinPeerManager (--coin-p2p-discover: scored/diverse CoinAddrMan bank)
 #include "coin_peer_pool_p2p.hpp" // the coin peer pool (enable_coin_pool)
+#include "tx_admission_queue.hpp" // relayed txs wait here for the admission worker
 #include "abla_backfill.hpp"    // AblaBackfill (rate-limited anchor -> tip body catch-up)
 #include "header_ibd.hpp"       // headers_caught_up (header IBD over)
 
@@ -84,6 +85,8 @@
 #include <nlohmann/json.hpp> // ABLA cursor file
 
 #include <algorithm>
+#include <array>
+#include <condition_variable>
 #include <future>
 #include <chrono>
 #include <ctime>
@@ -186,6 +189,7 @@ public:
         if (m_pin_timer)
             m_pin_timer->stop();
         m_coin_pool.reset();   // every slot dropped
+        stop_admission_worker();   // no delivery is queued after the pool is gone
         if (m_emergency_timer)
             m_emergency_timer->stop();
         if (m_backfill_timer)
@@ -287,6 +291,10 @@ public:
                                   : nlohmann::json::array();
             for (std::size_t i = 0; i < wd.m_txs.size(); ++i) {
                 MutableTransaction mtx(wd.m_txs[i]);
+                // BCHN sent it: noted under the protected key, so the relay
+                // quorum (pool mode) counts it eligible.
+                if (m_relay_protected)
+                    m_pool.note_relay(compute_txid(mtx), *m_relay_protected);
                 bool ok = false;
                 if (i < jtx.size() && jtx[i].is_object()
                         && jtx[i].contains("fee") && jtx[i]["fee"].is_number()) {
@@ -1515,6 +1523,21 @@ private:
         w.on_headers = [this](const std::vector<BlockHeaderType>& hs) { m_node.new_headers.happened(hs); };
         w.on_block_announced = [this](const uint256& h) { m_node.new_block.happened(h); };
         w.on_tx = [this](const Transaction& tx) { m_node.new_tx.happened(tx); };
+        // Relayed transactions: every announcement and every delivery is
+        // noted in the mempool's relay quorum under the peer's quorum key
+        // (relay_quorum_key: every non-routable peer one key); a delivery
+        // waits in the admission queue under the peer's key until the
+        // admission worker takes it (add_relayed_tx). A txid in the pool or
+        // in the refusal cache is not asked for.
+        m_relay_protected = relay_protected_key(peer);
+        m_pool.set_relay_protected(m_relay_protected);
+        m_pool.enable_relay_quorum(true);
+        w.on_tx_announced = [this](const uint256& id, const std::string& key) {
+            m_pool.note_relay(id, btc::coin::relay_quorum_key(key, m_relay_protected));
+        };
+        w.on_tx_from = [this](const std::string& key, const Transaction& tx) { queue_relayed_tx(key, tx); };
+        w.tx_wanted = [this](const uint256& id) { return m_pool.tx_wanted(id); };
+        start_admission_worker();
         // Every delivered body (a body asked for again included) feeds the
         // coin node's full_block: ABLA feed, block connector, mempool cleanup.
         w.on_body_in_order = [this](const BlockType& b) { m_node.full_block.happened(b); };
@@ -1550,6 +1573,85 @@ private:
                  << (pin_resolves ? " (resolving)" : "");
         return true;
     }
+
+    /// The relay quorum's protected key: the configured --peer when it is an
+    /// address (the operator's own daemon, as the pool keys it); else
+    /// kRpcRelayKey, the key BCHN's RPC transactions are noted under.
+    static constexpr const char* kRpcRelayKey = "bchn-rpc";
+    static std::optional<std::string> relay_protected_key(const NetService& peer) {
+        if (peer.port() != 0)
+            if (auto ep = PeerEndpoint::from(peer))
+                return ep->to_string();
+        return std::string(kRpcRelayKey);
+    }
+
+    /// A delivered transaction joins the admission queue under its peer's key
+    /// (io thread); one the queue cannot keep is dropped and counted.
+    void queue_relayed_tx(const std::string& peer_key, const Transaction& tx) {
+        MutableTransaction mtx(tx);
+        const size_t bytes = pack(mtx).size();
+        if (!m_admit_queue.push(peer_key, std::move(mtx), bytes))
+            return;
+        { std::lock_guard<std::mutex> lk(m_admit_mu); }   // the worker is waiting or sees the item
+        m_admit_cv.notify_one();
+    }
+
+    /// The admission worker: takes queued transactions round-robin over the
+    /// peers, notes each under its sender's quorum key, and admits it
+    /// (Mempool::add_relayed_tx). No UTXO view on this path: a relayed tx is
+    /// unpriced until recompute_unknown_fees prices it.
+    void start_admission_worker() {
+        if (m_admit_thread.joinable())
+            return;
+        {
+            std::lock_guard<std::mutex> lk(m_admit_mu);
+            m_admit_stop = false;
+        }
+        m_admit_thread = std::thread([this]() {
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lk(m_admit_mu);
+                    m_admit_cv.wait(lk, [this]() { return m_admit_stop || m_admit_queue.size() > 0; });
+                    if (m_admit_stop)
+                        return;
+                }
+                while (auto item = m_admit_queue.pop()) {
+                    admit_relayed(*item);
+                    std::lock_guard<std::mutex> lk(m_admit_mu);
+                    if (m_admit_stop)
+                        return;
+                }
+            }
+        });
+    }
+    void stop_admission_worker() {
+        {
+            std::lock_guard<std::mutex> lk(m_admit_mu);
+            m_admit_stop = true;
+        }
+        m_admit_cv.notify_all();
+        if (m_admit_thread.joinable())
+            m_admit_thread.join();
+        m_admit_queue.clear();
+    }
+    void admit_relayed(const TxAdmissionQueue::Item& item) {
+        m_pool.note_relay(compute_txid(item.tx), btc::coin::relay_quorum_key(item.peer, m_relay_protected));
+        const char* why = nullptr;
+        const RelayAdmit r = m_pool.add_relayed_tx(item.tx, nullptr, &why);
+        m_admit_count[static_cast<size_t>(r)].fetch_add(1, std::memory_order_relaxed);
+        if (r == RelayAdmit::refused)
+            LOG_DEBUG_COIND << "[EMB-BCH] relayed tx from " << item.peer << " refused: " << (why ? why : "?");
+    }
+
+public:
+    /// Relayed transactions by add_relayed_tx outcome; the admission queue's
+    /// depth and drops.
+    uint64_t relay_admit_count(RelayAdmit r) const {
+        return m_admit_count[static_cast<size_t>(r)].load(std::memory_order_relaxed);
+    }
+    size_t relay_queue_depth() const { return m_admit_queue.size(); }
+    uint64_t relay_queue_dropped() const { return m_admit_queue.dropped(); }
+private:
 
     /// A hostname --peer: resolved on the io_context (IPv4 first), retried
     /// every PIN_RETRY_SEC until it resolves, refreshed every
@@ -1864,6 +1966,16 @@ private:
     bool                                m_pool_exclusive = false;
     size_t                              m_pool_target = POOL_TARGET_PEERS;
     std::unique_ptr<CoinPeerPool>       m_coin_pool;
+    // Relayed transactions (start_coin_pool): the queue the pool's io thread
+    // fills and the admission worker drains into m_pool; stop() joins the
+    // worker before m_pool goes.
+    std::optional<std::string>          m_relay_protected;
+    TxAdmissionQueue                    m_admit_queue;
+    std::mutex                          m_admit_mu;
+    std::condition_variable             m_admit_cv;
+    bool                                m_admit_stop = false;
+    std::thread                         m_admit_thread;
+    std::array<std::atomic<uint64_t>, 5> m_admit_count{};
     std::unique_ptr<core::Timer>        m_pool_timer;
     std::shared_ptr<std::vector<NetService>> m_pool_pins;   // the pins the pool dials (io thread)
     std::unique_ptr<core::Timer>        m_pin_timer;          // hostname pin resolution

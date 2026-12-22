@@ -72,9 +72,14 @@
 //     At most kCoinPoolSeenTxMax records, the oldest dropped first, each for
 //     kCoinPoolSeenTtlSec; a caller's fetch of one asked before renews its
 //     ask with a new record, and a dropped record takes its transaction only
-//     when it is that transaction's newest. Announcements and deliveries
-//     reach the relay sink (on_tx_announced, on_tx_from) only from a peer
-//     that relays witness data (PoolPeer::witness);
+//     when it is that transaction's newest. Deliveries reach the relay sink
+//     (on_tx_from) only from a peer that relays witness data
+//     (PoolPeer::witness). Announcements reach it (on_tx_announced) from a
+//     wtxidrelay peer that relays witness data; for a coin whose txid covers
+//     every byte (coin_txid_covers_all_bytes), every announcement, whatever
+//     wtxidrelay() and witness() report (tx_announcement_noted). An
+//     announcement not tracked yet is asked for only if tx_wanted allows it
+//     (optional);
 //   - a won block goes to every pooled peer with a completed handshake; the
 //     same bytes (SHA256d of the whole block) once per kCoinPoolRelayDedupSec;
 //   - the dashboard rows: one per pooled peer with a completed handshake;
@@ -170,6 +175,25 @@ inline std::string relay_quorum_key(const std::string& peer_key, const std::opti
     const std::string host = core::coin::TxAnnounceQuorum::host_of(peer_key);
     return classify_address(host) == AddrClass::routable ? peer_key : std::string(kRelayNonRoutableKey);
 }
+/// A coin whose txid covers every byte of the transaction (no witness: the
+/// txid is the wtxid) declares `static constexpr bool kTxidCoversAllBytes =
+/// true;`. For such a coin a txid (MSG_TX) announcement names one exact copy,
+/// so it is reported to on_tx_announced like a BIP 339 wtxid announcement.
+template <typename Coin>
+inline constexpr bool coin_txid_covers_all_bytes = false;
+template <typename Coin>
+    requires requires { Coin::kTxidCoversAllBytes; }
+inline constexpr bool coin_txid_covers_all_bytes<Coin> = static_cast<bool>(Coin::kTxidCoversAllBytes);
+
+/// Whether a transaction announcement from a peer reaches on_tx_announced:
+/// a wtxid announcement (a BIP 339 peer that relays witness data), or any
+/// announcement for a coin whose txid covers every byte.
+template <typename Coin>
+constexpr bool tx_announcement_noted(bool wtxidrelay, bool witness)
+{
+    return (wtxidrelay && witness) || coin_txid_covers_all_bytes<Coin>;
+}
+
 inline constexpr size_t  kCoinPoolTxAnnouncersMax   = 8;
 /// Transactions asked of one peer and not answered yet: at most this many
 /// (Core net_processing.cpp MAX_PEER_TX_REQUEST_IN_FLIGHT). A new
@@ -479,13 +503,20 @@ struct BasicCoinPeerPoolHost {
     std::function<void(const std::string& key)>              on_unconnecting_headers;
     std::function<void(const uint256&)>                      on_block_announced;  // optional
     std::function<void(const Transaction&)>                  on_tx;               // optional
-    /// Relay eligibility (optional): every transaction announcement a
-    /// wtxidrelay slot makes (BIP 339: the id is a wtxid; a txid
-    /// announcement is never reported), and every transaction a slot
-    /// delivers (asked of it, before on_tx), each with that slot's key; from
-    /// a slot whose peer relays witness data (PoolPeer::witness) only.
+    /// Relay eligibility (optional), each with the slot's key:
+    /// on_tx_announced: every transaction announcement a wtxidrelay slot
+    /// whose peer relays witness data makes (BIP 339: the id is a wtxid);
+    /// for a coin whose txid covers every byte, every announcement of any
+    /// slot, whatever wtxidrelay() and witness() report
+    /// (tx_announcement_noted). on_tx_from: every transaction a slot whose
+    /// peer relays witness data (PoolPeer::witness) delivers (asked of it,
+    /// before on_tx).
     std::function<void(const uint256& id, const std::string& key)>      on_tx_announced;
     std::function<void(const std::string& key, const Transaction& tx)> on_tx_from;
+    /// Whether a transaction announced and not tracked yet is asked for
+    /// (optional; unset = every one is). The announcement still reaches
+    /// on_tx_announced first.
+    std::function<bool(const uint256& id)>                             tx_wanted;
     /// A valid block body, once, on arrival (mempool cleanup, work refresh).
     std::function<void(const BlockType&)>                    on_full_block;       // optional
     /// The same body in chain order (the UTXO connect; optional). For a body
@@ -1318,14 +1349,17 @@ private:
             m_bodies.at(hash).eligible = eligible;
             return true;
         }
-        // A txid (MSG_TX) announcement is never noted.
-        if (m_host.on_tx_announced && s->peer->wtxidrelay() && s->peer->witness())
+        // A txid (MSG_TX) announcement is noted only for a coin whose txid
+        // covers every byte (coin_txid_covers_all_bytes).
+        if (m_host.on_tx_announced && tx_announcement_noted<Coin>(s->peer->wtxidrelay(), s->peer->witness()))
             m_host.on_tx_announced(hash, key);
         auto it = m_txs.find(hash);
         if (it != m_txs.end()) {
             note_announcer(it->second, *s);
             return false;
         }
+        if (m_host.tx_wanted && !m_host.tx_wanted(hash))
+            return false;
         // Past kCoinPoolTxInFlightMax asks in flight to it: asked of it once
         // one is answered or times out (drain_deferred).
         if (s->tx_in_flight.size() >= kCoinPoolTxInFlightMax) {

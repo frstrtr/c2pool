@@ -3,7 +3,8 @@ name: Release matrix
 # V36 ship packaging (integrator dispatch 2026-06-10): one workflow builds
 # every coin binary on every platform at tag time and emits a single
 # SHA256SUMS, matching the v0.1.x-alpha release shape
-# (c2pool-<coin>-<version>-<platform>.{tar.gz,zip} + SHA256SUMS).
+# (c2pool-<coin>-<version>-<platform>.{tar.gz,zip} + SHA256SUMS), and
+# SHA256SUMS-CONTENTS, the sha256 of every file inside every package.
 #
 # Coins: btc, ltc (carries doge merged-mining aux — no separate doge
 # binary), dgb, dash, bch, bip110 (Bitcoin Knots BLAKE2b hard fork —
@@ -36,7 +37,10 @@ name: Release matrix
 #
 # Publishing: the checksums job assembles all packages and, on tags,
 # creates a DRAFT GitHub release. Publishing the draft is a manual
-# operator action — CI never publishes.
+# operator action — CI never publishes. CI holds no signing key: before
+# publishing, the operator signs SHA256SUMS and SHA256SUMS-CONTENTS offline
+# (gpg --detach-sign --armor, one .asc per file) and uploads both .asc files
+# to the draft.
 
 on:
   push:
@@ -86,7 +90,14 @@ jobs:
       matrix:
         coin: ${{ fromJSON(github.event.inputs.coins || '["btc","ltc","dgb","dash","bch","bip110"]') }}
     steps:
+      # Full history with tags: the version string compiled into the binary is
+      # `git describe --tags` (cmake/GenerateVersionHeader.cmake). The default
+      # depth-1 checkout has no tags, so a branch build printed the bare hash
+      # and a rebuild of the same commit from a normal clone got other bytes.
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Resolve version
         id: ver
@@ -133,8 +144,10 @@ jobs:
           exec {lockfd}>/tmp/c2pool-apt.lock
           flock "$lockfd"
           sudo apt-get update -qq
+          # No libssl-dev or libsecp256k1-dev: the package links the pinned
+          # OpenSSL and libsecp256k1 built below.
           sudo apt-get install -y --no-install-recommends \
-            g++ cmake make libleveldb-dev libsecp256k1-dev libssl-dev
+            g++ cmake make libleveldb-dev
 
       - uses: actions/setup-python@v6
         if: steps.presence.outputs.exists == '1'
@@ -173,6 +186,59 @@ jobs:
             --build=missing \
             --output-folder=build_${{ matrix.coin }}
 
+      # The TLS stratum listener links a pinned OpenSSL, built from the release
+      # tarball (version + sha256 in scripts/ci/build_linux_openssl.sh), not the
+      # runner's libssl-dev: the github-hosted fallback would give Ubuntu 24.04's
+      # OpenSSL 3.0 (out of upstream support) and the self-hosted host whatever
+      # it has installed. Built once per pin and reused: self-hosted keeps the
+      # prefix in $HOME (the coin cells share the host, so the build is
+      # serialized with flock), github-hosted restores it from the Actions cache.
+      - name: Restore pinned OpenSSL (github-hosted only)
+        if: steps.presence.outputs.exists == '1' && runner.environment == 'github-hosted'
+        uses: actions/cache@v5
+        with:
+          path: ~/.c2pool-deps/linux-openssl
+          key: linux-openssl-ubuntu24-${{ hashFiles('scripts/ci/build_linux_openssl.sh') }}
+
+      - name: Provision pinned OpenSSL
+        if: steps.presence.outputs.exists == '1'
+        run: |
+          # One prefix per DEPS_KEY: a run of another ref with another pin
+          # builds its own and never removes the one this run links.
+          prefix="$HOME/.c2pool-deps/linux-openssl/$(bash scripts/ci/build_linux_openssl.sh --key)"
+          mkdir -p "$HOME/.c2pool-deps/linux-openssl"
+          exec {lockfd}>"$HOME/.c2pool-deps/linux-openssl.lock"
+          flock "$lockfd"
+          JOBS="${BUILD_J:-4}" bash scripts/ci/build_linux_openssl.sh "$prefix"
+          flock -u "$lockfd"
+          echo "C2POOL_OPENSSL_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "pinned OpenSSL: $(bash scripts/ci/build_linux_openssl.sh --version) at $prefix"
+
+      # libsecp256k1 at the same pinned tag + commit as macOS and Windows
+      # (scripts/ci/build_linux_secp256k1.sh), not the runner's libsecp256k1-dev
+      # (0.2.0 on the github-hosted ubuntu-24.04 fallback, whatever is installed
+      # on the self-hosted host). Shared, so the Package step bundles it into
+      # lib/ exactly as it did the distro .so. Same reuse scheme as OpenSSL.
+      - name: Restore pinned libsecp256k1 (github-hosted only)
+        if: steps.presence.outputs.exists == '1' && runner.environment == 'github-hosted'
+        uses: actions/cache@v5
+        with:
+          path: ~/.c2pool-deps/linux-secp256k1
+          key: linux-secp256k1-ubuntu24-${{ hashFiles('scripts/ci/build_linux_secp256k1.sh') }}
+
+      - name: Provision pinned libsecp256k1
+        if: steps.presence.outputs.exists == '1'
+        run: |
+          # One prefix per DEPS_KEY: a run of another ref with another pin
+          # builds its own and never removes the one this run links.
+          prefix="$HOME/.c2pool-deps/linux-secp256k1/$(bash scripts/ci/build_linux_secp256k1.sh --key)"
+          mkdir -p "$HOME/.c2pool-deps/linux-secp256k1"
+          exec {lockfd}>"$HOME/.c2pool-deps/linux-secp256k1.lock"
+          flock "$lockfd"
+          JOBS="${BUILD_J:-4}" bash scripts/ci/build_linux_secp256k1.sh "$prefix"
+          flock -u "$lockfd"
+          echo "C2POOL_SECP256K1_ROOT=$prefix" >> "$GITHUB_ENV"
+
       # DASH cell only: build/reuse the pinned dashbls prefix and export
       # DASHBLS_ROOT, so the configure below links the REAL BLS12-381 verifier.
       # Without this the packaged c2pool-dash carries the fail-closed stub and
@@ -203,12 +269,21 @@ jobs:
           esac
           # -DC2POOL_STRATUM_TLS=ON: the TLS stratum listener (--stratum-tls) is
           # a HARD requirement of the Linux package -- cmake FATAL_ERRORs when
-          # OpenSSL (libssl-dev, static libs) is missing -- so this cell cannot
-          # quietly package a tls=off binary. Static OpenSSL: no new .so to bundle.
+          # OpenSSL (static libs) is missing -- so this cell cannot quietly
+          # package a tls=off binary. Static OpenSSL: no new .so to bundle.
+          # OPENSSL_ROOT_DIR + PKG_CONFIG_PATH point find_package(OpenSSL) and
+          # the static-dependency probe at the pinned OpenSSL; the configure
+          # log line "stratum TLS listener: ENABLED (OpenSSL <version>: ...)"
+          # names the version that was found.
+          PKG_CONFIG_PATH="$C2POOL_OPENSSL_ROOT/lib/pkgconfig" \
           cmake -S . -B build_${{ matrix.coin }} \
             -DCMAKE_TOOLCHAIN_FILE=build_${{ matrix.coin }}/conan_toolchain.cmake \
             -DCMAKE_BUILD_TYPE=Release \
             -DC2POOL_STRATUM_TLS=ON \
+            -DC2POOL_BUILD_RPATH_ORIGIN=ON \
+            -DOPENSSL_ROOT_DIR="$C2POOL_OPENSSL_ROOT" \
+            -DSECP256K1_LIBRARIES="$C2POOL_SECP256K1_ROOT/lib/libsecp256k1.so" \
+            -DSECP256K1_INCLUDE_DIRS="$C2POOL_SECP256K1_ROOT/include" \
             $EXTRA
 
       # Boost header-integrity + version gate: a torn/mixed Boost tree or an
@@ -224,12 +299,73 @@ jobs:
         if: steps.presence.outputs.exists == '1'
         run: cmake --build build_${{ matrix.coin }} --target c2pool-${{ matrix.coin }} -j"${BUILD_J:-4}"
 
-      - name: Smoke test (--help)
+      - name: Smoke test (--help, --version)
         if: steps.presence.outputs.exists == '1'
         run: |
           BIN=build_${{ matrix.coin }}/src/c2pool/c2pool-${{ matrix.coin }}
           file "$BIN"
           "$BIN" --help 2>&1 | head -5 || true
+          # The version line names the OpenSSL the binary links; it must be the
+          # pinned one (a fallback to a host libssl would show here). The line
+          # is the last one printed (c2pool-dash prints [init] lines first).
+          line="$("$BIN" --version | tail -n 1)"
+          echo "--version: $line"
+          want="$(bash scripts/ci/build_linux_openssl.sh --version)"
+          got="$(printf '%s\n' "$line" | sed -n 's/.* openssl=\([^ ]*\).*/\1/p')"
+          if [ "$got" != "$want" ]; then
+            echo "::error::c2pool-${{ matrix.coin }} --version says openssl=${got:-<missing>}, expected the pinned $want"
+            exit 1
+          fi
+
+      # The OpenSSL and libsecp256k1 this package links are built above from
+      # pinned sources, while build.yml's tests link the build host's own
+      # copies. Build and run, against the pinned ones: the TLS listener cases
+      # and the script-verify cases libsecp256k1 signs and checks
+      # (release_pinned_libs_kat), and in the dash cell also the vendored Dash
+      # interpreter's CheckInputScripts cases (test_dash_mempool). Fails if a
+      # test links another libsecp256k1 or a shared libssl, or if the TLS cases
+      # were compiled out.
+      - name: KATs against the pinned OpenSSL and libsecp256k1
+        if: steps.presence.outputs.exists == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          B=build_${{ matrix.coin }}
+          SECP_LIB="$C2POOL_SECP256K1_ROOT/lib"
+          check_links() {  # $1 = an ELF file built here
+            local deps
+            deps="$(ldd "$1")"
+            printf '%s\n' "$deps" | grep -E 'libsecp256k1|libssl|libcrypto' || true
+            if ! printf '%s\n' "$deps" | grep -E '^\s*libsecp256k1\.so' | grep -qF "=> $SECP_LIB/"; then
+              echo "::error::$1 does not load libsecp256k1 from the pinned prefix $SECP_LIB"; exit 1
+            fi
+            if printf '%s\n' "$deps" | grep -qE '^\s*lib(ssl|crypto)\.so'; then
+              echo "::error::$1 loads a shared libssl/libcrypto; the pinned OpenSSL is static"; exit 1
+            fi
+          }
+          # $1 = target, $2 = gtest filter, $3... = suites that must each list
+          # at least one test (gtest exits 0 on a filter that matches nothing).
+          run_kats() {
+            local bin list suite n
+            cmake --build "$B" --target "$1" -j"${BUILD_J:-4}"
+            bin="$(find "$B" -type f -name "$1" -perm -u+x | head -n 1)"
+            [ -n "$bin" ] || { echo "::error::$1 was not built"; exit 1; }
+            check_links "$bin"
+            list="$("$bin" --gtest_list_tests --gtest_filter="$2")"
+            for suite in "${@:3}"; do
+              n="$(printf '%s\n' "$list" | awk -v s="$suite." '$0==s{f=1;next} /^[^ ]/{f=0} f&&/^  /{c++} END{print c+0}')"
+              echo "$1: $suite lists $n tests"
+              [ "$n" -gt 0 ] || { echo "::error::$1 lists no $suite tests (compiled out or renamed?)"; exit 1; }
+            done
+            "$bin" --gtest_filter="$2"
+          }
+          run_kats release_pinned_libs_kat 'StratumTls*:ScriptVerifyApi*' StratumTlsSession ScriptVerifyApi
+          if [ "${{ matrix.coin }}" = dash ]; then
+            run_kats test_dash_mempool 'DashCheckInputScripts*' DashCheckInputScripts
+            lib="$(find "$B" -type f -name 'libdash_scriptcheck.so*' | head -n 1)"
+            [ -n "$lib" ] || { echo "::error::libdash_scriptcheck.so was not built"; exit 1; }
+            check_links "$lib"
+          fi
 
       # Positive assertion on the ARTEFACT, not on the flags: the freshly built
       # (unstripped) c2pool-dash must actually carry the dashbls backend.
@@ -251,7 +387,11 @@ jobs:
           # DOA: this step hardcoded libsecp256k1.so.2 while the runner's
           # libsecp256k1-dev provides .so.1 — find matched nothing and the binary's
           # only dynamic non-glibc dependency went unbundled. Resolve, don't guess.
-          ldd "${PKG}/c2pool-${COIN}" | awk '/=> \//{print $3}' | while read -r so; do
+          # ldd reads the binary in the build tree: its in-tree RUNPATH entries
+          # are $ORIGIN-relative (-DC2POOL_BUILD_RPATH_ORIGIN=ON above,
+          # cmake/ReproducibleBuild.cmake), so they resolve there
+          # (libdash_scriptcheck.so) and not from the copy in ${PKG}/.
+          ldd "build_${COIN}/src/c2pool/c2pool-${COIN}" | awk '/=> \//{print $3}' | while read -r so; do
             case "$(basename "$so")" in
               libc.so*|libm.so*|libdl.so*|librt.so*|libpthread.so*|ld-linux*|libstdc++.so*|libgcc_s.so*|libresolv.so*) continue ;;
             esac
@@ -272,7 +412,19 @@ jobs:
           # paths: c2pool-<coin> -> $ORIGIN/lib, lib/*.so that carry a RUNPATH ->
           # $ORIGIN. Fails if the binary has no $ORIGIN/lib entry at all.
           cmake -DPKG_DIR="${PKG}" -P scripts/ci/linux_pkg_normalize_runpath.cmake
-          tar czf "${PKG}.tar.gz" "${PKG}/"
+          # Deterministic tarball: entries sorted by name, every mtime set to the
+          # commit time, owner 0:0 by number, no group/other write bit, and gzip
+          # with no name or time stamp. A plain `tar czf` records the copy time
+          # of every file, the runner's user and the directory read order.
+          # pipefail: the step shell is `bash -e` without it, and a tar that
+          # fails inside the pipe must still fail the step.
+          set -o pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          tar --sort=name --format=gnu \
+              --mtime="@${SOURCE_DATE_EPOCH}" \
+              --owner=0 --group=0 --numeric-owner \
+              --mode='u+rwX,go+rX,go-w' \
+              -cf - "${PKG}/" | gzip -n > "${PKG}.tar.gz"
 
       # ...and again on the STRIPPED binary that is actually inside the tarball
       # users download. The rodata leg of the guard survives strip, so this is a
@@ -922,20 +1074,28 @@ jobs:
       - name: Build secp256k1
         if: steps.presence.outputs.exists == '1'
         run: |
+          # Pinned tag + commit, the same as the macOS (scripts/ci/build_macos_deps.sh)
+          # and Linux (scripts/ci/build_linux_secp256k1.sh) lanes; change all
+          # three together. Upstream's default branch moves under every build.
+          $secpRef = "v0.8.0"
+          $secpCommit = "6e2c8bc4ecdc6e71dbe7a368f360d8d453ce435d"
           # Bounded retry + shallow: survive a stalled fetch on the lossy
           # WAN uplink (GIT_HTTP_LOW_SPEED_* aborts the stall in ~20s).
           for ($i = 1; $i -le 3; $i++) {
-            git clone --depth 1 https://github.com/bitcoin-core/secp256k1 secp256k1-src
+            git clone --depth 1 --branch $secpRef https://github.com/bitcoin-core/secp256k1 secp256k1-src
             if ($LASTEXITCODE -eq 0) { break }
             if ($i -eq 3) { Write-Host "::error::secp256k1 clone failed after 3 attempts"; exit 1 }
             Write-Host "::warning::secp256k1 clone attempt $i/3 stalled; retrying"
             Remove-Item -Recurse -Force secp256k1-src -ErrorAction SilentlyContinue
             Start-Sleep -Seconds ($i * 5)
           }
+          $secpGot = (git -C secp256k1-src rev-parse HEAD).Trim()
+          if ($secpGot -ne $secpCommit) { Write-Host "::error::secp256k1 $secpRef resolved to $secpGot, expected $secpCommit"; exit 1 }
           # -DSECP256K1_ENABLE_MODULE_RECOVERY=ON: upstream defaults this module
           # OFF, and with it off the recovery header (secp256k1_recovery.h) is
-          # NOT installed and the recovery symbols are NOT compiled. Linux gets
-          # it from libsecp256k1-dev, macOS from scripts/ci/build_macos_deps.sh;
+          # NOT installed and the recovery symbols are NOT compiled. Linux packages
+          # get it from scripts/ci/build_linux_secp256k1.sh, macOS from
+          # scripts/ci/build_macos_deps.sh;
           # this source build must enable it explicitly so spork.hpp's
           # <secp256k1_recovery.h> resolves and secp256k1_ecdsa_recover* link.
           cmake -B secp256k1-src/build -S secp256k1-src -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${env:GITHUB_WORKSPACE}/secp256k1" -DSECP256K1_ENABLE_MODULE_RECOVERY=ON -DSECP256K1_BUILD_TESTS=OFF -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF -DSECP256K1_BUILD_BENCHMARK=OFF -DSECP256K1_BUILD_EXAMPLES=OFF
@@ -1142,19 +1302,36 @@ jobs:
           if-no-files-found: warn
 
   # ════════════════════════════════════════════════════════════════════════════
-  # Aggregate: single SHA256SUMS over every produced package; on tags,
-  # attach everything to a DRAFT release (operator publishes manually).
+  # Aggregate: single SHA256SUMS over every produced package, and
+  # SHA256SUMS-CONTENTS over every file inside them; on tags, attach
+  # everything to a DRAFT release (operator signs both lists offline and
+  # publishes manually).
   # if: always() — runs even when some coin cells are red or skipped, so a
   # red btc never blocks the other coins' packages from shipping.
   # ════════════════════════════════════════════════════════════════════════════
   checksums:
     name: SHA256SUMS + draft release
-    runs-on: ${{ inputs.force-github-hosted != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
+    # GitHub-hosted always: the job builds nothing, and its 7-Zip (APFS .dmg
+    # reader) then comes from the image's apt, not from a build host.
+    runs-on: ubuntu-24.04
     needs: [linux, macos-universal, windows]
     if: always() && github.event_name != 'schedule'
     permissions:
       contents: write
     steps:
+      # The contents script. Checked out into .ci-src, not the workspace
+      # root: a root checkout
+      # would clean dist/ (see the .github/actions checkout before Prune).
+      - name: Check out the package contents script
+        uses: actions/checkout@v6
+        with:
+          path: .ci-src
+          sparse-checkout: |
+            scripts/ci
+          sparse-checkout-cone-mode: true
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Download all packages
         uses: actions/download-artifact@v7
         with:
@@ -1169,11 +1346,53 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+
+      # 7-Zip reads the .dmg packages (an APFS volume in a UDZO image);
+      # 7-Zip 23.01 from Ubuntu 24.04 does. This job runs on GitHub-hosted
+      # ubuntu-24.04, which gets it from apt if the image lacks it. On any
+      # other runner without 7z the job stops here rather than ship a
+      # contents list without the macOS installers.
+      - name: Provision 7-Zip (reads the .dmg packages)
+        run: |
+          if ! ls dist/*.dmg >/dev/null 2>&1; then
+            echo "No .dmg in dist; 7-Zip not needed."
+          elif command -v 7z >/dev/null 2>&1 || command -v 7zz >/dev/null 2>&1; then
+            { 7z i 2>/dev/null || 7zz i; } | sed -n '2p'
+          elif [ "${{ runner.environment }}" = "github-hosted" ]; then
+            exec {lockfd}>/tmp/c2pool-apt.lock
+            flock "$lockfd"
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends 7zip
+          else
+            echo "::error::7z is not installed on ${RUNNER_NAME:-this runner}; SHA256SUMS-CONTENTS needs it to read the .dmg packages (Ubuntu 24.04: apt-get install 7zip)."
+            exit 1
+          fi
+
+      # One line per file inside each package: "<sha256>  <package>/<path>",
+      # <package> as named in SHA256SUMS. Runs after SHA256SUMS, so
+      # SHA256SUMS still lists the packages only. setup.exe is not listed:
+      # no released tool on Linux reads its Inno Setup data (SHA256SUMS
+      # lists the installer itself).
+      - name: Generate SHA256SUMS-CONTENTS
+        run: |
+          python3 -I .ci-src/scripts/ci/package_contents_sha256.py dist \
+            > "${RUNNER_TEMP}/SHA256SUMS-CONTENTS"
+          mv "${RUNNER_TEMP}/SHA256SUMS-CONTENTS" dist/SHA256SUMS-CONTENTS
+          echo "SHA256SUMS-CONTENTS: $(wc -l < dist/SHA256SUMS-CONTENTS) files"
+          grep -E '/c2pool-[a-z0-9]+(\.exe)?$' dist/SHA256SUMS-CONTENTS
+          echo "Sign offline before publishing, then upload both .asc files to the draft:"
+          echo "  gpg --detach-sign --armor SHA256SUMS"
+          echo "  gpg --detach-sign --armor SHA256SUMS-CONTENTS"
+
       - name: Upload SHA256SUMS
         uses: actions/upload-artifact@v7
         with:
           name: SHA256SUMS
-          path: dist/SHA256SUMS
+          path: |
+            dist/SHA256SUMS
+            dist/SHA256SUMS-CONTENTS
 
       # Idempotent draft assembly: a v-tag draft may already exist from a prior
       # re-run of this job. gh release create is NOT idempotent -- it spawns a

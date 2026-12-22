@@ -844,7 +844,7 @@ public:
     }
     // The node lock's busy total (ms).
     std::uint64_t node_busy_ms() { return lock_.busy_ms(); }
-    // The KATs: a due end of K_NCU is tried only at the tick (the window between the last judged frame and its end).
+    // The KATs: a due K_CAUGHT is tried only at the tick (the window between the last judged frame and its end).
     void test_defer_ends(bool on) { defer_ends_ = on; }
     // Parks a carrier frame of `peer` in the verify parked list, run again at `not_before_ms` (default: never; the
     // parked-cap KAT); `key_fails`: the job's count.
@@ -1885,7 +1885,7 @@ private:
             const NodeGuard g(*this);
             node_->disconnect(p);
             strip_gone_peer_asks_locked(p);
-            // a departure: the peer's catch-up and hand-over leave the count together with its HELLO, and K_NCU's end
+            // a departure: the peer's catch-up and hand-over leave the count together with its HELLO, and the catch-up's end
             // is evaluated (E-193)
             {
                 std::lock_guard<std::mutex> lk(cumtx_);
@@ -3455,14 +3455,14 @@ private:
     }
     // Under the node lock and cumtx_: a store not caught up whose catch-ups all ended (those of peers whose connection
     // is open: each HELLO tip held, or a reply that ended its catch-up by the node's own decision; a hand-over to the
-    // joiner whose pair lives is no end, E-166 (v)) is caught up (its record leaves the store) once the node holds no
+    // joiner whose pair lives is no end, E-166 (v)) is caught up (the store gets its mark) once the node holds no
     // frame it received and has not judged, and no parked frame whose parent it holds (E-193); until then the end is
     // due and is tried again after each judged frame and at each tick. Evaluated also at a departure and at an
     // attempt's end.
     void caught_up_locked() {
         if (node_->caught_up()) handed_over_.clear();
         if (node_->attempt_server_gone()) return;  // an attempt open with a server that left: its own end first
-        // a kept attempt or an adoption ends K_NCU itself (kept_locked); with no peer left NoPathbPeer governs, and a
+        // a kept attempt or an adoption ends the catch-up itself (kept_locked); with no peer left NoPathbPeer governs, and a
         // due end keeps its first conjunct when the peers leave meanwhile
         if (node_->caught_up() || node_->kept_due() || node_->adopt_due() || !catchup_.empty() || handed_over_locked()
             || (!node_->has_pathb_peer() && !caught_due_.load())) {
@@ -3479,7 +3479,7 @@ private:
         log("relay: caught up (the catch-up from every HELLO peer ended by its done test)" + at_pos_t_locked());
     }
     // Under the node lock and cumtx_: a completed join attempt that rule (4) did not take (E-178), or an adoption, at
-    // a store not caught up: K_NCU ends once the drain is done (E-193), and the caught-up line is printed.
+    // a store not caught up: it gets K_CAUGHT once the drain is done (E-193), and the caught-up line is printed.
     void kept_locked() {
         if (node_->kept_due()) {
             if (!node_->finish_kept()) return;
@@ -3499,7 +3499,7 @@ private:
         }
         kept_due_ = false;
     }
-    // A due end of K_NCU tried again (not under the node lock: after a judged frame, a job, a pump).
+    // A due K_CAUGHT tried again (not under the node lock: after a judged frame, a job, a pump).
     void recheck_caught_up() {
         if ((!caught_due_.load() && !kept_due_.load()) || t_node_held == this || defer_ends_.load()) return;
         const NodeGuard g(*this);
@@ -3995,7 +3995,7 @@ private:
                     at = at_pos_t_locked();
                 }
                 log("relay: caught up (a join attempt completed; rule (4) kept the node's chain)" + at);
-            } else if (s->adopt_caught_up) {  // the adoption ended K_NCU (E-193): the line
+            } else if (s->adopt_caught_up) {  // the adoption wrote K_CAUGHT (E-193): the line
                 st_.caught_up_at_ms = now_ms();
                 std::string at;
                 {
@@ -5280,9 +5280,9 @@ private:
     std::optional<Hash32> join_wait_seed_;                 // a join attempt ended on a seed not keyed
     std::atomic<std::size_t> vbusy_{0};        // verify jobs taken from vq_ and still running (taken under vmtx_)
     std::atomic<std::int64_t> rx_events_{0};   // owner events of received frames posted and not run yet (E-193)
-    std::atomic<bool> caught_due_{false};      // every HELLO catch-up ended; K_NCU's end waits for the drain (E-193)
+    std::atomic<bool> caught_due_{false};      // every HELLO catch-up ended; K_CAUGHT waits for the drain (E-193)
     std::atomic<bool> defer_ends_{false};      // test_defer_ends
-    std::atomic<bool> kept_due_{false};        // a kept join attempt or an adoption; K_NCU's end waits for the drain
+    std::atomic<bool> kept_due_{false};        // a kept join attempt or an adoption; K_CAUGHT waits for the drain
     ::c2pool::xmr::CarrierDosBudget dos_;
     std::map<std::uint64_t, std::uint64_t> strikes_by_peer_;
     std::map<std::uint64_t, ValidBucket> valid_;  // P-15 (vmtx_)

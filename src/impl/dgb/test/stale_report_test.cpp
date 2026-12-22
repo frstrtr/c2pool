@@ -103,8 +103,11 @@ public:
         auto it = m_height.find(h);
         return it == m_height.end() ? 0 : it->second;
     }
+    bool walk_throws = false;   // the ancestor walk throws (a sharechain error)
     uint256 get_nth_parent_via_skip(const uint256& h, int32_t n) const
     {
+        if (walk_throws)
+            throw std::runtime_error("ancestor walk failed");
         uint256 cur = h;
         for (int32_t i = 0; i < n; ++i) {
             auto it = m_parent.find(cur);
@@ -454,6 +457,43 @@ TEST(DgbStaleReport, APickThatThrowsAnnouncesNoneAndKeepsTheLedger)
     EXPECT_EQ(L.my_shares(), 1u);
     c.throws = false;
     EXPECT_EQ(dgb::mint::job_stale_info(L, c, H(22)), O);
+}
+
+// An ancestor walk that throws is no evidence, like no best share: the share
+// keeps the placement it had and stays pending. It is not placed off the
+// chain (a false orphan in the job), and settle does not fold it for good
+// as not on the chain once it is kSettleDepth deep; once the walk works the
+// share settles where it really is.
+TEST(DgbStaleReport, AWalkThatThrowsIsNoEvidence)
+{
+    FakeChain c;
+    c.add(H(1), uint256());
+    c.add(H(2), H(1));    // ours, on the best chain
+    c.add(H(3), H(2));    // best
+    LocalStaleLedger L;
+    L.record_mint(H(2), false, N);
+    EXPECT_EQ(dgb::mint::job_stale_info(L, c, H(3)), N) << "placed on the chain";
+
+    c.walk_throws = true;
+    int32_t depth = -1;
+    using dgb::mint::StalePlacement;
+    EXPECT_EQ(dgb::mint::place_minted_share(c, H(3), H(2), depth), StalePlacement::unknown);
+    EXPECT_EQ(depth, 0);
+    EXPECT_EQ(dgb::mint::job_stale_info(L, c, H(3)), N) << "a walk that throws announced a false orphan";
+
+    uint256 tip = H(3);
+    for (int i = 0; i < LocalStaleLedger::kSettleDepth; ++i) {
+        c.add(H(100 + i), tip);
+        tip = H(100 + i);
+    }
+    L.settle(c, tip);
+    EXPECT_EQ(L.pending_count(), 1u) << "settle folded a share it could not place";
+    EXPECT_EQ(dgb::mint::job_stale_info(L, c, tip), N);
+
+    c.walk_throws = false;
+    EXPECT_EQ(dgb::mint::job_stale_info(L, c, tip), N);
+    EXPECT_EQ(L.pending_count(), 0u) << "the sane walk settles it";
+    EXPECT_EQ(L.tally(c, tip).my_shares_in_chain, 1u);
 }
 
 // The settle timer's body does not throw: a settle that throws is logged and

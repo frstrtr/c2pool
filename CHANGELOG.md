@@ -5,6 +5,8 @@
 One line per release, newest first. The full notes of each release are on
 its page under [Releases](https://github.com/frstrtr/c2pool/releases).
 
+- **[v0.2.12.21](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.21)** — v0.2.12.20 plus three changes. DASH: the script check result of a pool transaction is kept between template builds. Recommended for every Dash node. LTC + DOGE: the pool's passes after a block look coins up without the pool lock, and the pool's limits count witness bytes and entries.
+- **[v0.2.12.20](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.20)** — Received shares are bounded: on LTC, DGB, BIP110 and Dash a share's contents end where the share ends, and on BTC, BCH, DGB, BIP110 and Dash a received share the share chain does not adopt is freed. BTC, LTC and BIP110 refuse a share whose segwit_data is the none-value. DASH: a tip masternode list diff is applied only once its coinbase transaction is proven against the best-chain header (`--coin-sml-auth`, default `strict`). BCH and DGB keep up to 20 coin peers. The LTC explorer is on by default. The web routes `/control/mining/*` and `/ban_stats` are removed. Recommended for every mainnet node.
 - **[v0.2.12.19](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.19)** — All coins: a stratum login whose payout address (or a merged-chain address) pays a key whose private key is public, or the all-zero hash, is refused; the JSON-RPC methods getwork, submitwork, getblocktemplate, getblockcandidate, submitblock, mining.submit and setmessageblob answer direct local clients only (remote miners use stratum). Embedded header chains (BTC, BIP110, NMC, BCH, LTC, DOGE, DASH) store a header only if its chain has at least the tip's total work less the work of 144 of the tip's blocks; BCH, LTC, DOGE and DASH also store a header only if its time is later than the median time past and at most 7200 s ahead of the clock (BTC: both rules; BIP110: the 7200 s rule). LTC + DOGE: a relayed transaction joins a template only after Core's CheckTransaction and its script checks pass; LTC with no daemon RPC: `submitblock` checks the block's proof of work before it records or relays it. DASH: verified InstantSend locks are kept until the confirming block is ChainLocked. BIP110: a v2 header whose flags set bit 4 has the block time nTime + time_offset. DGB: share versions 35 (36 with `--v36-ratchet`). LTC, BTC, BCH, DGB, BIP110: one share-chain link per peer node; BTC + BIP110: up to 20 coin peers, one outbound per network group (BTC: without `--bitcoind`).
 - **[v0.2.12.18](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.18)** — All coins: stratum logins parse as in p2pool; an optional TLS stratum port (`--stratum-tls`, Linux packages); faster SHA-256 on x86-64 Linux and macOS where the CPU supports it. LTC + DASH: work with no usable payout address pays 50% node owner / 50% donation by default (`--redistribute split`; `--redistribute pplns` keeps the PPLNS spread). DASH: a node that runs with `--coin-rpc` must be on this release or later before Dash Core v24 activates. DGB: shares match the python DigiByte (Scrypt) P2Pool network; BCH: shares follow the BCH P2Pool network, and a won block with transactions carries the right merkle root; upgrade every DGB node together, and every BCH node together. BTC + BIP110: up to 8 coin peers (BTC: without `--bitcoind`).
 - **[v0.2.12.16](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.16)** — BTC + BIP110: header requests carry a full block locator, and header sync recovers when the peer stops relaying blocks (BTC: without `--bitcoind`). Dashboard: the BTC coin-peer card shows the connected peer and the other public candidates; a found block with no known miner (LTC, DOGE, BTC, Dash) shows under the donation address; a multi-pool deployment can list its stratum endpoints by region.
@@ -29,6 +31,37 @@ its page under [Releases](https://github.com/frstrtr/c2pool/releases).
 - The Python p2pool implementations ([p2pool-dash](https://github.com/frstrtr/p2pool-dash), [p2pool-merged-v36](https://github.com/frstrtr/p2pool-merged-v36)) are no longer maintained. All updates, including security fixes and Dash Core 24 support, ship only in c2pool.
 
 ## [Unreleased]
+
+### --offline on every coin: no discovery, no seeds, only named peers (#1674)
+- `--offline` (alias `--no-discovery`; also the settings key
+  `coin_p2p.offline` on every binary except c2pool-bip110, which reads no
+  settings file; the command line wins) now exists on c2pool (LTC),
+  c2pool-btc, c2pool-bch and c2pool-dash as on c2pool-dgb and c2pool-bip110:
+  - no coin or merged-chain peer discovery (DNS, fixed or HTTP seeds, the
+    peer table, getpeerinfo);
+  - no default sharechain seed;
+  - the sharechain dials only the peers you name, never an address learned
+    from a peer or kept in addrs.json:
+    - c2pool: `-n` (or `seed_nodes` in the `--config` file);
+    - c2pool-btc: `--sharechain-addnode`, `--p2pool`;
+    - c2pool-dgb, c2pool-bch, c2pool-bip110: `--sharechain-addnode`;
+    - c2pool-dash: `--addnode`, `--connect`;
+  - no public-IP probe.
+- Named coin peers and daemons are still dialed. c2pool-btc without
+  `--bitcoind`, c2pool-bch `--pool` without `--peer`, and c2pool-dash with
+  the embedded arm but no `--coin-p2p-connect` exit with an error under
+  `--offline`.
+- Each node logs one `offline:` line. `/node_info` reports `p2p_port` 0 when
+  no sharechain listener is bound.
+- **Behaviour change:** with `--offline` no sharechain listener is bound
+  unless its port is given explicitly: `--p2pool-port` (LTC),
+  `--sharechain-port` (BTC, DGB), `--listen` (DASH). Dash Core's `-connect`
+  likewise sets `-listen=0` unless `-listen` is given.
+  - On DGB and BIP110 `--offline` used to keep the listener.
+  - BCH and BIP110 have no sharechain port flag, so under `--offline` they
+    never listen.
+  - For a LAN pair, give the listening node its port, or drop `--offline` on
+    the listening side.
 
 ### Unattributable work now pays 50% node owner / 50% donation (was spread over PPLNS)
 - `--redistribute split`, the new default (LTC with its merged chains, and

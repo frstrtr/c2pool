@@ -347,7 +347,8 @@ struct Chain {
         points = p;
     }
 };
-// sha256 over a store's records in key order (key length, key, value length, value).
+// sha256 over a store's records in key order (key length, key, value length, value), without the store's mark that it
+// caught up (a local state of the store, no record of the chain).
 pb::Hash32 kv_digest(const MemoryKv& kv) {
     std::vector<std::uint8_t> b;
     const auto put = [&b](const std::string& s) {
@@ -356,6 +357,7 @@ pb::Hash32 kv_digest(const MemoryKv& kv) {
         b.insert(b.end(), s.begin(), s.end());
     };
     for (const auto& [k, v] : kv.data) {
+        if (k == pb::store_keys::caught(0)) continue;
         put(k);
         put(v);
     }

@@ -138,6 +138,21 @@ bool stratum_tls_supported() { return true; }
 
 std::string stratum_tls_library_version() { return OpenSSL_version(OPENSSL_VERSION); }
 
+std::string stratum_tls_openssl_version()
+{
+#if OPENSSL_VERSION_MAJOR >= 3
+    return OpenSSL_version(OPENSSL_VERSION_STRING);
+#else
+    // 1.1.1: only the long form exists, "OpenSSL 1.1.1w  11 Sep 2023".
+    const std::string text = OpenSSL_version(OPENSSL_VERSION);
+    const auto start = text.find(' ');
+    if (start == std::string::npos)
+        return text;
+    const auto end = text.find(' ', start + 1);
+    return text.substr(start + 1, end == std::string::npos ? std::string::npos : end - start - 1);
+#endif
+}
+
 std::shared_ptr<StratumTlsContext> load_stratum_tls_context(const std::string& cert,
                                                             const std::string& key,
                                                             std::string& error)
@@ -248,6 +263,8 @@ struct StratumStream::Tls {};
 bool stratum_tls_supported() { return false; }
 
 std::string stratum_tls_library_version() { return {}; }
+
+std::string stratum_tls_openssl_version() { return "none"; }
 
 std::shared_ptr<StratumTlsContext> load_stratum_tls_context(const std::string&, const std::string&,
                                                             std::string& error)

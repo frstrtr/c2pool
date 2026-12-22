@@ -13,11 +13,17 @@
 // The bodies are main_bip110.cpp's former lambdas, moved verbatim; the one
 // capture (node_raw) is now the first parameter. A KAT drives this code, the
 // same code the node runs.
+//
+// `donation` is the share's donation field (u16 over 65535), from --give-author
+// by core::donation_percent_to_u16 (default 0.5% -> 328). The ref_hash commits to
+// it, so the node hands the same value to both seams. Every peer reads it off
+// the share.
 
 #include "work_source.hpp"                  // extract_coinbase_scriptsig
 #include "../coin/block.hpp"                // coin::BlockHeaderType
 #include "../coin/header_chain.hpp"         // coin::block_hash (a block's identity)
 #include "../pool/node.hpp"                 // bip110::pool::Node, create_local_share, compute_ref_hash_for_work
+#include "../pool/stale_report.hpp"         // #2250: the node's own orphan/DOA report
 
 #include <core/log.hpp>
 #include <core/pack.hpp>
@@ -50,7 +56,10 @@ inline uint256 mint_submitted_share(bip110::pool::Node* node_raw,
                                     const std::vector<unsigned char>& full_coinbase,
                                     const std::vector<unsigned char>& header_164b,
                                     const core::stratum::JobSnapshot&  job,
-                                    const std::vector<unsigned char>& payout_script)
+                                    const std::vector<unsigned char>& payout_script,
+                                    uint16_t donation,
+                                    bip110::pool::stale::LocalStaleLedger* stale_ledger = nullptr,
+                                    bool solve_doa = false)
 {
     if (!node_raw || header_164b.size() != 164) return uint256::ZERO;
 
@@ -134,9 +143,9 @@ inline uint256 mint_submitted_share(bip110::pool::Node* node_raw,
             /* prev_share */            job.prev_share_hash,
             merkle_branches,
             payout_script,
-            /* donation */              66,   // WIRE-GENESIS FREEZE (0.1%)
+            /* donation */              donation,   // the job's ref_hash committed to it
             /* merged_addrs */          {},   // no merged mining on bip110
-            /* stale_info */            bip110::pool::StaleInfo::none,
+            /* stale_info */            static_cast<bip110::pool::StaleInfo>(job.frozen_ref.stale_info),
             /* segwit_active */         job.segwit_active,
             /* witness_commitment */    job.witness_commitment_hex,
             /* message_data */          {},
@@ -171,6 +180,11 @@ inline uint256 mint_submitted_share(bip110::pool::Node* node_raw,
     // DIRECTLY, never through the crash-prone peer attempt_verify path.
     if (!share_hash.IsNull())
         node_raw->verify_and_persist_local_share_locked(share_hash);
+    // The node's own mints (p2pool my_share_hashes / my_doa_share_hashes) with
+    // the byte each announced (#2250).
+    if (stale_ledger && !share_hash.IsNull())
+        stale_ledger->record_mint(share_hash, solve_doa,
+                                  static_cast<bip110::pool::StaleInfo>(job.frozen_ref.stale_info));
 
     // Drop the EXCLUSIVE lock BEFORE broadcast (lock-discipline
     // invariant — a held-lock broadcast is the serve-dead/deadlock
@@ -198,7 +212,9 @@ inline core::stratum::RefHashResult job_ref_hash(bip110::pool::Node* node_raw,
                                                  const uint256& prev_share_hash,
                                                  const std::vector<unsigned char>& scriptSig,
                                                  const std::vector<unsigned char>& payout_script,
-                                                 uint64_t subsidy, uint32_t block_bits, uint32_t timestamp)
+                                                 uint64_t subsidy, uint32_t block_bits, uint32_t timestamp,
+                                                 uint16_t donation,
+                                                 bip110::pool::stale::LocalStaleLedger* stale_ledger = nullptr)
 {
     core::stratum::RefHashResult result;
     result.share_version   = 36;
@@ -212,7 +228,7 @@ inline core::stratum::RefHashResult job_ref_hash(bip110::pool::Node* node_raw,
     p.coinbase_scriptSig = scriptSig;
     p.share_nonce     = 0;                // share commitment nonce (== m_nonce)
     p.subsidy         = subsidy;          // BLOCK subsidy (== job.subsidy)
-    p.donation        = 66;               // WIRE-GENESIS freeze (0.1%)
+    p.donation        = donation;         // the minted share carries the same
     p.stale_info      = 0;
     p.timestamp       = timestamp;
 
@@ -272,6 +288,12 @@ inline core::stratum::RefHashResult job_ref_hash(bip110::pool::Node* node_raw,
         auto guard = node_raw->read_tracker();
         if (guard) {
             auto& tracker = *guard;
+            // #2250: the node's own unannounced orphan/DOA against the job's
+            // previous share (p2pool get_work stale_info); committed in the
+            // ref_hash, carried by the share minted from this job.
+            if (stale_ledger)
+                p.stale_info = static_cast<uint8_t>(
+                    bip110::pool::stale::job_stale_info(*stale_ledger, tracker.chain, prev_share_hash));
             // Step 1: clip timestamp + absheight + far_share_hash off prev
             // (BEFORE compute_share_target — share_check.hpp ordering).
             if (!prev_share_hash.IsNull() && tracker.chain.contains(prev_share_hash)) {
@@ -348,6 +370,7 @@ inline core::stratum::RefHashResult job_ref_hash(bip110::pool::Node* node_raw,
     result.far_share_hash = p.far_share_hash;
     result.timestamp      = p.timestamp;
     result.merged_payout_hash = p.merged_payout_hash;
+    result.stale_info     = p.stale_info;
 
     try {
         auto [rh, nn] = bip110::pool::compute_ref_hash_for_work(p);
@@ -368,8 +391,8 @@ inline core::stratum::RefHashResult job_ref_hash(bip110::pool::Node* node_raw,
 // (c2pool/storage/round_split_recorder.hpp), stored under the block's identity
 // hash, the key of its found-block row.
 //
-// Threads: report_block_share runs on the won-block arm and only posts. The
-// record runs on the IO context through the lane's one RoundRecordQueue
+// Threads: report_block_share runs on the won-block arm and only queues the
+// report. The record runs on the IO context through the lane's one RoundRecordQueue
 // (c2pool/storage/round_record_queue.hpp): its drain walks under the tracker's
 // read guard (a try-lock) and writes after the guard is released. The flush
 // runs as an IO-context task. The removal watcher runs inside chain.remove(),
@@ -427,15 +450,18 @@ inline std::string round_split_db_dir(const bip110::pool::Config& cfg)
 }
 
 /// The body of Bip110WorkSource::set_block_share_fn. Runs on the won-block
-/// arm: it copies its arguments and posts one task to `ioc`, nothing else --
-/// no tracker lock, no store write, no wait. The task reads the block's
-/// identity off the header and puts the block's report on `queue`'s pending
-/// list itself (RoundRecordQueue::report_on_io; `ioc` is the queue's context):
+/// arm: it reads the block's identity off the header and puts the block's
+/// report on `queue`'s pending list in this call (RoundRecordQueue::report:
+/// the list's own mutex, then one posted arm task) -- no tracker lock, no
+/// store write, no wait. The report is pending when this returns, so a
+/// shutdown's drain_now() records it even if the IO context never runs
+/// again. The report:
 ///   {id, minted ? the share minted on the block : the share its job was
 ///    built on, minted, 0 share tries, no walk from the best share}.
 /// A block without a minted share has no finder. A block whose job was built
 /// on no share (a null start share) gets an empty segment (RoundBestShare).
-inline void report_block_share(boost::asio::io_context& ioc, RoundQueuePtr queue,
+/// `ioc` is the queue's context; the queue posts to it itself.
+inline void report_block_share(boost::asio::io_context& /*ioc*/, RoundQueuePtr queue,
                                const std::vector<unsigned char>& header_164b,
                                const core::stratum::JobSnapshot& job,
                                const uint256& share_hash)
@@ -443,24 +469,22 @@ inline void report_block_share(boost::asio::io_context& ioc, RoundQueuePtr queue
     if (!queue) return;
     const bool minted = !share_hash.IsNull();
     const uint256 start = minted ? share_hash : job.prev_share_hash;
-    boost::asio::post(ioc, [queue = std::move(queue), header = header_164b, start, minted]() mutable {
-        bip110::coin::BlockHeaderType hdr;
-        try {
-            PackStream ps(header);
-            ps >> hdr;
-        } catch (const std::exception&) {
-            return;
-        }
-        const uint256 id = bip110::coin::block_hash(hdr);
-        if (id == uint256::ZERO) return;
-        c2pool::storage::RoundReport report;
-        report.block_hash = id.GetHex();
-        report.start = start;
-        report.start_is_finder = minted;
-        report.share_tries = 0;
-        report.absent_walks_from_best = false;
-        queue->report_on_io(report);   // this task runs on the IO context
-    });
+    bip110::coin::BlockHeaderType hdr;
+    try {
+        PackStream ps(header_164b);
+        ps >> hdr;
+    } catch (const std::exception&) {
+        return;
+    }
+    const uint256 id = bip110::coin::block_hash(hdr);
+    if (id == uint256::ZERO) return;
+    c2pool::storage::RoundReport report;
+    report.block_hash = id.GetHex();
+    report.start = start;
+    report.start_is_finder = minted;
+    report.share_tries = 0;
+    report.absent_walks_from_best = false;
+    queue->report(report);   // pending now; any thread
 }
 
 /// Feed the recorder's accumulator from the chain's removed signal. Call it
@@ -497,6 +521,30 @@ inline void arm_round_flush(std::shared_ptr<boost::asio::steady_timer> timer,
         } catch (...) {
             LOG_WARNING << "[BIP110-ROUND] accumulator save timer not re-armed";
         }
+    });
+}
+
+/// The ledger's periodic settle (every kStaleSettlePeriod on the IO thread):
+/// an idle node, building no job, still folds a share on the best chain before
+/// the tracker prunes it. Re-arms itself until the io_context stops.
+constexpr std::chrono::seconds kStaleSettlePeriod{60};
+
+inline void arm_stale_settle(std::shared_ptr<boost::asio::steady_timer> timer,
+                             std::shared_ptr<bip110::pool::stale::LocalStaleLedger> ledger,
+                             bip110::pool::Node* node_raw)
+{
+    if (!timer || !ledger || !node_raw) return;
+    timer->expires_after(kStaleSettlePeriod);
+    timer->async_wait([timer, ledger, node_raw](const boost::system::error_code& ec) {
+        if (ec) return;   // cancelled: the io_context stopped
+        try {
+            const uint256 best = node_raw->best_share_hash();
+            auto guard = node_raw->read_tracker();
+            if (guard) ledger->settle(guard->chain, best);
+        } catch (const std::exception& e) {
+            LOG_WARNING << "[BIP110-STALE] ledger settle: " << e.what();
+        }
+        arm_stale_settle(timer, ledger, node_raw);
     });
 }
 

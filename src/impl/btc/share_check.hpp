@@ -26,9 +26,11 @@
 #include <core/address_utils.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace btc
@@ -2625,6 +2627,22 @@ uint256 create_local_share_v35(
     return share_hash;
 }
 
+namespace detail {
+inline std::atomic<uint64_t>& local_v36_gentx_mismatch_count()
+{
+    static std::atomic<uint64_t> n{0};
+    return n;
+}
+} // namespace detail
+
+/// V36 shares minted here (create_local_share) whose coinbase is not the one
+/// generate_share_transaction rebuilds for them, or whose rebuild throws: not
+/// added to the tracker, not broadcast (/local_stats minted_v36_gentx_mismatch).
+inline uint64_t local_v36_gentx_mismatch()
+{
+    return detail::local_v36_gentx_mismatch_count().load(std::memory_order_relaxed);
+}
+
 // ============================================================================
 // create_local_share()
 //
@@ -3398,38 +3416,45 @@ uint256 create_local_share(
         }
     }
 
+    // Cross-check, before the share is added: the coinbase the miner hashed is
+    // the one generate_share_transaction rebuilds for this V36 share from the
+    // sharechain (the rebuild every node runs on it). A share whose coinbase
+    // is another, or whose rebuild throws, is not added to the tracker and its
+    // hash is not returned, so the caller does not broadcast it;
+    // local_v36_gentx_mismatch() counts it.
+    // (The V35 path, create_local_share_v35 above, has no such check.)
+    {
+        uint256 verify_hash;
+        bool rebuilt = true;
+        std::string rebuild_error;
+        try {
+            verify_hash = generate_share_transaction<MergedMiningShare>(
+                share, tracker, true, (core::version_gate::is_v36_active(MergedMiningShare::version)));
+        } catch (const std::exception& e) {
+            rebuilt = false;
+            rebuild_error = e.what();
+        }
+        if (!rebuilt || verify_hash != gentx_hash_for_header) {
+            const uint64_t n = detail::local_v36_gentx_mismatch_count().fetch_add(1, std::memory_order_relaxed) + 1;
+            if (rebuilt)
+                LOG_ERROR << "[Pool] V36 share " << share_hash.GetHex() << " not added: its coinbase "
+                          << gentx_hash_for_header.GetHex() << " is not the rebuild's " << verify_hash.GetHex()
+                          << " (prev=" << prev_share.GetHex().substr(0, 16) << ", so far: " << n << ")";
+            else
+                LOG_ERROR << "[Pool] V36 share " << share_hash.GetHex()
+                          << " not added: the rebuild of its coinbase threw: " << rebuild_error
+                          << " (prev=" << prev_share.GetHex().substr(0, 16) << ", so far: " << n << ")";
+            return uint256();
+        }
+        LOG_INFO << "[Pool] Cross-check PASSED";
+    }
+
     // Add to tracker (heap-allocate; ShareChain takes ownership via raw pointer)
     auto* heap_share = new MergedMiningShare(share);
     tracker.add(heap_share);
     LOG_INFO << "create_local_share: added share " << share_hash.GetHex()
              << " height=" << share.m_absheight
              << " prev=" << prev_share.GetHex().substr(0, 16) << "...";
-
-    // Cross-check: call generate_share_transaction on the share we just created
-    // to verify p2pool would produce the same gentx_hash.
-    {
-        static int xcheck_count = 0;
-        if (true) { // Always cross-check (was: xcheck_count < 5)
-            uint256 verify_hash = generate_share_transaction<MergedMiningShare>(*heap_share, tracker, true, (core::version_gate::is_v36_active(MergedMiningShare::version)));
-            bool xcheck_ok = (verify_hash == gentx_hash_for_header);
-            if (xcheck_ok) {
-                LOG_INFO << "[Pool] Cross-check PASSED";
-            } else {
-                LOG_WARNING << "[Pool] Cross-check FAILED! mined_gentx=" << gentx_hash_for_header.GetHex()
-                            << " verify_gentx=" << verify_hash.GetHex();
-                // Dump actual mined coinbase hex for byte-level comparison
-                if (!actual_coinbase_bytes.empty()) {
-                    static const char* H = "0123456789abcdef";
-                    std::string mined_hex;
-                    mined_hex.reserve(actual_coinbase_bytes.size() * 2);
-                    for (unsigned char b : actual_coinbase_bytes) { mined_hex += H[b>>4]; mined_hex += H[b&0xf]; }
-                    LOG_WARNING << "[XCHECK-MINED] len=" << actual_coinbase_bytes.size()
-                                << " hex=" << mined_hex;
-                }
-            }
-            ++xcheck_count;
-        }
-    }
 
     return share_hash;
 }

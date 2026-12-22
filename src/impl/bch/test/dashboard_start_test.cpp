@@ -17,6 +17,10 @@
 //   [4] pool_entrypoint.hpp resets the WebServer only before any hook
 //       captures `mi` (the MiningInterface-null branch), and starts it through
 //       start_dashboard.
+//   [5] the share donation with no --give-author follows the job's share
+//       version (66 on V35, 328 on V36; core::author_fee_u16), the same on the
+//       ref_hash and the minted share, and the dashboard shows the version
+//       the node mints now.
 //
 // Built into bch_dashboard_pplns_current_test (its main runs these checks).
 // Under -fsanitize=address a reset in start_dashboard turns [2] into a
@@ -24,6 +28,7 @@
 
 #include <impl/bch/dashboard_start.hpp>
 
+#include <core/author_fee.hpp>
 #include <core/uint256.hpp>
 #include <core/web_server.hpp>
 
@@ -35,6 +40,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 
 #ifndef BCH_POOL_ENTRYPOINT_SRC
@@ -185,6 +191,43 @@ void entrypoint_binds_stratum_once()
     CHECK(code.find("mi->set_worker_port(stratum_port);") != std::string::npos);
 }
 
+// [5] The ref_hash takes the donation at the job's share version (set off the
+// prev share), and the mint at the version frozen on the job (the ref's).
+void entrypoint_share_donation_follows_the_job_version()
+{
+    const std::string code = code_of(slurp(BCH_POOL_ENTRYPOINT_SRC));
+    CHECK(code.find("donation_u16") == std::string::npos);
+    const std::size_t ref_fn = code.find("work_source->set_ref_hash_fn(");
+    const std::size_t mint_fn = code.find("work_source->set_create_share_fn(");
+    CHECK(ref_fn != std::string::npos && mint_fn != std::string::npos && ref_fn < mint_fn);
+    if (ref_fn == std::string::npos || mint_fn == std::string::npos || mint_fn < ref_fn) return;
+    const std::string ref = code.substr(ref_fn, mint_fn - ref_fn);
+    const std::string ref_don = "p.donation = core::author_fee_u16(dev_donation, p.share_version);";
+    const std::size_t ver = ref.find("p.share_version = ST::version;");
+    const std::size_t don = ref.find(ref_don);
+    const std::size_t hash = ref.find("bch::compute_ref_hash_for_work(p);");
+    CHECK(ver != std::string::npos && don != std::string::npos && hash != std::string::npos);
+    CHECK(ver < don);                                 // after the version is the job's
+    CHECK(don < hash);
+    CHECK(ref.find("p.donation =") == don);           // one donation in the ref
+    CHECK(ref.find("p.donation =", don + 1) == std::string::npos);
+    CHECK(ref.find("job_share_version->store(p.share_version, std::memory_order_relaxed);") != std::string::npos);
+
+    const std::size_t frozen = code.find("create_ver = job.frozen_ref.share_version;", mint_fn);
+    const std::size_t mint_don = code.find("core::author_fee_u16(dev_donation, create_ver),", mint_fn);
+    CHECK(frozen != std::string::npos && mint_don != std::string::npos && frozen < mint_don);
+
+    CHECK(code.find("mi->set_author_fee_percent_fn([dev_donation, job_share_version]() {") != std::string::npos);
+    CHECK(code.find("set_author_fee_percent(") == std::string::npos);
+
+    // What those sites compute, at each version.
+    const std::optional<double> unset;
+    CHECK(core::author_fee_u16(unset, 35) == 66);
+    CHECK(core::author_fee_u16(unset, 36) == 328);
+    CHECK(core::author_fee_u16(0.3, 35) == 197);
+    CHECK(core::author_fee_u16(0.3, 36) == 197);
+}
+
 } // namespace
 
 int run_dashboard_start_checks()
@@ -193,6 +236,7 @@ int run_dashboard_start_checks()
     free_port_starts();
     entrypoint_never_frees_a_hooked_server();
     entrypoint_binds_stratum_once();
+    entrypoint_share_donation_follows_the_job_version();
     if (failures == 0)
         std::cout << "bch dashboard start (bind failure keeps the server): ALL PASS\n";
     else

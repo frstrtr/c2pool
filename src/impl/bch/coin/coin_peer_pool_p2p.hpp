@@ -66,6 +66,12 @@ struct BchPoolWiring {
     std::function<void(const std::vector<BlockHeaderType>&)> on_headers;   // default: chain->add_headers
     std::function<void(const uint256&)> on_block_announced;
     std::function<void(const Transaction&)> on_tx;
+    // Relay quorum and admission (optional): every transaction announcement
+    // and every delivery (asked of that peer), each with the peer's key; and
+    // whether an announced transaction not tracked yet is asked for.
+    std::function<void(const uint256&, const std::string&)> on_tx_announced;
+    std::function<void(const std::string&, const Transaction&)> on_tx_from;
+    std::function<bool(const uint256&)> tx_wanted;
     // A body passed on once, when it first arrives (mempool cleanup).
     std::function<void(const BlockType&)> on_full_block;
     // Every delivery of a body, in chain order: a body asked for again
@@ -119,6 +125,9 @@ CoinPeerPoolHost make_pool_host(BchPoolWiring<ConfigT> w)
                                       });
     h.on_block_announced = w.on_block_announced;
     h.on_tx = w.on_tx;
+    h.on_tx_announced = w.on_tx_announced;
+    h.on_tx_from = w.on_tx_from;
+    h.tx_wanted = w.tx_wanted;
     h.on_full_block = w.on_full_block;
     h.on_body_in_order = w.on_body_in_order;
     if (w.now)

@@ -47,6 +47,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cctype>
 #include <cstring>
@@ -571,6 +572,17 @@ inline bool is_valid_superblock_height(int64_t height, int start_block, int cycl
 inline bool superblock_trigger_too_far_ahead(int64_t event_height, int64_t tip_height, int cycle)
 {
     return tip_height + int64_t{cycle} * 2 < event_height;
+}
+
+/// dashcore CSuperblock::IsExpired, past arm, for a trigger with status Valid
+/// (Dash Core v24.0.7 governance/superblock.cpp:342-366): a trigger whose
+/// event height is more than min(576, cycle) blocks below `tip_height` is
+/// expired. Dash Core v24.0.7 CheckTrigger (superblock.cpp:453-468) applies it
+/// with nCachedBlockHeight before the signature check, and AddTrigger keeps
+/// no such trigger.
+inline bool superblock_trigger_past_expiry(int64_t event_height, int64_t tip_height, int cycle)
+{
+    return tip_height > event_height + std::min<int64_t>(576, cycle);
 }
 
 } // namespace coin

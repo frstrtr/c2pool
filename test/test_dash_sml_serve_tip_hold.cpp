@@ -238,6 +238,8 @@ struct Rig {
     std::vector<uint256> persisted;
     std::vector<std::pair<uint256, uint32_t>> cp_persisted;
     std::vector<uint256> rerequest_targets;
+    std::vector<uint256> rerequest_bases;
+    std::vector<bool> rerequest_strikes;   // per re-ask: does it strike the carrier asked last
     int dirty{0};
     int full_resyncs{0};
     int reseeds{0};
@@ -259,9 +261,17 @@ struct Rig {
             m.set_tip_diff_context_fn([this] { return ctx; });
         }
         m.set_sml_auth_mode(o.mode);
-        m.set_on_sml_rerequest([this](const uint256&, const uint256& target) {
+        m.set_on_sml_rerequest([this](const uint256& base, const uint256& target) {
             events.push_back("rerequest");
             rerequest_targets.push_back(target);
+            rerequest_bases.push_back(base);
+            rerequest_strikes.push_back(true);
+        });
+        m.set_on_sml_rerequest_no_strike([this](const uint256& base, const uint256& target) {
+            events.push_back("rerequest");
+            rerequest_targets.push_back(target);
+            rerequest_bases.push_back(base);
+            rerequest_strikes.push_back(false);
         });
         m.set_on_tip_refusal_reask(
             [this](const uint256& base, const uint256& target, const std::string&) {
@@ -929,6 +939,96 @@ TEST(DashSmlServeTipHold, WatchdogQuietWhileTheHeldDiffIsTheHeaderTip)
     EXPECT_TRUE(r.asks.empty());
 }
 
+// The list is wiped when the header tip switches branches, and the full list
+// asked at the new tip is never answered: the clock alone asks for it again
+// (ZERO base, the header tip as target) min_quiet after the wipe, then with the
+// back-off, before any next block. main_dash sends that repeat to a peer not
+// asked for that block yet (DashTipSml.tip_reask_goes_to_a_peer_not_asked_for_that_block).
+TEST(DashSmlServeTipHold, WipedListIsAskedAgainBeforeTheNextBlock)
+{
+    Rig r;
+    const Step s1 = r.establish();
+    const Step s2 = r.make(H, s1.hash, {mn_entry(100)});
+    r.header(s2);
+    r.m.on_sml_reorg();
+    ASSERT_TRUE(r.st.sml_current_hash().IsNull());
+    ASSERT_FALSE(r.m.held_sml().has_value());
+    ASSERT_EQ(r.m.next_tip_ask(s2.hash).kind, TipAskPlan::Kind::Full);
+    r.rerequest_targets.clear();
+    r.rerequest_bases.clear();
+    r.asks.clear();
+    const int64_t t0 = r.now;
+
+    auto tick_to = [&r](int64_t t) {
+        while (r.now < t) {
+            r.now += 1;
+            r.m.on_clock_tick();
+        }
+    };
+    tick_to(t0 + 3);
+    EXPECT_TRUE(r.rerequest_targets.empty()) << "not inside the quiet period";
+    tick_to(t0 + 6);
+    ASSERT_EQ(r.rerequest_targets.size(), 1u) << "the full list is asked again";
+    EXPECT_TRUE(r.rerequest_bases[0].IsNull()) << "ZERO base: the full list";
+    EXPECT_EQ(r.rerequest_targets[0], s2.hash) << "at the header tip";
+    tick_to(t0 + 15);
+    ASSERT_EQ(r.rerequest_targets.size(), 2u) << "the back-off: 4 s, then 8 s";
+    EXPECT_TRUE(r.rerequest_bases[1].IsNull());
+    EXPECT_EQ(r.rerequest_targets[1], s2.hash);
+    EXPECT_TRUE(r.asks.empty());
+
+    // The full list arrives: no further ask.
+    CSimplifiedMNListDiff full = s2.diff;
+    full.baseBlockHash = uint256::ZERO;
+    full.mnList = s2.list_after.mnList;
+    r.m.on_mnlistdiff(full);
+    const bool have = r.st.sml_current_hash() == s2.hash
+                   || (r.m.held_sml().has_value() && r.m.held_sml()->first == s2.hash);
+    ASSERT_TRUE(have) << "the full list is applied or held";
+    const size_t n = r.rerequest_targets.size();
+    tick_to(r.now + 60);
+    EXPECT_EQ(r.rerequest_targets.size(), n);
+}
+
+// The empty-list repeat strikes the carrier asked last only from the third
+// attempt on (about 28 s without a list); the first two repeats only ask
+// another carrier. Every start begins with an empty list, and a full list can
+// take more than 4 s.
+TEST(DashSmlServeTipHold, EmptyListRepeatStrikesFromTheThirdAttempt)
+{
+    Rig r;
+    const Step s1 = r.establish();
+    const Step s2 = r.make(H, s1.hash, {mn_entry(100)});
+    r.header(s2);
+    r.m.on_sml_reorg();
+    ASSERT_TRUE(r.st.sml_current_hash().IsNull());
+    r.rerequest_targets.clear();
+    r.rerequest_bases.clear();
+    r.rerequest_strikes.clear();
+    const int64_t t0 = r.now;
+
+    auto tick_until = [&r](size_t n, int64_t limit) {
+        while (r.rerequest_strikes.size() < n && r.now < limit) {
+            r.now += 1;
+            r.m.on_clock_tick();
+        }
+    };
+    tick_until(3, t0 + 40);
+    ASSERT_EQ(r.rerequest_strikes.size(), 3u) << "three repeats inside 40 s";
+    EXPECT_FALSE(r.rerequest_strikes[0]) << "attempt 1: no strike";
+    EXPECT_FALSE(r.rerequest_strikes[1]) << "attempt 2: no strike";
+    EXPECT_TRUE(r.rerequest_strikes[2]) << "attempt 3: the carrier asked last is struck";
+    EXPECT_GE(r.now - t0, 28) << "the first strike after about 28 s without a list";
+
+    tick_until(4, r.now + 40);
+    ASSERT_EQ(r.rerequest_strikes.size(), 4u) << "the repeat goes on at the clamped interval";
+    EXPECT_TRUE(r.rerequest_strikes[3]);
+    for (size_t i = 0; i < r.rerequest_targets.size(); ++i) {
+        EXPECT_TRUE(r.rerequest_bases[i].IsNull()) << "repeat " << i << ": the full list";
+        EXPECT_EQ(r.rerequest_targets[i], s2.hash) << "repeat " << i;
+    }
+}
+
 TEST(DashSmlServeTipHold, OverdueDemoteKeepsTheHeldDiff)
 {
     Rig r;
@@ -1271,7 +1371,7 @@ TEST(DashSmlServeTipHold, SourcePublishStepAndCommitNeverNotify)
 TEST(DashSmlServeTipHold, SourceEveryAcceptAndAskSiteReadsTheHeldBlock)
 {
     const std::string raw = read_text(maintainer_path());
-    for (int site = 1; site <= 10; ++site) {
+    for (int site = 1; site <= 11; ++site) {
         const std::string mark = "effective_held() site " + std::to_string(site);
         bool found = false;
         for (size_t p = raw.find(mark); p != std::string::npos; p = raw.find(mark, p + 1))
@@ -1287,6 +1387,7 @@ TEST(DashSmlServeTipHold, SourceEveryAcceptAndAskSiteReadsTheHeldBlock)
                             "TipAskPlan plan_tip_ask() const",
                             "std::optional<VerifiedTipSml> verify_tip_diff_on_copies(",
                             "void check_tip_body_overdue() {",
+                            "void reask_empty_list() {",
                             "void refuse_tip_diff(const vendor::CSimplifiedMNListDiff& diff"}) {
         const std::string b = body_of(src, sig);
         ASSERT_FALSE(b.empty()) << sig;

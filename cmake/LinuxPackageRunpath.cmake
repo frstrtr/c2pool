@@ -30,8 +30,12 @@
 #   - in the build tree "$ORIGIN/lib" names a directory that does not exist and
 #     the loader falls through to the same directories as before (tests, the
 #     build-tree --help smoke and dash_scriptcheck in src/impl/dash keep working);
-#   - the release Package step, which resolves the bundle with `ldd` on the copied
-#     binary, still finds libdash_scriptcheck.so through the build-tree entry;
+#   - the release Package step, which resolves the bundle with `ldd` on the
+#     build-tree binary, still finds libdash_scriptcheck.so through the build-tree
+#     entry (written $ORIGIN-relative there: the job sets
+#     C2POOL_BUILD_RPATH_ORIGIN, cmake/ReproducibleBuild.cmake, so the RUNPATH
+#     string, and with it the packaged file, does not depend on where the tree
+#     was built);
 #   - in the unpacked tarball "$ORIGIN/lib" resolves first, so the bundled
 #     libraries are used whether or not the host has its own copy.
 # RUNPATH (DT_RUNPATH, the toolchain default) ranks below LD_LIBRARY_PATH, so

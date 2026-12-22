@@ -53,7 +53,10 @@ export DASH_REF
 echo "[build_dashbls_win64] dash ref=$DASH_REF prefix=$PREFIX"
 echo "[build_dashbls_win64] toolchain: $(g++ --version | head -1) ($(g++ -dumpmachine))"
 
-# 1. dashbls itself, exactly as on Linux and macOS.
+# 1. dashbls itself, exactly as on Linux and macOS, for a static GMP. MSYS2's
+# gmp.h serves libgmp.a and libgmp.dll.a alike: without GMP_STATICLIB it
+# declares every GMP function dllimport, which libgmp.a cannot satisfy.
+export CPPFLAGS="-DGMP_STATICLIB${CPPFLAGS:+ $CPPFLAGS}"
 bash "$HERE/build_dashbls.sh" "$PREFIX"
 
 conf="$PREFIX/include/relic_conf.h"
@@ -67,7 +70,7 @@ grep -q '^#define OPSYS WINDOWS$' "$conf" || die "relic was not configured for W
 mkdir -p "$PREFIX/bin" "$PREFIX/lib"
 stage="$(mktemp -d)"
 g++ -std=c++17 -O2 -DNDEBUG -shared \
-    -DC2DBLS_BUILDING_DLL -DC2DBLS_DASH_REF="\"$DASH_REF\"" \
+    -DGMP_STATICLIB -DC2DBLS_BUILDING_DLL -DC2DBLS_DASH_REF="\"$DASH_REF\"" \
     -I"$PREFIX/include" -I"$ABI_DIR" \
     "$ABI_DIR/c2pool_dashbls_abi.cpp" \
     "$PREFIX/lib/libdashbls.a" -lgmp \

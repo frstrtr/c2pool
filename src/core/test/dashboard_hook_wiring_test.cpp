@@ -249,16 +249,17 @@ TEST(DashboardHookWiring, EveryBinaryRunsThePublicIpProbe)
             << b.name << " never calls auto_detect_external_info (/node_info external_ip stays 0.0.0.0)";
 }
 
-// Each binary calls the probe exactly once, gated where the binary has
-// --offline (its network plan's public_ip_probe, also false under --regtest)
-// or --regtest, and sets a configured --external-ip before it.
+// Each binary calls the probe exactly once, under its --offline gate (dgb and
+// bip110: the network plan's public_ip_probe; dgb's is also false under
+// --regtest) and, where #2638 gated it, its --regtest gate; and it sets a
+// configured --external-ip before the call.
 TEST(DashboardHookWiring, EveryBinaryProbesOnceUnderItsGate)
 {
     const std::map<std::string, std::string> gates = {
-        {"ltc",    ""},
-        {"dash",   ""},
-        {"btc",    "if (!regtest)"},
-        {"bch",    "if (!is_regtest)"},
+        {"ltc",    "if (!offline)"},
+        {"dash",   "if (!peer.offline)"},
+        {"btc",    "if (!regtest && !offline)"},
+        {"bch",    "if (!is_regtest && !offline)"},
         {"dgb",    "if (net_plan.public_ip_probe)"},
         {"bip110", "if (bip110::coin::plan_network({false, offline, 0, 0}).public_ip_probe)"},
     };
@@ -287,15 +288,17 @@ TEST(DashboardHookWiring, EveryBinaryProbesOnceUnderItsGate)
             EXPECT_TRUE(k == 0 || code[k - 1] != ')') << b.name << ": the probe call is under a condition";
             continue;
         }
-        // The one call is the statement under the gate.
+        // The one call is the statement under the gate: the gate's next
+        // statement (up to its ';') holds the call.
         bool gated = false;
         for (auto at = code.find(gate->second); at != std::string::npos && !gated;
              at = code.find(gate->second, at + 1)) {
             std::size_t j = at + gate->second.size();
             while (j < code.size() && std::isspace(static_cast<unsigned char>(code[j])))
                 ++j;
-            const std::string call = "mi->auto_detect_external_info();";
-            gated = code.compare(j, call.size(), call) == 0;
+            const auto end = code.find(';', j);
+            gated = j <= call_at && end != std::string::npos && call_at < end
+                && code.compare(end - 27, 27, "auto_detect_external_info()") == 0;
         }
         EXPECT_TRUE(gated) << b.name << ": the probe call is not under " << gate->second;
     }

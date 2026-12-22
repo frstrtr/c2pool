@@ -63,6 +63,7 @@
 #include <core/uint256.hpp>
 #include <core/address_utils.hpp>                   // core::address_to_script (R1 KAT)
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -2673,14 +2674,14 @@ TEST(DashSuperblockTriState, NotAdmittedTriggerRecords) {
     EXPECT_EQ(m.gov_triggers_height_refused(), 3u);
 }
 
-// ── Per-masternode trigger rate check (Dash Core v24.0.6) ───────────────────
+// ── Per-masternode trigger rate check (Dash Core v24.0.7) ───────────────────
 // dashd keeps the creation times of the last 5 triggers it took from each
-// masternode (CRateCheckBuffer, governance/governance.h:63-150) and takes a new
-// one only if its time is within [now - 2 cycles, now + 1 h] and the rate of
-// the buffer with it added stays below 2 * 1.1 / cycle seconds
-// (MasternodeRateCheck, governance.cpp:754-816). The time of every trigger with
-// a valid signature that passed is added before the trigger store's rules run
-// (MasternodeRateUpdate, governance.cpp:353-356 and 719-730).
+// masternode (CRateCheckBuffer) and takes a new one only if its time is within
+// [now - 2 cycles, now + 1 h] and the rate of the buffer with it added stays
+// below 2 * 1.1 / cycle seconds (MasternodeRateCheck). Since v24.0.7
+// (3313adc4e) a trigger's time is added only once AddTrigger keeps it
+// (MasternodeRateUpdate), and one that cannot be kept is dropped before its
+// signature is checked (CheckTrigger).
 namespace {
 
 using RateKey = TriggerRateLimiter::Key;
@@ -2806,44 +2807,39 @@ TEST(DashTriggerRate, CreationTimeOutsideTheWindowNotAdmitted) {
     EXPECT_TRUE(r.m.gov_store().has_trigger(hash_of(1214)));
 }
 
-// A trigger the event height rule refuses still counts (dashd counts it before
-// AddTrigger), so after four of them the fifth, at a valid height, is refused.
-TEST(DashTriggerRate, TriggerRefusedForItsHeightStillCounts) {
+// A trigger the event height rule refuses is not counted (Dash Core v24.0.7
+// 3313adc4e), so after four of them a trigger at a valid height is admitted.
+TEST(DashTriggerRate, TriggerRefusedForItsHeightNotCounted) {
     AdmitRig r(/*testnet=*/false, /*tip=*/kMainSb - 2'096);
     const auto a = rate_mn(30);
     for (uint64_t i = 0; i < 4; ++i)
         r.m.on_govobject(rate_obj(1221 + i, kMainSb + 1, a, kTrigTime, false));
     ASSERT_EQ(r.m.gov_triggers_height_refused(), 4u);
-    EXPECT_EQ(held(r.m.gov_trigger_rate(), a), 4);
+    EXPECT_EQ(held(r.m.gov_trigger_rate(), a), -1) << "a trigger refused for its height was counted";
     r.m.on_govobject(rate_obj(1225, kMainSb, a, kTrigTime, false));
-    EXPECT_FALSE(r.m.gov_store().has_trigger(hash_of(1225)));
-    EXPECT_EQ(r.m.gov_triggers_rate_refused(), 1u);
+    EXPECT_TRUE(r.m.gov_store().has_trigger(hash_of(1225)));
+    EXPECT_EQ(r.m.gov_triggers_rate_refused(), 0u);
+    EXPECT_EQ(held(r.m.gov_trigger_rate(), a), 1);
 }
 
-// A trigger delivered again is counted once and not checked again: four
-// triggers from one masternode are refused for being more than two cycles
-// ahead (the first five times), and once the tip moves all four are admitted
-// when delivered again; a fifth is refused.
+// A trigger delivered again is counted once and not checked again. Our store
+// limit (StoreFull) is not dashd's, so a trigger it refuses still counts: with
+// the store full of other masternodes' triggers, one from masternode `a` is
+// counted, and delivered four more times it is still counted once.
 TEST(DashTriggerRate, TriggerDeliveredAgainCountsOnce) {
-    AdmitRig r(/*testnet=*/false, kMainSb - 2 * kMainCycle - 1);
+    AdmitRig r(/*testnet=*/false, /*tip=*/kMainSb - 2'096);
+    for (uint64_t i = 0; i < GovernanceStore::MAX_TRIGGERS; ++i) {
+        r.m.on_govobject(rate_obj(12300 + i, kMainSb, rate_mn(400 + i), kTrigTime, false));
+        ASSERT_TRUE(r.m.gov_store().has_trigger(hash_of(12300 + i))) << i;
+    }
     const auto a = rate_mn(40);
     for (int i = 0; i < 5; ++i)
         r.m.on_govobject(rate_obj(1231, kMainSb, a, kTrigTime, false));
-    ASSERT_EQ(r.m.gov_triggers_height_refused(), 5u);
+    EXPECT_FALSE(r.m.gov_store().has_trigger(hash_of(1231)));
+    EXPECT_EQ(r.m.gov_store().outstanding_kind(hash_of(1231)), GovOutstandingKind::StoreFull);
     EXPECT_EQ(held(r.m.gov_trigger_rate(), a), 1) << "one object counted more than once";
-    for (uint64_t i = 0; i < 3; ++i)
-        r.m.on_govobject(rate_obj(1232 + i, kMainSb, a, kTrigTime, false));
-    ASSERT_EQ(held(r.m.gov_trigger_rate(), a), 4);
-    r.set_tip(kMainSb - 2 * kMainCycle);
-    for (uint64_t i = 0; i < 4; ++i) {
-        r.m.on_govobject(rate_obj(1231 + i, kMainSb, a, kTrigTime, false));
-        EXPECT_TRUE(r.m.gov_store().has_trigger(hash_of(1231 + i)))
-            << i << ": a counted trigger delivered again was checked again";
-    }
-    EXPECT_EQ(r.m.gov_triggers_rate_refused(), 0u);
-    r.m.on_govobject(rate_obj(1235, kMainSb, a, kTrigTime, false));
-    EXPECT_FALSE(r.m.gov_store().has_trigger(hash_of(1235)));
-    EXPECT_EQ(r.m.gov_triggers_rate_refused(), 1u);
+    EXPECT_EQ(r.m.gov_triggers_rate_refused(), 0u)
+        << "a counted trigger delivered again was checked again";
 }
 
 // What a refused trigger leaves: it is not remembered as processed (delivered
@@ -2883,7 +2879,9 @@ TEST(DashTriggerRate, RefusedTriggerRecords) {
     // Not final: delivered again, it is checked again.
     m.on_govobject(rate_obj(1245, h, a, now, true));
     EXPECT_EQ(m.gov_triggers_rate_refused(), 2u) << "a rate refusal was remembered as processed";
-    // A masternode YES already buffered for a refused trigger.
+    // A masternode YES already buffered for a refused trigger, below the
+    // funding threshold (one YES admits it at threshold 1: c5b9fda3c).
+    m.gov_store().set_funding_threshold(2);
     m.set_vote_verifier([](const CoinStateMaintainer::GovVoteContext&) { return true; });
     auto v = fund_vote(hash_of(1246), VOTE_OUTCOME_YES);
     v.vote_id = hash_of(12461);
@@ -3199,6 +3197,7 @@ TEST(DashSuperblockReissue, LateYesFundsHAndReissuesOnce) {
     r.vote(101, 1, VOTE_OUTCOME_YES);
     ASSERT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::Triggered);
     EXPECT_EQ(r.dirty, 0) << "re-issued per vote, not per tick";
+    r.settle();   // the vote re-armed R5; the build serves H once it quiesces
     r.m.on_clock_tick();
     EXPECT_EQ(r.dirty, 1) << "the funded verdict must reach the miners now";
     EXPECT_EQ(r.m.gov_sb_verdict_reissues(), 1u);
@@ -3212,6 +3211,7 @@ TEST(DashSuperblockReissue, LateNoVotesUnfundHAndReissue) {
     ReissueRig r;
     r.trigger(102, SBH, "4.0");
     r.vote(102, 1, VOTE_OUTCOME_YES);
+    r.settle();
     r.tip(SBH - 1);
     ASSERT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::Triggered);
     r.m.on_clock_tick();
@@ -3232,6 +3232,7 @@ TEST(DashSuperblockReissue, WinnerFlipReissues) {
     r.vote(103, 1, VOTE_OUTCOME_YES);
     r.vote(103, 2, VOTE_OUTCOME_YES);
     r.vote(104, 3, VOTE_OUTCOME_YES);
+    r.settle();
     r.tip(SBH - 1);
     auto res = r.m.superblock_resolution(SBH);
     ASSERT_EQ(res.verdict, SuperblockVerdict::Triggered);
@@ -3243,6 +3244,7 @@ TEST(DashSuperblockReissue, WinnerFlipReissues) {
     ASSERT_EQ(res.verdict, SuperblockVerdict::Triggered);
     ASSERT_EQ(res.payments.size(), 1u);
     ASSERT_EQ(res.payments[0].amount, 400'000'000LL);
+    r.settle();
     r.m.on_clock_tick();
     EXPECT_EQ(r.dirty, 1) << "the served coinbase pays the old winner";
 }
@@ -3256,6 +3258,7 @@ TEST(DashSuperblockReissue, FlipBetweenEqualPaymentsDoesNotReissue) {
     r.vote(105, 1, VOTE_OUTCOME_YES);
     r.vote(105, 2, VOTE_OUTCOME_YES);
     r.vote(106, 3, VOTE_OUTCOME_YES);
+    r.settle();
     r.tip(SBH - 1);
     auto best = r.m.gov_store().get_best_superblock(static_cast<int32_t>(SBH));
     ASSERT_TRUE(best.has_value());
@@ -3265,6 +3268,7 @@ TEST(DashSuperblockReissue, FlipBetweenEqualPaymentsDoesNotReissue) {
     best = r.m.gov_store().get_best_superblock(static_cast<int32_t>(SBH));
     ASSERT_TRUE(best.has_value());
     ASSERT_EQ(best->object_hash, hash_of(106));
+    r.settle();
     r.m.on_clock_tick();
     EXPECT_EQ(r.dirty, 0);
 }
@@ -3321,4 +3325,400 @@ TEST(DashSuperblockReissue, TestnetR5ReArmAndQuiesceReissue) {
     r.m.on_clock_tick();
     EXPECT_EQ(r.dirty, 2) << "H is proven unfunded again";
     EXPECT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::NotTriggered);
+}
+
+// ── Dash Core v24.0.7 trigger and orphan-vote rules ─────────────────────────
+namespace {
+
+using Sig = CoinStateMaintainer::GovSigCheck;
+
+// A mainnet AdmitRig with a settable clock, a vote check that counts its calls
+// (a vote signed with the wrong key, sig {0xBA}, is Invalid), a pinned funding
+// threshold, and vote weights by key: "evo-*" 4, "none-*" 0 (not in the
+// list), any other 1.
+struct FundRig : AdmitRig {
+    int64_t now{kTrigTime};
+    int vote_checks{0};
+    uint64_t next_vote{0};
+
+    explicit FundRig(int threshold, int64_t tip = kMainSb - 2'096) : AdmitRig(/*testnet=*/false, tip) {
+        m.set_now_fn([this]() { return now; });
+        m.gov_store().set_funding_threshold(threshold);
+        m.gov_store().set_vote_weight_fn([](const std::string& k) {
+            if (k.rfind("evo-", 0) == 0) return DASH_VOTE_WEIGHT_EVO;
+            if (k.rfind("none-", 0) == 0) return 0;
+            return DASH_VOTE_WEIGHT_REGULAR;
+        });
+        m.set_vote_check([this](const CoinStateMaintainer::GovVoteContext& v) {
+            ++vote_checks;
+            return v.vch_sig == std::vector<uint8_t>{0xBA} ? Sig::Invalid : Sig::Valid;
+        });
+    }
+    CoinStateMaintainer::GovVoteContext make_vote(const uint256& parent, int32_t outcome, int64_t t,
+                                                  int32_t signal = VOTE_SIGNAL_FUNDING,
+                                                  bool operator_key = true) {
+        auto v = fund_vote(parent, outcome, t);
+        v.signal = signal;
+        v.vch_sig = operator_key ? std::vector<uint8_t>{0x0B} : std::vector<uint8_t>{0xBA};
+        v.vote_id = hash_of(0x7200000000000000ULL + ++next_vote);
+        return v;
+    }
+    void vote(const uint256& parent, const std::string& key, int32_t outcome, int64_t t,
+              int32_t signal = VOTE_SIGNAL_FUNDING, bool operator_key = true) {
+        m.on_govvote(make_vote(parent, outcome, t, signal, operator_key), key);
+    }
+    // Four stored triggers from `mn` (the rate window holds them), so its next
+    // one created at kTrigTime + 4 is over the rate limit.
+    void decoys(const RateKey& mn, uint64_t id0) {
+        for (uint64_t i = 0; i < 4; ++i) {
+            m.on_govobject(rate_obj(id0 + i, kMainSb, mn, kTrigTime + static_cast<int64_t>(i), false));
+            ASSERT_TRUE(m.gov_store().has_trigger(hash_of(id0 + i))) << i;
+        }
+    }
+    bool deliver(uint64_t id, const RateKey& mn, int64_t time = kTrigTime + 4, int32_t h = kMainSb) {
+        m.on_govobject(rate_obj(id, h, mn, time, false));
+        return m.gov_store().has_trigger(hash_of(id));
+    }
+};
+
+} // namespace
+
+// 3313adc4e (Core rejected_triggers_are_not_verified_stored_or_counted): a
+// trigger that is not live at the tip (not a superblock height, more than two
+// cycles ahead, past its expiry) is dropped before its signature is checked
+// and is not stored or counted; a signed trigger we cannot parse is not
+// counted either. Ten of each from one masternode leave its live trigger
+// admitted. Tip 2,592,673: 2,592,096 is 577 blocks behind, past min(576, cycle).
+TEST(DashTriggerRate, RejectedTriggersAreNotVerifiedStoredOrCounted) {
+    AdmitRig r(/*testnet=*/false, /*tip=*/kMainSb + 577);
+    int object_checks = 0;
+    r.m.set_object_verifier([&object_checks](const CoinStateMaintainer::GovObjectContext&) {
+        ++object_checks;
+        return Sig::Valid;
+    });
+    const auto a = rate_mn(70);
+    const int32_t live_h = kMainSb + kMainCycle;
+    for (uint64_t i = 0; i < 2 * TriggerRateBuffer::SIZE; ++i) {
+        const int64_t t = kTrigTime + static_cast<int64_t>(i);
+        const uint64_t base = 13000 + 10 * i;
+        r.m.on_govobject(rate_obj(base + 1, live_h + 1, a, t, false));              // not a superblock height
+        r.m.on_govobject(rate_obj(base + 2, kMainSb + 3 * kMainCycle, a, t, false)); // too far ahead
+        r.m.on_govobject(rate_obj(base + 3, kMainSb, a, t, false));                 // past its expiry
+        for (uint64_t k = 1; k <= 3; ++k)
+            EXPECT_FALSE(r.m.gov_store().has_trigger(hash_of(base + k))) << i << "/" << k;
+    }
+    EXPECT_EQ(object_checks, 0) << "a trigger that is not live had its signature checked";
+    EXPECT_EQ(r.m.gov_triggers_height_refused(), 20u);
+    EXPECT_TRUE(r.m.gov_store().is_erased(hash_of(13003))) << "past its expiry: history";
+    for (uint64_t i = 0; i < 2 * TriggerRateBuffer::SIZE; ++i) {
+        auto bad = rate_obj(13004 + 10 * i, live_h, a, kTrigTime + static_cast<int64_t>(i), false);
+        bad.vch_data = plain_bytes("not a superblock trigger " + std::to_string(i));
+        r.m.on_govobject(bad);
+        EXPECT_EQ(r.m.gov_store().outstanding_kind(bad.object_hash), GovOutstandingKind::Unparsed);
+    }
+    EXPECT_EQ(held(r.m.gov_trigger_rate(), a), -1) << "a trigger that cannot be kept was counted";
+    r.m.on_govobject(rate_obj(13999, live_h, a, kTrigTime, false));
+    EXPECT_TRUE(r.m.gov_store().has_trigger(hash_of(13999)))
+        << "the masternode's live trigger was refused";
+    EXPECT_EQ(r.m.gov_triggers_rate_refused(), 0u);
+    EXPECT_EQ(held(r.m.gov_trigger_rate(), a), 1);
+}
+
+// 3313adc4e: what counts is what dashd's AddTrigger keeps, not our own store
+// window. At 576 blocks behind the tip a trigger is still live for dashd
+// (expiry is strictly past min(576, cycle)): it is history here (past our
+// 32-block window) and is still counted; at 577 it is not counted.
+TEST(DashTriggerRate, PastExpiryEdgeDecidesTheCount) {
+    AdmitRig kept(/*testnet=*/false, /*tip=*/kMainSb + 576);
+    kept.m.on_govobject(rate_obj(13101, kMainSb, rate_mn(71), kTrigTime, false));
+    EXPECT_TRUE(kept.m.gov_store().is_erased(hash_of(13101)));
+    EXPECT_EQ(held(kept.m.gov_trigger_rate(), rate_mn(71)), 1)
+        << "a trigger dashd keeps was not counted";
+    AdmitRig dropped(/*testnet=*/false, /*tip=*/kMainSb + 577);
+    dropped.m.on_govobject(rate_obj(13102, kMainSb, rate_mn(72), kTrigTime, false));
+    EXPECT_TRUE(dropped.m.gov_store().is_erased(hash_of(13102)));
+    EXPECT_EQ(held(dropped.m.gov_trigger_rate(), rate_mn(72)), -1)
+        << "a trigger past its expiry was counted";
+    static_assert(DASH_SUPERBLOCK_CYCLE_MAINNET > 576);
+}
+
+// c5b9fda3c (Core funding_votes_override_the_masternode_rate_limit): a
+// trigger over its masternode's rate limit is admitted once its orphan
+// YES-FUNDING votes signed with the operator key reach the funding threshold
+// (2 here). A NO vote, a vote on another signal, a vote that fails the
+// operator-key check, or a trigger dated more than 1 h ahead is not enough.
+TEST(DashTriggerRate, FundingVotesOverrideTheMasternodeRateLimit) {
+    struct Case {
+        int32_t signal;
+        int32_t outcome;
+        bool operator_key;
+        int64_t time_offset;
+        bool accepted;
+    };
+    const std::vector<Case> cases{
+        {VOTE_SIGNAL_FUNDING, VOTE_OUTCOME_NO, true, 0, false},
+        {VOTE_SIGNAL_VALID, VOTE_OUTCOME_YES, true, 0, false},
+        {VOTE_SIGNAL_FUNDING, VOTE_OUTCOME_YES, false, 0, false},
+        {VOTE_SIGNAL_FUNDING, VOTE_OUTCOME_YES, true, 2 * 3600, false},
+        {VOTE_SIGNAL_FUNDING, VOTE_OUTCOME_YES, true, 0, true},
+    };
+    FundRig r(/*threshold=*/2);
+    const auto a = rate_mn(80);
+    r.decoys(a, 13200);
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const auto& c = cases[i];
+        const uint64_t id = 13210 + i;
+        const int64_t t = kTrigTime + 4 + c.time_offset;
+        ASSERT_FALSE(r.deliver(id, a, t)) << i << ": a trigger over the rate limit was stored";
+        for (const char* key : {"mn-1", "mn-2"})
+            r.vote(hash_of(id), key, c.outcome, 100, c.signal, c.operator_key);
+        // The votes are taken up when they arrive, and a later delivery of the
+        // trigger is checked against them too.
+        EXPECT_EQ(r.m.gov_store().has_trigger(hash_of(id)), c.accepted) << i;
+        EXPECT_EQ(r.deliver(id, a, t), c.accepted) << i;
+        if (c.accepted)
+            EXPECT_EQ(r.m.gov_store().absolute_yes_count(hash_of(id)), 2)
+                << "the votes that admitted the trigger were not tallied";
+    }
+    EXPECT_EQ(r.m.gov_triggers_rate_funded(), 1u);
+    EXPECT_EQ(r.m.gov_rate_refused_held(), 3u)
+        << "the three refused for their rate still wait for votes; the one dated ahead does not";
+    EXPECT_EQ(held(r.m.gov_trigger_rate(), a), 5) << "the admitted trigger was not counted";
+}
+
+// c5b9fda3c: votes are counted once per masternode, at its voting weight
+// (EvoNode 4, not in the list 0), and the threshold is the store's funding
+// threshold (0, unknown, admits nothing).
+TEST(DashTriggerRate, FundingVotesCountOncePerMasternodeAtItsWeight) {
+    const auto a = rate_mn(81);
+    {   // two distinct YES votes from one regular masternode weigh 1
+        FundRig r(/*threshold=*/2);
+        r.decoys(a, 13300);
+        ASSERT_FALSE(r.deliver(13310, a));
+        r.vote(hash_of(13310), "mn-1", VOTE_OUTCOME_YES, 100);
+        r.vote(hash_of(13310), "mn-1", VOTE_OUTCOME_YES, 200);
+        EXPECT_EQ(r.m.gov_orphan_votes(), 2u);
+        EXPECT_FALSE(r.m.gov_store().has_trigger(hash_of(13310)))
+            << "one masternode's votes were counted more than once";
+    }
+    {   // one EvoNode reaches 4
+        FundRig r(/*threshold=*/4);
+        r.decoys(a, 13320);
+        ASSERT_FALSE(r.deliver(13330, a));
+        r.vote(hash_of(13330), "evo-1", VOTE_OUTCOME_YES, 100);
+        EXPECT_TRUE(r.m.gov_store().has_trigger(hash_of(13330)))
+            << "an EvoNode's vote was not counted at weight 4";
+    }
+    {   // a voter not in the list weighs nothing
+        FundRig r(/*threshold=*/1);
+        r.decoys(a, 13340);
+        ASSERT_FALSE(r.deliver(13350, a));
+        r.vote(hash_of(13350), "none-1", VOTE_OUTCOME_YES, 100);
+        EXPECT_FALSE(r.m.gov_store().has_trigger(hash_of(13350)));
+    }
+    {   // unknown threshold
+        FundRig r(/*threshold=*/0);
+        r.decoys(a, 13360);
+        r.vote(hash_of(13370), "evo-1", VOTE_OUTCOME_YES, 100);
+        EXPECT_FALSE(r.deliver(13370, a)) << "an unknown funding threshold admitted a trigger";
+    }
+}
+
+// c5b9fda3c + 5161a9649: an orphan vote counts for ten minutes from its
+// arrival by the maintainer's clock (Core: expiration < now drops it), and the
+// same clock decides whether it is applied when the trigger is stored. The
+// clock here is far from the wall clock, so either check made by another
+// clock fails.
+TEST(DashTriggerRate, OrphanVotesExpireByTheClockThatSetTheirExpiry) {
+    const auto a = rate_mn(82);
+    for (const int64_t age : {int64_t{600}, int64_t{601}}) {
+        const bool live = age == 600;
+        FundRig r(/*threshold=*/1);
+        r.decoys(a, 13400);
+        r.vote(hash_of(13410), "mn-1", VOTE_OUTCOME_YES, 100);   // funds the rate-refused trigger
+        r.vote(hash_of(13411), "mn-2", VOTE_OUTCOME_YES, 100);   // for a trigger under the limit
+        r.now += age;
+        EXPECT_EQ(r.deliver(13410, a), live) << age << ": the funding check";
+        ASSERT_TRUE(r.deliver(13411, rate_mn(83), kTrigTime)) << age;
+        EXPECT_EQ(r.m.gov_store().absolute_yes_count(hash_of(13411)), live ? 1 : 0)
+            << age << ": applying the orphan vote when its trigger is stored";
+    }
+}
+
+// 0c64fb310: when the trigger arrives, each masternode's newest orphan vote is
+// applied first, by time and then outcome; its older votes are refused as
+// obsolete before their signature is checked. mn-1 sent (100 YES), (300 YES),
+// (200 NO), (300 NO): (300 NO) is kept, with one signature check.
+TEST(DashTriggerRate, OnlyTheNewestOrphanVoteIsChecked) {
+    FundRig r(/*threshold=*/1);
+    const uint256 p = hash_of(13500);
+    r.vote(p, "mn-1", VOTE_OUTCOME_YES, 100);
+    r.vote(p, "mn-1", VOTE_OUTCOME_YES, 300);
+    r.vote(p, "mn-1", VOTE_OUTCOME_NO, 200);
+    r.vote(p, "mn-1", VOTE_OUTCOME_NO, 300);
+    r.vote(p, "mn-2", VOTE_OUTCOME_YES, 50);
+    ASSERT_EQ(r.m.gov_orphan_votes(), 5u);
+    r.vote_checks = 0;
+    ASSERT_TRUE(r.deliver(13500, rate_mn(84), kTrigTime));
+    EXPECT_EQ(r.vote_checks, 2) << "an obsolete orphan vote had its signature checked";
+    EXPECT_EQ(r.m.gov_store().absolute_yes_count(p), 0) << "mn-1 NO and mn-2 YES";
+    EXPECT_FALSE(r.m.gov_store().would_keep_funding_vote(p, "mn-1", VOTE_OUTCOME_YES, 300));
+    EXPECT_TRUE(r.m.gov_store().would_keep_funding_vote(p, "mn-1", VOTE_OUTCOME_NO, 300));
+}
+
+// 66fd1847c: every distinct orphan vote for an object is kept (votes from one
+// masternode at two times are two votes), and the same vote delivered again
+// is kept once, with no second signature check.
+TEST(DashTriggerRate, OrphanStoreKeepsEachDistinctVoteOnce) {
+    FundRig r(/*threshold=*/1);
+    const uint256 p = hash_of(13600);
+    const auto first = r.make_vote(p, VOTE_OUTCOME_YES, 100);
+    r.m.on_govvote(first, "mn-1");
+    r.vote(p, "mn-1", VOTE_OUTCOME_YES, 200);
+    r.vote(p, "mn-1", VOTE_OUTCOME_NO, 100);
+    EXPECT_EQ(r.m.gov_orphan_votes(), 3u) << "a distinct orphan vote was dropped";
+    const int checks = r.vote_checks;
+    r.m.on_govvote(first, "mn-1");
+    EXPECT_EQ(r.m.gov_orphan_votes(), 3u) << "the same orphan vote was kept twice";
+    EXPECT_EQ(r.vote_checks, checks) << "the same orphan vote was checked again";
+}
+
+// A vote that failed its check hides neither a later copy with another
+// signature nor the same vote once the masternode list view has moved.
+// (a) a copy with a bad signature arrives first, then the vote signed by the
+// operator key: the vote is tallied.
+TEST(DashGovVoteMemo, BadCopyFirstDoesNotHideTheSignedVote) {
+    FundRig r(/*threshold=*/1);
+    const uint256 p = hash_of(14100);
+    ASSERT_TRUE(r.deliver(14100, rate_mn(90), kTrigTime));
+    const auto good = r.make_vote(p, VOTE_OUTCOME_YES, 100);
+    auto bad = good;
+    bad.vch_sig = {0xBA};
+    r.m.on_govvote(bad, "mn-1");
+    EXPECT_EQ(r.m.gov_store().absolute_yes_count(p), 0);
+    r.m.on_govvote(good, "mn-1");
+    EXPECT_EQ(r.m.gov_store().absolute_yes_count(p), 1)
+        << "the signed vote was skipped after a copy with its id failed the check";
+}
+
+// (b) the vote is signed by a new operator key that our list view does not
+// hold yet, so it fails; the same bytes delivered again at the same view
+// height are not checked again; once the view moves to the next height (the
+// key change folded) the same bytes are checked and tallied.
+TEST(DashGovVoteMemo, SameVoteIsCheckedAgainAfterTheListViewMoves) {
+    FundRig r(/*threshold=*/1);
+    const uint256 p = hash_of(14200);
+    ASSERT_TRUE(r.deliver(14200, rate_mn(91), kTrigTime));
+    bool key_folded = false;
+    r.m.set_vote_check([&r, &key_folded](const CoinStateMaintainer::GovVoteContext&) {
+        ++r.vote_checks;
+        return key_folded ? Sig::Valid : Sig::Invalid;
+    });
+    const auto v = r.make_vote(p, VOTE_OUTCOME_YES, 100);
+    r.m.on_govvote(v, "mn-1");
+    r.m.on_govvote(v, "mn-1");
+    EXPECT_EQ(r.vote_checks, 1) << "the same bytes were checked twice at one list view height";
+    EXPECT_EQ(r.m.gov_votes_invalid_memo_hits(), 1u);
+    const uint32_t h0 = std::as_const(r.st).mnstates().last_applied_height();
+    r.st.mnstates().load(single_mn(p2pkh_script(0x30)), h0 + 1);
+    key_folded = true;
+    r.m.on_govvote(v, "mn-1");
+    EXPECT_EQ(r.vote_checks, 2) << "the vote was not checked again after the list view moved";
+    EXPECT_EQ(r.m.gov_store().absolute_yes_count(p), 1);
+}
+
+// Within one list view height the memo keeps at most GOV_INVALID_VOTE_MEMO_CAP
+// entries (16384, a local memory bound); past it the oldest entry goes and is
+// counted, and a copy seen again is checked again.
+TEST(DashGovVoteMemo, InvalidMemoIsBoundedWithinOneHeight) {
+    FundRig r(/*threshold=*/1);
+    const uint256 p = hash_of(14300);
+    ASSERT_TRUE(r.deliver(14300, rate_mn(92), kTrigTime));
+    r.m.set_vote_check([&r](const CoinStateMaintainer::GovVoteContext& v) {
+        ++r.vote_checks;
+        return !v.vch_sig.empty() && v.vch_sig[0] == 0xBA ? Sig::Invalid : Sig::Valid;
+    });
+    const auto first = r.make_vote(p, VOTE_OUTCOME_YES, 100, VOTE_SIGNAL_FUNDING, /*operator_key=*/false);
+    r.m.on_govvote(first, "mn-1");
+    constexpr size_t kCap = 16384;
+    for (size_t i = 0; i < kCap; ++i) {
+        auto v = first;
+        v.vch_sig = {0xBA, static_cast<uint8_t>(i & 0xff), static_cast<uint8_t>(i >> 8)};
+        r.m.on_govvote(v, "mn-1");
+    }
+    EXPECT_EQ(r.m.gov_votes_invalid_memo_size(), kCap);
+    EXPECT_EQ(r.m.gov_votes_invalid_memo_evicted(), 1u);
+    const int checks = r.vote_checks;
+    r.m.on_govvote(first, "mn-1");
+    EXPECT_EQ(r.vote_checks, checks + 1) << "the evicted entry still suppressed its copy";
+    EXPECT_EQ(r.m.gov_store().absolute_yes_count(p), 0);
+}
+
+// The held list of rate-refused triggers is a local bound of 256: the
+// 257th refused trigger drops the oldest, and the drop is counted.
+TEST(DashTriggerRate, RateRefusedListDropsTheOldestAndCountsIt) {
+    const auto a = rate_mn(93);
+    FundRig r(/*threshold=*/1);
+    r.decoys(a, 14400);
+    for (uint64_t i = 0; i < 257; ++i)
+        ASSERT_FALSE(r.deliver(14500 + i, a)) << i;
+    EXPECT_EQ(r.m.gov_rate_refused_held(), 256u);
+    EXPECT_EQ(r.m.gov_rate_refused_dropped(), 1u);
+    r.vote(hash_of(14500), "mn-1", VOTE_OUTCOME_YES, 100);
+    EXPECT_FALSE(r.m.gov_store().has_trigger(hash_of(14500)))
+        << "a dropped trigger was admitted without being delivered again";
+    r.vote(hash_of(14501), "mn-2", VOTE_OUTCOME_YES, 100);
+    EXPECT_TRUE(r.m.gov_store().has_trigger(hash_of(14501))) << "a held trigger was not admitted";
+}
+
+// A funded trigger at H, mainnet posture. The build refuses H while R5 is
+// incomplete, Triggered included (NodeCoinState's R5 gate covers both
+// verdicts). The vote that funds H re-arms R5, so the funded work can be
+// served only once R5 quiesces: that tick re-issues work. A later R5 re-arm
+// makes the build refuse H again, and R5 quiescing serves it again; each
+// change re-issues work.
+TEST(DashSuperblockReissue, FundedVerdictReissuesWhenR5Quiesces) {
+    ReissueRig r(/*not_triggered_enabled=*/false);
+    r.trigger(110, SBH, "4.0");
+    r.trigger(111, SBH + DASH_SUPERBLOCK_CYCLE_TESTNET, "4.0");
+    r.tip(SBH - 1);
+    r.vote(110, 1, VOTE_OUTCOME_YES);
+    ASSERT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::Triggered);
+    ASSERT_FALSE(r.m.gov_sync_complete()) << "an accepted vote re-arms R5";
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 0) << "R5 is incomplete: the build still refuses H";
+    r.settle();
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 1) << "R5 quiesced: the funded verdict must reach the miners now";
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 1) << "an unchanged verdict re-issues nothing";
+    r.vote(111, 2, VOTE_OUTCOME_YES);
+    ASSERT_FALSE(r.m.gov_sync_complete()) << "an accepted vote re-arms R5";
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 2) << "the build refuses H again";
+    r.settle();
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 3) << "the funded verdict is served again";
+    EXPECT_EQ(r.m.gov_sb_verdict_reissues(), 3u);
+}
+
+// Work re-issued for another cause (here a fresher ChainLock) is built on the
+// verdict for H at that moment, so that verdict becomes the recorded one. A
+// YES that funded H before the ChainLock re-issued work must not re-issue it
+// a second time on the next tick.
+TEST(DashSuperblockReissue, OtherReissueRebasesTheRecordedVerdict) {
+    ReissueRig r;
+    r.m.set_chainlock_verify_fn(
+        [](int32_t, const uint256&, const std::array<uint8_t, 96>&) { return true; });
+    r.trigger(112, SBH, "4.0");
+    r.tip(SBH - 1);
+    r.vote(112, 1, VOTE_OUTCOME_YES);
+    r.settle();
+    ASSERT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::Triggered);
+    std::array<uint8_t, 96> sig{}; sig[0] = 0x11;
+    r.m.on_new_chainlock(static_cast<int32_t>(SBH - 1), raw256(0xAB), sig);
+    ASSERT_EQ(r.dirty, 1) << "a fresher ChainLock re-issues work";
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 1) << "the ChainLock's work already carries the funded verdict";
+    EXPECT_EQ(r.m.gov_sb_verdict_reissues(), 0u);
 }

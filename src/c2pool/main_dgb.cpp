@@ -223,7 +223,8 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "                   no default sharechain seed; the sharechain dials only the\n"
         << "                   --sharechain-addnode peers (LAN / loopback setups). Wins\n"
         << "                   over --coin-p2p-discover; the coin peer pool dials its\n"
-        << "                   --coin-daemon pin only. Alias --no-discovery\n"
+        << "                   --coin-daemon pin only; no sharechain listener unless\n"
+        << "                   --sharechain-port is given. Alias --no-discovery\n"
         << "  --data-dir PATH  root all per-instance state here (default ~/.c2pool);\n"
         << "                   isolates co-located instances\n"
         << "Status: pool/sharechain pillars live (Phase B); run-loop up\n"
@@ -328,8 +329,9 @@ int run_node(const core::CoinParams& params, bool testnet,
              bool no_p2p_relay = false,
              const std::string& redistribute_spec = "",
              const std::string& node_owner_address = "",
-             // Author/dev donation (default 0.1%) + node-owner fee (default 0 off).
-             double dev_donation = core::kAuthorFeeDefaultPct,
+             // Author/dev donation (none: by share version, core::author_fee_pct)
+             // + node-owner fee (default 0 off).
+             std::optional<double> dev_donation = std::nullopt,
              double node_owner_fee = 0.0,
              bool dev_relax_algo_softforks = false,
              bool coin_p2p_discover = false,
@@ -385,28 +387,35 @@ int run_node(const core::CoinParams& params, bool testnet,
     // turns off coin and DOGE peer discovery and the default sharechain seed;
     // the sharechain dials only the --sharechain-addnode peers.
     const dgb::NetworkPlan net_plan = dgb::plan_network(dgb::NetworkPlanInputs{
-        coin_p2p_discover, offline, sharechain_addnodes.size(), regtest});
+        coin_p2p_discover, offline, sharechain_addnodes.size(), regtest,
+        /*sharechain_port_set=*/sharechain_port != 0});
     if (offline)
         std::cout << "[DGB] offline: coin P2P discovery off, no coin inbound listener, no DOGE peer "
                      "discovery, no default sharechain seed; the sharechain dials only "
                   << sharechain_addnodes.size() << " named peer(s)"
+                  << (net_plan.sharechain_listener ? "; sharechain listener on --sharechain-port "
+                                                   : "; no sharechain listener")
+                  << (net_plan.sharechain_listener ? std::to_string(sharechain_port) : std::string())
                   << (net_plan.discover_ignored ? "; --coin-p2p-discover ignored" : "") << "\n";
     coin_p2p_discover = net_plan.coin_discover;
     io::io_context ioc;
 
-    // Author/dev donation (p2pool committed donation field). Built-in default
-    // 0.1% -> u16 66. BOTH share-identity sites below (ref preimage +
-    // create_local_share mint) take the share's donation from
-    // core::job_share_donation(job donation, give_author_pct): the job's own
-    // for a split job, else --give-author's, so the committed ref_hash matches
-    // the created share (a mismatch = 100% self-decline). Clamped to [0, 100] %
-    // as donation_percent_to_u16 does. --give-author overrides the AMOUNT only.
-    if (!std::isfinite(dev_donation)) {
-        std::cerr << "[DGB] --give-author " << dev_donation << " is not a number: the default "
-                  << core::kAuthorFeeDefaultPct << " % is used" << std::endl;
-        dev_donation = core::kAuthorFeeDefaultPct;
+    // Author/dev donation (p2pool committed donation field). With no
+    // --give-author it follows the version of each share minted: 0.1% (u16 66)
+    // below V36, 0.5% (u16 328) from V36 on. BOTH share-identity sites below
+    // (ref preimage + create_local_share mint) take the share's donation from
+    // core::job_share_donation(job donation, give_author_pct, the job's mint
+    // version): the job's own for a split job, else --give-author's, else the
+    // version's, so the committed ref_hash matches the created share (a
+    // mismatch = 100% self-decline). Clamped to [0, 100] % as
+    // donation_percent_to_u16 does. --give-author overrides the AMOUNT only.
+    if (dev_donation && !std::isfinite(*dev_donation)) {
+        std::cerr << "[DGB] --give-author " << *dev_donation << " is not a number: the default "
+                  << "(by share version) is used" << std::endl;
+        dev_donation.reset();
     }
-    const double give_author_pct = std::clamp(dev_donation, 0.0, 100.0);
+    const std::optional<double> give_author_pct =
+        dev_donation ? std::optional<double>(std::clamp(*dev_donation, 0.0, 100.0)) : std::nullopt;
 
     // Per-coin config root: ~/.c2pool/<net>/ (sharechain LevelDB + addrs.json
     // open underneath). Bucket-1 isolation primitive: DGB never shares LTC's
@@ -1025,10 +1034,14 @@ int run_node(const core::CoinParams& params, bool testnet,
     // touching the default or any shared-base constant.
     const uint16_t effective_p2p_port =
         sharechain_port ? sharechain_port : dgb::PoolConfig::P2P_PORT;
-    p2p_node.core::Server::listen(effective_p2p_port);
+    // --offline without --sharechain-port: no listener (network_plan.hpp).
+    if (net_plan.sharechain_listener)
+        p2p_node.core::Server::listen(effective_p2p_port);
     // listen() logs a failed bind and returns; it does not throw. Report what
     // actually happened, so a failed bind is not followed by a "listening" line.
-    if (const auto bound = p2p_node.core::Server::listen_port_or_none())
+    if (!net_plan.sharechain_listener)
+        std::cout << "[DGB] sharechain NOT listening (--offline), outbound only, no addrme" << std::endl;
+    else if (const auto bound = p2p_node.core::Server::listen_port_or_none())
         std::cout << "[DGB] sharechain peer listening on port "
                   << *bound
                   << (sharechain_port ? " (--sharechain-port override; default 5024)" : "")
@@ -1782,6 +1795,8 @@ int run_node(const core::CoinParams& params, bool testnet,
     // DISABLED (never armed) rather than paid to a wrong-coin script. Default
     // (fee 0 / no owner) leaves the coinbase byte-identical. --node-owner-address
     // is now double-duty: it also feeds the --redistribute fee identity below.
+    // armed_node_owner_fee: the fee armed here (0 when not), for the dashboard.
+    double armed_node_owner_fee = 0.0;
     if (node_owner_fee > 0.0 && !node_owner_address.empty()) {
         std::vector<unsigned char> owner_script;
         auto owner_match = core::classify_address_for_coin(
@@ -1790,6 +1805,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                 && owner_match != core::AddressCoinMatch::Invalid
                 && !owner_script.empty()) {
             work_source->set_node_owner_fee(node_owner_fee, std::move(owner_script));
+            armed_node_owner_fee = node_owner_fee;
             std::cout << "[DGB] node-owner fee ARMED: " << node_owner_fee
                       << "% -> " << node_owner_address << std::endl;
         } else {
@@ -2039,9 +2055,10 @@ int run_node(const core::CoinParams& params, bool testnet,
                 req.local_hash_rate   = block.local_hash_rate;
                 req.share_difficulty  = block.share_difficulty;   // the login's "/N"
                 req.now               = static_cast<uint32_t>(std::time(nullptr));
-                // --give-author's, or a split job's own (decide_job_payout):
-                // the ref_hash commits to it.
-                req.donation          = core::job_share_donation(block.share_donation, give_author_pct);
+                // A split job's own (decide_job_payout), else --give-author's,
+                // else the version the job mints: the ref_hash commits to it.
+                req.donation          = block.share_donation;
+                req.give_author_pct   = give_author_pct;
                 req.aux_mm_scriptsig  = aux_mm_scriptsig;
                 // #2250: the node's orphan/DOA report. job_stale_info does not
                 // throw: a ledger error gives none, never a held job.
@@ -2115,11 +2132,12 @@ int run_node(const core::CoinParams& params, bool testnet,
                         return std::nullopt;
                     uint256 share_hash;
                     try {
-                        // The job's donation (a split job), else --give-author's:
-                        // the one its coinbase's ref_hash committed to.
+                        // The job's donation (a split job), else --give-author's,
+                        // else its version's: the one its coinbase's ref_hash
+                        // committed to (in.share_version is the job's frozen one).
                         share_hash = dgb::mint_local_share_at_frozen_version(
                             in, hdr, p2p_node.tracker(), params,
-                            /*donation=*/core::job_share_donation(in.donation, give_author_pct));
+                            /*donation=*/core::job_share_donation(in.donation, give_author_pct, in.share_version));
                     } catch (const std::exception& e) {
                         LOG_WARNING << "[DGB-MINT] create_local_share threw: " << e.what();
                         return uint256();
@@ -2619,7 +2637,8 @@ int run_node(const core::CoinParams& params, bool testnet,
         // the LTC-template defaults 9327/9326): stratum bind -> worker_port,
         // sharechain listen (--sharechain-port aware, 5024 default) -> p2p_port.
         mi->set_worker_port(stratum_port);
-        mi->set_p2p_port(effective_p2p_port);
+        // The bound sharechain port; 0 when nothing listens (--offline).
+        mi->set_p2p_port(p2p_node.core::Server::listen_port_or_none().value_or(0));
         // /node_info external_ip: --external-ip (an address, or a name that
         // is resolved), else the core public-IP probe (one lookup on a
         // detached thread, as main_ltc / main_dash); off under --offline and
@@ -2638,6 +2657,13 @@ int run_node(const core::CoinParams& params, bool testnet,
         mi->set_dashboard_always_ready(true);
         web_server->set_dashboard_dir("web-static");
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
+        // Fees for /local_stats and /fee: the node-owner fee armed above, and
+        // the donation of the shares the node mints now (core::author_fee_pct
+        // of the version it mints).
+        mi->set_pool_fee_percent(armed_node_owner_fee);
+        mi->set_author_fee_percent_fn([give_author_pct, dgb_versions]() {
+            return core::author_fee_pct(give_author_pct, dgb_versions->mint_version_peek());
+        });
 
         // ── D-DGB dashboard data hooks (extend the #1051 WebServer seam) ──
         // Isolation: every source is a main_dgb-scope handle; NO src/core edit.
@@ -3449,9 +3475,11 @@ int main(int argc, char** argv)
     std::string node_owner_merged_address; // --node-owner-merged-address / --merged-operator-address DOGEADDR (LTC spelling)
     bool v36_ratchet = false;              // --v36-ratchet: enable the V36 AutoRatchet (default: held at V35)
     // Author/dev donation + node-owner fee (ported from BTC/DASH). The built-in
-    // author default is HARD-PINNED at 0.1% (core::kAuthorFeeDefaultPct → u16 66);
-    // --give-author overrides the AMOUNT only. Node-owner fee defaults 0 (off).
-    double      dev_donation   = core::kAuthorFeeDefaultPct; // --give-author PCT, default 0.1%
+    // author donation follows the version of each share minted when no
+    // --give-author is given: 0.1% below V36, 0.5% from V36 on
+    // (core::author_fee_pct); --give-author overrides the AMOUNT only.
+    // Node-owner fee defaults 0 (off).
+    std::optional<double> dev_donation;     // --give-author PCT; unset: by share version
     double      node_owner_fee = 0.0;      // -f/--fee PCT: node-owner fee %, default 0 (off)
     // ── #82 regtest-gated forced-won-share LIVE seam (decision (a), 2026-06-21) ──
     // --regtest-force-won-share synthesizes ONE won share into the live
@@ -3506,9 +3534,11 @@ int main(int argc, char** argv)
     // a disjoint literal, so the known-flag behaviour is unchanged.
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0) {
-            // tls=: the TLS stratum listener is built in (on) or not.
+            // tls=: the TLS stratum listener is built in (on) or not;
+            // openssl=: the OpenSSL it links (none without TLS).
             std::cout << "c2pool-dgb " << C2POOL_VERSION
-                      << " tls=" << (core::stratum_tls_supported() ? "on" : "off") << "\n";
+                      << " tls=" << (core::stratum_tls_supported() ? "on" : "off")
+                      << " openssl=" << core::stratum_tls_openssl_version() << "\n";
             return 0;
         }
         else if (std::strcmp(argv[i], "--help") == 0)     want_help = true;
@@ -3598,7 +3628,7 @@ int main(int argc, char** argv)
         }
         else if ((std::strcmp(argv[i], "--give-author") == 0
                   || std::strcmp(argv[i], "--dev-donation") == 0) && i + 1 < argc) {
-            dev_donation = std::atof(argv[++i]);  // author/dev donation percent (default 0.1%)
+            dev_donation = std::atof(argv[++i]);  // author/dev donation percent (default: by share version)
         }
         else if ((std::strcmp(argv[i], "-f") == 0
                   || std::strcmp(argv[i], "--fee") == 0) && i + 1 < argc) {
@@ -3767,6 +3797,7 @@ int main(int argc, char** argv)
         if (rc.file_set("daemon_rpc.auth_file"))     rpc_conf_path = rc.get_string("daemon_rpc.auth_file").value_or(rpc_conf_path);
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
         if (rc.file_set("coin_p2p.exclusive") && rc.get_string("coin_p2p.exclusive").value_or("") == "true") coin_p2p_exclusive = true;
+        if (rc.file_set("coin_p2p.offline") && rc.get_string("coin_p2p.offline").value_or("") == "true") offline = true;   // --offline
         // web.explorer: the file turns the explorer off or on unless the CLI
         // said either.
         if (!explorer_cli && rc.file_set("web.explorer")) {
@@ -3783,7 +3814,7 @@ int main(int argc, char** argv)
             node_owner_merged_address = rc.get_string("money.merged_operator_address").value_or(node_owner_merged_address);
         if (rc.file_set("sharechain.v36_ratchet") && rc.get_string("sharechain.v36_ratchet").value_or("") == "true")
             v36_ratchet = true;
-        if (rc.file_set("money.give_author_pct"))    dev_donation       = rc.get_double("money.give_author_pct").value_or(dev_donation);
+        if (rc.file_set("money.give_author_pct"))    dev_donation       = rc.get_double("money.give_author_pct");
         if (rc.file_set("money.node_owner_fee_pct")) node_owner_fee     = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee);
         // embedded.serve_mempool_txs (S1 fee-proof lane): a [dgb] settings-file
         // key arms / opts out of the lane exactly like the --embedded-serve-

@@ -42,6 +42,10 @@
 using namespace pathb_relay_test;
 using namespace std::chrono_literals;
 
+// The outer limit of a wait for an event (links up, a tip placed, a count in): far above what a busy machine needs;
+// it is reached only when the event never comes, and the wait then returns false into the check.
+constexpr std::chrono::milliseconds kEventLimit = 60000ms;
+
 // A node and its sleeping RandomX stub.
 struct VNode {
     std::unique_ptr<RNode> n;
@@ -112,7 +116,7 @@ static Result run(const Cfg& c) {
     if (!C.n->start()) return r;
     r.ready = wait_until([&] {
         return A.n->r().ready_peers().size() == 2 && B.n->r().ready_peers().size() == 2 && C.n->r().ready_peers().size() == 2;
-    }, 15000ms);
+    }, kEventLimit);
     if (!r.ready) { A.n->dump_logs(); C.n->dump_logs(); return r; }
     r.workers = C.n->st().verify_threads.load();
 
@@ -187,14 +191,14 @@ static bool n7(std::string& note) {
     auto Cn = rig.make("C", opts(false, {A->port()}, 1, 4096), false);
     Cn->seed_off = true;
     if (!Cn->start()) return false;
-    if (!wait_until([&] { return A->r().ready_peers().size() == 1 && Cn->r().ready_peers().size() == 1; }, 5000ms)) return false;
+    if (!wait_until([&] { return A->r().ready_peers().size() == 1 && Cn->r().ready_peers().size() == 1; }, kEventLimit)) return false;
     rig.tick_monero();
     if (rig.mine(*A, 0, 0x7000).action != pb::NodeAction::Placed) return false;
     const pb::Hash32 c = A->best();
-    const bool parked = wait_until([&] { return Cn->r().parked_index_size() >= 1; }, 5000ms) && Cn->best() != c;
+    const bool parked = wait_until([&] { return Cn->r().parked_index_size() >= 1; }, kEventLimit) && Cn->best() != c;
     Cn->seed_off = false;
     Cn->r().on_monero_tip();
-    const bool placed = wait_until([&] { return Cn->best() == c; }, 5000ms);
+    const bool placed = wait_until([&] { return Cn->best() == c; }, kEventLimit);
     note = "parked " + std::to_string(parked) + ", re-runs " + std::to_string(Cn->st().parked_reruns.load()) +
            ", strikes " + std::to_string(Cn->st().strikes.load());
     return parked && placed && Cn->st().parked_reruns.load() >= 1 && Cn->st().strikes.load() == 0 && Cn->st().bans.load() == 0;
@@ -212,15 +216,15 @@ static bool n8(std::string& note) {
         return true;
     };
     if (!Cn->start()) return false;
-    if (!wait_until([&] { return A->r().ready_peers().size() == 1 && Cn->r().ready_peers().size() == 1; }, 5000ms)) return false;
+    if (!wait_until([&] { return A->r().ready_peers().size() == 1 && Cn->r().ready_peers().size() == 1; }, kEventLimit)) return false;
     rig.tick_monero();
     if (rig.mine(*A, 0, 0x7100).action != pb::NodeAction::Placed) return false;
     const pb::Hash32 c = A->best();
     // P-15 counts a placement after the node lock is released (valid_count after the placement): a tip seen under
     // the lock may not be counted yet, so wait for the count instead of reading it once
-    const bool placed = wait_until([&] { return Cn->best() == c; }, 10000ms) &&
-                        wait_until([&] { return Cn->st().p15_counted.load() >= 1; }, 10000ms);
-    const bool again = wait_until([&] { return Cn->count_logs("RandomX hashes again") == 1; }, 3000ms);
+    const bool placed = wait_until([&] { return Cn->best() == c; }, kEventLimit) &&
+                        wait_until([&] { return Cn->st().p15_counted.load() >= 1; }, kEventLimit);
+    const bool again = wait_until([&] { return Cn->count_logs("RandomX hashes again") == 1; }, kEventLimit);
     const std::size_t lines = Cn->count_logs("RandomX");
     note = "rx failures " + std::to_string(Cn->st().rx_failures.load()) + ", alarm lines " + std::to_string(lines) +
            ", strikes " + std::to_string(Cn->st().strikes.load()) + ", bans " + std::to_string(Cn->st().bans.load()) +
@@ -242,23 +246,23 @@ static bool n9(std::string& note) {
         return true;
     };
     if (!Cn->start()) return false;
-    if (!wait_until([&] { return A->r().ready_peers().size() == 1 && Cn->r().ready_peers().size() == 1; }, 5000ms)) return false;
+    if (!wait_until([&] { return A->r().ready_peers().size() == 1 && Cn->r().ready_peers().size() == 1; }, kEventLimit)) return false;
     rig.tick_monero();
     const std::optional<pb::PathbJob> j = rig.job(*A, 1, 0x91);
     if (!j || rig.mine(*A, 0, 0x7200).action != pb::NodeAction::Placed) return false;
-    if (!wait_until([&] { return Cn->best() == A->best(); }, 5000ms)) return false;
+    if (!wait_until([&] { return Cn->best() == A->best(); }, kEventLimit)) return false;
     // P-15 counts a placement after the node lock is released (valid_count), so neither the tip nor the held
     // receipt seen under the lock says the count is in: wait for each count instead of reading it once. The
     // baseline first: the carrier's own count (once, as in N8), so it cannot land inside the receipt's delta.
-    if (!wait_until([&] { return Cn->st().p15_counted.load() >= 1; }, 10000ms)) return false;
+    if (!wait_until([&] { return Cn->st().p15_counted.load() >= 1; }, kEventLimit)) return false;
     const std::uint64_t counted0 = Cn->st().p15_counted.load();
     throws->store(1);
     const pb::NodeEventResult r = rig.share(*A, *j, 0x7300);
     if (r.action != pb::NodeAction::Pending) return false;
     const pb::Hash32 id = r.admit.id;
     const auto held = [&] { return Cn->r().with_node([&](pb::PathbNode& n) { return n.pending().holds(id); }); };
-    const bool ok = wait_until(held, 10000ms) &&
-                    wait_until([&] { return Cn->st().p15_counted.load() - counted0 >= 1; }, 10000ms);
+    const bool ok = wait_until(held, kEventLimit) &&
+                    wait_until([&] { return Cn->st().p15_counted.load() - counted0 >= 1; }, kEventLimit);
     const std::uint64_t counted = Cn->st().p15_counted.load() - counted0;
     note = "rx failures " + std::to_string(Cn->st().rx_failures.load()) + ", strikes " +
            std::to_string(Cn->st().strikes.load()) + ", bans " + std::to_string(Cn->st().bans.load()) +

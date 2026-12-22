@@ -68,10 +68,12 @@
 #include <chrono>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <iterator>
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -481,12 +483,15 @@ public:
     ///   PROPOSAL  — remembered by hash (its funding votes are voting-key
     ///               votes this store never tallies; knowing the hash keeps
     ///               them out of the orphan path).
-    ///   TRIGGER   — C3 signature check FIRST (Invalid => dropped, as dashd
-    ///               drops it; CannotVerify => held as UnverifiedPending and
-    ///               retried every block), THEN the chain-strict schedule
-    ///               parse (failure => Unparsed: C2, blocks the cycle), THEN
-    ///               the bounded store (full => StoreFull: C2, blocks). A
-    ///               trigger for an already-connected height is history.
+    ///   TRIGGER   — the chain-strict schedule parse and the event height
+    ///               admission FIRST (a parsed trigger dashd would not keep is
+    ///               dropped before its signature is checked), THEN the
+    ///               signature check (Invalid => dropped, as dashd drops it;
+    ///               CannotVerify => held as UnverifiedPending and retried
+    ///               every block), THEN the per-masternode rate check, THEN
+    ///               the bounded store (parse failure => Unparsed, blocks
+    ///               the cycle; full => StoreFull, blocks). A trigger for
+    ///               an already-connected height is history.
     /// NOTE: wire vchData is the PLAINTEXT JSON bytes (dashcore
     /// GetDataAsPlainString does no hex layer; RPC DataHex is hex OF these
     /// bytes).
@@ -535,13 +540,23 @@ public:
     /// a trigger we do not hold funded => "not triggered" is unprovable this
     /// cycle) and the parent is fetched.
     void on_govvote(const GovVoteContext& v, const std::string& mn_outpoint_key) {
-        // MED-3 verified-vote memo: a vote already settled (tallied or proven
-        // invalid) is never BLS-verified again and — being no news — never
-        // re-arms R5 quiescence. A per-object re-sync re-delivers the whole
-        // vote set; without this every re-sync re-verified thousands of votes
-        // on the io thread and reopened the sync window right before H.
+        // MED-3 verified-vote memo: a vote already settled (tallied, or not
+        // part of the trigger tally) is never BLS-verified again and — being
+        // no news — never re-arms R5 quiescence. A per-object re-sync
+        // re-delivers the whole vote set; without this every re-sync
+        // re-verified thousands of votes on the io thread and reopened the
+        // sync window right before H.
         if (!v.vote_id.IsNull() && m_votes_seen.count(v.vote_id)) {
             ++m_gov_votes_memo_hits;
+            return;
+        }
+        // A vote that failed its check is skipped again only for the same
+        // signature bytes, and only while the masternode list view stays at
+        // the height it was checked at. A copy with another signature, or the
+        // same vote once the list has moved (an operator key change), is
+        // checked again.
+        if (invalid_vote_seen(v)) {
+            ++m_gov_votes_invalid_memo_hits;
             return;
         }
         // R5: a NEW vote is counted here; quiescence re-arms only once it is
@@ -582,6 +597,19 @@ public:
     uint64_t gov_triggers_height_refused() const { return m_gov_triggers_height_refused; }
     /// Triggers not admitted by the per-masternode rate check (admit_trigger_rate).
     uint64_t gov_triggers_rate_refused() const { return m_gov_triggers_rate_refused; }
+    /// Triggers over the rate limit admitted for their orphan YES-FUNDING
+    /// votes (Dash Core v24.0.7 c5b9fda3c).
+    uint64_t gov_triggers_rate_funded() const { return m_gov_triggers_rate_funded; }
+    /// Rate-refused triggers kept for a later orphan YES-FUNDING vote.
+    size_t gov_rate_refused_held() const { return m_rate_refused.size(); }
+    /// Rate-refused triggers dropped from the held list at its bound.
+    uint64_t gov_rate_refused_dropped() const { return m_rate_refused_dropped; }
+    /// Votes skipped because the same signature bytes failed the check at
+    /// the current masternode list view height.
+    uint64_t gov_votes_invalid_memo_hits() const { return m_gov_votes_invalid_memo_hits; }
+    /// Invalid-vote memo entries dropped at GOV_INVALID_VOTE_MEMO_CAP.
+    uint64_t gov_votes_invalid_memo_evicted() const { return m_gov_votes_invalid_memo_evicted; }
+    size_t gov_votes_invalid_memo_size() const { return m_votes_invalid.size(); }
     const TriggerRateLimiter& gov_trigger_rate() const { return m_trigger_rate; }
     uint64_t gov_votes_memo_hits() const    { return m_gov_votes_memo_hits; }
     /// Times the superblock verdict for the next height changed after the
@@ -2228,13 +2256,17 @@ private:
     /// (`refused_peer` set) and the SmlResyncWatchdog timeout re-ask
     /// (`refused_peer` null). The base comes from the plan, never from the
     /// held block directly. Returns the kind of the plan; Skip means nothing
-    /// was sent.
-    TipAskPlan::Kind send_tip_reask(const uint256& target, const std::string* refused_peer) {
+    /// was sent. `strike_carrier` false (the first empty-list repeats) sends
+    /// the re-ask without striking the carrier asked last.
+    TipAskPlan::Kind send_tip_reask(const uint256& target, const std::string* refused_peer,
+                                    bool strike_carrier = true) {
         const TipAskPlan plan = take_tip_ask(
             refused_peer ? TipAskPath::RefusalReask : TipAskPath::TimeoutReask, target);
         if (plan.kind == TipAskPlan::Kind::Skip) return plan.kind;
         if (refused_peer && m_on_tip_refusal_reask)
             m_on_tip_refusal_reask(plan.base, target, *refused_peer);
+        else if (!strike_carrier && m_on_sml_rerequest_no_strike)
+            m_on_sml_rerequest_no_strike(plan.base, target);
         else if (m_on_sml_rerequest)
             m_on_sml_rerequest(plan.base, target);
         return plan.kind;
@@ -2397,6 +2429,17 @@ public:
         m_chainlock_verify = std::move(fn);
     }
 
+    /// Where a ChainLock goes once the verifier has accepted its signature,
+    /// besides the bestCL* adoption below (main_dash: HeaderChain::
+    /// apply_verified_chainlock, which keeps the header tip on the locked
+    /// block's chain). Called last in on_new_chainlock, and only for a
+    /// verified lock; no verifier, or a failed check, calls nothing. Unset:
+    /// nothing.
+    using VerifiedChainLockFn = std::function<void(int32_t height, const uint256& block_hash)>;
+    void set_on_verified_chainlock(VerifiedChainLockFn fn) {
+        m_on_verified_chainlock = std::move(fn);
+    }
+
     /// ChainLock reception: adopt the freshly-observed ChainLock as the best CL
     /// for the CCbTx bestCL* fields. The clsig message carries {height,
     /// block_hash, 96-byte recovered threshold sig}. Only advances forward.
@@ -2453,6 +2496,9 @@ public:
         // A fresher bestCL* changes the next template's committed CCbTx —
         // re-issue work so the served template carries the new ChainLock.
         if (adopt) notify_state_dirty();
+        // Last: the header chain may move its tip to the locked block, and
+        // the tip-changed callback re-enters this maintainer.
+        if (m_on_verified_chainlock) m_on_verified_chainlock(height, block_hash);
     }
 
     /// Verifier seam for isdlock adoption (G4 conflict-tx-lock feed):
@@ -4079,6 +4125,22 @@ public:
         m_on_sml_rerequest = std::move(fn);
     }
 
+    /// The same re-ask without striking the carrier asked last: the first
+    /// repeats of a full list ask for an empty list (reask_empty_list, attempts
+    /// below kEmptyListStrikeFromAttempt). main_dash points this at
+    /// CoinClient::send_getmnlistd_reask_no_strike. Unset: those repeats go to
+    /// m_on_sml_rerequest.
+    void set_on_sml_rerequest_no_strike(
+        std::function<void(const uint256& base, const uint256& target)> fn) {
+        m_on_sml_rerequest_no_strike = std::move(fn);
+    }
+
+    /// The empty-list repeat strikes the carrier asked last from this attempt
+    /// on (about 28 s without a list: 4 + 8 + 16 s). Every start begins with
+    /// an empty list and a full list can take more than 4 s to arrive, so the
+    /// first two repeats only ask another carrier.
+    static constexpr uint32_t kEmptyListStrikeFromAttempt = 3;
+
     /// Wall-clock tick (main_dash calls it once a second on the io thread).
     ///
     /// The SML re-request (m_sml_resync, min_quiet 4 s) and the 30 s
@@ -4098,7 +4160,38 @@ public:
     /// reissue_on_superblock_verdict_change).
     void on_clock_tick() {
         check_tip_body_overdue();
+        reask_empty_list();
         reissue_on_superblock_verdict_change();
+    }
+
+    /// An empty list (cold, or wiped when the header tip switched branches)
+    /// while the header tip is known: the full list ask (ZERO base) is
+    /// repeated by m_sml_resync (observe_empty), min_quiet (4 s) after the
+    /// first sighting, then with the same back-off and clamp. Each repeat
+    /// goes through send_tip_reask to main_dash's re-ask, which sends it to
+    /// a carrier not yet asked for that block (CoinClient::
+    /// next_stateful_peer_not_asked). Repeats below
+    /// kEmptyListStrikeFromAttempt do not strike the carrier asked last; from
+    /// that attempt on each repeat strikes it, as the timeout re-ask does.
+    /// The full list ask
+    /// hold in take_tip_ask applies only while a list is held, so it does not
+    /// hold this ask back. The serve-tip state does not gate it: an empty
+    /// list does not hold the serve tip pending (the ZERO carve-out in
+    /// maybe_promote_pending_tip), so check_tip_body_overdue does not cover
+    /// it. Runs on the 1 s clock tick only.
+    void reask_empty_list() {
+        if (!m_on_sml_rerequest || !m_have_hdr_tip || m_hdr_prev_hash.IsNull()) return;
+        if (!effective_held().hash.IsNull()) return;   // effective_held() site 11
+        auto req = m_sml_resync.observe_empty(m_hdr_prev_hash, m_now_fn());
+        if (!req) return;
+        const bool strike = req->attempt >= kEmptyListStrikeFromAttempt;
+        if (send_tip_reask(req->target, nullptr, strike) != TipAskPlan::Kind::Skip)
+            LOG_WARNING << "[EMB-DASH] masternode list empty at header tip h="
+                        << m_hdr_prev_height << " ..."
+                        << discriminating_hash_tail(m_hdr_prev_hash)
+                        << " -> asking another peer for the full list (attempt "
+                        << req->attempt << (strike ? ", the carrier asked last is struck" : "")
+                        << ")";
     }
 
     /// Wire the credit-pool PERSISTENCE sink (main_dash points this at
@@ -4126,6 +4219,9 @@ public:
 
 private:
     void notify_state_dirty() {
+        // The re-issued work is built on the current superblock verdict for
+        // the next height; record it, so the tick compares against it.
+        m_sb_next_verdict = next_superblock_verdict();
         if (m_on_state_dirty) m_on_state_dirty();
         // PHASE 3 of a commit made inside the promotion step: the persist
         // (and an owed re-seed ask) run after the new-tip notify.
@@ -4388,10 +4484,43 @@ private:
     static constexpr size_t GOV_MAX_UNVERIFIABLE_RETRY = 8192;
     static constexpr size_t GOV_MAX_PROPOSALS         = 4096;
 
+    /// Dash Core GOVERNANCE_ORPHAN_EXPIRATION_TIME (governance.cpp:41): an
+    /// orphan vote is applied, and counted for a rate-refused trigger, only
+    /// until m_now_fn() at its arrival plus this many seconds.
+    static constexpr int64_t GOV_ORPHAN_EXPIRATION_SECS = 600;
+    /// Triggers with a valid signature that the rate check refused, kept so
+    /// that a later orphan YES-FUNDING vote can admit them (oldest dropped).
+    /// Policy bound, c2pool only: a local memory limit; Dash Core keeps no
+    /// such list (it asks the vote's sender for the object again). On
+    /// overflow the oldest is dropped and counted (gov_rate_refused_dropped);
+    /// a later orphan YES-FUNDING vote for a dropped trigger stays an orphan
+    /// YES, which leaves its height Unknown (refused), never a different
+    /// superblock.
+    /// Size: each entry is one signed trigger, about 300 bytes plus its
+    /// payment list (about 115 bytes per funded proposal, a few kB at
+    /// mainnet trigger sizes), so about 1 MB when full. Why 256 is enough:
+    /// only triggers for the next two superblock heights are kept, and the
+    /// network creates one or a few triggers per height.
+    static constexpr size_t GOV_MAX_RATE_REFUSED = 256;
+    /// Invalid-vote memo entries within one masternode list view height.
+    /// Policy bound, c2pool only: a local memory limit; Dash Core keeps no
+    /// invalid-vote memo. On overflow the oldest entry is dropped, so a copy
+    /// seen again is checked again: more signature checks, never another
+    /// verdict.
+    /// Size: a 32-byte key in a std::set plus the same key in the FIFO
+    /// deque, about 112 bytes per entry with node overhead, so about 1.8 MB
+    /// when full. Why 16384 is enough: the memo holds trigger funding votes
+    /// that failed at one list height; one vote from every masternode (about
+    /// 3,000 in the mainnet list) on each of five triggers for one height
+    /// still fits.
+    static constexpr size_t GOV_INVALID_VOTE_MEMO_CAP = 16384;
+
     struct HeldVote {
         GovVoteContext v;
         std::string    key;
         bool           verified{false};   // orphan buffer: signature already Valid
+        // Orphan buffer: m_now_fn() at arrival + GOV_ORPHAN_EXPIRATION_SECS.
+        int64_t        expires_at{std::numeric_limits<int64_t>::max()};
     };
 
     /// superblock_resolution without its served-NotTriggered record: the
@@ -4416,13 +4545,17 @@ private:
         }
     };
 
-    /// The verdict serve_resolution gives the next height, while the serve tip
-    /// is set and the next height is a superblock height; nullopt otherwise.
+    /// The verdict the next build gets for the next height, while the serve
+    /// tip is set and the next height is a superblock height; nullopt
+    /// otherwise. That is serve_resolution behind the R5 gate that
+    /// NodeCoinState::resolve_superblock puts on BOTH verdicts: while R5 is
+    /// incomplete the build refuses H, Triggered included.
     std::optional<NextSuperblockVerdict> next_superblock_verdict() const {
         if (!m_have_tip || !m_sb_is_fn) return std::nullopt;
         const uint32_t next = m_prev_height + 1;
         if (!m_sb_is_fn(next)) return std::nullopt;
-        auto r = serve_resolution(next);
+        auto r = gov_sync_complete() ? serve_resolution(next)
+                                     : SuperblockResolution::unknown("govsync-incomplete");
         return NextSuperblockVerdict{next, r.verdict, std::move(r.payments)};
     }
 
@@ -4433,12 +4566,14 @@ private:
     ///
     /// Rule: on each clock tick while the next height is a superblock height,
     /// compare its verdict (verdict and payments) with the one recorded when
-    /// the serve tip moved, or at the last re-issue. When they differ, record
+    /// the serve tip moved, or at the last re-issue of work for any cause
+    /// (notify_state_dirty records it). When they differ, record
     /// the new one and re-issue work (notify_state_dirty).
-    /// - The verdict is the one the serve path gets, so it includes the R5
-    ///   completeness gate and the mainnet NotTriggered gate. Only an R5
-    ///   change that changes what H serves re-issues work; on mainnet, with
-    ///   NotTriggered off, an R5 change never does.
+    /// - The verdict is the one the next build gets, so it includes the R5
+    ///   completeness gate (on both verdicts, as NodeCoinState applies it)
+    ///   and the mainnet NotTriggered gate. Only an R5 change that changes
+    ///   what H serves re-issues work: with a funded trigger at H it always
+    ///   does; without one, on mainnet with NotTriggered off, it never does.
     /// - The check runs once per tick, not per vote, so a vote burst costs at
     ///   most one resolution per second. It runs only at tip H-1, one block
     ///   per superblock cycle.
@@ -4477,6 +4612,25 @@ private:
     }
 
     void ingest_trigger_object(const GovObjectContext& o) {
+        std::string plain(o.vch_data.begin(), o.vch_data.end());
+        auto trig = parse_superblock_trigger(plain, o.object_hash, m_gov_testnet);
+        // Dash Core v24.0.7 ProcessObject (3313adc4e) settles whether a trigger
+        // can be kept (CheckTrigger) before its signature is checked or it is
+        // stored. A trigger we cannot parse is still checked: our parser is
+        // narrower than dashd's, so a signed one blocks the cycle.
+        if (trig && !admit_trigger_height(o, trig->event_block_height)) return;
+        if (trig && !trigger_live_for_rate(trig->event_block_height) &&
+            is_history_height(trig->event_block_height)) {
+            // Past its expiry at the tip: dashd drops it unverified
+            // (CheckTrigger NotLive). It can never pay again, so it is
+            // history here, as a held one would be.
+            m_gov_store.note_erased(o.object_hash);
+            m_gov_store.clear_outstanding(o.object_hash);
+            drop_orphans_of(o.object_hash);
+            drop_pending_object(o.object_hash);
+            note_object_seen(o.object_hash);
+            return;
+        }
         const auto chk = check_object(o);
         if (chk == GovSigCheck::Invalid) {
             // dashd IsValidLocally false => ProcessObject returns false, the
@@ -4498,10 +4652,11 @@ private:
             drop_pending_object(o.object_hash);
             return;
         }
-        std::string plain(o.vch_data.begin(), o.vch_data.end());
-        auto trig = parse_superblock_trigger(plain, o.object_hash, m_gov_testnet);
-        if (chk == GovSigCheck::Valid && !admit_trigger_rate(o)) return;
-        if (trig && !admit_trigger_height(o, trig->event_block_height)) return;
+        // Only a trigger dashd's AddTrigger would keep counts against its
+        // masternode's rate buffer: verified, parsed and live at the tip.
+        const bool rate_counted = chk == GovSigCheck::Valid && trig &&
+                                  trigger_live_for_rate(trig->event_block_height);
+        if (rate_counted && !admit_trigger_rate(o)) return;
         if (chk == GovSigCheck::CannotVerify) {
             const int32_t eh = trig ? trig->event_block_height : 0;
             if (trig && is_history_height(eh)) {           // cannot matter any more
@@ -4520,6 +4675,21 @@ private:
         }
         drop_pending_object(o.object_hash);
         admit_verified_trigger(o, trig);
+        // Dash Core v24.0.7 AddGovernanceObjectInternal (3313adc4e) runs
+        // MasternodeRateUpdate only after AddTrigger kept the trigger. Our own
+        // store limits (StoreFull, the history window) are not
+        // dashd's, so they do not change what is counted.
+        if (rate_counted)
+            m_trigger_rate.note(TriggerRateLimiter::Key{o.mn_outpoint_hash, o.mn_outpoint_index},
+                                o.time, o.object_hash);
+    }
+
+    /// Dash Core v24.0.7 CheckTrigger past arm (superblock_trigger_past_expiry
+    /// at the last serve tip; not evaluated before the first serve tip). The
+    /// event height rules (admit_trigger_height) have already run.
+    bool trigger_live_for_rate(int32_t h) const {
+        return m_prev_height == 0 ||
+               !superblock_trigger_past_expiry(h, m_prev_height, m_gov_sb_cycle);
     }
 
     /// Trigger height admission (Dash Core v24.0.6 governance/superblock.cpp):
@@ -4558,26 +4728,48 @@ private:
     }
 
     /// Per-masternode trigger rate check (trigger_rate_check.hpp; Dash Core
-    /// v24.0.6 MasternodeRateCheck / MasternodeRateUpdate) for a trigger whose
-    /// masternode signature verified. It runs before the event height and
-    /// store rules, so a trigger those rules then refuse still counts. A
-    /// trigger already counted is not checked or counted again (dashd
-    /// processes each object once). A trigger whose signature cannot be
-    /// checked yet is not counted; it is checked when it verifies. A refused
-    /// trigger is dropped: never stored, held or recorded. It is not
-    /// remembered as processed, so a later delivery is checked again (dashd
-    /// does not mark it erased either). Counted in gov_triggers_rate_refused().
-    /// Returns false when dropped.
+    /// v24.0.7 MasternodeRateCheck) for a trigger whose masternode signature
+    /// verified, that we parsed and that is live at the tip. Read only: the
+    /// trigger is counted (MasternodeRateUpdate) by ingest_trigger_object
+    /// once it is kept. A trigger already counted is not checked again
+    /// (dashd processes each object once). A trigger whose signature cannot
+    /// be checked yet is not checked; it is checked when it verifies.
+    ///
+    /// Dash Core v24.0.7 (c5b9fda3c): a trigger over the rate limit is still
+    /// admitted when its orphan YES-FUNDING votes reach the funding threshold
+    /// (orphan_votes_reach_funding_threshold). Only the rate comparison is
+    /// lifted; a creation time out of range is refused as before. Counted in
+    /// gov_triggers_rate_funded().
+    ///
+    /// A refused trigger is not stored or recorded. It is not remembered as
+    /// processed, so a later delivery is checked again (dashd does not mark
+    /// it erased either). One refused for its rate is kept in a bounded list
+    /// and checked again when an orphan YES-FUNDING vote for it arrives.
+    /// Counted in gov_triggers_rate_refused(). Returns false when refused.
     bool admit_trigger_rate(const GovObjectContext& o) {
-        if (m_trigger_rate.counted(o.object_hash)) return true;
+        if (m_trigger_rate.counted(o.object_hash)) {
+            drop_rate_refused(o.object_hash);
+            return true;
+        }
         const TriggerRateLimiter::Key mn{o.mn_outpoint_hash, o.mn_outpoint_index};
         const auto v = m_trigger_rate.check(mn, o.time, m_now_fn(),
                                             superblock_cycle_seconds(m_gov_sb_cycle));
         if (v == TriggerRateVerdict::Ok) {
-            m_trigger_rate.note(mn, o.time, o.object_hash);
+            drop_rate_refused(o.object_hash);
+            return true;
+        }
+        if (v == TriggerRateVerdict::RateTooHigh &&
+            orphan_votes_reach_funding_threshold(o.object_hash)) {
+            ++m_gov_triggers_rate_funded;
+            drop_rate_refused(o.object_hash);
+            LOG_INFO << "[GOVSYNC] trigger " << o.object_hash.GetHex().substr(0, 16)
+                     << " from masternode " << o.mn_outpoint_hash.GetHex().substr(0, 16) << "-"
+                     << o.mn_outpoint_index << " over the rate limit ADMITTED: its orphan "
+                        "YES-FUNDING votes reach the funding threshold (dashd parity)";
             return true;
         }
         ++m_gov_triggers_rate_refused;
+        if (v == TriggerRateVerdict::RateTooHigh) hold_rate_refused(o);
         // As for an invalid signature: a masternode YES already buffered for
         // this object keeps the unfunded verdict unprovable.
         if (has_orphan_yes(o.object_hash))
@@ -4645,6 +4837,11 @@ private:
     }
 
     void tally_vote(const GovVoteContext& v, const std::string& key) {
+        // Dash Core CGovernanceObject::ProcessVote refuses an obsolete vote (an
+        // older time, or a lower outcome at the same time, than the vote kept
+        // for the masternode) before it checks the signature. Not remembered
+        // as settled: the kept vote can be dropped later (operator key change).
+        if (!m_gov_store.would_keep_funding_vote(v.parent_hash, key, v.outcome, v.time)) return;
         switch (check_vote(v)) {
             case GovSigCheck::Valid:
                 // Re-arm only when the store kept the vote: an older vote, or
@@ -4660,10 +4857,11 @@ private:
                     m_unverifiable_votes.push_back(HeldVote{v, key});
                 return;
             case GovSigCheck::Invalid:
-                // forged / wrong key: never counted (and no longer clouding
-                // the tally if it was held as unverifiable before)
+                // Not signed by the masternode's operator key in our view:
+                // never counted (and no longer clouding the tally if it was
+                // held as unverifiable before).
                 m_gov_store.clear_unverifiable_vote(v.parent_hash, key);
-                note_vote_seen(v.vote_id);
+                note_vote_invalid(v);
                 return;
         }
     }
@@ -4676,12 +4874,118 @@ private:
             m_votes_seen_order.pop_front();
         }
     }
+    /// Invalid-vote memo key: the vote id (which has no signature in it) and
+    /// the hash of the signature bytes.
+    static uint256 invalid_vote_key(const GovVoteContext& v) {
+        const uint256 sig = ::Hash(std::span<const unsigned char>(v.vch_sig.data(),
+                                                                  v.vch_sig.size()));
+        std::array<unsigned char, 64> both{};
+        std::copy_n(v.vote_id.data(), 32, both.begin());
+        std::copy_n(sig.data(), 32, both.begin() + 32);
+        return ::Hash(std::span<const unsigned char>(both.data(), both.size()));
+    }
+    /// The invalid-vote memo holds verdicts for one masternode list view: it
+    /// is emptied when the view is at another height than when it was filled.
+    void refresh_invalid_vote_memo() {
+        const uint32_t h = std::as_const(m_state).mnstates().last_applied_height();
+        if (h == m_votes_invalid_view_height) return;
+        m_votes_invalid.clear();
+        m_votes_invalid_order.clear();
+        m_votes_invalid_view_height = h;
+    }
+    bool invalid_vote_seen(const GovVoteContext& v) {
+        if (v.vote_id.IsNull()) return false;
+        refresh_invalid_vote_memo();
+        return !m_votes_invalid.empty() && m_votes_invalid.count(invalid_vote_key(v)) != 0;
+    }
+    void note_vote_invalid(const GovVoteContext& v) {
+        if (v.vote_id.IsNull()) return;
+        refresh_invalid_vote_memo();
+        const uint256 k = invalid_vote_key(v);
+        if (!m_votes_invalid.insert(k).second) return;
+        m_votes_invalid_order.push_back(k);
+        while (m_votes_invalid_order.size() > GOV_INVALID_VOTE_MEMO_CAP) {
+            m_votes_invalid.erase(m_votes_invalid_order.front());
+            m_votes_invalid_order.pop_front();
+            ++m_gov_votes_invalid_memo_evicted;
+        }
+    }
     void note_object_seen(const uint256& id) {
         if (!m_objects_seen.insert(id).second) return;
         m_objects_seen_order.push_back(id);
         while (m_objects_seen_order.size() > GOV_SEEN_CAP) {
             m_objects_seen.erase(m_objects_seen_order.front());
             m_objects_seen_order.pop_front();
+        }
+    }
+
+    /// Dash Core v24.0.7 OrphanVotesReachFundingThreshold (c5b9fda3c,
+    /// governance.cpp:340-386). The orphan YES-FUNDING votes for `parent`
+    /// that have not expired are counted once per masternode at its voting
+    /// weight (the tally's unfiltered weight; 0 = not in the list, skipped).
+    /// When that weight reaches the funding threshold (max(min quorum, valid
+    /// weighted count / 10); 0 = unknown, never reached), one vote per
+    /// masternode is checked against its operator key, in buffer order, until
+    /// the verified weight reaches the threshold.
+    bool orphan_votes_reach_funding_threshold(const uint256& parent) {
+        const int threshold = m_gov_store.funding_threshold();
+        if (threshold <= 0) return false;
+        auto it = m_orphan_votes.find(parent);
+        if (it == m_orphan_votes.end()) return false;
+        const int64_t now = m_now_fn();
+        std::vector<std::pair<HeldVote*, int>> yes_votes;
+        std::set<std::string> voters;
+        int max_weight = 0;
+        for (auto& h : it->second) {
+            if (h.expires_at < now || h.v.signal != VOTE_SIGNAL_FUNDING ||
+                h.v.outcome != VOTE_OUTCOME_YES)
+                continue;
+            const int w = m_gov_store.vote_weight(h.key);
+            if (w <= 0) continue;
+            yes_votes.emplace_back(&h, w);
+            if (voters.insert(h.key).second) max_weight += w;
+        }
+        if (max_weight < threshold) return false;
+        voters.clear();
+        int weight = 0;
+        for (auto& [h, w] : yes_votes) {
+            if (!voters.insert(h->key).second) continue;
+            if (!h->verified) {
+                if (check_vote(h->v) != GovSigCheck::Valid) continue;
+                h->verified = true;
+            }
+            weight += w;
+            if (weight >= threshold) return true;
+        }
+        return false;
+    }
+
+    void hold_rate_refused(const GovObjectContext& o) {
+        for (auto& p : m_rate_refused)
+            if (p.object_hash == o.object_hash) { p = o; return; }
+        m_rate_refused.push_back(o);
+        while (m_rate_refused.size() > GOV_MAX_RATE_REFUSED) {
+            m_rate_refused.pop_front();
+            ++m_rate_refused_dropped;
+        }
+    }
+    void drop_rate_refused(const uint256& h) {
+        for (auto it = m_rate_refused.begin(); it != m_rate_refused.end(); ++it)
+            if (it->object_hash == h) { m_rate_refused.erase(it); return; }
+    }
+    /// An orphan YES-FUNDING vote arrived for `parent`: a trigger the rate
+    /// check refused is checked again, as dashd checks it again when the
+    /// vote's sender delivers the object it asked for.
+    void reconsider_rate_refused(const uint256& parent) {
+        for (auto it = m_rate_refused.begin(); it != m_rate_refused.end(); ++it) {
+            if (it->object_hash != parent) continue;
+            const GovObjectContext o = *it;
+            m_rate_refused.erase(it);
+            if (m_objects_seen.count(o.object_hash) || m_gov_store.has_trigger(o.object_hash) ||
+                m_gov_store.is_erased(o.object_hash))
+                return;
+            ingest_trigger_object(o);
+            return;
         }
     }
 
@@ -4694,6 +4998,16 @@ private:
     }
 
     void ingest_orphan_vote(const GovVoteContext& v, const std::string& key) {
+        // Dash Core v24.0.7 (66fd1847c) keeps every distinct orphan vote for
+        // an object, one of each: votes equal in masternode, parent, outcome,
+        // signal and time are the same vote (CGovernanceVote operator<). The
+        // copy is dropped before it costs a signature check or a slot.
+        if (auto b = m_orphan_votes.find(v.parent_hash); b != m_orphan_votes.end()) {
+            for (const auto& h : b->second)
+                if (h.key == key && h.v.outcome == v.outcome && h.v.signal == v.signal &&
+                    h.v.time == v.time)
+                    return;
+        }
         // LOW-6: a peer streaming orphan votes (parent unknown) gets a bounded
         // BLS budget and a bounded buffer per cycle; past either the votes are
         // dropped, never verified, and never turn into a blocker. Dropping is
@@ -4713,10 +5027,11 @@ private:
         if (bls_shaped) ++budget.verifies;
         const auto chk = check_vote(v);
         if (chk == GovSigCheck::Invalid) {               // proposal (ECDSA) votes land here
-            note_vote_seen(v.vote_id);
+            note_vote_invalid(v);
             return;
         }
-        m_orphan_votes[v.parent_hash].push_back(HeldVote{v, key, chk == GovSigCheck::Valid});
+        m_orphan_votes[v.parent_hash].push_back(
+            HeldVote{v, key, chk == GovSigCheck::Valid, m_now_fn() + GOV_ORPHAN_EXPIRATION_SECS});
         ++m_orphan_total;
         ++budget.buffered;
         if (v.outcome != VOTE_OUTCOME_YES) return;
@@ -4725,6 +5040,9 @@ private:
         // carry the parent's height or block the cycle already).
         if (!m_gov_store.is_outstanding(v.parent_hash))
             m_gov_store.note_outstanding(v.parent_hash, GovOutstandingKind::OrphanYesVote, 0);
+        // c5b9fda3c: the YES may lift a rate-refused trigger we already hold.
+        reconsider_rate_refused(v.parent_hash);
+        if (m_gov_store.has_trigger(v.parent_hash)) return;
         if (m_on_object_fetch && m_fetched_parents.insert(v.parent_hash).second) {
             LOG_INFO << "[GOVSYNC] orphan FUNDING YES for unknown parent "
                      << v.parent_hash.GetHex().substr(0, 16)
@@ -4739,7 +5057,19 @@ private:
         auto held = std::move(it->second);
         m_orphan_total -= std::min(m_orphan_total, held.size());
         m_orphan_votes.erase(it);
-        for (const auto& h : held) tally_vote(h.v, h.key);
+        // Dash Core v24.0.7 CheckOrphanVotes: each masternode's newest vote is
+        // applied first, by time and then outcome (0c64fb310), so its older
+        // votes are refused as obsolete before their signature is checked
+        // (tally_vote). An expired vote is dropped, by the clock that set its
+        // expiry (5161a9649); a later vote re-sync delivers it again.
+        std::stable_sort(held.begin(), held.end(), [](const HeldVote& a, const HeldVote& b) {
+            return std::pair{a.v.time, a.v.outcome} > std::pair{b.v.time, b.v.outcome};
+        });
+        const int64_t now = m_now_fn();
+        for (const auto& h : held) {
+            if (h.expires_at < now) continue;
+            tally_vote(h.v, h.key);
+        }
     }
 
     void drop_orphans_of(const uint256& parent) {
@@ -4910,6 +5240,7 @@ private:
         m_orphan_votes.clear();
         m_orphan_total = 0;
         m_orphan_peer_budget.clear();
+        m_rate_refused.clear();
         m_fetched_parents.clear();
         m_refetched.clear();
         if (m_gov_desync_latched && height > m_gov_desync_height) {
@@ -4935,10 +5266,13 @@ private:
         m_gov_desync_height = height;
         m_votes_seen.clear();
         m_votes_seen_order.clear();
+        m_votes_invalid.clear();
+        m_votes_invalid_order.clear();
         m_objects_seen.clear();
         m_objects_seen_order.clear();
         m_pending_objects.clear();
         m_unverifiable_votes.clear();
+        m_rate_refused.clear();
         // Transient invalidate + re-issue so any currently-published
         // template is rebuilt. The MN axis is a separate axis — if it
         // is healthy the arm re-publishes for NON-superblock heights;
@@ -5544,7 +5878,7 @@ private:
     // (written from the serve path's const call, read on block connect).
     mutable std::atomic<uint32_t> m_sb_not_triggered_served{0};
     // The next height's superblock verdict as of the serve-tip move or the
-    // last re-issue (reissue_on_superblock_verdict_change).
+    // last re-issue of work (notify_state_dirty).
     std::optional<NextSuperblockVerdict> m_sb_next_verdict;
     uint64_t m_sb_verdict_reissues{0};
     // C3 held objects / votes awaiting a verifiable signer; C4 orphans.
@@ -5558,6 +5892,11 @@ private:
     uint64_t m_c5_unverified{0};
     uint64_t m_gov_votes_memo_hits{0};
     std::set<uint256> m_votes_seen;                // MED-3 settled-vote memo
+    std::set<uint256> m_votes_invalid;             // invalid votes: id + signature hash
+    std::deque<uint256> m_votes_invalid_order;
+    uint32_t m_votes_invalid_view_height{0};       // list view height the memo belongs to
+    uint64_t m_gov_votes_invalid_memo_hits{0};
+    uint64_t m_gov_votes_invalid_memo_evicted{0};
     std::deque<uint256> m_votes_seen_order;
     std::set<uint256> m_objects_seen;              // processed objects (no R5 re-arm)
     std::deque<uint256> m_objects_seen_order;
@@ -5573,6 +5912,9 @@ private:
     uint64_t m_gov_triggers_rejected{0};
     uint64_t m_gov_triggers_height_refused{0};
     uint64_t m_gov_triggers_rate_refused{0};
+    uint64_t m_gov_triggers_rate_funded{0};
+    std::deque<GovObjectContext> m_rate_refused;   // admit_trigger_rate, oldest first
+    uint64_t m_rate_refused_dropped{0};
     TriggerRateLimiter m_trigger_rate;       // per-masternode trigger rate (admit_trigger_rate)
     std::function<void()> m_on_state_dirty;  // SML/bestCL/reorg -> re-issue work
     std::function<void()> m_on_mn_reseed;    // payee desync -> authoritative protx re-seed
@@ -5585,6 +5927,8 @@ private:
     MnGapRepairFn m_mn_gap_repair;           // diff-store gap repair (mn_gap_repair.hpp); unset = historical fail-closed
     std::function<void()> m_on_full_resync;  // H-1 heal -> reset sml_base + full re-sync
     std::function<void(const uint256&, const uint256&)> m_on_sml_rerequest;  // SML-behind-tip -> bounded getmnlistd(base,target)
+    std::function<void(const uint256&, const uint256&)> m_on_sml_rerequest_no_strike;  // first empty-list repeats: re-ask, no strike
+    VerifiedChainLockFn m_on_verified_chainlock;  // verified ChainLock -> header chain (apply_verified_chainlock)
     // #1153 policy: bounds the getmnlistd re-request to at most a few attempts
     // per stuck (tip, sml) pair. min_quiet 4 s « the 30 s doomed-tip demote, so
     // it fires INSIDE the silent window the conjunct would otherwise open.

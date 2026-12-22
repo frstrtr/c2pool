@@ -2378,3 +2378,72 @@ TEST(DashNullArm, InstantUpgradeBumpFiresOnlyForArmedRequiredSlotIngest)
         /*null_arm_armed=*/true, Adm::Accepted, 4, q,
         fake_hash_at, never_mined));
 }
+
+// ── Commitment cache bounds: window test + closed-window prune ─────────────
+//
+// A peer may push any structurally valid final commitment. Only one whose
+// quorum base block is known and whose DKG mining window is open or still
+// ahead can be needed by a block we build; the cache also drops entries whose
+// window closed more than one DKG interval ago, so it stays bounded by the
+// live slots instead of keeping every commitment ever admitted.
+
+TEST(DashQcCacheBounds, WindowOpenAtCoversAheadOpenAndClosed)
+{
+    // LLMQ_400_60: dkgInterval 288, mining window offsets 20..28.
+    const uint32_t cs = 288u * 9000u;            // a cycle start
+    EXPECT_TRUE(qc_window_open_at(kLlmq400_60, cs, cs - 5));    // window ahead
+    EXPECT_TRUE(qc_window_open_at(kLlmq400_60, cs, cs + 5));    // before window start
+    EXPECT_TRUE(qc_window_open_at(kLlmq400_60, cs, cs + 20));   // window start
+    EXPECT_TRUE(qc_window_open_at(kLlmq400_60, cs, cs + 28));   // last window height
+    EXPECT_FALSE(qc_window_open_at(kLlmq400_60, cs, cs + 29));  // closed
+    EXPECT_FALSE(qc_window_open_at(kLlmq400_60, cs, cs + 288)); // next cycle
+
+    // Rotated LLMQ_60_75 (dkgInterval 288, window 42..50): quorum index 5 has
+    // its base block at cycleStart + 5; the window still counts from the
+    // cycle start.
+    EXPECT_TRUE(qc_window_open_at(kLlmq60_75, cs + 5, cs + 50));
+    EXPECT_FALSE(qc_window_open_at(kLlmq60_75, cs + 5, cs + 51));
+
+    // A params row with no DKG interval never has an open window.
+    LlmqParamsView none = kLlmq400_60;
+    none.dkg_interval = 0;
+    EXPECT_FALSE(qc_window_open_at(none, cs, cs));
+}
+
+TEST(DashQcCacheBounds, PruneClosedDropsOnlyEntriesPastWindowPlusOneInterval)
+{
+    // LLMQ_400_60 is enabled on mainnet (signers/validMembers 400 >= minSize).
+    MineableCommitmentCache cache;
+    const uint32_t cs0 = 288u * 9000u;
+    const uint256 a = h256(0xA1);   // base cs0:         window ends cs0+28,  kept to cs0+316
+    const uint256 b = h256(0xB2);   // base cs0+288:     window ends cs0+316, kept to cs0+604
+    const uint256 c = h256(0xC3);   // base unknown:     undatable, always kept
+    const uint256 d = h256(0xD4);   // base cs0+576:     window still ahead
+    for (const auto& [qh, seed] : {std::pair{a, uint8_t{1}}, std::pair{b, uint8_t{2}},
+                                   std::pair{c, uint8_t{3}}, std::pair{d, uint8_t{4}}})
+        ASSERT_TRUE(cache.ingest(LlmqNetwork::Mainnet, real_commitment(kLlmq400_60, qh, 0, seed)));
+    ASSERT_EQ(cache.size(), 4u);
+
+    const auto base_of = [&](const uint256& qh) -> std::optional<uint32_t> {
+        if (qh == a) return cs0;
+        if (qh == b) return cs0 + 288u;
+        if (qh == d) return cs0 + 576u;
+        return std::nullopt;
+    };
+
+    // At the last height of A's slack nothing is dropped.
+    EXPECT_EQ(cache.prune_closed(LlmqNetwork::Mainnet, cs0 + 316u, base_of), 0u);
+    EXPECT_EQ(cache.size(), 4u);
+
+    // One height later A is past its window plus one interval: dropped, alone.
+    EXPECT_EQ(cache.prune_closed(LlmqNetwork::Mainnet, cs0 + 317u, base_of), 1u);
+    EXPECT_FALSE(cache.has_commitment(kLlmq400_60.type, a));
+    EXPECT_TRUE(cache.has_commitment(kLlmq400_60.type, b));
+    EXPECT_TRUE(cache.has_commitment(kLlmq400_60.type, c));
+    EXPECT_TRUE(cache.has_commitment(kLlmq400_60.type, d));
+
+    // Far ahead, every datable entry goes; the undatable one stays.
+    EXPECT_EQ(cache.prune_closed(LlmqNetwork::Mainnet, cs0 + 10000u, base_of), 2u);
+    EXPECT_EQ(cache.size(), 1u);
+    EXPECT_TRUE(cache.has_commitment(kLlmq400_60.type, c));
+}

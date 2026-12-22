@@ -38,6 +38,7 @@
 #   v37_xmr_coinbase_reserve_kat     N(B) at Z/2; the two written forms are equal
 #   xmr_coinbase_output_gate_kat     N rule caps outputs; in-bin cut; cap 10000
 #   xmr_window_split_kat             q_i = floor(R w_i / W), Sum(vout) == R
+#   v37_xmr_window_independent_kat   window + split against a second, independent Python calculation
 #   v37_xmr_coinbase_output_order_kat  hf16 by identity ascending; no fee output; hf17 Ko order, equal Ko
 #   v37_xmr_coinbase_extra_layout_kat  hf16 PBX1 extra 74 B; miner tx weighed; hf17 extra; mainnet sample
 #   v37_xmr_bin_fold_kat             fold at f, seal D_fin 0, late push REFUSED
@@ -54,6 +55,8 @@
 # Slice S3b-2 KAT (pathb_miner_tx.hpp, pathb_coinbase_split.hpp; unwired):
 #   v37_xmr_pathb_miner_tx_kat       mainnet blocks 3755897 / 3755902 / 3774472 byte for byte;
 #                                    canonical miner tx self-golden; KeyCache; #12 outcomes
+#   v37_xmr_wallet_side_kat          the miner's wallet (gen_wallet_side.py) finds and spends
+#                                    every output of build_miner_tx_hf16; login texts
 #
 # Slice S4 (the ratchet activation module; pathb_ratchet_activation.hpp,
 # pathb_lane_rules.hpp, pathb_hello.hpp; unwired) KATs:
@@ -96,6 +99,7 @@
 # tools/ci/check_test_target_allowlist.py, so every target below is listed by
 # hand in BOTH `--target` lists of .github/workflows/build.yml.
 # gen_pathb_golden.py regenerates the side_data_v3 and ratchet-state golden vectors.
+# gen_wallet_side.py regenerates v37_xmr_wallet_side_cases.hpp.
 # ─────────────────────────────────────────────────────────────────────────────
 
 if (BUILD_TESTING)
@@ -129,6 +133,7 @@ if (BUILD_TESTING)
             v37_xmr_coinbase_reserve_kat
             xmr_coinbase_output_gate_kat
             xmr_window_split_kat
+            v37_xmr_window_independent_kat
             v37_xmr_coinbase_output_order_kat
             v37_xmr_coinbase_extra_layout_kat
             v37_xmr_bin_fold_kat
@@ -141,6 +146,7 @@ if (BUILD_TESTING)
             v37_xmr_pathb_coinbase_kat
             v37_xmr_pathb_e2e_kat
             v37_xmr_pathb_miner_tx_kat
+            v37_xmr_wallet_side_kat
             v37_xmr_epoch_kat
             xmr_epoch_tally_kat
             v37_xmr_ballot_kat

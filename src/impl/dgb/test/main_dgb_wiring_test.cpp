@@ -87,8 +87,9 @@ TEST(DgbMainWiring, TheRedistributeSplitIsWired)
              "std::string redistribute_spec = \"split\";",
              "if (dgb::spec_names_split(redistribute_spec)) {",
              "work_source->set_split_owner(owner_script);",
-             "req.donation          = core::job_share_donation(block.share_donation, give_author_pct);",
-             "/*donation=*/core::job_share_donation(in.donation, give_author_pct));",
+             "req.donation          = block.share_donation;",
+             "req.give_author_pct   = give_author_pct;",
+             "/*donation=*/core::job_share_donation(in.donation, give_author_pct, in.share_version));",
              "dgb::coin::DogeP2shSplit{std::move(owner_doge), std::move(owner_parent)});",
              // No usable owner: the spec's other terms, else pplns (#2347).
              "redistributor_spec = dgb::spec_without_split(redistribute_spec);",

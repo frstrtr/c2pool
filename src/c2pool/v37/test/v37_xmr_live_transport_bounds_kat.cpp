@@ -24,9 +24,12 @@
 // ===========================================================================
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <functional>
@@ -85,6 +88,26 @@ void write_all(int fd, const std::string& s) {
         const ssize_t n = ::send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
         if (n <= 0) return;
         off += static_cast<std::size_t>(n);
+    }
+}
+
+// The outer limit of the stand-in's wait for the client to hang up: far above what a busy machine needs; it is
+// reached only when the client never hangs up.
+constexpr std::chrono::milliseconds kEventLimit{30000};
+
+// Waits up to `limit` for the client on `fd` to hang up (end of stream or a reset); bytes it still sends are
+// read and dropped. True when it hung up.
+bool client_hung_up(int fd, std::chrono::milliseconds limit) {
+    const auto until = Clock::now() + limit;
+    char buf[256];
+    for (;;) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - Clock::now()).count();
+        if (left <= 0) return false;
+        pollfd p{fd, POLLIN, 0};
+        if (::poll(&p, 1, static_cast<int>(std::min<long long>(left, 50))) <= 0) continue;
+        const ssize_t n = ::recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+        if (n == 0) return true;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
     }
 }
 
@@ -162,7 +185,7 @@ int main() {
     {
         const Result r = post([](int fd) {
             write_all(fd, kPlainHead + R"({"id":"0","jsonrpc":"2.0","result":{"blob":"abcd)");
-            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            (void)client_hung_up(fd, kEventLimit);   // silent, the connection open, until the client gives up
         }, 300);
         check("LT4 a reply that stops before it is complete is an error", !r.error.empty(),
               "error='" + r.error + "' body='" + r.body + "'");
@@ -173,10 +196,11 @@ int main() {
     {
         const Result r = post([](int fd) {
             write_all(fd, kPlainHead);
-            for (int i = 0; i < 20; ++i) {
+            // One byte every 100 ms until the client gives up (the outer limit if it never does).
+            const auto until = Clock::now() + kEventLimit;
+            do {
                 write_all(fd, "x");
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
+            } while (Clock::now() < until && !client_hung_up(fd, std::chrono::milliseconds(100)));
         }, 300);
         check("LT5 a reply still arriving at the call deadline is an error", !r.error.empty(),
               "error='" + r.error + "'");

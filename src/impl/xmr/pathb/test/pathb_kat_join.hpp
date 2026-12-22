@@ -31,6 +31,13 @@ namespace pathb_kat {
 
 namespace pb = ::c2pool::xmr::pathb;
 
+// The Monero rows above the anchor that a chain up to position `pos` asks for: a
+// receipt on its tip has h(r) <= H(pos) + Fresh and stands on the block below
+// h(r). Where that row is missing h_of gives 0 and the carrier is not placed.
+inline std::uint64_t rows_for(std::uint64_t pos) {
+    return h_pos(pos) + pb::kRuledLaneParams.fresh_max - 1 - kAnchorH;
+}
+
 // A KatNet whose main Monero rows reach kAnchorH + above (difficulty diff).
 struct JoinNet : KatNet {
     explicit JoinNet(std::uint64_t above, std::uint64_t diff = kMonDiff) : KatNet(diff) {

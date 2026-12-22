@@ -2,12 +2,28 @@
 
 [![CI](https://github.com/frstrtr/c2pool/actions/workflows/build.yml/badge.svg)](https://github.com/frstrtr/c2pool/actions/workflows/build.yml)
 [![Claude for Open Source](https://img.shields.io/badge/Claude%20for%20Open%20Source-supported-D97757?logo=claude&logoColor=white)](https://claude.com/contact-sales/claude-for-oss)
+[![c2pool Dash pool: live hashrate on MiningBoard](https://miningboard.com/widget/pools/dash.voidbind.com.svg?coin=DASH)](https://miningboard.com/pools/dash.voidbind.com)
 
 Mine Dash or Litecoin + Dogecoin with no pool operator holding your coins.
 Every block pays miners directly in the coinbase. No account, no sign-up, no
 coin daemon needed.
 
-Release notes for every version: [CHANGELOG.md](CHANGELOG.md#release-summaries).
+Current release: [v0.2.12.20](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.20) (2026-12-12).
+Checked against c2pool v0.2.12.20 (2026-12-12).
+Downloads: [GitHub Releases](https://github.com/frstrtr/c2pool/releases). History: [CHANGELOG.md](CHANGELOG.md#release-summaries).
+
+## Running on mainnet
+
+| Coin | Node | Credentials on the server | Example |
+|---|---|---|---|
+| Litecoin + Dogecoin (merged) | `c2pool-ltc` runs embedded Litecoin and Dogecoin nodes: no litecoind, no dogecoind. Share chain: LTC, share version 3601. | No coin daemon, so no daemon RPC password. | Twin block LTC [#3223422](https://blockchair.com/litecoin/block/3223422) + DOGE [#6482529](https://blockchair.com/dogecoin/block/6482529) (2026-12-03); [Credits](#credits) |
+| Dash | `c2pool-dash --run` runs an embedded Dash node: no dashd on the serve path. | No RPC credentials, no wallet access, no daemon admin access ([Daemonless Dash](#daemonless-dash)). | Blocks [#2579253](https://blockchair.com/dash/block/2579253) and [#2579254](https://blockchair.com/dash/block/2579254) (2026-11-27), built with no Dash Core node on the serve path |
+| Dash, signed transactions | A running node can carry an already-signed transaction in its template. The node holds no keys; transactions are signed on an offline machine (`c2wallet-qt-signer`, [details](#runtime-transaction-injection-and-the-offline-signer)). | Control token on loopback only. | Block [#2577188](https://blockchair.com/dash/block/2577188) carries a zero-fee transaction with 242 inputs signed this way |
+| Bitcoin, DigiByte, Bitcoin Cash | Public nodes run with no coin daemon on the serve path (btc, dgb and bch.voidbind.com). Running; less tested than LTC and Dash. | No coin daemon. | [Supported chains](#supported-chains) |
+| BIP-110 (Knots BLAKE2b fork) | Embedded node, experimental (bip110.voidbind.com). | No coin daemon. | [Daemonless BIP-110](#daemonless-bip-110) |
+
+Monero is not on mainnet as a pool: its node runs mainnet only in
+`--follow-only` mode ([Supported chains](#supported-chains)).
 
 ## Quick start
 
@@ -32,8 +48,10 @@ address. The password is `x`.
   `stratum+tcp://sg.ltc.voidbind.com:9327` (no TLS there yet). It is a
   second server of the same pool: the same share chain and the same
   payouts.
-- **Fee:** no node fee. Shares mined on these nodes carry the default 0.1%
-  author donation (`--give-author`).
+- **Fee:** 0.5%. Shares mined on these nodes carry a 0.5% author donation
+  (`--give-author 0.5`, the program's default). There is no node fee.
+  bip110.voidbind.com does the same. The nodes btc, bch and dgb.voidbind.com
+  take a 0.5% node fee and no author donation.
 - **Dash address:** use a standard Dash address (it starts with `X`). The
   node pays only that address type.
 - **Litecoin address:** use a single-key address: legacy (`L...`) or native
@@ -111,7 +129,7 @@ With no flags the node:
 `--node-owner-address YOUR_LTC_ADDRESS` works as on Dash.
 
 **Fees on your node.** The node fee is `--fee PERCENT` (default 0). The dev
-donation to the c2pool developers is `--give-author PERCENT` (default 0.1).
+donation to the c2pool developers is `--give-author PERCENT` (default 0.5).
 
 **Point your miners** at `stratum+tcp://YOUR_NODE_IP:7913` (Dash) or
 `stratum+tcp://YOUR_NODE_IP:9327` (Litecoin), with the same username and
@@ -129,8 +147,28 @@ Litecoin, also [Operating modes](#operating-modes) and
 |---|---|---|
 | Who holds the mined coins | Nobody. Each block pays the miners in its coinbase. | The pool, until it pays you out. |
 | Sign-up | None. Your payout address is your username. | Depends on the pool. |
-| Fee | Set by each node operator. 0% on the public nodes above. | Set by the pool operator. |
+| Fee | Set by each node operator. 0% on the Dash and Litecoin nodes in [Mine now](#mine-now-no-install). | Set by the pool operator. |
 | Who runs it | Anyone can run a node. The nodes of a share chain work as one pool. | One operator. |
+
+### p2pool (Python) and c2pool (C++)
+
+| | p2pool (Python) | c2pool (C++) |
+|---|---|---|
+| Updates | The Python implementations (p2pool-dash, p2pool-merged-v36) are no longer updated. | Releases on the v0.2.x line. |
+| Coin daemon | Older P2Pool forks need RPC credentials to a local coin daemon (for Dash, Dash Core). | Embedded nodes for LTC, DOGE, Dash, BTC, DGB, BCH and BIP-110; a coin daemon is optional. |
+| LTC share chain | Not on it since 2026-11-13 00:00:00 UTC (share version 3601). | On it from v0.2.12.1. |
+| LTC share format | V36 is the last one shared with c2pool. | V36 now; v37 is C++ only, at design and prototype stage. |
+| Default author donation | 1% in p2pool and p2pool-dash; 0% in p2pool-merged-v36 | 0.5% (`--give-author`); 0.1% on BTC, BCH and DGB while they mint V35 shares |
+| Web API on the stratum port | Served on the worker port. | Off by default; `--stratum-http` turns it on. |
+
+### Security
+
+- To report a vulnerability, encrypt it to the release key and send it by direct message to the bot https://t.me/c2pool_dev_bot; [SECURITY.md](SECURITY.md) has the steps. Please don't open a public issue.
+- Release checksums are signed (`SHA256SUMS.asc`), key
+  `99556F8DE6AD66057A1A10EC50AB1379285EFE76` ([Verify downloads](#verify-downloads)).
+- Minimum test counts per CI lane: [test-floors.json](test-floors.json), enforced by
+  [scripts/ci/test_floor_guard.sh](scripts/ci/test_floor_guard.sh). A lane that runs no tests fails.
+- Required checks before a merge to `master`: [CI / repo state](#ci--repo-state).
 
 ---
 
@@ -207,13 +245,20 @@ x86_64 slice. Details: [docs/ci-macos.md](docs/ci-macos.md).
 
 Each release includes a `SHA256SUMS` file, and recent releases also include a
 detached signature `SHA256SUMS.asc` (from v0.2.7; added to v0.2.8 on 2026-10-03).
-Check the signature with the maintainer key published at
-<https://github.com/frstrtr.gpg> (key fingerprint `99556F8DE6AD66057A1A10EC50AB1379285EFE76`):
+Check the signature with the release key,
+[docs/keys/release-key-99556F8D.asc](docs/keys/release-key-99556F8D.asc)
+(fingerprint `99556F8DE6AD66057A1A10EC50AB1379285EFE76`):
 
 ```bash
-curl -s https://github.com/frstrtr.gpg | gpg --import
+curl -fsSLO https://raw.githubusercontent.com/frstrtr/c2pool/master/docs/keys/release-key-99556F8D.asc
+gpg --import release-key-99556F8D.asc
+gpg --fingerprint 99556F8DE6AD66057A1A10EC50AB1379285EFE76
 gpg --verify SHA256SUMS.asc SHA256SUMS
 ```
+
+The fingerprint gpg prints must match the one above, and `gpg --verify` must
+say `Good signature`. gpg may add that the key is not certified with a trusted
+signature; that is expected for a key you have not signed yourself.
 
 Then verify the files:
 
@@ -225,6 +270,63 @@ sha256sum -c --ignore-missing SHA256SUMS
 Get-FileHash c2pool-*-setup.exe -Algorithm SHA256
 # Compare with the hash in SHA256SUMS
 ```
+
+#### Check an installed or unpacked binary
+
+Releases that include `SHA256SUMS-CONTENTS` list the SHA256 of every file
+inside every package (the binary, its libraries, `start.sh` or `start.bat`,
+`web-static/`, `config/`, `explorer/`), one line per file:
+
+```
+<sha256>  <package>/<path>
+```
+
+`<package>` is the package file name as in `SHA256SUMS`. `<path>` is the path
+inside the `.tar.gz` or `.zip` (top-level directory included), or from the
+root of the `.dmg` volume. The Windows installer (`setup.exe`) is listed in
+`SHA256SUMS` only: the release build packs it from the same files as the
+portable `.zip` of the same coin, so look a file it installed up under that
+`.zip`'s lines (the VC++ runtime it bundles is not in the `.zip`).
+The file carries its own detached signature, `SHA256SUMS-CONTENTS.asc`.
+Check it first, with the key imported above:
+
+```bash
+gpg --verify SHA256SUMS-CONTENTS.asc SHA256SUMS-CONTENTS
+```
+
+Then hash the installed file and look the hash up. A match prints the line
+with the package and path the file came from; no output means the file is
+not in the release.
+
+```bash
+# Linux (example path; set f to your binary)
+f=./c2pool-dash-0.2.12.20-linux-x86_64/c2pool-dash
+grep "^$(sha256sum "$f" | cut -d' ' -f1)  " SHA256SUMS-CONTENTS
+
+# macOS (example path; set f to your binary)
+f=/Volumes/c2pool-dash-0.2.12.20/c2pool-dash
+grep "^$(shasum -a 256 "$f" | cut -d' ' -f1)  " SHA256SUMS-CONTENTS
+```
+
+```powershell
+# Windows (PowerShell; setup.exe installs to C:\Program Files\c2pool-<coin>)
+$h = (Get-FileHash "C:\Program Files\c2pool-dash\c2pool-dash.exe" -Algorithm SHA256).Hash.ToLower()
+Select-String -Path SHA256SUMS-CONTENTS -Pattern "^$h  "
+```
+
+To check every file of an unpacked `.tar.gz` or `.zip` at once, run this in
+the directory you unpacked it in (on macOS use `shasum -a 256 -c`):
+
+```bash
+p=c2pool-dash-0.2.12.20-linux-x86_64.tar.gz
+grep -F "  $p/" SHA256SUMS-CONTENTS | sed "s|  $p/|  |" | sha256sum -c
+```
+
+On Windows, `gpg` comes with [Gpg4win](https://www.gpg4win.org). In
+PowerShell, fetch and import the release key with
+`curl.exe -fsSLO https://raw.githubusercontent.com/frstrtr/c2pool/master/docs/keys/release-key-99556F8D.asc`
+and `gpg --import release-key-99556F8D.asc`, then run the same
+`gpg --fingerprint` and `gpg --verify` commands.
 
 ### Reproducible builds
 
@@ -269,6 +371,18 @@ signed binaries from
 [Verify downloads](#verify-downloads)), or build **Release** as above: a Debug
 build (`build_type=Debug` + `--preset conan-debug`) is several times larger
 and slower and is meant for development only.
+
+**libsecp256k1 version.** The release packages link libsecp256k1 **v0.8.0**
+(bitcoin-core/secp256k1, commit `6e2c8bc4`, recovery module on) on Linux,
+macOS and Windows, built from source by `scripts/ci/build_linux_secp256k1.sh`,
+`scripts/ci/build_macos_deps.sh` and the Windows release job. A source build
+needs 0.2.0 or newer with the schnorrsig, extrakeys and recovery modules, so
+Ubuntu 24.04's `libsecp256k1-dev` (0.2.0) above is enough. Upstream leaves the
+recovery module off, so a library built from source needs
+`-DSECP256K1_ENABLE_MODULE_RECOVERY=ON`. To link the same library
+as the release packages, build v0.8.0 with the steps in
+[build libsecp256k1 from source](doc/build-unix.md#ubuntu-2204-build-libsecp256k1-from-source)
+and point CMake at it.
 
 **Linux (Ubuntu 22.04)** — the 24.04 steps above apply, except libsecp256k1:
 Ubuntu 22.04's `libsecp256k1-dev` (0.1) is too old. Build libsecp256k1 v0.8.0
@@ -489,7 +603,7 @@ synced to the BLAKE2b fork tip.
 The mining and reward-safe daemonless mempool-serving stack — Stratum-v1 work
 source, block assembler, and fail-closed reward-safety cross-checks
 (`coinbasevalue == subsidy + fees`, committed tx-merkle/txcount, refuse-to-serve
-on mismatch, submit-side merkle re-verify), plus the 0.1% author-donation split —
+on mismatch, submit-side merkle re-verify), plus the author-donation split (default 0.5%) —
 is on `master` (merged via #1439). The live node at `bip110.voidbind.com` serves
 the fork mempool and accepts Stratum miners at `stratum+tcp://bip110.voidbind.com:9336`,
 behind a full coin-generic dashboard.
@@ -547,10 +661,13 @@ and does not yet exist, so the work can be judged on what it actually is.
   peer discovery and a persistent peer book (PR #1820), and the node's fees
   disclosed in every stratum login reply (PR #1880). The earlier owed-ledger
   model and its rules (PRs #1697 / #1704, #1872, #1884, #1894, #1895) are retired
-  on this lane. Its payout rules and a public comparison with other decentralized
-  pools are in [docs/xmr-lane/payout-fairness.md](docs/xmr-lane/payout-fairness.md)
-  (PR #1879) and [docs/xmr-lane/comparison.md](docs/xmr-lane/comparison.md) (PR
-  #1901), both written for the earlier owed-ledger model.
+  on this lane. Payout rules by track (the V36 share chain, the v37 reference
+  engine and Path B), with Path B's verification status, are in
+  [docs/xmr-lane/payout-fairness.md](docs/xmr-lane/payout-fairness.md); the
+  c2pool tracks next to other pools, one track at a time, are in
+  [docs/xmr-lane/comparison.md](docs/xmr-lane/comparison.md). Both pages were
+  first written for the earlier owed-ledger model (PRs #1879, #1901) and now
+  keep it only in an archive section.
 - **Rule upgrades (XMR lane).** Rule upgrades are voted by miners' work (PR
   #1962, wired at PR #2010): a node operator can set `--vote no`; a miner can set
   `vote=<n>` as the password in a stock xmrig. Every build today compiles only
@@ -906,7 +1023,7 @@ Each embedded node follows headers from a checkpoint (LTC 3,088,000, DOGE 6,160,
 - Inputs: each spent coin is in the UTXO view or is an output of an in-pool parent, with coinbase maturity, money range and outputs not above inputs (Core `CheckTxInputs`). A transaction with an input the view does not hold has no known fee and is never selected.
 - Scripts: every input passes the vendored Bitcoin Core v27.2 interpreter under the next block's consensus flags, on one worker thread per pool. A failure under P2SH alone disconnects the sender and its address is not dialed for 24 h; a failure under the block's other flags refuses the transaction. A pool without script flags gives templates no transactions.
 - Relay: the local daemon, or peers in at least 2 network groups, announced the transaction. A `tx` message is taken only as the answer to a `getdata`.
-- Bounds: up to 50,000 refused wtxids are kept until the tip changes; at most 5,000 script checks wait; the pool holds up to 300 MiB (witness bytes counted) and 200,000 transactions, each for up to 14 days.
+- Bounds: up to 50,000 refused wtxids are kept until the tip changes; at most 5,000 script checks wait; the pool holds up to 300 MiB, each transaction for up to 14 days. On master since 2026-12-13 (not in v0.2.12.20): witness bytes count toward the 300 MiB, and the pool holds at most 200,000 transactions.
 
 UTXO view: by default DOGE builds its set from genesis and connects every block strictly (each input an unspent coin). LTC by default keeps a partial view built forward from where it started; `--ltc-utxo-full` builds the LTC set from genesis the same way.
 
@@ -1489,7 +1606,10 @@ changes.
 - A bad set (one flag without the others, a host that is not an IP address, a
   certificate or key that does not load) is refused at start. A build without
   OpenSSL (CMake `-DC2POOL_STRATUM_TLS=OFF`; the default on macOS and Windows
-  for now) refuses the three flags; `--version` says `tls=on` or `tls=off`.
+  for now) refuses the three flags; `--version` says `tls=on` or `tls=off`,
+  then `openssl=<version>` (the OpenSSL the binary links; `openssl=none`
+  without TLS). The Linux release packages link a pinned OpenSSL
+  (`scripts/ci/build_linux_openssl.sh`).
   The startup log names the listener and the certificate: `stratum TLS:
   listening on 0.0.0.0:3334 (stratum+ssl://, TLS 1.2+; subject
   /CN=pool.example.org, valid until ...)`, with a warning when the
@@ -1610,7 +1730,7 @@ legacy YAML key set.
 
 | CLI flag | YAML key | Default | Description |
 |----------|----------|---------|-------------|
-| `--version` | -- | | Print `c2pool-ltc <version> embedded=ltc,doge,nmc` (the coins with an embedded node in this binary) and exit |
+| `--version` | -- | | Print `c2pool-ltc <version> tls=on\|off openssl=<version\|none> embedded=ltc,doge,nmc` (the TLS listener, the OpenSSL it links, and the coins with an embedded node in this binary) and exit |
 | `--integrated` | `integrated` | **true** | Full P2P pool mode |
 | `--solo` | `solo` | false | Solo pool (no sharechain) |
 | `--custodial` | `custodial` | false | Custodial pool (single-address coinbase) |
@@ -1627,7 +1747,7 @@ legacy YAML key set.
 | `--ack-money-settings` | -- | -- | Print the money-ack hash for the settings file, exit |
 | `--config FILE` | -- | -- | **Deprecated** legacy YAML overlay (LTC only); takes precedence over TOML this release |
 | `--address` | `solo_address` | -- | Node operator payout address (optional) |
-| `--give-author` | `donation_percentage` | 0.1 | Developer fee % (p2pool default: 0.5%) |
+| `--give-author` | `donation_percentage` | 0.5 | Developer fee % (p2pool and p2pool-dash default: 1%) |
 | `-f` / `--fee` | `node_owner_fee` | 0 | Node owner fee %: with that probability a job (decided when it is built, as p2pool does) is the owner's, on LTC and on every merged chain |
 | `--node-owner-address` | `node_owner_address` | -- | Node owner payout address |
 | `--redistribute` | `redistribute` | split | Mode: split/pplns/fee/boost/donate — where the shares of an empty, invalid or other-coin login (and of the job built before the login) go, on the parent and every merged chain (accepted, not refused; see [Who is paid on a merged chain](#who-is-paid-on-a-merged-chain-c2pool-ltc-sharechain-mode)). `split`: 50% node owner / 50% donation (each such share pays the owner with donation 32768/65535); pplns without a node-owner address |
@@ -1935,8 +2055,8 @@ Only the daemonless trust anchor applies to a daemonless node — see
 | `--embedded-asn-diversity[=false]` | off | Require the racing set to span ≥2 ASNs. |
 | `--embedded-peer-latency-score[=false]` | off | Latency tie-breaker inside the eligible peer set. |
 | `--embedded-proactive-rotate` | off | Low-rate proactive coin-peer rotation (default is stall-only). |
-| `--embedded-compact-blocks[=false]` | on | BIP 152 compact-block receive: a new tip body is asked for as `getdata(MSG_CMPCT_BLOCK)` and rebuilt from the mempool. `=false` fetches every body whole and also turns `--embedded-compact-announce` off. |
-| `--embedded-compact-announce[=false]` | on | BIP 152 announce of blocks this node finds: `sendcmpct(0,1)` at verack; every found block goes as the full block to every peer, and when its parent is this node's best block it first goes, once per height and after a local rebuild check, as `cmpctblock` to peers that sent `sendcmpct(1,1)`; `getblocktxn` is answered only for the last announced block, only to a peer that block was sent to as a compact block, and at most once per peer and block. `=false` sends no `sendcmpct` and no `cmpctblock`. |
+| `--embedded-compact-blocks[=false]` | on | BIP 152 compact-block receive: a new tip body is asked for as `getdata(MSG_CMPCT_BLOCK)` and rebuilt from the mempool. `=false` fetches every body whole. On master since 2026-12-15 (not in v0.2.12.20), `=false` also turns `--embedded-compact-announce` off. |
+| `--embedded-compact-announce[=false]` | on | BIP 152 announce of blocks this node finds: `sendcmpct(0,1)` at verack; every found block goes as the full block to every peer, and when its parent is this node's best block it first goes, once per height and after a local rebuild check, as `cmpctblock` to peers that sent `sendcmpct(1,1)`; `getblocktxn` is answered only for the last announced block, only to a peer that block was sent to as a compact block, and at most once per peer and block. `=false` sends no `sendcmpct` and no `cmpctblock`. On master since 2026-12-15; not in v0.2.12.20. |
 
 **Embedded serving levers** (all daemonless-default ON, `=false` opts out;
 dashd-attached default OFF)
@@ -2005,7 +2125,7 @@ dashd-attached default OFF)
 | `--analytics-id ID` | off | GA4 page views after the visitor accepts the consent bar, addresses and query strings stripped ([Google Analytics tag](#google-analytics-tag)); settings key `web.analytics_id`. |
 | `--external-ip ADDR` (aliases `--stratum-advertise`, `--public-host`) | auto-detect | Miner-facing host shown in the dashboard Stratum URL (NAT). |
 | `--explorer` / `--no-explorer` | on | `/api/explorer` surface (direct local requests only) + raw-block retention. |
-| `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
+| `--give-author PCT` (alias `--dev-donation`) | 0.5 | Author donation percent. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent. |
 | `--node-owner-address ADDR` | — | Fee destination. |
 | `--redistribute split\|pplns\|fee\|boost\|donate` | `split` | Where the shares of a login with no usable (P2PKH) payout address go. `split`: 50% node owner / 50% donation (the share pays `--node-owner-address` with donation 32768/65535); pplns without a usable `--node-owner-address`. |
@@ -2056,7 +2176,7 @@ usage and exits 1.
 | `--merged SYMBOL:CHAIN_ID:HOST:PORT:USER:PASS[:P2P_PORT]` (repeatable) | — | Embedded merged-mined aux chain (NMC under BTC). |
 | `-f` / `--fee PCT` | 0 | Node-owner fee as a committed payout-identity substitution (not a separate output). Requires `--node-owner-address`. |
 | `--node-owner-address ADDR` | — | Fee destination (P2PKH/P2SH/P2WPKH). Undecodable → fee disabled. |
-| `--give-author PCT` (alias `--dev-donation`) | 0.1 (`core::kAuthorFeeDefaultPct`) | Donation **amount** only; `0` allowed (dust-marker output still emitted). The donation script is never changed. |
+| `--give-author PCT` (alias `--dev-donation`) | 0.1 while the node mints V35 shares, 0.5 from its first V36 share (`core::author_fee_pct`) | Donation **amount** only; a value given is used for every share version; `0` allowed (dust-marker output still emitted). The donation script is never changed. |
 | `--import-found-blocks FILE` (repeatable, or `A,B`) | — | Restore the pool's found-block history from another node's `/recent_blocks` or a list of block hashes, each validated against the embedded BTC header chain; needs `--http` (see [Restore found-block history](#restore-found-block-history)). The ledger is kept across restarts in `<data-dir>/bitcoin/found_blocks_db` (`bitcoin_testnet`, `bitcoin_testnet4`, `bitcoin_regtest` on the test networks). |
 
 ### c2pool-dgb — DigiByte (Scrypt)
@@ -2095,7 +2215,7 @@ destination.
 | `--redistribute SPEC` | `pplns` | `pplns\|fee\|boost\|donate` or hybrid `boost:70,donate:20`. `split` is not available on DGB yet: a spec naming it is warned about and binds no policy. |
 | `--node-owner-address ADDR` | — | Operator payout identity for the `fee` arm and for `-f`/`--fee`. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent; needs `--node-owner-address`. |
-| `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
+| `--give-author PCT` (alias `--dev-donation`) | 0.1 while the node mints V35 shares, 0.5 from its first V36 share | Author donation percent. A value given is used for every share version. |
 | `--merged SYMBOL:CHAIN_ID[:HOST:PORT:USER:PASS[:P2P_PORT]]` (repeatable) | — | Embedded DOGE aux backend (`-DAUX_DOGE` build; DOGE chain_id 98, P2P 22556). |
 | `--doge-p2p-address HOST`, `--doge-p2p-port PORT`, `--embedded-doge` | — | DOGE peer overrides; `--embedded-doge` forces the embedded path. |
 | `--embedded-serve-mempool-txs[=true\|=false]` | on | Arm / opt out of the embedded UTXO fee-proof lane (S1): a fee-bearing advisory template. It does not put mempool txs in the stratum jobs. CLI wins over the settings file. |
@@ -2133,10 +2253,10 @@ loop. Unknown argument → `unknown argument: …`, exit 1. The pool mode is
 | `--coin-p2p-discover` | off | Daemonless coin-peer discovery (CoinAddrMan); no `--peer` needed. |
 | `--explorer` / `--no-explorer` | on | With `--http`: `/api/explorer` for `explorer/explorer.py --coin bch --c2pool`, answering direct local requests only, plus the bodies of the last 288 best-chain blocks, kept in `<chain state>/explorer_blocks` for its `getblock`; settings key `web.explorer`. |
 | `--sharechain-addnode HOST:PORT` (repeatable) | public defaults | Pin sharechain peers (`92.53.224.27:9349` is the live public BCH sharechain seed named in the source). |
-| `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
+| `--give-author PCT` (alias `--dev-donation`) | 0.1 while the node mints V35 shares, 0.5 from its first V36 share | Author donation percent. A value given is used for every share version. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent; needs `--node-owner-address`. |
 | `--node-owner-address ADDR` | — | Node-owner fee destination. |
-| `--import-found-blocks FILE` (repeatable, or `A,B`) | — | Restore the pool's found-block history from another node's `/recent_blocks` or a list of block hashes, each validated against the embedded BCH header chain; needs `--http` (see [Restore found-block history](#restore-found-block-history)). The ledger is kept across restarts in `<data-dir>/bitcoincash/found_blocks_db` (`bitcoincash_testnet`, `bitcoincash_testnet4`, `bitcoincash_regtest` on the test networks). |
+| `--import-found-blocks FILE` (repeatable, or `A,B`) | — | Restore the pool's found-block history from another node's `/recent_blocks` or a list of block hashes, each validated against the embedded BCH header chain; needs `--http` (see [Restore found-block history](#restore-found-block-history)). The ledger is kept across restarts in `<data-dir>/bitcoincash/found_blocks_db` (`bitcoincash_testnet`, `bitcoincash_testnet4`, `bitcoincash_regtest` on the test networks). On master since 2026-12-15; not in v0.2.12.20. |
 
 ### c2pool-bip110 — Bitcoin Knots BLAKE2b fork
 
@@ -2152,7 +2272,7 @@ is served from `web-static` relative to the working directory
 cd /opt/c2pool-bip110 && ./c2pool-bip110 --run --coin-p2p-discover \
   --coin-externalip <your-public-ip> --fork-checkpoint \
   --http 127.0.0.1:8086 --stratum 9336 --serve-mempool-txs \
-  --give-author 0.1 --fee 0 --node-owner-address <your-BTC-address> \
+  --give-author 0.5 --fee 0 --node-owner-address <your-BTC-address> \
   --bip110-sharechain --explorer
 ```
 
@@ -2172,7 +2292,7 @@ cd /opt/c2pool-bip110 && ./c2pool-bip110 --run --coin-p2p-discover \
 | `--sharechain-addnode HOST:PORT` (repeatable) | beacon list | Override the default sharechain bootstrap beacons. |
 | `--explorer` / `--no-explorer` | on | `/api/explorer` (direct local requests only) + raw-block retention. |
 | `--node-owner-address ADDR` (alias `--donation`) | — | Node-owner fee destination and subsidy fallback when a miner's username has no resolvable address. |
-| `--give-author PCT` (alias `--dev-donation`) | 0.1 (catalog `money.give_author_pct`) | Author donation percent. |
+| `--give-author PCT` (alias `--dev-donation`) | 0.5 (catalog `money.give_author_pct`) | Author donation percent. With `--bip110-sharechain` every share the node mints carries it. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent. |
 
 ## Running as a systemd service
@@ -2552,7 +2672,8 @@ LIST
 The rows are then kept in `<data-dir>/bitcoin/found_blocks_db` like the
 node's own finds, so the flag is needed once.
 
-`c2pool-bch` takes the same flag (no YAML key): each row is checked against
+`c2pool-bch` takes the same flag (no YAML key; on master since 2026-12-15, not in
+v0.2.12.20): each row is checked against
 the embedded BCH header chain under the `BCH` label, with no merged chain and
 no coinbase check, and the node needs `--http`. On mainnet that chain starts
 at the built-in cold-start anchor (height 955,700). An older block with a

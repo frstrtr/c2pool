@@ -223,6 +223,13 @@ DASHWorkSource::DASHWorkSource(const coin::NodeCoinState& coin_state,
     // 25 s -- comfortably under the 60 s watchdog -- so any node is a stable
     // backup regardless of slot/path/RPC-timeout settings.
     config_.keepalive_notify_sec     = kKeepaliveNotifySec;   // 25 s
+    // The idle repeat above and a job after a difficulty change carry the work
+    // of the job before them. Some rigs start each job's search from the
+    // beginning: the new time makes such a job new work.
+    config_.new_time_per_job         = true;
+    // The same result sent twice on one job is counted and dispatched once; the
+    // repeat is refused with error 22 (p2pool work.py received_header_hashes).
+    config_.reject_duplicate_submits = true;
     // #961: a share carries the payout its job was built with, and the stratum
     // session sets that payout from the login at mining.authorize and at each
     // job build, classified against StratumConfig.payout_*. Publish DASH's own
@@ -2624,6 +2631,20 @@ std::vector<std::string> DASHWorkSource::get_stratum_merkle_branches() const
         dash::coinbase::merkle_branches_raw(leaves));
 }
 
+DASHWorkSource::JobTime DASHWorkSource::job_time(const coin::DashWorkData& wd, uint32_t now,
+                                                 bool testnet)
+{
+    JobTime jt;
+    jt.time = std::max({now, wd.m_curtime, wd.m_mintime});
+    if (testnet) {
+        // Unknown (dashd's getblocktemplate does not say): the template's time.
+        jt.bits_hold_until = wd.m_bits_hold_until ? wd.m_bits_hold_until : wd.m_curtime;
+        if (jt.bits_hold_until != 0 && jt.time > jt.bits_hold_until)
+            jt.time = jt.bits_hold_until;
+    }
+    return jt;
+}
+
 std::pair<std::string, std::string> DASHWorkSource::get_coinbase_parts() const
 {
     // Session fallback when the per-connection builder yields nothing (e.g. a
@@ -2640,6 +2661,26 @@ core::stratum::CoinbaseResult DASHWorkSource::build_connection_coinbase(
     const std::string& /*extranonce1_hex*/,
     const std::vector<unsigned char>& payout_script,
     const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& /*merged_addrs*/) const
+{
+    return serve_connection_coinbase(prev_share_hash, payout_script, std::nullopt);
+}
+
+core::stratum::CoinbaseResult DASHWorkSource::build_connection_coinbase_for(
+    const core::stratum::PayoutKey& /*login_key*/,
+    const uint256& prev_share_hash,
+    const std::string& /*extranonce1_hex*/,
+    const std::vector<unsigned char>& payout_script,
+    const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& /*merged_addrs*/,
+    const std::optional<uint16_t>& /*share_donation*/,
+    const std::optional<double>& desired_share_difficulty) const
+{
+    return serve_connection_coinbase(prev_share_hash, payout_script, desired_share_difficulty);
+}
+
+core::stratum::CoinbaseResult DASHWorkSource::serve_connection_coinbase(
+    const uint256& prev_share_hash,
+    const std::vector<unsigned char>& payout_script,
+    const std::optional<double>& desired_share_difficulty) const
 {
     // 4c per-connection coinbase. Payout split + serialization go through the
     // EXISTING verifier-shared SSOTs (compute_dash_payouts -> build ->
@@ -2688,7 +2729,7 @@ core::stratum::CoinbaseResult DASHWorkSource::build_connection_coinbase(
     auto freeze_snapshot = [&](core::stratum::CoinbaseResult& out,
                                const uint256& ref_hash) {
         // Freeze the header fields ATOMICALLY with the coinbase: prevhash /
-        // version / nbits / ntime come from the SAME wd the coinbase was
+        // version / nbits come from the SAME wd the coinbase was
         // built over, so the session's issued job and the block body
         // assembled at submit time can never mix template generations. This
         // is the stale-payee root-cause fix: the masternode payee inside
@@ -2699,8 +2740,11 @@ core::stratum::CoinbaseResult DASHWorkSource::build_connection_coinbase(
         out.snapshot.gbt_prevhash    = wd->m_previous_block.GetHex();
         out.snapshot.header_version  = static_cast<uint32_t>(wd->m_version);
         out.snapshot.block_nbits_hex = dash::coinbase::be_hex_u32(wd->m_bits);
-        out.snapshot.curtime         = wd->m_curtime
-            ? wd->m_curtime : static_cast<uint32_t>(std::time(nullptr));
+        // The time alone is the job's, not the template's: a template serves
+        // jobs for up to kStaleAfter, and a later job over it must be new work.
+        const JobTime jt = job_time(*wd, static_cast<uint32_t>(std::time(nullptr)), is_testnet_);
+        out.snapshot.curtime         = jt.time;
+        out.snapshot.bits_hold_until = jt.bits_hold_until;
         out.snapshot.height          = wd->m_height;
         out.snapshot.subsidy             = wd->m_coinbase_value;
         out.snapshot.frozen_ref.ref_hash = ref_hash;
@@ -2734,7 +2778,7 @@ core::stratum::CoinbaseResult DASHWorkSource::build_connection_coinbase(
         }
         if (pfn) {
             try {
-                if (auto pj = pfn(prev_share_hash, payout_script, *wd)) {
+                if (auto pj = pfn(prev_share_hash, payout_script, *wd, desired_share_difficulty)) {
                     if (pj->nonce64_offset + 8 <= pj->gentx_bytes.size()) {
                         core::stratum::CoinbaseResult out;
                         std::span<const unsigned char> b1(

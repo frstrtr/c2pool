@@ -11,6 +11,12 @@
 ///   - mutators (add_coin/spend_coin/connect_block/disconnect_*/flush/prune_undo)
 ///     take a unique_lock
 ///
+/// generation(): a counter every call that can change what get_coin returns
+/// (or the anchor) bumps while it holds the unique lock. A caller that reads
+/// it before and after a run of lookups knows, when the two reads are equal,
+/// that every lookup saw one state of the view. flush() and prune_undo() do
+/// not bump: what get_coin returns is the same before and after them.
+///
 /// Every public method is safe to call from any thread. Internally, public
 /// methods delegate to private *_locked helpers so write paths can call read
 /// helpers without re-locking. This is a temporary safety net while the
@@ -26,6 +32,7 @@
 #include <core/log.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -83,6 +90,7 @@ public:
     /// Add a coin to the cache. Overwrites any existing entry.
     void add_coin(const Outpoint& op, Coin coin) {
         std::unique_lock<std::shared_mutex> lock(m_mu);
+        bump_locked();
         m_cache[op] = std::move(coin);
     }
 
@@ -90,6 +98,7 @@ public:
     /// Returns std::nullopt if coin was not found.
     std::optional<Coin> spend_coin(const Outpoint& op) {
         std::unique_lock<std::shared_mutex> lock(m_mu);
+        bump_locked();
         Coin coin;
         if (!get_coin_locked(op, coin))
             return std::nullopt;
@@ -147,6 +156,7 @@ public:
     BlockUndo connect_block(const BlockType& block, uint32_t height, TxidFn txid_fn,
                             const uint256& block_hash = uint256()) {
         std::unique_lock<std::shared_mutex> lock(m_mu);
+        bump_locked();
         BlockUndo undo;
         undo.block_hash = block_hash;
         bool first_tx = true;
@@ -213,6 +223,7 @@ public:
     BlockUndo connect_block_outputs_first(const BlockType& block, uint32_t height, TxidFn txid_fn,
                                           const uint256& block_hash = uint256()) {
         std::unique_lock<std::shared_mutex> lock(m_mu);
+        bump_locked();
         BlockUndo undo;
         undo.block_hash = block_hash;
 
@@ -287,6 +298,7 @@ public:
         if (!strict)
             return connect_block(block, height, txid_fn, block_hash);
         std::unique_lock<std::shared_mutex> lock(m_mu);
+        bump_locked();
         // The block's changes, applied to the view only once every input resolved.
         std::unordered_map<Outpoint, std::optional<Coin>, OutpointHasher> overlay;
         bool spent_in_block = false;
@@ -368,6 +380,7 @@ public:
     /// otherwise read as "not in the view at connect". All are restored.
     bool disconnect_from_undo(const BlockUndo& undo, bool every_coin_known = false) {
         std::unique_lock<std::shared_mutex> lock(m_mu);
+        bump_locked();  // the legacy branch below writes too
         if (!undo.restorable()) {
             for (const auto& op : undo.added_outpoints)
                 m_cache[op] = std::nullopt;
@@ -405,6 +418,7 @@ public:
             }
         }
         std::unique_lock<std::shared_mutex> lock(m_mu);
+        bump_locked();
         if (!legacy) {
             disconnect_locked(undo);
             return true;
@@ -449,6 +463,7 @@ public:
     /// view is the backing DB's again, at its best block.
     void discard_pending() {
         std::unique_lock<std::shared_mutex> lock(m_mu);
+        bump_locked();
         m_cache.clear();
         m_coin_delta = 0;
     }
@@ -465,6 +480,7 @@ public:
     /// follow every flush from then on.
     bool set_sync_state(const SyncState& s) {
         std::unique_lock<std::shared_mutex> lock(m_mu);
+        bump_locked();
         return m_base && m_base->put_sync_state(s);
     }
 
@@ -497,6 +513,7 @@ public:
     /// returned.
     bool reanchor() {
         std::unique_lock<std::shared_mutex> lock(m_mu);
+        bump_locked();
         if (m_base && !m_base->reset())
             return false;  // DB wipe failed -> fail-closed, cache held.
         m_cache.clear();
@@ -645,6 +662,21 @@ public:
         return st;
     }
 
+    /// The view's change counter (see the class comment). Lock-free.
+    /// A mutator bumps it with release order while it holds the unique lock;
+    /// a lookup that sees the mutator's effects took the shared lock after
+    /// that release, so a load made after the lookup sees the bump.
+    uint64_t generation() const { return m_generation.load(std::memory_order_acquire); }
+
+    /// Test only: holds the view's lock exclusively for the guard's
+    /// lifetime, as a long flush would. No production path uses it.
+    class ExclusiveHoldForTest {
+    public:
+        explicit ExclusiveHoldForTest(UTXOViewCache& view) : m_lock(view.m_mu) {}
+    private:
+        std::unique_lock<std::shared_mutex> m_lock;
+    };
+
     /// Number of blocks connected since startup (or loaded from DB on restart).
     /// The LTC and accrual DOGE mining gates read it (coinbase maturity
     /// depth); a set with a sync state is gated by complete() instead.
@@ -689,6 +721,10 @@ public:
 private:
     // Internal helpers — caller must hold m_mu (shared for reads, unique for writes).
     // Lets writers (which hold a unique_lock) reuse read logic without re-acquiring.
+
+    // Every call that can change what get_coin returns, or the anchor,
+    // calls this first, holding m_mu unique.
+    void bump_locked() { m_generation.fetch_add(1, std::memory_order_release); }
 
     bool get_coin_locked(const Outpoint& op, Coin& coin) const {
         // Check cache first
@@ -783,6 +819,7 @@ private:
     uint32_t m_blocks_connected{0};
     uint32_t m_oldest_undo_height{0};
     int64_t  m_coin_delta{0};  // coins added minus removed since the last flush (sync state)
+    std::atomic<uint64_t> m_generation{0};  // generation(); bumped under the unique lock
     // Cache: outpoint → optional<Coin>
     //   - has_value() && !is_spent(): coin exists
     //   - nullopt: coin was spent (erased)

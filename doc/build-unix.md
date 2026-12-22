@@ -88,11 +88,15 @@ sudo apt-get install -y \
 > # then add to the cmake configure line:  -DCMAKE_PREFIX_PATH=$HOME/local/usr
 > ```
 >
-> **libsecp256k1 must be 0.2.0 or newer, with the `schnorrsig` and `extrakeys`
-> modules** (script verification checks Taproot spends). Configure stops with an
-> error otherwise. Ubuntu 24.04's `libsecp256k1-dev` (0.2.0) qualifies;
-> Ubuntu 22.04's (0.1, 2021) does not: build it from source there, with the
-> steps in [Ubuntu 22.04: build libsecp256k1 from source](#ubuntu-2204-build-libsecp256k1-from-source).
+> **libsecp256k1 must be 0.2.0 or newer, with the `schnorrsig`, `extrakeys` and
+> `recovery` modules** (script verification checks Taproot spends; the Dash node
+> recovers the key of a spork signature). Configure stops with an error
+> otherwise. Upstream secp256k1 enables `schnorrsig` and `extrakeys` by default
+> but leaves `recovery` off: a library built from source needs
+> `-DSECP256K1_ENABLE_MODULE_RECOVERY=ON` (or `--enable-module-recovery`).
+> Ubuntu 24.04's `libsecp256k1-dev` (0.2.0) qualifies; Ubuntu 22.04's (0.1,
+> 2021) does not: build it from source there, with the steps in
+> [Ubuntu 22.04: build libsecp256k1 from source](#ubuntu-2204-build-libsecp256k1-from-source).
 >
 > **No system Boost is needed (`libboost-dev` is not a dependency).** Every C++
 > translation unit, including the ones that link no Boost (vendored RandomX,
@@ -102,7 +106,9 @@ sudo apt-get install -y \
 ### Ubuntu 22.04: build libsecp256k1 from source
 
 Build [bitcoin-core/secp256k1](https://github.com/bitcoin-core/secp256k1)
-v0.8.0 with the flags below (the same module and library flags the macOS release build uses).
+v0.8.0 with the flags below (the same version the Linux, macOS and Windows release
+packages link, and the same module flags; the Linux release build,
+`scripts/ci/build_linux_secp256k1.sh`, also builds the shared library).
 Do not use the default commands from secp256k1's own README: they leave the
 **recovery** module off (its upstream default), and c2pool does not build
 without it.

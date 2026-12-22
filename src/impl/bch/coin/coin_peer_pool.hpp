@@ -35,11 +35,13 @@
 namespace bch::coin {
 
 /// The BCH coin types and hashes of the pool. BCH has no witness: the wtxid
-/// is the txid.
+/// is the txid, and a txid announcement names one exact copy
+/// (kTxidCoversAllBytes: the relay quorum notes it).
 struct BchPoolCoin {
     using Header = BlockHeaderType;
     using Block  = BlockType;
     using Tx     = Transaction;
+    static constexpr bool kTxidCoversAllBytes = true;
 
     static uint256 header_hash(const Header& header)
     {

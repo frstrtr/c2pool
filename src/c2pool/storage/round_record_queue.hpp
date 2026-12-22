@@ -58,7 +58,9 @@
 //
 // Every reported block gets a segment row, an empty one when nothing is
 // walked: a found-block row without a segment leaves the next round
-// unattributed.
+// unattributed. A drain commits one row per block on every path, the ones
+// that walk nothing included (a busy tracker given up on, a walk that threw,
+// no node): the block's other reports in the drain count as merged.
 //
 // THREADS AND LOCKS. The pending list has its own mutex, a leaf: it is held
 // for list work only (report()'s append, the drain's swap, put_back, the due
@@ -96,6 +98,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -520,7 +523,11 @@ private:
         }
 
         // The commit: neither the tracker's lock nor the list's mutex is held.
+        // `done` keeps one row per block on the paths that walked nothing
+        // (a busy tracker given up on, a walk that threw, no node), where
+        // step 4 did not run.
         std::vector<Entry> again;
+        std::set<std::string> done;
         const Pending* queued = nullptr;
         bool wrote = false;
         bool ok = true;
@@ -529,8 +536,8 @@ private:
                 again.push_back(std::move(batch[i]));
                 continue;
             }
-            if (merged[i]) {   // its block's row comes from the report kept for it
-                ++m_merged;
+            if (merged[i] || !done.insert(batch[i].r.block_hash).second) {
+                ++m_merged;   // its block's row comes from the report kept for it
                 continue;
             }
             if (!segs[i]) segs[i] = empty_segment(batch[i].r.block_hash);

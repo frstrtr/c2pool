@@ -240,6 +240,31 @@ TEST(BtcCoinbaseBudget, TheRoomShrinksWithThePayoutSet)
 TEST(BtcCoinbaseBudget, AnOversizeJobIsRefusedAndCounted)
 {
     Rig r(20'001);
+    // A V36 job keeps the 4000 largest payouts, as the V36 rebuild: this
+    // coinbase is a V35 job's outputs list of 20,001 payouts (one count per
+    // coinbase built).
+    r.ws->set_v35_outputs_fn([n = r.payees, calls = r.pplns_calls](const uint256&, const uint256&, uint64_t subsidy,
+                                                                   const std::vector<unsigned char>&)
+                                 -> std::optional<btc::stratum::BTCWorkSource::V35JobOutputs> {
+        ++*calls;
+        btc::stratum::BTCWorkSource::V35JobOutputs o;
+        for (size_t i = 0; i < *n; ++i)
+            o.payouts.emplace_back(p2pkh(static_cast<uint32_t>(i + 1)), subsidy / *n);
+        o.donation_amount = subsidy - (subsidy / *n) * *n;
+        o.donation_script = p2pkh(0xd0d0d0d0u);
+        return o;
+    });
+    r.ws->set_ref_hash_fn([](const uint256&, const std::vector<unsigned char>&,
+                             const std::vector<unsigned char>&, uint64_t, uint32_t, uint32_t, bool,
+                             const std::vector<uint256>&, const uint256&,
+                             const std::vector<unsigned char>&,
+                             const btc::stratum::BTCWorkSource::MergedScripts&) {
+        core::stratum::RefHashResult ref;
+        ref.ref_hash.SetHex("11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff");
+        ref.share_version = 35;
+        ref.desired_version = 35;
+        return ref;
+    });
     uint256 prev;
     prev.SetHex("00000000000000000000000000000000000000000000000000000000000abcde");
     EXPECT_EQ(r.ws->jobs_refused_oversize(), 0u);

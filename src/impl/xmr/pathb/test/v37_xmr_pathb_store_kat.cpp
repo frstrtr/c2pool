@@ -67,7 +67,9 @@
 //       the twin's verdicts; a root with H(root) + Fresh >= f, a missing body
 //       at s2, a placement of a bin >= f below s2: Phase1; a side branch
 //       forking below the root: no pending bin, the twin's roots (at a
-//       joined store with an adopt bound: pending); a pending
+//       joined store with an adopt bound: pending); each Phase1 place names
+//       its own check, only the tree root's a depth; that depth against every
+//       depth tried; none where the root leaves no depth; a pending
 //       bin of a store without an adopt bound: DEFER MissingEntries, no
 //       fetch; an unpruned joined store: loads, live-equal; root_pos() after
 //       a fall: max(store base, L - J); floors across restarts; J = 2 x J_0;
@@ -87,6 +89,7 @@
 #include <utility>
 #include <vector>
 
+#include "c2pool/v37/xmr/pathb/pathb_launch.hpp"
 #include "c2pool/v37/xmr/pathb/xmr_pathb_store.hpp"
 #include "impl/xmr/pathb/pathb_store.hpp"
 #include "pathb_kat_admit.hpp"
@@ -742,6 +745,12 @@ void archive_corrupt() {
     check(db != nullptr && moved == dir.string() + ".corrupt-1000" && fs::exists(fs::path(moved) / victim.filename())
                   && siblings == 1 && pb::store_readable(*db) && !db->get(pb::store_keys::phead(0)),
           "(8b) moved aside to <dir>.corrupt-1000 (its files kept), an empty store in its place: " + mwhy);
+    // the launch sign's object finds it beside the empty store, whatever its file says
+    const std::uint8_t lane = static_cast<std::uint8_t>(pb::LaneNet::Regtest);
+    pb::LaunchSignFile sign(base / pb::launch_sign_file_name(lane, hex32(net.pool_id)), lane, hex32(net.pool_id), dir);
+    check(sign.sign() == pb::LaunchSign::SetAside && sign.not_yet() && sign.sign() == pb::LaunchSign::SetAside
+                  && sign.line().find(moved) != std::string::npos,
+          "(8b) the launch sign names the store set aside: the launch order does not count");
     if (!db) return;
     pb::LaneBatch adopt;
     bool ok = pb::clear_store_batch(*db, 0, adopt);
@@ -1601,6 +1610,130 @@ void root_edge() {
     }
 }
 
+// The 4,000-position store pruned at `root` (every record kept).
+MemoryKv pruned_4000(std::uint64_t root) {
+    Chain& c = chain();
+    KatNode& twin = *c.t4000;
+    MemoryKv kv = c.kv4000;
+    pb::StoreHead h = *pb::decode_phead(*kv.get(pb::store_keys::phead(0)));
+    const std::optional<pb::LaneBatch> b = pb::prune_batch(0, h, twin.tree, twin.store, twin.bodies, 0, root);
+    check(b && pb::commit_lane_batch(kv, *b), "eb (L 4,000): the store pruned at " + std::to_string(root));
+    return kv;
+}
+
+// ---------------------------------------------------------------------------
+// phase1places (J 64, L 4,000): the five places that return Phase1 give the checks 1 to 5 in their order: the tree root
+// with H(root) = f - Fresh; a row below s2 holding a placement of bin f; from s2 on a record without its body, a body
+// whose carried ids do not fold to its receipts_root, a record with one stored placement less. Only the first one
+// names a depth.
+void phase1_places() {
+    Chain& c = chain();
+    KatNode& twin = *c.t4000;
+    const std::uint64_t J = 64, L = 4000;
+    const std::string tag = "eb phase1places (J 64, L 4,000): ";
+    const std::uint64_t f = floor_of(twin, L, J), s2 = s2_of(twin, f, 0, L);
+    std::uint64_t xc = s2;  // the first position from s2 on whose body carries a receipt
+    while (xc < L - J && twin.bodies.get(*twin.store.best_at(xc))->carried.empty()) ++xc;
+    check(s2 > 1 && xc < L - J, tag + "s2 " + std::to_string(s2) + ", a carried receipt at " + std::to_string(xc)
+                                        + ", both below the replayed positions");
+    const auto load = [&](MemoryKv kv) { return pb::pathb_load(kv, c.net.pool_id, c.net.rules_g, inputs(twin, J)); };
+    const auto edited = [&](std::uint64_t x, const auto& edit) {
+        MemoryKv kv = c.kv4000;
+        pb::CarrierRecord rec = *pb::decode_pcarrier(kv.data.at(pb::store_keys::pcarrier(0, x)));
+        edit(rec);
+        kv.data[pb::store_keys::pcarrier(0, x)] = pb::encode_pcarrier(rec);
+        return load(std::move(kv));
+    };
+    const auto place = [&](const pb::LoadResult& r, std::uint64_t at, unsigned n, const std::string& what) {
+        check(r.fault == pb::StoreFault::Phase1 && r.at == at && r.check == n && r.depth_max.has_value() == (n == 1),
+              tag + what + ": check " + std::to_string(n) + (n == 1 ? " with a depth: " : " and no depth: ") + why(r));
+    };
+    const std::uint64_t at_edge = pos_of_H(twin, f - P.fresh_max, L);
+    place(load(pruned_4000(at_edge)), at_edge, 1, "the tree root with H = f - Fresh");
+    place(edited(s2 - 1, [&](pb::CarrierRecord& r) { r.placements.back().bin = f; }), s2 - 1, 2,
+          "a row below s2 with a placement of bin f");
+    place(edited(s2,
+                 [](pb::CarrierRecord& r) {
+                     r.kind = pb::RecordBody::None;
+                     r.bytes.clear();
+                 }),
+          s2, 3, "a record without its body");
+    place(edited(xc,
+                 [](pb::CarrierRecord& r) {
+                     pb::CarrierBodyV3 b = *pb::record_body(r, P);
+                     b.carried[0].blob.nonce ^= 1;  // another carried id
+                     r.bytes.clear();
+                     pb::encode_carrier_body_v3(b, 16, r.bytes);
+                 }),
+          xc, 4, "carried ids that do not fold to the receipts_root");
+    place(edited(xc, [](pb::CarrierRecord& r) { r.placements.pop_back(); }), xc, 5, "one stored placement less");
+}
+
+// ---------------------------------------------------------------------------
+// depthmax (L 4,000, the store pruned at the highest root J 64 loads with): the depth the tree root's fault names, asked
+// with J = L, is the largest one the store loads at: every depth from 1 up to it loads, the next one faults at the
+// root and names it again; no load wrote to the store.
+void depth_max_tried() {
+    Chain& c = chain();
+    KatNode& twin = *c.t4000;
+    const std::uint64_t J = 64, L = 4000;
+    const std::string tag = "eb depthmax (L 4,000): ";
+    const std::uint64_t root = pos_of_H(twin, floor_of(twin, L, J) - P.fresh_max, L) - 1;
+    MemoryKv kv = pruned_4000(root);
+    const std::uint64_t commits = kv.commits;
+    const auto load = [&](std::uint64_t j) { return pb::pathb_load(kv, c.net.pool_id, c.net.rules_g, inputs(twin, j)); };
+    const pb::LoadResult all = load(L);
+    const std::uint64_t most = all.depth_max.value_or(0);
+    check(all.fault == pb::StoreFault::Phase1 && all.at == root && all.check == pb::kPhase1Root && most >= J && most < L,
+          tag + "J = L faults at the tree root " + std::to_string(root) + " and names the depth " + std::to_string(most)
+                  + ": " + why(all));
+    std::uint64_t loads = 0, fails = 0;
+    for (std::uint64_t j = 1; j <= std::min(most, L); ++j) {
+        const pb::LoadResult r = load(j);
+        if (r.fault == pb::StoreFault::None && !r.depth_max) ++loads;
+        else if (++fails == 1) std::printf("  %sdepth %llu: %s\n", tag.c_str(), (unsigned long long)j, why(r).c_str());
+    }
+    const pb::LoadResult next = load(most + 1);
+    check(loads == most && fails == 0 && next.fault == pb::StoreFault::Phase1 && next.at == root
+                  && next.check == pb::kPhase1Root && next.depth_max == most && kv.commits == commits,
+          tag + std::to_string(loads) + " of the " + std::to_string(most) + " depths up to it load, the next one faults at "
+                  "the root (" + why(next) + ") and names " + std::to_string(next.depth_max.value_or(0))
+                  + "; nothing written");
+}
+
+// ---------------------------------------------------------------------------
+// nodepth (L 4,000): the depth the tree root's fault names is counted down from L - J_0 to x_min, the first position with
+// H(x) >= H(root) + Fresh + 2 x (F + Fresh). At the last root with x_min at or below L - J_0 the fault names a depth; at
+// the next one (x_min above L - J_0) and at the first root with no x_min at all it names none, asked with L and with 1.
+void depth_none() {
+    Chain& c = chain();
+    KatNode& twin = *c.t4000;
+    const std::uint64_t L = 4000, span2 = 2 * (P.open_bins + P.fresh_max);
+    const std::string tag = "eb nodepth (L 4,000): ";
+    const auto last = [&](std::uint64_t top) {  // the last root whose x_min is at or below `top`
+        std::uint64_t r = 1;
+        while (H_at(twin, r + 1) + P.fresh_max + span2 <= H_at(twin, top)) ++r;
+        return r;
+    };
+    const auto asked = [&](std::uint64_t root, std::uint64_t j) {
+        MemoryKv kv = pruned_4000(root);
+        return pb::pathb_load(kv, c.net.pool_id, c.net.rules_g, inputs(twin, j));
+    };
+    const auto refused = [](const pb::LoadResult& r, std::uint64_t root) {
+        return r.fault == pb::StoreFault::Phase1 && r.at == root && r.check == pb::kPhase1Root;
+    };
+    const std::uint64_t some = last(L - j0()), end = last(L);
+    const pb::LoadResult named = asked(some, L);
+    check(some < end && refused(named, some) && named.depth_max.has_value(),
+          tag + "root " + std::to_string(some) + ": the fault names the depth " + std::to_string(named.depth_max.value_or(0))
+                  + ": " + why(named));
+    for (const std::uint64_t root : {some + 1, end + 1}) {
+        const pb::LoadResult most = asked(root, L), least = asked(root, 1);
+        check(refused(most, root) && refused(least, root) && !most.depth_max && !least.depth_max,
+              tag + "root " + std::to_string(root) + ": refused with L and with 1, no depth named: " + why(least));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // sidebranch (J 64, L 4,000): after the restart a side branch forking at fpos in [root - J_0, root), H rising 2 per carrier,
 // sealing the bins up to H(fpos) + Fresh on the branch: no bin pending (the store holds no adopt bound), the branch's
@@ -1933,6 +2066,9 @@ int main(int argc, char** argv) {
     run("ebbelowroot", eb::below_root_reads);
     run("ebrestored", eb::restored_floor);
     run("ebrootedge", eb::root_edge);
+    run("ebphase1places", eb::phase1_places);
+    run("ebdepthmax", eb::depth_max_tried);
+    run("ebnodepth", eb::depth_none);
     run("ebsidebranch", eb::side_below_root);
     run("ebpending", eb::pending_no_adopt);
     run("ebjoined", eb::joined_restart);

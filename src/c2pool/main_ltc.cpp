@@ -86,6 +86,7 @@
 // AppleClang/arm64 ("use of undeclared identifier s / ser_action").
 #include <impl/ltc/coin/coin_node.hpp>
 #include <impl/ltc/config.hpp>
+#include <impl/ltc/network_plan.hpp>   // ltc::plan_network -- what the node reaches out to (--offline)
 #include <impl/ltc/params.hpp>  // ltc::address_acceptance (#961 registry-sourced payout check)
 #include <impl/ltc/work_target.hpp>
 
@@ -304,6 +305,7 @@ static void segfault_handler(int sig) {
 #include <impl/ltc/coin/utxo_view_stats.hpp>
 #include <impl/ltc/coin/found_block_verify.hpp>
 #include <impl/ltc/coin/found_block_rpc_view.hpp>
+#include <impl/ltc/coin/mweb_advisor_json.hpp>
 #include <impl/doge/coin/body_gate.hpp>
 #include <impl/ltc/coin/relay_note.hpp>
 #include <impl/ltc/coin/header_sync.hpp>
@@ -571,7 +573,7 @@ void print_help() {
     std::cout << "COMMAND LINE OPTIONS:\n";
     std::cout << "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n";
     std::cout << "  --help, -h                Show this help message and exit\n";
-    std::cout << "  --version                 Print \"c2pool-ltc <version> tls=on|off embedded=<coins>\" and exit\n";
+    std::cout << "  --version                 Print \"c2pool-ltc <version> tls=on|off openssl=<version|none> embedded=<coins>\" and exit\n";
     std::cout << "  --data-dir PATH           Root all per-instance state here (default: ~/.c2pool)\n";
     std::cout << "                            (isolates co-located instances)\n";
     std::cout << "  --testnet                 Use testnet instead of mainnet\n";
@@ -590,7 +592,7 @@ void print_help() {
     std::cout << "  --wait-for-peers          Wait for peers to download sharechain (DEFAULT)\n\n";
     
     std::cout << "PAYOUT & FEE CONFIGURATION:\n";
-    std::cout << "  --give-author PERCENT     Developer donation (alias: --dev-donation; default: 0.1%)\n";
+    std::cout << "  --give-author PERCENT     Developer donation (alias: --dev-donation; default: 0.5%)\n";
     std::cout << "  -f / --fee PERCENT        Node owner fee (alias: --node-owner-fee; default: 0%)\n";
     std::cout << "  --node-owner-address ADDR Node owner payout address\n";
     std::cout << "  --redistribute MODE       Where work with no usable payout address goes: split (default:\n";
@@ -659,7 +661,13 @@ void print_help() {
     std::cout << "NETWORK TUNING (accepted for p2pool compatibility):\n";
     std::cout << "  --max-conns N             Max outgoing P2P connections\n";
     std::cout << "  --outgoing-conns N        Alias for --max-conns\n";
-    std::cout << "  --disable-upnp            Disable UPnP port forwarding\n\n";
+    std::cout << "  --disable-upnp            Disable UPnP port forwarding\n";
+    std::cout << "  --offline                 No coin or merged-chain peer discovery (DNS, fixed, HTTP\n";
+    std::cout << "                            seeds), no default sharechain seed; the sharechain dials\n";
+    std::cout << "                            only the -n peers and binds no listener unless\n";
+    std::cout << "                            --p2pool-port is given. Named coin daemons and\n";
+    std::cout << "                            --ltc-connect / --doge-connect peers are still dialed.\n";
+    std::cout << "                            Alias --no-discovery\n\n";
 
     std::cout << "STRATUM TUNING:\n";
     std::cout << "  --stratum-min-diff N      Minimum per-connection difficulty (default: 0.001)\n";
@@ -725,6 +733,9 @@ void print_help() {
     std::cout << "  --no-ltc-mweb-fetch-retry Fetch each announced LTC block from every announcing peer\n";
     std::cout << "                            (pre-retry behaviour) instead of the tip's block once\n";
     std::cout << "  --ltc-mweb-cmpct-provisional  Reserved; not implemented in this build\n";
+    std::cout << "  --ltc-mweb-check-bin PATH The MWEB check helper (advisory libmw verdict on copies\n";
+    std::cout << "                            of MWEB blocks; default: c2pool-ltc-mweb-check beside\n";
+    std::cout << "                            this binary; missing = the check is off)\n";
     std::cout << "  --template-tx-check MODE  LTC template transaction check: strict (refuse /\n";
     std::cout << "                            HOLD, default) or warn (log and count only)\n";
     std::cout << "  --ltc-mweb-ext MODE       LTC MWEB extension: none (default: empty body, no daemon)\n";
@@ -920,12 +931,15 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
-            // tls= (the TLS stratum listener is built in) before embedded=.
+            // tls= (the TLS stratum listener is built in) and openssl= (the
+            // OpenSSL it links, none without TLS) before embedded=.
             const char* tls = core::stratum_tls_supported() ? "on" : "off";
+            const std::string openssl = core::stratum_tls_openssl_version();
 #ifdef C2POOL_VERSION
-            std::cout << "c2pool-ltc " << C2POOL_VERSION << " tls=" << tls << " embedded=ltc,doge,nmc\n";
+            std::cout << "c2pool-ltc " << C2POOL_VERSION << " tls=" << tls << " openssl=" << openssl
+                      << " embedded=ltc,doge,nmc\n";
 #else
-            std::cout << "c2pool-ltc dev tls=" << tls << " embedded=ltc,doge,nmc\n";
+            std::cout << "c2pool-ltc dev tls=" << tls << " openssl=" << openssl << " embedded=ltc,doge,nmc\n";
 #endif
             return 0;
         }
@@ -1021,7 +1035,7 @@ int main(int argc, char* argv[]) {
     std::string node_owner_address;
     std::string node_owner_merged_address; // Explicit merged chain (DOGE) address for node fee
     std::string node_owner_script;         // Node owner script hex
-    double dev_donation = 0.1;          // Developer donation percentage (default 0.1%)
+    double dev_donation = core::kAuthorFeeDefaultPct;   // Developer donation percentage (default 0.5%)
     double node_owner_fee = 0.0;        // Node owner fee percentage
     bool auto_detect_wallet = true;     // Auto-detect wallet address
     bool integrated_mode = true;     // Default: full integrated pool (p2pool persist=true)
@@ -1051,6 +1065,9 @@ int main(int argc, char* argv[]) {
     //   ltc_utxo_full_dir  its LevelDB (default <data>/litecoin/utxo_full_leveldb)
     bool        ltc_utxo_full = false;
     std::string ltc_utxo_full_dir;
+    // The MWEB check helper (#2137): empty = beside this binary. YAML
+    // ltc_mweb_check_bin; the command line wins.
+    std::string ltc_mweb_check_bin;
     // Core's -connect for the coin P2P: the LTC / DOGE peers to dial and no
     // other (no peer DB, DNS / fixed / HTTP seeds, addr gossip). HOST[:PORT].
     std::vector<std::string> ltc_connect;
@@ -1118,6 +1135,8 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> seed_nodes;
     int max_outgoing_conns = 0;
     bool max_outgoing_conns_set = false;
+    bool offline = false;                 // --offline / --no-discovery (impl/ltc/network_plan.hpp)
+    bool p2p_port_from_config = false;    // port: in the --config file
 
     // Redistribute mode for shares from unnamed/broken miners
     std::string redistribute_mode_str = ltc::kDefaultRedistributeMode;   // --redistribute (split)
@@ -1551,6 +1570,11 @@ int main(int argc, char* argv[]) {
         if (arg == "--ltc-utxo-full-dir" && i + 1 < argc) {
             ltc_utxo_full_dir = argv[++i];
             cli_explicit.insert("ltc_utxo_full_dir");
+            continue;
+        }
+        if (arg == "--ltc-mweb-check-bin" && i + 1 < argc) {
+            ltc_mweb_check_bin = argv[++i];
+            cli_explicit.insert("ltc_mweb_check_bin");
             continue;
         }
         if (arg == "--ltc-connect" && i + 1 < argc) {
@@ -2085,6 +2109,10 @@ int main(int argc, char* argv[]) {
             seed_nodes.push_back(seed);
             continue;
         }
+        if (arg == "--offline" || arg == "--no-discovery") {
+            offline = true;
+            continue;
+        }
         // Flags accepted but ignored (p2pool compat)
         if (arg == "--no-console") {
             // c2pool has no interactive console — silently accept
@@ -2165,8 +2193,10 @@ int main(int argc, char* argv[]) {
             }
 
             // Ports
-            if (!cli_explicit.count("p2p_port") && cfg["port"])
+            if (!cli_explicit.count("p2p_port") && cfg["port"]) {
                 p2p_port = cfg["port"].as<int>();
+                p2p_port_from_config = true;
+            }
             if (!cli_explicit.count("stratum_port") && cfg["stratum_port"])
                 stratum_port = cfg["stratum_port"].as<int>();
             if (!cli_explicit.count("http_port")) {
@@ -2268,6 +2298,9 @@ int main(int argc, char* argv[]) {
             // MWEB extension source (see the declaration)
             if (!cli_explicit.count("ltc_mweb_ext") && cfg["ltc_mweb_ext"])
                 ltc_mweb_ext = cfg["ltc_mweb_ext"].as<std::string>();
+            // MWEB check helper path (see the declaration)
+            if (!cli_explicit.count("ltc_mweb_check_bin") && cfg["ltc_mweb_check_bin"])
+                ltc_mweb_check_bin = cfg["ltc_mweb_check_bin"].as<std::string>();
 
             // Coin daemon P2P broadcaster
             if (!cli_explicit.count("coind_p2p_port") && cfg["coind_p2p_port"])
@@ -2538,6 +2571,7 @@ int main(int argc, char* argv[]) {
         if (rc.file_set("money.give_author_pct"))    dev_donation   = rc.get_double("money.give_author_pct").value_or(dev_donation);
         if (rc.file_set("money.node_owner_address")) node_owner_address = rc.get_string("money.node_owner_address").value_or(node_owner_address);
         if (rc.file_set("money.payout_address"))     payout_address = rc.get_string("money.payout_address").value_or(payout_address);
+        if (rc.file_set("coin_p2p.offline") && rc.get_string("coin_p2p.offline").value_or("") == "true") offline = true;   // --offline
         if (rc.file_set("sharechain.v3601_activation_time") && !cli_explicit.count("v3601_activation_time")) {
             if (const auto v = rc.get_i64("sharechain.v3601_activation_time"); v && *v >= 0)
                 v3601_activation_time = static_cast<uint64_t>(*v);
@@ -2559,6 +2593,13 @@ int main(int argc, char* argv[]) {
     }
     if (sharechain_mode && core::stratum_tls_setting().any_set())
         LOG_WARNING << "--stratum-tls has no effect with --sharechain (no stratum listener)";
+
+    // What the node reaches out to on its own (network_plan.hpp): --offline
+    // turns off coin and merged-chain peer discovery, the default sharechain
+    // seeds and the dials to learned addresses, and the sharechain listener
+    // unless its port is given.
+    const ltc::NetworkPlan net_plan = ltc::plan_network(ltc::NetworkPlanInputs{
+        offline, /*sharechain_port_set=*/cli_explicit.count("p2p_port") > 0 || p2p_port_from_config});
 
     // WAIT mode: block genesis share creation until peers deliver the
     // sharechain.  GENESIS/AUTO start unlocked.  Set to true after
@@ -2587,6 +2628,13 @@ int main(int argc, char* argv[]) {
                  << " max=" << log_max_total_mb << "MB"
                  << " level=" << (log_level_str.empty() ? "trace" : log_level_str);
     }
+    if (offline)
+        LOG_INFO << "offline: coin P2P discovery off, no coin inbound listener, no merged-chain peer "
+                    "discovery, no default sharechain seed; the sharechain dials only "
+                 << seed_nodes.size() << " named peer(s)"
+                 << (net_plan.sharechain_listener ? "; sharechain listener on --p2pool-port "
+                                                  : "; no sharechain listener")
+                 << (net_plan.sharechain_listener ? std::to_string(p2p_port) : std::string());
 
     // Banner — dynamic-width bordered frame, sized to the longest line
     // so long git-describe version strings don't push a `#` past the
@@ -2909,6 +2957,9 @@ int main(int argc, char* argv[]) {
             // The pools' script checks drop a peer on the io_context
             // (Mempool::set_on_drop_peer); none once shutdown has begun.
             auto script_drop_alive = std::make_shared<std::atomic<bool>>(true);
+            // The advisory libmw check of MWEB block copies (#2137). Declared
+            // before the tracker, which holds a pointer to it: it outlives it.
+            std::unique_ptr<ltc::coin::MwebAdvisor>     mweb_advisor;
             std::unique_ptr<ltc::coin::MWEBTracker>     mweb_tracker;
             std::unique_ptr<ltc::coin::EmbeddedCoinNode> embedded_node;
             // The header-validation pools (LTC, DOGE, NMC): their tasks use the
@@ -3002,6 +3053,10 @@ int main(int argc, char* argv[]) {
                 web_server.get_mining_interface()->stop_background();
                 if (embedded_broadcaster)
                     embedded_broadcaster->stop();
+                // The MWEB check (#2137): a running helper is killed and reaped,
+                // queued checks end not checked; a post after this starts none.
+                if (mweb_advisor)
+                    mweb_advisor->stop();
                 if (shutdown_stop_merged)
                     shutdown_stop_merged();
                 ltc_full->stopping = true;
@@ -3210,7 +3265,9 @@ int main(int argc, char* argv[]) {
                 []() { return c2pool::config_endpoint::catalog_schema_json(); });
             web_server.get_mining_interface()->set_cors_origin(http_cors_origin);
             web_server.get_mining_interface()->set_worker_port(static_cast<uint16_t>(stratum_port));
-            web_server.get_mining_interface()->set_p2p_port(static_cast<uint16_t>(p2p_port));
+            // 0 when the sharechain binds no listener (--offline).
+            web_server.get_mining_interface()->set_p2p_port(
+                net_plan.sharechain_listener ? static_cast<uint16_t>(p2p_port) : uint16_t{0});
             if (!external_ip.empty())
                 web_server.get_mining_interface()->set_external_ip(external_ip);
 #ifdef C2POOL_VERSION
@@ -3220,7 +3277,9 @@ int main(int argc, char* argv[]) {
 #endif
             // Auto-detect public IP from external services
             // (non-blocking, detached threads). Only fetches if not configured.
-            web_server.get_mining_interface()->auto_detect_external_info();
+            // Not under --offline (it asks public web services).
+            if (!offline)
+                web_server.get_mining_interface()->auto_detect_external_info();
             web_server.set_dashboard_dir(dashboard_dir);
             if (!analytics_id.empty())
                 web_server.set_analytics_id(analytics_id);
@@ -3493,6 +3552,39 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 mweb_tracker    = std::make_unique<ltc::coin::MWEBTracker>();
+                // P2's network values (#2137): the activation pin, the
+                // kernel feature heights and the frozen output. Regtest
+                // activates MWEB by signalling: no pin.
+                mweb_tracker->set_p2_network(
+                    coin_regtest ? ltc::coin::p2::net_regtest()
+                    : settings->m_testnet
+                        ? ltc::coin::p2::net_testnet4(ltc_params.mweb_activation_height)
+                        : ltc::coin::p2::net_mainnet(ltc_params.mweb_activation_height));
+                // Advisory libmw verdict on the MWEB block copies the tracker
+                // takes (#2137): a helper process per check, so nothing libmw
+                // does can end this process. The verdict is logged and counted
+                // (/local_stats "ltc_mweb"."libmw_copies"); it changes no
+                // result, state or template.
+                {
+                    ltc::coin::MwebAdvisor::Config acfg;
+                    acfg.helper_path = ltc_mweb_check_bin.empty()
+                        ? ltc::coin::MwebAdvisor::default_helper_path() : ltc_mweb_check_bin;
+                    acfg.saved_dir = (core::filesystem::config_path() / "mweb_not_ok").string();
+                    try {
+                        mweb_advisor = std::make_unique<ltc::coin::MwebAdvisor>(std::move(acfg));
+                    } catch (const std::exception& e) {
+                        LOG_WARNING << "[MWEB-V1] libmw check not started: " << e.what();
+                    }
+                    if (mweb_advisor) {
+                        mweb_tracker->set_advisor(mweb_advisor.get());
+                        const auto st = mweb_advisor->snapshot();
+                        if (st.available)
+                            LOG_INFO << "[MWEB-V1] libmw check of MWEB block copies on (advisory)";
+                        else
+                            LOG_INFO << "[MWEB-V1] libmw check of MWEB block copies off: "
+                                     << st.disabled_reason;
+                    }
+                }
                 embedded_node   = std::make_unique<ltc::coin::EmbeddedCoinNode>(
                     *embedded_chain, *embedded_pool, settings->m_testnet, mweb_tracker.get());
                 embedded_node->set_template_tx_check_strict(template_tx_check_strict);
@@ -3643,6 +3735,9 @@ int main(int argc, char* argv[]) {
                 ltc_pm_cfg.min_peers = std::min(ltc_pm_cfg.min_peers, ltc_pm_cfg.max_peers);
                 ltc_pm_cfg.connect_only = connect_only_peers(
                     ltc_connect, static_cast<uint16_t>(coind_p2p_port > 0 ? coind_p2p_port : 9333), "EMB-LTC");
+                // --offline: the daemon and --ltc-connect peers only, no seeds or table dials.
+                ltc_pm_cfg.disable_discovery = ltc::broadcaster_discovery_off(
+                    net_plan.coin_discover, !ltc_pm_cfg.connect_only.empty());
                 embedded_broadcaster = std::make_unique<c2pool::merged::CoinBroadcaster>(
                     ioc, parent_symbol, p2p_prefix,
                     std::move(ltc_local_daemon),
@@ -3662,10 +3757,12 @@ int main(int argc, char* argv[]) {
 
                 // Wire DNS seeds + fixed seed fallback into peer manager
                 auto& pm = embedded_broadcaster->peer_manager();
-                pm.set_dns_seeds(ltc::coin::ltc_dns_seeds(settings->m_testnet));
-                pm.set_fixed_seeds(ltc::coin::ltc_fixed_seeds(settings->m_testnet));
-                // HTTP peer fallback: fetch from known c2pool nodes if DNS seeds fail
-                pm.set_http_peer_seeds({{"voidbind.com", 8080}});
+                if (net_plan.coin_discover) {
+                    pm.set_dns_seeds(ltc::coin::ltc_dns_seeds(settings->m_testnet));
+                    pm.set_fixed_seeds(ltc::coin::ltc_fixed_seeds(settings->m_testnet));
+                    // HTTP peer fallback: fetch from known c2pool nodes if DNS seeds fail
+                    pm.set_http_peer_seeds({{"voidbind.com", 8080}});
+                }
 
                 // Feed mempool transactions into Mempool
                 LOG_INFO << "[EMB-LTC] Wiring P2P tx → Mempool callback";
@@ -4622,8 +4719,12 @@ int main(int argc, char* argv[]) {
                      utxo = ltc_utxo_cache.get(), chain = embedded_chain.get(), ltc_view_anchor,
                      full_lane = std::weak_ptr<core::coin::UtxoLane>(ltc_full_lane),
                      full_cache = ltc_full_cache.get(), full = ltc_full,
-                     ext = ltc_mweb_ext_src.get()]() {
+                     ext = ltc_mweb_ext_src.get(), advisor = mweb_advisor.get()]() {
                         nlohmann::json j = mweb_stats->to_json();
+                        // The advisory libmw verdicts, per copy (#2137).
+                        j["libmw_copies"] = advisor
+                            ? ltc::coin::mweb_advisor_stats_json(advisor->snapshot())
+                            : nlohmann::json(nullptr);
                         j["config"] = {
                             {"cmpct_v3", ltc_cmpct_v3},
                             {"cmpct_hb_peers", ltc_cmpct_hb_peers},
@@ -4905,8 +5006,10 @@ int main(int argc, char* argv[]) {
                                         if (tip_now && tip_now->block_hash == block_hash) {
                                             if (pool)
                                                 pool->remove_for_block(block);
+                                            const ltc::coin::MwebAdviceTag tip_tag{
+                                                ltc::coin::MwebSource::Tip, peer};
                                             if (tracker && tracker->state_hash() != block_hash
-                                                && tracker->update(block, height, block.m_mweb_raw)) {
+                                                && tracker->update(block, height, block.m_mweb_raw, &tip_tag)) {
                                                 on_mweb_state(block_hash, state_source());
                                                 web_server.trigger_work_refresh(core::RefreshCause::mweb);
                                             }
@@ -5094,12 +5197,28 @@ int main(int argc, char* argv[]) {
                             if (seen_blocks->contains(block_hash)
                                 && !(utxo && height > utxo->get_best_height())) {
                                 mweb_stats->block_dups.fetch_add(1, std::memory_order_relaxed);
+                                const ltc::coin::MwebAdviceTag dup_tag{
+                                    ltc::coin::MwebSource::Dup, peer};
                                 if (tracker && on_best_chain && tracker->state_hash() != block_hash
-                                    && tracker->update(block, height, block.m_mweb_raw)) {
+                                    && tracker->update(block, height, block.m_mweb_raw, &dup_tag)) {
                                     LOG_INFO << "[EMB-LTC] MWEB state updated from " << peer
                                              << " h=" << height << " (repeat delivery)";
                                     on_mweb_state(block_hash, state_source());
                                     web_server.trigger_work_refresh(core::RefreshCause::mweb);
+                                }
+                                // A later copy of a block whose first checked copy
+                                // was not Ok: one recheck, from another peer
+                                // (#2137). Its own statement, never part of the
+                                // condition above.
+                                if (tracker && on_best_chain) {
+                                    if (auto* advisor = tracker->advisor()) {
+                                        // The same P2 data update() posts.
+                                        const auto p2post = tracker->p2_post_for(
+                                            block, height, block.m_mweb_raw);
+                                        advisor->maybe_recheck(ltc::coin::to_mweb_hash(block_hash),
+                                                               peer, block.m_mweb_raw,
+                                                               &p2post.node, p2post.net);
+                                    }
                                 }
                                 auto pit = pending_merged_resolve->find(block_hash);
                                 if (pit != pending_merged_resolve->end()
@@ -5135,7 +5254,9 @@ int main(int argc, char* argv[]) {
                                     // stays the set's until the drain reaches it.
                                     if (pool)
                                         pool->remove_for_block(block);
-                                    if (tracker && tracker->update(block, height, block.m_mweb_raw)) {
+                                    const ltc::coin::MwebAdviceTag gap_tag{
+                                        ltc::coin::MwebSource::Gap, peer};
+                                    if (tracker && tracker->update(block, height, block.m_mweb_raw, &gap_tag)) {
                                         on_mweb_state(block_hash, state_source());
                                         web_server.trigger_work_refresh(core::RefreshCause::mweb);
                                     }
@@ -5230,8 +5351,10 @@ int main(int argc, char* argv[]) {
                                 }
                             }
 
+                            const ltc::coin::MwebAdviceTag normal_tag{
+                                ltc::coin::MwebSource::Normal, peer};
                             if (tracker && on_best_chain
-                                && tracker->update(block, height, block.m_mweb_raw)) {
+                                && tracker->update(block, height, block.m_mweb_raw, &normal_tag)) {
                                 LOG_INFO << "[EMB-LTC] MWEB state updated from " << peer
                                          << " h=" << height
                                          << " mweb=" << block.m_mweb_raw.size() << "B";
@@ -5762,7 +5885,8 @@ int main(int argc, char* argv[]) {
                          << " pool mode: no P2P sharechain, "
                          << (custodial_mode ? "all coinbase to --address" : "local proportional payouts");
             } else {
-                if (settings->m_testnet)
+                // --offline: no default seed, the -n peers only.
+                if (settings->m_testnet || !net_plan.sharechain_default_seeds)
                     ltc_p2p_config->pool()->m_bootstrap_addrs.clear();
                 for (const auto& seed : seed_nodes) {
                     const auto hp = ltc::parse_seed_node(seed);   // checked when read (#965)
@@ -5800,6 +5924,14 @@ int main(int argc, char* argv[]) {
                     p2p_node->set_target_outbound_peers(static_cast<size_t>(max_outgoing_conns));
                     LOG_INFO << "Configured outbound peer target: " << max_outgoing_conns;
                 }
+                if (net_plan.sharechain_named_only) {
+                    // --offline: never an address learned from a peer or kept in addrs.json.
+                    std::vector<NetService> named;
+                    for (const auto& seed : seed_nodes)
+                        named.emplace_back(seed);
+                    p2p_node->set_target_outbound_peers(named.size());
+                    p2p_node->set_outbound_named_only(std::move(named));
+                }
                 p2p_node->set_max_peers(static_cast<size_t>(p2p_max_peers));
                 p2p_node->set_ban_duration(p2p_ban_duration);
                 p2p_node->set_cache_limits(
@@ -5807,8 +5939,13 @@ int main(int argc, char* argv[]) {
                     static_cast<size_t>(cache_max_known_txs),
                     static_cast<size_t>(cache_max_raw_shares));
                 ltc::Node::set_rss_limit_mb(rss_limit_mb);
-                p2p_node->core::Server::listen(static_cast<uint16_t>(p2p_port));
-                LOG_INFO << "P2P sharechain node listening on port " << p2p_port;
+                // --offline without --p2pool-port: no listener (network_plan.hpp).
+                if (net_plan.sharechain_listener) {
+                    p2p_node->core::Server::listen(static_cast<uint16_t>(p2p_port));
+                    LOG_INFO << "P2P sharechain node listening on port " << p2p_port;
+                } else {
+                    LOG_INFO << "P2P sharechain node NOT listening (--offline), outbound only";
+                }
             }
 
             // --- Parent chain P2P broadcaster (fast block relay) ---
@@ -6422,6 +6559,9 @@ int main(int argc, char* argv[]) {
             web_server.get_mining_interface()->set_payment_scheme(
                 (solo_mode || custodial_mode) ? "SOLO" : "PPLNS");
             web_server.get_mining_interface()->set_min_payout_threshold_sat(ltc::PoolConfig::dust_threshold());
+            // /local_stats author_fee_percent: the --give-author donation this
+            // node's shares carry (core::job_share_donation of dev_donation).
+            web_server.get_mining_interface()->set_author_fee_percent(dev_donation);
 
             // V36-compatible node fee: probabilistic address replacement at share
             // creation time.  The node operator's address accumulates PPLNS weight
@@ -9278,6 +9418,10 @@ int main(int argc, char* argv[]) {
                             if (cfg.symbol == "DOGE" || cfg.symbol == "doge")
                                 pm_cfg.connect_only = connect_only_peers(
                                     doge_connect, static_cast<uint16_t>(cfg.p2p_port), "EMB-DOGE");
+                            // --offline: the named daemon and --doge-connect peers only.
+                            if (ltc::broadcaster_discovery_off(net_plan.merged_discover,
+                                                               !pm_cfg.connect_only.empty()))
+                                pm_cfg.disable_discovery = true;
                             // Populate valid ports for this chain
                             if (cfg.symbol == "DOGE" || cfg.symbol == "doge") {
                                 pm_cfg.valid_ports = {22556, 44556, 44557};
@@ -9305,28 +9449,31 @@ int main(int argc, char* argv[]) {
                                 ".", pm_cfg);
 
                             // Wire DNS seeds + fixed seed fallback for merged chain
-                            if (cfg.symbol == "DOGE" || cfg.symbol == "doge") {
-                                broadcaster->peer_manager().set_dns_seeds(
-                                    doge::coin::doge_dns_seeds(settings->m_testnet, doge_testnet4alpha));
-                                broadcaster->peer_manager().set_fixed_seeds(
-                                    doge::coin::doge_fixed_seeds(settings->m_testnet, doge_testnet4alpha));
-                                broadcaster->peer_manager().set_http_peer_seeds(
-                                    {{"voidbind.com", 8080}});
-                            } else if (cfg.symbol == "LTC" || cfg.symbol == "ltc") {
-                                broadcaster->peer_manager().set_dns_seeds(
-                                    ltc::coin::ltc_dns_seeds(settings->m_testnet));
-                                broadcaster->peer_manager().set_fixed_seeds(
-                                    ltc::coin::ltc_fixed_seeds(settings->m_testnet));
-                                broadcaster->peer_manager().set_http_peer_seeds(
-                                    {{"voidbind.com", 8080}});
-                            } else if (cfg.symbol == "NMC" || cfg.symbol == "nmc") {
-                                // #980: NMC DNS seeds are dead — live dialing works
-                                // via nmc_fixed_seeds only (2/7 handshake-verified:
-                                // 23.106.38.114:8334, 23.19.112.151:8334). No HTTP seeds.
-                                broadcaster->peer_manager().set_dns_seeds(
-                                    nmc::coin::nmc_dns_seeds(settings->m_testnet));
-                                broadcaster->peer_manager().set_fixed_seeds(
-                                    nmc::coin::nmc_fixed_seeds(settings->m_testnet));
+                            // (none under --offline).
+                            if (net_plan.merged_discover) {
+                                if (cfg.symbol == "DOGE" || cfg.symbol == "doge") {
+                                    broadcaster->peer_manager().set_dns_seeds(
+                                        doge::coin::doge_dns_seeds(settings->m_testnet, doge_testnet4alpha));
+                                    broadcaster->peer_manager().set_fixed_seeds(
+                                        doge::coin::doge_fixed_seeds(settings->m_testnet, doge_testnet4alpha));
+                                    broadcaster->peer_manager().set_http_peer_seeds(
+                                        {{"voidbind.com", 8080}});
+                                } else if (cfg.symbol == "LTC" || cfg.symbol == "ltc") {
+                                    broadcaster->peer_manager().set_dns_seeds(
+                                        ltc::coin::ltc_dns_seeds(settings->m_testnet));
+                                    broadcaster->peer_manager().set_fixed_seeds(
+                                        ltc::coin::ltc_fixed_seeds(settings->m_testnet));
+                                    broadcaster->peer_manager().set_http_peer_seeds(
+                                        {{"voidbind.com", 8080}});
+                                } else if (cfg.symbol == "NMC" || cfg.symbol == "nmc") {
+                                    // #980: NMC DNS seeds are dead — live dialing works
+                                    // via nmc_fixed_seeds only (2/7 handshake-verified:
+                                    // 23.106.38.114:8334, 23.19.112.151:8334). No HTTP seeds.
+                                    broadcaster->peer_manager().set_dns_seeds(
+                                        nmc::coin::nmc_dns_seeds(settings->m_testnet));
+                                    broadcaster->peer_manager().set_fixed_seeds(
+                                        nmc::coin::nmc_fixed_seeds(settings->m_testnet));
+                                }
                             }
 
                             // Wire getpeerinfo bootstrap from the aux chain RPC
@@ -12415,9 +12562,13 @@ int main(int argc, char* argv[]) {
             
             // Create and start Enhanced C2Pool node
             auto enhanced_node = std::make_unique<c2pool::node::EnhancedC2PoolNode>(&ioc, config.get());
-            enhanced_node->listen(p2p_port);
+            if (net_plan.sharechain_listener)   // --offline without --p2pool-port: no listener
+                enhanced_node->listen(p2p_port);
             
-            LOG_INFO << "Enhanced C2Pool sharechain node started successfully on port " << p2p_port;
+            if (net_plan.sharechain_listener)
+                LOG_INFO << "Enhanced C2Pool sharechain node started successfully on port " << p2p_port;
+            else
+                LOG_INFO << "Enhanced C2Pool sharechain node started with no listener (--offline)";
             LOG_INFO << "Features enabled:";
             LOG_INFO << "  ✓ Automatic difficulty adjustment";
             LOG_INFO << "  ✓ Real-time hashrate tracking";

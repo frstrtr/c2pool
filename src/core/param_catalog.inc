@@ -171,7 +171,6 @@ C2P_PARAM("sharechain.listen", Sharechain, HOSTPORT, RESTART, C_ALL, FROM_POOL_C
   C2P_ALIAS("sharechain.listen", BIN_LTC, "--port", VALUE)
   C2P_ALIAS("sharechain.listen", BIN_BTC, "--sharechain-port", VALUE)
   C2P_ALIAS("sharechain.listen", BIN_DGB, "--sharechain-port", VALUE)
-  C2P_ALIAS("sharechain.listen", BIN_BCH, "--p2p-port", VALUE)
 
 C2P_PARAM("sharechain.addnodes", Sharechain, LIST_HOSTPORT, RESTART, C_DASH|C_BTC|C_BIP110|C_BCH|C_DGB, LIT, "", HOSTPORT_V, "persistent outbound sharechain peers")
   C2P_ALIAS("sharechain.addnodes", BIN_DASH, "--addnode", VALUE)
@@ -246,9 +245,17 @@ C2P_PARAM("coin_p2p.connect", CoinP2P, LIST_HOSTPORT, RESTART, C_DASH|C_BCH, LIT
 C2P_PARAM("coin_p2p.externalip", CoinP2P, STRING, RESTART, C_BIP110, LIT, "", NONE, "operator-pinned reachable IP for self-address advertisement")
   C2P_ALIAS("coin_p2p.externalip", BIN_BIP110, "--coin-externalip", VALUE)
 
-C2P_PARAM("coin_p2p.offline", CoinP2P, BOOL, RESTART, C_DGB|C_BIP110, LIT, "false", NONE, "no coin-P2P discovery, no inbound coin listener, no default sharechain seed; only explicit peers are dialed")
+C2P_PARAM("coin_p2p.offline", CoinP2P, BOOL, RESTART, C_DASH|C_LTC|C_BTC|C_DGB|C_BCH|C_BIP110, LIT, "false", NONE, "no coin-P2P discovery, no inbound coin listener, no default sharechain seed; only explicit peers are dialed; no sharechain listener unless its port is given (bch, bip110: no port flag, so none)")
+  C2P_ALIAS("coin_p2p.offline", BIN_DASH, "--offline", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_DASH, "--no-discovery", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_LTC, "--offline", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_LTC, "--no-discovery", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_BTC, "--offline", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_BTC, "--no-discovery", FLAG)
   C2P_ALIAS("coin_p2p.offline", BIN_DGB, "--offline", FLAG)
   C2P_ALIAS("coin_p2p.offline", BIN_DGB, "--no-discovery", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_BCH, "--offline", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_BCH, "--no-discovery", FLAG)
   C2P_ALIAS("coin_p2p.offline", BIN_BIP110, "--offline", FLAG)
   C2P_ALIAS("coin_p2p.offline", BIN_BIP110, "--no-discovery", FLAG)
 
@@ -296,10 +303,11 @@ C2P_PARAM("coin_p2p.ltc_connect", CoinP2P, STRING, RESTART, C_LTC, LIT, "", NONE
 C2P_PARAM("coin_p2p.doge_connect", CoinP2P, STRING, RESTART, C_LTC|C_DOGE, LIT, "", NONE, "dial only this DOGE peer IP[:PORT] (repeatable; Core -connect; no names)")
   C2P_ALIAS("coin_p2p.doge_connect", BIN_LTC, "--doge-connect", VALUE)
 
-C2P_PARAM("coin_p2p.port", CoinP2P, INT64, RESTART, C_LTC|C_DGB, LIT, "-1", NONE, "coind P2P port (-1 auto,0 off)")
+C2P_PARAM("coin_p2p.port", CoinP2P, INT64, RESTART, C_LTC|C_DGB|C_BCH, LIT, "-1", NONE, "coind P2P port (-1 auto,0 off; bch: the --leg-c-capture-p2p daemon port)")
   C2P_ALIAS("coin_p2p.port", BIN_LTC, "--coind-p2p-port", VALUE)
   C2P_ALIAS("coin_p2p.port", BIN_LTC, "--bitcoind-p2p-port", VALUE)
   C2P_ALIAS("coin_p2p.port", BIN_DGB, "--coind-p2p-port", VALUE)
+  C2P_ALIAS("coin_p2p.port", BIN_BCH, "--p2p-port", VALUE)
 
 C2P_PARAM("daemon_rpc.endpoint", DaemonRpc, HOSTPORT, RESTART, C_DASH|C_BTC|C_DGB, LIT, "", HOSTPORT_V, "coin daemon RPC endpoint (empty=daemonless)")
   C2P_ALIAS("daemon_rpc.endpoint", BIN_DASH, "--coin-rpc", VALUE)
@@ -708,6 +716,9 @@ C2P_PARAM("embedded.template_tx_check", Embedded, ENUM_STR, RESTART, C_LTC, LIT,
 
 C2P_PARAM("embedded.ltc_mweb_ext", Embedded, ENUM_STR, RESTART, C_LTC, LIT, "none", ENUM_MEMBER, "LTC MWEB extension source: none (empty body, daemonless) or litecoind (the local litecoind's, checked against c2pool's MWEB state; needs the LTC RPC settings)")
   C2P_ALIAS("embedded.ltc_mweb_ext", BIN_LTC, "--ltc-mweb-ext", VALUE)
+
+C2P_PARAM("embedded.ltc_mweb_check_bin", Embedded, PATH, RESTART, C_LTC, LIT, "", NONE, "the MWEB check helper: advisory libmw verdict on copies of MWEB blocks (default c2pool-ltc-mweb-check beside this binary; missing = the check is off)")
+  C2P_ALIAS("embedded.ltc_mweb_check_bin", BIN_LTC, "--ltc-mweb-check-bin", VALUE)
 
 C2P_PARAM("embedded.anchor", Embedded, STRING, RESTART, C_BCH, LIT, "", NONE, "BCH anchor H:HASH")
   C2P_ALIAS("embedded.anchor", BIN_BCH, "--anchor", VALUE)

@@ -49,7 +49,9 @@
 
 #include <core/uint256.hpp>
 
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
@@ -360,15 +362,15 @@ TEST(DashPreanchorHeaderBackfill, UnheldAnchorInstallsNothing)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// 6. HELD BUT NOT DATED. A height-index rebuild (a tip reorg here; a restart
-//    reloads the header DB the same way) walks down from the tip and stops at
-//    the synthetic anchor, so pre-anchor headers stay held by HASH but lose
-//    their HEIGHT. A second install over the same trusted span must date them
-//    again (and say so via `reindexed`); before the fix it installed 0 and the
-//    heights stayed empty for good — the PoSe oracle's straddle bootstrap then
-//    could never resolve its pre-cursor block hashes (live, 2026-10-28).
+// 6. HELD BUT NOT DATED. A restart rebuilds the height index from the stored
+//    tip; that walk stops at the synthetic anchor, so pre-anchor headers stay
+//    held by HASH but lose their HEIGHT. A second install over the same
+//    trusted span must date them again (and say so via `reindexed`); before
+//    the fix it installed 0 and the heights stayed empty for good — the PoSe
+//    oracle's straddle bootstrap then could never resolve its pre-cursor
+//    block hashes (live, 2026-10-28).
 // ─────────────────────────────────────────────────────────────────────────
-TEST(DashPreanchorHeaderBackfill, ReinstallReindexesHeldHeadersAfterARebuild)
+TEST(DashPreanchorHeaderBackfill, ReinstallReindexesHeldHeadersAfterARestart)
 {
     SynthChain c = build_chain(2513000, 3);
     // The anchor is the store's fast-start checkpoint, as on mainnet: there a
@@ -378,27 +380,38 @@ TEST(DashPreanchorHeaderBackfill, ReinstallReindexesHeldHeadersAfterARebuild)
     cp.height = c.anchor_height;
     cp.hash   = c.anchor_hash;
     c.params.fast_start_checkpoint = cp;
-    HeaderChain hc(c.params);
-    ASSERT_TRUE(hc.init());
-    ASSERT_EQ(hc.height(), c.anchor_height);
-    ASSERT_EQ(hc.install_preanchor_span(c.anchor_hash, c.batch), c.below.size());
-    for (const auto& [h, id] : c.below) {
-        auto e = hc.get_header_by_height(h);
-        ASSERT_TRUE(e.has_value()) << h;
-        EXPECT_EQ(e->hash, id);
+
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path()
+        / ("c2pool-preanchor-restart-"
+           + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string db = (dir / "dash_headers").string();
+
+    BlockHeaderType a = mine_hdr(c.anchor_hash, c.params.pow_limit, c.anchor_height + 1);
+    {
+        HeaderChain hc(c.params, db);
+        ASSERT_TRUE(hc.init());
+        ASSERT_EQ(hc.height(), c.anchor_height);
+        ASSERT_EQ(hc.install_preanchor_span(c.anchor_hash, c.batch), c.below.size());
+        // A header on the anchor; adding it writes the store, the pre-anchor
+        // headers included.
+        ASSERT_TRUE(hc.add_header(a));
+        for (const auto& [h, id] : c.below) {
+            auto e = hc.get_header_by_height(h);
+            ASSERT_TRUE(e.has_value()) << h;
+            EXPECT_EQ(e->hash, id);
+        }
     }
 
-    // Two competing children of the anchor with equal work: the second takes
-    // the tip by the equal-work rule and forces a height-index REBUILD.
-    BlockHeaderType a = mine_hdr(c.anchor_hash, c.params.pow_limit, c.anchor_height + 1);
-    BlockHeaderType b = mine_hdr(c.anchor_hash, c.params.pow_limit, c.anchor_height + 101);
-    ASSERT_TRUE(hc.add_header(a));
-    ASSERT_TRUE(hc.add_header(b));
-    ASSERT_EQ(hc.tip()->hash, x11_hash(b)) << "fixture: the rebuild did not happen";
+    HeaderChain hc(c.params, db);
+    ASSERT_TRUE(hc.init());
+    ASSERT_EQ(hc.tip()->hash, x11_hash(a)) << "fixture: the stored tip is restored";
     for (const auto& [h, id] : c.below) {
         EXPECT_TRUE(hc.has_header(id)) << "still held by hash at h=" << h;
         EXPECT_FALSE(hc.get_header_by_height(h).has_value())
-            << "fixture: the rebuild should have dropped h=" << h;
+            << "fixture: the rebuild at load should have dropped h=" << h;
     }
 
     size_t reindexed = 0;
@@ -411,7 +424,51 @@ TEST(DashPreanchorHeaderBackfill, ReinstallReindexesHeldHeadersAfterARebuild)
         EXPECT_EQ(e->hash, id);
     }
     // Forward heights are untouched.
+    EXPECT_EQ(hc.get_header_by_height(c.anchor_height + 1)->hash, x11_hash(a));
+    fs::remove_all(dir);
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// 7. A SWITCH TO ANOTHER BRANCH KEEPS THEM DATED. Every tip runs through the
+//    anchor, so the dated heights below it are on the new chain too: a tip
+//    move to another branch above the anchor re-points the index from the
+//    fork point and leaves them.
+// ─────────────────────────────────────────────────────────────────────────
+TEST(DashPreanchorHeaderBackfill, ABranchSwitchKeepsThePreAnchorHeightsDated)
+{
+    SynthChain c = build_chain(2513000, 3);
+    DashChainParams::Checkpoint cp{};
+    cp.height = c.anchor_height;
+    cp.hash   = c.anchor_hash;
+    c.params.fast_start_checkpoint = cp;
+    HeaderChain hc(c.params);
+    ASSERT_TRUE(hc.init());
+    ASSERT_EQ(hc.height(), c.anchor_height);
+    ASSERT_EQ(hc.install_preanchor_span(c.anchor_hash, c.batch), c.below.size());
+
+    // Two competing children of the anchor with equal work, then a child of
+    // the second: its branch has more work and takes the tip.
+    BlockHeaderType a = mine_hdr(c.anchor_hash, c.params.pow_limit, c.anchor_height + 1);
+    BlockHeaderType b = mine_hdr(c.anchor_hash, c.params.pow_limit, c.anchor_height + 101);
+    BlockHeaderType b2 = mine_hdr(x11_hash(b), c.params.pow_limit, c.anchor_height + 102);
+    ASSERT_TRUE(hc.add_header(a));
+    ASSERT_TRUE(hc.add_header(b));
+    ASSERT_EQ(hc.tip()->hash, x11_hash(a)) << "fixture: equal work keeps the first";
+    ASSERT_TRUE(hc.add_header(b2));
+    ASSERT_EQ(hc.tip()->hash, x11_hash(b2)) << "fixture: the switch did not happen";
+
+    for (const auto& [h, id] : c.below) {
+        auto e = hc.get_header_by_height(h);
+        ASSERT_TRUE(e.has_value()) << "h=" << h << " must stay dated through the switch";
+        EXPECT_EQ(e->hash, id);
+    }
+    EXPECT_EQ(hc.get_header_by_height(c.anchor_height)->hash, c.anchor_hash);
     EXPECT_EQ(hc.get_header_by_height(c.anchor_height + 1)->hash, x11_hash(b));
+    EXPECT_EQ(hc.get_header_by_height(c.anchor_height + 2)->hash, x11_hash(b2));
+
+    size_t reindexed = 0;
+    EXPECT_EQ(hc.install_preanchor_span(c.anchor_hash, c.batch, &reindexed), 0u);
+    EXPECT_EQ(reindexed, 0u) << "nothing to date again";
 }
 
 #endif // C2POOL_PREANCHOR_SPAN_BACKFILL

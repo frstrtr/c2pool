@@ -22,15 +22,18 @@
 
 #include "block.hpp"
 #include "transaction.hpp"
+#include "tx_admission.hpp"
 
 #include <core/uint256.hpp>
 #include <core/pack.hpp>
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/coin/utxo_view_cache.hpp>
+#include <core/coin/tx_announce_quorum.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -38,6 +41,7 @@
 #include <mutex>
 #include <random>
 #include <set>
+#include <string>
 #include <vector>
 #include <ctime>
 #include <cstdint>
@@ -63,6 +67,19 @@ static constexpr core::coin::ChainLimits BCH_LIMITS = {2'100'000'000'000'000LL, 
 /// holds priced entries only, and leaves out a child whose parent it left out.
 inline constexpr size_t kMaxUnpricedTxs     = 100;
 inline constexpr time_t kUnpricedExpirySecs = 20 * 60;
+/// Txids a relayed transaction was refused under (tx_admission.hpp rules, the
+/// fee floor): at most kMaxRefusedTxids (BCHN net_processing recentRejects,
+/// 120000), the oldest dropped past it; all of them dropped at each new tip.
+inline constexpr size_t kMaxRefusedTxids = 120'000;
+
+/// add_relayed_tx's outcome.
+enum class RelayAdmit {
+    added,       // in the pool
+    duplicate,   // the pool already holds it
+    refused,     // a rule refused it; its txid is in the refusal cache
+    known_refused,  // its txid is in the refusal cache already
+    pool_full,   // it went in the trim (the pool is full)
+};
 
 // ─── MempoolEntry ────────────────────────────────────────────────────────────
 
@@ -78,6 +95,7 @@ struct MempoolEntry {
     bool     indexed{false};
     double   index_key{0.0};
     time_t   unpriced_since{0};  // when it joined the unpriced set; 0: not in it
+    bool     relayed{false};     // came in through add_relayed_tx (the fee floor applies)
 
     /// Feerate in sat/byte (BCH has no vsize — block budget is raw bytes).
     double feerate() const {
@@ -171,21 +189,9 @@ public:
         // Compute fee from UTXO + mempool parent lookups
         compute_fee_locked(entry, utxo);
 
-        m_pool[txid] = std::move(entry);
-        auto& stored = m_pool[txid];
-        m_time_index.emplace(stored.time_added, txid);
-        m_total_bytes += stored.byte_size;
-
-        // Track spent outputs for conflict detection
-        for (const auto& vin : stored.tx.vin) {
-            m_spent_outputs.emplace(std::make_pair(vin.prevout.hash, vin.prevout.index), txid);
-        }
-
-        // Add to feerate index if fee is known; else it is unpriced.
-        if (stored.fee_known)
-            index_locked(txid, stored);
-        else
-            mark_unpriced_locked(txid, stored, now);
+        // The pool, the spent-output index, and the feerate index (priced)
+        // or the unpriced set.
+        auto& stored = insert_locked(std::move(entry), now);
         const uint32_t stored_size = stored.byte_size;
         const bool stored_priced = stored.fee_known;
         const uint64_t stored_fee = stored.fee;
@@ -233,16 +239,72 @@ public:
         entry.time_added = now;
         entry.fee        = fee;
         entry.fee_known  = true;
-        m_pool[txid] = std::move(entry);
-        auto& stored = m_pool[txid];
-        m_time_index.emplace(stored.time_added, txid);
-        m_total_bytes += stored.byte_size;
-        for (const auto& vin : stored.tx.vin) {
-            m_spent_outputs.emplace(std::make_pair(vin.prevout.hash, vin.prevout.index), txid);
-        }
-        index_locked(txid, stored);
+        insert_locked(std::move(entry), now);
         trim_locked();
         return m_pool.count(txid) > 0;
+    }
+
+    /// Add a transaction a coin peer relayed. Refused, with its txid kept in
+    /// the refusal cache, when it breaks a rule of tx_admission.hpp
+    /// (relay_refusal) or, priced, pays less than min_relay_fee (BCHN "min
+    /// relay fee not met"); a txid in the cache is not taken again until the
+    /// next tip. Fee from `utxo` and pool parents as add_tx; unpriced, it is
+    /// bounded as add_tx bounds it, and the floor applies once it is priced
+    /// (recompute_unknown_fees).
+    RelayAdmit add_relayed_tx(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo,
+                              const char** reason = nullptr) {
+        auto packed = pack(tx);
+        const uint256 txid = Hash(packed.get_span());
+        const uint32_t bytes = static_cast<uint32_t>(packed.size());
+        if (reason)
+            *reason = nullptr;
+        if (refused(txid))
+            return RelayAdmit::known_refused;
+        if (const char* why = relay_refusal(tx, bytes)) {
+            refuse(txid);
+            if (reason)
+                *reason = why;
+            return RelayAdmit::refused;
+        }
+
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const time_t now = now_locked();
+        expire_unpriced_locked(now);
+        if (m_pool.count(txid))
+            return RelayAdmit::duplicate;
+        MempoolEntry entry;
+        entry.tx         = tx;
+        entry.txid       = txid;
+        entry.byte_size  = bytes;
+        entry.time_added = now;
+        entry.relayed    = true;
+        compute_fee_locked(entry, utxo);
+        if (entry.fee_known && entry.fee < min_relay_fee(bytes)) {
+            refuse(txid);
+            if (reason)
+                *reason = "min relay fee not met";
+            return RelayAdmit::refused;
+        }
+        insert_locked(std::move(entry), now);
+        trim_locked();
+        return m_pool.count(txid) ? RelayAdmit::added : RelayAdmit::pool_full;
+    }
+
+    /// Whether `txid` is in the refusal cache.
+    bool refused(const uint256& txid) const {
+        std::lock_guard<std::mutex> lock(m_ids_mutex);
+        return m_refused.count(txid) > 0;
+    }
+    size_t refused_count() const {
+        std::lock_guard<std::mutex> lock(m_ids_mutex);
+        return m_refused.size();
+    }
+    /// Whether an announced transaction is worth asking for: not in the
+    /// pool and not in the refusal cache. Takes only a short lock of its own
+    /// (the coin peer pool asks on its io thread).
+    bool tx_wanted(const uint256& txid) const {
+        std::lock_guard<std::mutex> lock(m_ids_mutex);
+        return !m_ids.count(txid) && !m_refused.count(txid);
     }
 
     /// Remove a single transaction by txid.
@@ -271,6 +333,7 @@ public:
     void remove_for_block(const BlockType& block) {
         std::lock_guard<std::mutex> lock(m_mutex);
         int removed = 0, conflicts = 0;
+        clear_refused();   // a new tip: refused txids may be asked again (BCHN recentRejects)
 
         // Phase 1: remove confirmed txs by txid
         for (const auto& mtx : block.m_txs) {
@@ -353,7 +416,47 @@ public:
         m_spent_outputs.clear();
         m_total_bytes = 0;
         m_unpriced.clear();
+        m_relay_quorum.clear();
+        std::lock_guard<std::mutex> ids(m_ids_mutex);
+        m_ids.clear();
+        m_refused.clear();
+        m_refused_order.clear();
     }
+
+    // ─── Relay eligibility ───────────────────────────────────────────────
+    //
+    // With the quorum on, a relayed tx joins a template only once its txid is
+    // eligible (core::coin::TxAnnounceQuorum): the protected peer (the
+    // configured local daemon) sent it, or peers in at least 2 distinct
+    // network groups announced or delivered it. A BCH txid covers every byte
+    // of the transaction, so a txid names one exact copy. A tx not eligible
+    // stays in the pool and out of every template (and its children with it:
+    // a child is selected only after its parents). Off by default.
+
+    void enable_relay_quorum(bool on) { m_relay_quorum_on.store(on, std::memory_order_relaxed); }
+    bool relay_quorum_enabled() const { return m_relay_quorum_on.load(std::memory_order_relaxed); }
+    /// A peer announced the tx `txid`, or delivered it on the connection it
+    /// was asked of. The record is marked pooled when the pool holds the tx.
+    void note_relay(const uint256& txid, const std::string& peer_key) {
+        m_relay_quorum.note(txid, peer_key);
+        bool pooled = false;
+        {
+            std::lock_guard<std::mutex> lock(m_ids_mutex);
+            pooled = m_ids.count(txid) > 0;
+        }
+        if (pooled)
+            m_relay_quorum.set_pooled(txid, true);
+    }
+    /// The protected peer's key (the configured local daemon), or nullopt.
+    void set_relay_protected(std::optional<std::string> peer_key) { m_relay_quorum.set_protected(std::move(peer_key)); }
+    /// Whether a pooled tx may join a template.
+    bool relay_eligible(const uint256& txid) const {
+        return !relay_quorum_enabled() || m_relay_quorum.eligible(txid);
+    }
+    /// Txs a selection left out as not eligible, summed over selections.
+    uint64_t relay_ineligible_skipped() const { return m_relay_ineligible_skipped.load(std::memory_order_relaxed); }
+    /// The quorum itself (tests, stats).
+    const core::coin::TxAnnounceQuorum& relay_quorum() const { return m_relay_quorum; }
 
     // ─── Queries ─────────────────────────────────────────────────────────
 
@@ -424,6 +527,7 @@ public:
             if (it == m_pool.end()) continue;
 
             const auto& entry = it->second;
+            if (!relay_eligible(txid)) continue;
             if (total_bytes + entry.byte_size > max_bytes) continue;
 
             total_bytes += entry.byte_size;
@@ -475,6 +579,7 @@ public:
         // Per-template consumed outpoints — (a) prevents intra-template
         // double-spend (b). One entry per input of every already-selected tx.
         std::set<std::pair<uint256, uint32_t>> consumed;
+        std::set<uint256> ineligible;   // counted once per selection
 
         auto* utxo = m_utxo.load();
 
@@ -526,6 +631,11 @@ public:
                 if (pit == m_pool.end()) continue;
                 const auto& entry = pit->second;
                 if (!entry.fee_known) continue;
+                if (!relay_eligible(entry.txid)) {   // not eligible (relay_eligible)
+                    if (ineligible.insert(entry.txid).second)
+                        m_relay_ineligible_skipped.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 if (total_bytes + entry.byte_size > max_bytes) continue;
                 if (!admissible(entry)) continue;
 
@@ -556,6 +666,7 @@ public:
         int resolved = 0;
         int still_unknown = 0;
         uint64_t resolved_total_fee = 0;
+        std::set<uint256> below_floor;
         for (auto& [txid, entry] : m_pool) {
             if (entry.fee_known) continue;
             if (compute_fee_locked(entry, utxo)) {
@@ -563,10 +674,18 @@ public:
                 index_locked(txid, entry);
                 resolved_total_fee += entry.fee;
                 ++resolved;
+                if (entry.relayed && entry.fee < min_relay_fee(entry.byte_size))
+                    below_floor.insert(txid);
             } else {
                 ++still_unknown;
             }
         }
+        // A relayed tx priced below the floor goes, with its in-pool
+        // descendants, and its txid is refused until the next tip.
+        for (const auto& txid : below_floor)
+            refuse(txid);
+        if (!below_floor.empty())
+            remove_with_descendants_locked(below_floor);
         if (resolved > 0 || still_unknown > 0) {
             LOG_INFO << "[EMB-BCH] Mempool fee revalidation: resolved=" << resolved
                      << " still_unknown=" << still_unknown
@@ -837,7 +956,53 @@ private:
         unindex_locked(txid, it->second);
         unmark_unpriced_locked(txid, it->second);
 
+        {
+            std::lock_guard<std::mutex> ids(m_ids_mutex);
+            m_ids.erase(txid);
+        }
+        m_relay_quorum.forget(txid);   // its record goes with it
         m_pool.erase(it);
+    }
+
+    /// Put `e` in the pool (caller holds m_mutex; its txid is not in the
+    /// pool): the time index, the spent-output index, then the feerate index
+    /// (priced) or the unpriced set; the id set and the quorum's pooled mark.
+    MempoolEntry& insert_locked(MempoolEntry&& e, time_t now) {
+        const uint256 txid = e.txid;
+        auto& stored = (m_pool[txid] = std::move(e));
+        m_time_index.emplace(stored.time_added, txid);
+        m_total_bytes += stored.byte_size;
+        // Track spent outputs for conflict detection
+        for (const auto& vin : stored.tx.vin)
+            m_spent_outputs.emplace(std::make_pair(vin.prevout.hash, vin.prevout.index), txid);
+        if (stored.fee_known)
+            index_locked(txid, stored);
+        else
+            mark_unpriced_locked(txid, stored, now);
+        {
+            std::lock_guard<std::mutex> ids(m_ids_mutex);
+            m_ids.insert(txid);
+        }
+        m_relay_quorum.set_pooled(txid, true);
+        return stored;
+    }
+
+    /// Keep `txid` in the refusal cache (any lock or none held but
+    /// m_ids_mutex): the oldest goes past kMaxRefusedTxids.
+    void refuse(const uint256& txid) {
+        std::lock_guard<std::mutex> lock(m_ids_mutex);
+        if (!m_refused.insert(txid).second)
+            return;
+        m_refused_order.push_back(txid);
+        while (m_refused_order.size() > kMaxRefusedTxids) {
+            m_refused.erase(m_refused_order.front());
+            m_refused_order.pop_front();
+        }
+    }
+    void clear_refused() {
+        std::lock_guard<std::mutex> lock(m_ids_mutex);
+        m_refused.clear();
+        m_refused_order.clear();
     }
 
     /// Index a priced entry under its current feerate, replacing any node it
@@ -999,6 +1164,18 @@ private:
     core::coin::ChainLimits m_limits;   // MoneyRange + maturity constants
     uint32_t m_tip_height{0};           // current chain tip (for maturity checks)
     std::atomic<core::coin::UTXOViewCache*> m_utxo{nullptr};  // for template-time input validation
+
+    // Relay quorum (enable_relay_quorum) and refusal cache (add_relayed_tx).
+    // m_ids mirrors m_pool's keys under its own short lock, read on the coin
+    // peer pool's io thread (tx_wanted, note_relay). Lock order: m_mutex,
+    // then m_ids_mutex; the quorum has its own lock.
+    core::coin::TxAnnounceQuorum  m_relay_quorum;
+    std::atomic<bool>             m_relay_quorum_on{false};
+    mutable std::atomic<uint64_t> m_relay_ineligible_skipped{0};
+    mutable std::mutex            m_ids_mutex;
+    std::set<uint256>             m_ids;
+    std::set<uint256>             m_refused;
+    std::deque<uint256>           m_refused_order;   // oldest first
 };
 
 } // namespace coin

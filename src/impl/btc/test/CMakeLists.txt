@@ -54,6 +54,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         merged_donation_kat_test.cpp
         merged_payout_hash_memo_test.cpp
         merged_spec_test.cpp
+        network_plan_test.cpp   # --offline: btc::plan_network + main_btc / node.cpp wiring
         nmc_aux_block_test.cpp
         nmc_regtest_e2e_test.cpp
         ratchet_entry_test.cpp
@@ -90,6 +91,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         template_sigops_test.cpp
         coinbase_budget_test.cpp
         v35_address_test.cpp
+        v36_job_coinbase_test.cpp   # a job pays the outputs its share's rebuild gives (V35, V36); the V36 mint check
         version_follow_test.cpp
         version_check_drain_test.cpp   # a busy version-message check is parked, drained by the IO phases
         version_check_park_test.cpp

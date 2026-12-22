@@ -41,6 +41,7 @@
 #include <impl/btc/coin/mempool.hpp>
 #include <impl/btc/coin/node.hpp>
 #include <impl/btc/coin/coin_peer_manager.hpp> // btc::coin::BtcCoinPeerManager -- BTC-ISOLATED scored/diverse coin-network peer discovery (--coin-p2p-discover)
+#include <impl/btc/network_plan.hpp>           // btc::plan_network -- what the node reaches out to (--offline)
 #include <impl/btc/coin/coin_peer_pool.hpp>     // btc::coin::CoinPeerPool -- standalone multi-peer coin-network pool (no --bitcoind)
 #include <impl/btc/coin/relay_notes.hpp>        // btc::coin::note_relay_* (relay eligibility)
 #include <impl/btc/coin/coin_peer_pool_p2p.hpp> // btc::coin::NodeP2PPoolPeer -- one pooled connection over NodeP2P
@@ -139,7 +140,7 @@ static void print_usage()
         "Usage: c2pool-btc [--testnet | --testnet4 | --regtest] --bitcoind HOST:PORT\n"
         "                  [--p2pool HOST:PORT]\n"
         "\n"
-        "  --version       print \"c2pool-btc <version>\" and exit\n"
+        "  --version       print \"c2pool-btc <version> tls=on|off openssl=<version|none>\" and exit\n"
         "  --testnet       BTC testnet3 chain (genesis 000000000933ea01...)\n"
         "  --testnet4      BTC testnet4 chain (genesis 00000000da84f2ba...)\n"
         "  --regtest       BTC regtest chain (genesis 0f9188f13cb7b2c7...)\n"
@@ -199,7 +200,8 @@ static void print_usage()
         "                  address (default 32 and 8; 0 = no limit).\n"
         "  --external-ip ADDR  public IP or host name for /node_info and the\n"
         "                  dashboard stratum URL (settings key web.external_ip);\n"
-        "                  default: looked up once at start (not with --regtest).\n"
+        "                  default: looked up once at start (not with --regtest\n"
+        "                  or --offline).\n"
         "  --analytics-id ID  Google Analytics (GA4) measurement ID, G-XXXXXXXXXX;\n"
         "                  off by default. Every HTML page --http serves then shows a\n"
         "                  consent bar; only after a visitor accepts are GA4 page views\n"
@@ -229,6 +231,12 @@ static void print_usage()
         "                  Omit both to run daemonless (embedded P2P relay only).\n"
         "  --coin-p2p-discover  arm BTC-isolated coin-network peer discovery\n"
         "                  (scored/group-diverse; DNS+fixed+HTTP-seed fallback).\n"
+        "  --offline       no coin or NMC peer discovery (DNS, fixed, HTTP seeds), no\n"
+        "                  default sharechain seed or seed escalation; the sharechain\n"
+        "                  dials only the --sharechain-addnode / --p2pool peers and\n"
+        "                  binds no listener unless --sharechain-port is given.\n"
+        "                  --bitcoind is still dialed. Wins over --coin-p2p-discover.\n"
+        "                  Alias --no-discovery\n"
         "  --merged SPEC   embedded merged-mined aux chain (NMC under BTC),\n"
         "                  colon spec SYMBOL:CHAIN_ID:HOST:PORT:USER:PASS[:P2P_PORT]\n"
         "                  e.g. NMC:1:127.0.0.1:8336:nmcrpc:pass  (Namecoin)\n"
@@ -240,9 +248,11 @@ static void print_usage()
         "  --node-owner-address ADDR  destination for the node-owner fee\n"
         "                  (P2PKH/P2SH/P2WPKH). Ignored (fee disabled) if undecodable.\n"
         "  --give-author PCT  dev-donation percent (alias --dev-donation). Default\n"
-        "                  is the built-in 0.1%; 0 allowed (donation output still\n"
-        "                  emits per p2pool dust-marker semantics, amount 0). Changes\n"
-        "                  the donation AMOUNT only — the donation script is unchanged.\n"
+        "                  0.1% while the node mints V35 shares, 0.5% from its first\n"
+        "                  V36 share; a value given here is used for every share.\n"
+        "                  0 allowed (donation output still emits per p2pool\n"
+        "                  dust-marker semantics, amount 0). Changes the donation\n"
+        "                  AMOUNT only — the donation script is unchanged.\n"
         "  --import-found-blocks FILE  Restore the pool's found-block history\n"
         "                  (Recent Blocks, luck, effort) from FILE: another node's\n"
         "                  /recent_blocks JSON, or block hashes one per line.\n"
@@ -284,6 +294,7 @@ int main(int argc, char* argv[])
     bool        testnet4      = false;
     bool        regtest       = false;
     bool        coin_p2p_discover = false;  // --coin-p2p-discover: BTC-isolated scored/diverse coin-network peer discovery (network-standalone arm; independent of external bitcoind)
+    bool        offline = false;            // --offline / --no-discovery (impl/btc/network_plan.hpp)
     std::string bitcoind_host;
     uint16_t    bitcoind_port = 0;
     std::string p2pool_host;
@@ -304,14 +315,14 @@ int main(int argc, char* argv[])
     std::string rpc_conf_path;              // --coin-rpc-auth PATH: bitcoin.conf creds (default ~/.bitcoin/bitcoin.conf)
     std::vector<std::string> merged_chain_specs; // --merged SPEC entries (embedded NMC aux; consumed in later PE slices)
     // Node-owner fee + dev-donation (ported from main_dash.cpp -f/--fee /
-    // --node-owner-address / --give-author). The built-in author/dev donation
-    // default is HARD-PINNED at 0.1% (core::kAuthorFeeDefaultPct → u16 66),
-    // matching DASH/LTC/BIP110; fee defaults to 0 (off). --give-author only
-    // changes the donation AMOUNT; the donation SCRIPT (forrestv) is never touched.
+    // --node-owner-address / --give-author). With no --give-author the
+    // author/dev donation follows the version of each share the node mints:
+    // 0.1% below V36, 0.5% from V36 on (core::author_fee_pct); fee defaults
+    // to 0 (off). --give-author only changes the donation AMOUNT; the
+    // donation SCRIPT is never touched.
     double      node_owner_fee    = 0.0;   // -f/--fee PCT: node-owner fee %, default 0 (off)
     std::string node_owner_address;        // --node-owner-address ADDR: fee destination
-    double      dev_donation      = core::kAuthorFeeDefaultPct; // --give-author PCT: dev donation %, default 0.1%
-    bool        give_author_set   = false; // true once --give-author/--dev-donation seen (diagnostics only)
+    std::optional<double> dev_donation;    // --give-author PCT: dev donation %; unset: by share version
     std::string settings_path;             // --settings PATH (M0b; empty => default probe)
     bool        want_dump_config  = false; // --dump-resolved-config (M0b)
     bool        want_ack_money    = false; // --ack-money-settings (M0b)
@@ -344,12 +355,15 @@ int main(int argc, char* argv[])
         }
         else if (arg == "--version")
         {
-            // tls=: the TLS stratum listener is built in (on) or not.
+            // tls=: the TLS stratum listener is built in (on) or not;
+            // openssl=: the OpenSSL it links (none without TLS).
 #ifdef C2POOL_VERSION
             std::cout << "c2pool-btc " << C2POOL_VERSION
-                      << " tls=" << (core::stratum_tls_supported() ? "on" : "off") << "\n";
+                      << " tls=" << (core::stratum_tls_supported() ? "on" : "off")
+                      << " openssl=" << core::stratum_tls_openssl_version() << "\n";
 #else
-            std::cout << "c2pool-btc dev tls=" << (core::stratum_tls_supported() ? "on" : "off") << "\n";
+            std::cout << "c2pool-btc dev tls=" << (core::stratum_tls_supported() ? "on" : "off")
+                      << " openssl=" << core::stratum_tls_openssl_version() << "\n";
 #endif
             return 0;
         }
@@ -391,6 +405,10 @@ int main(int argc, char* argv[])
         else if (arg == "--coin-p2p-discover")
         {
             coin_p2p_discover = true;
+        }
+        else if (arg == "--offline" || arg == "--no-discovery")
+        {
+            offline = true;
         }
         else if (arg == "--import-found-blocks")
         {
@@ -520,8 +538,7 @@ int main(int argc, char* argv[])
             // Dev-donation percent -> the share's committed donation u16. 0 is
             // allowed (donation output still emits as the dust marker). Only the
             // AMOUNT changes; the donation script stays the compiled default.
-            dev_donation    = std::strtod(argv[++i], nullptr);
-            give_author_set = true;
+            dev_donation = std::strtod(argv[++i], nullptr);
         }
         else if (arg == "--external-ip" && i + 1 < argc)
         {
@@ -649,11 +666,12 @@ int main(int argc, char* argv[])
         if (rc.file_set("daemon_rpc.submit_endpoint")) rpc_endpoint = rc.get_string("daemon_rpc.submit_endpoint").value_or(rpc_endpoint);
         if (rc.file_set("daemon_rpc.auth_file"))       rpc_conf_path = rc.get_string("daemon_rpc.auth_file").value_or(rpc_conf_path);
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
+        if (rc.file_set("coin_p2p.offline") && rc.get_string("coin_p2p.offline").value_or("") == "true") offline = true;   // --offline
         if (rc.file_set("sharechain.network_id")) network_id_hex = rc.get_string("sharechain.network_id").value_or(network_id_hex);
         if (rc.file_set("sharechain.prefix"))     prefix_hex     = rc.get_string("sharechain.prefix").value_or(prefix_hex);
         if (rc.file_set("money.node_owner_fee_pct")) node_owner_fee = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee);
         if (rc.file_set("money.node_owner_address")) node_owner_address = rc.get_string("money.node_owner_address").value_or(node_owner_address);
-        if (rc.file_set("money.give_author_pct")) { dev_donation = rc.get_double("money.give_author_pct").value_or(dev_donation); give_author_set = true; }
+        if (rc.file_set("money.give_author_pct")) dev_donation = rc.get_double("money.give_author_pct");
     }
 
     // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line or
@@ -668,6 +686,23 @@ int main(int argc, char* argv[])
         return 1;
     }
 
+    // What the node reaches out to on its own (network_plan.hpp): --offline
+    // turns off coin and NMC peer discovery, the default sharechain seeds and
+    // the seed escalation, and the sharechain listener unless its port is given.
+    const btc::NetworkPlan net_plan = btc::plan_network(btc::NetworkPlanInputs{
+        coin_p2p_discover, offline, sharechain_addnodes.size(),
+        /*sharechain_port_set=*/sharechain_port != 0});
+    if (net_plan.discover_ignored)
+        std::cerr << "c2pool-btc: --coin-p2p-discover is ignored with --offline\n";
+    coin_p2p_discover = net_plan.coin_discover;
+    if (offline)
+        LOG_INFO << "[BTC] offline: coin P2P discovery off, no coin inbound listener, no NMC peer "
+                    "discovery, no default sharechain seed or seed escalation; the sharechain dials only "
+                 << sharechain_addnodes.size() << " named peer(s)"
+                 << (net_plan.sharechain_listener ? "; sharechain listener on --sharechain-port "
+                                                  : "; no sharechain listener")
+                 << (net_plan.sharechain_listener ? std::to_string(sharechain_port) : std::string());
+
     // The external-bitcoind endpoint is only mandatory when NOT running the
     // network-standalone arm. --coin-p2p-discover stands up an embedded
     // BtcCoinPeerManager (DNS/fixed/HTTP-seeded coin-network peer discovery)
@@ -676,19 +711,21 @@ int main(int argc, char* argv[])
     // must still print usage and exit.
     if (!coin_p2p_discover && (bitcoind_host.empty() || bitcoind_port == 0))
     {
+        if (offline)
+            std::cerr << "c2pool-btc: --offline turns coin discovery off; name the coin node with --bitcoind HOST:PORT\n";
         print_usage();
         return 1;
     }
 
     // ── Dev-donation u16 (p2pool committed donation field) ──
-    // The built-in author default is 0.1% (core::kAuthorFeeDefaultPct → u16 66),
-    // shared with DASH/LTC/BIP110 via the SSOT conversion. dev_donation already
-    // carries the default (or the --give-author / money.give_author_pct override),
-    // so ALWAYS compute the committed field from it — the two donation sites below
-    // (ref_hash + create_local_share) consume this same donation_u16.
+    // A share's donation is core::author_fee_u16(dev_donation, its version):
+    // the --give-author / money.give_author_pct value for every version, else
+    // 0.1% (u16 66) below V36 and 0.5% (u16 328) from V36 on. The two donation
+    // sites below take the version of the job: the ref_hash its share fields
+    // (p.share_version), create_local_share the version frozen on the job
+    // (frozen_ref.share_version, the same value), so both commit one donation.
     // 0 is allowed (the donation output still emits as the p2pool dust marker; only
     // its amount goes to ~0). The donation SCRIPT is never affected here.
-    uint16_t donation_u16 = core::donation_percent_to_u16(dev_donation);
 
     btc::PoolConfig::is_testnet = testnet;
 
@@ -908,6 +945,8 @@ int main(int argc, char* argv[])
                 pm_cfg.min_peers = 4;
                 pm_cfg.valid_ports = regtest ? std::set<uint16_t>{cfg.p2p_port}
                                              : std::set<uint16_t>{8334, 18334};
+                // --offline: the named NMC daemon only, no seeds or table dials.
+                pm_cfg.disable_discovery = !net_plan.merged_discover;
                 // Validate the P2P address via PeerEndpoint. In embedded mode
                 // with a placeholder RPC host, a dead endpoint is scored out by
                 // the peer manager; DNS/fixed seeds carry discovery.
@@ -925,7 +964,7 @@ int main(int argc, char* argv[])
                 // #980: NMC DNS seeds are dead — live dialing works via
                 // nmc_fixed_seeds (handshake-verified). No HTTP seeds.
                 // Regtest dials only the configured local daemon.
-                if (!regtest) {
+                if (!regtest && net_plan.merged_discover) {
                     broadcaster->peer_manager().set_dns_seeds(
                         nmc::coin::nmc_dns_seeds(testnet));
                     broadcaster->peer_manager().set_fixed_seeds(
@@ -1849,11 +1888,14 @@ int main(int argc, char* argv[])
     // custom --network-id > public default. select_sharechain_bootstrap_mode
     // (config_pool.hpp) is the pure, unit-tested seam.
     const bool has_custom_network_id = !network_id_hex.empty();
+    // --offline: no default seed (named peers are still dialed).
     const btc::SharechainBootstrapMode bootstrap_mode =
-        btc::select_sharechain_bootstrap_mode(
-            /*has_explicit_peers=*/!sharechain_addnodes.empty(),
-            /*regtest=*/regtest,
-            /*has_custom_network_id=*/has_custom_network_id);
+        (!net_plan.sharechain_seeds && sharechain_addnodes.empty())
+            ? btc::SharechainBootstrapMode::RegtestIsolated
+            : btc::select_sharechain_bootstrap_mode(
+                  /*has_explicit_peers=*/!sharechain_addnodes.empty(),
+                  /*regtest=*/regtest,
+                  /*has_custom_network_id=*/has_custom_network_id);
 
     switch (bootstrap_mode)
     {
@@ -1881,7 +1923,8 @@ int main(int argc, char* argv[])
         // (DEFAULT_BOOTSTRAP_HOSTS). Leaving the addr store empty keeps the
         // sharechain solo/local so a won block is never relayed to real peers.
         // Supply --sharechain-addnode HOST:PORT to dial an isolated tuned peer.
-        LOG_INFO << "[BTC] Sharechain bootstrap: regtest — 0 public seeds (isolated)";
+        LOG_INFO << "[BTC] Sharechain bootstrap: " << (offline ? "offline" : "regtest")
+                 << " — 0 public seeds (isolated)";
         break;
     case btc::SharechainBootstrapMode::CustomNetSuppressed:
     {
@@ -1943,28 +1986,39 @@ int main(int argc, char* argv[])
     p2p_node->set_lifetime(p2p_node);
     assert(p2p_node->lifetime_armed() && "BTC sharechain node dial/accept lifetime failed to arm");
     p2p_node->set_target_outbound_peers(
-        sharechain_addnodes.empty()
-            ? 4
-            : std::max<size_t>(1, sharechain_addnodes.size()));
+        btc::sharechain_outbound_target(net_plan, sharechain_addnodes.size()));
+    if (net_plan.sharechain_named_only) {
+        // --offline: never an address learned from a peer or kept in addrs.json.
+        std::vector<NetService> named;
+        for (const auto& [h, p] : sharechain_addnodes)
+            named.emplace_back(h, p);
+        p2p_node->set_outbound_named_only(std::move(named));
+    }
     // Suppress the coin-seed escalation bootstrapper on federation/custom nets
     // and whenever explicit sharechain peers are pinned: its escalation tier
     // injects PUBLIC Bitcoin COIN seeds (port 8333) into the pool addr store
     // whenever the outbound deficit persists — which on a custom net is
     // permanent — so a federation would perpetually dial the open coin network.
-    if (has_custom_network_id || !sharechain_addnodes.empty())
+    if (has_custom_network_id || !sharechain_addnodes.empty() || !net_plan.sharechain_seeds)
         p2p_node->set_seed_escalation_enabled(false);
     // Default sharechain P2P port is 9333 (oracle byte-parity); --sharechain-port
     // overrides it for an isolated second instance (G3b tuned-net) without
     // touching the default or any shared-base constant.
     const uint16_t effective_p2p_port =
         sharechain_port ? sharechain_port : btc::PoolConfig::P2P_PORT;
-    p2p_node->core::Server::listen(effective_p2p_port);
-    LOG_INFO << "[BTC] Sharechain peer listening on port "
-             << effective_p2p_port
-             << (sharechain_port ? " (--sharechain-port override; default 9333)" : "")
-             << " — proto adv=" << btc::PoolConfig::ADVERTISED_PROTOCOL_VERSION
-             << " min=" << btc::PoolConfig::MINIMUM_PROTOCOL_VERSION
-             << " share=v35 prefix=" << btc::PoolConfig::prefix_hex();
+    // --offline without --sharechain-port: no listener (network_plan.hpp).
+    if (net_plan.sharechain_listener)
+    {
+        p2p_node->core::Server::listen(effective_p2p_port);
+        LOG_INFO << "[BTC] Sharechain peer listening on port "
+                 << effective_p2p_port
+                 << (sharechain_port ? " (--sharechain-port override; default 9333)" : "")
+                 << " — proto adv=" << btc::PoolConfig::ADVERTISED_PROTOCOL_VERSION
+                 << " min=" << btc::PoolConfig::MINIMUM_PROTOCOL_VERSION
+                 << " share=v35 prefix=" << btc::PoolConfig::prefix_hex();
+    }
+    else
+        LOG_INFO << "[BTC] Sharechain NOT listening (--offline), outbound only";
     p2p_node->start_outbound_connections();
     LOG_INFO << "[BTC] Outbound peer dialing started ("
              << config.pool()->m_bootstrap_addrs.size() << " bootstrap addrs)";
@@ -2153,15 +2207,25 @@ int main(int argc, char* argv[])
     // ── PPLNS + ref_hash callbacks (Phase 8d) ────────────────────────────
     //
     // These wire the BTCWorkSource's coinbase builder to the live BTC
-    // sharechain via btc::ShareTracker. The pplns lambda is the real
-    // deal — calls get_v35_expected_payouts under read_tracker() guard.
-    // The ref_hash lambda is a SOPHISTICATED STUB: it calls
-    // compute_ref_hash_for_work with sane defaults for tracker-derived
-    // fields (absheight, abswork, far_share_hash). Until those are
-    // properly walked from the tracker, the resulting ref_hash will not
-    // match what live SPB peers expect — c2pool-btc-built shares get
-    // produced locally but won't be accepted by the wider sharechain.
-    // That's the next concrete TODO; the wiring + payouts are now real.
+    // sharechain via btc::ShareTracker, each under a read_tracker() guard and
+    // at the share version the ratchet entry steps to:
+    //   • V35 outputs (set_v35_outputs_fn): below V36, the outputs the
+    //     verifier rebuilds for the job's share (btc::compute_v35_payouts);
+    //     nullopt at V36.
+    //   • PPLNS map (set_pplns_fn): at V36, get_expected_payouts (decayed
+    //     PPLNS, the combined donation script); below V36,
+    //     get_v35_expected_payouts. The work source adds the finder fee only
+    //     below V36.
+    //   • share fields (set_ref_hash_fn): walks the tracker from the job's
+    //     previous share for bits/max_bits (compute_share_target), absheight,
+    //     abswork, far_share_hash, the clipped timestamp and the V36 merged
+    //     payout hash, and returns the share version and the desired version
+    //     the job mints.
+    // A busy sharechain (read_tracker() fails): the V35 outputs callback
+    // throws below V36 and the PPLNS map callback at V36 (the version last
+    // minted decides), and the job is held and built again on the next try;
+    // the share-fields callback returns V35 with block-bits fallback fields,
+    // and the work source holds a V36 job whose share fields are not V36.
 
     auto* p2p_node_raw = p2p_node.get();  // captured by reference into lambdas
 
@@ -2221,7 +2285,7 @@ int main(int argc, char* argv[])
     }
 
     work_source->set_pplns_fn(
-        [p2p_node_raw, ratchet_entry, ws = work_source.get()](
+        [p2p_node_raw, auto_ratchet, ratchet_entry, ws = work_source.get()](
                        const uint256& best_share_hash,
                        const uint256& block_target,
                        uint64_t subsidy,
@@ -2231,9 +2295,11 @@ int main(int argc, char* argv[])
             if (!p2p_node_raw) return {};
             auto guard = p2p_node_raw->read_tracker();
             if (!guard) {
-                // Tracker busy with compute thread — return empty so the
-                // coinbase falls back to single-output mode for THIS work
-                // refresh. Next refresh will likely succeed.
+                // The version last minted decides, as in the V35 outputs hook
+                // below: a V36 job waits for the sharechain (the job is held);
+                // below V36 the map is empty for this work refresh.
+                if (auto_ratchet->mint_version_peek() >= 36)
+                    throw std::runtime_error("the sharechain is busy");
                 return {};
             }
             // Pillar 1: AutoRatchet picks the live share version from chain
@@ -2243,16 +2309,18 @@ int main(int argc, char* argv[])
             auto [share_version, desired_ver] = ratchet_entry->step(guard);
             auto correct_donation = btc::PoolConfig::get_donation_script(share_version);
             ws->set_donation_script(correct_donation);
-            try {
-                if (share_version < 36)
+            if (share_version < 36) {
+                try {
                     return guard->get_v35_expected_payouts(
                         best_share_hash, block_target, subsidy, correct_donation);
-                return guard->get_expected_payouts(
-                    best_share_hash, block_target, subsidy, correct_donation);
-            } catch (const std::exception& e) {
-                LOG_WARNING << "[BTC-STRATUM] get_expected_payouts threw: " << e.what();
-                return {};
+                } catch (const std::exception& e) {
+                    LOG_WARNING << "[BTC-STRATUM] get_expected_payouts threw: " << e.what();
+                    return {};
+                }
             }
+            // V36: a throw here holds the job.
+            return guard->get_expected_payouts(
+                best_share_hash, block_target, subsidy, correct_donation);
         });
 
     // V35 author outputs: the payouts generate_share_transaction rebuilds for
@@ -2303,7 +2371,7 @@ int main(int argc, char* argv[])
     });
 
     work_source->set_ref_hash_fn(
-        [p2p_node_raw, ratchet_entry, donation_u16, &merged_configs,
+        [p2p_node_raw, ratchet_entry, dev_donation, &merged_configs,
          ws_bits = work_source.get()](const uint256& prev_share_hash,
                        const std::vector<unsigned char>& scriptSig,
                        const std::vector<unsigned char>& payout_script,
@@ -2341,7 +2409,7 @@ int main(int argc, char* argv[])
             p.coinbase_scriptSig  = scriptSig;
             p.share_nonce         = 0;             // matches LTC line 4281
             p.subsidy             = subsidy;
-            p.donation            = donation_u16;  // --give-author (default 66 = 0.1%)
+            // p.donation: below, once p.share_version is the job's.
             p.stale_info          = 0;
             p.desired_version     = 35;
             p.timestamp           = timestamp;
@@ -2552,6 +2620,10 @@ int main(int argc, char* argv[])
                 result.frozen_merged_coinbase_info = mci_blob;
             }
 
+            // The donation of the job's share version (--give-author, else
+            // 66 below V36, 328 from V36 on); the mint takes the same.
+            p.donation = core::author_fee_u16(dev_donation, p.share_version);
+
             try {
                 auto [rh, nn] = btc::compute_ref_hash_for_work(p);
                 result.ref_hash         = rh;
@@ -2658,7 +2730,7 @@ int main(int argc, char* argv[])
     //     what the coinbase OP_RETURN claims
     //   - calls tracker.add(share) — attempt_verify runs later in think()
     work_source->set_create_share_fn(
-        [p2p_node_raw, &template_capture, &merged_configs, donation_u16](const std::vector<unsigned char>& full_coinbase,
+        [p2p_node_raw, &template_capture, &merged_configs, dev_donation](const std::vector<unsigned char>& full_coinbase,
                        const std::vector<uint8_t>&        header_80b,
                        const core::stratum::JobSnapshot&  job,
                        const std::vector<unsigned char>& payout_script,
@@ -2791,7 +2863,7 @@ int main(int argc, char* argv[])
                     /* prev_share */            job.prev_share_hash,
                     merkle_branches,
                     payout_script,
-                    /* donation */              donation_u16,  // --give-author (default 66 = 0.1%)
+                    /* donation */              core::author_fee_u16(dev_donation, voted_ver),  // the ref_hash's
                     /* merged_addrs */          merged_addrs,
                     /* stale_info */            btc::StaleInfo::none,
                     /* segwit_active */         job.segwit_active,
@@ -3106,7 +3178,10 @@ int main(int argc, char* argv[])
         // sharechain listen (--sharechain-port aware, 9333 default) -> p2p_port.
         mi->set_worker_port(stratum_port);
         // /local_stats: jobs refused because their block would pass the
-        // weight or sigop limit (chained after any coin metrics already set).
+        // weight or sigop limit, jobs held because their outputs do not sum to
+        // the coinbase value, and V36 shares minted here that were not added
+        // because their coinbase is not the rebuild's or their rebuild threw
+        // (chained after any coin metrics already set).
         {
             auto prev_metrics = mi->coin_metrics_fn();
             std::weak_ptr<btc::stratum::BTCWorkSource> weak_ws = work_source;
@@ -3118,17 +3193,21 @@ int main(int argc, char* argv[])
                     out["jobs_refused_oversize"] = ws->jobs_refused_oversize();
                     out["jobs_refused_unmeasured"] = ws->jobs_refused_unmeasured();
                     out["submits_refused_extranonce"] = ws->submits_refused_extranonce();
+                    out["jobs_held_output_sum"] = ws->jobs_held_output_sum();
                 }
+                out["minted_v36_gentx_mismatch"] = btc::local_v36_gentx_mismatch();
                 return out;
             });
         }
-        mi->set_p2p_port(effective_p2p_port);
+        // The bound sharechain port; 0 when nothing listens (--offline).
+        mi->set_p2p_port(p2p_node->core::Server::listen_port_or_none().value_or(0));
         // /node_info external_ip: --external-ip (an address, or a name that
         // is resolved), else the core public-IP probe (one lookup on a
-        // detached thread, as main_ltc / main_dash); no probe under --regtest.
+        // detached thread, as main_ltc / main_dash); no probe under --regtest
+        // or --offline.
         if (!core::external_ip_setting().empty())
             mi->set_external_ip(core::external_ip_setting());
-        if (!regtest)
+        if (!regtest && !offline)
             mi->auto_detect_external_info();
 
         // PA/PB: surface the merged-mining manager on the dashboard /merged
@@ -3236,11 +3315,16 @@ int main(int argc, char* argv[])
         // raw head until the separate verify-backfill (to_get=0) fix lands; our
         // own payout address stays absent from any payout view until then.
 
-        // §6 Node fee — /fee and local_stats.fee_percent/donation_percent read
+        // §6 Node fee — /fee and local_stats.fee/fee_percent read
         // m_pool_fee_percent, which main_btc parsed into the coinbase path but
         // never handed to the web MI (LTC does). Feed the parsed --fee value so
         // the "Node fee" card shows the configured 0.1% instead of 0.0.
         mi->set_pool_fee_percent(node_owner_fee);
+        // local_stats.author_fee_percent: the donation of the shares the node
+        // mints now (core::author_fee_pct of the version it mints).
+        mi->set_author_fee_percent_fn([dev_donation, auto_ratchet]() {
+            return core::author_fee_pct(dev_donation, auto_ratchet->mint_version_peek());
+        });
 
         // §7 Best-share tip — mirror the work_source hook (main_btc.cpp:1727)
         // onto the web MI so /web/best_share_hash returns the REAL verified

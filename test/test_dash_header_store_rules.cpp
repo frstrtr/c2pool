@@ -30,8 +30,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -510,8 +514,8 @@ TEST(DashHeaderStoreRules, AHeadersMessageBelowTheWorkFloorIsNotStoredAndAtItIsS
 }
 
 // ── A one-block fork at the tip ─────────────────────────────────────────────
-// Equal work, one block below the tip's height: stored, and (equal work at the
-// tip's height) it takes the tip, as before.
+// Equal work at the tip's height: stored, and the tip stays on the header seen
+// first (Dash Core: only more work moves the tip).
 TEST(DashHeaderStoreRules, AOneBlockForkAtTheTipIsStored)
 {
     const Anchored& a = line160();
@@ -522,11 +526,152 @@ TEST(DashHeaderStoreRules, AOneBlockForkAtTheTipIsStored)
     const auto sib = mine(a.line.hash_at(tip - 1), a.line.at(tip).m_timestamp + 1,
                           dgw_next(upto, a.params), a.params.pow_limit, 0x5ab);
     ASSERT_EQ(get_block_proof(sib.m_bits), get_block_proof(a.line.at(tip).m_bits));
+    int changes = 0;
+    hc->set_on_tip_changed([&changes](const uint256&, uint32_t, const uint256&, uint32_t, bool) {
+        ++changes;
+    });
     EXPECT_TRUE(hc->add_header(sib));
     EXPECT_TRUE(hc->has_header(x11_hash(sib)));
     EXPECT_EQ(hc->height(), tip);
-    EXPECT_EQ(hc->tip()->hash, x11_hash(sib));
+    EXPECT_EQ(hc->tip()->hash, a.line.hash_at(tip)) << "the header seen first stays the tip";
+    EXPECT_EQ(changes, 0) << "no tip change, so no work on the second header";
     EXPECT_EQ(hc->headers_below_work_floor(), 0u);
+}
+
+// ── A verified ChainLock decides between two headers at one height ─────────
+// Two headers of equal work at the tip's height: the one seen first is the
+// tip. A ChainLock the caller verified (apply_verified_chainlock) for the
+// other one moves the tip to it, once, as a branch switch; a header that is
+// not on the locked block's chain no longer takes the tip, whatever its work.
+
+namespace {
+
+struct TipChange {
+    uint256 old_tip;
+    uint32_t old_height{0};
+    uint256 new_tip;
+    uint32_t new_height{0};
+    bool was_reorg{false};
+};
+
+struct TwoAtOneHeight {
+    const Anchored& a = line160();
+    const uint32_t tip = a.A + 160;
+    std::unique_ptr<HeaderChain> hc;
+    BlockHeaderType sib;            // the second header at `tip`
+    uint256 first, second;          // their hashes
+    std::vector<TipChange> changes;
+
+    TwoAtOneHeight()
+    {
+        hc = cold_store(a.params);
+        sync_above(*hc, a);
+        const Line upto = a.line.upto(tip - 1);
+        sib = mine(a.line.hash_at(tip - 1), a.line.at(tip).m_timestamp + 1,
+                   dgw_next(upto, a.params), a.params.pow_limit, 0x5ac);
+        first = a.line.hash_at(tip);
+        second = x11_hash(sib);
+        hc->set_on_tip_changed([this](const uint256& ot, uint32_t oh, const uint256& nt,
+                                      uint32_t nh, bool r) {
+            changes.push_back({ot, oh, nt, nh, r});
+        });
+    }
+
+    // A header on `parent` (at height h - 1) with the DGW bits of `line`'s
+    // window, `line` ending at `parent`.
+    BlockHeaderType child_of(const Line& line, int64_t time, uint32_t salt) const
+    {
+        return mine(line.hash.back(), time, dgw_next(line, a.params), a.params.pow_limit, salt);
+    }
+
+    Line line_through_second() const
+    {
+        Line l = a.line.upto(tip - 1);
+        l.push(sib);
+        return l;
+    }
+};
+
+}  // namespace
+
+TEST(DashHeaderStoreRules, ChainLockMovesTheTipToTheLockedHeaderSeenSecond)
+{
+    TwoAtOneHeight t;
+    ASSERT_TRUE(t.hc->add_header(t.sib));
+    ASSERT_EQ(t.hc->tip()->hash, t.first);
+    ASSERT_TRUE(t.changes.empty());
+
+    EXPECT_TRUE(t.hc->apply_verified_chainlock(t.tip, t.second));
+    EXPECT_EQ(t.hc->tip()->hash, t.second);
+    EXPECT_EQ(t.hc->height(), t.tip);
+    ASSERT_TRUE(t.hc->get_header_by_height(t.tip).has_value());
+    EXPECT_EQ(t.hc->get_header_by_height(t.tip)->hash, t.second) << "the height index follows";
+    ASSERT_EQ(t.changes.size(), 1u) << "one tip change: the work is re-issued on it";
+    EXPECT_EQ(t.changes[0].old_tip, t.first);
+    EXPECT_EQ(t.changes[0].new_tip, t.second);
+    EXPECT_EQ(t.changes[0].new_height, t.tip);
+    EXPECT_TRUE(t.changes[0].was_reorg) << "a branch switch: the list of the old block is dropped";
+
+    // The same lock again changes nothing.
+    EXPECT_FALSE(t.hc->apply_verified_chainlock(t.tip, t.second));
+    EXPECT_EQ(t.changes.size(), 1u);
+
+    // A child of the header seen first has more work than the tip, and it is
+    // not on the locked block's chain: it is stored and does not take the tip.
+    const auto c1 = t.child_of(t.a.line, t.a.line.at(t.tip).m_timestamp + 157, 0x5ad);
+    EXPECT_TRUE(t.hc->add_header(c1));
+    EXPECT_TRUE(t.hc->has_header(x11_hash(c1)));
+    EXPECT_EQ(t.hc->tip()->hash, t.second);
+    EXPECT_EQ(t.changes.size(), 1u);
+
+    // A child of the locked header takes it.
+    const auto c2 = t.child_of(t.line_through_second(), t.sib.m_timestamp + 157, 0x5ae);
+    EXPECT_TRUE(t.hc->add_header(c2));
+    EXPECT_EQ(t.hc->tip()->hash, x11_hash(c2));
+    ASSERT_EQ(t.changes.size(), 2u);
+    EXPECT_FALSE(t.changes[1].was_reorg);
+}
+
+TEST(DashHeaderStoreRules, ChainLockOnTheTipMovesNothing)
+{
+    TwoAtOneHeight t;
+    ASSERT_TRUE(t.hc->add_header(t.sib));
+    EXPECT_FALSE(t.hc->apply_verified_chainlock(t.tip, t.first));
+    EXPECT_EQ(t.hc->tip()->hash, t.first);
+    EXPECT_TRUE(t.changes.empty());
+    ASSERT_TRUE(t.hc->chainlock().has_value());
+    EXPECT_EQ(t.hc->chainlock()->hash, t.first);
+
+    // Another block at the locked height changes nothing either.
+    EXPECT_FALSE(t.hc->apply_verified_chainlock(t.tip, t.second));
+    EXPECT_EQ(t.hc->chainlock()->hash, t.first);
+    EXPECT_EQ(t.hc->tip()->hash, t.first);
+
+    // A child of the other header is stored and does not take the tip.
+    const auto c = t.child_of(t.line_through_second(), t.sib.m_timestamp + 157, 0x5af);
+    EXPECT_TRUE(t.hc->add_header(c));
+    EXPECT_TRUE(t.hc->has_header(x11_hash(c)));
+    EXPECT_EQ(t.hc->tip()->hash, t.first);
+    EXPECT_TRUE(t.changes.empty());
+
+    // A lock below the one held changes nothing.
+    EXPECT_FALSE(t.hc->apply_verified_chainlock(t.tip - 1, t.a.line.hash_at(t.tip - 1)));
+    EXPECT_EQ(t.hc->chainlock()->height, t.tip);
+}
+
+TEST(DashHeaderStoreRules, ChainLockBeforeItsHeaderMovesTheTipWhenTheHeaderArrives)
+{
+    TwoAtOneHeight t;
+    EXPECT_FALSE(t.hc->apply_verified_chainlock(t.tip, t.second)) << "its header is not held yet";
+    EXPECT_EQ(t.hc->tip()->hash, t.first);
+    EXPECT_TRUE(t.changes.empty());
+
+    EXPECT_TRUE(t.hc->add_header(t.sib));
+    EXPECT_EQ(t.hc->tip()->hash, t.second);
+    ASSERT_EQ(t.changes.size(), 1u);
+    EXPECT_EQ(t.changes[0].old_tip, t.first);
+    EXPECT_EQ(t.changes[0].new_tip, t.second);
+    EXPECT_TRUE(t.changes[0].was_reorg);
 }
 
 // ── A fork within 144 blocks of the tip is judged by DGW ───────────────────
@@ -737,4 +882,105 @@ TEST(DashHeaderStoreRules, InitLogsTheActiveRulesOnce)
         EXPECT_EQ(got[0], "[EMB-DASH] header store rules: work floor off, no anchor,"
                           " DGW logged only, time > MTP and <= now+7200 s");
     }
+}
+
+// Timing, run by hand (disabled in the suite): a verified ChainLock on the
+// header seen second at the tip height, on a store of N headers loaded from
+// LevelDB as at a start (C2POOL_DASH_HC_BENCH_N, default 2,600,000). Prints
+// how long apply_verified_chainlock holds the store lock: the scan for the
+// most-work header on the locked block's chain, the tip move with its height
+// index re-pointed from the fork point, and the tip write.
+//   test_dash_header_chain --gtest_also_run_disabled_tests \
+//       --gtest_filter='*ChainLockOnALargeStoreTiming*'
+TEST(DashHeaderStoreRules, DISABLED_ChainLockOnALargeStoreTiming)
+{
+    uint32_t n = 2'600'000;
+    if (const char* v = std::getenv("C2POOL_DASH_HC_BENCH_N")) n = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+    ASSERT_GE(n, 100u);
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path()
+                       / ("c2pool-dash-hc-bench-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::remove_all(dir);
+    using clock = std::chrono::steady_clock;
+    const auto ms = [](clock::time_point a, clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+
+    // The store: one line of N headers, heights 0..N-1, 150 s apart, and a
+    // second header of equal work at the tip height.
+    uint256 tip, second;
+    const auto w0 = clock::now();
+    {
+        core::LevelDBStore db(dir.string(), core::LevelDBOptions{});
+        ASSERT_TRUE(db.open());
+        const auto put = [](core::LevelDBStore::BatchWriter& batch, const IndexEntry& e) {
+            auto packed = pack(e);
+            std::vector<uint8_t> data(reinterpret_cast<const uint8_t*>(packed.data()),
+                                      reinterpret_cast<const uint8_t*>(packed.data()) + packed.size());
+            std::string key = "h";
+            key.append(reinterpret_cast<const char*>(e.hash.data()), 32);
+            batch.put(key, data);
+        };
+        uint256 prev;
+        for (uint32_t from = 0; from < n; from += 200'000) {
+            auto batch = db.create_batch();
+            const uint32_t to = std::min<uint32_t>(n, from + 200'000);
+            for (uint32_t i = from; i < to; ++i) {
+                IndexEntry e;
+                e.header.m_version        = 0x20000000u;
+                e.header.m_previous_block = prev;
+                e.header.m_timestamp      = 1'400'000'000u + 150u * i;
+                e.header.m_bits           = kBits244;
+                e.header.m_nonce          = i;
+                e.hash       = x11_hash(e.header);
+                e.height     = i;
+                e.chain_work = uint256(static_cast<uint64_t>(i) + 1);
+                e.prev_hash  = prev;
+                e.status     = HEADER_VALID_TREE;
+                put(batch, e);
+                if (i + 1 == n) {
+                    tip = e.hash;
+                    IndexEntry s = e;
+                    s.header.m_nonce = 0xffffffffu;
+                    s.hash = x11_hash(s.header);
+                    put(batch, s);
+                    second = s.hash;
+                }
+                prev = e.hash;
+            }
+            if (to == n)
+                batch.put("tip", std::vector<uint8_t>(tip.data(), tip.data() + 32));
+            ASSERT_TRUE(batch.commit_sync());
+        }
+    }
+    const auto w1 = clock::now();
+
+    DashChainParams p = make_dash_chain_params_mainnet();
+    p.fast_start_checkpoint.reset();
+    {
+        HeaderChain hc(p, dir.string());
+        const auto l0 = clock::now();
+        ASSERT_TRUE(hc.init());
+        const auto l1 = clock::now();
+        ASSERT_EQ(hc.height(), n - 1);
+        ASSERT_EQ(hc.tip()->hash, tip);
+        ASSERT_TRUE(hc.has_header(second));
+
+        const auto a0 = clock::now();
+        const bool moved = hc.apply_verified_chainlock(n - 1, second);
+        const auto a1 = clock::now();
+        EXPECT_TRUE(moved);
+        EXPECT_EQ(hc.tip()->hash, second);
+
+        // The same lock again: held, on the chain, nothing to scan.
+        const auto b0 = clock::now();
+        EXPECT_FALSE(hc.apply_verified_chainlock(n - 1, second));
+        const auto b1 = clock::now();
+
+        std::printf("[BENCH] headers=%u store_write_ms=%.0f load_ms=%.0f "
+                    "chainlock_move_ms=%.1f chainlock_repeat_ms=%.3f\n",
+                    n + 1, ms(w0, w1), ms(l0, l1), ms(a0, a1), ms(b0, b1));
+        RecordProperty("chainlock_move_ms", std::to_string(ms(a0, a1)));
+    }
+    fs::remove_all(dir);
 }

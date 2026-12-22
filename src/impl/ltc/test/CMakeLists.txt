@@ -165,6 +165,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # REAL mainnet blocks 3200604 and litecoind's 3200605 template
     # (ltc_mweb_tx_fixtures.hpp). Same folding rule.
     #
+    # mweb_p2_node_test.cpp: MWEB P2's node rules, walk, parent rules and
+    # trailer (no libmw), on REAL mainnet block 3200572 changed one field at a
+    # time; every V1 refusal is named by a P2 failure. Same folding rule.
+    #
     # mweb_tx_wire_test.cpp: txs carrying an mw::Transaction (REAL mainnet
     # peg-in and peg-out) parse to the end of the message with litecoind's
     # txid / wtxid / locktime / re-encoding; truncation, trailing bytes and
@@ -410,6 +414,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # mempool_feerate_index_test.cpp: one feerate-index node per priced
     # entry through a block's conflict, the unpricing it causes and the
     # reprice. Same folding rule.
+    #
+    # mempool_unlocked_lookups_test.cpp: the pool's block-path passes look
+    # their coins up with no pool lock held (copy, look up, decide), equal
+    # the locked rule with nothing moving, act only on the entry they
+    # copied, and re-run or skip when the view moved. Same folding rule.
     #
     # mempool_final_tx_test.cpp: the embedded LTC mempool and template take
     # only txs final in the next block (litecoind IsFinalTx, #2137 S1):
@@ -752,6 +761,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         mempool_bip68_test.cpp
         mempool_check_transaction_test.cpp
         mempool_feerate_index_test.cpp
+        mempool_unlocked_lookups_test.cpp
         mempool_memory_bounds_test.cpp
         mempool_final_tx_test.cpp
         mempool_mweb_admission_test.cpp
@@ -771,6 +781,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         mweb_ext_poller_test.cpp
         mweb_fetch_retry_test.cpp
         mweb_next_header_test.cpp
+        mweb_p2_node_test.cpp
         mweb_state_hash_binding_test.cpp
         mweb_tx_wire_test.cpp
         node_fee_job_target_test.cpp
@@ -806,6 +817,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         # listen address, once, 20 times, two at once; nothing is left and the
         # node links to another node after (a case for AddressSanitizer).
         loopback_self_dial_test.cpp
+        network_plan_test.cpp
         serve_marked_shares_test.cpp
         send_shares_lock_test.cpp
         bootstrap_hosts_test.cpp
@@ -917,7 +929,57 @@ if (BUILD_TESTING AND GTest_FOUND AND NOT MSVC)
     target_compile_definitions(ltc_mweb_zkp_kat PRIVATE
         C2POOL_ZKP_SYSTEM_SECP256K1_SHARED=${_zkp_sys_shared})
     set_target_properties(ltc_mweb_zkp_kat PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    # mweb_native_kat_test.cpp: the vendored libmw (../mweb_native) on
+    # mainnet MWEB blocks (ltc_mweb_native_fixtures.hpp), in the same binary
+    # as c2pool's btclibs, whose HexStr and EncodeBase64 have the names of
+    # Litecoin code inside the libmw object. Linux only, as that object.
+    # mweb_p2_native_kat_test.cpp: MWEB P2's libmw steps on the same blocks,
+    # and the peg-check port against libmw's own BlockValidator (C-2).
+    if (TARGET ltc_mweb_native)
+        target_sources(ltc_mweb_zkp_kat PRIVATE mweb_native_kat_test.cpp mweb_p2_native_kat_test.cpp)
+        target_link_libraries(ltc_mweb_zkp_kat PRIVATE ltc_mweb_native btclibs)
+        # The libmw object's symbol checks (G1, G2, G4), run on the built
+        # object as well as when it is made.
+        add_test(NAME LtcMwebNativeSymbols
+                 COMMAND ${CMAKE_COMMAND} ${LTC_MWEB_NATIVE_CHECK_ARGS})
+    endif()
     gtest_add_tests(ltc_mweb_zkp_kat "" AUTO)
+endif()
+
+# The advisory libmw check of MWEB block copies (#2137): the advisor
+# (../coin/mweb_advisor.hpp) and its helper process (../mweb_check), end to
+# end. Built where the helper is (Linux, glibc 2.34+); listed in build.yml
+# with c2pool-ltc-mweb-check.
+#   ltc_mweb_check_test_helper: a stand-in helper for each way a helper can
+#     fail; it links the production first statements and no libmw.
+#   ltc_mweb_advisor_kat: mweb_advisor_kat_test.cpp, the real helper on
+#     mainnet MWEB blocks and the test helper's kinds.
+#   LtcMwebNoLibmwInNode: c2pool-ltc defines no libmw facade symbol and no
+#     zkp symbol, and needs no such library.
+if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
+    add_executable(ltc_mweb_check_test_helper mweb_check_test_helper.cpp)
+    target_link_libraries(ltc_mweb_check_test_helper PRIVATE ltc_mweb_check_prologue)
+    ltc_mweb_check_drop_forced_include(ltc_mweb_check_test_helper)
+
+    add_executable(ltc_mweb_advisor_kat mweb_advisor_kat_test.cpp)
+    target_link_libraries(ltc_mweb_advisor_kat PRIVATE
+        GTest::gtest_main GTest::gtest
+        core ltc
+        c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage ltc_coin pool)
+    add_dependencies(ltc_mweb_advisor_kat c2pool-ltc-mweb-check ltc_mweb_check_test_helper)
+    target_compile_definitions(ltc_mweb_advisor_kat PRIVATE
+        LTC_MWEB_CHECK_BIN="$<TARGET_FILE:c2pool-ltc-mweb-check>"
+        LTC_MWEB_CHECK_TEST_HELPER="$<TARGET_FILE:ltc_mweb_check_test_helper>"
+        LTC_MAIN_LTC_CPP="${CMAKE_SOURCE_DIR}/src/c2pool/main_ltc.cpp"
+        LTC_IMPL_LTC_DIR="${CMAKE_SOURCE_DIR}/src/impl/ltc")
+    gtest_add_tests(ltc_mweb_advisor_kat "" AUTO)
+
+    add_test(NAME LtcMwebNoLibmwInNode
+             COMMAND ${CMAKE_COMMAND}
+                 -DNM=${CMAKE_NM} -DREADELF=${CMAKE_READELF}
+                 -DBIN=$<TARGET_FILE:c2pool-ltc>
+                 -DFACADE=${CMAKE_SOURCE_DIR}/src/impl/ltc/mweb_native/facade.symbols
+                 -P ${CMAKE_SOURCE_DIR}/src/impl/ltc/mweb_check/check_no_libmw.cmake)
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────

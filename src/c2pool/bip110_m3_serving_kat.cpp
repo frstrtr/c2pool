@@ -39,6 +39,7 @@
 #include <impl/bip110/coin/utxo_reorg.hpp>
 #include <impl/bip110/stratum/serve_xcheck.hpp>
 #include <impl/bip110/stratum/work_source.hpp>
+#include <core/author_fee.hpp>                  // (18) donation_percent_to_u16
 #include <core/filesystem.hpp>                  // (18) the node's data dir
 #include <impl/bip110/stratum/sharechain_wiring.hpp>   // (18) mint_submitted_share, job_ref_hash
 #include <impl/bip110/coin/header_chain.hpp>
@@ -81,6 +82,7 @@
 
 #include <unistd.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -500,7 +502,7 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
                          const std::vector<unsigned char>& mined_header,
                          const std::filesystem::path& tmp)
 {
-    std::printf("(18r) a won block's round segment: posted, never on the won-block path\n");
+    std::printf("(18r) a won block's round segment: queued at once, never recorded on the won-block path\n");
     namespace st = c2pool::storage;
     auto db = std::make_shared<core::LevelDBStore>((tmp / "round_split_db").string(),
                                                    core::LevelDBOptions{});
@@ -548,17 +550,36 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
     }
     if (!queue) return;
 
-    // (d) The report returns with nothing queued or stored: the IO context
-    // has not run.
+    // (d) The report is pending when it returns, with nothing stored: the
+    // IO context has not run.
     bip110::stratum::report_block_share(rio, queue, h1, job, minted);
-    expect("[18r-d] the report alone queues nothing, stores nothing and moves no mark",
-           queue->pending() == 0 && !store.load_segment("BIP110", id1).has_value()
+    expect("[18r-d] the report alone queues the block at once, stores nothing and moves no mark",
+           queue->pending() == 1 && !store.load_segment("BIP110", id1).has_value()
              && !rec->walker().mark().set);
-    // The one task it posted puts the report on the queue's list itself.
+    // The one task it posted only arms the queue's drain timer.
     const size_t tasks_run = rio.poll_one();
-    expect("[18r-d] its one posted task queues the report: one pending, nothing stored, no drain",
+    expect("[18r-d] its one posted task arms the drain: one pending, nothing stored, no drain",
            tasks_run == 1 && queue->pending() == 1 && queue->stats().drains == 0
              && !store.load_segment("BIP110", id1).has_value() && !rec->walker().mark().set);
+
+    // (h) A block won just before SIGINT/SIGTERM: the shutdown handler's
+    // drain_now() runs before the IO context runs the report's posted task
+    // (and ioc.stop() means it never does). The block still gets its
+    // segment. A recorder of its own keeps the main one's mark untouched.
+    {
+        boost::asio::io_context sio;
+        auto srec = std::make_shared<st::RoundSplitRecorder>(db, "BIP110-SHUTDOWN",
+                                                             bip110::stratum::round_held_window());
+        const auto squeue = bip110::stratum::make_round_queue(sio, node_raw, srec);
+        if (squeue) bip110::stratum::report_block_share(sio, squeue, h1, job, minted);
+        const bool pending_at_once = squeue && squeue->pending() == 1;
+        if (squeue) squeue->drain_now();
+        const auto sseg = store.load_segment("BIP110-SHUTDOWN", id1);
+        expect("[18r-h] a block reported just before shutdown is recorded by drain_now(), its IO context never run",
+               pending_at_once && sseg && sseg->total > 0.0 && sseg->finder_script == HexStr(payout)
+                 && squeue->pending() == 0 && squeue->stats().walked == 1);
+        sio.poll();
+    }
 
     // (c) With the tracker's exclusive lock held here, the report still
     // returns at once, and the posted task records nothing.
@@ -787,9 +808,12 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
     if (rio_thread.joinable()) rio_thread.join();
 }
 
-void genesis_mint()
+// `donation`: the node's --give-author as the share's u16 (the two seams get the
+// same value from main_bip110). `rounds`: also run the round-segment seams (18r).
+void genesis_mint(uint16_t donation, bool rounds)
 {
-    std::printf("(18) a stratum submit on an empty share chain mints the genesis share\n");
+    std::printf("(18) a stratum submit on an empty share chain mints the genesis share (donation %u)\n",
+                static_cast<unsigned>(donation));
     using bip110::pool::PoolConfig;
     uint256 easy;
     easy.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
@@ -824,7 +848,7 @@ void genesis_mint()
     auto mined_ref = std::make_shared<core::stratum::RefHashResult>();
     auto mined_hdr = std::make_shared<std::vector<unsigned char>>();   // (18r) its 164-byte header
     ws->set_create_share_fn(
-        [node_raw, mined_cb, mined_ref, mined_hdr](const std::vector<unsigned char>& full_coinbase,
+        [node_raw, donation, mined_cb, mined_ref, mined_hdr](const std::vector<unsigned char>& full_coinbase,
                              const std::vector<unsigned char>& header_164b,
                              const core::stratum::JobSnapshot&  job,
                              const std::vector<unsigned char>& payout_script) -> uint256
@@ -833,7 +857,7 @@ void genesis_mint()
             *mined_ref = job.frozen_ref;
             *mined_hdr = header_164b;
             return bip110::stratum::mint_submitted_share(node_raw, full_coinbase, header_164b,
-                                                         job, payout_script);
+                                                         job, payout_script, donation);
         });
     ws->set_best_share_hash_fn([node_raw]() -> uint256 {
         if (!node_raw) return uint256::ZERO;
@@ -853,14 +877,14 @@ void genesis_mint()
             }
         });
     ws->set_ref_hash_fn(
-        [node_raw](const uint256& prev_share_hash,
+        [node_raw, donation](const uint256& prev_share_hash,
                    const std::vector<unsigned char>& scriptSig,
                    const std::vector<unsigned char>& payout_script,
                    uint64_t subsidy, uint32_t block_bits, uint32_t timestamp)
         -> core::stratum::RefHashResult
         {
             return bip110::stratum::job_ref_hash(node_raw, prev_share_hash, scriptSig, payout_script,
-                                                 subsidy, block_bits, timestamp);
+                                                 subsidy, block_bits, timestamp, donation);
         });
 
     const std::vector<uint8_t> payout_h(20, 0x5a);
@@ -933,6 +957,24 @@ void genesis_mint()
                 bool pays = s->m_pubkey_type == 1;
                 for (size_t k = 0; k < 20; ++k) pays = pays && s->m_pubkey_hash.data()[k] == 0x5a;
                 expect("[18] it pays the miner's P2WPKH", pays);
+                expect("[18d] it carries the node's donation", s->m_donation == donation);
+                // The next job's payouts: the share's weight splits into the
+                // miner's and the donation script's by the share's own field.
+                {
+                    const uint64_t subsidy = 5000000000ULL;
+                    const auto ds = PoolConfig::get_donation_script(36);
+                    const auto pay = tk.get_expected_payouts(
+                        minted, chain::bits_to_target(0x207fffff), subsidy, ds);
+                    double total = 0.0;
+                    for (const auto& [script, amount] : pay) { (void)script; total += amount; }
+                    const auto it = pay.find(ds);
+                    const double got = it == pay.end() ? 0.0 : it->second;
+                    const double want = static_cast<double>(subsidy) * donation / 65535.0;
+                    std::printf("      donation output on the next job: %.0f of %.0f (%.0f by the field)\n",
+                                got, total, want);
+                    expect("[18d] the next job pays the donation script that share of the subsidy",
+                           std::fabs(got - want) <= 2.0 && total == static_cast<double>(subsidy));
+                }
                 // A peer's reconstruction of the generation tx equals, byte for
                 // byte, the coinbase the miner's job carried.
                 std::vector<unsigned char> peer_cb;
@@ -967,7 +1009,7 @@ void genesis_mint()
         });
     }
 
-    if (!minted.IsNull())
+    if (rounds && !minted.IsNull())
         round_segment_seams(node_raw, minted, *mined_hdr, tmp);
 
     std::promise<void> done;
@@ -1315,6 +1357,8 @@ int run_relay_template_kat();
 int run_template_finality_kat();
 // (22) round segments of found blocks (bip110_round_split_kat.cpp).
 int run_round_split_kat();
+// (22) the node's own orphan/DOA report (bip110_stale_info_kat.cpp).
+int run_stale_info_kat();
 
 int main() {
     using namespace bip110::coin;
@@ -2040,7 +2084,12 @@ int main() {
     ec::empty_chain_work();
 
     // ── (18) a stratum submit mints the genesis share (production seams) ─────
-    mint::genesis_mint();
+    // With the default donation (0.5% -> 328), then with --give-author 0.1 (66).
+    expect("(18) the default 0.5 is 328, --give-author 0.1 is 66",
+           core::donation_percent_to_u16(core::kAuthorFeeDefaultPct) == 328
+               && core::donation_percent_to_u16(0.1) == 66);
+    mint::genesis_mint(core::donation_percent_to_u16(core::kAuthorFeeDefaultPct), /*rounds=*/true);
+    mint::genesis_mint(core::donation_percent_to_u16(0.1), /*rounds=*/false);
 
     // ── (19) sharechain jobs wait for the login; a share carries its job's payout
     pa::jobs_wait_for_login();
@@ -2053,6 +2102,8 @@ int main() {
 
     // ── (22) round segments of found blocks (bip110_round_split_kat.cpp)
     g_fail += run_round_split_kat();
+    // ── (22) the node's own orphan/DOA report (bip110_stale_info_kat.cpp) ─────
+    g_fail += run_stale_info_kat();
 
     std::printf("%s\n", g_fail == 0 ? "bip110_m3_serving_kat PASS" : "bip110_m3_serving_kat FAIL");
     return g_fail == 0 ? 0 : 1;

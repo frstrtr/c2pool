@@ -387,8 +387,10 @@ target_link_libraries(c2pool-dash
                        # when the backend was found; fail-closed stub otherwise.
     dash_scriptcheck   # PR-C4: consensus-exact CheckInputScripts over the C1 fold
                        # view (dashcore interpreter vendored as a hidden-visibility
-                       # .so exporting only the c2pool_dash_* C API;
-                       # --embedded-fold-checkscripts, default-OFF => dormant).
+                       # .so exporting only the c2pool_dash_* C API). The check
+                       # is ON by default once an --embedded-utxo view or the fold
+                       # is live; --embedded-fold-checkscripts=false turns it off
+                       # (resolve_checkscripts_arm, impl/dash/coin/checkscripts_policy.hpp).
     core_utxo          # S2: dumptxoutset pin / import / open of the full UTXO set
     btclibs
     yaml-cpp::yaml-cpp
@@ -554,11 +556,15 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # of sharechain_wiring.hpp on the real Node, the sharechain walk against a fake
 # lookup, and the recorder against a fake chain and a LevelDB; (23): the
 # ordered round-record queue over a test node and a LevelDB recorder.
+# Also (22, bip110_stale_info_kat.cpp): the node's own orphan/DOA report
+# (stale_info): the ledger, and a real Node whose job after an orphan commits
+# 253 and whose share carries it.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
     bip110_relay_template_kat.cpp
     bip110_template_finality_kat.cpp
     bip110_round_split_kat.cpp
+    bip110_stale_info_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
     # (18) a real bip110::pool::Node behind the production sharechain seams.
@@ -568,7 +574,8 @@ add_executable(bip110_m3_serving_kat
 # C2POOL_BIP110_TEST_SEAMS: PoolConfig::override_max_target exists (an easier
 # share floor for (18)). Test targets only; main_bip110.cpp refuses to compile
 # with it. Every TU of this target sees the same max_target().
-target_compile_definitions(bip110_m3_serving_kat PRIVATE __C2POOL_COIN_BIP110__=1 C2POOL_BIP110_TEST_SEAMS=1)
+target_compile_definitions(bip110_m3_serving_kat PRIVATE __C2POOL_COIN_BIP110__=1 C2POOL_BIP110_TEST_SEAMS=1
+    BIP110_STALE_KAT_SRC="${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(bip110_m3_serving_kat
     bip110_coin
     c2pool_payout

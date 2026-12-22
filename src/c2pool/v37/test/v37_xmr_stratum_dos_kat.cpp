@@ -96,6 +96,21 @@ namespace {
 
 constexpr std::uint64_t kMax = 0xFFFFFFFFFFFFFFFFULL;
 
+// The outer limit of a wait for an event (a reply, a close, a counter): far above what a busy machine needs; it is
+// reached only when the event never comes. A window in which something must NOT happen keeps its own short time.
+constexpr int kEventLimitMs = 30000;
+
+// Polls `done` until it holds or the outer limit passes; returns whether it held.
+template <class Pred>
+bool wait_for_event(Pred done) {
+    const auto until = Clock::now() + std::chrono::milliseconds(kEventLimitMs);
+    while (!done()) {
+        if (Clock::now() >= until) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return true;
+}
+
 struct Templates final : strat::ITemplateSource {
     std::atomic<std::uint64_t> lane_target{kMax / 1000000};   // lane difficulty 1,000,000
     std::atomic<std::uint64_t> net_target{0};                 // 0: no network tip
@@ -254,7 +269,7 @@ struct Rig {
         fd = dial_from(src, L.bound_port());
         if (fd < 0) return "";
         send_line(fd, login_req(suffix));
-        const std::string r = read_line(fd, 3000);
+        const std::string r = read_line(fd, kEventLimitMs);
         if (reply) *reply = r;
         return field_of(r, "job_id");
     }
@@ -358,11 +373,11 @@ int main() {
         int oks = 0;
         for (std::uint32_t i = 0; i < 4; ++i) {
             send_line(fd, submit_req(10 + i, jid, i + 1));
-            const std::string l = read_line(fd, 3000);
+            const std::string l = read_line(fd, kEventLimitMs);
             if (reply_to(l, 10 + i) && !is_error(l)) ++oks;
         }
         send_line(fd, submit_req(14, jid, 5));
-        const bool closed = closed_within(fd, 3000);
+        const bool closed = closed_within(fd, kEventLimitMs);
         ::close(fd);
         const auto s = R.L.stats();
         check("SD3 4 submits verified + accepted; the 5th (over budget) dropped UNVERIFIED and the connection closed",
@@ -370,7 +385,7 @@ int main() {
               "oks=" + std::to_string(oks) + " hashes=" + std::to_string(R.ver.hashes.load()) +
                   " over=" + std::to_string(s.submits_over_budget));
         const int again = dial_from("127.0.0.30", R.L.bound_port());
-        const bool refused = again >= 0 && closed_within(again, 3000);
+        const bool refused = again >= 0 && closed_within(again, kEventLimitMs);
         if (again >= 0) ::close(again);
         check("SD3 the address is banned: a redial is refused at accept", refused && R.L.stats().refused_banned == 1);
         int fd2 = -1;
@@ -386,9 +401,9 @@ int main() {
         int fd = -1;
         const std::string jid = R.login(fd, "127.0.0.40", "");
         send_line(fd, submit_req(20, jid, 7));
-        const std::string a = read_line(fd, 3000);
+        const std::string a = read_line(fd, kEventLimitMs);
         send_line(fd, submit_req(21, jid, 7));
-        const std::string b = read_line(fd, 3000);
+        const std::string b = read_line(fd, kEventLimitMs);
         check("SD4 a repeated (job id, nonce) is refused 'Duplicate share' without a second verification",
               reply_to(a, 20) && !is_error(a) && reply_to(b, 21) && b.find("Duplicate share") != std::string::npos &&
               R.ver.hashes.load() == 1 && R.L.stats().submits_duplicate == 1,
@@ -397,17 +412,17 @@ int main() {
         R.ver.good = false;
         int lows = 0;
         send_line(fd, submit_req(30, jid, 100));
-        if (read_line(fd, 3000).find("Low diff share") != std::string::npos) ++lows;
+        if (read_line(fd, kEventLimitMs).find("Low diff share") != std::string::npos) ++lows;
         const bool open_after_two_bad = !closed_within(fd, 200);
         send_line(fd, submit_req(31, jid, 101));
-        if (read_line(fd, 3000).find("Low diff share") != std::string::npos) ++lows;
-        const bool closed = closed_within(fd, 3000);
+        if (read_line(fd, kEventLimitMs).find("Low diff share") != std::string::npos) ++lows;
+        const bool closed = closed_within(fd, kEventLimitMs);
         ::close(fd);
         check("SD4 bad shares cost 3 points each, an accepted share lifts the score to 0 at most: open after two bad "
               "shares (-6), banned (closed) on the third (-9)",
               lows == 2 && open_after_two_bad && closed && R.L.stats().bans == 1, "lows=" + std::to_string(lows));
         const int again = dial_from("127.0.0.40", R.L.bound_port());
-        const bool refused = again >= 0 && closed_within(again, 3000);
+        const bool refused = again >= 0 && closed_within(again, kEventLimitMs);
         if (again >= 0) ::close(again);
         check("SD4 the banned address is refused at accept", refused);
         R.L.stop();
@@ -424,16 +439,17 @@ int main() {
         std::string flood;
         for (std::uint32_t i = 0; i < 12; ++i) flood += submit_req(100 + i, jid, 1000 + i) + "\n";
         (void)!::write(fa, flood.data(), flood.size());
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        // The listener has read all 12 submits: the 4 over the bound are answered busy (8 queued).
+        (void)wait_for_event([&] { return R.L.stats().submits_busy >= 4; });
         const auto t0 = Clock::now();
         int fb = dial_from("127.0.0.51", R.L.bound_port());
         send_line(fb, login_req(""));
-        const std::string rb = read_line(fb, 3000);
+        const std::string rb = read_line(fb, kEventLimitMs);
         const long b_ms = static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count());
         const int verified_when_b_answered = R.ver.hashes.load();
         int answered = 0, busy = 0, ok = 0;
         for (int i = 0; i < 12; ++i) {
-            const std::string l = read_line(fa, 3000);
+            const std::string l = read_line(fa, kEventLimitMs);
             if (l.empty() || l == "<EOF>") break;
             ++answered;
             if (l.find("Busy") != std::string::npos) ++busy; else if (!is_error(l)) ++ok;
@@ -465,8 +481,8 @@ int main() {
         off_ms = 4900;
         const bool open_at_4_9 = !closed_within(silent, 300);
         off_ms = 5100;
-        const bool closed_at_5_1 = closed_within(silent, 3000);
-        const bool local_closed = closed_within(local, 3000);
+        const bool closed_at_5_1 = closed_within(silent, kEventLimitMs);
+        const bool local_closed = closed_within(local, kEventLimitMs);
         const bool miner_open = !closed_within(miner, 300);
         ::close(silent); ::close(local);
         const auto s = R.L.stats();
@@ -474,7 +490,7 @@ int main() {
               silent >= 0 && open_at_4_9 && closed_at_5_1 && local_closed && miner_open && s.login_timeouts == 2 && !jid.empty(),
               "timeouts=" + std::to_string(s.login_timeouts));
         const int again = dial_from("127.0.0.60", R.L.bound_port());
-        const bool refused = again >= 0 && closed_within(again, 3000);
+        const bool refused = again >= 0 && closed_within(again, kEventLimitMs);
         if (again >= 0) ::close(again);
         const int local2 = dial_from("127.0.0.1", R.L.bound_port());
         const bool local_ok = local2 >= 0 && !closed_within(local2, 300);
@@ -507,7 +523,7 @@ int main() {
             off_us = static_cast<long long>(t * 1e6);
             const std::uint32_t id = 1000 + sent;
             send_line(fd, submit_req(id, jid, 50000 + sent));
-            const std::string l = read_line(fd, 3000);
+            const std::string l = read_line(fd, kEventLimitMs);
             ++sent;
             if (l.empty() || l == "<EOF>") { dropped = true; break; }
             if (reply_to(l, id) && !is_error(l)) ++ok;
@@ -535,11 +551,11 @@ int main() {
         int oks = 0;
         for (std::uint32_t i = 0; i < 24; ++i) {
             send_line(fd, submit_req(2000 + i, jid, 70000 + i));
-            const std::string l = read_line(fd, 3000);
+            const std::string l = read_line(fd, kEventLimitMs);
             if (reply_to(l, 2000 + i) && !is_error(l)) ++oks;
         }
         send_line(fd, submit_req(2024, jid, 70024));
-        const bool closed = closed_within(fd, 3000);
+        const bool closed = closed_within(fd, kEventLimitMs);
         ::close(fd);
         const auto s1 = R.L.stats();
         check("SD8 25 submits at one instant: 24 accepted, the 25th dropped unverified and the connection closed",
@@ -549,7 +565,7 @@ int main() {
         const long long ban_us = static_cast<long long>(o2::kStratumBanSeconds) * 1'000'000;
         off_us = ban_us - 1'000'000;
         const int r1 = dial_from("127.0.0.80", R.L.bound_port());
-        const bool refused_in = r1 >= 0 && closed_within(r1, 3000);
+        const bool refused_in = r1 >= 0 && closed_within(r1, kEventLimitMs);
         if (r1 >= 0) ::close(r1);
         off_us = ban_us + 1'000'000;
         int r3 = -1;
@@ -567,7 +583,7 @@ int main() {
             t += step;
             off_us = static_cast<long long>(t * 1e6);
             send_line(f2, submit_req(3000 + i, j2, 80000 + i));
-            const std::string l = read_line(f2, 3000);
+            const std::string l = read_line(f2, kEventLimitMs);
             ++sent;
             if (l.empty() || l == "<EOF>") { closed2 = true; break; }
         }

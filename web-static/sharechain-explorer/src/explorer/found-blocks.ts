@@ -95,10 +95,15 @@ function heightOf(v: unknown): Field<number | null> {
   return v === 0 ? null : v;
 }
 
-/** A unix time in seconds: finite and positive; 0, null or absent = unknown. */
+/** Largest unix time in seconds a JS Date can hold (8.64e15 ms). */
+const MAX_TS_SECONDS = 8.64e12;
+
+/** A unix time in seconds: finite, positive and within a JS Date's range;
+ *  0, null or absent = unknown. A larger value (milliseconds or
+ *  microseconds sent as seconds) is malformed: rendering it would throw. */
 function tsOf(v: unknown): Field<number | null> {
   if (v === undefined || v === null) return null;
-  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return BAD;
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > MAX_TS_SECONDS) return BAD;
   return v === 0 ? null : v;
 }
 
@@ -150,7 +155,7 @@ export function parseFoundBlockRow(row: unknown, fallbackChain?: string): FoundB
   if (!isObject(row)) return null;
   const hash = hashOf(row.hash);
   if (hash === null) return null;
-  const height = heightOf(row.height !== undefined ? row.height : row.number);
+  const height = heightOf(row.height ?? row.number);
   const ts = tsOf(row.ts);
   const chain = symbolOf(row.chain, fallbackChain);
   const st = row.status;
@@ -188,7 +193,8 @@ export function parseMergedBlockRow(row: unknown, fallbackChain?: string): Found
   if (hash === null) return null;
   const height = heightOf(row.height);
   const ts = tsOf(row.ts);
-  const chain = symbolOf(row.symbol !== undefined ? row.symbol : row.network, fallbackChain);
+  const sym = row.symbol === undefined || row.symbol === null || row.symbol === '' ? row.network : row.symbol;
+  const chain = symbolOf(sym, fallbackChain);
   const st = row.status;
   const v = row.verified;
   const txCount = countOf(row.tx_count);
@@ -370,7 +376,8 @@ export function renderFoundBlockStrip(
     root.appendChild(el('div', 'c2p-found-empty', opts.emptyText ?? 'No blocks found yet'));
     return;
   }
-  const n = Math.max(6, Math.min(64, Math.floor(opts.hashChars ?? 12)));
+  const hc = typeof opts.hashChars === 'number' && Number.isFinite(opts.hashChars) ? opts.hashChars : 12;
+  const n = Math.max(6, Math.min(64, Math.floor(hc)));
   for (const e of entries) {
     const row = el('div', `c2p-found-block c2p-found-${e.kind} c2p-found-${e.status}`);
     row.setAttribute('role', 'listitem');

@@ -116,15 +116,35 @@ public:
     std::optional<Request> observe(const uint256& tip, const uint256& sml_at,
                                    int64_t now_sec)
     {
-        // Cold SML: a ZERO base is a FULL-snapshot re-seed, which is a
-        // different (and much heavier) request than a tip incremental, and the
-        // cold path already has its own drivers. Never our business.
+        // Cold SML: a ZERO base is a FULL-snapshot re-seed, a different (and
+        // much heavier) request than a tip incremental. This entry point
+        // leaves it alone; observe_empty below is the one for it.
         if (sml_at.IsNull()) { reset(now_sec); return std::nullopt; }
 
         // In sync: nothing to do, and this is the state we return to after
         // every successful recovery.
         if (sml_at == tip) { reset(now_sec); return std::nullopt; }
 
+        return observe_pair(tip, sml_at, now_sec);
+    }
+
+    /// The same policy for an EMPTY list (cold, or wiped when the tip
+    /// switched branches) while the tip is known: the stuck pair is (tip,
+    /// ZERO) and the request due is the full list ask at `tip` (base ZERO).
+    /// A null tip resets.
+    std::optional<Request> observe_empty(const uint256& tip, int64_t now_sec)
+    {
+        if (tip.IsNull()) { reset(now_sec); return std::nullopt; }
+        return observe_pair(tip, uint256::ZERO, now_sec);
+    }
+
+    /// Attempts spent against the current stuck pair (0 when in sync).
+    uint32_t attempts() const { return m_attempts; }
+
+private:
+    std::optional<Request> observe_pair(const uint256& tip, const uint256& sml_at,
+                                        int64_t now_sec)
+    {
         // A NEW stuck pair (either axis moved) restarts the whole policy: the
         // SML made progress, or we are now chasing a different tip, and in both
         // cases the previous attempt budget describes a situation that no
@@ -162,10 +182,6 @@ public:
         return Request{sml_at, tip, m_attempts};
     }
 
-    /// Attempts spent against the current stuck pair (0 when in sync).
-    uint32_t attempts() const { return m_attempts; }
-
-private:
     void reset(int64_t now_sec)
     {
         m_tip.SetNull();

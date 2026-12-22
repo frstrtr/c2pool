@@ -426,6 +426,12 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # stacks is raised to 8 MiB and a std::thread started afterwards gets
     # it; a larger or equal default is kept and nothing is logged. Same
     # fold-into-core_test reasoning as every TU here.
+    # mining_interface_header_test.cpp: core::MiningInterface and
+    # core::SharechainTip are defined in core/mining_interface.hpp (included by
+    # core/web_server.hpp); core/stratum_server.{hpp,cpp}, the sharechain
+    # dashboard views and mining_interface.hpp reach no core/web_server.hpp
+    # through their project includes (source scans under C2POOL_SRC_ROOT).
+    # Same fold-into-core_test reasoning as every TU here.
     add_executable(core_test
         http_get_bounded_test.cpp
         accepted_payout_script_test.cpp
@@ -480,6 +486,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         sharechain_unverify_test.cpp
         listener_family_test.cpp
         merged_aux_target_le_test.cpp
+        mining_interface_header_test.cpp
         netgroup_test.cpp
         muhash_chacha20_test.cpp
         netaddress_resolution_test.cpp
@@ -521,6 +528,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         utxo_snapshot_test.cpp
         utxo_raw_block_prune_test.cpp
         utxo_tools_test.cpp
+        utxo_view_generation_test.cpp
         view_block_hashes_test.cpp
         version_gate_test.cpp
         web_server_aux_template_test.cpp
@@ -570,6 +578,23 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     include_directories(${gtest_SOURCE_DIR}/include ${gtest_SOURCE_DIR})
     # add_test(NAME pack_test COMMAND pack_test)
     gtest_add_tests(core_test "" AUTO)
+
+    # release_pinned_libs_kat: the KATs release.yml's Linux job runs against
+    # the OpenSSL and libsecp256k1 a package links (built there from pinned
+    # sources; build.yml's tests link the build host's own copies): the TLS
+    # listener cases (stratum_tls_test.cpp, also in core_test) and the
+    # script-verify cases whose spends libsecp256k1 signs and checks
+    # (script_verify_api_test.cpp, also in share_test). build.yml builds it so
+    # its link stays checked; it is not registered with ctest, because
+    # core_test and share_test already run the same cases there.
+    add_executable(release_pinned_libs_kat
+        stratum_tls_test.cpp
+        ${CMAKE_SOURCE_DIR}/src/impl/ltc/test/script_spend_fixtures.cpp
+        ${CMAKE_SOURCE_DIR}/src/impl/ltc/test/script_verify_api_test.cpp
+    )
+    target_link_libraries(release_pinned_libs_kat PRIVATE GTest::gtest_main GTest::gtest core c2pool_merged_mining core_utxo)
+    target_link_libraries(release_pinned_libs_kat PRIVATE c2pool_payout c2pool_hashrate ltc_coin c2pool_storage)  # as core_test (#22/#39)
+    target_link_libraries(release_pinned_libs_kat PRIVATE core_script_verify)  # as share_test (script_*_test.cpp)
 
     # A peer-supplied string (version subversion, reject message/reason, alert
     # signature, wire command name, the text of an exception caught around a

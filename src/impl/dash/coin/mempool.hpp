@@ -180,6 +180,17 @@ struct MempoolEntry {
     // while the fee is unpriced. Feeds the relay size (Mempool::policy_vsize).
     uint32_t sigops{0};
     time_t   time_added{0};
+    // Stored result of the input-script check (Mempool::entry_scripts_ok_locked
+    // is the one reader and writer, under the pool lock; mutable because
+    // template selection is const). It stands for this tx, these script flags
+    // and these scriptPubKeys only: script_verdict_spks is the hash of the
+    // scriptPubKeys it was reached with, in input order and with their
+    // lengths. An entry starts with `none`, and an input whose coin cannot be
+    // resolved stores nothing.
+    enum class ScriptVerdict : uint8_t { none, pass, fail };
+    mutable ScriptVerdict script_verdict{ScriptVerdict::none};
+    mutable uint32_t      script_verdict_flags{0};
+    mutable uint256       script_verdict_spks;
 
     uint64_t modified_fee() const { return fee + fee_delta; }
 
@@ -258,6 +269,13 @@ public:
                                              uint32_t nIn,
                                              const std::vector<uint8_t>& script_pubkey,
                                              uint32_t script_flags)>;
+    // The same check over ALL inputs of one tx: (serialized tx bytes, the
+    // scriptPubKey of every input in input order, script flags). True iff
+    // every input satisfies its scriptPubKey. One call parses the tx once.
+    using TxScriptCheckFn = std::function<bool(
+        const std::vector<uint8_t>& tx_bytes,
+        const std::vector<std::vector<uint8_t>>& script_pubkeys,
+        uint32_t script_flags)>;
     static constexpr size_t DEFAULT_MAX_BYTES   = 300ULL * 1024 * 1024;
     static constexpr time_t DEFAULT_EXPIRY_SECS = 14 * 24 * 3600;
 
@@ -834,7 +852,9 @@ public:
     // PR-C4 (embedded-fold-checkscripts): wire a consensus-exact
     // CheckInputScripts callback over the SAME at-tip fold view C1 prices from.
     // For each candidate served/admitted mempool tx, the template selector runs
-    // this over EVERY input -- resolving the referenced coin's scriptPubKey from
+    // this over EVERY input, once per entry and flag set (the verdict stays on
+    // the entry, entry_scripts_ok_locked) -- resolving on every build the
+    // referenced coin's scriptPubKey from
     // our own UTXO view / in-pool parent / the at-tip fold -- and EXCLUDES the tx
     // (fail-closed, whole package dropped) if any input's scriptSig does not
     // satisfy it, or the coin cannot be resolved at-tip. The callback is
@@ -845,7 +865,15 @@ public:
     // => the selector skips the check entirely and is byte-identical to master.
     // Reward-safe: a script check can only DROP a tx from the template (lose its
     // fee), never inflate value or admit an invalid tx.
-    void set_script_check(ScriptCheckFn fn) { m_script_check = std::move(fn); }
+    // `all_inputs` is the same check in one call per tx; unset => the selector
+    // calls `fn` per input. A new checker starts without stored verdicts.
+    void set_script_check(ScriptCheckFn fn, TxScriptCheckFn all_inputs = {})
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_script_check    = std::move(fn);
+        m_tx_script_check = std::move(all_inputs);
+        for (auto& [id, e] : m_pool) e.script_verdict = MempoolEntry::ScriptVerdict::none;
+    }
     bool has_script_check() const { return static_cast<bool>(m_script_check); }
     /// THIRD SOURCE for FEE PRICING + selection vin resolution (W5-A) — the
     /// graduated full-history UTXO fold (fold_fee_source.hpp). DELIBERATELY a
@@ -1115,8 +1143,8 @@ public:
     /// after pricing, every input is script-verified once at admission with
     /// the full buried flag set (script_flags_for_height(0)); a failure, or an
     /// input whose scriptPubKey no at-tip source resolves, refuses by name
-    /// (inject-script-invalid). The selector keeps re-checking at each build
-    /// with the serving height's flags (the belt).
+    /// (inject-script-invalid). The selector checks it again at the first
+    /// build, with the serving height's flags (the belt).
     ///
     /// Caller holds no lock. Returns a named InjectGate verdict.
     InjectGate add_inject(const MutableTransaction& tx,
@@ -4354,25 +4382,13 @@ public:
                 // verify, or whose coin cannot be resolved at-tip, drops the
                 // WHOLE package (fail-closed) -- the tx is never emitted. A DIP2
                 // input-free special tx (type-9 asset unlock) has no scripts to
-                // check and passes this block unchanged.
-                if (m_script_check && !e->tx.vin.empty()) {
-                    const uint32_t sflags = script_flags_for_height(next_height);
-                    std::vector<uint8_t> tx_bytes;
-                    {
-                        auto ps = ::pack(e->tx);
-                        auto sp = ps.get_span();
-                        const auto* b = reinterpret_cast<const uint8_t*>(sp.data());
-                        tx_bytes.assign(b, b + sp.size());
-                    }
-                    bool scripts_ok = true;
-                    for (uint32_t vi = 0; vi < e->tx.vin.size(); ++vi) {
-                        ::core::coin::Outpoint op(e->tx.vin[vi].prevout.hash,
-                                                 e->tx.vin[vi].prevout.index);
-                        std::vector<uint8_t> spk;
-                        if (!resolve_input_spk_locked(op, spk)) { scripts_ok = false; break; }
-                        if (!m_script_check(tx_bytes, vi, spk, sflags)) { scripts_ok = false; break; }
-                    }
-                    if (!scripts_ok) { ok = false; break; }
+                // check and passes this block unchanged. The coins are looked
+                // up on every build; the scripts run once per entry and flag
+                // set (entry_scripts_ok_locked).
+                if (m_script_check && !e->tx.vin.empty()
+                    && !entry_scripts_ok_locked(*e, script_flags_for_height(next_height))) {
+                    ok = false;
+                    break;
                 }
                 // PER-TYPE special-tx admission (see SpecialTxSelectMask):
                 // the legacy exclude_special=true collapses to admits()==false
@@ -4478,6 +4494,18 @@ public:
                     && !m_relay_locks.is_locked(e->txid)
                     && !m_verified_locks.has(e->txid)
                     && now_ts - e->time_added < WAIT_FOR_ISLOCK_TIMEOUT_SECS) {
+                    ok = false;
+                    break;
+                }
+
+                // G4 for an asset unlock: it spends no coin, so the vin
+                // check below never sees it. An islock on it names one
+                // outpoint derived from its withdrawal index (lock_inputs),
+                // and a block carrying an unlock whose index is locked to
+                // another txid is conflict-tx-lock in Dash Core as well.
+                if (is_asset_unlock_payload(e->tx)
+                    && islock_g4_refuses(m_verified_locks, m_relay_locks,
+                                         asset_unlock_lock_input(e->tx), e->txid)) {
                     ok = false;
                     break;
                 }
@@ -4938,6 +4966,8 @@ private:
     // over the at-tip fold view. EMPTY on master / when the flag is off (the
     // selector then never calls it => byte-identical pricing AND selection).
     ScriptCheckFn                                     m_script_check;
+    // The same check in one call per tx (set_script_check); may be empty.
+    TxScriptCheckFn                                   m_tx_script_check;
 
     // PR-C4: DASH consensus script-verify flag bits. Values are dashcore's
     // SCRIPT_VERIFY_* (script/interpreter.h) == dashconsensus_SCRIPT_FLAGS_*
@@ -4993,6 +5023,51 @@ private:
         ::core::coin::Coin fc;
         if (fold_resolve(op, fc)) { spk_out = fc.scriptPubKey.m_data; return true; }
         return false;
+    }
+
+    // The input-script check of one pool entry under `flags`, for template
+    // selection. Every input's coin is looked up on every build and a missing
+    // one fails the entry; only the scripts themselves are not run again while
+    // the flags and the scriptPubKeys found equal those of the stored verdict.
+    // Caller holds m_mutex and m_script_check is set.
+    bool entry_scripts_ok_locked(const MempoolEntry& e, uint32_t flags) const {
+        std::vector<std::vector<uint8_t>> spks(e.tx.vin.size());
+        std::vector<uint8_t> all;   // every scriptPubKey behind its length
+        for (size_t vi = 0; vi < spks.size(); ++vi) {
+            const auto& prevout = e.tx.vin[vi].prevout;
+            if (!resolve_input_spk_locked(::core::coin::Outpoint(prevout.hash, prevout.index),
+                                          spks[vi]))
+                return false;
+            const uint32_t len = static_cast<uint32_t>(spks[vi].size());
+            for (int shift = 0; shift < 32; shift += 8)
+                all.push_back(static_cast<uint8_t>(len >> shift));
+            all.insert(all.end(), spks[vi].begin(), spks[vi].end());
+        }
+        const uint256 spks_hash =
+            ::Hash(std::span<const unsigned char>(all.data(), all.size()));
+        using Verdict = MempoolEntry::ScriptVerdict;
+        if (e.script_verdict != Verdict::none && e.script_verdict_flags == flags
+            && e.script_verdict_spks == spks_hash)
+            return e.script_verdict == Verdict::pass;
+
+        std::vector<uint8_t> tx_bytes;
+        {
+            auto ps = ::pack(e.tx);
+            auto sp = ps.get_span();
+            const auto* b = reinterpret_cast<const uint8_t*>(sp.data());
+            tx_bytes.assign(b, b + sp.size());
+        }
+        bool pass = true;
+        if (m_tx_script_check) {
+            pass = m_tx_script_check(tx_bytes, spks, flags);
+        } else {
+            for (uint32_t vi = 0; pass && vi < spks.size(); ++vi)
+                pass = m_script_check(tx_bytes, vi, spks[vi], flags);
+        }
+        e.script_verdict       = pass ? Verdict::pass : Verdict::fail;
+        e.script_verdict_flags = flags;
+        e.script_verdict_spks  = spks_hash;
+        return pass;
     }
 
     // add_inject (1) .. (2b): the chain-state-independent checks, shared with

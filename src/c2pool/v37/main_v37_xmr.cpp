@@ -872,7 +872,9 @@ static pb::BallotChoice ballot_now(pb::PathbNode& n, const std::optional<std::ui
 static const char* template_status_name(pb::TemplateStatus s) {
     switch (s) {
         case pb::TemplateStatus::Ok: return "ok";
-        case pb::TemplateStatus::NoPathbPeer: return "no Path B peer (--pathb-launch for the pool's first node)";
+        case pb::TemplateStatus::NoPathbPeer: return "no Path B peer (this node's chain may be behind: it waits for one)";
+        case pb::TemplateStatus::WaitingForChain: return "waiting for the pool's chain";
+        case pb::TemplateStatus::SignRefused: return "the launch sign was not written: the program ends";
         case pb::TemplateStatus::CatchingUp: return "catching up (the first catch-up round, or verified headers being fetched)";
         case pb::TemplateStatus::Poisoned: return "store poisoned";
         case pb::TemplateStatus::RestsOnClaims: return "rests on claims (joiner path)";
@@ -1019,8 +1021,6 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         backend->stop();
         return 2;
     }
-    const std::uint8_t hf = tipw->hf_child;
-    const std::uint64_t z_lt = tipw->ltem_child;
 
     // ---- the start-up checks (E1) ----
     pb::StartupInputs in;
@@ -1033,16 +1033,6 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     in.rp = RP;
     in.T.compiled.push_back(pb::CompiledEpoch{0, G, rules0});
     in.deployments = deployments;
-    in.hf = hf;
-    in.z_lt_view = z_lt;
-    const std::optional<pb::RelayBuffers> buffers = pb::relay_buffers_default(hf, z_lt, P.r_max);
-    if (!buffers) {
-        std::printf("REFUSED: no relay buffers for hf %u and Z_lt %llu\n", static_cast<unsigned>(hf),
-                    static_cast<unsigned long long>(z_lt));
-        backend->stop();
-        return 2;
-    }
-    in.buffers = *buffers;
     in.genesis_from = pf.genesis_from;
     in.raw = pb::RawStartInputs{pf.pool_genesis, pf.pool_genesis_height};
     in.hash_at = [nn](std::uint64_t h) -> std::optional<pb::Hash32> {
@@ -1050,8 +1040,62 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         if (!b) return std::nullopt;
         return b->id;
     };
-    in.monero_tip = tip->height;
-    const pb::StartupResult sr = pb::startup_checks(in);
+    std::uint8_t hf = 0;
+    std::uint64_t z_lt = 0;
+    std::optional<pb::RelayBuffers> buffers;
+    // the checks at the follower's tip of the moment: its hf, Z_lt and relay buffers read again each time (none: the
+    // weights of a new tip are not recorded yet)
+    const auto checks_now = [&]() -> std::optional<pb::StartupResult> {
+        const std::optional<node::ChainMainBlock> t = nn->index().tip();
+        std::optional<pb::RowWeights> w;
+        if (t) w = rows.weights(t->id);
+        if (!w) return std::nullopt;
+        tip = t;
+        tipw = w;
+        hf = w->hf_child;
+        z_lt = w->ltem_child;
+        buffers = pb::relay_buffers_default(hf, z_lt, P.r_max);
+        if (!buffers) {
+            pb::StartupResult r;
+            r.refused = pb::StartupStep::RelayBuffers;
+            r.why = "no relay buffers for hf " + std::to_string(static_cast<unsigned>(hf)) + " and Z_lt " + std::to_string(z_lt);
+            return r;
+        }
+        in.hf = hf;
+        in.z_lt_view = z_lt;
+        in.buffers = *buffers;
+        in.monero_tip = t->height;
+        return pb::startup_checks(in);
+    };
+    // a starting block not deep enough yet: the start waits here, before the store, the relay and the listener
+    std::signal(SIGINT, on_sigint);
+    std::signal(SIGTERM, on_sigint);
+    const auto wait_clock_s = []() { return pb::RelayClock::system().mono_ms() / 1000; };
+    std::uint64_t last_wait_line_s = wait_clock_s();
+    const pb::StartOutcome so = pb::start_when_deep(
+            checks_now,
+            [&] {
+                // the follower goes on as in the serve loop: the consumer frontier
+                if (chain.set_booking_frontier)
+                    if (const auto f = rows.frontier()) chain.set_booking_frontier(*f);
+                if (!g_stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                return !g_stop.load();
+            },
+            [&](const pb::StartupResult* r, bool first) {  // none: no weights yet, a moment at a new tip as a rule
+                const std::uint64_t now = wait_clock_s();
+                if (!first && (cfg.status_every_s == 0 || now < last_wait_line_s + cfg.status_every_s)) return;
+                last_wait_line_s = now;
+                std::printf("%s\n", (r != nullptr ? pb::start_wait_line(*r) : pb::start_weights_line()).c_str());
+                std::fflush(stdout);
+            });
+    if (so.stopped) {
+        std::string w;
+        if (!rows.save(w)) std::printf("follower: row weights save FAILED: %s\n", w.c_str());
+        backend->stop();
+        std::printf("c2pool-v37-xmr: stopped\n");
+        return 0;
+    }
+    const pb::StartupResult& sr = so.result;
     if (!sr.ok()) {
         std::printf("REFUSED: %s\n", sr.why.c_str());
         backend->stop();
@@ -1112,9 +1156,19 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     li.p = P;
     li.rp = RP;
     li.T = nc.T;
-    li.journal_depth = nc.journal_depth;
     li.chain = nc.record_chain;
-    pb::LoadResult lr = pb::pathb_load(*kv, sr.identity.pool_id, G, li);
+    // the depth asked (--journal-depth) and the depth the node runs with, which every reader of the configuration sees;
+    // the prune alone keeps what the depth asked needs
+    const std::uint64_t depth_asked = in.journal_depth;
+    const std::uint64_t depth_floor = pb::journal_j0(P, pb::kSealDepth);
+    pb::StoreForStart started = pb::load_store_for_start(
+            [&](std::uint64_t depth) {
+                li.journal_depth = depth;
+                return pb::pathb_load(*kv, sr.identity.pool_id, G, li);
+            },
+            depth_floor, depth_asked);
+    pb::configure_depths(nc, started, depth_asked);
+    pb::LoadResult& lr = started.lr;
     if (lr.fault != pb::StoreFault::None && lr.fault != pb::StoreFault::NoHead && !pb::store_readable(*kv)) {
         // a store LevelDB cannot read: an adoption could not write into it; moved aside, an empty store in its place
         // (the load failure stands: the joiner path)
@@ -1129,6 +1183,28 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         std::printf("store: %s unreadable (a LevelDB scan failed): moved aside to %s; an empty store in its place\n",
                     store_dir.string().c_str(), moved.c_str());
     }
+
+    // ---- the launch sign: beside the store directory, one per network and pool id ----
+    // at an empty start it says "not yet", durable before the node, the relay and the listeners are there
+    pb::LaunchSignFile sign(netdir / pb::launch_sign_file_name(static_cast<std::uint8_t>(lnet), hex_of(sr.identity.pool_id)),
+                            static_cast<std::uint8_t>(lnet), hex_of(sr.identity.pool_id), store_dir);
+    const bool empty_start = lr.fault == pb::StoreFault::NoHead ||
+                             (lr.fault == pb::StoreFault::None && lr.state && lr.state->tree.best().pos == 0);
+    bool sign_owed = false;  // the log said that the sign is not written and the node goes on (launch_sign_owed_line)
+    if (empty_start && !sign.not_yet()) {
+        // a sign that is not there and one that says "not yet" are the same to every later start: a node on which no
+        // order can count starts without it; a node with the order would end at its first carrier, so it does not start
+        if (pb::launch_sign_needed(pf.launch, sr.identity.form == pb::GenesisForm::Derived,
+                                   pb::starting_block_depth(tip->height, sr.identity.height))) {
+            std::printf("REFUSED: the launch sign %s was not written: %s; nothing was placed\n", sign.path().c_str(),
+                        sign.why().c_str());
+            backend->stop();
+            return 2;
+        }
+        std::printf("%s\n", pb::launch_sign_owed_line(sign, pf.launch).c_str());
+        sign_owed = true;
+    }
+    if (empty_start && pf.launch && sign.sign() != pb::LaunchSign::None) std::printf("launch: %s\n", sign.line().c_str());
 
     // ---- the node's I/O ----
     std::vector<pb::TemplateTx> cur_cands;   // the serve loop's ready snapshot (read by make_template, main thread)
@@ -1162,6 +1238,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         return b->id;
     };
     io.tx_source = [&cur_cands]() { return cur_cands; };
+    io.monero_synced = [nn]() { return nn->index().sync_state().synced; };
+    io.launch_sign = [&sign]() { return sign.sign(); };
+    io.sign_chain = [&sign]() { return sign.held(); };
 
     // ---- the Path B relay node (one node lock for every PathbNode call) ----
     pb::PathbRelayOptions ro;
@@ -1219,12 +1298,20 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         node = std::make_unique<pb::PathbNode>(nc, io, std::move(*lr.state), kv.get());
         std::printf("store: %s loaded: best position %llu\n", store_dir.string().c_str(),
                     static_cast<unsigned long long>(node->tree().best().pos));
+        if (nc.journal_depth < depth_asked)
+            std::printf("%s\n", pb::store_carries_line(store_dir.string(), nc.journal_depth, depth_asked, depth_floor)
+                                        .c_str());
         std::printf("store: side carriers (K_PSIDE): %zu placed, %zu skipped, %zu torn rows moved aside\n",
                     side_loaded, side_skipped, side_aside);
     } else {
         node = std::make_unique<pb::PathbNode>(nc, io, kv.get(), pb::PathbNode::LoadFailed{});
-        std::printf("store: %s load failed (fault %u at %llu, check %u): the joiner path\n", store_dir.string().c_str(),
-                    static_cast<unsigned>(lr.fault), static_cast<unsigned long long>(lr.at), static_cast<unsigned>(lr.check));
+        // the joiner path
+        std::printf("%s\n", pb::store_failed_lines(store_dir.string(), started, depth_floor).c_str());
+    }
+    if (node->sign_refused()) {  // the loaded store holds a chain and the sign could not say so: nothing has started
+        std::printf("%s\n", pb::launch_sign_refused_line(sign).c_str());
+        backend->stop();
+        return 2;
     }
     relay->attach(*node);
     {
@@ -1575,6 +1662,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         std::printf("follower: row weights %s\n", w.c_str());
     });
     LaneSuspendState lane_state;
+    bool launch_job_out = false;                  // a job at the first position given out
+    LaunchJobs launch_state = LaunchJobs::Stand;  // what becomes of such jobs (launch_jobs)
     bool have_state = false;
     pb::Hash32 last_best{};
     pb::ServePassState serve_state;  // the serve pass's state across passes (pathb_serve_pass.hpp)
@@ -1597,9 +1686,14 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     struct NodeView {
         pb::Hash32 best{};
         std::uint64_t pos = 0;
+        std::uint64_t base = 0;  // the lowest fork its own switch rewinds to
         std::string cum_work;
         pb::PathbNode::HoldState hold{};
         bool poisoned = false;
+        bool sign_refused = false;
+        std::string sign_line;                                     // the launch sign's line of this pass; empty: none
+        bool first_position = false;                               // the best tip is the first position
+        pb::LaunchReason launch = pb::LaunchReason::NotGiven;      // does the launch order count now, or why not
         bool rests_on_claims = false;
         std::size_t pending = 0;
         std::size_t deferred = 0;
@@ -1625,9 +1719,17 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             const pb::CarrierNode& b = n.tree().best();
             v.best = b.id;
             v.pos = b.pos;
+            v.base = n.rewind_base();
             v.cum_work = u128_dec(b.cum_work.lo, b.cum_work.hi);
             v.hold = n.hold_state();
             v.poisoned = n.poisoned();
+            v.sign_refused = n.sign_refused();
+            if (!sign_owed && n.sign_owed())  // read under the node lock, as the sign is written
+                v.sign_line = pb::launch_sign_owed_line(sign, pf.launch);
+            else if (sign_owed && sign.sign() == pb::LaunchSign::Held)
+                v.sign_line = pb::launch_sign_written_line(sign);
+            v.first_position = n.at_first_position();
+            v.launch = n.launch_reason();
             v.rests_on_claims = n.rests_on_claims();
             v.pending = n.pending().size();
             v.deferred = n.deferred().size();
@@ -1667,6 +1769,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 #endif
 
     AltBytes alt_bytes;
+    bool sign_refused = false;  // the loop ended by a launch sign that was not written, not by a stop signal
     while (!g_stop.load()) {
         const std::uint64_t now = mono_s();
         apply_alt_bytes(cfg, rows, nn->index(), alt_bytes, "follower");
@@ -1714,12 +1817,22 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 
         // 2. the best tip and hold()
         const NodeView nv = node_view(now);
+        if (nv.sign_refused) {  // the store holds a carrier and the launch sign could not say so: the program ends
+            std::printf("%s\n", pb::launch_sign_refused_line(sign).c_str());
+            sign_refused = true;
+            break;
+        }
+        if (!nv.sign_line.empty()) {  // not written and the node goes on, or written after that: one line each
+            std::printf("%s\n", nv.sign_line.c_str());
+            sign_owed = !sign_owed;
+        }
         const bool best_moved = !have_state || nv.best != last_best;
 
         // 3. the serve pass (pathb_serve_pass.hpp). 3a: the template (E2) without the carried list, at a new best tip,
         //    a Monero tip, the source's prev_id, or (behind the refresh throttle) the source's epoch or no template
-        //    held; a status other than Ok and NoTemplate clears the job source. 3a': the lane state (HOLD and
-        //    FORK-FUSE). The --mine hits drained under the gate this pass computes. 3b: one carried-list tick (one
+        //    held; a status other than Ok and NoTemplate clears the job source. 3a': the lane state (HOLD,
+        //    FORK-FUSE, a launch order that cannot count again); a launch order that waits clears the job source.
+        //    The --mine hits drained under the gate this pass computes. 3b: one carried-list tick (one
         //    build) on the template made this pass, or on the held one on a NoTemplate pass or a check (the throttle
         //    passed, nothing else due): the made template set with its list, the held one re-issued when its list
         //    changed; a subject off the best tip voids the list (a made template is dropped, the next pass attempts).
@@ -1768,16 +1881,32 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 tstatus_why = pb::template_network_reason(tnet);
             } else if (t.status == pb::TemplateStatus::NoTemplate) {
                 template_kept = jobs.has_template();   // the previous template stays (E2 step 8)
+            } else if (t.status == pb::TemplateStatus::WaitingForChain) {
+                tstatus_why = pb::launch_reason_text(t.launch);
             }
             return t;
         };
         ops.clear = [&] { jobs.clear(); };
         ops.lane_update = [&] {
-            const LaneSuspendState::Edge edge = lane_state.update(nv.hold.hold, fork_fuse);
+            const LaunchJobs launch_was = launch_state;
+            launch_state = launch_jobs(launch_was, nv.first_position, nv.launch == pb::LaunchReason::Counts,
+                                       pb::launch_can_count_again(nv.launch), launch_job_out,
+                                       tstatus == pb::TemplateStatus::Ok);
+            // as after a DEFER: no new job, a share on an old one is stale, a Monero block on it still goes out
+            if (launch_jobs_gone(launch_state) && jobs.has_template()) jobs.clear();
+            if (launch_state == LaunchJobs::Withdrawn && launch_was != LaunchJobs::Withdrawn)
+                std::printf("launch: the jobs at the first position are withdrawn: %s; the miners stay connected and "
+                            "get work when the order counts again or the pool's chain is here\n",
+                            pb::launch_reason_text(nv.launch).c_str());
+            const LaneSuspendState::Edge edge =
+                    lane_state.update(nv.hold.hold, fork_fuse, launch_state == LaunchJobs::Over);
             if (edge.suspend_edge || edge.resume_edge)
                 std::printf("lane %s: causes=%s (epoch %u, H_hold %llu)\n", edge.suspend_edge ? "SUSPEND" : "RESUME",
                             LaneSuspendState::names(edge.causes).c_str(), static_cast<unsigned>(nv.hold.epoch_cur),
                             static_cast<unsigned long long>(nv.hold.h_hold));
+            if (edge.added & LaneSuspendState::kLaunchOver)
+                std::printf("launch: the jobs at the first position are withdrawn and the miners' connections closed: %s\n",
+                            pb::launch_reason_text(nv.launch).c_str());
             if (nv.hold.hold && edge.suspend_edge)
                 std::printf("HOLD: epoch %u, x=%llu, H_act %llu: rules-behind -> upgrade\n",
                             static_cast<unsigned>(nv.hold.epoch_cur), static_cast<unsigned long long>(nv.hold.x),
@@ -1818,6 +1947,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         };
         ops.set_template = [&](const pb::PathbTemplate& t, const pb::JobNetwork& net) {
             const std::uint32_t tid = jobs.set_template(t, net);
+            if (t.x == 1) launch_job_out = true;
             template_kept = false;
             ++templates;
             seed_counts.on_set(tnet);
@@ -1975,9 +2105,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(nv.leaf_count), nv.pending, nv.deferred,
                         static_cast<unsigned long long>(nv.sw.last_repended), static_cast<unsigned long long>(nv.sw.last_lost),
                         static_cast<unsigned long long>(nv.sw.switches), template_status_name(tstatus),
-                        tstatus_why.empty() ? "" : " ", tstatus_why.c_str(), static_cast<unsigned long long>(templates));
+                        tstatus_why.empty() ? "" : tstatus == pb::TemplateStatus::WaitingForChain ? ": " : " ", tstatus_why.c_str(),
+                        static_cast<unsigned long long>(templates));
             std::printf("%s\n", pb::status_time_line(status_t_ms).c_str());
             std::printf("%s\n", pb::status_roots_line(cur ? &cur->tip : nullptr).c_str());
+            if (const std::optional<std::string> jl = pb::journal_depth_line(nv.pos, nv.base, depth_asked))
+                std::printf("%s\n", jl->c_str());
             if (nv.poisoned || fork_fuse || template_kept || nv.coinbase_internal != 0 || nv.hold.hold)
                 std::printf("  ALARM:%s%s%s%s%s\n", nv.poisoned ? " store-poisoned(no template; the joiner path at the next start)" : "",
                             fork_fuse ? " fork-fuse" : "", template_kept ? " template-kept" : "",
@@ -2268,7 +2401,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     const pb::OrderedStop ostop = pb::ordered_stop(sops);
     for (const std::string& n : ostop.not_run) std::printf("stop: NOT RUN: %s\n", n.c_str());
     std::printf("c2pool-v37-xmr: stopped\n");
-    return 0;
+    return sign_refused ? 2 : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -2460,9 +2593,10 @@ static void print_help() {
             "  --pool-genesis-height <H>    the height of the network's default raw genesis (regtest, testnet, stagenet)\n"
             "  --lane-chain <id>            the chain id of the pool identity (default 0)\n"
             " the pool:\n"
-            "  --pathb-launch               the pool's first node: build templates with no Path B peer\n"
+            "  --pathb-launch               the launch order: this node may begin the pool's chain, on the launch day only\n"
+            "                               (every other node waits for the pool's chain and gives out no work)\n"
             "  --vote no                    ballot no for the open deployment (default yes)\n"
-            "  --journal-depth <n>          positions rewound by the journal (default and floor 1152; raise only)\n"
+            "%s"
             "  --pathb-deployments <file>   kind-2 deployment descriptors, 59-byte records (test networks)\n"
             "  --pathb-key-cache-mb <n>     the coinbase key cache (default 64)\n"
             "  --pathb-penalty-fill         fill the template into the penalty zone (default off)\n"
@@ -2545,7 +2679,8 @@ static void print_help() {
             "  --alt-max-blocks <n>         alternative Monero blocks the follower keeps and serves (default 720 = k_alt,\n"
             "                               one full context climb; at least 1)\n"
             "  --alt-max-bytes <n>          lowers the bytes of verified alternative blocks kept (derived: the blocks x\n"
-            "                               the context block cap at the node's view)\n");
+            "                               the context block cap at the node's view)\n",
+            pb::journal_depth_help().c_str());
 }
 
 int main(int argc, char** argv) {

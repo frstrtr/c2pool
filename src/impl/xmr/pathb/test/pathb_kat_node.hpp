@@ -85,6 +85,8 @@ struct Harness {
     std::optional<std::uint64_t> headers_frame;         // P-14 (default: the frame buffer)
     std::uint64_t serve_cap = UINT64_MAX;               // P-48's lower fixed cap
     std::uint64_t pending_cap = 0;                      // P-09 (0: the default)
+    bool mon_synced = true;                             // the Monero view synced (the launch order's input)
+    std::map<std::size_t, pb::LaunchSign> launch_signs;  // what a node's directory says of a chain it held (default: None)
     std::vector<SeedOf> seed_ofs;                       // each node's seed_of, kept beside the node (keep_seed_of)
 
     explicit Harness(const KatNet& n) : net(n) {}
@@ -163,6 +165,11 @@ struct Harness {
         o.flood = [this, self](const std::vector<std::uint8_t>& f, std::optional<std::uint64_t> except) {
             for (std::size_t j = 0; j < nodes.size(); ++j)
                 if (j != self && (!except || *except != j)) q.push_back(Msg{self, j, f});
+        };
+        o.monero_synced = [this] { return mon_synced; };
+        o.launch_sign = [this, self] {
+            const auto it = launch_signs.find(self);
+            return it == launch_signs.end() ? pb::LaunchSign::None : it->second;
         };
         keep_seed_of(self, o.seed_of);
         return o;

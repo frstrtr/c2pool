@@ -2022,8 +2022,14 @@ TEST(DashTipMnlistdiffAuth, K4_EveryHeldBaseAskGoesThroughThePlan)
               std::string::npos);
     EXPECT_NE(maint.find("refused_peer ? TipAskPath::RefusalReask : TipAskPath::TimeoutReask, target);"),
               std::string::npos);
-    EXPECT_EQ(count_of(maint, "send_tip_reask("), 3u)
-        << "its definition, the refusal re-ask and the timeout re-ask";
+    EXPECT_EQ(count_of(maint, "send_tip_reask("), 4u)
+        << "its definition, the refusal re-ask, the timeout re-ask and the "
+           "empty-list re-ask";
+    EXPECT_EQ(count_of(maint, "send_tip_reask(req->target, nullptr"), 2u)
+        << "the timeout re-ask and the empty-list re-ask go through the plan";
+    EXPECT_EQ(count_of(maint, "m_on_sml_rerequest_no_strike("), 1u);
+    EXPECT_NE(maint.find("m_on_sml_rerequest_no_strike(plan.base, target);"), std::string::npos)
+        << "the no-strike re-ask also takes its base from the plan";
 }
 
 // K5: Shadow counts NotNewer with the diff's own context. With the header
