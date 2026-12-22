@@ -12,7 +12,7 @@
 //       (randomx_verify.hpp) over the same blob with the reported nonce
 //       patched in — i.e. the miner is a client of librandomx, not a second
 //       implementation of it; and every hit is told to the caller once it is
-//       in the queue (set_on_hit);
+//       in the queue, so that a caller who is told finds it (set_on_hit);
 //   K3  the reported achieved_target is exactly the top 64-bit LE word of the
 //       hash, the same number xmr_stratum.cpp computes for a submit;
 //   K4  no false positives: an impossible network target yields zero block
@@ -399,8 +399,18 @@ int main(int argc, char** argv) {
         o.large_pages = true;         // K5: ask for them; must degrade, not die
         o.pin_threads = true;
         std::atomic<std::uint64_t> told{0};  // outlives the miner
+        struct {                             // ... and this: until `done` a worker waits in its word
+            std::mutex m;
+            std::condition_variable cv;
+            bool done = false;
+        } look;
         mn::CpuMiner miner(o);
-        miner.set_on_hit([&told] { told.fetch_add(1); });
+        miner.set_on_hit([&told, &look] {
+            std::unique_lock<std::mutex> lk(look.m);
+            told.fetch_add(1);
+            look.cv.notify_all();
+            look.cv.wait_for(lk, std::chrono::seconds(10), [&look] { return look.done; });
+        });
 
         mn::MinerJob job;
         job.blob           = make_blob();
@@ -422,6 +432,24 @@ int main(int argc, char** argv) {
         const int want_hits = quick ? 2 : 4;
         std::vector<mn::MinerHit> hits;
         const auto deadline = t0 + std::chrono::seconds(180);
+        // the first word: every worker that found a hit waits in it, so what is in the queue now was put there before it.
+        // More hits than workers and no word: none is told
+        {
+            std::unique_lock<std::mutex> lk(look.m);
+            while (told.load() == 0 && std::chrono::steady_clock::now() < deadline &&
+                   miner.stats().shares <= static_cast<std::uint64_t>(o.threads))
+                look.cv.wait_for(lk, std::chrono::milliseconds(10));
+        }
+        mn::MinerHit first;
+        const bool at_once = told.load() != 0 && miner.pop_hit(first);
+        if (at_once) hits.push_back(first);
+        {
+            std::lock_guard<std::mutex> lk(look.m);
+            look.done = true;
+        }
+        look.cv.notify_all();
+        check(at_once, "K2.d a hit that was told can be taken at once",
+              "told " + std::to_string(told.load()));
         while (static_cast<int>(hits.size()) < want_hits &&
                std::chrono::steady_clock::now() < deadline) {
             mn::MinerHit h;
