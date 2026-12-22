@@ -59,9 +59,10 @@
 //                     memory is short, not at all; the rows that stay in the heap
 //                     do not move. The heap and the overlay stop growing with the
 //                     chain.
-//   H  KEY IMAGES  -- one that shares its first eight bytes with a part's is told
-//                     from it, and the set names that part, once: its file may be
-//                     damaged. The table of the parts' key images has one chain a
+//   H  KEY IMAGES  -- one that shares its first eight bytes with a part's is called
+//                     spent, and the set names that part, once: its file may be
+//                     damaged. A block of the chain is judged by all thirty-two
+//                     bytes. The table of the parts' key images has one chain a
 //                     key at every size, finds each key under its own number, and
 //                     takes a part's keys whole or not at all.
 //
@@ -807,16 +808,17 @@ static void part_growth(std::mt19937_64& r) {
 // ---------------------------------------------------------------------------
 static void part_key_images(std::mt19937_64& r) {
     ChainOutputSet set(0);
-    Hash key = rnd_hash(r), ninth = key, last = key;
-    ninth[8] ^= 1;    // the first byte behind the eight the table holds
+    Hash key = rnd_hash(r), eighth = key, ninth = key, last = key;
+    eighth[7] ^= 1;   // the last of the eight bytes the table holds
+    ninth[8] ^= 1;    // the first behind them
     last[31] ^= 1;
     std::vector<MadePart> made;
     std::string why;
     const bool fed = set.on_block_connected(block(1, 0, id_of(1), {}, {rnd_hash(r), key}))
                      && set.on_block_connected(block(2, 0, id_of(2), {}, {rnd_hash(r)}));
     const std::size_t n = make_parts(set, 1, 1, made, why), spent = set.spent_count();
-    checkf(fed && n == 1 && spent == 3 && set.is_spent(key) && !set.is_spent(ninth) && !set.is_spent(last),
-           "PART H: a key image that shares its first eight bytes with a part's and is not spent is not called spent (%s)",
+    checkf(fed && n == 1 && spent == 3 && set.is_spent(key) && set.is_spent(ninth) && set.is_spent(last) && !set.is_spent(eighth),
+           "PART H: a key image that shares its first eight bytes with a part's is called spent, one that shares seven is not (%s)",
            why.c_str());
     (void)set.take_doubted_part();
     const bool sure = set.is_spent(key) && !set.is_spent(rnd_hash(r)) && !set.take_doubted_part();
@@ -824,11 +826,12 @@ static void part_key_images(std::mt19937_64& r) {
     const auto doubted = set.take_doubted_part();
     checkf(sure && doubted && !made.empty() && *doubted == made.front().ref && !set.take_doubted_part(),
            "PART H: the set names the part whose row began like it, once, and none for a key image it is sure of");
+    // a block of the chain is judged by all thirty-two bytes: it spends what Monero says it spends
     const bool listed = set.on_block_connected(block(3, 0, id_of(3), {}, {last, key}));
-    checkf(listed && set.spent_count() == spent + 1 && set.is_spent(last) && !set.is_spent(ninth),
-           "PART H: a block that spends it enters it, and not the part's own once more (%zu entered)", set.spent_count() - spent);
-    checkf(set.on_block_disconnected(disc(3)) && set.spent_count() == spent && !set.is_spent(last) && set.is_spent(key),
-           "PART H: when the block leaves the chain it is unspent again, and the part's own is not");
+    checkf(listed && set.spent_count() == spent + 1 && set.is_spent(last),
+           "PART H: a block that spends one of them enters it, and not the part's own once more (%zu entered)", set.spent_count() - spent);
+    checkf(set.on_block_disconnected(disc(3)) && set.spent_count() == spent && set.is_spent(key),
+           "PART H: when the block leaves the chain it goes out again, and the part's own does not");
 
     PartKeyTable table;
     std::vector<std::uint64_t> keys;

@@ -10,9 +10,10 @@
 //
 // Which row of the output set's parts may hold a key image. A part's key images
 // stay in its file (chain/xmr_output_set.hpp); this table keeps the first eight
-// bytes of each in memory, so an unspent key image is told apart without a look
-// at the disk, and the row of a likely one is known at once. Eight bytes are no
-// answer by themselves: the caller compares all thirty-two in the file.
+// bytes of each in memory. They say by themselves whether a relayed transaction
+// spends an old output again, whatever became of the file since, and which row to
+// compare in all its thirty-two bytes where the very key image is asked for (a
+// connected block's).
 //
 // THE COST OF A KEY DOES NOT DEPEND ON HOW MANY THERE ARE. The table gets one
 // chain more with every key and never moves the others: a new chain takes over

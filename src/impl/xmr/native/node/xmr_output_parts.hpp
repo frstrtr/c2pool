@@ -225,9 +225,8 @@ std::size_t sweep_output_parts(const std::string& path, const std::vector<ChainO
 // Behind each save: one part is read through against its digest once more, in turn (`turn` counts them), and beside it
 // the one a key image cast doubt on since the last time. A doubt can come from a transaction nobody has checked yet, so
 // it costs one read more and takes no part's turn. A row that is served damaged makes an honest ring fail, and the peer
-// that relayed it is dropped for that; a spent key image reads as unspent: what is damaged the set asks no more
-// (part_is_damaged). `say(line)` tells the owner, of each damaged part once. A part that cannot be read now has its next
-// turn a round later.
+// that relayed it is dropped for that: what is damaged the set serves no more (part_is_damaged). `say(line)` tells the
+// owner, of each damaged part once. A part that cannot be read now has its next turn a round later.
 template <class Say>
 void read_parts_again(const std::string& path, ChainOutputSet& set, std::size_t& turn, Say say) {
     const std::vector<ChainOutputSet::PartRef> parts = set.parts();

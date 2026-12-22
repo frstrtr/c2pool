@@ -3265,9 +3265,9 @@ void test_the_parts_at_every_cut() {
             return n;
         };
         std::size_t turn   = 1;
-        const bool  unlike = ready && !p.set.is_spent(alike(9));
+        const bool  casts  = ready && p.set.is_spent(alike(9));   // called spent, and it casts its doubt
         if (ready) rt::read_parts_again(path, p.set, turn, say);
-        kat::checkf(unlike && turn == 2 && alarms() == 2 && p.set.damaged_parts() == 2,
+        kat::checkf(casts && turn == 2 && alarms() == 2 && p.set.damaged_parts() == 2,
                     "again: a part in doubt is read beside the one whose turn it is, and takes nobody's (%llu alarms: %s)",
                     (unsigned long long)alarms(), why.c_str());
         const auto resolves = [&](std::vector<std::uint64_t> ring) {
@@ -3277,9 +3277,15 @@ void test_the_parts_at_every_cut() {
         kat::check(ready && resolves({0, 7}) && resolves({24, 31, 32, 39}) && !resolves({8}) && !resolves({15}) && !resolves({16})
                        && !resolves({0, 23, 39}),
                    "again: no ring with a member in a damaged part is resolved, and every other one is");
-        kat::check(ready && p.set.is_spent(own(9)) && p.set.is_spent(alike(9)) && p.set.is_spent(alike(5)) && !p.set.is_spent(alike(1))
-                       && !p.set.is_spent(alike(13)) && p.set.is_spent(own(13)) && !p.set.is_spent(alike(18)),
-                   "again: eight bytes alike are spent in a damaged part, and all of them are asked elsewhere");
+        // blocks 1, 5, 9 and 13 stand in the four parts, 18 in the heap, 99 nowhere
+        bool eight = ready;
+        for (const std::uint64_t h : {1, 5, 9, 13}) eight = eight && p.set.is_spent(own(h)) && p.set.is_spent(alike(h));
+        kat::check(eight && p.set.is_spent(own(18)) && !p.set.is_spent(alike(18)) && !p.set.is_spent(tagged(99, 0, 5)),
+                   "again: eight bytes alike with a part's are spent, damaged or not, and in the heap all of them are asked");
+        (void)p.set.take_doubted_part();
+        const bool known = ready && p.set.is_spent(alike(9)) && !p.set.take_doubted_part();
+        const bool sound = ready && p.set.is_spent(alike(1)) && p.set.take_doubted_part() == parts[0];
+        kat::check(known && sound, "again: a part that is known to be damaged is in doubt no more, a sound one is");
         for (std::size_t i = 0; ready && i < parts.size(); ++i) rt::read_parts_again(path, p.set, turn, say);
         kat::checkf(ready && turn == 6 && alarms() == 2 && p.set.damaged_parts() == 2,
                     "again: it is said once of each, and a sound part is not damaged for a doubt (%llu alarms)",

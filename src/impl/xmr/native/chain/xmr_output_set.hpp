@@ -256,9 +256,14 @@ public:
     }
 
     // --- ISpentKeyImageView -------------------------------------------------
+    // Spent: in the heap, in the anchor snapshot, or alike in its first eight bytes with a key image of a part. These
+    // eight are in memory, taken when the part's bytes gave their digest, so a file that is damaged later lets no
+    // second spend pass. The price: with ten million key images in parts about one honest key image in 10^12 is
+    // called spent. This node then goes without that transaction's fee; the peer that sent it is not blamed, and
+    // every other node takes it.
     bool is_spent(const Hash& ki) const override {
         std::lock_guard<std::mutex> lk(mu_);
-        return spent_.find(ki) != spent_.end() || part_has_ki_(ki) || snap_has_ki_(ki);
+        return spent_.find(ki) != spent_.end() || part_begins_like_(ki) || snap_has_ki_(ki);
     }
 
     // --- chain feed ---------------------------------------------------------
@@ -722,10 +727,10 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return std::exchange(doubted_, std::nullopt);
     }
-    // The bytes the part `ref` is served from are not those of its digest any more. From here on no ring with a member in
-    // it is resolved (one judged by wrong bytes is held against the peer that sent it), and a key image counts as spent
-    // when its first eight bytes are those of one of the part's. Everything else is answered as before. true: it was not
-    // known. Until the set is loaded anew; a start reads the file, names it and walks.
+    // The bytes the part `ref` is served from are not those of its digest any more. From here on no ring with a member
+    // in it is resolved (one judged by wrong bytes is held against the peer that sent it), and none of its rows is
+    // compared with a key image: the eight bytes in memory answer alone. Everything else is answered as before. true:
+    // it was not known. Until the set is loaded anew; a start reads the file, names it and walks.
     bool part_is_damaged(const PartRef& ref) {
         std::lock_guard<std::mutex> lk(mu_);
         for (Part& p : parts_) {
@@ -1427,8 +1432,9 @@ private:
         return outputs_[static_cast<std::size_t>(i - parts_end_())];
     }
 
-    // The table in memory says which row may be this key image; all thirty-two bytes of the file decide, as long as they
-    // are the ones that were written.
+    // Whether this very key image is one of a part's: the table in memory says which row it may be, and all thirty-two
+    // bytes of the file decide, as long as they are the ones that were written. A row that begins like it and goes on
+    // otherwise casts a doubt on its part (take_doubted_part).
     bool part_has_ki_(const Hash& ki) const {
         return part_keys_.any(be_prefix_(ki.data()), [&](std::uint64_t number) {
             const auto above = std::upper_bound(parts_.begin(), parts_.end(), number,
@@ -1438,6 +1444,11 @@ private:
             if (!same) doubted_ = p.ref;
             return same;
         });
+    }
+    // Whether one of a part's begins like it, whatever the file says now.
+    bool part_begins_like_(const Hash& ki) const {
+        (void)part_has_ki_(ki);   // for the doubt it may cast
+        return part_keys_.any(be_prefix_(ki.data()), [](std::uint64_t) { return true; });
     }
 
     OutputRecord snap_output_(std::uint64_t i) const { return decode_row_(snap_.out_rows + i * OUT_ROW); }
