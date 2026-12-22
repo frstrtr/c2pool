@@ -497,7 +497,8 @@ inline std::set<Hash32> row_identities(const std::vector<BucketRow>& rows) {
 
 // rows_total against the LeafPayload: 0 iff raw_sum is 0; otherwise d_min <= raw_sum and
 // 1 <= rows_total <= raw_sum / K02 (each row holds a live receipt, and no receipt's work is under the lane's least
-// difficulty K02; the payload's own d_min bounds the chain's own shares alone, 0 where none stands in the bin).
+// difficulty K02; the payload's own d_min bounds the chain's own shares alone, 0 where none stands in the bin). A rules
+// epoch that admits receipts under K02 sets this bound anew.
 inline bool rows_total_ok(const L1Bucket& payload, std::uint32_t rows_total) {
     if (payload.raw_sum.is_zero()) return rows_total == 0;
     if (rows_total == 0 || payload.raw_sum < Work(payload.d_min)) return false;
