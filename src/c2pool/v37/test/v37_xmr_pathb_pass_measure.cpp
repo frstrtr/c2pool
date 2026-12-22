@@ -300,9 +300,9 @@ struct Pool {
         for (std::uint32_t i = 0; j && n.pending().size() < cap && i < 2 * cap; ++i) {
             pb::ReceiptBodyV3 r = j->body;
             r.blob.nonce = i;
-            std::vector<std::uint8_t> b;
-            pb::encode_receipt_body_v3(r, b);
-            (void)n.on_receipt_body(0, b);
+            const std::optional<std::vector<std::uint8_t>> f =
+                pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{r}, pb::kRuledLaneParams);
+            if (f) (void)n.on_receipts(0, *f);
         }
         return n.pending().size();
     }
