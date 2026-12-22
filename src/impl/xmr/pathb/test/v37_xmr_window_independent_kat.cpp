@@ -81,6 +81,8 @@ static bool to_u128(const char* s, pb::DNet& out) {
     return true;
 }
 
+// Every entry of these vectors is a share of the chain's own and nobody in them is under the spend floor by payee:
+// carried receipts and that floor are xmr_window_spend_floor_kat's (own_units, own_store).
 int main() {
     int skipped = 0;
     int compared = 0;

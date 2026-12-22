@@ -3763,6 +3763,74 @@ void wpre() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// cheap: receipts of the least difficulty beside a launch's climb. The pool climbs on eight Monero blocks, 100 shares on
+// each, and the dust bound ends its window at the third of them (b0 + 4). Receipts of 18,180 on position 0, on an early
+// share and on a side share of position 0 pass admission and are carried in the newest and in the oldest bin of that
+// window. On the node that carries them, on a second one that takes every frame and on one that joins, the window is the
+// one of a chain that carries none.
+// ---------------------------------------------------------------------------
+void cheap() {
+    JoinNet net(900, 1000000000000ull);  // D_net far above the pool's work: the dust bound alone ends a window
+    ChainShape shape;
+    shape.hof = [](std::uint64_t x) { return kLaneB0 + 2 + (x - 1) / 100; };
+    shape.carry_every = 0;
+    const Tweak no_gift = [](pb::ReceiptBodyV3& r) { r.side.give_author_bp = 0; };
+    KatNode a(net, kJ0), plain(net, kJ0), b(net, kJ0);
+    const pb::Hash32 g = a.tree.genesis().id;
+    grow(a, 2, shape);
+    const pb::CarrierBodyV3 side = carrier_on(a, g, kLaneB0 + 8, {}, 5, 8800001);
+    const pb::Hash32 y = pb::receipt_id(side.own);
+    const Admitted ys = admit_place(a, side);
+    check(ys.placed && ys.w.outcome == pb::WriteOutcome::SideBranch, "cheap: a side share on position 0: " + desc(ys.r));
+    grow(a, 798, shape);
+    grow(plain, 800, shape);
+    const std::uint64_t top = kLaneB0 + 9;  // the height of share 800
+    const pb::ReceiptBodyV3 r1 = body_on(a, g, top, 10, 8800010, no_gift);
+    const pb::ReceiptBodyV3 r3 = body_on(a, at_pos(a, 5), kLaneB0 + 4, 11, 8800011, no_gift);
+    const pb::ReceiptBodyV3 r2 = body_on(a, y, top, 12, 8800012, no_gift);
+    check(r1.side.t_origin == pb::kDMin && r2.side.t_origin == pb::kDMin && r3.side.t_origin == pb::kDMin,
+          "cheap: on position 0, on the side share and on share 5 the chain asks for 18,180");
+    const pb::CarrierBodyV3 c1 = carrier_on(a, at_pos(a, 800), top, {r1, r3}, 1, 8800020);
+    const Admitted a1 = admit_place(a, c1);
+    const pb::CarrierBodyV3 c2 = carrier_on(a, pb::receipt_id(c1.own), top, {r2}, 2, 8800021);
+    const Admitted a2 = admit_place(a, c2);
+    check(a1.placed && a2.placed && a.tree.best().pos == 802,
+          "cheap: shares 801 and 802 carry the three: " + desc(a1.r) + " / " + desc(a2.r));
+    const bool p1 = admit_place(plain, carrier_on(plain, at_pos(plain, 800), top, {}, 1, 8800020)).placed;
+    const bool p2 = p1 && admit_place(plain, carrier_on(plain, at_pos(plain, 801), top, {}, 2, 8800021)).placed;
+    check(p2, "cheap: the chain that carries none");
+    if (!a1.placed || !a2.placed || !p2) return;
+    for (const std::uint64_t x : {std::uint64_t{801}, std::uint64_t{802}}) {
+        const pb::TipWindow wa = a.window(at_pos(a, x)), wp = plain.window(at_pos(plain, x));
+        check(wa.ok() && wp.ok() && wp.oldest_bin == kLaneB0 + 4 && wa.oldest_bin == wp.oldest_bin
+                      && wa.window_root == wp.window_root && wa.window->weight.count(net.ids[10]) == 0
+                      && wa.window->weight.count(net.ids[11]) == 0 && wa.window->weight.count(net.ids[12]) == 0,
+              "cheap: the window at share " + std::to_string(x) + " is the one without them (oldest bin b0 + "
+                      + std::to_string(wa.oldest_bin - kLaneB0) + "), their payees are left out");
+    }
+    // a second node judges every frame itself
+    std::uint64_t placed = 0;
+    for (std::uint64_t x = 1; x <= 802; ++x) {
+        placed += admit_place(b, *a.bodies.get(at_pos(a, x))).placed ? 1 : 0;
+        if (x == 2) placed += admit_place(b, side).placed ? 1 : 0;
+    }
+    const pb::Hash32 tip = a.tree.best().id;
+    check(placed == 803 && digest_of(b, tip) == digest_of(a, tip) && b.window(tip).ok()
+                  && b.window(tip).window_root == a.window(tip).window_root,
+          "cheap: a second node takes every frame and has the same window (" + std::to_string(placed) + " placed)");
+    // a node that joins at share 801, which carries two of them
+    KatServer s(a, 241);
+    OneJoin o = join_at(net, s, 801);
+    check(o.r && o.r->end == pb::AttemptEnd::Completed, "cheap: the join completes" + (o.r ? ": " + rep_desc(*o.r) : ""));
+    if (!o.j->adopted()) return;
+    const pb::Hash32 t = at_pos(a, 801);
+    pb::JoinedState& js = *o.j->adopted();
+    const pb::TipWindow wj = pb::evaluate_window_at(*js.store, t, a.prev_of(t), *js.inputs().monero, 16, net.author_id);
+    check(wj.ok() && wj.window_root == a.window(t).window_root && digest_of(js, t) == digest_of(a, t),
+          "cheap: the joined node has the same window and lane digest");
+}
+
 int main(int argc, char** argv) {
     return run_sections("v37_xmr_joiner_kat",
                         {
@@ -3788,6 +3856,7 @@ int main(int argc, char** argv) {
                                 {"forgedlive", forgedlive, 60},  // ruling 62 (E-195), E-73: a substituted tip, both liveness values
                                 {"wcond", wcond, 10},            // W: E-78's condition at a root-evidence pair
                                 {"wpre", wpre, 30},              // W over the retarget prefix; an input W cannot decide
+                                {"cheap", cheap, 60},            // C38: receipts of the least difficulty end no window
                         },
                         argc, argv);
 }

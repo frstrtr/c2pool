@@ -2037,6 +2037,86 @@ void restored_floor() {
 
 }  // namespace eb
 
+// ---------------------------------------------------------------------------
+// (cheapshare) receipts of 18,180 beside a launch's climb (as v37_xmr_joiner_kat's section cheap), in the store: a restart
+// while their bins are open and one 2,158 shares later, when they are sealed; and a joined store that takes the buckets
+// its window reads. Each time the window is the one of a chain that carries none, back to b0 + 6.
+void cheap_share() {
+    const KatNet net(1000000000000ull);  // D_net far above the pool's work: the dust bound alone ends a window
+    constexpr std::uint64_t L = 2960, root = 2300;
+    const auto hof = [](std::uint64_t x) {
+        return x <= 800 ? kLaneB0 + 2 + (x - 1) / 100 : x <= 802 ? kLaneB0 + 9 : kLaneB0 + 10 + (x - 803) / 6;
+    };
+    KatStoreNode sn(net, 64), plain(net, 64);
+    const auto step = [&](KatStoreNode& z, std::uint64_t x, std::vector<pb::ReceiptBodyV3> carried) {
+        const pb::Hash32 tip = z.n.tree.best().id;
+        for (pb::ReceiptBodyV3& r : carried) r.side.give_author_bp = 0;
+        canonical_sort(net, carried, tip);
+        return z.place(scaffold_carrier(z.n, tip, hof(x), 0x86, x, x % 4, carried)).outcome == pb::WriteOutcome::Extended;
+    };
+    bool ok = step(sn, 1, {}) && step(sn, 2, {});
+    const pb::CarrierBodyV3 side = scaffold_carrier(sn.n, net.pool_id, kLaneB0 + 8, 0x87, 1, 5, {});
+    const pb::Hash32 y = pb::receipt_id(side.own);
+    ok = ok && sn.place(side).outcome == pb::WriteOutcome::SideBranch;
+    for (std::uint64_t x = 3; ok && x <= 800; ++x) ok = step(sn, x, {});
+    check(ok, "cheapshare: 800 shares on eight Monero blocks, a side share on position 0");
+    if (!ok) return;
+    ok = step(sn, 801, {scaffold_receipt(sn.n, net.pool_id, kLaneB0 + 9, 10, 8801),
+                        scaffold_receipt(sn.n, *sn.n.store.best_at(5), kLaneB0 + 4, 11, 8803)})
+         && step(sn, 802, {scaffold_receipt(sn.n, y, kLaneB0 + 9, 12, 8802)});
+    for (std::uint64_t x = 1; ok && x <= 802; ++x) ok = step(plain, x, {});
+    check(ok, "cheapshare: receipts of 18,180 on position 0, on share 5 and on the side share, carried by 801 and 802");
+    if (!ok) return;
+    const auto same = [&](KatNode& n, std::uint64_t oldest, const std::string& what) {
+        const pb::TipWindow w = n.window(n.tree.best().id), p = plain.n.window(plain.n.tree.best().id);
+        check(w.ok() && p.ok() && p.oldest_bin == kLaneB0 + oldest && w.oldest_bin == p.oldest_bin
+                      && w.window_root == p.window_root && w.window->W == p.window->W,
+              "cheapshare: " + what + ": the window of a chain without them, back to b0 + " + std::to_string(oldest));
+    };
+    same(sn.n, 4, "at share 802");
+    {
+        MemoryKv kv = sn.kv;
+        Reloaded r = reload(net, kv, 64);
+        check(r.n.has_value(), "cheapshare: restarted at share 802: " + why(r.r));
+        if (r.n) same(*r.n, 4, "restarted, their bins open");
+    }
+    for (std::uint64_t x = 803; ok && x <= L; ++x) ok = step(sn, x, {}) && step(plain, x, {});
+    check(ok, "cheapshare: 2,158 shares more, six on a Monero block");
+    if (!ok) return;
+    const pb::Hash32 tip = sn.n.tree.best().id;
+    const pb::SealedBin* a = sn.n.store.view_at(tip).bucket(kLaneB0 + 9);
+    const pb::SealedBin* c = plain.n.store.view_at(plain.n.tree.best().id).bucket(kLaneB0 + 9);
+    check(a != nullptr && c != nullptr && a->bucket.d_min == c->bucket.d_min && a->bucket.d_min > pb::kDMin
+                  && a->bucket.rows.size() == c->bucket.rows.size() + 2,
+          "cheapshare: sealed, the bin's d_min is its own shares', beside two rows of 18,180");
+    same(sn.n, 6, "their bins sealed");
+    {
+        MemoryKv kv = sn.kv;
+        Reloaded r = reload(net, kv, 64);
+        check(r.n.has_value(), "cheapshare: restarted at share 2,960: " + why(r.r));
+        if (r.n) same(*r.n, 6, "restarted, their bins sealed");
+    }
+    {
+        MemoryKv kv = joined_shape(sn.kv, sn.n, root, L);
+        Reloaded j = reload(net, kv, 64);
+        check(j.n.has_value(), "cheapshare: a joined store, root 2,300: " + why(j.r));
+        if (!j.n) return;
+        std::uint64_t taken = 0;
+        pb::TipWindow w = j.n->window(tip);
+        while (w.defer == pb::WindowDefer::MissingBucket && taken < 1000) {
+            const pb::SealedBin* full = sn.n.store.view_at(tip).bucket(w.missing_bin);
+            if (full == nullptr) break;
+            const std::optional<pb::SealedBin> got =
+                    pb::decode_bleaf(pb::encode_bleaf(*full), w.missing_bin - kLaneB0, kLaneB0);
+            if (!got || !j.n->store.adopt_below(*got)) break;
+            ++taken;
+            w = j.n->window(tip);
+        }
+        check(taken > 100, "cheapshare: the joined store takes the buckets its window reads (" + std::to_string(taken) + ")");
+        same(*j.n, 6, "a joined store");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2077,5 +2157,6 @@ int main(int argc, char** argv) {
     run("ebj2j0", eb::journal_two_j0);
     run("ebyoung", eb::young_pool);
     run("ebratchet", eb::ratchet);
+    run("cheapshare", cheap_share);
     return finish("v37_xmr_pathb_store_kat");
 }

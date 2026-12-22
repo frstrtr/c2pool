@@ -21,7 +21,7 @@
 //           recomputed); a wrong key reference (missing, stray, out of order,
 //           not a point); proofs against the wrong prefix root (peaks, path);
 //           the shifted index; a two-bin leaf; rows_total above raw_sum /
-//           d_min (no row allocated); S_parent with one byte changed (pending,
+//           K02 (no row allocated), d_min above raw_sum; S_parent with one byte changed (pending,
 //           then struck; refused when at's body is held).
 //   paging  a 5-row bin over 3 pages reassembled; a missing page asked from a
 //           second server; pages out of order; every frame within the buffer
@@ -587,13 +587,23 @@ void lying_vectors() {
         check(refused(to, pb::BucketsFault::Bucket) && to.bucket == pb::BucketFault::BinRange,
               "a leaf with bin_hi != bin_lo -> the completed bucket fails (BinRange)");
     }
-    // rows_total against raw_sum / d_min, before any row is allocated
+    // rows_total against raw_sum / K02 (the least work of a receipt), before any row is allocated
     {
         pb::BucketsReply x = r;
         x.entries.at(0).rows_total = 1000;
         pb::BucketsAssembly as(req, kB0, F, kFrame);
         check(refused(as.add_frame(kServerA, enc(x), an), pb::BucketsFault::RowsTotal) && as.rows_allocated() == 0,
-              "rows_total 1000 > raw_sum / d_min = 1 -> refused before any row is allocated");
+              "rows_total 1000 > raw_sum / K02 = 1 -> refused before any row is allocated");
+        pb::L1Bucket leaf;  // 50,000 of raw work: at most two rows of 18,180 or more
+        leaf.raw_sum = pb::Work(50000);
+        for (const std::uint64_t d : {std::uint64_t{0}, std::uint64_t{18180}, std::uint64_t{45000}, std::uint64_t{50000}}) {
+            leaf.d_min = d;
+            check(pb::rows_total_ok(leaf, 1) && pb::rows_total_ok(leaf, 2) && !pb::rows_total_ok(leaf, 3)
+                          && !pb::rows_total_ok(leaf, 0),
+                  "rows_total 1 and 2 of 50,000, never 0 or 3, whatever d_min says (" + std::to_string(d) + ")");
+        }
+        leaf.d_min = 50001;
+        check(!pb::rows_total_ok(leaf, 1), "d_min above raw_sum -> RowsTotal");
         x = r;
         x.entries.at(0).rows_total = 0;
         check(refused(one(req, enc(x), an), pb::BucketsFault::RowsTotal), "rows_total 0 for a non-empty leaf -> RowsTotal");
