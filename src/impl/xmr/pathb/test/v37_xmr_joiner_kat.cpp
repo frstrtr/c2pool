@@ -4237,15 +4237,18 @@ void waitset() {
         s.begin(kFirst);
         s.of(1)->clock.spent_ms = 3 * ms;
         s.unlink(1, 5 * ms);
-        const pb::JoinServers::Server* gone = &s.all().at("10.0.2.1:18");
-        check(s.of(1) == nullptr && gone->member && gone->away && pb::JoinServers::open(*gone, kP53, 5 * ms)
+        const auto at = s.all().find("10.0.2.1:18");
+        const pb::JoinServers::Server* gone = at != s.all().end() ? &at->second : nullptr;
+        check(gone != nullptr && s.of(1) == nullptr && gone->member && gone->away && pb::JoinServers::open(*gone, kP53, 5 * ms)
                       && pb::JoinServers::open(*gone, kP53, 7 * ms) && !pb::JoinServers::open(*gone, kP53, 8 * ms),
               "waitset: a server that left holds until its clock is spent, its absence counted");
         s.link(9, "10.0.2.1:18", true, false, 6 * ms);
-        check(s.of(9) == gone && !gone->away && gone->clock.spent_ms == 4 * ms && gone->dialled && s.members() == 1,
+        check(gone != nullptr && s.of(9) == gone && !gone->away && gone->clock.spent_ms == 4 * ms && gone->dialled
+                      && s.members() == 1,
               "waitset: back under another link id it is the same server, with the time it spent");
         s.of(9)->done = true;
-        check(!pb::JoinServers::open(*gone, kP53, 6 * ms), "waitset: a server with its verdict holds nothing");
+        check(gone != nullptr && !pb::JoinServers::open(*gone, kP53, 6 * ms),
+              "waitset: a server with its verdict holds nothing");
         s.end();
         check(!s.begun() && s.members() == 0 && s.of(9) != nullptr && s.of(9)->clock.spent_ms == 0,
               "waitset: the end of the comparison leaves the links and no clock");
