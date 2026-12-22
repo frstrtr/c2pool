@@ -4928,7 +4928,9 @@ void compare() {
         Comparing c(net);
         KatServer g(*G, 507), now(*moved, 507), l(*C, 508);
         g.on_headers = [&](const pb::Hash32& stop, pb::ChainHeaders& out) {
-            if (g.header_requests > 1) out = now.headers(stop, w.page, kP53);
+            if (g.header_requests == 1) return;
+            g.n = moved.get();  // it holds the new branch from now on: a later page ends at a header of it
+            out = now.headers(stop, w.page, kP53);
         };
         c.up(g);
         c.up(l);
