@@ -84,9 +84,10 @@
 //     ::1) refused at accept for ban_seconds;
 //   * a connection that ends (by its peer, an error or a ban) leaves its work
 //     here: the submits read before the end and those its socket still holds
-//     are taken by the same bounds, and they and the queued ones are verified
-//     without it (no reply, no score, no ban), when no open connection has a
-//     submit queued. Its place among max_clients is free at once; at most
+//     are taken by the same bounds (past them one that claims a Monero block
+//     takes the place of a queued one), and they and the queued ones are
+//     verified without it (no reply, no score, no ban), when no open connection
+//     has a submit queued. Its place among max_clients is free at once; at most
 //     max_clients x max_pending_submits submits wait so;
 //   * a miner's "+diff" below min_difficulty is raised to it
 //     (XmrStratumServer::set_min_difficulty); the budget set from d_at
@@ -455,10 +456,10 @@ public:
 
     // THE SUBMIT DRAIN of the ordered stop (after stop_intake; not on the
     // listener thread). The loop ends, then the queued submits are verified one
-    // by one, round-robin over the connections they came from, as the loop
-    // verifies them (service_submits), until none is queued or `bound` has
-    // passed since the call (a verification started before the bound may end
-    // after it).
+    // by one, in turns over the connections they came from, the newest of each
+    // first, as the loop verifies them (service_submits), until none is queued
+    // or `bound` has passed since the call (a verification started before the
+    // bound may end after it).
     // `bound` is a policy time with no value here: the caller passes it. A
     // closed lane gate changes nothing here: what a share or a Monero block on
     // its job is worth is the template source's word. The submits still queued
@@ -738,9 +739,10 @@ private:
         std::size_t claims = 0;                      // ... those that claim a Monero block among them
         std::size_t displaced = 0;                   // submits that went unverified since its last verdict
         std::uint64_t turn = 0;                      // the last turn in which one of it was verified (next_due)
-        // The nonces submitted, by job id, for the jobs of the session's ring (remember): what this node verified on them
-        // and what is queued, no more. All connections together: the verifications of the time a job stays in a ring, and
-        // the queues.
+        // The nonces submitted, by job id (remember). For the jobs of the session's ring: what this node verified on them
+        // and what is queued. For one other id, never given or gone, until the next first submit on a job: what the budget
+        // lets by, since nothing is hashed on it. All connections together: the verifications of the time a job stays in a
+        // ring, the queues and the budgets.
         std::map<std::uint32_t, std::set<std::uint32_t>> seen;
         std::set<std::string> told;                  // the reasons told since a share of it last counted (tell_not_counted)
     };

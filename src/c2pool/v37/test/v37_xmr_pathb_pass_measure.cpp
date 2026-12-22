@@ -28,10 +28,12 @@
 // The relay's with_node holds the lock for exactly one of these calls. Each is
 // timed with no pending receipt and with as many of the other nodes' as a node
 // keeps; with --own also beside so many of the node's own miners', which it
-// keeps all: each cost it a hash and leaves with its bin. Then the
-// template once more while another thread writes the chain image, which holds
-// the index's lock; and the row weights' save, which the loop's thread makes
-// once a minute without the node's lock.
+// keeps all: each cost it a hash and leaves with its bin. Beside those also a
+// PEER's carrier that has room and carries none of them: the node looks at every
+// waiting receipt to say what it left out. Then the template once more while
+// another thread writes the chain image, which holds the index's lock; and the
+// row weights' save, which the loop's thread makes once a minute without the
+// node's lock.
 // Then the job of one miner (make_job), which the listener makes for each of its
 // connections at every template, each under the node's lock: with two payees in
 // the window and with as many as the test net has, with an empty block and with a
@@ -53,7 +55,8 @@
 //
 // The rows given, or 2048 22432 263632, ascending; about 1 kB of memory a row.
 // The own receipts given, ascending, or none: the most a node can have is what
-// it hashes in the time of 96 Monero blocks.
+// it hashes in the time of 96 Monero blocks. Each is held as a whole body, with
+// its places in the node's indexes: give large counts the memory for it.
 // ---------------------------------------------------------------------------
 
 #include <unistd.h>
@@ -321,6 +324,25 @@ struct Pool {
             (void)n.on_own_share(*j, i, pb::Hash32{});
         return n.pending().own();
     }
+    // A carrier of a peer on the best tip that carries no receipt: judged and placed, what it left out counted.
+    bool peer_carrier(Times& peer) {
+        pb::PathbNode& n = *node;
+        pb::PathbTemplate t = n.make_template(0);
+        if (t.status != pb::TemplateStatus::Ok) return false;
+        const std::shared_ptr<pb::CarriedSet> none = std::make_shared<pb::CarriedSet>();
+        none->tip = t.tip;
+        none->h_c = t.h;
+        none->receipts_root = n.tree().next_receipts_root(t.tip, none->ids);
+        t.carried = none;
+        const std::uint32_t x = ++nonce;
+        const std::optional<pb::PathbJob> j = job(t, x);
+        if (!j) return false;
+        pb::CarrierBodyV3 c;
+        c.own = j->body;
+        c.own.blob.nonce = x;
+        const std::optional<std::vector<std::uint8_t>> f = pb::encode_fc_carrier(0, c, pb::kRuledLaneParams.r_max);
+        return f && peer.of([&] { return n.on_carrier(1, *f).action; }) == pb::NodeAction::Placed;
+    }
 };
 
 // A pool from its first share, a journal long: nothing left of the pool before.
@@ -371,13 +393,15 @@ bool measure(Pool& p, std::uint64_t rows, const std::vector<std::uint64_t>& owns
     }
     for (const std::uint64_t most : owns) {
         const std::size_t own = p.fill_own(most), waiting = p.node->pending().size();
-        Times view, tmpl, list, flag, share;
+        Times view, tmpl, list, flag, share, peer;
         for (int i = 0; i < PASSES; ++i)
             if (!p.pass(view, tmpl, list, flag, share)) return false;
-        std::printf("%8llu rows, %6zu receipts waiting, %zu of them own | ms, median / longest of %d%s%s%s%s%s\n",
+        for (int i = 0; i < PASSES; ++i)
+            if (!p.peer_carrier(peer)) return false;
+        std::printf("%8llu rows, %6zu receipts waiting, %zu of them own | ms, median / longest of %d%s%s%s%s%s%s\n",
                     static_cast<unsigned long long>(p.m.held()), waiting, own, PASSES, view.text("view").c_str(),
                     tmpl.text("template").c_str(), list.text("list").c_str(), flag.text("flag").c_str(),
-                    share.text("share").c_str());
+                    share.text("share").c_str(), peer.text("a peer's carrier with room").c_str());
         std::fflush(nullptr);
     }
     return true;
