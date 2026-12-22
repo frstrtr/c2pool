@@ -660,6 +660,46 @@ void takeable_bounds() {
     check(!pb::ratchet_state_takeable(end, pb::StateAt{}), "10 position: a state whose position is not known is refused");
 }
 
+// A state stepped through an activation with tallies in hand, K30's window: full carriers of the greatest work at every
+// position, each a yes. The activation keeps the work, drops the yes of the old vote and lowers the levels: the state
+// stands exactly at the greatest tally of its position, with the yes work of one position, and is taken; so it is from
+// there to the window's end, and when the activation falls on that end itself.
+void takeable_over_activation() {
+    const pb::RatchetParams& R = pb::kRuledRatchetParams;
+    const std::uint64_t r_max = pb::kRuledLaneParams.r_max, most = std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t from = 7 * R.window, last = from + R.window - 1, mid = from + R.window / 2;
+    const auto at = [&](std::uint64_t x) { return pb::StateAt{R, r_max, x}; };
+    const std::vector<pb::RatchetPlacement> one(r_max + 1, pb::RatchetPlacement{most, pb::make_ballot(1, false)}),
+            two(r_max + 1, pb::RatchetPlacement{most, pb::make_ballot(2, false)});
+    pb::RatchetState s = pb::genesis_ratchet_state(kG);
+    s.levels.fill(pb::kLevelNext);
+    s.remembered.fill(pb::kLevelNext);
+    for (std::uint64_t x = from; x < mid; ++x) s = pb::rs_step(R, s, x, one);
+    const pb::RatchetState before = s;
+    s = pb::rs_step(R, s, mid, two, true, kR1);
+    const pb::RatchetState acted = s;
+    pb::RatchetState more = s;
+    more.all += pb::RsWork(1);
+    check(before.y1 == before.all && !before.y1.is_zero() && acted.epoch_cur == 1 && acted.all == pb::most_tallied(at(mid))
+                  && acted.y1 == pb::RsWork(r_max + 1).mul_small(most) && acted.y2.is_zero()
+                  && acted.levels == std::array<std::uint8_t, pb::kRatchetKeptWindows>{}
+                  && acted.remembered == std::array<std::uint8_t, pb::kVoteWindows>{},
+          "11 activation: the work of the window stays, the yes work is that of the activation position alone, no level is "
+          "left");
+    check(pb::ratchet_state_takeable(acted, at(mid)) && !pb::ratchet_state_takeable(more, at(mid)),
+          "11 activation: the state after an activation in the middle of a window is taken, one unit of work more is refused");
+    bool on = true;
+    for (std::uint64_t x = mid + 1; x <= last; ++x) {
+        s = pb::rs_step(R, s, x, two);
+        on = on && pb::ratchet_state_takeable(s, at(x));
+    }
+    pb::RatchetState t = before;
+    for (std::uint64_t x = mid; x < last; ++x) t = pb::rs_step(R, t, x, one);
+    t = pb::rs_step(R, t, last, two, true, kR1);
+    check(on && s.all.is_zero() && t.all.is_zero() && t.epoch_cur == 1 && pb::ratchet_state_takeable(t, at(last)),
+          "11 activation: every state from there to the window's end is taken, and one whose activation falls on that end");
+}
+
 }  // namespace
 
 int main() {
@@ -674,5 +714,6 @@ int main() {
     layout_mt();
     next_only_tally();
     takeable_bounds();
+    takeable_over_activation();
     return finish("xmr_epoch_tally_kat");
 }

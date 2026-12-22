@@ -156,6 +156,11 @@
 //   late_limit_dense  a third further page where the node's own chain once had
 //                more positions in 96 Monero heights than two pages hold;
 //                positions further apart do not count;
+//   state_position  the state in a bucket reply is judged at the position of
+//                the parent of the carrier asked at;
+//   older_table_ends  an open point, shown as it is: once the voted window has
+//                left the state, a node updated late holds back each carrier
+//                with a receipt found before that, its own ones too;
 //   open_link_moved_peer  a waiting node follows its linked peers: the newest
 //                carrier of each is the stop of the comparison with it, on the
 //                clock of its asks; a peer gone over to the new rules ends it;
@@ -9853,6 +9858,108 @@ void late_limit_dense() {
           "late_limit_dense: 1,288 positions in 96 heights: two further pages, 22 s; one position more: three, 33 s");
     check(h[2].most_positions() == pb::positions_for_heights(pb::kRuledLaneParams, F) && h[2].late_check_limit_s() == 2 * timeout,
           "late_limit_dense: as many positions over more heights: the most in any 96 are the average 1,152: two further pages");
+}
+
+// state_position: a node judges the state in a bucket reply at the position of the parent of the carrier asked at. The
+// vote's grid window is five positions long; the parents stand at the first position of a window and at the last but one,
+// where one position lower, or higher, would be a window's end and an honest reply refused.
+void state_position() {
+    const JoinNet net(900);
+    ChainShape steep;
+    steep.hof = [](std::uint64_t x) { return kLaneB0 + pb::kRuledLaneParams.fresh_max * x; };
+    KatNode a(net, kPruneJ, kVoteRp);
+    grow(a, 64, steep);
+    Harness h(net);
+    for (std::size_t i = 0; i < 2; ++i) h.nodes.push_back(late_node_from(h, a, table0(net), kPruneJ, i));
+    h.mon_tip = a.tree.best().H;
+    const std::uint64_t b0 = h[0].store().b0(), first = 11 * kVoteRp.window;
+    bool taken = true;
+    std::string seen;
+    for (const std::uint64_t parent : {first, first + kVoteRp.window - 2}) {
+        h.q.clear();
+        const bool asked = h[0].request_buckets(1, at_pos(a, parent + 1), b0, b0, h.now) && !h.q.empty();
+        const std::vector<std::uint8_t> ask = asked ? h.q.front().frame : std::vector<std::uint8_t>{};
+        h.q.clear();
+        const std::vector<std::vector<std::uint8_t>> reply = h[1].serve_getbuckets(0, ask, h.now).frames;
+        const pb::BucketsEventResult got = reply.empty() ? pb::BucketsEventResult{} : h[0].on_buckets(1, reply.front(), h.now);
+        taken = taken && asked && !reply.empty() && got.frame.verdict == pb::BucketsFrameVerdict::Accepted
+                && got.frame.strike == 0 && got.frame.bins_completed == 1 && !a.node(at_pos(a, parent)).rs.all.is_zero();
+        seen += " " + std::to_string(parent) + ":" + std::to_string(static_cast<int>(got.frame.fault));
+    }
+    check(taken, "state_position: a bucket reply whose state stands after a window's first position, and after its last but "
+                 "one, is taken, no strike (position:fault" + seen + ")");
+}
+
+// older_table_ends: AN OPEN POINT, the leg shows what the code does now, not what is wanted. O is a node of the old
+// program, D and E were updated late: they go on with the old chain and read it with the older table. The voted window
+// leaves the state with position 154, 30 windows after it, and both read with the full table again. A receipt found on
+// 153 is pending at O and at D. The state below it still shows the passed vote, so D now holds back every carrier that
+// carries it: O's next one, and each of its own miners' shares, for its own list has that receipt first. D gives jobs and
+// places none of their shares, and it does not follow the old chain. E, which never had the receipt, places its own share
+// and holds O's carrier back as well: it leaves the old chain too.
+void older_table_ends() {
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t edge = (pb::kRatchetKeptWindows + pb::kVoteWindows + 1) * kVoteRp.window - 1;
+    ChainShape votes;  // window 0 votes for epoch 1
+    votes.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(x / kVoteRp.window == 0 ? 1 : 0, false);
+    };
+    KatNode chain(net, kPruneJ, kVoteRp);
+    grow(chain, edge - 1, votes);
+    const pb::Hash32 below = chain.tree.best().id;
+    const std::uint64_t H = chain.tree.best().H;
+    Harness h(net);
+    const std::size_t o = 0, d = 1, e = 2;
+    h.nodes.push_back(late_node_from(h, chain, table0(net), kPruneJ, o));
+    h.nodes.push_back(late_node_from(h, chain, with, kPruneJ, d));
+    h.nodes.push_back(late_node_from(h, chain, with, kPruneJ, e));
+    h.mon_tip = H;
+    // the carriers sent since the last call, given to D and to E: what each did with the last one
+    std::map<std::size_t, pb::NodeEventResult> got;
+    const auto give = [&] {
+        while (!h.q.empty()) {
+            const Msg m = h.q.front();
+            h.q.pop_front();
+            if (m.to == o || m.frame.empty() || m.frame[0] != pb::kOpFcCarrier) continue;
+            got[m.to] = h[m.to].on_carrier(m.from, m.frame);
+        }
+    };
+    const auto held_back = [](const pb::NodeEventResult& r) {
+        return r.action == pb::NodeAction::Parked && r.admit.missing == pb::Missing::Hold;
+    };
+    const bool older = h[d].table().attempts.empty() && h[e].table().attempts.empty();
+    const std::optional<pb::PathbJob> first = h.job(o, 1, 50600);  // its list has no receipt
+    const pb::ReceiptBodyV3 late = body_on(chain, below, H, 3, 50610, [](pb::ReceiptBodyV3& b) { b.side.ballot = 0; });
+    const std::vector<std::uint8_t> rf =
+            *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{late}, pb::kRuledLaneParams);
+    const std::vector<pb::NodeEventResult> ro = h[o].on_receipts(9, rf), rd = h[d].on_receipts(9, rf);
+    h.q.clear();
+    const bool pending = ro.size() == 1 && ro[0].action == pb::NodeAction::Pending && rd.size() == 1
+                         && rd[0].action == pb::NodeAction::Pending;
+    const bool found = first && h[o].on_own_share(*first, 50600, pb::Hash32{}).action == pb::NodeAction::Placed;
+    give();
+    check(older && pending && found && h[o].tree().best().pos == edge && h[d].tree().best().id == h[o].tree().best().id
+                  && h[e].tree().best().id == h[o].tree().best().id && h[d].pending().size() == 1 && h[e].pending().size() == 0
+                  && h[d].table().attempts.size() == 1 && h[e].table().attempts.size() == 1 && !h[d].hold_state().hold,
+          "older_table_ends: set-up: O, D and E at 154; D and E read with the full table again, no hold; a receipt found on "
+          "153 is pending at O and D");
+    const bool gives = h[d].make_template(h.now).status == pb::TemplateStatus::Ok;
+    const pb::NodeEventResult own = h.mine(d, 2, 50620, /*deliver=*/false);
+    check(gives && held_back(own) && h[d].tree().best().pos == edge && h[d].pending().size() == 1,
+          "older_table_ends (open): D gives a job, and its miner's share on it, a carrier with that receipt, is held back: not "
+          "placed");
+    h.q.clear();
+    const pb::NodeEventResult next = h.mine(o, 1, 50630, /*deliver=*/false);
+    give();
+    check(next.action == pb::NodeAction::Placed && h[o].tree().best().pos == edge + 1 && h[o].pending().size() == 0
+                  && held_back(got[d]) && held_back(got[e]) && h[d].tree().best().pos == edge && h[e].tree().best().pos == edge,
+          "older_table_ends (open): the old chain's next carrier carries that receipt: D and E hold it back and stay at 154");
+    h.q.clear();
+    const pb::NodeEventResult alone = h.mine(e, 4, 50640, /*deliver=*/false);
+    check(alone.action == pb::NodeAction::Placed && h[e].tree().best().pos == edge + 1
+                  && h[e].tree().best().id != h[o].tree().best().id,
+          "older_table_ends (open): E's own share is placed: it goes on beside the old chain");
 }
 
 // open_link_moved_peer, the header path: O's old chain goes on while J waits. Each ask names O's newest carrier, and the
@@ -27270,6 +27377,8 @@ int main(int argc, char** argv) {
                                 {"late_comparison", late_comparison, 1},
                                 {"late_limit", late_limit, 1},
                                 {"late_limit_dense", late_limit_dense, 2},
+                                {"state_position", state_position, 1},
+                                {"older_table_ends", older_table_ends, 1},
                                 {"open_link_moved_peer", open_link_moved_peer, 3},
                                 {"hp_stale", hp_stale, 0},
                                 {"hp_tipkeep", hp_tipkeep, 2},

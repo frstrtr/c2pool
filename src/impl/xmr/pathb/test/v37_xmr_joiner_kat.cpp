@@ -3515,6 +3515,53 @@ void jc_branches(const JoinNet& net) {
     }
 }
 
+// state_positions: each state the joiner takes from a server is asked at the position it stands after
+// (ratchet_state_takeable). The vote's grid window is two positions long here, so that every even position is at once the
+// first of a window and the last but one: a state from there, asked one position lower or higher, would stand after a
+// window's end, where no tally is, and an honest server would be refused. The four places: the root's state (fetch A at
+// c_x0), the state below c_L (fetch B; in a second join, one position on), S(f) of a side branch at its fork, and the
+// bin sealed by the first carrier of a second branch, asked at its second carrier.
+void state_positions() {
+    const JoinNet net(900);
+    const pb::RatchetParams rp{2, 8, 52};
+    const HOf hof = rate_of(12);
+    const std::uint64_t L = 7000, x0 = jc_bounds(L, hof).x0, f1 = x0 - 3, f2 = x0 - 6;
+    ChainShape sh;
+    sh.hof = hof;
+    KatNode a(net, 9000, rp);
+    grow(a, x0 + 1, sh);
+    const std::uint64_t h1 = a.node(at_pos(a, f1)).h, h2 = a.node(at_pos(a, f2)).h;
+    const std::vector<pb::Hash32> one = side_branch(a, at_pos(a, f1), 1, [&](std::uint64_t) { return h1; }, 5940000),
+                                  two = side_branch(a, at_pos(a, f2), 2, [&](std::uint64_t) { return h2 + 1; }, 5940100);
+    const Carried c1 = one.size() == 1 ? carry_on_side(a, one[0], x0 + 2, hof, 5940200) : Carried{};
+    const Carried c2 = two.size() == 2 ? carry_on_side(a, two[1], x0 + 3, hof, 5940300) : Carried{};
+    if (!c1.placed || !c2.placed) {
+        check(false, "state_positions: set-up: the two side branches carried");
+        return;
+    }
+    grow(a, L + 210 - (x0 + 3), sh);
+    const std::uint64_t sealed = a.store.delta(two[0]) ? a.store.delta(two[0])->sealed.size() : 0;
+    check(sealed == 1 && (x0 - 1) % 2 == 0 && L % 2 == 0 && f1 % 2 == 0 && a.node(two[0]).pos % 2 == 0
+                  && jc_bounds(L + 1, hof).x0 == x0 + 1 && !a.node(at_pos(a, x0 - 1)).rs.all.is_zero()
+                  && a.node(at_pos(a, x0)).rs.all.is_zero(),
+          "state_positions: set-up: the four states stand after even positions, each between two window ends");
+    for (const std::uint64_t top : {L, L + 1}) {
+        auto s = jc_server(a, 640 + top - L, top, true);
+        std::set<pb::Hash32> ats;
+        s->on_buckets = [&](const pb::GetBuckets& q, pb::BucketFrames&) { ats.insert(q.at); };
+        JoinerEnv je(net);
+        je.in.rp = rp;
+        pb::Joiner j(je.in, kP53);
+        j.offer(s->best_id(), *s);
+        const JcRun run = jc_run(j, a, 1);
+        const std::string tag =
+                std::string("state_positions, ") + (top == L ? "the root, the fork and the branch's bin" : "below L");
+        jc_completes(tag, j, run, a, top);
+        check(ats.count(one[0]) != 0 && ats.count(two[0]) != 0 && ats.count(two[1]) != 0,
+              tag + ": the state at each fork and the bin at the second carrier were asked from the server");
+    }
+}
+
 // V11 (N-W1; S2.3 #5): a nested body whose Monero P_r the follower lacks until FB_GETCTX (a block of the Monero
 // side branch, no other receipt's P_r): inside the walk a DEFER MoneroBlock and a fetch; J completes.
 void jc_v11(const JoinNet& net) {
@@ -4110,6 +4157,7 @@ int main(int argc, char** argv) {
                                 {"jc2", jc2, 281},  // ruling 53: V2, V2b, V3, V15
                                 {"jc3", jc3, 183},  // ruling 53: V4, V6, V14
                                 {"jc4", jc4, 253},  // ruling 53: V7, V8, V9, V10, V11, V12
+                                {"state_positions", state_positions, 80},  // an estimate from jc4: one chain, two joins
                                 {"jc5", jc5, 94},   // ruling 53: V13
                                 {"jc6", jc6, 31},   // N-1 (E-86): the FC_HEADERS v0x02 frame head; N-3 (E-102): the header floor
                                 {"deadspan", deadspan, 60},      // ruling 62 (E-195): a dead receipt in the span

@@ -895,6 +895,47 @@ void side_torn() {
 // sidecorrupt: a corrupted table file of K_PSIDE rows (AC-08b): the load fails at a scan LevelDB cannot complete, the
 // store is unreadable, it is moved aside to <dir>.corrupt-<unix s> with its files (nothing deleted) and an empty store
 // opens in its place (the node starts on the joiner path).
+// stateat: each stored state is asked at the position it stands after (ratchet_state_takeable). The vote's grid window is
+// two positions long, so that a state after an even position, asked one position lower or higher, would stand after a
+// window's end, where no tally is. A chain of 100 whose load restores the positions up to 36, and two side rows without
+// placements, restored from their values, at 92 and 94.
+void state_at_rows() {
+    const KatNet net;
+    const pb::RatchetParams rp{2, 8, 52};
+    KatStoreNode sn(net, 64);
+    sn.n.RP = rp;
+    sn.n.tree = pb::CarrierTree(pb::kRuledLaneParams, net.pool_id, kLaneB0, kat_table(net), {}, rp, net.rules_g);
+    store_chain(sn, 100, 0x75, 1, 14);
+    KatNode& n = sn.n;
+    std::vector<pb::Hash32> side;
+    pb::LaneBatch b;
+    bool rows = true;
+    for (const std::uint64_t fork : {91u, 93u}) {
+        const pb::CarrierBodyV3 c = scaffold_carrier(n, *n.store.best_at(fork), h_pos(fork + 1), 0x76, 51000 + fork, 3, {});
+        rows = rows && place_direct(n, c).outcome == pb::WriteOutcome::SideBranch;
+        side.push_back(pb::receipt_id(c.own));
+        rows = rows && pb::put_side(b, 0, n.tree, n.store, n.bodies, side.back());
+    }
+    rows = rows && pb::commit_lane_batch(sn.kv, b);
+    bool tallied = true;
+    for (const pb::Hash32& id : side) {
+        pb::CarrierRecord c = *pb::decode_pside(sn.kv.data.at(pb::store_keys::pside(0, id)));
+        tallied = tallied && c.pos % 2 == 0 && !pb::decode_ratchet_state(*c.state).all.is_zero();
+        c.placements.clear();
+        sn.kv.data[pb::store_keys::pside(0, id)] = pb::encode_pside(c);
+    }
+    pb::LoadInputs in = inputs(KatNode(net, 64), 64);
+    in.rp = rp;
+    const pb::LoadResult r = pb::pathb_load(sn.kv, net.pool_id, net.rules_g, in);
+    check(rows && tallied && !n.node(*n.store.best_at(36)).rs.all.is_zero() && n.node(*n.store.best_at(37)).rs.all.is_zero(),
+          "stateat: set-up: a grid window of two positions, tallies after every even one");
+    check(r.fault == pb::StoreFault::None && r.state && r.state->q0 == 37 && r.state->tree.best().pos == 100,
+          "stateat: every restored state of the chain is taken at its own position: " + why(r));
+    check(r.state && r.state->side_loaded == 2 && r.state->side_skipped == 0 && r.state->tree.find(side[0]) != nullptr
+                  && r.state->tree.find(side[1]) != nullptr,
+          "stateat: so are the two side rows restored from their values");
+}
+
 void side_corrupt() {
     namespace fs = std::filesystem;
     const KatNet net;
@@ -2338,6 +2379,7 @@ int main(int argc, char** argv) {
     run("pruned", pruned);
     run("passedvote", passed_vote);
     run("sidetorn", side_torn);
+    run("stateat", state_at_rows);
     run("sidecorrupt", side_corrupt);
     run("ebclosure", eb::closure_below_root);
     run("ebedges", eb::edges);
