@@ -80,6 +80,10 @@
 //        one line per reason until a share counts again, after the reply, no
 //        verdict or score is touched, the session lives, and nothing is sent
 //        for a connection that is closed
+//   SD26 the loop has ended (reopen): the queued submit and the one in the
+//        socket are verified, the connection is closed, the port opens again
+//        and serves; a stopping node leaves the queue; a port that is taken is
+//        named and tried again
 // (The verification times, bounds and waits in SD9-SD24 are test inputs.)
 // Nonzero exit on any failure.
 // ===========================================================================
@@ -1328,6 +1332,60 @@ int main() {
                   line.find("\"error\":{\"message\":\"Share not counted: reason A.\"}") != std::string::npos &&
                   on.rejected == 0 && on.bans == 0 && on.closed == 0 && on.open && on.client != 0,
               line);
+    }
+
+    // ── SD26 the ended loop, opened again ───────────────────────────────────
+    {
+        auto o = opts();
+        {
+            Rig P(opts());   // for a port that is free now
+            if (P.up()) o.bind_port = P.L.bound_port();
+            P.L.stop();
+        }
+        Rig R(o);
+        check("SD26 listener up", o.bind_port != 0 && R.up());
+        int fa = -1;
+        const std::string ja = R.login(fa, "127.0.0.101", "");
+        R.ver.allow(0);
+        send_raw(fa, submit_req(1500, ja, 15000) + "\n" + submit_req(1501, ja, 15001) + "\n");
+        const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
+        send_line(fa, submit_req(1502, ja, 15002));   // stays in the socket
+        R.L.request_stop();                           // the loop ends as after a failed poll()
+        R.ver.allow(-1);
+        const bool ended = comes_true([&] { return !R.L.running(); });
+        const int before = R.sink.shares.load();
+        const std::string stops = R.L.reopen([] { return true; });
+        const int left_alone = R.sink.shares.load();
+        const bool down = !R.L.running();
+        const std::string again = R.L.reopen();
+        bool eof = false;
+        (void)lines_to_eof(fa, 3000, eof);
+        check("SD26 with the loop ended the queued submit and the one its socket held are verified, the connection is closed; "
+              "a node that stops leaves them queued",
+              !ja.empty() && held && ended && before == 1 && !stops.empty() && left_alone == 1 && down && again.empty() &&
+                  R.sink.shares.load() == 3 && R.ver.hashes.load() == 3 && eof && R.L.stats().bans == 0,
+              "shares " + std::to_string(before) + " -> " + std::to_string(left_alone) + " -> " +
+                  std::to_string(R.sink.shares.load()) + " first='" + stops + "' then='" + again + "'");
+        int fb = -1;
+        const std::string jb = R.login(fb, "127.0.0.102", "");
+        send_line(fb, submit_req(1510, jb, 15010));
+        const std::string told = read_line(fb, 3000);
+        check("SD26 the port is open again: a miner logs in and its share is accepted",
+              R.L.running() && R.L.bound_port() == o.bind_port && !jb.empty() && reply_to(told, 1510) && !is_error(told),
+              "told='" + told.substr(0, 60) + "'");
+        R.L.stop();
+        Rig Q(o);   // another one has the port meanwhile
+        const bool taken = Q.up();
+        const std::string refused = R.L.reopen();
+        const bool still_down = !R.L.running();
+        Q.L.stop();
+        const std::string later = R.L.reopen();
+        check("SD26 a port that is taken is named, and the next call opens it once it is free",
+              taken && refused.find("bind") != std::string::npos && still_down && later.empty() && R.L.running(),
+              "refused='" + refused + "' later='" + later + "'");
+        if (fa >= 0) ::close(fa);
+        if (fb >= 0) ::close(fb);
+        R.L.stop();
     }
 
     std::printf("== v37_xmr_stratum_dos_kat: %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);

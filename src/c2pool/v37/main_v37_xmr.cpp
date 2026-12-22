@@ -1862,6 +1862,17 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         }
         for (const pb::NodeEventResult& r : own_runner.run_kept()) count_own(r);  // the kept own shares
         own_ends();
+        // the miners' port: its thread ended by itself: opened again, at every pass until it holds
+        if (!listener.running()) {
+            std::printf("ALARM: stratum: the listener's thread has ended: its miners are disconnected, the shares it had read "
+                        "are judged, and the port is opened again\n");
+            const std::string e = listener.reopen([] { return g_stop.load(); });
+            if (e.empty())
+                std::printf("stratum: listening again on %s:%u\n", cfg.stratum_bind_host.c_str(),
+                            static_cast<unsigned>(listener.bound_port()));
+            else
+                std::printf("ALARM: stratum: the miners' port is not open: %s; tried again at the next pass\n", e.c_str());
+        }
         if (inject_pump) inject_pump();
         if (publisher) publisher->tick();
         if (g_relay_partition_req.exchange(false) && g_relay_partition_s) {

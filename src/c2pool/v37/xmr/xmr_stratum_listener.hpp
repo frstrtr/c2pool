@@ -96,7 +96,7 @@
 //   any thread:      notify_new_template(), set_stratum_budget(),
 //                    request_stop(), stats(), drain_log(), bound_port(),
 //                    share_not_counted(), share_counted().
-//   main thread:     bind(), start(), stop() (joins), destructor;
+//   main thread:     bind(), start(), stop() (joins), reopen(), destructor;
 //                    stop_intake() (waits for the loop's next pass);
 //                    drain_submits() (joins the loop, then runs the
 //                    listener thread's objects itself, with no other user).
@@ -477,6 +477,30 @@ public:
     }
 
     bool running() const { return m_running.load(std::memory_order_acquire); }
+
+    // THE LOOP HAS ENDED BY ITSELF (running() false after a start() that nobody stopped: its poll() failed): the
+    // connections stand still and the port answers nobody. The thread that owns start() and stop() calls this once per
+    // pass until it returns "". Every connection is closed after a last read of its socket, so its miner comes back; the
+    // queued submits are verified here, one after the other (no loop runs: this thread is their only user); then the
+    // sockets are renewed and the loop starts again. Otherwise the reason; the next call goes on with what is left.
+    // `stopping`: asked before each verification: true ends the call, the queue is left to the ordered stop.
+    std::string reopen(const std::function<bool()>& stopping = nullptr) {
+        if (m_thread.joinable()) m_thread.join();
+        std::vector<std::uint64_t> ids;
+        for (auto& [cid, c] : m_clients)
+            if (!c.dead && c.fd >= 0) ids.push_back(cid);
+        for (const std::uint64_t cid : ids) {
+            last_read(m_clients.at(cid));
+            close_client(cid, "the listener's thread ended (its port is opened again)");
+        }
+        while (m_pending_total != 0) {
+            if (stopping && stopping()) return "the node stops";
+            service_submits();
+        }
+        stop();
+        if (std::string e = bind(); !e.empty()) return e;
+        return start() ? std::string() : std::string("stratum: the listener thread did not start");
+    }
 
     // WITHDRAW the lane job + give out none. Set while the node holds (HOLD),
     // the Monero fork fuse is blown (FORK-FUSE) or the launch order is over:
