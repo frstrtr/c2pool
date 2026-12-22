@@ -738,7 +738,7 @@ The lines to watch:
 | `found h=... id=... landed=...` | a Monero block found on this node's job |
 | `relay: peers in= out= ready= ... hello ok= rej= ...` | relay links to other pool nodes. `ready` should equal your peer count. |
 | `stratum: conns= ... own receipts=` | miner connections and the shares this node booked |
-| `txpool: gate= ... warm=` | the transaction pool gate and the warm latch after a restart. `rings=OFF` at its end: the node checks no ring signatures, see [Restart and resume](#9-restart-and-resume) |
+| `txpool: gate= ... warm=` | the transaction pool gate and the warm latch after a restart. `rings=OFF` or `damaged_parts=N` at its end: the node takes no relayed transactions, or not all of them, see [Restart and resume](#9-restart-and-resume) |
 | `follower: rows= recorded= events ...` | the Monero chain index |
 | `wire RPC to monerod: TOTAL=0` | monerod RPC calls made. It stays 0 in this setup. |
 | `run-node: <binary> <flags>` | printed once by `run-node.sh`: the exact command it started (package installs) |
@@ -790,7 +790,10 @@ files fit. Their blocks stay in the overlay, which grows until there is room.
 **A start that could not read its snapshot just then.** When it finds no memory
 for it, or cannot open or read one of the files, the node walks from its anchor
 and keeps them: `[snapshot] KEPT: ...`. No save takes their place until the walk
-stands as high. So free the memory, or mend what kept the file from being read,
+stands as high; when the index file itself does not open its height is not
+known, and they stay until it opens again or the walk is at the network's tip.
+The line says which. Until then the walk itself is not saved. So free the
+memory, or mend what kept the file from being read,
 and restart: that start looks at them once more and resumes. When it cannot
 either, its walk replaces them. The row weights in the data directory (below)
 wait with them. A small file, `<snapshot>.kept`, is the note from
@@ -821,13 +824,22 @@ writes`) and starts from its anchor again.
 `[output-set] ALARM: the output set ...` means that the node's list of outputs
 no longer matches the Monero chain. The node goes on, but it takes no new
 transactions with ring signatures into its blocks and saves no snapshot; the
-`txpool:` line ends in `rings=OFF`. Restart it: it resumes from the last good
-snapshot.
+`txpool:` line ends in `rings=OFF`. Nearly every Monero transaction has ring
+signatures, so its blocks bring the block reward and no fees until you restart
+it. Do so: it resumes from the last good snapshot.
 
 `[output-set] ALARM: the part ... is cut short or damaged` means that a file of
-the snapshot changed on the disk while the node ran; each save reads one of them
-again. Ring signatures are not checked from then on, as above. The next start
-walks from the anchor; look at the disk first.
+the snapshot changed on the disk while the node ran; behind each save the node
+reads one of them again. From then on it takes no transaction with a ring member
+in the blocks of that part, and the `txpool:` line ends in `damaged_parts=1`. All
+others are taken as before, so the node may go on: it loses a part of the fees. A
+restart costs more: the next start walks from the anchor, and miners get no
+work from this node before that is over. Choose when, and look at the disk first.
+
+How soon such damage is found: a round over all parts takes as many saves as
+there are parts, about 11 hours with a year of them at the default interval, and
+longer with a larger `--native-snapshot-every`. With `0` the node looks at one
+part, at its stop.
 
 **The same command works at any pool age.** The node keeps at least the last 2,048
 Monero blocks as rows, about 2.8 days. While the pool's starting block is among
