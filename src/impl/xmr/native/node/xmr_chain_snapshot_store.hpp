@@ -319,6 +319,9 @@ inline bool write_snapshot_file(const std::string& path,
 // old one goes, whatever the order of the steps; with less there is a moment with
 // no whole pair. No third overlay is there at any time: an overlay at `.next`
 // that belongs to no image is taken away before 1, and after a failed 2.
+//
+// An overlay may list files of its own, the parts (node/xmr_output_parts.hpp):
+// they are on the disk before 1, and what the pair no longer lists goes after 3.
 // ---------------------------------------------------------------------------
 inline std::string snapshot_overlay_path(const std::string& path) { return path + ".outset"; }
 inline std::string snapshot_overlay_next_path(const std::string& path) { return snapshot_overlay_path(path) + ".next"; }

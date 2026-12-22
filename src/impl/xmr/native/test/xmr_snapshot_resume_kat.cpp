@@ -119,6 +119,16 @@
 //                    off, the log names the block, once.
 //   M  NO MEMORY  -- a start that finds no memory for the image or for the
 //                    overlay says which and goes on from its root.
+//   N  THE PARTS ON THE DISK -- saves that make parts, the first from the file
+//                    of a build that made none, then over the deepest switch the
+//                    index allows: a cut before every call, and then before every
+//                    call of the next process's save, leaves an image, an overlay
+//                    and every part it lists, after a kill and after every state
+//                    a power cut may leave; so does every call that fails. What
+//                    no overlay lists goes with the next save, and only behind a
+//                    pair that is done and synced. A part that is missing, cut
+//                    short, damaged or another one, or that cannot be read, is
+//                    named and nothing is loaded.
 //
 // No sockets are dialled (the node is configured with no peers and no seeds),
 // no daemon is contacted, and no RandomX is linked: the PoW gate is driven by a
@@ -160,6 +170,7 @@
 #include "impl/xmr/native/node/xmr_chain_boot.hpp"
 #include "impl/xmr/native/node/xmr_chain_snapshot_store.hpp"
 #include "impl/xmr/native/node/xmr_native_node.hpp"
+#include "impl/xmr/native/node/xmr_output_parts.hpp"
 #include "impl/xmr/native/node/xmr_synced_file.hpp"
 #include "impl/xmr/native/p2p/chain_seeds.hpp"
 #include "xmr_failing_alloc.hpp"
@@ -2058,6 +2069,8 @@ void forget(const std::string& path) {   // every name a save of `path` uses
         std::error_code ec;
         std::filesystem::remove(path + s, ec);
     }
+    rt::SyncedFileSys sys;   // and the parts, whatever lists them
+    (void)rt::sweep_output_parts(path, {}, rt::SnapshotPairSave::Done, "", sys);
 }
 
 } // namespace
@@ -2779,6 +2792,335 @@ void test_node_no_memory_for_a_file() {
     forget(path);
 }
 
+// ===========================================================================
+// N. THE PARTS ON THE DISK (node/xmr_output_parts.hpp)
+// ===========================================================================
+namespace {
+
+using PartRef = native::ChainOutputSet::PartRef;
+
+constexpr std::uint64_t kRows = 4;   // the rows an index would keep, and the blocks of a part
+
+Hash tagged(std::uint64_t h, std::uint8_t fork, std::uint8_t what) {
+    Hash x{};
+    for (std::size_t i = 0; i < 8; ++i) x[i] = static_cast<std::uint8_t>((h >> (8 * i)) & 0xff);
+    x[8]  = fork;
+    x[9]  = what;
+    x[31] = 0x77;
+    return x;
+}
+
+// A chain by the branch of each of its blocks, from height 1.
+using Branches = std::vector<std::uint8_t>;
+
+// A process that holds an output set and follows a chain, with the row store that tells what is final.
+struct SetProcess {
+    native::ChainOutputSet set{0};
+    native::RowStore       rows;
+    Branches               at;
+
+    SetProcess() { rows.set_retention(kRows); }
+
+    void push_row(std::uint64_t h) {
+        ChainRow row;
+        row.height = h;
+        row.id     = tagged(h, at[static_cast<std::size_t>(h - 1)], 0);
+        rows.push(row, false, Hash{});
+    }
+    // To the end of `to`: what differs leaves first. false: the set did not follow.
+    bool follow(const Branches& to) {
+        std::size_t common = 0;
+        while (common < at.size() && common < to.size() && at[common] == to[common]) ++common;
+        bool ok = at.empty() || common >= rows.final_height();   // no switch goes deeper
+        while (at.size() > common) {
+            native::BlockTxEvent ev;
+            ev.kind   = native::BlockTxEvent::Kind::Disconnected;
+            ev.height = at.size();
+            ok = set.on_block_disconnected(ev) && ok;
+            native::RowRecord gone;
+            rows.pop(gone);
+            at.pop_back();
+        }
+        while (at.size() < to.size()) {
+            const std::uint8_t fork = to[at.size()];
+            at.push_back(fork);
+            const std::uint64_t h = at.size();
+            native::BlockTxEvent ev;
+            ev.height             = h;
+            ev.block_id           = tagged(h, fork, 0);
+            ev.first_output_index = set.frontier();
+            for (std::uint8_t i = 1; i <= 2; ++i) {
+                native::OutputRecord o;
+                o.pubkey     = tagged(h, fork, i);
+                o.commitment = tagged(h, fork, static_cast<std::uint8_t>(i + 2));
+                o.height     = h;
+                ev.outputs.push_back(o);
+            }
+            ev.key_images.push_back(tagged(h, fork, 5));
+            ok = set.on_block_connected(ev) && ok;
+            push_row(h);
+        }
+        return ok;
+    }
+};
+
+// The image that goes with a chain: any bytes that tell it from another one.
+std::vector<std::uint8_t> image_of(const Branches& c) {
+    std::vector<std::uint8_t> image = genesis_blob();
+    image.insert(image.end(), c.begin(), c.end());
+    return image;
+}
+std::vector<std::uint8_t> bound_overlay(const std::vector<std::uint8_t>& image, const native::ChainOutputSet& set) {
+    std::vector<std::uint8_t> ovl;
+    std::string               why;
+    if (!set.serialize_overlay(ovl, why)) return {};
+    const Hash                d = rt::snapshot_image_digest(image);
+    std::vector<std::uint8_t> out(d.begin(), d.end());
+    out.insert(out.end(), ovl.begin(), ovl.end());
+    return out;
+}
+
+// What a start at `path` takes in: the image's chain in `at` and the set under it with its parts. false: `why`.
+bool start_from(const std::string& path, SetProcess& p, std::string& why) {
+    std::vector<std::uint8_t> file, image;
+    if (!rt::read_snapshot_file(path, file, why) || !rt::decode_snapshot_envelope(file, regtest_genesis_key(), image, why))
+        return false;
+    const rt::SnapshotOverlay at = rt::snapshot_overlay_of(path, rt::snapshot_image_digest(image));
+    const std::vector<std::uint8_t> overlay = read_file(
+        at == rt::SnapshotOverlay::Waiting ? rt::snapshot_overlay_next_path(path) : rt::snapshot_overlay_path(path));
+    if (at == rt::SnapshotOverlay::None || overlay.size() < 32) { why = "no overlay of the image"; return false; }
+    std::vector<PartRef> listed;
+    if (!native::ChainOutputSet::overlay_parts(overlay.data() + 32, overlay.size() - 32, listed, why)) return false;
+    std::vector<native::ChainOutputSet::ReadyPart> parts(listed.size());
+    for (std::size_t i = 0; i < listed.size(); ++i)
+        if (!rt::open_output_part(path, listed[i], parts[i], why)) return false;
+    if (!p.set.load_overlay(overlay.data() + 32, overlay.size() - 32, parts, why)) return false;
+    p.at.assign(image.begin() + static_cast<std::ptrdiff_t>(genesis_blob().size()), image.end());
+    for (std::uint64_t h = 1; h <= p.at.size(); ++h) p.push_row(h);
+    p.rows.hold_final(p.set.parts_end_height());
+    return true;
+}
+
+// A save as the node makes one: the last step of an earlier one, the parts that are due, the pair, the sweep. true:
+// all of it was done.
+bool save_with_parts(const std::string& path, SetProcess& p, ModelSys& sys, std::string& why) {
+    std::string unsynced;
+    bool        finished = false, unread = false;
+    if (!rt::settle_snapshot_pair(path, regtest_genesis_key(), finished, unread, why, unsynced, sys)) return false;
+    const std::uint64_t final_height = p.rows.final_height();
+    const rt::OutputPartsMade made = rt::write_due_parts(
+        path,
+        [&](native::ChainOutputSet::PartDraft& d, std::string&) { return p.set.copy_part(final_height, kRows, d); },
+        [&](native::ChainOutputSet::ReadyPart& part, std::string& w) { return p.set.take_part(part, w); }, sys);
+    const std::vector<std::uint8_t> image = image_of(p.at);
+    unsynced.clear();
+    const rt::SnapshotPairSave saved = rt::write_snapshot_pair(
+        path, regtest_genesis_key(), bound_overlay(image, p.set), rt::encode_snapshot_envelope(regtest_genesis_key(), image),
+        why, unsynced, sys);
+    (void)rt::sweep_output_parts(path, p.set.parts(), saved, unsynced, sys);
+    if (!made.why.empty()) why = made.why;
+    return made.why.empty() && saved == rt::SnapshotPairSave::Done;
+}
+
+// The names on the disk that begin as a part of the snapshot at `path` does.
+std::vector<std::string> part_files(const std::string& path) {
+    std::vector<std::string> out;
+    std::error_code          ec;
+    for (std::filesystem::directory_iterator it(".", ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (starts_with(name, rt::output_part_prefix(path))) out.push_back(name);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+std::vector<std::string> listed_files(const std::string& path, const native::ChainOutputSet& set) {
+    std::vector<std::string> out;
+    for (const PartRef& r : set.parts()) out.push_back(rt::output_part_path(path, r));
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+} // namespace
+
+void test_the_parts_at_every_cut() {
+    const std::string path = "snapres_kat_parts.snap", cut = "snapres_kat_partscut.snap";
+    // 1: on the disk, written by a build that made no parts, with two of them due. 2: three blocks more. 3: the deepest
+    // switch from there, two parts more, the first of them over the fork point. 4: the next process, when it starts from
+    // 3. 5: the next process, when it does not: another branch, so that the parts a cut save of 3 left are nobody's.
+    std::vector<Branches> chain{Branches(11, 0), Branches(14, 0), Branches(11, 0), {}, Branches(11, 0)};
+    chain[2].resize(20, 1);
+    chain[3] = chain[2];
+    chain[3].resize(23, 1);
+    chain[4].resize(23, 2);
+    std::vector<native::ChainOutputSet::bytes32> digest;   // of a set that walked each of them, all blocks in its heap
+    bool walked = true;
+    for (const Branches& c : chain) {
+        SetProcess w;
+        walked = w.follow(c) && walked;
+        digest.push_back(w.set.set_digest());
+    }
+    SetProcess first;
+    walked = first.follow(chain[0]) && walked;
+    const std::vector<std::uint8_t> image0 = image_of(chain[0]), overlay0 = bound_overlay(image0, first.set),
+                                    file0  = rt::encode_snapshot_envelope(regtest_genesis_key(), image0);
+    const auto lay_the_first = [&](ModelSys& sys) {
+        forget(path);
+        sys.had(path, file0);
+        sys.had(rt::snapshot_overlay_path(path), overlay0);
+    };
+    // Which of the five a start at `p` finds, whole; 0: it finds none.
+    const auto found = [&](const std::string& p) -> std::size_t {
+        SetProcess  s;
+        std::string why;
+        if (!start_from(p, s, why)) return 0;
+        for (std::size_t i = 0; i < chain.size(); ++i)
+            if (s.at == chain[i] && s.set.set_digest() == digest[i]) return i + 1;
+        return 0;
+    };
+    {   // the saves themselves: what each leaves
+        ModelSys sys;
+        lay_the_first(sys);
+        SetProcess  p;
+        std::string why;
+        bool ok = walked && start_from(path, p, why) && p.set.parts().empty();
+        ok = ok && p.follow(chain[1]) && save_with_parts(path, p, sys, why) && p.set.parts().size() == 2 && found(path) == 2;
+        ok = ok && p.follow(chain[2]) && save_with_parts(path, p, sys, why) && p.set.parts().size() == 4 && found(path) == 3;
+        kat::checkf(ok && p.set.parts_end_height() == 16 && part_files(path) == listed_files(path, p.set),
+                    "parts: a save from a file without parts makes the two that are due, one over the deepest switch two more; "
+                    "a start finds each (%llu parts, found %llu: %s)", (unsigned long long)p.set.parts().size(),
+                    (unsigned long long)found(path), why.c_str());
+    }
+    {   // One process saves 2 and 3 and ends before its call k; the next one starts from what is there, saves 4 or 5 and
+        // ends before its call j. After each end: a whole set of files no older than the last save that was through.
+        bool        kill = true, power = true, starts = true, clean = true, through = false;
+        std::size_t k = 0, states = 0;
+        std::string at;
+        for (; !through && kill && power && starts; ++k) {
+            bool through2 = false;
+            for (std::size_t j = 0; !through2 && kill && power && starts; ++j) {
+                ModelSys sys;
+                lay_the_first(sys);
+                std::size_t least = 1;
+                std::string why;
+                const auto  judge = [&](const char* who) {
+                    kill  = found(path) >= least;
+                    power = sys.every_power_cut(path, cut, [&] { return found(cut) >= least; });
+                    ++states;
+                    if (at.empty() && !(kill && power))
+                        at = std::string(who) + " process, k=" + std::to_string(k) + " j=" + std::to_string(j)
+                             + (kill ? ", power cut" : ", kill") + " after: " + joined(sys.calls);
+                };
+                {
+                    SetProcess p;
+                    starts     = start_from(path, p, why);
+                    sys.cut_at = k;
+                    try {
+                        if (p.follow(chain[1]) && save_with_parts(path, p, sys, why)) least = 2;
+                        if (p.follow(chain[2]) && save_with_parts(path, p, sys, why)) least = 3;
+                        through = true;
+                    } catch (const CutHere&) {
+                    }
+                }
+                judge("the first");
+                if (!kill || !power) break;
+                SetProcess q;
+                starts     = starts && start_from(path, q, why);
+                sys.cut_at = sys.calls.size() + j;
+                try {
+                    const Branches& to = q.at == chain[2] ? chain[3] : chain[4];
+                    if (starts && q.follow(to) && save_with_parts(path, q, sys, why)) least = 4;
+                    through2 = true;
+                    clean    = clean && part_files(path) == listed_files(path, q.set);
+                } catch (const CutHere&) {
+                }
+                judge("the next");
+            }
+        }
+        kat::checkf(through && kill && starts, "parts: a kill before any call of two saves that make parts, and of the next "
+                    "process's save, leaves an image, its overlay and every part it lists (%llu states) %s",
+                    (unsigned long long)states, at.c_str());
+        kat::checkf(through && power, "parts: so does a power cut, whatever it keeps of the names not yet synced (%llu states) %s",
+                    (unsigned long long)states, at.c_str());
+        kat::checkf(through && clean, "parts: a save that is through leaves no part that its overlay does not list, wherever "
+                    "the one before it was cut");
+    }
+    {   // each call of a save failing in turn: a whole set of files, and the next save goes through
+        bool        whole = true, next = true, through = false;
+        std::size_t n = 0;
+        std::string at;
+        for (; !through && whole && next; ++n) {
+            ModelSys sys;
+            lay_the_first(sys);
+            SetProcess  p;
+            std::string why;
+            const bool  ready = start_from(path, p, why) && p.follow(chain[1]);
+            sys.fail_at = n;
+            through = save_with_parts(path, p, sys, why) && sys.calls.size() <= n;   // past the last call: nothing failed
+            whole   = ready && found(path) >= 1 && sys.every_power_cut(path, cut, [&] { return found(cut) >= 1; });
+            sys.fail_at = ModelSys::kNever;
+            next = p.follow(chain[2]) && save_with_parts(path, p, sys, why) && found(path) == 3
+                   && part_files(path) == listed_files(path, p.set);
+            if (!whole || !next) at = "call " + std::to_string(n) + ": " + why;
+        }
+        kat::checkf(through && whole, "parts: a failed call anywhere in a save leaves a whole set of files (%llu calls) %s",
+                    (unsigned long long)n, at.c_str());
+        kat::checkf(through && next, "parts: and the next save goes through, with the parts the failed one could not make (%s)",
+                    at.c_str());
+    }
+    {   // what no overlay lists: it goes behind a pair that is done and synced, and stays otherwise
+        ModelSys sys;
+        lay_the_first(sys);
+        SetProcess  p;
+        std::string why;
+        const bool  saved = start_from(path, p, why) && p.follow(chain[1]) && save_with_parts(path, p, sys, why);
+        const std::vector<std::string> own = listed_files(path, p.set);
+        const std::string stray = rt::output_part_prefix(path) + "1-of-another-chain", half = own.empty() ? stray : own[0] + ".tmp";
+        const bool  laid = write_file(stray, genesis_blob()) && write_file(half, genesis_blob());
+        const bool  kept = rt::sweep_output_parts(path, p.set.parts(), rt::SnapshotPairSave::Failed, "", sys) == 0
+                          && rt::sweep_output_parts(path, p.set.parts(), rt::SnapshotPairSave::LastStepOpen, "", sys) == 0
+                          && rt::sweep_output_parts(path, p.set.parts(), rt::SnapshotPairSave::Done, "not synced", sys) == 0
+                          && std::filesystem::exists(stray) && std::filesystem::exists(half);
+        kat::checkf(saved && laid && kept, "parts: nothing is removed behind a pair that is not done or whose directory was not "
+                    "synced: the older overlay may come back (%s)", why.c_str());
+        const std::size_t gone = rt::sweep_output_parts(path, p.set.parts(), rt::SnapshotPairSave::Done, "", sys);
+        kat::checkf(gone == 2 && part_files(path) == own && found(path) == 2,
+                    "parts: behind one that is, every file of this name that its overlay does not list goes, and no other (%llu gone)",
+                    (unsigned long long)gone);
+
+        // a start over a part that is not what the overlay lists: named, and nothing is loaded
+        const std::vector<std::uint8_t> good = own.empty() ? std::vector<std::uint8_t>{} : read_file(own[0]);
+        const std::vector<std::uint8_t> other = own.size() < 2 ? std::vector<std::uint8_t>{} : read_file(own[1]);
+        const auto told = [&](const char* what, const char* says) {
+            SetProcess  s;
+            std::string w;
+            const bool  ok = start_from(path, s, w);
+            kat::checkf(!own.empty() && !ok && w.find(says) != std::string::npos && w.find(own[0]) != std::string::npos
+                            && s.set.overlay_block_count() == 0,
+                        "parts: a part that is %s is named and nothing is loaded (%s)", what, w.c_str());
+        };
+        if (own.empty() || good.empty()) return;
+        std::remove(own[0].c_str());
+        told("missing", "cannot open the part");
+        std::vector<std::uint8_t> bad(good.begin(), good.end() - 1);
+        (void)write_file(own[0], bad);
+        told("cut short", "cut short or damaged");
+        bad = good;
+        bad[bad.size() / 2] ^= 0x01;
+        (void)write_file(own[0], bad);
+        told("damaged by one bit", "cut short or damaged");
+        (void)write_file(own[0], other);
+        told("another part of the same set", "cut short or damaged");
+        std::remove(own[0].c_str());
+        std::error_code ec;
+        std::filesystem::create_directory(own[0], ec);
+        told("not a file that can be read", "cannot read the part");
+        std::filesystem::remove(own[0], ec);
+        kat::check(write_file(own[0], good) && found(path) == 2, "parts: with its own bytes back the set of files is whole again");
+    }
+    forget(path);
+    forget(cut);
+}
+
 int main() {
     test_fixture();
     test_genesis_resume();
@@ -2803,5 +3145,6 @@ int main() {
     test_node_block_ask();
     test_node_output_set_left_behind();
     test_node_no_memory_for_a_file();
+    test_the_parts_at_every_cut();
     return kat::report("xmr_native_snapshot_resume_kat");
 }

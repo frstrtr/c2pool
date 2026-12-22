@@ -73,7 +73,8 @@
 //                                     <overlayA> <overlayB> [n] [txdir]
 // seeds two sets from the (read-only) anchor snapshot, lays each node's
 // persisted overlay file (the `<snapshot>.outset` the node writes; its first 32
-// bytes are the chain-image binding and are skipped) over one of them, and
+// bytes are the chain-image binding and are skipped; the parts it lists are read
+// beside it) over one of them, and
 // compares tip, roots, counts, n random ring lookups and n key-image spent
 // checks (default 100,000 each). With [txdir] (real transactions as *.hex) it
 // also resolves each ring from both sets and runs the txpool's CLSAG verify:
@@ -104,6 +105,7 @@
 #include "impl/xmr/native/chain/xmr_output_set.hpp"
 #include "impl/xmr/native/contracts/anchor.hpp"
 #include "impl/xmr/native/contracts/types.hpp"
+#include "impl/xmr/native/node/xmr_output_parts.hpp"
 #include "impl/xmr/native/rct/xmr_clsag_verify.hpp"
 #include "impl/xmr/native/txpool/xmr_tx_decode.hpp"
 
@@ -1069,13 +1071,30 @@ static bool seed_with_overlay(ChainOutputSet& s, const std::string& snap, const 
         return false;
     }
     const std::vector<std::uint8_t> ovl(f.begin() + 32, f.end());
-    if (!ovl_load(s, ovl, why)) { std::fprintf(stderr, "overlay %s: %s\n", ovl_path.c_str(), why.c_str()); return false; }
+    // The parts it lists stand beside it, under the name of its snapshot.
+    const std::string snapshot = ovl_path.substr(0, ovl_path.rfind(".outset"));
+    std::vector<ChainOutputSet::PartRef> listed;
+    bool whole = ChainOutputSet::overlay_parts(ovl.data(), ovl.size(), listed, why);
+    std::vector<ChainOutputSet::ReadyPart> parts(listed.size());
+    for (std::size_t i = 0; whole && i < listed.size(); ++i) whole = rt::open_output_part(snapshot, listed[i], parts[i], why);
+    if (!whole || !s.load_overlay(ovl.data(), ovl.size(), parts, why)) {
+        std::printf("overlay %s: %s\n", ovl_path.c_str(), why.c_str());
+        return false;
+    }
+    for (const auto& p : parts)
+        for (std::uint64_t i = 0; i < p.t.ns; ++i) {
+            Hash h{}; std::memcpy(h.data(), p.t.ki_rows + i * 32, 32); kis_out.push_back(h);
+        }
     // Collect the overlay's key images (spent-check probes) by walking the file
-    // format: header, then per block height|id|first|n_out|rows|n_ins|ins|n_skip|skip.
+    // format: header, the list of parts in version 2, then per block height|id|first|n_out|rows|n_ins|ins|n_skip|skip.
     const std::uint8_t* d = ovl.data();
     const std::size_t len = ovl.size() - 32;
     std::size_t o = 16 + 16 + 40 + 40 + 40 + 40 + 8 + 40 + 40;
     auto u64 = [&]() { std::uint64_t x = 0; if (o + 8 <= len) std::memcpy(&x, d + o, 8); o += 8; return x; };
+    if (overlay_version(ovl) == 2) {
+        const std::size_t n_parts = static_cast<std::size_t>(u64());
+        o += n_parts * 48;
+    }
     const std::uint64_t nb = u64();
     for (std::uint64_t k = 0; k < nb && o < len; ++k) {
         o += 8 + 32 + 8;
