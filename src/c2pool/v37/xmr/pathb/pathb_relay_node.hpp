@@ -622,6 +622,7 @@ public:
                 }
             }
             if (link.out_host.empty()) link.remote_ip = links_.remote_ip(p);
+            else if (o_.discovery) link.good = book_.answered(link.out_host, link.out_port);
             post_from(p, [this, p, f, link] { handle_hello(p, f, link); }, [this, p, f, link] { hello_gone(p, f, link); });
             return;
         }
@@ -1054,6 +1055,28 @@ public:
     std::size_t frame_keys() const { return meter_.keys(); }
     std::uint32_t frame_live(std::uint64_t key) const { return meter_.live_links(key); }
     void set_test_up_mid(std::function<void(std::uint64_t)> f) { test_up_mid_ = std::move(f); }
+    // KATs: the HELLO `f` of link `p`, which this node dialed to host:port, arrives; it is judged while the link is open
+    // and the link's end is booked after it, or, `gone`, the other way round.
+    void test_dialed_hello(std::uint64_t p, const std::vector<std::uint8_t>& f, const std::string& host,
+                           std::uint16_t port, bool gone) {
+        {
+            std::lock_guard<std::mutex> lk(pmtx_);
+            PeerSt& s = peers_[p];
+            s.out_host = host;
+            s.out_port = port;
+        }
+        const auto end = [&] {
+            {
+                std::lock_guard<std::mutex> lk(pmtx_);
+                peers_.erase(p);
+            }
+            book_.mark_failed(host, port, clock_.wall_s());
+        };
+        receive(p, f);
+        if (gone) end();
+        pump();
+        if (!gone) end();
+    }
     // KATs: a node ask of `ids` to `peer` (through node_send); the relay's own asks; the class of a carrier frame of
     // `peer` (0 none, 1 solicited, 2 body set); the asked record's room for `peer`; a parked receipt's asks (`key`,
     // parked on `m` and `fetch` as the relay parks a receipt job, then its asks: the same path a run of it takes).
@@ -1437,6 +1460,7 @@ private:
         std::string out_host;
         std::uint16_t out_port = 0;
         std::string remote_ip;
+        std::optional<rly::PeerBook::Answered> good;  // the dialed address as the book has it then, if it was good
     };
     static constexpr std::uint32_t kLegacyProbes = 3;
     struct Target {
@@ -3238,6 +3262,13 @@ private:
     // closes (mmr_leaf_count) or names this node: the link closed, no strike.
     void hello_refused(std::uint64_t p, const std::vector<std::uint8_t>& f, const HelloCheck& c, const PathbHelloDecode& d,
                        const HelloLink& link) {
+        hello_turned_away(p, f, c, d.error == HelloError::None ? d.hello.listen_port : 0, link, "", " -> drop");
+        defer_drop(p, src_of(p), false);
+    }
+    // What such a HELLO leaves, whether it is judged while its link is open or after the link went down: one count, one
+    // line, and the book. `listen`: the listen port it states (0: not read).
+    void hello_turned_away(std::uint64_t p, const std::vector<std::uint8_t>& f, const HelloCheck& c,
+                           std::uint16_t listen, const HelloLink& link, const char* when, const char* then) {
         const bool self = c.verdict == HelloVerdict::SelfConnection;
         if (c.verdict == HelloVerdict::Close) {
             st_.hello_closed++;
@@ -3248,16 +3279,16 @@ private:
                 st_.hello_tag_mismatch++;
             if (c.reason == HelloReason::LaneRules) st_.hello_rules_mismatch++;
         }
-        log("relay: peer " + std::to_string(p) + " HELLO REFUSED: " + c.text + " -> drop");
+        log("relay: peer " + std::to_string(p) + " HELLO REFUSED" + when + ": " + c.text + then);
         if (self) {
             st_.self_conn++;
             on_self_hello(p, link);
         }
-        if (o_.discovery) disc_refused(c.text, self, d.error == HelloError::None ? d.hello.listen_port : 0, link);
-        defer_drop(p, src_of(p), false);
+        if (o_.discovery) disc_refused(c, listen, link);
     }
-    // A HELLO whose link went down before it ran: only a self-connection verdict is applied (the dial target behind
-    // the link, the book); nothing of the gone link is kept.
+    // A HELLO whose link went down before it ran: a refusal and a self-connection are applied as if it had run first
+    // (they read the frame and this node's own HELLO only); an accepted one leaves nothing, and neither does one the
+    // leaf count would close (it needs this node's tree, and leaves no mark in the other order either).
     void hello_gone(std::uint64_t p, const std::vector<std::uint8_t>& f, const HelloLink& link) {
         PathbHello ours;
         {
@@ -3267,11 +3298,8 @@ private:
         PathbHello theirs;
         const HelloCheck c = pathb_hello_receive(
                 ours, f, [](const Hash32&) -> std::optional<std::uint64_t> { return std::nullopt; }, 0, 0, &theirs);
-        if (c.verdict != HelloVerdict::SelfConnection) return;
-        st_.self_conn++;
-        log("relay: peer " + std::to_string(p) + " HELLO REFUSED (link gone): " + c.text);
-        on_self_hello(p, link);
-        if (o_.discovery) disc_refused(c.text, true, theirs.listen_port, link);
+        if (c.verdict == HelloVerdict::Accept) return;
+        hello_turned_away(p, f, c, theirs.listen_port, link, " (link gone)", "");
     }
     // After an accepted HELLO: headers first when the peer's HELLO tip is not held, then the pending re-offer (the ids
     // taken under the node lock; the frames paged by reoffer_pump).
@@ -4581,8 +4609,12 @@ private:
         }
         if (send_link(p, f)) st_.getaddr_tx++;
     }
-    // A HELLO refused on a link this node dialed: that address is never good and never learned again.
-    void disc_refused(const std::string& why, bool self, std::uint16_t their_listen, const HelloLink& link) {
+    // A HELLO refused on a link this node dialed. Another network, chain or pool, or a frame that cannot be read: that
+    // address is never good and never learned again. Other lane rules, or an older frame version or codec: an update of
+    // either node ends it, so the book keeps an address that was good and asks it again (mark_refused). The leaf count:
+    // no mark. The dial's own end is booked as a failed dial in every case.
+    void disc_refused(const HelloCheck& c, std::uint16_t their_listen, const HelloLink& link) {
+        const bool self = c.verdict == HelloVerdict::SelfConnection;
         const std::string& h = link.out_host;
         const std::uint16_t port = link.out_port;
         if (h.empty()) {
@@ -4596,9 +4628,15 @@ private:
             log("relay-disc: " + rly::peer_key(h, port) + " is THIS node (HELLO node nonce equal) -> marked self");
             return;
         }
+        if (c.verdict == HelloVerdict::Close) return;
+        if (c.reason == HelloReason::LaneRules || c.reason == HelloReason::K22) {
+            if (link.good) book_.mark_refused(*link.good, clock_.wall_s());
+            log("relay-disc: " + rly::peer_key(h, port) + " refused at HELLO -> asked again later (" + c.text + ")");
+            return;
+        }
         st_.disc_bad++;
         book_.mark_bad(h, port);
-        log("relay-disc: " + rly::peer_key(h, port) + " refused at HELLO -> never good, not learned again (" + why + ")");
+        log("relay-disc: " + rly::peer_key(h, port) + " refused at HELLO -> never good, not learned again (" + c.text + ")");
     }
     // A HELLO carrying this node's nonce: the dial target behind the link is retired for good.
     void on_self_hello(std::uint64_t p, const HelloLink& link) {

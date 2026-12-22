@@ -77,6 +77,7 @@
 //                chain released iteratively; BadServed BAN releases; a request
 //                accumulates at most its max;
 //   hellobound   the HELLO leaf count compared on a placed best tip only;
+//   refusedorder a refused HELLO judged before or after its link's end: one book, one count;
 //   base         the header path forked exactly at the journal base switches
 //                by the journal; a refused switch_best on a reorg: NodeInternal;
 //   boundary     the carried list leaves out a pending receipt whose tip
@@ -2859,6 +2860,103 @@ bool mine_on(Harness& h, FakeWire& w, std::size_t node, std::size_t payee, std::
     const bool ok = j && h[node].on_own_share(*j, nonce, pb::Hash32{}).action == pb::NodeAction::Placed;
     w.run();
     return ok;
+}
+
+// ---------------------------------------------------------------------------
+// refusedorder: A dialed an address and its HELLO is not accepted. The HELLO is judged before the link's end, or after it
+// (hello_gone); the dial's end is booked as a failed dial. Both orders leave the same book and count the same. Another
+// pool or chain, or a frame that cannot be read: marked bad. Other lane rules or an older frame version: an address that
+// was good is kept, also when seven dials to it had failed before, is not handed out and is tried again after the later
+// of the two waits; a stranger is a failed dial. The leaf count: no mark, a failed dial. A's own nonce: this node.
+void refusedorder() {
+    using c2pool::v37n::xmr::relay::PeerBook;
+    using c2pool::v37n::xmr::relay::PeerRecord;
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true, false, [](pb::PathbRelayOptions& o) { o.discovery = true; });
+    KatRelay b = kat_relay(h, w, table0(net), true);
+    w.connect(0, 1);
+    w.run();
+    bool ok = true;
+    for (int i = 0; i < 4; ++i) {
+        if (i % 2 == 0) h.tick_monero();
+        ok = ok && mine_on(h, w, a.node, 1, 700 + static_cast<std::uint32_t>(i));
+    }
+    pb::PathbRelayNode& ra = *a.relay;
+    PeerBook& book = const_cast<PeerBook&>(ra.book());
+    const pb::PathbRelayStats& st = ra.stats();
+    const pb::PathbHello theirs = h[b.node].our_hello(0x5151, 0);
+    ok = ok && theirs.tail.best_tip == h[a.node].tree().best().id;
+    check(ok, "refusedorder: setup (B's best tip is A's)");
+    if (!ok) return;
+    enum class R { Pool, Chain, Unread, Rules, Version, Leaves, Self };
+    const auto frame = [&](R r) {
+        pb::PathbHello t = theirs;
+        if (r == R::Pool) t.pool_id[0] ^= 1;
+        if (r == R::Chain) t.chain_id += 1;
+        if (r == R::Rules) {
+            pb::PathbLaneRules x = pb::epoch0_lane_rules(pb::LaneNet::Regtest);
+            x.open_bins += 1;
+            t.tail.rules = pb::rules_block(x);
+        }
+        if (r == R::Leaves) t.tail.mmr_leaf_count += 3;
+        if (r == R::Self) t.node_nonce = ra.node_nonce();
+        std::vector<std::uint8_t> f = pb::encode_pathb_hello(t).value_or(std::vector<std::uint8_t>(2));
+        if (r == R::Unread) f.pop_back();
+        if (r == R::Version) f[1] = 0x01;
+        return f;
+    };
+    const PeerBook::Limits lim{};
+    const std::string host = "198.51.100.9";
+    std::uint16_t port = 1000;
+    // what one refused dial leaves after `silent` failed ones: bad, this node, held, good, handed out, due one second
+    // before the wait and at the wait (5 s doubled `silent` times); then the counts of refusals, of self, of bad
+    const auto dial = [&](R r, bool good, std::uint32_t silent, bool gone) {
+        ++port;
+        if (good) book.mark_good(host, port, h.now);
+        else (void)book.learn(host, port, h.now, h.now);
+        for (std::uint32_t i = 0; i < silent; ++i) book.mark_failed(host, port, h.now);
+        const std::uint64_t rej = st.hello_rejected, self = st.self_conn, bad = st.disc_bad;
+        ra.test_dialed_hello(5000u + port, frame(r), host, port, gone);
+        const std::uint64_t wait = lim.backoff_base_s << silent;
+        const auto mine = [&](const PeerRecord& x) { return x.host == host && x.port == port; };
+        const auto due = [&](std::uint64_t t) {
+            for (const PeerRecord& x : book.dial_candidates(1024, t, {}))
+                if (mine(x)) return true;
+            return false;
+        };
+        std::string s;
+        for (const bool v : {book.is_bad(host, port), book.is_self(host, port), book.contains(host, port),
+                             book.is_good(host, port), !book.sample_good(1024, mine).empty(), due(h.now + wait - 1),
+                             due(h.now + wait)})
+            s += v ? '1' : '0';
+        return s + " +" + std::to_string(st.hello_rejected - rej) + std::to_string(st.self_conn - self) +
+               std::to_string(st.disc_bad - bad);
+    };
+    struct Case {
+        R r;
+        const char* name;
+        const char* good;      // the book of an address that was good
+        const char* silent;    // ... and to which seven dials had failed since
+        const char* stranger;  // ... of one never good
+    };
+    for (const Case& c : {Case{R::Pool, "another pool", "1000000 +101", "1000000 +101", "1000000 +101"},
+                          Case{R::Chain, "another chain", "1000000 +101", "1000000 +101", "1000000 +101"},
+                          Case{R::Unread, "a frame that cannot be read", "1000000 +101", "1000000 +101", "1000000 +101"},
+                          Case{R::Rules, "other lane rules", "0011001 +100", "0011001 +100", "0010001 +100"},
+                          Case{R::Version, "an older frame version", "0011001 +100", "0011001 +100", "0010001 +100"},
+                          Case{R::Leaves, "another leaf count", "0011101 +000", "0000000 +000", "0010001 +000"},
+                          Case{R::Self, "this node's nonce", "0100000 +010", "0100000 +010", "0100000 +010"}})
+        for (int k = 0; k < 3; ++k) {
+            const std::uint32_t silent = k == 1 ? lim.max_fails - 1 : 0;
+            const std::string first = dial(c.r, k < 2, silent, false), after = dial(c.r, k < 2, silent, true);
+            const std::string want = k == 0 ? c.good : k == 1 ? c.silent : c.stranger;
+            check(first == want && after == want,
+                  "refusedorder: " + std::string(c.name) +
+                          (k == 0 ? ", good before" : k == 1 ? ", good before, then silent seven times" : ", a stranger") +
+                          ": judged first " + first + ", after the link's end " + after + " (" + want + ")");
+        }
 }
 
 struct TipFetch {
@@ -25532,6 +25630,7 @@ int main(int argc, char** argv) {
                                 {"tokens", tokens, 0},
                                 {"receive", receive, 3},
                                 {"hellobound", hellobound, 0},
+                                {"refusedorder", refusedorder, 0},
                                 {"base", base, 0},
                                 {"boundary", boundary, 1},
                                 {"timers", timers, 0},
