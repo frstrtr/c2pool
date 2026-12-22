@@ -528,8 +528,7 @@ public:
         const Hash32 author_id = key_ref_identity(in_->author);
         const TipWindow tw = windows_->get(
                 tip, kHf16, [&] { return evaluate_window_at(*store, tip, *pt, *in_->monero, kHf16, author_id); });
-        if (!tw.ok() || tw.oldest_bin == 0) return false;
-        return tw.oldest_bin <= claimed.rbegin()->first;
+        return window_reads(tw, claimed.rbegin()->first);
     }
     bool has_claimed_leaves() const noexcept { return !claimed.empty() || (store && store->first_leaf() > 0); }
 

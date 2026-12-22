@@ -424,6 +424,7 @@ struct WinSelect {
     std::uint64_t missing_bin = 0;
     std::vector<WinBin> bins;  // selected, newest first
     std::uint64_t read = 0;    // bins read from the source
+    std::uint64_t oldest_read = 0;  // the oldest of them, selected or not (0: none)
 };
 
 // step 1 of window(): select whole bins back to COVERAGE x D_net, never past
@@ -453,6 +454,7 @@ inline WinSelect select_window_bins_from(Pull&& pull, DNet D_net, std::uint64_t 
             return out;
         }
         WinBin& b = p.bin;
+        out.oldest_read = b.bin;
         if (detail_win::bin_empty(b)) continue;
         Work bin_raw;
         std::uint64_t bin_own = 0;
@@ -517,7 +519,11 @@ struct WinEval {
     std::uint64_t missing_bin = 0;
     Window window;
     std::uint64_t read = 0;        // bins read from the source
+    std::uint64_t oldest_read = 0;  // the oldest of them (0: none), selected or not
     std::uint64_t oldest_bin = 0;  // the oldest bin left in the window (0: none)
+    // the oldest bin selected, before any cut (0: none): a bin that a cut dropped still helped to decide who is left out
+    // and where the cut falls
+    std::uint64_t oldest_selected = 0;
     // output only (logs; never a digest, verdict, coinbase or wire value): the N rule dropped the oldest bins; the
     // newest bin was cut by carrier position
     bool n_dropped_bins = false;
@@ -533,12 +539,14 @@ inline WinEval window_from(Pull&& pull, DNet D_net, std::uint64_t B, std::uint64
     // --- step 1: select whole bins back to COVERAGE x D_net, never past W_max ---
     WinSelect s = select_window_bins_from(std::forward<Pull>(pull), D_net, B, f_spend);
     out.read = s.read;
+    out.oldest_read = s.oldest_read;
     if (s.status != WinStatus::Ok) {
         out.status = s.status;
         out.missing_bin = s.missing_bin;
         return out;
     }
     std::vector<WinBin>& sel = s.bins;
+    out.oldest_selected = sel.empty() ? 0 : sel.back().bin;
 
     // --- step 2: the payee floor at the selected sum: who is left out of this
     // block, fixed before the count (a floor that moved with each dropped bin

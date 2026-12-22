@@ -18,7 +18,8 @@
 // prefix from x_pre, d below the root a claim, the claimed view at a prefix
 // fork, side bins from served buckets, no below-root best; V1-V16, V2b),
 // deadspan and forgedlive (ruling 62: a dead receipt in the span; a substituted
-// tip that changes a receipt's liveness).
+// tip that changes a receipt's liveness), claimread (a false claim in a bin
+// that the window read and did not keep).
 // Shards and their gather: pathb_kat_shard.hpp.
 // ---------------------------------------------------------------------------
 #include <chrono>
@@ -3831,6 +3832,109 @@ void cheap() {
           "cheap: the joined node has the same window and lane digest");
 }
 
+// ---------------------------------------------------------------------------
+// claimread: a bin that J took from its server, that its window reads and does not keep. c is the newest such bin; at
+// its tip L J's window reads c and the two bins below it. A false claim of c whose rows add up moves J's window in two
+// ways: with 3,748 more payees the count drops c, with 2 x 10^9 more work the reading ends at c. Either way only bins
+// that J computed stay, and J's window is not the chain's by the claim alone: the honest next share is an alarm and a
+// wait, never a ban. At L + 100 the window reads no claimed bin, and a share that pays its miner alone is a ban.
+// ---------------------------------------------------------------------------
+void claimread() {
+    // 2 x D_net = 85,200,000. Above c stand 84,421,336 of work at L and 86,970,929 at L + 100; a bin has about 306,000.
+    JoinNet net(900, 42600000);
+    const std::uint64_t L = 4600, later = L + 100;
+    const JcBounds b = jc_bounds(L, h_pos);
+    const std::uint64_t c = h_pos(b.x0 - 1) + kFresh;
+    KatNode a(net, 9000);
+    ChainShape shape;
+    shape.tweak = [&](pb::ReceiptBodyV3& r, std::uint64_t x) {  // c and below hold one miner's shares, none above
+        if (h_pos(x) > c) return;
+        r.payee = net.refs[9];
+        r.side.payee = net.ids[9];
+    };
+    grow(a, later + 10, shape);
+    const pb::Hash32 t = at_pos(a, L), u = at_pos(a, later);
+    const pb::TipWindow wt = a.window(t), wu = a.window(u);
+    check(!b.young && wt.ok() && wt.oldest_bin <= c && wt.window->weight.count(net.ids[9]) == 1 && wu.ok()
+                  && wu.oldest_bin > c && wu.window->weight.count(net.ids[9]) == 0,
+          "claimread: the chain's window keeps bin b0 + " + std::to_string(c - kLaneB0) + " at L (oldest b0 + "
+                  + std::to_string(wt.oldest_bin - kLaneB0) + ") and does not read it at L + 100 (oldest b0 + "
+                  + std::to_string(wu.oldest_bin - kLaneB0) + ")");
+    auto s = jc_server(a, 660, L, true);
+    JoinerEnv je(net);
+    pb::Joiner j(je.in, kP53);
+    j.offer(s->best_id(), *s);
+    const JcRun run = jc_run(j, a, 1);
+    jc_completes("claimread", j, run, a, L);
+    if (!j.adopted()) return;
+    pb::JoinedState& js = *j.adopted();
+    const pb::SealedBin* held = js.store->view_at(t).bucket(c);
+    check(held != nullptr && !held->bucket.rows.empty() && !js.claimed.empty() && js.claimed.rbegin()->first == c,
+          "claimread: the newest bin that J took from its server is H(x0 - 1) + Fresh");
+    if (held == nullptr || held->bucket.rows.empty()) return;
+
+    // The store gives its buckets out to read only; the false claim is written over J's copy of this one.
+    pb::L1Bucket& copy = const_cast<pb::SealedBin*>(held)->bucket;
+    const pb::L1Bucket truth = copy;
+    constexpr std::uint64_t kMany = 3748;  // N + 1
+    const auto false_claim = [&](bool more_payees) {
+        std::vector<pb::BucketRow> rows = truth.rows;
+        pb::Work sum = truth.raw_sum;
+        if (more_payees) {
+            for (std::uint64_t i = 0; i < kMany; ++i) {
+                pb::BucketRow r;
+                r.miner.fill(0xEE);
+                r.miner[30] = static_cast<std::uint8_t>(i >> 8);
+                r.miner[31] = static_cast<std::uint8_t>(i);
+                r.w_miner = pb::Work(pb::kDMin);
+                sum += r.w_miner;
+                rows.push_back(r);
+            }
+            std::sort(rows.begin(), rows.end(), pb::row_key_less);
+        } else {
+            rows[0].w_miner += pb::Work(2000000000);
+            sum += pb::Work(2000000000);
+        }
+        return pb::seal_bucket(c, rows, sum, truth.miner_count + (more_payees ? kMany : 0), truth.d_min);
+    };
+    const pb::CarrierBodyV3* next = a.bodies.get(at_pos(a, L + 1));
+    check(next != nullptr, "claimread: A holds the share at L + 1");
+    if (next == nullptr) return;
+    js.learn_refs(next->own);
+    pb::WindowCache caches[3];  // a window evaluated before the copy changes is not read again
+    for (const bool more_payees : {true, false}) {
+        const std::string tag = more_payees ? "claimread, 3,748 more payees" : "claimread, 2 x 10^9 more work";
+        copy = false_claim(more_payees);
+        js.use_caches(caches[more_payees ? 0 : 1], js.keys());
+        const pb::TipWindow w =
+                pb::evaluate_window_at(*js.store, t, a.prev_of(t), *js.inputs().monero, 16, net.author_id);
+        check(pb::bucket_consistent(copy) && w.ok() && w.oldest_bin == c + 1 && w.window->weight.count(net.ids[9]) == 0
+                      && !(w.window_root == wt.window_root),
+              tag + ": J's window ends above the claimed bin and is not the chain's");
+        pb::AdmitEnv env = js.env();
+        const pb::AdmitResult r = pb::admit_frame_from(env, 82, frame_of(*next), pb::CarrierRole::Frame);
+        check(r.verdict == pb::AdmitVerdict::Defer && r.missing == pb::Missing::ClaimAlarm && r.alarm && r.strike == 0,
+              tag + ": the honest next share is an alarm and a wait, no token, no ban (" + desc(r) + ")");
+    }
+    copy = truth;
+    js.use_caches(caches[2], js.keys());
+    check(follow(js, a, L, later) && digest_of(js, u) == digest_of(a, u),
+          "claimread: with the true bucket J takes that share and follows A to L + 100");
+
+    pb::CarrierBodyV3 lie = carrier_on(a, u, h_pos(later + 1), {}, 3, 9600001);
+    pb::Window own_only;  // the whole reward to its miner
+    own_only.weight[net.ids[3]] = pb::Work(1);
+    own_only.W = pb::Work(1);
+    const bool made =
+            commit_miner_tx(lie.own, own_only, u, lie.own.blob.prev_id, h_pos(later + 1), net.book, net.author);
+    pb::AdmitEnv env = js.env();
+    const pb::AdmitResult rj = pb::admit_frame_from(env, 83, frame_of(lie), pb::CarrierRole::Frame);
+    const pb::AdmitResult ra = pb::admit_carrier(a.env(), frame_of(lie), pb::CarrierRole::Frame);
+    check(made && rj.verdict == pb::AdmitVerdict::Ban && ra.verdict == pb::AdmitVerdict::Ban && rj.row == ra.row,
+          "claimread: a share that pays its miner alone, on a window without a claimed bin, is a ban at J as at A (J "
+                  + desc(rj) + ", A " + desc(ra) + ")");
+}
+
 int main(int argc, char** argv) {
     return run_sections("v37_xmr_joiner_kat",
                         {
@@ -3857,6 +3961,7 @@ int main(int argc, char** argv) {
                                 {"wcond", wcond, 10},            // W: E-78's condition at a root-evidence pair
                                 {"wpre", wpre, 30},              // W over the retarget prefix; an input W cannot decide
                                 {"cheap", cheap, 60},            // C38: receipts of the least difficulty end no window
+                                {"claimread", claimread, 60},    // C43: a claimed bin that the window read and dropped
                         },
                         argc, argv);
 }

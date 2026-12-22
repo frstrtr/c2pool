@@ -3204,8 +3204,7 @@ private:
         const std::optional<Hash32> pt = prev_of(tip);
         if (!pt) return false;
         const TipWindow tw = window_of(tip, *pt, kHf16);
-        if (!tw.ok() || tw.oldest_bin == 0) return false;
-        return tw.oldest_bin <= claimed.rbegin()->first;
+        return window_reads(tw, claimed.rbegin()->first);
     }
 
     // The claim view of a joined store after a restart (K_BLO): the joined state's view after L (JoinClaims, phase
