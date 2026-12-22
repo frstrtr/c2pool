@@ -145,7 +145,9 @@ Step3(s, y) == IF (y + 1) % L = 0
                THEN [s EXCEPT !.J = [i \in 1..WR |-> IF i < WR THEN s.J[i + 1] ELSE Lvl(s)],
                               !.all = 0, !.y1 = 0, !.y2 = 0]
                ELSE s
-\* the state a node takes (ratchet_state_takeable, ST:212-219): no kept level above 1 and y2 = 0
+\* the state a node takes (ratchet_state_takeable): no kept level above 1 and y2 = 0. The code asks more of it, all true
+\* of every state reached here by Step1 to Step3: y1 <= all, all within what the window's positions can hold, zero at a
+\* window's last position, the epoch within a ballot's bits
 Takeable(s) == (\A i \in 1..WR : s.J[i] <= 1) /\ s.y2 = 0
 
 \* in S_{y-1}, J[i] is the level of grid window KK(y, i)
@@ -410,7 +412,7 @@ Extend ==
 
 (* A joiner adopts S_{p0-1} from a live peer at p0 = pos, only when that    *)
 (* state is takeable (BW resolve_s); otherwise no adoption happens on that  *)
-(* step, with no strike and no exclusion.                                   *)
+(* step: the join attempt ends as for a state that does not fold.           *)
 Join ==
   /\ Joiners # {} /\ jr = "none" /\ pos >= 1 /\ pos < MaxPos
   /\ \E r \in Joiners, p \in LiveSet \ {JN} :
