@@ -1261,8 +1261,13 @@ public:
     }
     // The own carriers that wait in the deferred store.
     std::size_t own_deferred() const noexcept { return own_deferred_.size(); }
-    // The receipts a switch could not put back because their Monero parent is not held: for the caller's receipt park.
-    std::vector<ReceiptBodyV3> take_unheld() { return std::exchange(unheld_out_, {}); }
+    // The receipts a switch could not put back because their Monero parent is not held: for the caller's receipt park. Each
+    // with the origin bin it had on the branch the node left (0: not known).
+    struct Unheld {
+        ReceiptBodyV3 body;
+        std::uint64_t h = 0;
+    };
+    std::vector<Unheld> take_unheld() { return std::exchange(unheld_out_, {}); }
 
     // A frame this node parked, by its digest, taken out of the deferred store to be run again; nullopt: not held.
     std::optional<ParkedFrame> take_parked(const Hash32& digest) {
@@ -4627,7 +4632,11 @@ private:
                 const PrInfo pr = io_.resolve_pr ? io_.resolve_pr(r.blob.prev_id) : PrInfo{};
                 if (pr.status != PrInfo::Status::Held) {
                     ++out.waits;
-                    unheld_out_.push_back(r);
+                    std::uint64_t h = 0;
+                    if (const LaneDelta* d = store_->delta(id))
+                        for (const Placement& p : d->placed)
+                            if (p.id == rid) h = p.bin;
+                    unheld_out_.push_back(Unheld{r, h});
                     own_counts(rid, false);
                     continue;
                 }
@@ -4963,7 +4972,7 @@ private:
     std::map<Hash32, OwnNote> own_ids_;                      // the own shares whose bin is open
     std::map<std::uint64_t, std::vector<Hash32>> own_bins_;  // ... by bin: the notes go with it
     std::vector<OwnEnd> own_ends_;                           // not taken yet (take_own_ends)
-    std::vector<ReceiptBodyV3> unheld_out_;                  // not taken yet (take_unheld)
+    std::vector<Unheld> unheld_out_;                         // not taken yet (take_unheld)
     WindowFlagCounts win_flags_;
     mutable std::uint64_t open_state_calls_ = 0;
     CarriedStats carried_stats_;

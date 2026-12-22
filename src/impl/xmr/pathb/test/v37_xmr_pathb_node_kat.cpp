@@ -433,6 +433,11 @@
 //                after one of them;
 //   parklines    the full list of jobs without a token drops the oldest of
 //                the longest line, a gone link's jobs counted;
+//   rparklines   the park of receipts that wait for an input drops from the
+//                longest line too: the only-link miner's stays there; who
+//                gave it first, its re-run, the order of the bins;
+//   putbackpark  a receipt that a switch could not put back waits outside
+//                that park's cap, whoever's it is;
 //   relayrxbind2 one walk placed a walked carrier, then the bind of the next
 //                failed on RandomX: the placed one kept; the re-run places
 //                the rest;
@@ -986,16 +991,17 @@ void raceskip() {
     const pb::Hash32 loser = ca < cb ? cb : ca, winner = ca < cb ? ca : cb;
     const pb::Hash32 pr_loser = h[lnode].bodies().get(loser)->own.blob.prev_id;
     const pb::Hash32 pr_winner = h[wnode].bodies().get(winner)->own.blob.prev_id;
+    const std::uint64_t bin = h[lnode].best_record().value_or(0);  // the losing sibling is the newest of its chain
     h.bad_served.insert(pr_loser);
     const pb::NodeEventResult sw = h[lnode].on_carrier(wnode, *pb::encode_fc_carrier(0, *h[wnode].bodies().get(winner), 16));
     const pb::PathbNode::SwitchCounts& sc = h[lnode].switch_counts();
     check(pr_loser != pr_winner && sw.action == pb::NodeAction::Switched && h[lnode].tree().best().id == winner,
           "raceskip: the siblings on two P_r; the loser switches to the winner");
-    const std::vector<pb::ReceiptBodyV3> aside = h[lnode].take_unheld();
+    const std::vector<pb::PathbNode::Unheld> aside = h[lnode].take_unheld();
     check(sc.repend_waits == 1 && sw.waits == 1 && sc.repend_skipped == 0 && sc.repended == 0 && sc.lost == 0 &&
                   sc.no_body == 0 && !h[lnode].pending().holds(loser) && aside.size() == 1 &&
-                  pb::receipt_id(aside[0]) == loser && h[lnode].take_unheld().empty(),
-          "raceskip: the losing receipt whose P_r is not held is put aside for the receipt park (repend-waits " +
+                  pb::receipt_id(aside[0].body) == loser && bin != 0 && aside[0].h == bin && h[lnode].take_unheld().empty(),
+          "raceskip: the losing receipt whose P_r is not held is put aside for the receipt park with its bin (repend-waits " +
                   std::to_string(sc.repend_waits) + ", repend-skipped " + std::to_string(sc.repend_skipped) + ", re-pended " +
                   std::to_string(sc.repended) + ", lost " + std::to_string(sc.lost) + ")");
 }
@@ -14125,6 +14131,68 @@ void ownputback() {
     }
 }
 
+// putbackpark: the race of ownputback seen by a third node C, whose receipt park has one place. C switches away from the
+// losing carrier while its Monero parent is not held: the receipt is another node's, and it waits in C's park as one the
+// node itself brought. Two receipts of A on tips that nobody has: the second pushes out the first, the one put aside stays
+// beside it; so too after A has given that one again and a third has come.
+void putbackpark() {
+    const KatNet net;
+    OwnWait r(net, 0);
+    KatRelay c = kat_relay(r.h, r.w, table0(net), false, false,
+                           [](pb::PathbRelayOptions& o) { o.peer_valid_capacity = 100; },
+                           [](pb::PathbNodeConfig& cfg) { cfg.pending_cap = 1; }, r.hide(false));
+    r.w.connect(r.a.node, c.node);
+    r.w.connect(r.b.node, c.node);
+    r.w.run();
+    bool ok = r.ok && r.h[c.node].tree().best().id == r.na().tree().best().id;
+    r.w.edit = [](FakeWire::Msg& m) { m.f.clear(); };
+    ok = ok && mine_on(r.h, r.w, r.a.node, 2, 900);
+    r.h.tick_monero();
+    ok = ok && mine_on(r.h, r.w, r.b.node, 3, 901);
+    const pb::Hash32 ca = r.na().tree().best().id, cb = r.nb().tree().best().id;
+    const std::size_t lnode = ca < cb ? r.b.node : r.a.node, wnode = ca < cb ? r.a.node : r.b.node;
+    const pb::Hash32 loser = ca < cb ? cb : ca, winner = ca < cb ? ca : cb;
+    const std::optional<pb::PathbJob> j = r.h.job(r.a.node, 2, 910);
+    if (!ok || !j || ca == cb) {
+        check(false, "putbackpark: setup (two carriers of one position, a job)");
+        return;
+    }
+    const pb::ReceiptBodyV3 lost = r.h[lnode].bodies().get(loser)->own, won = r.h[wnode].bodies().get(winner)->own;
+    pb::PathbRelayNode& rc = *c.relay;
+    const auto carrier = [&](std::size_t from, const pb::Hash32& id) {  // what C sends meanwhile is dropped
+        rc.receive(r.w.id(c.node, from), *pb::encode_fc_carrier(0, *r.h[from].bodies().get(id), 16));
+        r.w.run();
+    };
+    carrier(lnode, loser);
+    ok = lost.blob.prev_id != won.blob.prev_id && r.h[c.node].tree().best().id == loser;
+    r.hidden.insert(lost.blob.prev_id);
+    carrier(wnode, winner);
+    const auto frame_of = [](const pb::ReceiptBodyV3& b) {
+        return *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{b}, pb::kRuledLaneParams);
+    };
+    const std::vector<std::uint8_t> aside = frame_of(lost);
+    ok = ok && r.h[c.node].tree().best().id == winner && r.h[c.node].switch_counts().repend_waits == 1 &&
+         rc.parked_receipts() == 1 && rc.receipt_parked(aside) && rc.own_waiting() == 0;
+    const std::uint64_t from_a = r.w.id(c.node, r.a.node);
+    const auto junk = [&](std::uint8_t k) {
+        pb::ReceiptBodyV3 b = j->body;
+        b.side.tip.fill(k);
+        rc.receive(from_a, frame_of(b));
+        r.w.run();
+    };
+    junk(0x5e);
+    junk(0x5f);
+    const std::uint64_t drops = rc.stats().parked_receipt_drops.load();
+    check(ok && rc.parked_receipts() == 2 && rc.receipt_parked(aside) && drops == 1,
+          "putbackpark: a receipt that a switch could not put back waits outside the park's cap of one, whoever's it is (" +
+                  std::to_string(rc.parked_receipts()) + " parked, " + std::to_string(drops) + " dropped)");
+    rc.receive(from_a, aside);
+    r.w.run();
+    junk(0x60);
+    check(ok && rc.parked_receipts() == 2 && rc.receipt_parked(aside) && rc.stats().parked_receipt_drops.load() == 2,
+          "putbackpark: a peer's copy of it leaves it there (" + std::to_string(rc.parked_receipts()) + " parked)");
+}
+
 // ---------------------------------------------------------------------------
 // relayp40: P-40: a load-failed node J holding the HELLO tail of one peer queues its tip and attempts nothing (a wait
 // counted); with a second peer's HELLO tail the attempt runs and completes.
@@ -14570,7 +14638,8 @@ void ctxgate() {
 // The lines of a full verify queue (PathbRelayNode::JobLines, Lines). A, whose queue takes four jobs of a kind, whose list of
 // jobs without a token takes four, is the only link of B, a maker, who has a receipt q that nobody else has; Z is A's other
 // peer. `known`: five receipts that all three have. B's frames with receipts are kept on their way (`frame`), and the legs
-// hand them to A themselves, before A runs what it has.
+// hand them to A themselves, before A runs what it has. `cap`: the places in A's park of receipts that wait for an input
+// (P-09, the pending set's cap too; 0: the default).
 struct OnlyLink {
     Harness h;
     FakeWire w;
@@ -14580,14 +14649,15 @@ struct OnlyLink {
     Lone q;
     bool ok = false;
     KatRelay a, b, z;
-    explicit OnlyLink(const KatNet& net)
+    explicit OnlyLink(const KatNet& net, std::uint64_t cap = 0)
         : h(net),
           a(kat_relay(h, w, table0(net), true, false,
-                      [](pb::PathbRelayOptions& o) {
+                      [cap](pb::PathbRelayOptions& o) {
                           o.verify_queue_max = 4;
                           o.parked_max = 4;
+                          if (cap != 0) o.peer_valid_capacity = 100;
                       },
-                      nullptr,
+                      [cap](pb::PathbNodeConfig& c) { if (cap != 0) c.pending_cap = cap; },
                       [this](pb::PathbNodeIo& io) {
                           const auto verify = io.verify;
                           io.verify = [verify, this](const pb::HashingBlob& blob, std::uint64_t d, const pb::Hash32& seed) {
@@ -14857,6 +14927,72 @@ void parklines() {
     check(third && ra.stats().rx_park_drops.load() == 3,
           "parklines: a job that comes there after its link has gone counts with those the link left, before one goes (" +
                   std::to_string(ra.stats().rx_park_drops.load()) + " dropped)");
+}
+
+// rparklines: the park of receipts that wait for an input, four places here for what the peers gave. Every receipt of this
+// leg names a tip that nobody has. (a) B's one waits and Z gives five: Z's oldest go, B's stays. (b) Z gives B's too, all
+// run again and wait again, and Z gives four more: B's stays on B's line. (c) B gives a receipt of a newer Monero block:
+// Z has the most and loses its oldest; then one whose Monero parent A does not hold: B has the most, and this one goes;
+// then one of the first block: the one of the newer block goes, for its bin ends last, and B's first one stays.
+void rparklines() {
+    const KatNet net;
+    OnlyLink r(net, 4);
+    if (!r.ok) {
+        check(false, "rparklines: setup");
+        return;
+    }
+    pb::PathbRelayNode& ra = r.relay();
+    const std::uint64_t lb = r.from_b(), lz = r.from_z();
+    const std::optional<pb::PathbJob> j = r.h.job(r.a.node, 2, 2690);
+    r.h.tick_monero();
+    const std::optional<pb::PathbJob> newer = r.h.job(r.a.node, 2, 2700);
+    if (!j || !newer) {
+        check(false, "rparklines: setup (jobs on two Monero blocks)");
+        return;
+    }
+    std::vector<std::vector<std::uint8_t>> f;  // the frames, by number
+    const auto add = [&](pb::ReceiptBodyV3 b) {
+        b.side.tip.fill(0x5a);
+        b.side.tip[0] = static_cast<std::uint8_t>(f.size());
+        f.push_back(OnlyLink::frame_of(std::vector<pb::ReceiptBodyV3>{b}));
+    };
+    for (int k = 0; k < 11; ++k) add(j->body);
+    add(newer->body);  // 11
+    pb::ReceiptBodyV3 u = j->body;
+    u.blob.prev_id.fill(0xee);
+    add(u);  // 12
+    const auto give = [&](std::uint64_t link, std::size_t k) {
+        ra.receive(link, f[k]);
+        r.w.run();
+    };
+    const auto parked = [&](const std::set<std::size_t>& ks) {
+        bool ok = ra.parked_receipts() == ks.size();
+        for (std::size_t k = 0; k < f.size(); ++k) ok = ok && ra.receipt_parked(f[k]) == (ks.count(k) != 0);
+        return ok;
+    };
+    const auto drops = [&] { return ra.stats().parked_receipt_drops.load(); };
+    give(lb, 0);
+    for (std::size_t k = 1; k < 6; ++k) give(lz, k);
+    check(parked({0, 3, 4, 5}) && drops() == 2,
+          "rparklines (a): the full park of receipts that wait for an input drops from the link that has the most there: the "
+          "one of the only-link miner stays (" + std::to_string(drops()) + " dropped)");
+    give(lz, 0);
+    ra.test_rerun(pb::Missing::TipUnknown);
+    r.w.run();
+    const bool again = parked({0, 3, 4, 5}) && ra.parked_receipts_due() == 0;
+    for (std::size_t k = 6; k < 10; ++k) give(lz, k);
+    check(again && parked({0, 7, 8, 9}) && drops() == 6,
+          "rparklines (b): given by the other link too and run again, it stays on the line of the link that gave it first (" +
+                  std::to_string(drops()) + " dropped)");
+    give(lb, 11);
+    const bool one = parked({0, 8, 9, 11});
+    give(lb, 12);
+    const bool two = parked({0, 8, 9, 11});
+    give(lb, 10);
+    check(one && two && parked({0, 8, 9, 10}) && drops() == 9,
+          "rparklines (c): of the longest line one whose bin is not known goes first, then the one whose bin ends last (" +
+                  std::to_string(drops()) + " dropped)");
+    check(ra.stats().strikes.load() == 0 && ra.stats().bans.load() == 0, "rparklines: no strike and no ban");
 }
 
 // ---------------------------------------------------------------------------
@@ -31462,6 +31598,7 @@ int main(int argc, char** argv) {
                                 {"ownrxrun", ownrxrun, 0},
                                 {"ownwait", ownwait, 1},
                                 {"ownputback", ownputback, 0},
+                                {"putbackpark", putbackpark, 0},
                                 {"adoptwords", adoptwords, 2},
                                 {"relayp40", relayp40, 0},
                                 {"relayp50", relayp50, 0},
@@ -31517,6 +31654,7 @@ int main(int argc, char** argv) {
                                 {"gonelines", gonelines, 0},
                                 {"kindlines", kindlines, 0},
                                 {"parklines", parklines, 0},
+                                {"rparklines", rparklines, 0},
                                 {"parkidx", parkidx, 0},
                                 {"catchjoin", catchjoin, 0},
                                 {"catchwalk", catchwalk, 0},
