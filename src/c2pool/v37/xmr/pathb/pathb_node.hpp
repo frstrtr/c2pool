@@ -666,8 +666,9 @@ public:
     std::size_t repend_watch_size() const noexcept { return repend_watch_.size(); }
     // The own shares on a job of the best tip with h >= H whose list was no longer the current one (its seq): each went
     // in as a receipt (own). Of those admitted pending, each is watched until it leaves the pending set: placed on the
-    // best chain live or dead, its origin bin sealed while pending, or evicted (P-09); an adoption ends the watch
-    // (logs only).
+    // best chain live or dead, or its origin bin sealed while pending; an adoption ends the watch (logs only). evicted:
+    // one that left in no such way. Own receipts are outside the pending cap, so it reads 0; above 0 an own share was
+    // dropped.
     struct DemotedCounts {
         std::uint64_t own = 0;
         std::uint64_t live = 0;
