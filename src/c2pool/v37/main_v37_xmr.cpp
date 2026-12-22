@@ -1762,6 +1762,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         std::uint64_t base = 0;  // the lowest fork its own switch rewinds to
         std::optional<std::uint64_t> rows_floor;  // the lowest Monero height the pool can still need here
         std::optional<pb::Hash32> best_parent;    // the Monero block its newest share was made on
+        std::uint64_t share_on = 0;               // that block's height
         std::string cum_work;
         pb::PathbNode::HoldState hold{};
         bool poisoned = false;
@@ -1797,6 +1798,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.base = n.rewind_base();
             v.rows_floor = n.monero_rows_floor();
             v.best_parent = n.best_monero_parent();
+            v.share_on = b.h > 0 ? b.h - 1 : 0;
             v.cum_work = u128_dec(b.cum_work.lo, b.cum_work.hi);
             v.hold = n.hold_state();
             v.poisoned = n.poisoned();
@@ -1979,6 +1981,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 template_kept = jobs.has_template();   // the previous template stays (E2 step 8)
             } else if (t.status == pb::TemplateStatus::WaitingForChain) {
                 tstatus_why = pb::launch_reason_text(t.launch);
+            } else if (t.status == pb::TemplateStatus::Defer) {
+                tstatus_why = pb::template_rows_reason(
+                        t, pb::RowsHeld{nv.share_on, oldest_row().value_or(0), nn->boot_origin().boot_anchor_height,
+                                        cfg.native_snapshot_path});
             }
             return t;
         };
@@ -2215,6 +2221,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             std::printf("%s\n", pb::status_roots_line(cur ? &cur->tip : nullptr).c_str());
             if (const std::optional<std::string> jl = pb::journal_depth_line(nv.pos, nv.base, depth_asked))
                 std::printf("%s\n", jl->c_str());
+            if (const std::optional<std::string> bl =
+                        nv.first_position ? std::nullopt
+                                          : pb::status_behind_line(nv.share_on, tipm ? tipm->height : 0, P.fresh_max))
+                std::printf("%s\n", bl->c_str());
             if (nv.poisoned || fork_fuse || template_kept || nv.coinbase_internal != 0 || nv.hold.hold)
                 std::printf("  ALARM:%s%s%s%s%s\n", nv.poisoned ? " store-poisoned(no template; the joiner path at the next start)" : "",
                             fork_fuse ? " fork-fuse" : "", template_kept ? " template-kept" : "",

@@ -50,6 +50,10 @@
 //                first record; an identity that does not parse keeps every row;
 //                what a pass of the serve loop says to the index and to the
 //                rows off the main chain;
+//   behindlines  the owner's words, by literal: how far the pool is behind
+//                Monero; a template deferred for the rows under the pool's
+//                newest share, for their weights, for a block that lost its
+//                race, with an anchor that is too new; no word for the rest;
 //   joinserve    the serving side of a join: join_serve_floors at the best
 //                tip ({0, 0} on the young chain); an attempt's first request
 //                holds its floors while new items at or below its L follow
@@ -1460,6 +1464,71 @@ void rowsfloor() {
           "rowsfloor: a joined store is read at its first record (position " + std::to_string(at) + "), below which it "
           "holds no share a frame could name: the floor is that record less 735 (" + std::to_string(floor.value_or(0)) +
                   ")" + said);
+}
+
+// ---------------------------------------------------------------------------
+void behindlines() {
+    // kPoolH = 3,000,100, the Monero block of the pool's newest share; its window reads the rows from 2,999,366 up
+    const std::uint64_t fresh = pb::kRuledLaneParams.fresh_max;
+    check(!pb::status_behind_line(kPoolH, kPoolH + fresh, fresh) && !pb::status_behind_line(kPoolH, kPoolH - 1, fresh),
+          "behindlines: no line while the next share can stand on the Monero tip, or while this node's tip is below it");
+    const std::string behind = pb::status_behind_line(kPoolH, kPoolH + fresh + 1, fresh).value_or("-");
+    check(behind == "  behind Monero: the pool's newest share is on Monero block 3000100, Monero is at 3000103: 3 blocks behind. "
+                    "The pool goes on and climbs back, 2 blocks a share at most; no Monero block can be found until it has "
+                    "caught up, and the shares made until then are recorded and paid by the blocks found after that",
+          "behindlines: one block past that reach: \"" + behind + "\"");
+
+    pb::PathbTemplate t;
+    t.status = pb::TemplateStatus::Defer;
+    pb::RowsHeld r{kPoolH, kPoolH + fresh + 1, kAnchorH, "chain.snap"};
+    const std::string need = "the pool's newest share is on Monero block 3000100 and needs the rows from 2999366 up, this node "
+                             "has them from ";
+    const std::string again = ". Stop it, move the chain snapshot chain.snap aside and start it again: it walks from block "
+                              "3000000 and keeps what the pool needs";
+    const std::string parent = pb::template_rows_reason(t, r);
+    r.oldest = kPoolH + fresh;
+    const std::string other = pb::template_rows_reason(t, r);
+    check(parent == need + "3000103 up" + again && other.empty(),
+          "behindlines: the row of the next share's own parent is gone (\"" + parent + "\"); while it is held the deferral has "
+          "another reason (\"" + other + "\")");
+    t.window.defer = pb::WindowDefer::MissingBlock;
+    r.oldest = 2999367;
+    const std::string gone = pb::template_rows_reason(t, r);
+    r.snapshot.clear();
+    const std::string bare = pb::template_rows_reason(t, r);
+    check(gone == need + "2999367 up" + again &&
+                  bare == need + "2999367 up. Stop it and start it again: it walks from block 3000000 and keeps what the pool needs",
+          "behindlines: one row of the window gone (\"" + gone + "\"), and with no snapshot kept (\"" + bare + "\")");
+    r.anchor = kPoolH - 59;
+    const std::string late = pb::template_rows_reason(t, r);
+    r.anchor = kPoolH - 60;
+    const std::string edge = pb::template_rows_reason(t, r);
+    check(late == need + "2999367 up. Its Monero walk begins at block 3000041, too late for that share: start it with the anchor "
+                         "of the release before this one and that anchor's output-set file (--native-anchor, "
+                         "--native-output-set), or leave it running: it takes the pool's chain from a peer once the pool's "
+                         "shares stand above that block" &&
+                  edge.find("it walks from block 3000040 and keeps") != std::string::npos,
+          "behindlines: an anchor less than 60 blocks below the share is too new (\"" + late + "\"), one 60 below is not (\"" +
+                  edge + "\")");
+    r = pb::RowsHeld{kPoolH, 2999366, kAnchorH, "chain.snap"};
+    const std::string lost = pb::template_rows_reason(t, r);
+    check(lost == "the pool's newest share is on Monero block 3000100, which lost its race, and this node no longer holds that "
+                  "block: only a pool node that holds it can go on from there",
+          "behindlines: every main-chain row of the window is held: \"" + lost + "\"");
+    t.window.defer = pb::WindowDefer::MissingWeights;
+    const std::string weights = pb::template_rows_reason(t, r);
+    check(weights == "the pool's newest share is on Monero block 3000100, and this node does not have the weights recorded with "
+                     "the rows under it" + again,
+          "behindlines: the weights are gone: \"" + weights + "\"");
+    bool silent = true;
+    for (const pb::WindowDefer w : {pb::WindowDefer::None, pb::WindowDefer::MissingBucket, pb::WindowDefer::MissingEntries,
+                                    pb::WindowDefer::TipNotHeld}) {
+        t.window.defer = w;
+        silent = silent && pb::template_rows_reason(t, r).empty();
+    }
+    t.status = pb::TemplateStatus::Ok;
+    t.window.defer = pb::WindowDefer::MissingBlock;
+    check(silent && pb::template_rows_reason(t, r).empty(), "behindlines: no word for a deferral that is not about the rows, none without one");
 }
 
 // ---------------------------------------------------------------------------
@@ -26299,6 +26368,7 @@ int main(int argc, char** argv) {
                                 {"c48", c48, 0},
                                 {"rrfix3", rrfix3, 3},
                                 {"rowsfloor", rowsfloor, 3},
+                                {"behindlines", behindlines, 0},
                                 {"deep", deep, 0},
                                 {"joinserve", joinserve, 11},
                                 {"n7b2", n7b2, 1},

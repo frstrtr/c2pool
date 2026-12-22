@@ -400,7 +400,7 @@ What the flags do:
 | `--data-dir <dir>` | the Path B store (`pathb_db`) |
 | `--randomx` | verify RandomX proof of work (the pool node needs it) |
 | `--pool-genesis-from <H>:<hash64>:"<headline>"` | the pool identity, derived (every network) |
-| `--pool-genesis <hex64>:<H>` | a raw pool genesis with its height, for test networks only (regtest, testnet, stagenet). It names no Monero block, so a new node can join such a pool only while the block at `<H>` is among the last 2,048 Monero blocks. |
+| `--pool-genesis <hex64>:<H>` | a raw pool genesis with its height, for test networks only (regtest, testnet, stagenet). It names no Monero block, so a new node can join such a pool only when its own Monero walk begins at or below `<H>`: it then holds the block there. |
 | `--pathb-launch` | the launch order: this node may begin the pool's chain, on the launch day only (see [The pool's first node](#63-the-pools-first-node)). Every other node waits for the chain. With a raw genesis there is no launch day: on test networks with a raw identity a second chain can still begin on any day. |
 | `--journal-depth <n>` | how many positions the node can rewind by itself (default and floor 1152; raise only). After a raise the node starts at the largest depth its own store carries. If that is less than you asked for, the log says how much higher the best position must be before one restart reaches it. A larger depth keeps more of the chain, on the disk and in memory: about twice the depth you asked for plus 3,500 positions (a pool makes about one position every 10 seconds). Before you go back to an older version, stop the node, copy its store (`pathb_db`) and set the depth back to the default, also when the log said nothing about it. |
 | `--relay-listen <host:port>` | accept relay connections from other pool nodes |
@@ -732,6 +732,8 @@ The lines to watch:
 | `status: up=... monero=<h> best pos=<n> id=... cum_work=... pending=... template=ok` | `monero` is the Monero tip, `best pos` the position of the best carrier, `pending` the receipts waiting for a carrier |
 | `time: t=<unix ms>` | the line after `status: up=`: the node's wall clock when it printed the status block, in Unix milliseconds |
 | `roots: tip=<16 hex>` | the line after `time: t=`: the tip of the current template; `window_root` and `mmr_root` on `status: up=` are that tip's (`-`: no template). The web view's `roots_tip` is the same tip. |
+| `behind Monero: the pool's newest share is on Monero block ...` | the pool stood still, or its hash rate fell, and its shares stand more than two blocks below the Monero tip. The pool goes on and climbs back, two blocks a share at most. Until it has caught up no Monero block can be found; the shares made until then are recorded and paid by the blocks found after that. No line: the pool is level with Monero. |
+| `template=defer (...) the pool's newest share is on Monero block ...` | this node does not hold the Monero rows under that share and gives no work. The line says which rows it has and what to do ([Restart and resume](#9-restart-and-resume)). |
 | `template <n>: tip=... x=... h=... d=... R=... n_tx=...` | a new template: the carrier tip it builds on, the Monero height `h`, the pool's `d`, the reward `R`, the transactions |
 | `found h=... id=... landed=...` | a Monero block found on this node's job |
 | `relay: peers in= out= ready= ... hello ok= rej= ...` | relay links to other pool nodes. `ready` should equal your peer count. |
@@ -761,9 +763,9 @@ then resumes from the saved index when the index and its overlay match.
 Otherwise it re-walks from the anchor. The Path B store in `--data-dir`
 keeps the carrier chain. Do not delete `--data-dir` between restarts.
 
-**The same command works at any pool age.** The node keeps the last 2,048 Monero
-blocks as rows, about 2.8 days. While the pool's starting block is among them,
-the node checks it there. When it is older, a node that has a store of this pool
+**The same command works at any pool age.** The node keeps at least the last 2,048
+Monero blocks as rows, about 2.8 days. While the pool's starting block is among
+the rows it holds, the node checks it there. When it is older, a node that has a store of this pool
 goes on from that store and says so in one `start:` line. A node without one asks
 its Monero peers for the block by its hash and checks the answer itself:
 `start: the starting block at H=... is below this node's rows; asked ... Monero
@@ -774,9 +776,29 @@ with the reason: check the identity, and start again if it is right. In both
 cases the miners' port opens once the node has work to give. A new node first has
 to join the pool from its peers.
 
+**A pool that stood still goes on.** Every share is judged with the Monero rows
+under the one before it, so the node keeps those for as long as the pool needs
+them, also when its newest share is weeks old: one row for each Monero block since
+then, about half a megabyte of memory a day. A node that was off all that time
+takes them from its chain snapshot, so keep `--native-snapshot-path`.
+
+One chain snapshot file belongs to one pool. Another pool on the same file, or
+`--follow-only`, lets the old rows go. Nothing is lost by it: when the status line
+says that the pool's newest share needs rows this node does not have, stop the
+node, move the snapshot file aside and start it again. It walks from its anchor
+and keeps them.
+
+The anchor must lie at least 60 blocks below the Monero block of the pool's newest
+share. A new release has a newer anchor. If the pool stood still when it came out,
+that anchor can be too new: each release carries the anchor before it too, with
+its output-set file. Start one node with those two (`--native-anchor <file>
+--native-output-set <file>`); the other nodes wait and take the pool's chain from
+it.
+
 The follower keeps its Monero rows across a restart in the node's data
 directory: `row_weights`, `row_weights_kept` (the rows within 720 blocks of the tip,
-off the main chain too) and `row_weights_kept_blobs` (the blocks of the
+off the main chain too, and off it those the pool still needs, because its newest
+share can stand on a Monero block that lost its race) and `row_weights_kept_blobs` (the blocks of the
 kept rows off the main chain). A restarted node serves those blocks to the
 pool's other nodes. `--alt-max-blocks <n>` sets how many alternative Monero
 blocks it keeps (default 720, at least 1). A `row_weights_kept_blobs` that

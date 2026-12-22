@@ -13,6 +13,9 @@
 //                            that parent's branch (seed_of), or no seed: the
 //                            template is set and no job is built from it
 //   template_network_reason  the status reason of that decision
+//   template_rows_reason     the status reason of a template deferred because
+//                            this node does not hold the Monero rows under the
+//                            pool's newest share, and what its owner can do
 //   TemplateSeedCounts       templates set with no seed; templates set on a
 //                            branch's seed (stepped at a set)
 //   template_seeds_line      the status block's line of the two counts
@@ -91,6 +94,46 @@ inline std::string template_network_reason(const TemplateNetwork& r) {
     if (r.no_seed) return kTemplateNoSeedReason;
     if (r.branch_seed) return kTemplateBranchSeedReason;
     return std::string();
+}
+
+// The Monero side of a node as template_rows_reason reads it.
+struct RowsHeld {
+    std::uint64_t share_on = 0;  // the height of the Monero block the pool's newest share here was made on
+    std::uint64_t oldest = 0;    // of the oldest main-chain row held
+    std::uint64_t anchor = 0;    // of the block this node's walk begins at when it starts without its chain snapshot
+    std::string snapshot;        // the chain snapshot's file (empty: the node keeps none)
+};
+
+// Why a synced node defers the template on the pool's newest share for ever: the rows that share's window reads are not
+// here. A pool node keeps them for as long as the pool stands; they can be gone when the chain snapshot was used for
+// another pool or by a follow-only node, when the row weights were lost without it, or when the node walked from an anchor
+// that is too new. Empty: the template is not deferred, or for another reason.
+inline std::string template_rows_reason(const PathbTemplate& t, const RowsHeld& r) {
+    if (t.status != TemplateStatus::Defer) return std::string();
+    const WindowDefer w = t.window.defer;
+    // the next share's own parent is looked up before the window: its row can be gone too
+    const bool parent_gone = w == WindowDefer::None && r.oldest > r.share_on + kFreshMax;
+    if (!parent_gone && w != WindowDefer::MissingBlock && w != WindowDefer::MissingWeights) return std::string();
+    const auto s = [](std::uint64_t v) { return std::to_string(v); };
+    const std::uint64_t need = r.share_on > kRowsWindowDelta ? r.share_on - kRowsWindowDelta : 0;
+    std::string l = "the pool's newest share is on Monero block " + s(r.share_on);
+    if (w == WindowDefer::MissingBlock && r.oldest <= need)
+        return l + ", which lost its race, and this node no longer holds that block: only a pool node that holds it can go "
+                   "on from there";
+    if (w == WindowDefer::MissingWeights)
+        l += ", and this node does not have the weights recorded with the rows under it";
+    else
+        l += " and needs the rows from " + s(need) + " up, this node has them from " + s(r.oldest) + " up";
+    // a walk brings back every row from its first block up, with its weights; the window's weights lie 60 blocks under the
+    // share's parent, and below an anchor its bundle has the rest
+    if (r.anchor + CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW > r.share_on)
+        return l + ". Its Monero walk begins at block " + s(r.anchor) + ", too late for that share: start it with the anchor "
+                   "of the release before this one and that anchor's output-set file (--native-anchor, "
+                   "--native-output-set), or leave it running: it takes the pool's chain from a peer once the pool's shares "
+                   "stand above that block";
+    l += r.snapshot.empty() ? std::string(". Stop it and start it again")
+                            : ". Stop it, move the chain snapshot " + r.snapshot + " aside and start it again";
+    return l + ": it walks from block " + s(r.anchor) + " and keeps what the pool needs";
 }
 
 // The two counts, stepped at a template's set (a re-issue is the same template and is not counted).

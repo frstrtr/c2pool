@@ -19,6 +19,8 @@
 //   roots: tip=              the tip of the current template (16 hex digits; -:
 //                            no template), the tip of window_root= and
 //                            mmr_root= on status: up=
+//   behind Monero:           while the pool's newest share stands too far below
+//                            the Monero tip for the next one to reach it
 //
 // Header-only.
 // ---------------------------------------------------------------------------
@@ -29,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -134,6 +137,20 @@ inline std::string find_path_line(const KeptStatusValues& v) {
 // serve_pathb's status block: the line after `status: up=`.
 inline std::string status_time_line(std::uint64_t unix_ms) {
     return status_detail::fmt("  time: t=%llu", status_detail::u(unix_ms));
+}
+
+// serve_pathb's status block, while the pool is behind Monero. share_on: the height of the Monero block the pool's newest
+// share here was made on; monero: this node's Monero tip; fresh: the blocks one share climbs at most (LaneParams::
+// fresh_max). Within that reach the next template stands on the Monero tip (catchup_template) and there is no line; past
+// it the template's parent is an older block, and no share made on it can be a Monero block.
+inline std::optional<std::string> status_behind_line(std::uint64_t share_on, std::uint64_t monero, std::uint64_t fresh) {
+    using status_detail::u;
+    if (monero <= share_on || monero - share_on <= fresh) return std::nullopt;
+    return status_detail::fmt(
+            "  behind Monero: the pool's newest share is on Monero block %llu, Monero is at %llu: %llu blocks behind. The "
+            "pool goes on and climbs back, %llu blocks a share at most; no Monero block can be found until it has caught up, "
+            "and the shares made until then are recorded and paid by the blocks found after that",
+            u(share_on), u(monero), u(monero - share_on), u(fresh));
 }
 
 // serve_pathb's status block: the line after `  time: t=`: the first 16 hex digits of the current template's tip, the
