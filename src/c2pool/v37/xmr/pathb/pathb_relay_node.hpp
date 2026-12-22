@@ -620,8 +620,8 @@ public:
     // One share judged under the node lock (PathbNode::on_own_share). One that waits for an input is no end: it takes a
     // peer's object's way: a receipt into the receipt park, a carrier into the deferred store, indexed under its cause,
     // the input asked of a peer (never of this node), run again when the input is held. It is outside the caps of both
-    // (P-09, P-47): the miners' submit budget and the bin's end bound it. A RandomxFailure leaves to the caller, as
-    // before (the own-share runner keeps the share).
+    // (P-09, P-47): the hashes this node can make while its bin is open bound it (PendingReceipt::own), not the miners'
+    // submit budget. A RandomxFailure leaves to the caller, as before (the own-share runner keeps the share).
     NodeEventResult own_share(const PathbJob& job, std::uint32_t nonce, const Hash32& pow_hash, std::uint64_t tag = 0) {
         NodeEventResult r;
         Effects fx;

@@ -402,8 +402,10 @@ struct PendingReceipt {
     std::uint64_t h = 0;          // h(r), the origin bin
     std::uint64_t tip_pos = 0;    // pos(t) at admission
     std::uint64_t seq = 0;
-    bool own = false;             // this node's own miners' work: outside the cap, never evicted (the submit budget and
-                                  // the bin's end bound it)
+    // This node's own miners' work: outside the cap, never evicted. Each one cost this node a hash before it came here,
+    // and it leaves with its bin: at most the hashes this node can make while a bin is open (open_bins Monero blocks).
+    // The miners' submit budget is no bound: a proven share takes nothing of it.
+    bool own = false;
 };
 
 class PendingSet {
