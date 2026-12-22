@@ -9403,6 +9403,7 @@ std::unique_ptr<pb::PathbNode> late_node_from(Harness& h, const KatNode& n, cons
     pb::LoadedState st{kat_head(*n.net), n.tree, n.store, n.ar, n.bodies, 0, 0, {}};
     for (const auto& [id, ref] : n.net->book.refs) st.refs[id] = ref;
     st.refs[n.net->author_id] = n.net->author;
+    st.caught_up = true;  // as node_from: else the catch-up's gate answers before the late node's rules are asked
     pb::PathbNodeConfig cfg = h.config(T, false, J);
     cfg.rp = kVoteRp;
     return std::make_unique<pb::PathbNode>(cfg, h.io(self), std::move(st), nullptr);
@@ -10045,6 +10046,7 @@ void open_link_joiner() {
         pb::LoadedState st{kat_head(*n.net), n.tree, n.store, n.ar, n.bodies, 0, 0, {}};
         for (const auto& [id, ref] : n.net->book.refs) st.refs[id] = ref;
         st.refs[n.net->author_id] = n.net->author;
+        st.caught_up = true;
         pb::PathbNodeConfig cfg = h.config(n.T, true, kPruneJ);
         cfg.rp = kVoteRp;
         return std::make_unique<pb::PathbNode>(cfg, h.io(0), std::move(st), nullptr);
