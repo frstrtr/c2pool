@@ -336,6 +336,9 @@
 //   canjudge     whether the node can judge an own share now, with its words:
 //                a sound node yes; one whose store failed a write and one that
 //                rests on claims no;
+//   laterule     the late rule (late_share_counts): yes with all three of its
+//                answers; the node is asked last and only if the index says
+//                that a block on the job's parent can still win;
 //   jobring      the ring of jobs: ids that give no job push none out, four
 //                newer ones that gave a job or stand at a higher Monero height
 //                do; two builds at once, the slow one last; every order of six
@@ -21234,6 +21237,41 @@ void canjudge() {
           "canjudge: a node whose state rests on claims cannot judge an own share");
 }
 
+// laterule: late_share_counts over an index of set answers (the index's own: OB-1 to OB-8 of the native template test):
+// yes only when the parent passes a found block's test, one block on it can still win and the node can judge; every
+// question names the job's parent; the node is asked only after two yes.
+void laterule() {
+    struct Index {
+        bool admitted = false, can_win = false;
+        pb::Hash32 parent{};
+        mutable std::string asked;
+        bool network_parent_publishable(const pb::Hash32& p) const {
+            asked += p == parent ? "a" : "?";
+            return admitted;
+        }
+        bool one_block_can_win(const pb::Hash32& p) const {
+            asked += p == parent ? "w" : "?";
+            return can_win;
+        }
+    };
+    std::string wrong;
+    for (const bool admitted : {false, true})
+        for (const bool can_win : {false, true})
+            for (const bool judge : {false, true}) {
+                Index ix{admitted, can_win, slot_template(1).p_r, {}};
+                std::size_t node = 0;
+                const bool yes = pb::late_share_counts(ix, ix.parent, [&] {
+                    ++node;
+                    return judge;
+                });
+                const bool possible = admitted && can_win;
+                if (yes != (possible && judge) || node != (possible ? 1u : 0u) || ix.asked.find('?') != std::string::npos)
+                    wrong += std::string(" ") + (admitted ? "1" : "0") + (can_win ? "1" : "0") + (judge ? "1" : "0");
+            }
+    check(wrong.empty(), "laterule: a late share counts while a Monero block on its job's parent is admitted and can still win "
+                         "and the node can judge; the node is asked last; wrong:" + (wrong.empty() ? std::string(" none") : wrong));
+}
+
 // jobring: the ring of jobs (PathbJobSource).
 //   none     a job on t1, then four ids that give no job at the same Monero height: a share on t1 counts and a Monero
 //            block on it is put together; withdrawn after that, a later share is stale and the block stays;
@@ -26440,6 +26478,7 @@ int main(int argc, char** argv) {
                                 {"arrivalrule", arrivalrule, 0},
                                 {"arrivalkept", arrivalkept, 0},
                                 {"canjudge", canjudge, 0},
+                                {"laterule", laterule, 0},
                                 {"jobring", jobring, 1},
                                 {"listwithdraw", listwithdraw, 0},
                                 {"listquiet", listquiet, 0},

@@ -41,7 +41,8 @@
 //   * a share that came before its job was withdrawn counts, whenever it is
 //     checked;
 //   * one that came after it counts too while the late rule says so (main's:
-//     the job's Monero parent is still the tip and the node can judge now);
+//     late_share_counts: a Monero block on that job is still possible and the
+//     node can judge now);
 //   * neither counts once the job was withdrawn for good (TakenBack::Final: the
 //     node's data is broken, its state rests on claims, the launch order's
 //     jobs), and of a launch order that is over (Over) the jobs themselves go.
@@ -108,6 +109,15 @@ inline TakenBack taken_back(TemplateStatus s) noexcept {
         case TemplateStatus::NoTemplate: break;
     }
     return TakenBack::Final;
+}
+
+// THE LATE RULE of a node over its Monero index: may a share count now that came after its job was withdrawn for a
+// passing reason. It may while a Monero block on that job is still possible and the node can judge the share: the job's
+// parent `p_r` passes the test that a found block meets, the index knows of no chain that one block on it could not
+// reach by work, and `can_judge` says yes. The node is asked last: it may have to be waited for.
+template <class Index, class Judge>
+bool late_share_counts(const Index& index, const Hash32& p_r, Judge&& can_judge) {
+    return index.network_parent_publishable(p_r) && index.one_block_can_win(p_r) && can_judge();
 }
 
 // The Monero values of a template's height (from the native source when its

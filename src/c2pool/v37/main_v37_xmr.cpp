@@ -1409,12 +1409,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     pb::PathbJobSource jobs([&relay](const pb::PathbTemplate& t, const pb::PathbSession& s) {
         return relay->with_node([&](pb::PathbNode& n) { return n.make_job(t, s); });
     });
-    // a share found after its job was withdrawn for a passing reason counts while a Monero block on that job can still
-    // win (its parent is our Monero tip and passes the test a found block meets) and the node can judge the share now
+    // a share found after its job was withdrawn for a passing reason counts while a Monero block on that job is still
+    // possible, by the work of the chains the native index knows, and the node can judge the share now
     jobs.set_late_rule([nn, &relay](const pb::Hash32& p_r) {
-        const auto tip = nn->index().tip();
-        return tip && tip->id == p_r && nn->index().network_parent_publishable(p_r) &&
-               relay->with_node([](pb::PathbNode& n) { return n.can_judge_own(); });
+        return pb::late_share_counts(nn->index(), p_r, [&relay] {
+            return relay->with_node([](pb::PathbNode& n) { return n.can_judge_own(); });
+        });
     });
     struct FoundLine {
         std::string line;
