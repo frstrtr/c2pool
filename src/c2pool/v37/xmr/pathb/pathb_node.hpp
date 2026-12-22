@@ -3815,7 +3815,9 @@ private:
                 return;
             }
         }
-        if (own_ids_.count(f.id) != 0) {  // an own share's: outside the store's cap, never evicted
+        // this node's own frame of an own share: outside the store's cap, never evicted. A peer's frame under the id of
+        // an own share (another carried list) is that peer's: into the store with the cap, whoever's share it names
+        if (peer == kOwnPeer && own_ids_.count(f.id) != 0) {
             (void)own_deferred_.park(*tree_, std::move(f));
             return;
         }

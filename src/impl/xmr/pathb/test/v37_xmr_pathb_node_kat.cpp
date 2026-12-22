@@ -291,7 +291,8 @@
 //                peer, is run again when the input is held and counts; the
 //                peers' parks full it stays and takes no place; its bin closed,
 //                or refused by the second run: its end named with its tag; a
-//                RandomX failure of the second run: run again;
+//                RandomX failure of the second run: run again; a peer's frame
+//                under an own share's id waits as that peer's;
 //   ownputback   a switch over two relays: a receipt whose Monero parent is
 //                not held goes to the park and is put back later; a carrier
 //                without a body is counted by its own word;
@@ -9872,7 +9873,10 @@ struct OwnWait {
 //   moved     the same, the best tip moved meanwhile: it goes in as a receipt;
 //   sealed    the parent never held: at its bin's end a receipt and a carrier leave, each end named with its tag;
 //   refused   the second run finds a bad hash: its end named, nobody struck or banned;
-//   failure   RandomX fails in the second run: run again after the parked retry, then it counts.
+//   failure   RandomX fails in the second run: run again after the parked retry, then it counts;
+//   frame     a peer's carrier frame under the id of a pending own share, with another carried list, waits for that
+//             Monero parent: it is the peer's (the deferred store with the cap), and when the bin of the own share, carried
+//             meanwhile, closes, no end is said for it.
 void ownwait() {
     const KatNet net;
     const pb::Hash32 zero{};
@@ -10012,6 +10016,39 @@ void ownwait() {
             check(waits && again && r.na().pending().holds(id) && ends.size() == 1 && ends[0].why.empty() && ends[0].tag == 13,
                   "ownwait: a RandomX failure in the second run keeps the share, and the next run counts it");
         }
+    }
+    {  // frame
+        OwnWait r(net, 0);
+        const std::optional<pb::PathbJob> j = r.behind(960);
+        if (!r.ok || !j) {
+            check(false, "ownwait: setup (a job behind the best tip, a peer's frame)");
+            return;
+        }
+        const pb::Hash32 id = OwnWait::id_of(*j, 960);
+        pb::PathbRelayNode& ra = *r.a.relay;
+        bool ok = ra.own_share(*j, 960, zero, 14).action == pb::NodeAction::Pending;
+        pb::CarrierBodyV3 c;
+        c.own = j->body;
+        c.own.blob.nonce = 960;
+        c.carried = j->carried;
+        c.carried.push_back(r.na().bodies().get(r.na().tree().best().id)->own);  // not the list its body names
+        const std::optional<std::vector<std::uint8_t>> frame = pb::encode_fc_carrier(0, c, 16);
+        r.hidden.insert(j->body.blob.prev_id);
+        if (frame) ra.receive(2, *frame);
+        r.w.run();
+        check(ok && frame && r.na().deferred().size() == 1 && r.na().own_deferred() == 0 && ra.own_waiting() == 0,
+              "ownwait: a peer's frame under an own share's id that waits is the peer's: it takes a place under the deferred "
+              "store's cap, and no own share waits");
+        r.hidden.clear();  // the follower's event does not come: the frame stays
+        const std::uint64_t end = j->h + r.na().config().p.open_bins;
+        std::size_t ends = 0;
+        for (int i = 0; ok && i < 80 && r.na().best_record().value_or(0) < end; ++i) {
+            r.h.tick_monero(r.na().config().p.fresh_max);
+            ok = mine_on(r.h, r.w, r.a.node, 1, 970 + static_cast<std::uint32_t>(i));
+            ends += ra.take_own_ends().size();
+        }
+        check(ok && r.na().best_record().value_or(0) >= end && !r.na().pending().holds(id) && ends == 0,
+              "ownwait: the own share, carried meanwhile, gets no word when its bin closes over the peer's frame");
     }
 }
 
