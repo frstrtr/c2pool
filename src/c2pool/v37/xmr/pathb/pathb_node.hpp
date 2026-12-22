@@ -2076,7 +2076,7 @@ public:
         return ceil_div(positions, smallest_headers_page()) * cfg_.abandon_timeout_s;
     }
     // The most positions the own chain has within open_bins Monero heights, over the records the store holds in memory:
-    // one pass, O(records held); read only while a comparison at a passed vote's position is open.
+    // one pass, O(records held), at each template, tick and own share while a comparison at a passed vote's position is open.
     std::uint64_t most_positions() const {
         const LaneView v = store_->view_at(store_->best_tip());
         std::uint64_t most = 0, lo = std::max<std::uint64_t>(store_->first_record_pos(), 1);
