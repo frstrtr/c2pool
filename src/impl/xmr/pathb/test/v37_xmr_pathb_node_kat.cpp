@@ -28539,6 +28539,44 @@ void gatestarved() {
     }
 }
 
+// gatewake (pathb_serve_wake.hpp): the opening of the template gate is told, so that the first job does not wait for the
+// next pass. gatestarved's `old`: a frame stays in hand at an old tip and its time runs out at a tick; no best tip
+// moves. Told once, at that tick, with the node lock let go, and counted once.
+void gatewake() {
+    std::uint64_t told = 0;
+    bool in_lock = false;
+    DepRig r(7950, false, 0);
+    if (!r.walked) {
+        check(false, "gatewake: setup (J on A's chain)");
+        return;
+    }
+    r.rj().test_park(77, r.copies[0]);  // never run again
+    r.rj().set_on_best_moved([&told, &in_lock, rj = &r.rj()] {
+        ++told;
+        in_lock = in_lock || rj->holds_node();
+    });
+    r.w.connect(0, DepRig::jwire);
+    r.w.run();
+    const pb::Hash32 tip = r.nj().tree().best().id;
+    const std::uint64_t before = told;
+    int told_at = -1, open_at = -1;
+    for (int k = 0; k < 20; ++k) {
+        r.h.now += 1;
+        r.rj().tick();
+        if (told_at < 0 && told > before) told_at = k;
+        if (open_at < 0 && gate_open(r.h, r.j.node)) open_at = k;
+        r.rj().pump();
+        for (int m = 0; m < 100 && r.w.step(); ++m) {
+        }
+    }
+    std::printf("  gatewake: the gate open from tick %d on, told at tick %d; told %llu before, %llu in all; openings %llu\n",
+                open_at, told_at, (unsigned long long)before, (unsigned long long)told, (unsigned long long)r.rj().gate_opens());
+    check(open_at == static_cast<int>(pb::kAbandonTimeoutDefault) && r.nj().tree().best().id == tip && before == 0,
+          "gatewake: setup (the gate opens at P-53 of the frame's time; the best tip did not move)");
+    check(told_at == open_at && told == 1 && r.rj().gate_opens() == 1 && !in_lock,
+          "gatewake: the opening is told at once, once, with the node lock let go (told " + std::to_string(told) + ")");
+}
+
 // kat_relay with `pre_io` applied to the node's I/O before the relay binds it (the relay's verify then runs it inside
 // its node-lock release) and `io_tweak` after.
 KatRelay kat_relay_vii(Harness& h, FakeWire& w, const pb::EpochTable& T, bool launch,
@@ -31171,6 +31209,7 @@ int main(int argc, char** argv) {
                                 {"gateadopt", gateadopt, 1},
                                 {"gatewin", gatewin, 18},
                                 {"gatestarved", gatestarved, 1},
+                                {"gatewake", gatewake, 1},
                                 {"deepband", deepband, 10},
                                 {"deeppruned", deeppruned, 85},
                                 {"deepncu", deepncu, 4},

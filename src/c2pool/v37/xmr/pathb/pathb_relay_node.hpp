@@ -470,14 +470,17 @@ public:
         claim_budget_ = ClaimAlarmBudget(p_, o_.claim_alarm_rate_milli.value_or(0));
     }
     // Before start(): called after every hold of the node lock that moved the best tip, whatever moved it: a carrier
-    // placed, a switch, an adoption, an own share. Once a hold, on the thread that held it, the node lock let go before;
-    // that thread can hold locks of its own, so the hook may take none but its own. The serve loop's wake
-    // (pathb_serve_wake.hpp).
+    // placed, a switch, an adoption, an own share; and after one that found the template gate open where the hold before
+    // it left it shut (PathbNode::gate_shut), though no tip moved: a job can be given from then on. Once a hold, on the
+    // thread that held it, the node lock let go before; that thread can hold locks of its own, so the hook may take none
+    // but its own. The serve loop's wake (pathb_serve_wake.hpp).
     void set_on_best_moved(std::function<void()> f) {
         const NodeGuard g(*this);
         if (node_ != nullptr) best_told_ = node_->tree().best().id;
         on_best_moved_ = std::move(f);
     }
+    // How often the gate opened since then: the serve loop asks for a template at each.
+    std::uint64_t gate_opens() const noexcept { return gate_opens_.load(); }
     // This thread holds the node lock (the KATs).
     bool holds_node() const noexcept { return t_node_held == this; }
     // The context source; its RandomX call leaves every exception as RandomxFailure (node-internal).
@@ -1703,13 +1706,17 @@ private:
         NodeGuard(const NodeGuard&) = delete;
         NodeGuard& operator=(const NodeGuard&) = delete;
     };
-    // Under the node lock, as a hold of it ends: the best tip is not the one told last (set_on_best_moved). Every hold
-    // ends here, so no way of moving it is left out; what a join's hold moved before one of its pauses (JoinRelease) is
-    // told by the next hold that ends.
+    // Under the node lock, as a hold of it ends: the best tip is not the one told last, or the template gate opened
+    // (set_on_best_moved). Every hold ends here, so no way of moving it is left out; what a join's hold moved before one
+    // of its pauses (JoinRelease) is told by the next hold that ends.
     bool best_moved_locked() noexcept {
         if (!on_best_moved_ || node_ == nullptr) return false;
+        const bool shut = node_->gate_shut();
+        const bool opened = gate_shut_told_ && !shut;
+        gate_shut_told_ = shut;
+        if (opened) ++gate_opens_;
         const Hash32& id = node_->tree().best().id;
-        if (id == best_told_) return false;
+        if (id == best_told_) return opened;
         best_told_ = id;
         return true;
     }
@@ -5653,6 +5660,8 @@ private:
     std::function<void()> on_best_moved_;  // set_on_best_moved, before start()
     // owned by the node lock
     Hash32 best_told_{};  // the best tip on_best_moved_ was called for last
+    bool gate_shut_told_ = false;               // the template gate as the last hold left it
+    std::atomic<std::uint64_t> gate_opens_{0};  // gate_opens (read without the lock)
     std::map<Missing, std::set<Hash32>> parked_by_cause_;
     std::map<std::pair<Missing, Hash32>, std::set<Hash32>> parked_ctx_;  // Monero-input DEFERs by (cause, id)
     std::uint64_t swept_frames_record_ = 0;

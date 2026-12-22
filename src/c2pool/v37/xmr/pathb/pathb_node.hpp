@@ -1188,6 +1188,9 @@ public:
     void set_catchup_claim(std::function<bool()> f) { catchup_claim_ = std::move(f); }
     // The template gate's final state (the KATs).
     bool gate_held() const { return gate_holds(); }
+    // Above the first position no job is given now, for want of a peer or by the template gate (make_template's
+    // NoPathbPeer and CatchingUp).
+    bool gate_shut() const { return !at_first_position() && ((not_caught_up_ && peers_.empty()) || gate_holds()); }
     // A completed join attempt that rule (4) did not take at a store not caught up, or an adoption (its batch cleared
     // the store): the store gets K_CAUGHT when the drain is done (finish_kept, finish_adopted).
     bool kept_due() const noexcept { return ncu_due_ == NcuDue::Kept && not_caught_up_; }

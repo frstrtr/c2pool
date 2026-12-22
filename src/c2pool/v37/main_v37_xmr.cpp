@@ -1828,6 +1828,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     LaunchJobs launch_state = LaunchJobs::Stand;  // what becomes of such jobs (launch_jobs)
     bool have_state = false;
     pb::Hash32 last_best{};
+    std::uint64_t last_opens = 0;  // the openings of the template gate the last pass knew
     pb::ServePassState serve_state;  // the serve pass's state across passes (pathb_serve_pass.hpp)
     native::MinerDataEpoch last_epoch{};
     std::uint64_t last_refresh_s = 0, last_prune_s = 0, last_save_s = 0, last_status_s = 0, last_web_s = 0;
@@ -2005,6 +2006,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 
         // 2. the best tip and hold()
         const std::uint64_t moves = wake.seen();  // before the look: a move after it ends this pass's rest
+        const std::uint64_t opens = relay->gate_opens();
         const NodeView nv = node_view(now);
         pb::pool_rows_pass(nn->index(), rows, nv.rows_floor, nv.best_parent);
         if (nv.sign_refused) {  // the store holds a carrier and the launch sign could not say so: the program ends
@@ -2039,7 +2041,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         const native::MinerDataEpoch ep = backend->source().epoch();
         const bool epoch_moved = !(ep == last_epoch);
         pb::ServeDueIn din;
-        din.best_moved = best_moved;
+        din.best_moved = best_moved || opens != last_opens;
+        last_opens = opens;
         din.tip_moved = tip_moved;
         din.prev_moved = epoch_moved && ep.prev_id != last_epoch.prev_id;
         din.have_state = have_state;
