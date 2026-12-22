@@ -141,7 +141,7 @@ rules:
 
   - id: C03
     title: open origin bin, F = 96
-    statement: 'A receipt is admissible in carrier c iff its origin bin is open at the parent of c on c''s own chain: H(pos(c) - 1) < h(r) + F, F = 96 Monero heights, H(x) = the maximum template height over carriers at positions <= x; liveness judged at min(q - 1, own position), delta = 1 (own position = tip position + 1, q = the placing carrier position); no hop bound; tip freshness 0 <= h(r) - h(tip) <= 2 for every receipt, refused at admission otherwise; a receipt carried in carrier c also needs h(r) <= h(c) + fresh_max, fresh_max = 2, STRIKE otherwise; no late tail.'
+    statement: 'A receipt is admissible in carrier c iff its origin bin is open at the parent of c on c''s own chain: H(pos(c) - 1) < h(r) + F, F = 96 Monero heights, H(x) = the maximum template height over carriers at positions <= x; liveness judged at min(q - 1, own position), delta = 1 (own position = tip position + 1, q = the placing carrier position); no hop bound; tip freshness 0 <= h(r) - h(tip) <= 2 for every receipt whose tip is a carrier, refused at admission otherwise; a receipt whose tip is position 0, the pool''s first carrier among them: 60 <= h(r) - h(tip) <= F - 1 = 95 (regtest: 0 <= h(r) - h(tip) <= 95), refused at admission otherwise; a receipt carried in carrier c also needs h(r) <= h(c) + fresh_max, fresh_max = 2, STRIKE otherwise; no late tail.'
     source: 'ref: the:C03'
     ruling: 'ref: the:C03'
     scope: [src/c2pool/v37/xmr/relay/, src/impl/xmr/receipt/, src/sharechain/v37/, src/c2pool/v37/w2_receipt.hpp]
@@ -1101,7 +1101,7 @@ rules:
 
   - id: C42
     title: catch-up template
-    statement: 'Mandatory builder rule in every build: with t the best tip and M the Monero main height, if M + 1 - h(t) > fresh_max the template is built on the main-chain block at height h(t) + fresh_max - 1 (template height h(t) + fresh_max); if M + 1 < h(t), on prev_id(t); no consensus check reads it.'
+    statement: 'Mandatory builder rule in every build: with t the best tip and M the Monero main height, if M + 1 - h(t) > fresh_max the template is built on the main-chain block at height h(t) + fresh_max - 1 (template height h(t) + fresh_max); if M + 1 < h(t), on prev_id(t); on position 0 F - 1 takes the place of fresh_max (the pool''s first carrier stands on the Monero main tip while that is at most F - 1 heights above); no consensus check reads it.'
     source: 'ref: the:C42'
     ruling: 'ref: the:C42'
     scope: [src/impl/xmr/native/template/, src/impl/xmr/template/, src/c2pool/v37/xmr/]
@@ -1353,7 +1353,7 @@ lane_constants:
     ref: 'the:K06'
   - id: K07
     name: tip freshness
-    value: '0 <= h(r) - h(tip) <= 2'
+    value: '0 <= h(r) - h(tip) <= 2; on position 0: 60 <= h(r) - h(tip) <= 95 (regtest: 0 to 95)'
     kind: target
     state: ruled
     ref: 'the:K07'
