@@ -1489,7 +1489,7 @@ class Rig:
         p = self.start("K", argv, cwd=d)
         self.nodes["K"] = p
         wait_for(lambda: "stratum: listening on" in p.text() or not p.alive(), 180, "K stratum")
-        golden = "7aa1a61459795f7abd65d5a12e2ca5f33f2288d72575ee770b86a7571d6e7b54"
+        golden = "b39e349a27d09b4e3b321478214e72d4894784d3dc13e13256259f1315b723aa"
         stores = [n for n in os.listdir(os.path.join(d, "regtest", "pathb_db"))] \
             if os.path.isdir(os.path.join(d, "regtest", "pathb_db")) else []
         self.res.check("hold", bool(stores) and all(not n.endswith(golden) for n in stores),

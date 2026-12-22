@@ -66,10 +66,10 @@ inline int run() {
     check(pb::kPathbRulesCodec == 2 && pb::kHelloTrailerBytes == 68, "K22 is the codec byte; epoch_cur travels in the trailer");
 
     // goldens per network
-    const char* G[4] = {"4e9ae632141f08b0e0d39bb2fddc1a3fd9a58335c72f218cf108f5ea99fa05d0",
-                        "66b2147d31255a8dbbc092bc0839e0d37a7ab1abbeea89c57b9d8fd87de16c4f",
-                        "e79ebedfc3c02a6c221e54fc95afc223c0c8072e054b34fcab2bf68138a92791",
-                        "7aa1a61459795f7abd65d5a12e2ca5f33f2288d72575ee770b86a7571d6e7b54"};
+    const char* G[4] = {"330acb65b915e6997c65b1977352fb20671f10f211e69a9efd26ce5738f85012",
+                        "59732aab74dfb81346f41e6146abae95eaace8ec4c96274197296109bb4e2eda",
+                        "f1318c0a81a9b868fcae7b59bc17173bb0866e044a79a7124295ea8bdea17f2e",
+                        "b39e349a27d09b4e3b321478214e72d4894784d3dc13e13256259f1315b723aa"};
     for (int i = 0; i < 4; ++i) {
         const pb::LaneNet n = pb::kLaneNets[i];
         const pb::PathbLaneRules r = pb::epoch0_lane_rules(n);
@@ -119,6 +119,16 @@ inline int run() {
                       && cl.text == "LANE_RULES_MISMATCH field=fresh_max ours=0200000000000000" + least
                                             + "5f00000000000000 theirs=020000000000000001000000000000005f00000000000000",
               net + ": another least height is a mismatch that names both values");
+    }
+    // the pay window's rule stands in the list (0x0b): a program that reads the reach from every entry has version 1
+    for (int i = 0; i < 4; ++i) {
+        pb::PathbLaneRules before = pb::epoch0_lane_rules(pb::kLaneNets[i]);
+        before.w_max_rule_version = 1;
+        const pb::LaneRulesCompare c =
+                pb::lane_rules_mismatch(pb::rules_block(pb::epoch0_lane_rules(pb::kLaneNets[i])), pb::rules_block(before));
+        check(c.verdict == pb::LaneRulesVerdict::Mismatch && c.id == 0x0b
+                      && c.text == "LANE_RULES_MISMATCH field=w_max_rule_version ours=02 theirs=01",
+              std::string(pb::lane_net_name(pb::kLaneNets[i])) + ": a program with the pay window of before is refused (" + c.text + ")");
     }
     // regtest: a rig list differing in K30 only computes G at start; any other difference refuses
     pb::PathbLaneRules rig = pb::epoch0_lane_rules(pb::LaneNet::Regtest);

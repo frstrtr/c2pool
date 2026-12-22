@@ -7,7 +7,8 @@
 // src/impl/xmr/pathb/test/pathb_kat_old_rules.hpp
 // A program from before the pool's first share had a range of its own: the
 // list of rules it sends and what it answers to another program's. Its entry
-// 0x07 holds fresh_max alone (8 bytes); all else in its list is this program's.
+// 0x07 holds fresh_max alone (8 bytes), its entry 0x0b the version 1 of the pay
+// window's rule; all else in its list is this program's.
 // Test-only.
 // ---------------------------------------------------------------------------
 #pragma once
@@ -24,6 +25,8 @@ namespace pathb_kat {
 
 inline constexpr std::uint8_t kFreshId = 0x07;
 inline constexpr std::size_t kOldFreshBytes = 8;
+inline constexpr std::uint8_t kWMaxId = 0x0b;
+inline constexpr std::uint8_t kOldWMaxVersion = 1;
 inline constexpr std::size_t kRulesHead = 3;  // u8 codec | LE16 rules_len
 
 // `block`, a rules block of this program, as the old one sends it.
@@ -33,7 +36,7 @@ inline std::vector<std::uint8_t> old_rules_block(const std::vector<std::uint8_t>
         const std::size_t len = block[o] == kFreshId ? std::min<std::size_t>(kOldFreshBytes, block[o + 1]) : block[o + 1];
         out.push_back(block[o]);
         out.push_back(static_cast<std::uint8_t>(len));
-        for (std::size_t i = 0; i < len; ++i) out.push_back(block[o + 2 + i]);
+        for (std::size_t i = 0; i < len; ++i) out.push_back(block[o] == kWMaxId ? kOldWMaxVersion : block[o + 2 + i]);
     }
     const std::size_t n = out.size() - kRulesHead;
     out[1] = static_cast<std::uint8_t>(n);
