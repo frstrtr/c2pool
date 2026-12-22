@@ -827,6 +827,9 @@ transactions with ring signatures into its blocks and saves no snapshot; the
 `txpool:` line ends in `rings=OFF`. Nearly every Monero transaction has ring
 signatures, so its blocks bring the block reward and no fees until you restart
 it. Do so: it resumes from the last good snapshot.
+The line ends in `rings=OFF` without this alarm, too: on a node whose anchor is of
+format 1 (it commits to no output set), from every start on. There a restart
+changes nothing; an anchor of format 2 with `--native-output-set` does.
 
 `[output-set] ALARM: the part ... is cut short or damaged` means that a file of
 the snapshot changed on the disk while the node ran; behind each save the node
@@ -835,6 +838,14 @@ in the blocks of that part, and the `txpool:` line ends in `damaged_parts=1`. Al
 others are taken as before, so the node may go on: it loses a part of the fees. A
 restart costs more: the next start walks from the anchor, and miners get no
 work from this node before that is over. Choose when, and look at the disk first.
+
+A key image is compared in all its 32 bytes. In a part known to be damaged eight
+that are the same are enough for "spent". By that rule the node asks once more
+about every transaction it holds, at once: `[output-set] the transactions held
+were asked about once more: N spend what is spent and are dropped`. When N is not
+0, a fresh template and fresh jobs go out on the spot, and a Monero block found on
+an older job with one of them is not sent, for every Monero node would refuse it.
+Shares on older jobs count as before.
 
 How soon such damage is found: a round over all parts takes as many saves as
 there are parts, about 11 hours with a year of them at the default interval, and
