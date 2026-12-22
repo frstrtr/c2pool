@@ -1684,18 +1684,6 @@ void candidates() {
         for (const auto& x : q.pairs()) none12 = none12 && x.server != 12;
         check(none12 && q.size() == 7, "P-52: an excluded server's pairs and later offers are dropped");
     }
-    // the order by claim (a node on the old chain of a passed vote alone): one server's stream of greater claims costs the
-    // honest pair one turn
-    {
-        pb::AttemptQueue q;
-        q.offer(hid(0x80), 1, pb::U128{1, 0});
-        for (std::uint8_t k = 1; k < 9; ++k) q.offer(hid(k), 10, pb::U128{~std::uint64_t{0}, k});
-        const std::optional<pb::AttemptQueue::Pair> p1 = q.next(true), p2 = q.next(true), p3 = q.next(true);
-        check(p1 && p1->server == 10 && p1->candidate == hid(8) && p2 && p2->server == 1 && p3 && p3->server == 10 &&
-                      p3->candidate == hid(1),
-              "claim order: the greatest claim is tried first; its server's other claims do not pass the honest pair again; "
-              "after both, the queue's order");
-    }
     JoinNet net(900);
     KatNode a(net, kJ0);
     std::unique_ptr<KatNode> fork;
@@ -2537,6 +2525,42 @@ void latejoin() {
                       !three.j->queue().excluded(sa.id),
               "cform_back: the old chain is the heavier of the two: the release's chain is read to its end and does not win; "
               "the node stays with the old chain and the older table" + tail(three));
+        // first_turns: who has a first turn by claim. The servers of these attempts serve no header, so each attempt ends at
+        // once and its pair is queued again. The honest pair is s1's, with the smallest claim
+        KatServer s1(o, 255), s2(o, 256), s3(o, 257);
+        for (KatServer* s : {&s1, &s2, &s3}) {
+            s->top = 4600;
+            s->on_headers = [](const pb::Hash32&, pb::ChainHeaders& r) { r.status = pb::LinkStatus::NotServed; };
+        }
+        const auto offer = [](OneJoin& x, KatServer& s, std::uint64_t claim) {
+            x.j->offer(s.best_id(), s, pb::U128{claim, 0});
+        };
+        const auto next = [](OneJoin& x) {  // the server of the next attempt (0: none)
+            const std::optional<pb::AttemptReport> r = x.j->run_next();
+            return r ? r->server : std::uint64_t{0};
+        };
+        OneJoin again = back({});
+        offer(again, s1, 1);
+        offer(again, s2, 2);
+        const std::uint64_t again1 = next(again);
+        again.j->disconnect(s2.id);
+        offer(again, s2, 2);
+        check(again1 == s2.id && next(again) == s1.id,
+              "first_turns: a server that took its first turn and connects again has no second one: the honest pair is next");
+        OneJoin later = back({});
+        offer(later, s1, 1);
+        offer(later, s2, 2);
+        const std::uint64_t later1 = next(later);
+        offer(later, s3, 3);
+        check(later1 == s2.id && next(later) == s1.id,
+              "first_turns: a server that comes later, with a greater claim, does not pass the honest pair");
+        // the own chain leaves the old side (the node's table lists no vote any more) and is found there again
+        own.release = &none;
+        const std::uint64_t plain = next(later);  // the queue's order: s2, s3, s1
+        own.release = &T;
+        check(plain == s2.id && next(later) == s3.id && next(later) == s2.id && next(later) == s1.id,
+              "first_turns: dropped when the own chain is on the old side no more; found there again, the servers queued then "
+              "have one each, by their claims");
     }
     // an activated node and a heavier old chain (8,500 to its 4,900, forking at 1,000, below its journal base)
     {
