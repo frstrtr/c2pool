@@ -915,7 +915,7 @@ public:
     struct Pair {
         Hash32 candidate{};
         std::uint64_t server = 0;
-        U128 claimed_work{};  // the HELLO claim (orders nothing)
+        U128 claimed_work{};  // the HELLO claim (orders the servers' first turns in next(by_claim), nothing else)
         std::uint64_t seq = 0;
         bool young = false;   // the pair runs the young path (the ruling-47 fallback; not attempt state)
         std::optional<Hash32> waits_on;  // a Monero input the pair's last attempt could not resolve (NotServed)
@@ -953,13 +953,21 @@ public:
         q_.insert(q_.end(), moved.begin(), moved.end());
     }
 
-    // The next pair not waiting on a P_r or a new candidate (removed from the queue).
-    std::optional<Pair> next() {
-        const auto pick =
-                std::find_if(q_.begin(), q_.end(), [](const Pair& p) { return !p.waits_on.has_value() && !p.waits_offer; });
+    // The next pair not waiting on a P_r or a new candidate (removed from the queue): the first in the queue. by_claim: a
+    // server none of whose pairs was taken yet comes first, the greatest claimed work before the others (equal claims: as
+    // offered); then the queue's order. So a claim that does not hold costs one turn a server, however many it offers.
+    std::optional<Pair> next(bool by_claim = false) {
+        const auto ready = [](const Pair& p) { return !p.waits_on.has_value() && !p.waits_offer; };
+        auto pick = std::find_if(q_.begin(), q_.end(), ready);
         if (pick == q_.end()) return std::nullopt;
+        for (auto it = pick; by_claim && it != q_.end(); ++it)
+            if (ready(*it) && tried_.count(it->server) == 0
+                && (tried_.count(pick->server) != 0
+                    || ::c2pool::xmr::native::u128_greater(it->claimed_work, pick->claimed_work)))
+                pick = it;
         Pair p = *pick;
         q_.erase(pick);
+        tried_.insert(p.server);
         return p;
     }
     // The pairs that may be attempted now (not waiting on a P_r or a new candidate).
@@ -998,6 +1006,7 @@ public:
     }
     void disconnect(std::uint64_t server) {
         drop_server(server);
+        tried_.erase(server);
         for (auto it = known_.begin(); it != known_.end();) it = it->second == server ? known_.erase(it) : std::next(it);
     }
     bool excluded(std::uint64_t server) const { return excluded_.count(server) != 0; }
@@ -1012,6 +1021,7 @@ private:
     std::deque<Pair> q_;
     std::set<Key> known_;
     std::set<std::uint64_t> excluded_;
+    std::set<std::uint64_t> tried_;  // the servers a pair of whom was taken
     std::uint64_t seq_ = 0;
 };
 
@@ -2194,7 +2204,11 @@ public:
     };
     std::optional<Attempted> attempt_next() {
         for (;;) {
-            const std::optional<AttemptQueue::Pair> p = queue_.next();
+            // a node whose own chain went past a passed vote with the old rules tries the greatest claim first: once a
+            // chain of the release took it over, it reads the old one no more, so the heavier one has to be met first.
+            // Each attempt verifies as ever
+            const std::optional<VoteSide> v = a() != nullptr ? a()->vote() : std::nullopt;
+            const std::optional<AttemptQueue::Pair> p = queue_.next(v && v->older);
             if (!p) return std::nullopt;
             const auto li = links_.find(p->server);
             if (li == links_.end()) continue;

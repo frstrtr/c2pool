@@ -1684,6 +1684,18 @@ void candidates() {
         for (const auto& x : q.pairs()) none12 = none12 && x.server != 12;
         check(none12 && q.size() == 7, "P-52: an excluded server's pairs and later offers are dropped");
     }
+    // the order by claim (a node on the old chain of a passed vote alone): one server's stream of greater claims costs the
+    // honest pair one turn
+    {
+        pb::AttemptQueue q;
+        q.offer(hid(0x80), 1, pb::U128{1, 0});
+        for (std::uint8_t k = 1; k < 9; ++k) q.offer(hid(k), 10, pb::U128{~std::uint64_t{0}, k});
+        const std::optional<pb::AttemptQueue::Pair> p1 = q.next(true), p2 = q.next(true), p3 = q.next(true);
+        check(p1 && p1->server == 10 && p1->candidate == hid(8) && p2 && p2->server == 1 && p3 && p3->server == 10 &&
+                      p3->candidate == hid(1),
+              "claim order: the greatest claim is tried first; its server's other claims do not pass the honest pair again; "
+              "after both, the queue's order");
+    }
     JoinNet net(900);
     KatNode a(net, kJ0);
     std::unique_ptr<KatNode> fork;
@@ -2497,20 +2509,34 @@ void latejoin() {
                       ja->tree->best().rs.epoch_cur == 1 && !two.j->queue().excluded(so.id) && !two.j->queue().excluded(sa.id),
               "cform_back: a heavier chain of the release is there as well: it states epoch 1, is read with the full table, "
               "and wins" + tail(two));
-        // the old chain is the heavier of the two, and its pair is the first one tried
+        // the old chain is the heavier of the two, and its server is offered last, with its work as the claim; between them
+        // one that claims twice that work and serves no body
         so.top = 8500;
-        OneJoin three = back({&so, &sa});
-        three.r = three.j->run_next();
         const pb::Hash32 th = at_pos(o, 8500);
-        const bool first = three.j->adopted() != nullptr && three.j->adopted()->tip() == th;
-        three.r = three.j->run_next();
+        KatServer sx(o, 254);
+        sx.top = 8500;
+        sx.carriers_withheld = [](std::uint64_t) { return true; };
+        const pb::U128 old_work = o.node(th).cum_work, release_work = a.node(ta).cum_work;
+        OneJoin three = back({});
+        three.j->offer(sa.best_id(), sa, release_work);
+        three.j->offer(sx.best_id(), sx, ::c2pool::xmr::native::u128_add(old_work, old_work));
+        three.j->offer(so.best_id(), so, old_work);
+        std::vector<std::uint64_t> tried;
+        for (int i = 0; i < 3; ++i) {
+            three.r = three.j->run_next();
+            if (three.r) tried.push_back(three.r->server);
+        }
         const pb::JoinedState* jo = three.j->adopted();
-        check(first && three.r && three.r->end == pb::AttemptEnd::Completed && three.r->tip == ta && jo != nullptr &&
+        check(::c2pool::xmr::native::u128_greater(old_work, release_work) &&
+                      tried == std::vector<std::uint64_t>{sx.id, so.id, sa.id},
+              "cform_back: three servers, the greatest claim first: one whose claim does not hold costs one turn, then the "
+              "old chain's, the heavier one offered last, then the release's");
+        check(three.r && three.r->end == pb::AttemptEnd::Completed && three.r->tip == ta && jo != nullptr &&
                       jo->tip() == th && digest_of(*jo, th) == digest_of(o, th) && jo->tree->epoch_table().attempts.empty() &&
                       jo->tree->best().rs.epoch_cur == 0 && !three.j->queue().excluded(so.id) &&
                       !three.j->queue().excluded(sa.id),
-              "cform_back: the old chain is the heavier of the two and is read first: the release's chain is read to its end "
-              "and does not win; the node stays with the old chain and the older table" + tail(three));
+              "cform_back: the old chain is the heavier of the two: the release's chain is read to its end and does not win; "
+              "the node stays with the old chain and the older table" + tail(three));
     }
     // an activated node and a heavier old chain (8,500 to its 4,900, forking at 1,000, below its journal base)
     {
