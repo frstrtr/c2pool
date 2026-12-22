@@ -291,7 +291,7 @@ inline std::optional<StoreHead> own_store_head(const std::filesystem::path& dir,
 // The start's wait
 // ---------------------------------------------------------------------------
 inline std::string start_port_words(const StartupResult& r) {
-    return r.port_later ? "; the miners' port opens once this node is level with its Monero peers" : "";
+    return r.port_later ? "; the miners' port opens once this node has work to give" : "";
 }
 
 // The line of a start that waits for its starting block's depth.
@@ -483,18 +483,20 @@ inline void follower_pump(const Chain& chain, const Rows& rows) {
 }
 
 // When the miners' port of a start opens. A start whose Monero rows did not hold the starting block at the first look goes
-// on all the same: at the end of its walk to it, on the node's own store, or on the Monero peers' answer. Its Monero view
-// is then as a rule behind the network, its miners would get no work before it has caught up, and a miner does not leave a
-// node that is up. So that port opens at the first pass of the serve loop that finds the Monero view synced; until then it
-// is closed and the miners work at their next pool. A start whose row was held at the first look opens it at once.
+// on all the same: at the end of its walk to it, on the node's own store, or on the Monero peers' answer. It has no work to
+// give then as a rule: its Monero view is behind the network, and a node with no chain of the pool has to take that chain
+// from its peers first, or to wait for its launch order to count. A miner that logs in meanwhile gets no job and does not
+// leave a node that is up. So that port opens at the first pass of the serve loop that holds a template: whatever the
+// template came from, it is work. Until then the port is closed and the miners work at their next pool. Once open it stays
+// open, with a template or without one. A start whose row was held at the first look opens it at once.
 class MinersPort {
 public:
     explicit MinersPort(const StartOutcome& start) noexcept : later_(start.without_row) {}
     // The port is still to be opened by the serve loop.
     bool later() const noexcept { return later_; }
-    // Open it at this pass? True once.
-    bool due(bool synced) noexcept {
-        if (!later_ || !synced) return false;
+    // Open it at the end of this pass? True once. `has_template`: the job source holds a template now.
+    bool due(bool has_template) noexcept {
+        if (!later_ || !has_template) return false;
         later_ = false;
         return true;
     }
@@ -503,12 +505,16 @@ private:
     bool later_;
 };
 
-// The line of a port that opens later: at the start in place of the listener's, and in each status block until it opens.
-inline std::string miners_port_later_line(const std::string& host, std::uint32_t port) {
+// The line of a port that opens later: at the start in place of the listener's, and in each status block until it opens. It
+// names what is missing: the Monero view, or (`synced`) the pool's chain.
+inline std::string miners_port_later_line(const std::string& host, std::uint32_t port, bool synced) {
     return "stratum: " + host + ":" + std::to_string(port) +
-           " is not open yet: this node's Monero rows did not hold the pool's starting block when it started, so it may "
-           "still be behind the network; the port opens once this node is level with its Monero peers, the miners work at "
-           "their next pool until then";
+           " is not open yet: this node's Monero rows did not hold the pool's starting block when it started, and it has no "
+           "work to give yet: " +
+           (synced ? "it is level with its Monero peers and waits for the pool's chain, or for its launch order to count "
+                     "(template= in the status says more)"
+                   : "it is not level with its Monero peers") +
+           "; the port opens with the first template, the miners work at their next pool until then";
 }
 
 // ---------------------------------------------------------------------------
