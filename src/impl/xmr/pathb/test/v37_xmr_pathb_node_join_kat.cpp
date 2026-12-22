@@ -3784,6 +3784,95 @@ void bucketclock() {
                   std::to_string(bucket) + ", " + std::to_string(page) + " ms)");
 }
 
+// bucketleft: a request that is still open counts on its server's clock: it ends where the clock does, with the frames that
+// came, however they keep coming, and nothing is sent after it. A slow server inside its clock is heard to the end. The wait
+// for the bucket window ends there too.
+void bucketleft() {
+    {
+        WaitRig w;
+        KatNode a(w.net, kJ);
+        grow(a, 2 * kBatch);
+        const std::uint64_t p = w.serve(a);
+        std::vector<std::uint8_t> frame;  // the reply's one frame; `more` copies of it follow, `gap` s apart
+        std::uint64_t more = 0;
+        w.edit = [&](std::uint64_t, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
+            if (req[0] == pb::kOpFcGetBuckets && !out.empty()) frame = out.front();
+        };
+        const bool started = w.start(true);
+        w.links.connect_all();
+        w.links.run();
+        const std::uint64_t T = w.node().config().abandon_timeout_s, gap = T - 1;
+        auto* l = const_cast<pb::PathbJoinLink*>(w.node().join_link(p));
+        check(started && l != nullptr, "bucketleft: setup (a server past HELLO)");
+        if (l == nullptr) return;
+        w.relay->set_drive([&] {
+            if (w.links.step()) return true;
+            if (more == 0) return false;
+            --more;
+            w.h.now += gap;
+            w.links.inbox.emplace_back(p, frame);
+            return true;
+        });
+        const pb::GetBuckets q{0, a.store.best_tip(), kLaneB0, kLaneB0};
+        (void)l->take_spent_ms();
+        const std::uint64_t slow = 3 * gap + T;  // four frames, then the silence that shows the end
+        more = 3;
+        l->set_left_ms((slow + 1) * 1000);
+        const pb::BucketFrames whole = l->buckets(q, T);
+        const std::uint64_t whole_ms = l->take_spent_ms();
+        check(whole.frames.size() == 4 && whole_ms == slow * 1000,
+              "bucketleft: a slow server with a second more than its reply takes is not cut (" +
+                      std::to_string(whole.frames.size()) + " frames, " + std::to_string(whole_ms) + " ms)");
+        const std::uint64_t left = 2 * gap + 1;
+        more = 10 * left;
+        l->set_left_ms(left * 1000);
+        const pb::BucketFrames cut = l->buckets(q, T);
+        const std::uint64_t asked = l->requests();
+        const pb::BucketFrames next = l->buckets(q, T);
+        const std::uint64_t cut_ms = l->take_spent_ms();
+        check(cut.status == pb::LinkStatus::Served && cut.frames.size() == 3 && cut_ms == left * 1000,
+              "bucketleft: frames that keep coming end with the clock; those that came are handed over (" +
+                      std::to_string(cut.frames.size()) + " frames, " + std::to_string(cut_ms) + " ms)");
+        check(next.status == pb::LinkStatus::NoReply && next.frames.empty() && l->requests() == asked,
+              "bucketleft: nothing is sent to a server whose clock is spent");
+        more = 0;
+        const std::uint64_t drops = w.relay->stats().drops.load();
+        w.links.run();
+        check(w.relay->stats().drops.load() == drops + 1 && w.relay->stats().strikes.load() == 0,
+              "bucketleft: a frame after that end is dropped, no strike");
+    }
+    WaitRig w;
+    w.h.bucket_policy = pb::BucketWirePolicy{12000, 1, 12000};  // one frame closes the window
+    KatNode a(w.net, kJ);
+    grow(a, 2 * kBatch);
+    const std::uint64_t p = w.serve(a);
+    const bool started = w.start(true);
+    w.links.connect_all();
+    w.links.run();
+    const std::uint64_t T = w.node().config().abandon_timeout_s;
+    auto* l = const_cast<pb::PathbJoinLink*>(w.node().join_link(p));
+    check(started && l != nullptr && T < pb::kSecondsPerMinute, "bucketleft: setup (a window of one frame)");
+    if (l == nullptr) return;
+    w.relay->set_drive([&] {
+        if (!w.links.step()) w.h.now += 1;
+        return true;
+    });
+    const pb::GetBuckets q{0, a.store.best_tip(), kLaneB0, kLaneB0};
+    const pb::BucketFrames first = l->buckets(q, T);  // the window opens as this reply is read
+    (void)l->take_spent_ms();
+    const std::uint64_t asked = l->requests();
+    l->set_left_ms(T * 1000);
+    const pb::BucketFrames none = l->buckets(q, T);
+    const std::uint64_t none_ms = l->take_spent_ms();
+    check(first.frames.size() == 1 && none.frames.empty() && l->requests() == asked && none_ms == T * 1000,
+          "bucketleft: the wait for the window ends with the clock, nothing is sent (" + std::to_string(none_ms) + " ms)");
+    l->set_left_ms((pb::kSecondsPerMinute + T) * 1000);
+    const pb::BucketFrames later = l->buckets(q, T);
+    const std::uint64_t later_ms = l->take_spent_ms();
+    check(later.frames.size() == 1 && later_ms == pb::kSecondsPerMinute * 1000,
+          "bucketleft: a clock that outlasts the window is asked after it (" + std::to_string(later_ms) + " ms)");
+}
+
 // ---------------------------------------------------------------------------
 // waitnode: a node without a chain behind the relay compares its servers' chains before it takes one. F is a false chain
 // of 2 k carriers, H the honest one of 3 k (k: one body batch).
@@ -4200,6 +4289,89 @@ void waitfallback() {
                                       std::to_string(blobs.size()) + ")");
 }
 
+// bucketopen: two listed servers of one pool whose chain rests on claims. E's bucket reply goes on without an end, each frame
+// inside the abandon timeout; S passes HELLO while that request is open. The request ends E's turn where E's clock ends; then
+// S has its turn, slow at its buckets but inside its clock, its chain is taken, and the node gives jobs.
+void bucketopen() {
+    const auto t0 = std::chrono::steady_clock::now();
+    WaitRig w;
+    w.h.headers_frame.reset();
+    const std::uint64_t L = 4704;
+    KatNode a(w.net, kJ);
+    grow(a, L);
+    w.h.mon_tip = h_pos(L) + 1;
+    const std::uint64_t e = w.serve(a), s = w.serve(a);
+    w.links.at = {{at_port(kHostF), e}, {at_port(kHostH), s}};
+    w.links.mute = {s};
+    const auto clock_of = [&w](std::uint64_t p) {
+        const pb::JoinServers::Server* v = w.node().joiner().servers().of(p);
+        return v != nullptr ? v->clock : pb::ServerClock{};
+    };
+    std::uint64_t T = 0;
+    std::vector<std::uint8_t> frame;  // E's: a bucket frame with no bin in it
+    std::uint64_t sent = 0, left = 0, fed = 0, late = 0;
+    bool wait = false;  // S's bucket reply is on its way
+    w.edit = [&](std::uint64_t p, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
+        pb::GetBuckets q;
+        if (req[0] != pb::kOpFcGetBuckets || pb::decode_getbuckets(req, 0, q) != pb::BucketsWireError::None) return;
+        if (p == s) {
+            wait = true;
+            ++late;
+            return;
+        }
+        out.clear();
+        if (!frame.empty()) return;
+        frame = pb::encode_buckets_not_served(0, q.at);
+        const pb::ServerClock c = clock_of(e);
+        sent = w.h.now * 1000;
+        left = c.limit_ms(T) - c.spent_ms;
+    };
+    const bool started = w.start(true, [](pb::PathbRelayOptions& o) {
+        o.join_min_peers = 1;
+        o.peers = {{kHostF, kPort}, {kHostH, kPort}};
+    });
+    T = w.node().config().abandon_timeout_s;
+    w.second();
+    const bool ready = w.relay->hello_ok(e) && !w.relay->hello_ok(s);
+    w.relay->set_drive([&] {
+        if (std::exchange(wait, false)) w.h.now += T - 1;
+        if (w.links.step()) return true;
+        if (frame.empty() || fed * (T - 1) * 1000 >= 2 * left) return false;  // twice its time: it ends if nobody ends it
+        w.h.now += T - 1;
+        w.links.inbox.emplace_back(e, frame);
+        if (++fed == 3) w.links.say_hello(s);
+        return true;
+    });
+    std::optional<pb::JoinStep> st = w.step();
+    const std::uint64_t took = w.h.now * 1000 - sent;
+    const pb::ServerClock c = clock_of(e);
+    const bool ends = st && st->report && st->report->server == e && st->report->end == pb::AttemptEnd::NotServed;
+    check(started && ready && ends && fed > 3 && w.relay->hello_ok(s) && w.node().comparing() && w.node().gate_held(),
+          "bucketopen: setup (E's bucket reply goes on; S past HELLO meanwhile; no job)" +
+                  (st && st->report ? ": " + rep_desc(*st->report) : std::string()));
+    check(took >= left && took < left + (T - 1) * 1000 && c.spent_ms == c.limit_ms(T) + T * 1000,
+          "bucketopen: the open request ends where its server's clock ends, " + std::to_string(left) + " ms after its send (" +
+                  std::to_string(took) + " ms; on the clock " + std::to_string(c.spent_ms) + " of " +
+                  std::to_string(c.limit_ms(T)) + ", the pause included)");
+    const std::uint64_t drops = w.relay->stats().drops.load();
+    for (int i = 0; i < 6 && !(st && st->switched); ++i) st = w.step();
+    check(st && st->switched && st->sw.compared && st->sw.adopted && st->sw.servers == 2 && st->sw.uncompared == 1 && late >= 1
+                  && w.node().tree().best().id == a.store.best_tip(),
+          "bucketopen: the next server has its turn; each of its bucket replies comes " + std::to_string(T - 1) +
+                  " s late and is not cut (" + std::to_string(late) + "); its chain is taken" +
+                  (st && st->report ? ": " + rep_desc(*st->report) : std::string()));
+    check(w.relay->stats().drops.load() > drops && w.relay->stats().strikes.load() == 0 && w.relay->stats().bans.load() == 0,
+          "bucketopen: E's frames after its turn are dropped, no strike");
+    w.relay->set_drive([&w] { return w.links.step(); });
+    for (int i = 0; i < 40 && !w.node().caught_up(); ++i) w.second();
+    const pb::TemplateStatus s1 = w.status();
+    check(w.node().caught_up() && !w.node().gate_held() && s1 != pb::TemplateStatus::CatchingUp
+                  && s1 != pb::TemplateStatus::RestsOnClaims && s1 != pb::TemplateStatus::WaitingForChain
+                  && s1 != pb::TemplateStatus::NoPathbPeer,
+          "bucketopen: the node gives jobs (status " + std::to_string(static_cast<int>(s1)) + ")");
+    std::printf("  bucketopen: %.1f s\n", secs_since(t0));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4258,6 +4430,8 @@ int main(int argc, char** argv) {
                                 {"viialarm", viialarm, 45},
                                 {"secondhello", secondhello, 1},  // an estimate: one young chain
                                 {"bucketclock", bucketclock, 1},  // an estimate: one young chain
+                                {"bucketleft", bucketleft, 1},    // an estimate: two young chains
+                                {"bucketopen", bucketopen, 45},   // an estimate: one long chain, one join of it
                                 {"waitlisted", waitlisted, 1},    // estimates: young chains, a few attempts each
                                 {"waitbehind", waitbehind, 1},
                                 {"waitown", waitown, 1},

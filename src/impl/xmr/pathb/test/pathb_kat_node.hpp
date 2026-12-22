@@ -326,7 +326,8 @@ struct KatTransport final : pb::JoinTransport {
         peak_pending = std::max(peak_pending, pending.size());
         return t;
     }
-    std::vector<std::vector<std::uint8_t>> collect(std::uint64_t ticket, std::uint64_t) override {
+    std::vector<std::vector<std::uint8_t>> collect(std::uint64_t ticket, std::uint64_t,
+                                                   std::optional<std::uint64_t>) override {
         const auto it = pending.find(ticket);
         if (it == pending.end()) return {};
         h->now = std::max(h->now, it->second.at);

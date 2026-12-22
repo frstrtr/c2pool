@@ -189,6 +189,7 @@ struct KatServer final : pb::JoinLink {
     std::uint64_t reply_ms = 0;         // the time a reply takes: on the server's clock (take_spent_ms) and in `time`
     std::uint64_t* time = nullptr;      // the test's time (JoinerEnv::ms)
     std::uint64_t spent_ms = 0;
+    std::optional<std::uint64_t> left_ms;  // what its clock has left for the request (set_left_ms); no reply here is cut by it
     // forging / withholding
     std::function<void(const pb::Hash32& stop, pb::ChainHeaders&)> on_headers;
     std::function<void(const std::vector<pb::Hash32>& ids, pb::CarrierFrames&)> on_bodies;
@@ -207,6 +208,7 @@ struct KatServer final : pb::JoinLink {
 
     std::uint64_t peer() const override { return id; }
     std::uint64_t take_spent_ms() override { return std::exchange(spent_ms, 0); }
+    void set_left_ms(std::optional<std::uint64_t> left) override { left_ms = left; }
 
     pb::Hash32 best_id() const { return top ? at_pos(*n, *top) : n->store.best_tip(); }
     std::uint64_t best_pos() const { return n->node(best_id()).pos; }

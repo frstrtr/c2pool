@@ -29143,7 +29143,7 @@ void hp_side_in_page() {
             const pb::Hash32 stop = part == 0 ? s2 : seq32(0x66);
             const std::uint64_t ticket = port.send(pa, pb::encode_fc_getheaders(pb::GetHeaders{0, pb::Hash32{}, stop, 2}));
             if (c) w.q.push_front(*c);  // on the wire C before S, J's request order
-            const std::vector<std::vector<std::uint8_t>> got = port.collect(ticket, pb::kAbandonTimeoutDefault);
+            const std::vector<std::vector<std::uint8_t>> got = port.collect(ticket, pb::kAbandonTimeoutDefault, std::nullopt);
             pb::HeadersReply sr;
             const bool dec = got.size() == 1
                              && pb::decode_fc_headers(got[0], 0, h[j.node].frame_bytes_headers(), pb::kRuledLaneParams, sr).ok();

@@ -4415,18 +4415,23 @@ void turns() {
               "turns: with no other server left the end is charged to the sender, not to the chain's first server: " +
                       rep_desc(q));
     }
-    // a server whose clock is spent is asked nothing
+    // a server whose clock is spent is asked nothing; each request before that is told what the clock has left
     {
         JoinerEnv je(net);
         KatServer s(a, 331);
         s.reply_ms = kP53 * 1000;
         pb::ServerClock c = clock();
+        std::uint64_t told = 0;
+        s.before = [&](KatServer& k) { told += k.left_ms == std::optional<std::uint64_t>(c.limit_ms(kP53) - c.spent_ms) ? 1 : 0; };
         pb::JoinAttempt att(je.in, s, kP53, nullptr);
         const bool held = !att.headers_turn(s.best_id(), c, {});
         c.spent_ms = c.limit_ms(kP53) - kP53 * 1000;  // one request left
         const pb::AttemptReport r = att.bodies_turn({{&s, &c}});
         check(held && r.end == pb::AttemptEnd::NotServed && r.clock_spent && s.body_requests == 1,
               "turns: at its limit the server is asked nothing more: " + rep_desc(r));
+        check(told == s.requests && s.requests == 2 && !s.left_ms,
+              "turns: each request is told what its server's clock has left, and nothing stays told after it (" +
+                      std::to_string(told) + " of " + std::to_string(s.requests) + ")");
     }
 }
 

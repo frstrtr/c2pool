@@ -26,6 +26,8 @@
 // BucketWindow of that server (one window per server, shared with the node's
 // own FC_GETBUCKETS): sent while at least one frame of the default P-42 is
 // left, else when the window has ended (the wait is not non-service).
+// A server with a clock (set_left_ms): a reply, and the wait for the window, end
+// where the clock does; then nothing more is sent.
 // JoinTransport: the requests and their replies (sent now, collected later)
 // and the clock (the relay node's; the attempt's waits block the join worker).
 // close(): the server disconnected; every later request has no reply.
@@ -54,12 +56,14 @@ public:
     // Sends a request frame to `peer`; its reply is collected by `ticket`.
     virtual std::uint64_t send(std::uint64_t peer, const std::vector<std::uint8_t>& request) = 0;
     // The frames of the reply to `ticket`, each within timeout_s of the one
-    // before (the first within timeout_s of the send); empty: no frame.
-    virtual std::vector<std::vector<std::uint8_t>> collect(std::uint64_t ticket, std::uint64_t timeout_s) = 0;
+    // before (the first within timeout_s of the send), and all within left_ms of the send, where that is set; empty: no
+    // frame.
+    virtual std::vector<std::vector<std::uint8_t>> collect(std::uint64_t ticket, std::uint64_t timeout_s,
+                                                           std::optional<std::uint64_t> left_ms) = 0;
     // A reply nobody will collect.
     virtual void drop(std::uint64_t ticket) = 0;
     // The time the server of the ticket collected last took, in ms: from the send to the last frame of a whole reply, else
-    // to the end of the abandon timeout (or of its link). 0: not measured.
+    // to the end of the abandon timeout (of its link, of left_ms). 0: not measured.
     virtual std::uint64_t took_ms() const { return 0; }
     virtual std::uint64_t now_s() const = 0;              // seconds
     virtual std::uint64_t now_ms() const { return now_s() * 1000; }
@@ -85,6 +89,7 @@ public:
     bool closed() const noexcept { return closed_; }
     // The server's time since the last call: its requests, and the waits for its bucket window.
     std::uint64_t take_spent_ms() override { return std::exchange(spent_ms_, 0); }
+    void set_left_ms(std::optional<std::uint64_t> left) override { left_ms_ = left; }
 
     // The server disconnected: no later request is sent (the attempt's next one has no reply).
     void close() {
@@ -158,15 +163,18 @@ public:
     BucketFrames buckets(const GetBuckets& q, std::uint64_t timeout_s) override {
         BucketFrames r;
         reset();
-        if (closed_) return r;
+        if (closed_ || none_left()) return r;
         const std::optional<std::vector<std::uint8_t>> f = encode_getbuckets(q);
         if (!f) return r;
         if (!window_->may_request(peer_, t_->now_s())) {
             const std::uint64_t from = t_->now_ms();
-            if (const std::optional<std::uint64_t> end = window_->window_end(peer_)) t_->wait_until(*end);
+            if (std::optional<std::uint64_t> end = window_->window_end(peer_)) {
+                if (const std::optional<std::uint64_t> l = left()) end = std::min(*end, ceil_div(from + *l, 1000));
+                t_->wait_until(*end);
+            }
             spent_ms_ += t_->now_ms() - from;
         }
-        if (closed_) return r;
+        if (closed_ || none_left()) return r;
         window_->requested(peer_, t_->now_s());
         ++requests_;
         r.frames = collect(t_->send(peer_, *f), timeout_s);
@@ -185,9 +193,15 @@ private:
         std::uint64_t ticket = 0;
     };
 
+    // What the server's clock has left after the time not taken yet (nullopt: it has no clock).
+    std::optional<std::uint64_t> left() const {
+        if (!left_ms_) return std::nullopt;
+        return *left_ms_ - std::min(*left_ms_, spent_ms_);
+    }
+    bool none_left() const { return left_ms_ && spent_ms_ >= *left_ms_; }
     // A ticket's reply, its time on the server's clock.
     std::vector<std::vector<std::uint8_t>> collect(std::uint64_t ticket, std::uint64_t timeout_s) {
-        std::vector<std::vector<std::uint8_t>> r = t_->collect(ticket, timeout_s);
+        std::vector<std::vector<std::uint8_t>> r = t_->collect(ticket, timeout_s, left());
         spent_ms_ += t_->took_ms();
         return r;
     }
@@ -251,6 +265,7 @@ private:
     std::uint64_t ahead_carriers_ = 0;
     bool closed_ = false;
     std::uint64_t spent_ms_ = 0;  // not taken yet (take_spent_ms)
+    std::optional<std::uint64_t> left_ms_;  // set_left_ms
     std::optional<Ahead> ahead_;  // the one request outstanding
 };
 

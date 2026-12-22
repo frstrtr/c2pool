@@ -205,7 +205,22 @@ public:
     // The time this link's server took since the last call, in ms (ServerClock): its requests, each from the send to the
     // reply, or to the abandon timeout's end where none came, and the waits for its bucket window. 0: not measured.
     virtual std::uint64_t take_spent_ms() { return 0; }
+    // What this link's server has left on its clock, in ms, for the requests that follow (nullopt: it has no clock). It runs
+    // from a request's send while the reply comes: where it ends the request ends, with the frames that came, and no other
+    // is sent. A link that measures no time ignores it.
+    virtual void set_left_ms(std::optional<std::uint64_t> left) { (void)left; }
 };
+
+// What `ask` asks of the link, its time on its server's clock (none: no limit), a request still open included.
+template <class Ask>
+auto on_clock(JoinLink& link, ServerClock* clock, std::uint64_t timeout_s, Ask&& ask) {
+    if (clock == nullptr) return ask(link);
+    link.set_left_ms(clock->left_ms(timeout_s));
+    auto r = ask(link);
+    link.set_left_ms(std::nullopt);
+    clock->spent_ms += link.take_spent_ms();
+    return r;
+}
 
 // ---------------------------------------------------------------------------
 // The serving side of a join (P-51, policy, the flags of S4w-a): what a
@@ -1338,9 +1353,7 @@ private:
             rep_.clock_spent = true;
             return Reply{};
         }
-        Reply r = f(*s.link);
-        if (s.clock != nullptr) s.clock->spent_ms += s.link->take_spent_ms();
-        return r;
+        return on_clock(*s.link, s.clock, timeout_, f);
     }
     // After a missed reply: the next server that showed the same headers and has time left. False: none.
     bool next_source() {
@@ -2991,8 +3004,9 @@ private:
         Hash32 stop{};  // the parent of the lowest one
         (void)link.take_spent_ms();
         for (std::uint64_t n = std::max(clock.headers, join_first_requests(in_)); n > 0 && !clock.over(timeout_); --n) {
-            const ChainHeaders r = link.headers(stop, join_header_page(in_), timeout_);
-            clock.spent_ms += link.take_spent_ms();
+            const ChainHeaders r = on_clock(link, &clock, timeout_, [&](JoinLink& l) {
+                return l.headers(stop, join_header_page(in_), timeout_);
+            });
             if (r.status != LinkStatus::Served || r.headers.empty()) return std::nullopt;
             for (auto h = r.headers.rbegin(); h != r.headers.rend(); ++h) {
                 const Hash32 id = receipt_id(h->own);

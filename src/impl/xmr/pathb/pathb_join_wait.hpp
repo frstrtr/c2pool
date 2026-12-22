@@ -22,7 +22,8 @@
 //   The clock counts the time this server took, over all its attempts, tips and
 //   links: each request from its send to its reply, the wait for a Monero block
 //   it named, the wait for its bucket window, the pause after an unserved end,
-//   and the time it has no link (nothing can be asked of it then). Not counted:
+//   and the time it has no link (nothing can be asked of it then). A request that
+//   is still open counts: it ends where the clock does (left_ms). Not counted:
 //   this node's own hashing, the other servers' turns, and what a Monero view
 //   that is not level costs. The limit is the requests its own chain needs, each
 //   with the abandon timeout (P-53), and never less than before that chain was
@@ -57,6 +58,10 @@ struct ServerClock {
     }
     bool over(std::uint64_t timeout_s, std::uint64_t away_ms = 0) const noexcept {
         return spent_ms + away_ms >= limit_ms(timeout_s);
+    }
+    std::uint64_t left_ms(std::uint64_t timeout_s) const noexcept {
+        const std::uint64_t limit = limit_ms(timeout_s);
+        return limit - std::min(limit, spent_ms);
     }
     // `served` header requests of the list being read were served, and one more follows.
     void header_page(std::uint64_t served) noexcept {
