@@ -96,6 +96,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -150,6 +151,11 @@ public:
     // While set, the work template carries no difficulty bits (a broken work
     // source: the session holds the work, it never fabricates bits).
     std::atomic<bool> no_bits{false};
+    // With snap_header: the snapshot's header time (0 = the template's), the
+    // latest time its bits hold for, and which of two coinbases it carries.
+    std::atomic<uint32_t> snap_time{0};
+    std::atomic<uint32_t> snap_bits_hold_until{0};
+    std::atomic<bool>     snap_other_coinbase{false};
     // While set, build_connection_coinbase throws (a failing work source).
     std::atomic<bool> throw_on_build{false};
 
@@ -229,8 +235,12 @@ public:
             r.snapshot.gbt_prevhash = tmpl_["previousblockhash"].get<std::string>();
             r.snapshot.header_version = tmpl_["version"].get<uint32_t>();
             r.snapshot.block_nbits_hex = tmpl_["bits"].get<std::string>();
-            r.snapshot.curtime = static_cast<uint32_t>(tmpl_["curtime"].get<uint64_t>());
+            r.snapshot.curtime = snap_time.load()
+                ? snap_time.load() : static_cast<uint32_t>(tmpl_["curtime"].get<uint64_t>());
+            r.snapshot.bits_hold_until = snap_bits_hold_until.load();
         }
+        if (snap_other_coinbase.load())
+            r.coinb2.replace(10, 2, "f3");   // another output amount
         return r;
     }
 
@@ -549,6 +559,8 @@ public:
 
     std::vector<std::string> jobs;         // job ids, in notify order
     std::vector<bool> clean_flags;         // clean_jobs (params[8]) per notify, in order
+    std::vector<std::string> ntimes;       // params[7] per notify, in order
+    std::vector<std::string> works;        // everything else a header is made from, per notify
     std::string last_ntime = "65a812c0";   // overwritten by record_notify
     std::vector<double> set_diffs;         // mining.set_difficulty values (wire), in order
     std::vector<double> diff_at_notify;    // the last set_difficulty before each notify (-1: none)
@@ -567,6 +579,10 @@ private:
             clean_flags.push_back(j["params"][8].get<bool>());
             diff_at_notify.push_back(set_diffs.empty() ? -1.0 : set_diffs.back());
             last_ntime = j["params"][7].get<std::string>();
+            ntimes.push_back(last_ntime);
+            json work = j["params"];
+            work[0] = work[7] = work[8] = nullptr;   // job id, time, clean flag
+            works.push_back(work.dump());
         }
     }
 
@@ -2338,4 +2354,139 @@ TEST(StratumTeardown, EofRacingStopFromAnotherThreadClosesEachSocketOnce)
         EXPECT_EQ(h.on_io([&] { return h.server->get_session_socket_closes(); }), 2u)
             << "iter " << iter << ": each session socket must be closed exactly once";
     }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// The header time of a job (StratumConfig::new_time_per_job). Two jobs of one
+// connection may carry the same coinbase, branches, version, bits and parent:
+// an idle repeat, a job after a difficulty change, a refresh that changed
+// nothing. With the rule on, the second one is still new work: its time is
+// later. Rules pinned here:
+//   1. off (the default), a job carries its source's time, repeated or not;
+//   2. on, no two jobs of a connection carry the same work and time, also when
+//      the work goes from A to B and back to A within one second;
+//   3. the source's limit for its bits (bits_hold_until) is never passed, nor
+//      the clock by more than MAX_JOB_TIME_AHEAD: the source's time goes out.
+// ════════════════════════════════════════════════════════════════════════════
+namespace {
+
+uint32_t time_of(const std::string& ntime) { return static_cast<uint32_t>(std::stoul(ntime, nullptr, 16)); }
+
+}  // namespace
+
+TEST(StratumJobTime, NextJobTime)
+{
+    using core::stratum::next_job_time;
+    constexpr uint32_t now = 1800000000u;
+    constexpr uint32_t room = core::stratum::MAX_JOB_TIME_AHEAD;
+    EXPECT_EQ(next_job_time(now, 0, now, 0), now) << "the first job";
+    EXPECT_EQ(next_job_time(now, now - 1, now, 0), now) << "the source's time is later";
+    EXPECT_EQ(next_job_time(now, now, now, 0), now + 1) << "the same second";
+    EXPECT_EQ(next_job_time(now - 30, now, now, 0), now + 1) << "a source that keeps its template's time";
+    EXPECT_EQ(next_job_time(now, now + 5, now, 0), now + 6) << "ahead of the clock already";
+    // The clock's limit.
+    EXPECT_EQ(next_job_time(now, now + room - 1, now, 0), now + room);
+    EXPECT_EQ(next_job_time(now, now + room, now, 0), now) << "never more than the room ahead";
+    EXPECT_EQ(next_job_time(now + 500, 0, now, 0), now + 500) << "a source's own time is not judged here";
+    // The limit of the bits.
+    EXPECT_EQ(next_job_time(now, now, now, now + 1), now + 1);
+    EXPECT_EQ(next_job_time(now, now + 1, now, now + 1), now) << "the bits are not known to hold later";
+    EXPECT_EQ(next_job_time(now, now, now, now), now);
+    // The end of the field.
+    EXPECT_EQ(next_job_time(5, UINT32_MAX, UINT32_MAX, 0), 5u);
+}
+
+TEST(StratumJobTime, OffAJobKeepsItsSourcesTime)
+{
+    ServerHarness h;
+    h.ws->snap_header = true;
+    h.ws->cfg.keepalive_notify_sec = 1;
+    ASSERT_FALSE(h.ws->cfg.new_time_per_job) << "the default is off";
+    ASSERT_TRUE(h.start());
+    Client c;
+    ASSERT_TRUE(c.connect(h.port));
+    ASSERT_TRUE(c.subscribe());
+    h.notify_storm(3);
+    ASSERT_TRUE(c.collect_notifies(6)) << "three refreshes and at least two idle repeats";
+    for (size_t i = 0; i < c.ntimes.size(); ++i) {
+        EXPECT_EQ(time_of(c.ntimes[i]), 1700000000u) << "job " << i;
+        EXPECT_EQ(c.works[i], c.works[0]) << "job " << i;
+    }
+}
+
+TEST(StratumJobTime, OnNoTwoJobsAreTheSameWork)
+{
+    ServerHarness h;
+    h.ws->snap_header = true;
+    h.ws->cfg.new_time_per_job = true;
+    ASSERT_TRUE(h.start());
+    Client c;
+    ASSERT_TRUE(c.connect(h.port));
+    ASSERT_TRUE(c.subscribe());
+    // A, B, A, A, B, A in one go: the source's time never moves.
+    h.on_io([&] {
+        for (const bool other : {false, true, false, false, true, false}) {
+            h.ws->snap_other_coinbase = other;
+            h.server->notify_all();
+        }
+        return 0;
+    });
+    ASSERT_TRUE(c.collect_notifies(7));
+    std::set<std::string> works(c.works.begin(), c.works.end());
+    ASSERT_EQ(works.size(), 2u) << "premise: only two works, A and B";
+    std::set<std::string> seen;
+    for (size_t i = 0; i < c.works.size(); ++i) {
+        EXPECT_TRUE(seen.insert(c.works[i] + c.ntimes[i]).second) << "job " << i << " repeats an earlier one";
+        EXPECT_EQ(time_of(c.ntimes[i]), 1700000000u + i) << "job " << i << ": one second per job, no more";
+    }
+    // The job record carries the time that was sent.
+    ASSERT_TRUE(c.authorize("jobtimeworker"));
+    ASSERT_TRUE(c.submit("jobtimeworker", c.jobs.back(), 9));
+}
+
+TEST(StratumJobTime, AJobAfterADifficultyChangeIsNewWork)
+{
+    ServerHarness h;
+    apply_case(h, kBtcCase);
+    h.ws->snap_header = true;
+    h.ws->cfg.new_time_per_job = true;
+    h.ws->hash_diff = 1.0e6;
+    ASSERT_TRUE(h.start());
+    Client c;
+    ASSERT_TRUE(c.connect(h.port));
+    const std::string user = "jobtimevardiffworker";
+    ASSERT_TRUE(login(c, user));
+    const size_t before = c.jobs.size();
+    const size_t diffs = c.set_diffs.size();
+    int id = 1000;
+    ramp(c, user, 0.05, 10, id);
+    ASSERT_GT(c.set_diffs.size(), diffs) << "premise: the difficulty changed";
+    ASSERT_GT(c.jobs.size(), before) << "premise: each change sent a job";
+    std::set<std::string> seen;
+    for (size_t i = 0; i < c.works.size(); ++i)
+        EXPECT_TRUE(seen.insert(c.works[i] + c.ntimes[i]).second) << "job " << i << " repeats an earlier one";
+}
+
+TEST(StratumJobTime, TheTimeStopsWhereTheBitsMayChange)
+{
+    ServerHarness h;
+    h.ws->snap_header = true;
+    h.ws->cfg.new_time_per_job = true;
+    h.ws->snap_bits_hold_until = 1700000002u;
+    ASSERT_TRUE(h.start());
+    Client c;
+    ASSERT_TRUE(c.connect(h.port));
+    ASSERT_TRUE(c.subscribe());
+    h.notify_storm(4);
+    ASSERT_TRUE(c.collect_notifies(5));
+    const std::vector<uint32_t> want = {1700000000u, 1700000001u, 1700000002u, 1700000000u, 1700000000u};
+    for (size_t i = 0; i < want.size(); ++i)
+        EXPECT_EQ(time_of(c.ntimes[i]), want[i]) << "job " << i;
+    // The source moves on (a new template): its time is followed again.
+    h.ws->snap_time = 1700000010u;
+    h.ws->snap_bits_hold_until = 1700000100u;
+    h.notify_storm(2);
+    ASSERT_TRUE(c.collect_notifies(7));
+    EXPECT_EQ(time_of(c.ntimes[5]), 1700000010u);
+    EXPECT_EQ(time_of(c.ntimes[6]), 1700000011u);
 }

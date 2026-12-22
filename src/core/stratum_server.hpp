@@ -237,6 +237,7 @@ private:
     uint64_t payload_cache_generation_ = 0;
     std::string last_prevhash_;  // track prevhash for clean_jobs detection
     uint64_t last_pushed_generation_ = 0;  // work generation at last push (for safety timer)
+    uint32_t last_job_time_ = 0;  // the latest header time sent (StratumConfig::new_time_per_job)
     static constexpr size_t MAX_ACTIVE_JOBS = 256; // p2pool keeps all jobs from current block
     static constexpr std::chrono::seconds JOB_TTL{300}; // p2pool ExpiringDict expiry for jobs
 

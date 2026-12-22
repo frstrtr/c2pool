@@ -200,6 +200,14 @@ struct StratumConfig {
     //     work-generation-gated).
     uint32_t keepalive_notify_sec       = 0;
 
+    // Every job of a connection carries a later header time (ntime) than the
+    // job before it (next_job_time). Two jobs over one template and one best
+    // share are otherwise the same work under two job ids, and a miner that
+    // starts each job's search from the beginning does that work twice; the
+    // second result is counted in the local hash rate and can never be a new
+    // share. Off (default): a job keeps its source's time.
+    bool new_time_per_job{false};
+
     // A held job (CoinbaseResult::held: the sharechain was busy, no coinbase
     // its shares could verify) is retried every 500 ms, one pending retry per
     // session, for at most this many seconds since the hold began; past it the
@@ -257,6 +265,29 @@ inline bool parse_start_difficulty(const std::string& v, double& out)
         return false;
     out = d;
     return true;
+}
+
+/// How far past the clock next_job_time may take a job's header time. The time
+/// runs ahead only while a connection gets more than one job a second, so by
+/// a few seconds at most in practice. A header is valid up to 2 h ahead of the
+/// network's time.
+inline constexpr uint32_t MAX_JOB_TIME_AHEAD = 60;
+
+/// The header time of a connection's next job (StratumConfig::new_time_per_job):
+/// `source_time`, the time its work source gave it, or one second after
+/// `last_time`, the latest time this connection was sent, when that is later.
+/// The source's time stays when the later one would be past `bits_hold_until`
+/// (WorkSnapshot; 0 = no limit) or more than MAX_JOB_TIME_AHEAD past `now`:
+/// repeated work is valid, a wrong header is not.
+inline uint32_t next_job_time(uint32_t source_time, uint32_t last_time, uint32_t now,
+                              uint32_t bits_hold_until)
+{
+    if (source_time > last_time) return source_time;
+    const uint64_t next = static_cast<uint64_t>(last_time) + 1;
+    if (bits_hold_until != 0 && next > bits_hold_until) return source_time;
+    if (next > static_cast<uint64_t>(now) + MAX_JOB_TIME_AHEAD) return source_time;
+    if (next > UINT32_MAX) return source_time;
+    return static_cast<uint32_t>(next);
 }
 
 /// The 20-byte key of a payout: the hash160 (P2PKH, P2SH) or witness program
@@ -439,7 +470,12 @@ struct WorkSnapshot {
     std::string gbt_prevhash;        // BE display hex (template previousblockhash)
     uint32_t    header_version{0};   // block header version
     std::string block_nbits_hex;     // 8-char BE hex GBT block bits
-    uint32_t    curtime{0};          // template curtime (0 = leave session value)
+    uint32_t    curtime{0};          // the job's header time (0 = leave session value)
+    // The latest header time block_nbits_hex is right for; 0 = no limit. Only
+    // a network whose bits depend on the block's own time (testnet's
+    // min-difficulty rules) has one. The session never sends a later time
+    // than this of its own accord (next_job_time).
+    uint32_t    bits_hold_until{0};
     uint32_t    height{0};           // template height (diagnostics/logging)
 };
 

@@ -86,6 +86,11 @@ struct DeclineReport {
     }
 };
 
+/// How long after its own time a testnet template's bits are asked for: a
+/// template serves jobs for 30 s (DASHWorkSource's kStaleAfter), and a job's
+/// time may run core::stratum::MAX_JOB_TIME_AHEAD (60 s) past the clock.
+inline constexpr uint32_t TEMPLATE_TIME_ROOM = 90;
+
 /// The inputs build_embedded_workdata() consumes, plus a validity flag. For the
 /// embedded path to be taken, has_state must be true AND both pointers non-null
 /// (viable()). Until NodeImpl carries embedded coin-state in-process, callers
@@ -389,8 +394,15 @@ inline WorkSelection select_dash_work(
                 // v24 provider types 10-12 (true => byte-unchanged).
                 emb.include_v24_provider_txs);
             // Testnet min-difficulty: bits for the template's own curtime.
-            if (emb.bits_at_time)
+            if (emb.bits_at_time) {
                 if (auto b = emb.bits_at_time(w.m_previous_block, w.m_curtime)) w.m_bits = *b;
+                // A job over this template may carry a later time. The bits
+                // change only 10 minutes and 2 hours after the parent, so the
+                // same bits at both ends of a shorter span hold all through it.
+                const uint32_t later = w.m_curtime + TEMPLATE_TIME_ROOM;
+                const auto b = emb.bits_at_time(w.m_previous_block, later);
+                w.m_bits_hold_until = b && *b == w.m_bits ? later : w.m_curtime;
+            }
             // An MTP over fewer than 11 headers can be later than the
             // network's: no mintime floor from it (0 = unknown).
             if (!emb.mtp_window_complete)
