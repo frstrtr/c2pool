@@ -260,7 +260,9 @@
 //                each with its own PathbNode: HELLO both ways, the catch-up,
 //                a carrier mined by one placed by the other; a HELLO of frame
 //                version 0x01 refused and its link closed, no strike, no ban.
-//   tipwake      the rest between two passes of the serve loop: how long, and
+//   tipwake      the rest between two passes of the serve loop: how long, its
+//                least against the frame meter of a peer, the line for an
+//                owner's --poll-ms under that least, and
 //                that a move of the best tip ends it: one told between the
 //                look and the wait too, many end one rest, none ends it
 //                before its least; the relay tells every way the tip moves (an
@@ -4104,9 +4106,18 @@ void tipwake() {
     const auto is = [](const pb::ServeRest& r, std::uint32_t least, std::uint32_t most) {
         return r.least_ms == least && r.most_ms == most;
     };
-    check(is(pb::serve_rest(5000, false), 50, 5000) && is(pb::serve_rest(5000, true), 50, 200) &&
-                  is(pb::serve_rest(100, true), 50, 100) && is(pb::serve_rest(50, false), 50, 50),
-          "tipwake: the rest is --poll-ms, at most 200 ms while the Monero follower catches up, and 50 ms at least");
+    check(is(pb::serve_rest(5000, false), 200, 5000) && is(pb::serve_rest(5000, true), 200, 200) &&
+                  is(pb::serve_rest(200, false), 200, 200) && is(pb::serve_rest(100, false), 100, 100) &&
+                  is(pb::serve_rest(100, true), 100, 100) && is(pb::serve_rest(50, false), 50, 50),
+          "tipwake: the rest is --poll-ms, at most 200 ms while the Monero follower catches up; a new share ends it after "
+          "200 ms at the least, and a --poll-ms under that is the whole rest");
+    // one new share of the node's own a rest, against the frames a second that a peer's meter gives back to it
+    check(pb::relay_frame_meter_default().rate * pb::serve_rest(5000, false).least_ms >= 1000.0,
+          "tipwake: a node whose rests new shares end makes no more of its own than a peer's frame meter refills");
+    const std::string under = pb::poll_pace_warning(pb::kServeRestFollowMs - 1);
+    check(under.rfind("WARNING: --poll-ms 199: under 200 ms", 0) == 0 && !pb::poll_pace_warning(50).empty() &&
+                  pb::poll_pace_warning(200).empty() && pb::poll_pace_warning(5000).empty(),
+          "tipwake: a --poll-ms under the least rest is said in a line, one from it on is not");
 
     // the wake alone; a rest that a move does not end lasts its 3 s
     pb::ServeWake w;
@@ -4126,7 +4137,7 @@ void tipwake() {
     w.moved();
     const auto t0 = std::chrono::steady_clock::now();
     const bool ended = w.rest(pb::serve_rest(3000, false), s2);
-    const bool least = std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(pb::kServeRestLeastMs);
+    const bool least = std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(pb::kServeRestFollowMs);
     check(ended && least, "tipwake: a move already told ends the rest (" + std::to_string(ended ? 1 : 0) + "), but not before its least (" +
                                   std::to_string(least ? 1 : 0) + ")");
 
@@ -4227,7 +4238,7 @@ void tipwake() {
         }, 10000);
     };
     const bool first = sees(best(b));
-    std::this_thread::sleep_for(std::chrono::milliseconds(4 * pb::kServeRestLeastMs));  // the least is over: the loop waits
+    std::this_thread::sleep_for(std::chrono::milliseconds(2 * pb::kServeRestFollowMs));  // the least is over: the loop waits
     const bool next = put(a, h.job(a.node, 0, 800), 800) == pb::NodeAction::Placed;
     wire.run();
     const bool second = sees(best(a));
@@ -24684,13 +24695,16 @@ void arrivalkept() {
 //   end     ... until three times --poll-ms after the first of them, and the next template then takes it, not the
 //           younger ones;
 //   few     its time long over, but one newer job too few: it stays;
-//   pace    a template at each least rest: the bound of ids takes nothing, every job lives its time;
+//   pace    a template every 50 ms, as fast as a loop at the least --poll-ms: the bound of ids takes nothing, every job
+//           lives its time;
 //   bound   with a longer --poll-ms it takes the oldest first and counts it, not before the time of the default; a share
 //           on that job is no more taken, and the reason is named;
 //   over    the launch order over: the jobs go at once, whatever their time;
 //   whole   two miners' jobs of one template with 16 carried receipts and a full block: each is given back as it was
 //           issued, and keeps less of its own than its block blob or its carried list;
-//   parts   the outputs that all jobs of a template have are kept once; a job with others of its own keeps them.
+//   parts   the outputs that all jobs of a template have are kept once; a job with others of its own keeps them;
+//   own     ... and so with a carried list that is not the template's, and with a prefix of the miner tx that is not
+//           written again the same.
 void joblife() {
     const std::uint64_t life = pb::PathbJobSource::job_life_ms(5000);
     const std::size_t most = pb::PathbJobSource::job_ids_most(5000, pb::kServeRestLeastMs);
@@ -24750,7 +24764,7 @@ void joblife() {
         // the newest, and those whose first newer one is younger than the life
         const std::size_t want = static_cast<std::size_t>(life / pb::kServeRestLeastMs) + 1;
         check(js.jobs_kept() == want && js.cut_early() == 0,
-              "joblife: a template at each least rest: every job lives its time, the bound takes none (" +
+              "joblife: a template every 50 ms: every job lives its time, the bound takes none (" +
                       std::to_string(js.jobs_kept()) + " kept, " + std::to_string(js.cut_early()) + " cut)");
     }
     {
@@ -24825,19 +24839,31 @@ void joblife() {
     }
     {
         const pb::PathbJobSource::MakeJob stub = slot_make(nullptr);
+        const auto body = [](std::uint32_t nonce) {
+            pb::ReceiptBodyV3 r;
+            r.blob.nonce = nonce;
+            return std::vector<pb::ReceiptBodyV3>{r};
+        };
+        const auto list = std::make_shared<pb::CarriedSet>();
+        list->bodies = body(1);
+        pb::PathbTemplate tpl = slot_template(1);
+        tpl.carried = list;
         std::size_t n_outs = 0;
         pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) {
+            const bool own = ss.extra_nonce[0] == 11;  // the third job's outputs, carried list and prefix are its own
             std::optional<pb::PathbJob> j = stub(t, ss);
             for (std::size_t i = 0; j && i < most; ++i) {
                 pb::MinerOut m;
                 m.amount = i;
-                m.key = seq32(ss.extra_nonce[0] == 11 ? 0x77 : 0x76);  // the third job's outputs are its own
+                m.key = seq32(own ? 0x77 : 0x76);
                 j->miner_tx.outs.push_back(m);
             }
+            if (j) j->carried = own ? body(2) : t.carried->bodies;
+            if (j && own) j->miner_tx.prefix = {1, 2, 3};
             if (j) n_outs = j->miner_tx.outs.size() * sizeof(pb::MinerOut);
             return j;
         });
-        const std::uint32_t tid = stub_job(js, slot_template(1), 9);
+        const std::uint32_t tid = stub_job(js, tpl, 9);
         ::v37::xmr::stratum::TemplateJob o;
         for (std::uint32_t en = 10; en < 12; ++en) {
             js.bind(en, pb::PathbSession{});
@@ -24848,6 +24874,10 @@ void joblife() {
                       x->job.miner_tx.outs[0].key == seq32(0x76) && y->job.miner_tx.outs[0].key == seq32(0x77) &&
                       js.kept_bytes(tid, 9) < n_outs && js.kept_bytes(tid, 10) < n_outs && js.kept_bytes(tid, 11) > n_outs,
               "joblife: the outputs that all jobs of a template have are kept once, a job with others of its own keeps them");
+        check(x && y && x->job.carried == body(1) && y->job.carried == body(2),
+              "joblife: a job whose carried list is not its template's keeps its own");
+        check(x && y && x->job.miner_tx.prefix.empty() && y->job.miner_tx.prefix == std::vector<std::uint8_t>{1, 2, 3},
+              "joblife: a miner tx prefix that is not written again the same is kept with its job");
     }
 }
 

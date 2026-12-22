@@ -1330,6 +1330,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 
     // ---- the Path B relay node (one node lock for every PathbNode call) ----
     const std::uint32_t poll_ms = std::max<std::uint32_t>(cfg.poll_ms, pb::kServeRestLeastMs);
+    if (const std::string w = pb::poll_pace_warning(poll_ms); !w.empty()) std::printf("%s\n", w.c_str());
     pb::PathbRelayOptions ro;
     if (g_relay_ctx_block_cap) {   // P-13 raised: the floor is blob_cap_ctx at the node's view
         const std::uint64_t floor = pb::blob_cap_ctx(hf, tipw->z_child).value_or(0);
