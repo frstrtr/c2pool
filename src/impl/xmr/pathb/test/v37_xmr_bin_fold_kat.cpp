@@ -47,6 +47,8 @@ static pb::Hash32 rep(std::uint8_t b) { pb::Hash32 h{}; h.fill(b); return h; }
 //   V10b switch to a best-chain ancestor below the journal base: Deep, nothing
 //       changes (the store equals a fresh store fed the same chain)
 //   V11 side-branch seal: the side view's mmr_root_at == a fresh node's root
+//   V12 many ids against one view: placed_open over side_placed() answers what
+//       placed_open(id) does, on the best chain and on side paths of 1 to 3
 //   P-2 miner_count = distinct row.miner, rows with w_miner 0 included
 // ---------------------------------------------------------------------------
 #include <exception>
@@ -595,6 +597,44 @@ static void s3b_store_vectors() {
         const pb::SealedBin* sb = side.bucket(kB0);
         check(sb != nullptr && sb->bucket.raw_sum == pb::Work(30000) && s.view_at(idn(0x20, 2)).bucket(kB0) == nullptr,
               "V11 the side bucket is read through the side view only");
+    });
+
+    // ---- V12 many ids against one view ----
+    run_vector("V12 many ids against one view", [&] {
+        pb::BinStore s(P, kJ, idn(0x40, 0), kB0);
+        const auto at = [&](const pb::Hash32& id, std::uint64_t bin) { return rcpt(id, bin, 1, rep(0x41), 30000); };
+        const pb::Hash32 low = idn(0xB0, 1), high = idn(0xB0, 2), both = idn(0xB0, 3), first = idn(0xB0, 4),
+                         last = idn(0xB0, 5), old = idn(0xB0, 6), none = idn(0xB0, 7);
+        // the best chain: low at 1, the fork at 2, high at 3, both at 4; bins b0 (low) and b0 + 1
+        bool ok = extend(s, idn(0x40, 1), idn(0x40, 0), kB0, {at(low, kB0)}, true);
+        ok = ok && extend(s, idn(0x40, 2), idn(0x40, 1), kB0, {}, true);
+        ok = ok && extend(s, idn(0x40, 3), idn(0x40, 2), kB0 + 1, {at(high, kB0 + 1)}, true);
+        ok = ok && extend(s, idn(0x40, 4), idn(0x40, 3), kB0 + 1, {at(both, kB0 + 1)}, true);
+        // the side path from 2: first and old (bin b0) at 3, both at 4, last at 5, where bin b0 seals
+        ok = ok && extend(s, idn(0x4A, 3), idn(0x40, 2), kB0 + 1, {at(first, kB0 + 1), at(old, kB0)}, false);
+        ok = ok && extend(s, idn(0x4A, 4), idn(0x4A, 3), kB0 + 1, {at(both, kB0 + 1)}, false);
+        ok = ok && extend(s, idn(0x4A, 5), idn(0x4A, 4), kB0 + F, {at(last, kB0 + 1)}, false);
+        check(ok, "V12 the best chain to 4 and a side path from 2 to 5");
+        const std::vector<pb::Hash32> ids{low, high, both, first, last, old, none};
+        // want: for each id, 1 placed in an open bin, 0 not
+        const auto row = [&](const char* what, const pb::Hash32& tip, const std::string& want, std::size_t n_side) {
+            const pb::LaneView v = s.view_at(tip);
+            std::string many, one;
+            const pb::LaneView::SidePlaced side = v.side_placed();
+            for (const pb::Hash32& id : ids) {
+                many += v.ok() && v.placed_open(id, side) ? '1' : '0';
+                one += v.ok() && v.placed_open(id) ? '1' : '0';
+            }
+            check(many == want && one == want && side.size() == n_side,
+                  std::string("V12 ") + what + ": low high both first last old none = " + many + ", one by one " + one +
+                          " (" + want + "); " + std::to_string(side.size()) + " placed above the fork (" +
+                          std::to_string(n_side) + ")");
+        };
+        row("the best tip", idn(0x40, 4), "1110000", 0);
+        row("the fork itself", idn(0x40, 2), "1000000", 0);
+        row("a side path of 1", idn(0x4A, 3), "1001010", 2);
+        row("a side path of 2", idn(0x4A, 4), "1011010", 3);
+        row("a side path of 3, bin b0 sealed at its tip", idn(0x4A, 5), "0011100", 4);
     });
 }
 

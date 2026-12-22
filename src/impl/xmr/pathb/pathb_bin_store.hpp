@@ -279,6 +279,12 @@ public:
     std::uint64_t record(std::uint64_t x) const;
     // S2.3 #8: the id is placed on this chain in a bin still open at pos().
     bool placed_open(const Hash32& id) const;
+    // For many ids against one view. side_placed: every id placed above the fork (positions fork_pos() + 1 .. pos()),
+    // with its bin, in one pass over those placements; empty on the best chain. placed_open with it answers what
+    // placed_open(id) does, one look-up an id instead of one pass an id.
+    using SidePlaced = std::map<Hash32, std::uint64_t>;
+    SidePlaced side_placed() const;
+    bool placed_open(const Hash32& id, const SidePlaced& side) const;
     // The live placements of a bin on this chain with q <= q_max, by (q, list order).
     std::vector<const Placement*> live_entries(std::uint64_t bin, std::uint64_t q_max) const;
     // Every placement of a bin on this chain (live and dead) with q <= q_max, by (q, list order).
@@ -1316,6 +1322,21 @@ inline bool LaneView::placed_open(const Hash32& id) const {
         for (const Placement& x : d->placed)
             if (x.id == id) return open_at(record_here, x.bin, s_->p_.open_bins);
     return false;
+}
+
+inline LaneView::SidePlaced LaneView::side_placed() const {
+    SidePlaced out;
+    for (const LaneDelta* d : side_)
+        for (const Placement& x : d->placed) out.emplace(x.id, x.bin);
+    return out;
+}
+
+inline bool LaneView::placed_open(const Hash32& id, const SidePlaced& side) const {
+    const std::uint64_t record_here = record(pos_);
+    if (const auto it = s_->placed_q_.find(id); it != s_->placed_q_.end() && it->second.q <= fork_)
+        return open_at(record_here, it->second.bin, s_->p_.open_bins);
+    const auto it = side.find(id);
+    return it != side.end() && open_at(record_here, it->second, s_->p_.open_bins);
 }
 
 inline std::vector<const Placement*> LaneView::live_entries(std::uint64_t bin, std::uint64_t q_max) const {
