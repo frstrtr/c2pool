@@ -147,6 +147,9 @@
 //                Monero's least zone and the largest whole header; it covers
 //                a comparison that starts below the node's tip and whose proof
 //                comes with the second further page;
+//   late_limit_dense  a third further page where the node's own chain once had
+//                more positions in 96 Monero heights than two pages hold;
+//                positions further apart do not count;
 //   open_link_moved_peer  a waiting node follows its linked peers: the newest
 //                carrier of each is the stop of the comparison with it, on the
 //                clock of its asks; a peer gone over to the new rules ends it;
@@ -9664,7 +9667,9 @@ void late_comparison() {
 // largest size a carrier of Monero's least zone has, packed by the encoder into the frame of that zone. Then J, at 23 on
 // the old chain, compares from position 0, below its own tip, with a server that holds the chain to 72, 98 Monero heights
 // beyond 23. The first page ends at 24 and starts the clock; each further page of 24 headers comes a second before its
-// abandon timeout; the second one brings the proof.
+// abandon timeout; the second one brings the proof. The rig's journal depth is 1,152, the least a node starts with: a
+// limit that took a page to be as long as the journal is deep would be one page here and end before the proof; with a
+// smaller depth it would be longer and this half would not see it.
 void late_limit() {
     using K = pb::PathbNode::HeadersOutcome::Kind;
     const JoinNet net(900);
@@ -9732,6 +9737,34 @@ void late_limit() {
                   && third == K::Paused && h[j].hold_state().late && status() == pb::TemplateStatus::LateWait,
           "late_limit: a comparison that starts at position 0: the first page ends at 24, the proof comes with the second "
           "further page, twenty seconds later: no job in between, then J waits");
+}
+
+// late_limit_dense: the limit follows the node's own chain where that had more positions in 96 Monero heights than the
+// average. Two pages hold 1,288 headers: a chain with 1,288 positions in 92 heights keeps two, one more position makes it
+// three; 1,289 positions over 107 heights have no more than the average in any 96 and keep two.
+void late_limit_dense() {
+    const KatNet net;
+    const std::uint64_t two = 2 * pb::PathbNode::smallest_headers_page(), timeout = pb::kAbandonTimeoutDefault;
+    const auto dense = [](std::uint64_t x) { return kLaneB0 + x / 14; };
+    KatNode at_two(net, kPruneJ, kVoteRp);
+    scaffold_chain(at_two, at_two.tree.genesis().id, two, 0xA4, dense);
+    KatNode past_two(at_two);
+    scaffold_chain(past_two, past_two.tree.best().id, 1, 0xA5, dense);
+    KatNode average(net, kPruneJ, kVoteRp);
+    scaffold_chain(average, average.tree.genesis().id, two + 1, 0xA6, [](std::uint64_t x) { return h_pos(x); });
+    Harness h(net);
+    const pb::EpochTable with = vote_table(net);
+    h.nodes.push_back(late_node_from(h, at_two, with, kPruneJ, 0));
+    h.nodes.push_back(late_node_from(h, past_two, with, kPruneJ, 1));
+    h.nodes.push_back(late_node_from(h, average, with, kPruneJ, 2));
+    const std::uint64_t F = pb::kRuledLaneParams.open_bins;
+    check(two == 1288 && past_two.tree.best().H - kLaneB0 < F && average.tree.best().H - kLaneB0 >= F
+                  && past_two.tree.best().pos == two + 1 && average.tree.best().pos == two + 1,
+          "late_limit_dense: set-up: 1,288 and 1,289 positions within 96 Monero heights, and 1,289 over more of them");
+    check(h[0].late_check_limit_s() == 2 * timeout && h[1].late_check_limit_s() == 3 * timeout,
+          "late_limit_dense: 1,288 positions in 96 heights: two further pages, 22 s; one position more: three, 33 s");
+    check(h[2].most_positions() == pb::positions_for_heights(pb::kRuledLaneParams, F) && h[2].late_check_limit_s() == 2 * timeout,
+          "late_limit_dense: as many positions over more heights: the most in any 96 are the average 1,152: two further pages");
 }
 
 // open_link_moved_peer, the header path: O's old chain goes on while J waits. Each ask names O's newest carrier, and the
@@ -27079,6 +27112,7 @@ int main(int argc, char** argv) {
                                 {"late_level", late_level, 1},
                                 {"late_comparison", late_comparison, 1},
                                 {"late_limit", late_limit, 1},
+                                {"late_limit_dense", late_limit_dense, 2},
                                 {"open_link_moved_peer", open_link_moved_peer, 3},
                                 {"hp_stale", hp_stale, 0},
                                 {"hp_tipkeep", hp_tipkeep, 2},

@@ -2067,11 +2067,24 @@ public:
         return late_open_ && late_clock_ && clock_s_ < late_clock_->since_s + late_check_limit_s();
     }
     // ... the limit counts pages as served: after the page that started the clock, as many further pages as open_bins
-    // Monero heights need at the smallest page of whole headers (smallest_headers_page), each with the abandon timeout.
-    // The page that started the clock shows this position, so the count holds for a comparison that starts lower than the
-    // node's own tip as well.
+    // Monero heights need at the smallest page of whole headers (smallest_headers_page), each with the abandon timeout. The
+    // heights hold positions_for_heights positions on average; where the own chain had more of them once (most_positions),
+    // that many. The page that started the clock shows this position, so the count holds for a comparison that starts lower
+    // than the node's own tip as well.
     std::uint64_t late_check_limit_s() const {
-        return ceil_div(positions_for_heights(cfg_.p, cfg_.p.open_bins), smallest_headers_page()) * cfg_.abandon_timeout_s;
+        const std::uint64_t positions = std::max(positions_for_heights(cfg_.p, cfg_.p.open_bins), most_positions());
+        return ceil_div(positions, smallest_headers_page()) * cfg_.abandon_timeout_s;
+    }
+    // The most positions the own chain has within open_bins Monero heights, over the records the store holds in memory:
+    // one pass, O(records held); read only while a comparison at a passed vote's position is open.
+    std::uint64_t most_positions() const {
+        const LaneView v = store_->view_at(store_->best_tip());
+        std::uint64_t most = 0, lo = std::max<std::uint64_t>(store_->first_record_pos(), 1);
+        for (std::uint64_t x = lo; v.ok() && x <= v.pos(); ++x) {
+            while (v.record(x) - v.record(lo) >= cfg_.p.open_bins) ++lo;
+            most = std::max(most, x - lo + 1);
+        }
+        return most;
     }
     // The headers of the smallest page: the frame at Monero's least zone (transport_ceiling) over the largest whole
     // header there. encode_fc_headers packs whole headers; one is its version, the carrier's own body, at most the receipt
