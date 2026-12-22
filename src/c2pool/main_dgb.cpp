@@ -329,8 +329,9 @@ int run_node(const core::CoinParams& params, bool testnet,
              bool no_p2p_relay = false,
              const std::string& redistribute_spec = "",
              const std::string& node_owner_address = "",
-             // Author/dev donation (default 0.1%) + node-owner fee (default 0 off).
-             double dev_donation = core::kAuthorFeeDefaultPct,
+             // Author/dev donation (none: by share version, core::author_fee_pct)
+             // + node-owner fee (default 0 off).
+             std::optional<double> dev_donation = std::nullopt,
              double node_owner_fee = 0.0,
              bool dev_relax_algo_softforks = false,
              bool coin_p2p_discover = false,
@@ -399,19 +400,22 @@ int run_node(const core::CoinParams& params, bool testnet,
     coin_p2p_discover = net_plan.coin_discover;
     io::io_context ioc;
 
-    // Author/dev donation (p2pool committed donation field). Built-in default
-    // 0.1% -> u16 66. BOTH share-identity sites below (ref preimage +
-    // create_local_share mint) take the share's donation from
-    // core::job_share_donation(job donation, give_author_pct): the job's own
-    // for a split job, else --give-author's, so the committed ref_hash matches
-    // the created share (a mismatch = 100% self-decline). Clamped to [0, 100] %
-    // as donation_percent_to_u16 does. --give-author overrides the AMOUNT only.
-    if (!std::isfinite(dev_donation)) {
-        std::cerr << "[DGB] --give-author " << dev_donation << " is not a number: the default "
-                  << core::kAuthorFeeDefaultPct << " % is used" << std::endl;
-        dev_donation = core::kAuthorFeeDefaultPct;
+    // Author/dev donation (p2pool committed donation field). With no
+    // --give-author it follows the version of each share minted: 0.1% (u16 66)
+    // below V36, 0.5% (u16 328) from V36 on. BOTH share-identity sites below
+    // (ref preimage + create_local_share mint) take the share's donation from
+    // core::job_share_donation(job donation, give_author_pct, the job's mint
+    // version): the job's own for a split job, else --give-author's, else the
+    // version's, so the committed ref_hash matches the created share (a
+    // mismatch = 100% self-decline). Clamped to [0, 100] % as
+    // donation_percent_to_u16 does. --give-author overrides the AMOUNT only.
+    if (dev_donation && !std::isfinite(*dev_donation)) {
+        std::cerr << "[DGB] --give-author " << *dev_donation << " is not a number: the default "
+                  << "(by share version) is used" << std::endl;
+        dev_donation.reset();
     }
-    const double give_author_pct = std::clamp(dev_donation, 0.0, 100.0);
+    const std::optional<double> give_author_pct =
+        dev_donation ? std::optional<double>(std::clamp(*dev_donation, 0.0, 100.0)) : std::nullopt;
 
     // Per-coin config root: ~/.c2pool/<net>/ (sharechain LevelDB + addrs.json
     // open underneath). Bucket-1 isolation primitive: DGB never shares LTC's
@@ -2051,9 +2055,10 @@ int run_node(const core::CoinParams& params, bool testnet,
                 req.local_hash_rate   = block.local_hash_rate;
                 req.share_difficulty  = block.share_difficulty;   // the login's "/N"
                 req.now               = static_cast<uint32_t>(std::time(nullptr));
-                // --give-author's, or a split job's own (decide_job_payout):
-                // the ref_hash commits to it.
-                req.donation          = core::job_share_donation(block.share_donation, give_author_pct);
+                // A split job's own (decide_job_payout), else --give-author's,
+                // else the version the job mints: the ref_hash commits to it.
+                req.donation          = block.share_donation;
+                req.give_author_pct   = give_author_pct;
                 req.aux_mm_scriptsig  = aux_mm_scriptsig;
                 // #2250: the node's orphan/DOA report. job_stale_info does not
                 // throw: a ledger error gives none, never a held job.
@@ -2127,11 +2132,12 @@ int run_node(const core::CoinParams& params, bool testnet,
                         return std::nullopt;
                     uint256 share_hash;
                     try {
-                        // The job's donation (a split job), else --give-author's:
-                        // the one its coinbase's ref_hash committed to.
+                        // The job's donation (a split job), else --give-author's,
+                        // else its version's: the one its coinbase's ref_hash
+                        // committed to (in.share_version is the job's frozen one).
                         share_hash = dgb::mint_local_share_at_frozen_version(
                             in, hdr, p2p_node.tracker(), params,
-                            /*donation=*/core::job_share_donation(in.donation, give_author_pct));
+                            /*donation=*/core::job_share_donation(in.donation, give_author_pct, in.share_version));
                     } catch (const std::exception& e) {
                         LOG_WARNING << "[DGB-MINT] create_local_share threw: " << e.what();
                         return uint256();
@@ -2652,9 +2658,12 @@ int run_node(const core::CoinParams& params, bool testnet,
         web_server->set_dashboard_dir("web-static");
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
         // Fees for /local_stats and /fee: the node-owner fee armed above, and
-        // the --give-author donation the shares carry (give_author_pct).
+        // the donation of the shares the node mints now (core::author_fee_pct
+        // of the version it mints).
         mi->set_pool_fee_percent(armed_node_owner_fee);
-        mi->set_author_fee_percent(give_author_pct);
+        mi->set_author_fee_percent_fn([give_author_pct, dgb_versions]() {
+            return core::author_fee_pct(give_author_pct, dgb_versions->mint_version_peek());
+        });
 
         // ── D-DGB dashboard data hooks (extend the #1051 WebServer seam) ──
         // Isolation: every source is a main_dgb-scope handle; NO src/core edit.
@@ -3466,9 +3475,11 @@ int main(int argc, char** argv)
     std::string node_owner_merged_address; // --node-owner-merged-address / --merged-operator-address DOGEADDR (LTC spelling)
     bool v36_ratchet = false;              // --v36-ratchet: enable the V36 AutoRatchet (default: held at V35)
     // Author/dev donation + node-owner fee (ported from BTC/DASH). The built-in
-    // author default is HARD-PINNED at 0.1% (core::kAuthorFeeDefaultPct → u16 66);
-    // --give-author overrides the AMOUNT only. Node-owner fee defaults 0 (off).
-    double      dev_donation   = core::kAuthorFeeDefaultPct; // --give-author PCT, default 0.1%
+    // author donation follows the version of each share minted when no
+    // --give-author is given: 0.1% below V36, 0.5% from V36 on
+    // (core::author_fee_pct); --give-author overrides the AMOUNT only.
+    // Node-owner fee defaults 0 (off).
+    std::optional<double> dev_donation;     // --give-author PCT; unset: by share version
     double      node_owner_fee = 0.0;      // -f/--fee PCT: node-owner fee %, default 0 (off)
     // ── #82 regtest-gated forced-won-share LIVE seam (decision (a), 2026-06-21) ──
     // --regtest-force-won-share synthesizes ONE won share into the live
@@ -3617,7 +3628,7 @@ int main(int argc, char** argv)
         }
         else if ((std::strcmp(argv[i], "--give-author") == 0
                   || std::strcmp(argv[i], "--dev-donation") == 0) && i + 1 < argc) {
-            dev_donation = std::atof(argv[++i]);  // author/dev donation percent (default 0.1%)
+            dev_donation = std::atof(argv[++i]);  // author/dev donation percent (default: by share version)
         }
         else if ((std::strcmp(argv[i], "-f") == 0
                   || std::strcmp(argv[i], "--fee") == 0) && i + 1 < argc) {
@@ -3803,7 +3814,7 @@ int main(int argc, char** argv)
             node_owner_merged_address = rc.get_string("money.merged_operator_address").value_or(node_owner_merged_address);
         if (rc.file_set("sharechain.v36_ratchet") && rc.get_string("sharechain.v36_ratchet").value_or("") == "true")
             v36_ratchet = true;
-        if (rc.file_set("money.give_author_pct"))    dev_donation       = rc.get_double("money.give_author_pct").value_or(dev_donation);
+        if (rc.file_set("money.give_author_pct"))    dev_donation       = rc.get_double("money.give_author_pct");
         if (rc.file_set("money.node_owner_fee_pct")) node_owner_fee     = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee);
         // embedded.serve_mempool_txs (S1 fee-proof lane): a [dgb] settings-file
         // key arms / opts out of the lane exactly like the --embedded-serve-

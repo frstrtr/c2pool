@@ -34,6 +34,7 @@
 
 #include <boost/log/core.hpp>
 
+#include <core/author_fee.hpp>
 #include <core/donation.hpp>
 #include <core/hash.hpp>
 #include <core/stratum_types.hpp>
@@ -76,7 +77,7 @@ using Script = std::vector<unsigned char>;
 using Out = std::pair<Script, uint64_t>;
 using V35JobOutputs = btc::stratum::BTCWorkSource::V35JobOutputs;
 
-constexpr uint16_t kDonation = 66;   // the default share donation, 66/65535
+constexpr uint16_t kDonation = 66;   // a share donation, 66/65535 (0.1%)
 
 struct QuietLog {
     bool was;
@@ -610,6 +611,54 @@ TEST(BtcV36JobCoinbase, MainHoldsAV36JobOnABusySharechain)
     ASSERT_NE(v35_try, std::string::npos);
     EXPECT_LT(v35_try, v36);
     EXPECT_EQ(fn.find("try {", v35_try + 30), std::string::npos) << "one try: the V35 map";
+}
+
+// The share donation with no --give-author follows the version of the share
+// the job mints: main_btc's ref_hash takes core::author_fee_u16 at the job's
+// share version, after the ratchet step set it, and its mint at the version
+// frozen on the job (the ref's: the work source freezes rh_result's, see
+// V36JobPaysTheV36RebuildsOutputs). 66 on a V35 job, 328 on a V36 job;
+// --give-author 0.3 is 197 on both.
+TEST(BtcV36JobCoinbase, ShareDonationFollowsTheJobsVersionUnlessGiven)
+{
+    const std::string main = squash_spaces(read_src(BTC_MAIN_SRC));
+    ASSERT_FALSE(main.empty());
+    EXPECT_EQ(main.find("donation_u16"), std::string::npos) << "one donation for every share version";
+    EXPECT_NE(main.find("std::optional<double> dev_donation;"), std::string::npos);
+
+    const auto ref_fn = main.find("work_source->set_ref_hash_fn(");
+    const auto mint_fn = main.find("work_source->set_create_share_fn(");
+    ASSERT_NE(ref_fn, std::string::npos);
+    ASSERT_NE(mint_fn, std::string::npos);
+    ASSERT_LT(ref_fn, mint_fn);
+    const std::string ref = main.substr(ref_fn, mint_fn - ref_fn);
+    const std::string ref_don = "p.donation = core::author_fee_u16(dev_donation, p.share_version);";
+    const auto step = ref.find("p.share_version = sv;");
+    const auto don = ref.find(ref_don);
+    const auto hash = ref.find("btc::compute_ref_hash_for_work(p);");
+    ASSERT_NE(step, std::string::npos);
+    ASSERT_NE(don, std::string::npos);
+    ASSERT_NE(hash, std::string::npos);
+    EXPECT_LT(step, don) << "the ref's donation is taken before the ratchet sets the version";
+    EXPECT_LT(don, hash);
+    EXPECT_EQ(ref.find(ref_don, don + 1), std::string::npos);
+    EXPECT_EQ(ref.find("p.donation ="), don) << "another donation in the ref";
+
+    const auto voted = main.find("const int64_t voted_ver = job.frozen_ref.share_version;", mint_fn);
+    const auto mint_don = main.find("/* donation */ core::author_fee_u16(dev_donation, voted_ver),", mint_fn);
+    const auto create = main.find("share_hash = btc::create_local_share(", mint_fn);
+    ASSERT_NE(voted, std::string::npos);
+    ASSERT_NE(mint_don, std::string::npos);
+    ASSERT_NE(create, std::string::npos);
+    EXPECT_LT(voted, create);
+    EXPECT_LT(create, mint_don);
+
+    // What the two sites compute, at each version.
+    const std::optional<double> unset;
+    EXPECT_EQ(core::author_fee_u16(unset, 35), 66);
+    EXPECT_EQ(core::author_fee_u16(unset, 36), 328);
+    EXPECT_EQ(core::author_fee_u16(0.3, 35), 197);
+    EXPECT_EQ(core::author_fee_u16(0.3, 36), 197);
 }
 
 // /local_stats shows the held jobs and the V36 shares not added.

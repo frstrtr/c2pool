@@ -248,9 +248,11 @@ static void print_usage()
         "  --node-owner-address ADDR  destination for the node-owner fee\n"
         "                  (P2PKH/P2SH/P2WPKH). Ignored (fee disabled) if undecodable.\n"
         "  --give-author PCT  dev-donation percent (alias --dev-donation). Default\n"
-        "                  is the built-in 0.1%; 0 allowed (donation output still\n"
-        "                  emits per p2pool dust-marker semantics, amount 0). Changes\n"
-        "                  the donation AMOUNT only — the donation script is unchanged.\n"
+        "                  0.1% while the node mints V35 shares, 0.5% from its first\n"
+        "                  V36 share; a value given here is used for every share.\n"
+        "                  0 allowed (donation output still emits per p2pool\n"
+        "                  dust-marker semantics, amount 0). Changes the donation\n"
+        "                  AMOUNT only — the donation script is unchanged.\n"
         "  --import-found-blocks FILE  Restore the pool's found-block history\n"
         "                  (Recent Blocks, luck, effort) from FILE: another node's\n"
         "                  /recent_blocks JSON, or block hashes one per line.\n"
@@ -313,14 +315,14 @@ int main(int argc, char* argv[])
     std::string rpc_conf_path;              // --coin-rpc-auth PATH: bitcoin.conf creds (default ~/.bitcoin/bitcoin.conf)
     std::vector<std::string> merged_chain_specs; // --merged SPEC entries (embedded NMC aux; consumed in later PE slices)
     // Node-owner fee + dev-donation (ported from main_dash.cpp -f/--fee /
-    // --node-owner-address / --give-author). The built-in author/dev donation
-    // default is HARD-PINNED at 0.1% (core::kAuthorFeeDefaultPct → u16 66),
-    // matching DASH/LTC/BIP110; fee defaults to 0 (off). --give-author only
-    // changes the donation AMOUNT; the donation SCRIPT (forrestv) is never touched.
+    // --node-owner-address / --give-author). With no --give-author the
+    // author/dev donation follows the version of each share the node mints:
+    // 0.1% below V36, 0.5% from V36 on (core::author_fee_pct); fee defaults
+    // to 0 (off). --give-author only changes the donation AMOUNT; the
+    // donation SCRIPT is never touched.
     double      node_owner_fee    = 0.0;   // -f/--fee PCT: node-owner fee %, default 0 (off)
     std::string node_owner_address;        // --node-owner-address ADDR: fee destination
-    double      dev_donation      = core::kAuthorFeeDefaultPct; // --give-author PCT: dev donation %, default 0.1%
-    bool        give_author_set   = false; // true once --give-author/--dev-donation seen (diagnostics only)
+    std::optional<double> dev_donation;    // --give-author PCT: dev donation %; unset: by share version
     std::string settings_path;             // --settings PATH (M0b; empty => default probe)
     bool        want_dump_config  = false; // --dump-resolved-config (M0b)
     bool        want_ack_money    = false; // --ack-money-settings (M0b)
@@ -536,8 +538,7 @@ int main(int argc, char* argv[])
             // Dev-donation percent -> the share's committed donation u16. 0 is
             // allowed (donation output still emits as the dust marker). Only the
             // AMOUNT changes; the donation script stays the compiled default.
-            dev_donation    = std::strtod(argv[++i], nullptr);
-            give_author_set = true;
+            dev_donation = std::strtod(argv[++i], nullptr);
         }
         else if (arg == "--external-ip" && i + 1 < argc)
         {
@@ -670,7 +671,7 @@ int main(int argc, char* argv[])
         if (rc.file_set("sharechain.prefix"))     prefix_hex     = rc.get_string("sharechain.prefix").value_or(prefix_hex);
         if (rc.file_set("money.node_owner_fee_pct")) node_owner_fee = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee);
         if (rc.file_set("money.node_owner_address")) node_owner_address = rc.get_string("money.node_owner_address").value_or(node_owner_address);
-        if (rc.file_set("money.give_author_pct")) { dev_donation = rc.get_double("money.give_author_pct").value_or(dev_donation); give_author_set = true; }
+        if (rc.file_set("money.give_author_pct")) dev_donation = rc.get_double("money.give_author_pct");
     }
 
     // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line or
@@ -717,14 +718,14 @@ int main(int argc, char* argv[])
     }
 
     // ── Dev-donation u16 (p2pool committed donation field) ──
-    // The built-in author default is 0.1% (core::kAuthorFeeDefaultPct → u16 66),
-    // shared with DASH/LTC/BIP110 via the SSOT conversion. dev_donation already
-    // carries the default (or the --give-author / money.give_author_pct override),
-    // so ALWAYS compute the committed field from it — the two donation sites below
-    // (ref_hash + create_local_share) consume this same donation_u16.
+    // A share's donation is core::author_fee_u16(dev_donation, its version):
+    // the --give-author / money.give_author_pct value for every version, else
+    // 0.1% (u16 66) below V36 and 0.5% (u16 328) from V36 on. The two donation
+    // sites below take the version of the job: the ref_hash its share fields
+    // (p.share_version), create_local_share the version frozen on the job
+    // (frozen_ref.share_version, the same value), so both commit one donation.
     // 0 is allowed (the donation output still emits as the p2pool dust marker; only
     // its amount goes to ~0). The donation SCRIPT is never affected here.
-    uint16_t donation_u16 = core::donation_percent_to_u16(dev_donation);
 
     btc::PoolConfig::is_testnet = testnet;
 
@@ -2370,7 +2371,7 @@ int main(int argc, char* argv[])
     });
 
     work_source->set_ref_hash_fn(
-        [p2p_node_raw, ratchet_entry, donation_u16, &merged_configs,
+        [p2p_node_raw, ratchet_entry, dev_donation, &merged_configs,
          ws_bits = work_source.get()](const uint256& prev_share_hash,
                        const std::vector<unsigned char>& scriptSig,
                        const std::vector<unsigned char>& payout_script,
@@ -2408,7 +2409,7 @@ int main(int argc, char* argv[])
             p.coinbase_scriptSig  = scriptSig;
             p.share_nonce         = 0;             // matches LTC line 4281
             p.subsidy             = subsidy;
-            p.donation            = donation_u16;  // --give-author (default 66 = 0.1%)
+            // p.donation: below, once p.share_version is the job's.
             p.stale_info          = 0;
             p.desired_version     = 35;
             p.timestamp           = timestamp;
@@ -2619,6 +2620,10 @@ int main(int argc, char* argv[])
                 result.frozen_merged_coinbase_info = mci_blob;
             }
 
+            // The donation of the job's share version (--give-author, else
+            // 66 below V36, 328 from V36 on); the mint takes the same.
+            p.donation = core::author_fee_u16(dev_donation, p.share_version);
+
             try {
                 auto [rh, nn] = btc::compute_ref_hash_for_work(p);
                 result.ref_hash         = rh;
@@ -2725,7 +2730,7 @@ int main(int argc, char* argv[])
     //     what the coinbase OP_RETURN claims
     //   - calls tracker.add(share) — attempt_verify runs later in think()
     work_source->set_create_share_fn(
-        [p2p_node_raw, &template_capture, &merged_configs, donation_u16](const std::vector<unsigned char>& full_coinbase,
+        [p2p_node_raw, &template_capture, &merged_configs, dev_donation](const std::vector<unsigned char>& full_coinbase,
                        const std::vector<uint8_t>&        header_80b,
                        const core::stratum::JobSnapshot&  job,
                        const std::vector<unsigned char>& payout_script,
@@ -2858,7 +2863,7 @@ int main(int argc, char* argv[])
                     /* prev_share */            job.prev_share_hash,
                     merkle_branches,
                     payout_script,
-                    /* donation */              donation_u16,  // --give-author (default 66 = 0.1%)
+                    /* donation */              core::author_fee_u16(dev_donation, voted_ver),  // the ref_hash's
                     /* merged_addrs */          merged_addrs,
                     /* stale_info */            btc::StaleInfo::none,
                     /* segwit_active */         job.segwit_active,
@@ -3315,9 +3320,11 @@ int main(int argc, char* argv[])
         // never handed to the web MI (LTC does). Feed the parsed --fee value so
         // the "Node fee" card shows the configured 0.1% instead of 0.0.
         mi->set_pool_fee_percent(node_owner_fee);
-        // local_stats.author_fee_percent: the --give-author donation the shares
-        // carry (donation_u16 above).
-        mi->set_author_fee_percent(dev_donation);
+        // local_stats.author_fee_percent: the donation of the shares the node
+        // mints now (core::author_fee_pct of the version it mints).
+        mi->set_author_fee_percent_fn([dev_donation, auto_ratchet]() {
+            return core::author_fee_pct(dev_donation, auto_ratchet->mint_version_peek());
+        });
 
         // §7 Best-share tip — mirror the work_source hook (main_btc.cpp:1727)
         // onto the web MI so /web/best_share_hash returns the REAL verified

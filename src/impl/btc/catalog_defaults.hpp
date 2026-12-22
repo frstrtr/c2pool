@@ -19,7 +19,10 @@ inline void register_catalog_defaults(c2pool::settings::ResolvedConfig& rc) {
     using c2pool::settings::Source;
     rc.set("sharechain.listen", "0.0.0.0:9333", Source::CompiledDefault); // 9333 (btc/config_pool.hpp:40 PoolConfig::P2P_PORT)
     rc.set("web.port", "0", Source::CompiledDefault);                 // 0 (main_btc.cpp:206 http_port default, 0=off)
-    rc.set("money.give_author_pct", "0.1", Source::CompiledDefault);    // 0.1% (main_btc.cpp dev_donation default = core::kAuthorFeeDefaultPct)
+    // money.give_author_pct has no compiled value: unset, a share's donation
+    // follows its version (core::author_fee_pct: 0.1% below V36, 0.5% from
+    // V36 on), so no one number is this coin's default. A file or CLI value
+    // is used for every version (main_btc.cpp dev_donation).
 }
 
 } // namespace c2pool::impl::btc

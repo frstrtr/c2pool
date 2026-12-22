@@ -1,5 +1,5 @@
 meta.data_dir=<DATADIR> source=cli
-money.give_author_pct=0.1 source=compiled
+money.give_author_pct=0.5 source=compiled
 sharechain.listen=0.0.0.0:8999 source=compiled
 stratum.bind=3333 source=cli
 stratum.tls_bind=3334 source=cli

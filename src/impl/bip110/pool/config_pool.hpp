@@ -75,7 +75,7 @@ public:
 
     // ---- Donation ----------------------------------------------------------
     // Delegated to the chain-agnostic SSOT: v36+ => COMBINED_DONATION_SCRIPT
-    // (P2SH a9148c6272...8e8587). The per-share donation u16 (default 66 == 0.1%)
+    // (P2SH a9148c6272...8e8587). The per-share donation u16 (default 328 == 0.5%)
     // lives in the money/give_author catalog, applied at mint (PR-B).
     static std::vector<unsigned char> get_donation_script(int64_t share_version)
     {

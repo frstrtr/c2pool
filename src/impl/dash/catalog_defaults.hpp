@@ -19,7 +19,7 @@ inline void register_catalog_defaults(c2pool::settings::ResolvedConfig& rc) {
     using c2pool::settings::Source;
     rc.set("sharechain.listen", "0.0.0.0:8999", Source::CompiledDefault); // 8999 (dash/config_pool.hpp:34 SharechainConfig::P2P_PORT)
     rc.set("web.port", "8080", Source::CompiledDefault);                 // 8080 (main_dash.cpp:10572 web_port default)
-    rc.set("money.give_author_pct", "0.1", Source::CompiledDefault);      // 0.1 (main_dash.cpp:10565 dev_donation default)
+    rc.set("money.give_author_pct", "0.5", Source::CompiledDefault);      // 0.5 (main_dash.cpp dev_donation default = core::kAuthorFeeDefaultPct)
 }
 
 } // namespace c2pool::impl::dash

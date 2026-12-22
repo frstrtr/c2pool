@@ -49,7 +49,7 @@ address. The password is `x`.
   second server of the same pool: the same share chain and the same
   payouts.
 - **Fee:** 0.5%. Shares mined on these nodes carry a 0.5% author donation
-  (`--give-author 0.5`; the program's default is 0.1%). There is no node fee.
+  (`--give-author 0.5`, the program's default). There is no node fee.
   bip110.voidbind.com does the same. The nodes btc, bch and dgb.voidbind.com
   take a 0.5% node fee and no author donation.
 - **Dash address:** use a standard Dash address (it starts with `X`). The
@@ -129,7 +129,7 @@ With no flags the node:
 `--node-owner-address YOUR_LTC_ADDRESS` works as on Dash.
 
 **Fees on your node.** The node fee is `--fee PERCENT` (default 0). The dev
-donation to the c2pool developers is `--give-author PERCENT` (default 0.1).
+donation to the c2pool developers is `--give-author PERCENT` (default 0.5).
 
 **Point your miners** at `stratum+tcp://YOUR_NODE_IP:7913` (Dash) or
 `stratum+tcp://YOUR_NODE_IP:9327` (Litecoin), with the same username and
@@ -158,7 +158,7 @@ Litecoin, also [Operating modes](#operating-modes) and
 | Coin daemon | Older P2Pool forks need RPC credentials to a local coin daemon (for Dash, Dash Core). | Embedded nodes for LTC, DOGE, Dash, BTC, DGB, BCH and BIP-110; a coin daemon is optional. |
 | LTC share chain | Not on it since 2026-11-13 00:00:00 UTC (share version 3601). | On it from v0.2.12.1. |
 | LTC share format | V36 is the last one shared with c2pool. | V36 now; v37 is C++ only, at design and prototype stage. |
-| Default author donation | 1% in p2pool and p2pool-dash; 0% in p2pool-merged-v36 | 0.1% (`--give-author`) |
+| Default author donation | 1% in p2pool and p2pool-dash; 0% in p2pool-merged-v36 | 0.5% (`--give-author`); 0.1% on BTC, BCH and DGB while they mint V35 shares |
 | Web API on the stratum port | Served on the worker port. | Off by default; `--stratum-http` turns it on. |
 
 ### Security
@@ -603,7 +603,7 @@ synced to the BLAKE2b fork tip.
 The mining and reward-safe daemonless mempool-serving stack — Stratum-v1 work
 source, block assembler, and fail-closed reward-safety cross-checks
 (`coinbasevalue == subsidy + fees`, committed tx-merkle/txcount, refuse-to-serve
-on mismatch, submit-side merkle re-verify), plus the 0.1% author-donation split —
+on mismatch, submit-side merkle re-verify), plus the author-donation split (default 0.5%) —
 is on `master` (merged via #1439). The live node at `bip110.voidbind.com` serves
 the fork mempool and accepts Stratum miners at `stratum+tcp://bip110.voidbind.com:9336`,
 behind a full coin-generic dashboard.
@@ -1747,7 +1747,7 @@ legacy YAML key set.
 | `--ack-money-settings` | -- | -- | Print the money-ack hash for the settings file, exit |
 | `--config FILE` | -- | -- | **Deprecated** legacy YAML overlay (LTC only); takes precedence over TOML this release |
 | `--address` | `solo_address` | -- | Node operator payout address (optional) |
-| `--give-author` | `donation_percentage` | 0.1 | Developer fee % (p2pool and p2pool-dash default: 1%) |
+| `--give-author` | `donation_percentage` | 0.5 | Developer fee % (p2pool and p2pool-dash default: 1%) |
 | `-f` / `--fee` | `node_owner_fee` | 0 | Node owner fee %: with that probability a job (decided when it is built, as p2pool does) is the owner's, on LTC and on every merged chain |
 | `--node-owner-address` | `node_owner_address` | -- | Node owner payout address |
 | `--redistribute` | `redistribute` | split | Mode: split/pplns/fee/boost/donate — where the shares of an empty, invalid or other-coin login (and of the job built before the login) go, on the parent and every merged chain (accepted, not refused; see [Who is paid on a merged chain](#who-is-paid-on-a-merged-chain-c2pool-ltc-sharechain-mode)). `split`: 50% node owner / 50% donation (each such share pays the owner with donation 32768/65535); pplns without a node-owner address |
@@ -2125,7 +2125,7 @@ dashd-attached default OFF)
 | `--analytics-id ID` | off | GA4 page views after the visitor accepts the consent bar, addresses and query strings stripped ([Google Analytics tag](#google-analytics-tag)); settings key `web.analytics_id`. |
 | `--external-ip ADDR` (aliases `--stratum-advertise`, `--public-host`) | auto-detect | Miner-facing host shown in the dashboard Stratum URL (NAT). |
 | `--explorer` / `--no-explorer` | on | `/api/explorer` surface (direct local requests only) + raw-block retention. |
-| `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
+| `--give-author PCT` (alias `--dev-donation`) | 0.5 | Author donation percent. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent. |
 | `--node-owner-address ADDR` | — | Fee destination. |
 | `--redistribute split\|pplns\|fee\|boost\|donate` | `split` | Where the shares of a login with no usable (P2PKH) payout address go. `split`: 50% node owner / 50% donation (the share pays `--node-owner-address` with donation 32768/65535); pplns without a usable `--node-owner-address`. |
@@ -2176,7 +2176,7 @@ usage and exits 1.
 | `--merged SYMBOL:CHAIN_ID:HOST:PORT:USER:PASS[:P2P_PORT]` (repeatable) | — | Embedded merged-mined aux chain (NMC under BTC). |
 | `-f` / `--fee PCT` | 0 | Node-owner fee as a committed payout-identity substitution (not a separate output). Requires `--node-owner-address`. |
 | `--node-owner-address ADDR` | — | Fee destination (P2PKH/P2SH/P2WPKH). Undecodable → fee disabled. |
-| `--give-author PCT` (alias `--dev-donation`) | 0.1 (`core::kAuthorFeeDefaultPct`) | Donation **amount** only; `0` allowed (dust-marker output still emitted). The donation script is never changed. |
+| `--give-author PCT` (alias `--dev-donation`) | 0.1 while the node mints V35 shares, 0.5 from its first V36 share (`core::author_fee_pct`) | Donation **amount** only; a value given is used for every share version; `0` allowed (dust-marker output still emitted). The donation script is never changed. |
 | `--import-found-blocks FILE` (repeatable, or `A,B`) | — | Restore the pool's found-block history from another node's `/recent_blocks` or a list of block hashes, each validated against the embedded BTC header chain; needs `--http` (see [Restore found-block history](#restore-found-block-history)). The ledger is kept across restarts in `<data-dir>/bitcoin/found_blocks_db` (`bitcoin_testnet`, `bitcoin_testnet4`, `bitcoin_regtest` on the test networks). |
 
 ### c2pool-dgb — DigiByte (Scrypt)
@@ -2215,7 +2215,7 @@ destination.
 | `--redistribute SPEC` | `pplns` | `pplns\|fee\|boost\|donate` or hybrid `boost:70,donate:20`. `split` is not available on DGB yet: a spec naming it is warned about and binds no policy. |
 | `--node-owner-address ADDR` | — | Operator payout identity for the `fee` arm and for `-f`/`--fee`. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent; needs `--node-owner-address`. |
-| `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
+| `--give-author PCT` (alias `--dev-donation`) | 0.1 while the node mints V35 shares, 0.5 from its first V36 share | Author donation percent. A value given is used for every share version. |
 | `--merged SYMBOL:CHAIN_ID[:HOST:PORT:USER:PASS[:P2P_PORT]]` (repeatable) | — | Embedded DOGE aux backend (`-DAUX_DOGE` build; DOGE chain_id 98, P2P 22556). |
 | `--doge-p2p-address HOST`, `--doge-p2p-port PORT`, `--embedded-doge` | — | DOGE peer overrides; `--embedded-doge` forces the embedded path. |
 | `--embedded-serve-mempool-txs[=true\|=false]` | on | Arm / opt out of the embedded UTXO fee-proof lane (S1): a fee-bearing advisory template. It does not put mempool txs in the stratum jobs. CLI wins over the settings file. |
@@ -2253,7 +2253,7 @@ loop. Unknown argument → `unknown argument: …`, exit 1. The pool mode is
 | `--coin-p2p-discover` | off | Daemonless coin-peer discovery (CoinAddrMan); no `--peer` needed. |
 | `--explorer` / `--no-explorer` | on | With `--http`: `/api/explorer` for `explorer/explorer.py --coin bch --c2pool`, answering direct local requests only, plus the bodies of the last 288 best-chain blocks, kept in `<chain state>/explorer_blocks` for its `getblock`; settings key `web.explorer`. |
 | `--sharechain-addnode HOST:PORT` (repeatable) | public defaults | Pin sharechain peers (`92.53.224.27:9349` is the live public BCH sharechain seed named in the source). |
-| `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
+| `--give-author PCT` (alias `--dev-donation`) | 0.1 while the node mints V35 shares, 0.5 from its first V36 share | Author donation percent. A value given is used for every share version. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent; needs `--node-owner-address`. |
 | `--node-owner-address ADDR` | — | Node-owner fee destination. |
 | `--import-found-blocks FILE` (repeatable, or `A,B`) | — | Restore the pool's found-block history from another node's `/recent_blocks` or a list of block hashes, each validated against the embedded BCH header chain; needs `--http` (see [Restore found-block history](#restore-found-block-history)). The ledger is kept across restarts in `<data-dir>/bitcoincash/found_blocks_db` (`bitcoincash_testnet`, `bitcoincash_testnet4`, `bitcoincash_regtest` on the test networks). On master since 2026-12-15; not in v0.2.12.20. |
@@ -2272,7 +2272,7 @@ is served from `web-static` relative to the working directory
 cd /opt/c2pool-bip110 && ./c2pool-bip110 --run --coin-p2p-discover \
   --coin-externalip <your-public-ip> --fork-checkpoint \
   --http 127.0.0.1:8086 --stratum 9336 --serve-mempool-txs \
-  --give-author 0.1 --fee 0 --node-owner-address <your-BTC-address> \
+  --give-author 0.5 --fee 0 --node-owner-address <your-BTC-address> \
   --bip110-sharechain --explorer
 ```
 
@@ -2292,7 +2292,7 @@ cd /opt/c2pool-bip110 && ./c2pool-bip110 --run --coin-p2p-discover \
 | `--sharechain-addnode HOST:PORT` (repeatable) | beacon list | Override the default sharechain bootstrap beacons. |
 | `--explorer` / `--no-explorer` | on | `/api/explorer` (direct local requests only) + raw-block retention. |
 | `--node-owner-address ADDR` (alias `--donation`) | — | Node-owner fee destination and subsidy fallback when a miner's username has no resolvable address. |
-| `--give-author PCT` (alias `--dev-donation`) | 0.1 (catalog `money.give_author_pct`) | Author donation percent. With `--bip110-sharechain` every share the node mints carries it. |
+| `--give-author PCT` (alias `--dev-donation`) | 0.5 (catalog `money.give_author_pct`) | Author donation percent. With `--bip110-sharechain` every share the node mints carries it. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent. |
 
 ## Running as a systemd service
