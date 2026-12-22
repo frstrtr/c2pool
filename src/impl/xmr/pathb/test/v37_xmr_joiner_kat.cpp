@@ -4178,6 +4178,83 @@ void chainrose() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// waitset: whose chains a node compares before it takes one, and each server's clock (JoinServers). A server is its
+// address; S grows until each listed address was tried once; where none answered it is the servers linked then.
+// ---------------------------------------------------------------------------
+const std::uint64_t kFirst = pb::ceil_div(kNrt + kSpan, 623);  // 6: the smallest span's headers, 623 in the smallest frame
+
+void waitset() {
+    const std::uint64_t ms = kP53 * 1000;
+    const auto member = [](const pb::JoinServers& s, std::uint64_t peer) { return s.of(peer) != nullptr && s.of(peer)->member; };
+    // the links that make S: a listed address, whoever dialled; a learned one is not in it while a listed one answered
+    {
+        pb::JoinServers s;
+        check(!s.told(), "waitset: nobody named a server: no comparison");
+        s.set_tried(false);
+        s.link(1, "10.0.0.1:18", true, true, 0);
+        s.link(2, "10.0.0.2:18", true, false, 0);   // listed, and it dialled this node
+        s.link(3, "10.0.0.3:18", false, true, 0);   // learned, and this node dialled it
+        s.begin(kFirst);
+        check(s.told() && member(s, 1) && member(s, 2) && !member(s, 3) && s.members() == 2 && s.incoming_only() == 1,
+              "waitset: S is the listed addresses, whoever dialled whom; one of them known only by an incoming link");
+        s.link(4, "10.0.0.4:18", true, true, 0);
+        check(member(s, 4) && s.members() == 3, "waitset: an own dial that comes up while the comparison goes on joins S");
+        s.set_tried(true);
+        s.link(5, "10.0.0.5:18", true, true, 0);
+        s.link(6, "10.0.0.6:18", false, false, 0);
+        check(s.closed() && !member(s, 5) && !member(s, 6) && !member(s, 3) && s.members() == 3,
+              "waitset: once each listed address was tried S does not grow");
+        check(s.of(1)->clock.headers == kFirst && s.of(1)->clock.limit_ms(kP53) == kFirst * ms,
+              "waitset: before its chain is known a server has the smallest span's requests");
+    }
+    // no listed address answered: the servers linked when the last one was tried, and no later one
+    {
+        pb::JoinServers s;
+        s.set_tried(false);
+        s.link(1, "10.0.1.1:18", false, false, 0);
+        s.link(2, "", false, false, 0);  // no address known: a server of its own
+        s.begin(kFirst);
+        check(s.members() == 0 && !s.closed(), "waitset: while a listed address is not tried nobody else is in S");
+        s.set_tried(true);
+        s.link(3, "10.0.1.3:18", false, false, 0);
+        check(s.closed() && member(s, 1) && member(s, 2) && !member(s, 3) && s.members() == 2 && s.incoming_only() == 2,
+              "waitset: no listed address answers: S is the servers linked then, a later one is not in it");
+    }
+    // one clock by address: a new link id is the same server; the time without a link is on it; a verdict ends it
+    {
+        pb::JoinServers s;
+        s.link(1, "10.0.2.1:18", true, true, 0);
+        s.begin(kFirst);
+        s.of(1)->clock.spent_ms = 3 * ms;
+        s.unlink(1, 5 * ms);
+        const pb::JoinServers::Server* gone = &s.all().at("10.0.2.1:18");
+        check(s.of(1) == nullptr && gone->member && gone->away && pb::JoinServers::open(*gone, kP53, 5 * ms)
+                      && pb::JoinServers::open(*gone, kP53, 7 * ms) && !pb::JoinServers::open(*gone, kP53, 8 * ms),
+              "waitset: a server that left holds until its clock is spent, its absence counted");
+        s.link(9, "10.0.2.1:18", true, false, 6 * ms);
+        check(s.of(9) == gone && !gone->away && gone->clock.spent_ms == 4 * ms && gone->dialled && s.members() == 1,
+              "waitset: back under another link id it is the same server, with the time it spent");
+        s.of(9)->done = true;
+        check(!pb::JoinServers::open(*gone, kP53, 6 * ms), "waitset: a server with its verdict holds nothing");
+        s.end();
+        check(!s.begun() && s.members() == 0 && s.of(9) != nullptr && s.of(9)->clock.spent_ms == 0,
+              "waitset: the end of the comparison leaves the links and no clock");
+    }
+    // the limit is the requests the server's own chain needs
+    {
+        pb::ServerClock c;
+        c.headers = kFirst;
+        c.header_page(kFirst);
+        check(c.limit_ms(kP53) == (kFirst + 1) * ms, "waitset: a list that goes on past the first count has one request more");
+        c.list(9, 201);
+        check(c.limit_ms(kP53) == 210 * ms, "waitset: with its list held: 9 header requests and 201 more, 2,310 s");
+        c.list(5, 100);
+        c.one_more();
+        check(c.limit_ms(kP53) == 211 * ms, "waitset: a later list of the same server lowers no limit");
+    }
+}
+
 int main(int argc, char** argv) {
     return run_sections("v37_xmr_joiner_kat",
                         {
@@ -4206,6 +4283,7 @@ int main(int argc, char** argv) {
                                 {"wcond", wcond, 10},            // W: E-78's condition at a root-evidence pair
                                 {"wpre", wpre, 30},              // W over the retarget prefix; an input W cannot decide
                                 {"chainrose", chainrose, 1},     // an estimate: two young chains, two attempts
+                                {"waitset", waitset, 1},         // an estimate: no chain
                         },
                         argc, argv);
 }

@@ -78,6 +78,7 @@
 #include "pathb_bucket_wire.hpp"
 #include "pathb_emission.hpp"  // kHf16
 #include "pathb_headers_first.hpp"  // side_work_wins
+#include "pathb_join_wait.hpp"
 #include "pathb_joiner.hpp"
 
 namespace c2pool::xmr::pathb {
@@ -197,6 +198,9 @@ public:
         (void)want_bodies;
         (void)timeout_s;
     }
+    // The time this link's server took since the last call, in ms (ServerClock): its requests, each from the send to the
+    // reply, or to the abandon timeout's end where none came, and the waits for its bucket window. 0: not measured.
+    virtual std::uint64_t take_spent_ms() { return 0; }
 };
 
 // ---------------------------------------------------------------------------
@@ -310,6 +314,11 @@ struct JoinInputs {
     // FB_GETCTX of a Monero block from any peer into the follower within the
     // timeout (data any peer may serve); true: now held.
     std::function<bool(const Hash32& id, std::uint64_t timeout_s)> fetch_context;
+    // A comparison before the first adoption (JoinServers) reads these: the time in ms (unset: it stands still), and
+    // whether the node's Monero view is level (unset: it is). A block that view does not have yet is the node's own
+    // lack: what it costs is on no server's clock.
+    std::function<std::uint64_t()> now_ms;
+    std::function<bool()> monero_level;
 };
 
 // ---------------------------------------------------------------------------

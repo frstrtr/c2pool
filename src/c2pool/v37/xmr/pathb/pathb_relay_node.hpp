@@ -1565,6 +1565,7 @@ private:
         std::size_t n = 0;               // FC_CARRIER: frames read at most
         Hash32 at{};                     // FC_BUCKETS
         std::vector<std::vector<std::uint8_t>> frames;
+        std::uint64_t sent_ms = 0;
         std::uint64_t last_ms = 0;       // the send, then each frame
         bool closed = false;             // the peer disconnected
         std::uint64_t attempt = 0;       // the open join attempt's id at the send (0: none)
@@ -1704,7 +1705,9 @@ private:
             return r_.ticket_collect(ticket, timeout_s);
         }
         void drop(std::uint64_t ticket) override { r_.ticket_drop(ticket); }
+        std::uint64_t took_ms() const override { return r_.took_ms_; }
         std::uint64_t now_s() const override { return r_.now_s(); }
+        std::uint64_t now_ms() const override { return r_.now_ms(); }
         void wait_until(std::uint64_t t_s) override { r_.wait_until_s(t_s); }
 
     private:
@@ -4304,7 +4307,7 @@ private:
     std::uint64_t ticket_send(std::uint64_t peer, const std::vector<std::uint8_t>& req) {
         Ticket t;
         t.peer = peer;
-        t.last_ms = now_ms();
+        t.sent_ms = t.last_ms = now_ms();
         const std::uint8_t op = req.empty() ? 0 : req[0];
         if (op == kOpFcGetHeaders) {
             t.op = kOpFcHeaders;
@@ -4340,20 +4343,33 @@ private:
     }
     // The reply frames of a ticket: FC_HEADERS one frame; FC_CARRIER at most n frames; each within timeout_s of the
     // one before (the first of the send); FC_BUCKETS until timeout_s passes with no frame. A closed ticket: none.
+    // took_ms_: how long its server took, from the send to its last frame (FC_BUCKETS: the wait for a frame that may
+    // follow is this node's); no frame, or fewer than asked: to the end of the timeout, whenever that is seen.
     std::vector<std::vector<std::uint8_t>> ticket_collect(std::uint64_t id, std::uint64_t timeout_s) {
         const JoinRelease rel(*this);
         std::vector<std::vector<std::uint8_t>> out;
         std::unique_lock<std::mutex> lk(kmtx_);
+        took_ms_ = 0;
+        const auto took = [&](const Ticket& t, bool whole) {
+            const std::uint64_t to = t.last_ms + timeout_s * 1000;
+            const std::uint64_t end = whole ? t.last_ms : t.closed ? std::min(now_ms(), to) : to;
+            took_ms_ = end > t.sent_ms ? end - t.sent_ms : 0;
+        };
+        const auto whole = [this](const Ticket& t) {
+            return (t.op == kOpFcHeaders && std::any_of(t.frames.begin(), t.frames.end(),
+                                                        [&](const auto& fr) { return fr.size() <= headers_frame_; }))
+                   || (t.op == kOpFcCarrier && t.n > 0 && t.frames.size() >= t.n)
+                   || (t.op == kOpFcBuckets && !t.frames.empty());
+        };
         for (;;) {
             const auto it = tickets_.find(id);
             if (it == tickets_.end()) return out;
             Ticket& t = it->second;
-            const bool full = (t.op == kOpFcHeaders && std::any_of(t.frames.begin(), t.frames.end(),
-                                                                   [&](const auto& fr) { return fr.size() <= headers_frame_; }))
-                              || (t.op == kOpFcCarrier && t.n > 0 && t.frames.size() >= t.n);
+            const bool full = whole(t) && t.op != kOpFcBuckets;
             const std::uint64_t now = now_ms();
             const std::uint64_t deadline = t.last_ms + timeout_s * 1000;
             if (t.closed || full || now >= deadline || !running_) {
+                took(t, whole(t) && !t.closed);
                 if (!t.closed) out = std::move(t.frames);
                 finish_ticket_locked(it);
                 return out;
@@ -4365,6 +4381,7 @@ private:
                 if (moved) continue;
                 const auto jt = tickets_.find(id);
                 if (jt == tickets_.end()) return out;
+                took(jt->second, whole(jt->second) && !jt->second.closed);
                 if (!jt->second.closed) out = std::move(jt->second.frames);
                 finish_ticket_locked(jt);
                 return out;
@@ -5588,6 +5605,7 @@ private:
     std::condition_variable kcv_;
     std::map<std::uint64_t, Ticket> tickets_;
     std::uint64_t join_mark_ = 0;  // the last join attempt id a reply frame of its own request reached (kmtx_)
+    std::uint64_t took_ms_ = 0;    // the time of the last ticket's server (ticket_collect; the join worker's)
     std::map<std::uint64_t, std::deque<HdrWait>> hdr_fifo_;
     std::map<std::uint64_t, std::uint64_t> hdr_arrived_;  // replies to node requests arrived, not handled yet (kmtx_)
     std::map<std::uint64_t, std::deque<PathbNode::Arrival>> hdr_at_;  // ... their arrivals in link order (kmtx_)
