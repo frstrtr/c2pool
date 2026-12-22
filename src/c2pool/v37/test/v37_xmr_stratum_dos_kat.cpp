@@ -128,9 +128,15 @@
 //   SD41 connections closed because every place is taken: all counted, a log
 //        line at most once a status period; the status block's door line
 //   SD42 a claimed Monero block among the lines that a connection leaves past
-//        its bounds when it ends: it takes the place of a queued submit and is
-//        verified first; no hash more is made, the other lines stay unchecked
-// (The verification times, bounds and waits in SD9-SD42 are test inputs.)
+//        its bounds when it ends: it has a place of its own, one for a
+//        connection, and is verified first; every queued submit is verified as
+//        without it, the other lines stay unchecked
+//   SD43 ... and one that comes with the budget spent and nothing queued: the
+//        very line that bans the connection, and one behind that line
+//   SD44 ... and one on a connection that ends while the submits of closed
+//        connections fill their total: it stays over it, at most max_clients
+//        such ones; the submits that claim nothing go
+// (The verification times, bounds and waits in SD9-SD44 are test inputs.)
 // Nonzero exit on any failure.
 // ===========================================================================
 #include <arpa/inet.h>
@@ -2172,8 +2178,9 @@ int main() {
 
     // ── SD42 a claimed Monero block past the bounds of a last read ──────────
     {
-        // The submits 2 .. `plain` + 1 claim nothing, the next one claims a Monero block, one more behind it claims
-        // nothing; all are read with the end of their connection. `want`: the order of the verifications.
+        // The submits 2 .. `plain` + 1 claim nothing, the next one claims a Monero block, one more behind it claims nothing
+        // and the last one a block again; all are read with the end of their connection. `want`: the order of the
+        // verifications.
         const auto leaves = [&](const char* what, const o2::StratumListenerOptions& o, const char* src, std::uint32_t plain,
                                 const std::string& want, std::uint64_t busy, std::uint64_t over) {
             Order order;
@@ -2191,15 +2198,16 @@ int main() {
             std::string more;
             for (std::uint32_t i = 2; i <= plain + 1; ++i) more += submit_req(7100 + i, jid, i, 'f') + "\n";
             more += submit_req(7150, jid, plain + 2) + "\n" + submit_req(7151, jid, plain + 3, 'f') + "\n";
+            more += submit_req(7152, jid, plain + 4) + "\n";
             send_raw(fd, more);
             ::shutdown(fd, SHUT_WR);
             R.ver.allow(-1);
-            const bool all = comes_true([&] { return R.sink.shares.load() == 5 && R.L.stats().closed == 1; });
+            const bool all = comes_true([&] { return R.sink.shares.load() == 6 && R.L.stats().closed == 1; });
             R.L.stop();
             const auto s = R.L.stats();
-            check((std::string("SD42 ") + what + ": the submit that claims a Monero block takes a queued one's place and is "
-                   "verified first; four are verified as without it, nobody is banned").c_str(),
-                  !jid.empty() && held && all && order.text() == want && R.ver.hashes.load() == 5 && s.submits_busy == busy &&
+            check((std::string("SD42 ") + what + ": the submit that claims a Monero block has a place of its own and is "
+                   "verified first, the four queued ones after it; a second such one is left, nobody is banned").c_str(),
+                  !jid.empty() && held && all && order.text() == want && R.ver.hashes.load() == 6 && s.submits_busy == busy &&
                       s.submits_over_budget == over && s.bans == 0,
                   "order=" + order.text() + " busy=" + std::to_string(s.submits_busy) + " over=" +
                       std::to_string(s.submits_over_budget));
@@ -2209,12 +2217,159 @@ int main() {
         stopped.submit_burst = 4;   // as in SD3
         stopped.submit_rate = 0;
         stopped.max_pending_submits = 4;
-        // 2-5 queued, 6-9 take their places: four displaced; 10 is left, 11 takes the place of 6, 12 is left
-        leaves("read no further", stopped, "127.0.0.129", 9, "1:1 1:11 1:9 1:8 1:7 ", 7, 0);
+        // 2-5 queued, 6-9 take their places: four displaced; 10, 12 and 13 are left, 11 has its own place
+        leaves("read no further", stopped, "127.0.0.129", 9, "1:1 1:11 1:9 1:8 1:7 1:6 ", 8, 0);
         auto spent = stopped;
         spent.max_pending_submits = 24;
-        // 2-5 take the four tokens, 6 is over the budget; 7 takes the place of 2, 8 is over the budget
-        leaves("over the budget", spent, "127.0.0.130", 5, "1:1 1:7 1:5 1:4 1:3 ", 1, 2);
+        // 2-5 take the four tokens; 6, 8 and 9 are over the budget, 7 has its own place
+        leaves("over the budget", spent, "127.0.0.130", 5, "1:1 1:7 1:5 1:4 1:3 1:2 ", 0, 4);
+    }
+
+    // ── SD43 a claimed Monero block with the budget spent and nothing queued ─
+    {
+        // Four submits that prove nothing spend the budget; then `lines` in one write. `want`: the one verified.
+        const auto spent = [&](const char* what, const char* src, const std::function<std::string(const std::string&)>& lines,
+                               const std::string& want, std::uint64_t over) {
+            auto o = opts();
+            o.submit_burst = 4;   // as in SD3
+            o.submit_rate = 0;
+            Order order;
+            Rig R(o);
+            R.sink.then = [&](const strat::AcceptedShare& s) { order.add(s); };
+            R.tpl.net_target = 1;   // as in SD35
+            R.ver.weighs = true;
+            R.ver.top = 2;
+            check((std::string("SD43 listener up (") + what + ")").c_str(), R.up());
+            int fd = -1;
+            const std::string jid = R.login(fd, src, "");
+            const int told = answered(fd, 7200, kNoJob, 1, 4, "Invalid job id");
+            send_raw(fd, lines(jid));
+            const bool closed = closed_within(fd, kEventLimitMs);
+            const bool one = comes_true([&] { return R.sink.shares.load() == 1; });
+            R.L.stop();
+            const auto s = R.L.stats();
+            check((std::string("SD43 ") + what + ": verified without its connection; the ban stands").c_str(),
+                  !jid.empty() && told == 4 && closed && one && order.text() == want && R.ver.hashes.load() == 1 &&
+                      s.submits_over_budget == over && s.over_budget_bans == 1 && s.bans == 1,
+                  "order=" + order.text() + " hashes=" + std::to_string(R.ver.hashes.load()) + " over=" +
+                      std::to_string(s.submits_over_budget) + " bans=" + std::to_string(s.bans));
+            if (fd >= 0) ::close(fd);
+        };
+        spent("the submit that meets the spent budget claims a Monero block", "127.0.0.131",
+              [](const std::string& jid) { return submit_req(7204, jid, 5) + "\n"; }, "1:5 ", 1);
+        spent("one behind the submit that meets the spent budget claims a Monero block", "127.0.0.132",
+              [](const std::string& jid) { return submit_req(7204, jid, 5, 'f') + "\n" + submit_req(7205, jid, 6) + "\n"; },
+              "1:6 ", 2);
+    }
+
+    // ── SD44 a claimed Monero block and the total of the closed connections ──
+    {
+        auto o = opts();
+        o.max_clients = 2;           // test input: the total that may wait is 2 x 4
+        o.max_pending_submits = 4;
+        Order order;
+        Rig R(o);
+        R.sink.then = [&](const strat::AcceptedShare& s) { order.add(s); };
+        R.tpl.net_target = 1;   // as in SD35
+        R.ver.weighs = true;
+        R.ver.top = 2;
+        check("SD44 listener up (two places, a queue of 4)", R.up());
+        int f[4] = {-1, -1, -1, -1};
+        std::string jid[4];
+        jid[0] = R.login(f[0], "127.0.0.133", "");
+        jid[1] = R.login(f[1], "127.0.0.133", "");
+        R.ver.allow(0);
+        send_line(f[0], submit_req(7300, jid[0], 1, 'f'));
+        bool ok = comes_true([&] { return R.ver.hashes.load() == 1; });
+        int begun = 1;
+        // one pass of the loop: the verification under way ends, the sockets are served, the next one begins
+        const auto pass = [&] {
+            R.ver.allow(begun);
+            ++begun;
+            return comes_true([&] { return R.ver.hashes.load() == begun; });
+        };
+        // four submits, 11 to 14, and the end; `claim`: the last one, 19 then, claims a Monero block
+        const auto leave = [&](int i, bool claim) {
+            const std::uint32_t id = 7300 + 20 * static_cast<std::uint32_t>(i);
+            std::string lines;
+            for (std::uint32_t k = 1; k <= 3; ++k) lines += submit_req(id + k, jid[i], 10 + k, 'f') + "\n";
+            lines += (claim ? submit_req(id + 9, jid[i], 19) : submit_req(id + 4, jid[i], 14, 'f')) + "\n";
+            send_raw(f[i], lines);
+            ::shutdown(f[i], SHUT_WR);
+        };
+        leave(0, false);
+        leave(1, false);
+        ok = ok && pass();   // eight wait, one of them is taken
+        for (const int i : {2, 3}) {
+            f[i] = dial_from("127.0.0.133", R.L.bound_port());
+            send_line(f[i], login_req(""));
+        }
+        ok = ok && pass() && pass();   // accepted, then the logins are read: five wait
+        for (const int i : {2, 3}) jid[i] = field_of(read_line(f[i], 3000), "job_id");
+        leave(2, false);   // three of its four fill the total
+        leave(3, true);
+        ok = ok && pass();
+        R.ver.allow(-1);
+        const bool all = comes_true([&] { return R.sink.shares.load() == 13 && R.L.stats().closed == 4; });
+        R.L.stop();
+        const std::vector<std::string> log = R.L.drain_log();
+        check("SD44 on a connection that ends with the total of the closed ones full the submit that claims a Monero block "
+              "stays and is verified next; its three others go",
+              !jid[0].empty() && !jid[1].empty() && !jid[2].empty() && !jid[3].empty() && ok && all &&
+                  R.ver.hashes.load() == 13 &&
+                  order.text() == "1:1 2:14 1:14 2:13 4:19 3:14 1:13 2:12 3:13 1:12 2:11 3:12 1:11 " &&
+                  count_lines(log, "3 queued submit(s) dropped, not verified: 8 of closed connections wait already") == 1,
+              "order=" + order.text());
+        for (const int fd : f)
+            if (fd >= 0) ::close(fd);
+    }
+    {
+        auto o = opts();
+        o.max_clients = 8;           // test input: the total that may wait is 8 x 1, and eight claims over it
+        o.max_pending_submits = 1;
+        Rig R(o);
+        R.tpl.net_target = 1;   // as in SD35
+        R.ver.weighs = true;
+        R.ver.top = 2;
+        check("SD44 listener up (eight places, a queue of 1)", R.up());
+        std::vector<int> f(24, -1);
+        std::vector<std::string> jid(24);
+        for (std::size_t i = 0; i < 8; ++i) jid[i] = R.login(f[i], "127.0.0.134", "");
+        R.ver.allow(0);
+        send_line(f[0], submit_req(7400, jid[0], 1, 'f'));
+        bool ok = comes_true([&] { return R.ver.hashes.load() == 1; });
+        int begun = 1;
+        const auto pass = [&] {   // as above
+            R.ver.allow(begun);
+            ++begun;
+            return comes_true([&] { return R.ver.hashes.load() == begun; });
+        };
+        // three times eight connections end together, each with one claim; three passes lie between
+        for (std::size_t wave = 0; wave < 3; ++wave) {
+            for (std::size_t i = 8 * wave; wave > 0 && i < 8 * wave + 8; ++i) {
+                f[i] = dial_from("127.0.0.134", R.L.bound_port());
+                send_line(f[i], login_req(""));
+            }
+            if (wave > 0) ok = ok && pass() && pass();
+            for (std::size_t i = 8 * wave; i < 8 * wave + 8; ++i) {
+                if (wave > 0) jid[i] = field_of(read_line(f[i], 3000), "job_id");
+                ok = ok && !jid[i].empty();
+                send_raw(f[i], submit_req(7401, jid[i], 2) + "\n");
+                ::shutdown(f[i], SHUT_WR);
+            }
+            ok = ok && pass();   // 7 wait then, 12, and 15
+        }
+        R.ver.allow(-1);
+        const bool all = comes_true([&] { return R.sink.shares.load() == 23 && R.L.stats().closed == 24; });
+        R.L.stop();
+        const std::vector<std::string> log = R.L.drain_log();
+        check("SD44 at most max_clients such submits (8) wait over the total (8): of the third eight two go and the log says so",
+              ok && all && R.ver.hashes.load() == 23 && count_lines(log, "dropped, not verified") == 2 &&
+                  count_lines(log, "1 queued submit(s) dropped, not verified: 16 of closed connections wait already") == 2,
+              "shares=" + std::to_string(R.sink.shares.load()) + " dropped=" +
+                  std::to_string(count_lines(log, "dropped, not verified")));
+        for (const int fd : f)
+            if (fd >= 0) ::close(fd);
     }
 
     std::printf("== v37_xmr_stratum_dos_kat: %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
