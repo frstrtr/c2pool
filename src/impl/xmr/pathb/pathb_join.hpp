@@ -340,7 +340,9 @@ inline std::uint64_t open_bin_placements(const BinStore& store) {
 // Only a best tip that forgot the vote is read by that carrier. One below the vote's activation position is read by its own
 // state, as before the vote; and so is one whose chain took the rules there: the tree can still hold an old-side carrier of
 // before. Its epoch tells it apart: a chain's epoch moves at an activation and nowhere else, so a chain that went past the
-// vote without the rules has the carrier's own epoch for as long as the vote counts, and one that took them a later one.
+// vote without the rules has the carrier's own epoch for as long as the vote counts, and one that took them a later one. No
+// other activation comes between: under the older table no later attempt is left, and one can start only after the vote was
+// forgotten (its timeout and grace are longer than the windows a state remembers).
 // ---------------------------------------------------------------------------
 inline VoteSeen vote_from(const CarrierTree& tree, const BinStore& store, const LaneParams& p, const RatchetParams& rp,
                           const EpochTable& T) {

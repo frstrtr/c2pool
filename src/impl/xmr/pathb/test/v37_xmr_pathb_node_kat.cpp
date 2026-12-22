@@ -10171,6 +10171,7 @@ void older_table_back() {
         if (t.place(c, {}).verdict != pb::PlaceVerdict::Placed || !t.mark_verified(c.id) || !t.mark_bodies(c.id)) break;
         tip = c.id;
     }
+    // this tip shows the vote itself: vote_from answers at its first test, with or without the test of the epoch
     const pb::VoteSeen s = pb::vote_from(t, h[0].store(), pb::kRuledLaneParams, kVoteRp, with);
     const std::optional<pb::VoteSide> v = pb::vote_side(kVoteRp, s.rs, s.pos, h[0].ar(), with);
     check(t.best().id == tip && tip != old.tree.best().id && s.pos == t.best().pos && v && v->older && v->h_act == y
