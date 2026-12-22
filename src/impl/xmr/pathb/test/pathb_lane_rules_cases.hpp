@@ -7,8 +7,9 @@
 // src/impl/xmr/pathb/test/pathb_lane_rules_cases.hpp
 // The Path B case group of v37_xmr_lane_rules_kat (pathb_lane_rules.hpp):
 //   the field set (22 TLV ids = the K numbers, the codec byte K22, epoch_cur in
-//   the trailer); the epoch-0 TLV (263 B) and G per network against the
-//   independent goldens; rules_digest changes when any K value changes; a
+//   the trailer); the epoch-0 TLV (279 B) and G per network against the
+//   independent goldens; the first share's bounds in it, and a program
+//   without them refused both ways; rules_digest changes when any K value changes; a
 //   node whose compiled G differs refuses to start; LANE_RULES_MISMATCH names
 //   the first differing id with both values; unknown / missing / out-of-order
 //   ids and codec byte 1 refused; peers at another epoch_cur accepted; the 29
@@ -23,6 +24,7 @@
 #include <vector>
 
 #include "impl/xmr/pathb/pathb_ratchet_activation.hpp"
+#include "impl/xmr/pathb/test/pathb_kat_old_rules.hpp"
 
 namespace pathb_lane_rules_cases {
 
@@ -64,15 +66,15 @@ inline int run() {
     check(pb::kPathbRulesCodec == 2 && pb::kHelloTrailerBytes == 68, "K22 is the codec byte; epoch_cur travels in the trailer");
 
     // goldens per network
-    const char* G[4] = {"31ac3ccf21f4aa825bb1ef657fe418b9f58861c1698bbfe357649176fac54e55",
-                        "bf2df9c500f3cee6344b862917ab0234ec5e65e0fbccf10ad568bfc6080ae213",
-                        "45744e8c486eac5068f5e8179c8e96b7ecdb264ab43610447318b46ff3ffda49",
-                        "f91737946910674cbe8dac71618f5c02ab5c6c7d4a431163c9b4d2222ce67e0e"};
+    const char* G[4] = {"4e9ae632141f08b0e0d39bb2fddc1a3fd9a58335c72f218cf108f5ea99fa05d0",
+                        "66b2147d31255a8dbbc092bc0839e0d37a7ab1abbeea89c57b9d8fd87de16c4f",
+                        "e79ebedfc3c02a6c221e54fc95afc223c0c8072e054b34fcab2bf68138a92791",
+                        "7aa1a61459795f7abd65d5a12e2ca5f33f2288d72575ee770b86a7571d6e7b54"};
     for (int i = 0; i < 4; ++i) {
         const pb::LaneNet n = pb::kLaneNets[i];
         const pb::PathbLaneRules r = pb::epoch0_lane_rules(n);
         const std::string net(pb::lane_net_name(n));
-        check(pb::encode_lane_rules_tlv(r).size() == 263 && pb::rules_digest_preimage(r).size() == 294, net + ": TLV 263 B, preimage 294 B");
+        check(pb::encode_lane_rules_tlv(r).size() == 279 && pb::rules_digest_preimage(r).size() == 310, net + ": TLV 279 B, preimage 310 B");
         check(hx(pb::rules_digest(r)) == G[i], net + ": G = rules_digest(epoch 0) golden " + hx(pb::rules_digest(r)));
         check(pb::genesis_rules_digest(n) == pb::rules_digest(r), net + ": the compiled G equals rules_digest of the epoch-0 list");
         const pb::LaneRulesDecode d = pb::decode_rules_block(pb::rules_block(r));
@@ -83,6 +85,40 @@ inline int run() {
         pb::EpochTable bad = T;
         bad.compiled[0].digest[5] ^= 1;
         check(!pb::lane_rules_valid(n, bad).ok, net + ": a compiled G that differs from rules_digest of the list: the node refuses to start");
+    }
+    // the first share's two bounds stand in the list (0x07: fresh_max | least | most), so a program without them and this
+    // one refuse each other at HELLO. The list without them is the one such a program holds: its digest is the pinned old G.
+    const char* old_G[4] = {"31ac3ccf21f4aa825bb1ef657fe418b9f58861c1698bbfe357649176fac54e55",
+                            "bf2df9c500f3cee6344b862917ab0234ec5e65e0fbccf10ad568bfc6080ae213",
+                            "45744e8c486eac5068f5e8179c8e96b7ecdb264ab43610447318b46ff3ffda49",
+                            "f91737946910674cbe8dac71618f5c02ab5c6c7d4a431163c9b4d2222ce67e0e"};
+    for (int i = 0; i < 4; ++i) {
+        const pb::LaneNet n = pb::kLaneNets[i];
+        const std::string net(pb::lane_net_name(n));
+        const std::vector<std::uint8_t> ours = pb::rules_block(pb::epoch0_lane_rules(n));
+        const std::vector<std::uint8_t> old = pathb_kat::old_rules_block(ours);
+        std::vector<std::uint8_t> pre(pb::kLaneRulesDomain.begin(), pb::kLaneRulesDomain.end());
+        pre.insert(pre.end(), old.begin(), old.end());
+        check(old.size() == 266 && hx(::v37::sha256d(pre)) == old_G[i] && std::string(old_G[i]) != G[i],
+              net + ": the list without the first share's bounds has the old G, and this program's G is another");
+        const std::vector<std::uint8_t> v = pb::lane_rule_value(pb::epoch0_lane_rules(n), pathb_kat::kFreshId);
+        const std::string least = n == pb::LaneNet::Regtest ? "0000000000000000" : "3c00000000000000";
+        check(pb::lr_detail::hex(v.data(), v.size()) == "0200000000000000" + least + "5f00000000000000",
+              net + ": 0x07 = 2, the first share's least by the network, 95");
+        const pb::LaneRulesCompare c = pb::lane_rules_mismatch(ours, old);
+        const std::string theirs = pathb_kat::old_rules_answer(ours);
+        check(c.verdict == pb::LaneRulesVerdict::Refused && c.id == pathb_kat::kFreshId
+                      && c.text == "LANE_RULES_MISMATCH refused field=fresh_max" && theirs == c.text,
+              net + ": this program refuses the old list and the old program this one, with one line (" + c.text + " / " + theirs + ")");
+        check(pathb_kat::old_rules_answer(old).empty(), net + ": the old program's reading takes its own list");
+        // the same form, another least: the line names both values
+        pb::PathbLaneRules low = pb::epoch0_lane_rules(n);
+        low.first_least = 1;
+        const pb::LaneRulesCompare cl = pb::lane_rules_mismatch(ours, pb::rules_block(low));
+        check(cl.verdict == pb::LaneRulesVerdict::Mismatch && cl.id == pathb_kat::kFreshId
+                      && cl.text == "LANE_RULES_MISMATCH field=fresh_max ours=0200000000000000" + least
+                                            + "5f00000000000000 theirs=020000000000000001000000000000005f00000000000000",
+              net + ": another least height is a mismatch that names both values");
     }
     // regtest: a rig list differing in K30 only computes G at start; any other difference refuses
     pb::PathbLaneRules rig = pb::epoch0_lane_rules(pb::LaneNet::Regtest);

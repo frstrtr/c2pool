@@ -20,7 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 
-#include "impl/xmr/pathb/pathb_pool_identity.hpp"
+#include "impl/xmr/pathb/pathb_lane_rules.hpp"
 #include "impl/xmr/pathb/pathb_receipt_admission.hpp"
 #include "pathb_kat_check.hpp"
 

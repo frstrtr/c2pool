@@ -6,8 +6,8 @@
 // ---------------------------------------------------------------------------
 // v37_xmr_pathb_hello_kat (pathb_hello.hpp, pathb_lane_rules.hpp): the Path B
 // FB_HELLO rules block and the S4 trailer.
-//   the epoch-0 TLV golden (263 B) beside the 29-byte S3 golden (its seven
-//   S3 entries); the rules block = codec 2 | LE16 263 | TLV; an unknown id
+//   the epoch-0 TLV golden (279 B) beside the 29-byte S3 golden (its seven
+//   S3 entries); the rules block = codec 2 | LE16 279 | TLV; an unknown id
 //   (0x0c, K12, absent in v1) refused naming it; codec byte 1 refused naming
 //   K22; the 68-byte trailer round trip; a trailer of another length refused.
 //   S3b-3: the Path B tail (rules block | LE128 best_cum_work | best_tip |
@@ -23,7 +23,7 @@
 //   retarget_growth_den).
 //   S4w-a: the Path B FB_HELLO = head 53 B (0x40 | frame version 0x02 | 'C2XR'
 //   | u8 network | u32 chain_id | pool_id | u64 node_nonce | u16 listen_port)
-//   | tail 330 B | node key 32 B (zero until S6) | trailer 68 B = 483 B at
+//   | tail 346 B | node key 32 B (zero until S6) | trailer 68 B = 499 B at
 //   epoch 0, golden digest computed independently; round trip; a frame
 //   version 0x01 refused naming K22; a v1 HELLO of the pre-Path-B layout
 //   refused naming K22; a Path B HELLO fed to the pre-Path-B decoder (its
@@ -32,6 +32,8 @@
 //   compared at equal epoch_cur only; mmr_leaf_count against
 //   leaf_count(best_tip) only on a bound best tip, a mismatch closes the link
 //   with no strike; a self-connection; the trailer alarm local.
+//   A program whose list lacks the first share's bounds and this one refuse
+//   each other, naming fresh_max.
 // ---------------------------------------------------------------------------
 #include <array>
 #include <cctype>
@@ -50,6 +52,7 @@
 #include "impl/xmr/pathb/pathb_hello.hpp"
 #include "impl/xmr/pathb/pathb_lane_rules.hpp"
 #include "impl/xmr/pathb/pathb_pool_identity.hpp"
+#include "impl/xmr/pathb/test/pathb_kat_old_rules.hpp"
 #include "pathb_kat_check.hpp"
 
 #ifndef PATHB_SRC_DIR
@@ -64,7 +67,8 @@ namespace {
 const char* kS3Golden = "0901020a01010b0101110101180859003d0022005400190202011d0101";
 const char* kTlvMainnet =
         "01080a00000000000000020804470000000000000311700800000000000001090000000000000004086000000000000000050801"
-        "000000000000000608000000000000000007080200000000000000080810000000000000000901020a01010b01010f010110440a"
+        "00000000000000060800000000000000000718" "0200000000000000" "3c00000000000000" "5f00000000000000"
+        "080810000000000000000901020a01010b01010f010110440a"
         "00104014d413e6ccb14f0ba30999b97c8912a07321d893789b7f149810b7885b2cd7c7b3157741ab68969aeb7fe9ebd4fa3ec5ce"
         "4dcdc7b43249fdb40311cb03779e03110101120101142061affbea4c4ab212b9fbfd8b3a9ae6954840660890df6fca9d8027b8f0"
         "9738f41503031001170101180859003d0022005400190202011d01011e1901418800000000000080d8010000000000c05e0e0000"
@@ -117,20 +121,20 @@ void tail_vectors() {
     cw.hi = 0x100f0e0d0c0b0a09ull;
     const pb::HelloTail t = pb::make_hello_tail(r, cw, seq32(0x40), 3500123, 3);
     const std::vector<std::uint8_t> b = *pb::encode_hello_tail(t);
-    check(b.size() == 330 && std::vector<std::uint8_t>(b.begin(), b.begin() + 266) == pb::rules_block(r),
-          "tail = the rules block (266 B) | 64 B of state");
-    check(b[266] == 0x01 && b[273] == 0x08 && b[274] == 0x09 && b[281] == 0x10 && b[282] == 0x40 && b[313] == 0x5f &&
-                  b[314] == 0x5b && b[315] == 0x68 && b[316] == 0x35 && b[322] == 3 && b[329] == 0,
-          "tail state: LE128 best_cum_work 266, best_tip 282, LE64 best_h 314, LE64 mmr_leaf_count 322");
+    check(b.size() == 346 && std::vector<std::uint8_t>(b.begin(), b.begin() + 282) == pb::rules_block(r),
+          "tail = the rules block (282 B) | 64 B of state");
+    check(b.size() == 346 && b[282] == 0x01 && b[289] == 0x08 && b[290] == 0x09 && b[297] == 0x10 && b[298] == 0x40 &&
+                  b[329] == 0x5f && b[330] == 0x5b && b[331] == 0x68 && b[332] == 0x35 && b[338] == 3 && b[345] == 0,
+          "tail state: LE128 best_cum_work 282, best_tip 298, LE64 best_h 330, LE64 mmr_leaf_count 338");
     const pb::HelloTailDecode d = pb::decode_hello_tail(b);
-    check(d.error == pb::HelloTailError::None && d.tail == t && d.consumed == 330, "tail round trip");
+    check(d.error == pb::HelloTailError::None && d.tail == t && d.consumed == 346, "tail round trip");
 
     // bytes after the tail are not read by the tail decoder
     std::vector<std::uint8_t> more = b;
     for (std::uint8_t x = 0; x < 7; ++x) more.push_back(x);
     const pb::HelloTailDecode dm = pb::decode_hello_tail(more);
-    check(dm.error == pb::HelloTailError::None && dm.consumed == 330 && dm.tail == t,
-          "bytes after the tail: the tail decodes alone and consumes 330 B");
+    check(dm.error == pb::HelloTailError::None && dm.consumed == 346 && dm.tail == t,
+          "bytes after the tail: the tail decodes alone and consumes 346 B");
 
     std::vector<std::uint8_t> c1 = b;
     c1[0] = 1;
@@ -329,7 +333,9 @@ void forbidden_literals() {
 // ---------------------------------------------------------------------------
 // S4w-a: the Path B HELLO
 // ---------------------------------------------------------------------------
-const char* kHello483Sha256d = "04841c4b59ada702437f884e14175c64c32b695302ccd72f2dc5ed59a3359f8a";
+const char* kHelloSha256d = "55411ba9ecc4c221928b8a67dfda26e780305caad585dafed5b4c409bee1ecbd";
+// The same HELLO from a program whose list of rules lacks the first share's bounds (483 B).
+const char* kOldHelloSha256d = "04841c4b59ada702437f884e14175c64c32b695302ccd72f2dc5ed59a3359f8a";
 
 pb::PathbHello golden_hello() {
     const pb::Hash32 genesis = pb::pool_genesis_derived(seq32(0x10), "attempt 11: the last flag day");
@@ -373,18 +379,18 @@ std::vector<std::uint8_t> legacy_hello_v1(std::uint8_t network, std::uint32_t ch
 void s4wa_hello() {
     const pb::PathbHello g = golden_hello();
     const std::optional<std::vector<std::uint8_t>> f = pb::encode_pathb_hello(g);
-    check(f && f->size() == 483, "Path B HELLO is 483 B at epoch 0");
-    check(f && hex(::v37::sha256d(*f).data(), 32) == kHello483Sha256d, "Path B HELLO golden (independent recompute)");
+    check(f && f->size() == 499, "Path B HELLO is 499 B at epoch 0");
+    check(f && hex(::v37::sha256d(*f).data(), 32) == kHelloSha256d, "Path B HELLO golden (independent recompute)");
     check(f && (*f)[0] == 0x40 && (*f)[1] == 0x02 && (*f)[2] == 'C' && (*f)[5] == 'R' && (*f)[6] == 0
                   && (*f)[7] == 0xCD && (*f)[8] == 0xAB,
           "head: 0x40 | 0x02 | 'C2XR' | u8 network | u32 chain_id LE");
     check(f && std::equal(g.pool_id.begin(), g.pool_id.end(), f->begin() + 11) && (*f)[43] == 0x88 && (*f)[51] == 0x01
                   && (*f)[52] == 0x94,
           "head: pool_id at 11, u64 node_nonce at 43, u16 listen_port at 51 (53 B)");
-    check(f && (*f)[53] == 2 && (*f)[54] == 0x07 && (*f)[55] == 0x01, "the tail at 53: codec 2 | LE16 263");
+    check(f && (*f)[53] == 2 && (*f)[54] == 0x17 && (*f)[55] == 0x01, "the tail at 53: codec 2 | LE16 279");
     bool key_zero = f.has_value();
-    for (std::size_t i = 383; key_zero && i < 415; ++i) key_zero = (*f)[i] == 0;
-    check(key_zero && f && (*f)[419] == 0x80, "the S6 key slot (zeros) at 383, then the trailer at 415");
+    for (std::size_t i = 399; key_zero && i < 431; ++i) key_zero = (*f)[i] == 0;
+    check(key_zero && f && (*f)[435] == 0x80, "the S6 key slot (zeros) at 399, then the trailer at 431");
     const pb::PathbHelloDecode d = f ? pb::decode_pathb_hello(*f) : pb::PathbHelloDecode{};
     check(d.error == pb::HelloError::None && d.hello == g, "Path B HELLO round trip");
 
@@ -441,6 +447,21 @@ void s4wa_hello() {
         check(e.verdict == pb::HelloVerdict::Accept && e.other_epoch, "another epoch_cur: accepted and shown, not compared");
     }
 
+    // a program whose list lacks the first share's bounds: its HELLO refused here, this one's there, with one line
+    {
+        pb::PathbHello t = g;
+        t.tail.rules = pathb_kat::old_rules_block(g.tail.rules);
+        const std::optional<std::vector<std::uint8_t>> of = pb::encode_pathb_hello(t);
+        check(of && of->size() == 483 && hex(::v37::sha256d(*of).data(), 32) == kOldHelloSha256d,
+              "the old program's HELLO: 483 B, the golden of before");
+        const pb::HelloCheck r = of ? pb::pathb_hello_receive(ours, *of, unbound, b0, F) : pb::HelloCheck{};
+        const std::string back = pathb_kat::old_rules_answer(d.hello.tail.rules);
+        check(r.verdict == pb::HelloVerdict::Refuse && r.reason == pb::HelloReason::LaneRules && r.id == pathb_kat::kFreshId
+                      && r.strike == 0 && r.text == "LANE_RULES_MISMATCH refused field=fresh_max" && back == r.text,
+              "a program without the first share's bounds and this one refuse each other at HELLO, no strike (" + r.text
+                      + " / " + back + ")");
+    }
+
     // mmr_leaf_count: only on a bound best tip; a mismatch closes, no strike
     {
         const std::uint64_t H = b0 + F + 12345 - 1;  // leaf_count(H) = 12345
@@ -474,7 +495,7 @@ void s4wa_hello() {
             const pb::PathbHelloDecode kd = kf ? pb::decode_pathb_hello(*kf) : pb::PathbHelloDecode{};
             pb::PathbHello got;
             const pb::HelloCheck kr = kf ? pb::pathb_hello_receive(ours, *kf, unbound, b0, F, &got) : pb::HelloCheck{};
-            check(kf && kf->size() == 483 && (*kf)[383] == key[0] && (*kf)[414] == key[31] && kd.error == pb::HelloError::None
+            check(kf && kf->size() == 499 && (*kf)[399] == key[0] && (*kf)[430] == key[31] && kd.error == pb::HelloError::None
                           && got.node_key == key && kr.verdict == pb::HelloVerdict::Accept && kr.strike == 0
                           && !kr.trailer_alarm,
                   "ruling 52: node-key slot " + pb::pid_detail::hex(key).substr(0, 8)
@@ -484,7 +505,7 @@ void s4wa_hello() {
         pb::PathbHello t = g;
         t.node_nonce = 0xABCDEF;
         const std::vector<std::uint8_t> full = *pb::encode_pathb_hello(t);
-        const std::vector<std::uint8_t> in_slot(full.begin(), full.begin() + 383 + 16);
+        const std::vector<std::uint8_t> in_slot(full.begin(), full.begin() + 399 + 16);
         const std::vector<std::uint8_t> in_tail(full.begin(), full.begin() + 300);
         const pb::HelloCheck a1 = pb::pathb_hello_receive(ours, in_slot, unbound, b0, F);
         const pb::HelloCheck a2 = pb::pathb_hello_receive(ours, in_tail, unbound, b0, F);
@@ -495,10 +516,10 @@ void s4wa_hello() {
     // truncated and trailing bytes
     {
         std::vector<std::uint8_t> s(f->begin(), f->end() - 1);
-        check(pb::decode_pathb_hello(s).error == pb::HelloError::Trailer, "a 482-byte HELLO refused");
+        check(pb::decode_pathb_hello(s).error == pb::HelloError::Trailer, "a 498-byte HELLO refused");
         std::vector<std::uint8_t> l = *f;
         l.push_back(0);
-        check(pb::decode_pathb_hello(l).error == pb::HelloError::Trailer, "a 484-byte HELLO refused");
+        check(pb::decode_pathb_hello(l).error == pb::HelloError::Trailer, "a 500-byte HELLO refused");
     }
 }
 
@@ -507,12 +528,12 @@ void s4wa_hello() {
 int main() {
     const pb::PathbLaneRules r = pb::epoch0_lane_rules(pb::LaneNet::Mainnet);
     const std::vector<std::uint8_t> t = pb::encode_lane_rules_tlv(r);
-    check(t.size() == 263 && hex(t.data(), t.size()) == kTlvMainnet, "epoch-0 TLV golden, 263 B (mainnet)");
+    check(t.size() == 279 && hex(t.data(), t.size()) == kTlvMainnet, "epoch-0 TLV golden, 279 B (mainnet)");
     const std::vector<std::uint8_t> s3 = subset(t, {0x09, 0x0a, 0x0b, 0x11, 0x18, 0x19, 0x1d});
     check(s3.size() == 29 && hex(s3.data(), s3.size()) == kS3Golden, "its seven S3 entries are the 29-byte S3 golden");
     const std::vector<std::uint8_t> blk = pb::rules_block(r);
-    check(blk.size() == 266 && blk[0] == 2 && blk[1] == 0x07 && blk[2] == 0x01, "rules block = codec 2 | LE16 263 | TLV");
-    check(pb::rules_digest_preimage(r).size() == 294, "rules_digest preimage 294 B");
+    check(blk.size() == 282 && blk[0] == 2 && blk[1] == 0x17 && blk[2] == 0x01, "rules block = codec 2 | LE16 279 | TLV");
+    check(pb::rules_digest_preimage(r).size() == 310, "rules_digest preimage 310 B");
 
     // unknown id 0x0c (K12, absent in v1) between 0x0b and 0x0f
     std::vector<std::uint8_t> bad;

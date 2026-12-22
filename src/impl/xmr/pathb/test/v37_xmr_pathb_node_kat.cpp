@@ -1807,7 +1807,7 @@ void launchorder() {
 // gives a G of its own (rules_digest of the rig list) and K30 of its own, the start-up checks pass, and a kind-2
 // file naming epoch 1 (not compiled) passes the table checks at fixed = start + GRACE; refused off regtest.
 void regtestk30() {
-    const pb::Hash32 golden = pb::hash_from_hex("f91737946910674cbe8dac71618f5c02ab5c6c7d4a431163c9b4d2222ce67e0e");
+    const pb::Hash32 golden = pb::hash_from_hex("7aa1a61459795f7abd65d5a12e2ca5f33f2288d72575ee770b86a7571d6e7b54");
     const pb::PathbLaneRules def = pb::epoch0_lane_rules(pb::LaneNet::Regtest);
     const std::optional<pb::Hash32> g0 = pb::genesis_digest_for(pb::LaneNet::Regtest, def);
     const pb::RatchetParams k30{4, 8, 40};

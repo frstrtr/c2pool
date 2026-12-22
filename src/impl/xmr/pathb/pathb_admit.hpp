@@ -67,8 +67,8 @@
 #include "pathb_header_index.hpp"
 #include "pathb_header_rules.hpp"
 #include "pathb_joiner.hpp"  // journal_j0
+#include "pathb_lane_rules.hpp"  // kGenesisMinDepth
 #include "pathb_params.hpp"
-#include "pathb_pool_identity.hpp"  // kGenesisMinDepth
 #include "pathb_ratchet_activation.hpp"
 #include "pathb_receipt_admission.hpp"
 #include "pathb_window_cache.hpp"

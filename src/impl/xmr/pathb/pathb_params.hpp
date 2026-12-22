@@ -130,7 +130,7 @@ struct FreshRange {
 // The range on a tip at position `pos_tip`: 0 to Fresh. Position 0 alone is no share: it is the pool's start, some hours
 // old when the pool begins. A share on it, the pool's first among them, may stand on the newest Monero block: up to F - 1
 // heights above it, the most that seals no bin in one step (K04), and `first_least` at the least (first_share_least,
-// pathb_pool_identity.hpp). Verdict and builder read this one function.
+// pathb_lane_rules.hpp). Verdict, builder and the rules' digest read this one function.
 inline constexpr FreshRange fresh_range(std::uint64_t pos_tip, const LaneParams& p, std::uint64_t first_least) noexcept {
     return pos_tip == 0 ? FreshRange{first_least, p.open_bins - 1} : FreshRange{0, p.fresh_max};
 }
