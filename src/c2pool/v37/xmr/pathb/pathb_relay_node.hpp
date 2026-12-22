@@ -169,6 +169,9 @@ struct PathbRelayOptions {
     std::size_t verify_queue_max = 4096;
     std::size_t parked_max = kRuledLaneParams.open_bins * (1 + kRuledLaneParams.r_max);  // --relay-parked-max
     std::uint32_t park_retry_ms = 500;  // --relay-park-retry-ms: a parked job's wait before its next try
+    // the least time between two Monero tip events that count a failed keying for the jobs held on the seed (main:
+    // --poll-ms, however fast the passes follow one another; 0: every event counts)
+    std::uint32_t seed_fail_ms = 0;
     // the frame meter (0: relay_frame_meter_default): --relay-frame-rate-x (the multiple of the live rate),
     // --relay-frame-burst, --relay-frame-start, --relay-frame-keys
     std::uint64_t frame_rate_x = 0;
@@ -2441,7 +2444,8 @@ private:
     // source with the most jobs loses its oldest. They run again when their seed is keyed (on_seed_keyed), at once
     // when it is keyed already (read under vmtx_, which on_seed_keyed takes after the keying is installed), and all
     // of them at each Monero tip event (on_monero_tip); a job is dropped at the second tip event in its life that finds
-    // its seed's keying failed since the previous event and the seed not keyed (no strike, no ban).
+    // its seed's keying failed since the previous event and the seed not keyed (no strike, no ban). Two events that
+    // count so lie seed_fail_ms apart at the least; one between them runs the jobs again and leaves the count.
     void hold_by_seed(Job j, const Hash32& seed) {
         if (j.peer == PathbNode::kOwnPeer) {  // the node's own work: no cap, no drop; tried again
             park_job(std::move(j), now_ms() + o_.park_retry_ms);
@@ -2489,11 +2493,15 @@ private:
     }
     // Into the verify queue: every job held for any seed. A seed in key_failed_ (its keying failed since the last tip
     // event) that is not keyed now counts one for each of its jobs; a job at kSeedKeyFailsMax is dropped (`expired`;
-    // no strike, no ban). key_failed_ is cleared.
+    // no strike, no ban). key_failed_ is cleared, but by an event too soon after the last one that counted: it counts
+    // nothing and leaves key_failed_ to the next.
     std::size_t release_all_seed_held_locked(std::size_t& expired) {
+        const std::uint64_t now = now_ms();
+        const bool counts = !seed_counted_ms_ || now - *seed_counted_ms_ >= o_.seed_fail_ms;
+        if (counts && !key_failed_.empty()) seed_counted_ms_ = now;
         std::size_t n = 0;
         for (auto& [s, dq] : seed_held_) {
-            const bool counted = key_failed_.count(s) != 0 && !(seed_resident_ && seed_resident_(s));
+            const bool counted = counts && key_failed_.count(s) != 0 && !(seed_resident_ && seed_resident_(s));
             for (SeedHeld& h : dq) {
                 if (counted && ++h.job.key_fails >= kSeedKeyFailsMax) {
                     ++expired;
@@ -2506,7 +2514,7 @@ private:
         seed_held_.clear();
         seed_src_.clear();
         seed_held_n_ = 0;
-        key_failed_.clear();
+        if (counts) key_failed_.clear();
         st_.seed_held_expired += expired;
         st_.queue_dropped += expired;
         return n;
@@ -5526,7 +5534,8 @@ private:
     std::size_t seed_held_n_ = 0;
     std::uint64_t seed_seq_ = 0;
     std::function<bool(const Hash32&)> seed_resident_;
-    std::set<Hash32> key_failed_;  // the seeds whose keying failed since the last tip event (vmtx_)
+    std::set<Hash32> key_failed_;  // the seeds whose keying failed since the last tip event that counts (vmtx_)
+    std::optional<std::uint64_t> seed_counted_ms_;  // when an event last counted a failed keying (vmtx_)
     std::mutex nkmtx_;                                     // fold_wait_, join_wait_seed_ (a leaf lock)
     std::map<std::uint64_t, Hash32> fold_wait_;            // a catch-up comparison stopped on a seed not keyed
     std::optional<Hash32> join_wait_seed_;                 // a join attempt ended on a seed not keyed

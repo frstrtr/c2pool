@@ -20010,6 +20010,7 @@ struct GkRig {
     std::vector<std::uint8_t> frame;
     std::uint32_t mined = 0;
     bool caught = false, placed_l = false;
+    std::uint32_t seed_fail_ms = 0;  // V's option of that name, set before start()
     GkRig() : h(with_br2(net)) {}
     pb::PathbRelayNode& rv() { return *v.relay; }
     pb::RxKeyer& K() { return *V.io.keyer; }
@@ -20020,7 +20021,9 @@ struct GkRig {
         L.rows.tip = kBr2Top;
         V.rows.rows = &net.rows;
         l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
-        v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+        v = kat_relay(
+                h, w, table0(net), false, false, [this](pb::PathbRelayOptions& o) { o.seed_fail_ms = seed_fail_ms; }, nullptr,
+                rx_io(V, net));
         rx_wire(V, rv());
         mined = mine_br2(h, l.node, 7000);
         w.connect(0, 1);
@@ -20378,6 +20381,9 @@ void keyerorder() {
 //                    (d) a job at 1, its retry
 //                    failed, the seed keyed with no callback before the event: released, placed; (e) a job at 1, its
 //                    retry queued and not pumped across the next event: not counted, held; pumped: placed
+//   seedfailtime     seed_fail_ms: a second failure and a tip event right after the one that counted (the next pass of the
+//                    serve loop): the job runs again, asked again and held, not counted; that failure counts at the first
+//                    event after the time: dropped
 //   seedcarry        a job at 1 through each copy of the count: (a) test_effects' not_keyed, retry and rerun frames;
 //                    (b) the placement re-hold; (c) the node's park, taken back at 1; (d) a frame parked by V's node at 1
 //                    run again through rerun_digests; (e) a receipt job at 1 parked on its seed, taken back and run
@@ -20501,6 +20507,40 @@ void seedfailend() {
     check(placed_e, "seedfailend (e): a job at 1, its retry queued and not pumped across the next event: not counted, "
                     "held; pumped: placed");
     g.counts();
+}
+
+void seedfailtime() {
+    GkRig g;
+    g.seed_fail_ms = 5000;
+    g.start();
+    pb::RxKeyer& K = g.K();
+    pb::PathbRelayNode& rv = g.rv();
+    const bool setup = g.mined > 0 && g.caught && g.placed_l && rv.seed_held(g.seed) == 1 && K.queued() == 1;
+    g.V.eng.failing(true);
+    (void)K.pump();
+    g.w.run();
+    g.event();  // counted: the job at 1
+    const bool first = K.queued() == 1 && rv.seed_held(g.seed) == 1 && g.expired() == 0;
+    (void)K.pump();
+    g.w.run();
+    const std::uint64_t again0 = rv.stats().seed_held_released.load();
+    g.event();  // at the same time
+    const std::uint64_t again = rv.stats().seed_held_released.load() - again0;
+    const bool kept = K.queued() == 1 && rv.seed_held(g.seed) == 1 && g.expired() == 0;
+    g.h.now += g.seed_fail_ms / 1000 - 1;
+    g.event();
+    const bool still = rv.seed_held(g.seed) == 1 && g.expired() == 0;
+    g.h.now += 1;
+    g.event();
+    const bool gone = rv.seed_held() == 0 && g.expired() == 1 && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0;
+    g.V.eng.failing(false);
+    std::printf("  seedfailtime: setup %d, first %d, kept %d (run again %llu), still %d, gone %d (dropped %llu)\n", setup ? 1 : 0,
+                first ? 1 : 0, kept ? 1 : 0, (unsigned long long)again, still ? 1 : 0, gone ? 1 : 0,
+                (unsigned long long)g.expired());
+    check(setup && first && kept && again == 1 && still,
+          "seedfailtime: a second failure inside seed_fail_ms: the tip events run the held job again and do not count (" +
+                  std::to_string(kept ? 1 : 0) + ", " + std::to_string(still ? 1 : 0) + ")");
+    check(first && kept && gone, "seedfailtime: that failure counts at the first event after the time: dropped, no strike, no ban");
 }
 
 // seedcarry's rig: GkRig; V's held job placed; L's next carriers c1 (on V's tip) and c2 (on c1) not delivered; branch
@@ -27994,6 +28034,7 @@ int main(int argc, char** argv) {
                                 {"keyerfail", keyerfail, 2},
                                 {"keyerorder", keyerorder, 0},
                                 {"seedfailend", seedfailend, 2},
+                                {"seedfailtime", seedfailtime, 2},
                                 {"seedcarry", seedcarry, 18},
                                 {"seedheldrelease", seedheldrelease, 1},
                                 {"foldwaitgone", foldwaitgone, 2},

@@ -1348,6 +1348,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             return 2;
         }
     }
+    ro.seed_fail_ms = poll_ms;  // however fast the passes follow one another
     if (pf.claim_alarm_rate_milli) ro.claim_alarm_rate_milli = *pf.claim_alarm_rate_milli;     // P-50
     if (pf.join_min_peers) ro.join_min_peers = static_cast<std::size_t>(*pf.join_min_peers);  // P-40
     std::string book_path;
