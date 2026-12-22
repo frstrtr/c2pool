@@ -495,6 +495,7 @@ const std::vector<FlagRow>& flag_table() {
         {"--pool-genesis-from", Cls::New, {{"100:" + H64 + ":headline"}}},
         {"--pool-genesis-height", Cls::New, {{"100"}}},
         {"--stratum-min-diff-shift", Cls::New, {{"0"}, {"6"}}},
+        {"--stratum-tell-not-counted", Cls::New, {{}}},
         {"--vote", Cls::New, {{"no"}}},
         {"--cba-monerod-compare", Cls::Removed, {{}}},
         {"--cba-monerod-fallback", Cls::Removed, {{}}},

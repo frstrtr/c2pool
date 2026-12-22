@@ -410,6 +410,7 @@ What the flags do:
 | `--relay-discovery <on\|off>` | ask the peers for more peers, keep a list of them and dial them (default on) |
 | `--payout-address <addr>` | the payee of the in-process miner's jobs |
 | `--stratum-bind-host <ip>`, `--stratum-port <p>` | where miners connect (default `127.0.0.1:3333`) |
+| `--stratum-tell-not-counted` | tell a miner in one line when a share that was answered OK did not count (default off, see [Shares that do not count](#72-shares-that-do-not-count)) |
 | `--give-author-pct <p>` | the author's weight share in this node's jobs, in percent |
 | `--node-owner-fee-pct <p>`, `--node-owner-address <addr>` | the node owner's weight share in this node's jobs, and its standard address |
 | `--mine [threads]` | the in-process RandomX CPU miner on this node's jobs |
@@ -582,13 +583,39 @@ connections to the first one in a row, with `retry-pause` seconds between them.
 It keeps trying the first one and comes back when that login works again.
 
 The miner does **not** move while this node is up but has no work to give (the
-log says `template: none`). The node keeps its miners connected then, answers
-shares on the withdrawn job with `Stale share`, and sends a new job as soon as
-it has a template.
+log says `template: none`). The node keeps its miners connected then and sends
+a new job as soon as it has a template. Work on the job it took back still
+counts while the reason passes by itself (no peer, catching up, a missing
+input), a Monero block on that job can still win, and the node can check the
+share. Any other share on it is answered `Stale share`.
 
 If that lasts, put the second node first in the miner's list, or stop this
 node: its miners then move on. A stopped node does not catch up with the
 network, so start it again later.
+
+### 7.2 Shares that do not count
+
+A share is checked before it is answered. The pool's rules judge it after
+that, sometimes later: when a missing block has arrived, or when a carrier
+places it. If it does not count in the end, the log says so, one line each:
+
+`client 7 share NOT COUNTED: <reason> (<which share>)`
+
+| Reason | What it means |
+|---|---|
+| `its job was withdrawn`, `its job is not kept any more` | the share came too late for its job |
+| `too old for its place in the pool's chain`, `its block height is closed in the pool's chain` | the pool's chain went on without it |
+| `below the pool's share difficulty`, `refused by the pool's rules (row R..)` | the rules do not accept it |
+| `this node's data is broken`, `this node is still taking over the pool's chain`, `this node took over another chain of the pool`, `the chain switched and its body is not held` | this node cannot count it. With broken data, restart the node. |
+
+With `--stratum-tell-not-counted` the miner gets the same reason in its own
+log, `Share not counted: <reason>.`, once per connection and reason until a
+share counts again. No reply changes and no connection is closed. It is off
+because it was read in the code of XMRig 6.27.0 only: other miner programs and
+proxies may answer such a line in another way.
+
+A miner whose connection breaks loses no share that this node had already
+read: such shares are still checked, only the reply is missing.
 
 ## 8. Read the status block
 

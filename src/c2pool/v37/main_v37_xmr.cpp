@@ -156,6 +156,7 @@ static std::optional<std::uint32_t>      g_stratum_submit_burst;      // --strat
 static std::optional<std::uint32_t>      g_stratum_ban_seconds;       // --stratum-ban-seconds S
 static std::optional<std::array<int, 4>> g_stratum_share_score;       // --stratum-share-score BAD,GOOD,BAN,CAP
 static std::optional<std::uint32_t>      g_stratum_login_timeout_ms;  // --stratum-login-timeout-ms MS
+static bool                              g_stratum_tell_not_counted = false;   // --stratum-tell-not-counted
 static std::uint32_t g_stratum_min_diff_shift = pbs::kStratumMinDiffShiftDefault;   // --stratum-min-diff-shift S
 
 // The Path B relay node's transport knobs.
@@ -815,6 +816,7 @@ static o2::StratumListenerOptions listener_options_of(const XmrNodeConfig& cfg) 
         lo.max_score = (*g_stratum_share_score)[3];
     }
     if (g_stratum_login_timeout_ms) lo.login_timeout_ms = static_cast<int>(*g_stratum_login_timeout_ms);
+    lo.tell_not_counted = g_stratum_tell_not_counted;
     return lo;
 }
 
@@ -1488,12 +1490,27 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     GatedShareSink sink(rx, jobs, *arm);
     std::atomic<std::uint64_t> own_shares{0}, own_placed{0}, own_pending{0}, own_other{0}, own_below_d{0}, own_stale{0};
     std::atomic<std::uint64_t> own_waited{0}, own_late{0}, own_lost{0};  // waited for an input; of them counted; not counted
+    // THE WORDS about a share that was answered OK and does not count: one log line each, and the miner's line when it
+    // is asked for (StratumListener::share_not_counted). The reasons are the node's own flags, its rules' refusal, and
+    // what the job source says of the job. The listener is set before it starts.
+    o2::StratumListener* told = nullptr;
+    const auto not_counted = [&told](std::uint64_t client, const std::string& what, const std::string& why) {
+        if (told != nullptr) told->share_not_counted(client, what, why);
+    };
+    const auto share_name = [](std::uint32_t template_id, std::uint32_t nonce) {
+        return "template " + std::to_string(template_id) + " nonce " + std::to_string(nonce);
+    };
+    const auto node_why = [&relay] {
+        return relay->with_node([](pb::PathbNode& n) {
+            return n.can_judge_own() ? std::string() : std::string(n.cannot_judge());
+        });
+    };
     // the own share path: PathbRelayNode::own_share (on_own_share under the node lock; one that waits for an input is
     // parked and run again by the relay); a RandomX failure keeps the share (job, nonce, pow hash) and the serve loop
     // runs it again until it is placed or it no longer waits (own_share_waits)
     pb::OwnShareRunner own_runner(
             [&relay](const pb::OwnShare& o) {
-                return relay->own_share(o.job, o.nonce, o.pow_hash);
+                return relay->own_share(o.job, o.nonce, o.pow_hash, o.client);
             },
             [&jobs, &relay](const pb::OwnShare& o) {
                 const std::optional<std::uint64_t> best = relay->with_node([](pb::PathbNode& n) { return n.best_record(); });
@@ -1502,30 +1519,30 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             [&](const std::string& l) {
                 std::lock_guard<std::mutex> lk(relay_log_mtx);
                 relay_log.push_back("ALARM: " + l);
+            },
+            [&](const pb::OwnShare& o) {
+                const std::optional<std::uint64_t> best = relay->with_node([](pb::PathbNode& n) { return n.best_record(); });
+                not_counted(o.client, share_name(o.template_id, o.nonce),
+                            pb::kept_refusal(jobs, o, best, pb::kRuledLaneParams.open_bins, node_why()));
             });
-    const auto own_line = [&](std::string l) {
-        std::lock_guard<std::mutex> lk(relay_log_mtx);
-        relay_log.push_back(std::move(l));
-    };
-    const auto own_not_counted = [&](const pb::Hash32& id, const std::string& why) {
-        own_line("own share " + hex_of(id).substr(0, 12) + " NOT COUNTED: " + why);
-    };
     const auto count_own = [&](const pb::NodeEventResult& r) {
         if (r.action == pb::NodeAction::Placed || r.action == pb::NodeAction::Switched) own_placed.fetch_add(1);
         else if (r.action == pb::NodeAction::Pending) own_pending.fetch_add(1);
         else if (r.action == pb::NodeAction::Parked) own_waited.fetch_add(1);  // its end comes with take_own_ends
         else own_other.fetch_add(1);
-        if (!r.own_refused.empty()) own_not_counted(r.own_id, r.own_refused);
+        if (!r.own_refused.empty()) not_counted(r.own_tag, "receipt " + hex_of(r.own_id).substr(0, 12), r.own_refused);
+        else if (r.action != pb::NodeAction::Parked && told != nullptr) told->share_counted(r.own_tag);
     };
     // the own shares whose end came after their submit: once per pass and at the stop
     const auto own_ends = [&] {
         for (const pb::PathbNode::OwnEnd& e : relay->take_own_ends()) {
             if (e.why.empty()) {
                 own_late.fetch_add(1);
+                if (told != nullptr) told->share_counted(e.tag);
                 continue;
             }
             own_lost.fetch_add(1);
-            own_not_counted(e.id, e.why);
+            not_counted(e.tag, "receipt " + hex_of(e.id).substr(0, 12), e.why);
         }
     };
     sink.set_on_share([&](const strat::AcceptedShare& s) {
@@ -1533,21 +1550,25 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         if (g_web) g_web->on_share(static_cast<double>(j ? j->d : 0), s.address, s.worker);
         if (!j) {
             own_stale.fetch_add(1, std::memory_order_relaxed);
+            not_counted(s.client, share_name(s.template_id, s.nonce),
+                        pb::job_refusal(jobs, s.template_id, s.extra_nonce, node_why()));
             return;
         }
         unsigned char h[32];
         std::copy(s.pow_hash.begin(), s.pow_hash.end(), h);
         if (!::xmr::coin::check_hash(h, j->d)) {
             own_below_d.fetch_add(1, std::memory_order_relaxed);
+            not_counted(s.client, share_name(s.template_id, s.nonce), "below the pool's share difficulty");
             return;
         }
         own_shares.fetch_add(1, std::memory_order_relaxed);
-        if (const std::optional<pb::NodeEventResult> r =
-                    own_runner.submit(pb::own_share_of(s.template_id, s.extra_nonce, *j, s.nonce, s.pow_hash, s.arrival)))
+        if (const std::optional<pb::NodeEventResult> r = own_runner.submit(
+                    pb::own_share_of(s.template_id, s.extra_nonce, *j, s.nonce, s.pow_hash, s.arrival, s.client)))
             count_own(*r);
     });
 
     o2::StratumListener listener(jobs, rx, sink, listener_options_of(cfg));
+    told = &listener;
     std::uint32_t en_base = 0;
     {
         std::random_device rd;
@@ -2421,8 +2442,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     sops.stop_relay = [&] {
         relay->stop();
         own_ends();
-        if (const std::size_t n = relay->own_waiting(); n != 0)
-            own_line("own shares: " + std::to_string(n) + " NOT COUNTED: they wait for an input and this node stops");
+        const std::size_t waiting = relay->own_waiting(), kept = own_runner.kept();
+        if (waiting + kept != 0)
+            std::printf("stop: %zu own share(s) NOT COUNTED: %zu wait for an input, %zu for a RandomX hash, and this node "
+                        "stops\n", waiting + kept, waiting, kept);
     };
     sops.save = [&] {
         rows_saver.last();  // after a running save; before the native node goes, whose index a save reads
@@ -2695,6 +2718,7 @@ static void print_help() {
             "  --stratum-ban-seconds <s>    address ban (default ceil(burst / refill))\n"
             "  --stratum-share-score B,G,K,M  share score: bad B, good G, ban at K, cap M (default -3,1,-9,0)\n"
             "  --stratum-login-timeout-ms <ms>  no login by then: banned (default 5000; 0 = off)\n"
+            "  --stratum-tell-not-counted   tell a miner once why a share answered OK did not count (default off)\n"
             "  --payout-address <addr>      the payee of the in-process miner's jobs\n"
             "  --mine [threads]             the in-process RandomX CPU miner on this node's jobs\n"
             "  --mine-threads <n>  --mine-fast  --mine-msr  --mine-no-huge-pages  --mine-no-affinity\n"
@@ -2796,6 +2820,7 @@ int main(int argc, char** argv) {
                 g_stratum_submit_burst = b;
             } else if (a == "--stratum-ban-seconds") g_stratum_ban_seconds = static_cast<std::uint32_t>(u64(std::numeric_limits<int>::max()));
             else if (a == "--stratum-login-timeout-ms") g_stratum_login_timeout_ms = static_cast<std::uint32_t>(u64(std::numeric_limits<int>::max()));
+            else if (a == "--stratum-tell-not-counted") g_stratum_tell_not_counted = true;
             else if (a == "--stratum-share-score") {
                 const std::string v = value();
                 std::vector<std::string> toks;

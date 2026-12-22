@@ -94,7 +94,8 @@
 //                    (get_job/rebuild_blob — the source must be safe for a
 //                    concurrent reader), IPowVerifier, IShareSink callbacks.
 //   any thread:      notify_new_template(), set_stratum_budget(),
-//                    request_stop(), stats(), drain_log(), bound_port().
+//                    request_stop(), stats(), drain_log(), bound_port(),
+//                    share_not_counted(), share_counted().
 //   main thread:     bind(), start(), stop() (joins), destructor;
 //                    stop_intake() (waits for the loop's next pass);
 //                    drain_submits() (joins the loop, then runs the
@@ -204,6 +205,10 @@ struct StratumListenerOptions {
     bool          submit_vardiff = false;
     std::uint32_t vardiff_shares_per_window = kXmrVardiffSharesPerWindow;   // n*
     std::uint32_t min_diff_shift = pbs::kStratumMinDiffShiftDefault;        // s (--stratum-min-diff-shift)
+    // Tell a miner that a share answered OK did not count (share_not_counted): one line, once per connection and reason
+    // until a share of that connection counts again. Off: not one byte more goes to a miner; the node's log says it
+    // either way.
+    bool          tell_not_counted = false;
 };
 
 // Point-in-time counters (all monotone since start(), except `active`).
@@ -535,6 +540,26 @@ public:
         wake();
     }
 
+    // A SHARE THAT WAS ANSWERED OK AND DOES NOT COUNT (any thread). `client`: the connection it came on
+    // (AcceptedShare::client; 0: the node's own miner), `what` names the share, `why` the reason. One log line per
+    // share. With tell_not_counted the miner is told as well: the line is queued here and sent by the listener thread
+    // after its verification step, so it never touches the verdict on a submit, and to a connection looked up again
+    // then: nothing is sent to a closed one.
+    void share_not_counted(std::uint64_t client, const std::string& what, const std::string& why) {
+        log((client ? "client " + std::to_string(client) : std::string("the node's own miner")) + " share NOT COUNTED: " +
+            why + (what.empty() ? std::string() : " (" + what + ")"));
+        queue_word(client, why);
+    }
+    // A share of `client` counts (any thread): a reason told before is told again when it comes back.
+    void share_counted(std::uint64_t client) { queue_word(client, std::string()); }
+    // The line of share_not_counted. A CryptoNote-stratum miner reads a message with a method, an error object and no
+    // number as id as no answer to a request: it is printed in the miner's log and the connection stays (read for XMRig
+    // 6.27.0; other programs and proxies: not shown).
+    static std::string not_counted_line(const std::string& why) {
+        return "{\"id\":null,\"jsonrpc\":\"2.0\",\"method\":\"message\",\"error\":{\"message\":\"Share not counted: " + why +
+               ".\"}}\n";
+    }
+
     StratumListenerStats stats() const {
         StratumListenerStats s;
         s.connections      = m_stats.connections.load(std::memory_order_relaxed);
@@ -656,6 +681,7 @@ private:
         std::deque<Pending> pending;                 // submits awaiting verification
         std::set<std::pair<std::uint32_t, std::uint32_t>> seen;   // (job id, nonce) submitted
         std::deque<std::pair<std::uint32_t, std::uint32_t>> seen_order;
+        std::set<std::string> told;                  // the reasons told since a share of it last counted (tell_not_counted)
     };
 
     struct AtomicStats {
@@ -919,6 +945,7 @@ private:
             }
             service_submits();   // NET-DOS: at most one RandomX verification per pass
             if (intake) {   // after the intake stop no connection is open: no login is owed, none is parked
+                service_words();
                 service_login_deadline();
                 service_parked();
             }
@@ -1689,6 +1716,33 @@ private:
         }
     }
 
+    // ── the words about shares that did not count (tell_not_counted) ───────
+    struct Word {
+        std::uint64_t client = 0;
+        std::string   why;   // empty: a share of it counts
+    };
+    void queue_word(std::uint64_t client, const std::string& why) {
+        if (!m_opts.tell_not_counted || client == 0) return;
+        {
+            std::lock_guard<std::mutex> lk(m_words_mtx);
+            m_words.push_back(Word{client, why});
+        }
+        wake();
+    }
+    void service_words() {
+        std::vector<Word> words;
+        {
+            std::lock_guard<std::mutex> lk(m_words_mtx);
+            words.swap(m_words);
+        }
+        for (const Word& w : words) {
+            Client* c = live(w.client);
+            if (!c) continue;   // closed meanwhile
+            if (w.why.empty()) c->told.clear();
+            else if (c->told.insert(w.why).second) (void)send_line(w.client, not_counted_line(w.why));
+        }
+    }
+
     // A connection that sent no login request within login_timeout_ms is banned. Not called after the intake stop.
     void service_login_deadline() {
         if (m_opts.login_timeout_ms <= 0) return;
@@ -1740,6 +1794,8 @@ private:
     AtomicStats              m_stats;
     mutable std::mutex       m_log_mtx;
     std::deque<std::string>  m_log;
+    std::mutex               m_words_mtx;
+    std::vector<Word>        m_words;                  // guarded by m_words_mtx; taken once per pass (service_words)
 
     // NET-DOS
     NowFn                    m_now_fn;                 // set before start()

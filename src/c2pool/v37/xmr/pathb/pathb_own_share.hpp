@@ -34,13 +34,15 @@ struct OwnShare {
     std::uint32_t nonce = 0;
     Hash32 pow_hash{};
     std::uint64_t arrival = 0;  // its number in the job source's order (PathbJobSource::arrival; 0: none)
+    std::uint64_t client = 0;   // the miner's connection (0: the node's own miner)
 };
 
 // The own share of a share accepted on an issued job: the job as it was issued (its seed included). Main's share sink
 // and the KATs' serve-pass rig build it here; it builds the share only and compares nothing.
 inline OwnShare own_share_of(std::uint32_t template_id, std::uint32_t extra_nonce, const IssuedJob& issued,
-                             std::uint32_t nonce, const Hash32& pow_hash, std::uint64_t arrival = 0) {
-    return OwnShare{template_id, extra_nonce, issued.job, nonce, pow_hash, arrival};
+                             std::uint32_t nonce, const Hash32& pow_hash, std::uint64_t arrival = 0,
+                             std::uint64_t client = 0) {
+    return OwnShare{template_id, extra_nonce, issued.job, nonce, pow_hash, arrival, client};
 }
 
 // A kept own share still waits to be run: it counts by the arrival rule, and its bin is open at the best chain's record
@@ -51,12 +53,26 @@ inline bool own_share_waits(const PathbJobSource& jobs, const OwnShare& s, const
     if (best && !open_at(*best, s.job.h, open_bins)) return false;
     return jobs.share_counts(s.template_id, s.job.body.blob.prev_id, s.arrival);
 }
+// Why a share answered OK does not count when the job source names no job for it (PathbJobSource::issued). `node_why`:
+// PathbNode::cannot_judge when the node cannot judge it now, else empty: the node's own flags come first.
+inline std::string job_refusal(const PathbJobSource& jobs, std::uint32_t template_id, std::uint32_t extra_nonce,
+                               const std::string& node_why) {
+    if (!node_why.empty()) return node_why;
+    return jobs.network_job(template_id, extra_nonce) ? "its job was withdrawn" : "its job is not kept any more";
+}
+// ... and why a kept one no longer waits (own_share_waits false).
+inline std::string kept_refusal(const PathbJobSource& jobs, const OwnShare& s, const std::optional<std::uint64_t>& best,
+                                std::uint64_t open_bins, const std::string& node_why) {
+    if (best && !open_at(*best, s.job.h, open_bins)) return PathbNode::kOwnSealed;
+    return job_refusal(jobs, s.template_id, s.extra_nonce, node_why);
+}
 
 class OwnShareRunner {
 public:
     using Run = std::function<NodeEventResult(const OwnShare&)>;  // on_own_share, under the node lock
     using Live = std::function<bool(const OwnShare&)>;            // the share still waits (own_share_waits)
     using Log = std::function<void(const std::string&)>;
+    using Gone = std::function<void(const OwnShare&)>;            // a kept share that no longer waits, as it leaves
 
     struct Stats {
         std::uint64_t rx_failures = 0;  // RandomX failures of an own share (the first try or a re-run)
@@ -66,7 +82,8 @@ public:
         std::uint64_t seed_differs = 0; // own shares checked under a seed other than their job's (own_seed_differs)
     };
 
-    OwnShareRunner(Run run, Live live, Log log = {}) : run_(std::move(run)), live_(std::move(live)), log_(std::move(log)) {}
+    OwnShareRunner(Run run, Live live, Log log = {}, Gone gone = {})
+        : run_(std::move(run)), live_(std::move(live)), log_(std::move(log)), gone_(std::move(gone)) {}
 
     // Runs one share. nullopt: a RandomX failure, the share kept for run_kept().
     std::optional<NodeEventResult> submit(OwnShare s) {
@@ -99,6 +116,7 @@ public:
                 ++it;
                 continue;
             }
+            if (gone_) gone_(*it);
             it = q.erase(it);
             std::lock_guard<std::mutex> lk(m_);
             ++st_.stale;
@@ -171,6 +189,7 @@ private:
     Run run_;
     Live live_;
     Log log_;
+    Gone gone_;
     mutable std::mutex m_;
     std::deque<OwnShare> kept_;
     Stats st_;

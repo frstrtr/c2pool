@@ -75,6 +75,11 @@
 //        submit is verified; the queued submits and those its socket holds are
 //        verified after the close, a Monero block among them reaches the sink;
 //        no job is pushed and a login parks
+//   SD25 a share answered OK that does not count: one log line each. With
+//        tell_not_counted off the miner gets not one byte more; on, it gets
+//        one line per reason until a share counts again, after the reply, no
+//        verdict or score is touched, the session lives, and nothing is sent
+//        for a connection that is closed
 // (The verification times, bounds and waits in SD9-SD24 are test inputs.)
 // Nonzero exit on any failure.
 // ===========================================================================
@@ -177,9 +182,11 @@ private:
 struct Sink final : strat::IShareSink {
     std::atomic<int> shares{0}, blocks{0};
     std::atomic<int> named{0};   // shares that carry the login's worker and address
+    std::function<void(const strat::AcceptedShare&)> then;   // main's hook after it; set before the first share
     void on_accepted_share(const strat::AcceptedShare& s) override {
         ++shares;
         if (s.worker == "w1" && !s.address.empty()) ++named;
+        if (then) then(s);
     }
     void submit_network_block(std::uint32_t, std::uint32_t, std::uint32_t) override { ++blocks; }
 };
@@ -1243,6 +1250,84 @@ int main() {
         for (const int fd : {fa, fb, fc})
             if (fd >= 0) ::close(fd);
         R.L.stop();
+    }
+
+    // ── SD25 the words about shares that do not count ───────────────────────
+    {
+        // Six submits, one after the other: the reason the sink gives for each ("": it counts).
+        const std::vector<std::string> why = {"", "reason A", "reason A", "reason B", "", "reason A"};
+        // The lines a miner gets for them (every reply is an OK), and what the listener counted and logged.
+        struct Seen {
+            bool ok = false;
+            std::string lines;
+            std::uint64_t rejected = 0, bans = 0, closed = 0, client = 0;
+            std::size_t logged = 0;
+            bool open = false;
+        };
+        const auto run = [&](const char* src, bool tell, bool words) {
+            Seen out;
+            auto o = opts();
+            o.tell_not_counted = tell;
+            Rig R(o);
+            std::atomic<std::uint64_t> client{0};
+            R.sink.then = [&](const strat::AcceptedShare& s) {
+                client = s.client;
+                const std::string& w = why[static_cast<std::size_t>(R.sink.shares.load() - 1) % why.size()];
+                if (!words) return;
+                if (w.empty()) R.L.share_counted(s.client);
+                else R.L.share_not_counted(s.client, "share " + std::to_string(R.sink.shares.load()), w);
+            };
+            if (!R.up()) return out;
+            int fd = -1;
+            const std::string jid = R.login(fd, src, "");
+            out.ok = !jid.empty();
+            for (std::uint32_t i = 0; i < why.size(); ++i) {
+                send_line(fd, submit_req(1400 + i, jid, 14000 + i));
+                const std::string l = read_line(fd, 3000);
+                out.ok = out.ok && reply_to(l, 1400 + i) && !is_error(l);
+                out.lines += l + "\n";
+                if (const std::string more = read_line(fd, 300); !more.empty()) out.lines += more + "\n";   // test input: 300 ms
+            }
+            out.open = !closed_within(fd, 200);
+            const auto s = R.L.stats();
+            out.rejected = s.rejected_submits;
+            out.bans = s.bans;
+            out.closed = s.closed;
+            out.client = client.load();
+            if (fd >= 0) ::close(fd);
+            (void)comes_true([&] { return R.L.stats().closed == 1; });
+            if (words) R.L.share_not_counted(out.client, "", "reason C");   // from another thread, the connection closed
+            R.L.stop();
+            const std::vector<std::string> log = R.L.drain_log();
+            out.logged = count_lines(log, "client " + std::to_string(out.client) + " share NOT COUNTED: reason ");
+            return out;
+        };
+        const Seen none = run("127.0.0.98", false, false), off = run("127.0.0.99", false, true), on = run("127.0.0.100", true, true);
+        check("SD25 with the setting off a miner gets not one byte more than without any word, and the log has one line per "
+              "share that did not count",
+              none.ok && off.ok && !none.lines.empty() && off.lines == none.lines && off.logged == 5 && none.logged == 0,
+              "logged " + std::to_string(off.logged) + " lines='" + off.lines.substr(0, 90) + "'");
+        std::string want;
+        {
+            // the replies of the run without a word, and after the ones that need it the line: A, B, and A again after a
+            // share that counted
+            std::vector<std::string> replies;
+            for (std::size_t p = 0, q = 0; (q = none.lines.find('\n', p)) != std::string::npos; p = q + 1)
+                replies.push_back(none.lines.substr(p, q - p + 1));
+            for (std::size_t i = 0; i < replies.size(); ++i) {
+                want += replies[i];
+                if (i == 1 || i == 3 || i == 5) want += o2::StratumListener::not_counted_line(why[i]);
+            }
+        }
+        check("SD25 with it on the line follows the OK, once per reason until a share counts again",
+              on.ok && on.lines == want && on.logged == 5, "lines='" + on.lines.substr(0, 260) + "'");
+        const std::string line = o2::StratumListener::not_counted_line("reason A");
+        check("SD25 the line has a method, an error with the text and no number as id; no share is counted as refused, no "
+              "ban, the session lives",
+              line.find("\"id\":null") != std::string::npos && line.find("\"method\":\"") != std::string::npos &&
+                  line.find("\"error\":{\"message\":\"Share not counted: reason A.\"}") != std::string::npos &&
+                  on.rejected == 0 && on.bans == 0 && on.closed == 0 && on.open && on.client != 0,
+              line);
     }
 
     std::printf("== v37_xmr_stratum_dos_kat: %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);

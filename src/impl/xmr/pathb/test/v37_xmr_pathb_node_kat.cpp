@@ -21041,6 +21041,8 @@ int share_word(pb::PathbJobSource& js, std::uint32_t tid, std::uint32_t en, std:
 //   over     the launch order over: the job is gone, for a Monero block too, and one whose build ends later is not kept;
 //   marks    a job keeps the moment of its first withdrawal when later templates are withdrawn;
 //   making   a job whose build ends after the withdrawal is withdrawn.
+//   words    why a share answered OK does not count (job_refusal): the node's own flag first, else a job withdrawn, else
+//            one that is not kept any more.
 void arrivalrule() {
     {  // before, late
         pb::PathbJobSource js(slot_make(nullptr));
@@ -21064,6 +21066,10 @@ void arrivalrule() {
         yes = false;
         check(late == 1 && parent && share_word(js, t1, 9, after) == 0 && share_word(js, t1, 9, early) == 1,
               "arrivalrule: one that came after counts while the late rule says yes for its job's Monero parent");
+        check(pb::job_refusal(js, t1, 9, "") == "its job was withdrawn" &&
+                      pb::job_refusal(js, t1 + 1, 9, "") == "its job is not kept any more" &&
+                      pb::job_refusal(js, t1, 9, "this node's data is broken") == "this node's data is broken",
+              "arrivalrule: the words for a share that does not count: the node's own flag, a job withdrawn, a job not kept");
     }
     {  // reasons
         using S = pb::TemplateStatus;
@@ -21146,13 +21152,18 @@ void arrivalkept() {
     bool down = true;
     std::vector<std::uint32_t> ran;
     std::optional<std::uint64_t> best;  // H(L) of the best chain
+    std::vector<std::string> left;      // "<nonce> of <connection>: <why>" of each kept share that no longer waits
     pb::OwnShareRunner runner(
             [&](const pb::OwnShare& o) -> pb::NodeEventResult {
                 if (down) throw pb::RandomxFailure("kat: RandomX down");
                 ran.push_back(o.nonce);
                 return pb::NodeEventResult{};
             },
-            [&](const pb::OwnShare& o) { return pb::own_share_waits(js, o, best, pb::kRuledLaneParams.open_bins); });
+            [&](const pb::OwnShare& o) { return pb::own_share_waits(js, o, best, pb::kRuledLaneParams.open_bins); }, {},
+            [&](const pb::OwnShare& o) {
+                left.push_back(std::to_string(o.nonce) + " of " + std::to_string(o.client) + ": " +
+                               pb::kept_refusal(js, o, best, pb::kRuledLaneParams.open_bins, ""));
+            });
     const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
     const std::optional<pb::IssuedJob> j = js.network_job(t1, 9);
     if (!j) {
@@ -21160,16 +21171,17 @@ void arrivalkept() {
         return;
     }
     const auto keep = [&](std::uint32_t nonce, std::uint64_t arrival) {
-        (void)runner.submit(pb::own_share_of(t1, 9, *j, nonce, pb::Hash32{}, arrival));
+        (void)runner.submit(pb::own_share_of(t1, 9, *j, nonce, pb::Hash32{}, arrival, 40 + nonce));
     };
     keep(1, js.arrival());
     js.clear();
     keep(2, js.arrival());
     const std::size_t two = runner.kept();
     (void)runner.run_kept();
-    check(two == 2 && runner.kept() == 1 && runner.stats().stale == 1,
+    check(two == 2 && runner.kept() == 1 && runner.stats().stale == 1 &&
+                  left == std::vector<std::string>{"2 of 42: its job was withdrawn"},
           "arrivalkept: of two kept shares the one that came after the withdrawal leaves, the one of before stays (kept " +
-                  std::to_string(runner.kept()) + ", stale " + std::to_string(runner.stats().stale) + ")");
+                  std::to_string(runner.kept()) + ", stale " + std::to_string(runner.stats().stale) + "); its end is named");
     for (std::uint32_t k = 0; k < pb::PathbJobSource::kKeptTemplates; ++k) (void)stub_job(js, slot_template(2 + k), 10 + k);
     (void)runner.run_kept();
     const bool stays = !js.network_job(t1, 9) && runner.kept() == 1;
@@ -21184,8 +21196,9 @@ void arrivalkept() {
     const bool open = runner.kept() == 1;
     best = j->h + pb::kRuledLaneParams.open_bins;
     (void)runner.run_kept();
-    check(open && runner.kept() == 0 && runner.stats().stale == 2,
-          "arrivalkept: a kept share leaves when its bin closes at the best chain, not a block earlier");
+    check(open && runner.kept() == 0 && runner.stats().stale == 2 && left.size() == 2 &&
+                  left[1] == std::string("3 of 43: ") + pb::PathbNode::kOwnSealed,
+          "arrivalkept: a kept share leaves when its bin closes at the best chain, not a block earlier; its end is named");
 }
 
 // jobring: the ring of jobs (PathbJobSource).

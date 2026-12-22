@@ -448,6 +448,7 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
     acc.worker = s.login().worker;
     acc.address = s.login().address;
     acc.arrival = arrival;
+    acc.client = s.client_id();
     m_sink.on_accepted_share(acc);
 
     return m_transport.send_line(s.client_id(), StratumDialect::build_status_ok(req_id));

@@ -250,10 +250,11 @@ struct NodeEventResult {
     // used; the node hashed it), or under its job's seed (the own hash used).
     bool own_seed_differs = false;
     bool own_seed_matched = false;
-    // ... its receipt id; why it does not count (empty: it counts or waits); and when it waits for an input (Parked) how
-    // it waits: as a carrier in the deferred store under this digest, or as a receipt, this its one-body FB_RECEIPTS
-    // frame, for the caller's receipt park.
+    // ... its receipt id and its caller's tag; why it does not count (empty: it counts or waits); and when it waits for an
+    // input (Parked) how it waits: as a carrier in the deferred store under this digest, or as a receipt, this its
+    // one-body FB_RECEIPTS frame, for the caller's receipt park.
     Hash32 own_id{};
+    std::uint64_t own_tag = 0;
     std::string own_refused;
     std::optional<Hash32> own_parked;
     std::vector<std::uint8_t> own_receipt;
@@ -1762,6 +1763,7 @@ public:
         c.carried = job.carried;
         NodeEventResult out = own_share_in(c, job.tip, own_id, job.h, job.carried_seq);
         out.own_refused = own_refusal(out);
+        out.own_tag = tag;
         if (!out.own_refused.empty()) own_ids_.erase(own_id);
         if (own_pow_) {  // the two marks of this share's check, read before the reset
             out.own_seed_differs = own_pow_->differs;

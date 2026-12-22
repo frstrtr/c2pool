@@ -156,6 +156,7 @@ struct AcceptedShare {
     std::string worker;                  // from the login string
     std::string address;                 // raw base58; descriptor boundary downstream
     std::uint64_t arrival = 0;           // the submit's number (ITemplateSource::arrival); 0: none
+    std::uint64_t client = 0;            // the connection it came on (XmrStratumSession::client_id); 0: none
 };
 
 class IShareSink {
