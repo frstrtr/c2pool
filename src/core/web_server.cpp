@@ -16291,8 +16291,11 @@ void WebServer::stop()
             // The UTXO scan first: an HTTP handler waiting for a pass returns
             // as soon as the pass sees the cancel, so the join below never
             // waits out a pass.
-            if (mining_interface_)
+            if (mining_interface_) {
                 mining_interface_->stop_utxo_scan();
+                // A handler waiting for the node's io_context returns as well.
+                mining_interface_->stop_producer_dispatch();
+            }
             acceptor_.close();
             // Stop the dedicated HTTP event loop and join its thread
             http_ioc_.stop();
