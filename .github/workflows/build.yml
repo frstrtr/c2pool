@@ -2960,7 +2960,7 @@ jobs:
                      test_dash_bls_verify test_dash_quorum_members \
                      test_dash_quorum_member_source test_dash_govvote_bls \
                      test_dash_chainlock_verify test_dash_isdlock test_dash_dstx \
-                     test_dash_simplifiedmns \
+                     test_dash_simplifiedmns test_dash_mn_state \
             -j"${BUILD_J:-8}"
 
       # LEG 2: the artefact itself carries the dashbls backend.
@@ -3002,6 +3002,12 @@ jobs:
         working-directory: build_dash_bls
         run: ./test/test_dash_simplifiedmns --gtest_filter='DashV24*'
 
+      # The masternode list and its folds with real operator keys: 17 cases of
+      # test_dash_mn_state exist only with the backend (named in the next step).
+      - name: Run masternode state KATs (real BLS)
+        working-directory: build_dash_bls
+        run: ./test/test_dash_mn_state
+
       # LEG 3: the BLS-ONLY cases actually ran. Each of these is inside
       # #ifdef C2POOL_DASH_BLS, so on a stub build they do not fail -- they
       # cease to exist, and a bare ctest invocation reports green over an empty
@@ -3018,6 +3024,7 @@ jobs:
           ./test/test_dash_isdlock           >> bls_kat.log 2>&1 || true
           ./test/test_dash_dstx              >> bls_kat.log 2>&1 || true
           ./test/test_dash_simplifiedmns     >> bls_kat.log 2>&1 || true
+          ./test/test_dash_mn_state          >> bls_kat.log 2>&1 || true
           log="$(cat bls_kat.log)"
           missing=0
           for t in \
@@ -3043,7 +3050,24 @@ jobs:
             DashCreditPoolLane.AdmitNeedsACompleteFreshFollower \
             DashV24Bls.BackendMatchesDashdOnEveryFact \
             DashV24Bls.GeneratedSignaturesVerifyAgainstTheirKeys \
-            DashV24Bls.ProductionRulesUseTheBackend
+            DashV24Bls.ProductionRulesUseTheBackend \
+            DashMnState.LegacyProUpRegSamePointDoesNotBan \
+            DashMnState.SeedStoresAV1OperatorKeyAsCanonicalBasic \
+            DashMnState.OperatorKeyIngestCanonicalization \
+            DashMnState.CheckpointKeysEndCanonicalBasicWhateverTheProducer \
+            DashMnState.SeededV1KeySamePointIsNoOperatorChange \
+            DashMnState.NegatedKeyRotationIsAnOperatorChange \
+            DashMnState.V24LegacySeededKeySamePointIsNoOperatorChange \
+            DashProTxFoldDifferential.ProUpRevTxOnABasicMn \
+            DashProTxFoldDifferential.ProUpRevTxOnAnEvoMn \
+            DashProTxFoldDifferential.LegacyMnV2ProUpRegTxWithTheSamePointIsNotAKeyChange \
+            DashProTxFoldDifferential.LegacyMnV2ProUpRegTxWithANewKeyMovesTheLeafToBasic \
+            DashProTxFoldDifferential.BasicMnV1ProUpRegTxWithANewKeyMovesTheLeafToLegacy \
+            DashProTxFoldDifferential.EvoMnKeyChangeClearsThePlatformNodeId \
+            DashProTxFoldDifferential.ProRegTxWithTheBasicBytesOfALegacyHoldersPointIsAccepted \
+            DashProTxFoldDifferential.ProRegTxWhoseBytesEqualABasicHoldersKeyIsRefused \
+            DashProTxFoldDifferential.LegacyWireToBasicFindsOnlyCanonicalLegacyEncodings \
+            DashReplayFoldReal.SeedRawWireOpkeyDivergesCanonicalReproducesRoot2516755
           do
             # Pure-shell match, not `grep -q` in a pipeline: under pipefail a
             # `grep -q` that matches SIGPIPEs its producer and the pipeline
