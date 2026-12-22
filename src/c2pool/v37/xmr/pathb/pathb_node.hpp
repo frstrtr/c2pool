@@ -3305,6 +3305,7 @@ private:
     };
 
     void init_join() {
+        tree_->watch_votes(cfg_.T);
         follow_table();
         join_in_.p = cfg_.p;
         join_in_.rp = cfg_.rp;
@@ -3431,13 +3432,13 @@ private:
 
     // The table follows the own chain: at a start, at an adoption and at every change of the best tip, both ways.
     void follow_table() {
-        const CarrierNode& b = tree_->best();
-        tree_->set_epoch_table(table_of_chain(cfg_.rp, b.rs, b.pos + 1, cfg_.T));
+        const VoteSeen s = vote_from(*tree_, *store_, cfg_.p, cfg_.rp, cfg_.T);
+        tree_->set_epoch_table(table_of_chain(cfg_.rp, s.rs, s.pos + 1, cfg_.T));
     }
     // The own chain's side of a vote of the full table (its state and its activation record); nullopt: none.
     std::optional<VoteSide> own_vote() const {
-        const CarrierNode& b = tree_->best();
-        return vote_side(cfg_.rp, b.rs, b.pos, *ar_, cfg_.T);
+        const VoteSeen s = vote_from(*tree_, *store_, cfg_.p, cfg_.rp, cfg_.T);
+        return vote_side(cfg_.rp, s.rs, s.pos, *ar_, cfg_.T);
     }
     // A comparison forking at `fork` is on the other side of a vote the own chain holds the activation position of: it
     // forks below that position and states another epoch there. One tree holds one side of a vote, so such a fork is
@@ -3556,6 +3557,7 @@ private:
         refs_ = &js->refs;
         claims_ = &js->claims();
         own_chain_.reset();
+        tree_->watch_votes(cfg_.T);
         follow_table();
         // the node's own state before the adoption is gone (a replaced own chain, or the empty start)
         own_tree_.reset();

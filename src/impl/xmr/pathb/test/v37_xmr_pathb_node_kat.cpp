@@ -158,9 +158,20 @@
 //                positions further apart do not count;
 //   state_position  the state in a bucket reply is judged at the position of
 //                the parent of the carrier asked at;
-//   older_table_ends  an open point, shown as it is: once the voted window has
-//                left the state, a node updated late holds back each carrier
-//                with a receipt found before that, its own ones too;
+//   older_table_ends  once the voted window has left the state a node updated
+//                late, running or started again, still takes and carries the
+//                receipts found before that, and stays on the old chain;
+//   older_table_reach  the position the full table is back at, on a chain at
+//                the usual pace and on a fast one with a short journal; a best
+//                tip below the activation position reads as before the vote;
+//   older_table_new_rules  a node with the new rules keeps the full table at
+//                each position through an activation and after a start;
+//   older_table_deep  a branch of the old chain that forks as deep as the
+//                journal holds is followed: its carriers, and a receipt found
+//                before the vote was forgotten that one of them carries;
+//   older_table_side  the receipts found on a side branch count as well;
+//   older_table_joins  a node behind a fork below its journal joins the old
+//                chain after that moment, and goes on with the older table;
 //   open_link_moved_peer  a waiting node follows its linked peers: the newest
 //                carrier of each is the stop of the comparison with it, on the
 //                clock of its asks; a peer gone over to the new rules ends it;
@@ -8916,7 +8927,8 @@ KatRelay kat_relay_loaded(Harness& h, FakeWire& w, const MemoryKv& from, const p
 // cform_moves: a node updated late whose own store went past the activation position 24 on the old chain. V (its table
 // lists the vote) builds 1 .. 4, O (its table does not) the old chain from 5 on; C has V's table and starts from O's
 // store at 30. The table follows C's tip: the older one while its chain is past 24 without the rules, the full one after
-// V's heavier chain took C over, and the full one again once S shows the voted window no more (tip 154).
+// V's heavier chain took C over. D starts from O's store at 152: once S shows the voted window no more (tip 154) the
+// table stays the older one, and so it does at a node started from D's own store after that.
 void cform_moves() {
     const KatNet net;
     const pb::EpochTable with = vote_table(net);
@@ -8987,20 +8999,32 @@ void cform_moves() {
     check(mine_more(h, w, c, 1, 42500) && tip_epoch(h, c.node) == std::optional<std::uint16_t>(1)
                   && h[v.node].tree().best().id == h[c.node].tree().best().id,
           "cform_moves: C's next share states epoch 1 and is taken by V");
-    // the voted window leaves S: the full table, no hold, the chain goes on
+    // the voted window leaves S: the older table stays, no hold, the chain goes on
     const std::uint64_t gone = 31 * kVoteRp.window;  // the first x whose S shows window 0 no more
     const bool long_chain = mine_more(h, w, o, gone - 3 - h[o.node].tree().best().pos, 43000);
     KatRelay d = kat_relay_loaded(h, w, *h.kvs[0], cfg, nullptr, nullptr, std::nullopt);
+    const std::size_t store_of_d = h.kvs.size() - 1;
     w.connect(d.node, o.node);
     w.run();
     catch_second(h, w, {o.relay.get(), d.relay.get()});
-    const bool before = h[d.node].tree().best().pos == gone - 3 && h[d.node].table().attempts.empty();
-    const bool last = mine_more(h, w, d, 1, 43500) && h[d.node].table().attempts.empty();
-    const bool full = mine_more(h, w, d, 1, 43500) && h[d.node].table().attempts.size() == 1 && !h[d.node].hold_state().hold;
-    check(long_chain && before && last && full && mine_more(h, w, d, 1, 43500)
+    const auto older = [&](const KatRelay& n) { return h[n.node].table().attempts.empty() && !h[n.node].hold_state().hold; };
+    const bool before = h[d.node].tree().best().pos == gone - 3 && older(d);
+    const bool last = mine_more(h, w, d, 1, 43500) && older(d);
+    const bool stays = mine_more(h, w, d, 1, 43500) && older(d)
+                       && !pb::passed_h_act(kVoteRp, h[d.node].tree().best().rs, gone, with);
+    check(long_chain && before && last && stays && mine_more(h, w, d, 1, 43500) && older(d)
                   && tip_epoch(h, d.node) == std::optional<std::uint16_t>(0) && h[d.node].ar().rows().empty(),
-          "cform_moves: once S shows the voted window no more (tip 154) the full table stands again, no hold, and the node "
+          "cform_moves: S shows the voted window no more from 154 on: the table stays the older one, no hold, and the node "
           "goes on with epoch 0");
+    KatRelay again = kat_relay_loaded(h, w, *h.kvs[store_of_d], cfg, nullptr, nullptr, std::nullopt);
+    w.connect(again.node, o.node);
+    w.run();
+    catch_second(h, w, {o.relay.get(), again.relay.get()});
+    check(h[again.node].tree().best().pos == gone && older(again) && mine_more(h, w, again, 1, 43600)
+                  && tip_epoch(h, again.node) == std::optional<std::uint16_t>(0)
+                  && h[again.node].tree().best().id == h[o.node].tree().best().id,
+          "cform_moves: a node started from D's store at 155 reads with the older table too, and its share is taken by the "
+          "old chain's node");
     g_relay_lines = nullptr;
 }
 
@@ -9890,76 +9914,328 @@ void state_position() {
                  "one, is taken, no strike (position:fault" + seen + ")");
 }
 
-// older_table_ends: AN OPEN POINT, the leg shows what the code does now, not what is wanted. O is a node of the old
-// program, D and E were updated late: they go on with the old chain and read it with the older table. The voted window
-// leaves the state with position 154, 30 windows after it, and both read with the full table again. A receipt found on
-// 153 is pending at O and at D. The state below it still shows the passed vote, so D now holds back every carrier that
-// carries it: O's next one, and each of its own miners' shares, for its own list has that receipt first. D gives jobs and
-// places none of their shares, and it does not follow the old chain. E, which never had the receipt, places its own share
-// and holds O's carrier back as well: it leaves the old chain too.
+// The old chain of the older_table legs: window 0 votes for epoch 1, the heights by `hof`. The last position whose state
+// shows that vote is 153: the window leaves it with 154, 30 windows after it.
+constexpr std::uint64_t kLastShown = (pb::kRatchetKeptWindows + pb::kVoteWindows + 1) * kVoteRp.window - 2;
+constexpr std::uint64_t kShortJ = 16;  // a journal shorter than 96 heights, so that each limit is met alone
+ChainShape old_chain(HOf hof = h_pos, std::uint64_t nonce0 = 1) {
+    ChainShape s;
+    s.hof = std::move(hof);
+    s.nonce0 = nonce0;
+    s.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(x / kVoteRp.window == 0 ? 1 : 0, false);
+    };
+    return s;
+}
+// A receipt found on `tip` at height h_r, off the chain `n`, stating epoch 0 and no ballot.
+pb::ReceiptBodyV3 late_receipt(KatNode& n, const pb::Hash32& tip, std::uint64_t h_r, std::size_t payee, std::uint64_t nonce) {
+    return body_on(n, tip, h_r, payee, nonce, [](pb::ReceiptBodyV3& b) { b.side.ballot = 0; });
+}
+std::vector<pb::NodeEventResult> give_receipt(pb::PathbNode& n, const pb::ReceiptBodyV3& r) {
+    return n.on_receipts(9, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{r}, pb::kRuledLaneParams));
+}
+// Node n gets the carriers of `from` at lo .. hi, in order. True: each was placed, on its best chain or beside it.
+bool takes_chain(pb::PathbNode& n, const KatNode& from, std::uint64_t lo, std::uint64_t hi) {
+    for (std::uint64_t x = lo; x <= hi; ++x) {
+        const pb::NodeAction a = n.on_carrier(9, *pb::encode_fc_carrier(0, *from.bodies.get(at_pos(from, x)), 16)).action;
+        if (a != pb::NodeAction::Placed && a != pb::NodeAction::SideBranch && a != pb::NodeAction::Switched) return false;
+    }
+    return true;
+}
+bool reads_older(const pb::PathbNode& n) { return n.table().attempts.empty() && !n.hold_state().hold; }
+
+// older_table_ends: O is a node of the old program, D and E were updated late: they go on with the old chain and read it
+// with the older table. The voted window leaves the state with position 154. Two receipts found on 153 are pending, one at
+// O and D, one at D alone. The state below them still shows the passed vote, so the older table stays: O's next carrier
+// with the first receipt is taken by D, by E, which never had it, and by R, a node started at 154; D's own share carries
+// the second one; R's own share follows. All four stand on one chain.
 void older_table_ends() {
     const JoinNet net(900);
     const pb::EpochTable with = vote_table(net);
-    const std::uint64_t edge = (pb::kRatchetKeptWindows + pb::kVoteWindows + 1) * kVoteRp.window - 1;
-    ChainShape votes;  // window 0 votes for epoch 1
-    votes.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t x) {
-        b.side.ballot = pb::make_ballot(x / kVoteRp.window == 0 ? 1 : 0, false);
-    };
     KatNode chain(net, kPruneJ, kVoteRp);
-    grow(chain, edge - 1, votes);
+    grow(chain, kLastShown, old_chain());
     const pb::Hash32 below = chain.tree.best().id;
-    const std::uint64_t H = chain.tree.best().H;
+    const std::uint64_t H = chain.tree.best().H, edge = kLastShown + 1;
     Harness h(net);
-    const std::size_t o = 0, d = 1, e = 2;
+    const std::size_t o = 0, d = 1, e = 2, r = 3;
     h.nodes.push_back(late_node_from(h, chain, table0(net), kPruneJ, o));
     h.nodes.push_back(late_node_from(h, chain, with, kPruneJ, d));
     h.nodes.push_back(late_node_from(h, chain, with, kPruneJ, e));
     h.mon_tip = H;
-    // the carriers sent since the last call, given to D and to E: what each did with the last one
-    std::map<std::size_t, pb::NodeEventResult> got;
+    // the carriers sent since the last call, given on: what each node did with the first one it got
+    std::map<std::size_t, pb::NodeAction> got;
     const auto give = [&] {
+        got.clear();
         while (!h.q.empty()) {
             const Msg m = h.q.front();
             h.q.pop_front();
-            if (m.to == o || m.frame.empty() || m.frame[0] != pb::kOpFcCarrier) continue;
-            got[m.to] = h[m.to].on_carrier(m.from, m.frame);
+            if (m.to >= h.nodes.size() || m.frame.empty() || m.frame[0] != pb::kOpFcCarrier) continue;
+            const pb::NodeAction a = h[m.to].on_carrier(m.from, m.frame).action;
+            got.emplace(m.to, a);
         }
     };
-    const auto held_back = [](const pb::NodeEventResult& r) {
-        return r.action == pb::NodeAction::Parked && r.admit.missing == pb::Missing::Hold;
+    const auto one_chain = [&](std::uint64_t pos) {
+        for (const std::unique_ptr<pb::PathbNode>& n : h.nodes)
+            if (n->tree().best().pos != pos || n->tree().best().id != h[o].tree().best().id) return false;
+        return true;
     };
-    const bool older = h[d].table().attempts.empty() && h[e].table().attempts.empty();
+    const auto took = [&](std::size_t i) { return got.count(i) != 0 && got.at(i) == pb::NodeAction::Placed; };
     const std::optional<pb::PathbJob> first = h.job(o, 1, 50600);  // its list has no receipt
-    const pb::ReceiptBodyV3 late = body_on(chain, below, H, 3, 50610, [](pb::ReceiptBodyV3& b) { b.side.ballot = 0; });
-    const std::vector<std::uint8_t> rf =
-            *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{late}, pb::kRuledLaneParams);
-    const std::vector<pb::NodeEventResult> ro = h[o].on_receipts(9, rf), rd = h[d].on_receipts(9, rf);
+    const pb::ReceiptBodyV3 one = late_receipt(chain, below, H, 3, 50610), two = late_receipt(chain, below, H, 2, 50611);
+    bool pending = true;
+    for (const auto& [n, body] : {std::pair{o, one}, std::pair{d, one}, std::pair{d, two}}) {
+        const std::vector<pb::NodeEventResult> res = give_receipt(h[n], body);
+        pending = pending && res.size() == 1 && res[0].action == pb::NodeAction::Pending;
+    }
     h.q.clear();
-    const bool pending = ro.size() == 1 && ro[0].action == pb::NodeAction::Pending && rd.size() == 1
-                         && rd[0].action == pb::NodeAction::Pending;
+    const bool older = reads_older(h[d]) && reads_older(h[e]);
     const bool found = first && h[o].on_own_share(*first, 50600, pb::Hash32{}).action == pb::NodeAction::Placed;
     give();
-    check(older && pending && found && h[o].tree().best().pos == edge && h[d].tree().best().id == h[o].tree().best().id
-                  && h[e].tree().best().id == h[o].tree().best().id && h[d].pending().size() == 1 && h[e].pending().size() == 0
-                  && h[d].table().attempts.size() == 1 && h[e].table().attempts.size() == 1 && !h[d].hold_state().hold,
-          "older_table_ends: set-up: O, D and E at 154; D and E read with the full table again, no hold; a receipt found on "
-          "153 is pending at O and D");
-    const bool gives = h[d].make_template(h.now).status == pb::TemplateStatus::Ok;
-    const pb::NodeEventResult own = h.mine(d, 2, 50620, /*deliver=*/false);
-    check(gives && held_back(own) && h[d].tree().best().pos == edge && h[d].pending().size() == 1,
-          "older_table_ends (open): D gives a job, and its miner's share on it, a carrier with that receipt, is held back: not "
-          "placed");
-    h.q.clear();
+    check(older && pending && found && one_chain(edge) && h[d].pending().size() == 2 && h[e].pending().size() == 0
+                  && !pb::passed_h_act(kVoteRp, h[d].tree().best().rs, edge + 1, with),
+          "older_table_ends: set-up: O, D and E at 154, the state there shows the vote no more; two receipts found on 153 are "
+          "pending at D, one of them at O");
+    KatNode at_edge(chain);
+    const bool loaded = place_direct(at_edge, *h[o].bodies().get(h[o].tree().best().id)).outcome == pb::WriteOutcome::Extended;
+    h.nodes.push_back(late_node_from(h, at_edge, with, kPruneJ, r));
+    check(loaded && one_chain(edge) && reads_older(h[d]) && reads_older(h[e]) && reads_older(h[r]),
+          "older_table_ends: D and E, running, and R, started at 154, read with the older table, no hold");
     const pb::NodeEventResult next = h.mine(o, 1, 50630, /*deliver=*/false);
     give();
-    check(next.action == pb::NodeAction::Placed && h[o].tree().best().pos == edge + 1 && h[o].pending().size() == 0
-                  && held_back(got[d]) && held_back(got[e]) && h[d].tree().best().pos == edge && h[e].tree().best().pos == edge,
-          "older_table_ends (open): the old chain's next carrier carries that receipt: D and E hold it back and stay at 154");
+    check(next.action == pb::NodeAction::Placed && h[o].pending().size() == 0 && took(d) && took(e) && took(r)
+                  && one_chain(edge + 1) && h[d].pending().size() == 1,
+          "older_table_ends: the old chain's next carrier carries the first receipt: D, E and R take it");
+    const bool gives = h[d].make_template(h.now).status == pb::TemplateStatus::Ok;
+    const pb::NodeEventResult own = h.mine(d, 2, 50620, /*deliver=*/false);
+    give();
+    check(gives && own.action == pb::NodeAction::Placed && h[d].pending().size() == 0 && took(o) && took(e) && took(r)
+                  && one_chain(edge + 2) && tip_epoch(h, d) == std::optional<std::uint16_t>(0),
+          "older_table_ends: D's miner finds a carrier with the second receipt: placed, and taken by the three others");
+    const pb::NodeEventResult last = h.mine(r, 4, 50640, /*deliver=*/false);
+    give();
+    check(last.action == pb::NodeAction::Placed && took(o) && took(d) && took(e) && one_chain(edge + 3),
+          "older_table_ends: R's own share is placed and taken: the four stay on one chain");
+}
+
+// older_table_reach: the table of a node on the old chain at every best tip. The older one from the activation position 24
+// on, until the record at the journal base is 98 heights (fresh_max and open_bins) above the record at 153.
+void older_table_reach() {
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0);
+    const std::uint64_t span = pb::kRuledLaneParams.open_bins + pb::kRuledLaneParams.fresh_max;
+    const auto walk = [&](const std::string& name, std::uint64_t J, const HOf& hof) {
+        std::uint64_t closed = kLastShown;  // the first position 98 heights above the record at 153
+        while (hof(closed) < hof(kLastShown) + span) ++closed;
+        KatNode chain(net, J, kVoteRp);
+        chain.tree.watch_votes(with);
+        std::uint64_t wrong = 0, back = 0;
+        for (std::uint64_t x = 1; x <= J + closed + 2; ++x) {
+            grow(chain, 1, old_chain(hof));
+            const pb::VoteSeen s = pb::vote_from(chain.tree, chain.store, pb::kRuledLaneParams, kVoteRp, with);
+            const bool older = pb::table_of_chain(kVoteRp, s.rs, s.pos + 1, with).attempts.empty();
+            if (older != (x >= y && x < J + closed) && wrong == 0) wrong = x;
+            if (x > y && !older && back == 0) back = x;
+        }
+        check(wrong == 0 && back == J + closed,
+              "older_table_reach: " + name + ": the older table from 24 on, the full one again at " + std::to_string(back)
+                      + ", the journal's " + std::to_string(J) + " positions after " + std::to_string(closed)
+                      + (wrong != 0 ? "; wrong at " + std::to_string(wrong) : std::string()));
+        pb::CarrierTree plain = chain.tree;
+        plain.watch_votes(table0(net));
+        check(!plain.vote_seen(), "older_table_reach: " + name + ": a table without the vote sees none on that chain");
+    };
+    walk("twelve positions a height", kPruneJ, h_pos);
+    walk("a height a position, a journal of 16", kShortJ,
+         [](std::uint64_t x) { return h_pos(std::min(x, kLastShown)) + (x > kLastShown ? x - kLastShown : 0); });
+    // the carrier at 24 leaves the best chain again (its write was undone): at 23 the vote is ahead of the chain
+    KatNode at24(net, kPruneJ, kVoteRp);
+    at24.tree.watch_votes(with);
+    grow(at24, y, old_chain());
+    const auto seen_from = [&] { return pb::vote_from(at24.tree, at24.store, pb::kRuledLaneParams, kVoteRp, with); };
+    const bool shown = seen_from().pos == y && at24.tree.vote_seen();
+    const bool undone = at24.tree.unmark(at24.tree.best().id) && at24.tree.best().pos == y - 1;
+    const pb::VoteSeen s = seen_from();
+    check(shown && undone && s.pos == y - 1 && pb::table_of_chain(kVoteRp, s.rs, s.pos + 1, with).attempts.size() == 1,
+          "older_table_reach: a best tip at 23 is read with the full table, though a carrier at 24 with the old rules was held");
+}
+
+// older_table_new_rules: a chain that takes the rules at 24. No state of it shows a passed vote, asked at its own position:
+// at each best tip through the activation the table is the full one, and so it is at a node started past it; its miners'
+// shares state epoch 1.
+void older_table_new_rules() {
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0);
+    ChainShape up;
+    up.tweak = [y](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(1, false);
+        if (x >= y) b.side.rules_epoch = 1;
+    };
+    KatNode release(net, kShortJ, kVoteRp, with);
+    release.tree.watch_votes(with);
+    std::uint64_t wrong = 0;
+    for (std::uint64_t x = 1; x <= 2 * kLastShown; ++x) {
+        grow(release, 1, up);
+        const pb::VoteSeen s = pb::vote_from(release.tree, release.store, pb::kRuledLaneParams, kVoteRp, with);
+        const bool full = s.pos == x && !release.tree.vote_seen()
+                          && pb::table_of_chain(kVoteRp, s.rs, s.pos + 1, with).attempts.size() == 1;
+        if (!full && wrong == 0) wrong = x;
+    }
+    pb::CarrierTree again = release.tree;
+    again.watch_votes(with);
+    check(wrong == 0 && !again.vote_seen() && release.ar.rows().size() == 1,
+          "older_table_new_rules: the full table at each position through 24 and past 154"
+                  + (wrong != 0 ? "; wrong at " + std::to_string(wrong) : std::string()));
+    KatNode at23(net, kShortJ, kVoteRp, with), at26(net, kShortJ, kVoteRp, with);
+    grow(at23, y - 1, up);
+    grow(at26, y + 2, up);
+    Harness h(net);
+    h.nodes.push_back(late_node_from(h, at23, with, kShortJ, 0));
+    h.nodes.push_back(late_node_from(h, at26, with, kShortJ, 1));
+    h.mon_tip = at26.tree.best().H;
+    const auto full = [&](std::size_t i) { return h[i].table().attempts.size() == 1 && !h[i].hold_state().hold; };
+    bool through = full(0), after = full(1);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        through = through && h.mine(0, i, 50700 + i, /*deliver=*/false).action == pb::NodeAction::Placed && full(0)
+                  && tip_epoch(h, 0) == std::optional<std::uint16_t>(1);
+        after = after && h.mine(1, i, 50710 + i, /*deliver=*/false).action == pb::NodeAction::Placed && full(1)
+                && tip_epoch(h, 1) == std::optional<std::uint16_t>(1);
+    }
+    check(through && h[0].tree().best().pos == y + 3,
+          "older_table_new_rules: a node at 23 takes the rules with its own share: the full table at each tip, epoch 1");
+    check(after && h[1].tree().best().pos == y + 6,
+          "older_table_new_rules: a node started at 26 reads with the full table, its miners' shares state epoch 1");
+}
+
+// older_table_deep: the bins of the receipts found before 154 are closed at D's best tip, and a heavier branch of the old
+// chain forks deep below it, still in the journal. First: it forks at 150, where the state itself shows the vote, so its
+// carriers are judged with it. Then, with a journal of 16, at the journal base 250: its first carrier carries a receipt
+// found on 153, whose bin is open at 250. D takes each carrier and follows the branch. One position on, a node on D's own
+// chain reads with the full table: no branch that could carry such a receipt is judged there any more.
+void older_table_deep() {
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t span = pb::kRuledLaneParams.open_bins + pb::kRuledLaneParams.fresh_max;
+    Harness h(net);
+    {
+        const std::uint64_t fork = 150, top = 210, step = pb::kRuledLaneParams.fresh_max;
+        KatNode own(net, kPruneJ, kVoteRp);
+        grow(own, fork, old_chain());
+        KatNode branch(own);
+        grow(own, top - fork, old_chain([=](std::uint64_t x) { return h_pos(fork) + step * (x - fork); }));
+        grow(branch, top + 10 - fork, old_chain(h_pos, 8100000));
+        h.nodes.push_back(late_node_from(h, own, with, kPruneJ, 0));
+        const bool closed = own.tree.best().H >= own.node(at_pos(own, kLastShown)).H + span;
+        check(closed && h[0].tree().best().pos == top && reads_older(h[0]),
+              "older_table_deep: D at 210, 98 heights past the record at 153: the older table while the journal holds 153");
+        const bool all = takes_chain(h[0], branch, fork + 1, top + 10);
+        h.mon_tip = branch.tree.best().H;
+        h.q.clear();
+        check(all && h[0].tree().best().id == branch.tree.best().id
+                      && h.mine(0, 1, 50800, /*deliver=*/false).action == pb::NodeAction::Placed,
+              "older_table_deep: a heavier branch from 150 is taken carrier by carrier and followed; D's next share stands on it");
+    }
+    {
+        const HOf hof = [](std::uint64_t x) { return h_pos(std::min(x, kLastShown)) + (x > kLastShown ? x - kLastShown : 0); };
+        KatNode own(net, kShortJ, kVoteRp);
+        grow(own, kLastShown, old_chain(hof));
+        const std::uint64_t H = own.tree.best().H, fork = kLastShown + span - 1, top = fork + kShortJ;
+        const pb::ReceiptBodyV3 late =
+                late_receipt(own, own.tree.best().id, H + pb::kRuledLaneParams.fresh_max, 3, 50810);
+        grow(own, fork - kLastShown, old_chain(hof));
+        KatNode branch(own);
+        const pb::CarrierBodyV3 first = carrier_on(branch, branch.tree.best().id, hof(fork + 1), {late}, 1, 8200000,
+                                                   [](pb::ReceiptBodyV3& b) { b.side.ballot = 0; });
+        const bool built = place_direct(branch, first).outcome == pb::WriteOutcome::Extended;
+        grow(branch, kShortJ + 4, old_chain(hof, 8300000));
+        grow(own, kShortJ, old_chain(hof));
+        h.nodes.push_back(late_node_from(h, own, with, kShortJ, 1));
+        check(built && h[1].tree().best().pos == top && h[1].store().base_pos() == fork && reads_older(h[1]),
+              "older_table_deep: D at 266 with its journal base at 250, 97 heights above the record at 153: the older table");
+        const bool all = takes_chain(h[1], branch, fork + 1, branch.tree.best().pos);
+        check(all && h[1].tree().best().id == branch.tree.best().id && h[1].table().attempts.size() == 1,
+              "older_table_deep: a heavier branch from 250, its first carrier with a receipt found on 153, is taken and "
+              "followed; at 271 the full table is back");
+        grow(own, 1, old_chain(hof));
+        h.nodes.push_back(late_node_from(h, own, with, kShortJ, 2));
+        check(h[2].tree().best().pos == top + 1 && h[2].table().attempts.size() == 1 && !h[2].hold_state().hold,
+              "older_table_deep: one position on, its base at 251, the full table is back, no hold");
+    }
+}
+
+// older_table_side: the receipt was found on a side branch, on 152 four heights above the best chain's 153. D's best tip
+// and its journal base stand 99 heights above that 153: a receipt found on the best chain can be carried no more, this one
+// can. D's miner finds a carrier with it.
+void older_table_side() {
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t span = pb::kRuledLaneParams.open_bins + pb::kRuledLaneParams.fresh_max;
+    const std::uint64_t fork = kLastShown - 3, H = h_pos(kLastShown), step = pb::kRuledLaneParams.fresh_max;
+    const HOf hof = [=](std::uint64_t x) {
+        return x <= kLastShown ? h_pos(x) : std::min(H + step * (x - kLastShown), H + span + 1);
+    };
+    const std::uint64_t top = kLastShown + span / step + 1 + kShortJ + 1;
+    KatNode chain(net, kShortJ, kVoteRp);
+    grow(chain, fork, old_chain(hof));
+    KatNode side(chain);
+    grow(side, 2, old_chain([=](std::uint64_t x) { return h_pos(fork) + step * (x - fork); }, 8400000));
+    grow(chain, kLastShown - fork, old_chain(hof));
+    Harness h(net);
+    h.nodes.push_back(late_node_from(h, chain, with, kShortJ, 0));
+    grow(chain, top - kLastShown, old_chain(hof));
+    const pb::Hash32 tip = side.tree.best().id;
+    const pb::ReceiptBodyV3 late = late_receipt(side, tip, side.tree.best().H + step, 3, 50910);
+    const bool beside = takes_chain(h[0], side, fork + 1, fork + 2) && h[0].tree().best().pos == kLastShown
+                        && h[0].tree().find(tip) != nullptr && h[0].tree().find(tip)->H == H + 2 * step;
+    const bool on = takes_chain(h[0], chain, kLastShown + 1, top) && h[0].tree().best().id == chain.tree.best().id;
+    const std::optional<pb::Hash32> base = h[0].store().best_at(h[0].store().base_pos());
+    check(beside && on && base && h[0].tree().find(*base)->H == H + span + 1 && reads_older(h[0]),
+          "older_table_side: D's journal base stands 99 heights above the best chain's 153: the older table for the side "
+          "branch's 152, four heights higher");
+    const std::vector<pb::NodeEventResult> res = give_receipt(h[0], late);
+    h.mon_tip = h[0].tree().best().H;
     h.q.clear();
-    const pb::NodeEventResult alone = h.mine(e, 4, 50640, /*deliver=*/false);
-    check(alone.action == pb::NodeAction::Placed && h[e].tree().best().pos == edge + 1
-                  && h[e].tree().best().id != h[o].tree().best().id,
-          "older_table_ends (open): E's own share is placed: it goes on beside the old chain");
+    const pb::NodeEventResult own = h.mine(0, 1, 50900, /*deliver=*/false);
+    check(res.size() == 1 && res[0].action == pb::NodeAction::Pending && own.action == pb::NodeAction::Placed
+                  && h[0].pending().size() == 0 && h[0].tree().best().pos == top + 1,
+          "older_table_side: D's miner's share carries the receipt found on that branch and is placed");
+}
+
+// older_table_joins: D was cut off at 140 and went on alone to 160 with a journal of 16; the old chain stands at 200, both
+// past 154. The fork lies below D's journal, so the joiner takes the old chain, read with the older table as D's own: with
+// the full one the attempt would end at 24. The adopted chain is read the same way, and D's miners go on with it.
+void older_table_joins() {
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0), fork = 140, alone = 160, top = 200;
+    KatNode old(net, kPruneJ, kVoteRp), own(net, kShortJ, kVoteRp);
+    grow(old, top, old_chain());
+    grow(own, fork, old_chain());
+    grow(own, alone - fork, old_chain(h_pos, 8500000));
+    Harness h(net);
+    const std::size_t s = 0, d = 1;
+    h.nodes.push_back(node_from(h, old, kPruneJ, s));
+    h.nodes.push_back(late_node_from(h, own, with, kShortJ, d));
+    h.mon_tip = old.tree.best().H;
+    check(at_pos(own, fork) == at_pos(old, fork) && at_pos(own, fork + 1) != at_pos(old, fork + 1)
+                  && h[d].tree().best().pos == alone && h[d].store().base_pos() > fork && reads_older(h[d]),
+          "older_table_joins: set-up: D alone at 160, its journal base above the fork at 140, the older table");
+    KatTransport tr(h, d);
+    h[d].set_join_transport(&tr);
+    (void)h.hello(d, s);
+    (void)h[d].offer_empty_store_tip(s);
+    const pb::JoinStep st = h[d].run_join();
+    const std::optional<pb::VoteSide> v =
+            h[d].joiner().a() != nullptr ? h[d].joiner().a()->vote() : std::optional<pb::VoteSide>();
+    check(st.switched && h[d].tree().best().id == old.tree.best().id && reads_older(h[d]) && v && v->older && v->h_act == y,
+          "older_table_joins: the joiner adopts the old chain at 200; D reads it with the older table, on the old side of "
+          "the vote" + (st.report ? ": " + rep_desc(*st.report) : std::string()));
+    h.q.clear();
+    check(h.mine(d, 1, 51000, /*deliver=*/false).action == pb::NodeAction::Placed && h[d].tree().best().pos == top + 1
+                  && tip_epoch(h, d) == std::optional<std::uint16_t>(0),
+          "older_table_joins: D's miner's share on the adopted chain is placed, epoch 0");
+    h[d].set_join_transport(nullptr);
 }
 
 // open_link_moved_peer, the header path: O's old chain goes on while J waits. Each ask names O's newest carrier, and the
@@ -27379,6 +27655,11 @@ int main(int argc, char** argv) {
                                 {"late_limit_dense", late_limit_dense, 2},
                                 {"state_position", state_position, 1},
                                 {"older_table_ends", older_table_ends, 1},
+                                {"older_table_reach", older_table_reach, 3},
+                                {"older_table_new_rules", older_table_new_rules, 1},
+                                {"older_table_deep", older_table_deep, 1},
+                                {"older_table_side", older_table_side, 1},
+                                {"older_table_joins", older_table_joins, 1},
                                 {"open_link_moved_peer", open_link_moved_peer, 3},
                                 {"hp_stale", hp_stale, 0},
                                 {"hp_tipkeep", hp_tipkeep, 2},

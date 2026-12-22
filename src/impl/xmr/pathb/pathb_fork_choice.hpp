@@ -48,6 +48,9 @@
 //   window); a window that leaves the held prefix has no value; no node below
 //   the root (a prefix node, or a side branch forking at one) is eligible for
 //   the best tip.
+//   watch_votes(full): the greatest record height among the carriers whose own
+//   state shows a vote of the node's full table passed without its rules, on
+//   every branch; read once a carrier, as it becomes valid.
 //   reroot(): the tree of a node that prunes, rooted at a best-chain carrier
 //   with the retarget entries through it as its inherited window.
 //   Headers-first: an announced side header weighs its retarget d on the
@@ -143,6 +146,13 @@ struct CarrierNode {
     std::uint64_t pre_fork_H = 0;             // below_root: the record of the prefix node its branch forks at
     std::size_t parent_index = 0;
     std::vector<std::size_t> children;
+};
+
+// A carrier whose own state shows a passed vote: its position, its record and that state.
+struct VoteSeen {
+    std::uint64_t pos = 0;
+    std::uint64_t H = 0;
+    RatchetState rs{};
 };
 
 enum class PlaceVerdict : std::uint8_t { Placed, Deferred, Duplicate, NotCarrier, FoldMismatch };
@@ -333,6 +343,16 @@ public:
     // The table moves with the node's own chain (past a vote without its rules, and back). Read by every later step;
     // the states of the placed carriers stay.
     void set_epoch_table(const EpochTable& table) { table_ = table; }
+    // The node's full table: from here on the tree keeps, of its valid carriers on every branch whose state shows a vote of
+    // `full` passed without its rules, the one with the greatest record, the later one of equals. Each state is asked at its
+    // own position (pos + 1): on a chain that took the rules none shows it. A carrier that left the tree still counts.
+    void watch_votes(const EpochTable& full) {
+        full_ = full;
+        vote_seen_.reset();
+        for (const CarrierNode& n : nodes_)
+            if (n.chain_valid) note_vote(n);
+    }
+    const std::optional<VoteSeen>& vote_seen() const noexcept { return vote_seen_; }
     std::size_t size() const noexcept { return index_.size(); }
     std::size_t waiting() const noexcept { return waiting_keys_.size(); }
     bool is_waiting(const Hash32& id) const { return waiting_on_any(id); }  // a frame of id waits on its parent
@@ -832,6 +852,7 @@ private:
             CarrierNode& c = nodes_[i];
             if (c.chain_valid || !c.verified || !c.bodies || !nodes_[c.parent_index].chain_valid) continue;
             c.chain_valid = true;
+            note_vote(c);
             // no node below a joined root becomes the best tip (ruling 53, E-105: a reading of rulings 44, 45)
             if (!c.below_root &&
                 fork_choice_prefers(ChainTip{c.cum_work, c.id}, ChainTip{nodes_[best_].cum_work, nodes_[best_].id})) {
@@ -840,6 +861,11 @@ private:
             for (std::size_t ch : c.children) stack.push_back(ch);
         }
         return true;
+    }
+
+    void note_vote(const CarrierNode& n) {
+        if (!full_ || n.below_root || (vote_seen_ && n.H < vote_seen_->H)) return;
+        if (passed_h_act(rp_, n.rs, n.pos + 1, *full_)) vote_seen_ = VoteSeen{n.pos, n.H, n.rs};
     }
 
     // true when `id` has a waiting entry under some claimed parent.
@@ -915,6 +941,8 @@ private:
     LaneParams p_;
     RatchetParams rp_;
     EpochTable table_;
+    std::optional<EpochTable> full_;           // watch_votes; nullopt: nothing is kept
+    std::optional<VoteSeen> vote_seen_;
     std::vector<RetargetEntry> inherited_;
     std::vector<CarrierNode> nodes_;           // index 0 = genesis; dropped carriers stay, unindexed
     std::map<Hash32, std::size_t> index_;

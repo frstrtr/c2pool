@@ -315,8 +315,8 @@ inline EpochTable older_table(const EpochTable& T, std::uint16_t epoch) {
     return o;
 }
 
-// The table a node reads its own chain with: from the state at its tip (x = tip + 1) and the node's full table `T`,
-// the older one while that chain is past the activation position of a passed vote, else `T`.
+// The table a node reads its own chain with: from a state of it at x - 1 (vote_from says which) and the node's full table
+// `T`, the older one where that state shows a passed vote whose activation position lies below x, else `T`.
 inline EpochTable table_of_chain(const RatchetParams& p, const RatchetState& s, std::uint64_t x, const EpochTable& T) {
     return passed_h_act(p, s, x, T).has_value() ? older_table(T, s.epoch_cur) : T;
 }
@@ -443,7 +443,8 @@ struct VoteSide {
     bool older = false;
 };
 
-// From the state and the record at the chain's tip; nullopt: the chain holds no such position.
+// From the chain's record and its state at `tip` (the best tip, or the carrier vote_from names); nullopt: the chain holds
+// no such position.
 inline std::optional<VoteSide> vote_side(const RatchetParams& p, const RatchetState& s, std::uint64_t tip,
                                          const ActivationRecord& ar, const EpochTable& T) {
     if (const std::optional<std::uint64_t> y = passed_h_act(p, s, tip + 1, T)) return VoteSide{*y, s.epoch_cur, true};

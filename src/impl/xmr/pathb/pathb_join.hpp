@@ -329,6 +329,31 @@ inline std::uint64_t open_bin_placements(const BinStore& store) {
 }
 
 // ---------------------------------------------------------------------------
+// The state a node's own chain is read from for a passed vote (its table, its side of the vote). The best tip's while it
+// shows the vote, or where nothing below it matters any more; else that of the highest carrier of the tree that shows it
+// (vote_seen), as long as a receipt found on such a carrier can still be carried by a carrier judged here. With the full
+// table that receipt would be held back for the vote, and with it every carrier that carries it.
+// A carrier judged here stands on the best chain or on a branch that forks at the journal base or above. A receipt's bin
+// is at most fresh_max heights above its tip; it is open until the record of the carrier's parent is open_bins above it.
+// So the last such receipt is gone when the record at the journal base is fresh_max + open_bins above that carrier; the
+// states at and above the base show the vote no more by then. A best tip below the vote's activation position is read by
+// its own state, as before the vote.
+// ---------------------------------------------------------------------------
+inline VoteSeen vote_from(const CarrierTree& tree, const BinStore& store, const LaneParams& p, const RatchetParams& rp,
+                          const EpochTable& T) {
+    const CarrierNode& b = tree.best();
+    const VoteSeen own{b.pos, b.H, b.rs};
+    const std::optional<VoteSeen>& v = tree.vote_seen();
+    if (!v || passed_h_act(rp, b.rs, b.pos + 1, T)) return own;
+    const std::optional<std::uint64_t> y = passed_h_act(rp, v->rs, v->pos + 1, T);
+    if (!y || b.pos < *y) return own;
+    const std::optional<Hash32> id = store.best_at(store.base_pos());
+    const CarrierNode* low = id ? tree.find(*id) : nullptr;
+    const std::uint64_t record = low != nullptr ? low->H : tree.genesis().H;  // not held: the tree's root is the lowest
+    return open_at(record, v->H + p.fresh_max, p.open_bins) ? *v : own;
+}
+
+// ---------------------------------------------------------------------------
 // The adopted state A as an attempt sees it (3.3a (4), (6)).
 // ---------------------------------------------------------------------------
 // The work state of A at a held id (E-78's condition): the header path's fold state there and its cum_work.
@@ -562,9 +587,9 @@ public:
     // The open-bin placements of the best chain (the lost count of a switch by the joiner path).
     std::uint64_t open_placements() const override { return store ? open_bin_placements(*store) : 0; }
     std::optional<VoteSide> vote() const override {
-        if (!tree) return std::nullopt;
-        const CarrierNode& b = tree->best();
-        return vote_side(in_->rp, b.rs, b.pos, ar, in_->T);
+        if (!tree || !store) return std::nullopt;
+        const VoteSeen s = vote_from(*tree, *store, in_->p, in_->rp, in_->T);
+        return vote_side(in_->rp, s.rs, s.pos, ar, in_->T);
     }
 
 private:
