@@ -459,6 +459,12 @@ store, the flag gives no work any more; you can leave it or take it out. One
 difference stays until the launch day is over: a node with the flag stops when
 it cannot write the launch sign (below), a node without it goes on.
 
+**The pool's first share stands on the newest Monero block,** 60 to 62 blocks
+above the starting block, and can itself be a Monero block. Every node refuses
+a first share that stands less than 60 or more than 95 blocks above it, without
+a strike. A program from before this rule makes one two blocks above it, so
+every node of a new pool needs a program with the rule.
+
 If the order stops counting before the first carrier is made, the node takes
 its jobs back, and one `launch:` log line names the reason:
 
@@ -537,8 +543,9 @@ holds no chain, so the first one has nothing to catch up with. It logs
 node takes the chain from it. After that the first node needs no peer.
 
 A raw genesis (`--pool-genesis`, `--pool-genesis-height`) is for test
-networks only. There the launch order has no first and no last block; its
-other conditions hold.
+networks only. There the launch order has no last block. On testnet and stagenet
+it waits, as above, while the starting block is less than 60 blocks deep; on
+regtest it counts at any depth. Its other conditions hold.
 
 ## 7. Point a miner at it
 

@@ -14,7 +14,10 @@
 //   (5) sweep h(t) 1..300 x M 0..320: every template fresh, height = parent
 //       height + 1, never below the tip's Monero parent; gap g > Fresh is
 //       closed by ceil((g - Fresh) / Fresh) catch-up carriers;
-//   (6) Fresh 3: gap 4 -> template at h(t) + 3.
+//   (6) Fresh 3: gap 4 -> template at h(t) + 3;
+//   (7) on position 0 (fresh_range): gap 0..95 on the Monero tip, gap 96 and
+//       more at h(t) + 95; a gap within Fresh as on any other position; on
+//       position 1 the rule of (1) to (3).
 // ---------------------------------------------------------------------------
 #include <cstdint>
 #include <cstdio>
@@ -128,6 +131,27 @@ int main() {
               "Fresh 3, gap 4: template at h(t) + 3 on main-chain h(t) + 2");
         const pb::CatchupDecision e = pb::catchup_template(ht, monero_for_gap(ht, 3), p3);
         check(e.parent == pb::TemplateParent::MoneroTip, "Fresh 3, gap 3: template on the Monero tip");
+    }
+
+    // (7) position 0: the pool's start, not a share
+    {
+        const pb::FreshRange first = pb::fresh_range(0, p, 60), second = pb::fresh_range(1, p, 60);
+        bool tip = true, deep = true, same = true, later = true;
+        for (std::int64_t gap = 0; gap <= 300; ++gap) {
+            const std::uint64_t m = monero_for_gap(ht, gap);
+            const pb::CatchupDecision d = pb::catchup_template(ht, m, first);
+            if (gap <= 95)
+                tip = tip && d.parent == pb::TemplateParent::MoneroTip && d.parent_height == m && d.template_height == m + 1;
+            else
+                deep = deep && d.parent == pb::TemplateParent::MainChainAt && d.parent_height == ht + 94
+                       && d.template_height == ht + 95;
+            if (gap <= 2) same = same && d == pb::catchup_template(ht, m, p);
+            later = later && pb::catchup_template(ht, m, second) == pb::catchup_template(ht, m, p);
+        }
+        check(tip, "position 0, gap 0 to 95: the first share stands on the Monero tip");
+        check(deep, "position 0, gap 96 to 300: on the main-chain block 94 above, the share 95 above");
+        check(same, "position 0, a start at the tip: nothing changes");
+        check(later, "position 1: the rule of every later share");
     }
 
     return finish("xmr_template_catchup_kat");

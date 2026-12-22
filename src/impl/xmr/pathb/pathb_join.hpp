@@ -303,6 +303,7 @@ struct JoinInputs {
     std::uint64_t headers_frame_bytes = 0;   // what one FC_HEADERS frame holds (P-14, the caller's)
     std::uint64_t bucket_frame_bytes = 0;    // P-39
     std::uint32_t chain_id = 0;
+    std::uint64_t first_least = kGenesisMinDepth;  // first_share_least of the pool's network
     std::size_t key_cache_bytes = kKeyCacheBytesDefault;  // P-36: the key cache of a joined state
     std::function<PrInfo(const Hash32& p_r)> resolve_pr;
     std::function<std::optional<Hash32>(const Hash32& p_r)> seed_of;
@@ -509,7 +510,8 @@ public:
                         in_->seed_of,
                         in_->randomx,
                         alarm,
-                        &claims_};
+                        &claims_,
+                        in_->first_least};
     }
 
     // The references a body brings (its payee and owner keys).

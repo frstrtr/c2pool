@@ -53,6 +53,15 @@ inline constexpr std::uint8_t kHeadlineByteLo = 0x20;
 inline constexpr std::uint8_t kHeadlineByteHi = 0x7E;
 inline constexpr std::uint64_t kGenesisMinDepth = CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW;
 
+// The least height a share on position 0 stands above it (fresh_range). A share stands one above its Monero parent and
+// position 0 one above the starting block, so this is the starting block's depth under the newest Monero block: the depth
+// the identity needs. Without it whoever makes such a share could stand it low, and the pool's difficulty would count the
+// hours before the pool as its own again. Regtest has none: a pool there may begin with the Monero chain itself, and its
+// own miner makes the first blocks. By the network alone: the pool id holds it, so every node of a pool reads one value.
+inline constexpr std::uint64_t first_share_least(LaneNet network) noexcept {
+    return network == LaneNet::Regtest ? 0 : kGenesisMinDepth;
+}
+
 inline constexpr std::string_view kPoolGenesisFromFlag = "--pool-genesis-from";
 inline constexpr std::string_view kPoolGenesisFlag = "--pool-genesis";
 inline constexpr std::string_view kPoolGenesisHeightFlag = "--pool-genesis-height";

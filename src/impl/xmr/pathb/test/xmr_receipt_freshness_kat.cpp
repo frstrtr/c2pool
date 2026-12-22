@@ -12,11 +12,15 @@
 //   bound tip, not the carrier or the placing chain);
 //   judged against a placing chain whose record differs on purpose from the
 //   tip's (the KAT fails if an implementation reads the placing chain);
-//   verdict = REFUSE, no strike token (freshness never emits a strike).
+//   verdict = REFUSE, no strike token (freshness never emits a strike);
+//   on position 0 the range is another one (fresh_range): up to F - 1 = 95, and
+//   60 at the least on every network but regtest; on every other position 0
+//   to 2.
 // ---------------------------------------------------------------------------
 #include <cstdint>
 #include <cstdio>
 
+#include "impl/xmr/pathb/pathb_pool_identity.hpp"
 #include "impl/xmr/pathb/pathb_receipt_admission.hpp"
 #include "pathb_kat_check.hpp"
 
@@ -77,6 +81,25 @@ int main() {
         // Nothing in the freshness path produces a strike.
     }
     check(strike_tokens == 0, "freshness emits 0 strike tokens");
+
+    // Position 0, by the network; position 1 and every later one on the same networks.
+    const pb::LaneParams& p = pb::kRuledLaneParams;
+    for (const pb::LaneNet net : pb::kLaneNets) {
+        const std::uint64_t least = net == pb::LaneNet::Regtest ? 0 : 60;
+        const pb::FreshRange first = pb::fresh_range(0, p, pb::first_share_least(net));
+        int wrong = 0, later = 0;
+        for (std::int64_t d = -2; d <= 200; ++d) {
+            const std::uint64_t h = static_cast<std::uint64_t>(static_cast<std::int64_t>(h_tip) + d);
+            const bool in = d >= static_cast<std::int64_t>(least) && d <= 95;
+            if ((pb::freshness(h, h_tip, first) == pb::FreshVerdict::Fresh) != in) ++wrong;
+            for (const std::uint64_t pos : {std::uint64_t{1}, std::uint64_t{2160}})
+                if (pb::freshness(h, h_tip, pb::fresh_range(pos, p, pb::first_share_least(net)))
+                    != pb::freshness(h, h_tip, fresh_max))
+                    ++later;
+        }
+        check(wrong == 0, "a share on position 0: from its network's least to 95 heights above it, no other");
+        check(later == 0, "a share on any later position: 0 to 2 heights above it on every network");
+    }
 
     return finish("xmr_receipt_freshness_kat");
 }

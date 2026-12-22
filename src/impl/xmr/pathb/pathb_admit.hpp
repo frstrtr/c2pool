@@ -68,6 +68,7 @@
 #include "pathb_header_rules.hpp"
 #include "pathb_joiner.hpp"  // journal_j0
 #include "pathb_params.hpp"
+#include "pathb_pool_identity.hpp"  // kGenesisMinDepth
 #include "pathb_ratchet_activation.hpp"
 #include "pathb_receipt_admission.hpp"
 #include "pathb_window_cache.hpp"
@@ -217,6 +218,7 @@ struct AdmitEnv {
     std::function<bool(const HashingBlob&, std::uint64_t d, const Hash32& seed)> randomx;
     AlarmSink& alarm;
     const ClaimView* claims = nullptr;  // the claim extension point: nullptr = the full node
+    std::uint64_t first_least = kGenesisMinDepth;  // first_share_least of the pool's network
 };
 
 // ---------------------------------------------------------------------------
@@ -1146,6 +1148,11 @@ inline std::optional<AdmitResult> epoch_row(const AdmitEnv& env, const Body& b, 
     return node_internal(env, row, b.id, idx);
 }
 
+// S1.3 #5 / S2.3 #6: the range of heights on `tip`.
+inline FreshRange fresh_on(const AdmitEnv& env, const CarrierNode& tip) {
+    return fresh_range(tip.pos, env.p, env.first_least);
+}
+
 // S1.3 #7 / S2.3 #9: header fields, the vote rule, the size rules and the cap.
 inline std::optional<AdmitResult> header_row(const Body& b, RowId row, std::size_t idx) {
     const HeaderFault f = header_fields(*b.r, b.bytes, b.in);
@@ -1286,7 +1293,7 @@ inline std::optional<AdmitResult> own_rows(const AdmitEnv& env, const ReceiptBod
     // row 5 (S1.3 #4): P_r
     if (auto r = pr_row(env, out.body, RowId::R5, 0)) return r;
     // row 6 (S1.3 #5): freshness
-    if (freshness(out.body.h, pn->h, env.p.fresh_max) == FreshVerdict::Refuse)
+    if (freshness(out.body.h, pn->h, fresh_on(env, *pn)) == FreshVerdict::Refuse)
         return verdict(AdmitVerdict::Refuse, RowId::R6);
     // row 7 (S1.3 #6): monotone, else not a carrier
     if (!carrier_height_admissible(pn->H, out.body.h)) {
@@ -1412,7 +1419,7 @@ inline AdmitResult admit_carrier(const AdmitEnv& env, std::span<const std::uint8
         // row 19 (S2.3 #5): P_r
         if (auto r = pr_row(env, b, RowId::R19, k + 1)) return *r;
         // row 20 (S2.3 #6): freshness, before any store call
-        if (freshness(b.h, b.tip->h, env.p.fresh_max) == FreshVerdict::Refuse)
+        if (freshness(b.h, b.tip->h, fresh_on(env, *b.tip)) == FreshVerdict::Refuse)
             return verdict(AdmitVerdict::Refuse, RowId::R20, k + 1);
     }
     {
@@ -1525,7 +1532,8 @@ inline AdmitResult admit_receipt_decoded(const AdmitEnv& env, const ReceiptBodyV
     // row 18: epoch_at (i) on the held tip
     if (auto rr = epoch_row(env, b, *b.tip, std::optional<RatchetState>(b.tip->rs), RowId::R18, 0)) return *rr;
     if (auto rr = pr_row(env, b, RowId::R19, 0)) return *rr;
-    if (freshness(b.h, b.tip->h, env.p.fresh_max) == FreshVerdict::Refuse) return verdict(AdmitVerdict::Refuse, RowId::R20);
+    if (freshness(b.h, b.tip->h, fresh_on(env, *b.tip)) == FreshVerdict::Refuse)
+        return verdict(AdmitVerdict::Refuse, RowId::R20);
     // row 21: the origin bin open at H(L) of the best chain (local admission): REFUSE
     const LaneView bv = env.store.view_at(best);
     if (!bv.ok()) return node_internal(env, RowId::R21, b.id);

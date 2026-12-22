@@ -111,6 +111,7 @@ struct JoinerEnv {
         in.T = kat_table(n);
         in.pool_id = n.pool_id;
         in.b0 = kLaneB0;
+        in.first_least = pb::first_share_least(pb::LaneNet::Regtest);  // the rig's network
         in.genesis_prev = mon_block(kPoolH);
         in.rules_g = n.rules_g;
         in.journal_depth = journal;

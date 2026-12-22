@@ -94,7 +94,7 @@ inline Hash32 receipt_id(const HashingBlob& blob) {
 inline Hash32 receipt_id(const ReceiptBodyV3& r) { return receipt_id(r.blob); }
 
 // ---------------------------------------------------------------------------
-// freshness (S2.3 #6, K07): 0 <= h(r) - h(tip) <= Fresh
+// freshness (S2.3 #6, K07): 0 <= h(r) - h(tip) <= Fresh; on position 0 another range (fresh_range)
 // Read from the receipt and its own bound tip only, NEVER the placing chain.
 // Out of range is REFUSE (no strike token; cheaper than parsing misbehaviour).
 // ---------------------------------------------------------------------------
@@ -103,6 +103,13 @@ enum class FreshVerdict : std::uint8_t { Fresh, Refuse };
 inline FreshVerdict freshness(std::uint64_t h_r, std::uint64_t h_tip, std::uint64_t fresh_max) {
     const std::int64_t d = static_cast<std::int64_t>(h_r) - static_cast<std::int64_t>(h_tip);
     return (d >= 0 && d <= static_cast<std::int64_t>(fresh_max)) ? FreshVerdict::Fresh : FreshVerdict::Refuse;
+}
+
+// The same by the range of the receipt's own tip (fresh_range): least <= h(r) - h(tip) <= most. Below the least is REFUSE
+// too: a share that a program before this rule makes on position 0 stands there honestly.
+inline FreshVerdict freshness(std::uint64_t h_r, std::uint64_t h_tip, const FreshRange& r) {
+    if (freshness(h_r, h_tip, r.most) == FreshVerdict::Refuse) return FreshVerdict::Refuse;
+    return h_r - h_tip >= r.least ? FreshVerdict::Fresh : FreshVerdict::Refuse;
 }
 
 // ---------------------------------------------------------------------------

@@ -1537,7 +1537,11 @@ public:
         in.sign = io_.launch_sign ? io_.launch_sign() : LaunchSign::None;
         in.synced = !io_.monero_synced || io_.monero_synced();
         in.derived = cfg_.identity.form == GenesisForm::Derived;
-        if (in.derived) in.depth = starting_depth();
+        in.first_least = first_least();
+        if (in.derived)
+            in.depth = starting_depth();
+        else if (const std::optional<std::uint64_t> m = io_.monero_tip ? io_.monero_tip() : std::nullopt)
+            in.depth = starting_block_depth(*m, cfg_.identity.height);
         in.peer_tip = hello_unheld();
         return launch_order(in);
     }
@@ -1564,7 +1568,10 @@ public:
         if (hold(cfg_.rp, tip.rs, tip.pos, cfg_.T)) return status(t, TemplateStatus::Hold);
         const std::optional<std::uint64_t> m = io_.monero_tip ? io_.monero_tip() : std::nullopt;
         if (!m) return status(t, TemplateStatus::Defer);
-        const CatchupDecision cd = catchup_template(tip.h, *m, cfg_.p);
+        const FreshRange range = fresh_range(tip.pos, cfg_.p, first_least());
+        const CatchupDecision cd = catchup_template(tip.h, *m, range);
+        // the Monero tip fell after the order had counted: no block for the pool's first share
+        if (cd.template_height < tip.h + range.least) return status(t, TemplateStatus::Defer);
         const std::optional<Hash32> p_t = prev_of(tip.id);
         if (!p_t) return status(t, TemplateStatus::Defer);
         const std::optional<Hash32> p_r =
@@ -2734,8 +2741,11 @@ private:
                         io_.seed_of,
                         [this](const HashingBlob& b, std::uint64_t d, const Hash32& s) { return verify_memo(b, d, s); },
                         alarm_,
-                        claims_};
+                        claims_,
+                        first_least()};
     }
+    // The least height a share on position 0 stands above it, on the pool's network.
+    std::uint64_t first_least() const noexcept { return first_share_least(cfg_.identity.network); }
 
     // P_t of the tree's lowest node: P_0 at position 0; a pruned tree's root, its own body's.
     Hash32 root_prev() const {
@@ -3139,6 +3149,7 @@ private:
         join_in_.T = cfg_.T;
         join_in_.pool_id = cfg_.identity.pool_id;
         join_in_.b0 = cfg_.identity.height + 1;
+        join_in_.first_least = first_least();
         join_in_.genesis_prev = cfg_.genesis_prev;
         join_in_.rules_g = cfg_.rules_g;
         join_in_.journal_depth = cfg_.journal_depth;

@@ -121,6 +121,20 @@ inline constexpr LaneParams kRuledLaneParams{
     /*retarget_growth_den=*/100,
 };
 
+// How far a share's height may stand above its tip's: `least` to `most`, both ends included (K07).
+struct FreshRange {
+    std::uint64_t least = 0;
+    std::uint64_t most = 0;
+};
+
+// The range on a tip at position `pos_tip`: 0 to Fresh. Position 0 alone is no share: it is the pool's start, some hours
+// old when the pool begins. A share on it, the pool's first among them, may stand on the newest Monero block: up to F - 1
+// heights above it, the most that seals no bin in one step (K04), and `first_least` at the least (first_share_least,
+// pathb_pool_identity.hpp). Verdict and builder read this one function.
+inline constexpr FreshRange fresh_range(std::uint64_t pos_tip, const LaneParams& p, std::uint64_t first_least) noexcept {
+    return pos_tip == 0 ? FreshRange{first_least, p.open_bins - 1} : FreshRange{0, p.fresh_max};
+}
+
 inline constexpr std::uint64_t kSecondsPerHour = 3600;
 
 // Basis-point scale of fee_rate p and give_author_bp.

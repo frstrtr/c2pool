@@ -111,6 +111,7 @@ struct KatNode {
     std::uint64_t pr_calls = 0;
     std::map<pb::Hash32, std::uint64_t> view_log;  // the store spy
     const pb::ClaimView* claims = nullptr;
+    std::uint64_t first_least = pb::first_share_least(pb::LaneNet::Regtest);  // the rig's network
 
     KatNode(const KatNet& n, std::uint64_t J, const pb::RatchetParams& rp = pb::kRuledRatchetParams,
             std::optional<pb::EpochTable> table = std::nullopt, std::vector<pb::RetargetEntry> inherited = {})
@@ -128,7 +129,7 @@ struct KatNode {
         : net(o.net), P(o.P), RP(o.RP), T(o.T), tree(o.tree), store(o.store), ar(o.ar), headers(o.headers),
           bodies(o.bodies), mon(o.net->rows), buffers(o.buffers), bad_pow(o.bad_pow),
           no_seed(o.no_seed), bad_ctx(o.bad_ctx), pr_missing(o.pr_missing), hf17(o.hf17), pr_z(o.pr_z),
-          hidden_refs(o.hidden_refs), claims(o.claims) {
+          hidden_refs(o.hidden_refs), claims(o.claims), first_least(o.first_least) {
         spy();
     }
     KatNode& operator=(const KatNode&) = delete;
@@ -194,7 +195,8 @@ struct KatNode {
                     return bad_pow.count(pb::receipt_id(blob)) == 0;
                 },
                 alarm,
-                claims};
+                claims,
+                first_least};
     }
 
     // P_t of a placed tip.
