@@ -36,6 +36,7 @@
 #include <core/featured_node.hpp>
 #include <core/stratum_types.hpp>
 #include <core/hashing_elsewhere.hpp>
+#include <core/share_gate.hpp>
 #include <core/stratum_work_source.hpp>
 #include <c2pool/payout/payout_manager.hpp>
 #include <core/found_block_submit.hpp>
@@ -1229,8 +1230,18 @@ public:
     void set_coin_node(core::coin::ICoinNode* node);
     // Fetch a fresh block template from the coin daemon and cache it
     void refresh_work();
-    // Return the most recently cached block template (empty json if unavailable)
+    // Return the most recently cached block template (empty json if unavailable,
+    // an empty object while the work is held: set_work_hold)
     nlohmann::json get_current_work_template() const override;
+    // The same, held or not: for the record of a found block, never for work
+    // that is handed out.
+    nlohmann::json cached_work_template() const;
+    // The reason miners get no work (core/share_gate.hpp gate_tick); empty:
+    // serve. While one is set a login is refused with it, no job is sent, and
+    // the web port's getwork and getblocktemplate answer it as their error.
+    // Any thread.
+    void set_work_hold(const std::string& reason) { m_work_hold.set(reason); }
+    std::string authorize_refusal(const std::string& username) const override;
     // Return Stratum-ready merkle branch hashes
     std::vector<std::string> get_stratum_merkle_branches() const override;
     // Return coinb1 and coinb2 (coinbase parts split around extranonce)
@@ -2840,6 +2851,8 @@ private:
     StratumConfig m_stratum_config;
     std::string m_cors_origin;  // empty = no CORS header; set explicitly if needed
     std::string m_auth_token;   // auth token for sensitive endpoints; empty = no auth
+    core::share_gate::WorkHold m_work_hold;   // set_work_hold
+    void refuse_held_work() const;            // throws its reason as a JSON-RPC error
 public:
     void set_stratum_config(const StratumConfig& cfg) { m_stratum_config = cfg; }
     bool merged_ready() const override { return !m_stratum_config.merged_chains_expected || m_mm_manager != nullptr; }

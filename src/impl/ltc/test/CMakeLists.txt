@@ -813,6 +813,11 @@ if (BUILD_TESTING AND GTest_FOUND)
         script_verify_api_test.cpp
         segwit_none_value_test.cpp
         self_connection_ban_test.cpp
+        # share_gate_wiring_test.cpp: the share gate (core/share_gate.hpp) on
+        # the real node: its record is fed by the version handler, the share
+        # requests, the store, think() and the end of a link; main_ltc.cpp
+        # sets the gate before its io_context runs and the mint asks it.
+        share_gate_wiring_test.cpp
         one_link_per_peer_test.cpp
         # loopback_self_dial_test.cpp: a real node dials its own 127.0.0.1
         # listen address, once, 20 times, two at once; nothing is left and the
