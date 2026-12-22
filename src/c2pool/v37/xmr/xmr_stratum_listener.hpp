@@ -191,6 +191,9 @@ struct StratumListenerOptions {
     std::uint16_t bind_port = 3333;          // cfg.stratum_bind_port (0 = ephemeral; see bound_port())
     int           backlog = 16;
     std::size_t   max_clients = 256;         // beyond this, accept() + close immediately
+    // A connection closed at once because every place is taken gets a log line, at most one in this time (the status
+    // period); all are counted. 0: a line each.
+    std::uint32_t full_line_every_s = 0;
     std::size_t   max_line_bytes = 64 * 1024;      // one JSON request line
     std::size_t   max_write_backlog = 1u << 20;    // pending bytes per slow client before drop
     int           poll_timeout_ms = 250;     // idle tick (parked-login re-probe granularity)
@@ -252,12 +255,14 @@ struct StratumListenerStats {
     // R-C rework-3 (D4): job pushes / first-job logins refused by the suspend
     // GATE (the flag re-checked under the gate lock right before the push).
     std::uint64_t suspended_push_refused = 0;
-    // NET-DOS: submits dropped over the budget / refused as duplicates / refused
-    // with the connection's queue full; connections banned (any cause) and
-    // refused at accept as banned; logins timed out; the most submits queued
-    // on one connection.
+    // NET-DOS: submits dropped over the budget / refused as duplicates / gone
+    // unverified for want of room in the connection's queue; connections banned
+    // (any cause; over the budget among them) and refused at accept as banned;
+    // logins timed out; the most submits queued on one connection; connections
+    // closed at once because every place was taken.
     std::uint64_t submits_over_budget = 0, submits_duplicate = 0, submits_busy = 0;
     std::uint64_t bans = 0, refused_banned = 0, login_timeouts = 0, pending_max = 0;
+    std::uint64_t over_budget_bans = 0, refused_full = 0;
     // Connections closed by the intake stop (stop_intake), also counted in `closed`.
     std::uint64_t stop_closed = 0;
 };
@@ -628,6 +633,8 @@ public:
         s.refused_banned         = m_stats.refused_banned.load(std::memory_order_relaxed);
         s.login_timeouts         = m_stats.login_timeouts.load(std::memory_order_relaxed);
         s.pending_max            = m_stats.pending_max.load(std::memory_order_relaxed);
+        s.over_budget_bans       = m_stats.over_budget_bans.load(std::memory_order_relaxed);
+        s.refused_full           = m_stats.refused_full.load(std::memory_order_relaxed);
         s.stop_closed            = m_stats.stop_closed.load(std::memory_order_relaxed);
         return s;
     }
@@ -742,7 +749,8 @@ private:
             suspend_edges{0}, suspend_disconnects{0},
             suspended_push_refused{0},
             submits_over_budget{0}, submits_duplicate{0}, submits_busy{0},
-            bans{0}, refused_banned{0}, login_timeouts{0}, pending_max{0}, stop_closed{0};
+            bans{0}, refused_banned{0}, login_timeouts{0}, pending_max{0},
+            over_budget_bans{0}, refused_full{0}, stop_closed{0};
     };
 
     // Forwarding IShareSink: counts + logs, then hands everything to the
@@ -1145,7 +1153,12 @@ private:
                 continue;
             }
             if (m_stats.active.load(std::memory_order_relaxed) >= m_opts.max_clients) {
-                log("refused " + peer + ": client cap (" + std::to_string(m_opts.max_clients) + ")");
+                const std::uint64_t n = m_stats.refused_full.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (!m_full_logged || t - *m_full_logged >= std::chrono::seconds(m_opts.full_line_every_s)) {
+                    m_full_logged = t;
+                    log("refused " + peer + ": all " + std::to_string(m_opts.max_clients) +
+                        " places for miners are taken (" + std::to_string(n) + " connection(s) refused so since the start)");
+                }
                 ::close(fd);
                 continue;
             }
@@ -1813,6 +1826,7 @@ private:
             case Take::Queued:
                 return;
             case Take::OverBudget:
+                m_stats.over_budget_bans.fetch_add(1, std::memory_order_relaxed);
                 ban_client(cid, "submit budget exceeded (" + std::to_string(m_opts.submit_burst) + " burst, " +
                                     std::to_string(m_submit_rate_effective.load(std::memory_order_relaxed)) + "/s)");
                 return;
@@ -2004,11 +2018,22 @@ private:
     std::condition_variable  m_intake_cv;
     bool                     m_intake_seen = false;    // guarded by m_intake_mtx
     std::chrono::steady_clock::time_point m_refusal_logged{};
+    std::optional<std::chrono::steady_clock::time_point> m_full_logged;   // the last line about a taken last place
     // VARDIFF: the submit-rate budget refill in force (submits/s). Written on
     // the listener thread from the tip (update_submit_rate), read there in
     // queue_submit and from any thread via submit_rate_effective().
     std::atomic<double>      m_submit_rate_effective{0.0};
 };
+
+// The status block's line about the miners' door: the submits that went unchecked, the connections that were banned and
+// the ones that were refused at once, all since the start. `places`: max_clients.
+inline std::string stratum_door_line(const StratumListenerStats& s, std::size_t places) {
+    const auto n = [](std::uint64_t v) { return std::to_string(v); };
+    return "  miners' door: not checked busy=" + n(s.submits_busy) + " repeated=" + n(s.submits_duplicate) + " over-budget=" +
+           n(s.submits_over_budget) + " | bans=" + n(s.bans) + " (over budget " + n(s.over_budget_bans) + ", no login " +
+           n(s.login_timeouts) + ") | refused banned=" + n(s.refused_banned) + " no-place=" + n(s.refused_full) + " (places " +
+           std::to_string(s.active) + " of " + std::to_string(places) + " taken)";
+}
 
 // THE PORT OF A LISTENER WHOSE LOOP ENDED BY ITSELF, opened again by the loop of the thread that owns the listener: one
 // try (StratumListener::reopen) per `every_ms`, however often that loop passes; the caller gives the time (monotonic

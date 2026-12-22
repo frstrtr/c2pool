@@ -408,9 +408,21 @@ struct PendingReceipt {
 
 class PendingSet {
 public:
-    explicit PendingSet(std::uint64_t cap) : cap_(cap) {}
+    // `evicted`: the count of the set it takes the place of (an adoption).
+    explicit PendingSet(std::uint64_t cap, std::uint64_t evicted = 0) : cap_(cap), evicted_(evicted) {}
     std::size_t size() const noexcept { return by_id_.size(); }
     std::uint64_t cap() const noexcept { return cap_; }
+    std::size_t own() const noexcept { return own_order_.size(); }
+    std::size_t others() const noexcept { return order_.size(); }
+    // The receipts of others that went over the cap (logs only).
+    std::uint64_t evicted() const noexcept { return evicted_; }
+    // The oldest origin bin that a receipt waits here in; none: no receipt waits.
+    std::optional<std::uint64_t> oldest_bin() const {
+        std::optional<std::uint64_t> out;
+        for (const std::set<Key>* s : {&order_, &own_order_})
+            if (!s->empty() && (!out || std::get<0>(*s->begin()) < *out)) out = std::get<0>(*s->begin());
+        return out;
+    }
     bool holds(const Hash32& id) const { return by_id_.count(id) != 0; }
     const PendingReceipt* get(const Hash32& id) const {
         const auto it = by_id_.find(id);
@@ -423,13 +435,14 @@ public:
         r.seq = ++seq_;
         const Hash32 id = r.id;
         const bool own = r.own;
-        if (!own) order_.insert(Key{r.h, r.tip_pos, id});
+        order_of(own).insert(Key{r.h, r.tip_pos, id});
         by_id_.emplace(id, std::move(r));
         bool kept = true;
         while (order_.size() > cap_) {
             const Key v = *order_.begin();
             order_.erase(order_.begin());
             by_id_.erase(std::get<2>(v));
+            ++evicted_;
             if (!own && std::get<2>(v) == id) kept = false;
         }
         return kept;
@@ -437,14 +450,14 @@ public:
     void erase(const Hash32& id) {
         const auto it = by_id_.find(id);
         if (it == by_id_.end()) return;
-        order_.erase(Key{it->second.h, it->second.tip_pos, id});
+        order_of(it->second.own).erase(Key{it->second.h, it->second.tip_pos, id});
         by_id_.erase(it);
     }
     template <class Pred>
     void erase_if(Pred&& pred) {
         for (auto it = by_id_.begin(); it != by_id_.end();) {
             if (pred(it->second)) {
-                order_.erase(Key{it->second.h, it->second.tip_pos, it->first});
+                order_of(it->second.own).erase(Key{it->second.h, it->second.tip_pos, it->first});
                 it = by_id_.erase(it);
             } else {
                 ++it;
@@ -459,10 +472,14 @@ public:
 
 private:
     using Key = std::tuple<std::uint64_t, std::uint64_t, Hash32>;  // (h, tip_pos, id): the eviction order
+    std::set<Key>& order_of(bool own) { return own ? own_order_ : order_; }
+
     std::uint64_t cap_;
     std::uint64_t seq_ = 0;
+    std::uint64_t evicted_ = 0;
     std::map<Hash32, PendingReceipt> by_id_;
-    std::set<Key> order_;  // the receipts of others
+    std::set<Key> order_;      // the receipts of others
+    std::set<Key> own_order_;  // ... and this node's own
 };
 
 // ---------------------------------------------------------------------------
@@ -3705,7 +3722,7 @@ private:
         own_prefix_.clear();
         end_own_at_adoption();
         own_deferred_ = DeferredCarriers(UINT64_MAX);
-        pending_ = PendingSet(cfg_.pending_cap ? cfg_.pending_cap : relay_horizons(cfg_.p).pending_cap);
+        pending_ = PendingSet(cfg_.pending_cap ? cfg_.pending_cap : relay_horizons(cfg_.p).pending_cap, pending_.evicted());
         repend_watch_.clear();  // the re-pended receipts left with the pending set
         demoted_watch_.clear();
         carried_void();         // the current list was built on the replaced state

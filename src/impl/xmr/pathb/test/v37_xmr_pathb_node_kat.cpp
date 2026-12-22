@@ -3053,6 +3053,14 @@ void tokens() {
         const bool p3 = po.add(rec(9, 10));
         check(p3 && po.size() == 2 && po.holds(seq32(6)) && po.holds(seq32(9)) && !po.holds(seq32(7)),
               "tokens: over the cap one of the others goes, never an own one of an older bin");
+        // the counts of the status block: who waits, since which bin, how many went over the cap
+        const bool counts = po.own() == 1 && po.others() == 1 && po.evicted() == 2 && po.oldest_bin() == std::uint64_t{2};
+        po.erase_if([](const pb::PendingReceipt& r) { return r.own; });
+        const bool others = po.own() == 0 && po.others() == 1 && po.oldest_bin() == std::uint64_t{10};
+        po.erase(seq32(9));
+        check(counts && others && po.size() == 0 && !po.oldest_bin() && pb::PendingSet(1, po.evicted()).evicted() == 2,
+              "tokens: the pending set counts the own and the others' receipts, the oldest bin of both and those that went "
+              "over the cap");
     }
 }
 
@@ -8128,6 +8136,7 @@ void relayrpark() {
     rb.receive(pa, frame_of(rs[1]));
     const std::size_t vq0 = rb.verify_queue_size();
     const std::uint64_t qd0 = st.queue_dropped.load();
+    const std::uint64_t vd0 = st.verify_queue_drops.load();
     rb.test_rerun(pb::Missing::TipUnknown);
     const std::size_t vq1 = rb.verify_queue_size(), due1 = rb.parked_receipts_due(), parked1 = rb.parked_receipts();
     w.run();
@@ -8151,13 +8160,14 @@ void relayrpark() {
     const std::size_t vq3 = rb.verify_queue_size();
     for (std::size_t k = 2; k < 6; ++k) rb.receive(pa, frame_of(rs[k]));
     const std::uint64_t qd3 = st.queue_dropped.load() - qd0;
+    const std::uint64_t vd3 = st.verify_queue_drops.load() - vd0;
     w.run();
     std::printf("  (d) queued %zu re-runs, %llu dropped by four honest frames: parked %zu asks %zu due %zu index %zu\n", vq3,
                 (unsigned long long)qd3, rb.parked_receipts(), rb.parked_receipt_asks(), rb.parked_receipts_due(),
                 rb.parked_index_size());
-    check(vq3 == 4 && qd3 == 4 && rb.parked_receipts() == 2 && rb.parked_receipt_asks() == 2
+    check(vq3 == 4 && qd3 == 4 && vd3 == 4 && rb.parked_receipts() == 2 && rb.parked_receipt_asks() == 2
                   && rb.parked_receipts_due() == 2 && rb.parked_index_size() == 0,
-          "relayrpark (d): re-run jobs dropped from the full verify queue leave the park with their asks");
+          "relayrpark (d): re-run jobs dropped from the full verify queue (counted as its drops) leave the park with their asks");
     // (e) an honest receipt whose tip B lacks: parked, then admitted on its re-run once the tip's branch arrives; counted
     // in P-15 once, at that admission (its DEFER run not)
     w.edit = [](FakeWire::Msg& m) {
@@ -15810,6 +15820,22 @@ void statustime() {
     check(parsed && inside && rising,
           "statustime: three time lines on the system relay clock parse whole, each inside the system clock's unix-ms "
           "bracket, and rise");
+}
+
+// statusdoor: the status block's receipts line: what waits for a carrier, since how many Monero blocks, and what went over
+// the cap or was dropped at the peers' door, a different number in each field; no receipt waits: the age is "-".
+void statusdoor() {
+    pb::ReceiptsStatus v;
+    v.own = 1; v.others = 2; v.cap = 3; v.record = 11; v.oldest_bin = 7; v.evicted = 5;
+    v.frames = 6; v.objects = 7; v.queue = 8; v.parked = 9; v.input = 10; v.key = 12;
+    const std::string full = pb::receipts_line(v);
+    v.oldest_bin.reset();
+    const std::string none = pb::receipts_line(v);
+    std::printf("  statusdoor: \"%s\"\n", full.c_str());
+    check(full == "  receipts: waiting own=1 others=2 (at most 3) oldest=4 blocks old, others over the cap=5 | dropped at the "
+                  "peers' door: frames=6 objects=7 queue=8 parked=9 input=10 key=12"
+                  && none.find(" oldest=- blocks old") != std::string::npos,
+          "statusdoor: the receipts line names each number by its place (" + full + ")");
 }
 
 // statusroots: the status block's roots line (serve_pathb prints it after `  time: t=`) from the current template
@@ -30543,6 +30569,7 @@ int main(int argc, char** argv) {
                                 {"revnotcarrier", revnotcarrier, 0},
                                 {"statustime", statustime, 0},
                                 {"statusroots", statusroots, 0},
+                                {"statusdoor", statusdoor, 0},
                                 {"launchwait", launchwait, 0},
                                 {"launchsign", launchsign, 0},
                                 {"launchjob", launchjob, 0},

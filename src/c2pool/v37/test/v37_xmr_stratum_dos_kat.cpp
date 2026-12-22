@@ -120,7 +120,9 @@
 //        told
 //   SD40 a miner that closes its connection at "Busy" loses nothing that is
 //        queued, and its address is not banned
-// (The verification times, bounds and waits in SD9-SD40 are test inputs.)
+//   SD41 connections closed because every place is taken: all counted, a log
+//        line at most once a status period; the status block's door line
+// (The verification times, bounds and waits in SD9-SD41 are test inputs.)
 // Nonzero exit on any failure.
 // ===========================================================================
 #include <arpa/inet.h>
@@ -2034,6 +2036,71 @@ int main() {
               !jid.empty() && held && got == "+0 -1 " && !back.empty() && all && s.bans == 0 && s.refused_banned == 0,
               "order=" + got + " shares=" + std::to_string(R.sink.shares.load()) + " bans=" + std::to_string(s.bans));
         if (again >= 0) ::close(again);
+        R.L.stop();
+    }
+
+    // ── SD41 no place for one more miner ────────────────────────────────────
+    {
+        auto o = opts();
+        o.max_clients = 1;            // as in SD23
+        o.full_line_every_s = 30;     // the node's status period
+        Rig R(o);
+        std::atomic<long long> off_ms{0};
+        const auto base = Clock::now();
+        R.L.set_now_fn([&] { return base + std::chrono::milliseconds(off_ms.load()); });
+        check("SD41 listener up (one place, test clock)", R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.125", "");
+        const auto refused = [&] {
+            const int f = dial_from("127.0.0.126", R.L.bound_port());
+            const bool closed = f >= 0 && closed_within(f, kEventLimitMs);
+            if (f >= 0) ::close(f);
+            return closed;
+        };
+        const bool three = refused() && refused() && refused();
+        off_ms = 29999;
+        const bool four = refused();
+        off_ms = 30000;
+        const bool five = refused();
+        const auto s = R.L.stats();
+        const std::vector<std::string> log = R.L.drain_log();
+        check("SD41 with every place taken each further connection is closed and counted; the log has one line a status period",
+              !jid.empty() && three && four && five && s.refused_full == 5 && s.connections == 1 && s.bans == 0 &&
+                  count_lines(log, "all 1 places for miners are taken") == 2 && count_lines(log, "(5 connection(s) refused") == 1,
+              "refused=" + std::to_string(s.refused_full) + " lines=" +
+                  std::to_string(count_lines(log, "places for miners are taken")));
+        if (fd >= 0) ::close(fd);
+        R.L.stop();
+    }
+    {
+        auto o = opts();
+        o.submit_burst = 4;   // as in SD3
+        o.submit_rate = 0;
+        Rig R(o);
+        check("SD41 listener up (budget 4, no refill)", R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.127", "");
+        const int told = answered(fd, 7000, kNoJob, 70000, 4, "Invalid job id");
+        send_line(fd, submit_req(7004, kNoJob, 70004));
+        const bool closed = closed_within(fd, kEventLimitMs);
+        const auto real = R.L.stats();
+        o2::StratumListenerStats s;   // a different number in each field the line prints
+        s.submits_busy = 1;
+        s.submits_duplicate = 2;
+        s.submits_over_budget = 3;
+        s.bans = 4;
+        s.over_budget_bans = 5;
+        s.login_timeouts = 6;
+        s.refused_banned = 7;
+        s.refused_full = 8;
+        s.active = 9;
+        const std::string line = o2::stratum_door_line(s, 10);
+        check("SD41 the door line says what was not checked, who was banned and for want of what, and who was refused",
+              !jid.empty() && told == 4 && closed && real.over_budget_bans == 1 && real.bans == 1 &&
+                  line == "  miners' door: not checked busy=1 repeated=2 over-budget=3 | bans=4 (over budget 5, no login 6) | "
+                          "refused banned=7 no-place=8 (places 9 of 10 taken)",
+              line);
+        if (fd >= 0) ::close(fd);
         R.L.stop();
     }
 

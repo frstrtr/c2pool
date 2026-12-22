@@ -258,6 +258,9 @@ struct PathbRelayStats {
     std::atomic<std::uint64_t> pre_hello_dropped{0}, unknown_opcodes{0}, malformed{0}, wrong_chain{0};
     std::atomic<std::uint64_t> strikes{0}, bans{0}, drops{0}, addr_bans{0}, banned_src_dropped{0};
     std::atomic<std::uint64_t> queue_dropped{0}, rx_deferred{0}, verify_threads{0};
+    // queue_dropped by its places: the front of a full verify queue, the oldest of the full list of jobs that wait for a
+    // token or for RandomX (the jobs held for a key: seed_held_evicted, seed_held_expired)
+    std::atomic<std::uint64_t> verify_queue_drops{0}, rx_park_drops{0};
     std::atomic<std::uint64_t> flood_frames{0}, reoffer_frames{0}, catchup_requests{0}, empty_store_offers{0};
     std::atomic<std::uint64_t> root_evidence_offers{0};  // root-evidence pairs queued (a pruned full node's root reply)
     std::atomic<std::uint64_t> bucket_requests{0}, parked_reruns{0}, rewalks{0}, solicited_jobs{0};
@@ -2083,6 +2086,7 @@ private:
             if (vq_.size() >= o_.verify_queue_max) {
                 vq_.pop_front();
                 st_.queue_dropped++;
+                st_.verify_queue_drops++;
             }
             vq_.push_back(std::move(j));
         }
@@ -2098,6 +2102,7 @@ private:
         if (parked_.size() >= o_.parked_max && !parked_.empty()) {
             parked_.pop_front();  // the oldest goes: no penalty
             st_.queue_dropped++;
+            st_.rx_park_drops++;
         }
         if (o_.parked_max > 0) parked_.push_back(std::move(j));
     }
