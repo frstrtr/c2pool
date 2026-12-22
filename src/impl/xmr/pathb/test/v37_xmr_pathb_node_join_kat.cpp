@@ -277,7 +277,8 @@ void loadfail() {
     const pb::HelloCheck hc = h.hello(j, s);
     check(hc.verdict == pb::HelloVerdict::Accept && h[j].joiner().queue().size() == 1,
           "loadfail: the server's HELLO accepted; its tail is a candidate (one pair queued)");
-    bool idle = false;  // a frame received and not judged while the attempt adopts
+    bool idle = false;  // a frame received and not judged while the attempt adopts, at a tip too old by then
+    h.mon_tip = h_pos(L) + pb::kRuledLaneParams.fresh_max;
     h[j].set_inbound_idle([&idle] { return idle; });
     const pb::JoinStep st = h[j].run_join();
     check(st.report && st.report->end == pb::AttemptEnd::Completed && st.sw.adopted && st.switched && st.batch_written,
@@ -1628,6 +1629,7 @@ void bwkeep() {
     // at the tip 10,000: --pathb-body-keep 6,000 roots the tree at 4,001, 10 at the own body horizon above it
     const std::function<void(pb::PathbNodeConfig&)> k1 = keep(6000), k2 = keep(10);
     std::vector<std::size_t> js;
+    std::vector<std::unique_ptr<KatTransport>> trs;  // the nodes keep a pointer to theirs
     std::vector<MemoryKv*> kvs;
     for (const auto& k : {k1, k2}) {
         Joining jn = joining_node_cfg(h, net, kJ, k);
@@ -1638,6 +1640,7 @@ void bwkeep() {
             return;
         }
         js.push_back(jn.j);
+        trs.push_back(std::move(jn.tr));
         kvs.push_back(h.kvs.back().get());
     }
     const std::uint64_t x1a = h[js[0]].joined()->x1, x1b = h[js[1]].joined()->x1;
@@ -4206,20 +4209,22 @@ void waitlaunch() {
     const pb::LoadResult l = pb::pathb_load(*w.kv, w.net.pool_id, w.net.rules_g, load_inputs(w.net, kJ));
     check(l.fault == pb::StoreFault::None && l.state && l.state->tree.best().pos == 0,
           "waitlaunch: the store of that moment loads as an empty one");
-    // a copy of H's tip in the relay's hands until past the limit
-    const std::uint64_t judged_s = w.h.now + 2 * left;
-    w.relay->test_park(77, *pb::encode_fc_carrier(0, *H->bodies.get(H->store.best_tip()), pb::kRuledLaneParams.r_max),
-                       judged_s * 1000);
+    // a copy of H's tip in the relay's hands until past the limit, Monero Fresh + 1 heights past that tip
+    w.h.mon_tip = h_pos(3 * kBatch) + pb::kRuledLaneParams.fresh_max;
+    w.relay->test_park(77, *pb::encode_fc_carrier(0, *H->bodies.get(H->store.best_tip()), pb::kRuledLaneParams.r_max));
     for (int i = 0; i < 80 && !(st && st->switched); ++i) {
         w.second();
         st = w.step();
     }
-    check(st && st->switched && !st->report && st->sw.uncompared == 1 && w.h.now < judged_s
+    const std::uint64_t judged_s = w.h.now + 8;
+    check(st && st->switched && !st->report && st->sw.uncompared == 1 && w.relay->parked_size() == 1
                   && w.node().tree().best().id == H->store.best_tip(),
           "waitlaunch: the server that left holds the node to its limit, then the kept chain is taken");
     const bool marked = w.node().caught_up() || w.kv->data.count(pb::store_keys::caught(0)) != 0;
+    w.relay->test_repark(judged_s * 1000);
     for (int i = 0; i < 80 && !w.node().caught_up(); ++i) w.second();
-    check(!marked && w.node().caught_up() && w.h.now >= judged_s && w.kv->data.count(pb::store_keys::caught(0)) != 0,
+    check(!marked && w.node().caught_up() && w.h.now >= judged_s && w.h.now <= judged_s + 2
+                  && w.kv->data.count(pb::store_keys::caught(0)) != 0,
           "waitlaunch: the store gets its mark when that frame is judged");
 }
 

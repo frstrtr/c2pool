@@ -906,6 +906,11 @@ public:
     }
     // The node lock's busy total (ms).
     std::uint64_t node_busy_ms() { return lock_.busy_ms(); }
+    // The KATs: every parked frame runs again at `not_before_ms` (a time counted from an event of the section).
+    void test_repark(std::uint64_t not_before_ms) {
+        std::lock_guard<std::mutex> lk(vmtx_);
+        for (Job& j : parked_) j.not_before_ms = not_before_ms;
+    }
     // The KATs: a due K_CAUGHT is tried only at the tick (the window between the last judged frame and its end).
     void test_defer_ends(bool on) { defer_ends_ = on; }
     // Parks a carrier frame of `peer` in the verify parked list, run again at `not_before_ms` (default: never; the
@@ -3772,10 +3777,9 @@ private:
     }
     // Under the node lock and cumtx_: a store not caught up whose catch-ups all ended (those of peers whose connection
     // is open: each HELLO tip held, or a reply that ended its catch-up by the node's own decision; a hand-over to the
-    // joiner whose pair lives is no end, E-166 (v)) is caught up (the store gets its mark) once the node holds no
-    // frame it received and has not judged, and no parked frame whose parent it holds (E-193); until then the end is
-    // due and is tried again after each judged frame and at each tick. Evaluated also at a departure and at an
-    // attempt's end.
+    // joiner whose pair lives is no end, E-166 (v)) is caught up (the store gets its mark) once the node waits for no
+    // frame in hand any more (E-193, PathbNode::drain_done); until then the end is due and is tried again after each
+    // judged frame and at each tick. Evaluated also at a departure and at an attempt's end.
     void caught_up_locked() {
         if (node_->caught_up()) handed_over_.clear();
         if (node_->attempt_server_gone()) return;  // an attempt open with a server that left: its own end first

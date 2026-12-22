@@ -17215,6 +17215,9 @@ bool gate_open(Harness& h, std::size_t i) {
     const pb::TemplateStatus s = tstatus(h, i);
     return s != pb::TemplateStatus::CatchingUp && s != pb::TemplateStatus::NoPathbPeer;
 }
+// Monero goes on by Fresh + 1 heights and no carrier comes: a tip on Monero's newest block is too old then for work at
+// the current height. Only from there on do frames in hand hold the gate and the mark, for P-53 = 11 s at most.
+void old_tip(Harness& h) { h.tick_monero(pb::kRuledLaneParams.fresh_max + 1); }
 // One frame of the wire delivered and only `pumped` run (a node in a pass of its own: frames arrive at its link and
 // wait, it judges none); false: nothing to deliver.
 bool step_only(FakeWire& w, std::initializer_list<pb::PathbRelayNode*> pumped) {
@@ -17427,7 +17430,7 @@ void gatepassidle() {
     const std::uint64_t at_pass = h[j.node].tree().best().pos;
     h.now += 1;
     rj.tick();  // J's tick: the second page asked; then J's own pass (nothing placed, nothing arriving)
-    const bool in_hand_before = !h[j.node].drain_done();
+    const bool in_hand_before = !h[j.node].nothing_in_hand();
     const std::uint64_t busy0 = rj.node_busy_ms();
     std::uint64_t to_a = 0;
     rj.test_hold_node([&] {  // J's own pass: A answers, its reply waits on the wire (frames to A only delivered)
@@ -17454,7 +17457,7 @@ void gatepassidle() {
     const std::uint64_t busy = rj.node_busy_ms() - busy0;
     const std::size_t waiting = w.q.size();
     rj.tick();
-    const bool in_hand_after = !h[j.node].drain_done();
+    const bool in_hand_after = !h[j.node].nothing_in_hand();
     const pb::TemplateStatus after = tstatus(h, j.node);
     for (; secs < 600 && h[j.node].tree().best().id != tip; ++secs) {
         h.now += 1;
@@ -17554,9 +17557,11 @@ void gatenowin() {
 // one carrier every 10 s; J, an empty store not caught up, catches up from A (the wire at most 50 frames per second):
 // A's carriers mined during the first page arrive above the HELLO tip before the second page's bodies and are parked
 // at J until the HELLO tip is placed. Right after J places the HELLO tip,
-// before its next tick, a pass of J's own (its node lock held 30 s) while A mines three carriers that arrive at J's
-// link: J's done test then holds the HELLO tip with frames received and not judged; the line waits for them and comes
-// at A's position. A keeps mining one carrier every 10 s: the line comes once (condition (iv)).
+// before its next tick, a pass of J's own (its node lock held 30 s) while Monero goes 7 heights on and A mines three
+// carriers that arrive at J's link: J's done test then holds the HELLO tip with frames received and not judged. A
+// carrier lifts the tip by Fresh = 2 heights (7, 5, 3, 1 behind), so J's tip is old until the last of them: the line
+// waits for them and comes at A's position. The pass itself uses none of their time up: no frame was in hand at the tick
+// before it. A keeps mining one carrier every 10 s: the line comes once (condition (iv)).
 void caughtdrain() {
     const KatNet net;
     Harness h(net);
@@ -17612,6 +17617,7 @@ void caughtdrain() {
     const std::uint64_t j_reach = h[j.node].tree().best().pos, a_reach = h[a.node].tree().best().pos;
     const std::size_t lines_reach = line_at.size();
     j.relay->test_hold_node([&] {  // J's own pass right after the placement: A mines three carriers meanwhile
+        h.tick_monero(7);
         for (int k = 0; k < 30; ++k) {
             h.now += 1;
             if (k % 10 == 9) mine_a();
@@ -17663,12 +17669,13 @@ void caughtdrain() {
           "10 s (lines " + std::to_string(line_at.size()) + ")");
 }
 
-// The drain window (E-194 (vi)). A holds 600 positions; J, an empty store not caught up, catches up from A (the wire at
-// most 100 frames per second). With J at 300 or more, frames of A (copies of its carriers) are parked at J's relay,
-// received and not judged; then J places the HELLO tip. `drop` false: three frames, run again 20 s later. `drop` true
-// (J's parked list holds at most 2): two frames that never run again; five seconds after the HELLO tip two more, run
-// again 3 s later, whose parking evicts the first two. Read once per second after J's tick: its template status and
-// its caught-up line.
+// The drain window (E-194 (vi)). A holds 600 positions and Monero is Fresh + 1 heights past its tip; J, an empty store
+// not caught up, catches up from A (the wire at most 100 frames per second). With J at 300 or more, frames of A (copies
+// of its carriers) are parked at J's relay, received and not judged; then J places the HELLO tip. `drop` false: three
+// frames, run again 8 s after that. `drop` true (J's parked list holds at most 2): two frames that never run again; five seconds
+// after the HELLO tip two more, run again 3 s later, whose parking evicts the first two. Read once per second after J's
+// tick: its template status and its caught-up line. Frames still in hand when their time is over (P-53) would show 11
+// reads held.
 struct DrainWindow {
     bool setup = false;
     std::uint64_t hello_pos = 0, a_pos = 0, dropped = 0;
@@ -17688,6 +17695,7 @@ DrainWindow drain_window(bool drop) {
         if (i % 12 == 0) h.tick_monero();
         mined = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), 50000 + static_cast<std::uint32_t>(i));
     }
+    old_tip(h);
     const pb::Hash32 hello_tip = h[a.node].tree().best().id;
     std::vector<std::vector<std::uint8_t>> copies;
     for (const std::uint64_t x : {100, 200, 300, 400})
@@ -17711,12 +17719,7 @@ DrainWindow drain_window(bool drop) {
         rj.pump();
         for (int m = 0; m < 100 && !reached; ++m) {
             if (!parked && h[j.node].tree().best().pos >= 300 && copies.size() == 4) {
-                if (drop) {
-                    rj.test_park(pa, copies[0]);  // never run again
-                    rj.test_park(pa, copies[1]);
-                } else {
-                    for (std::size_t k = 0; k < 3; ++k) rj.test_park(pa, copies[k], (h.now + 20) * 1000);
-                }
+                for (std::size_t k = 0; k < (drop ? 2u : 3u); ++k) rj.test_park(pa, copies[k]);  // never run again
                 parked = true;
             }
             reached = h[j.node].holds_tip(hello_tip);
@@ -17726,6 +17729,7 @@ DrainWindow drain_window(bool drop) {
     }
     o.setup = mined && parked && reached;
     o.hello_pos = h[j.node].tree().best().pos;
+    if (!drop) rj.test_repark((h.now + 8) * 1000);
     for (int k = 0; k < 40; ++k) {
         h.now += 1;
         if (drop && k == 5)  // two later frames evict the two that never run
@@ -17759,38 +17763,39 @@ void print_drain(const char* name, const DrainWindow& o) {
                 (unsigned long long)o.bans);
 }
 
-// drainwindow (E-194 (vi)): every HELLO tip held and frames in hand: the gate holds until they are judged; then the
-// caught-up line comes at A's position and the gate opens.
+// drainwindow (E-194 (vi)): every HELLO tip held and frames in hand at an old tip: the gate holds until they are judged,
+// inside their time; then the caught-up line comes at A's position and the gate opens.
 void drainwindow() {
     const DrainWindow o = drain_window(false);
     print_drain("drainwindow", o);
     check(o.setup && o.hello_pos == 600, "drainwindow: setup (three frames of A parked at J, then J at the HELLO tip 600)");
-    check(o.held >= 10 && o.open == 0,
-          "drainwindow: while the frames are in hand the gate holds (held " + std::to_string(o.held) + ", open " +
+    check(o.held >= 6 && o.held <= 10 && o.open == 0,
+          "drainwindow: while the frames are in hand the gate holds, until they are judged (held " + std::to_string(o.held) + ", open " +
                   std::to_string(o.open) + ")");
     check(o.line && o.line_at_a && o.caught_up && o.open_at_end && o.strikes == 0 && o.bans == 0,
           "drainwindow: the frames judged: the caught-up line at A's position, the gate open, no token");
 }
 
 // draindrop (E-193, E-194 (vi)): frames dropped while in hand leave the drain: two frames that never run again are
-// evicted from J's parked list (at most 2) by two later ones; once those are judged the line comes and the gate opens.
+// evicted from J's parked list (at most 2) by two later ones; once those are judged the line comes and the gate opens,
+// before the time of frames in hand is over: it comes by the drain, not by the clock.
 void draindrop() {
     const DrainWindow o = drain_window(true);
     print_drain("draindrop", o);
     check(o.setup && o.hello_pos == 600, "draindrop: setup (two frames of A parked at J for good, then J at the HELLO tip 600)");
-    check(o.held >= 5 && o.open == 0 && o.dropped == 2,
-          "draindrop: the gate holds while frames are in hand; the two evicted (dropped " + std::to_string(o.dropped) +
+    check(o.held >= 5 && o.held <= 10 && o.open == 0 && o.dropped == 2,
+          "draindrop: the gate holds while frames are in hand, less than P-53; the two evicted (dropped " + std::to_string(o.dropped) +
                   ", held " + std::to_string(o.held) + ")");
     check(o.line && o.line_at_a && o.caught_up && o.open_at_end && o.strikes == 0 && o.bans == 0,
           "draindrop: the evicted frames leave the drain: the caught-up line at A's position, the gate open, no token");
 }
 
 // ---------------------------------------------------------------------------
-// The template gate against R-CU-1's first conjunct (E-194 (vi) as worded by RDWR, 2026-10-31): frames in hand hold
-// the gate whatever the catch-ups; once every HELLO catch-up ended (its done test, or its reply's own decision), a
-// completed attempt is kept, or an adoption, the gate holds until K_NCU ends; before that it opens only for a catch-up
-// still open (or handed to the joiner) toward a tip the node does not hold, nothing delivered and nothing in hand.
-// The reads of one run, before the caught-up line: open or held, frames in hand or after the drain.
+// The template gate against R-CU-1's first conjunct (E-194 (vi) as worded by RDWR, 2026-10-31): frames in hand at an old
+// tip hold the gate for their time whatever the catch-ups; once every HELLO catch-up ended (its done test, or its
+// reply's own decision), a completed attempt is kept, or an adoption, the gate holds until K_NCU ends; before that it
+// opens only for a catch-up still open (or handed to the joiner) toward a tip the node does not hold, nothing delivered
+// and nothing in hand. The reads of one run, before the caught-up line: open or held, frames in hand or after the drain.
 struct GateReads {
     int open_in_hand = 0, held_in_hand = 0, open_after = 0, held_after = 0;
     void read(Harness& h, std::size_t node) {
@@ -17806,8 +17811,9 @@ struct GateReads {
 
 // gatesib (E-194 (vi)): A holds 600 positions; Y, a full node cut from A, holds its own tip at the same height or one
 // below it that J's chain beats. J, an empty store not caught up, catches up from X (the one holding the winning tip);
-// with J at 300 or more three copies of X's carriers are parked at J's relay (received and not judged, run again 30 s
-// later). Once J holds X's tip, J connects to Y, whose HELLO tip J does not hold.
+// with J at 300 or more three copies of X's carriers are parked at J's relay (received and not judged). Monero is
+// Fresh + 1 heights past X's tip. Once J holds X's tip, J connects to Y, whose HELLO tip J does not hold; the frames run
+// again 8 s after that.
 //   keep    Y's sibling at 599 (lighter): Y answers, J's own header work keeps its chain (Keep, Y's tip not held);
 //   tie     Y's sibling at 600 (equal work, a higher id: Keep);
 //   silent  Y's sibling at 599; Y never answers FC_GETHEADERS (a claim alone).
@@ -17843,6 +17849,7 @@ GateSib gate_sib(int mode) {  // 0 keep, 1 silent, 2 tie
         mined = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), 61000 + static_cast<std::uint32_t>(i));
     }
     mined = mine_on(h, w, b.node, 3, 69001) && mined;  // B's own tip: 599 (keep, silent) or 600 (tie)
+    old_tip(h);
     // X: the node whose tip wins (A's 600, or in the tie the lower id); Y: the other
     const bool a_wins = pb::fork_choice_prefers(pb::ChainTip{h[a.node].tree().best().cum_work, h[a.node].tree().best().id},
                                                 pb::ChainTip{h[b.node].tree().best().cum_work, h[b.node].tree().best().id});
@@ -17870,7 +17877,7 @@ GateSib gate_sib(int mode) {  // 0 keep, 1 silent, 2 tie
         rj.pump();
         for (int m = 0; m < 100 && !reached; ++m) {
             if (!parked && h[j.node].tree().best().pos >= 300 && copies.size() == 3) {
-                for (const auto& f : copies) rj.test_park(px, f, (h.now + 30) * 1000);
+                for (const auto& f : copies) rj.test_park(px, f);
                 parked = true;
             }
             reached = h[j.node].holds_tip(x_tip);
@@ -17878,7 +17885,7 @@ GateSib gate_sib(int mode) {  // 0 keep, 1 silent, 2 tie
         }
         reached = reached || h[j.node].holds_tip(x_tip);
     }
-    const bool in_hand_at_reach = !h[j.node].drain_done();
+    const bool in_hand_at_reach = !h[j.node].nothing_in_hand();
     w.edit = [mode, yw](FakeWire::Msg& m) {
         if (m.f.empty() || m.f[0] != pb::kOpFcHeaders) return;
         if (m.from == 2 && m.to == yw) m.f.clear();               // Y's own catch-up toward J gets no reply
@@ -17886,13 +17893,14 @@ GateSib gate_sib(int mode) {  // 0 keep, 1 silent, 2 tie
     };
     w.connect(2, yw);
     w.run();
+    rj.test_repark((h.now + 8) * 1000);
     for (int k = 0; k < 40; ++k) {
         h.now += 1;
         rj.tick();
         if (caught_of(lines, j.node).empty() && !h[j.node].caught_up()) {
             o.r.read(h, j.node);
             const bool uc = h[j.node].unverified_claims();
-            if (!h[j.node].drain_done())
+            if (!h[j.node].nothing_in_hand())
                 o.uc_in_hand += uc ? 1 : 0;
             else
                 ++(uc ? o.uc_after : o.no_uc_after);
@@ -17927,7 +17935,7 @@ void gatesib() {
                     o.y_held ? 1 : 0, o.r.str().c_str(), o.uc_in_hand, o.uc_after, o.no_uc_after, o.line ? 1 : 0,
                     o.caught_up ? 1 : 0, (unsigned long long)o.strikes, (unsigned long long)o.bans);
         check(o.setup, name + ": setup (Y's tip unheld at J, frames of X in hand when J holds X's tip)");
-        check(o.r.open_in_hand == 0 && o.r.held_in_hand >= 10,
+        check(o.r.open_in_hand == 0 && o.r.held_in_hand >= 6,
               name + ": no template while frames are in hand (" + o.r.str() + ")");
         if (mode == 1) {
             check(o.r.open_after >= 5 && !o.line && !o.caught_up,
@@ -17944,8 +17952,8 @@ void gatesib() {
 }
 
 // gatebad (E-194 (vi)): catchtok's setup (J not caught up on A's chain; B's lighter branch, its tip not held at J),
-// with three copies of A's carriers parked at J's relay (run again 20 s later) before J meets B. J's catch-up toward B
-// ends by its reply's own decision:
+// with three copies of A's carriers parked at J's relay (run again 8 s later) and Monero Fresh + 1 heights past A's tip
+// before J meets B. J's catch-up toward B ends by its reply's own decision:
 //   strike       B's reply reaches J with a link broken inside it (STRIKE);
 //   undecodable  B's reply reaches J truncated (STRIKE);
 //   ban          B's tip fails its PoW at d at J (BAN; B's link dropped): with no peer left J's reads are NoPathbPeer;
@@ -17989,8 +17997,9 @@ GateBad gate_bad(int mode) {  // 0 strike, 1 undecodable, 2 ban, 3 ban with a si
         (void)mine_only(h, c->node, 4, 3590);
         c_held = h[j.node].holds_tip(h[c->node].tree().best().id);
     }
+    old_tip(h);
     // the frames in hand from a source of their own (B's token budget, spent by its STRIKE, does not pace them)
-    for (std::size_t k = 0; k < 3; ++k) rj.test_park(77, copies[k], (h.now + 20) * 1000);
+    for (std::size_t k = 0; k < 3; ++k) rj.test_park(77, copies[k], (h.now + 8) * 1000);
     if (mode >= 2) h.bad_pow.insert(h[b].tree().best().id);
     std::uint64_t edited = 0;
     w.edit = [mode, &edited](FakeWire::Msg& m) {
@@ -18046,13 +18055,13 @@ void gatebad() {
                     o.kept ? 1 : 0, (unsigned long long)o.strikes, (unsigned long long)o.bans);
         check(o.setup, name + ": setup (J not caught up at A's tip, frames in hand, B's tip lighter and not held)");
         if (mode == 3) {
-            check(o.r.open_in_hand == 0 && o.r.held_in_hand >= 10 && o.r.open_after >= 5 && !o.line && !o.caught_up
+            check(o.r.open_in_hand == 0 && o.r.held_in_hand >= 6 && o.r.open_after >= 5 && !o.line && !o.caught_up
                           && o.bans >= 1,
                   name + ": B banned, C's catch-up open: held while frames are in hand, then the claim opens the gate "
                          "with K_NCU set (" + o.r.str() + ")");
             continue;
         }
-        check(o.r.open_in_hand == 0 && o.r.held_in_hand >= 10 && o.r.open_after == 0,
+        check(o.r.open_in_hand == 0 && o.r.held_in_hand >= 6 && o.r.open_after == 0,
               name + ": the catch-up ended by its reply, B's tip not held: held until the line (" + o.r.str() + ")");
         check(o.line && o.caught_up && o.kept && (mode == 2 ? o.bans >= 1 : o.strikes >= 1 && o.bans == 0),
               name + ": the frames judged, the line; J's chain kept; the reply's token");
@@ -18060,12 +18069,12 @@ void gatebad() {
 }
 
 // gatehand (E-166 (v), E-194 (vi)): a hand-over to the joiner is no end. J not caught up on A's chain (Branches: B's
-// lighter branch, its tip not held at J), three copies of A's carriers parked at J's relay (run again 20 s later). B
-// answers J's catch-up requests with no header (a server that holds none of J's chain): the locator reaches position 0
-// and B's tip is handed to the joiner (one pair, not attempted: one HELLO tail, P-40). Then A connects (its tip held at
-// J: that catch-up ends at once). Read after every tick of J for 30 s: held while frames are in hand; after the drain,
-// with no join attempt open (the limbo), the claim (B's handed-over tip, unheld) opens the gate; K_NCU stays set and no
-// caught-up line is printed.
+// lighter branch, its tip not held at J), Monero Fresh + 1 heights past A's tip, three copies of A's carriers parked at
+// J's relay (run again 8 s later). B answers J's catch-up requests with no header (a server that holds none of J's
+// chain): the locator reaches position 0 and B's tip is handed to the joiner (one pair, not attempted: one HELLO tail,
+// P-40). Then A connects (its tip held at J: that catch-up ends at once). Read after every tick of J for 30 s: held
+// while frames are in hand; after the drain, with no join attempt open (the limbo), the claim (B's handed-over tip,
+// unheld) opens the gate; K_NCU stays set and no caught-up line is printed.
 void gatehand() {
     const KatNet net;
     Harness h(net);
@@ -18088,7 +18097,8 @@ void gatehand() {
     g_relay_lines = &lines;
     KatRelay j = kat_relay_loaded(h, w, kvw, h.config(table0(net)));
     pb::PathbRelayNode& rj = *j.relay;
-    for (std::size_t k = 0; k < 3; ++k) rj.test_park(w.id(2, 1), copies[k], (h.now + 20) * 1000);
+    old_tip(h);
+    for (std::size_t k = 0; k < 3; ++k) rj.test_park(w.id(2, 1), copies[k], (h.now + 8) * 1000);
     w.edit = [](FakeWire::Msg& m) {
         if (m.f.empty() || m.f[0] != pb::kOpFcHeaders) return;
         if (m.from == 2 && m.to == 1) m.f.clear();                                                       // B gets none
@@ -18117,22 +18127,23 @@ void gatehand() {
                 h[j.node].caught_up() ? 1 : 0, b_held ? 1 : 0);
     check(br.ok && walked && offers == 1 && pairs == 1 && !b_held,
           "gatehand: setup (B's tip handed to the joiner from an empty reply at position 0; one pair)");
-    check(r.open_in_hand == 0 && r.held_in_hand >= 10 && r.open_after >= 5 && r.held_after == 0,
+    check(r.open_in_hand == 0 && r.held_in_hand >= 6 && r.open_after >= 5 && r.held_after == 0,
           "gatehand: held while frames are in hand; after the drain the handed-over claim opens the gate (" + r.str() +
                   ")");
     check(caught_of(lines, j.node).empty() && !h[j.node].caught_up(),
           "gatehand: the hand-over is no end: no caught-up line and K_NCU set, A's catch-up ended or not");
-    check(!h[j.node].attempting() && h[j.node].drain_done() && !h[j.node].caught_up() && gate_open(h, j.node),
+    check(!h[j.node].attempting() && h[j.node].nothing_in_hand() && !h[j.node].caught_up() && gate_open(h, j.node),
           "gatehand: the end state (a hand-over, no attempt open, nothing in hand): the gate open with K_NCU set");
 }
 
 // gatejp (E-166 (v), E-194 (vi)): a hand-over by JoinerPath is no end. J, a store not caught up, walked D's chain
 // 1..10 (C's 1, 2 and D's own 3..10), its store base (StoreHead::base_pos, set by hand) at 6 (above tip - J); C holds
 // C's 1, 2 and its own 3..14
-// (heavier). Three copies of D's carriers are parked at J's relay (run again 20 s later). J meets C: its catch-up steps
-// down to position 2, C's headers win and fork below J's journal base, so C's tip is handed to the joiner (no attempt:
-// one HELLO tail, P-40). Then D connects (its tip held at J). Read after every tick of J for 30 s: held while frames
-// are in hand; after the drain the handed-over claim opens the gate; no caught-up line, K_NCU set.
+// (heavier), over which Monero went 4 heights past D's tip. Three copies of D's carriers are parked at J's relay (run
+// again 17 s later: C's page of winning headers holds the first 10 s, E-194 (v), and the frames alone the rest). J meets
+// C: its catch-up steps down to position 2, C's headers win and fork below J's journal base, so C's tip is handed to the
+// joiner (no attempt: one HELLO tail, P-40). Then D connects (its tip held at J). Read after every tick of J for 30 s:
+// held while frames are in hand; after the drain the handed-over claim opens the gate; no caught-up line, K_NCU set.
 void gatejp() {
     const KatNet net;
     Harness h(net);
@@ -18180,7 +18191,7 @@ void gatejp() {
     pb::PathbRelayNode& rj = *j.relay;
     const std::uint64_t base = h[j.node].store().base_pos(), tip = h[j.node].tree().best().pos;
     const std::size_t jwire = 2;
-    for (std::size_t k = 0; k < 3; ++k) rj.test_park(77, copies[k], (h.now + 20) * 1000);
+    for (std::size_t k = 0; k < 3; ++k) rj.test_park(77, copies[k], (h.now + 17) * 1000);
     w.edit = [jwire](FakeWire::Msg& m) {  // C's and D's own catch-ups toward J get no reply
         if (!m.f.empty() && m.f[0] == pb::kOpFcHeaders && m.from == jwire) m.f.clear();
     };
@@ -18211,16 +18222,16 @@ void gatejp() {
                 h[j.node].attempting() ? 1 : 0);
     check(ok && base == 6 && tip == 10 && jp && !c_held,
           "gatejp: setup (journal base 6 at tip 10; C's heavier tip handed to the joiner by JoinerPath; one pair)");
-    check(r.open_in_hand == 0 && r.held_in_hand >= 10 && r.open_after >= 5 && r.held_after == 0,
+    check(r.open_in_hand == 0 && r.held_in_hand >= 15 && r.open_after >= 5 && r.held_after == 0,
           "gatejp: held while frames are in hand; after the drain the handed-over claim opens the gate (" + r.str() + ")");
     check(caught_of(lines, j.node).empty() && !h[j.node].caught_up() && !h[j.node].attempting(),
           "gatejp: the JoinerPath hand-over is no end: no caught-up line and K_NCU set, D's catch-up ended or not");
 }
 
 // gatejpnp (E-166 (v), P-52): gatejp's shape (J at 10, its store base at 6; C at 14, heavier, forking at 2; D's tip
-// held at J; three copies of D's carriers parked at J's relay, run again 5 s later) with no live (tip, C) pair at C's
-// JoinerPath reply. Once J handles C's HELLO, C's tip is offered to the joiner and attempted; C answers the attempt's
-// top page with
+// held at J and 5 heights behind Monero; three copies of D's carriers parked at J's relay, run again 5 s later) with no
+// live (tip, C) pair at C's JoinerPath reply. Once J handles C's HELLO, C's tip is offered to the joiner and attempted;
+// C answers the attempt's top page with
 //   excluded  its headers 1 and 2 and E's own 3 (E cut from C at 2), whose PoW fails at J: Header, C excluded;
 //   decided   its headers 1 and 2 (L held by J's chain): OutOfScope, the pair dropped.
 // C's catch-up reply that decides JoinerPath is held back until the frames are judged, then given to J. Read after
@@ -18346,7 +18357,7 @@ JpnpOut gate_jp_np(int mode) {
         }
     }
     o.line_before = !caught_of(lines, j.node).empty();
-    const bool drained = h[j.node].drain_done(), got = !held.empty();
+    const bool drained = h[j.node].nothing_in_hand(), got = !held.empty();
     hold = false;
     w.links[jwire]->frame(pc, held);  // C's reply: JoinerPath, no live pair
     rj.pump();
@@ -18412,15 +18423,17 @@ void jpdeclined() {
 
 // drainevict (E-193): frames evicted from the deferred store (P-47) leave the drain. J's deferred store holds at most 4
 // frames. A and B share 4 positions; A holds 10 more (14), B 8 of its own. J, an empty store not caught up, catches up
-// from A; three copies of A's carriers are parked at J's relay (run again 20 s later) with J at 4 or more. After J
-// places the HELLO tip, B's own carriers 6..12 reach J over A's link (their parents unknown at J): parked, and the
-// oldest three (6..8) evicted; then B's 5..8 over the same link: placed, the four kept frames released and placed. The
-// caught-up line comes once the three copies are judged.
+// from A, Monero Fresh + 1 heights past A's tip; three copies of A's carriers are parked at J's relay (run again 8 s
+// later) with J at 4 or more. After J places the HELLO tip, B's own carriers 6..12 reach J over A's link (their parents
+// unknown at J): parked, and the oldest three (6..8) evicted; then B's 5..8 over the same link: placed, the four kept
+// frames released and placed. The caught-up line comes once the three copies are judged: before P-53 is over, so by the
+// drain and not by the clock.
 void drainevict() {
     const KatNet net;
     Harness h(net);
     FakeWire w;
     Branches br = branches(h, w, net, 4, 8, 10, 5400);
+    old_tip(h);
     const std::size_t a = br.a.node, b = br.b.node;
     const pb::Hash32 tip = h[a].tree().best().id;
     const pb::Hash32 tip_b = h[b].tree().best().id;
@@ -18448,7 +18461,7 @@ void drainevict() {
         rj.pump();
         for (int m = 0; m < 100 && !reached; ++m) {
             if (!parked && h[j.node].tree().best().pos >= 4 && copies.size() == 3) {
-                for (const auto& f : copies) rj.test_park(77, f, (h.now + 20) * 1000);
+                for (const auto& f : copies) rj.test_park(77, f, (h.now + 8) * 1000);
                 parked = true;
             }
             reached = h[j.node].holds_tip(tip);
@@ -18466,7 +18479,8 @@ void drainevict() {
         rj.pump();
     }
     const bool line_before = !caught_of(lines, j.node).empty();
-    for (int k = 0; k < 30 && caught_of(lines, j.node).empty(); ++k) {
+    int waited = 0;  // seconds until the line
+    for (; waited < 30 && caught_of(lines, j.node).empty(); ++waited) {
         h.now += 1;
         rj.tick();
         rj.pump();
@@ -18479,22 +18493,23 @@ void drainevict() {
     const bool b_placed = nb != nullptr && nb->verified;
     std::printf("  drainevict: parked %d, J at the HELLO tip %d; B's carriers sent %zu, the deferred store %zu "
                 "(cap 4); B's 5..8 sent %zu: B's tip placed %d, the deferred store %zu; line before %d; lines %zu; "
-                "caught up %d; parked %zu\n",
+                "caught up %d; parked %zu; the line after %d s\n",
                 parked ? 1 : 0, reached ? 1 : 0, foreign.size(), deferred, again.size(), b_placed ? 1 : 0,
                 h[j.node].deferred().size(), line_before ? 1 : 0, cl.size(), h[j.node].caught_up() ? 1 : 0,
-                rj.parked_size());
+                rj.parked_size(), waited);
     check(br.ok && parked && reached && foreign.size() == 7 && deferred == 4 && again.size() == 4 && b_placed &&
                   h[j.node].deferred().size() == 0 && !line_before,
           "drainevict: setup (frames in hand at the HELLO tip; 7 frames of B parked in a store of 4: 3 evicted; "
           "B's 5..8 again: B's tip placed, the store empty)");
-    check(cl.size() == 1 && h[j.node].caught_up() && rj.parked_size() == 0,
+    check(cl.size() == 1 && waited <= 10 && h[j.node].caught_up() && rj.parked_size() == 0,
           "drainevict: the evicted frames leave the drain: the caught-up line comes once the parked frames are judged");
 }
 
 // drainleft (E-193): the jobs of a peer gone while they are in hand leave the drain. A holds 40 positions; G, a full
-// node at A's tip, is connected to J too. J, an empty store not caught up, catches up from A; three copies of A's
-// carriers are parked at J's relay as G's, run again 10 s later; after J places the HELLO tip G's link drops. The
-// jobs run at their time and the caught-up line comes.
+// node at A's tip, is connected to J too; Monero is Fresh + 1 heights past that tip. J, an empty store not caught up,
+// catches up from A; three copies of A's carriers are parked at J's relay as G's, run again 8 s after J places the HELLO
+// tip; then G's link drops. The jobs run at their time and the caught-up line comes: before P-53 is over, so by the
+// drain and not by the clock.
 void drainleft() {
     const KatNet net;
     Harness h(net);
@@ -18508,6 +18523,7 @@ void drainleft() {
         if (i % 12 == 0) h.tick_monero();
         mined = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), 5500 + static_cast<std::uint32_t>(i));
     }
+    old_tip(h);
     const pb::Hash32 tip = h[a.node].tree().best().id;
     const bool g_synced = h[g.node].tree().best().id == tip;
     std::vector<std::vector<std::uint8_t>> copies;
@@ -18521,7 +18537,7 @@ void drainleft() {
     w.connect(2, 0);
     w.connect(2, 1);
     const std::uint64_t pg = w.id(2, 1);  // G at J
-    for (const auto& f : copies) rj.test_park(pg, f, (h.now + 10) * 1000);
+    for (const auto& f : copies) rj.test_park(pg, f);
     bool reached = false;
     for (int secs = 0; secs < 60 && !reached; ++secs) {
         h.now += 1;
@@ -18532,12 +18548,14 @@ void drainleft() {
         for (int m = 0; m < 100 && !reached && w.step(); ++m) reached = h[j.node].holds_tip(tip);
         reached = reached || h[j.node].holds_tip(tip);
     }
-    const bool in_hand = !h[j.node].drain_done();
+    const bool in_hand = !h[j.node].nothing_in_hand();
+    rj.test_repark((h.now + 8) * 1000);
     const bool line_before = !caught_of(lines, j.node).empty();
     w.links[2]->disconnect(pg);  // G gone with its jobs in hand
     w.run();
     const bool g_gone = !rj.hello_ok(pg);
-    for (int k = 0; k < 30 && caught_of(lines, j.node).empty(); ++k) {
+    int waited = 0;  // seconds until the line
+    for (; waited < 30 && caught_of(lines, j.node).empty(); ++waited) {
         h.now += 1;
         rj.tick();
         rj.pump();
@@ -18547,21 +18565,22 @@ void drainleft() {
     const std::vector<std::string> cl = caught_of(lines, j.node);
     g_relay_lines = nullptr;
     std::printf("  drainleft: J at the HELLO tip %d with G's jobs in hand %d; line before %d; G gone %d; lines %zu; "
-                "caught up %d; parked %zu\n",
+                "caught up %d; parked %zu; the line after %d s\n",
                 reached ? 1 : 0, in_hand ? 1 : 0, line_before ? 1 : 0, g_gone ? 1 : 0, cl.size(),
-                h[j.node].caught_up() ? 1 : 0, rj.parked_size());
+                h[j.node].caught_up() ? 1 : 0, rj.parked_size(), waited);
     check(mined && g_synced && copies.size() == 3 && reached && in_hand && !line_before && g_gone,
           "drainleft: setup (J at the HELLO tip, G's jobs in hand, G's link dropped)");
-    check(cl.size() == 1 && h[j.node].caught_up() && rj.parked_size() == 0,
+    check(cl.size() == 1 && waited <= 10 && h[j.node].caught_up() && rj.parked_size() == 0,
           "drainleft: the gone peer's jobs leave the drain: the caught-up line comes");
 }
 
 // The departure rig (E-193): A and B share 4 positions, A holds 2 more (6), B 1 of its own (5, lighter). J, a store
-// not caught up, walked A's chain (placed with no HELLO). Three copies of A's carriers are parked at J's relay, run
-// again `park_s` after the start (none when 0). J's FC_GETHEADERS to B are recorded in order; B's reply to a catch-up
-// request (from a held id): none when `silent` (a claim alone), an empty FC_HEADERS frame when `hand` (down to position
-// 0: B's tip handed to the joiner), else B's own; to a joiner page (from the zero id): B's own, none when
-// `pages_silent`. J's FC_HEADERS go nowhere (A's and B's catch-ups toward J get no reply).
+// not caught up, walked A's chain (placed with no HELLO); Monero is `ahead` heights past A's tip. Three copies of A's
+// carriers are parked at J's relay, run again `park_s` after the start (none when 0). J's FC_GETHEADERS to B are
+// recorded in order; B's reply to a catch-up request (from a held id): none when `silent` (a claim alone), an empty
+// FC_HEADERS frame when `hand` (down to position 0: B's tip handed to the joiner), else B's own; to a joiner page (from
+// the zero id): B's own, none when `pages_silent`. J's FC_HEADERS go nowhere (A's and B's catch-ups toward J get no
+// reply).
 struct DepRig {
     KatNet net;
     Harness h;
@@ -18577,8 +18596,10 @@ struct DepRig {
     std::uint64_t pa = 0, pb_ = 0;
     MemoryKv* kvj = nullptr;  // J's store
     static constexpr std::size_t jwire = 2;
-    DepRig(std::uint32_t nonce, bool join, std::uint64_t park_s) : h(net) {
+    DepRig(std::uint32_t nonce, bool join, std::uint64_t park_s, std::uint64_t ahead = pb::kRuledLaneParams.fresh_max + 1)
+        : h(net) {
         br = branches(h, w, net, 4, 1, 2, nonce);
+        h.tick_monero(ahead);
         tip_a = h[br.a.node].tree().best().id;
         tip_b = h[br.b.node].tree().best().id;
         const std::size_t jw = h.add(table0(net), false, 1152, true);
@@ -18659,9 +18680,10 @@ struct DepRig {
 
 // gatedepart (E-193, E-196): the departure rig.
 //   drained  B a claim alone; J read 14 s (the frames judged at 5 s, the first round past P-53), then B leaves;
-//   in hand  B a claim alone; B leaves with the frames in hand (run again 20 s later);
+//   in hand  B a claim alone; B leaves with the frames in hand (run again 20 s later: the first round holds for its
+//            P-53, then the frames alone);
 //   handed   B's catch-up handed to the joiner (its pair queued, no attempt); J read 14 s, then B leaves;
-//   redial   as in hand, and B redials at once and answers: its catch-up ends by its reply (Keep).
+//   redial   as in hand (run again 8 s later), and B redials at once and answers: its catch-up ends by its reply (Keep).
 // After the departure J is read for 30 s.
 struct DepartOut {
     bool setup = false, line_before = false, open_before = false, line_at_dep = false, caught = false, gone = false;
@@ -18671,7 +18693,7 @@ struct DepartOut {
 DepartOut gate_depart(int mode) {
     DepartOut o;
     const bool hand = mode == 2;
-    DepRig r(5600 + static_cast<std::uint32_t>(mode) * 10, false, mode == 1 || mode == 3 ? 20 : 5);
+    DepRig r(5600 + static_cast<std::uint32_t>(mode) * 10, false, mode == 1 ? 20 : mode == 3 ? 8 : 5);
     r.silent = !hand;
     r.hand = hand;
     r.connect_b_a();
@@ -18715,7 +18737,7 @@ void gatedepart() {
         }
         if (mode == 2) check(o.pairs_after == 0, name + ": B's pair dropped with its link (P-52)");
         if (mode == 1)
-            check(!o.line_at_dep && o.after.open_in_hand == 0 && o.after.held_in_hand >= 10 && o.lines == 1 && o.caught,
+            check(!o.line_at_dep && o.after.open_in_hand == 0 && o.after.held_in_hand >= 15 && o.lines == 1 && o.caught,
                   name + ": the gate held through the drain, then the line (" + o.after.str() + ")");
         if (mode == 3)
             check(!o.line_at_dep && o.lines == 1 && o.caught,
@@ -18796,10 +18818,10 @@ void gateattempt() {
 }
 
 // gateexcl (E-193, P-52): the departure rig, B's catch-up handed to the joiner (its pair queued), the
-// frames in hand (run again 20 s later), one HELLO tail enough for an attempt; B's tip fails its PoW at J. The attempt
+// frames in hand (run again 8 s later), one HELLO tail enough for an attempt; B's tip fails its PoW at J. The attempt
 // with B ends Header: B excluded with its pairs, its link kept. Read 30 s.
 void gateexcl() {
-    DepRig r(5900, true, 20);
+    DepRig r(5900, true, 8);
     r.silent = false;
     r.hand = true;
     r.connect_b_a();
@@ -18819,7 +18841,7 @@ void gateexcl() {
                 b_up ? 1 : 0, line_at_end ? 1 : 0, g.str().c_str(), r.n_lines(), r.nj().caught_up() ? 1 : 0);
     check(r.walked && pairs == 1 && header && excluded && b_up,
           "gateexcl: setup (B's pair attempted: Header, B excluded, its link kept)");
-    check(!line_at_end && g.open_in_hand == 0 && g.held_in_hand >= 10 && r.n_lines() == 1 && r.nj().caught_up(),
+    check(!line_at_end && g.open_in_hand == 0 && g.held_in_hand >= 6 && r.n_lines() == 1 && r.nj().caught_up(),
           "gateexcl: the excluded server's hand-over holds nothing: the gate held through the drain, then the line (" +
                   g.str() + ")");
 }
@@ -20086,7 +20108,7 @@ DeepNcu deep_ncu(std::uint64_t d_c) {
         a.relay->tick();
         j.relay->tick();
         for (int m = 0; m < 400; ++m) {
-            if (pb::PathbNodeTestAccess::fold_work(h[j.node], pa) && caught_of(lines, j.node).empty() && h[j.node].drain_done()
+            if (pb::PathbNodeTestAccess::fold_work(h[j.node], pa) && caught_of(lines, j.node).empty() && h[j.node].nothing_in_hand()
                 && !h[j.node].first_round_open())
                 ++(gate_open(h, j.node) ? o.open_reads : o.held_reads);
             if (!w.step()) break;
@@ -20564,10 +20586,10 @@ void tokenpause() {
 // gatekept (E-178, E-194 (vi)): catchheavy's B part. J not caught up (journal depth 4) walked D's chain 1..8; B (A's
 // 1, 2 and its own 3: lighter) answers J's catch-up with no header; its tip is handed to the joiner and its attempt
 // completes, rule (4) keeping J's chain. A third peer C (its own carrier on position 1) never answers J's FC_GETHEADERS:
-// J's catch-up toward it stays open (a claim). Three copies of D's carriers are parked at J's relay (run again 20 s
-// later) before the attempt, and a due end of K_NCU is tried only at the tick (test_defer_ends). Reads: after the attempt
-// (frames in hand), and after the pump that judged them, before the tick (K_NCU's end due): held in both; the
-// kept-attempt line at the tick.
+// J's catch-up toward it stays open (a claim). Monero goes Fresh + 1 heights past D's tip, three copies of D's carriers
+// are parked at J's relay (run again 8 s later) before the attempt, and a due end of K_NCU is tried only at the tick
+// (test_defer_ends). Reads: after the attempt (frames in hand), and after the pump that judged them, before the tick
+// (K_NCU's end due): held in both; the kept-attempt line at the tick.
 void gatekept() {
     const KatNet net;
     Harness h(net);
@@ -20611,6 +20633,7 @@ void gatekept() {
     rj.test_defer_ends(true);
     KatRelay kc = kat_relay(h, w, table0(net), true);  // wire 4: its own carrier on position 1
     (void)mine_only(h, kc.node, 4, 4990);
+    old_tip(h);
     const pb::Hash32 tip_c = h[kc.node].tree().best().id;
     std::map<std::size_t, std::vector<std::string>> lines;
     g_relay_lines = &lines;
@@ -20639,7 +20662,7 @@ void gatekept() {
     w.connect(4, jwire);  // C: J's catch-up toward it stays open (a claim)
     w.run();
     const bool handed = h[j.node].joiner().queue().size() == 1 && !h[j.node].holds_tip(tip_c);
-    for (std::size_t k = 0; k < 3; ++k) rj.test_park(w.id(jwire, 1), copies[k], (h.now + 20) * 1000);
+    for (std::size_t k = 0; k < 3; ++k) rj.test_park(w.id(jwire, 1), copies[k], (h.now + 8) * 1000);
     std::optional<pb::JoinStep> st;
     for (int k = 0; k < 40 && !(st && st->report); ++k) {
         st = rj.join_step();
@@ -20682,7 +20705,8 @@ void gatekept() {
           "gatekept: the kept-attempt line at the tick; K_NCU ended, the gate open");
 }
 
-// gatewin (E-194 (vi)): the two windows. A holds 600 positions; J, an empty store not caught up, catches up from A.
+// gatewin (E-194 (vi)): the two windows. A holds 600 positions, Monero is Fresh + 1 heights past its tip; J, an empty
+// store not caught up, catches up from A.
 //   start  three copies of A's carriers parked at J's relay (run again 20 s later) with J at 300 or more; read right
 //          after J places the HELLO tip, before its next tick (the done test not run, the catch-up not erased);
 //   end    no frame parked; read right after J places the HELLO tip, before its next tick (the drain done, the done
@@ -20703,6 +20727,7 @@ GateWin gate_win(bool start) {
         if (i % 12 == 0) h.tick_monero();
         mined = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), 52000 + static_cast<std::uint32_t>(i));
     }
+    old_tip(h);
     const pb::Hash32 tip = h[a.node].tree().best().id;
     std::vector<std::vector<std::uint8_t>> copies;
     for (const std::uint64_t x : {100, 200, 300})
@@ -20759,9 +20784,10 @@ void gatewin() {
 }
 
 // adoptdrain (E-193): an adoption at a store not caught up waits for the drain. J, an empty store not caught up, meets A
-// (8 positions) while a P_r of A's chain is hidden from J: the catch-up DEFERs and A's tip is offered to the joiner
-// after kCtxTtlMs. The P_r shown again (no Monero tip event: the catch-up's deferred request waits), a frame of A is
-// parked at J's relay (received and not judged; run again 30 s later) and J's attempt completes and adopts: K_NCU
+// (8 positions, Monero Fresh + 1 heights past them) while a P_r of A's chain is hidden from J: the catch-up DEFERs and
+// A's tip is offered to the joiner after kCtxTtlMs. The P_r shown again (no Monero tip event: the catch-up's deferred
+// request waits), a frame of A is parked at J's relay (received and not judged; run again 8 s later) and J's attempt
+// completes and adopts (its steps take no time of the harness): K_NCU
 // stays (its record in the adopted store), no template is built and no caught-up line is printed while that frame is
 // in hand; once it is judged, K_NCU ends, the store gets its mark and the caught-up line is printed.
 void adoptdrain() {
@@ -20777,6 +20803,7 @@ void adoptdrain() {
         if (i % 3 == 0) h.tick_monero();
         ok = ok && mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), 2800 + static_cast<std::uint32_t>(i));
     }
+    old_tip(h);
     const pb::Hash32 tip = h[a.node].tree().best().id;
     const std::optional<pb::Hash32> c1 = h[a.node].store().best_at(1);
     const pb::CarrierBodyV3* b1 = c1 ? h[a.node].bodies().get(*c1) : nullptr;
@@ -20803,7 +20830,7 @@ void adoptdrain() {
     }
     const bool offered = h[j.node].joiner().queue().size() == 1 && !h[j.node].caught_up();
     hidden.erase(X);  // the attempt resolves it; the catch-up's deferred request is not asked again before the attempt
-    const std::uint64_t until_s = h.now + 30;
+    const std::uint64_t until_s = h.now + 8;
     rj.test_park(w.id(1, 0), *pb::encode_fc_carrier(0, *bt, 16), until_s * 1000);  // a frame of A in hand
     std::optional<pb::JoinStep> st;
     for (int k = 0; k < 12 && !(st && st->switched); ++k) {
@@ -20847,11 +20874,12 @@ void adoptdrain() {
 
 // gateadopt (E-194 (vi)): an adoption hands over to (vi) with no open read in between. adoptdrain's setup (J empty, not
 // caught up; its catch-up toward A DEFERs on a hidden P_r; A's tip offered after kCtxTtlMs; the P_r shown again; a
-// frame of A parked at J's relay, run again 30 s later) with a third peer C (its own carrier on position 1) whose and
-// J's FC_GETHEADERS are never answered: J's catch-up toward C stays open (a claim). J compares A's chain with C's: C
-// answers nothing to its limit, and A's chain is taken at the end. The adopted chain is as old as that comparison, so J
-// catches up toward the tips its peers name before K_NCU ends: C names one that J does not hold. Reads: after the
-// adoption (the frame in hand): held, no end due; once the frame is judged: C's claim alone, which opens the gate as at
+// frame of A parked at J's relay, run again 17 s later) with a third peer C (its own carrier on position 1) whose and
+// J's FC_GETHEADERS are never answered: J's catch-up toward C stays open (a claim). Monero is Fresh + 1 heights past A's
+// tip. J compares A's chain with C's: C answers nothing to its limit, and A's chain is taken at the end. The adopted
+// chain is as old as that comparison, so J catches up toward the tips its peers name before K_NCU ends: C names one that
+// J does not hold. Reads: after the adoption (the frame in hand; the round toward C holds too, for its P-53): held, no
+// end due; once the frame is judged, 6 s after that round's end: C's claim alone, which opens the gate as at
 // any start, K_NCU kept; C gone: the caught-up line, K_NCU ended.
 void gateadopt() {
     const KatNet net;
@@ -20867,6 +20895,7 @@ void gateadopt() {
         if (i % 3 == 0) h.tick_monero();
         ok = ok && mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), 2900 + static_cast<std::uint32_t>(i));
     }
+    old_tip(h);
     const pb::Hash32 tip = h[a.node].tree().best().id;
     const std::optional<pb::Hash32> c1 = h[a.node].store().best_at(1);
     const pb::CarrierBodyV3* b1 = c1 ? h[a.node].bodies().get(*c1) : nullptr;
@@ -20900,7 +20929,7 @@ void gateadopt() {
     }
     const bool offered = h[j.node].joiner().queue().size() == 1 && !h[j.node].caught_up();
     hidden.erase(X);  // the attempt resolves it; the catch-up's deferred request is not asked again before the attempt
-    rj.test_park(w.id(1, 0), *pb::encode_fc_carrier(0, *bt, 16), (h.now + 30) * 1000);  // a frame of A in hand
+    rj.test_park(w.id(1, 0), *pb::encode_fc_carrier(0, *bt, 16), (h.now + 17) * 1000);  // a frame of A in hand
     std::optional<pb::JoinStep> st;
     for (int k = 0; k < 12 && !(st && st->switched); ++k) {
         st = rj.join_step();
@@ -22991,7 +23020,7 @@ void seedfailend() {
     (void)K.pump();
     g.w.run();
     g.event();
-    const bool idle = rv.with_node([](pb::PathbNode& n) { return n.drain_done(); });
+    const bool idle = rv.with_node([](pb::PathbNode& n) { return n.nothing_in_hand(); });
     const double tok1 = src ? rv.test_src_tokens(*src) : 0.0;
     const bool second = rv.seed_held() == 0 && g.expired() == 1 && rv.strikes_of(pl) == 0 &&
                         rv.stats().bans.load() == 0 && tok1 >= tok0 && idle;
@@ -27880,10 +27909,11 @@ void viibig() {
           "viibig: between attempts the gate open (" + pace.str() + "); K_NCU set");
 }
 
-// gatekept's rig (E-178): J not caught up (journal depth 4) walked D's chain 1..8; B (A's 1, 2 and its own 3) answers
-// J's catch-up with no header (its tip handed to the joiner: one pair); C (its own carrier on 1) never answers J's
-// FC_GETHEADERS (J's catch-up toward it a claim). No frame parked; C's first round ended (P-53 + 1 s of J) before any
-// attempt. `joiner` sees B's replies to J's joiner requests (FC_HEADERS from the zero id; FC_CARRIER).
+// gatekept's rig (E-178): J not caught up (journal depth 4) walked D's chain 1..8; B (A's 1, 2 and its own 3; `heavier`:
+// its own 3..11, more than J's chain) answers J's catch-up with no header (its tip handed to the joiner: one pair); C
+// (its own carrier on 1) never answers J's FC_GETHEADERS (J's catch-up toward it a claim). No frame parked; C's first
+// round ended (P-53 + 1 s of J) before any attempt. `joiner` sees B's replies to J's joiner requests (FC_HEADERS from
+// the zero id; FC_CARRIER).
 struct KeptRig {
     KatNet net;
     Harness h;
@@ -27897,7 +27927,7 @@ struct KeptRig {
     std::uint64_t carrier_sent = 0;  // the last FC_GETCARRIER of J to B
     std::function<void(FakeWire::Msg&)> joiner;
     static constexpr std::size_t jwire = 3;
-    explicit KeptRig(std::uint32_t nonce) : h(net) {
+    explicit KeptRig(std::uint32_t nonce, bool heavier = false) : h(net) {
         a = kat_relay(h, w, table0(net), true);
         b = kat_relay(h, w, table0(net), true);
         d = kat_relay(h, w, table0(net), true);
@@ -27913,6 +27943,8 @@ struct KeptRig {
         w.run();
         h.tick_monero();
         ok = ok && mine_on(h, w, b.node, 2, nonce + 100);
+        for (int i = 0; i < 8 && heavier; ++i)
+            ok = ok && mine_on(h, w, b.node, static_cast<std::size_t>(i % 5), nonce + 110 + static_cast<std::uint32_t>(i));
         for (int i = 0; i < 6; ++i) {
             h.tick_monero();
             ok = ok && mine_on(h, w, d.node, static_cast<std::size_t>(i % 5), nonce + 200 + static_cast<std::uint32_t>(i));
@@ -27927,7 +27959,7 @@ struct KeptRig {
             }
         h.q.clear();
         own_tip = h[jw].tree().best().id;
-        ok = ok && h[jw].tree().best().pos == 8 && !h[jw].caught_up() && h[b.node].tree().best().pos == 3;
+        ok = ok && h[jw].tree().best().pos == 8 && !h[jw].caught_up() && h[b.node].tree().best().pos == (heavier ? 11u : 3u);
         j = kat_relay_loaded(h, w, kvw, h.config(table0(net), false, J),
                              [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; });
         j.relay->test_defer_ends(true);
@@ -28159,10 +28191,12 @@ void viitrickle() {
 }
 
 // viikept (RC 11.6 item 5, the hand-over half): the gatekept rig; B's attempt completes and rule (4) keeps J's chain.
-// Read inside the attempt after B's page; the three copies of D's carriers parked at the attempt's last drive call (run
-// again 20 s later); then K_NCU's end due with frames in hand, the drain done before the tick, the line at the tick.
+// Monero is Fresh + 1 heights past J's tip. Read inside the attempt after B's page; the three copies of D's carriers
+// parked at the attempt's last drive call (run again 8 s later); then K_NCU's end due with frames in hand, the drain
+// done before the tick, the line at the tick.
 void viikept() {
     KeptRig r(4700);
+    old_tip(r.h);
     pb::PathbNode& n = r.nj();
     bool page = false, parked = false;
     std::size_t carriers = 0;
@@ -28176,7 +28210,7 @@ void viikept() {
         if (page && r.rj().open_tickets() > 0) in.read(r.h, r.j.node);
         if (!parked && carriers >= 3) {  // the attempt's last request answered: the frames in hand from now
             parked = true;
-            for (std::size_t k = 0; k < 3; ++k) r.rj().test_park(r.w.id(KeptRig::jwire, 1), r.copies[k], (r.h.now + 20) * 1000);
+            for (std::size_t k = 0; k < 3; ++k) r.rj().test_park(r.w.id(KeptRig::jwire, 1), r.copies[k], (r.h.now + 8) * 1000);
         }
         return true;
     });
@@ -28212,6 +28246,194 @@ void viikept() {
     check(window && held_window, "viikept: the drain done, K_NCU's end due before the tick: the gate held");
     check(c && c->form == kCaughtJoin && n.caught_up() && gate_open(r.h, r.j.node),
           "viikept: the kept-attempt line at the tick; K_NCU ended, the gate open");
+}
+
+// gatestarved (E-193, E-194 (vi), E-196): a frame in hand whose sender has no token left stands for as long as its
+// neighbour likes (here: parked, never run again). The departure rig with A alone (its tip held at J: every catch-up
+// ended, so only frames in hand can hold), one second a tick, P-53 = 11 s:
+//   fresh    Monero exactly Fresh heights past J's tip: the gate open at every read and the mark at once, as at a node
+//            that has caught up; two carriers of A in hand, a share on J's job is placed, and J follows A's chain;
+//   old      one height more: shut for P-53, then open to the end, the line once, the frame in hand all the time;
+//   climb    7 heights past, three carriers of A in hand, judged at 5, 6 and 7 s (7, 5, 3, 1 behind): shut until the
+//            last one, so no job below A's position, then the line there;
+//   late     the same three at 13, 14 and 15 s: open at 11 s with J below A. This is what the end of the wait costs;
+//   hashing  a frame stays in hand; each check of a body takes 6 s, two carriers of A run at 2 and 10 s (7, 5, 3
+//            behind): these 12 s of the node's own hashing use none of the 11 s up: shut for P-53 beside them.
+// gatekept's rig (C's claim open, B's tip handed to the joiner), the frame in hand at an old tip:
+//   adopted  its time over: open by the claim. B's chain is heavier: J adopts it, its tip old too: no mark in that
+//            batch, shut for P-53 anew, then the line;
+//   attempt  4 s of its time used, then a join attempt that B leaves unserved after its first page: held by the attempt,
+//            which uses nothing up; 7 s are left after it.
+struct StarveOut {
+    bool ok = false, share = false;
+    int held = 0, open = 0, below = 0;  // the reads; the open ones with J below A's position
+    bool in_hand = true;                // a frame in hand at every read
+    std::size_t lines = 0;
+    std::uint64_t line_pos = 0, a_pos = 0;
+    bool caught = false, mark = false, at_a = false;
+    std::string str() const {
+        return "held " + std::to_string(held) + ", open " + std::to_string(open) + " (below A " + std::to_string(below) +
+               "), in hand at every read " + std::to_string(in_hand ? 1 : 0) + "; lines " + std::to_string(lines) + " at " +
+               std::to_string(line_pos) + ", A at " + std::to_string(a_pos) + "; caught up " + std::to_string(caught ? 1 : 0) +
+               ", mark " + std::to_string(mark ? 1 : 0) + ", J at A's tip " + std::to_string(at_a ? 1 : 0);
+    }
+};
+void starve_second(DepRig& r, StarveOut& o) {
+    r.h.now += 1;
+    r.rj().tick();
+    const bool open = gate_open(r.h, r.j.node);
+    ++(open ? o.open : o.held);
+    if (open && r.nj().tree().best().pos < r.h[r.br.a.node].tree().best().pos) ++o.below;
+    o.in_hand = o.in_hand && !r.nj().nothing_in_hand();
+    r.rj().pump();
+    for (int m = 0; m < 100 && r.w.step(); ++m) {
+    }
+}
+void starve_end(DepRig& r, StarveOut& o) {
+    const std::vector<std::string> cl = caught_of(r.lines, r.j.node);
+    const std::optional<CaughtLine> c = cl.size() == 1 ? parse_caught(cl[0]) : std::nullopt;
+    o.lines = cl.size();
+    o.line_pos = c ? c->pos : 0;
+    o.a_pos = r.h[r.br.a.node].tree().best().pos;
+    o.caught = r.nj().caught_up();
+    o.mark = r.kvj->data.count(pb::store_keys::caught(0)) != 0;
+    o.at_a = r.nj().tree().best().id == r.h[r.br.a.node].tree().best().id;
+}
+// A's next carrier, lost on the wire to J and parked at J's relay instead, run again at `at_ms`.
+bool starve_carrier(DepRig& r, std::size_t payee, std::uint32_t nonce, std::uint64_t at_ms) {
+    const std::size_t a = r.br.a.node;
+    const std::function<void(FakeWire::Msg&)> base = r.w.edit;
+    r.w.edit = [&base](FakeWire::Msg& m) {
+        if (m.from == 0 && m.to == DepRig::jwire && !m.f.empty() && m.f[0] == pb::kOpFcCarrier)
+            m.f.clear();
+        else
+            base(m);
+    };
+    const bool mined = mine_only(r.h, a, payee, nonce);
+    r.w.run();
+    r.w.edit = base;
+    r.rj().test_park(77, *pb::encode_fc_carrier(0, *r.h[a].bodies().get(r.h[a].tree().best().id), 16), at_ms);
+    return mined && r.nj().tree().best().pos < r.h[a].tree().best().pos;
+}
+StarveOut starved(std::uint32_t nonce, std::uint64_t ahead, bool share) {
+    StarveOut o;
+    DepRig r(nonce, false, 0, ahead);
+    o.ok = r.walked;
+    if (!o.ok) return o;
+    r.rj().test_park(77, r.copies[0]);  // never run again
+    r.w.connect(0, DepRig::jwire);
+    r.w.run();
+    for (int k = 0; k < 30; ++k) starve_second(r, o);
+    starve_end(r, o);
+    if (!share) return o;
+    for (std::uint32_t i = 0; i < 2; ++i) o.ok = starve_carrier(r, i, nonce + 40 + i, UINT64_MAX) && o.ok;
+    o.share = mine_only(r.h, r.j.node, 3, nonce + 50);  // on J's own tip, both carriers of A in hand
+    r.w.run();
+    r.rj().test_repark(r.h.now * 1000);
+    r.second();
+    o.at_a = r.nj().tree().best().id == r.h[r.br.a.node].tree().best().id;
+    return o;
+}
+StarveOut starved_climb(std::uint32_t nonce, const std::vector<std::uint64_t>& due_s, std::uint64_t hash_s,
+                        bool stays = false) {
+    StarveOut o;
+    DepRig r(nonce, false, 0, 7);
+    o.ok = r.walked;
+    if (!o.ok) return o;
+    const std::uint64_t t0 = r.h.now;
+    // in hand when A's catch-up ends, until the carriers are; `stays`: to the end
+    r.rj().test_park(77, r.copies[0], stays ? UINT64_MAX : (t0 + 1) * 1000);
+    r.w.connect(0, DepRig::jwire);
+    r.w.run();
+    for (std::size_t i = 0; i < due_s.size(); ++i)
+        o.ok = starve_carrier(r, i, nonce + 40 + static_cast<std::uint32_t>(i), (t0 + due_s[i]) * 1000) && o.ok;
+    r.h.verify_cost_s = hash_s;
+    for (int k = 0; k < 30; ++k) starve_second(r, o);
+    r.h.verify_cost_s = 0;
+    starve_end(r, o);
+    return o;
+}
+void gatestarved() {
+    const std::uint64_t fresh = pb::kRuledLaneParams.fresh_max;
+    const StarveOut f = starved(7600, fresh, true);
+    std::printf("  gatestarved fresh: %s; the share placed %d\n", f.str().c_str(), f.share ? 1 : 0);
+    check(f.ok && f.in_hand, "gatestarved fresh: setup (a frame in hand at every read, Monero Fresh heights past J's tip)");
+    check(f.held == 0 && f.open == 30 && f.lines == 1 && f.caught && f.mark,
+          "gatestarved fresh: jobs at once and to the end, the mark at once (" + f.str() + ")");
+    check(f.share && f.at_a, "gatestarved fresh: a share on J's job with two carriers of A in hand; then J on A's chain");
+    const StarveOut old = starved(7620, fresh + 1, false);
+    const int p53 = static_cast<int>(pb::kAbandonTimeoutDefault);
+    std::printf("  gatestarved old: %s\n", old.str().c_str());
+    check(old.ok && old.in_hand, "gatestarved old: setup (a frame in hand at every read, Monero Fresh + 1 past J's tip)");
+    check(old.held == p53 && old.open == 30 - p53 && old.lines == 1 && old.caught && old.mark,
+          "gatestarved old: shut for P-53, then open to the end, one line (" + old.str() + ")");
+    const StarveOut c = starved_climb(7640, {5, 6, 7}, 0);
+    std::printf("  gatestarved climb: %s\n", c.str().c_str());
+    check(c.ok && c.held >= 6 && c.below == 0 && c.lines == 1 && c.line_pos == c.a_pos && c.at_a,
+          "gatestarved climb: shut until A's carriers are judged, no job below A's position (" + c.str() + ")");
+    const StarveOut l = starved_climb(7660, {13, 14, 15}, 0);
+    std::printf("  gatestarved late: %s\n", l.str().c_str());
+    check(l.ok && l.held == p53 && l.below >= 2 && l.lines == 1 && l.line_pos < l.a_pos && l.at_a,
+          "gatestarved late: carriers that wait longer than P-53: open then, below A's position (" + l.str() + ")");
+    const StarveOut s = starved_climb(7680, {2, 10}, 6, true);
+    std::printf("  gatestarved hashing: %s\n", s.str().c_str());
+    check(s.ok && s.in_hand && s.held == p53 && s.below == 0 && s.lines == 1 && s.line_pos == s.a_pos && s.at_a,
+          "gatestarved hashing: the node's own hashing uses none of the time up (" + s.str() + ")");
+    {
+        KeptRig r(7700, true);
+        pb::PathbNode& n = r.nj();
+        old_tip(r.h);
+        r.rj().test_park(77, r.copies[0]);
+        ViiReads before, after;
+        r.pace(static_cast<std::uint64_t>(p53) + 4, before);
+        const bool ncu = !n.caught_up() && r.n_lines() == 0;
+        const std::optional<pb::JoinStep> st = r.rj().join_step();
+        const bool adopted = st && st->report && st->report->end == pb::AttemptEnd::Completed && st->switched && st->sw.replaced;
+        const bool old_too = r.h.mon_tip + 1 > n.tree().best().h + fresh;
+        const bool no_mark = st && !st->adopt_caught_up && n.adopt_due() && !n.caught_up() && r.n_lines() == 0;
+        r.pace(static_cast<std::uint64_t>(p53) + 4, after);
+        std::printf("  gatestarved adopted: before %s; K_NCU %d; the attempt's end %s, adopted %d, its tip old %d, no mark %d; "
+                    "after %s; lines %zu\n",
+                    before.str().c_str(), ncu ? 1 : 0, vii_end_text(st).c_str(), adopted ? 1 : 0, old_too ? 1 : 0,
+                    no_mark ? 1 : 0, after.str().c_str(), r.n_lines());
+        check(r.ok && r.handed && r.round_over && ncu && before.held == p53 && before.open == 4 && adopted && old_too,
+              "gatestarved adopted: setup (the frame's time over, the gate open by a claim; B's heavier chain adopted)");
+        check(no_mark, "gatestarved adopted: the frame still in hand: no mark in the adoption's batch");
+        check(after.held == p53 && after.open == 4 && r.n_lines() == 1 && n.caught_up(),
+              "gatestarved adopted: shut for P-53 anew, then the line (" + after.str() + ")");
+    }
+    {
+        KeptRig r(7750);
+        pb::PathbNode& n = r.nj();
+        old_tip(r.h);
+        r.rj().test_park(77, r.copies[0]);
+        bool page = false;
+        r.joiner = [&](FakeWire::Msg& m) {
+            if (m.f[0] == pb::kOpFcHeaders) page = true;
+            if (m.f[0] == pb::kOpFcCarrier) m.f.clear();  // the body request never answered
+        };
+        ViiReads before, in, after;
+        r.pace(5, before);
+        r.rj().set_drive([&] {
+            if (r.w.step()) return true;
+            if (r.rj().open_tickets() == 0) return false;
+            r.h.now += 1;
+            r.rj().tick();
+            if (page) in.read(r.h, r.j.node);
+            return true;
+        });
+        const std::optional<pb::JoinStep> st = r.rj().join_step();
+        r.rj().set_drive([&w = r.w] { return w.step(); });
+        r.pace(static_cast<std::uint64_t>(p53), after);
+        std::printf("  gatestarved attempt: before %s; the attempt's end %s; in it %s; after it %s; K_NCU %d\n",
+                    before.str().c_str(), vii_end_text(st).c_str(), in.str().c_str(), after.str().c_str(),
+                    n.caught_up() ? 0 : 1);
+        check(r.ok && r.handed && r.round_over && vii_end(st, pb::AttemptEnd::NotServed, "bodies not served")
+                      && before.held == 5 && before.open == 0 && in.open == 0 && in.held >= p53 - 1,
+              "gatestarved attempt: setup (4 s of the frame's time used; the attempt with one page holds to its end)");
+        check(after.held == p53 - 4 && after.open == 4 && !n.caught_up(),
+              "gatestarved attempt: the attempt used none of the frame's time up, and set none back (" + after.str() + ")");
+    }
 }
 
 // kat_relay with `pre_io` applied to the node's I/O before the relay binds it (the relay's verify then runs it inside
@@ -28444,8 +28666,9 @@ void viislow() {
 }
 
 // viiadopt (RC 11.6 item 5, the hand-over half): gateadopt's setup; read inside J's turns after A's first frame; a frame
-// of A parked at the last drive call of A's bodies' turn, run again 90 s later: C leaves then, its limit passes, and A's
-// chain is taken before that. Then K_NCU's end due with the frame in hand (no peer names a tip beyond), the drain done
+// of A parked at the last drive call of A's bodies' turn, run again 8 s after the adoption (Monero Fresh + 1 heights
+// past A's tip): C leaves then, its limit passes, and A's chain is taken. Then K_NCU's end due with the frame in hand
+// (no peer names a tip beyond), the drain done
 // before the tick, the caught-up line at the tick.
 void viiadopt() {
     AdoptRig r(3100, nullptr, nullptr);
@@ -28454,6 +28677,7 @@ void viiadopt() {
         return;
     }
     pb::PathbNode& n = r.nj();
+    old_tip(r.h);
     r.hidden.erase(r.X);
     bool got = false, parked = false;
     std::size_t carriers = 0;
@@ -28467,7 +28691,7 @@ void viiadopt() {
         if (got && r.rj().open_tickets() > 0) in.read(r.h, r.j.node);
         if (!parked && r.asked_n > 0 && carriers >= r.asked_n) {  // the attempt's last request answered
             parked = true;
-            r.rj().test_park(r.w.id(AdoptRig::jwire, 0), *pb::encode_fc_carrier(0, *r.bt, 16), (r.h.now + 90) * 1000);
+            r.rj().test_park(r.w.id(AdoptRig::jwire, 0), *pb::encode_fc_carrier(0, *r.bt, 16));
         }
         return true;
     });
@@ -28475,6 +28699,7 @@ void viiadopt() {
     r.rj().set_drive([&w = r.w] { return w.step(); });
     r.w.run();
     const std::optional<pb::JoinStep> st = r.steps_without_c();
+    r.rj().test_repark((r.h.now + 8) * 1000);
     const bool adopted = st && st->switched && st->sw.adopted && n.joined() != nullptr;
     const bool due = n.adopt_due() && !n.caught_up() && r.n_lines() == 0;
     const bool held_in_hand = !n.drain_done() && !gate_open(r.h, r.j.node);
@@ -30839,6 +31064,7 @@ int main(int argc, char** argv) {
                                 {"gatekept", gatekept, 1},
                                 {"gateadopt", gateadopt, 1},
                                 {"gatewin", gatewin, 18},
+                                {"gatestarved", gatestarved, 1},
                                 {"deepband", deepband, 10},
                                 {"deeppruned", deeppruned, 85},
                                 {"deepncu", deepncu, 4},

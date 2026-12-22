@@ -342,7 +342,11 @@ block has no limit. A restart begins the comparison again. An address can be a
 name: the node behind it counts as listed also where it linked in by itself.
 
 After it the node catches up with what the pool did meanwhile
-(`template=catching up ...`), and then the first job comes. A `--pathb-launch`
+(`template=catching up ...`), and then the first job comes. It does not wait for
+shares that came in meanwhile and are not checked yet, unless the newest share of
+the node's own chain is more than two Monero blocks behind: then a job could not
+find a Monero block any more, and the node waits for those shares, 11 s at most in
+all. The time in which it checks them itself does not count. A `--pathb-launch`
 order does not count while the node compares.
 
 Open `STRATUM_PORT` to your miners and `RELAY_LISTEN` to the other pool

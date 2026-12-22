@@ -1160,8 +1160,9 @@ public:
     // K_CAUGHT is not caught up until the node's own carrier extends the first position, every catch-up the caller
     // started from a HELLO ended (its tip held, or its reply's own decision), a join adopts, or a join attempt
     // completes and rule (4) keeps the node's chain; each but the first also waits until the best tip is above the
-    // first position and the node holds no frame it received and has not judged, and no parked frame whose parent it
-    // holds (E-193: drain_done).
+    // first position and, while that tip is too old for work at the current Monero height, until the node holds no frame
+    // it received and has not judged and no parked frame whose parent it holds, or has waited its time for them (E-193:
+    // drain_done).
     bool caught_up() const noexcept { return !not_caught_up_; }
     // The first catch-up round after the start is in flight (the template gate's first clause).
     bool first_round_open() const noexcept { return first_round_open_; }
@@ -1183,11 +1184,11 @@ public:
             if (const CarrierNode* pn = tree_->find(parent); pn != nullptr && pn->verified) return false;
         return !inbound_idle_ || inbound_idle_();
     }
-    // E-193's second half: nothing in hand, and the best tip above the first position. A due end of a catch-up at the
-    // first position stays due: the caller tries it again after each judged frame, so that the first carrier of the
-    // pool's chain a waiting node receives ends it.
+    // E-193's second half: no wait for frames in hand (hand_waits), and the best tip above the first position. A due end
+    // of a catch-up at the first position stays due: the caller tries it again after each judged frame, so that the
+    // first carrier of the pool's chain a waiting node receives ends it.
     // While the node compares its servers' chains no catch-up ends: a chain of its own that rose meanwhile is not taken yet.
-    bool drain_done() const { return !at_first_position() && !comparing() && nothing_in_hand(); }
+    bool drain_done() const { return !at_first_position() && !comparing() && !hand_waits(); }
     // The caller's inbound frames: true when it holds none it received and has not given to the node (unset: none).
     void set_inbound_idle(std::function<bool()> f) { inbound_idle_ = std::move(f); }
     // The caller's catch-ups: one not ended toward a tip this node does not hold (the template gate's claim case).
@@ -3029,7 +3030,8 @@ private:
     // node's own share returns its own hash's result when its job's seed is
     // the seed asked, and is hashed as any body otherwise. An exception from
     // io.verify leaves as RandomxFailure (node-internal).
-    bool verify_memo(const HashingBlob& blob, std::uint64_t d, const Hash32& seed) {
+    // `join`: asked by a join attempt.
+    bool verify_memo(const HashingBlob& blob, std::uint64_t d, const Hash32& seed, bool join = false) {
         const Hash32 id = receipt_id(blob);
         if (own_pow_ && own_pow_->id == id) {
             if (own_pow_->seed && *own_pow_->seed == seed) {
@@ -3044,6 +3046,7 @@ private:
         if (const auto it = memo_.find(k); it != memo_.end()) return it->second;
         ++verify_calls_;
         bool ok = false;
+        const HashTime timed(*this, !join);
         try {
             ok = io_.verify && io_.verify(blob, d, seed);
         } catch (const RandomxFailure&) {
@@ -3061,6 +3064,23 @@ private:
         }
         return ok;
     }
+    // The time of one such hash, a failed one too, for hand_clock: it runs under the node lock, so between two ticks. A
+    // join attempt's is none of it: the lock is free meanwhile, and what it hashes is no frame in hand. The clock is read
+    // only while that count goes on.
+    struct HashTime {
+        PathbNode& n;
+        const bool on;
+        const std::uint64_t from;
+        HashTime(PathbNode& node, bool count)
+            : n(node), on(count && node.hand_alone_ && node.transport_ != nullptr), from(on ? node.transport_->now_ms() : 0) {}
+        ~HashTime() {
+            if (!on) return;
+            const std::uint64_t to = n.transport_->now_ms();
+            n.hand_hashed_ms_ += to > from ? to - from : 0;
+        }
+        HashTime(const HashTime&) = delete;
+        HashTime& operator=(const HashTime&) = delete;
+    };
     std::size_t memo_cap() const noexcept { return static_cast<std::size_t>(2 * relay_horizons(cfg_.p).pending_cap); }
 
     AdmitEnv env() {
@@ -3522,7 +3542,7 @@ private:
         join_in_.key_cache_bytes = cfg_.key_cache_bytes;
         join_in_.resolve_pr = io_.resolve_pr;
         join_in_.seed_of = io_.seed_of;
-        join_in_.randomx = [this](const HashingBlob& b, std::uint64_t d, const Hash32& seed) { return verify_memo(b, d, seed); };
+        join_in_.randomx = [this](const HashingBlob& b, std::uint64_t d, const Hash32& seed) { return verify_memo(b, d, seed, true); };
         join_in_.fetch_context = io_.fetch_context;
         join_in_.now_ms = [this] { return transport_ != nullptr ? transport_->now_ms() : 0; };
         join_in_.monero_level = [this] { return !io_.monero_synced || io_.monero_synced(); };
@@ -3836,6 +3856,8 @@ private:
         const std::vector<std::pair<std::uint64_t, Hash32>> ahead =
                 compared ? named_tips() : std::vector<std::pair<std::uint64_t, Hash32>>{};
         const bool behind = !ahead.empty();
+        hand_used_ms_ = 0;  // the wait for frames in hand has its whole time again, before drain_done asks for it
+        hand_alone_ = false;
         const bool drained = !behind && drain_done();
         not_caught_up_ = ncu && !drained;
         ncu_due_ = drained || behind ? NcuDue::None : NcuDue::Adopted;
@@ -4816,12 +4838,40 @@ private:
         const auto it = peers_.find(peer);
         return it != peers_.end() && !holds_tip(it->second.best_tip);
     }
+    // Would a template now be for an old Monero height: the best tip more than Fresh behind Monero's (catchup_template,
+    // the template's own rule), or no Monero tip known. Such work finds no Monero block, yet its shares count.
+    bool tip_behind() const {
+        const std::optional<std::uint64_t> m = io_.monero_tip ? io_.monero_tip() : std::nullopt;
+        return !m || catchup_template(tree_->best().h, *m, cfg_.p).parent == TemplateParent::MainChainAt;
+    }
+    // The node waits for its frames in hand: only while its tip is behind, for judging them can then change the Monero
+    // height it works for, and at most P-53 in all since the start or the last adoption (hand_clock). The gate and the
+    // end of a catch-up (drain_done) ask this one question.
+    bool hand_waits() const {
+        return tip_behind() && !nothing_in_hand() && hand_used_ms_ < cfg_.abandon_timeout_s * 1000;
+    }
+    // What else holds the gate at a store not caught up. Meanwhile the frames in hand use none of their time up.
+    bool other_hold() const {
+        return at_first_position() || first_round_open_ || delivery_hold() || join_hold()
+               || (comparing() && !joiner_->own_leads());
+    }
+    // The count of that wait, at each tick after the gate's other timers: the time in which frames in hand alone hold.
+    // An interval counts only if the tick before it saw them alone too, so a long pass of the node's own in which they
+    // came is not theirs; and not the time in which the node hashed bodies itself. Nothing but an adoption sets it back.
+    void hand_clock() {
+        const std::uint64_t dt = gate_now_ms_ > hand_at_ms_ ? gate_now_ms_ - hand_at_ms_ : 0;
+        const bool alone = tip_behind() && !nothing_in_hand() && !other_hold();
+        if (alone && hand_alone_) hand_used_ms_ += dt - std::min(dt, hand_hashed_ms_);
+        hand_alone_ = alone;
+        hand_at_ms_ = gate_now_ms_;
+        hand_hashed_ms_ = 0;
+    }
     // The template gate at a store not caught up (F-D2 as amended; E-194 (v), (vi); E-196): it holds in the first
-    // round, while the header path delivers, while R-CU-1's drain clause is unmet (frames in hand), and, once R-CU-1's
+    // round, while the header path delivers, while R-CU-1's drain clause is unmet (hand_waits), and, once R-CU-1's
     // first conjunct is met (every HELLO catch-up ended by its done test or its reply's own decision, a completed
     // attempt kept, or an adoption), until K_NCU ends. Before K_NCU ends it opens only where a claim alone opens it: a
-    // HELLO catch-up still open toward a tip the node does not hold, nothing delivered and nothing in hand. A join
-    // attempt open whose server has delivered in it holds too (E-194 (vii)); a claim opens the gate only after it.
+    // HELLO catch-up still open toward a tip the node does not hold, nothing delivered and no wait for frames in hand. A
+    // join attempt open whose server has delivered in it holds too (E-194 (vii)); a claim opens the gate only after it.
     // While a node without a chain compares its servers' chains the gate holds whatever else says. Only a chain of its own
     // that rose meanwhile, and that no server showed more than, has the rules below, as where nothing is compared: K_NCU,
     // which ends no sooner than the comparison (drain_done), then holds nothing by itself.
@@ -4829,7 +4879,7 @@ private:
         if (comparing() && !joiner_->own_leads()) return true;
         if (!gate_applies()) return false;
         if (first_round_open_ || delivery_hold()) return true;
-        if (!nothing_in_hand()) return true;        // frames in hand
+        if (hand_waits()) return true;              // frames in hand, at an old tip, for their time
         if (ncu_due_ != NcuDue::None) return true;  // a kept attempt or an adoption, until K_NCU ends
         if (join_hold()) return true;               // a join attempt open, its server delivered in it
         return !claim_open() && !comparing();       // until K_NCU ends, but for a claim-only open catch-up
@@ -4911,6 +4961,7 @@ private:
             it = it->second.live ? std::next(it) : hp_body_.erase(it);
         }
         if (hp_win_ && !win_open()) hp_win_.reset();
+        hand_clock();
     }
 
     bool not_caught_up_ = false;          // K_NCU: in memory; in the store the absence of K_CAUGHT
@@ -4928,6 +4979,10 @@ private:
     std::map<std::uint64_t, Delivery> hp_body_;  // the last delivery of a body asked by FetchBodies, per server
     std::uint64_t gate_now_ms_ = 0;       // the gate clock: the caller's time (ms)
     std::uint64_t gate_busy_ms_ = 0;      // ... and the node lock's busy total then (ms)
+    std::uint64_t hand_used_ms_ = 0;      // how long frames in hand alone held, since the start or the last adoption
+    std::uint64_t hand_at_ms_ = 0;        // the gate clock at the last count (hand_clock)
+    std::uint64_t hand_hashed_ms_ = 0;    // the node's own hashing since then
+    bool hand_alone_ = false;             // that count saw them hold alone
     bool poisoned_ = false;
     bool signed_ = false;        // the launch sign written in this session (sign_chain)
     bool sign_refused_ = false;  // ... or refused, and the node stopped
