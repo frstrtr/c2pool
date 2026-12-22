@@ -1001,7 +1001,10 @@ public:
 
     // The caller (the relay node, S4w-bc) runs what follows an accepted HELLO:
     // headers first when the peer's HELLO tip is not held here, the pending re-offer.
-    HelloCheck on_hello(std::uint64_t peer, std::span<const std::uint8_t> frame, const PathbHello& ours) {
+    // `again`: the link's HELLO was accepted before. This one is judged as any, and the tail stays the first one's: a link
+    // names one tip, so its catch-up, its hand-over to the joiner and its pair keep that name.
+    HelloCheck on_hello(std::uint64_t peer, std::span<const std::uint8_t> frame, const PathbHello& ours,
+                        bool again = false) {
         PathbHello theirs;
         const HelloCheck c = pathb_hello_receive(
                 ours, frame,
@@ -1018,7 +1021,7 @@ public:
                     return n->H;
                 },
                 store_->b0(), cfg_.p.open_bins, &theirs);
-        if (c.verdict == HelloVerdict::Accept) {
+        if (c.verdict == HelloVerdict::Accept && !(again && peers_.count(peer) != 0)) {
             const bool fresh = peers_.count(peer) == 0;
             peers_[peer] = theirs.tail;
             if (fresh) hf_round_.insert(peer);  // a new link: its next catch-up request is a round's first

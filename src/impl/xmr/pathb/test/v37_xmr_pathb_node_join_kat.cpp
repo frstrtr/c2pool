@@ -2722,7 +2722,7 @@ void joinedstall() {
 // ---------------------------------------------------------------------------
 // Relay links to several harness nodes: peer i + 1 is the harness node servers[i]; each request is answered in this
 // thread by that node's serve_* and its HELLO answers the relay's; the replies wait for step(), in arrival order.
-struct MultiServerLinks final : pb::RelayLinks {
+struct MultiServerLinks : pb::RelayLinks {
     Harness* h = nullptr;
     std::vector<std::size_t> servers;  // the harness node behind peer i + 1
     std::size_t self = 0;              // the relayed node (its peer id at every server)
@@ -3595,6 +3595,88 @@ void viialarm() {
           "viialarm: one server: excluded, no pair left; at the first position the store is not caught up; the gate held");
 }
 
+// ---------------------------------------------------------------------------
+// A relayed node with no chain of its own (a load failure, or an empty store) behind a relay in manual mode, and servers
+// that hold young chains, a few body batches long.
+constexpr std::uint64_t kBatch = 1 + pb::kRuledLaneParams.r_max;  // one FC_GETCARRIER
+
+struct WaitRig {
+    JoinNet net{900};
+    Harness h{net};
+    MultiServerLinks links;
+    std::unique_ptr<pb::PathbRelayNode> relay;
+    std::size_t r = 0;
+    MemoryKv* kv = nullptr;
+    std::vector<std::string> lines;  // the relay's log
+
+    ~WaitRig() {
+        if (relay) relay->stop();
+    }
+    // A server that holds the chain of `a`; the peer id of its link.
+    std::uint64_t serve(const KatNode& a) {
+        const std::size_t s = h.nodes.size();
+        h.nodes.push_back(server_from(h, a, kJ, s));
+        links.servers.push_back(s);
+        return links.servers.size();
+    }
+    // The server behind `peer` places the carriers of `a` it does not hold.
+    void follow(std::uint64_t peer, const KatNode& a) {
+        pb::PathbNode& s = *h.nodes[links.servers[peer - 1]];
+        for (std::uint64_t x = s.tree().best().pos + 1; x <= a.store.tip_pos(); ++x)
+            (void)s.on_carrier(r, *pb::encode_fc_carrier(0, *a.bodies.get(at_pos(a, x)), pb::kRuledLaneParams.r_max));
+        h.q.clear();
+    }
+    bool start(bool load_failed, const std::function<void(pb::PathbRelayOptions&)>& set = {}, bool launch = false) {
+        links.h = &h;
+        pb::PathbRelayOptions o;
+        o.threads = false;
+        o.keepalive_ms = 0;
+        if (set) set(o);
+        pb::RelayClock clock;
+        clock.mono_ms = [this] { return h.now * 1000; };
+        clock.wall_s = [this] { return h.now; };
+        relay = std::make_unique<pb::PathbRelayNode>(o, links, clock, [this](const std::string& s) { lines.push_back(s); });
+        links.relay = relay.get();
+        r = h.nodes.size();
+        links.self = r;
+        h.kvs.push_back(std::make_unique<MemoryKv>());
+        kv = h.kvs.back().get();
+        const pb::PathbNodeConfig c = h.config(kat_table(net), launch, kJ);
+        pb::PathbNodeIo io = relay->bind_io(h.io(r));
+        h.nodes.push_back(load_failed ? std::make_unique<pb::PathbNode>(c, std::move(io), kv, pb::PathbNode::LoadFailed{})
+                                      : std::make_unique<pb::PathbNode>(c, std::move(io), kv));
+        relay->attach(*h.nodes[r]);
+        relay->set_drive([this] { return links.step(); });
+        std::string why;
+        return relay->start(why);
+    }
+    pb::PathbNode& node() { return *h.nodes[r]; }
+};
+
+// secondhello: a server says HELLO again on its link and names another tip: the node keeps the tip of the first one, and
+// the joiner its one pair.
+void secondhello() {
+    WaitRig w;
+    KatNode a(w.net, kJ);
+    grow(a, 2 * kBatch);
+    const std::uint64_t p = w.serve(a);
+    const bool started = w.start(true);
+    w.links.connect_all();
+    w.links.run();
+    const pb::Hash32 first = a.store.best_tip();
+    check(started && w.relay->hello_ok(p) && w.node().hello_tip(p) == first && w.node().joiner().queue().size() == 1,
+          "secondhello: setup (a load failure; the server's HELLO tip is the joiner's one pair)");
+    grow(a, kBatch);
+    w.follow(p, a);
+    const std::size_t s = w.links.servers[p - 1];
+    w.links.frame(p, *pb::encode_pathb_hello(w.h[s].our_hello(5000 + s, 0)));
+    w.links.run();
+    check(w.h[s].tree().best().id != first && w.relay->hello_ok(p) && w.node().hello_tip(p) == first
+                  && w.node().joiner().queue().size() == 1,
+          "secondhello: the second HELLO names another tip: the first one's stands, no second pair (" +
+                  std::to_string(w.node().joiner().queue().size()) + ")");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3651,6 +3733,7 @@ int main(int argc, char** argv) {
                                 {"sideoffer", sideoffer, 1},
                                 {"viiwaitg1", viiwaitg1, 30},
                                 {"viialarm", viialarm, 45},
+                                {"secondhello", secondhello, 1},  // an estimate: one young chain
                         },
                         argc, argv);
 }

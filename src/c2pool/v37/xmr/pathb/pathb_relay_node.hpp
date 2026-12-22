@@ -3450,10 +3450,11 @@ private:
         PathbHello ours;
         HelloCheck c;
         bool join = false;
+        const bool again = hello_ok(p);  // a second HELLO on the link: its tail changes nothing (PathbNode::on_hello)
         {
             const NodeGuard g(*this);
             ours = node_->our_hello(nonce_, links_.listen_port());
-            c = node_->on_hello(p, f, ours);
+            c = node_->on_hello(p, f, ours, again);
             join = node_->joiner().queue().ready() > 0;
         }
         if (join) signal_join();
