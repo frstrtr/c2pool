@@ -164,7 +164,8 @@
 //                no chain of its own always; one with a chain only when the old
 //                chain reaches more than 96 Monero heights beyond its tip, at a
 //                height the attempt checked, not one a HELLO claims; no node at
-//                or past the activation position;
+//                or past the activation position; the same, at once, at a node
+//                that compares its servers' chains and has its own meanwhile;
 //   late_launch  an empty node with the launch order that found only a pool
 //                with the old rules: the late wait speaks, and alone, also when
 //                the order would count again;
@@ -10529,7 +10530,9 @@ std::unique_ptr<pb::PathbNode> late_node_from(Harness& h, const KatNode& n, cons
 // chain that is hardly past 24. E, an empty store, meets that one and waits. D starts from `own` and meets the chain at 97
 // heights: it was off for a day; it waits at 20. L starts from `own` and meets the chain at 96, whose server's HELLO claims
 // more: it works on. P starts from the release's chain at 24, 97 heights below the same old chain: past the position there
-// is nothing to wait for.
+// is nothing to wait for. Then empty stores that compare their servers' chains while the chain of `own` rises at them: the
+// same answers, at once, while another server still holds the comparison; and where the old chain's end came first, no job
+// before the answer.
 void late_joiner_hold() {
     const JoinNet net(900);
     const pb::EpochTable with = vote_table(net);
@@ -10561,6 +10564,10 @@ void late_joiner_hold() {
     up.hof = [y](std::uint64_t x) { return h_pos(std::min(x, y - 1)); };
     KatNode release(net, kPruneJ, kVoteRp, with);
     grow(release, y, up);
+    ChainShape third = votes;
+    third.nonce0 = 7400000;
+    KatNode few(net, kPruneJ, kVoteRp);  // fewer carriers than `own` has
+    grow(few, y / 3, third);
     const std::uint64_t H = own.tree.best().H;
     check(at96.tree.best().H == H + F && at97.tree.best().H == H + F + 1 && release.tree.best().H == H
                   && past.tree.best().H < kLaneB0 + F && release.ar.rows().size() == 1 && at97.ar.rows().empty(),
@@ -10569,6 +10576,7 @@ void late_joiner_hold() {
     h.nodes.push_back(node_from(h, at96, kPruneJ, 0));
     h.nodes.push_back(node_from(h, at97, kPruneJ, 1));
     h.nodes.push_back(node_from(h, past, kPruneJ, 2));
+    h.nodes.push_back(node_from(h, few, kPruneJ, 3));
     const std::size_t servers = h.nodes.size();
     h.mon_tip = H;
     std::deque<KatTransport> links;
@@ -10618,6 +10626,61 @@ void late_joiner_hold() {
                   && h[p].make_template(h.now).status == pb::TemplateStatus::Ok,
           "late_joiner_hold: a node at 24 with the new rules works on though the old chain is 97 heights beyond it: it is "
           "past the position");
+    // an empty store that compares the chains of the servers `of`, asked in that order; `mute` answers nothing
+    const auto compares = [&](std::initializer_list<std::size_t> of, std::optional<std::uint64_t> mute) {
+        const std::size_t j = h.nodes.size();
+        pb::PathbNodeConfig cfg = h.config(with, false);
+        cfg.rp = kVoteRp;
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(j)));
+        links.emplace_back(h, j);
+        links.back().edit = [mute](std::uint64_t peer, std::uint8_t, std::vector<std::vector<std::uint8_t>>& out) {
+            if (mute == std::optional<std::uint64_t>(peer)) out.clear();
+        };
+        h[j].set_join_transport(&links.back());
+        for (const std::size_t s : of) {
+            (void)h.hello(j, s);
+            h[j].join_server(s, "10.0.6." + std::to_string(s) + ":18", true, true);
+            (void)h[j].offer_empty_store_tip(s);
+        }
+        return j;
+    };
+    const auto rises = [&](std::size_t j) {  // the carriers of `own` come: a chain of the node's own
+        for (std::uint64_t x = 1; x <= own.store.tip_pos(); ++x)
+            (void)h[j].on_carrier(2, *pb::encode_fc_carrier(0, *own.bodies.get(at_pos(own, x)), pb::kRuledLaneParams.r_max));
+        h.q.clear();
+        return h[j].tree().best().id == own.store.best_tip();
+    };
+    const auto status = [&](std::size_t j) { return h[j].make_template(h.now).status; };
+    for (const std::size_t s : {std::size_t{1}, std::size_t{0}}) {
+        const bool far = s == 1;
+        const std::string name =
+                std::string("late_joiner_hold (compares, the old chain ") + (far ? "97" : "96") + " heights beyond): ";
+        const std::size_t c = compares({2, s}, 2);
+        const pb::JoinStep one = h[c].run_join();
+        const bool risen = rises(c);
+        check(one.comparing && risen && h[c].comparing() && !h[c].hold_state().late && status(c) == pb::TemplateStatus::Ok,
+              name + "setup (a silent server holds the comparison; the node works on the chain of its own that rose)");
+        const pb::JoinStep two = h[c].run_join();
+        const bool at_hold = two.report && two.report->end == pb::AttemptEnd::NotServed && two.report->vote_at == y
+                             && two.report->vote_h == h[s].tree().best().H;
+        check(at_hold && h[c].comparing() && h[c].hold_state().late == far
+                      && status(c) == (far ? pb::TemplateStatus::LateWait : pb::TemplateStatus::Ok),
+              name + (far ? "it waits at once, while the silent server still holds the comparison"
+                          : "it works on, while the silent server still holds the comparison"));
+    }
+    {
+        const std::size_t c = compares({1, 3}, std::nullopt);
+        const pb::JoinStep one = h[c].run_join();
+        const bool at_hold = one.report && one.report->vote_at == y && one.comparing && !h[c].hold_state().late;
+        const bool risen = rises(c);
+        check(at_hold && risen && h[c].gate_held() && status(c) == pb::TemplateStatus::CatchingUp,
+              "late_joiner_hold (compares, the old chain's end first): no job on the chain that rose before the next step");
+        const pb::JoinStep two = h[c].run_join();
+        check(two.sw.compared && two.sw.kept && !h[c].comparing() && h[c].hold_state().late
+                      && h[c].hold_state().late_h == y && status(c) == pb::TemplateStatus::LateWait,
+              "late_joiner_hold (compares, the old chain's end first): that step asks, though it ends the comparison too: "
+              "the node waits");
+    }
     for (std::size_t j = servers; j < h.nodes.size(); ++j) h[j].set_join_transport(nullptr);
 }
 

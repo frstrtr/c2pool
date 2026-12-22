@@ -993,6 +993,11 @@ public:
         }
         for (const std::uint64_t peer : left_) joiner_->disconnect(peer);  // re-queued pairs of a gone server
         left_.clear();
+        // a turn of the comparison ended at a passed vote's hold: a node whose own chain rose meanwhile keeps its jobs while
+        // it compares (gate_holds), so it is asked now whether it waits below that vote, as where nothing is compared. Before
+        // the hand-over, which forgets that end; an adoption ends the wait
+        if (has_own_chain())
+            if (const std::optional<Joiner::VoteEnd> v = joiner_->take_vote_end()) late_hold(v->at, v->h);
         if (joiner_->hand_over()) out.sw = joiner_->last_switch();
         const bool ncu_before = not_caught_up_;
         if (out.sw.adopted || out.sw.replaced) out.switched = adopt(out.batch_written, out.sw.compared);
@@ -1009,7 +1014,7 @@ public:
         }
         if (!comparing()) named_.clear();
         // the attempt ended where its candidate states the old epoch at a passed vote's activation position: does a node
-        // below it wait? A comparison asks that at its end, where no chain was taken
+        // below it wait? A comparison asks that at its end, where no chain was taken (at once with a chain of its own: above)
         if (!out.switched && !comparing()) {
             if (const std::optional<Joiner::VoteEnd> v = joiner_->take_vote_end())
                 late_hold(v->at, v->h);

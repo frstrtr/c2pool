@@ -2583,10 +2583,11 @@ public:
     bool compared() const { return servers_.begun() && best_.has_value() && servers_.closed() && open_servers() == 0; }
     // A chain of the node's own rose while it compares, each carrier of it verified here from the first position on, and no
     // server showed more: neither a completed chain nor a held list, whose headers prove their work. Work on it goes on as at
-    // a node that compares nothing; which chain stays is decided at the end (hand_over).
+    // a node that compares nothing; which chain stays is decided at the end (hand_over). A turn that ended at a passed vote's
+    // hold before that chain rose is answered first (take_vote_end): the node may have to wait below that vote.
     bool own_leads() const {
         const AdoptedChain* own = a();
-        if (own == nullptr || (best_ && beats_own())) return false;
+        if (own == nullptr || vote_end_ || (best_ && beats_own())) return false;
         const std::shared_ptr<const BoundWork> w = own->bound_work();
         return std::none_of(lists_.begin(), lists_.end(), [&](const auto& kv) {
             const List& l = kv.second;
@@ -2759,8 +2760,8 @@ public:
         end_comparison();
         return true;
     }
-    // A server's chain ended a turn at a passed vote's hold: read once, by the caller, when the comparison ended with no
-    // best chain (its late wait); none: no such end.
+    // A server's chain ended a turn at a passed vote's hold: read once, by the caller, for its late wait: at once at a node
+    // with a chain of its own, else when the comparison ended with no best chain; none: no such end.
     struct VoteEnd {
         std::uint64_t at = 0;
         std::uint64_t h = 0;
