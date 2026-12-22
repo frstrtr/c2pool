@@ -306,12 +306,12 @@
 //   minerflush   the withdraw hands the miner's queued hits on: a Monero
 //                block on a held parent is submitted, one on an abandoned
 //                parent refused and logged by the gated lookup; with the
-//                lane gate closed they are dropped and counted;
+//                launch order over none finds its job;
 //   orderedstop  the teardown's ordered stop: the intake stop, the lane
-//                gate read once, the miner's queued hits (open: every hit
-//                to the sink, a Monero block's submit before its share;
-//                closed: dropped), one run_kept() pass, then the listener,
-//                the re-announce under p2p-first only, one run_kept() pass
+//                gate read once, the miner's queued hits (open or closed:
+//                every hit to the sink, a Monero block's submit before its
+//                share), one run_kept() pass, then the listener, the
+//                re-announce under p2p-first only, one run_kept() pass
 //                more, the keyer, the relay, the save, the re-announce again,
 //                the native node last; the two waits with no value named as
 //                not run;
@@ -20221,10 +20221,10 @@ void minerwithdraw() {
           "minerwithdraw: the next template is pushed as a new job");
 }
 
-// minerflush: the withdraw of the CPU miner's job hands its queued hits on (none is dropped with the lane gate open):
-// the Monero block found on a held parent's template is submitted, the one on an abandoned parent's template is refused
-// and logged by the gated candidate lookup (the publish arms'), a share is handed on; with the gate closed (HOLD,
-// FORK-FUSE) the hits are dropped and counted.
+// minerflush: the withdraw of the CPU miner's job hands its queued hits on, none is dropped: the Monero block found on
+// a held parent's template is submitted, the one on an abandoned parent's template is refused and logged by the gated
+// candidate lookup (the publish arms'), a share is handed on; once the launch order is over the jobs are gone: the hits
+// are handed on and none finds its job.
 struct FlushHit {
     std::uint32_t template_id = 0, extra_nonce = 0, nonce = 0;
     bool network = false, share = false;
@@ -20273,22 +20273,26 @@ void minerflush() {
         }
         if (h.share || h.network) ++shares;
     };
-    const pb::MinerWithdraw w = pb::withdraw_miner_job(miner, false, on_hit);
+    const pb::MinerWithdraw w = pb::withdraw_miner_job(miner, on_hit);
     const bool logged = log.size() == 1 && log[0].find("NOT PUBLISHED: template " + std::to_string(t_gone)) == 0;
-    check(g1 && g2 && miner.cleared == 1 && w.submitted == 3 && w.network == 2 && w.dropped == 0 && shares == 3
+    check(g1 && g2 && miner.cleared == 1 && w.submitted == 3 && w.network == 2 && shares == 3
                   && published.size() == 1 && published[0] == t_held,
           "minerflush: the withdraw hands on 3 queued hits (" + std::to_string(w.submitted) + "): the Monero block on the "
                   "held parent is submitted (" + std::to_string(published.size()) + " published)");
     check(lookup.refused() == 1 && logged,
           "minerflush: the Monero block on the abandoned parent is refused and logged (" +
                   std::to_string(lookup.refused()) + " refused, " + (log.empty() ? std::string("no line") : log[0]) + ")");
-    FlushMiner closed;
-    closed.queued = {FlushHit{t_held, M, 4, true, false}, FlushHit{t_held, M, 5, false, true}};
-    std::size_t handed = 0;
-    const pb::MinerWithdraw wc = pb::withdraw_miner_job(closed, true, [&](const FlushHit&) { ++handed; });
-    check(closed.cleared == 1 && wc.dropped == 2 && wc.submitted == 0 && handed == 0,
-          "minerflush: with the lane gate closed the queued hits are dropped and counted (" + std::to_string(wc.dropped) +
-                  ")");
+    js.clear(pb::TakenBack::Over);
+    FlushMiner over;
+    over.queued = {FlushHit{t_held, M, 4, true, false}, FlushHit{t_held, M, 5, false, true}};
+    std::size_t found = 0;
+    const pb::MinerWithdraw wo = pb::withdraw_miner_job(over, [&](const FlushHit& h) {
+        on_hit(h);
+        found += js.issued(h.template_id, h.extra_nonce) || js.network_job(h.template_id, h.extra_nonce) ? 1 : 0;
+    });
+    check(over.cleared == 1 && wo.submitted == 2 && wo.network == 1 && found == 0 && published.size() == 1,
+          "minerflush: with the launch order over the queued hits are handed on (" + std::to_string(wo.submitted) +
+                  "), none finds its job and no Monero block is submitted");
 }
 
 // orderedstop: the teardown's ordered stop (pathb_serve_pass.hpp, ordered_stop) with every step recorded in order. The
@@ -20349,9 +20353,9 @@ void orderedstop() {
                 order.push_back("gate");
                 return closed;
             };
-            ops.run_hits = [&](bool c) -> std::optional<pb::MinerWithdraw> {
+            ops.run_hits = [&](bool) -> std::optional<pb::MinerWithdraw> {
                 order.push_back("hits");
-                return pb::withdraw_miner_job(miner, c, [&](const StopHit& h) {
+                return pb::withdraw_miner_job(miner, [&](const StopHit& h) {
                     pb::miner_hit_to_sink(sink, h, "kat-payout", blocks, hits);
                 });
             };
@@ -20364,9 +20368,7 @@ void orderedstop() {
             ops.reannounce = [&](bool last) { order.push_back(last ? "reannounce(last)" : "reannounce"); };
             ops.stop_backend = [&] { order.push_back("backend"); };
             const pb::OrderedStop s = pb::ordered_stop(ops);
-            std::vector<std::string> want = {"intake", "gate", "hits"};
-            if (!closed)
-                for (const char* e : {"block", "share(block)", "share"}) want.push_back(e);
+            std::vector<std::string> want = {"intake", "gate", "hits", "block", "share(block)", "share"};
             for (const char* e : {"kept", "listener"}) want.push_back(e);
             if (p2p) want.push_back("reannounce");
             for (const char* e : {"kept", "keyer", "relay", "save"}) want.push_back(e);
@@ -20378,13 +20380,10 @@ void orderedstop() {
                                          "only), kept, keyer, relay, save, the last re-announce, native node (" + got + ")");
             check(gate_reads == 1 && s.gate_closed == closed,
                   leg + "the lane gate is read once (" + std::to_string(gate_reads) + " reads)");
-            const bool hits_ok = closed ? (s.hits && s.hits->dropped == 2 && s.hits->submitted == 0 && sink.shares == 0 &&
-                                           sink.blocks == 0 && blocks == 0 && hits == 0)
-                                        : (s.hits && s.hits->submitted == 2 && s.hits->network == 1 && s.hits->dropped == 0 &&
-                                           sink.blocks == 1 && sink.shares == 2 && blocks == 1 && hits == 2);
+            const bool hits_ok = s.hits && s.hits->submitted == 2 && s.hits->network == 1 && sink.blocks == 1 &&
+                                 sink.shares == 2 && blocks == 1 && hits == 2;
             check(hits_ok && miner.cleared == 1,
-                  leg + (closed ? "the queued hits are dropped, none reaches the sink"
-                                : "every queued hit reaches on_hit: the Monero block submitted, then its share; the share"));
+                  leg + "every queued hit reaches on_hit: the Monero block submitted, then its share; the share");
             check(s.reannounced == p2p, leg + "the parked blocks re-announced under p2p-first only");
             const bool named = s.not_run.size() == 2 && s.not_run[0].find("drain_submits") != std::string::npos &&
                                s.not_run[1].find("wait_send_queues") != std::string::npos;
@@ -20520,7 +20519,7 @@ struct PassRig {
     std::optional<bool> gate_fresh;            // the gate's fresh in place of the held template's
     pb::OwnShareRunner runner;
     std::uint64_t made = 0, clears = 0, ticks = 0, notifies = 0, own_calls = 0, stale = 0, net_submitted = 0,
-                  net_stale = 0, dropped = 0;
+                  net_stale = 0;
     std::uint32_t tid_at_drain = 0;
     std::vector<pb::NodeEventResult> results;
     std::chrono::steady_clock::time_point drained_at{}, passed_at{};
@@ -20629,15 +20628,12 @@ struct PassRig {
         o.view_best = [this] { return nv_best; };
         o.has_template = [this] { return js.has_template(); };
         o.current = [this] { return js.current(); };
-        o.drain = [this](bool closed) {
+        o.drain = [this](bool) {  // the gate open or closed, as the serve loop
             tid_at_drain = js.template_id();
             while (!queue.empty()) {
                 const RigHit x = queue.front();
                 queue.pop_front();
-                if (closed)
-                    ++dropped;
-                else
-                    on_hit(x, queue_at);
+                on_hit(x, queue_at);
             }
             if (on_drain) on_drain();
             drained_at = std::chrono::steady_clock::now();
@@ -20970,7 +20966,7 @@ void launchjob() {
         rig.pass(in_none(false));
         rig.late.push_back(RigHit{tid, 4501});
         rig.late_pop();
-        check(out && closed && rig.dropped == 1 && rig.own_calls == 0 && rig.stale == 1 && h[l].at_first_position(),
+        check(out && closed && rig.own_calls == 0 && rig.stale == 2 && h[l].at_first_position(),
               "launchjob: the block that ends the launch day: the lane suspends for the launch order, the job is gone, a "
               "share after it is not placed");
         deep(62);
@@ -20990,7 +20986,7 @@ void launchjob() {
                       && rig.mine_job() == 0,
               "launchjob: a peer names a chain: the job is withdrawn at the next pass, the lane stays open, no new job");
         check(rig.own_calls == own && rig.stale == stale + 2 && rig.net_submitted == 1 && rig.net_stale == 0
-                      && rig.dropped == 1 && h[l].at_first_position(),
+                      && h[l].at_first_position(),
               "launchjob: ... a share on the withdrawn job places nothing, a Monero block on it goes out");
         h[l].disconnect(peer);
         rig.pass(in_attempt(false));
@@ -21017,9 +21013,11 @@ void launchjob() {
         rig.pass(in_none(true));
         const bool gone = over(rig) && rig.made == made && !rig.js.has_template();
         rig.on_hit(RigHit{tid, 4540});
-        check(tid != 0 && gone && rig.own_calls == 0 && rig.stale == 1 && h[l].at_first_position(),
+        rig.on_hit(RigHit{tid, 4541, true, false});
+        check(tid != 0 && gone && rig.own_calls == 0 && rig.stale == 2 && rig.net_submitted == 0 && rig.net_stale == 1 &&
+                      h[l].at_first_position(),
               "launchjob: the launch day ends on a pass that asks for no template: the job is gone at that pass, a share "
-              "after it is not placed");
+              "after it is not placed and a Monero block after it is not submitted");
     }
     {  // moved
         const std::size_t l = h.nodes.size();
@@ -21698,14 +21696,15 @@ void mineorder() {
           "mineorder: the next pass (the redo, nothing else moved): the tick at H1 changed, seq + 1, R in the list");
 }
 
-// minegate: the drain drops the queued hits iff the gate this pass computes is closed, and that preview equals the gate
-// on every pass of these legs. FORK-FUSE this pass (its template step): dropped and counted, no own share, no Monero
-// block submitted. The held resume (the cause cleared, no template on the best tip): dropped. The resume (this pass's
-// Ok template on the best tip): the queued Monero block SUBMITTED. HOLD this pass (from an open lane): dropped. A pass
-// whose template step clears with the lane open: the queued share came before and is judged. One that clears on a resume:
-// the queued Monero block dropped. With the listener gate closed and the lane open, a pass that runs no template step
-// and holds its template on the best tip: open, the Monero block submitted, no mismatch. A gate forced held on such a pass:
-// a gate mismatch (not a drop pass).
+// minegate: the drain hands every queued hit on, the gate this pass computes open or closed, and that preview equals the
+// gate on every pass of these legs. FORK-FUSE this pass (its template step): the queued Monero block SUBMITTED and the
+// share judged (both came before the withdrawal). The held resume (the cause cleared, no template on the best tip): the
+// Monero block SUBMITTED, the share stale (it came after). The resume (this pass's Ok template on the best tip): the
+// queued Monero block SUBMITTED. HOLD this pass (from an open lane): as FORK-FUSE. A pass whose template step clears with
+// the lane open: the queued share came before and is judged. One that clears on a resume: the queued Monero block
+// SUBMITTED. With the listener gate closed and the lane open, a pass that runs no template step and holds its template on
+// the best tip: open, the Monero block submitted, no mismatch. A gate forced held on such a pass: a gate mismatch (not a
+// drop pass).
 void minegate() {
     const KatNet net;
     Harness h(net);
@@ -21722,9 +21721,9 @@ void minegate() {
         return;
     }
     struct Snap {
-        std::uint64_t dropped, net, own, stale;
+        std::uint64_t net, own, stale;
     };
-    const auto snap = [&] { return Snap{rig.dropped, rig.net_submitted, rig.own_calls, rig.stale}; };
+    const auto snap = [&] { return Snap{rig.net_submitted, rig.own_calls, rig.stale}; };
     const auto two = [&](std::uint32_t t, std::uint32_t nonce) {
         rig.queue.push_back(RigHit{t, nonce, true, false});
         rig.queue.push_back(RigHit{t, nonce + 1, false, true});
@@ -21734,25 +21733,27 @@ void minegate() {
     Snap s = snap();
     rig.script = pb::TemplateStatus::ForkFuse;
     const pb::ServePassOut pf = rig.pass(in_attempt(true));
-    check(pf.preview_closed && pf.gate_closed && !pf.mismatch && rig.dropped == s.dropped + 2 && rig.net_submitted == s.net &&
-                  rig.own_calls == s.own,
-          "minegate: FORK-FUSE this pass (from an open lane): the queued Monero block and share dropped and counted (" +
-                  std::to_string(rig.dropped - s.dropped) + "), none submitted, no own share; preview == gate (closed)");
+    check(pf.preview_closed && pf.gate_closed && !pf.mismatch && rig.net_submitted == s.net + 1 && rig.own_calls == s.own + 2 &&
+                  rig.stale == s.stale,
+          "minegate: FORK-FUSE this pass (from an open lane): the queued Monero block SUBMITTED (" +
+                  std::to_string(rig.net_submitted - s.net) + "), it and the share judged as own shares (" +
+                  std::to_string(rig.own_calls - s.own) + "); preview == gate (closed)");
     // the held resume: FORK-FUSE cleared, no template held
     two(tid, 2011);
     s = snap();
     rig.script = pb::TemplateStatus::NoTemplate;
     const pb::ServePassOut ph = rig.pass(in_attempt(false));
-    check(rig.gate.suspended && ph.preview_closed && ph.gate_closed && !ph.mismatch && rig.dropped == s.dropped + 2 &&
-                  rig.net_submitted == s.net,
-          "minegate: the held resume (the cause cleared, no template on the best tip): dropped (" +
-                  std::to_string(rig.dropped - s.dropped) + "); preview == gate (held)");
+    check(rig.gate.suspended && ph.preview_closed && ph.gate_closed && !ph.mismatch && rig.net_submitted == s.net + 1 &&
+                  rig.own_calls == s.own && rig.stale == s.stale + 2,
+          "minegate: the held resume (the cause cleared, no template on the best tip): the Monero block SUBMITTED (" +
+                  std::to_string(rig.net_submitted - s.net) + "), the shares found after the withdrawal stale; preview == "
+                  "gate (held)");
     // the resume: this pass's Ok template on the best tip
     rig.queue.push_back(RigHit{tid, 2021, true, false});
     s = snap();
     const pb::ServePassOut pr = rig.pass(in_attempt(false));
     check(!pr.preview_closed && !pr.gate_closed && !pr.mismatch && !rig.gate.suspended &&
-                  pr.action == pb::TickAction::SetTemplate && rig.net_submitted == s.net + 1 && rig.dropped == s.dropped,
+                  pr.action == pb::TickAction::SetTemplate && rig.net_submitted == s.net + 1,
           "minegate: the resume (this pass's Ok template on the best tip): the queued Monero block SUBMITTED (" +
                   std::to_string(rig.net_submitted - s.net) + "); preview == gate (open)");
     // HOLD this pass, from an open lane
@@ -21762,10 +21763,11 @@ void minegate() {
     rig.hold = true;
     rig.script = pb::TemplateStatus::Hold;
     const pb::ServePassOut pH = rig.pass(in_attempt(true));
-    check(pH.preview_closed && pH.gate_closed && !pH.mismatch && rig.dropped == s.dropped + 2 && rig.net_submitted == s.net &&
-                  rig.own_calls == s.own,
-          "minegate: HOLD this pass (from an open lane): dropped and counted (" + std::to_string(rig.dropped - s.dropped) +
-                  "), none submitted, no own share; preview == gate (closed)");
+    check(pH.preview_closed && pH.gate_closed && !pH.mismatch && rig.net_submitted == s.net + 1 && rig.own_calls == s.own + 2 &&
+                  rig.stale == s.stale,
+          "minegate: HOLD this pass (from an open lane): the queued Monero block SUBMITTED (" +
+                  std::to_string(rig.net_submitted - s.net) + "), it and the share judged as own shares (" +
+                  std::to_string(rig.own_calls - s.own) + "); preview == gate (closed)");
     rig.hold = false;
     const pb::ServePassOut pR = rig.pass(in_attempt(false));  // the resume
     // a clearing template step with the lane open: the share came before the clear (the drain is after it)
@@ -21778,7 +21780,7 @@ void minegate() {
                   rig.stale == s.stale && rig.own_calls == s.own + 1,
           "minegate: a pass whose template step clears (lane open): the queued share came before it and is judged (" +
                   std::to_string(rig.own_calls - s.own) + " own share), none stale");
-    // a clearing template step on a resume: the queued Monero block dropped
+    // a clearing template step on a resume: the queued Monero block goes out
     rig.hold = true;
     rig.script = pb::TemplateStatus::Hold;
     (void)rig.pass(in_attempt(true));
@@ -21787,9 +21789,10 @@ void minegate() {
     s = snap();
     rig.script = pb::TemplateStatus::Defer;
     const pb::ServePassOut pd = rig.pass(in_attempt(true));
-    check(pd.preview_closed && pd.gate_closed && !pd.mismatch && rig.dropped == s.dropped + 1 && rig.net_submitted == s.net,
-          "minegate: a pass whose template step clears on a resume: fresh false, the queued Monero block dropped (" +
-                  std::to_string(rig.dropped - s.dropped) + "); preview == gate (held)");
+    check(pd.preview_closed && pd.gate_closed && !pd.mismatch && rig.net_submitted == s.net + 1 && rig.own_calls == s.own,
+          "minegate: a pass whose template step clears on a resume: fresh false, the queued Monero block SUBMITTED (" +
+                  std::to_string(rig.net_submitted - s.net) + "), its share came after the withdrawal; preview == gate "
+                  "(held)");
     check(rig.st.gate_mismatch == 0 && rig.st.drop_mismatch == 0,
           "minegate: preview == gate on every pass above (gate mismatches " + std::to_string(rig.st.gate_mismatch) +
                   ", drop " + std::to_string(rig.st.drop_mismatch) + ")");

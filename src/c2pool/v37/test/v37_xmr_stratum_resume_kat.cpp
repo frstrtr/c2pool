@@ -58,6 +58,11 @@
 //        are answered OK and reach the sink as shares that count; one read
 //        after the withdrawal is answered "Stale share", and OK while the late
 //        rule says that it counts.
+//   SR12 the suspend edge over the job source. Held: a submit in its
+//        verification, a queued one and one its socket still holds: the first
+//        two count, the third by the late rule, and the Monero block of each
+//        goes out. The launch order over: none counts, no Monero block, the two
+//        not verified yet are refused unhashed.
 // Stub verifier (no RandomX), no monerod. Ephemeral loopback port.
 // Nonzero exit on any failure.
 // ===========================================================================
@@ -929,6 +934,58 @@ int main() {
               "r4='" + r4.substr(0, 80) + "' r5='" + r5.substr(0, 60) + "' counted " + std::to_string(s11.counted.load()));
         ::close(c);
         L11.stop();
+    }
+    // ── SR12: the suspend edge over the job source ──────────────────────────
+    {
+        struct Leg {
+            const char* name;
+            pb::TakenBack why;
+            bool late;                                      // the late rule's answer
+            int counted, blocks, hashes, stale_at_sink, blocks_gone;
+            std::uint64_t refused;
+        };
+        for (const Leg& g : {Leg{"held, the late rule says yes", pb::TakenBack::Passing, true, 3, 3, 3, 0, 0, 0},
+                             Leg{"held, the late rule says no", pb::TakenBack::Passing, false, 2, 3, 3, 0, 0, 1},
+                             Leg{"the launch order over", pb::TakenBack::Over, true, 0, 0, 1, 1, 1, 2}}) {
+            pb::PathbJobSource js12(stub_make);
+            js12.set_late_rule([&g](const pb::Hash32&) { return g.late; });
+            const pb::PathbTemplate t12 = stub_template(42);
+            (void)js12.set_template(t12, stub_network(t12, 1000));   // a known difficulty: every hash is a Monero block too
+            HeldVerifier v12;
+            JobSink s12(js12);
+            c2pool::v37n::xmr::o2::StratumListenerOptions o12;
+            o12.bind_host = "127.0.0.1"; o12.bind_port = 0;
+            c2pool::v37n::xmr::o2::StratumListener L12(js12, v12, s12, o12);
+            L12.set_session_binder([&js12](std::uint32_t en, const std::string&, const std::optional<std::uint32_t>&) {
+                js12.bind(en, pb::PathbSession{});
+            });
+            if (std::string e = L12.bind(); !e.empty()) { check("SR12 bind", false, e); return 1; }
+            L12.start();
+            const int c = connect_to(L12.bound_port());
+            send_line(c, kLogin);
+            const std::string jid = job_id_of(read_line(c, 3000));
+            v12.allow(0);
+            send_line(c, submit_line(2, jid, 1) + "\n" + submit_line(3, jid, 2));
+            const bool held = comes_true([&] { return v12.hashes.load() == 1; });
+            send_line(c, submit_line(4, jid, 3));   // in the socket until the edge reads it
+            js12.clear(g.why);                      // the serve loop's order: the job source, then the gate
+            L12.set_lane_suspended(true);
+            v12.allow(-1);
+            const bool done = comes_true([&] {
+                return s12.counted.load() + s12.stale.load() + static_cast<int>(L12.stats().rejected_submits) == 3;
+            });
+            const auto st = L12.stats();
+            check((std::string("SR12 the suspend edge, ") + g.name + ": what counts, what goes out as a Monero block and what "
+                   "is refused").c_str(),
+                  !jid.empty() && held && done && s12.counted.load() == g.counted && s12.blocks.load() == g.blocks &&
+                      v12.hashes.load() == g.hashes && s12.stale.load() == g.stale_at_sink &&
+                      s12.blocks_gone.load() == g.blocks_gone && st.rejected_submits == g.refused && st.suspend_disconnects == 1,
+                  "counted " + std::to_string(s12.counted.load()) + ", blocks " + std::to_string(s12.blocks.load()) +
+                      ", hashed " + std::to_string(v12.hashes.load()) + ", stale at the sink " +
+                      std::to_string(s12.stale.load()) + ", refused " + std::to_string(st.rejected_submits));
+            ::close(c);
+            L12.stop();
+        }
     }
     std::printf("  timing: cold-boot first job %ld ms, resume a2 %ld ms / b %ld ms, gap-end %ld ms\n", dA, dA2, dB, dC);
     std::printf("== %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);

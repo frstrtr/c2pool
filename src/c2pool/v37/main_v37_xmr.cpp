@@ -1568,7 +1568,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::unique_ptr<mine::CpuMiner> cpu_miner;
     const std::uint32_t mine_en = en_base - 1;
     pb::MinerSlot mine_slot(mine_en);
-    std::uint64_t mine_pushed = 0, mine_blocks = 0, mine_hits = 0, mine_gate_dropped = 0;
+    std::uint64_t mine_pushed = 0, mine_blocks = 0, mine_hits = 0;
     std::string mine_last_error;
     if (cfg.mine_enabled && mine_payee) {
         mine::MinerOptions mo;
@@ -1848,7 +1848,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         //    a Monero tip, the source's prev_id, or (behind the refresh throttle) the source's epoch or no template
         //    held; a status other than Ok and NoTemplate clears the job source. 3a': the lane state (HOLD,
         //    FORK-FUSE, a launch order that cannot count again); a launch order that waits clears the job source.
-        //    The --mine hits drained under the gate this pass computes. 3b: one carried-list tick (one
+        //    The --mine hits drained, whatever the gate says. 3b: one carried-list tick (one
         //    build) on the template made this pass, or on the held one on a NoTemplate pass or a check (the throttle
         //    passed, nothing else due): the made template set with its list, the held one re-issued when its list
         //    changed; a subject off the best tip voids the list (a made template is dropped, the next pass attempts).
@@ -1948,28 +1948,16 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                     [&](std::uint64_t hh) { return nn->index().seed_hash_for_height(hh); }, seed_counts, tstatus,
                     tstatus_why);
         };
-        ops.drain = [&](bool closed) {
+        ops.drain = [&](bool closed) {  // a closed gate gives out no job; what was found on one of before is judged
+            (void)closed;
 #if defined(V37_XMR_O2_WITH_RANDOMX)
             if (!cpu_miner) return;
-            std::size_t dropped = 0;
-            const auto hand = [&](const mine::MinerHit& h, std::uint64_t arrival) {
-                if (closed)
-                    ++dropped;
-                else
-                    on_hit_at(h, arrival);
-            };
             while (!mine_found.empty()) {
-                hand(mine_found.front(), mine_found_at);
+                on_hit_at(mine_found.front(), mine_found_at);
                 mine_found.pop_front();
             }
             mine::MinerHit h;
-            while (cpu_miner->pop_hit(h)) hand(h, jobs.arrival());
-            if (dropped != 0) {
-                mine_gate_dropped += dropped;
-                std::printf("  [cpu-miner] %zu hits dropped: lane gate closed\n", dropped);
-            }
-#else
-            (void)closed;
+            while (cpu_miner->pop_hit(h)) on_hit(h);
 #endif
         };
         ops.tick = [&](const pb::Hash32& tip, std::uint64_t h) {
@@ -2041,21 +2029,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 #if defined(V37_XMR_O2_WITH_RANDOMX)
         if (cpu_miner) {
             if (mine_slot.withdraw_due(jobs)) {  // the template is withdrawn: no job is current for the miner
-                const pb::MinerWithdraw w = pb::withdraw_miner_job(*cpu_miner, gate_closed, on_hit);
-                mine_gate_dropped += w.dropped;
+                const pb::MinerWithdraw w = pb::withdraw_miner_job(*cpu_miner, on_hit);
                 std::printf("  [cpu-miner] job withdrawn: no template (%s); queued hits: %zu submitted (%zu Monero "
-                            "blocks), %zu dropped (lane gate closed)\n",
-                            template_status_name(tstatus), w.submitted, w.network, w.dropped);
+                            "blocks)\n", template_status_name(tstatus), w.submitted, w.network);
             }
-            if (gate_closed) {
-                mine::MinerHit dropped;
-                std::size_t n = 0;
-                while (cpu_miner->pop_hit(dropped)) ++n;
-                if (n != 0) {
-                    mine_gate_dropped += n;
-                    std::printf("  [cpu-miner] %zu hits dropped: lane gate closed\n", n);
-                }
-            } else {
+            if (!gate_closed) {
                 if (const std::optional<strat::TemplateJob> mt = mine_slot.next(jobs)) {
                     const strat::TemplateJob& tj = *mt;
                     rx.on_template(tj);
@@ -2082,9 +2060,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 }
                 if (const std::optional<std::string> skip = mine_slot.settle())
                     std::printf("  [cpu-miner] %s\n", skip->c_str());
-                mine::MinerHit h;
-                while (cpu_miner->pop_hit(h)) on_hit(h);
             }
+            mine::MinerHit h;
+            while (cpu_miner->pop_hit(h)) on_hit(h);
             cpu_miner->install_ready();
             for (const std::string& l : cpu_miner->take_events()) std::printf("  [cpu-miner] %s\n", l.c_str());
         }
@@ -2201,9 +2179,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(serve_state.drops));
 #if defined(V37_XMR_O2_WITH_RANDOMX)
             if (cpu_miner)
-                std::printf("  %s withdrawn=%llu gate_dropped=%llu skipped=%llu sessions=%zu jobs=%llu hits=%llu blocks=%llu\n",
+                std::printf("  %s withdrawn=%llu skipped=%llu sessions=%zu jobs=%llu hits=%llu blocks=%llu\n",
                             cpu_miner->describe().c_str(), static_cast<unsigned long long>(mine_slot.withdrawn()),
-                            static_cast<unsigned long long>(mine_gate_dropped),
                             static_cast<unsigned long long>(mine_slot.skipped()), jobs.sessions_held(),
                             static_cast<unsigned long long>(mine_pushed), static_cast<unsigned long long>(mine_hits),
                             static_cast<unsigned long long>(mine_blocks));
@@ -2397,11 +2374,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     sops.run_hits = [&](bool closed) -> std::optional<pb::MinerWithdraw> {
 #if defined(V37_XMR_O2_WITH_RANDOMX)
         if (!cpu_miner) return std::nullopt;
-        const pb::MinerWithdraw w = pb::withdraw_miner_job(*cpu_miner, closed, on_hit);
-        mine_gate_dropped += w.dropped;
+        const pb::MinerWithdraw w = pb::withdraw_miner_job(*cpu_miner, on_hit);
         cpu_miner.reset();
-        std::printf("  [cpu-miner] stop: queued hits: %zu submitted (%zu Monero blocks), %zu dropped (lane gate %s)\n",
-                    w.submitted, w.network, w.dropped, closed ? "closed" : "open");
+        std::printf("  [cpu-miner] stop: queued hits: %zu submitted (%zu Monero blocks), lane gate %s\n",
+                    w.submitted, w.network, closed ? "closed" : "open");
         return w;
 #else
         (void)closed;

@@ -220,12 +220,11 @@ struct StratumListenerStats {
     std::uint64_t job_pushes = 0;        // `job` notifications pushed (broadcast)
     std::uint64_t template_signals = 0;  // notify_new_template() calls
     std::uint64_t malformed = 0;         // unparseable / too-deep request lines
-    // R-C rework-2 (lane SUSPEND): sessions dropped on the suspend EDGE (the job is
+    // R-C rework-2 (lane SUSPEND): sessions closed on the suspend EDGE (the job is
     // withdrawn by disconnect: a CryptoNote-stratum client cannot be told "stop
-    // hashing" -- a reconnect then PARKS its login until the lane resumes), and
-    // shares / network blocks refused at the sink because the lane was suspended
-    // between their validation and their hand-off (the trip->suspend race).
-    std::uint64_t suspend_edges = 0, suspend_disconnects = 0, suspended_sink_refused = 0;
+    // hashing" -- a reconnect then PARKS its login until the lane resumes). Their
+    // submits stay and are verified.
+    std::uint64_t suspend_edges = 0, suspend_disconnects = 0;
     // R-C rework-3 (D4): job pushes / first-job logins refused by the suspend
     // GATE (the flag re-checked under the gate lock right before the push).
     std::uint64_t suspended_push_refused = 0;
@@ -429,10 +428,11 @@ public:
     // passed since the call (a verification started before the bound may end
     // after it).
     // `bound` is a policy time with no value here: the caller passes it. A
-    // closed lane gate closes nothing: verify_submit refuses a queued submit
-    // before it is hashed. The submits still queued go at stop().
+    // closed lane gate changes nothing here: what a share or a Monero block on
+    // its job is worth is the template source's word. The submits still queued
+    // go at stop().
     struct SubmitDrain {
-        std::size_t verified = 0;   // taken from the queue and verified (refused unhashed with the gate closed)
+        std::size_t verified = 0;   // taken from the queue and verified
         std::size_t left = 0;       // still queued when the drain ended
     };
     SubmitDrain drain_submits(std::chrono::milliseconds bound) {
@@ -473,37 +473,42 @@ public:
 
     bool running() const { return m_running.load(std::memory_order_acquire); }
 
-    // WITHDRAW the lane job + refuse new shares. Set while the node holds
-    // (HOLD) or the Monero fork fuse is blown (FORK-FUSE): the template stops
-    // and the outstanding job must not linger. Refuses "submit" for the lane
-    // while set; the node's non-lane function stays alive. Any thread.
+    // WITHDRAW the lane job + give out none. Set while the node holds (HOLD),
+    // the Monero fork fuse is blown (FORK-FUSE) or the launch order is over:
+    // the template stops and no session may go on hashing its job. The node's
+    // non-lane function stays alive. Any thread.
     //
     // R-C rework-2: the flag alone was only an atomic flip -- nothing was pushed,
     // so a miner kept hashing the withdrawn (stale-root) job. Now the false->true
-    // EDGE (a) is visible to the share sink at once (a share validated before the
-    // flip is refused at hand-off, never submitted: the one-pass race closed), and
-    // (b) wakes the listener thread, which DISCONNECTS every session (the job is
+    // EDGE wakes the listener thread, which DISCONNECTS every session (the job is
     // withdrawn; xmrig reconnects) and answers parked logins "No job available".
     // While suspended a login is PARKED (as if no template existed) and getjob is
     // refused. The resume edge re-signals the template so parked logins are served.
     //
     // R-C rework-3 (D4, the one-pass suspend edge): the flag is flipped UNDER THE
     // SUSPEND GATE (m_gate_mtx), and every lane-job push (getjob, the template
-    // push, the first job a login hands out) and every share / network-block
-    // hand-off re-checks the flag under the same lock right before it happens.
-    // So when set_lane_suspended(true) RETURNS, no job can be pushed and no share
-    // can be accepted any more -- an in-flight hand-off either completed before
-    // the flip (and is logged before the "gate closed" line) or sees the flag.
-    // rework-2 only checked at the top of the template push: a seed-prefetch hook
-    // running while the flag flipped still pushed the job afterwards (verify D4:
-    // job push + share accepted after the suspend).
+    // push, the first job a login hands out) re-checks the flag under the same
+    // lock right before it happens. So when set_lane_suspended(true) RETURNS, no
+    // job can be given out any more. rework-2 only checked at the top of the
+    // template push: a seed-prefetch hook running while the flag flipped still
+    // pushed the job afterwards (verify D4).
+    //
+    // THE WORK ON THE JOBS OF BEFORE IS JUDGED, also after that return: a job is
+    // right by the rules at its own tip. The edge takes what each session's
+    // socket already holds, closes the session at once (it waits for no hash)
+    // and keeps its submits, which are verified without it. No other submit is
+    // taken: every session is closed and a login parks. Whether a share counts
+    // and whether a Monero block may go out is the template source's word: a
+    // source that has dropped the jobs (the launch order over) refuses both. A
+    // hand-off still holds the gate: one in flight ends before the flip returns.
     void set_lane_suspended(bool v) {
         if (m_lane_suspended.load(std::memory_order_acquire) == v) return;   // not an edge (only main flips it)
         bool was = false;
         {
             std::lock_guard<std::mutex> g(m_gate_mtx);
             was = m_lane_suspended.exchange(v, std::memory_order_acq_rel);
-            if (v && !was) log("lane SUSPEND: gate closed -- no job push and no share hand-off after this line");
+            if (v && !was) log("lane SUSPEND: gate closed -- no job is given out after this line; the work on the jobs of "
+                               "before is still judged");
             if (!v && was) log("lane RESUME: gate open");
         }
         if (v && !was) {
@@ -546,7 +551,6 @@ public:
         s.malformed        = m_stats.malformed.load(std::memory_order_relaxed);
         s.suspend_edges          = m_stats.suspend_edges.load(std::memory_order_relaxed);
         s.suspend_disconnects    = m_stats.suspend_disconnects.load(std::memory_order_relaxed);
-        s.suspended_sink_refused = m_stats.suspended_sink_refused.load(std::memory_order_relaxed);
         s.suspended_push_refused = m_stats.suspended_push_refused.load(std::memory_order_relaxed);
         s.submits_over_budget    = m_stats.submits_over_budget.load(std::memory_order_relaxed);
         s.submits_duplicate      = m_stats.submits_duplicate.load(std::memory_order_relaxed);
@@ -658,7 +662,7 @@ private:
         std::atomic<std::uint64_t> connections{0}, active{0}, closed{0}, logins{0},
             parked_logins{0}, submits{0}, accepted_shares{0}, network_blocks{0},
             rejected_submits{0}, job_pushes{0}, template_signals{0}, malformed{0},
-            suspend_edges{0}, suspend_disconnects{0}, suspended_sink_refused{0},
+            suspend_edges{0}, suspend_disconnects{0},
             suspended_push_refused{0},
             submits_over_budget{0}, submits_duplicate{0}, submits_busy{0},
             bans{0}, refused_banned{0}, login_timeouts{0}, pending_max{0}, stop_closed{0};
@@ -666,18 +670,15 @@ private:
 
     // Forwarding IShareSink: counts + logs, then hands everything to the
     // assembler's sink unchanged (same thread, same order as X5 calls them:
-    // submit_network_block BEFORE on_accepted_share).
+    // submit_network_block BEFORE on_accepted_share). Under the suspend gate: a
+    // hand-off in flight ends before set_lane_suspended() returns; a closed gate
+    // refuses none.
     class SinkTap final : public strat::IShareSink {
     public:
         SinkTap(StratumListener& owner, strat::IShareSink& inner)
             : m_owner(owner), m_inner(inner) {}
         void on_accepted_share(const strat::AcceptedShare& s) override {
-            std::lock_guard<std::mutex> g(m_owner.m_gate_mtx);   // R-C rework-3 (D4): check + hand-off are atomic w.r.t. the flip
-            if (m_owner.m_lane_suspended.load(std::memory_order_acquire)) {   // R-C rework-2: suspended between validation and hand-off
-                m_owner.m_stats.suspended_sink_refused.fetch_add(1, std::memory_order_relaxed);
-                m_owner.log("share for template=" + std::to_string(s.template_id) + " DROPPED at hand-off: lane suspended");
-                return;
-            }
+            std::lock_guard<std::mutex> g(m_owner.m_gate_mtx);
             m_owner.m_stats.accepted_shares.fetch_add(1, std::memory_order_relaxed);
             m_owner.log("share ACCEPTED height=" + std::to_string(s.height) +
                         " template=" + std::to_string(s.template_id) +
@@ -688,13 +689,7 @@ private:
         }
         void submit_network_block(std::uint32_t template_id, std::uint32_t nonce,
                                   std::uint32_t extra_nonce) override {
-            std::lock_guard<std::mutex> g(m_owner.m_gate_mtx);   // R-C rework-3 (D4)
-            if (m_owner.m_lane_suspended.load(std::memory_order_acquire)) {   // R-C rework-2: never submit a withdrawn-job block
-                m_owner.m_stats.suspended_sink_refused.fetch_add(1, std::memory_order_relaxed);
-                m_owner.log("NETWORK BLOCK candidate template=" + std::to_string(template_id) +
-                            " REFUSED at hand-off: lane suspended between share validation and submit (the job was withdrawn)");
-                return;
-            }
+            std::lock_guard<std::mutex> g(m_owner.m_gate_mtx);
             m_owner.m_stats.network_blocks.fetch_add(1, std::memory_order_relaxed);
             m_owner.log("NETWORK BLOCK candidate: template=" + std::to_string(template_id) +
                         " nonce=" + hex_u32(nonce) + " extra_nonce=" + std::to_string(extra_nonce) +
@@ -964,8 +959,8 @@ private:
         m_intake_cv.notify_all();
     }
 
-    // The last read of a connection, before the intake stop closes it: the bytes its socket already holds, up to the
-    // inbound cap of do_read and never past it, then take_read().
+    // The last read of a connection, before the intake stop or the suspend edge closes it: the bytes its socket already
+    // holds, up to the inbound cap of do_read and never past it, then take_read().
     void last_read(Client& c) {
         const std::size_t cap = inbound_cap();
         char buf[8192];
@@ -1007,10 +1002,6 @@ private:
                 req["method"].as_string() != "submit")
                 continue;
             m_stats.submits.fetch_add(1, std::memory_order_relaxed);
-            if (m_lane_suspended.load(std::memory_order_acquire)) {   // the lane job is withdrawn: refused, as in dispatch()
-                m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
             strat::SubmitFields f = submit_fields(req["params"]);
             const Take t = take_submit(c, req_id_of(req["id"]), f);
             if (t == Take::OverBudget || t == Take::Busy) return;
@@ -1216,14 +1207,6 @@ private:
                 send_line(cid, strat::StratumDialect::build_error(req_id, "Unauthenticated"));
                 return;
             }
-            // The lane job is WITHDRAWN (HOLD or FORK-FUSE): the share is refused.
-            if (m_lane_suspended.load(std::memory_order_acquire)) {
-                m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
-                send_line(cid, strat::StratumDialect::build_error(req_id,
-                    "lane suspended: share refused, job withdrawn"));
-                log("client " + std::to_string(cid) + " submit REFUSED: lane suspended (job withdrawn)");
-                return;
-            }
             queue_submit(cid, req_id, submit_fields(params));   // NET-DOS: budget, duplicate check, bounded queue
             return;
         }
@@ -1416,8 +1399,9 @@ private:
         flush_parked(peek.template_id, true);
     }
 
-    // R-C rework-2: the SUSPEND edge, on the listener thread. Withdraw the job:
-    // parked logins get "No job available", every live session is closed.
+    // R-C rework-2: the SUSPEND edge, on the listener thread. Withdraw the job: parked logins get "No job available",
+    // every live session is closed after a last read of its socket. Its submits stay (close_client) and are verified
+    // after the edge: no session waits for a hash.
     void on_suspend_edge() {
         std::vector<std::uint64_t> ids;
         for (auto& [cid, c] : m_clients) if (!c.dead && c.fd >= 0) ids.push_back(cid);   // none after the intake stop
@@ -1429,10 +1413,12 @@ private:
                 c->parked.reset();
                 send_line(cid, strat::StratumDialect::build_error(rid, "No job available"));
             }
+            if ((c = live(cid))) last_read(*c);
             close_client(cid, "lane SUSPENDED: job withdrawn (reconnect parks until the lane resumes)");
             m_stats.suspend_disconnects.fetch_add(1, std::memory_order_relaxed);
         }
-        log("lane suspend edge: " + std::to_string(ids.size()) + " session(s) disconnected, job withdrawn");
+        log("lane suspend edge: " + std::to_string(ids.size()) + " session(s) disconnected, job withdrawn, " +
+            std::to_string(m_kept_total) + " submit(s) stay to be verified");
     }
 
     // The NEW-TEMPLATE PUSH, on the listener thread.
@@ -1676,12 +1662,6 @@ private:
     void verify_submit(std::uint64_t cid, std::uint32_t req_id, const strat::SubmitFields& f, std::uint64_t arrival) {
         Client* c = held(cid);
         if (!c) return;
-        if (m_lane_suspended.load(std::memory_order_acquire)) {   // suspended while it waited in the queue
-            m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
-            send_line(cid, strat::StratumDialect::build_error(req_id,
-                "lane suspended: share refused, job withdrawn"));
-            return;
-        }
         c->last_reply_error = false;
         c->last_reply_msg.clear();
         const bool was_closed = c->stopped;   // no reply can fail then: false says malformed
@@ -1743,9 +1723,9 @@ private:
     std::atomic<bool>        m_stop{false};
     std::atomic<bool>        m_running{false};
     std::atomic<bool>        m_template_dirty{false};
-    std::atomic<bool>        m_lane_suspended{false};   // R-C (defect 4): lane job withdrawn, shares refused
+    std::atomic<bool>        m_lane_suspended{false};   // R-C (defect 4): lane job withdrawn, none given out
     std::atomic<bool>        m_suspend_kick{false};     // R-C rework-2: suspend edge pending on the listener thread
-    std::mutex               m_gate_mtx;                // R-C rework-3 (D4): the suspend gate (flip vs push/hand-off)
+    std::mutex               m_gate_mtx;                // R-C rework-3 (D4): the suspend gate (flip vs push; a hand-off holds it)
     std::thread              m_thread;
 
     std::map<std::uint64_t, Client> m_clients;   // listener thread only

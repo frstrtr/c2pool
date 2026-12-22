@@ -458,22 +458,18 @@ private:
 // holds no job of it; the caller reports pushed() or refused(); settle() counts a template the miner holds no job
 // for once and returns its line (no template: nothing counted).
 // The withdraw of the CPU miner's job (the source has no template): the miner stops and hands back its queued hits.
-// With the lane gate open each goes to `hit` (a Monero block among them goes to the publish arms, whose candidate
-// lookup refuses an abandoned or unheld parent); with it closed (HOLD, FORK-FUSE) they are dropped and counted.
+// Each goes to `hit`, the lane gate open or closed: a share counts by the job source's arrival rule, and a Monero block
+// goes to the publish arms, whose candidate lookup finds no job once the launch order is over and refuses an abandoned
+// or unheld parent.
 struct MinerWithdraw {
     std::size_t submitted = 0;   // hits handed to `hit`
     std::size_t network   = 0;   // of which Monero blocks
-    std::size_t dropped   = 0;   // hits dropped: the lane gate is closed
 };
 template <class Miner, class HitFn>
-MinerWithdraw withdraw_miner_job(Miner& miner, bool gate_closed, HitFn&& hit) {
+MinerWithdraw withdraw_miner_job(Miner& miner, HitFn&& hit) {
     MinerWithdraw w;
     auto hits = miner.clear_job();
     for (const auto& h : hits) {
-        if (gate_closed) {
-            ++w.dropped;
-            continue;
-        }
         if (h.network) ++w.network;
         hit(h);
         ++w.submitted;
