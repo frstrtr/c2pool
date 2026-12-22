@@ -49,6 +49,11 @@
 //   K. NEAR-TIP       -- a bodiless push resolved when its parent connects is
 //                        listed for a bodies fetch and is not peeled by a failed
 //                        switch; a held parent keeps its children's edges.
+//   L. ROWS FLOOR     -- the rows a consumer still needs stay over the count,
+//                        in the store, in the index and across a snapshot; the
+//                        floor goes up only; an image with more rows than its
+//                        floor explains is refused; an index without such a
+//                        consumer keeps the count.
 //
 // The blocks are built here, byte by byte, in monerod's block format: that is
 // what lets the test drive REAL stagenet header values (timestamps, versions,
@@ -59,6 +64,7 @@
 // ---------------------------------------------------------------------------
 
 #include <algorithm>
+#include <array>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -1431,6 +1437,115 @@ static void test_snapshot() {
 }
 
 // =============================================================================
+// L. the rows floor
+// =============================================================================
+// `snap` with the rows floor it states -- the last eight bytes before its digest -- replaced, and the digest made right.
+static std::vector<std::uint8_t> with_floor(std::vector<std::uint8_t> snap, std::uint64_t floor) {
+    const std::size_t body = snap.size() - 32;
+    for (std::size_t i = 0; i < 8; ++i) snap[body - 8 + i] = static_cast<std::uint8_t>(floor >> (8 * i));
+    anchor_hash::Sha256 h;
+    h.update(snap.data(), body);
+    const std::array<std::uint8_t, 32> digest = h.finish();
+    std::copy(digest.begin(), digest.end(), snap.begin() + static_cast<std::ptrdiff_t>(body));
+    return snap;
+}
+
+static void test_rows_floor() {
+    // the row store alone, at the count of eight that test_row_store has
+    RowStore rs;
+    rs.set_retention(8);
+    const auto push_to = [&rs](std::uint64_t last) {
+        for (std::uint64_t h = rs.empty() ? 100 : rs.tip_height() + 1; h <= last; ++h) {
+            ChainRow n;
+            n.height = h;
+            n.id     = fake_id(h);
+            rs.push(n, false, Hash{});
+        }
+    };
+    rs.raise_floor(100);
+    rs.clear();
+    push_to(120);
+    checkf(rs.size() == 21 && rs.oldest_height() == 100 && rs.contains(fake_id(100)),
+           "floor: with the floor at 100 a store of the count 8 holds %zu rows from %llu, expected 21 from 100",
+           rs.size(), static_cast<unsigned long long>(rs.oldest_height()));
+    rs.raise_floor(110);
+    const std::uint64_t risen = rs.oldest_height();
+    rs.raise_floor(105);
+    push_to(130);
+    checkf(risen == 110 && rs.oldest_height() == 110 && !rs.contains(fake_id(109))
+               && rs.floor() == std::optional<std::uint64_t>(110),
+           "floor: raised to 110 and then named lower: the rows begin at %llu, then at %llu, and the floor is %llu",
+           static_cast<unsigned long long>(risen), static_cast<unsigned long long>(rs.oldest_height()),
+           static_cast<unsigned long long>(rs.floor().value_or(0)));
+    rs.raise_floor(129);
+    checkf(rs.size() == 8 && rs.oldest_height() == 123,
+           "floor: with fewer rows than the count above the floor the store holds %zu rows from %llu, expected 8 from 123",
+           rs.size(), static_cast<unsigned long long>(rs.oldest_height()));
+
+    // an index of the count 64 whose consumer needs every row of the replay
+    constexpr std::uint64_t FIRST = G::TEST_FIRST;
+    const auto options = [](std::optional<std::uint64_t> floor) {
+        ChainIndexOptions o;
+        o.net            = XmrNet::Stagenet;
+        o.snapshot_depth = 8;
+        o.row_retention  = 64;
+        o.rows_floor     = floor;
+        return o;
+    };
+    const auto oldest = [](const ChainIndex& i) {
+        const auto r = i.oldest_row();
+        return static_cast<unsigned long long>(r ? r->height : 0);
+    };
+    const auto count = [](const ChainIndex& i) { return static_cast<unsigned long long>(i.sync_state().rows); };
+    ModelVerifier mv;
+    LightVerifierPowSource<ModelVerifier> src(mv);
+    ChainIndex idx(options(FIRST), src);
+    seed_stagenet(idx);
+    replay_stagenet(idx, G::TEST_COUNT);
+    checkf(oldest(idx) == FIRST && count(idx) == G::TEST_COUNT && idx.view().state().rows().size() == 64,
+           "floor: the index holds %llu rows from %llu and its consensus state %zu, expected 600 from the floor and 64",
+           count(idx), oldest(idx), idx.view().state().rows().size());
+
+    std::vector<std::uint8_t> snap;
+    std::string why;
+    const bool wrote = idx.save_snapshot(snap, why);
+    checkf(wrote, "floor: snapshot save failed: %s", why.c_str());
+    {   // resumed where the consumer's first floor lies above the oldest row of the image: whole until the first report
+        ChainIndex back(options(FIRST + 100), src);
+        const bool ok = back.load_snapshot(snap, why);
+        checkf(ok && oldest(back) == FIRST && count(back) == G::TEST_COUNT && back.by_height(FIRST)
+                   && back.by_height(FIRST)->id == idx.by_height(FIRST)->id,
+               "floor: the resumed index holds %llu rows from %llu, expected 600 from the image's oldest (%s)",
+               count(back), oldest(back), why.c_str());
+        back.set_rows_floor(FIRST + 200);
+        back.set_rows_floor(FIRST + 150);
+        checkf(oldest(back) == FIRST + 200 && back.rows_floor() == std::optional<std::uint64_t>(FIRST + 200),
+               "floor: after a report and a lower one the rows begin at %llu, expected the higher", oldest(back));
+    }
+    {   // an index that declares no consumer of its rows: the count, whatever the image or a caller says
+        ChainIndex plain(options(std::nullopt), src);
+        const bool ok = plain.load_snapshot(snap, why);
+        plain.set_rows_floor(FIRST);
+        checkf(ok && count(plain) == 64 && !plain.rows_floor(),
+               "floor: an index without a consumer holds %llu rows after the resume, expected 64 (%s)", count(plain), why.c_str());
+        std::vector<std::uint8_t> bare;
+        ChainIndex again(options(FIRST), src);
+        const bool loads = plain.save_snapshot(bare, why) && again.load_snapshot(bare, why);
+        checkf(loads && count(again) == 64,
+               "floor: an image that states no floor does not load as before (%s)", why.c_str());
+    }
+    {   // one row more than the floor it states explains
+        ChainIndex one(options(FIRST), src), two(options(FIRST), src);
+        const bool over = one.load_snapshot(with_floor(snap, FIRST + 1), why);
+        const std::string said = why;
+        const bool twin = two.load_snapshot(with_floor(snap, FIRST), why);
+        checkf(!over && said.find("oversized") != std::string::npos && !one.tip() && twin,
+               "floor: an image with one row more than its floor explains was not refused (%s), or its twin was (%s)",
+               said.c_str(), why.c_str());
+    }
+}
+
+// =============================================================================
 // I. serving
 // =============================================================================
 static void test_serving() {
@@ -1947,6 +2062,7 @@ int main() {
     test_bad_pow_is_banned();
     test_burial();
     test_snapshot();
+    test_rows_floor();
     test_serving();
     test_hints_are_ignored();
 

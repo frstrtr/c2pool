@@ -176,6 +176,11 @@ struct NativeTemplateConfig {
     // NativeNodeConfig::row_sink (the follower rows of a Path B node). Not a
     // function of the configuration value: main sets it.
     native::ChainIndex::RowSink row_sink;
+
+    // NativeNodeConfig::rows_floor (the lowest Monero height a Path B node's
+    // pool can still need when the node starts). Main sets it, for a pool node
+    // only: there somebody raises it.
+    std::optional<std::uint64_t> rows_floor;
 };
 
 // ---------------------------------------------------------------------------
@@ -349,6 +354,7 @@ public:
         nc.operator_inject_ttl_blocks = cfg_.operator_inject_ttl_blocks;
         nc.txpool_warm_timeout_ms     = cfg_.txpool_warm_timeout_ms;
         nc.row_sink                   = cfg_.row_sink;
+        nc.rows_floor                 = cfg_.rows_floor;
 
         node_ = std::make_unique<nrt::NativeNode>(std::move(nc));
         if (!node_->start(why)) {

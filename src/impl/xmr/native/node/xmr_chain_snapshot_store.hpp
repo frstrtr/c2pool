@@ -93,6 +93,10 @@ inline constexpr std::uint64_t kSnapshotEnvelopeVersion = 1;
 // The index's own image is bounded by row_retention * a row plus snapshot_depth
 // block bodies; 512 MiB is far above any legitimate one and far below a file
 // that could exhaust a pool host's memory by being pointed at.
+// With a rows floor the rows are as many as the pool needs, one per Monero block
+// since its newest share: at 224 bytes a row this ceiling is about 2.4 million
+// blocks away, nine years. An image above it is written and not read back, and
+// the node starts from its root again, its rows walked anew.
 inline constexpr std::uint64_t kSnapshotMaxBytes = 512ull * 1024 * 1024;
 
 namespace snapshot_detail {

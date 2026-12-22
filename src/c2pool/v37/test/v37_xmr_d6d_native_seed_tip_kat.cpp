@@ -57,6 +57,7 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -275,13 +276,17 @@ struct WireRun {
     std::map<std::string, int> counts;
     bool                       has_daemon_arm = false;
     bool                       has_oracle     = false;
+    std::optional<std::uint64_t> rows_floor;   // the floor of the started node's index
 };
+
+constexpr std::uint64_t kRowsFloor = 2048;   // what main would give a pool node's backend
 
 WireRun run_wire(const XmrNodeConfig& cfg, FakeMonerod& fake, int ticks, const char* tag) {
     WireRun r;
     o2::NativeTemplateConfig ncfg = o2::native_template_config_of(cfg);
     ncfg.allow_unverified_pow = true;   // no hashing happens here either way
     ncfg.ready_timeout_s      = 1;
+    ncfg.rows_floor           = kRowsFloor;
     const auto dir = std::filesystem::temp_directory_path() /
                      ("d6d_kat_" + std::to_string(::getpid()) + "_" +
                       tag);
@@ -295,6 +300,7 @@ WireRun run_wire(const XmrNodeConfig& cfg, FakeMonerod& fake, int ticks, const c
         if (r.started) {
             r.has_daemon_arm = (b.node()->monerod_source() != nullptr);
             r.has_oracle     = (b.oracle() != nullptr);
+            r.rows_floor     = b.node()->index().rows_floor();
             // The status cadence exactly as main's status_extra drives it.
             for (int t = 0; t < ticks; ++t) {
                 std::string pw;
@@ -326,6 +332,8 @@ void section_b() {
                           "requests on the daemon socket " + counts_str(r.counts));
         check(!r.has_daemon_arm, "B3 p2p-first: the node built no daemon (get_miner_data) arm");
         check(r.has_oracle, "B4 p2p-first: the parity oracle still exists (native side observed)");
+        check(r.rows_floor == std::optional<std::uint64_t>(kRowsFloor),
+              "B9 the rows floor given to the backend is the floor of the node's index before anything is walked");
     }
     {
         const WireRun r = run_wire(base_cfg(ArmOrderMode::DaemonFirst, fake.port()), fake, kTicks, "daemon");
