@@ -501,8 +501,9 @@ SnapshotPairSave write_snapshot_pair(const std::string& path, const SnapshotKey&
 // A PAIR THAT COULD NOT BE TAKEN NOW. A start that finds no memory for the pair, or
 // cannot open or read one of its files, has learned nothing about their bytes, and
 // the walk it begins must not take their place with its first save. The pair stays,
-// with its parts, until the walk stands as high, or until the next start has looked
-// at it again: when that one cannot take it either, its saves go on as ever. The
+// with its parts, until the walk stands as high (at the network's tip, when the image
+// itself does not open and so tells no height), or until the next start has looked at
+// it again: when that one cannot take it either, its saves go on as ever. The
 // file `<path>.kept` is the word from the one start to the other; it goes when the
 // pair is taken or a save takes its place. There is one set of names, so there is
 // one such pair at the most, and it costs no room beside the parts the walk makes.

@@ -658,8 +658,7 @@ static int run_follow_only(XmrNodeConfig& cfg, const PathbFlags& pf) {
     };
     io.now_s = now_s;
     AltBytes alt_bytes;
-    // while the node keeps a snapshot it could not take, its rows' weights stay as well
-    pb::RowsSaver rows_saver([&rows, nn](std::string& w) { return nn->keeps_a_snapshot() || rows.save(w); }, [](const std::string& w) {
+    pb::RowsSaver rows_saver(pb::rows_save_beside(rows, [nn] { return nn->keeps_a_snapshot(); }), [](const std::string& w) {
         std::printf("follow-only: row weights %s\n", w.c_str());
     });
     io.idle = [&]() {
@@ -1045,6 +1044,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     if (!backend) return 2;
     native::rt::NativeNode* nn = backend->node();
     rows.bind(&nn->index());
+    const pb::RowsSaver::Save save_rows = pb::rows_save_beside(rows, [nn] { return nn->keeps_a_snapshot(); });
     say_missing_rows(*nn, rows, "follower");
     const pb::FollowerBranchView view(rows);
     const o2::NativeChainSource chain = o2::native_chain_source(*backend);
@@ -1170,7 +1170,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         // back the weights of its last blocks only, and the next start needs those of the blocks below the starting block
         // too. While the node keeps a snapshot it could not take, those of that one stay
         std::string w;
-        const bool saved = nn->keeps_a_snapshot() || rows.save(w);  // in place and `w` not empty: the directory could not be synced
+        const bool saved = save_rows(w);  // in place and `w` not empty: the directory could not be synced
         if (!saved || !w.empty()) std::printf("follower: row weights save%s: %s\n", saved ? "d, but" : " FAILED", w.c_str());
     }
     if (so.stopped) {
@@ -1754,7 +1754,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     const std::uint64_t prune_every_s = 60;
     const std::uint64_t save_every_s = 60;
     // the follower rows' periodic save, off this thread; declared after the rows and the native node, so it ends first
-    pb::RowsSaver rows_saver([&rows, nn](std::string& w) { return nn->keeps_a_snapshot() || rows.save(w); }, [](const std::string& w) {
+    pb::RowsSaver rows_saver(save_rows, [](const std::string& w) {
         std::printf("follower: row weights %s\n", w.c_str());
     });
     LaneSuspendState lane_state;

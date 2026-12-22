@@ -86,7 +86,6 @@
 #include <functional>
 #include <iterator>
 #include <future>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1039,8 +1038,9 @@ public:
         return s;
     }
 
-    // This start keeps the pair it could not take: the walk behind this index is in no snapshot, and what the owner
-    // saves beside one, the weights of its rows, is not to take the place of the kept pair's either. From any thread.
+    // The pair on the disk is still the one this start could not take: the walk behind this index is in no snapshot, and
+    // what the owner saves beside one, the weights of its rows, is not to take the place of that pair's either. Until a
+    // save has put a pair of the walk there. From any thread.
     bool keeps_a_snapshot() const noexcept { return snap_keeps_.load(); }
 
     std::vector<TipRecord> tips() const {
@@ -2197,22 +2197,20 @@ private:
             drop_kept_sign_();
             return;
         }
+        snap_keeps_ = true;
         if (snap_sign_) {
             say_("[snapshot] " + snap_not_now_ + "; the start before this one could not take the snapshot either: the next "
                  "save takes its place");
             return;
         }
-        const std::optional<std::uint64_t> at =
-            ChainIndex::image_tip_height(snapshot_image_head(cfg_.snapshot_path, ChainIndex::IMAGE_HEAD));
-        snap_kept_ = at.value_or(std::numeric_limits<std::uint64_t>::max());
-        snap_keeps_ = true;
+        snap_kept_    = true;
+        snap_kept_at_ = kept_height_();
         const std::string word = "A start of this node could not take the snapshot beside this file: " + snap_not_now_
             + ".\nThe next start looks at it once more. The node removes this file itself.\n";
         std::string why;
         snap_sign_ = write_snapshot_file(sign, std::vector<std::uint8_t>(word.begin(), word.end()), why, sys);
-        say_("[snapshot] KEPT: " + snap_not_now_ + "; the snapshot" + (at ? " of height " + std::to_string(*at) : std::string())
-             + " stays on the disk with its parts: no save takes its place until this walk stands as high, and the next start "
-               "looks at it once more");
+        say_("[snapshot] KEPT: " + snap_not_now_ + "; the snapshot stays on the disk with its parts: no save takes its place "
+             "until this walk stands " + kept_until_() + ", and the next start looks at it once more");
     }
     void drop_kept_sign_() {
         if (!snap_sign_) return;
@@ -2220,20 +2218,33 @@ private:
         sys.remove(snapshot_kept_path(cfg_.snapshot_path));
         snap_sign_ = false;
     }
-    // A save asks: true, and it writes the parts of the walk and no pair, while a kept one stands higher.
+    // The height the kept image stands at; nullopt: it cannot be read off it now.
+    std::optional<std::uint64_t> kept_height_() const {
+        return ChainIndex::image_tip_height(snapshot_image_head(cfg_.snapshot_path, ChainIndex::IMAGE_HEAD));
+    }
+    // What the walk has to reach before a save takes the kept pair's place.
+    std::string kept_until_() const {
+        return snap_kept_at_ ? "as high as it, at " + std::to_string(*snap_kept_at_)
+                             : std::string("at the network's tip, or its image opens and says how high it stands");
+    }
+    // A save asks: true, and it writes the parts of the walk and no pair, while the kept one may stand higher. An image
+    // that did not open is looked at again by each save; as long as it tells no height, a walk the index calls synced
+    // stands as high as any, for nothing may keep a node that works from its saves for good.
     bool pair_is_kept_(const char* occasion) {
         if (!snap_kept_) return false;
+        if (!snap_kept_at_) snap_kept_at_ = kept_height_();
         const auto          t  = index_.tip();
         const std::uint64_t at = t ? t->height : 0;
-        if (t && at >= *snap_kept_) {
-            snap_kept_.reset();
-            snap_keeps_ = false;
-            say_("[snapshot] the walk stands at height " + std::to_string(at) + ", as high as the snapshot that was kept: it is replaced");
+        if (t && (snap_kept_at_ ? at >= *snap_kept_at_ : index_.sync_state().synced)) {
+            snap_kept_ = false;
+            say_("[snapshot] the walk stands at height " + std::to_string(at)
+                 + (snap_kept_at_ ? ", as high as the snapshot that was kept: it is replaced"
+                                  : ", at the network's tip, and the snapshot that was kept tells no height: it is replaced"));
             return false;
         }
         write_parts_(occasion);
-        say_("[snapshot] not written (" + std::string(occasion) + "): a higher one is kept for the next start; the walk stands at height "
-            + std::to_string(at));
+        say_("[snapshot] not written (" + std::string(occasion) + "): one is kept for the next start until this walk stands "
+            + kept_until_() + "; it stands at height " + std::to_string(at));
         return true;
     }
 
@@ -2423,6 +2434,7 @@ private:
             snap_log_(false, std::string("[snapshot] WRITE FAILED (") + occasion + "): " + why);
             return;
         }
+        snap_keeps_ = false;
         snap_log_(true, std::string("[snapshot] wrote ") + std::to_string(file.size()) + " bytes to "
             + cfg_.snapshot_path + " (" + occasion + ")");
     }
@@ -2496,6 +2508,7 @@ private:
             snap_log_(false, std::string("[snapshot] WRITE FAILED (") + occasion + "): " + why + before);
             return true;
         }
+        snap_keeps_ = false;
         std::size_t gone = 0;
         try {
             gone = sweep_output_parts(cfg_.snapshot_path, named, saved, unsynced, sys);
@@ -2827,9 +2840,10 @@ private:
     bool                              snap_unread_ = false;             // the last look at the pair could not read it
     SnapshotUnsyncedLine              snap_unsynced_;                   // (both: the start, then the snapshot's loop)
     std::string                       snap_not_now_;                    // why this start could not take the pair now
-    std::optional<std::uint64_t>      snap_kept_;                       // the height below which no save replaces it
-    bool                              snap_sign_ = false;               // its sign is on the disk (all three as above)
-    std::atomic<bool>                 snap_keeps_{false};               // snap_kept_ has a height (keeps_a_snapshot)
+    bool                              snap_kept_ = false;               // no save takes its place yet
+    std::optional<std::uint64_t>      snap_kept_at_;                    // nor before this height, once its image told it
+    bool                              snap_sign_ = false;               // its sign is on the disk (all four as above)
+    std::atomic<bool>                 snap_keeps_{false};               // it is still there (keeps_a_snapshot)
     std::size_t                       looked_at_ = 0;                   // parts read again so far (the snapshot's loop)
     // COLD-BOOT-3: event-queue overflow / backpressure evidence (rec_mu_; the
     // atomic mirrors the queue size for the index's download hold).

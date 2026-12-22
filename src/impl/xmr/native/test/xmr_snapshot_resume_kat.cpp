@@ -3594,10 +3594,47 @@ void test_node_keeps_what_it_could_not_take() {
         std::string    start_why;
         const bool     below = node.start(start_why) && go_on(walk, node, kHigh - 1) && node.save_snapshot_now("one below it")
                            && as_they_were(first_part) && fs::exists(sign);
-        const bool     level = go_on(walk, node, 1) && node.save_snapshot_now("as high");
-        kat::checkf(below && level && walked_pair(walk) && !node.keeps_a_snapshot()
+        // a save that may take its place and fails: a directory stands where its overlay is to be written
+        const std::string in_the_way = rt::snapshot_overlay_next_path(path) + ".tmp";
+        const bool     level = go_on(walk, node, 1);
+        fs::create_directory(in_the_way, ec);
+        const bool     tried = node.save_snapshot_now("as high, and it fails") && node.snapshot_stats().failed == 1;
+        fs::remove(in_the_way, ec);
+        kat::checkf(below && level && tried && as_they_were(first_part) && node.keeps_a_snapshot(),
+                    "kept: a save that fails puts nothing in its place, and what its owner holds back waits on (%s)", start_why.c_str());
+        const bool     saved = node.save_snapshot_now("as high");
+        kat::checkf(below && level && saved && walked_pair(walk) && !node.keeps_a_snapshot()
                         && log_has(node.take_log(), "as high as the snapshot that was kept"),
                     "kept: a walk that stands as high takes its place, and its parts go (%s%s)", start_why.c_str(), why.c_str());
+        node.stop();
+    }
+    for (const bool opens : {true, false}) {   // the image itself does not open: the pair tells no height
+        lay();
+        fs::remove(path, ec);
+        fs::create_symlink(path, path, ec);
+        GenesisChain   walk(0);
+        rt::NativeNode node(cfg);
+        std::string    start_why;
+        const bool     held = node.start(start_why)
+                          && log_has(node.take_log(), "until this walk stands at the network's tip, or its image opens")
+                          && go_on(walk, node, kRows + 1) && node.save_snapshot_now("no height is known") && as_they_were(path)
+                          && node.keeps_a_snapshot();
+        bool goes = held;
+        if (opens) {   // the next save reads the height off it, and it stays until the walk stands there
+            fs::remove(path, ec);
+            goes = goes && write_file(path, files[path]) && node.save_snapshot_now("it opens again") && as_they_were("")
+                   && log_has(node.take_log(), ("as high as it, at " + std::to_string(kHigh)).c_str())
+                   && go_on(walk, node, kHigh - kRows - 1);
+        } else {       // no height to wait for: a walk at the network's tip stands as high as any
+            node.force_synced(true);
+        }
+        goes = goes && node.save_snapshot_now("as high") && walked_pair(walk) && !node.keeps_a_snapshot();
+        if (opens)
+            kat::checkf(goes, "kept: an image that opens again says how high it stands, and a walk as high takes its place (%s%s)",
+                        start_why.c_str(), why.c_str());
+        else
+            kat::checkf(goes, "kept: one whose image never opens goes when the walk is at the network's tip (%s%s)",
+                        start_why.c_str(), why.c_str());
         node.stop();
     }
     {   // the next start cannot take it either
@@ -3614,9 +3651,10 @@ void test_node_keeps_what_it_could_not_take() {
         GenesisChain   walk(0);
         rt::NativeNode node(cfg);
         const bool     twice = node.start(start_why) && log_has(node.take_log(), "could not take the snapshot either")
-                               && !node.keeps_a_snapshot();
+                               && node.keeps_a_snapshot();   // until its first save has taken the place
         const bool     went  = go_on(walk, node, kRows + 1) && node.save_snapshot_now("after a second look");
-        kat::checkf(once && twice && went && walked_pair(walk), "kept: no longer than to the next start: its saves take the place (%s%s)",
+        kat::checkf(once && twice && went && walked_pair(walk) && !node.keeps_a_snapshot(),
+                    "kept: no longer than to the next start: its saves take the place (%s%s)",
                     start_why.c_str(), why.c_str());
         node.stop();
     }

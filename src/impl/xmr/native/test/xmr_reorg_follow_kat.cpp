@@ -2022,6 +2022,17 @@ static void test_rows_saver() {
         checkf(failed == 0 && !left && on_disk(g.main_ids.back()),
                "saver: no two saves meet on a file, whoever calls (%d failed)", failed.load());
     }
+    {   // rows_save_beside: a node that keeps a snapshot it could not take keeps its rows as well
+        bool keeps = true;
+        const pbn::RowsSaver::Save beside = pbn::rows_save_beside(rows, [&keeps] { return keeps; });
+        const Hash  id = connect(g.idx->tip()->height + 1);
+        std::string why;
+        const bool  held = beside(why) && why.empty() && !on_disk(id);
+        keeps = false;
+        const bool  goes = beside(why) && on_disk(id);
+        checkf(held && goes, "saver: nothing is written while the node keeps a snapshot it could not take, and the rows are behind it "
+               "(%d, %d)", held ? 1 : 0, goes ? 1 : 0);
+    }
     fs::remove_all(dir);
 }
 
