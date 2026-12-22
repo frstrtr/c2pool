@@ -12,10 +12,11 @@
 //   window(bins, D_net, B, f_spend, N, author): whole bins back from the block's
 //     OWN tip until the raw work reaches COVERAGE x D_net (D_net u128, compared
 //     in U256), never past W_max per entry ((W + w_b) x f_spend <= B x
-//     min(d_min, d_min(b))), no decay; when the newest bin alone fails W_max it
-//     is cut by carrier position while W_kept x f_spend <= B x d_min(kept)
-//     (R-12); then the N rule (drop the oldest bin while payees > N; one bin
-//     left -> cut by carrier position, newest first then id ascending). Payees
+//     min(d_min, d_min(b)); a W + w_b that does not fit 256 bits is past it), no
+//     decay; when the newest bin alone fails W_max it is cut by carrier position
+//     while W_kept x f_spend <= B x d_min(kept) (R-12); then the N rule (drop the
+//     oldest bin while payees > N; one bin left -> cut by carrier position,
+//     newest first then id ascending). Payees
 //     counted for N: the identities whose total weight after shares (miner +
 //     owner + author parts, before merge-back) is > 0 (R-13). [C38, C13, K09,
 //     K11a, rulings 15/19]
@@ -79,7 +80,7 @@ struct WinEntry {
 struct WinBin {
     std::uint64_t bin = 0;  // origin bin h(r); newest bins come first in the list
     std::vector<WinEntry> entries;     // open bin: live receipt entries only
-    const L1Bucket* sealed = nullptr;  // sealed bin: its bucket (raw_sum, d_min, rows); entries empty
+    const L1Bucket* sealed = nullptr;  // sealed bin: its bucket, one that passed bucket_check; entries empty
 };
 
 // shares of one receipt's raw work (S3.1 item 10). The shares are defined iff
@@ -155,7 +156,12 @@ inline std::vector<BucketRow> rows_of(const std::vector<WinEntry>& entries) {
 }
 
 // The rows of a set of bins: open entries after shares and sealed bucket rows,
-// aggregated by (miner, owner); W = their raw work.
+// aggregated by (miner, owner); W = their raw work. Over the bins the selection
+// took, no sum here, in resolve_rows or in window_root loses a carry: W is the
+// selection's own sum of these bins or a part of it, and W x f_spend <= B x d_min
+// (W_max) holds it below 2^128; the weights of a bucket add up to its raw_sum
+// (bucket_check), an entry adds three u64 shares, and each sum below takes a
+// weight once.
 inline std::vector<BucketRow> rows_of_bins(const std::vector<WinBin>& bins, Work& W) {
     std::map<std::pair<Hash32, Hash32>, BucketRow> by;
     W = Work{};
@@ -347,6 +353,9 @@ struct WinSelect {
 
 // step 1 of window(): select whole bins back to COVERAGE x D_net, never past
 // W_max per entry ((W + w_b) x f_spend <= B x min(d_min, d_min(b))), no decay.
+// W + w_b is formed with its carry seen: a sum that does not fit 256 bits is past
+// W_max (B x d_min is below 2^128, f_spend is at least 1), so the bin is left out
+// and the window ends before it, as at any bin past W_max.
 // The newest non-empty bin failing W_max on its own is cut by carrier position
 // while W_kept x f_spend <= B x d_min(kept) (R-12). pull() yields the next bin.
 template <class Pull>
@@ -374,10 +383,11 @@ inline WinSelect select_window_bins_from(Pull&& pull, DNet D_net, std::uint64_t 
         Work bin_raw;
         std::uint64_t bin_dmin = 0;
         detail_win::bin_stats(b, bin_raw, bin_dmin);
-        const Work W_new = cum + bin_raw;
+        Work W_new = cum;
+        const bool fits = wide::add_fits(W_new, bin_raw);  // always for the first bin (cum 0)
         const std::uint64_t dmin_new = have_dmin ? std::min(d_min_g, bin_dmin) : bin_dmin;
         // W_max per entry: (W + w_b) x f_spend <= B x min(d_min, d_min(b)).
-        if (!detail_win::within_w_max(W_new, dmin_new, B, f_spend)) {
+        if (!fits || !detail_win::within_w_max(W_new, dmin_new, B, f_spend)) {
             if (out.bins.empty()) {  // the newest bin alone fails W_max: cut it (R-12)
                 if (b.sealed != nullptr) {
                     out.status = WinStatus::SealedCut;
