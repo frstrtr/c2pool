@@ -1357,7 +1357,7 @@ int main() {
         const std::string stops = R.L.reopen([] { return true; });
         const int left_alone = R.sink.shares.load();
         const bool down = !R.L.running();
-        const std::string again = R.L.reopen();
+        const std::string again = down ? R.L.reopen() : std::string("the loop runs already");   // reopen waits for its end
         bool eof = false;
         (void)lines_to_eof(fa, 3000, eof);
         check("SD26 with the loop ended the queued submit and the one its socket held are verified, the connection is closed; "
@@ -1379,7 +1379,7 @@ int main() {
         const std::string refused = R.L.reopen();
         const bool still_down = !R.L.running();
         Q.L.stop();
-        const std::string later = R.L.reopen();
+        const std::string later = still_down ? R.L.reopen() : std::string("the loop runs already");
         check("SD26 a port that is taken is named, and the next call opens it once it is free",
               taken && refused.find("bind") != std::string::npos && still_down && later.empty() && R.L.running(),
               "refused='" + refused + "' later='" + later + "'");
