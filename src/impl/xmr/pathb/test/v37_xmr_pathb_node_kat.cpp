@@ -55,6 +55,9 @@
 //                prefix lies in a climb keeps the Monero blocks of the headers
 //                a join asks for; a depth asked for that the store does not
 //                carry moves nothing;
+//   nextweights  the weights of the next share's own Monero parent taken away:
+//                make_template defers with its window whole, and the owner's
+//                word names the weights;
 //   behindlines  the owner's words, by literal: how far the newest share held
 //                here is behind Monero; a template deferred for the rows under
 //                it, for their weights, for the weights of the next share's own
@@ -1549,6 +1552,40 @@ void behindlines() {
     t.status = pb::TemplateStatus::Ok;
     t.window.defer = pb::WindowDefer::MissingBlock;
     check(silent && pb::template_rows_reason(t, r).empty(), "behindlines: no word for a deferral that is not about the rows, none without one");
+}
+
+// ---------------------------------------------------------------------------
+// nextweights: a node that holds every row the next share needs, but not the weights recorded with that share's own Monero
+// parent, as after a start whose chain image is newer than the row weights beside it.
+void nextweights() {
+    KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true);
+    bool mined = true;
+    for (int i = 0; i < 3; ++i) {
+        h.tick_monero(1);
+        mined = mined && h.mine(a, 1, 130 + i).action == pb::NodeAction::Placed;
+    }
+    h.tick_monero(1);
+    const std::uint64_t on = h[a].tree().best().h - 1;  // the block the newest share was made on; the next one's is above it
+    const pb::Hash32 next = mon_block(on + 1);
+    const pb::RowWeights weights = net.rows.w.at(next);
+    const pb::RowsHeld held{on, kAnchorH, kAnchorH, "chain.snap"};
+    net.rows.w.erase(next);
+    const pb::PathbTemplate t = h[a].make_template(h.now);
+    const std::string said = pb::template_rows_reason(t, held);
+    net.rows.w[next] = weights;
+    const pb::PathbTemplate back = h[a].make_template(h.now);
+    const std::string want = "the newest share this node holds is on Monero block " + std::to_string(on) +
+                             ", and this node does not have the weights recorded with the Monero rows the next share needs. Stop "
+                             "it, move the chain snapshot chain.snap aside and start it again: it walks from block 3000000, gives "
+                             "no work meanwhile, and keeps what the pool needs";
+    check(mined && t.p_r == next && t.fetch == next && t.status == pb::TemplateStatus::Defer && t.window.ok() && said == want,
+          "nextweights: without the weights of the next share's own Monero parent the template waits, its window whole, and the "
+          "owner's word names the weights (status " + std::to_string(static_cast<int>(t.status)) + ", window " +
+                  std::to_string(t.window.ok() ? 1 : 0) + ", \"" + said + "\")");
+    check(back.status == pb::TemplateStatus::Ok && back.p_r == next && pb::template_rows_reason(back, held).empty(),
+          "nextweights: with them the same template is made, and there is no word");
 }
 
 // ---------------------------------------------------------------------------
@@ -26484,6 +26521,7 @@ int main(int argc, char** argv) {
                                 {"rrfix3", rrfix3, 3},
                                 {"rowsfloor", rowsfloor, 3},
                                 {"behindlines", behindlines, 0},
+                                {"nextweights", nextweights, 0},
                                 {"deep", deep, 0},
                                 {"joinserve", joinserve, 11},
                                 {"n7b2", n7b2, 1},
