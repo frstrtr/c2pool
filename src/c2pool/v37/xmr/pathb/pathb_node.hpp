@@ -1122,12 +1122,14 @@ public:
     }
 
     // ---- the node's own shares: its miners' and its CPU miner's ----
-    // What is remembered of each while its bin is open: the bin, the sequence of its job's carried list, and the
-    // caller's tag (the miner's connection). In memory: a restart forgets it.
+    // What is remembered of each while its bin is open: the bin, the sequence of its job's carried list, the caller's
+    // tag (the miner's connection), and whether it counts now: placed on this node's chain or pending for it (one that
+    // waits for an input does not yet). In memory: a restart forgets it.
     struct OwnNote {
         std::uint64_t h = 0;
         std::uint64_t carried_seq = 0;
         std::uint64_t tag = 0;
+        bool counts = false;
     };
     std::optional<OwnNote> own_note(const Hash32& id) const {
         const auto it = own_ids_.find(id);
@@ -1144,7 +1146,13 @@ public:
         const auto it = own_ids_.find(id);
         if (it == own_ids_.end()) return;  // not an own share, or its end is known
         own_ends_.push_back(OwnEnd{id, it->second.tag, why});
-        if (!why.empty()) own_ids_.erase(it);
+        if (why.empty())
+            it->second.counts = true;
+        else
+            own_ids_.erase(it);
+    }
+    void own_counts(const Hash32& id, bool now) {
+        if (const auto it = own_ids_.find(id); it != own_ids_.end()) it->second.counts = now;
     }
     static constexpr const char* kOwnSealed = "its block height is closed in the pool's chain";
     // Why the node cannot judge an own share now, from its own flags.
@@ -3376,9 +3384,7 @@ private:
         own_keys_ = KeyCache{cfg_.key_cache_bytes};
         own_refs_.clear();
         own_prefix_.clear();
-        for (const PendingReceipt* r : pending_.all())
-            if (r->own) own_ended(r->id, "this node took over another chain of the pool");
-        for (const Hash32& id : own_deferred_.ids()) own_ended(id, "this node took over another chain of the pool");
+        end_own_at_adoption();
         own_deferred_ = DeferredCarriers(UINT64_MAX);
         pending_ = PendingSet(cfg_.pending_cap ? cfg_.pending_cap : relay_horizons(cfg_.p).pending_cap);
         repend_watch_.clear();  // the re-pended receipts left with the pending set
@@ -3592,6 +3598,7 @@ private:
                 out.action = NodeAction::None;
                 return out;
             }
+            own_counts(out.admit.id, true);
             out.action = NodeAction::Pending;
             std::vector<ReceiptBodyV3> one{r};
             if (!rests_on_claims())
@@ -3954,6 +3961,23 @@ private:
         watch_own_carriers();
     }
 
+    // An adoption, its chain in place and the old pending set and own store still here: the own shares that it leaves
+    // without a place get their end: the pending ones and the carriers that waited here, which go with the old state,
+    // and those that counted on the chain given up, each unless the adopted chain holds it (placed_open, the rules' own
+    // duplicate test). It answers for the bins open there only: for a placed one whose bin that chain has closed no word
+    // is said. One that waits in the caller's park keeps its note: it is judged on the adopted chain.
+    void end_own_at_adoption() {
+        const LaneView v = store_->view_at(store_->best_tip());
+        std::set<Hash32> gone;
+        for (const PendingReceipt* r : pending_.all())
+            if (r->own) gone.insert(r->id);
+        for (const Hash32& id : own_deferred_.ids()) gone.insert(id);
+        if (v.ok())
+            for (const auto& [id, n] : own_ids_)
+                if (n.counts && open_at(v.record(v.pos()), n.h, cfg_.p.open_bins)) gone.insert(id);
+        for (const Hash32& id : gone)
+            if (!v.ok() || !v.placed_open(id)) own_ended(id, "this node took over another chain of the pool");
+    }
     // The best chain's record is H: the own shares of a bin it closed. `sealed`: those that were pending. One that waited
     // as a carrier leaves with its bin; then the notes of the closed bins go.
     void close_own_bins(std::uint64_t H, const std::vector<Hash32>& sealed) {
@@ -4090,6 +4114,9 @@ private:
                             cfg_.identity.chain_id, std::vector<ReceiptBodyV3>{c.own}, cfg_.p))
                     out.own_receipt = *one;
         }
+        if (out.action == NodeAction::Placed || out.action == NodeAction::Switched ||
+            (out.action == NodeAction::Verdict && out.admit.verdict == AdmitVerdict::Duplicate))
+            own_counts(own_id, true);
         out.own_id = own_id;
         return out;
     }
@@ -4182,6 +4209,7 @@ private:
                 if (pr.status != PrInfo::Status::Held) {
                     ++out.waits;
                     unheld_out_.push_back(r);
+                    own_counts(rid, false);
                     continue;
                 }
                 const std::uint64_t h_r = pr.height + 1;

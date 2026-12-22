@@ -292,7 +292,13 @@
 //                peers' parks full it stays and takes no place; its bin closed,
 //                or refused by the second run: its end named with its tag; a
 //                RandomX failure of the second run: run again; a peer's frame
-//                under an own share's id waits as that peer's;
+//                under an own share's id waits as that peer's; a pending one
+//                whose bin closes: its end named; own and peers' objects run
+//                again in turn; each ready peer is asked once, one after the
+//                other;
+//   adoptwords   a node takes over another chain: each own share that it
+//                leaves without a place gets its end named; one that both
+//                chains hold and one that still waits get none;
 //   ownputback   a switch over two relays: a receipt whose Monero parent is
 //                not held goes to the park and is put back later; a carrier
 //                without a body is counted by its own word;
@@ -9821,25 +9827,35 @@ void ownrxrun() {
 
 // Two relays: A (its node with the pending cap `cap`; 0: the default) and B; the Monero blocks in `hidden` are held by
 // neither at that moment (the resolve of a P_r answers Missing).
+// `b_journal`: B's journal depth, with one HELLO tail enough for a join attempt of B (0: the defaults).
 struct OwnWait {
     Harness h;
     FakeWire w;
     std::set<pb::Hash32> hidden;
+    std::vector<pb::Hash32> hashed;  // the receipts A hashed, in order
     KatRelay a, b;
     bool ok = true;
-    OwnWait(const KatNet& net, std::uint64_t cap)
+    OwnWait(const KatNet& net, std::uint64_t cap, std::uint64_t b_journal = 0)
         : h(net),
           a(kat_relay(h, w, table0(net), true, false, nullptr,
-                      [cap](pb::PathbNodeConfig& c) { if (cap != 0) c.pending_cap = cap; }, hide())),
-          b(kat_relay(h, w, table0(net), false, false, nullptr, nullptr, hide())) {
+                      [cap](pb::PathbNodeConfig& c) { if (cap != 0) c.pending_cap = cap; }, hide(true))),
+          b(kat_relay(h, w, table0(net), false, false,
+                      [b_journal](pb::PathbRelayOptions& o) { if (b_journal != 0) o.join_min_peers = 1; },
+                      [b_journal](pb::PathbNodeConfig& c) { if (b_journal != 0) c.journal_depth = b_journal; }, hide(false))) {
         w.connect(0, 1);
         w.run();
         ok = mine_on(h, w, a.node, 1, 800);
     }
-    std::function<void(pb::PathbNodeIo&)> hide() {
-        return [this](pb::PathbNodeIo& io) {
+    std::function<void(pb::PathbNodeIo&)> hide(bool note_hashes) {
+        return [this, note_hashes](pb::PathbNodeIo& io) {
             const auto inner = io.resolve_pr;
             io.resolve_pr = [inner, this](const pb::Hash32& p) { return hidden.count(p) != 0 ? pb::PrInfo{} : inner(p); };
+            if (!note_hashes) return;
+            const auto verify = io.verify;
+            io.verify = [verify, this](const pb::HashingBlob& blob, std::uint64_t d, const pb::Hash32& seed) {
+                hashed.push_back(pb::receipt_id(blob));
+                return verify(blob, d, seed);
+            };
         };
     }
     pb::PathbNode& na() { return h[a.node]; }
@@ -9876,7 +9892,11 @@ struct OwnWait {
 //   failure   RandomX fails in the second run: run again after the parked retry, then it counts;
 //   frame     a peer's carrier frame under the id of a pending own share, with another carried list, waits for that
 //             Monero parent: it is the peer's (the deferred store with the cap), and when the bin of the own share, carried
-//             meanwhile, closes, no end is said for it.
+//             meanwhile, closes, no end is said for it;
+//   pending   an own receipt that no other node has is pending until its bin closes on the chain of B's carriers: its end
+//             is named then, not earlier;
+//   turn      three own receipts and three of B's wait for one Monero parent: run again, one of each in turn;
+//   asked     two ready peers: the second run that still waits asks the other one, the third asks nobody.
 void ownwait() {
     const KatNet net;
     const pb::Hash32 zero{};
@@ -10050,6 +10070,155 @@ void ownwait() {
         check(ok && r.na().best_record().value_or(0) >= end && !r.na().pending().holds(id) && ends == 0,
               "ownwait: the own share, carried meanwhile, gets no word when its bin closes over the peer's frame");
     }
+    {  // pending
+        OwnWait r(net, 0);
+        const std::optional<pb::PathbJob> j = r.behind(1060);
+        if (!r.ok || !j) {
+            check(false, "ownwait: setup (a job behind the best tip, a receipt nobody else has)");
+            return;
+        }
+        const pb::Hash32 id = OwnWait::id_of(*j, 1060);
+        pb::PathbRelayNode& ra = *r.a.relay;
+        r.w.edit = [](FakeWire::Msg& m) { m.f.clear(); };
+        bool ok = ra.own_share(*j, 1060, zero, 15).action == pb::NodeAction::Pending;
+        r.w.run();
+        r.w.edit = nullptr;
+        const std::uint64_t end = j->h + r.na().config().p.open_bins;
+        std::vector<pb::PathbNode::OwnEnd> ends;
+        std::size_t early = 0;
+        for (int i = 0; ok && i < 80 && ends.empty(); ++i) {
+            r.h.tick_monero(r.na().config().p.fresh_max);
+            ok = mine_on(r.h, r.w, r.b.node, 1, 1070 + static_cast<std::uint32_t>(i));
+            ends = ra.take_own_ends();
+            if (!ends.empty() && r.na().best_record().value_or(0) < end) ++early;
+        }
+        check(ok && early == 0 && ends.size() == 1 && ends[0].id == id && ends[0].tag == 15 &&
+                      ends[0].why == pb::PathbNode::kOwnSealed && !r.na().pending().holds(id),
+              "ownwait: an own receipt that is pending when its bin closes ends then, named with its tag");
+    }
+    {  // turn
+        OwnWait r(net, 0);
+        const std::optional<pb::PathbJob> j = r.behind(1160);
+        if (!r.ok || !j) {
+            check(false, "ownwait: setup (a job behind the best tip, six receipts)");
+            return;
+        }
+        pb::PathbRelayNode& ra = *r.a.relay;
+        r.hidden.insert(j->body.blob.prev_id);
+        std::set<pb::Hash32> own;
+        for (std::uint32_t k = 0; k < 3; ++k) {
+            (void)ra.own_share(*j, 1160 + k, zero, 16);
+            own.insert(OwnWait::id_of(*j, 1160 + k));
+        }
+        for (std::uint32_t k = 3; k < 6; ++k) {
+            pb::ReceiptBodyV3 b = j->body;
+            b.blob.nonce = 1160 + k;
+            ra.receive(2, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{b}, pb::kRuledLaneParams));
+        }
+        r.w.run();
+        const bool six = ra.parked_receipts() == 6 && ra.own_waiting() == 3;
+        r.hashed.clear();
+        r.held();
+        std::string order;
+        for (const pb::Hash32& x : r.hashed) order += own.count(x) != 0 ? 'o' : 'p';
+        check(six && (order == "opopop" || order == "popopo") && ra.own_waiting() == 0,
+              "ownwait: own and peers' receipts whose block has come are hashed one of each in turn (" + order + ")");
+    }
+    {  // asked
+        OwnWait r(net, 0);
+        KatRelay c = kat_relay(r.h, r.w, table0(net), false, false, nullptr, nullptr, r.hide(false));
+        r.w.connect(r.a.node, c.node);
+        r.w.run();
+        const std::optional<pb::PathbJob> j = r.behind(1260);
+        if (!r.ok || !j) {
+            check(false, "ownwait: setup (a job behind the best tip, two peers)");
+            return;
+        }
+        pb::PathbRelayNode& ra = *r.a.relay;
+        r.hidden.insert(j->body.blob.prev_id);
+        const bool waits = ra.own_share(*j, 1260, zero, 17).action == pb::NodeAction::Parked;
+        std::vector<std::size_t> asks{ra.parked_receipt_asks()};
+        for (int k = 0; k < 2; ++k) {
+            ra.test_rerun(pb::Missing::MoneroBlock);
+            r.w.run();
+            asks.push_back(ra.parked_receipt_asks());
+        }
+        check(waits && asks == std::vector<std::size_t>{1, 2, 2} && ra.own_waiting() == 1,
+              "ownwait: an own share that waits on asks each ready peer once, one per run (asked " + std::to_string(asks[0]) +
+                      ", " + std::to_string(asks[1]) + ", " + std::to_string(asks[2]) + ")");
+    }
+}
+
+// adoptwords: B shares A's chain, one of B's own carriers on it, and is cut off; it mines 24 of its own, past its journal
+// of 20 (deepband's), has one own receipt pending and one that waits for its Monero parent. A's heavier chain comes: B's
+// joiner takes it over. The 24 and the pending one end with that word; the carrier on both chains and the waiting receipt
+// get none.
+void adoptwords() {
+    const KatNet net;
+    const pb::Hash32 zero{};
+    OwnWait r(net, 0, 20);
+    pb::PathbRelayNode& rb = *r.b.relay;
+    bool ok = r.ok;
+    std::uint32_t nonce = 1300;
+    const auto mine = [&](std::size_t node, int i) {
+        if (i % 3 == 0) r.h.tick_monero();
+        ok = ok && mine_on(r.h, r.w, node, static_cast<std::size_t>(i % 5), nonce++);
+    };
+    for (int i = 0; i < 39; ++i) mine(r.a.node, i);
+    mine(r.b.node, 39);
+    const pb::Hash32 shared = r.nb().tree().best().id;
+    const std::uint64_t fork = r.nb().tree().best().pos;
+    ok = ok && r.na().tree().best().id == shared;
+    r.w.links[r.b.node]->disconnect(r.w.id(r.b.node, r.a.node));
+    r.w.run();
+    std::set<pb::Hash32> lost;
+    std::optional<pb::PathbJob> p, q;  // the pending one's job, the waiting one's
+    for (int i = 0; i < 24; ++i) {
+        if (i == 22) p = r.h.job(r.b.node, 2, 1500);
+        if (i == 23) {
+            r.h.tick_monero();
+            q = r.h.job(r.b.node, 2, 1501);
+            r.h.tick_monero();
+        }
+        mine(r.b.node, i);
+        lost.insert(r.nb().tree().best().id);
+    }
+    if (!ok || !p || !q || lost.size() != 24) {
+        check(false, "adoptwords: setup (24 own carriers past the fork, two jobs behind)");
+        return;
+    }
+    ok = rb.own_share(*p, 1500, zero, 21).action == pb::NodeAction::Pending;
+    lost.insert(OwnWait::id_of(*p, 1500));
+    r.hidden.insert(q->body.blob.prev_id);
+    ok = ok && rb.own_share(*q, 1501, zero, 22).action == pb::NodeAction::Parked;
+    const bool quiet = rb.take_own_ends().empty() && r.nb().store().base_pos() > fork;
+    for (int i = 0; i < 32; ++i) mine(r.a.node, i);
+    r.w.reconnect(r.a.node, r.b.node);
+    r.w.run();
+    std::vector<pb::PathbNode::OwnEnd> ends;
+    for (int k = 0; k < 60; ++k) {  // deepband's steps: one a second, the join worker by hand
+        r.h.now += 1;
+        for (pb::PathbRelayNode* n : r.w.relays) {
+            n->tick();
+            n->pump();
+        }
+        r.w.run();
+        for (int m = 0; m < 4 && rb.join_step(); ++m) {
+        }
+        r.w.run();
+        for (pb::PathbNode::OwnEnd& e : rb.take_own_ends()) ends.push_back(std::move(e));
+    }
+    std::set<pb::Hash32> said;
+    std::size_t other = 0;
+    for (const pb::PathbNode::OwnEnd& e : ends) {
+        said.insert(e.id);
+        if (e.why != "this node took over another chain of the pool") ++other;
+    }
+    check(ok && quiet && r.nb().tree().best().id == r.na().tree().best().id &&
+                  r.nb().switch_counts().joiner_adopted + r.nb().switch_counts().joiner_switches == 1 && ends.size() == 25 &&
+                  other == 0 && said == lost && rb.own_waiting() == 1,
+          "adoptwords: a node that takes over another chain names each own share it leaves without a place, placed or pending "
+          "(" + std::to_string(ends.size()) + " of 25); the one both chains hold and the one that waits get no word");
 }
 
 // ownputback: a race of A's and B's carriers on two Monero parents; the loser switches. aside: the losing carrier's
@@ -26488,6 +26657,7 @@ int main(int argc, char** argv) {
                                 {"ownrxrun", ownrxrun, 0},
                                 {"ownwait", ownwait, 1},
                                 {"ownputback", ownputback, 0},
+                                {"adoptwords", adoptwords, 2},
                                 {"relayp40", relayp40, 0},
                                 {"relayp50", relayp50, 0},
                                 {"relayjoint", relayjoint, 2},

@@ -823,9 +823,7 @@ public:
             {
                 std::lock_guard<std::mutex> lk(vmtx_);
                 due_parked_locked();
-                jobs.swap(vq_);
-                for (Job& j : own_q_) jobs.push_back(std::move(j));
-                own_q_.clear();
+                while (!vq_.empty() || !own_q_.empty()) jobs.push_back(next_job_locked());
                 vbusy_ += jobs.size();
             }
             for (Job& j : jobs) {
@@ -943,9 +941,12 @@ public:
     void test_effects(std::vector<ParkedFrame> retry, std::vector<ParkedFrame> rerun,
                       std::vector<std::pair<ParkedFrame, Hash32>> not_keyed, std::vector<PathbNode::DrainedResult> pens) {
         Effects fx;
-        fx.rx_retry = std::move(retry);
-        fx.rx_rerun = std::move(rerun);
-        fx.rx_not_keyed = std::move(not_keyed);
+        {
+            const NodeGuard g(*this);
+            for (ParkedFrame& f : retry) fx.rx_retry.push_back(taken_locked(std::move(f)));
+            for (ParkedFrame& f : rerun) fx.rx_rerun.push_back(taken_locked(std::move(f)));
+            for (auto& [f, seed] : not_keyed) fx.rx_not_keyed.emplace_back(taken_locked(std::move(f)), seed);
+        }
         fx.penalties = std::move(pens);
         run_effects(fx);
     }
@@ -2091,6 +2092,14 @@ private:
             }
         }
     }
+    // Under vmtx_, with a job queued: the next one: while both queues have one, one of each in turn.
+    Job next_job_locked() {
+        own_turn_ = !own_turn_;
+        std::deque<Job>& q = own_q_.empty() || (!vq_.empty() && !own_turn_) ? vq_ : own_q_;
+        Job j = std::move(q.front());
+        q.pop_front();
+        return j;
+    }
     void verify_loop() {
         while (running_) {
             Job j;
@@ -2101,10 +2110,7 @@ private:
                 if (!running_) break;
                 due_parked_locked();
                 if (vq_.empty() && own_q_.empty()) continue;
-                own_turn_ = !own_turn_;  // with both waiting, one of each in turn
-                std::deque<Job>& q = own_q_.empty() || (!vq_.empty() && !own_turn_) ? vq_ : own_q_;
-                j = std::move(q.front());
-                q.pop_front();
+                j = next_job_locked();
                 ++vbusy_;
             }
             run_job(std::move(j));
@@ -2591,6 +2597,18 @@ private:
     }
 
     // What follows an admission outcome outside the node lock.
+    // A frame taken out of the node to be run again, with the note of its own share (none: a peer's frame).
+    struct Taken {
+        ParkedFrame f;
+        std::optional<PathbNode::OwnNote> own;
+    };
+    // Under the node lock, in the hold that takes the frame out: its bin may close before its job is made, and the note
+    // goes with the bin.
+    Taken taken_locked(ParkedFrame f) const {
+        Taken t{std::move(f), std::nullopt};
+        if (t.f.peer == PathbNode::kOwnPeer) t.own = node_->own_note(t.f.id);
+        return t;
+    }
     struct Effects {
         bool join = false;
         std::set<Missing> rerun;                            // causes whose parked frames run again
@@ -2599,9 +2617,9 @@ private:
         std::vector<std::uint64_t> bans;                    // servers of refuted walked variants or body sets
         std::vector<std::string> bans_why;                  // one per entry of bans
         std::vector<std::uint64_t> strikes;                 // servers of walked body sets struck once
-        std::vector<ParkedFrame> rx_retry;                  // frames whose admission failed with a RandomX failure
-        std::vector<ParkedFrame> rx_rerun;                  // frames to run again after a counted RandomX failure
-        std::vector<std::pair<ParkedFrame, Hash32>> rx_not_keyed;  // ... failed on a seed not keyed: (frame, seed)
+        std::vector<Taken> rx_retry;                        // frames whose admission failed with a RandomX failure
+        std::vector<Taken> rx_rerun;                        // frames to run again after a counted RandomX failure
+        std::vector<std::pair<Taken, Hash32>> rx_not_keyed;  // ... failed on a seed not keyed: (frame, seed)
         std::vector<std::pair<std::uint64_t, std::uint64_t>> p15;  // released carriers placed: (peer, objects)
         std::vector<std::string> lines;                     // the STRIKE / REFUSE lines of the drained carriers
         std::vector<PathbNode::DrainedResult> penalties;    // the STRIKE and BAN verdicts of the drained carriers
@@ -2611,8 +2629,8 @@ private:
     // and their STRIKE and BAN verdicts charged to their senders as a received frame's are (run_effects).
     void take_rx_failed_locked(Effects& fx) {
         for (auto& [f, nk] : node_->take_rx_failed_seeded()) {
-            if (nk) fx.rx_not_keyed.emplace_back(std::move(f), *nk);
-            else fx.rx_retry.push_back(std::move(f));
+            if (nk) fx.rx_not_keyed.emplace_back(taken_locked(std::move(f)), *nk);
+            else fx.rx_retry.push_back(taken_locked(std::move(f)));
         }
         for (const PathbNode::PlacedRelease& c : node_->take_placed_released()) fx.p15.emplace_back(c.peer, c.objects);
         for (const PathbNode::DrainedResult& d : node_->take_drained()) {
@@ -2667,7 +2685,10 @@ private:
             log("relay: switch by the journal: re-pended " + std::to_string(repended) + ", lost " + std::to_string(lost) +
                 ", no body " + std::to_string(no_body) + " (re-pended since start " + std::to_string(sc.repended) +
                 ", carried " + std::to_string(sc.carried) + ", sealed pending " + std::to_string(sc.sealed_pending) +
-                ", put aside for a Monero parent " + std::to_string(sc.repend_waits) + ")");
+                ", put aside for a Monero parent " + std::to_string(sc.repend_waits) + ")" +
+                (no_body == 0 ? std::string()
+                              : "; what a carrier without its body carried is not put back, receipts of this node's own "
+                                "miners may be among it"));
         }
     }
     // Under the node lock: the requests a DEFER names, sent to the object's sender (FC_GETHEADERS of t's branch,
@@ -2743,8 +2764,8 @@ private:
                     if (d) {
                         parked_by_cause_[m].erase(*d);
                         if (std::optional<ParkedFrame> f = node_->take_parked(*d)) {
-                            if (wb.rx_not_keyed) fx.rx_not_keyed.emplace_back(std::move(*f), *wb.rx_not_keyed);
-                            else fx.rx_rerun.push_back(std::move(*f));
+                            if (wb.rx_not_keyed) fx.rx_not_keyed.emplace_back(taken_locked(std::move(*f)), *wb.rx_not_keyed);
+                            else fx.rx_rerun.push_back(taken_locked(std::move(*f)));
                         }
                     }
                 }
@@ -3017,29 +3038,27 @@ private:
             default: return false;
         }
     }
-    // A frame of the deferred store as a job again (never under the node lock): with its sender, its source and its
-    // count; an own share's with its id, its tag and its bin.
-    Job again_job(ParkedFrame& f) {
+    // A frame of the deferred store as a job again: with its sender, its source and its count; an own share's with its
+    // id, its tag and its bin.
+    Job again_job(Taken& t) {
+        ParkedFrame& f = t.f;
         Job j{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true};
         j.key_fails = f.key_fails;
-        if (f.peer == PathbNode::kOwnPeer) {
-            const NodeGuard g(*this);
-            if (const std::optional<PathbNode::OwnNote> n = node_->own_note(f.id)) {
-                j.own_id = f.id;
-                j.tag = n->tag;
-                j.origin_h = n->h;
-            }
+        if (t.own) {
+            j.own_id = f.id;
+            j.tag = t.own->tag;
+            j.origin_h = t.own->h;
         }
         return j;
     }
     void run_effects(Effects& fx) {
         for (const std::string& l : fx.lines) log(l);  // after the node lock
         fx.lines.clear();
-        for (ParkedFrame& f : fx.rx_retry) {  // parked and run again (no token)
+        for (Taken& f : fx.rx_retry) {  // parked and run again (no token)
             rx_alarm("released carrier");
             park_job(again_job(f), now_ms() + o_.park_retry_ms);
         }
-        for (ParkedFrame& f : fx.rx_rerun) {
+        for (Taken& f : fx.rx_rerun) {
             park_job(again_job(f), now_ms() + o_.park_retry_ms);
         }
         for (auto& [f, seed] : fx.rx_not_keyed) {  // no alarm: held by seed (no token)
@@ -3134,7 +3153,7 @@ private:
     // The parked digests run again (each a new job of its sender; a parked receipt is due), with the frames marked for a
     // re-walk when `rewalk`.
     void rerun_digests(const std::vector<Hash32>& ds, bool rewalk) {
-        std::vector<ParkedFrame> again;
+        std::vector<Taken> again;
         std::vector<Job> again_receipts;
         std::size_t rewalked = 0;
         std::size_t room = verify_room();
@@ -3142,7 +3161,7 @@ private:
             const NodeGuard g(*this);
             for (const Hash32& d : ds) {
                 if (std::optional<ParkedFrame> f = node_->take_parked(d)) {
-                    again.push_back(std::move(*f));
+                    again.push_back(taken_locked(std::move(*f)));
                 } else {
                     const auto it = parked_receipts_.find(d);
                     if (it != parked_receipts_.end()) receipt_due_[it->second.first] = d;
@@ -3151,13 +3170,13 @@ private:
             if (rewalk) {
                 std::vector<ParkedFrame> rw = node_->take_rewalk_frames();
                 rewalked = rw.size();
-                for (ParkedFrame& f : rw) again.push_back(std::move(f));
+                for (ParkedFrame& f : rw) again.push_back(taken_locked(std::move(f)));
             }
             room = room > again.size() ? room - again.size() : 0;
             take_due_receipts_locked(room, again_receipts);
         }
         st_.rewalks += rewalked;
-        for (ParkedFrame& f : again) {
+        for (Taken& f : again) {
             st_.parked_reruns++;
             enqueue_job(again_job(f));
         }
