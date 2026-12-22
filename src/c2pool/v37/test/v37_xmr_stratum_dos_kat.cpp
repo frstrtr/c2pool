@@ -64,7 +64,14 @@
 //   SD19 the lane gate closed after the intake stop, and before its last
 //        read: every submit not verified yet is refused unhashed
 //   SD20 stop_intake with no running loop closes the sockets itself
-// (The verification times, bounds and waits in SD9-SD20 are test inputs.)
+//   SD21 a connection that ends without a stop (its peer goes, a reply cannot
+//        be sent, a line is refused, the budget's ban): the submits read with
+//        the end and the queued ones are verified, with no reply and no ban
+//        for them
+//   SD22 an open connection's submit is verified before those of closed ones
+//   SD23 a closed connection's place is free at once while its submits wait;
+//        the total of the waiting ones is bounded
+// (The verification times, bounds and waits in SD9-SD23 are test inputs.)
 // Nonzero exit on any failure.
 // ===========================================================================
 #include <arpa/inet.h>
@@ -1048,6 +1055,146 @@ int main() {
         if (fb >= 0) ::close(fb);
         ::close(fa);
         R.L.stop();
+    }
+
+    // ── SD21 a connection that ends keeps its queue ─────────────────────────
+    {
+        // The first submit is held in its verification with a second one queued behind it, then `end` happens; the
+        // connection is closed before the second one is verified. `judged`: the submits verified in all.
+        const auto ends = [&](const char* what, const o2::StratumListenerOptions& o, const char* src, int judged,
+                              std::uint64_t bans, const char* why,
+                              const std::function<void(int& fd, const std::string& jid)>& end) {
+            Rig R(o);
+            check((std::string("SD21 listener up (") + what + ")").c_str(), R.up());
+            int fa = -1;
+            const std::string jid = R.login(fa, src, "");
+            R.ver.allow(0);
+            send_raw(fa, submit_req(1000, jid, 10000) + "\n" + submit_req(1001, jid, 10001) + "\n");
+            const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
+            end(fa, jid);
+            R.ver.allow(1);
+            const bool closed = comes_true([&] { return R.L.stats().closed == 1 && R.ver.hashes.load() == 2; });
+            const int before = R.sink.shares.load();   // the second one is in its verification, the connection closed
+            bool eof = fa < 0;
+            const std::string seen = fa >= 0 ? lines_to_eof(fa, 3000, eof) : std::string();
+            R.ver.allow(-1);
+            const bool all = comes_true([&] { return R.sink.shares.load() == judged; });
+            R.L.stop();
+            const auto s = R.L.stats();
+            const std::vector<std::string> log = R.L.drain_log();
+            check((std::string("SD21 ") + what + ": the queued submit and those read with the end are verified after the "
+                   "close, once each").c_str(),
+                  !jid.empty() && held && closed && before == 1 && all && R.ver.hashes.load() == judged &&
+                      s.submits_duplicate == 0 && s.closed == 1 && s.stop_closed == 0 && s.active == 0,
+                  "shares=" + std::to_string(R.sink.shares.load()) + " hashed=" + std::to_string(R.ver.hashes.load()) +
+                      " closed=" + std::to_string(s.closed) + " duplicates=" + std::to_string(s.submits_duplicate));
+            check((std::string("SD21 ") + what + ": no reply and no ban for them, the log names the end and the number that "
+                   "stays").c_str(),
+                  eof && seen.find("\"id\":1001,") == std::string::npos && seen.find("\"id\":1002,") == std::string::npos &&
+                      s.bans == bans && count_lines(log, why) == 1 &&
+                      count_lines(log, "; " + std::to_string(judged - 1) + " queued submit(s) stay to be verified") == 1 &&
+                      count_lines(log, "malformed fields") == 0,
+                  "bans=" + std::to_string(s.bans) + " replies='" + seen + "'");
+            if (fa >= 0) ::close(fa);
+        };
+        ends("the peer goes", opts(), "127.0.0.86", 3, 0, "closed: peer closed", [](int& fd, const std::string& jid) {
+            const std::string half = submit_req(1003, jid, 10003);
+            send_raw(fd, submit_req(1002, jid, 10002) + "\n" + half.substr(0, half.size() / 2));
+            ::shutdown(fd, SHUT_WR);
+        });
+        ends("a reply cannot be sent", opts(), "127.0.0.87", 2, 0, "failed: ", [](int& fd, const std::string&) {
+            reset_peer(fd);
+            fd = -1;
+        });
+        ends("a line is refused", opts(), "127.0.0.88", 4, 0, "closed: malformed JSON", [](int& fd, const std::string& jid) {
+            // the first of the three is dispatched before the refused line: it is not taken a second time
+            send_raw(fd, submit_req(1002, jid, 10002) + "\n{\n" + submit_req(1003, jid, 10003) + "\n");
+        });
+        auto budget = opts();
+        budget.submit_burst = 4;   // as in SD3: the first two take two of the four
+        budget.submit_rate = 0;
+        ends("the submit budget's ban", budget, "127.0.0.89", 4, 1, "closed: banned: ", [](int& fd, const std::string& jid) {
+            std::string more;
+            for (std::uint32_t i = 2; i < 6; ++i) more += submit_req(1000 + i, jid, 10000 + i) + "\n";
+            send_raw(fd, more);
+        });
+    }
+
+    // ── SD22 the open connections' submits first ────────────────────────────
+    {
+        Rig R(opts());
+        check("SD22 listener up", R.up());
+        int fy = -1, f1 = -1, f2 = -1;
+        const std::string jy = R.login(fy, "127.0.0.90", "");
+        const std::string j1 = R.login(f1, "127.0.0.91", "");
+        const std::string j2 = R.login(f2, "127.0.0.92", "");
+        R.ver.allow(0);
+        send_raw(f1, submit_req(1100, j1, 11000) + "\n" + submit_req(1101, j1, 11001) + "\n");
+        const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
+        send_line(f2, submit_req(1110, j2, 11010));
+        ::shutdown(f1, SHUT_WR);
+        ::shutdown(f2, SHUT_WR);
+        R.ver.allow(1);
+        const bool closed = comes_true([&] { return R.L.stats().closed == 2 && R.ver.hashes.load() == 2; });
+        send_line(fy, submit_req(1120, jy, 11020));   // unread while the first closed connection's submit is verified
+        R.ver.allow(3);
+        const std::string told = read_line(fy, 3000);
+        const int shares = R.sink.shares.load();
+        R.ver.allow(-1);
+        const bool all = comes_true([&] { return R.sink.shares.load() == 4; });
+        R.L.stop();
+        check("SD22 an open connection's submit is verified before the next one of a closed connection that waited longer; "
+              "that one follows",
+              !jy.empty() && !j1.empty() && !j2.empty() && held && closed && reply_to(told, 1120) && !is_error(told) &&
+                  shares == 3 && all && R.L.stats().bans == 0,
+              "told='" + told.substr(0, 60) + "' shares then=" + std::to_string(shares) + " in all=" +
+                  std::to_string(R.sink.shares.load()));
+        for (const int fd : {fy, f1, f2})
+            if (fd >= 0) ::close(fd);
+    }
+
+    // ── SD23 the bound on what waits, and the freed place ───────────────────
+    {
+        auto o = opts();
+        o.max_clients = 1;           // test input: one place, so the total that may wait is 1 x 4
+        o.max_pending_submits = 4;
+        Rig R(o);
+        check("SD23 listener up (one place, a queue of 4)", R.up());
+        int fa = -1, fb = -1;
+        const std::string ja = R.login(fa, "127.0.0.93", "");
+        R.ver.allow(0);
+        send_line(fa, submit_req(1200, ja, 12000));
+        const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
+        std::string four;
+        for (std::uint32_t i = 1; i <= 4; ++i) four += submit_req(1200 + i, ja, 12000 + i) + "\n";
+        send_raw(fa, four);
+        ::shutdown(fa, SHUT_WR);
+        R.ver.allow(1);
+        const bool closed = comes_true([&] { return R.L.stats().closed == 1 && R.ver.hashes.load() == 2; });
+        fb = dial_from("127.0.0.94", R.L.bound_port());
+        send_line(fb, login_req(""));
+        R.ver.allow(3);   // the login is read in the pass after the one that accepts
+        const std::string jb = field_of(read_line(fb, 3000), "job_id");
+        const bool wait_on = comes_true([&] { return R.ver.hashes.load() == 4; }) && R.sink.shares.load() == 3;
+        check("SD23 with the only place taken by a connection that ended and three of its submits waiting, another miner is "
+              "let in at once",
+              !ja.empty() && held && closed && !jb.empty() && wait_on,
+              "job='" + jb + "' shares=" + std::to_string(R.sink.shares.load()));
+        four.clear();
+        for (std::uint32_t i = 1; i <= 4; ++i) four += submit_req(1210 + i, jb, 12010 + i) + "\n";
+        send_raw(fb, four);
+        ::shutdown(fb, SHUT_WR);
+        R.ver.allow(-1);
+        const bool all = comes_true([&] { return R.sink.shares.load() == 8 && R.L.stats().closed == 2; });
+        R.L.stop();
+        const std::vector<std::string> log = R.L.drain_log();
+        check("SD23 the submits of closed connections wait up to max_clients x max_pending_submits (4): one waits, three of "
+              "the next four stay, the fourth goes and the log says so",
+              all && R.ver.hashes.load() == 8 &&
+                  count_lines(log, "1 queued submit(s) dropped, not verified: 1 of closed connections wait already") == 1,
+              "shares=" + std::to_string(R.sink.shares.load()) + " hashed=" + std::to_string(R.ver.hashes.load()));
+        if (fa >= 0) ::close(fa);
+        if (fb >= 0) ::close(fb);
     }
 
     std::printf("== v37_xmr_stratum_dos_kat: %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);

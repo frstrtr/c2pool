@@ -61,6 +61,12 @@
 //   * a connection that sent no login within login_timeout_ms is BANNED;
 //   * BANNED = closed, and its address (IPv4, IPv6 /64; never 127.0.0.1 /
 //     ::1) refused at accept for ban_seconds;
+//   * a connection that ends (by its peer, an error or a ban) leaves its work
+//     here: the submits read before the end are taken by the same bounds, and
+//     they and the queued ones are verified without it (no reply, no score, no
+//     ban), when no open connection has a submit queued. Its place among
+//     max_clients is free at once; at most max_clients x max_pending_submits
+//     submits wait so;
 //   * a miner's "+diff" below min_difficulty is raised to it
 //     (XmrStratumServer::set_min_difficulty); the budget set from d_at
 //     replaces min_difficulty with max(1, d_at >> s).
@@ -458,6 +464,7 @@ public:
         if (m_pending_total != 0)
             log("stop: " + std::to_string(m_pending_total) + " queued submit(s) dropped, not verified");
         m_pending_total = 0;   // NET-DOS: the queued submits went with their connections
+        m_kept_total = 0;
         m_stats.active.store(0, std::memory_order_relaxed);
         if (m_listen_fd >= 0) { ::close(m_listen_fd); m_listen_fd = -1; }
         if (m_wake[0] >= 0)   { ::close(m_wake[0]);   m_wake[0] = -1; }
@@ -612,12 +619,13 @@ private:
     struct Client {
         int         fd = -1;
         bool        dead = false;          // fd closed; erased by reap() after the current pass
-        bool        stopped = false;       // fd closed at the intake stop; the entry stays until its queue is verified
+        bool        stopped = false;       // fd closed, submits still queued; the entry stays until they are verified
         std::string peer;                  // "ip:port" for the log
         std::string rbuf;                  // unframed inbound bytes
         std::string wbuf;                  // unsent outbound bytes (slow reader)
         std::size_t empty_run = 0;         // consecutive blank lines seen so far
         std::size_t scan_pos = 0;          // rbuf bytes already scanned for '\n' (partial line)
+        std::size_t served = 0;            // rbuf bytes already dispatched (do_read's pass; 0 between two passes)
         std::optional<ParkedLogin> parked; // login waiting for the first template
         std::unique_ptr<strat::XmrStratumSession> session;
         std::optional<std::uint32_t> vote;  // the session's stated vote (login hook)
@@ -810,30 +818,48 @@ private:
         if (it == m_clients.end() || it->second.dead || it->second.fd < 0) return nullptr;
         return &it->second;
     }
-    // A live connection's entry, or one closed at the intake stop whose submits still wait.
+    // A live connection's entry, or a closed one's whose submits still wait.
     Client* held(std::uint64_t cid) {
         auto it = m_clients.find(cid);
         return it == m_clients.end() || it->second.dead ? nullptr : &it->second;
     }
 
+    // The most submits of closed connections that wait here: as many as the open ones can have queued.
+    std::size_t kept_cap() const { return m_opts.max_clients * m_opts.max_pending_submits; }
+
     // Deferred close: shut the fd now, erase the entry in reap() so callers
     // iterating m_clients (broadcast, expiry) never see an invalidated iterator.
-    // The queued submits go with the connection; once the intake stop is asked for they stay, whatever closed it.
+    // What was read before the end is looked at first (take_read). The queued submits stay, whatever closed the
+    // connection, and are verified without it as after the intake stop, up to kept_cap() for all closed connections
+    // together (the intake stop keeps them all); those over it go, and the log says how many.
     void close_client(std::uint64_t cid, const std::string& why) {
         auto it = m_clients.find(cid);
         if (it == m_clients.end() || it->second.dead || it->second.stopped) return;
         Client& c = it->second;
+        take_read(c);
         if (c.fd >= 0) { ::close(c.fd); c.fd = -1; }
+        c.wbuf.clear();
         c.parked.reset();
-        c.stopped = intake_stopped() && !c.pending.empty();
-        c.dead = !c.stopped;
-        if (c.dead) {
-            m_pending_total -= c.pending.size();   // NET-DOS: queued submits die with the connection
-            c.pending.clear();
+        c.seen.clear();   // nothing more is taken on it
+        c.seen_order.clear();
+        const std::size_t room =
+            intake_stopped() ? c.pending.size() : kept_cap() - std::min(kept_cap(), m_kept_total);
+        if (c.pending.size() > room) {
+            const std::size_t over = c.pending.size() - room;
+            c.pending.resize(room);
+            m_pending_total -= over;
+            log("client " + std::to_string(cid) + " (" + c.peer + "): " + std::to_string(over) +
+                " queued submit(s) dropped, not verified: " + std::to_string(m_kept_total) +
+                " of closed connections wait already");
         }
+        c.stopped = !c.pending.empty();
+        c.dead = !c.stopped;
+        m_kept_total += c.pending.size();
         m_stats.active.fetch_sub(1, std::memory_order_relaxed);
         m_stats.closed.fetch_add(1, std::memory_order_relaxed);
-        log("client " + std::to_string(cid) + " (" + c.peer + ") closed: " + why);
+        log("client " + std::to_string(cid) + " (" + c.peer + ") closed: " + why +
+            (c.stopped ? "; " + std::to_string(c.pending.size()) + " queued submit(s) stay to be verified"
+                       : std::string()));
     }
 
     void reap() {
@@ -917,6 +943,7 @@ private:
             c.parked.reset();
             c.stopped = true;
             c.dead = c.pending.empty();
+            m_kept_total += c.pending.size();
             ++closed;
             m_stats.active.fetch_sub(1, std::memory_order_relaxed);
             m_stats.closed.fetch_add(1, std::memory_order_relaxed);
@@ -933,10 +960,7 @@ private:
     }
 
     // The last read of a connection, before the intake stop closes it: the bytes its socket already holds, up to the
-    // inbound cap of do_read and never past it. Only the complete lines that are submits of a logged-in session are
-    // taken, by the same budget, duplicate test and queue bound as any other (take_submit); a line over the line cap, a
-    // line of another kind or one that does not parse is left out. Nothing here replies, bans, scores or clears. The
-    // first submit over the budget or the queue bound ends it: no later one would have room.
+    // inbound cap of do_read and never past it, then take_read().
     void last_read(Client& c) {
         const std::size_t cap = inbound_cap();
         char buf[8192];
@@ -946,11 +970,22 @@ private:
             if (n < 0 && errno == EINTR) continue;
             break;   // nothing more now, or the peer is gone: what it sent before counts
         }
+        take_read(c);
+    }
+
+    // What was read from a connection that ends and not dispatched yet, looked at once before its close. Only the
+    // complete lines that are submits of a logged-in session are taken, by the same budget, duplicate test and queue
+    // bound as any other (take_submit); a line over the line cap, a line of another kind or one that does not parse is
+    // left out. Nothing here replies, bans, scores or clears. The first submit over the budget or the queue bound ends
+    // it: no later one would have room.
+    void take_read(Client& c) {
         const std::string in = std::move(c.rbuf);
+        std::size_t rpos = c.served;
         c.rbuf.clear();
         c.scan_pos = 0;
+        c.served = 0;
         if (!c.session->logged_in()) return;
-        for (std::size_t rpos = 0;;) {
+        for (;;) {
             const std::size_t nl = in.find('\n', rpos);
             if (nl == std::string::npos) return;
             std::size_t len = nl - rpos;
@@ -1057,16 +1092,18 @@ private:
             return;
         }
         // Drain complete newline-framed requests: advance an offset, compact
-        // the buffer once at the end, and resume the '\n' scan of a partial
-        // line where the previous read left it (scan_pos). The line cap counts
-        // the line without its terminating "\n" or "\r\n".
-        std::size_t rpos = 0;
+        // the buffer once at the end (the offset is the client's, `served`: a
+        // close in between takes the lines behind it), and resume the '\n'
+        // scan of a partial line where the previous read left it (scan_pos).
+        // The line cap counts the line without its terminating "\n" or "\r\n".
         for (;;) {
             c = live(cid);
             if (!c) return;                          // dispatch closed us
+            const std::size_t rpos = c->served;
             const std::size_t nl = c->rbuf.find('\n', std::max(rpos, c->scan_pos));
             if (nl == std::string::npos) {
                 if (rpos) c->rbuf.erase(0, rpos);
+                c->served = 0;
                 c->scan_pos = c->rbuf.size();
                 const std::size_t pend = c->rbuf.size();
                 const std::size_t cr = (pend && c->rbuf.back() == '\r') ? 1 : 0;
@@ -1082,7 +1119,7 @@ private:
                 return;
             }
             std::string line = c->rbuf.substr(rpos, len);
-            rpos = nl + 1;
+            c->served = nl + 1;
             if (line.empty()) {
                 if (++c->empty_run > m_opts.max_empty_lines) {
                     close_client(cid, "too many empty request lines");
@@ -1598,29 +1635,34 @@ private:
         }
     }
 
-    // One queued submit verified per call, round-robin over the connections.
+    // One queued submit verified per call, round-robin over the connections: those of the open ones first, so a live
+    // miner waits for no closed connection's submit but one already begun; with none queued, those of the closed ones.
     void service_submits() {
         if (!m_pending_total) return;
-        auto it = m_clients.upper_bound(m_rr_cursor);
+        const bool kept = m_pending_total == m_kept_total;   // only closed connections have one queued
+        std::uint64_t& cursor = kept ? m_rr_kept : m_rr_cursor;
+        const auto due = [kept](const Client& c) { return !c.dead && c.stopped == kept && !c.pending.empty(); };
+        auto it = m_clients.upper_bound(cursor);
         for (std::size_t n = 0; n <= m_clients.size(); ++n) {
             if (it == m_clients.end()) it = m_clients.begin();
             if (it == m_clients.end()) return;
-            if (!it->second.dead && !it->second.pending.empty()) break;
+            if (due(it->second)) break;
             ++it;
         }
-        if (it == m_clients.end() || it->second.dead || it->second.pending.empty()) return;
+        if (it == m_clients.end() || !due(it->second)) return;
         const std::uint64_t cid = it->first;
-        m_rr_cursor = cid;
+        cursor = cid;
         Client::Pending job = std::move(it->second.pending.front());
         it->second.pending.pop_front();
         --m_pending_total;
+        if (kept) --m_kept_total;
         verify_submit(cid, job.req_id, job.f);
         if (Client* c = held(cid); c && c->stopped && c->pending.empty()) c->dead = true;   // its last one: reap() erases it
     }
 
-    // With the connection closed at the intake stop the submit is verified, and its share and Monero block go to the
-    // sink, as with it open: the session (its jobs, its login) is the entry's. Only the reply, the score and the ban are
-    // the connection's: none is left, so a malformed or low-difficulty submit just leaves the queue.
+    // With the connection closed the submit is verified, and its share and Monero block go to the sink, as with it
+    // open: the session (its jobs, its login) is the entry's. Only the reply, the score and the ban are the
+    // connection's: none is left, so a malformed or low-difficulty submit just leaves the queue.
     void verify_submit(std::uint64_t cid, std::uint32_t req_id, const strat::SubmitFields& f) {
         Client* c = held(cid);
         if (!c) return;
@@ -1713,7 +1755,9 @@ private:
     NowFn                    m_now_fn;                 // set before start()
     ::c2pool::v37n::net::AddrBanTable m_bans;
     std::size_t              m_pending_total = 0;      // submits queued, all connections (listener thread)
-    std::uint64_t            m_rr_cursor = 0;          // last connection served by service_submits()
+    std::size_t              m_kept_total = 0;         // ... those of closed connections among them
+    std::uint64_t            m_rr_cursor = 0;          // last open connection served by service_submits()
+    std::uint64_t            m_rr_kept = 0;            // ... and the last closed one
 
     // INTAKE STOP (stop_intake): set once; close_intake() reports the sockets closed under m_intake_mtx
     std::atomic<bool>        m_intake_stop{false};
