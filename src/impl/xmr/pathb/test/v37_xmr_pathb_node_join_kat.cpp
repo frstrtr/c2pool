@@ -3914,6 +3914,7 @@ void waitbehind() {
 // one.
 void waitown() {
     WaitRig w;
+    w.h.headers_frame.reset();  // a frame of 16 headers at their greatest size: a page of one batch is not a short one
     const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
     const std::uint64_t a = w.serve(*H), b = w.serve(*F);
     bool silent = true;
