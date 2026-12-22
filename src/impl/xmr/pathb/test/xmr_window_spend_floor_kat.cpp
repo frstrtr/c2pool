@@ -53,6 +53,7 @@
 //   sequence summed again at every step on 4,000 made-up windows; at Monero's
 //   own zone through the store, on two nodes, open and sealed.
 // ---------------------------------------------------------------------------
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -960,6 +961,113 @@ void outs_running() {
                   + std::to_string(no_window) + " in a sealed bin)");
 }
 
+// ---- through the store, at Monero's own zone of 300,000: N 3,747, 7,497 outputs ----
+// 22 shares of the six node owners of uncounted(), each given to the author whole; shares 7 .. 22 carry 469 receipts each,
+// whose miners keep nothing: 7,505 outputs. One Monero height each, or all on one. order: 0 the carried list first, 1 the
+// carrier first, 2 the carried list turned round.
+constexpr std::uint64_t kOutsB0 = 1000;
+constexpr std::uint8_t kOutsTag = 0x4e;
+pb::Hash32 giver_receipt(std::uint64_t pos, std::uint64_t i) { return idn(0xDC, 1000 * pos + i); }
+pb::Hash32 giver(std::uint64_t pos, std::uint64_t i) { return idn(0xAD, 1000 * pos + i); }
+struct OutsRun {
+    pb::BinStore s;
+    bool built = true;
+    pb::Hash32 tip{};
+    std::uint64_t h = 0;  // of the tip
+};
+OutsRun outs_run(bool one_height, int order) {
+    OutsRun r{pb::BinStore(pb::kRuledLaneParams, 64, idn(0xE8, 0), kOutsB0), true, {}, 0};
+    for (std::uint64_t pos = 1; pos <= 22; ++pos) {
+        r.h = kOutsB0 + (one_height ? 1 : pos);
+        r.tip = idn(0xE8, pos);
+        std::vector<pb::Placement> pls;
+        for (std::uint64_t i = 0; pos >= 7 && i < 469; ++i)
+            pls.push_back(rcpt(giver_receipt(pos, i), r.h, pos, giver(pos, i), kShare, 1, 9999, idn(0xAB, i % 6)));
+        if (order == 2) std::reverse(pls.begin(), pls.end());
+        pls.insert(order == 1 ? pls.begin() : pls.end(), rcpt(r.tip, r.h, pos, idn(0xAB, pos % 6), kShare, 0, 10000));
+        r.built = r.built && extend(r.s, r.tip, idn(0xE8, pos - 1), r.h, pls, true);
+    }
+    return r;
+}
+
+void outs_store() {
+    const KatMoneroRows m = monero_chain(kOutsTag, kOutsB0 + 130, 1000000000000ull,
+                                         [](std::uint64_t) { return std::optional<pb::RowWeights>(rw(kTailAgc, 300000, 300000)); });
+    const pb::FollowerBranchView view(m);
+    const pb::Hash32 author = idn(0xAA, 1);
+    const auto window_at_tip = [&](const pb::BinStore& s, const pb::Hash32& t, std::uint64_t h) {
+        return pb::evaluate_window_at(s, t, block_id(kOutsTag, h - 1), view, 16, author);
+    };
+    // ---- one Monero height a share: the oldest bins leave ----
+    {
+        const OutsRun a = outs_run(false, 0);
+        const pb::TipWindow w = window_at_tip(a.s, a.tip, a.h);
+        check(a.built && w.ok() && !w.n_dropped_bins && !w.n_cut_position && w.outs_dropped_bins && !w.outs_cut_position,
+              "outputs, store: the count cuts nothing, the outputs do");
+        check(w.ok() && w.window->weight.size() == 7036 && w.oldest_bin == kOutsB0 + 8 && w.window->W == pb::Work(7050 * kShare)
+                      && w.window->weight.count(giver(8, 0)) == 1 && w.window->weight.count(giver(7, 0)) == 0,
+              "outputs, store: 7,505 of them: the bins to b0 + 7 leave, 7,036 stay ("
+                      + std::to_string(w.ok() ? w.window->weight.size() : 0) + ")");
+        check(pb::window_reads(w, kOutsB0 + 1) && !pb::window_reads(w, kOutsB0),
+              "outputs, store: the window was made from the bins down to b0 + 1, those that left included");
+        const OutsRun b = outs_run(false, 1), c = outs_run(false, 2);
+        const pb::TipWindow wb = window_at_tip(b.s, b.tip, b.h), wc = window_at_tip(c.s, c.tip, c.h);
+        check(b.built && c.built && wb.ok() && wc.ok() && wb.window_root == w.window_root && wc.window_root == w.window_root,
+              "outputs, store: nodes that placed the same receipts in other orders have one window");
+        // a share 100 heights above seals every bin but its own
+        OutsRun d = outs_run(false, 0);
+        const pb::Hash32 up = idn(0xE8, 23);
+        const std::uint64_t h = d.h + 100;
+        const bool ok = extend(d.s, up, d.tip, h, {rcpt(up, h, 23, idn(0xAB, 5), kShare, 0, 10000)}, true);
+        const pb::TipWindow wd = window_at_tip(d.s, up, h);
+        check(ok && d.s.view_at(up).bucket(kOutsB0 + 8) != nullptr && wd.ok() && wd.window->weight.size() == 7036
+                      && wd.oldest_bin == kOutsB0 + 8 && wd.window->W == pb::Work(7051 * kShare),
+              "outputs, store: the same bins sealed, the same bins leave");
+    }
+    // ---- every share on one Monero height: the cut inside the tip's own bin ----
+    {
+        const OutsRun a = outs_run(true, 0), b = outs_run(true, 1), c = outs_run(true, 2);
+        const pb::TipWindow w = window_at_tip(a.s, a.tip, a.h), wb = window_at_tip(b.s, b.tip, b.h),
+                            wc = window_at_tip(c.s, c.tip, c.h);
+        check(a.built && w.ok() && !w.n_cut_position && w.outs_cut_position && !w.outs_dropped_bins,
+              "outputs, store: one open bin alone is cut by position");
+        std::vector<pb::Hash32> ids;  // position 7's receipts in the cut's order
+        for (std::uint64_t i = 0; i < 469; ++i) ids.push_back(giver_receipt(7, i));
+        std::sort(ids.begin(), ids.end());
+        std::uint64_t newer = 0, kept = 0;
+        for (std::uint64_t i = 0; w.ok() && i < 469; ++i) {
+            for (std::uint64_t pos = 8; pos <= 22; ++pos) newer += w.window->weight.count(giver(pos, i));
+            const bool in = w.window->weight.count(giver(7, i)) == 1;
+            kept += in == (giver_receipt(7, i) < ids[461]) ? 1 : 0;
+        }
+        check(w.ok() && w.window->weight.size() == 7497 && w.window->W == pb::Work(7511 * kShare) && newer == 15 * 469 && kept == 469,
+              "outputs, store: 7,497 stay: positions 22 to 8 whole and the first 461 receipts of position 7 ("
+                      + std::to_string(w.ok() ? w.window->weight.size() : 0) + ")");
+        check(b.built && c.built && wb.ok() && wc.ok() && wb.window_root == w.window_root && wc.window_root == w.window_root,
+              "outputs, store: by position, one window whatever the order of placing");
+    }
+    // ---- the tip's own share stays: a receipt it carries can stand one Monero block above it, or before it by id ----
+    for (const bool newer : {true, false}) {
+        pb::BinStore s(pb::kRuledLaneParams, 64, idn(0xE8, 0), kOutsB0);
+        bool ok = true;
+        for (std::uint64_t pos = 1; pos <= 3; ++pos) {
+            const std::uint64_t h = kOutsB0 + 1;
+            std::vector<pb::Placement> pls{rcpt(idn(0xDC, 2 * pos), h, pos, idn(0xAE, 2 * pos), kShare),
+                                           rcpt(idn(0xDC, 2 * pos + 1), h, pos, idn(0xAE, 2 * pos + 1), kShare)};
+            if (newer && pos == 3) pls.push_back(rcpt(idn(0xDC, 50), h + 1, pos, idn(0xAE, 50), kShare));
+            pls.push_back(rcpt(idn(0xE8, pos), h, pos, idn(0xAF, pos), kShare));
+            ok = ok && extend(s, idn(0xE8, pos), idn(0xE8, pos - 1), h, pls, true);
+        }
+        pb::WindowParams wp = params(100);
+        wp.outs_fit = 3;
+        const pb::TipWindow w = pb::tip_window(s, idn(0xE8, 3), wp, 16);
+        const std::size_t n = w.ok() ? w.window->weight.size() : 0;
+        check(ok && w.ok() && w.window->weight.count(idn(0xAF, 3)) == 1 && n == (newer ? 2u : 3u) && w.outs_cut_position == !newer,
+              std::string("own share, store: the tip's own share stays, ")
+                      + (newer ? "its bin leaves under a newer receipt's" : "the last by id at its position") + " (" + std::to_string(n) + " payees)");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1160,6 +1268,7 @@ int main() {
     run_part("own_store", own_store);
     run_part("outs_units", outs_units);
     run_part("outs_running", outs_running);
+    run_part("outs_store", outs_store);
 
     return finish("xmr_window_spend_floor_kat");
 }
