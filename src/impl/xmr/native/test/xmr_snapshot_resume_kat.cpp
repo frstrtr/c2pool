@@ -88,6 +88,10 @@
 //                    the node (whose refusal line names the image's sha256);
 //                    a good image resumes with one seeded row-sink call plus
 //                    one per tail block, also under a set clock.
+//   H  A START'S ASK -- the node with no peer asks for one block by its id: the
+//                    ask ends without an answer inside gate 4's own bound, as
+//                    a poll the caller goes on from; the rows, the boot and
+//                    gate 4 stay as they were.
 //
 // No sockets are dialled (the node is configured with no peers and no seeds),
 // no daemon is contacted, and no RandomX is linked: the PoW gate is driven by a
@@ -100,6 +104,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -107,6 +112,7 @@
 #include <fstream>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1712,6 +1718,56 @@ void test_clock_not_judged() {
 
 } // namespace
 
+// ===========================================================================
+// H. A START'S ASK FOR ONE BLOCK, on the whole node
+// ===========================================================================
+void test_node_block_ask() {
+    GenesisChain              src;
+    std::vector<std::uint8_t> image;
+    std::string               why;
+    const std::string         path = "snapres_kat_ask.snap";
+    if (!src.idx.save_snapshot(image, why) || !write_pair(path, src, image)) {
+        kat::checkf(false, "ask: the KAT writes its snapshot (%s)", why.c_str());
+        return;
+    }
+    rt::NativeNodeConfig c = node_cfg(path);
+    c.anchor_confirm.peers       = 1;
+    c.anchor_confirm.per_peer_ms = 100;
+    c.anchor_confirm.timeout_ms  = 500;
+    {
+        rt::NativeNode node(c);
+        kat::check(node.poll_block_ask().state == rt::BlockAskState::NoAnswer,
+                   "ask: a node that is not running answers nothing, at once");
+        std::string start_why;
+        const bool  started = node.start(start_why);
+        kat::checkf(started, "ask: the node starts (%s)", start_why.c_str());
+        if (started) {
+            kat::check(node.poll_block_ask().state == rt::BlockAskState::NoAnswer, "ask: no ask begun, no answer");
+            node.begin_block_ask(1, src.ids.front());
+            rt::BlockAsk a = node.poll_block_ask();
+            for (int i = 0; i < 100 && a.state == rt::BlockAskState::Pending; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                a = node.poll_block_ask();
+            }
+            kat::checkf(a.state == rt::BlockAskState::NoAnswer && a.asked == 0,
+                        "ask: with no peer to ask it ends without an answer, by its own bound (state %d, asked %llu)",
+                        static_cast<int>(a.state), (unsigned long long)a.asked);
+            node.begin_block_ask(1, src.ids.front());
+            node.end_block_ask();
+            kat::check(node.poll_block_ask().state == rt::BlockAskState::NoAnswer,
+                       "ask: an ask that its caller ended is over at once, with no bound to wait for");
+            const rt::NodeStatus st = node.status();
+            kat::check(st.boot.booted && st.boot.anchor.state == rt::AnchorConfirmState::Disarmed
+                           && node.index().tip() && node.index().tip()->id == src.tip_id(),
+                       "ask: the rows, the boot and gate 4 stay as they were");
+            kat::check(log_has(node.take_log(), "[start] asking the Monero peers for block"), "ask: the node's log says what it asks");
+        }
+        node.stop();
+    }
+    std::remove(path.c_str());
+    std::remove((path + ".outset").c_str());
+}
+
 int main() {
     test_fixture();
     test_genesis_resume();
@@ -1729,5 +1785,6 @@ int main() {
     test_anchor_late_refusal();
     test_good_image_sinks();
     test_clock_not_judged();
+    test_node_block_ask();
     return kat::report("xmr_native_snapshot_resume_kat");
 }

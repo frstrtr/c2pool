@@ -1465,6 +1465,46 @@ public:
         return o;
     }
 
+    // -----------------------------------------------------------------------
+    // A START'S ASK for one block (xmr_chain_boot.hpp, BlockAsker): does a
+    // block with this id exist at this height, asked from the Monero peers by
+    // its id. For a pool node whose pool began below the rows this node holds,
+    // or above its walk. The bound is gate 4's (cfg_.anchor_confirm); gate 4,
+    // the index and the snapshot key are not touched by it.
+    //
+    // begin_block_ask starts a new ask, poll_block_ask goes on with it and says
+    // what has come: a poll and not a wait, so a start that also has its own
+    // walk to follow keeps following it, and a stop signal ends the ask. Both
+    // run on the verify thread, where request_objects belongs and where the
+    // answers arrive (as run_anchor_confirm_). No ask begun, or a node that is
+    // stopping: NoAnswer. end_block_ask ends an ask that is still open.
+    // -----------------------------------------------------------------------
+    void begin_block_ask(std::uint64_t height, const Hash& id) {
+        verify_loop_.call([&] {
+            if (!pool_) return;   // not started
+            asker_ = std::make_unique<BlockAsker>(boot_, *pool_, cfg_.anchor_confirm,
+                                                  [this] { return now_ms_(); }, height, id);
+        });
+        note_("[start] asking the Monero peers for block " + anchor_codec::to_hex(id) + " at height "
+              + std::to_string(height) + ": up to " + std::to_string(cfg_.anchor_confirm.peers) + " peer(s), "
+              + std::to_string(cfg_.anchor_confirm.per_peer_ms) + " ms each, "
+              + std::to_string(cfg_.anchor_confirm.timeout_ms) + " ms in total");
+    }
+    BlockAsk poll_block_ask() {
+        BlockAsk a;
+        a.state = BlockAskState::NoAnswer;
+        verify_loop_.call([&] {
+            if (asker_) a = asker_->poll();
+        });
+        return a;
+    }
+    void end_block_ask() {
+        verify_loop_.call([&] {
+            asker_.reset();
+            boot_.end_block_ask();
+        });
+    }
+
     // C5, for the consumer that actually found a block. Null before start().
     relay::LevinBlockRelay* block_relay() noexcept { return block_relay_.get(); }
 
@@ -2388,6 +2428,7 @@ private:
     std::unique_ptr<relay::LevinBlockRelay>          block_relay_;
     std::unique_ptr<parity::ParityOracle>            oracle_;
     std::unique_ptr<SyncDriver>                      driver_;
+    std::unique_ptr<BlockAsker>                      asker_;   // a start's ask (verify thread)
     std::uint64_t                                    sync_edges_seen_ = 0;   // verify thread
     ChainIndex::ChainAnswer                          last_answer_noted_{};   // verify thread
 
