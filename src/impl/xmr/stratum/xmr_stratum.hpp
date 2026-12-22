@@ -303,8 +303,11 @@ public:
     // authoritative RandomX recompute + target check via the seams; then reply
     // OK or the specific error. Returns false to drop the client.
     // `arrival`: the submit's number (ITemplateSource::arrival; 0: none).
+    // `proof` (when given): what the hash showed, set before the source is asked
+    // whether the share counts.
     bool handle_submit(XmrStratumSession& s, std::uint32_t req_id,
-                       const SubmitFields& fields, std::uint64_t arrival = 0);
+                       const SubmitFields& fields, std::uint64_t arrival = 0,
+                       SubmitProof* proof = nullptr);
 
     // Broadcast a fresh template to all logged-in sessions (p2pool on_block ->
     // on_blobs_ready). The host supplies the live session list; each gets a

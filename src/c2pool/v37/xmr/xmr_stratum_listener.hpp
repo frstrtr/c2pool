@@ -48,13 +48,20 @@
 //     logins are served between two hashes, so a connection that floods
 //     submits delays the others by at most one hash per pass;
 //   * per-connection submit budget (submit_burst, then a refill per s): a
-//     submit over it is dropped unverified and the connection is BANNED. The
+//     submit over it is dropped unverified and the connection is BANNED. It
+//     bounds what is UNPROVEN: a submit whose hash meets its job's target gives
+//     its token back, whatever the reply says ("Stale share" too), and so does
+//     one that this node could not hash; nothing else does. The job's target is
+//     the lane's, or the miner's "+diff" down to min_difficulty: at
+//     --stratum-min-diff-shift s a token comes back for d_at / 2^s hashes. The
 //     refill is submit_rate (2 x 2^s / T, s = --stratum-min-diff-shift; 0.2/s
 //     at s 0), or the budget set from d_at (set_stratum_budget). With
 //     submit_vardiff (off by default) the refill is 2 x S_t from the tip,
 //     S_t = 2^s x n* / t_W, t_W = COVERAGE x 120 / s_pool, clamped at
 //     s_pool = 100 %; s_pool unknown: the refill above;
-//   * a repeated (job id, nonce) is refused unverified ("Duplicate share");
+//   * a repeated (job id, nonce) is refused unverified ("Duplicate share"): a
+//     pair is remembered as long as its job is in the session's ring, so one
+//     finished work gives one token back;
 //   * share score per connection: a low-difficulty or duplicate share
 //     bad_share_points, an accepted one good_share_points (capped at
 //     max_score); at ban_score or below the connection is BANNED;
@@ -127,6 +134,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -197,7 +205,6 @@ struct StratumListenerOptions {
     int           good_share_points = 1;     // accepted share
     int           ban_score = -9;            // banned at or below this score
     int           max_score = 0;             // the score never rises above this
-    std::size_t   max_seen_submits = 256;    // (job id, nonce) pairs remembered per connection
     // VARDIFF (policy). Off (the default): the refill is submit_rate. On: the
     // refill is 2 x S_t, S_t = 2^s x n* / t_W, t_W = COVERAGE x 120 / s_pool,
     // s_pool read from the job's lane target vs the Monero target, S_t clamped
@@ -702,8 +709,10 @@ private:
             std::uint64_t arrival = 0;               // the read that ended its line
         };
         std::deque<Pending> pending;                 // submits awaiting verification
-        std::set<std::pair<std::uint32_t, std::uint32_t>> seen;   // (job id, nonce) submitted
-        std::deque<std::pair<std::uint32_t, std::uint32_t>> seen_order;
+        // The nonces submitted, by job id, for the jobs of the session's ring (remember): what this node verified on them
+        // and what is queued, no more. All connections together: the verifications of the time a job stays in a ring, and
+        // the queues.
+        std::map<std::uint32_t, std::set<std::uint32_t>> seen;
         std::set<std::string> told;                  // the reasons told since a share of it last counted (tell_not_counted)
     };
 
@@ -891,7 +900,6 @@ private:
         trim_pending(c);
         c.parked.reset();
         c.seen.clear();   // nothing more is taken on it
-        c.seen_order.clear();
         const std::size_t room =
             intake_stopped() ? c.pending.size() : kept_cap() - std::min(kept_cap(), m_kept_total);
         if (c.pending.size() > room) {
@@ -1641,6 +1649,29 @@ private:
         return f;
     }
 
+    // One token of the submit budget back: the submit proved its work, or this node could not hash it (verify_submit).
+    void give_back(Client& c) const { c.tokens = std::min(m_opts.submit_burst, c.tokens + 1.0); }
+
+    // A (job id, nonce) that this connection has submitted, its job still in the session's ring.
+    static bool repeated(const Client& c, const strat::ParsedSubmit& ps) {
+        const auto j = c.seen.find(ps.job_id);
+        return j != c.seen.end() && j->second.count(ps.nonce) != 0;
+    }
+    // ... and one that it submits now. At the first one on a job the jobs that have left the ring are forgotten: on those
+    // nothing is hashed any more, so nothing on them gives a token back.
+    static void remember(Client& c, const strat::ParsedSubmit& ps) {
+        const auto [at, first] = c.seen.try_emplace(ps.job_id);
+        at->second.insert(ps.nonce);
+        if (!first) return;
+        strat::XmrStratumSession::SavedJob job;
+        for (auto j = c.seen.begin(); j != c.seen.end();) {
+            if (j == at || c.session->find_job(j->first, job))
+                ++j;
+            else
+                j = c.seen.erase(j);
+        }
+    }
+
     // A "submit" of a logged-in session against its connection's bounds: one token of the budget, the repeated (job id,
     // nonce) test, the queue bound; with room in all three it is queued for service_submits() (`f` is moved from then).
     // Counts the verdict; replies, bans and scores nothing: queue_submit() does that, the last read does not.
@@ -1658,8 +1689,7 @@ private:
         c.tokens -= 1.0;
         strat::ParsedSubmit ps;
         const bool parsed = strat::StratumDialect::parse_submit(f, ps) == strat::SubmitError::None;
-        const std::pair<std::uint32_t, std::uint32_t> key{ps.job_id, ps.nonce};   // read only when parsed
-        if (parsed && c.seen.count(key)) {
+        if (parsed && repeated(c, ps)) {
             m_stats.submits_duplicate.fetch_add(1, std::memory_order_relaxed);
             m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
             return Take::Duplicate;
@@ -1669,14 +1699,7 @@ private:
             m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
             return Take::Busy;
         }
-        if (parsed) {
-            c.seen.insert(key);
-            c.seen_order.push_back(key);
-            while (c.seen_order.size() > m_opts.max_seen_submits) {
-                c.seen.erase(c.seen_order.front());
-                c.seen_order.pop_front();
-            }
-        }
+        if (parsed) remember(c, ps);
         c.pending.push_back(Client::Pending{req_id, std::move(f), c.arrived});
         ++m_pending_total;
         const std::uint64_t depth = c.pending.size();
@@ -1744,7 +1767,8 @@ private:
         c->last_reply_error = false;
         c->last_reply_msg.clear();
         const bool was_closed = c->stopped;   // no reply can fail then: false says malformed
-        if (!m_server.handle_submit(*c->session, req_id, f, arrival)) {
+        strat::SubmitProof proof = strat::SubmitProof::None;
+        if (!m_server.handle_submit(*c->session, req_id, f, arrival, &proof)) {
             if (was_closed) {
                 m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
                 log("client " + std::to_string(cid) + " submit REJECTED: malformed fields");
@@ -1755,6 +1779,7 @@ private:
         }
         c = held(cid);
         if (!c) return;
+        if (proof == strat::SubmitProof::Met || proof == strat::SubmitProof::NotChecked) give_back(*c);
         if (c->last_reply_error) {
             m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
             log("client " + std::to_string(cid) + " submit REJECTED: " +

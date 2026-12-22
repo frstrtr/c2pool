@@ -2867,6 +2867,8 @@ static void print_help() {
             " stratum and mining:\n"
             "  --stratum-bind-host <ip>  --stratum-port <p>   default 127.0.0.1:3333\n"
             "  --stratum-min-diff-shift <s> min-diff = max(1, d >> s), submit refill 2 << s per T (default 0)\n"
+            "                               (the budget bounds unproven submits: one that meets its job's target costs\n"
+            "                               nothing of it, and that target may be d >> s)\n"
             "  --stratum-share-rate <r>     fixed submit refill per connection, submits/s\n"
             "  --stratum-vardiff-shares <n> vardiff on: n shares per lane window per connection\n"
             "  --stratum-submit-burst <n>   submit burst and queue bound per connection (default 24)\n"

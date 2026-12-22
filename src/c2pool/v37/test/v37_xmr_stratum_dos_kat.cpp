@@ -17,8 +17,9 @@
 //   SD2  minimum difficulty: "+1" is raised to the floor, a "+diff" above the
 //        floor is kept, no "+diff" = the lane target, and a lane target easier
 //        than the floor is not made harder
-//   SD3  submit budget: the submit over the burst is dropped unverified, the
-//        connection is closed and its address banned (redial refused at accept)
+//   SD3  submit budget: shares that prove their work take nothing of it; of
+//        submits that prove nothing the one over the burst is dropped, the
+//        connection closed and its address banned (redial refused at accept)
 //   SD4  a repeated (job id, nonce) is refused unverified; three bad shares
 //        (score -9) ban the connection; an accepted share never lifts the
 //        score above 0
@@ -31,10 +32,10 @@
 //   SD7  at the defaults (test clock): one connection submitting valid shares
 //        at the honest maximum 2^shift / T = 0.1/s (Poisson, fixed seed, 768
 //        expected submits) is never closed or banned
-//   SD8  at the defaults (test clock): 25 submits at one instant -> 24
-//        accepted, the 25th dropped unverified, closed, address banned 120 s
-//        (refused at +119 s, accepted at +121 s); a connection submitting at
-//        2 x the refill (0.4/s) is closed within 60 submits
+//   SD8  at the defaults (test clock): 25 submits that prove nothing at one
+//        instant -> 24 answered, the 25th dropped, closed, address banned 120 s
+//        (refused at +119 s, accepted at +121 s); a connection sending such
+//        submits at 2 x the refill (0.4/s) is closed within 60 of them
 //   SD9  the intake stop (stop_intake): the miner's connection is closed, no
 //        submit is read and no connection accepted after it; the submits
 //        queued before it stay queued and are still verified, with no reply
@@ -92,7 +93,18 @@
 //   SD28 the last look at a connection that ends: the submits its socket holds
 //        at a ban are verified without it; a submit that does not parse is not
 //        kept, one with a long job id is and counts
-// (The verification times, bounds and waits in SD9-SD28 are test inputs.)
+//   SD29 a proven share gives its token back: 300 at 10 x the refill are all
+//        verified, no ban; three bad ones in a row behind them still ban
+//   SD30 a proven share on a job that was taken back is stale and gives its
+//        token back; one on a job whose template is gone gives none
+//   SD31 a share this node could not hash gives its token back
+//   SD32 a finished work gives one token back: the first of 300 proven shares
+//        sent again is refused as repeated; a pair is forgotten once its job
+//        has left the session's ring
+//   SD33 at --stratum-min-diff-shift 3 a token comes back at the job's own
+//        target, an eighth of the lane's difficulty; a hash that misses it
+//        gives none
+// (The verification times, bounds and waits in SD9-SD33 are test inputs.)
 // Nonzero exit on any failure.
 // ===========================================================================
 #include <arpa/inet.h>
@@ -143,6 +155,9 @@ struct Templates final : strat::ITemplateSource {
     std::atomic<std::uint64_t> lane_target{kMax / 1000000};   // lane difficulty 1,000,000
     std::atomic<std::uint64_t> net_target{0};                 // 0: no network tip
     std::atomic<int> reads{0};                                // get_job calls
+    std::atomic<std::uint32_t> tid{1};
+    std::atomic<bool> withdrawn{false};                       // the jobs are taken back: a share on them does not count
+    std::atomic<bool> gone{false};                            // the templates of the jobs given out are not held any more
     bool get_job(std::uint32_t extra_nonce, strat::TemplateJob& out) override {
         ++reads;
         return fill(extra_nonce, out);
@@ -151,20 +166,26 @@ struct Templates final : strat::ITemplateSource {
         out.blob.assign(76, 0);
         out.blob[0] = 16;
         out.blob[70] = static_cast<std::uint8_t>(extra_nonce);
-        out.template_id = 1;
+        out.template_id = tid.load();
         out.height = 100;
         out.mainchain_target = net_target.load();   // 0, no network tip: s unknown -> vardiff floor, no network blocks
         out.lane_target = lane_target.load();
         out.monero_major_version = 16;
+        out.withdrawn = withdrawn.load();
         return true;
     }
-    bool rebuild_blob(std::uint32_t, std::uint32_t en, strat::TemplateJob& out) override { return fill(en, out); }
+    bool rebuild_blob(std::uint32_t, std::uint32_t en, strat::TemplateJob& out) override {
+        return !gone.load() && fill(en, out);
+    }
     std::uint32_t max_extra_nonces() const override { return 1u << 20; }
 };
 struct Verifier final : strat::IPowVerifier {
     std::atomic<int> hashes{0};
     std::atomic<int> sleep_ms{0};
     std::atomic<bool> good{true};
+    std::atomic<bool> keyed{true};   // false: no hash is computed (the job's seed has no key here)
+    std::atomic<bool> weighs{false};   // a hash meets a target by its top word, as with RandomX; else as `good` says
+    std::atomic<std::uint64_t> top{0};   // ... the top word of every hash computed
     std::atomic<int> low_from{0}, low_to{0};   // the verifications in this range (from 1) miss every target
     // The verifications up to the n-th may end; every later one waits inside the hash. -1: none waits.
     void allow(int n) {
@@ -173,6 +194,7 @@ struct Verifier final : strat::IPowVerifier {
     }
     bool randomx_hash(const std::uint8_t*, std::size_t, std::uint64_t, const std::array<std::uint8_t, strat::HASH_SIZE>&,
                       std::array<std::uint8_t, strat::HASH_SIZE>& out, bool) override {
+        if (!keyed.load()) return false;
         const int at = ++hashes;
         if (const int ms = sleep_ms.load()) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
         {
@@ -180,9 +202,17 @@ struct Verifier final : strat::IPowVerifier {
             cv.wait(lk, [&] { return let < 0 || at <= let; });
         }
         out.fill(0);
+        for (std::size_t i = 0; i < 8; ++i)
+            out[strat::HASH_SIZE - 8 + i] = static_cast<std::uint8_t>(top.load() >> (8 * i));
         return true;
     }
-    bool meets_target(const std::array<std::uint8_t, strat::HASH_SIZE>&, std::uint64_t) const override {
+    bool meets_target(const std::array<std::uint8_t, strat::HASH_SIZE>& hash, std::uint64_t target) const override {
+        if (weighs.load()) {
+            std::uint64_t word = 0;
+            for (std::size_t i = 0; i < 8; ++i)
+                word |= static_cast<std::uint64_t>(hash[strat::HASH_SIZE - 8 + i]) << (8 * i);
+            return word <= target;
+        }
         const int at = hashes.load();
         return good.load() && !(at >= low_from.load() && at <= low_to.load());
     }
@@ -276,6 +306,8 @@ std::string field_of(const std::string& line, const std::string& name) {
     const std::size_t b = p + k.size(), e = line.find('"', b);
     return e == std::string::npos ? "" : line.substr(b, e - b);
 }
+// A job id that no session was given: a submit on it is answered with no hash and proves nothing.
+const std::string kNoJob = "7fffffff";
 std::string submit_req(std::uint32_t id, const std::string& jid, std::uint32_t nonce) {
     char n[16];
     std::snprintf(n, sizeof n, "%08x", nonce);
@@ -337,6 +369,19 @@ o2::StratumListenerOptions opts() {
     o.poll_timeout_ms = 50;
     return o;
 }
+// `n` submits on job `jid`, each sent once the one before it is answered; how many replies hold `want` ("": an OK). It
+// ends at the first missing reply, or at the close.
+int answered(int fd, std::uint32_t id, const std::string& jid, std::uint32_t nonce, int n, const std::string& want) {
+    int k = 0;
+    for (int i = 0; i < n; ++i) {
+        const std::uint32_t at = static_cast<std::uint32_t>(i);
+        send_line(fd, submit_req(id + at, jid, nonce + at));
+        const std::string l = read_line(fd, kEventLimitMs);
+        if (l.empty() || l == "<EOF>") break;
+        if (reply_to(l, id + at) && (want.empty() ? !is_error(l) : l.find(want) != std::string::npos)) ++k;
+    }
+    return k;
+}
 
 } // namespace
 
@@ -358,14 +403,14 @@ int main() {
         const std::uint64_t per_t = b ? b->refill_per_t : 0;   // 2 << shift submits per T
         check("SD1 defaults: bind 127.0.0.1, min difficulty 16000 until the budget from d_at is set (min-diff d_at >> 0 = d_at, "
               "refill 2 << 0 per T at --stratum-min-diff-shift 0), 24 burst + 2 x 2^shift / T = 0.2/s submits, 24 queued, "
-              "login 5 s, ban ceil(burst / rate) = 120 s, score -3/+1 ban at -9 (cap 0), 256 (job id, nonce) pairs remembered",
+              "login 5 s, ban ceil(burst / rate) = 120 s, score -3/+1 ban at -9 (cap 0)",
               d.bind_host == "127.0.0.1" && d.min_difficulty == 16000 && b && b->min_diff == d_at && per_t == 2 &&
               d.min_diff_shift == pbs::kStratumMinDiffShiftDefault && d.submit_burst == 24.0 &&
               d.submit_rate == double(per_t) / double(xc::kXmrTargetIntervalS) && d.submit_rate == 0.2 &&
               d.max_pending_submits == 24 && d.login_timeout_ms == 5000 && d.ban_seconds == 120 &&
               d.ban_seconds == static_cast<int>((24u * xc::kXmrTargetIntervalS + per_t - 1) / per_t) &&
               d.ban_seconds == static_cast<int>(std::ceil(d.submit_burst / d.submit_rate)) && d.bad_share_points == -3 &&
-              d.good_share_points == 1 && d.ban_score == -9 && d.max_score == 0 && d.max_seen_submits == 256);
+              d.good_share_points == 1 && d.ban_score == -9 && d.max_score == 0);
     }
 
     // ── SD2 minimum difficulty ──────────────────────────────────────────────
@@ -400,20 +445,18 @@ int main() {
         check("SD3 listener up (budget 4, no refill)", R.up());
         int fd = -1;
         const std::string jid = R.login(fd, "127.0.0.30", "");
-        int oks = 0;
-        for (std::uint32_t i = 0; i < 4; ++i) {
-            send_line(fd, submit_req(10 + i, jid, i + 1));
-            const std::string l = read_line(fd, kEventLimitMs);
-            if (reply_to(l, 10 + i) && !is_error(l)) ++oks;
-        }
-        send_line(fd, submit_req(14, jid, 5));
+        const int oks = answered(fd, 10, jid, 1, 5, "");   // one more than the budget
+        const int told = answered(fd, 20, kNoJob, 1, 4, "Invalid job id");
+        send_line(fd, submit_req(24, kNoJob, 5));
         const bool closed = closed_within(fd, kEventLimitMs);
         ::close(fd);
         const auto s = R.L.stats();
-        check("SD3 4 submits verified + accepted; the 5th (over budget) dropped UNVERIFIED and the connection closed",
-              !jid.empty() && oks == 4 && closed && R.ver.hashes.load() == 4 && s.submits_over_budget == 1 && s.bans == 1,
-              "oks=" + std::to_string(oks) + " hashes=" + std::to_string(R.ver.hashes.load()) +
-                  " over=" + std::to_string(s.submits_over_budget));
+        check("SD3 5 proven shares take nothing of the budget; of 5 submits that prove nothing 4 are answered, the 5th is over "
+              "the budget: dropped, the connection closed",
+              !jid.empty() && oks == 5 && told == 4 && closed && R.ver.hashes.load() == 5 && s.submits_over_budget == 1 &&
+                  s.bans == 1,
+              "oks=" + std::to_string(oks) + " told=" + std::to_string(told) + " hashes=" +
+                  std::to_string(R.ver.hashes.load()) + " over=" + std::to_string(s.submits_over_budget));
         const int again = dial_from("127.0.0.30", R.L.bound_port());
         const bool refused = again >= 0 && closed_within(again, kEventLimitMs);
         if (again >= 0) ::close(again);
@@ -578,19 +621,14 @@ int main() {
         check("SD8 listener up (defaults, test clock)", R.up());
         int fd = -1;
         const std::string jid = R.login(fd, "127.0.0.80", "");
-        int oks = 0;
-        for (std::uint32_t i = 0; i < 24; ++i) {
-            send_line(fd, submit_req(2000 + i, jid, 70000 + i));
-            const std::string l = read_line(fd, kEventLimitMs);
-            if (reply_to(l, 2000 + i) && !is_error(l)) ++oks;
-        }
-        send_line(fd, submit_req(2024, jid, 70024));
+        const int told = answered(fd, 2000, kNoJob, 70000, 24, "Invalid job id");
+        send_line(fd, submit_req(2024, kNoJob, 70024));
         const bool closed = closed_within(fd, kEventLimitMs);
         ::close(fd);
         const auto s1 = R.L.stats();
-        check("SD8 25 submits at one instant: 24 accepted, the 25th dropped unverified and the connection closed",
-              !jid.empty() && oks == 24 && closed && R.ver.hashes.load() == 24 && s1.submits_over_budget == 1 && s1.bans == 1,
-              "oks=" + std::to_string(oks) + " hashes=" + std::to_string(R.ver.hashes.load()) +
+        check("SD8 25 submits that prove nothing at one instant: 24 answered, the 25th dropped and the connection closed",
+              !jid.empty() && told == 24 && closed && R.ver.hashes.load() == 0 && s1.submits_over_budget == 1 && s1.bans == 1,
+              "told=" + std::to_string(told) + " hashes=" + std::to_string(R.ver.hashes.load()) +
                   " over=" + std::to_string(s1.submits_over_budget));
         const long long ban_us = static_cast<long long>(o2::kStratumBanSeconds) * 1'000'000;
         off_us = ban_us - 1'000'000;
@@ -612,14 +650,15 @@ int main() {
         for (std::uint32_t i = 0; i < 200; ++i) {
             t += step;
             off_us = static_cast<long long>(t * 1e6);
-            send_line(f2, submit_req(3000 + i, j2, 80000 + i));
+            send_line(f2, submit_req(3000 + i, kNoJob, 80000 + i));
             const std::string l = read_line(f2, kEventLimitMs);
             ++sent;
             if (l.empty() || l == "<EOF>") { closed2 = true; break; }
         }
         ::close(f2);
         const auto s2 = R.L.stats();
-        check("SD8 a connection submitting at 2 x the refill (0.4/s) is closed for over-budget within 60 submits",
+        check("SD8 a connection whose submits prove nothing, at 2 x the refill (0.4/s), is closed for over-budget within 60 "
+              "of them",
               !j2.empty() && closed2 && sent <= 60 && s2.submits_over_budget == 2 && s2.bans == 2,
               "sent=" + std::to_string(sent) + " over=" + std::to_string(s2.submits_over_budget));
         R.L.stop();
@@ -915,9 +954,9 @@ int main() {
             ::close(fa);
         };
         auto budget = opts();
-        budget.submit_burst = 4;   // as in SD3: the first submit takes one of the four
+        budget.submit_burst = 4;   // as in SD3: the first submit gives its token back before the last read
         budget.submit_rate = 0;
-        bounded("submit budget", budget, "127.0.0.71", 5, 3, &o2::StratumListenerStats::submits_over_budget);
+        bounded("submit budget", budget, "127.0.0.71", 5, 4, &o2::StratumListenerStats::submits_over_budget);
         auto queue = opts();
         queue.max_pending_submits = 8;   // as in SD5
         bounded("queue bound", queue, "127.0.0.72", 10, 8, &o2::StratumListenerStats::submits_busy);
@@ -1132,9 +1171,9 @@ int main() {
             send_raw(fd, submit_req(1002, jid, 10002) + "\n{\n" + submit_req(1003, jid, 10003) + "\n");
         });
         auto budget = opts();
-        budget.submit_burst = 4;   // as in SD3: the first two take two of the four
+        budget.submit_burst = 4;   // as in SD3: the first two take two of the four, and the first gives its own back
         budget.submit_rate = 0;
-        ends("the submit budget's ban", budget, "127.0.0.89", 4, 1, "closed: banned: ", [](int& fd, const std::string& jid) {
+        ends("the submit budget's ban", budget, "127.0.0.89", 5, 1, "closed: banned: ", [](int& fd, const std::string& jid) {
             std::string more;
             for (std::uint32_t i = 2; i < 6; ++i) more += submit_req(1000 + i, jid, 10000 + i) + "\n";
             send_raw(fd, more);
@@ -1516,6 +1555,146 @@ int main() {
               "shares=" + std::to_string(R.sink.shares.load()) + " refused=" +
                   std::to_string(R.L.stats().rejected_submits));
         if (fa >= 0) ::close(fa);
+    }
+
+    // ── SD29 a proven share gives its token back ────────────────────────────
+    {
+        Rig R(opts());
+        std::atomic<long long> off_us{0};
+        const auto base = Clock::now();
+        R.L.set_now_fn([&] { return base + std::chrono::microseconds(off_us.load()); });
+        check("SD29 listener up (defaults, test clock)", R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.105", "");
+        const double step = 1.0 / (10.0 * o2::kStratumSubmitRate);   // 10 x the refill
+        int oks = 0;
+        for (std::uint32_t i = 0; i < 300; ++i) {
+            off_us = static_cast<long long>(double(i) * step * 1e6);
+            const int one = answered(fd, 4000 + i, jid, 40000 + i, 1, "");
+            oks += one;
+            if (one == 0) break;
+        }
+        const auto s = R.L.stats();
+        check("SD29 300 proven shares at 10 x the refill are all verified and accepted: no ban, none over the budget",
+              !jid.empty() && oks == 300 && R.ver.hashes.load() == 300 && s.submits_over_budget == 0 && s.bans == 0 && s.closed == 0,
+              "ok=" + std::to_string(oks) + " hashes=" + std::to_string(R.ver.hashes.load()) + " over=" +
+                  std::to_string(s.submits_over_budget) + " bans=" + std::to_string(s.bans));
+        R.ver.good = false;
+        const int lows = answered(fd, 4400, jid, 44000, 3, "Low diff share");
+        const bool closed = closed_within(fd, kEventLimitMs);
+        check("SD29 the third bad share in a row behind them bans the connection", lows == 3 && closed && R.L.stats().bans == 1,
+              "lows=" + std::to_string(lows) + " bans=" + std::to_string(R.L.stats().bans));
+        if (fd >= 0) ::close(fd);
+        R.L.stop();
+    }
+
+    // ── SD30 a proven share on a job that was taken back ────────────────────
+    {
+        auto o = opts();
+        o.submit_burst = 4;   // as in SD3
+        o.submit_rate = 0;
+        Rig R(o);
+        check("SD30 listener up (budget 4, no refill)", R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.106", "");
+        R.tpl.withdrawn = true;
+        const int stale = answered(fd, 4500, jid, 45000, 6, "Stale share");   // two more than the budget
+        const auto s = R.L.stats();
+        check("SD30 six proven shares on a job that was taken back: each is hashed and answered \"Stale share\", and gives its "
+              "token back, so a budget of four holds them",
+              !jid.empty() && stale == 6 && R.ver.hashes.load() == 6 && R.sink.shares.load() == 0 && s.bans == 0 && s.closed == 0,
+              "stale=" + std::to_string(stale) + " hashes=" + std::to_string(R.ver.hashes.load()) + " bans=" +
+                  std::to_string(s.bans));
+        R.tpl.gone = true;
+        const int unhashed = answered(fd, 4510, jid, 45100, 4, "Stale share");
+        send_line(fd, submit_req(4514, jid, 45104));
+        const bool closed = closed_within(fd, kEventLimitMs);
+        check("SD30 with the template gone nothing is hashed and no token comes back: four are answered \"Stale share\", the "
+              "fifth is over the budget",
+              unhashed == 4 && closed && R.ver.hashes.load() == 6 && R.L.stats().bans == 1,
+              "told=" + std::to_string(unhashed) + " hashes=" + std::to_string(R.ver.hashes.load()));
+        if (fd >= 0) ::close(fd);
+        R.L.stop();
+    }
+
+    // ── SD31 a share this node could not hash ───────────────────────────────
+    {
+        auto o = opts();
+        o.submit_burst = 4;   // as in SD3
+        o.submit_rate = 0;
+        Rig R(o);
+        check("SD31 listener up (budget 4, no refill)", R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.107", "");
+        R.ver.keyed = false;
+        const int unchecked = answered(fd, 4600, jid, 46000, 6, "Couldn't check PoW");   // two more than the budget
+        R.ver.keyed = true;
+        const int ok = answered(fd, 4610, jid, 46100, 1, "");
+        const auto s = R.L.stats();
+        check("SD31 six shares that this node cannot hash give their tokens back; the next one, hashed, is accepted",
+              !jid.empty() && unchecked == 6 && ok == 1 && s.bans == 0 && s.closed == 0,
+              "unchecked=" + std::to_string(unchecked) + " ok=" + std::to_string(ok) + " bans=" + std::to_string(s.bans));
+        if (fd >= 0) ::close(fd);
+        R.L.stop();
+    }
+
+    // ── SD32 a finished work gives one token back ───────────────────────────
+    {
+        Rig R(opts());
+        const auto base = Clock::now();
+        R.L.set_now_fn([&] { return base; });   // no refill
+        check("SD32 listener up (defaults, the test clock stands)", R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.108", "");
+        const int oks = answered(fd, 4700, jid, 47000, 300, "");
+        const int again = answered(fd, 5000, jid, 47000, 1, "Duplicate share");   // the first of them
+        check("SD32 the first of 300 proven shares, sent again, is refused as repeated: the work gave its token back once",
+              !jid.empty() && oks == 300 && again == 1 && R.ver.hashes.load() == 300 && R.L.stats().bans == 0,
+              "ok=" + std::to_string(oks) + " repeated=" + std::to_string(again) + " hashes=" +
+                  std::to_string(R.ver.hashes.load()));
+        std::string newest;
+        for (std::uint32_t k = 0; k < strat::XmrStratumSession::JOBS_RING; ++k) {   // as many new jobs as the ring holds
+            R.tpl.tid = 2 + k;
+            R.L.notify_new_template();
+            newest = field_of(read_line(fd, kEventLimitMs), "job_id");
+        }
+        const int fresh = answered(fd, 5010, newest, 47000, 1, "");
+        send_line(fd, submit_req(5011, jid, 47000));
+        const std::string late = read_line(fd, kEventLimitMs);
+        check("SD32 once its job has left the session's ring the pair is forgotten: refused for its job, not as repeated, and "
+              "not hashed",
+              !newest.empty() && newest != jid && fresh == 1 && reply_to(late, 5011) && is_error(late) &&
+                  late.find("Duplicate") == std::string::npos && R.ver.hashes.load() == 301,
+              "newest=" + newest + " late='" + late.substr(0, 80) + "' hashes=" + std::to_string(R.ver.hashes.load()));
+        if (fd >= 0) ::close(fd);
+        R.L.stop();
+    }
+
+    // ── SD33 the token at --stratum-min-diff-shift 3 ────────────────────────
+    {
+        const std::uint64_t d = 1000000;   // the lane difficulty of the stub's templates
+        const auto b = pbs::stratum_budget_of(d, 3);
+        Rig R(opts());
+        const auto base = Clock::now();
+        R.L.set_now_fn([&] { return base; });   // no refill
+        if (b) R.L.set_stratum_budget(b->min_diff, b->refill_per_t);
+        check("SD33 listener up (min-diff d >> 3, the test clock stands)", b && b->min_diff == d / 8 && R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.109", "+" + std::to_string(d / 8));
+        R.ver.weighs = true;
+        R.ver.top = kMax / (d / 2);   // meets the job's target, not the lane's
+        const int oks = answered(fd, 5100, jid, 51000, 30, "");   // more than the burst of 24
+        const auto s = R.L.stats();
+        check("SD33 at shift 3 a share that meets its job's target, an eighth of the lane's difficulty, gives its token back",
+              !jid.empty() && oks == 30 && R.ver.hashes.load() == 30 && s.submits_over_budget == 0 && s.bans == 0,
+              "ok=" + std::to_string(oks) + " over=" + std::to_string(s.submits_over_budget));
+        R.ver.top = kMax / (d / 10);   // misses the job's target
+        const int lows = answered(fd, 5200, jid, 52000, 3, "Low diff share");
+        const bool closed = closed_within(fd, kEventLimitMs);
+        check("SD33 a hash that misses the job's target proves nothing there: the third in a row bans",
+              lows == 3 && closed && R.L.stats().bans == 1, "lows=" + std::to_string(lows));
+        if (fd >= 0) ::close(fd);
+        R.L.stop();
     }
 
     std::printf("== v37_xmr_stratum_dos_kat: %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
