@@ -166,6 +166,10 @@
 //                tip below the activation position reads as before the vote;
 //   older_table_new_rules  a node with the new rules keeps the full table at
 //                each position through an activation and after a start;
+//   older_table_back  a best tip that goes back below the position and takes
+//                the rules there reads with the full table, on the new side,
+//                though its tree holds an old-side carrier; so it does a second
+//                time; on along that old carrier it is on the old side again;
 //   older_table_deep  a branch of the old chain that forks as deep as the
 //                journal holds is followed: its carriers, and a receipt found
 //                before the vote was forgotten that one of them carries;
@@ -10106,6 +10110,72 @@ void older_table_new_rules() {
           "older_table_new_rules: a node at 23 takes the rules with its own share: the full table at each tip, epoch 1");
     check(after && h[1].tree().best().pos == y + 6,
           "older_table_new_rules: a node started at 26 reads with the full table, its miners' shares state epoch 1");
+}
+
+// older_table_back: D's own chain went past the activation position 149 with the old rules (window 25 voted). A heavier
+// branch from 60 ends at 148: D's best tip is below the position again, and its miners' next shares take the rules. The
+// tree still holds the old carrier at 149, and every bin is open: D reads its chain by the best tip all the same, the full
+// table and the new side, at each position. A second, still heavier branch to 148 does it once more. In a copy of that
+// tree the old carrier's chain then becomes the heaviest: the older table and the old side again.
+void older_table_back() {
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t voted = 25, y = pb::window_h_act(kVoteRp, voted), fork = 60, at = h_pos(fork);
+    const std::uint64_t step = pb::kRuledLaneParams.fresh_max;
+    const auto shape = [&](HOf hof, std::uint64_t nonce0) {
+        ChainShape s;
+        s.hof = std::move(hof);
+        s.nonce0 = nonce0;
+        s.tweak = [voted](pb::ReceiptBodyV3& b, std::uint64_t x) {
+            b.side.ballot = pb::make_ballot(x / kVoteRp.window == voted ? 1 : 0, false);
+        };
+        return s;
+    };
+    KatNode old(net, kPruneJ, kVoteRp);
+    grow(old, fork, shape(h_pos, 1));
+    KatNode first(old), second(old);
+    // the more positions a height, the more work a carrier: the old chain rises fast, `first` from 131 on, `second` stands
+    grow(old, y - fork, shape([=](std::uint64_t x) { return at + step * (x - fork); }, 8600000));
+    grow(first, y - 1 - fork, shape([=](std::uint64_t x) { return x <= 130 ? at : at + step * (x - 130); }, 8700000));
+    grow(second, y - 1 - fork, shape([=](std::uint64_t) { return at; }, 8800000));
+    Harness h(net);
+    h.nodes.push_back(late_node_from(h, old, with, kPruneJ, 0));
+    h.mon_synced = false;  // join_waits_for_monero says then on which side of the vote the node reads itself
+    const auto old_side = [&] { return reads_older(h[0]) && h[0].join_waits_for_monero(); };
+    const auto new_side = [&] {
+        return h[0].table().attempts.size() == 1 && !h[0].hold_state().hold && !h[0].join_waits_for_monero();
+    };
+    check(h[0].tree().best().pos == y && old_side() && h[0].ar().rows().empty(),
+          "older_table_back: set-up: D at 149 with the old rules: the older table, the old side");
+    const auto takes_rules = [&](const KatNode& branch, std::uint32_t nonce) {
+        bool ok = takes_chain(h[0], branch, fork + 1, y - 1) && h[0].tree().best().id == branch.tree.best().id && new_side();
+        h.mon_tip = branch.tree.best().H;
+        for (std::uint32_t i = 0; i < 3 && ok; ++i)
+            ok = h.mine(0, i, nonce + i, /*deliver=*/false).action == pb::NodeAction::Placed && new_side()
+                 && tip_epoch(h, 0) == std::optional<std::uint16_t>(1) && h[0].tree().best().pos == y + i;
+        h.q.clear();
+        return ok && h[0].tree().vote_seen() && h[0].tree().find(old.tree.best().id) != nullptr && h[0].ar().rows().size() == 1;
+    };
+    check(takes_rules(first, 51100),
+          "older_table_back: a heavier branch to 148, the rules taken at 149: at each tip from 148 to 151 the full table and "
+          "the new side, though the tree holds the old carrier at 149");
+    check(takes_rules(second, 51110), "older_table_back: a second branch to 148 takes the best tip back once more: the same again");
+    pb::CarrierTree t = h[0].tree();
+    pb::Hash32 tip = old.tree.best().id;
+    for (std::uint64_t i = 0; i < 40 && t.best().id != tip; ++i) {
+        pb::CarrierAnnounce c;
+        c.id = block_id(0x5b, 9200000 + i);
+        c.parent = tip;
+        c.h = old.tree.best().H;
+        c.receipts_root = t.next_receipts_root(tip, {}).value_or(pb::Hash32{});
+        if (t.place(c, {}).verdict != pb::PlaceVerdict::Placed || !t.mark_verified(c.id) || !t.mark_bodies(c.id)) break;
+        tip = c.id;
+    }
+    const pb::VoteSeen s = pb::vote_from(t, h[0].store(), pb::kRuledLaneParams, kVoteRp, with);
+    const std::optional<pb::VoteSide> v = pb::vote_side(kVoteRp, s.rs, s.pos, h[0].ar(), with);
+    check(t.best().id == tip && tip != old.tree.best().id && s.pos == t.best().pos && v && v->older && v->h_act == y
+                  && pb::table_of_chain(kVoteRp, s.rs, s.pos + 1, with).attempts.empty(),
+          "older_table_back: on along the old carrier's chain the best tip shows the vote itself: the older table, the old side");
 }
 
 // older_table_deep: the bins of the receipts found before 154 are closed at D's best tip, and a heavier branch of the old
@@ -27657,6 +27727,7 @@ int main(int argc, char** argv) {
                                 {"older_table_ends", older_table_ends, 1},
                                 {"older_table_reach", older_table_reach, 3},
                                 {"older_table_new_rules", older_table_new_rules, 1},
+                                {"older_table_back", older_table_back, 1},
                                 {"older_table_deep", older_table_deep, 1},
                                 {"older_table_side", older_table_side, 1},
                                 {"older_table_joins", older_table_joins, 1},

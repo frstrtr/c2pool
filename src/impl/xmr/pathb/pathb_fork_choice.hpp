@@ -345,7 +345,8 @@ public:
     void set_epoch_table(const EpochTable& table) { table_ = table; }
     // The node's full table: from here on the tree keeps, of its valid carriers on every branch whose state shows a vote of
     // `full` passed without its rules, the one with the greatest record, the later one of equals. Each state is asked at its
-    // own position (pos + 1): on a chain that took the rules none shows it. A carrier that left the tree still counts.
+    // own position (pos + 1): no state of a chain that took the rules shows it. A carrier counts on after it has left the
+    // best chain or the tree, so a tree whose best chain took the rules can keep one (vote_from).
     void watch_votes(const EpochTable& full) {
         full_ = full;
         vote_seen_.reset();

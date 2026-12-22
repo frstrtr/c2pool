@@ -336,8 +336,11 @@ inline std::uint64_t open_bin_placements(const BinStore& store) {
 // A carrier judged here stands on the best chain or on a branch that forks at the journal base or above. A receipt's bin
 // is at most fresh_max heights above its tip; it is open until the record of the carrier's parent is open_bins above it.
 // So the last such receipt is gone when the record at the journal base is fresh_max + open_bins above that carrier; the
-// states at and above the base show the vote no more by then. A best tip below the vote's activation position is read by
-// its own state, as before the vote.
+// states at and above the base show the vote no more by then.
+// Only a best tip that forgot the vote is read by that carrier. One below the vote's activation position is read by its own
+// state, as before the vote; and so is one whose chain took the rules there: the tree can still hold an old-side carrier of
+// before. Its epoch tells it apart: a chain's epoch moves at an activation and nowhere else, so a chain that went past the
+// vote without the rules has the carrier's own epoch for as long as the vote counts, and one that took them a later one.
 // ---------------------------------------------------------------------------
 inline VoteSeen vote_from(const CarrierTree& tree, const BinStore& store, const LaneParams& p, const RatchetParams& rp,
                           const EpochTable& T) {
@@ -346,7 +349,7 @@ inline VoteSeen vote_from(const CarrierTree& tree, const BinStore& store, const 
     const std::optional<VoteSeen>& v = tree.vote_seen();
     if (!v || passed_h_act(rp, b.rs, b.pos + 1, T)) return own;
     const std::optional<std::uint64_t> y = passed_h_act(rp, v->rs, v->pos + 1, T);
-    if (!y || b.pos < *y) return own;
+    if (!y || b.pos < *y || b.rs.epoch_cur != v->rs.epoch_cur) return own;
     const std::optional<Hash32> id = store.best_at(store.base_pos());
     const CarrierNode* low = id ? tree.find(*id) : nullptr;
     const std::uint64_t record = low != nullptr ? low->H : tree.genesis().H;  // not held: the tree's root is the lowest
