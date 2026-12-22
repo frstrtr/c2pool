@@ -766,22 +766,22 @@ TEST(StratumHttpReadOnly, ATokenOpensNothingOnTheStratumPort)
             ASSERT_TRUE(st.ok) << method << " " << target << ": '" << st.raw << "'";
             EXPECT_EQ(st.status, 403u) << method << " " << target;
         }
-    // HEAD on the web port never runs a route that changes state on GET.
+    // HEAD on the web port never runs a route that changes state.
     const auto head = exchange("127.0.0.1", node.web_port,
                                request("HEAD", "/api/admin/pool/bans/add?ip=203.0.113.2&token=t0k"));
     ASSERT_TRUE(head.ok);
     EXPECT_EQ(head.status, 405u);
-    EXPECT_EQ(head.header("allow"), "GET, POST");
+    EXPECT_EQ(head.header("allow"), "POST");
     // The web port serves the logs to a direct local request.
     const auto log = exchange("127.0.0.1", node.web_port, request("GET", "/web/log"));
     ASSERT_TRUE(log.ok);
     EXPECT_EQ(log.status, 200u);
-    // A direct local GET on the web port bans: this is the only ban made.
-    const auto get = exchange("127.0.0.1", node.web_port,
-                              request("GET", "/api/admin/pool/bans/add?ip=203.0.113.3"));
-    ASSERT_TRUE(get.ok);
-    EXPECT_EQ(get.status, 200u);
-    EXPECT_EQ(changes.load(), 1) << get.body;
+    // A direct local POST on the web port bans: this is the only ban made.
+    const auto post = exchange("127.0.0.1", node.web_port,
+                               request("POST", "/api/admin/pool/bans/add?ip=203.0.113.3"));
+    ASSERT_TRUE(post.ok);
+    EXPECT_EQ(post.status, 200u);
+    EXPECT_EQ(changes.load(), 1) << post.body;
 }
 
 TEST(StratumHttpReadOnly, HeadNeverRunsAStateChangingRoute)
@@ -791,7 +791,7 @@ TEST(StratumHttpReadOnly, HeadNeverRunsAStateChangingRoute)
     ASSERT_TRUE(node.start("0.0.0.0", [&changes](core::WebServer& w) {
         wire_counting_admin(w, changes);
     }));
-    // Web port, direct local (GET would run these): HEAD is refused.
+    // Web port, direct local (POST would run these): HEAD is refused.
     for (const char* target : {"/api/admin/pool/bans/add?ip=1.2.3.4", "/api/admin/pool/bans/remove?ip=1.2.3.4",
                                "/api/admin/pool/peers/drop?ip=1.2.3.4",
                                "/api/admin/pool/peers/dial?host=1.2.3.4:9326",
@@ -800,7 +800,7 @@ TEST(StratumHttpReadOnly, HeadNeverRunsAStateChangingRoute)
         const auto r = exchange("127.0.0.1", node.web_port, request("HEAD", target));
         ASSERT_TRUE(r.ok) << target;
         EXPECT_EQ(r.status, 405u) << target;
-        EXPECT_EQ(r.header("allow"), "GET, POST") << target;
+        EXPECT_EQ(r.header("allow"), "POST") << target;
         EXPECT_TRUE(r.body.empty()) << target;
     }
     EXPECT_EQ(changes.load(), 0);

@@ -241,7 +241,10 @@ tx_explorer_prefix:      "https://your-explorer.example.com/tx/"
 Mutating and administrative routes exist under `/api/admin/*`
 (`/api/admin/pool/…`, `/api/admin/coin/…`). These change node state and are
 **not** part of the read-only integration surface — treat them as operator-only
-and keep them off any public binding. Consult `src/core/web_server.cpp` for
+and keep them off any public binding. The routes that change state
+(`bans/add`, `bans/remove`, `whitelist/add`, `whitelist/remove`, `peers/drop`,
+`peers/dial`, `coin/peer/add`) answer `POST` only; the list routes answer
+`GET` and `POST`. Consult `src/core/http_session.cpp` for
 their exact contracts before wiring automation to them.
 
 `/control/mining/start`, `/stop`, `/restart`, `/ban`, `/unban` and

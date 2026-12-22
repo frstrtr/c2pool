@@ -53,18 +53,20 @@ using namespace c2pool::settings;
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
 
-// One loopback GET through the real server.
-http::response<http::string_body> fetch(uint16_t port, const std::string& target,
-                                        const Headers& headers)
+// One loopback request through the real server.
+http::response<http::string_body> send(uint16_t port, http::verb method, const std::string& target,
+                                       const Headers& headers, const std::string& body = {})
 {
     net::io_context ioc;
     tcp::socket sock(ioc);
     sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
 
-    http::request<http::string_body> req{http::verb::get, target, 11};
+    http::request<http::string_body> req{method, target, 11};
     req.set(http::field::host, "127.0.0.1");
     for (const auto& [name, value] : headers)
         req.set(name, value);
+    req.body() = body;
+    req.prepare_payload();
     http::write(sock, req);
 
     beast::flat_buffer buffer;
@@ -74,6 +76,12 @@ http::response<http::string_body> fetch(uint16_t port, const std::string& target
     beast::error_code ec;
     sock.shutdown(tcp::socket::shutdown_both, ec);
     return res;
+}
+
+http::response<http::string_body> fetch(uint16_t port, const std::string& target,
+                                        const Headers& headers)
+{
+    return send(port, http::verb::get, target, headers);
 }
 
 int get_status(uint16_t port, const std::string& target, const Headers& headers = {})
@@ -86,24 +94,34 @@ std::string get_body(uint16_t port, const std::string& target, const Headers& he
     return fetch(port, target, headers).body();
 }
 
-// One loopback JSON-RPC POST through the real server.
-std::string post_body(uint16_t port, const std::string& body, const Headers& headers)
+// One loopback HEAD: the status line and headers (the response has no body).
+http::response<http::empty_body> send_head(uint16_t port, const std::string& target,
+                                           const Headers& headers = {})
 {
     net::io_context ioc;
     tcp::socket sock(ioc);
     sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
-    http::request<http::string_body> req{http::verb::post, "/", 11};
+    http::request<http::empty_body> req{http::verb::head, target, 11};
+    req.set(http::field::host, "127.0.0.1");
     for (const auto& [name, value] : headers)
         req.set(name, value);
-    req.body() = body;
-    req.prepare_payload();
     http::write(sock, req);
     beast::flat_buffer buffer;
-    http::response<http::string_body> res;
-    http::read(sock, buffer, res);
-    beast::error_code ec;
-    sock.shutdown(tcp::socket::shutdown_both, ec);
-    return res.body();
+    http::response_parser<http::empty_body> parser;
+    parser.skip(true);
+    http::read(sock, buffer, parser);
+    return parser.release();
+}
+
+int post_status(uint16_t port, const std::string& target, const Headers& headers = {})
+{
+    return send(port, http::verb::post, target, headers).result_int();
+}
+
+// One loopback JSON-RPC POST through the real server.
+std::string post_body(uint16_t port, const std::string& body, const Headers& headers)
+{
+    return send(port, http::verb::post, "/", headers, body).body();
 }
 
 std::unique_ptr<core::WebServer> make_server(net::io_context& ioc,
@@ -139,6 +157,42 @@ void wire_admin(core::MiningInterface* mi, std::atomic<int>& changes)
         return nlohmann::json{{"ok", true}};
     });
 }
+
+// Every callback of the routes that change node state (/api/admin/pool/* and
+// /api/admin/coin/peer/add), each counted.
+void wire_all_admin(core::MiningInterface* mi, std::atomic<int>& changes)
+{
+    wire_admin(mi, changes);
+    const auto change = [&changes](const std::string&, uint16_t) {
+        ++changes;
+        return nlohmann::json{{"ok", true}};
+    };
+    mi->set_admin_dial_peer_fn(change);
+    mi->set_admin_whitelist_add_fn(change);
+    mi->set_admin_whitelist_remove_fn(change);
+    mi->set_admin_list_whitelist_fn([]() { return nlohmann::json::array(); });
+    mi->set_admin_list_peers_fn([]() { return nlohmann::json::array(); });
+    mi->set_admin_coin_list_peers_fn([](const std::string&) { return nlohmann::json::array(); });
+    mi->set_admin_coin_add_peer_fn([&changes](const std::string&, const std::string&, uint16_t) {
+        ++changes;
+        return nlohmann::json{{"ok", true}};
+    });
+}
+
+// The admin routes that change node state, and the read-only ones.
+const std::vector<std::string> kStateChangingAdminRoutes = {
+    "/api/admin/pool/bans/add?ip=203.0.113.7",
+    "/api/admin/pool/bans/remove?ip=203.0.113.7",
+    "/api/admin/pool/whitelist/add?host=203.0.113.7:9326",
+    "/api/admin/pool/whitelist/remove?host=203.0.113.7:9326",
+    "/api/admin/pool/peers/drop?ip=203.0.113.7",
+    "/api/admin/pool/peers/dial?host=203.0.113.7:9326",
+    "/api/admin/coin/peer/add?host=203.0.113.7:9333",
+};
+const std::vector<std::string> kAdminListRoutes = {
+    "/api/admin/pool/bans/list", "/api/admin/pool/whitelist/list",
+    "/api/admin/pool/peers/list", "/api/admin/coin/peers/list",
+};
 
 void publish_config()
 {
@@ -202,7 +256,7 @@ TEST(WebLocalOnly, LogsAndControlServeDirectLocal)
 
     EXPECT_EQ(get_status(port, "/web/log"), 200);
     EXPECT_EQ(get_status(port, "/logs/export?scope=all&format=csv"), 200);
-    EXPECT_EQ(get_status(port, "/api/admin/pool/bans/remove?ip=203.0.113.7"), 200);
+    EXPECT_EQ(post_status(port, "/api/admin/pool/bans/remove?ip=203.0.113.7"), 200);
     EXPECT_EQ(changes.load(), 1);
 }
 
@@ -219,8 +273,8 @@ TEST(WebLocalOnly, LogsAndControlRefuseProxiedRequest)
     EXPECT_EQ(get_status(port, "/logs/export?scope=all&format=csv", xff), 403);
     EXPECT_EQ(get_status(port, "/web/log", {{"Forwarded", "for=203.0.113.7"}}), 403);
     EXPECT_EQ(get_status(port, "/web/log", {{"X-Real-IP", "203.0.113.7"}}), 403);
-    EXPECT_EQ(get_status(port, "/api/admin/pool/bans/add?ip=203.0.113.8", xff), 403);
-    EXPECT_EQ(get_status(port, "/api/admin/pool/peers/drop?ip=203.0.113.8", xff), 403);
+    EXPECT_EQ(post_status(port, "/api/admin/pool/bans/add?ip=203.0.113.8", xff), 403);
+    EXPECT_EQ(post_status(port, "/api/admin/pool/peers/drop?ip=203.0.113.8", xff), 403);
     EXPECT_EQ(changes.load(), 0) << "a refused request never reaches the node";
     // The 403 comes from the new gate, not from another handler.
     EXPECT_NE(get_body(port, "/web/log", xff).find("Logs and control are local-only"),
@@ -329,6 +383,38 @@ TEST(WebLocalOnly, MempoolEntryProbeIsDirectLocalOnly)
     EXPECT_TRUE(seen.empty()) << "a refused request never reaches the node";
 }
 
+// ── Admin routes that change state: POST only ──────────────────────────────
+
+TEST(WebLocalOnly, StateChangingAdminRoutesArePostOnly)
+{
+    net::io_context ioc;
+    auto ws = make_server(ioc);
+    std::atomic<int> changes{0};
+    wire_all_admin(ws->get_mining_interface(), changes);
+    const uint16_t port = ws->bound_port();
+
+    for (const auto& target : kStateChangingAdminRoutes) {
+        SCOPED_TRACE(target);
+        changes = 0;
+        const auto get = fetch(port, target, {});
+        EXPECT_EQ(get.result_int(), 405);
+        EXPECT_EQ(std::string(get[http::field::allow]), "POST");
+        const auto head = send_head(port, target);
+        EXPECT_EQ(head.result_int(), 405);
+        EXPECT_EQ(std::string(head[http::field::allow]), "POST");
+        EXPECT_EQ(changes.load(), 0) << "a refused request never reaches the node";
+        EXPECT_EQ(post_status(port, target), 200);
+        EXPECT_EQ(changes.load(), 1);
+    }
+    changes = 0;
+    for (const auto& target : kAdminListRoutes) {
+        EXPECT_EQ(get_status(port, target), 200) << target;
+        EXPECT_EQ(post_status(port, target), 200) << target;
+        EXPECT_EQ(std::string(send_head(port, target)[http::field::allow]), "GET, POST") << target;
+    }
+    EXPECT_EQ(changes.load(), 0);
+}
+
 // ── The query: exact keys, and no key opens a local-only route ─────────────
 
 TEST(WebLocalOnly, QueryTokenHasNoEffect)
@@ -370,7 +456,7 @@ TEST(WebLocalOnly, QueryKeysMatchExactly)
     };
     for (const auto& [query, want] : cases) {
         bans.clear();
-        EXPECT_EQ(get_status(port, add + query), 200) << query;
+        EXPECT_EQ(post_status(port, add + query), 200) << query;
         ASSERT_EQ(bans.size(), 1u) << query;
         EXPECT_EQ(bans[0], want) << query;
     }

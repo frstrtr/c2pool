@@ -31,6 +31,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 namespace core {
@@ -313,6 +314,18 @@ static std::string query_param(const std::string& raw_target, const std::string&
         pos = end + 1;
     }
     return {};
+}
+
+// The /api/admin/* routes that change node state: they answer POST only.
+static bool is_state_changing_admin_path(std::string_view path)
+{
+    for (std::string_view p : {"/api/admin/pool/bans/add", "/api/admin/pool/bans/remove",
+                               "/api/admin/pool/whitelist/add", "/api/admin/pool/whitelist/remove",
+                               "/api/admin/pool/peers/drop", "/api/admin/pool/peers/dial",
+                               "/api/admin/coin/peer/add"})
+        if (path == p)
+            return true;
+    return false;
 }
 
 // Validate that a string is a hex hash (exactly 64 hex chars)
@@ -623,9 +636,9 @@ void HttpSession::process_request()
         return send_response(std::move(response));
     }
 
-    // Admin endpoints accept both GET and POST so CLI tools can POST
-    // mutations without falling through to the JSON-RPC handler.
-    // Covers /api/admin/pool/* AND /api/admin/coin/*.
+    // Admin endpoints take POST here so CLI tools can POST mutations without
+    // falling through to the JSON-RPC handler; the read-only ones take GET
+    // too. Covers /api/admin/pool/* AND /api/admin/coin/*.
     bool is_admin_path = std::string(request_.target()).substr(0, 11) == "/api/admin/";
 
     try {
@@ -655,19 +668,30 @@ void HttpSession::process_request()
             const bool local_only = (target.substr(0, 9) == "/control/"
                                   || target == "/web/log"
                                   || target == "/logs/export");
-            // HEAD on /api/admin/* (routes that change state on GET) and on
-            // the /control/ prefix: 405 on the web port; 403 on the stratum
-            // port (below).
+            // HEAD on /api/admin/* and on the /control/ prefix: 405 on the web
+            // port; 403 on the stratum port (below).
             if (head_request_ && !opts_.stratum_port
                 && (target.substr(0, 9) == "/control/" || target.substr(0, 11) == "/api/admin/")) {
                 response.result(http::status::method_not_allowed);
                 response.set(http::field::allow,
-                             target.substr(0, 11) == "/api/admin/" ? "GET, POST" : "GET");
+                             is_state_changing_admin_path(target) ? "POST"
+                             : target.substr(0, 11) == "/api/admin/" ? "GET, POST" : "GET");
                 response.body() = R"({"error":"Method not allowed"})";
                 response.prepare_payload();
                 send_response(std::move(response));
                 return;
             }
+            // A route that changes state answers POST only: 405, and nothing runs.
+            auto refuse_unless_post = [&]() {
+                if (request_.method() == http::verb::post || !is_state_changing_admin_path(target))
+                    return false;
+                response.result(http::status::method_not_allowed);
+                response.set(http::field::allow, "POST");
+                response.body() = R"({"error":"Method not allowed"})";
+                response.prepare_payload();
+                send_response(std::move(response));
+                return true;
+            };
             if (local_only && !is_direct_local()) {
                 response.result(http::status::forbidden);
                 response.body() = R"({"error":"Logs and control are local-only"})";
@@ -1215,6 +1239,8 @@ void HttpSession::process_request()
                             send_response(std::move(response));
                             return;
                         }
+                        if (refuse_unless_post())
+                            return;
                         if (!mining_interface_->has_admin_fns()) {
                             response.result(http::status::not_found);
                             response.body() = R"({"error":"Admin API not enabled"})";
@@ -1288,6 +1314,8 @@ void HttpSession::process_request()
                             send_response(std::move(response));
                             return;
                         }
+                        if (refuse_unless_post())
+                            return;
                         if (!mining_interface_->has_admin_coin_fns()) {
                             response.result(http::status::not_found);
                             response.body() = R"({"error":"Coin admin API not enabled"})";
