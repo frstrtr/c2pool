@@ -7697,7 +7697,8 @@ void wingolden() {
     const std::string d = hex_of_bytes(g.data(), g.size());
     check(d == "9e8d753920ed4b11e71a761584fa580cf2d9368ddd50e31c99b6bdc78578abd0", "wingolden: the jobs, coinbases and digests of the fixed run equal the golden (" + d + ")");
     const pb::PathbNode::WindowFlagCounts wf = h[a].window_flags();
-    check(wf.evaluated >= 1 && wf.n_dropped_bins == 0 && wf.n_cut_position == 0 && wf.merged_back <= wf.evaluated,
+    check(wf.evaluated >= 1 && wf.n_dropped_bins == 0 && wf.n_cut_position == 0 && wf.outs_shortened == 0
+                  && wf.merged_back <= wf.evaluated,
           "wingolden: A counted its evaluated windows (" + std::to_string(wf.evaluated) + "; N-rule drops " +
                   std::to_string(wf.n_dropped_bins) + ", position cuts " + std::to_string(wf.n_cut_position) +
                   ", merge-backs " + std::to_string(wf.merged_back) + ")");
@@ -7744,7 +7745,8 @@ void wingoldenmb() {
     const std::string d = hex_of_bytes(g.data(), g.size());
     check(d == "c1e4ec64760b58567087c386f399e63a2d00732ac62a0f1d325b6e9821623553", "wingoldenmb: the jobs, coinbases and digests of the fixed run equal the golden (" + d + ")");
     const pb::PathbNode::WindowFlagCounts wf = h[a].window_flags();
-    check(wf.evaluated >= 1 && wf.merged_back >= 1 && wf.n_dropped_bins == 0 && wf.n_cut_position == 0,
+    check(wf.evaluated >= 1 && wf.merged_back >= 1 && wf.n_dropped_bins == 0 && wf.n_cut_position == 0
+                  && wf.outs_shortened == 0,
           "wingoldenmb: A's windows merged the owner back (" + std::to_string(wf.merged_back) + " of " +
                   std::to_string(wf.evaluated) + " evaluated)");
 }

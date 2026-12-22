@@ -181,9 +181,12 @@ struct TipWindow {
     std::uint64_t bins_read = 0;   // bins read newest first from H(pos(t)) + Fresh
     std::uint64_t oldest_bin = 0;  // the oldest bin in the window (0: none)
     std::uint64_t oldest_selected = 0;  // the oldest bin the window was cut from (WinEval)
-    // output only (logs): the N rule dropped bins / cut the newest bin by position; a merge-back fired
+    // output only (logs): the N rule dropped bins / cut the newest bin by position; the bound on the outputs did; a
+    // merge-back fired
     bool n_dropped_bins = false;
     bool n_cut_position = false;
+    bool outs_dropped_bins = false;
+    bool outs_cut_position = false;
     bool merged_back = false;
 
     bool ok() const noexcept { return defer == WindowDefer::None && window != nullptr; }
@@ -233,6 +236,8 @@ inline TipWindow tip_window(const BinStore& s, const Hash32& t, const WindowPara
     out.oldest_selected = e.oldest_selected;
     out.n_dropped_bins = e.n_dropped_bins;
     out.n_cut_position = e.n_cut_position;
+    out.outs_dropped_bins = e.outs_dropped_bins;
+    out.outs_cut_position = e.outs_cut_position;
     out.merged_back = e.window.merged_back;
     // a bin that was read and not selected decided too: its work and its lowest own share ended the reading there, or
     // it held nothing
