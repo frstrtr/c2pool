@@ -412,8 +412,14 @@ void hello_diagnostics() {
     const pb::Deployment d{1, pb::genesis_rules_digest(pb::LaneNet::Mainnet), pb::kKindVote, 30 * L, 56 * L, 0};
     const pb::DescriptorBytes b = pb::encode_descriptor(d);
     check(b.size() == 59, "9 descriptor preimage 59 B");
-    check(hx(pb::descriptor_digest(d)) == "6a8afa719755c4dd46419a4ca5a511ed079a956b133a1c83e33f5a771d20b34a",
+    // The descriptor names mainnet's epoch-0 rules: this golden moves with every change of that list's digest.
+    check(hx(pb::descriptor_digest(d)) == "7d0b37f64992c08a56f98732a93a40a95de963375d72ba996104bb9cdfe8e7bd",
           "9 descriptor digest golden: " + hx(pb::descriptor_digest(d)));
+    // The same descriptor over a digest written out here: this one moves only with the 59 bytes themselves.
+    pb::Deployment fixed = d;
+    fixed.rules_digest = pb::hash_from_hex("31ac3ccf21f4aa825bb1ef657fe418b9f58861c1698bbfe357649176fac54e55");
+    check(hx(pb::descriptor_digest(fixed)) == "6a8afa719755c4dd46419a4ca5a511ed079a956b133a1c83e33f5a771d20b34a",
+          "9 descriptor digest golden over a fixed rules digest: " + hx(pb::descriptor_digest(fixed)));
     check(pb::decode_descriptor(b) == std::optional<pb::Deployment>(d), "9 descriptor record round trip");
     pb::HelloTrailer a{0, 1, dg(1), dg(2)}, c = a;
     check(!pb::trailer_alarm(a, c), "9 equal trailers: no alarm");

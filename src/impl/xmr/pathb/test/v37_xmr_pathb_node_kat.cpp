@@ -13118,10 +13118,11 @@ void first_share_store() {
                           && h[r].store().head().root == h[l].store().head().root;
         const pb::Hash32 first = h[r].store().best_at(1).value_or(pb::Hash32{});
         const pb::CarrierNode* one = h[r].tree().find(first);
+        const std::uint64_t one_h = one != nullptr ? one->h : 0;  // read before the next share: the tree's list may move
         const bool goes_on = h.mine(r, 1, 61900 + static_cast<std::uint32_t>(upto), /*deliver=*/false).action
                              == pb::NodeAction::Placed;
         h.q.clear();
-        check(same && one != nullptr && one->h == kLaneB0 + 60 && goes_on,
+        check(same && one_h == kLaneB0 + 60 && goes_on,
               "first_share_store: a store saved at position " + std::to_string(upto) +
                       " over the step of 60 heights loads to the same chain, and the node goes on");
     }
@@ -18643,8 +18644,12 @@ void seedheldcap() {
     w.q.clear();
     const pb::Hash32 c_new = h[l.node].tree().best().id;
     const std::vector<std::uint8_t> fy = frame_at(h, l.node, c_new);
-    const std::vector<std::uint8_t> fx0 = frame_at(h, l.node, h[l.node].store().best_at(150).value_or(pb::Hash32{}));
-    const std::vector<std::uint8_t> fx1 = frame_at(h, l.node, h[l.node].store().best_at(151).value_or(pb::Hash32{}));
+    // eleven and ten below c_new, on branch 2's seed: the chain's length follows from where its first share stands
+    const std::uint64_t top = h[l.node].tree().best().pos;
+    const auto below = [&](std::uint64_t k) {
+        return frame_at(h, l.node, top > k ? h[l.node].store().best_at(top - k).value_or(pb::Hash32{}) : pb::Hash32{});
+    };
+    const std::vector<std::uint8_t> fx0 = below(11), fx1 = below(10);
     const std::size_t cap = pb::PathbRelayOptions{}.parked_max;
     const std::uint64_t pl = 1, px = 88;  // Y = L's link; X: another source
     rv.test_hold(pl, fy, seed);
