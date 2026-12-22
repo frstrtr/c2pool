@@ -4275,6 +4275,12 @@ void waitset() {
         c.needs(202);
         c.needs(202);
         check(c.limit_ms(kP53) == 211 * ms, "waitset: a later list lowers no limit; the same need again raises none");
+        pb::JoinServers s;
+        s.link(1, "10.0.4.1:18", true, true, 0);
+        s.begin(kFirst);
+        s.of(1)->clock.list(1, 1);
+        check(s.of(1)->clock.limit_ms(kP53) == kFirst * ms && s.of(1)->clock.headers + s.of(1)->clock.rest == 2,
+              "waitset: a short chain's list does not lower the limit under the one before it was held");
     }
 }
 
@@ -4632,6 +4638,26 @@ void compare() {
         check(over && missed && c.count(422, pb::AttemptEnd::NotServed) == 1 && c.took(*H),
               std::string("compare: one unserved request ") + (before ? "before" : "after") +
                       " the first completion: the server still holds the node, and its chain is taken" + c.str());
+    }
+    // the replies a server missed before its list was held cost it no more than its first count allows: its short chain needs
+    // two requests, and two missed ones with their pauses took that long
+    {
+        Comparing c(net);
+        const std::unique_ptr<KatNode> S = young_chain(net, k - 4, 735000), G = young_chain(net, k, 736000);
+        KatServer f(*S, 423), h(*G, 424);
+        std::uint64_t missed = 0;
+        h.on_headers = [&](const pb::Hash32& stop, pb::ChainHeaders& out) {
+            if (missed == 2) return;
+            silent(stop, out);
+            ++missed;
+        };
+        c.up(f);
+        c.up(h);
+        const bool over = c.run(kLong);
+        check(over && missed == 2 && c.count(424, pb::AttemptEnd::NotServed) == 2 && h.requests == 2 + 2
+                      && c.j.last_switch().uncompared == 0 && c.took(*G),
+              "compare: a server that missed two replies and shows a chain of two requests then is compared, and its chain is "
+              "taken" + c.str());
     }
     // no idle turn: after an unserved end the next server is asked at once
     {

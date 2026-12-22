@@ -25,7 +25,9 @@
 //   and the time it has no link (nothing can be asked of it then). Not counted:
 //   this node's own hashing, the other servers' turns, and what a Monero view
 //   that is not level costs. The limit is the requests its own chain needs, each
-//   with the abandon timeout (P-53).
+//   with the abandon timeout (P-53), and never less than before that chain was
+//   known: a server that missed a reply first is not over because its chain is
+//   short.
 //
 // Header-only.
 // ---------------------------------------------------------------------------
@@ -46,9 +48,13 @@ struct ServerClock {
     // were served), then the list's own. The rest (bodies, buckets, what a carrier names): known with the list.
     std::uint64_t headers = 0;
     std::uint64_t rest = 0;
+    // What the limit was made of before a list was held: it does not fall below that.
+    std::uint64_t first = 0;
     bool list_held = false;
 
-    std::uint64_t limit_ms(std::uint64_t timeout_s) const noexcept { return (headers + rest) * timeout_s * 1000; }
+    std::uint64_t limit_ms(std::uint64_t timeout_s) const noexcept {
+        return std::max(first, headers + rest) * timeout_s * 1000;
+    }
     bool over(std::uint64_t timeout_s, std::uint64_t away_ms = 0) const noexcept {
         return spent_ms + away_ms >= limit_ms(timeout_s);
     }
@@ -182,7 +188,7 @@ public:
 private:
     void join(Server& s) {
         s.member = true;
-        if (s.clock.headers == 0) s.clock.headers = first_requests_;
+        if (s.clock.headers == 0) s.clock.headers = s.clock.first = first_requests_;
     }
     void close() {
         closed_ = true;

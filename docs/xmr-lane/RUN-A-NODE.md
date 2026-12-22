@@ -327,8 +327,8 @@ gives jobs on that chain as long as no peer shows one with more work.
 
 How long: a few minutes with peers that answer well. A peer that answers slowly,
 or not at all, holds the node until it used the time its own chain needs: the
-number of requests times 11 s (`--pathb-abandon-timeout`). A silent one: 6 requests,
-66 s. One that sends everything as slowly as it may: 38 min 30 s for the shortest
+number of requests, at least 6, times 11 s (`--pathb-abandon-timeout`). A silent
+one: 66 s. One that sends everything as slowly as it may: 38 min 30 s for the shortest
 pool, about 68 min for a usual one, for each address, one after another. An
 address that nobody answers at costs up to 13 s. When no address of the lists
 answers, the node compares the pool nodes that are linked at that moment. The
