@@ -4675,16 +4675,16 @@ void compare() {
               "compare: no pause after an unserved end while another server can be asked" + c.str());
     }
     // the limit is the candidate's own: a short first chain sets nothing; the honest server answers each request at the
-    // abandon timeout
+    // abandon timeout, and its chain needs more requests than the first count allows
     {
         Comparing c(net);
-        const std::unique_ptr<KatNode> S = young_chain(net, k, 740000);
-        KatServer f(*S, 441), h(*H, 442);
+        const std::unique_ptr<KatNode> S = young_chain(net, k, 740000), L = young_chain(net, 7 * k, 741000);
+        KatServer f(*S, 441), h(*L, 442);
         h.reply_ms = kP53 * 1000;
         c.up(f);
         c.up(h);
         const bool over = c.run(kLong);
-        check(over && h.requests == 1 + 3 && c.took(*H),
+        check(over && h.requests == 1 + 7 && 1 + 7 > kFirst && c.took(*L),
               "compare: a short first chain does not limit a longer one: the honest server has its own requests" + c.str());
     }
     // a chain whose span names two side branches: each attempt asks for both, and its limit is what one attempt needs. The
