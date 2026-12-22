@@ -2825,9 +2825,8 @@ private:
         std::shared_ptr<JoinAttempt> list;
         BoundWork work;  // its counted work, with the headers counted since (raise_best), to `tip`
         Hash32 tip{};
-        std::uint64_t top = 0;                      // the position of `tip`
         std::optional<CarrierTree::SideFold> fold;  // the state after `tip`
-        bool level = false;  // a server's pages of the last raise_best reach `tip`: it is counted as far as its servers show
+        bool level = false;  // a server's pages of the last raise_best reach it: it is counted as far as its servers show
     };
     struct Turn {
         AttemptQueue::Pair pair;
@@ -2957,25 +2956,39 @@ private:
     // The best chain stands at the tip its headers' turn saw, while a later candidate counts the time since. So before one
     // replaces it in the comparison, each server that showed its headers is asked for what stands above the last header
     // counted, page below page and on its own clock, and that is counted: linked, at its window's difficulty and hashed at
-    // it. Where no server's pages reach down to that header, the best is compared as it stands.
+    // it. A server's chain can have left that header meanwhile (another share at its position): then what stands above the
+    // highest header that the best's own state holds is counted, in place of the state's work above that one. Where no
+    // server's pages reach down to such a header, the best is compared as it stands. This work decides only which completed
+    // chain waits for an attempt after the hand-over: what is taken is the state (beats_own reads nothing else). A raise comes
+    // once a completed rival, so S servers give at most S x S of a server's pages; hashing them is this node's own time, on
+    // no server's clock.
     void raise_best() {
         if (!best_->fold) return;
         best_->level = false;
         for (const auto& [addr, l] : lists_) {
             JoinServers::Server* s = shows_now(addr, l, *best_->list);
             if (s == nullptr) continue;
-            const std::optional<std::vector<CarrierHeader>> above = pages_above(*links_.at(*s->links.begin()), s->clock);
+            const std::optional<Above> above = pages_above(*links_.at(*s->links.begin()), s->clock);
             if (!above) continue;
             best_->level = true;
             count_above(*above, s->clock);
         }
     }
-    // A server's headers above the last one counted, up to its tip of now, oldest first; none: its pages do not link down to
-    // that one, or its clock is spent before. At most as many pages as its whole list took, or as the smallest span's takes
-    // where that is more.
-    std::optional<std::vector<CarrierHeader>> pages_above(JoinLink& link, ServerClock& clock) {
-        std::vector<CarrierHeader> v;  // newest first
-        Hash32 stop{};                 // the parent of the lowest one
+    // The lowest position that the best chain's state counts; `id` is a header of its chain from there up.
+    std::uint64_t best_lo() const { return best_->state->young ? 1 : best_->state->x1 + 1; }
+    bool best_holds(const Hash32& id) const {
+        return best_->state->on_chain(id) && *best_->state->pos_of(id) >= best_lo();
+    }
+    struct Above {
+        std::vector<CarrierHeader> v;
+        Hash32 from{};  // the header they stand on: the last one counted, or one that the best's state holds
+    };
+    // A server's headers above the last one counted, or above the highest one that the best's state holds, up to its tip of
+    // now, oldest first; none: its pages do not link down to such a one, or its clock is spent before. At most as many pages
+    // as its whole list took, or as the smallest span's takes where that is more.
+    std::optional<Above> pages_above(JoinLink& link, ServerClock& clock) {
+        Above a;        // newest first
+        Hash32 stop{};  // the parent of the lowest one
         (void)link.take_spent_ms();
         for (std::uint64_t n = std::max(clock.headers, join_first_requests(in_)); n > 0 && !clock.over(timeout_); --n) {
             const ChainHeaders r = link.headers(stop, join_header_page(in_), timeout_);
@@ -2984,22 +2997,23 @@ private:
             for (auto h = r.headers.rbegin(); h != r.headers.rend(); ++h) {
                 const Hash32 id = receipt_id(h->own);
                 if (stop != Hash32{} && id != stop) return std::nullopt;
-                if (id != best_->tip) {
-                    v.push_back(*h);
-                    stop = h->own.side.tip;
+                a.from = id;
+                if (id != best_->tip && !best_holds(id)) {
+                    a.v.push_back(*h);
+                    a.from = stop = h->own.side.tip;
                 }
-                if (id == best_->tip || stop == best_->tip) {
-                    std::reverse(v.begin(), v.end());
-                    return v;
-                }
+                if (a.from != best_->tip && !best_holds(a.from)) continue;
+                if (a.v.empty() && a.from != best_->tip) return std::nullopt;  // it stands further back
+                std::reverse(a.v.begin(), a.v.end());
+                return a;
             }
-            if (r.first_pos <= best_->top) return std::nullopt;  // its chain has another header at that position
+            if (r.first_pos <= best_lo()) return std::nullopt;  // another chain at every position that counts
         }
         return std::nullopt;
     }
-    void count_above(const std::vector<CarrierHeader>& above, ServerClock& clock) {
+    void count_above(const Above& above, ServerClock& clock) {
         std::vector<CarrierAnnounce> ann;
-        for (const CarrierHeader& c : above) {
+        for (const CarrierHeader& c : above.v) {
             const ReceiptBodyV3& o = c.own;
             std::uint64_t h = join_detail::height_of(in_, o);
             if (h == 0 && in_.fetch_context && !clock.over(timeout_)) {
@@ -3011,18 +3025,35 @@ private:
             if (h == 0) break;
             ann.push_back(CarrierAnnounce{receipt_id(o), o.side.tip, h, o.side.receipts_root, o.side.ballot});
         }
-        CarrierTree::SideFold f = *best_->fold;
+        const bool further = above.from == best_->tip;
+        BoundWork work;
+        std::optional<CarrierTree::SideFold> f;
+        if (further) {
+            work = best_->work;
+            f = best_->fold;
+        } else {  // a branch: on the state's work up to where it leaves, so that no position counts twice
+            const JoinedState& s = *best_->state;
+            for (std::uint64_t x = best_lo(), top = *s.pos_of(above.from); x <= top; ++x) {
+                const CarrierNode& n = *s.tree->find(*s.store->best_at(x));
+                work.add(n.h, n.d);
+            }
+            f = s.tree->side_fold_at(above.from);
+        }
+        if (!f) return;
+        Hash32 tip = above.from;
         std::size_t k = 0;
         const std::vector<SideHeader> side =
-                CarrierTree::step_side_headers(f, ann, [&](const CarrierAnnounce&, std::uint64_t d) {
-                    const CarrierHeader& h = above[k++];
+                CarrierTree::step_side_headers(*f, ann, [&](const CarrierAnnounce&, std::uint64_t d) {
+                    const CarrierHeader& h = above.v[k++];
                     return h.own.side.t_origin == d && join_detail::header_path_ok(in_, h);
                 });
         for (std::size_t n = 0; n < side.size() && side[n].check == HeaderCheck::Passed; ++n) {
-            best_->work.add(ann[n].h, side[n].work);
-            best_->tip = side[n].id;
-            ++best_->top;
+            work.add(ann[n].h, side[n].work);
+            tip = side[n].id;
         }
+        if (!further && !beats_best(work, tip)) return;  // the branch counts no more than what was counted
+        best_->work = std::move(work);
+        best_->tip = tip;
         best_->fold = std::move(f);
     }
     // The best chain's work at its L, its own computed #9 alone.
@@ -3117,7 +3148,6 @@ private:
         b.list = lists_.at(addr).att;
         b.work = *b.state->bound_work();
         b.tip = rep.tip;
-        b.top = rep.L;
         b.fold = b.state->tree->side_fold_at(rep.tip);
         best_ = std::move(b);
         for (auto& [at, l] : lists_) {

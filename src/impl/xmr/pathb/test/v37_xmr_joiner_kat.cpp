@@ -4906,6 +4906,47 @@ void compare() {
               "compare: a best chain replaced as it stood is attempted again after the hand-over" +
                       (r ? ": " + rep_desc(*r) : std::string(": no attempt")));
     }
+    // the best chain's server left its last counted header meanwhile: another share came at a position the best counts. What
+    // stands above the highest header the best's own state holds is counted, on the state's work up to there alone. `leaves`:
+    // the last position both chains have; `to`: the server's new tip; `page`: the headers a page of it holds. The later
+    // chain has 4 k. (1) 5 k against it: it waits. (2) 3 k + 1: it replaces the best; with the state's work above k left in
+    // the sum, two branches at the same heights, the best would count 5 k + 1. (3) that branch is not reached in the pages
+    // the best's list allows: the best is compared as it stands
+    struct Left {
+        std::uint64_t leaves, to, page;
+        bool stays;
+    };
+    for (const Left& w : {Left{3 * k - 1, 5 * k, UINT64_MAX, true}, Left{k, 3 * k + 1, UINT64_MAX, false},
+                          Left{k, 5 * k, 1, false}}) {
+        const std::unique_ptr<KatNode> G = young_chain(net, w.leaves, 781000), C = young_chain(net, 4 * k, 790000);
+        auto moved = std::make_unique<KatNode>(*G);
+        ChainShape first, other;
+        first.nonce0 = 782000;
+        other.nonce0 = 783000;
+        grow(*G, 3 * k - w.leaves, first);
+        grow(*moved, w.to - w.leaves, other);
+        Comparing c(net);
+        KatServer g(*G, 507), now(*moved, 507), l(*C, 508);
+        g.on_headers = [&](const pb::Hash32& stop, pb::ChainHeaders& out) {
+            if (g.header_requests > 1) out = now.headers(stop, w.page, kP53);
+        };
+        c.up(g);
+        c.up(l);
+        const bool over = c.run(kLong);
+        const std::string at = " (left at " + std::to_string(w.leaves) + ", " + std::to_string(w.to) + " now, " +
+                               std::to_string(now.header_requests) + " pages)" + c.str();
+        check(over && c.count(507, pb::AttemptEnd::Completed) == 1 && c.count(508, pb::AttemptEnd::Completed) == 1
+                      && now.header_requests == (w.page == 1 ? kFirst : 1) && c.took(w.stays ? *G : *C),
+              std::string("compare: the best chain's server left its last header: ") +
+                      (w.stays ? "its branch counts more than the later chain, which waits"
+                               : w.page == 1 ? "no more pages than its list allows, and the best as it stands"
+                                             : "the state's work above that header is not in the sum") + at);
+        if (!w.stays) continue;
+        const std::optional<pb::AttemptReport> r = c.j.run_next();
+        check(r && r->server == 508 && r->end == pb::AttemptEnd::Completed && c.j.last_switch().replaced && c.took(*C),
+              "compare: a completed chain that lost to such a branch is attempted again after the hand-over" +
+                      (r ? ": " + rep_desc(*r) : std::string(": no attempt")));
+    }
     // a chain that forks above the best one's x1, its server linked after the best completed: no node holds that best yet,
     // so the two sums decide
     {
