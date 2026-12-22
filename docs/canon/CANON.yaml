@@ -172,6 +172,22 @@ rules:
         scope: xmr_lane_code
         min: 2
         max: 2
+      - name: first-share-range
+        type: required
+        pattern: 'return pos_tip == 0 \? FreshRange\{first_least, p\.open_bins - 1\} : FreshRange\{0, p\.fresh_max\};'
+        paths: [src/impl/xmr/pathb/pathb_params.hpp]
+        code_only: true
+      - name: first-share-least
+        type: required
+        pattern: 'kGenesisMinDepth = CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW;[^}]*return network == LaneNet::Regtest \? 0 : kGenesisMinDepth;'
+        paths: [src/impl/xmr/pathb/pathb_lane_rules.hpp]
+        code_only: true
+      - name: first-share-least-60
+        type: constant
+        pattern: '\bMINED_MONEY_UNLOCK_WINDOW\s*=\s*([0-9]+)'
+        paths: [src/impl/xmr/coin/coin_xmr.hpp]
+        min: 60
+        max: 60
       - name: engine-n-ctx-bins
         type: constant
         pattern: '\bN_CTX_BINS\s*=\s*([0-9]+)'
@@ -1101,7 +1117,7 @@ rules:
 
   - id: C42
     title: catch-up template
-    statement: 'Mandatory builder rule in every build: with t the best tip and M the Monero main height, if M + 1 - h(t) > fresh_max the template is built on the main-chain block at height h(t) + fresh_max - 1 (template height h(t) + fresh_max); if M + 1 < h(t), on prev_id(t); on position 0 F - 1 takes the place of fresh_max (the pool''s first carrier stands on the Monero main tip while that is at most F - 1 heights above); no consensus check reads it.'
+    statement: 'Mandatory builder rule in every build: with t the best tip and M the Monero main height, if M + 1 - h(t) > fresh_max the template is built on the main-chain block at height h(t) + fresh_max - 1 (template height h(t) + fresh_max); if M + 1 < h(t), on prev_id(t); on position 0 F - 1 takes the place of fresh_max (the pool''s first carrier stands on the Monero main tip while that is at most F - 1 heights above), and there is no template there while M + 1 - h(t) is below the least of C03 (60; regtest has none); no consensus check reads it.'
     source: 'ref: the:C42'
     ruling: 'ref: the:C42'
     scope: [src/impl/xmr/native/template/, src/impl/xmr/template/, src/c2pool/v37/xmr/]
