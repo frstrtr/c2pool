@@ -755,15 +755,35 @@ chain index to `--native-snapshot-path` on a clean stop, and also every 300
 seconds (`--native-snapshot-every`), with the output-set overlay next to it
 (`<snapshot>.outset`).
 
+**The files of a snapshot.** They stand beside each other, and a restart needs
+all of them:
+
+| File | What it holds |
+|---|---|
+| `<snapshot>` | the chain index |
+| `<snapshot>.outset` | the outputs and key images of the newest Monero blocks, at most 4,094 of them at the tip, and the list of the parts |
+| `<snapshot>.outset.part-<height>-<sha256>` | those of the older blocks since the anchor: a part, 2,048 blocks a file, written once and never changed. A new one comes about every three days. |
+
+To copy or move a snapshot, stop the node first and take every file whose name
+begins with the snapshot's (`cp native.snap* /new/place/`). When a part is
+missing, or its bytes do not give the digest in its name, the start names that
+file and walks again from the anchor. Do not delete a part by hand: the node
+removes those it no longer needs.
+
+The parts are what grows: 10 to 15 MB each at the average of Monero's past
+blocks, 1.3 to 1.9 GB a year. They begin anew with each newer anchor.
+
 A save writes the new index and its new overlay beside the old ones
 (`<snapshot>.tmp`, `<snapshot>.outset.next`) and lets the old ones go only
 when both new files are whole. So the disk needs free room for a second copy
-of both files: two indexes and two overlays are there at once. With less, the
+of these two: two indexes and two overlays are there at once. With less, the
 log says `[snapshot] WRITE FAILED ... No space left on device; a save needs
 room for a second image and a second overlay ...`. The files on the disk stay
 as they were, and a restart resumes from that older index and walks the rest.
-Free some room and the next save goes through; or stop the node, copy both
+Free some room and the next save goes through; or stop the node, copy all its
 files to a larger disk and start it with `--native-snapshot-path` there.
+`[snapshot] a part of final output-set blocks was not written` means the same
+for a part: its blocks stay in the overlay, which grows until there is room.
 
 `[snapshot] cannot sync the directory of ...` (said once) means that this file
 system does not promise that new files keep their names over a power cut. The
@@ -776,6 +796,19 @@ Restart it with the same command. It confirms the anchor again (gate 4),
 then resumes from the saved index when the index and its overlay match.
 Otherwise it re-walks from the anchor. The Path B store in `--data-dir`
 keeps the carrier chain. Do not delete `--data-dir` between restarts.
+
+**From an older release and back.** The files of a release that made no parts
+are taken as they are. The first start makes the parts out of them before it
+gives work (`[snapshot] 30 parts of 2048 final output-set blocks each written`:
+one every 2,048 blocks since the anchor), so it needs free room for one more
+overlay and takes longer than the later ones. The way back costs a walk: an older release does
+not read an overlay that lists parts (`overlay version is not one this build
+writes`) and starts from its anchor again.
+
+`[output-set] ALARM: the output set ...` means that the node's list of outputs
+no longer matches the Monero chain. The node goes on, but it takes no new
+transactions with ring signatures into its blocks and saves no snapshot. Restart
+it: it resumes from the last good snapshot.
 
 **The same command works at any pool age.** The node keeps at least the last 2,048
 Monero blocks as rows, about 2.8 days. While the pool's starting block is among
