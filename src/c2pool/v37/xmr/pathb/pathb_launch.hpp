@@ -179,7 +179,8 @@ inline std::string launch_reason_text(LaunchReason r) {
                    " s old by this node's clock: the monerod it connects to may itself be behind the network, or the clock "
                    "is wrong";
         case LaunchReason::BlockNotHeld:
-            return "the launch order does not count: the starting block is not on this node's Monero chain";
+            return "the launch order does not count: the starting block is not among this node's Monero rows, or another "
+                   "block stands there";
         case LaunchReason::TooEarly:
             return "the launch order waits: the starting block is less than " + std::to_string(kLaunchDepthFirst) +
                    " blocks deep";

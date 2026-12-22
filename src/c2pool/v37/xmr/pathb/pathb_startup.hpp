@@ -21,7 +21,10 @@
 //        the node's Monero rows hold H: its row is the block named
 //          (genesis_chain_refusal), and deep enough;
 //        the rows do not hold H and the own store has a chain: that chain
-//          began on this block, checked on this disk then;
+//          began on this block. The node read the block's row then, or its
+//          Monero peers confirmed the block. A store begun with a raw identity
+//          was never held against a block hash: its pool id and its height are
+//          all it vouches for;
 //        H is above the rows: the start waits for the node's own walk;
 //        H is below the rows: a derived identity names the block, so Monero
 //          peers are asked for it by its id; a raw one names none: refused.
@@ -204,7 +207,8 @@ inline StartupResult start_block_checks(const StartupInputs& in, StartupResult o
             if (std::string r = genesis_chain_refusal(id.spec, *at, in.monero_tip, 0); !r.empty()) return refuse(std::move(r));
         out.genesis_prev = *at;
     } else if (head && head->best_pos > 0) {
-        // its chain began on this block: the row was read then, that deep, on this disk
+        // its chain began on this block: this node read the block's row then, or its Monero peers confirmed the block (a
+        // store begun with a raw identity was never held against a block hash)
         if (derived) out.genesis_prev = id.spec.block_hash;
         out.notes.push_back(start_vouched_line(out));
         return out;
@@ -371,9 +375,9 @@ inline StartAsk start_ask_of(const Ask& a) {
     return out;
 }
 
-// The answers in words. `a.asked` counts the peers asked; none: there was nobody to ask.
+// The answers in words. `a.asked` counts the peers asked; none: no peer was there, or none could take the request.
 inline std::string asked_words(const StartAsk& a) {
-    return a.asked == 0 ? "no Monero peer was there to ask" : "asked " + std::to_string(a.asked) + " Monero peers";
+    return a.asked == 0 ? "no Monero peer could be asked" : "asked " + std::to_string(a.asked) + " Monero peers";
 }
 inline std::string start_confirmed_line(const StartupResult& r, const StartAsk& a) {
     const std::string h = "H=" + std::to_string(r.identity.height);

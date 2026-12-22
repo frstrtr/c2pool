@@ -311,13 +311,17 @@ inline std::uint64_t head_starting_height(const StoreHead& h) noexcept { return 
 
 // The height of the identity given at a start against the head of the node's own store of that pool. The pool id fixes
 // the network, the chain id, the block hash and the headline; the height is the one thing outside it, so it alone is
-// compared. "" = the store began there; else the refusal, both heights named.
+// compared. "" = the store began there; else the refusal, both heights named. A store at its first position holds no
+// share, so it may be the store that is wrong: then the refusal says that it can go.
 inline std::string store_height_refusal(const StoreHead& head, const PoolIdentity& id) {
     const std::optional<GenesisPosition> g0 = genesis_position(id);
     if (g0 && head.h0 == g0->height) return {};
     return "genesis: the pool identity given says H=" + std::to_string(id.height) +
            ", but this node's own store of this pool began at H=" + std::to_string(head_starting_height(head)) +
-           ": check the height given; the store stays as it is";
+           ": check the height given; the store stays as it is" +
+           (head.best_pos == 0 ? ". It is at its first position and holds no share: if the height given is right, move its "
+                                 "directory under pathb_db away and start again"
+                               : "");
 }
 
 // One line when the same pool is given in the other form than the store was written with (derived, raw): the pool id is

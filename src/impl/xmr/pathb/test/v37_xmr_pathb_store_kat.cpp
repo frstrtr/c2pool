@@ -641,6 +641,12 @@ void head_reads() {
         check(same.empty() && !below.empty() && above.find("says H=" + std::to_string(kPoolH + 1)) != std::string::npos
                       && above.find("began at H=" + std::to_string(kPoolH) + ":") != std::string::npos,
               "(9) the store's starting height: the same one passes, another one is refused with both named");
+        pb::StoreHead begun = *h;
+        begun.best_pos = 0;
+        const std::string first = pb::store_height_refusal(begun, id);
+        check(first.find("holds no share") != std::string::npos && first.find("move its directory") != std::string::npos
+                      && below.find("holds no share") == std::string::npos && below.find("move") == std::string::npos,
+              "(9) ... a store at its first position may be moved away, and a store with shares is never said to be empty");
         // the same pool given in the other form: a line, no refusal
         pb::PoolIdentity derived = h->identity;
         derived.form = pb::GenesisForm::Derived;

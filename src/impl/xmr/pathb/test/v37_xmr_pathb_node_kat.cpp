@@ -2028,7 +2028,7 @@ void startwait() {
             n.answers = {anybody ? none : pb::StartAsk{A::NoAnswer, 0, 0}};
             const pb::StartOutcome r = n.go();
             check(r.result.refused == pb::StartupStep::GenesisChain && n.pauses == 0 && has(r.result.why, "none served it")
-                          && has(r.result.why, anybody ? "asked 4 Monero peers" : "no Monero peer was there to ask"),
+                          && has(r.result.why, anybody ? "asked 4 Monero peers" : "no Monero peer could be asked"),
                   std::string("startwait: ... nobody serves it: refused, with who was asked (") +
                           (anybody ? "four peers" : "no peer there") + ")");
         }
@@ -2281,6 +2281,9 @@ void launchorder() {
     check(has(old_text, "the launch order waits") && has(old_text, std::to_string(limit) + " s old by this node's clock")
                   && has(old_text, "may itself be behind the network"),
           "launchorder: the status says that the newest Monero block is too old, by whose clock, and what may be wrong");
+    const std::string not_held = pb::launch_reason_text(R::BlockNotHeld);
+    check(has(not_held, "not among this node's Monero rows") && has(not_held, "another block stands there"),
+          "launchorder: the status says of a starting block not held that its row is missing or another block's");
 }
 
 // ---------------------------------------------------------------------------
