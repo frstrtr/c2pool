@@ -74,9 +74,8 @@
 //   SR15 the life of a job by time: five templates pushed one after another,
 //        and a share and a Monero block on the job before them are taken; once
 //        three times --poll-ms have passed the next job takes that one, a share
-//        on it is answered "Invalid job id", and one on a younger job is OK. A
-//        job the source dropped before the session was given its next one:
-//        "Stale share".
+//        on it is answered "Stale share", and one on a younger job is OK; so is
+//        one on a job the source dropped before the session was given its next.
 // Stub verifier (no RandomX), no monerod. Ephemeral loopback port.
 // Nonzero exit on any failure.
 // ===========================================================================
@@ -1132,8 +1131,8 @@ int main() {
         const std::string r3 = read_line(c, 3000);
         send_line(c, submit_line(4, first, 3));
         const std::string r4 = read_line(c, 3000);
-        check("SR15 its time over, the next job takes it: a share on it is answered \"Invalid job id\", one on the job after it OK",
-              !j7.empty() && r3.find("\"id\":3,") != std::string::npos && r3.find("Invalid job id") != std::string::npos &&
+        check("SR15 its time over, the next job takes it: a share on it is answered \"Stale share\", one on the job after it OK",
+              !j7.empty() && r3.find("\"id\":3,") != std::string::npos && r3.find("Stale share") != std::string::npos &&
                   ok_to(r4, 4) && s15.counted.load() == 2 && s15.blocks.load() == 2,
               "r3='" + r3.substr(0, 90) + "' r4='" + r4.substr(0, 60) + "'");
         now15 = 1 + 2 * life;                                // the time of the fifth is over: the job after it came at 1 + life

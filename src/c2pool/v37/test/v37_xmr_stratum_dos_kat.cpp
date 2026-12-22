@@ -99,8 +99,8 @@
 //        token back; one on a job whose template is gone gives none
 //   SD31 a share this node could not hash gives its token back
 //   SD32 a finished work gives one token back: the first of 300 proven shares
-//        sent again is refused as repeated; a pair is forgotten once its job
-//        has left the session's ring
+//        sent again is refused as repeated; once its job has left the session's
+//        ring the pair is forgotten and the share stale, the session lives
 //   SD33 at --stratum-min-diff-shift 3 a token comes back at the job's own
 //        target, an eighth of the lane's difficulty; a hash that misses it
 //        gives none
@@ -1716,10 +1716,10 @@ int main() {
         const int fresh = answered(fd, 5010, newest, 47000, 1, "");
         send_line(fd, submit_req(5011, jid, 47000));
         const std::string late = read_line(fd, kEventLimitMs);
-        check("SD32 once its job has left the session's ring the pair is forgotten: refused for its job, not as repeated, and "
-              "not hashed",
-              !newest.empty() && newest != jid && fresh == 1 && reply_to(late, 5011) && is_error(late) &&
-                  late.find("Duplicate") == std::string::npos && R.ver.hashes.load() == 301,
+        check("SD32 once its job has left the session's ring the pair is forgotten: the share is stale, not repeated, and not "
+              "hashed; the connection stays",
+              !newest.empty() && newest != jid && fresh == 1 && reply_to(late, 5011) &&
+                  late.find("Stale share") != std::string::npos && R.ver.hashes.load() == 301 && R.L.stats().closed == 0,
               "newest=" + newest + " late='" + late.substr(0, 80) + "' hashes=" + std::to_string(R.ver.hashes.load()));
         if (fd >= 0) ::close(fd);
         R.L.stop();

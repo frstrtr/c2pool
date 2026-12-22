@@ -380,12 +380,16 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
             StratumDialect::build_error(req_id, submit_error_message(perr)));
     }
 
+    // A job of this session that has left its ring: the share is late, not wrong
+    // ("Invalid job id" makes a miner program close its connection). An id that
+    // the session was never given is.
     XmrStratumSession::SavedJob sj;
     if (!s.find_job(ps.job_id, sj)) {
         return m_transport.send_line(
             s.client_id(),
             StratumDialect::build_error(req_id,
-                                        submit_error_message(SubmitError::InvalidJobId)));
+                                        submit_error_message(s.gave_job(ps.job_id) ? SubmitError::Stale
+                                                                                   : SubmitError::InvalidJobId)));
     }
 
     // Rebuild the byte-identical blob for (template_id, extra_nonce). If the
