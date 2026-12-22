@@ -182,6 +182,11 @@ rules:
         pattern: 'kGenesisMinDepth = CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW;[^}]*return network == LaneNet::Regtest \? 0 : kGenesisMinDepth;'
         paths: [src/impl/xmr/pathb/pathb_lane_rules.hpp]
         code_only: true
+      - name: first-share-least-monero
+        type: required
+        pattern: 'CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW\s*=\s*::xmr::coin::MINED_MONEY_UNLOCK_WINDOW;'
+        paths: [src/impl/xmr/pathb/pathb_params.hpp]
+        code_only: true
       - name: first-share-least-60
         type: constant
         pattern: '\bMINED_MONEY_UNLOCK_WINDOW\s*=\s*([0-9]+)'
