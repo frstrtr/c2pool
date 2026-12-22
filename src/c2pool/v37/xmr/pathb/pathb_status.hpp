@@ -21,6 +21,8 @@
 //                            mmr_root= on status: up=
 //   behind Monero:           while the newest share held here stands too far
 //                            below the Monero tip for the next one to reach it
+//   comparing:               while a node without a chain compares the chains
+//                            of its servers before it takes one
 //
 // Header-only.
 // ---------------------------------------------------------------------------
@@ -153,6 +155,35 @@ inline std::optional<std::string> status_behind_line(std::uint64_t share_on, std
             "most, and no work here can find a Monero block before it is level again; the recorded shares are paid by the "
             "blocks found after that",
             u(share_on), u(monero), u(monero - share_on), u(fresh));
+}
+
+// serve_pathb's status block, while a node without a chain compares its servers' chains (Joiner::WaitState): how many, how
+// many are left, the greatest chain so far, and the time that is left at most: each server's own limit less what it used,
+// one after another. A limit is known as far as the server showed its chain.
+struct ComparisonStatus {
+    bool stands = false;
+    bool tries = false;  // an address of the lists was not tried yet
+    bool level = true;   // the Monero view is level
+    std::size_t servers = 0;
+    std::size_t open = 0;
+    std::optional<std::uint64_t> best_pos;
+    std::uint64_t at_most_s = 0;
+};
+inline std::optional<std::string> status_comparison_line(const ComparisonStatus& c) {
+    using status_detail::u;
+    if (!c.stands) return std::nullopt;
+    std::string s = status_detail::fmt(
+            "  comparing: this node has not taken a chain of the pool yet and gives no job: it compares the chains of %zu "
+            "server(s) first, %zu of them still to go",
+            c.servers, c.open);
+    if (c.best_pos) s += status_detail::fmt("; the greatest chain so far ends at position %llu", u(*c.best_pos));
+    if (c.tries)
+        s += "; an address of its lists is not tried yet";
+    else if (!c.level)
+        s += "; its Monero view is not level, and a server's chain that waits for that has no limit";
+    else
+        s += status_detail::fmt("; %llu s more at most, as far as those servers showed their chains", u(c.at_most_s));
+    return s;
 }
 
 // serve_pathb's status block: the line after `  time: t=`: the first 16 hex digits of the current template's tip, the

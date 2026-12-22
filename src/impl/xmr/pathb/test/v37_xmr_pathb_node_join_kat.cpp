@@ -128,6 +128,7 @@
 
 #include "c2pool/v37/xmr/pathb/pathb_relay_node.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_startup.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_status.hpp"
 
 #include "pathb_kat_join.hpp"
 #include "pathb_kat_node.hpp"
@@ -3762,6 +3763,12 @@ bool joiner_page(const std::vector<std::uint8_t>& req) {
     return !req.empty() && req[0] == pb::kOpFcGetHeaders && pb::decode_fc_getheaders(req, 0, q).ok() && q.from == pb::Hash32{};
 }
 
+// The status block's line for a comparison, as the program builds it.
+std::string status_line(const pb::PathbNode& n) {
+    const pb::Joiner::WaitState w = n.comparison();
+    return pb::status_comparison_line({w.stands, w.tries, w.level, w.servers, w.open, w.best_L, w.at_most_s}).value_or("none");
+}
+
 // The owner lists F and H. H's link is up and its HELLO late: the first completed chain, F, waits in memory. Nothing of it
 // is stored, named or signed, no job is given. Then H is compared and taken, and no work is lost.
 void waitlisted() {
@@ -3792,6 +3799,10 @@ void waitlisted() {
           "waitlisted: the first completed chain is kept in memory: not stored, not named in HELLO, no job");
     check(w.said("it compares the chains of its servers before it takes one") && w.said("1 server(s) so far"),
           "waitlisted: the log says that the comparison begins");
+    check(status_line(w.node()) == "  comparing: this node has not taken a chain of the pool yet and gives no job: it compares "
+                                   "the chains of 1 server(s) first, 0 of them still to go; the greatest chain so far ends at "
+                                   "position " + std::to_string(2 * kBatch) + "; an address of its lists is not tried yet",
+          "waitlisted: the status says what it waits for: " + status_line(w.node()));
     w.links.say_hello(hh);
     w.links.run();
     const bool joins = w.node().joiner().servers().of(hh) != nullptr && w.node().joiner().servers().of(hh)->member;
@@ -3800,6 +3811,7 @@ void waitlisted() {
                   && st->sw.uncompared == 0 && w.node().tree().best().id == H->store.best_tip() && w.kv->data != before,
           "waitlisted: an own dial past HELLO after the first completion is compared too, and its greater chain is taken");
     check(w.said("the comparison is over: 2 server(s), 0 of them without a verdict"), "waitlisted: the log says how it ended");
+    check(status_line(w.node()) == "none", "waitlisted: no comparison, no status line");
     for (int i = 0; i < 40 && !w.node().caught_up(); ++i) w.second();
     check(w.node().caught_up() && w.kv->data.count(pb::store_keys::caught(0)) != 0
                   && w.node().tree().best().id == H->store.best_tip(),
@@ -3910,6 +3922,18 @@ void waitlaunch() {
         st = w.step();
         best = w.node().comparison().best_L.has_value();
     }
+    // the silent server used one reply's time and one pause; its need: the smallest span's headers, as nothing is known of it
+    const pb::JoinInputs in = [&] {
+        pb::JoinInputs x;
+        x.journal_depth = w.node().config().journal_depth;
+        x.buffers = w.node().config().buffers;
+        x.headers_frame_bytes = w.node().frame_bytes_headers();
+        return x;
+    }();
+    const std::uint64_t left = (pb::join_first_requests(in) - 2) * w.node().config().abandon_timeout_s;
+    check(status_line(w.node()).find("the chains of 2 server(s) first, 1 of them still to go") != std::string::npos
+                  && status_line(w.node()).find("; " + std::to_string(left) + " s more at most") != std::string::npos,
+          "waitlaunch: the status gives the time left on the silent server's clock: " + status_line(w.node()));
     w.links.disconnect(a);
     w.links.disconnect(m);
     w.links.run();

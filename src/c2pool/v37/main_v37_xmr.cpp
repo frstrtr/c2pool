@@ -1862,6 +1862,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         bool first_position = false;                               // the best tip is the first position
         pb::LaunchReason launch = pb::LaunchReason::NotGiven;      // does the launch order count now, or why not
         bool rests_on_claims = false;
+        pb::ComparisonStatus comparison;  // a node without a chain compares its servers' chains
         std::size_t pending = 0;
         std::size_t deferred = 0;
         std::uint64_t pending_digest = 0;
@@ -1901,6 +1902,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.first_position = n.at_first_position();
             v.launch = n.launch_reason();
             v.rests_on_claims = n.rests_on_claims();
+            const pb::Joiner::WaitState cw = n.comparison();
+            v.comparison = pb::ComparisonStatus{cw.stands, cw.tries, cw.level, cw.servers, cw.open, cw.best_L, cw.at_most_s};
             v.pending = n.pending().size();
             v.deferred = n.deferred().size();
             for (const pb::PendingReceipt* r : n.pending().all()) {
@@ -2307,6 +2310,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                                 ? std::nullopt
                                 : pb::status_behind_line(nv.share_on, tipm ? tipm->height : 0, P.fresh_max))
                 std::printf("%s\n", bl->c_str());
+            if (const std::optional<std::string> cl = pb::status_comparison_line(nv.comparison))
+                std::printf("%s\n", cl->c_str());
             if (lane_state.late_since != 0)
                 std::printf("%s\n", LaneSuspendState::late_line(lane_state.late_since).c_str());
             if (nv.poisoned || fork_fuse || template_kept || nv.coinbase_internal != 0 || nv.hold.hold)

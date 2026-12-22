@@ -2728,6 +2728,7 @@ public:
         std::size_t incoming_only = 0;
         std::optional<std::uint64_t> best_L;
         std::uint64_t at_most_s = 0;  // the time those servers have left on their clocks, one after another
+        bool level = true;            // the node's Monero view is level: until it is, what waits for it has no limit
     };
     WaitState wait_state() const {
         WaitState w;
@@ -2735,6 +2736,7 @@ public:
         w.tries = servers_.begun() && !servers_.closed();
         w.servers = servers_.members();
         w.incoming_only = servers_.incoming_only();
+        w.level = level();
         if (best_) w.best_L = best_->L;
         const std::uint64_t now = now_ms();
         std::uint64_t left = 0;
