@@ -33,6 +33,8 @@
 
 // Core includes
 #include <core/view_block_hashes.hpp>   // core::found_block_hashes_in (block_hashes of a view)
+#include <core/share_gate.hpp>          // no miners while the node still downloads shares
+#include <core/stratum_server.hpp>
 #include <core/settings.hpp>
 #include <core/fileconfig.hpp>
 #include <core/core_util.hpp>
@@ -2601,10 +2603,9 @@ int main(int argc, char* argv[]) {
     const ltc::NetworkPlan net_plan = ltc::plan_network(ltc::NetworkPlanInputs{
         offline, /*sharechain_port_set=*/cli_explicit.count("p2p_port") > 0 || p2p_port_from_config});
 
-    // WAIT mode: block genesis share creation until peers deliver the
-    // sharechain.  GENESIS/AUTO start unlocked.  Set to true after
-    // startup-mode checks complete (peers delivered or mode != WAIT).
-    std::atomic<bool> share_creation_ready{startup_mode != StartupMode::WAIT};
+    // Whether this node may make the first share of a chain (the share gate,
+    // core/share_gate.hpp): not in WAIT mode, the default.
+    const bool may_start_chain = startup_mode != StartupMode::WAIT;
 
     // -----------------------------------------------------------------------
     // Post-parse: add file sink (initial Logger::init() was console-only)
@@ -6332,7 +6333,7 @@ int main(int argc, char* argv[]) {
                 const bool height_from_block = row.height != 0;
                 if (row.height == 0) {
                     // Last resort: the live template (it may build on a newer tip).
-                    auto tmpl = mi->get_current_work_template();
+                    auto tmpl = mi->cached_work_template();
                     if (!tmpl.is_null() && tmpl.contains("height"))
                         row.height = tmpl["height"].get<uint64_t>();
                 }
@@ -6341,7 +6342,7 @@ int main(int argc, char* argv[]) {
                 if (row.miner.empty())
                     row.miner = mi->get_payout_address();
                 if (row.subsidy == 0) {
-                    auto tmpl = mi->get_current_work_template();
+                    auto tmpl = mi->cached_work_template();
                     if (!tmpl.is_null() && tmpl.contains("coinbasevalue"))
                         row.subsidy = tmpl["coinbasevalue"].get<uint64_t>();
                 }
@@ -8154,9 +8155,14 @@ int main(int argc, char* argv[]) {
             // per job. job_pair_fn steps the ratchet once at the node's best
             // and applies the 3601 flag day at the job's timestamp; the job's
             // PPLNS split, V35 finder fee and ref_hash use that pair.
-            auto job_pair_fn = [&p2p_node, auto_ratchet, on_ratchet_pair_changed](
+            auto job_pair_fn = [&p2p_node, auto_ratchet, on_ratchet_pair_changed, may_start_chain](
                     const uint256& prev_share_hash, uint32_t job_timestamp)
                     -> std::optional<core::MiningInterface::JobSharePair> {
+                // A job on no share starts a chain: held unless the share
+                // gate serves such a node now.
+                if (prev_share_hash.IsNull()
+                    && !core::share_gate::solve_makes_share(true, p2p_node->share_gate_inputs(may_start_chain)))
+                    return std::nullopt;
                 // prev_share_hash is read for its timestamp only (the parent's
                 // of the 3601 rule); the step is at the node's best.
                 const auto p = ltc::ratchet_job_pair(*p2p_node, *auto_ratchet, on_ratchet_pair_changed,
@@ -8504,7 +8510,7 @@ int main(int argc, char* argv[]) {
             // Wire the share creation hook so mining_submit() creates a real
             // V36 share in the tracker and broadcasts it to peers.
             web_server.get_mining_interface()->set_create_share_fn(
-                [&p2p_node, dev_donation, &share_creation_ready, mi_for_share_bits, stale_ledger, &embedded_node](const core::MiningInterface::ShareCreationParams& p) -> uint256 {
+                [&p2p_node, dev_donation, may_start_chain, mi_for_share_bits, stale_ledger, &embedded_node](const core::MiningInterface::ShareCreationParams& p) -> uint256 {
                 // Counters for periodic status reporting
                 static std::atomic<uint64_t> s_call_count{0};
                 static std::atomic<uint64_t> s_guard_blocked{0};
@@ -8557,32 +8563,30 @@ int main(int argc, char* argv[]) {
                         }
                         return uint256();
                     }
+                    // A job that builds on no share makes one only while the
+                    // share gate serves and there is no best share. A block
+                    // solved by it is submitted by the caller either way.
+                    if (p.prev_share_hash.IsNull()
+                        && !core::share_gate::solve_makes_share(
+                               true, p2p_node->share_gate_inputs(may_start_chain, tracker_lock))) {
+                        ++s_guard_blocked;
+                        static std::atomic<int64_t> s_last_warn{0};
+                        auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+                        if (now - s_last_warn.load() > 30'000'000'000LL) {
+                            s_last_warn.store(now);
+                            LOG_WARNING << "[Pool] Skipping share: null prev_share_hash"
+                                        << " (chain=" << p2p_node->tracker().chain.size()
+                                        << " verified=" << p2p_node->tracker().verified.size() << ")";
+                        }
+                        return uint256();
+                    }
                     if (p.prev_share_hash.IsNull()) {
-                        auto chain_sz = p2p_node->tracker().chain.size();
-                        // WAIT mode: block genesis (empty chain) until peers deliver shares
-                        if (chain_sz == 0 && !share_creation_ready.load()) {
-                            ++s_guard_blocked;
-                            static std::atomic<int64_t> s_last_wait{0};
-                            auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-                            if (now - s_last_wait.load() > 30'000'000'000LL) {
-                                s_last_wait.store(now);
-                                LOG_WARNING << "[Pool] WAIT mode: blocking genesis (waiting for peers)";
-                            }
-                            return uint256();
-                        }
-                        // Chain has shares but prev is null → sync issue (best not computed yet)
-                        if (chain_sz > 0) {
-                            ++s_guard_blocked;
-                            static std::atomic<int64_t> s_last_warn{0};
-                            auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-                            if (now - s_last_warn.load() > 30'000'000'000LL) {
-                                s_last_warn.store(now);
-                                LOG_WARNING << "[Pool] Skipping share: null prev_share_hash"
-                                            << " (chain=" << chain_sz
-                                            << " verified=" << p2p_node->tracker().verified.size() << ")";
-                            }
-                            return uint256();
-                        }
+                        const auto& tracker = p2p_node->tracker();
+                        const auto stored = tracker.chain.size() - tracker.verified.size();
+                        if (stored > 0)
+                            LOG_WARNING << "[Pool] Starting a share chain of this node: " << stored
+                                        << " stored share(s) could not be verified, no peer gave their parents."
+                                        << " They are verified as usual if the parents arrive.";
                     }
 
                     // Log chain depth for diagnostics (no guard — p2pool creates
@@ -11362,6 +11366,46 @@ int main(int argc, char* argv[]) {
                 think_timer->async_wait(think_tick);
             }
 
+            // The share gate (core/share_gate.hpp): no miners while this node
+            // has no best share and still asks peers for one. Set here, before
+            // this io_context first runs (no login has been read yet), then
+            // once a second. The job on no share asks the same rule when it
+            // is built (job_pair_fn), the mint when it is solved. A solo or
+            // custodial node has no share chain and no gate.
+            auto share_gate_timer = std::make_shared<boost::asio::steady_timer>(ioc);
+            std::function<void()> share_gate_check;
+            std::function<void(boost::system::error_code)> share_gate_tick;
+            if (p2p_node && !solo_mode && !custodial_mode) {
+                share_gate_check = [&p2p_node, &web_server, may_start_chain,
+                                    watch = std::make_shared<core::share_gate::HoldWatch>()]() {
+                    if (g_shutdown_requested) return;
+                    try {
+                        auto* mi = web_server.get_mining_interface();
+                        const auto d = core::share_gate::decide(p2p_node->share_gate_inputs(may_start_chain));
+                        if (auto* server = web_server.get_stratum_server()) {
+                            const auto now_sec = std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+                            core::share_gate::gate_tick(*watch, d, now_sec, *mi, *server);
+                        } else {
+                            mi->set_work_hold(d.reason);
+                        }
+                        if (d.hold())
+                            p2p_node->ask_waited_shares();
+                    } catch (const std::exception& e) {
+                        LOG_ERROR << "[Pool] share gate: " << e.what();
+                    }
+                };
+                share_gate_check();
+                share_gate_tick = [&share_gate_tick, share_gate_timer, share_gate_check](boost::system::error_code ec) {
+                    if (ec || g_shutdown_requested) return;
+                    share_gate_timer->expires_after(std::chrono::seconds(1));
+                    share_gate_timer->async_wait(share_gate_tick);
+                    share_gate_check();
+                };
+                share_gate_timer->expires_after(std::chrono::seconds(1));
+                share_gate_timer->async_wait(share_gate_tick);
+            }
+
             // #1830: save the round accumulator every 30 s (the recorder's
             // own store mutex, no tracker lock).
             auto round_flush_timer = std::make_shared<boost::asio::steady_timer>(ioc);
@@ -12313,10 +12357,6 @@ int main(int argc, char* argv[]) {
                     LOG_INFO << "[Sharechain] Shares available, best="
                              << best.GetHex().substr(0, 16) << "...";
                 }
-                // Startup checks done — unblock share creation.  In WAIT mode
-                // peers have delivered shares (or chain was already populated);
-                // in GENESIS/AUTO the flag was already true.
-                share_creation_ready.store(true);
             }
 
             // Work guard prevents ioc from draining when all async handlers

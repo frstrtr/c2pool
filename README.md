@@ -1197,14 +1197,18 @@ The sharechain P2P layer discovers peers from multiple sources:
 | `~/.c2pool/ltc/pool.yaml` | `bootstrap_addrs:` (auto-generated, persists learned peers) | Medium |
 | Hardcoded bootstrap hosts | `ltc.voidbind.com`, `p2p-spb.xyz`, `usa.p2p-spb.xyz`, + 3 IPs (V36 share-chain nodes only) | Fallback |
 
-With `startup_mode: wait` (default), the node waits until peers deliver
-shares before opening stratum. This matches p2pool's `PERSIST=True` behavior.
+With `startup_mode: wait` (default), the node refuses miners until it has a
+best share: a login gets the reason ("p2pool is downloading shares" or "p2pool
+is not connected to any peers"), so a rig goes to its next pool. This matches
+p2pool's `PERSIST=True` behavior. A restart with a filled share store serves at
+once. While a share-chain peer is connected, only a verified share is a best
+share; with no peer the node also builds on its tallest stored share.
 
 | Startup mode | CLI flag | Behavior |
 |-------------|----------|----------|
 | **wait** (default) | `--wait-for-peers` | Wait for peers to deliver shares, then mine |
-| genesis | `--genesis` | Create first share immediately (new chain) |
-| auto | `--startup-mode auto` | Wait 60s for peers, then genesis |
+| genesis | `--genesis` | Create first share immediately (new chain), unless a connected peer names a best share or stored shares still wait for their parents |
+| auto | `--startup-mode auto` | As genesis: serve, and refuse miners only while a peer's best share is being downloaded |
 
 ### Startup with no share-chain peer (non-LTC binaries)
 
