@@ -467,20 +467,60 @@ nohup ~/c2pool/build/src/c2pool/c2pool-v37-xmr --network stagenet \
   --data-dir ~/xmr-stagenet/data --randomx \
   --pool-genesis-from "2213803:571f97ae8e7cd7816065c08260a3b65d0192b85d57e9961fa93e102629e6d3ee:warm-up" \
   --no-relay-bootstrap --relay-discovery off \
+  --stratum-bind-host 127.0.0.1 \
   --payout-address "$ADDR" --status-every 30 > ~/xmr-stagenet/warm-up.log 2>&1 &
 ```
 
+Send no miner to the warm-up. Its port is open from the start and it has no work
+to give, so a miner that logs in there stands still.
+`--stratum-bind-host 127.0.0.1` keeps the other machines away.
+
 In the log, `monero=` on the `status:` line goes up to the height of the
 network. Leave the node running until the starting block is known. Then stop it
-with `SIGINT`, wait for `c2pool-v37-xmr: stopped`, and start it with the real
-identity and your usual flags, with the **same** `--native-snapshot-path` and
-`--data-dir`: it goes on from the tip. The warm-up leaves a store directory and a
-launch sign of its own pool id behind; no other pool reads them.
+with `SIGINT` and wait for `c2pool-v37-xmr: stopped`.
+
+**The real start has `--pathb-launch`.** Without that flag nobody begins the
+chain and the launch day passes. Set `POOL_IDENTITY` to the real identity, keep
+the **same** `--native-snapshot-path` and `--data-dir`, and start the node with
+your usual flags. It goes on from the tip:
+
+```sh
+cd ~/xmr-stagenet
+nohup ~/c2pool/build/src/c2pool/c2pool-v37-xmr --network stagenet \
+  --xmr-template-source native --arm-order p2p-first \
+  --native-connect "$LEVIN_PEER" \
+  --native-output-set ~/xmr-stagenet/xmr_stagenet_output_set.bin \
+  --native-snapshot-path ~/xmr-stagenet/data/native.snap \
+  --data-dir ~/xmr-stagenet/data --randomx \
+  --pool-genesis-from "$POOL_IDENTITY" --pathb-launch \
+  --relay-listen "$RELAY_LISTEN" --relay-peer "$RELAY_PEER" \
+  --stratum-bind-host "$STRATUM_BIND" --stratum-port "$STRATUM_PORT" \
+  --payout-address "$ADDR" --status-every 30 > ~/xmr-stagenet/node.log 2>&1 &
+```
+
+The warm-up leaves a store directory and a launch sign of its own pool id behind;
+no other pool reads them.
+
+**Point at least one miner at the node before the launch day begins.** The chain
+begins with a miner's first share: with no miner the three blocks pass and nobody
+has a chain. The miner finds the port closed until the starting block is 60 blocks
+deep, keeps trying and comes in by itself. Then the log shows
+
+1. `template 1: tip=... x=1 ...`: the launch order counts and the miners have
+   work;
+2. `best pos=1` or more on the `status:` line, after the first share: the chain
+   has begun. The end of the launch day does not matter to it any more, and the
+   other nodes take the chain from this one.
+
+If `template 1` does not come, `template=` on the `status:` line names the reason.
+`no launch order on this node` means that the flag is missing: stop the node and
+start it with `--pathb-launch`.
 
 With the package, do the same in `node.env`: the warm-up identity in the
 `--pool-genesis-from` line, the `--relay-listen` and `--relay-peer` lines commented
-out, and two lines more for `--no-relay-bootstrap` and `--relay-discovery off`.
-Put the lines back before the real start.
+out, `127.0.0.1` in the `--stratum-bind-host` line, and two lines more for
+`--no-relay-bootstrap` and `--relay-discovery off`. Before the real start put the
+lines back, and take the `#` away from the `--pathb-launch` line.
 
 `--follow-only` does not do this, even with the same `--native-snapshot-path`.
 It keeps the block weights in a directory of its own, and a node that starts on
@@ -510,9 +550,9 @@ miners' port. It logs one `start: waiting ...` line per status interval, and
 | `<H>`, the hash is right | `REFUSED: genesis: block ... is not height ... on this chain` at once when the node holds a block at that height; else `REFUSED: genesis: block ... is at height ..., the pool identity given says H=...`, within the minute the Monero peers have to answer |
 | the hash, `<H>` is in the past | `REFUSED: genesis: block ... is not height ... on this chain`, or, for a block older than the rows the node keeps, `REFUSED: ... none served it` |
 | the hash, the node still walks up to `<H>` | the line `start: asked ... Monero peers for the starting block ...: none served it. The walk goes on`, and the refusal only when the walk reaches `<H>`. Check the hash when you see this line. |
-| `<H>` above the network's tip | the waiting line says `This node is level with its peers, so their chain has no block there yet`; the start waits on |
+| `<H>` above the network's tip | when a Monero peer serves the block of that hash, the refusal of the first row; when nobody serves it, the waiting line says `This node is level with its peers, so their chain has no block there yet`, and the start waits on |
 | the headline | nothing on the Monero side. The node starts and every pool node refuses it: `TAG_MISMATCH field=pool_id` |
-| `<H>`, the node has a store of this pool | `REFUSED: genesis: the pool identity given says H=..., but this node's own store of this pool began at H=...` |
+| `<H>`, the node has a store of this pool | `REFUSED: genesis: the pool identity given says H=..., but this node's own store of this pool began at H=...`. When it goes on with `It is at its first position and holds no share`, the store may be the one that is wrong: the line says what to do. |
 
 **The launch day is three blocks long.** The launch order counts while the
 starting block is 60, 61 or 62 blocks deep. The node's own Monero chain must
@@ -537,8 +577,9 @@ its jobs back, and one `launch:` log line names the reason:
   connected. A share on an old job is answered `Stale share`; a Monero block
   found on one still goes out. New work comes when the order counts again or
   the pool's chain arrives.
-- It is over: the starting block is more than 62 blocks deep, or is not on
-  this node's Monero chain. The node closes its miners' connections
+- It is over: the starting block is more than 62 blocks deep, or is not among
+  this node's Monero rows, or another block stands there. The node closes its
+  miners' connections
   (`lane SUSPEND: causes=launch-order-over`). New work comes when the pool's
   chain arrives, or when a change of the Monero chain makes the order count
   again: the starting block is 62 deep once more, or back on the chain.
