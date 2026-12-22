@@ -3100,6 +3100,7 @@ private:
             if (!l.again || s == nullptr || s->links.empty()) continue;
             AttemptQueue::Pair p = l.pair;
             p.server = *s->links.begin();  // the link it has now
+            p.waits_on.reset();  // held since: the comparison asked it by that alone (asks), the queue would let it wait
             queue_.put_back(p);
         }
     }

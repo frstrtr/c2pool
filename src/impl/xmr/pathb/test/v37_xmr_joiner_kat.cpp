@@ -4808,15 +4808,30 @@ void compare() {
         check(!early && end && d.j.last_switch().compared && d.j.last_switch().kept && d.j.a() == &full,
               "compare: an own chain that holds the best chain's tip stays" + d.str());
     }
-    // the best chain is brought up before a later one replaces it: it stands at 3 k while its server moves on to 5 k
-    {
+    // the best chain is brought up before a later one replaces it: it stands at 3 k while its server moves on to 5 k. The
+    // later one's first attempt can end on a Monero block that the node's view gets a little later
+    for (const bool waited : {false, true}) {
         const std::unique_ptr<KatNode> G = young_chain(net, 5 * k, 780000), C = young_chain(net, 4 * k, 790000);
         Comparing c(net);
         KatServer g(*G, 501), l(*C, 502);
+        const pb::Hash32 pr = C->bodies.get(C->store.best_tip())->own.blob.prev_id;
+        if (waited) {
+            c.je.hidden.insert(pr);
+            c.je.unservable.insert(pr);
+            c.je.level = false;
+        }
         g.top = 3 * k;
         g.on_headers = [&](const pb::Hash32&, pb::ChainHeaders&) { g.top.reset(); };
         c.up(g);
         c.up(l);
+        if (waited) {
+            const bool early = c.run(1000);
+            check(!early && c.count(502, pb::AttemptEnd::NotServed) == 1 && c.count(501, pb::AttemptEnd::Completed) == 1,
+                  "compare: setup (the later chain waits for a Monero block)" + c.str());
+            c.je.level = true;
+            c.je.hidden.clear();
+            c.je.unservable.clear();
+        }
         const bool over = c.run(kLong);
         check(over && c.count(502, pb::AttemptEnd::Completed) == 1 && g.header_requests == 2 && c.j.adopted() != nullptr
                       && c.j.adopted()->tip() == at_pos(*G, 3 * k),
