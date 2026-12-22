@@ -3950,6 +3950,19 @@ void tipwake() {
 
     wire.connect(0, 1);
     wire.run();
+    // a page of headers is one frame, here fewer than the 41 shares, and the tick asks for the next one: the daemon's
+    // maintenance thread ticks 4 times a second, this rig here
+    const auto pos_of = [](KatRelay& k) { return k.relay->with_node([](pb::PathbNode& n) { return n.tree().best().pos; }); };
+    const std::uint64_t page = pos_of(b);
+    int ticks = 0;
+    for (; ticks < 8 && best(b) != best(a); ++ticks) {
+        h.now += 1;
+        for (KatRelay* k : {&a, &b}) k->relay->tick();
+        wire.run();
+    }
+    const std::uint64_t to = pos_of(a), at = pos_of(b);
+    std::printf("  tipwake: B at %llu of %llu before its first tick, at %llu after %d\n", static_cast<unsigned long long>(page),
+                static_cast<unsigned long long>(to), static_cast<unsigned long long>(at), ticks);
     const std::uint64_t caught = tb.n;
     const bool level = best(b) == best(a);
     const bool one = put(a, h.job(a.node, 2, 600), 600) == pb::NodeAction::Placed;
