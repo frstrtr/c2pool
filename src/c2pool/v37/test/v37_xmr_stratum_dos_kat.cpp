@@ -71,7 +71,8 @@
 //        for them
 //   SD22 an open connection's submit is verified before those of closed ones
 //   SD23 a closed connection's place is free at once while its submits wait;
-//        the total of the waiting ones is bounded
+//        the total of the waiting ones is bounded: over it a connection's oldest
+//        go
 //   SD24 the lane gate's suspend edge: every session is closed before a second
 //        submit is verified; the queued submits and those its socket holds are
 //        verified after the close, a Monero block among them reaches the sink;
@@ -105,7 +106,8 @@
 //        target, an eighth of the lane's difficulty; a hash that misses it
 //        gives none
 //   SD34 a full queue at the defaults: of 30 shares at once the six oldest are
-//        answered busy, the others verified, the newest first; no ban
+//        answered busy, the others verified, the newest first; no ban; one that
+//        went unverified may come again
 //   SD35 a submit that claims a Monero block goes before the others of its
 //        connection and is displaced last; the claim is believed by nobody
 //   SD36 ... and its connection goes before the others, once a turn; the closed
@@ -140,6 +142,7 @@
 #include <functional>
 #include <mutex>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1275,6 +1278,14 @@ int main() {
         o.max_pending_submits = 4;
         Rig R(o);
         check("SD23 listener up (one place, a queue of 4)", R.up());
+        std::mutex jm;
+        std::set<std::uint32_t> judged;   // guarded by jm: the nonces of the shares, as they were sent
+        R.sink.then = [&](const strat::AcceptedShare& s) {
+            std::uint32_t sent = 0;
+            for (int i = 0; i < 4; ++i) sent = (sent << 8) | ((s.nonce >> (8 * i)) & 0xffu);   // its bytes came as written
+            std::lock_guard<std::mutex> lk(jm);
+            judged.insert(sent);
+        };
         int fa = -1, fb = -1;
         const std::string ja = R.login(fa, "127.0.0.93", "");
         R.ver.allow(0);
@@ -1303,11 +1314,18 @@ int main() {
         const bool all = comes_true([&] { return R.sink.shares.load() == 8 && R.L.stats().closed == 2; });
         R.L.stop();
         const std::vector<std::string> log = R.L.drain_log();
+        std::string last;   // of the last four: those that were verified
+        {
+            std::lock_guard<std::mutex> lk(jm);
+            for (std::uint32_t i = 1; i <= 4; ++i)
+                if (judged.count(12010 + i) != 0) last += std::to_string(i) + " ";
+        }
         check("SD23 the submits of closed connections wait up to max_clients x max_pending_submits (4): one waits, three of "
-              "the next four stay, one goes and the log says so",
-              all && R.ver.hashes.load() == 8 &&
+              "the next four stay, the oldest goes and the log says so",
+              all && R.ver.hashes.load() == 8 && last == "2 3 4 " &&
                   count_lines(log, "1 queued submit(s) dropped, not verified: 1 of closed connections wait already") == 1,
-              "shares=" + std::to_string(R.sink.shares.load()) + " hashed=" + std::to_string(R.ver.hashes.load()));
+              "shares=" + std::to_string(R.sink.shares.load()) + " hashed=" + std::to_string(R.ver.hashes.load()) +
+                  " of the last four " + last);
         if (fa >= 0) ::close(fa);
         if (fb >= 0) ::close(fb);
     }
@@ -1776,6 +1794,10 @@ int main() {
               !jid.empty() && held && got == want && R.ver.hashes.load() == 25 && s.submits_busy == 6 &&
                   s.submits_over_budget == 0 && s.bans == 0 && s.closed == 0,
               "order=" + got + " bans=" + std::to_string(s.bans));
+        const int later = answered(fd, 6040, jid, 60001, 1, "");   // the oldest of the six, sent again
+        check("SD34 a share that went unverified is no repeated one when it comes again: it is verified",
+              later == 1 && R.ver.hashes.load() == 26 && R.L.stats().submits_duplicate == 0,
+              "hashes=" + std::to_string(R.ver.hashes.load()));
         if (fd >= 0) ::close(fd);
         R.L.stop();
     }
@@ -1931,7 +1953,9 @@ int main() {
             if (fd >= 0) ::close(fd);
             R.L.stop();
         }
-        const auto answers = [&](const char* what, const o2::StratumListenerOptions& o, const char* src, bool keyed) {
+        // `more`: submits displaced at the least (over the burst: a verdict came and let it displace again)
+        const auto answers = [&](const char* what, const o2::StratumListenerOptions& o, const char* src, bool keyed,
+                                 int more) {
             Rig R(o);
             check((std::string("SD37 listener up (") + what + ")").c_str(), R.up());
             int fd = -1;
@@ -1942,16 +1966,17 @@ int main() {
             const auto s = R.L.stats();
             check((std::string("SD37 ") + what + ": every submit of 300 at once is answered, the connection neither banned nor "
                    "closed").c_str(),
-                  !jid.empty() && busy + told == 300 && s.bans == 0 && s.closed == 0,
+                  !jid.empty() && busy + told == 300 && busy >= more && s.bans == 0 && s.closed == 0,
                   "busy=" + std::to_string(busy) + " told=" + std::to_string(told) + " bans=" + std::to_string(s.bans) +
                       " closed=" + std::to_string(s.closed));
             if (fd >= 0) ::close(fd);
             R.L.stop();
         };
-        answers("no key for the job, so that no submit can be checked", opts(), "127.0.0.120", false);
+        // one more than the burst: "Couldn't check PoW" is a verdict
+        answers("no key for the job, so that no submit can be checked", opts(), "127.0.0.120", false, 25);
         auto small = opts();
         small.max_line_bytes = submit_req(6400, kNoJob, 64000).size();   // as in SD16: the inbound cap holds four of them
-        answers("far more bytes than the inbound cap", small, "127.0.0.121", true);
+        answers("far more bytes than the inbound cap", small, "127.0.0.121", true, 0);
     }
 
     // ── SD38 a repeated submit and a full queue ─────────────────────────────
