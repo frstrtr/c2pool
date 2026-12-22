@@ -149,6 +149,12 @@ inline std::string status_roots_line(const std::array<std::uint8_t, 32>* tip) {
     return s;
 }
 
+// serve_pathb's status block: the end of the `window:` line: how many payees of the current template's split the spend
+// floor leaves without an output, and their raw work together (decimal).
+inline std::string status_left_out_text(std::uint64_t payees, const std::string& raw_work) {
+    return status_detail::fmt(" floor-left-out=%llu floor-left-out-work=%s", status_detail::u(payees), raw_work.c_str());
+}
+
 // The four lines in the order master prints them.
 inline std::vector<std::string> kept_status_lines(const KeptStatusValues& v) {
     return {good_citizen_line(v), txpool_line(v), wire_rpc_line(v), find_path_line(v)};

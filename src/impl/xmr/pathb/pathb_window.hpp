@@ -120,6 +120,8 @@ struct Window {
     std::vector<BucketRow> rows;    // one per (miner, owner) group, pre-merge-back, those under the floor included
     bool empty_finder_only = false; // no window payee: one output of R to the finder
     bool merged_back = false;       // output only (logs): an owner or the author, below the floor, was merged back
+    std::size_t left_out = 0;       // output only (status): the payees the floor left without an output
+    Work left_out_work{};           // output only (status): their raw work, not in W
 };
 
 namespace detail_win {
@@ -300,6 +302,8 @@ inline Window resolve_rows(std::vector<BucketRow> rows, const Work& W, std::uint
         w.W = Work{};
         for (auto it = w.weight.begin(); it != w.weight.end();) {
             if (out.count(it->first) != 0) {
+                ++w.left_out;
+                w.left_out_work += it->second;
                 it = w.weight.erase(it);
             } else {
                 w.W += it->second;

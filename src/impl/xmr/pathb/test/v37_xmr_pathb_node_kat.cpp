@@ -12259,6 +12259,8 @@ void statusroots() {
           "statusroots: window_root and mmr_root of A's template equal B's at the roots tip; the view tip's window_root "
           "differs");
     check(cleared == "  roots: tip=-", "statusroots: the template withdrawn (clear()): \"  roots: tip=-\"");
+    check(pb::status_left_out_text(5, "100000") == " floor-left-out=5 floor-left-out-work=100000",
+          "statusroots: the end of the window line: the payees the spend floor left out and their raw work");
 }
 
 struct Branches {

@@ -381,6 +381,8 @@ void own_units() {
         const pb::Window b = eval(twice).window;
         check(b.weight.count(rep(5)) == 1 && b.weight.at(rep(5)) == pb::Work(36360) && b.W == pb::Work(1001036360),
               "a second share: the same payee is over the floor and BOTH shares count");
+        check(a.left_out == 1 && a.left_out_work == pb::Work(18180) && b.left_out == 0 && b.left_out_work.is_zero(),
+              "status: the split says one payee and 18,180 of raw work were left out, and nobody once he is paid again");
     }
     // ---- the floor before the count ----
     {
@@ -392,6 +394,8 @@ void own_units() {
         check(w.window.weight.size() == 2 && w.window.weight.count(rep(1)) && w.window.weight.count(rep(2))
                       && w.window.W == pb::Work(2000000000) && w.n_dropped_bins && w.n_cut_position && w.oldest_bin == 11,
               "count: five addresses under the floor in the newest bin take no place; N 2 cuts the bin below by position");
+        check(w.window.left_out == 5 && w.window.left_out_work == pb::Work(100000),
+              "status: five payees and 100,000 of raw work were left out");
         // who is left out is fixed at the selected sum (83,534) and stays out at the smaller one (41,767)
         const pb::Window f1 = eval({{3, {e(1, 2000000000, 40), carried(5, 50000, 40, 90)}}, {2, {e(2, 2000000000, 30)}}}, 1).window;
         check(f1.weight.size() == 1 && f1.weight.count(rep(1)) && f1.W == pb::Work(2000000000),
@@ -411,6 +415,7 @@ void own_units() {
         check(w.window.weight.size() == 2 && w.window.weight.at(rep(2)) == pb::Work(100000) && w.window.merged_back
                       && !w.n_cut_position,
               "owner: an owner under the floor gives his part back and takes no place in the count");
+        check(w.window.left_out == 0, "status: an owner whose part goes back to his miner is not counted as left out");
         // two miners whose whole work goes to owners and the author: the owners' parts go back to them, so they count
         pb::WinEntry m1 = e(2, 1000000, 39), m2 = e(3, 1000000, 38);
         m1.owner = rep(11);

@@ -2145,9 +2145,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(nv.liveness.dead), hex_of(nv.liveness.hash).substr(0, 16).c_str());
             if (cur && cur->window.window) {
                 const std::vector<pb::SplitOutput> so = pb::split(cur->reward, *cur->window.window);
-                std::printf("  window: payees=%zu R=%llu n-dropped-bins=%d n-cut-position=%d merged-back=%d\n", so.size(),
+                const pb::Window& cw = *cur->window.window;
+                std::printf("  window: payees=%zu R=%llu n-dropped-bins=%d n-cut-position=%d merged-back=%d%s\n", so.size(),
                             static_cast<unsigned long long>(cur->reward), cur->window.n_dropped_bins ? 1 : 0,
-                            cur->window.n_cut_position ? 1 : 0, cur->window.merged_back ? 1 : 0);
+                            cur->window.n_cut_position ? 1 : 0, cur->window.merged_back ? 1 : 0,
+                            pb::status_left_out_text(cw.left_out, u128_dec(cw.left_out_work.v[0], cw.left_out_work.v[1])).c_str());
             }
             const o2::StratumListenerStats ls = listener.stats();
             std::printf("  stratum: conns=%llu active=%llu logins=%llu parked=%llu shares=%llu rejected=%llu "
@@ -2329,6 +2331,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 w.pathb.window_root_hex = hex_of(cur->window.window_root);
                 w.pathb.mmr_root_hex = hex_of(cur->window.mmr_root);
                 w.pathb.roots_tip_hex = hex_of(cur->tip);
+            }
+            if (cur && cur->window.window) {
+                const pb::Window& cw = *cur->window.window;
+                w.pathb.floor_left_out = cw.left_out;
+                w.pathb.floor_left_out_work = u128_dec(cw.left_out_work.v[0], cw.left_out_work.v[1]);
             }
             w.pathb.leaf_count = nv.leaf_count;
             w.pathb.pending = nv.pending;
