@@ -472,7 +472,10 @@ static pb::KeptStatusValues kept_status_values(const XmrNodeConfig& cfg, o2::Nat
                                                const LiveMonerodTransport* transport) {
     pb::KeptStatusValues v;
     native::rt::NodeStatus ns{};
-    if (auto* n = backend.node()) ns = n->status();
+    if (auto* n = backend.node()) {
+        ns = n->status();
+        v.txpool_rings_off = !ns.rings_resolve;
+    }
     v.good_citizen_on = !cfg.no_good_citizen;
     v.citizen_pool_n = ns.citizen_pool_n;
     v.citizen_chosen_n = ns.citizen_chosen_n;

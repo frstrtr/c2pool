@@ -146,7 +146,8 @@
 //                    goes on from its root. A file no overlay lists goes with the
 //                    next save, and one that was taken away while the node ran is
 //                    there again after it. A set left behind the chain gives no
-//                    part.
+//                    part. Each save reads one part again, in turn: a damaged one
+//                    ends the ring checks.
 //   P  KEPT       -- a pair that a start could not take for want of memory, or
 //                    because the image, the overlay or a part could not be opened
 //                    or read just then, stays on the disk with its parts: no save
@@ -3438,6 +3439,29 @@ void test_node_makes_parts() {
         kat::checkf(started && alone && before.size() == kLong / kRows - 1 && part_files(path) == before,
                     "nodeparts: a set that is not at the index's tip gives no part (%llu files, then %llu: %s%s)",
                     (unsigned long long)before.size(), (unsigned long long)part_files(path).size(), start_why.c_str(), why.c_str());
+        node.stop();
+    }
+    {   // (8) the second part is damaged while the node runs: the first save looks at the first part, the next one at it
+        forget(path);
+        std::vector<std::uint8_t> img;
+        GenesisChain   at(kLong);
+        const bool     laid = at.idx.save_snapshot(img, why) && write_pair(path, at, img);
+        rt::NativeNode node(cfg(kRows));
+        std::string    start_why;
+        const bool     started = laid && node.start(start_why);
+        std::string    second;
+        for (const std::string& f : part_files(path))
+            if (starts_with(f, rt::output_part_prefix(path) + std::to_string(kRows + 1) + "-")) second = f;
+        std::vector<std::uint8_t> bytes = read_file(second);
+        if (!bytes.empty()) bytes[bytes.size() / 2] ^= 0x01;
+        const bool spoiled = !bytes.empty() && write_file(second, bytes);   // the same file, as the mapping has it
+        const bool first   = node.save_snapshot_now("looks at the first part") && node.status().rings_resolve;
+        (void)node.take_log();
+        const bool next    = node.save_snapshot_now("looks at the second");
+        kat::checkf(started && spoiled && first && next && !node.status().rings_resolve
+                            && log_has(node.take_log(), ("[output-set] ALARM: the part " + second + " is cut short or damaged").c_str()),
+                    "nodeparts: a part damaged while the node runs is found in its turn, and no ring is checked from then on (%s)",
+                    start_why.c_str());
         node.stop();
     }
     forget(path);

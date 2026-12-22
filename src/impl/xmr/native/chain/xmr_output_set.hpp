@@ -122,6 +122,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -713,6 +714,12 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return overlay_room_locked_();
     }
+    // The part a key image cast doubt on since the last call: the eight bytes in memory were its own and the rest of the
+    // row in the file was not. Two honest key images are not alike in eight bytes: the file may be damaged.
+    std::optional<PartRef> take_doubted_part() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return std::exchange(doubted_, std::nullopt);
+    }
     // The highest block a part holds; 0: there is no part.
     std::uint64_t parts_end_height() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1075,6 +1082,7 @@ private:
         undo_.clear();
         parts_.clear();
         part_keys_.clear();
+        doubted_.reset();
         out_leaves_.resize(static_cast<std::size_t>(snap_.out_peaks.leaf_count));
         out_leaf_first_.resize(static_cast<std::size_t>(snap_.out_peaks.leaf_count));
         ki_leaves_.resize(static_cast<std::size_t>(snap_.ki_peaks.leaf_count));
@@ -1399,7 +1407,9 @@ private:
             const auto above = std::upper_bound(parts_.begin(), parts_.end(), number,
                                                 [](std::uint64_t key, const Part& p) { return key < p.first_key; });
             const Part& p = *(above - 1);
-            return std::memcmp(p.ki_rows + (number - p.first_key) * 32, ki.data(), 32) == 0;
+            const bool same = std::memcmp(p.ki_rows + (number - p.first_key) * 32, ki.data(), 32) == 0;
+            if (!same) doubted_ = p.ref;
+            return same;
         });
     }
 
@@ -1624,6 +1634,7 @@ private:
     // first of them is there (boot_tip_height_locked_).
     std::vector<Part>                parts_;
     PartKeyTable                     part_keys_;
+    mutable std::optional<PartRef>   doubted_;    // take_doubted_part()
     std::uint64_t                    root_tip_height_ = 0;
     Hash                             root_tip_id_{};
     // The heap OVERLAY: outputs from blocks after the snapshot and the parts

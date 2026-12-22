@@ -2288,6 +2288,29 @@ private:
         } catch (const std::exception& e) {
             snap_log_(false, std::string("[snapshot] not written (") + occasion + "): " + e.what());
         }
+        try {
+            look_at_a_part_();
+        } catch (const std::exception&) {   // the next save looks again
+        }
+    }
+
+    // One part a save is read through against its digest once more, in turn; first of all one that a key image cast doubt
+    // on. A row that is served damaged makes an honest ring fail, and the peer that relayed it is dropped for that; and a
+    // spent key image reads as unspent. So a damaged part ends the ring checks: a ring that is not judged is held
+    // against nobody, and enters no template.
+    void look_at_a_part_() {
+        const std::vector<ChainOutputSet::PartRef> parts = outputs_.parts();
+        if (parts.empty() || !outputs_.resolution_enabled()) return;
+        ChainOutputSet::PartRef ref = parts[looked_at_++ % parts.size()];
+        if (const auto doubted = outputs_.take_doubted_part()) {
+            ref = *doubted;
+            say_("[output-set] a key image has its first eight bytes, and no more, in " + output_part_path(cfg_.snapshot_path, ref)
+                 + ": that part is read again");
+        }
+        std::string why;
+        if (read_output_part(output_part_path(cfg_.snapshot_path, ref), ref.sha256, why) != PartRead::Damaged) return;
+        outputs_.disable_resolution();
+        say_("[output-set] ALARM: " + why + "; ring checks are OFF until the next start, which walks again");
     }
 
     // The first step of a save and the last of a start's load (step 1 of xmr_output_parts.hpp): the final blocks the
@@ -2807,6 +2830,7 @@ private:
     std::optional<std::uint64_t>      snap_kept_;                       // the height below which no save replaces it
     bool                              snap_sign_ = false;               // its sign is on the disk (all three as above)
     std::atomic<bool>                 snap_keeps_{false};               // snap_kept_ has a height (keeps_a_snapshot)
+    std::size_t                       looked_at_ = 0;                   // parts read again so far (the snapshot's loop)
     // COLD-BOOT-3: event-queue overflow / backpressure evidence (rec_mu_; the
     // atomic mirrors the queue size for the index's download hold).
     std::atomic<std::size_t>          chain_events_n_{0};
