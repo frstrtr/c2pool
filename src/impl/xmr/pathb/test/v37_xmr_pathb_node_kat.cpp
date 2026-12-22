@@ -1800,7 +1800,7 @@ void startblock() {
         check(at.ok() && at.genesis_prev == block, "startblock: a raw identity takes the row's id at any depth");
         check(below.refused == pb::StartupStep::GenesisChain && has(below.why, at_height(kPoolH))
                       && has(below.why, "older than the Monero rows") && has(below.why, "names no block"),
-              "startblock: a raw identity below the rows names no block to ask for: refused, in words: " + below.why);
+              "startblock: a raw identity below the rows names no block to ask for: refused, in words");
         check(above.wait == W::Walk, "startblock: a raw identity above the tip waits for the walk too");
     }
     {  // the row leaves the view right after the checks read it
@@ -1959,15 +1959,14 @@ void startwait() {
                       && w.asked_for.block_hash == block,
               "startwait: ... the Monero peers are asked for the block once, as soon as the walk is waited for");
         check(w.said.size() == 1 && has(w.said[0], "asked 2 Monero peers") && has(w.said[0], at_height(kPoolH)),
-              "startwait: ... their answer is said once: " + (w.said.empty() ? std::string("-") : w.said[0]));
+              "startwait: ... their answer is said once");
         check(w.drains == w.checks, "startwait: ... the follower's pump runs before every check: the walk needs it");
         const std::string port = "the miners' port opens once this node is level";
         check(w.lines.size() == 4 && w.firsts == 2 && has(w.lines[0], "this node is at " + std::to_string(kPoolH - 2))
                       && has(w.lines[0], at_height(kPoolH) + " (2 blocks to go)")
                       && has(w.lines[0], "peers are at " + std::to_string(kMonTop)) && has(w.lines[0], port)
                       && has(w.lines[2], "waiting for the starting block: ") && has(w.lines[2], port),
-              "startwait: ... each wait has its line: this node, H, the peers, and when the miners' port opens: " +
-                      (w.lines.empty() ? std::string("-") : w.lines[0]));
+              "startwait: ... each wait has its line: this node, H, the peers, and when the miners' port opens");
     }
     {  // a wrong height shows at once
         WaitRig w(true);
@@ -1976,7 +1975,7 @@ void startwait() {
         const pb::StartOutcome o = w.go();
         check(o.result.refused == pb::StartupStep::GenesisChain && w.pauses == 0 && has(o.result.why, at_height(kPoolH))
                       && has(o.result.why, "at height " + std::to_string(kPoolH + 3)),
-              "startwait: the peers name another height for the block: refused at once, both named: " + o.result.why);
+              "startwait: the peers name another height for the block: refused at once, both named");
     }
     {  // nobody serves it: the walk decides
         WaitRig w(true);
@@ -2016,7 +2015,7 @@ void startwait() {
               "startwait: a block below the rows and no store here: the peers are asked, and their answer starts the node");
         check(w.lines.size() == 3 && w.firsts == 1 && has(w.lines[0], pb::pid_detail::hex(block)) && w.said.size() == 1
                       && has(w.said[0], "below this node's rows; asked 2 Monero peers: confirmed"),
-              "startwait: ... in words: " + (w.said.empty() ? std::string("-") : w.said[0]));
+              "startwait: ... in words, the block's hash and the answer once each");
         for (const bool anybody : {true, false}) {
             WaitRig n(true);
             n.s.oldest = kPoolH + 1;
@@ -2024,7 +2023,8 @@ void startwait() {
             const pb::StartOutcome r = n.go();
             check(r.result.refused == pb::StartupStep::GenesisChain && n.pauses == 0 && has(r.result.why, "none served it")
                           && has(r.result.why, anybody ? "asked 4 Monero peers" : "no Monero peer was there to ask"),
-                  "startwait: ... nobody serves it: refused, with who was asked: " + r.result.why);
+                  std::string("startwait: ... nobody serves it: refused, with who was asked (") +
+                          (anybody ? "four peers" : "no peer there") + ")");
         }
         WaitRig x(true);
         x.s.oldest = kPoolH + 1;
@@ -2088,7 +2088,7 @@ void startwait() {
               "startwait: a start that waited for its walk opens it once the Monero view is synced, and once only");
         const std::string l = pb::miners_port_later_line("127.0.0.1", 9991);
         check(has(l, "127.0.0.1:9991 is not open yet") && has(l, "level with its Monero peers"),
-              "startwait: ... and the start says so in place of the listener's line: " + l);
+              "startwait: ... and the start says so in place of the listener's line");
     }
 }
 
