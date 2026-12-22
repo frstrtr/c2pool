@@ -901,8 +901,6 @@ public:
     }
     // The pair of the attempt taken from the queue and not yet applied; nullopt: none.
     const std::optional<AttemptQueue::Pair>& open_attempt() const noexcept { return joiner_->running(); }
-    // The id of the join attempt taken last (0: none yet); the open attempt's while open_attempt() is set.
-    std::uint64_t join_seq() const noexcept { return join_seq_; }
     // E-72: the claimed leaves wait to be asked again after a switch by the journal (a joined store, in its session or
     // after a restart).
     bool reask_pending() const noexcept { return reask_pending_; }
@@ -970,7 +968,6 @@ public:
         attempting_ = true;
         if (reask_pending_ && joined_store()) reask_fetch(out);
         if (attempt) {
-            ++join_seq_;  // the id of the attempt this call may take (open while its pair is running)
             (void)begin_comparison();
             out.attempt = joiner_->attempt_next();
         }
@@ -1193,9 +1190,6 @@ public:
     void set_inbound_idle(std::function<bool()> f) { inbound_idle_ = std::move(f); }
     // The caller's catch-ups: one not ended toward a tip this node does not hold (the template gate's claim case).
     void set_catchup_claim(std::function<bool()> f) { catchup_claim_ = std::move(f); }
-    // The caller's join deliveries: a frame answering one of the requests of the join attempt with this id arrived
-    // (unset: none).
-    void set_join_delivered(std::function<bool(std::uint64_t)> f) { join_delivered_ = std::move(f); }
     // The template gate's final state (the KATs).
     bool gate_held() const { return gate_holds(); }
     // A completed join attempt that rule (4) did not take at a store not caught up, or an adoption (its batch cleared
@@ -4852,8 +4846,7 @@ private:
     }
     // What else holds the gate at a store not caught up. Meanwhile the frames in hand use none of their time up.
     bool other_hold() const {
-        return at_first_position() || first_round_open_ || delivery_hold() || join_hold()
-               || (comparing() && !joiner_->own_leads());
+        return at_first_position() || first_round_open_ || delivery_hold() || (comparing() && !joiner_->own_leads());
     }
     // The count of that wait, at each tick after the gate's other timers: the time in which frames in hand alone hold.
     // An interval counts only if the tick before it saw them alone too, so a long pass of the node's own in which they
@@ -4871,7 +4864,9 @@ private:
     // first conjunct is met (every HELLO catch-up ended by its done test or its reply's own decision, a completed
     // attempt kept, or an adoption), until K_NCU ends. Before K_NCU ends it opens only where a claim alone opens it: a
     // HELLO catch-up still open toward a tip the node does not hold, nothing delivered and no wait for frames in hand. A
-    // join attempt open whose server has delivered in it holds too (E-194 (vii)); a claim opens the gate only after it.
+    // join attempt holds nothing (E-194 (vii)): its pair is such a claim until it ends, and the node's miners work on
+    // meanwhile, as at a node that has caught up. If the attempt's chain is adopted, the node's own shares since the fork
+    // are lost with the chain they stand on.
     // While a node without a chain compares its servers' chains the gate holds whatever else says. Only a chain of its own
     // that rose meanwhile, and that no server showed more than, has the rules below, as where nothing is compared: K_NCU,
     // which ends no sooner than the comparison (drain_done), then holds nothing by itself.
@@ -4881,13 +4876,9 @@ private:
         if (first_round_open_ || delivery_hold()) return true;
         if (hand_waits()) return true;              // frames in hand, at an old tip, for their time
         if (ncu_due_ != NcuDue::None) return true;  // a kept attempt or an adoption, until K_NCU ends
-        if (join_hold()) return true;               // a join attempt open, its server delivered in it
-        return !claim_open() && !comparing();       // until K_NCU ends, but for a claim-only open catch-up
-    }
-    // E-194 (vii): a join attempt is open (its pair taken and not yet applied) and a frame answering one of its own
-    // requests arrived (the caller's mark); it ends with the attempt.
-    bool join_hold() const {
-        return gate_applies() && open_attempt().has_value() && join_delivered_ && join_delivered_(join_seq_);
+        // until K_NCU ends, but for a catch-up open by its claim alone, and for an attempt whose server left (its catch-up
+        // is gone, and K_NCU's end waits for the attempt's own: attempt_server_gone)
+        return !claim_open() && !comparing() && !open_attempt();
     }
     // A HELLO catch-up not ended (open, or handed to the joiner) toward a tip the node does not hold: the caller's
     // catch-ups (unset: a HELLO tail's tip not held).
@@ -4972,7 +4963,6 @@ private:
     NcuDue ncu_due_ = NcuDue::None;       // a kept attempt or an adoption; K_NCU ends at its drain (E-193)
     std::function<bool()> inbound_idle_;  // the caller's inbound frames all judged (E-193)
     std::function<bool()> catchup_claim_;  // the caller's catch-ups: one not ended toward an unheld tip
-    std::function<bool(std::uint64_t)> join_delivered_;  // the caller's join deliveries, by attempt id (E-194 (vii))
     std::optional<ChainTip> hp_win_;      // headers this node verified that win (their tip and work)
     std::uint64_t hp_win_peer_ = 0;
     Delivery hp_page_;                    // the last page or side-header delivery (E-194 (v))
@@ -5065,7 +5055,6 @@ private:
     bool load_failed_ = false;
     bool reask_pending_ = false;
     bool attempting_ = false;
-    std::uint64_t join_seq_ = 0;  // the id of the join attempt taken last (attempt_join, under the node lock)
     std::set<std::uint64_t> mismatched_;  // claimed bins a claim-leaf mismatch entered (E-72)
     JoinBuckets reask_jb_{cfg_.identity.height + 1, cfg_.p.open_bins, cfg_.bucket_policy.frame_bytes,
                           cfg_.identity.chain_id};

@@ -18790,13 +18790,14 @@ void gateattempt() {
     r.hand = true;
     r.connect_b_a();
     const std::size_t pairs = r.nj().joiner().queue().size();
-    bool left = false, line_in = false, open_in = false;
+    bool left = false, line_in = false, open_in = false, jobs = false;
     r.rj().set_drive([&] {
         if (!left && r.joiner_asked) {
             left = true;
             r.b_leaves();
             line_in = r.n_lines() > 0;
             open_in = r.nj().attempting();
+            jobs = gate_open(r.h, r.j.node);
             return true;
         }
         return r.w.step();
@@ -18806,13 +18807,14 @@ void gateattempt() {
     r.w.run();
     const std::size_t lines_end = r.n_lines();
     const std::string end = st && st->report ? pb::attempt_end_name(st->report->end) : std::string("none");
-    std::printf("  gateattempt: pairs %zu; B left during the attempt %d (attempt open %d), line then %d; the attempt's end "
-                "%s; pairs after %zu; lines %zu; caught up %d\n",
-                pairs, left ? 1 : 0, open_in ? 1 : 0, line_in ? 1 : 0, end.c_str(),
+    std::printf("  gateattempt: pairs %zu; B left during the attempt %d (attempt open %d), line then %d, gate open %d; the "
+                "attempt's end %s; pairs after %zu; lines %zu; caught up %d\n",
+                pairs, left ? 1 : 0, open_in ? 1 : 0, line_in ? 1 : 0, jobs ? 1 : 0, end.c_str(),
                 r.nj().joiner().queue().size(), lines_end, r.nj().caught_up() ? 1 : 0);
     check(r.walked && pairs == 1 && left && open_in && st && st->report,
           "gateattempt: setup (B's pair attempted; B left while the attempt was open)");
     check(!line_in, "gateattempt: no end evaluated before the attempt's own end");
+    check(jobs, "gateattempt: jobs meanwhile, though no claim is left");
     check(r.nj().joiner().queue().size() == 0 && lines_end == 1 && r.nj().caught_up(),
           "gateattempt: the attempt ended, B's pairs gone: K_NCU's end evaluated, the line");
 }
@@ -27676,9 +27678,9 @@ void ownseed() {
 }
 
 // ---------------------------------------------------------------------------
-// E-194 (vii): the template gate during a join attempt. A held read counts as held by (vii) alone when no other clause
-// of the gate holds at that read: nothing in hand, the first round ended, no header-path delivery, no kept attempt or
-// adoption due.
+// E-194 (vii): the template gate during a join attempt. The attempt holds nothing at a node that has a chain; at one that
+// has none its comparison holds. A held read counts as held by that alone when no other clause of the gate holds at that
+// read: nothing in hand, the first round ended, no header-path delivery, no kept attempt or adoption due.
 bool vii_alone(Harness& h, std::size_t n) {
     const pb::PathbNode& x = h[n];
     return x.nothing_in_hand() && !x.first_round_open() && !x.delivering() && !x.kept_due() && !x.adopt_due();
@@ -28030,12 +28032,23 @@ struct KeptRig {
     }
 };
 
+// J's own carriers never leave it (its share stays unknown to B, whose chain stays its own).
+void kept_quiet(KeptRig& r) {
+    r.w.edit = [base = r.w.edit](FakeWire::Msg& m) {
+        if (m.from == KeptRig::jwire && !m.f.empty() && m.f[0] == pb::kOpFcCarrier)
+            m.f.clear();
+        else
+            base(m);
+    };
+}
+
 // The gatekept rig's stall: B serves each attempt's fetch_top page, then never answers its body request (FC_GETCARRIER):
 // the request's own P-53 from its send (the clock driven while the wire is idle) ends the attempt NotServed, "bodies not
 // served"; the pair queued again. `cycles` attempts, each followed by P-53 of J. Read inside each attempt after B's
-// page, and between attempts; unverified_claims() at each read.
+// page, and between attempts; unverified_claims() at each read. Monero goes `ahead` heights past J's tip before them;
+// `share`: J finds a share on a job taken inside the first attempt (at an old tip its own tip rises by Fresh with it).
 struct KeptStall {
-    bool setup = false, dmin = true, waited = true, ncu = false;
+    bool setup = false, dmin = true, waited = true, ncu = false, placed = false, stands = false;
     int ns = 0, other = 0, uc_in = 0, uc_pace = 0, p53 = 0;
     std::size_t pairs = 0, pairs_after = 0;
     ViiReads in, pace;
@@ -28047,10 +28060,14 @@ struct KeptStall {
                "; pairs after " + std::to_string(pairs_after) + "; d_min " + std::to_string(dmin ? 1 : 0);
     }
 };
-KeptStall kept_stall(std::uint32_t nonce, int cycles) {
+KeptStall kept_stall(std::uint32_t nonce, int cycles, std::uint64_t ahead = pb::kRuledLaneParams.fresh_max + 1,
+                     bool share = false) {
     KeptStall o;
     KeptRig r(nonce);
+    if (share) kept_quiet(r);
+    r.h.tick_monero(ahead);
     pb::PathbNode& n = r.nj();
+    pb::Hash32 found{};
     const std::uint64_t p53 = n.config().abandon_timeout_s;
     o.p53 = static_cast<int>(p53);
     o.pairs = n.joiner().queue().size();
@@ -28071,6 +28088,10 @@ KeptStall kept_stall(std::uint32_t nonce, int cycles) {
         if (page) {
             o.in.read(r.h, r.j.node);
             if (n.unverified_claims()) ++o.uc_in;
+            if (share && !o.placed) {
+                o.placed = mine_only(r.h, r.j.node, 2, nonce + 400);
+                found = n.tree().best().id;
+            }
         }
         return true;
     });
@@ -28086,53 +28107,55 @@ KeptStall kept_stall(std::uint32_t nonce, int cycles) {
     }
     r.rj().set_drive([&w = r.w] { return w.step(); });
     o.ncu = !n.caught_up();
+    o.stands = share && n.tree().best().id == found && n.tree().best().pos == 9;
     o.pairs_after = n.joiner().queue().size();
     o.setup = r.ok && r.handed && r.round_over && o.pairs == 1 && o.ns == cycles && o.other == 0 && o.waited;
     return o;
 }
 
-// viistall (RC 12.1, REPORTED: the deliver-then-stall repeat; pins today's behaviour, no bound): held from B's page to
-// each attempt's end, open between attempts.
+// viistall (RC 12.1: the deliver-then-stall repeat), J's tip old, with its own share on it too: B's stalls hold nothing,
+// neither in an attempt nor between two; J's share on a job taken inside the first one stands on its chain.
 void viistall() {
-    const KeptStall o = kept_stall(5100, 3);
-    std::printf("  viistall: %s\n", o.str().c_str());
+    const KeptStall o = kept_stall(5100, 3, 2 * pb::kRuledLaneParams.fresh_max + 1, true);
+    std::printf("  viistall: %s; J's share placed %d, stands %d\n", o.str().c_str(), o.placed ? 1 : 0, o.stands ? 1 : 0);
     check(o.setup, "viistall: setup (B in scope; each attempt reaches the body request, ends NotServed P-53 after its "
                    "send; the pair queued again; C's first round ended)");
-    check(o.in.held_alone(3 * (o.p53 - 1)), "viistall: held from B's page to the attempt's end, by (vii) alone (" +
-                                                          o.in.str() + ")");
+    check(o.in.all_open(3 * (o.p53 - 1)), "viistall: open from B's page to each attempt's end (" + o.in.str() + ")");
+    check(o.placed && o.stands, "viistall: J's share on a job taken inside an attempt stands on J's chain");
     check(o.pace.all_open(3 * o.p53) && o.ncu && o.pairs_after == 1, "viistall: open between attempts (" + o.pace.str() +
                                                                         "); K_NCU set");
 }
 
-// viir4 (RC 11.6 item 7, REPORTED: R-4, a flat d_min chain served in every queue round; pins today's behaviour, no
-// bound): B's headers all at t_origin = d_min; held through each round's header phase, open between attempts.
+// viir4 (RC 11.6 item 7: R-4, a flat d_min chain served in every queue round), J's tip old: B's headers all at t_origin =
+// d_min; open through each round and between them.
 void viir4() {
     const KeptStall o = kept_stall(5300, 3);
     std::printf("  viir4: %s\n", o.str().c_str());
     check(o.dmin, "viir4: setup (B's headers 1-3 all at t_origin == d_min)");
     check(o.setup, "viir4: setup (each round delivers the header phase, then stalls: NotServed, the pair queued again)");
-    check(o.in.held_alone(3 * (o.p53 - 1)), "viir4: held through each round, by (vii) alone (" + o.in.str() + ")");
+    check(o.in.all_open(3 * (o.p53 - 1)), "viir4: open through each round (" + o.in.str() + ")");
     check(o.pace.all_open(3 * o.p53) && o.ncu, "viir4: open between rounds (" + o.pace.str() + "); K_NCU set");
 }
 
-// viiclaims (RC 11.6 item 8): unverified_claims() reads the final predicate, (vii) included: no report while (vii)
-// holds; between attempts (the gate open by the claims, B's and C's tips unheld) the report.
+// viiclaims (RC 11.6 item 8), J's tip old: unverified_claims() reads the final predicate: the gate open by the claims
+// (B's and C's tips unheld), inside the attempts and between them, and the report at each read.
 void viiclaims() {
     const KeptStall o = kept_stall(5500, 2);
     std::printf("  viiclaims: %s\n", o.str().c_str());
     check(o.setup, "viiclaims: setup (B's attempts reach the body request and end NotServed; C's first round ended)");
-    check(o.in.held_alone(2 * (o.p53 - 1)) && o.uc_in == 0, "viiclaims: no unverified-claims report while (vii) holds (" +
+    check(o.in.all_open(2 * (o.p53 - 1)) && o.uc_in == o.in.open, "viiclaims: in the attempts the gate open with the report (" +
                                                            o.in.str() + ", reports " + std::to_string(o.uc_in) + ")");
     check(o.pace.all_open(2 * o.p53) && o.uc_pace == o.pace.open && o.ncu,
           "viiclaims: between attempts the gate open with the report (" + o.pace.str() + ", reports " +
                   std::to_string(o.uc_pace) + ")");
 }
 
-// viitrickle (RC 11.6 item 7, REPORTED: the trickle; pins today's behaviour, no bound): B's three body frames released
-// one per P-53 - 1 s, the third withheld: the request's P-53 after the second frame ends the attempt NotServed (a short
-// FC_GETCARRIER reply). Two attempts, each followed by P-53 of J.
+// viitrickle (RC 11.6 item 7: the trickle), J's tip old: B's three body frames released one per P-53 - 1 s, the third
+// withheld: the request's P-53 after the second frame ends the attempt NotServed (a short FC_GETCARRIER reply). Two
+// attempts, each followed by P-53 of J: they hold nothing.
 void viitrickle() {
     KeptRig r(5700);
+    old_tip(r.h);
     pb::PathbNode& n = r.nj();
     const std::uint64_t p53 = n.config().abandon_timeout_s;
     const std::size_t pairs = n.joiner().queue().size();
@@ -28184,10 +28207,88 @@ void viitrickle() {
                 pairs, ns, other, timed ? 1 : 0, in.str().c_str(), pace.str().c_str(), ncu ? 1 : 0);
     check(r.ok && r.handed && r.round_over && pairs == 1 && ns == 2 && other == 0 && timed,
           "viitrickle: setup (two frames inside P-53, the third withheld: NotServed, a short FC_GETCARRIER reply)");
-    check(in.held_alone(2 * 2 * static_cast<int>(p53 - 1)), "viitrickle: held while frames arrive, by (vii) alone (" +
+    check(in.all_open(2 * 2 * static_cast<int>(p53 - 1)), "viitrickle: open while frames arrive (" +
                                                                    in.str() + ")");
-    check(pace.all_open(2 * static_cast<int>(p53)) && ncu, "viitrickle: the hold ends at the attempt's end; open "
-                                                           "between attempts (" + pace.str() + ")");
+    check(pace.all_open(2 * static_cast<int>(p53)) && ncu, "viitrickle: open between attempts (" + pace.str() + ")");
+}
+
+// viifresh (E-194 (vii), E-59): gatekept's rig: a join attempt holds nothing at a node that has a chain, as at one that
+// has caught up. Monero exactly Fresh heights past J's tip, so a job is for the current height:
+//   stall    B serves each attempt's first page and no more, three times: open inside and between; J's share found on a
+//            job taken inside the first one stands on J's chain at the end; no mark, the pair queued (old: viistall);
+// then the same and an old tip (it stays old with J's share on it):
+//   lighter  B serves to the end, its chain lighter: open throughout, J's chain kept, one line after it (by the kept
+//            attempt: C's claim is still open);
+//   heavier  B serves to the end, its chain heavier: open until the adoption; J's share found inside the attempt was
+//            placed, and is gone with the chain it stood on.
+// A node without a chain waits: viislow, waitown.
+struct ViiFreshRun {
+    bool setup = false, placed = false, stands = false;
+    ViiReads in;
+    std::optional<pb::JoinStep> st;
+    std::size_t lines_in = 0, lines = 0;  // at the last read inside, and at the end
+    bool caught = false;
+};
+ViiFreshRun vii_fresh(std::uint32_t nonce, bool heavier, std::uint64_t ahead) {
+    ViiFreshRun o;
+    KeptRig r(nonce, heavier);
+    kept_quiet(r);
+    pb::PathbNode& n = r.nj();
+    r.h.tick_monero(ahead);
+    bool page = false;
+    pb::Hash32 share{};
+    r.joiner = [&](FakeWire::Msg& m) {
+        if (m.f[0] == pb::kOpFcHeaders) page = true;
+    };
+    r.rj().set_drive([&] {
+        if (!r.w.step()) return false;
+        if (!page || r.rj().open_tickets() == 0) return true;
+        o.in.read(r.h, r.j.node);
+        o.lines_in = r.n_lines();
+        if (heavier && !o.placed) {
+            o.placed = mine_only(r.h, r.j.node, 2, nonce + 400);
+            share = n.tree().best().id;
+        }
+        return true;
+    });
+    o.st = r.rj().join_step();
+    r.rj().set_drive([&w = r.w] { return w.step(); });
+    r.w.run();
+    ViiReads after;
+    r.pace(2, after);
+    o.stands = n.tree().find(share) != nullptr;
+    o.setup = r.ok && r.handed && r.round_over && o.st && o.st->report && o.st->report->end == pb::AttemptEnd::Completed;
+    o.lines = r.n_lines();
+    o.caught = n.caught_up();
+    return o;
+}
+void viifresh() {
+    const KeptStall s = kept_stall(7850, 3, pb::kRuledLaneParams.fresh_max, true);
+    std::printf("  viifresh stall: %s; J's share placed %d, stands %d\n", s.str().c_str(), s.placed ? 1 : 0, s.stands ? 1 : 0);
+    check(s.setup, "viifresh stall: setup (three attempts reach the body request and end NotServed)");
+    check(s.in.all_open(3 * (s.p53 - 1)) && s.pace.all_open(3 * s.p53) && s.ncu && s.pairs_after == 1,
+          "viifresh stall: open inside the attempts and between them; no mark, the pair queued (" + s.in.str() + "; " +
+                  s.pace.str() + ")");
+    check(s.placed && s.stands, "viifresh stall: J's share on a job taken inside an attempt stands on J's chain");
+    for (const bool old : {false, true}) {
+        const std::uint64_t fresh = pb::kRuledLaneParams.fresh_max, ahead = old ? 2 * fresh + 1 : fresh;
+        const std::string tip = old ? "viifresh, an old tip, " : "viifresh ";
+        const ViiFreshRun l = vii_fresh(old ? 7950 : 7900, false, ahead);
+        std::printf("  %slighter: in the attempt %s; its end %s; lines %zu; caught up %d\n", tip.c_str(), l.in.str().c_str(),
+                    vii_end_text(l.st).c_str(), l.lines, l.caught ? 1 : 0);
+        check(l.setup && !l.st->switched && !l.st->sw.adopted && !l.st->sw.replaced,
+              tip + "lighter: setup (B serves to the end; J's chain kept)");
+        check(l.in.all_open(3) && l.lines_in == 0 && l.lines == 1 && l.caught,
+              tip + "lighter: open during the attempt (" + l.in.str() + "), one line after it");
+        const ViiFreshRun v = vii_fresh(old ? 8450 : 8400, true, ahead);
+        std::printf("  %sheavier: in the attempt %s; its end %s; replaced %d, lost %llu; J's share placed %d, held after it "
+                    "%d; caught up %d\n",
+                    tip.c_str(), v.in.str().c_str(), vii_end_text(v.st).c_str(), v.st && v.st->sw.replaced ? 1 : 0,
+                    (unsigned long long)(v.st ? v.st->sw.lost : 0), v.placed ? 1 : 0, v.stands ? 1 : 0, v.caught ? 1 : 0);
+        check(v.setup && v.st->switched && v.st->sw.replaced, tip + "heavier: setup (B serves to the end; its chain adopted)");
+        check(v.in.all_open(1) && v.placed, tip + "heavier: open until the adoption (" + v.in.str() + "), a share placed in it");
+        check(v.setup && !v.stands && v.st->sw.lost >= 1, tip + "heavier: that share is gone with the chain the adoption replaced");
+    }
 }
 
 // viikept (RC 11.6 item 5, the hand-over half): the gatekept rig; B's attempt completes and rule (4) keeps J's chain.
@@ -28241,7 +28342,7 @@ void viikept() {
                 held_in_hand ? 1 : 0, window ? 1 : 0, held_window ? 1 : 0, cl.empty() ? "none" : cl[0].c_str());
     check(r.ok && r.handed && r.round_over && parked && kept_attempt,
           "viikept: setup (B handed over, C's first round ended, its attempt completes, J's chain kept)");
-    check(in.held_alone(3), "viikept: held by (vii) alone during the attempt (" + in.str() + ")");
+    check(in.all_open(3), "viikept: open during the attempt (" + in.str() + ")");
     check(due && held_in_hand, "viikept: the kept attempt with frames in hand: K_NCU's end due, the gate held");
     check(window && held_window, "viikept: the drain done, K_NCU's end due before the tick: the gate held");
     check(c && c->form == kCaughtJoin && n.caught_up() && gate_open(r.h, r.j.node),
@@ -28262,8 +28363,8 @@ void viikept() {
 // gatekept's rig (C's claim open, B's tip handed to the joiner), the frame in hand at an old tip:
 //   adopted  its time over: open by the claim. B's chain is heavier: J adopts it, its tip old too: no mark in that
 //            batch, shut for P-53 anew, then the line;
-//   attempt  4 s of its time used, then a join attempt that B leaves unserved after its first page: held by the attempt,
-//            which uses nothing up; 7 s are left after it.
+//   attempt  4 s of its time used, then a join attempt that B leaves unserved after its first page: the attempt holds
+//            nothing, the frame alone does for the 7 s that are left; open from then on, in the attempt and after it.
 struct StarveOut {
     bool ok = false, share = false;
     int held = 0, open = 0, below = 0;  // the reads; the open ones with J below A's position
@@ -28429,10 +28530,11 @@ void gatestarved() {
                     before.str().c_str(), vii_end_text(st).c_str(), in.str().c_str(), after.str().c_str(),
                     n.caught_up() ? 0 : 1);
         check(r.ok && r.handed && r.round_over && vii_end(st, pb::AttemptEnd::NotServed, "bodies not served")
-                      && before.held == 5 && before.open == 0 && in.open == 0 && in.held >= p53 - 1,
-              "gatestarved attempt: setup (4 s of the frame's time used; the attempt with one page holds to its end)");
-        check(after.held == p53 - 4 && after.open == 4 && !n.caught_up(),
-              "gatestarved attempt: the attempt used none of the frame's time up, and set none back (" + after.str() + ")");
+                      && before.held == 5 && before.open == 0,
+              "gatestarved attempt: setup (4 s of the frame's time used; the attempt unserved after one page)");
+        check(in.held == p53 - 5 && in.open >= 3 && after.all_open(p53) && !n.caught_up(),
+              "gatestarved attempt: the frame's time runs on in the attempt, then jobs, in it and after it (" + in.str() +
+                      "; " + after.str() + ")");
     }
 }
 
@@ -28621,6 +28723,7 @@ void viislow() {
         m.f.clear();
     };
     ViiReads in;
+    bool no_job = true;
     r.rj().set_drive([&] {
         if (r.w.step()) return true;
         if (!held.empty() && r.h.now >= rel + p53 - 1) {
@@ -28636,6 +28739,7 @@ void viislow() {
         if (r.rj().open_tickets() == 0) return false;
         r.h.now += 1;
         if (got) in.read(r.h, r.j.node);
+        no_job = no_job && tstatus(r.h, r.j.node) == pb::TemplateStatus::WaitingForChain;
         return true;
     });
     const std::uint64_t t0 = r.h.now;
@@ -28661,7 +28765,8 @@ void viislow() {
           "viislow: A's clock ends inside its body reply, and that is heard to the last body (" + std::to_string(spent) +
                   " of " + std::to_string(limit) + " ms)");
     check(in.held_alone(static_cast<int>(frames - 1) * static_cast<int>(p53 - 2)),
-          "viislow: held by (vii) alone (" + in.str() + ")");
+          "viislow: held by the comparison alone (" + in.str() + ")");
+    check(no_job, "viislow: a node without a chain gives no job meanwhile");
     check(n.caught_up() && gate_open(r.h, r.j.node), "viislow: K_NCU ends at the adoption; templates resume");
 }
 
@@ -28721,7 +28826,7 @@ void viiadopt() {
                 held_in_hand ? 1 : 0, window ? 1 : 0, held_window ? 1 : 0, cl.empty() ? "none" : cl[0].c_str());
     check(r.ok && r.offered && r.round_over && parked && adopted,
           "viiadopt: setup (A's tip adopted; C's first round ended; a frame parked at the attempt's last drive call)");
-    check(in.held_alone(3), "viiadopt: held by (vii) alone (" + in.str() + ")");
+    check(in.held_alone(3), "viiadopt: held by the comparison alone (" + in.str() + ")");
     check(due && held_in_hand, "viiadopt: after the adoption, the frame in hand: K_NCU's end due, the gate held");
     check(window && held_window, "viiadopt: the drain done, K_NCU's end due before the tick: the gate held");
     check(cline && cline->form == kCaughtDone && n.caught_up() && gate_open(r.h, r.j.node),
@@ -28792,7 +28897,7 @@ void viiwaitg2() {
     check(r.ok && r.offered && r.round_over && g.hashes >= 6 && g.late >= 1,
           "viiwait g2: setup (the attempt hashed at least 6 headers with the lock released, past P-53 after A's last "
           "frame)");
-    check(g.reads.held_alone(g.hashes), "viiwait g2: held by (vii) alone while hashing past P-53 (" + g.reads.str() + ")");
+    check(g.reads.held_alone(g.hashes), "viiwait g2: held by the comparison alone while hashing past P-53 (" + g.reads.str() + ")");
 }
 
 // viiwait g3 (RC 11.6 item 4; DESIGN-VII v4): gateadopt's setup without its parked frame, X left hidden: the attempt's
@@ -28872,7 +28977,7 @@ void viiwaitg3() {
           "viiwait g3: setup (fetch_context entered once for X, ran P-53 to its deadline and returned false; the "
           "attempt ended NotServed with unresolved_pr X)");
     check(in.held_alone(static_cast<int>(p53)) && late >= 1,
-          "viiwait g3: held by (vii) alone across fetch_context (" + in.str() + ", past P-53 " + std::to_string(late) + ")");
+          "viiwait g3: held by the comparison alone across fetch_context (" + in.str() + ", past P-53 " + std::to_string(late) + ")");
     check(after.held_alone(1) && !n.comparing() && end.all_open(1) && !n.caught_up(),
           "viiwait g3: the comparison with C holds after the attempt's end (" + after.str() + "); with C over nothing holds (" +
                   end.str() + ")");
@@ -31175,6 +31280,7 @@ int main(int argc, char** argv) {
                                 {"viishort", viishort, 1},
                                 {"viibig", viibig, 1},
                                 {"viistall", viistall, 1},
+                                {"viifresh", viifresh, 1},
                                 {"viitrickle", viitrickle, 1},
                                 {"viir4", viir4, 1},
                                 {"viiclaims", viiclaims, 1},

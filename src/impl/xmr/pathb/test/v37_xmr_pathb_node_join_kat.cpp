@@ -3362,7 +3362,7 @@ void sideoffer() {
 }
 
 // ---------------------------------------------------------------------------
-// E-194 (vii) in a relay section. A read of the fresh store's template gate: open, or held; held by (vii) alone when no
+// E-194 (vii) in a relay section. A read of the fresh store's template gate: open, or held; by its comparison alone when no
 // other clause of the gate holds at that read (nothing in hand, the first round ended, no header-path delivery, no kept
 // attempt or adoption due).
 struct NjViiReads {
@@ -3517,7 +3517,7 @@ void viiwaitg1() {
           "viiwait g1: setup (fetch A sent; its collect ended P-53 after its last frame; the next request in the same "
           "attempt)");
     check(in.held_alone(static_cast<int>(p53)) && post.held_alone(1) && late >= 1,
-          "viiwait g1: held by (vii) alone across the bucket end-of-stream (" + in.str() + "; then " + post.str() + ")");
+          "viiwait g1: held by the comparison alone across the bucket end-of-stream (" + in.str() + "; then " + post.str() + ")");
 }
 
 // viialarm (RC 11.6 item 5): joinedfresh's setup; the attempt's server answers fetch A with its S_parent changed (one
@@ -3586,7 +3586,7 @@ void viialarm() {
                 t.between.str().c_str(), t.ncu ? 1 : 0);
     check(t.setup && t.pairs == 2, "viialarm: setup (two servers; fetch A's S_parent changed: Alarm, a bucket reply "
                                    "against a claimed at header)");
-    check(t.in.held_alone(1), "viialarm: held by (vii) alone (" + t.in.str() + ")");
+    check(t.in.held_alone(1), "viialarm: held by the comparison alone (" + t.in.str() + ")");
     check(t.excluded && t.pairs_after == 1 && t.between.open == 0 && t.between.held >= 10 && t.ncu,
           "viialarm: after the end the gate holds for the server still to be compared (" + t.between.str() +
                   "); its pair queued; K_NCU set");
@@ -3596,7 +3596,7 @@ void viialarm() {
                 one.pairs, one.edited ? 1 : 0, one.end.c_str(), one.excluded ? 1 : 0, one.pairs_after, one.in.str().c_str(),
                 one.ncu ? 1 : 0, one.open_after ? 1 : 0);
     check(one.setup && one.pairs == 1, "viialarm: setup (one server; Alarm)");
-    check(one.in.held_alone(1), "viialarm: held by (vii) alone, one server (" + one.in.str() + ")");
+    check(one.in.held_alone(1), "viialarm: held by the comparison alone, one server (" + one.in.str() + ")");
     check(one.excluded && one.pairs_after == 0 && one.ncu && !one.open_after,
           "viialarm: one server: excluded, no pair left; at the first position the store is not caught up; the gate held");
 }
@@ -4089,9 +4089,8 @@ void waitbehind() {
 // An empty store: A serves nothing from position 0, so its tip goes to the joiner, and it answers no page there. B comes
 // later with a chain that the catch-up places: a chain of the node's own, above the first position. While A holds the
 // comparison and shows nothing, the jobs go on as where nothing is compared (the claim of A's HELLO alone holds none), and
-// the store gets no mark. A answers, one batch of headers a page: with the first one here and its turn open that delivery
-// alone holds the jobs (E-194 (vii)); its headers count more, no job while its bodies come, and its chain replaces the own
-// one.
+// the store gets no mark. A answers, one batch of headers a page: with the first one here and its turn open the jobs still
+// go on (E-194 (vii)); its headers count more, no job while its bodies come, and its chain replaces the own one.
 void waitown() {
     WaitRig w;
     w.h.headers_frame.reset();  // a frame of 16 headers at their greatest size: a page of one batch is not a short one
@@ -4151,9 +4150,8 @@ void waitown() {
     });
     for (int i = 0; i < 6 && !(st && st->switched); ++i) st = w.step();
     w.relay->set_drive([&w] { return w.links.step(); });
-    check(leads && in_turn.held_alone(1),
-          "waitown: held by (vii) alone while the own chain leads and A's turn is open, its first page here (" +
-                  in_turn.str() + ")");
+    check(leads && in_turn.all_open(1),
+          "waitown: jobs go on while the own chain leads and A's turn is open, its first page here (" + in_turn.str() + ")");
     check(at_bodies == std::optional<bool>(true), "waitown: no job once A's headers count more, while its bodies come");
     check(st && st->switched && st->sw.compared && st->sw.replaced && w.node().tree().best().id == H->store.best_tip(),
           "waitown: rule (4) decides against that chain at the end: the greater one replaces it");
