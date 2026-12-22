@@ -139,6 +139,10 @@
 #include <utility>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
+
 #include "impl/xmr/native/anchor/xmr_anchor_codec.hpp"
 #include "impl/xmr/native/anchor/xmr_anchor_load.hpp"
 #include "impl/xmr/native/chain/xmr_chain_index.hpp"
@@ -1973,20 +1977,24 @@ void test_one_file_is_whole() {
         kat::checkf(ended && power, "file: so does a power cut, whatever it keeps of the names not yet synced (point %llu)",
                     (unsigned long long)points);
     }
-    {   // the system's own calls: the mode a stream gives, and a refused open
-        const std::string streamed = "snapres_kat_streamed.snap";
+    {   // the system's own calls: the mode, and a refused open
         std::remove(path.c_str());
         std::string why;
-        kat::checkf(write_file(streamed, was) && rt::write_snapshot_file(path, was, why) && read_file(path) == was,
-                    "file: written through the system's own calls (%s)", why.c_str());
-        kat::check(fs::status(path).permissions() == fs::status(streamed).permissions(),
-                   "file: the mode is the one a stream gives a new file");
+#if !defined(_WIN32)
+        const mode_t umask_was = ::umask(0);   // the widest one: what the writer asks for is what the file has
+#endif
+        const bool written = rt::write_snapshot_file(path, was, why);
+#if !defined(_WIN32)
+        (void)::umask(umask_was);
+        kat::check((fs::status(path).permissions() & fs::perms::mask) == static_cast<fs::perms>(0644),
+                   "file: nobody but its owner can write a new file, whatever the umask");
+#endif
+        kat::checkf(written && read_file(path) == was, "file: written through the system's own calls (%s)", why.c_str());
         std::error_code ec;
         fs::create_directory(tmp, ec);   // nothing can be opened for writing under this name
         kat::checkf(!rt::write_snapshot_file(path, is, why) && why.find("cannot open ") == 0 && read_file(path) == was,
                     "file: a temporary that cannot be opened is refused, the old file stays (%s)", why.c_str());
         fs::remove(tmp, ec);
-        std::remove(streamed.c_str());
     }
     std::remove(path.c_str());
 }

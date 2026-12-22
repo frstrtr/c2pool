@@ -83,8 +83,8 @@ inline std::string synced_file_errno_text(int err) {
 
 // The system calls. sync, close, rename_over and sync_dir return 0 or an errno (rename_over -1: an error without one).
 struct SyncedFileSys {
-    // The file at `path`, created or emptied, with the mode a stream gives a new file (0666 under the umask).
-    // Its descriptor, or -1 with `err` set.
+    // The file at `path`, created or emptied. A new one has the mode 0644 under the umask: nobody but its owner writes
+    // it, whatever the umask. Its descriptor, or -1 with `err` set.
     int open_trunc(const std::string& path, int& err) {
 #if defined(_WIN32)
         int fd = -1;
@@ -95,7 +95,7 @@ struct SyncedFileSys {
 #else
         int fd = -1;
         do {
-            fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+            fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         } while (fd < 0 && errno == EINTR);
         if (fd < 0) err = errno;
         return fd;
