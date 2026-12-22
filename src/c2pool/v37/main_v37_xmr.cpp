@@ -774,6 +774,24 @@ static bool relay_options_of(const XmrNodeConfig& cfg, pb::PathbRelayOptions& ro
     return true;
 }
 
+// Can `host`:`port` be listened on now? Bound once and let go at once: "" or the reason. A host given by name and port 0
+// (any free one) are left to the listener itself.
+static std::string port_trial(const std::string& who, const std::string& host, std::uint16_t port) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    if (port == 0 || ::inet_pton(AF_INET, host.c_str(), &a.sin_addr) != 1) return {};
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return {};
+    const int on = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);  // as both listeners set it
+    std::string why;
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&a), sizeof a) != 0)
+        why = who + ": cannot listen on " + host + ":" + std::to_string(port) + ": " + std::strerror(errno);
+    ::close(fd);
+    return why;
+}
+
 // The stratum listener's options from the stratum flags.
 static o2::StratumListenerOptions listener_options_of(const XmrNodeConfig& cfg) {
     o2::StratumListenerOptions lo;
@@ -947,6 +965,19 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             return 2;
         }
     }
+    {   // the relay flags and the two ports, before anything is started or written: the start may wait for hours before it
+        // comes to them
+        pb::PathbRelayOptions relay_try;
+        std::string why;
+        if (relay_options_of(cfg, relay_try, why)) {
+            if (relay_try.listen) why = port_trial("relay", relay_try.listen_host, relay_try.listen_port);
+            if (why.empty()) why = port_trial("stratum", cfg.stratum_bind_host, cfg.stratum_bind_port);
+        }
+        if (!why.empty()) {
+            std::printf("REFUSED: %s\n", why.c_str());
+            return 2;
+        }
+    }
 
     std::printf("c2pool-v37-xmr %s: Path B pool node, network=%s arm-order=%s\n", C2POOL_VERSION,
                 to_string(cfg.network), to_string(cfg.arm_order));
@@ -1081,6 +1112,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::signal(SIGTERM, on_sigint);
     const auto wait_clock_s = []() { return pb::RelayClock::system().mono_ms() / 1000; };
     std::uint64_t last_wait_line_s = wait_clock_s();
+    const auto node_log = [nn] {  // the native node's own lines: the serve loop, which prints them, is not there yet
+        for (const std::string& l : nn->take_log()) std::printf("  node: %s\n", l.c_str());
+        std::fflush(stdout);
+    };
     const pb::StartOutcome so = pb::start_when_ready(pb::StartIo{
             [&] { pb::follower_pump(chain, rows); },  // the follower goes on as in the serve loop
             checks_now,
@@ -1089,6 +1124,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 return pb::start_ask_of(nn->poll_block_ask());
             },
             [&] {
+                node_log();
                 if (!g_stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 return !g_stop.load();
             },
@@ -1103,21 +1139,23 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 std::printf("%s\n", l.c_str());
                 std::fflush(nullptr);
             }});
-    if (so.stopped) {
+    {
+        // the follower's rows, once for every way out from here on: each stops the backend, which writes the chain image.
+        // row_weights (every main-chain row the index holds) and row_weights_kept with its blobs. The image alone brings
+        // back the weights of its last blocks only, and the next start needs those of the blocks below the starting block
+        // too
         std::string w;
         if (!rows.save(w)) std::printf("follower: row weights save FAILED: %s\n", w.c_str());
+    }
+    if (so.stopped) {
         backend->stop();
         std::printf("c2pool-v37-xmr: stopped\n");
         return 0;
     }
     const pb::StartupResult& sr = so.result;
     if (!sr.ok()) {
+        node_log();
         std::printf("REFUSED: %s\n", sr.why.c_str());
-        // the follower's rows before the backend's stop writes the chain image: row_weights (every main-chain row the index
-        // holds) and row_weights_kept with its blobs. The image alone brings back the weights of its last blocks only, and
-        // the next start needs those of the blocks below the starting block too
-        std::string w;
-        if (!rows.save(w)) std::printf("follower: row weights save FAILED: %s\n", w.c_str());
         backend->stop();
         return 2;
     }
