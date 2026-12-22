@@ -1949,7 +1949,7 @@ void startwait() {
     using A = pb::StartAnswer;
     constexpr std::uint64_t deep = pb::kLaunchDepthFirst;
     const pb::Hash32 block = mon_block(kPoolH);
-    const std::string port = "the miners' port opens once this node is level";
+    const std::string port = "the miners' port opens once this node has work to give";
     const pb::StartAsk pending{A::Pending, 0, 1}, yes{A::Confirmed, kPoolH, 2}, none{A::NoAnswer, 0, 4},
             other{A::OtherHeight, kPoolH + 3, 1};
     {  // the walk reaches the starting block, then its depth
@@ -2129,11 +2129,16 @@ void startwait() {
         const bool opens = late.due(true) && !late.later();
         const bool once = !late.due(true) && !late.due(false);
         check(shut && opens && once,
-              "startwait: a miners' port that opens later opens once the Monero view is synced, and once only");
-        const std::string l = pb::miners_port_later_line("127.0.0.1", 9991);
-        check(has(l, "127.0.0.1:9991 is not open yet") && has(l, "did not hold the pool's starting block")
-                      && has(l, "level with its Monero peers"),
-              "startwait: ... its line says why it is closed and when it opens");
+              "startwait: a miners' port that opens later opens at the first pass that holds a template, and once only");
+        const std::string view = pb::miners_port_later_line("127.0.0.1", 9991, false);
+        const std::string chain = pb::miners_port_later_line("127.0.0.1", 9991, true);
+        for (const std::string& l : {view, chain})
+            check(has(l, "127.0.0.1:9991 is not open yet") && has(l, "did not hold the pool's starting block")
+                          && has(l, "the port opens with the first template"),
+                  "startwait: ... its line says why it is closed and when it opens");
+        check(has(view, "not level with its Monero peers") && !has(view, "the pool's chain")
+                      && !has(chain, "not level") && has(chain, "waits for the pool's chain"),
+              "startwait: ... and which of the two is missing, the Monero view or the pool's chain");
     }
 }
 
@@ -21218,7 +21223,9 @@ const char* action_name(pb::TickAction x) {
 //             first position, no suspend;
 //   chain     the pool's chain arrives while the lane is suspended: it stays so until a template is built there; while
 //             the jobs are withdrawn: the lane stays open;
-//   idle      a node that waits and never gave a job suspends nothing.
+//   idle      a node that waits and never gave a job suspends nothing;
+//   port      the miners' port of a start without the starting block's row: closed at every pass that holds no template,
+//             open with the first one, for the pool's first node and for a node that joins; it stays open.
 void launchjob() {
     const KatNet net;
     using Lane = ::c2pool::v37n::xmr::LaneSuspendState;
@@ -21466,6 +21473,47 @@ void launchjob() {
                       && rig.mine_job() != 0,
               "launchjob: the pool's chain arrives while the job is withdrawn: the lane never closes, and the next "
               "template is above the first position");
+    }
+    {  // port
+        pb::StartOutcome start;
+        start.without_row = true;
+        const auto opens = [](PassRig& r, pb::MinersPort& p) {  // one pass, and the miners' port at its end
+            r.pass(in_attempt(r.js.has_template()));
+            return p.due(r.js.has_template());
+        };
+        Harness g(net);
+        g.kvs.push_back(std::make_unique<MemoryKv>());  // a store: the node is not caught up after a received carrier
+        pb::PathbNodeConfig waits = cfg;
+        waits.launch = false;
+        g.nodes.push_back(std::make_unique<pb::PathbNode>(waits, g.io(0), g.kvs.back().get()));  // the node that joins
+        g.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, g.io(1)));                        // the pool's first node
+        PassRig joins(g, 0), begins(g, 1);
+        pb::MinersPort joiner(start), first(start);
+        g.mon_tip = kPoolH + 60;
+        g.mon_synced = false;
+        const bool behind = opens(begins, first);
+        g.mon_synced = true;
+        g.mon_tip = kPoolH + 59;
+        const bool early = opens(begins, first);
+        g.mon_tip = kPoolH + 60;
+        const bool day = opens(begins, first);
+        check(!behind && !early && day && !first.later() && begins.mine_job() != 0,
+              "launchjob: the miners' port of the pool's first node: closed while the order waits, open with its first "
+              "template");
+        const bool level = opens(joins, joiner);
+        g.mine(1, 2, 4532);
+        const bool chain = opens(joins, joiner) || joins.status != pb::TemplateStatus::NoPathbPeer;
+        g.hello(0, 1);
+        const bool fetching = opens(joins, joiner) || joins.status != pb::TemplateStatus::CatchingUp;
+        g[0].note_caught_up();
+        const bool joined = opens(joins, joiner);
+        check(!level && !chain && !fetching && joined && !joiner.later() && joins.mine_job() != 0,
+              "launchjob: the miners' port of a node that joins: closed until its join is done, open with its first "
+              "template");
+        joins.script = pb::TemplateStatus::Defer;
+        const bool again = opens(joins, joiner);
+        check(!again && !joiner.later() && !joins.js.has_template() && open(joins),
+              "launchjob: ... a later pass with no template leaves it open, and no miner is sent away");
     }
 }
 

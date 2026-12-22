@@ -1572,7 +1572,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         return {};
     };
     if (miners_port.later()) {
-        std::printf("%s\n", pb::miners_port_later_line(cfg.stratum_bind_host, cfg.stratum_bind_port).c_str());
+        std::printf("%s\n", pb::miners_port_later_line(cfg.stratum_bind_host, cfg.stratum_bind_port,
+                                                       nn->index().sync_state().synced)
+                                    .c_str());
     } else if (const std::string e = open_miners_port(); !e.empty()) {
         std::printf("REFUSED: %s\n", e.c_str());
         rxio.keyer->stop();
@@ -1823,13 +1825,6 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         for (const pb::NodeEventResult& r : own_runner.run_kept()) count_own(r);  // the kept own shares
         if (inject_pump) inject_pump();
         if (publisher) publisher->tick();
-        if (miners_port.later() && miners_port.due(nn->index().sync_state().synced)) {
-            if (const std::string e = open_miners_port(); !e.empty()) {
-                std::printf("REFUSED: %s\n", e.c_str());
-                port_refused = true;
-                break;
-            }
-        }
         if (g_relay_partition_req.exchange(false) && g_relay_partition_s) {
             relay->partition_for(std::chrono::seconds(g_relay_partition_s));
             std::printf("relay: PARTITION for %u s (SIGUSR1)\n", g_relay_partition_s);
@@ -2030,6 +2025,13 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         };
         const pb::ServePassOut pass = pb::serve_pass(ops, serve_state, din);
         const bool gate_closed = pass.gate_closed;
+        if (miners_port.due(jobs.has_template())) {
+            if (const std::string e = open_miners_port(); !e.empty()) {
+                std::printf("REFUSED: %s\n", e.c_str());
+                port_refused = true;
+                break;
+            }
+        }
         if (pass.action == pb::TickAction::VoidDrop)
             std::printf("template dropped: its tip is not the best tip at the carried-list tick; the next pass attempts "
                         "(drops=%llu)\n", static_cast<unsigned long long>(serve_state.drops));
@@ -2223,7 +2225,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(serve_state.drops));
             if (miners_port.later())
                 std::printf("  %s\n",
-                            pb::miners_port_later_line(cfg.stratum_bind_host, cfg.stratum_bind_port).c_str());
+                            pb::miners_port_later_line(cfg.stratum_bind_host, cfg.stratum_bind_port,
+                                                       nn->index().sync_state().synced)
+                                    .c_str());
 #if defined(V37_XMR_O2_WITH_RANDOMX)
             if (cpu_miner)
                 std::printf("  %s withdrawn=%llu gate_dropped=%llu skipped=%llu sessions=%zu jobs=%llu hits=%llu blocks=%llu\n",
