@@ -175,6 +175,8 @@
 //                and is level with it: the mark ends and the question decides,
 //                jobs at 96 Monero heights beyond, the wait at 97; so does a
 //                mark the question itself set;
+//   grace_edge   a branch heavier GRACE positions after it left the own chain is
+//                followed; one that needs a position more is deferred there;
 //   late_comparison  what a comparison at that position leaves behind: nothing
 //                once it is over (the own chain kept, or the joiner's turn),
 //                its clock gone with an adoption; a node that compares and does
@@ -10682,12 +10684,13 @@ void late_least_header() {
     h[j].set_join_transport(nullptr);
 }
 
-// late_level: J starts from its own chain at 20. The old chain gains one Monero height at 21 and has it to 23; from 24 on it
+// late_level: J starts from its own chain at 19. The old chain gains one Monero height at 21 and has it to 23; from 24 on it
 // states the old epoch and rises as fast as the rules allow: at 71 (server 0) it stands 97 heights above J's tip and 96
 // above its own carrier at 23, at 72 (server 1) one more. J's joiner marks it for the 97. J then gets that chain's
-// carriers up to 23, as a node that follows its peers' headers does: from 21 on it is level with that height and the mark
-// ends. At 23 the question decides: jobs with server 0's page, the wait with server 1's. That mark carries its height as
-// well: a carrier at 23 two heights up takes the best tip, and J is level again.
+// carriers up to 23, as a node that follows its peers' headers does. The two chains part at the start, so the old one is
+// the heavier at 20, GRACE positions on: the last one where a carrier of it is still judged (grace_edge). From 21 on J is
+// level with that height and the mark ends. At 23 the question decides: jobs with server 0's page, the wait with server
+// 1's. That mark carries its height as well: a carrier at 23 two heights up takes the best tip, and J is level again.
 void late_level() {
     const JoinNet net(900);
     const pb::EpochTable with = vote_table(net);
@@ -10700,7 +10703,7 @@ void late_level() {
     ChainShape other = votes;
     other.nonce0 = 7300000;
     KatNode own(net, kPruneJ, kVoteRp);
-    grow(own, at20, other);
+    grow(own, kVoteRp.grace - 1, other);
     votes.hof = [y, step, at20](std::uint64_t x) {
         return x <= at20 ? h_pos(x) : h_pos(at20) + 1 + (x < y ? 0 : step * (x + 1 - y));
     };
@@ -10716,7 +10719,8 @@ void late_level() {
     one.hof = [top](std::uint64_t) { return top; };
     grow(beyond, 1, one);
     const std::uint64_t H = own.tree.best().H;
-    check(at23.tree.best().H == H + 1 && even.tree.best().H == H + F + 1 && beyond.tree.best().H == H + F + 2,
+    check(kVoteRp.grace == at20 && at23.tree.best().H == H + 1 && even.tree.best().H == H + F + 1
+                  && beyond.tree.best().H == H + F + 2,
           "late_level: set-up: the old chain 97 Monero heights beyond J's own tip and 96 beyond its carrier at 23");
     Harness h(net);
     h.nodes.push_back(node_from(h, even, kPruneJ, 0));
@@ -10734,7 +10738,7 @@ void late_level() {
     const auto status = [&] { return h[j].make_template(h.now).status; };
     const bool marked = st.report && st.report->end == pb::AttemptEnd::NotServed && st.report->vote_h == H + F + 1
                         && h[j].hold_state().late && status() == pb::TemplateStatus::LateWait;
-    check(marked, "late_level: J, at 20, is marked for a height 97 beyond its tip and waits");
+    check(marked, "late_level: J, at 19, is marked for a height 97 beyond its tip and waits");
     if (!marked) return;
     bool waits20 = true;
     for (std::uint64_t x = 1; x < y; ++x) {
@@ -10771,6 +10775,53 @@ void late_level() {
     check(lower && h[j].tree().best().id == pb::receipt_id(up.own) && !h[j].hold_state().late
                   && status() == pb::TemplateStatus::Ok,
           "late_level: the best tip at 23 two heights up is level with the height of the question's mark: J gives jobs again");
+}
+
+// grace_edge: how far a branch may run beside a node's own chain before it wins. A carrier more than GRACE positions past the
+// point where its branch leaves the own chain is deferred, no strike (epoch_at, case (iii)); so a node follows a branch
+// whose greater work lands within GRACE. All carriers here have the least difficulty. N's own chain runs GRACE - 1
+// positions past that point: the branch is heavier at the GRACE-th and is followed. M's runs one more: the branch is
+// heavier at GRACE + 1 alone, and that carrier is deferred. GRACE is 20 here and 120,960 in a pool, where a branch that
+// leaves the own chain deeper than the journal takes the joiner's path long before.
+void grace_edge() {
+    const JoinNet net(900);
+    const std::uint64_t G = kVoteRp.grace, fork = 30;
+    KatNode common(net, kPruneJ, kVoteRp);
+    grow(common, fork);
+    ChainShape own;
+    own.nonce0 = 8900000;
+    KatNode n(common);
+    grow(n, G - 1, own);
+    KatNode m(n);
+    grow(m, 1, own);
+    // of equal work the lower id wins: a branch that loses both ties
+    std::unique_ptr<KatNode> branch;
+    bool loses = false;
+    for (std::uint64_t i = 0; i < 64 && !loses; ++i) {
+        ChainShape s;
+        s.nonce0 = 9000000 + 1000 * i;
+        branch = std::make_unique<KatNode>(common);
+        grow(*branch, G + 1, s);
+        loses = n.tree.best().id < at_pos(*branch, fork + G - 1) && m.tree.best().id < at_pos(*branch, fork + G);
+    }
+    Harness h(net);
+    h.nodes.push_back(late_node_from(h, n, table0(net), kPruneJ, 0));
+    h.nodes.push_back(late_node_from(h, m, table0(net), kPruneJ, 1));
+    const auto give = [&](std::size_t i, std::uint64_t past) {
+        return h[i].on_carrier(9, *pb::encode_fc_carrier(0, *branch->bodies.get(at_pos(*branch, fork + past)), 16));
+    };
+    bool beside_n = loses, beside_m = loses;
+    for (std::uint64_t p = 1; p < G; ++p) beside_n = beside_n && give(0, p).action == pb::NodeAction::SideBranch;
+    for (std::uint64_t p = 1; p <= G; ++p) beside_m = beside_m && give(1, p).action == pb::NodeAction::SideBranch;
+    const pb::NodeEventResult at = give(0, G), past = give(1, G + 1);
+    check(beside_n && at.action == pb::NodeAction::Switched && h[0].tree().best().id == at_pos(*branch, fork + G),
+          "grace_edge: the branch is heavier GRACE positions after it left the own chain: the node follows it");
+    check(beside_m && past.action == pb::NodeAction::Parked && past.admit.row == pb::RowId::R3
+                  && past.admit.missing == pb::Missing::EpochGrace && past.admit.strike == 0
+                  && h[1].tree().best().id == m.tree.best().id,
+          "grace_edge: it is heavier one position later: that carrier is deferred, no strike, and the node keeps its chain");
+    check(give(0, G + 1).action == pb::NodeAction::Placed && h[0].tree().best().id == branch->tree.best().id,
+          "grace_edge: on the node that followed, the same carrier is the next one of its own chain");
 }
 
 // late_comparison: header pages delivered one by one to nodes whose tip is 23. J starts from the old chain at 23; server 0
@@ -11000,14 +11051,17 @@ void state_position() {
 
 // The old chain of the older_table legs: window 0 votes for epoch 1, the heights by `hof`. The last position whose state
 // shows that vote is 153: the window leaves it with 154, 30 windows after it.
-constexpr std::uint64_t kLastShown = (pb::kRatchetKeptWindows + pb::kVoteWindows + 1) * kVoteRp.window - 2;
+constexpr std::uint64_t last_shown(const pb::RatchetParams& rp) {
+    return (pb::kRatchetKeptWindows + pb::kVoteWindows + 1) * rp.window - 2;
+}
+constexpr std::uint64_t kLastShown = last_shown(kVoteRp);
 constexpr std::uint64_t kShortJ = 16;  // a journal shorter than 96 heights, so that each limit is met alone
-ChainShape old_chain(HOf hof = h_pos, std::uint64_t nonce0 = 1) {
+ChainShape old_chain(HOf hof = h_pos, std::uint64_t nonce0 = 1, std::uint64_t window = kVoteRp.window) {
     ChainShape s;
     s.hof = std::move(hof);
     s.nonce0 = nonce0;
-    s.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t x) {
-        b.side.ballot = pb::make_ballot(x / kVoteRp.window == 0 ? 1 : 0, false);
+    s.tweak = [window](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(x / window == 0 ? 1 : 0, false);
     };
     return s;
 }
@@ -11193,15 +11247,17 @@ void older_table_new_rules() {
 }
 
 // older_table_back: D's own chain went past the activation position 149 with the old rules (window 25 voted). A heavier
-// branch from 60 ends at 148: D's best tip is below the position again, and its miners' next shares take the rules. The
+// branch from 130 ends at 148, 18 positions on and so within GRACE (grace_edge): D's best tip is below the position again, and its miners' next shares take the rules. The
 // tree still holds the old carrier at 149, and every bin is open: D reads its chain by the best tip all the same, the full
 // table and the new side, at each position. A second, still heavier branch to 148 does it once more. In a copy of that
 // tree the old carrier's chain then becomes the heaviest: the older table and the old side again.
 void older_table_back() {
     const JoinNet net(900);
     const pb::EpochTable with = vote_table(net);
-    const std::uint64_t voted = 25, y = pb::window_h_act(kVoteRp, voted), fork = 60, at = h_pos(fork);
+    const std::uint64_t voted = 25, y = pb::window_h_act(kVoteRp, voted), fork = 130;
     const std::uint64_t step = pb::kRuledLaneParams.fresh_max;
+    const auto slow = [](std::uint64_t x) { return kLaneB0 + x / 16; };  // few heights: the work of a carrier can still rise
+    const std::uint64_t at = slow(fork);
     const auto shape = [&](HOf hof, std::uint64_t nonce0) {
         ChainShape s;
         s.hof = std::move(hof);
@@ -11212,11 +11268,12 @@ void older_table_back() {
         return s;
     };
     KatNode old(net, kPruneJ, kVoteRp);
-    grow(old, fork, shape(h_pos, 1));
+    grow(old, fork, shape(slow, 1));
     KatNode first(old), second(old);
-    // the more positions a height, the more work a carrier: the old chain rises fast, `first` from 131 on, `second` stands
+    // the more positions a height, the more work a carrier: the old chain rises fast, `first` from 137 on, `second` stands.
+    // So `first` is heavier than the old chain at 148, and `second` there than `first` with the three shares of D's miners
     grow(old, y - fork, shape([=](std::uint64_t x) { return at + step * (x - fork); }, 8600000));
-    grow(first, y - 1 - fork, shape([=](std::uint64_t x) { return x <= 130 ? at : at + step * (x - 130); }, 8700000));
+    grow(first, y - 1 - fork, shape([=](std::uint64_t x) { return x <= fork + 6 ? at : at + step * (x - fork - 6); }, 8700000));
     grow(second, y - 1 - fork, shape([=](std::uint64_t) { return at; }, 8800000));
     Harness h(net);
     h.nodes.push_back(late_node_from(h, old, with, kPruneJ, 0));
@@ -11260,8 +11317,11 @@ void older_table_back() {
 }
 
 // older_table_deep: the bins of the receipts found before 154 are closed at D's best tip, and a heavier branch of the old
-// chain forks deep below it, still in the journal. First: it forks at 150, where the state itself shows the vote, so its
-// carriers are judged with it. Then, with a journal of 16, at the journal base 250: its first carrier carries a receipt
+// chain forks deep below it, still in the journal. First: it forks where the state itself shows the vote, so its carriers
+// are judged with it. Those bins close 98 heights on, which D's own chain cannot rise in fewer than 49 positions, and no
+// branch outweighs as many within the 20 of kVoteRp's GRACE: this part has the windows of kVoteRp three times as long, the
+// last position that shows the vote is 463, the branch leaves at 460 and is heavier after 50 positions of a GRACE of 60.
+// Then, with a journal of 16, at the journal base 250: its first carrier carries a receipt
 // found on 153, whose bin is open at 250. D takes each carrier and follows the branch. One position on, a node on D's own
 // chain reads with the full table: no branch that could carry such a receipt is judged there any more.
 void older_table_deep() {
@@ -11270,22 +11330,34 @@ void older_table_deep() {
     const std::uint64_t span = pb::kRuledLaneParams.open_bins + pb::kRuledLaneParams.fresh_max;
     Harness h(net);
     {
-        const std::uint64_t fork = 150, top = 210, step = pb::kRuledLaneParams.fresh_max;
-        KatNode own(net, kPruneJ, kVoteRp);
-        grow(own, fork, old_chain());
+        const pb::RatchetParams rp{3 * kVoteRp.window, 3 * kVoteRp.grace, 3 * kVoteRp.timeout};
+        pb::EpochTable longer = with;
+        longer.attempts.back().timeout = rp.timeout;
+        const std::uint64_t shown = last_shown(rp), step = pb::kRuledLaneParams.fresh_max;
+        const std::uint64_t fork = shown - 3, top = fork + 52;
+        KatNode own(net, kPruneJ, rp);
+        grow(own, fork, old_chain(h_pos, 1, rp.window));
         KatNode branch(own);
-        grow(own, top - fork, old_chain([=](std::uint64_t x) { return h_pos(fork) + step * (x - fork); }));
-        grow(branch, top + 10 - fork, old_chain(h_pos, 8100000));
-        h.nodes.push_back(late_node_from(h, own, with, kPruneJ, 0));
-        const bool closed = own.tree.best().H >= own.node(at_pos(own, kLastShown)).H + span;
+        grow(own, top - fork, old_chain([=](std::uint64_t x) { return h_pos(fork) + step * (x - fork); }, 1, rp.window));
+        grow(branch, top + 10 - fork, old_chain(h_pos, 8100000, rp.window));
+        {  // late_node_from with these parameters
+            pb::LoadedState st{kat_head(net), own.tree, own.store, own.ar, own.bodies, 0, 0, {}};
+            for (const auto& [id, ref] : net.book.refs) st.refs[id] = ref;
+            st.refs[net.author_id] = net.author;
+            st.caught_up = true;
+            pb::PathbNodeConfig cfg = h.config(longer, false, kPruneJ);
+            cfg.rp = rp;
+            h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(0), std::move(st), nullptr));
+        }
+        const bool closed = own.tree.best().H >= own.node(at_pos(own, shown)).H + span;
         check(closed && h[0].tree().best().pos == top && reads_older(h[0]),
-              "older_table_deep: D at 210, 98 heights past the record at 153: the older table while the journal holds 153");
+              "older_table_deep: D at 512, 98 heights past the record at 463: the older table while the journal holds 463");
         const bool all = takes_chain(h[0], branch, fork + 1, top + 10);
         h.mon_tip = branch.tree.best().H;
         h.q.clear();
         check(all && h[0].tree().best().id == branch.tree.best().id
                       && h.mine(0, 1, 50800, /*deliver=*/false).action == pb::NodeAction::Placed,
-              "older_table_deep: a heavier branch from 150 is taken carrier by carrier and followed; D's next share stands on it");
+              "older_table_deep: a heavier branch from 460 is taken carrier by carrier and followed; D's next share stands on it");
     }
     {
         const HOf hof = [](std::uint64_t x) { return h_pos(std::min(x, kLastShown)) + (x > kLastShown ? x - kLastShown : 0); };
@@ -30296,6 +30368,7 @@ int main(int argc, char** argv) {
                                 {"older_table_new_rules", older_table_new_rules, 1},
                                 {"older_table_back", older_table_back, 1},
                                 {"older_table_deep", older_table_deep, 1},
+                                {"grace_edge", grace_edge, 0},
                                 {"older_table_side", older_table_side, 1},
                                 {"older_table_joins", older_table_joins, 1},
                                 {"open_link_moved_peer", open_link_moved_peer, 3},
