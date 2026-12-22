@@ -9609,8 +9609,8 @@ void late_least_header() {
 // above its own carrier at 23, at 72 (server 1) one more. J's joiner marks it for the 97. J then gets that chain's
 // carriers up to 23, as a node that follows its peers' headers does. The two chains part at the start, so the old one is
 // the heavier at 20, GRACE positions on: the last one where a carrier of it is still judged (grace_edge). From 21 on J is
-// level with that height and the mark ends. At 23 the question decides: jobs with server 0's page, the wait with server
-// 1's. That mark carries its height as well: a carrier at 23 two heights up takes the best tip, and J is level again.
+// level with that height and the mark ends. At 23 the question decides by a server's headers up to its tip: jobs with server
+// 0's, the wait with server 1's. That mark has its height as well: a carrier at 23 two heights up, and J is level again.
 void late_level() {
     const JoinNet net(900);
     const pb::EpochTable with = vote_table(net);
@@ -9665,22 +9665,22 @@ void late_level() {
         (void)h[j].on_carrier(0, *pb::encode_fc_carrier(0, *even.bodies.get(at_pos(even, x)), 16));
         if (x <= at20) waits20 = waits20 && h[j].hold_state().late;
     }
-    const auto page = [&](std::size_t s) {  // the server's headers after J's tip, in one page
+    const auto pages = [&](std::size_t s) {  // the server's headers after J's tip, page by page up to the server's tip
         h.q.clear();
-        if (!h[j].request_headers(s, h[j].tree().best().id, h[s].tree().best().id, static_cast<std::uint16_t>(kPruneJ), h.now)
-            || h.q.empty())
+        if (!h[j].request_headers(s, h[j].tree().best().id, h[s].tree().best().id, static_cast<std::uint16_t>(kPruneJ), h.now))
             return false;
-        const std::vector<std::vector<std::uint8_t>> reply = h[s].serve_getheaders(j, h.q.front().frame, h.now).frames;
-        h.q.clear();
-        if (reply.empty()) return false;
-        (void)h[j].on_headers(s, reply.front(), h.now);
-        return h[j].shows_other_side(s);
+        while (!h.q.empty()) {  // J's request: the frame of this rig is a carrier's, too small for all of them at once
+            const std::vector<std::vector<std::uint8_t>> reply = h[s].serve_getheaders(j, h.q.front().frame, h.now).frames;
+            h.q.clear();
+            if (!reply.empty()) (void)h[j].on_headers(s, reply.front(), h.now);
+        }
+        return !h[j].header_slot(s) && h[j].shows_other_side(s);
     };
     const bool followed = waits20 && h[j].tree().best().id == at23.tree.best().id && !h[j].hold_state().late;
-    check(followed && page(0) && !h[j].hold_state().late && status() == pb::TemplateStatus::Ok,
+    check(followed && pages(0) && !h[j].hold_state().late && status() == pb::TemplateStatus::Ok,
           "late_level: J follows the chain to 23 and is level with that height: the mark ends, and with 96 heights beyond 23 "
           "the question gives jobs");
-    check(page(1) && h[j].hold_state().late && h[j].hold_state().late_h == y && status() == pb::TemplateStatus::LateWait,
+    check(pages(1) && h[j].hold_state().late && h[j].hold_state().late_h == y && status() == pb::TemplateStatus::LateWait,
           "late_level: with 97 heights beyond 23 the question makes J wait");
     // a carrier at 23 on the same parent, two heights up, that the fork choice prefers: the same work, a lower id
     pb::CarrierBodyV3 up;
