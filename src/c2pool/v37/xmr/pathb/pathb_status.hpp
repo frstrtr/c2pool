@@ -19,8 +19,8 @@
 //   roots: tip=              the tip of the current template (16 hex digits; -:
 //                            no template), the tip of window_root= and
 //                            mmr_root= on status: up=
-//   behind Monero:           while the pool's newest share stands too far below
-//                            the Monero tip for the next one to reach it
+//   behind Monero:           while the newest share held here stands too far
+//                            below the Monero tip for the next one to reach it
 //
 // Header-only.
 // ---------------------------------------------------------------------------
@@ -139,17 +139,19 @@ inline std::string status_time_line(std::uint64_t unix_ms) {
     return status_detail::fmt("  time: t=%llu", status_detail::u(unix_ms));
 }
 
-// serve_pathb's status block, while the pool is behind Monero. share_on: the height of the Monero block the pool's newest
-// share here was made on; monero: this node's Monero tip; fresh: the blocks one share climbs at most (LaneParams::
-// fresh_max). Within that reach the next template stands on the Monero tip (catchup_template) and there is no line; past
-// it the template's parent is an older block, and no share made on it can be a Monero block.
+// serve_pathb's status block, while the newest share held here is behind Monero. share_on: the height of the Monero block
+// that share was made on; monero: this node's Monero tip; fresh: the blocks one share climbs at most (LaneParams::
+// fresh_max). Within that reach the next template stands on the Monero tip (catchup_template) and there is no line; past it
+// the template's parent is an older block, and no share made on it can be a Monero block. The node alone cannot tell a pool
+// that stands from newer shares it has not been given: the line names both.
 inline std::optional<std::string> status_behind_line(std::uint64_t share_on, std::uint64_t monero, std::uint64_t fresh) {
     using status_detail::u;
     if (monero <= share_on || monero - share_on <= fresh) return std::nullopt;
     return status_detail::fmt(
-            "  behind Monero: the pool's newest share is on Monero block %llu, Monero is at %llu: %llu blocks behind. The "
-            "pool goes on and climbs back, %llu blocks a share at most; no Monero block can be found until it has caught up, "
-            "and the shares made until then are recorded and paid by the blocks found after that",
+            "  behind Monero: the newest share this node holds is on Monero block %llu, Monero is at %llu: %llu blocks behind. "
+            "The pool stood still or is slow, or this node has not taken its newer shares yet. A share climbs %llu blocks at "
+            "most, and no work here can find a Monero block before it is level again; the recorded shares are paid by the "
+            "blocks found after that",
             u(share_on), u(monero), u(monero - share_on), u(fresh));
 }
 

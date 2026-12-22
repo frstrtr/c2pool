@@ -43,17 +43,18 @@
 //   rrfix3       one depth measure: a joined-shape node (its base above tip -
 //                J) meets a heavier branch forked in [tip - J, base): the
 //                joiner path, no body fetched;
-//   rowsfloor    the lowest Monero height the pool can still need on a node:
-//                at position 0, where the first floor of a start takes it from
-//                the identity as typed; while the shares climb and while they
-//                stand; with a deeper journal asked for; at a joined store's
-//                first record; an identity that does not parse keeps every row;
+//   rowsfloor    the lowest Monero height a frame this node may still judge
+//                can read: at position 0, where the first floor of a start
+//                takes it from the identity as typed; at the record J back;
+//                with a deeper journal asked for; at a joined store's first
+//                record; an identity that does not parse keeps every row;
 //                what a pass of the serve loop says to the index and to the
 //                rows off the main chain;
-//   behindlines  the owner's words, by literal: how far the pool is behind
-//                Monero; a template deferred for the rows under the pool's
-//                newest share, for their weights, for a block that lost its
-//                race, with an anchor that is too new; no word for the rest;
+//   behindlines  the owner's words, by literal: how far the newest share held
+//                here is behind Monero; a template deferred for the rows under
+//                it, for their weights, for the weights of the next share's own
+//                parent, for a block that is not on this node's Monero chain,
+//                with an anchor that is too new; no word for the rest;
 //   joinserve    the serving side of a join: join_serve_floors at the best
 //                tip ({0, 0} on the young chain); an attempt's first request
 //                holds its floors while new items at or below its L follow
@@ -178,6 +179,13 @@
 //                each with its own PathbNode: HELLO both ways, the catch-up,
 //                a carrier mined by one placed by the other; a HELLO of frame
 //                version 0x01 refused and its link closed, no strike, no ban.
+//   tipwake      the rest between two passes of the serve loop: how long, and
+//                that a move of the best tip ends it: one told between the
+//                look and the wait too, many end one rest, none ends it
+//                before its least; the relay tells every way the tip moves (an
+//                own share, a catch-up, a carrier, a switch, an adoption), with
+//                the node lock let go; a loop on a thread of its own looks at a
+//                new tip long before its rest is over.
 //   relayp15     P-15: the default capacity P-09; a first-seen receipt counts
 //                one, a duplicate none; above the budget a frame is DROPPED,
 //                no strike, no ban, the link kept; refilled at (1 + R_MAX) / T;
@@ -503,6 +511,7 @@
 #include "c2pool/v37/xmr/pathb/pathb_own_share.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_job_source.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_serve_pass.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_serve_wake.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_template_network.hpp"
 #include "c2pool/v37/xmr/xmr_lane_resume_fresh.hpp"
 #include "c2pool/v37/xmr/xmr_lane_suspend_state.hpp"
@@ -1306,13 +1315,17 @@ void c48() {
           "c48: penalised: R == reward_for_child(Z, T + c, B) + F and w == T + the coinbase size");
 }
 
-// A PathbNode holding a KatNode's state (tree, store, AR, bodies) and the net's key references.
-std::unique_ptr<pb::PathbNode> node_from(Harness& h, const KatNode& n, std::uint64_t J, std::size_t self) {
+// A PathbNode holding a KatNode's state (tree, store, AR, bodies) and the net's key references. `asked`: the
+// --journal-depth asked for when the store carried less (0: nothing more).
+std::unique_ptr<pb::PathbNode> node_from(Harness& h, const KatNode& n, std::uint64_t J, std::size_t self,
+                                         std::uint64_t asked = 0) {
     pb::LoadedState st{kat_head(*n.net), n.tree, n.store, n.ar, n.bodies, 0, 0, {}};
     for (const auto& [id, ref] : n.net->book.refs) st.refs[id] = ref;
     st.refs[n.net->author_id] = n.net->author;
     st.caught_up = true;
-    return std::make_unique<pb::PathbNode>(h.config(n.T, true, J), h.io(self), std::move(st), nullptr);
+    pb::PathbNodeConfig c = h.config(n.T, true, J);
+    c.prune_for_depth = asked;
+    return std::make_unique<pb::PathbNode>(c, h.io(self), std::move(st), nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -1374,17 +1387,13 @@ void rrfix3() {
 void rowsfloor() {
     const KatNet net;
     const pb::LaneParams& p = pb::kRuledLaneParams;
+    constexpr std::uint64_t SPAN = pb::kOpenBins + pb::kFreshMax - 1 + pb::DIFFICULTY_BLOCKS_COUNT;  // 97 + 735
     {
         Harness h(net);
         const std::size_t a = h.add(table0(net), true, 64);
-        pb::PathbNodeConfig deeper = h.config(table0(net), false, 64);
-        deeper.prune_for_depth = 80;  // --journal-depth 80 asked for, the store carried 64
-        const std::size_t b = h.nodes.size();
-        h.nodes.push_back(std::make_unique<pb::PathbNode>(deeper, h.io(b), nullptr));
-        const auto floor_of = [&](std::size_t i) { return h[i].monero_rows_floor().value_or(0); };
 
-        // position 0: its record is H + 1; the open bins' term decides
-        const std::uint64_t at0 = floor_of(a);
+        // position 0: its record is H + 1
+        const std::uint64_t at0 = h[a].monero_rows_floor().value_or(0);
         const std::string typed = std::to_string(kPoolH) + ":" + pb::pid_detail::hex(mon_block(kPoolH)) + ":\"a headline\"";
         const pb::RawStartInputs raw{std::nullopt, std::to_string(kPoolH)};
         const std::uint64_t first = pb::first_rows_floor(p, pb::LaneNet::Regtest, 0, typed, {});
@@ -1396,25 +1405,6 @@ void rowsfloor() {
         check(pb::first_rows_floor(p, pb::LaneNet::Regtest, 0, "a headline", {}) == 0 &&
                       pb::first_rows_floor(p, pb::LaneNet::Mainnet, 0, std::nullopt, raw) == 0,
               "rowsfloor: an identity that does not parse, or that the network refuses, lets no row go");
-
-        // 100 shares, each two Monero blocks above the one before: the record J back lies below the open bins
-        bool placed = true;
-        for (std::uint32_t i = 0; i < 100; ++i) {
-            h.tick_monero(pb::kFreshMax);
-            placed = placed && h.mine(a, i % 5, 100 + i).action == pb::NodeAction::Placed;
-        }
-        const std::uint64_t up_a = floor_of(a), up_b = floor_of(b);
-        check(placed && h[b].tree().best().id == h[a].tree().best().id && up_a == kLaneB0 + 72 - pb::DIFFICULTY_BLOCKS_COUNT &&
-                      up_b == kLaneB0 + 40 - pb::DIFFICULTY_BLOCKS_COUNT,
-              "rowsfloor: while each share climbs two blocks the floor is the record 64 back less 735 (" +
-                      std::to_string(up_a) + "), and 80 back on the node asked for that depth (" + std::to_string(up_b) + ")");
-        // 80 more at one Monero height: every record J back is the tip's, the open bins' term decides again
-        for (std::uint32_t i = 0; i < 80; ++i) placed = placed && h.mine(a, i % 5, 300 + i).action == pb::NodeAction::Placed;
-        const std::uint64_t H = h[a].best_record().value_or(0);
-        check(placed && floor_of(a) == H - pb::kOpenBins - pb::kFreshMax + 1 - pb::DIFFICULTY_BLOCKS_COUNT &&
-                      floor_of(b) == floor_of(a),
-              "rowsfloor: with every share at one height the floor is that record less 97 and less 735 on both (" +
-                      std::to_string(floor_of(a)) + ", record " + std::to_string(H) + ")");
     }
     {   // one pass of the serve loop: the node's floor to the index, then the floor the index has in force and the Monero
         // parent of the newest share to the rows off the main chain
@@ -1444,10 +1434,21 @@ void rowsfloor() {
               "rows off the main chain; without a floor it says nothing (silent " + std::to_string(silent ? 1 : 0) + ", up " +
                       std::to_string(up ? 1 : 0) + ")");
     }
-    // a joined store: its first record lies above tip - J
+    // 3,700 shares, twelve to a Monero block
     KatStoreNode sn(net, 64);
     store_chain(sn, 3700, 0x81, 1, 23);
     KatNode& n = sn.n;
+    {   // the oldest carrier still judged stands on a parent 64 back: position 3,636, on block B0 + 303; with 80 asked for,
+        // position 3,620, B0 + 301. The newest share's own record, B0 + 308, decides nothing
+        Harness h(net);
+        h.nodes.push_back(node_from(h, n, 64, 0));
+        h.nodes.push_back(node_from(h, n, 64, 1, 80));
+        const std::uint64_t run = h[0].monero_rows_floor().value_or(0), asked = h[1].monero_rows_floor().value_or(0);
+        check(n.tree.best().pos == 3700 && run == kLaneB0 + 303 - SPAN && asked == kLaneB0 + 301 - SPAN,
+              "rowsfloor: at the share 3,700 the floor is the record J back less 97 and less 735 (" + std::to_string(run) +
+                      "), and further back on the node asked for a deeper journal (" + std::to_string(asked) + ")");
+    }
+    // a joined store: its first record lies above tip - J
     MemoryKv kv = joined_shape(sn.kv, n, 2300, 3690);
     pb::LoadInputs in;
     in.T = n.T;
@@ -1468,32 +1469,32 @@ void rowsfloor() {
         said = std::string("; ") + e.what();
     }
     const pb::LaneView v = h[0].store().view_at(h[0].store().best_tip());
-    check(at > 0 && v.ok() && floor == std::optional<std::uint64_t>(v.record(at) - pb::DIFFICULTY_BLOCKS_COUNT) &&
-                  !h[0].store().best_at(at - 1),
+    check(at > 0 && v.ok() && floor == std::optional<std::uint64_t>(v.record(at) - SPAN) && !h[0].store().best_at(at - 1),
           "rowsfloor: a joined store is read at its first record (position " + std::to_string(at) + "), below which it "
-          "holds no share a frame could name: the floor is that record less 735 (" + std::to_string(floor.value_or(0)) +
-                  ")" + said);
+          "holds no share a frame could name: the floor is that record less 97 and less 735 (" +
+                  std::to_string(floor.value_or(0)) + ")" + said);
 }
 
 // ---------------------------------------------------------------------------
 void behindlines() {
-    // kPoolH = 3,000,100, the Monero block of the pool's newest share; its window reads the rows from 2,999,366 up
+    // kPoolH = 3,000,100, the Monero block of the newest share held; its window reads the rows from 2,999,366 up
     const std::uint64_t fresh = pb::kRuledLaneParams.fresh_max;
     check(!pb::status_behind_line(kPoolH, kPoolH + fresh, fresh) && !pb::status_behind_line(kPoolH, kPoolH - 1, fresh),
           "behindlines: no line while the next share can stand on the Monero tip, or while this node's tip is below it");
     const std::string behind = pb::status_behind_line(kPoolH, kPoolH + fresh + 1, fresh).value_or("-");
-    check(behind == "  behind Monero: the pool's newest share is on Monero block 3000100, Monero is at 3000103: 3 blocks behind. "
-                    "The pool goes on and climbs back, 2 blocks a share at most; no Monero block can be found until it has "
-                    "caught up, and the shares made until then are recorded and paid by the blocks found after that",
+    check(behind == "  behind Monero: the newest share this node holds is on Monero block 3000100, Monero is at 3000103: 3 "
+                    "blocks behind. The pool stood still or is slow, or this node has not taken its newer shares yet. A share "
+                    "climbs 2 blocks at most, and no work here can find a Monero block before it is level again; the recorded "
+                    "shares are paid by the blocks found after that",
           "behindlines: one block past that reach: \"" + behind + "\"");
 
     pb::PathbTemplate t;
     t.status = pb::TemplateStatus::Defer;
     pb::RowsHeld r{kPoolH, kPoolH + fresh + 1, kAnchorH, "chain.snap"};
-    const std::string need = "the pool's newest share is on Monero block 3000100 and needs the rows from 2999366 up, this node "
-                             "has them from ";
-    const std::string again = ". Stop it, move the chain snapshot chain.snap aside and start it again: it walks from block "
-                              "3000000 and keeps what the pool needs";
+    const std::string need = "the newest share this node holds is on Monero block 3000100, the next one needs the rows from "
+                             "2999366 up, and this node has them from ";
+    const std::string walks = "start it again: it walks from block 3000000, gives no work meanwhile, and keeps what the pool needs";
+    const std::string again = ". Stop it, move the chain snapshot chain.snap aside and " + walks;
     const std::string parent = pb::template_rows_reason(t, r);
     r.oldest = kPoolH + fresh;
     const std::string other = pb::template_rows_reason(t, r);
@@ -1505,30 +1506,37 @@ void behindlines() {
     const std::string gone = pb::template_rows_reason(t, r);
     r.snapshot.clear();
     const std::string bare = pb::template_rows_reason(t, r);
-    check(gone == need + "2999367 up" + again &&
-                  bare == need + "2999367 up. Stop it and start it again: it walks from block 3000000 and keeps what the pool needs",
+    check(gone == need + "2999367 up" + again && bare == need + "2999367 up. Stop it and " + walks,
           "behindlines: one row of the window gone (\"" + gone + "\"), and with no snapshot kept (\"" + bare + "\")");
     r.anchor = kPoolH - 59;
     const std::string late = pb::template_rows_reason(t, r);
     r.anchor = kPoolH - 60;
     const std::string edge = pb::template_rows_reason(t, r);
-    check(late == need + "2999367 up. Its Monero walk begins at block 3000041, too late for that share: start it with the anchor "
-                         "of the release before this one and that anchor's output-set file (--native-anchor, "
-                         "--native-output-set), or leave it running: it takes the pool's chain from a peer once the pool's "
-                         "shares stand above that block" &&
-                  edge.find("it walks from block 3000040 and keeps") != std::string::npos,
+    check(late == need + "2999367 up. Its Monero walk begins at block 3000041, too late for that share: stop it and start it "
+                         "again with the anchor of the release before this one and that anchor's output-set file "
+                         "(--native-anchor, --native-output-set), here and on every other node that says the same. Left as it "
+                         "is it gives no work for thousands of the pool's shares" &&
+                  edge.find("it walks from block 3000040, gives no work meanwhile") != std::string::npos,
           "behindlines: an anchor less than 60 blocks below the share is too new (\"" + late + "\"), one 60 below is not (\"" +
                   edge + "\")");
     r = pb::RowsHeld{kPoolH, 2999366, kAnchorH, "chain.snap"};
     const std::string lost = pb::template_rows_reason(t, r);
-    check(lost == "the pool's newest share is on Monero block 3000100, which lost its race, and this node no longer holds that "
-                  "block: only a pool node that holds it can go on from there",
+    check(lost == "the newest share this node holds is on Monero block 3000100; that block or one under it is not on this "
+                  "node's Monero chain, and this node does not hold it: it goes on when it holds that block, and a pool node "
+                  "that holds it goes on now",
           "behindlines: every main-chain row of the window is held: \"" + lost + "\"");
     t.window.defer = pb::WindowDefer::MissingWeights;
     const std::string weights = pb::template_rows_reason(t, r);
-    check(weights == "the pool's newest share is on Monero block 3000100, and this node does not have the weights recorded with "
-                     "the rows under it" + again,
+    const std::string no_weights = "the newest share this node holds is on Monero block 3000100, and this node does not have the "
+                                   "weights recorded with the Monero rows the next share needs" + again;
+    check(weights == no_weights,
           "behindlines: the weights are gone: \"" + weights + "\"");
+    // the window whole and the template deferred: make_template found no weights for the next share's own parent
+    t.window.defer = pb::WindowDefer::None;
+    t.window.window = std::make_shared<const pb::Window>();
+    const std::string next = pb::template_rows_reason(t, r);
+    check(next == no_weights, "behindlines: the next share's own parent is held and its weights are gone: \"" + next + "\"");
+    t.window.window.reset();
     bool silent = true;
     for (const pb::WindowDefer w : {pb::WindowDefer::None, pb::WindowDefer::MissingBucket, pb::WindowDefer::MissingEntries,
                                     pb::WindowDefer::TipNotHeld}) {
@@ -3800,6 +3808,148 @@ void relaysmoke() {
                                                  "), its link closed, no strike, no ban");
     rb.stop();
     ra.stop();
+}
+
+// ---------------------------------------------------------------------------
+// The serve loop's rest ends when the best tip moves (pathb_serve_wake.hpp).
+void tipwake() {
+    // how long it rests
+    const auto is = [](const pb::ServeRest& r, std::uint32_t least, std::uint32_t most) {
+        return r.least_ms == least && r.most_ms == most;
+    };
+    check(is(pb::serve_rest(5000, false), 50, 5000) && is(pb::serve_rest(5000, true), 50, 200) &&
+                  is(pb::serve_rest(100, true), 50, 100) && is(pb::serve_rest(50, false), 50, 50),
+          "tipwake: the rest is --poll-ms, at most 200 ms while the Monero follower catches up, and 50 ms at least");
+
+    // the wake alone; a rest that a move does not end lasts its 3 s
+    pb::ServeWake w;
+    const pb::ServeRest rest{0, 3000};
+    const std::uint64_t s0 = w.seen();
+    w.moved();  // after the look, before the wait
+    const bool between = w.rest(rest, s0);
+    const std::uint64_t s1 = w.seen();
+    for (int i = 0; i < 300; ++i) w.moved();
+    const bool many = w.rest(rest, s1);
+    const bool more = w.rest(pb::ServeRest{0, 1}, w.seen());
+    check(between && many && !more,
+          "tipwake: a move told between the look and the wait ends the rest (" + std::to_string(between ? 1 : 0) +
+                  "); 300 moves end one rest (" + std::to_string(many ? 1 : 0) + ") and leave none for the next (" +
+                  std::to_string(more ? 1 : 0) + ")");
+    const std::uint64_t s2 = w.seen();
+    w.moved();
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ended = w.rest(pb::serve_rest(3000, false), s2);
+    const bool least = std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(pb::kServeRestLeastMs);
+    check(ended && least, "tipwake: a move already told ends the rest (" + std::to_string(ended ? 1 : 0) + "), but not before its least (" +
+                                  std::to_string(least ? 1 : 0) + ")");
+
+    // who tells it: the relay, after each hold of the node lock that moved the best tip
+    const KatNet net;
+    Harness h(net);
+    FakeWire wire;
+    KatRelay a = kat_relay(h, wire, table0(net), true);
+    KatRelay b = kat_relay(h, wire, table0(net), true);
+    struct Told {
+        std::uint64_t n = 0;
+        bool held = false;
+    } ta, tb, tj;
+    const auto hear = [](KatRelay& k, Told& t) {
+        k.relay->set_on_best_moved([r = k.relay.get(), &t] {
+            ++t.n;
+            t.held = t.held || r->holds_node();
+        });
+    };
+    hear(a, ta);
+    hear(b, tb);
+    const auto best = [](KatRelay& k) { return k.relay->with_node([](pb::PathbNode& n) { return n.tree().best().id; }); };
+    const auto put = [](KatRelay& k, const std::optional<pb::PathbJob>& j, std::uint32_t nonce) {
+        return k.relay->with_node([&](pb::PathbNode& n) {
+            return j ? n.on_own_share(*j, nonce, pb::Hash32{}).action : pb::NodeAction::None;
+        });
+    };
+    bool mined = true;
+    for (std::uint32_t i = 0; i < 40; ++i) {
+        if (i % 12 == 0) h.tick_monero();
+        mined = mined && put(a, h.job(a.node, i % 5, 100 + i), 100 + i) == pb::NodeAction::Placed;
+    }
+    const std::uint64_t own = ta.n;
+    (void)best(a);
+    const std::optional<pb::PathbJob> j1 = h.job(a.node, 0, 500), j2 = h.job(a.node, 1, 501);  // two on one tip
+    const bool carrier = put(a, j1, 500) == pb::NodeAction::Placed;
+    const std::uint64_t after = ta.n;
+    const bool receipt = put(a, j2, 501) == pb::NodeAction::Pending;
+    check(mined && own == 40 && carrier && after == 41 && receipt && ta.n == 41,
+          "tipwake: the relay tells each own share that became the best tip (" + std::to_string(own) + " of 40), no look (" +
+                  std::to_string(after) + " after one more) and no share that became a receipt (" + std::to_string(ta.n) + ")");
+
+    wire.connect(0, 1);
+    wire.run();
+    const std::uint64_t caught = tb.n;
+    const bool level = best(b) == best(a);
+    const bool one = put(a, h.job(a.node, 2, 600), 600) == pb::NodeAction::Placed;
+    wire.run();
+    check(level && caught >= 1 && caught <= 41 && one && best(b) == best(a) && tb.n == caught + 1,
+          "tipwake: a peer's catch-up of 41 shares is told (" + std::to_string(caught) + "), at most once a share, and one carrier "
+          "more once (" + std::to_string(tb.n) + ")");
+
+    b.relay->with_node([](pb::PathbNode& n) {
+        n.note_caught_up();
+        return 0;
+    });
+    const std::uint64_t a1 = ta.n, b1 = tb.n;
+    const std::optional<pb::PathbJob> ja = h.job(a.node, 3, 700), jb = h.job(b.node, 4, 701);  // two siblings
+    const bool both = put(a, ja, 700) == pb::NodeAction::Placed && put(b, jb, 701) == pb::NodeAction::Placed;
+    const bool apart = best(a) != best(b);
+    wire.run();
+    check(both && apart && best(a) == best(b) && ta.n - a1 + tb.n - b1 == 3,
+          "tipwake: two siblings and the switch of the node whose own lost: three moves told (" +
+                  std::to_string(ta.n - a1 + tb.n - b1) + ")");
+
+    KatRelay j = kat_relay(h, wire, table0(net), false, true, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; });
+    hear(j, tj);
+    wire.connect(0, 2);
+    wire.run();
+    const std::uint64_t before = tj.n;
+    const std::optional<pb::JoinStep> step = j.relay->join_step();
+    wire.run();
+    check(before == 0 && step && step->switched && best(j) == best(a) && tj.n >= 1,
+          "tipwake: an adoption is told (" + std::to_string(before) + " before it, " + std::to_string(tj.n) + " after)");
+    check(!ta.held && !tb.held && !tj.held, "tipwake: it is told with the node lock let go");
+
+    // a loop on a thread of its own, as the daemon's: it rests half a minute, and looks at a peer's new carrier at once
+    pb::ServeWake wake;
+    b.relay->set_on_best_moved([&wake] { wake.moved(); });
+    std::atomic<bool> stop{false};
+    std::mutex lm;
+    pb::Hash32 looked{};
+    std::thread loop([&] {
+        while (!stop.load()) {
+            const std::uint64_t moves = wake.seen();
+            const pb::Hash32 id = best(b);
+            {
+                std::lock_guard<std::mutex> lk(lm);
+                looked = id;
+            }
+            (void)wake.rest(pb::serve_rest(30000, false), moves);
+        }
+    });
+    const auto sees = [&](const pb::Hash32& id) {
+        return wait_for([&] {
+            std::lock_guard<std::mutex> lk(lm);
+            return looked == id;
+        }, 10000);
+    };
+    const bool first = sees(best(b));
+    std::this_thread::sleep_for(std::chrono::milliseconds(4 * pb::kServeRestLeastMs));  // the least is over: the loop waits
+    const bool next = put(a, h.job(a.node, 0, 800), 800) == pb::NodeAction::Placed;
+    wire.run();
+    const bool second = sees(best(a));
+    stop = true;
+    wake.moved();
+    loop.join();
+    check(first && next && second,
+          "tipwake: a loop that rests 30 s has looked at the tip (" + std::to_string(first ? 1 : 0) +
+                  ") and at a peer's next carrier at once (" + std::to_string(second ? 1 : 0) + ")");
 }
 
 // ---------------------------------------------------------------------------
@@ -26522,6 +26672,7 @@ int main(int argc, char** argv) {
                                 {"relaybudget", relaybudget, 0},
                                 {"relayfetch", relayfetch, 0},
                                 {"relaysmoke", relaysmoke, 0},
+                                {"tipwake", tipwake, 0},
                                 {"relayq", relayq, 0},
                                 {"relayindex", relayindex, 0},
                                 {"relayp15", relayp15, 0},

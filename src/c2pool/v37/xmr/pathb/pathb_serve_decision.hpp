@@ -39,11 +39,16 @@
 //                       held template (read after the template step) is on the
 //                       view's best tip; false on a status that cleared the job
 //                       source.
+//   serve_rest          the rest between this pass and the next: --poll-ms, or
+//                       less while the Monero follower catches up. A move of the
+//                       best tip ends it (pathb_serve_wake.hpp), never before
+//                       its least.
 //
 // Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 
@@ -73,6 +78,22 @@ constexpr ServeDueOut serve_due(const ServeDueIn& in) {
                          ((in.epoch_moved || !in.held) && in.thr);
     const bool check = !attempt && in.thr && in.held;
     return ServeDueOut{attempt ? ServeDue::Attempt : check ? ServeDue::Check : ServeDue::None, attempt || check};
+}
+
+// ---- the rest between two passes ----
+inline constexpr std::uint32_t kServeRestLeastMs = 50;    // the least --poll-ms, and the least rest between two passes
+inline constexpr std::uint32_t kServeRestFollowMs = 200;  // at most this while the Monero follower catches up
+
+// A share is a carrier only on a job of the best tip (PathbNode::on_own_share), and only a pass makes a job on a new one:
+// until then this node's miners work for receipts, of which a carrier takes only a few along. So a new best tip ends the
+// rest. Its least bounds the passes of a node that is given many carriers at once: they end one rest together.
+struct ServeRest {
+    std::uint32_t least_ms = kServeRestLeastMs;
+    std::uint32_t most_ms = kServeRestLeastMs;
+};
+
+constexpr ServeRest serve_rest(std::uint32_t poll_ms, bool follower_catching_up) {
+    return ServeRest{kServeRestLeastMs, follower_catching_up ? std::min(poll_ms, kServeRestFollowMs) : poll_ms};
 }
 
 // ---- the template step's outcome on this pass ----

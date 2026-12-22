@@ -41,13 +41,22 @@
 //                   again 500 blocks later, its index walked on before its
 //                   store is opened: from its chain image, and without one, from
 //                   the boot row, with neither image nor row weights.
+//   R  THE RISE     a journal of 64 and 158 shares: a climb to the Monero tip,
+//                   two days of pause, a climb of 92 shares. The floor rises with
+//                   the shares, and the index lets the rows under it go. What the
+//                   node may still judge has its rows all the same: the window of
+//                   a tip 97 blocks under the record J back has its last row and
+//                   no row more; and a heavier branch that forks on the oldest
+//                   parent still judged, whose first carrier carries a receipt
+//                   made on that tip, is judged, placed and adopted.
 //   O  THE ORPHAN   the newest share stands on a Monero block that lost its
 //                   race, then two days without a share and a restart: no walk
 //                   brings that block back, the kept rows do. The next share is
 //                   built and placed, and the row is there after one more save
 //                   and start; with k_alt alone (720 blocks) the pool would
-//                   have ended there. A lost block below the pool's floor leaves
-//                   with the save.
+//                   have ended there. The same without the chain image, after a
+//                   walk from the boot row. A lost block below the pool's floor
+//                   leaves with the save.
 //
 // Network-free, RandomX-free. Nonzero exit on any failure.
 // ===========================================================================
@@ -264,14 +273,12 @@ pb::PathbNodeConfig config(const pathb_kat::KatNet& net, const Chain& c, bool la
 }
 // How far the pool's newest share stands behind the Monero tip.
 std::uint64_t behind(const Monero& m, const pb::PathbNode& n) { return m.tip() + 1 - n.tree().best().h; }
-// The floor by its words, not by the function under test: the lower of the record J back and the open bins' lowest bin,
-// 735 rows under it.
+// The floor by its words, not by the function under test. A frame's parent lies J back at the lowest; it can carry a
+// receipt on a tip 97 blocks under that parent's record; that tip's window reads 735 rows.
 std::uint64_t floor_due(const pb::PathbNode& n) {
     const pb::LaneView v = n.store().view_at(n.store().best_tip());
     const std::uint64_t J = n.store().journal_depth();
-    const std::uint64_t back = v.record(v.pos() > J ? v.pos() - J : 0);
-    const std::uint64_t open = v.record(v.pos()) - (pb::kOpenBins + pb::kFreshMax - 1);
-    return std::min(back, open) - pb::DIFFICULTY_BLOCKS_COUNT;
+    return v.record(v.pos() > J ? v.pos() - J : 0) - (pb::kOpenBins + pb::kFreshMax - 1) - pb::DIFFICULTY_BLOCKS_COUNT;
 }
 // The oldest row an index holds at the tip `m` under that floor: the boot row until the count lets rows go.
 std::uint64_t oldest_due(std::uint64_t m, std::uint64_t floor) {
@@ -287,23 +294,37 @@ struct Share {
     std::vector<std::uint8_t> frame;
     bool placed() const { return status == pb::TemplateStatus::Ok && action == pb::NodeAction::Placed && !frame.empty(); }
 };
+// The job of a template for one of two payees, its share's nonce given.
+std::optional<pb::PathbJob> job_of(pb::PathbNode& n, Monero& m, const pathb_kat::KatNet& net, const pb::PathbTemplate& t,
+                                   std::uint32_t nonce) {
+    if (t.status != pb::TemplateStatus::Ok) return std::nullopt;
+    pb::PathbSession session;
+    session.payee = net.refs[nonce % 2];
+    for (int i = 0; i < 4; ++i) session.extra_nonce[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(nonce >> (8 * i));
+    return pathb_kat::job_seeded(n.make_job(t, session), [&m](const pb::Hash32& p_r) { return m.seed_of(p_r); });
+}
 Share make_share(pb::PathbNode& n, Monero& m, const pathb_kat::KatNet& net, std::uint32_t nonce) {
     Share s;
     const pb::PathbTemplate t = pathb_kat::listed(n, n.make_template(0));
     s.status = t.status;
     s.h = t.h;
-    if (t.status != pb::TemplateStatus::Ok) return s;
-    pb::PathbSession session;
-    session.payee = net.refs[nonce % 2];
-    for (int i = 0; i < 4; ++i) session.extra_nonce[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(nonce >> (8 * i));
-    const std::optional<pb::PathbJob> job =
-            pathb_kat::job_seeded(n.make_job(t, session), [&m](const pb::Hash32& p_r) { return m.seed_of(p_r); });
+    const std::optional<pb::PathbJob> job = job_of(n, m, net, t, nonce);
     if (!job) return s;
     s.action = n.on_own_share(*job, nonce, pb::Hash32{}).action;
     if (s.action != pb::NodeAction::Placed) return s;
     if (const pb::CarrierBodyV3* b = n.bodies().get(n.tree().best().id))
         s.frame = pb::encode_fc_carrier(0, *b, pb::kRMax).value_or(std::vector<std::uint8_t>{});
     return s;
+}
+// A share on a node's newest one that is given to nobody yet: its receipt, as another node would send it.
+std::vector<std::uint8_t> late_receipt(pb::PathbNode& n, Monero& m, const pathb_kat::KatNet& net, std::uint32_t nonce) {
+    std::vector<std::uint8_t> out;
+    const std::optional<pb::PathbJob> job = job_of(n, m, net, pathb_kat::listed(n, n.make_template(0)), nonce);
+    if (!job) return out;
+    pb::ReceiptBodyV3 r = job->body;
+    r.blob.nonce = nonce;
+    pb::encode_receipt_body_v3(r, out);
+    return out;
 }
 // `count` shares while Monero stands, each placed by both.
 bool even_shares(pb::PathbNode& a, pb::PathbNode& b, Monero& m, const pathb_kat::KatNet& net, std::uint32_t count,
@@ -315,15 +336,18 @@ bool even_shares(pb::PathbNode& a, pb::PathbNode& b, Monero& m, const pathb_kat:
     }
     return true;
 }
-// A node from its store, as after a stop.
-std::unique_ptr<pb::PathbNode> reopened(const pathb_kat::MemoryKv& kept, const pathb_kat::KatNet& net, const Chain& c, Monero& m) {
+// A node from its store, as after a stop: none of its windows is in memory.
+std::unique_ptr<pb::PathbNode> reopened(const pathb_kat::MemoryKv& kept, const pathb_kat::KatNet& net, const Chain& c, Monero& m,
+                                        std::uint64_t depth = pb::journal_j0(pb::kRuledLaneParams, pb::kSealDepth)) {
     pathb_kat::MemoryKv kv = kept;
     pb::LoadInputs in;
     in.T = pathb_kat::kat_table(net);
-    in.journal_depth = pb::journal_j0(in.p, pb::kSealDepth);
+    in.journal_depth = depth;
     pb::LoadResult lr = pb::pathb_load(kv, net.pool_id, net.rules_g, in);
     if (lr.fault != pb::StoreFault::None || !lr.state) return nullptr;
-    return std::make_unique<pb::PathbNode>(config(net, c, true), m.io(), std::move(*lr.state), nullptr);
+    pb::PathbNodeConfig n = config(net, c, true);
+    n.journal_depth = depth;
+    return std::make_unique<pb::PathbNode>(n, m.io(), std::move(*lr.state), nullptr);
 }
 std::string at(std::uint64_t lag) { return std::to_string(lag) + " blocks behind"; }
 
@@ -467,6 +491,90 @@ void pause(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem::
     }
 }
 
+// ---- R: the floor rises with the shares ------------------------------------------
+void rise(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem::path& dir) {
+    constexpr std::uint64_t DEEP = 64;                                  // the journal of node a
+    constexpr std::uint64_t UNDER = pb::kOpenBins + pb::kFreshMax - 1;  // 97: a carried receipt's tip under its carrier's parent
+    constexpr std::uint32_t LEVEL = 66;                                 // the share that reaches the Monero tip
+    constexpr std::uint32_t TOP = LEVEL + 92;                           // the last share, 158
+    constexpr std::uint32_t PARENT = TOP - 64;                          // the oldest parent a may judge then: L - J, 94
+    constexpr std::uint32_t LATE = 45;                                  // the share 97 blocks under it
+    constexpr std::uint32_t KEEP = 72;                                  // a's own shares above PARENT are 64: a heavier branch
+    // a's index hears a's floor; b's keeps every row from the first floor up. b is Monero blocks ahead, so its shares climb.
+    Monero one(dir / "rise_rows", first_floor()), two(dir / "rise_all", first_floor());
+    one.boot();
+    two.boot();
+    pb::PathbNodeConfig ca = config(net, c, true);
+    ca.journal_depth = DEEP;
+    pathb_kat::MemoryKv store_a;
+    pb::PathbNode a(ca, one.io(), &store_a), b(config(net, c, false), two.io(), nullptr);
+
+    // The pool climbs from its first share to block H + 132, on the Monero tip, pauses for two days and climbs again: the
+    // record of the share 94 is H + 188, that of the share 45 H + 91.
+    std::vector<pb::Hash32> ids{a.tree().genesis().id};
+    std::vector<std::uint8_t> late;
+    std::uint64_t rows_bad = 0;
+    bool ok = one.walk(c, POOL_H + 131) && two.walk(c, POOL_H + 131 + PAUSE);
+    for (std::uint32_t x = 1; ok && x <= TOP; ++x) {
+        if (x == LEVEL + 1) ok = one.walk(c, one.tip() + PAUSE);
+        rows_pass(one, a);
+        if (rows_bad == 0 && one.oldest() != oldest_due(one.tip(), floor_due(a))) rows_bad = x;
+        const Share s = make_share(a, one, net, x);
+        ok = ok && s.placed();
+        if (!ok) break;
+        ids.push_back(a.tree().best().id);
+        if (x <= PARENT) ok = b.on_carrier(0, s.frame).action == pb::NodeAction::Placed;
+        if (x == 1) b.note_caught_up();
+        if (x == LATE) late = late_receipt(b, two, net, 9000);
+    }
+    rows_pass(one, a);
+    const pb::LaneView v = a.store().view_at(a.store().best_tip());
+    const bool as_meant = ok && v.pos() == TOP && one.tip() == two.tip() && a.store().base_pos() == PARENT &&
+                          v.record(LATE) + UNDER == v.record(PARENT);
+    check(as_meant, "rise: 158 shares are built and placed: a climb to the Monero tip, two days of pause, a climb (" +
+                            std::to_string(ids.size() - 1) + " placed)");
+    if (!as_meant) return;
+    check(rows_bad == 0 && one.oldest() == floor_due(a) && one.oldest() > first_floor(),
+          "rise: at every share the index holds exactly the rows from the floor up, and the floor has risen with the shares (the "
+          "first wrong share " + std::to_string(rows_bad) + ", now from " + std::to_string(one.oldest()) + ")");
+
+    // the lowest tip whose window a may still read, and the one before it, two blocks lower
+    const auto rows_of = [&](std::uint32_t x) {
+        const pb::CarrierBodyV3* body = a.bodies().get(ids[x]);
+        pb::WindowInputs in;
+        return body != nullptr && one.view.window_inputs(body->own.blob.prev_id, MAJOR, in).selected();
+    };
+    const bool low = rows_of(LATE), under = rows_of(LATE - 1);
+    check(low && !under, "rise: the window of the tip 97 blocks under the record J back has its rows (" +
+                                 std::to_string(low ? 1 : 0) + "), that of the share before it has lost its last ones (" +
+                                 std::to_string(under ? 1 : 0) + ")");
+
+    // b stands on PARENT: it carries the late receipt, and goes on alone for longer than a did
+    const bool in_hand = !late.empty() && b.on_receipt_body(0, late).action == pb::NodeAction::Pending;
+    std::vector<std::vector<std::uint8_t>> branch;
+    std::size_t carried = 0;
+    for (std::uint32_t i = 0; in_hand && i < KEEP; ++i) {
+        const Share s = make_share(b, two, net, 10000 + i);
+        if (!s.placed()) break;
+        if (i == 0)
+            if (const pb::CarrierBodyV3* body = b.bodies().get(b.tree().best().id)) carried = body->carried.size();
+        branch.push_back(s.frame);
+    }
+    // a, started again over the same rows: a window it judged before is not in memory, each is read from the rows
+    const std::unique_ptr<pb::PathbNode> again = reopened(store_a, net, c, one, DEEP);
+    const bool ready = again && branch.size() == KEEP && again->tree().best().id == ids.back() && again->store().base_pos() == PARENT;
+    const pb::NodeAction first = ready ? again->on_carrier(0, branch.front()).action : pb::NodeAction::None;
+    check(ready && carried == 1 && first == pb::NodeAction::SideBranch,
+          "rise: a carrier on the oldest parent still judged, with a receipt made 97 blocks under it, is judged and placed "
+          "(receipt in hand " + std::to_string(in_hand ? 1 : 0) + ", carried " + std::to_string(carried) + ", branch " +
+                  std::to_string(branch.size()) + ", ready " + std::to_string(ready ? 1 : 0) + ", action " +
+                  std::to_string(static_cast<int>(first)) + ")");
+    for (std::size_t i = 1; ready && i < branch.size(); ++i) (void)again->on_carrier(0, branch[i]);
+    check(ready && again->tree().best().id == b.tree().best().id && again->lane_digest() == b.lane_digest(),
+          "rise: that branch is the heavier one and is adopted, to the same lane state (the best share at " +
+                  std::to_string(again ? again->tree().best().pos : 0) + ")");
+}
+
 // ---- O: the newest share on a Monero block that lost its race ---------------------
 void orphan(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem::path& dir) {
     const std::filesystem::path table = dir / "orphan_rows";
@@ -519,6 +627,19 @@ void orphan(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem:
         const bool loaded = r.rows.load(why) && r.idx.load_snapshot(image, why);
         check(loaded && r.rows.block(lost).has_value(), "orphan: the row is there after that node's save and one more start (" + why + ")");
     }
+    {   // the chain image lost: the walk from the boot row brings every main-chain row, and that block's kept row is all there is
+        Monero r(table, first_floor());
+        const bool loaded = r.rows.load(why);
+        r.boot();
+        const bool walked = loaded && r.walk(c, RACE + PAUSE + DOWN);
+        const std::unique_ptr<pb::PathbNode> n = walked ? reopened(store, net, c, r) : nullptr;
+        if (n) rows_pass(r, *n);
+        const bool only_kept = walked && !r.idx.held_row(lost).has_value() && r.rows.block(lost).has_value();
+        const Share x = n ? make_share(*n, r, net, 2001) : Share{};
+        check(only_kept && x.placed() && behind(r, *n) == PAUSE + DOWN - pb::kFreshMax,
+              "orphan: started again without the image, after a walk from the boot row, the next share is built and placed (row " +
+                      std::to_string(only_kept ? 1 : 0) + ", status " + std::to_string(static_cast<int>(x.status)) + ", " + why + ")");
+    }
 }
 
 }  // namespace
@@ -535,6 +656,7 @@ int main() {
           "the count of this test is the shipped one: 2,048 rows hold the window of a parent up to 1,313 blocks deep");
     fall(c, net, dir);
     pause(c, net, dir);
+    rise(c, net, dir);
     orphan(c, net, dir);
     std::filesystem::remove_all(dir);
     return pathb_kat::finish("v37_xmr_pathb_behind_kat");

@@ -39,8 +39,9 @@
 //                                     CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW + CRYPTONOTE_REWARD_BLOCKS_WINDOW,
 //                                     BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW) - 1   (734)
 //                     (seed ids are kept from lane genesis, outside the rows)
-//                     rows_floor: h_floor itself, the lowest Monero height kept; a pool node keeps
-//                     its rows down to it (PathbNode::monero_rows_floor), however far below M
+//                     rows_floor: h_floor of two given records; a pool node keeps its rows down
+//                     to it at H(L - J) for both (PathbNode::monero_rows_floor), however far
+//                     below M
 //   pending_cap     = F x 120 / T x R_MAX                                      (18,432)
 // (values at T 10, F 96, D_fin 0, Fresh 2, R_MAX 16, P_heal 3 h, k_alt 720). 120 is
 // DIFFICULTY_TARGET_V2. Divisions over lane parameters round up.
@@ -373,8 +374,10 @@ inline constexpr std::uint64_t monero_rows_default(std::uint64_t k_alt) noexcept
     return k_alt + DIFFICULTY_BLOCKS_COUNT;
 }
 
-// h_floor at a carrier chain whose tip L has records H(L - J) and H(L - D_fin): the lowest Monero height a window of a
-// tip that chain can still build on, or rewind to, reads. Heights below 0 clamp to 0.
+// h_floor at a carrier chain whose tip L has records H(L - J) and H(L - D_fin): the lowest Monero height the window of a
+// carrier on a parent at L - J or above, or of a receipt in a bin open at L, reads. The receipts a carrier on an older
+// parent carries read up to F + Fresh - 1 lower: a caller that covers those too gives the oldest parent's record for both
+// (PathbNode::monero_rows_floor). Heights below 0 clamp to 0.
 inline constexpr std::uint64_t rows_floor(const LaneParams& p, std::uint64_t record_back_j,
                                           std::uint64_t record_back_dfin) noexcept {
     const std::uint64_t open_span = p.open_bins + p.fresh_max - 1;

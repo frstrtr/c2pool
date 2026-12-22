@@ -11,7 +11,8 @@
 //       it reports is reproduced BIT-FOR-BIT by the production LightVerifier
 //       (randomx_verify.hpp) over the same blob with the reported nonce
 //       patched in — i.e. the miner is a client of librandomx, not a second
-//       implementation of it;
+//       implementation of it; and every hit is told to the caller once it is
+//       in the queue (set_on_hit);
 //   K3  the reported achieved_target is exactly the top 64-bit LE word of the
 //       hash, the same number xmr_stratum.cpp computes for a submit;
 //   K4  no false positives: an impossible network target yields zero block
@@ -397,7 +398,9 @@ int main(int argc, char** argv) {
         o.fast_mode   = false;        // LIGHT is the default and what CI runs
         o.large_pages = true;         // K5: ask for them; must degrade, not die
         o.pin_threads = true;
+        std::atomic<std::uint64_t> told{0};  // outlives the miner
         mn::CpuMiner miner(o);
+        miner.set_on_hit([&told] { told.fetch_add(1); });
 
         mn::MinerJob job;
         job.blob           = make_blob();
@@ -439,6 +442,13 @@ int main(int argc, char** argv) {
         check(static_cast<int>(hits.size()) >= want_hits,
               "K2.a miner finds lane-target hits",
               "got " + std::to_string(hits.size()) + "/" + std::to_string(want_hits));
+        // a hit is told right after it is queued: one just taken can be a moment ahead of its word
+        for (int i = 0; i < 500 && told.load() < hits.size(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const std::uint64_t words = told.load();
+        check(!hits.empty() && words >= hits.size(),
+              "K2.c every hit is told to the caller once it is queued",
+              "told " + std::to_string(words) + " of " + std::to_string(hits.size()));
 
         // K2.b/K3: every reported hash is a REAL RandomX hash of the exact blob
         // with the reported nonce, and achieved_target is its top LE word.
