@@ -43,11 +43,11 @@
 //   rrfix3       one depth measure: a joined-shape node (its base above tip -
 //                J) meets a heavier branch forked in [tip - J, base): the
 //                joiner path, no body fetched;
-//   rowsfloor    the lowest Monero height the pool can still need on a node:
-//                at position 0, where the first floor of a start takes it from
-//                the identity as typed; while the shares climb and while they
-//                stand; with a deeper journal asked for; at a joined store's
-//                first record; an identity that does not parse keeps every row;
+//   rowsfloor    the lowest Monero height a frame this node may still judge
+//                can read: at position 0, where the first floor of a start
+//                takes it from the identity as typed; at the record J back;
+//                with a deeper journal asked for; at a joined store's first
+//                record; an identity that does not parse keeps every row;
 //                what a pass of the serve loop says to the index and to the
 //                rows off the main chain;
 //   behindlines  the owner's words, by literal: how far the pool is behind
@@ -1297,13 +1297,17 @@ void c48() {
           "c48: penalised: R == reward_for_child(Z, T + c, B) + F and w == T + the coinbase size");
 }
 
-// A PathbNode holding a KatNode's state (tree, store, AR, bodies) and the net's key references.
-std::unique_ptr<pb::PathbNode> node_from(Harness& h, const KatNode& n, std::uint64_t J, std::size_t self) {
+// A PathbNode holding a KatNode's state (tree, store, AR, bodies) and the net's key references. `asked`: the
+// --journal-depth asked for when the store carried less (0: nothing more).
+std::unique_ptr<pb::PathbNode> node_from(Harness& h, const KatNode& n, std::uint64_t J, std::size_t self,
+                                         std::uint64_t asked = 0) {
     pb::LoadedState st{kat_head(*n.net), n.tree, n.store, n.ar, n.bodies, 0, 0, {}};
     for (const auto& [id, ref] : n.net->book.refs) st.refs[id] = ref;
     st.refs[n.net->author_id] = n.net->author;
     st.caught_up = true;
-    return std::make_unique<pb::PathbNode>(h.config(n.T, true, J), h.io(self), std::move(st), nullptr);
+    pb::PathbNodeConfig c = h.config(n.T, true, J);
+    c.prune_for_depth = asked;
+    return std::make_unique<pb::PathbNode>(c, h.io(self), std::move(st), nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -1365,17 +1369,13 @@ void rrfix3() {
 void rowsfloor() {
     const KatNet net;
     const pb::LaneParams& p = pb::kRuledLaneParams;
+    constexpr std::uint64_t SPAN = pb::kOpenBins + pb::kFreshMax - 1 + pb::DIFFICULTY_BLOCKS_COUNT;  // 97 + 735
     {
         Harness h(net);
         const std::size_t a = h.add(table0(net), true, 64);
-        pb::PathbNodeConfig deeper = h.config(table0(net), false, 64);
-        deeper.prune_for_depth = 80;  // --journal-depth 80 asked for, the store carried 64
-        const std::size_t b = h.nodes.size();
-        h.nodes.push_back(std::make_unique<pb::PathbNode>(deeper, h.io(b), nullptr));
-        const auto floor_of = [&](std::size_t i) { return h[i].monero_rows_floor().value_or(0); };
 
-        // position 0: its record is H + 1; the open bins' term decides
-        const std::uint64_t at0 = floor_of(a);
+        // position 0: its record is H + 1
+        const std::uint64_t at0 = h[a].monero_rows_floor().value_or(0);
         const std::string typed = std::to_string(kPoolH) + ":" + pb::pid_detail::hex(mon_block(kPoolH)) + ":\"a headline\"";
         const pb::RawStartInputs raw{std::nullopt, std::to_string(kPoolH)};
         const std::uint64_t first = pb::first_rows_floor(p, pb::LaneNet::Regtest, 0, typed, {});
@@ -1387,25 +1387,6 @@ void rowsfloor() {
         check(pb::first_rows_floor(p, pb::LaneNet::Regtest, 0, "a headline", {}) == 0 &&
                       pb::first_rows_floor(p, pb::LaneNet::Mainnet, 0, std::nullopt, raw) == 0,
               "rowsfloor: an identity that does not parse, or that the network refuses, lets no row go");
-
-        // 100 shares, each two Monero blocks above the one before: the record J back lies below the open bins
-        bool placed = true;
-        for (std::uint32_t i = 0; i < 100; ++i) {
-            h.tick_monero(pb::kFreshMax);
-            placed = placed && h.mine(a, i % 5, 100 + i).action == pb::NodeAction::Placed;
-        }
-        const std::uint64_t up_a = floor_of(a), up_b = floor_of(b);
-        check(placed && h[b].tree().best().id == h[a].tree().best().id && up_a == kLaneB0 + 72 - pb::DIFFICULTY_BLOCKS_COUNT &&
-                      up_b == kLaneB0 + 40 - pb::DIFFICULTY_BLOCKS_COUNT,
-              "rowsfloor: while each share climbs two blocks the floor is the record 64 back less 735 (" +
-                      std::to_string(up_a) + "), and 80 back on the node asked for that depth (" + std::to_string(up_b) + ")");
-        // 80 more at one Monero height: every record J back is the tip's, the open bins' term decides again
-        for (std::uint32_t i = 0; i < 80; ++i) placed = placed && h.mine(a, i % 5, 300 + i).action == pb::NodeAction::Placed;
-        const std::uint64_t H = h[a].best_record().value_or(0);
-        check(placed && floor_of(a) == H - pb::kOpenBins - pb::kFreshMax + 1 - pb::DIFFICULTY_BLOCKS_COUNT &&
-                      floor_of(b) == floor_of(a),
-              "rowsfloor: with every share at one height the floor is that record less 97 and less 735 on both (" +
-                      std::to_string(floor_of(a)) + ", record " + std::to_string(H) + ")");
     }
     {   // one pass of the serve loop: the node's floor to the index, then the floor the index has in force and the Monero
         // parent of the newest share to the rows off the main chain
@@ -1435,10 +1416,21 @@ void rowsfloor() {
               "rows off the main chain; without a floor it says nothing (silent " + std::to_string(silent ? 1 : 0) + ", up " +
                       std::to_string(up ? 1 : 0) + ")");
     }
-    // a joined store: its first record lies above tip - J
+    // 3,700 shares, twelve to a Monero block
     KatStoreNode sn(net, 64);
     store_chain(sn, 3700, 0x81, 1, 23);
     KatNode& n = sn.n;
+    {   // the oldest carrier still judged stands on a parent 64 back: position 3,636, on block B0 + 303; with 80 asked for,
+        // position 3,620, B0 + 301. The newest share's own record, B0 + 308, decides nothing
+        Harness h(net);
+        h.nodes.push_back(node_from(h, n, 64, 0));
+        h.nodes.push_back(node_from(h, n, 64, 1, 80));
+        const std::uint64_t run = h[0].monero_rows_floor().value_or(0), asked = h[1].monero_rows_floor().value_or(0);
+        check(n.tree.best().pos == 3700 && run == kLaneB0 + 303 - SPAN && asked == kLaneB0 + 301 - SPAN,
+              "rowsfloor: at the share 3,700 the floor is the record J back less 97 and less 735 (" + std::to_string(run) +
+                      "), and further back on the node asked for a deeper journal (" + std::to_string(asked) + ")");
+    }
+    // a joined store: its first record lies above tip - J
     MemoryKv kv = joined_shape(sn.kv, n, 2300, 3690);
     pb::LoadInputs in;
     in.T = n.T;
@@ -1459,11 +1451,10 @@ void rowsfloor() {
         said = std::string("; ") + e.what();
     }
     const pb::LaneView v = h[0].store().view_at(h[0].store().best_tip());
-    check(at > 0 && v.ok() && floor == std::optional<std::uint64_t>(v.record(at) - pb::DIFFICULTY_BLOCKS_COUNT) &&
-                  !h[0].store().best_at(at - 1),
+    check(at > 0 && v.ok() && floor == std::optional<std::uint64_t>(v.record(at) - SPAN) && !h[0].store().best_at(at - 1),
           "rowsfloor: a joined store is read at its first record (position " + std::to_string(at) + "), below which it "
-          "holds no share a frame could name: the floor is that record less 735 (" + std::to_string(floor.value_or(0)) +
-                  ")" + said);
+          "holds no share a frame could name: the floor is that record less 97 and less 735 (" +
+                  std::to_string(floor.value_or(0)) + ")" + said);
 }
 
 // ---------------------------------------------------------------------------

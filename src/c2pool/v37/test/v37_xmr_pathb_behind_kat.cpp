@@ -264,14 +264,12 @@ pb::PathbNodeConfig config(const pathb_kat::KatNet& net, const Chain& c, bool la
 }
 // How far the pool's newest share stands behind the Monero tip.
 std::uint64_t behind(const Monero& m, const pb::PathbNode& n) { return m.tip() + 1 - n.tree().best().h; }
-// The floor by its words, not by the function under test: the lower of the record J back and the open bins' lowest bin,
-// 735 rows under it.
+// The floor by its words, not by the function under test. A frame's parent lies J back at the lowest; it can carry a
+// receipt on a tip 97 blocks under that parent's record; that tip's window reads 735 rows.
 std::uint64_t floor_due(const pb::PathbNode& n) {
     const pb::LaneView v = n.store().view_at(n.store().best_tip());
     const std::uint64_t J = n.store().journal_depth();
-    const std::uint64_t back = v.record(v.pos() > J ? v.pos() - J : 0);
-    const std::uint64_t open = v.record(v.pos()) - (pb::kOpenBins + pb::kFreshMax - 1);
-    return std::min(back, open) - pb::DIFFICULTY_BLOCKS_COUNT;
+    return v.record(v.pos() > J ? v.pos() - J : 0) - (pb::kOpenBins + pb::kFreshMax - 1) - pb::DIFFICULTY_BLOCKS_COUNT;
 }
 // The oldest row an index holds at the tip `m` under that floor: the boot row until the count lets rows go.
 std::uint64_t oldest_due(std::uint64_t m, std::uint64_t floor) {
