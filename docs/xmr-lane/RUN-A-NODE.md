@@ -750,9 +750,10 @@ proxies may answer such a line in another way.
 A miner whose connection breaks does not lose the shares that had reached
 this node by then: they are still checked, only the reply is missing. This
 holds while the node runs and still keeps their job, within the limits that
-every connection has for its submits, and for up to 6,144 waiting shares of
-all closed connections together (the log says how many went over that). What
-is not checked when the node stops is lost; the log gives the number.
+every connection has for its submits, and up to a total of waiting shares of
+all closed connections: by default 6,144, that is 256 connections times
+`--stratum-submit-burst` (24). The log says how many went over that. What is
+not checked when the node stops is lost; the log gives the number.
 
 ## 8. Read the status block
 

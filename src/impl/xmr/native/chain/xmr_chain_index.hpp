@@ -413,6 +413,7 @@ public:
                 }
             }
             peers_[peer_key_(p)] = d;
+            told_max_ = std::max(told_max_, d.current_height);
             update_synced_locked_();
         }
         flush_events_();
@@ -816,8 +817,8 @@ public:
     // Another block at the parent's next height is a race, verified here or only told: true. A chain whose work was not
     // told is compared by its height. The chains it knows: the best one here; the blocks of proven work held beside it;
     // what the connected peers last said of theirs, by the vote the synced flag takes (cohort_height_locked_: the upper
-    // median of the peers that are not behind us); with no peer connected, the highest height ever told. A parent that
-    // is not held verified: false.
+    // median of the peers that are not behind us); with no peer connected, the highest height ever told, with a block or
+    // in sync data. A parent that is not held verified: false.
     bool one_block_can_win(const Hash& parent_id) const {
         std::lock_guard<std::mutex> lk(mu_);
         if (!holds_verified_locked_(parent_id)) return false;
@@ -839,7 +840,8 @@ public:
             held = held || (b.resolved && (b.pow_verified || b.adoptable) && beyond(b.height, b.cumulative_difficulty));
         });
         if (held) return false;
-        if (peers_.empty()) return cohort_max_ == 0 || !beyond(cohort_max_ - 1, U128{});
+        const std::uint64_t told = std::max(cohort_max_, told_max_);
+        if (peers_.empty()) return told == 0 || !beyond(told - 1, U128{});
         const std::uint64_t level = std::max(view_.verified_frontier(), view_.anchor_height()) + 1;
         std::size_t said = 0, over = 0;
         for (const auto& kv : peers_) {
@@ -4003,6 +4005,7 @@ private:
     std::uint64_t bytes_in_   = 0;
     std::uint64_t missed_ids_ = 0;
     std::uint64_t cohort_max_ = 0;
+    std::uint64_t told_max_   = 0;   // the highest height told in sync data (one_block_can_win only: not the synced flag's)
     std::uint64_t chain_entries_accepted_ = 0;
     std::uint64_t chain_entries_refused_  = 0;
     std::uint64_t chain_refusals_         = 0;
