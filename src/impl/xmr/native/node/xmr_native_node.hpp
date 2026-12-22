@@ -2158,7 +2158,9 @@ private:
             std::vector<ChainOutputSet::ReadyPart> parts(listed.size());
             for (std::size_t i = 0; i < listed.size(); ++i)
                 if (!open_output_part(cfg_.snapshot_path, listed[i], parts[i], why)) return false;
-            verify_loop_.call([&] { ok = outputs_.load_overlay(d, n, parts, why); });
+            ChainOutputSet::LoadNote note;
+            note.digest_checked = true;
+            verify_loop_.call([&] { ok = outputs_.load_overlay(d, n, parts, why, &note); });
         } catch (const std::exception& e) {
             why = std::string("the overlay cannot be taken in: ") + e.what();
         }
@@ -2217,12 +2219,9 @@ private:
         }
     }
 
-    // The first step of a save and the last of a start's load (THE PARTS ON THE DISK, xmr_output_parts.hpp): the final
-    // blocks the output set still holds in memory go into files, as many of them in one as the index keeps rows. A part
-    // costs the loop that connects blocks two turns, one that copies its blocks and one that lets them go; between
-    // them a block can connect, and its leaves, its digest and its file are made on this thread. How far the blocks
-    // are final is read once: a walk that goes on meanwhile does not keep a save from its pair. A part that is not
-    // made costs the save nothing: its blocks stay in the overlay, and the next save tries again.
+    // The first step of a save and the last of a start's load (step 1 of xmr_output_parts.hpp): the final blocks the
+    // output set still holds in memory go into files, as many of them in one as the index keeps rows. A part costs the
+    // loop that connects blocks two short turns; its leaves, its digest and its file are made on this thread.
     void write_parts_(const char* occasion) {
         const std::size_t            blocks = index_.row_retention();
         std::optional<std::uint64_t> final_height;

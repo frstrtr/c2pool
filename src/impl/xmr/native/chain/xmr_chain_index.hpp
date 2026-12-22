@@ -2280,7 +2280,7 @@ private:
         // all the same.
         if (fork_height < rows_.final_height()) {
             journal_.refuse(rec, ReorgRefusal::OutOfWindow,
-                            "the fork point is older than the retained rows");
+                            "the fork point is below the final height, " + std::to_string(rows_.final_height()));
             ++chain_refusals_;
             return false;
         }
@@ -2770,7 +2770,9 @@ private:
         }
         const char* refuse = nullptr;
         ReorgRefusal code  = ReorgRefusal::OutOfWindow;
-        if (!fork_row || fork_height < rows_.final_height()) refuse = "the fork parent is not retained";
+        // below the final height: with or without its row, which a floor may keep
+        if (!fork_row) refuse = "the fork parent is not retained";
+        else if (fork_height < rows_.final_height()) refuse = "the fork parent is below the final height";
         else if (fork_height < view_.anchor_height()) { refuse = "the fork parent is below the anchor"; code = ReorgRefusal::BelowAnchor; }
         else if (depth > opts_.max_reorg_depth) { refuse = "the own fork is deeper than the reorg horizon"; code = ReorgRefusal::TooDeep; }
         if (refuse) {

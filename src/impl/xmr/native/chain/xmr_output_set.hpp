@@ -84,34 +84,25 @@
 // the per-block leaves.
 //
 // FINAL BLOCKS SERVED FROM FILES (the parts). What the chain adds after the
-// anchor would grow in the heap, and in every save of it, with the anchor's age.
-// A block that no switch can take back any more (ChainIndex::final_height) never
-// changes anything in here again, so such blocks go out in PARTS: a number of
-// blocks in the serialize() form, with their own rows, leaves and key images,
-// written once to a file of their own and served from its mapping as the anchor
-// snapshot is. The set then lets their rows, key images and undo frames go. What
-// stays in memory for such a block: its two leaves, and sixteen bytes a key image
-// (xmr_part_key_table.hpp). resolve() and is_spent() answer from the anchor
-// snapshot, the parts and the heap as from one table, a key image always by all
-// of its thirty-two bytes.
+// anchor would grow in the heap, and in every save, with the anchor's age. Blocks
+// that no switch can take back (ChainIndex::final_height) therefore go out in
+// PARTS: some blocks in the serialize() form, written once to a file of their own
+// (node/xmr_output_parts.hpp) and served from its mapping. What stays in memory
+// of such a block: its two leaves, and sixteen bytes a key image
+// (xmr_part_key_table.hpp).
 //
 //   copy_part    the oldest blocks of the heap, copied out, when they are final
 //   part_bytes   the bytes of their file and its digest       (no lock)
 //   ready_part   a file's bytes, checked and indexed          (no lock)
 //   take_part    the set serves them from the file and lets them go
 //
-// The lock is held by copy_part and take_part, for one part each: neither moves,
-// sorts or reads anything of the other blocks, however many there are. A start
-// takes its parts in with load_overlay(); the overlay lists them with their
-// digests. They may be of any number of blocks each.
+// Under the lock copy_part and take_part cost one part, whatever the set holds.
 //
-// A PART'S LEAVES ARE TAKEN AS THEY WERE WRITTEN. Its file has no block ids, so a
-// start cannot derive them again from its rows, as it does for the blocks of the
-// overlay: the file's digest is all that vouches for them. part_bytes() therefore
-// derives them from the rows first and makes no part whose rows do not give the
-// leaves the set holds. NO PRODUCT CODE READS A LEAF, A PROOF OR A ROOT OF THIS
-// SET: the first that does has to bring a derivation of the parts' leaves at the
-// load with it.
+// A PART'S LEAVES ARE TAKEN AS THEY WERE WRITTEN: its file has no block ids to
+// derive them from, so part_bytes() does that before the file is made, and at a
+// start its digest vouches for them. NO PRODUCT CODE READS A LEAF, A PROOF OR A
+// ROOT OF THIS SET: the first that does has to bring a derivation of the parts'
+// leaves at the load with it.
 //
 // Header-only; the STL, POSIX mmap, the shipped lane MMR statics (STL-only),
 // and the rct ops (linked into xmr_native_txpool, which every consumer of this
@@ -760,18 +751,12 @@ public:
         return true;
     }
 
-    // The bytes of a part's file, the serialize() form of its blocks alone, and how an overlay lists it. The leaves of
-    // each block are derived from the copied rows and key images first: a start takes a part's leaves as they are, so
-    // a part whose rows do not give the leaves the set holds is not made. false: `why`.
+    // The bytes of the file of what copy_part() copied, and how an overlay lists it. The leaves of each block are
+    // derived from the copied rows and key images first: false (`why`) when they are not the ones the set holds.
     static bool part_bytes(const PartDraft& d, std::vector<std::uint8_t>& out, PartRef& ref, std::string& why) {
         out.clear();
         std::size_t no = 0, nk = 0, ns = 0;
         for (const PartDraft::Block& b : d.blocks) {
-            if (b.outputs > d.outputs.size() - no || b.key_images > d.key_images.size() - nk
-                || b.skipped > d.skipped.size() - ns) {
-                why = "the blocks of the part list more than it carries";
-                return false;
-            }
             const auto ki = d.key_images.begin() + static_cast<std::ptrdiff_t>(nk);
             const auto sk = d.skipped.begin() + static_cast<std::ptrdiff_t>(ns);
             std::vector<Hash> listed(ki, ki + static_cast<std::ptrdiff_t>(b.key_images));
@@ -785,10 +770,6 @@ public:
             no += b.outputs;
             nk += b.key_images;
             ns += b.skipped;
-        }
-        if (d.blocks.empty() || no != d.outputs.size() || nk != d.key_images.size() || ns != d.skipped.size()) {
-            why = "the part has no block, or carries more than its blocks list";
-            return false;
         }
         const PartDraft::Block& last = d.blocks.back();
         out.reserve(1 + 8 + 8 + 32 + 8 + no * OUT_ROW + 8 + d.blocks.size() * 40 + 8 + d.blocks.size() * 32 + 8 + nk * 32);
@@ -890,13 +871,11 @@ public:
     // unchanged: after a successful load the set is bit-identical (roots,
     // counts, resolve, is_spent, reorg frames) to the one that was saved.
     //
-    // A set that serves parts writes version 2: behind the head the list of its
-    // parts (first height, number of blocks, sha256 of the file, each), then the
-    // blocks above them alone. Without a part it writes version 1, byte for byte
-    // as before, so an earlier build reads it. A load is given the listed parts,
-    // opened and checked, and lays them under the blocks; their leaves enter the
-    // logs as they were written, and the roots recorded at the end have to come
-    // out all the same.
+    // A set that serves parts writes version 2: behind the head the list of them
+    // (first height, number of blocks, sha256 of the file, each), then the blocks
+    // above them alone. Without a part it writes version 1, byte for byte as
+    // before, so an earlier build reads it. A load is given the listed parts,
+    // opened and checked, of whatever number of blocks each.
     static constexpr std::uint64_t OVERLAY_MAGIC = 0x31594C564F583243ull;   // "C2XOVLY1"
     static constexpr std::uint64_t OVERLAY_VER   = 1;
     static constexpr std::uint64_t OVERLAY_VER_PARTS = 2;
@@ -976,8 +955,8 @@ public:
         return true;
     }
 
-    // The parts an overlay lists, in order; none in one of version 1. Its digest is looked at first, so that a damaged
-    // overlay is called that and not one that lacks a file. false: `why`.
+    // The parts an overlay lists, in order; none in one of version 1. Its digest is looked at first: a damaged overlay
+    // is called that, and not one that lacks a file, and load_overlay() need not look at it again. false: `why`.
     static bool overlay_parts(const std::uint8_t* blob, std::size_t size, std::vector<PartRef>& out, std::string& why) {
         out.clear();
         if (!overlay_whole_(blob, size, why)) return false;
@@ -989,16 +968,17 @@ public:
     }
 
     bool load_overlay(const std::vector<std::uint8_t>& blob, std::string& why) {
-        return load_overlay(blob.data(), blob.size(), why);
-    }
-    // The same from bytes the caller holds; both for an overlay that lists no parts.
-    bool load_overlay(const std::uint8_t* blob, std::size_t size, std::string& why) {
         std::vector<ReadyPart> none;
-        return load_overlay(blob, size, none, why);
+        return load_overlay(blob.data(), blob.size(), none, why);
     }
+    // What the caller of the load below knows of the bytes.
+    struct LoadNote {
+        bool digest_checked = false;   // overlay_parts() has compared them with their digest: not done again
+    };
     // An overlay over the parts it lists (overlay_parts), each made ready from its file. An allocation that fails on the
     // way is a refusal as any other: the set is back at the bare anchor snapshot, and `why` says it.
-    bool load_overlay(const std::uint8_t* blob, std::size_t size, std::vector<ReadyPart>& parts, std::string& why) {
+    bool load_overlay(const std::uint8_t* blob, std::size_t size, std::vector<ReadyPart>& parts, std::string& why,
+                      LoadNote* note = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!undo_.empty() || !outputs_.empty() || !spent_.empty() || !parts_.empty()
             || out_peaks_.leaf_count != snap_.out_peaks.leaf_count
@@ -1009,7 +989,8 @@ public:
         }
         bool ok = false;
         try {
-            ok = load_overlay_locked_(blob, size, parts, why);
+            const bool whole = (note != nullptr && note->digest_checked) || overlay_whole_(blob, size, why);
+            ok = whole && load_overlay_locked_(blob, size, parts, why);
         } catch (const std::exception& e) {
             why = std::string("the overlay cannot be taken in: ") + e.what();
         }
@@ -1113,9 +1094,9 @@ private:
         return true;
     }
 
+    // overlay_whole_() was true of these bytes.
     bool load_overlay_locked_(const std::uint8_t* blob, std::size_t size, std::vector<ReadyPart>& parts,
                               std::string& why) {
-        if (!overlay_whole_(blob, size, why)) return false;
         const std::size_t len = size - 32;
         const std::uint8_t* d = blob;
         std::size_t o = 0;
