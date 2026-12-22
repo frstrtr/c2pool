@@ -171,6 +171,15 @@ static void test_own_share_is_back_after_the_process_was_killed()
     chain.get_share(hashes[1]).invoke([&](auto* s) { prev = s->m_prev_hash; });
     CHECK(prev == hashes[0], "the parent link");
     CHECK(chain.get_height(hashes[1]) == 2, "linked into one chain");
+
+    // The row beside the bytes.
+    uint64_t absheight = 0, timestamp = 0;
+    chain.get_share(hashes[1]).invoke([&](auto* s) { absheight = s->m_absheight; timestamp = s->m_timestamp; });
+    std::vector<uint8_t> bytes;
+    core::ShareMetadata row;
+    REQUIRE(node.m_storage->load_share(hashes[1], bytes, row), "its row");
+    CHECK(row.prev_hash == hashes[0], "the row names the parent");
+    CHECK(row.height == absheight && row.timestamp == timestamp, "its height and time");
 }
 
 static void test_the_mint_stores_it_before_a_peer_has_it()

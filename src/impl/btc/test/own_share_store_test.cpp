@@ -162,6 +162,16 @@ TEST(BtcOwnShareStore, IsBackAfterTheProcessWasKilled)
     chain.get_share(hashes[1]).invoke([&](auto* s) { prev = s->m_prev_hash; });
     EXPECT_TRUE(prev == hashes[0]) << "the parent link";
     EXPECT_TRUE(chain.get_height(hashes[1]) == 2) << "linked into one chain";
+
+    // The row beside the bytes. A share request is answered from the store
+    // parent by parent through it.
+    uint64_t absheight = 0, timestamp = 0;
+    chain.get_share(hashes[1]).invoke([&](auto* s) { absheight = s->m_absheight; timestamp = s->m_timestamp; });
+    std::vector<uint8_t> bytes;
+    core::ShareMetadata row;
+    ASSERT_TRUE(node.m_storage->load_share(hashes[1], bytes, row)) << "its row";
+    EXPECT_TRUE(row.prev_hash == hashes[0]) << "the row names the parent";
+    EXPECT_TRUE(row.height == absheight && row.timestamp == timestamp) << "its height and time";
 }
 
 TEST(BtcOwnShareStore, TheMintStoresItBeforeAPeerHasIt)
