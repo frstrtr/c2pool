@@ -21443,7 +21443,7 @@ void canjudge() {
           "canjudge: a node whose state rests on claims cannot judge an own share");
 }
 
-// laterule: late_share_counts over an index of set answers (the index's own: OB-1 to OB-8 of the native template test):
+// laterule: late_share_counts over an index of set answers (the index's own: OB-1 to OB-10 of the native template test):
 // yes only when the parent passes a found block's test, one block on it can still win and the node can judge; every
 // question names the job's parent; the node is asked only after two yes.
 void laterule() {

@@ -83,7 +83,8 @@
 //   SD26 the loop has ended (reopen): the connection is closed and the port is
 //        open again before any queued submit is verified; the new loop verifies
 //        the queued submit and the one the socket held, and serves; a port that
-//        is taken is named and tried again, one queued submit verified per try
+//        is taken is named and tried again, the queued submits verified within
+//        the time that the caller gives
 //   SD27 the tries to open the port again go by time (PortReopener): many
 //        passes in one interval make one try; one line for the end, one per
 //        new reason, one when it listens again; a listener that was never
@@ -1364,7 +1365,7 @@ int main() {
         std::string again = "it does not return";
         std::atomic<bool> returned{false};
         std::thread main_loop([&] {
-            again = R.L.reopen();
+            again = R.L.reopen(std::chrono::milliseconds(0));
             returned = true;
         });
         const bool at_once = comes_true([&] { return returned.load(); });
@@ -1398,18 +1399,19 @@ int main() {
         R.ver.allow(-1);
         Rig Q(o);            // another one has the port meanwhile
         const bool taken = Q.up();
-        const std::string refused = R.L.reopen();
+        const std::string refused = R.L.reopen(std::chrono::milliseconds(0));
         const bool still_down = !R.L.running();
-        const int one = R.sink.shares.load();
-        if (still_down) (void)R.L.reopen();
-        const int two = R.sink.shares.load();
+        const int none = R.sink.shares.load();
+        if (still_down) (void)R.L.reopen(std::chrono::milliseconds(kEventLimitMs));   // it ends with the queue
+        const int both = R.sink.shares.load();
         Q.L.stop();
-        const std::string later = R.L.running() ? std::string("the loop runs already") : R.L.reopen();
-        check("SD26 a port that is taken is named, each call verifies one queued submit, and the next call opens the port once "
-              "it is free",
-              waits && ended2 && taken && refused.find("bind") != std::string::npos && still_down && one == 6 && two == 7 &&
+        const std::string later =
+            R.L.running() ? std::string("the loop runs already") : R.L.reopen(std::chrono::milliseconds(0));
+        check("SD26 a port that is taken is named, a call verifies the queued submits within the time it is given, and the next "
+              "call opens the port once it is free",
+              waits && ended2 && taken && refused.find("bind") != std::string::npos && still_down && none == 5 && both == 7 &&
                   later.empty() && R.L.running(),
-              "refused='" + refused + "' later='" + later + "' shares " + std::to_string(one) + ", " + std::to_string(two));
+              "refused='" + refused + "' later='" + later + "' shares " + std::to_string(none) + ", " + std::to_string(both));
         if (fa >= 0) ::close(fa);
         if (fb >= 0) ::close(fb);
         R.L.stop();
@@ -1421,9 +1423,11 @@ int main() {
             o2::StratumListenerOptions o = opts();
             bool over = false;
             int tries = 0;
+            long long judge_ms = 0;             // the time the tries were given, all together
             std::vector<std::string> answers;   // of the tries, in order; after the last "": it listens
             bool ended() const { return over; }
-            std::string reopen() {
+            std::string reopen(std::chrono::milliseconds judge) {
+                judge_ms += judge.count();
                 const std::string a = static_cast<std::size_t>(tries) < answers.size() ? answers[static_cast<std::size_t>(tries)] : "";
                 ++tries;
                 over = false;   // its thread was joined
@@ -1455,7 +1459,8 @@ int main() {
         interval();        // it ended again
         check("SD27 ten passes inside one interval make one try to open the port again; the end, a new reason and the open port "
               "are said once each; a listener that was never started is left alone",
-              tries == "0/0 1/2 2/2 3/3 4/4 4/4 5/6 " && lines.size() == 6 && lines[0].find("thread has ended") != std::string::npos &&
+              tries == "0/0 1/2 2/2 3/3 4/4 4/4 5/6 " && lines.size() == 6 && l.judge_ms == 5 * static_cast<long long>(kEvery) &&
+                  lines[0].find("thread has ended") != std::string::npos &&
                   lines[1].find("not open: taken") != std::string::npos && lines[2].find("not open: other") != std::string::npos &&
                   lines[3].find("listening again") != std::string::npos && lines[4] == lines[0] && lines[5] == lines[3],
               "tries/lines " + tries);

@@ -486,8 +486,8 @@ public:
     // its last read (close_client), so its miner comes back; the listening socket is renewed and the loop starts again
     // with the queued submits in it: it verifies them as those of any closed connection, the open ones first. The wake
     // pipe stays, so wake() is right from any thread. Otherwise the reason why the port is not open: then no loop runs,
-    // and one queued submit is verified here per call, so that they do not wait for the port.
-    std::string reopen() {
+    // and the queued submits are verified here for `judge` (drain_submits), so that they do not wait for the port.
+    std::string reopen(std::chrono::milliseconds judge) {
         if (m_thread.joinable()) m_thread.join();
         std::vector<std::uint64_t> ids;
         for (auto& [cid, c] : m_clients)
@@ -495,7 +495,7 @@ public:
         for (const std::uint64_t cid : ids) close_client(cid, "the listener's thread ended (its port is opened again)");
         if (m_listen_fd >= 0) { ::close(m_listen_fd); m_listen_fd = -1; }
         if (std::string e = bind(); !e.empty()) {
-            service_submits();
+            (void)drain_submits(judge);
             return e;
         }
         return start() ? std::string() : std::string("stratum: the listener thread did not start");
@@ -1871,8 +1871,9 @@ private:
 
 // THE PORT OF A LISTENER WHOSE LOOP ENDED BY ITSELF, opened again by the loop of the thread that owns the listener: one
 // try (StratumListener::reopen) per `every_ms`, however often that loop passes; the caller gives the time (monotonic
-// milliseconds). Its lines go to `say`: one when the end is seen, one for each new reason why the port is not open, one
-// when it listens again. A listener that was never started, or was stopped, is left alone.
+// milliseconds). A try that finds the port taken verifies queued submits for one such interval, and the caller waits for
+// that. Its lines go to `say`: one when the end is seen, one for each new reason why the port is not open, one when it
+// listens again. A listener that was never started, or was stopped, is left alone.
 class PortReopener {
 public:
     explicit PortReopener(std::uint64_t every_ms) : m_every_ms(every_ms) {}
@@ -1888,7 +1889,7 @@ public:
             say("ALARM: stratum: the listener's thread has ended: its miners are disconnected; the port will be opened again "
                 "and the shares it had read will be judged");
         m_down = true;
-        const std::string e = l.reopen();
+        const std::string e = l.reopen(std::chrono::milliseconds(m_every_ms));
         if (e.empty()) {
             m_down = false;
             m_why.clear();
