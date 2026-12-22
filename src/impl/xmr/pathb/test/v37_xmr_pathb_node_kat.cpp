@@ -414,6 +414,16 @@
 //                held; a peer's carrier carries both;
 //   relayqfull   a link dropped for a full queue at a relay send: a re-offer
 //                drop while the peer's re-offer pages, else a live one;
+//   onlylink     a miner whose only link has a full verify queue of known
+//                receipts, their sender back each step on a new link: his
+//                receipt is taken at once and carried, theirs go;
+//   linegone     the jobs of a link that has gone count too: theirs go, not
+//                the receipt of the only-link miner;
+//   kindlines    carriers and receipts wait apart: neither pushes the other
+//                out of a full queue; a carrier that comes last is judged
+//                after one receipt at the most;
+//   parklines    the full list of jobs without a token drops the oldest of
+//                the longest line, a gone link's jobs counted;
 //   relayrxbind2 one walk placed a walked carrier, then the bind of the next
 //                failed on RandomX: the placed one kept; the re-run places
 //                the rest;
@@ -14367,6 +14377,239 @@ void ctxgate() {
               "ctxgate: a frame indexed on an older P_r survives that bin's seal and is dropped without strike at its own "
               "P_r's (sealed " + std::to_string(rb.stats().parked_frames_sealed.load()) + ")");
     }
+}
+
+// ---------------------------------------------------------------------------
+// The lines of a full verify queue (PathbRelayNode::JobLines). A, whose queue takes four jobs of a kind and whose list of
+// jobs without a token takes four, is the only link of B, a maker, who has a receipt q that nobody else has; Z is A's other
+// peer. `known`: five receipts that all three have. B's frames with receipts are kept on their way (`frame`), and the legs
+// hand them to A themselves, before A runs what it has.
+struct OnlyLink {
+    Harness h;
+    FakeWire w;
+    std::vector<pb::Hash32> judged;        // the carriers and receipts A hashed, in order
+    std::vector<std::uint8_t> frame;       // the last FB_RECEIPTS frame of B
+    std::vector<pb::ReceiptBodyV3> known;
+    Lone q;
+    bool ok = false;
+    KatRelay a, b, z;
+    explicit OnlyLink(const KatNet& net)
+        : h(net),
+          a(kat_relay(h, w, table0(net), true, false,
+                      [](pb::PathbRelayOptions& o) {
+                          o.verify_queue_max = 4;
+                          o.parked_max = 4;
+                      },
+                      nullptr,
+                      [this](pb::PathbNodeIo& io) {
+                          const auto verify = io.verify;
+                          io.verify = [verify, this](const pb::HashingBlob& blob, std::uint64_t d, const pb::Hash32& seed) {
+                              judged.push_back(pb::receipt_id(blob));
+                              return verify(blob, d, seed);
+                          };
+                      })),
+          b(kat_relay(h, w, table0(net), true)),
+          z(kat_relay(h, w, table0(net), true)) {
+        w.connect(0, 1);
+        w.connect(0, 2);
+        w.run();
+        const bool first = mine_on(h, w, a.node, 1, 2400);
+        q = lone_receipt(h, w, b.node, a.node, 2410);
+        const std::optional<pb::PathbJob> j = h.job(a.node, 2, 2420);
+        ok = first && q.ok && j && mine_on(h, w, a.node, 1, 2421);
+        for (std::uint32_t k = 0; ok && k < 5; ++k)
+            ok = h[a.node].on_own_share(*j, 2430 + k, pb::Hash32{}).action == pb::NodeAction::Pending;
+        w.run();
+        for (const pb::PendingReceipt* r : h[a.node].pending().all()) known.push_back(r->body);
+        ok = ok && known.size() == 5 && h[z.node].pending().size() == 5 && relay().hello_ok(from_b()) &&
+             relay().hello_ok(from_z());
+        w.edit = [this](FakeWire::Msg& m) {
+            if (m.from != b.node || m.f.empty() || m.f[0] != pb::kOpFbReceipts) return;
+            frame = m.f;
+            m.f.clear();
+        };
+    }
+    pb::PathbRelayNode& relay() { return *a.relay; }
+    pb::PathbNode& na() { return h[a.node]; }
+    std::uint64_t from_b() const { return w.id(0, 1); }
+    std::uint64_t from_z() const { return w.id(0, 2); }
+    std::uint64_t drops() { return relay().stats().verify_queue_drops.load(); }
+    static std::vector<std::uint8_t> frame_of(const std::vector<pb::ReceiptBodyV3>& rs) {
+        return *pb::encode_fb_receipts(0, rs, pb::kRuledLaneParams);
+    }
+    // Monero goes on and A's next carrier reaches B, which gives A what that carrier shows missing: q, in `frame`.
+    bool carrier(std::uint32_t nonce) {
+        frame.clear();
+        h.tick_monero(na().config().p.fresh_max);
+        return mine_on(h, w, a.node, 1, nonce);
+    }
+};
+
+// onlylink: Z comes back each step on a new link, a new sender each time. Each step A's carrier shows q missing and B gives
+// it; Z hands in the five known receipts right behind it, before A runs either: two more than the queue takes. What B sent
+// before is judged and counts no more. The two that go are Z's: A holds q at the first step, and its next carrier carries
+// it. (With the front of the queue going, q goes at every step until its bin closes.)
+void onlylink() {
+    const KatNet net;
+    OnlyLink r(net);
+    if (!r.ok) {
+        check(false, "onlylink: setup");
+        return;
+    }
+    pb::PathbRelayNode& ra = r.relay();
+    const std::vector<std::uint8_t> five = OnlyLink::frame_of(r.known);
+    const std::uint64_t F = r.na().config().p.open_bins;
+    std::uint64_t gone = 0;
+    std::uint32_t steps = 0;
+    bool ok = true;
+    for (; ok && steps < 80 && !r.na().pending().holds(r.q.id); ++steps) {
+        if (const std::optional<std::uint64_t> H = r.na().best_record(); H && *H >= r.q.h + F) break;
+        r.w.links[0]->disconnect(r.from_z());
+        r.w.reconnect(0, 2);
+        r.w.run();
+        ok = r.carrier(2500 + steps) && ra.hello_ok(r.from_b()) && ra.hello_ok(r.from_z());
+        const std::vector<std::uint8_t> late = r.frame;
+        for (int k = 0; k < 3; ++k) {
+            ra.receive(r.from_b(), five);
+            r.w.run();
+        }
+        const std::uint64_t d = r.drops();
+        if (!late.empty()) ra.receive(r.from_b(), late);
+        ra.receive(r.from_z(), five);
+        gone += r.drops() - d;
+        r.w.run();
+        r.h.now += 1;
+        for (KatRelay* k : {&r.a, &r.b, &r.z}) k->relay->tick();
+        r.w.run();
+    }
+    const bool there = r.na().pending().holds(r.q.id);
+    ok = ok && r.carrier(2600);
+    check(ok && there && steps == 1 && gone == 2 && best_carries(r.h, r.a.node, r.q.id),
+          "onlylink: a full queue drops the oldest jobs of the link that has the most waiting: the receipt of a miner with one "
+          "link is taken at once and carried (" + std::to_string(steps) + " steps, " + std::to_string(gone) + " jobs dropped)");
+    check(ra.stats().strikes.load() == 0 && ra.stats().bans.load() == 0, "onlylink: no strike and no ban");
+}
+
+// linegone: four known receipts of Z wait at A when Z's link goes; then B's frame with q comes. What a gone link left counts
+// on the one line of those gone: its oldest goes, q stays.
+void linegone() {
+    const KatNet net;
+    OnlyLink r(net);
+    if (!r.ok || !r.carrier(2500) || r.frame.empty()) {
+        check(false, "linegone: setup");
+        return;
+    }
+    pb::PathbRelayNode& ra = r.relay();
+    const std::uint64_t d = r.drops();
+    ra.receive(r.from_z(), OnlyLink::frame_of({r.known.begin(), r.known.begin() + 4}));
+    r.w.links[0]->disconnect(r.from_z());
+    const std::size_t left = ra.verify_queue_size();
+    ra.receive(r.from_b(), r.frame);
+    const std::size_t waiting = ra.verify_queue_size();
+    const std::uint64_t gone = r.drops() - d;
+    r.w.run();
+    check(left == 4 && waiting == 4 && gone == 1 && r.na().pending().holds(r.q.id),
+          "linegone: the jobs of a link that has gone stay and count: the oldest of them makes room for the only-link miner's "
+          "receipt (" + std::to_string(left) + ", then " + std::to_string(waiting) + " jobs wait, " + std::to_string(gone) +
+                  " dropped)");
+}
+
+// kindlines: a peer's carriers and its receipts wait apart, up to the queue's length each, and are taken in turn. (a) A
+// carrier with five receipts of the same link behind it. (b) B's frame with q and five carriers of the same link behind it.
+// (c) Five new receipts and then a carrier: it pushes none out and is hashed after one of them at the most.
+void kindlines() {
+    const KatNet net;
+    OnlyLink r(net);
+    if (!r.ok) {
+        check(false, "kindlines: setup");
+        return;
+    }
+    pb::PathbRelayNode& ra = r.relay();
+    const std::uint64_t lb = r.from_b(), lz = r.from_z();
+    {
+        const SiblingFrame c = sibling_frame(r.h, r.z.node, 2, 2500);
+        const std::uint64_t d = r.drops();
+        ra.receive(lz, c.frame);
+        ra.receive(lz, OnlyLink::frame_of(r.known));
+        const std::size_t waiting = ra.verify_queue_size();
+        const std::uint64_t gone = r.drops() - d;
+        r.w.run();
+        check(!c.frame.empty() && waiting == 5 && gone == 1 && r.na().tree().find(c.id) != nullptr,
+              "kindlines (a): receipts over the queue's length push out no carrier, not one of their own link before them (" +
+                      std::to_string(waiting) + " jobs wait, " + std::to_string(gone) + " dropped)");
+    }
+    {
+        bool ok = r.carrier(2510) && !r.frame.empty();
+        const std::vector<std::uint8_t> late = r.frame;
+        std::vector<SiblingFrame> cs;
+        for (std::uint32_t k = 0; k < 5; ++k) cs.push_back(sibling_frame(r.h, r.z.node, k, 2520 + k));
+        const std::uint64_t d = r.drops();
+        if (ok) ra.receive(lb, late);
+        for (const SiblingFrame& c : cs) {
+            ok = ok && !c.frame.empty();
+            ra.receive(lb, c.frame);
+        }
+        const std::size_t waiting = ra.verify_queue_size();
+        const std::uint64_t gone = r.drops() - d;
+        r.w.run();
+        std::size_t placed = 0;
+        for (const SiblingFrame& c : cs) placed += r.na().tree().find(c.id) != nullptr ? 1 : 0;
+        check(ok && waiting == 5 && gone == 1 && placed == 4 && r.na().pending().holds(r.q.id),
+              "kindlines (b): carriers over the queue's length push out no receipt, not one of their own link before them (" +
+                      std::to_string(waiting) + " jobs wait, " + std::to_string(gone) + " dropped, " + std::to_string(placed) +
+                      " carriers placed)");
+    }
+    {
+        const std::optional<pb::PathbJob> j = r.h.job(r.a.node, 2, 2600);
+        const bool ok = j && r.carrier(2610);  // the tip moves on: a share of that job is a receipt
+        std::vector<pb::ReceiptBodyV3> rs;
+        std::set<pb::Hash32> ids;
+        for (std::uint32_t k = 0; ok && k < 5; ++k) {
+            pb::ReceiptBodyV3 b = j->body;
+            b.blob.nonce = 2620 + k;
+            ids.insert(pb::receipt_id(b));
+            rs.push_back(b);
+        }
+        const SiblingFrame c = sibling_frame(r.h, r.z.node, 3, 2640);
+        r.judged.clear();
+        if (ok) ra.receive(lb, OnlyLink::frame_of(rs));
+        ra.receive(lb, c.frame);
+        r.w.run();
+        const auto at = std::find(r.judged.begin(), r.judged.end(), c.id);
+        std::size_t before = 0, held = 0;
+        for (auto it = r.judged.begin(); it != at; ++it) before += ids.count(*it);
+        for (const pb::Hash32& id : ids) held += r.na().pending().holds(id) ? 1 : 0;
+        check(ok && at != r.judged.end() && before <= 1 && held == 4 && r.na().tree().find(c.id) != nullptr,
+              "kindlines (c): a carrier that comes last behind a full queue of receipts is judged after one of them at the "
+              "most (" + std::to_string(before) + ") and pushes none out (" + std::to_string(held) + " of 4 held)");
+    }
+    check(ra.stats().strikes.load() == 0 && ra.stats().bans.load() == 0, "kindlines: no strike and no ban");
+}
+
+// parklines: the list of jobs that wait for a token. B has one there and Z four: Z's oldest goes. Z's link goes and B has a
+// second one: the oldest that Z left goes.
+void parklines() {
+    const KatNet net;
+    OnlyLink r(net);
+    if (!r.ok) {
+        check(false, "parklines: setup");
+        return;
+    }
+    pb::PathbRelayNode& ra = r.relay();
+    const auto job = [](std::uint8_t k) {
+        return std::vector<std::uint8_t>{pb::kOpFcCarrier, pb::kFrameVersion1, 0, 0, 0, 0, k};
+    };
+    const std::uint64_t lb = r.from_b(), lz = r.from_z();
+    ra.test_park(lb, job(0));
+    for (std::uint8_t k = 1; k < 5; ++k) ra.test_park(lz, job(k));
+    const bool first = ra.parked_size() == 4 && ra.parked_has(job(0)) && !ra.parked_has(job(1)) && ra.parked_has(job(4));
+    r.w.links[0]->disconnect(lz);
+    ra.test_park(lb, job(5));
+    const bool second = ra.parked_size() == 4 && ra.parked_has(job(0)) && !ra.parked_has(job(2)) && ra.parked_has(job(5));
+    check(first, "parklines: the full list of jobs without a token drops the oldest of the link that has the most there");
+    check(second && ra.stats().rx_park_drops.load() == 2,
+          "parklines: what a link that has gone left there counts, and goes first when it is the most (" +
+                  std::to_string(ra.stats().rx_park_drops.load()) + " dropped)");
 }
 
 // ---------------------------------------------------------------------------
@@ -31018,6 +31261,10 @@ int main(int argc, char** argv) {
                                 {"listadopt", listadopt, 1},
                                 {"demotedseal", demotedseal, 1},
                                 {"ctxgate", ctxgate, 1},
+                                {"onlylink", onlylink, 0},
+                                {"linegone", linegone, 0},
+                                {"kindlines", kindlines, 0},
+                                {"parklines", parklines, 0},
                                 {"parkidx", parkidx, 0},
                                 {"catchjoin", catchjoin, 0},
                                 {"catchwalk", catchwalk, 0},
