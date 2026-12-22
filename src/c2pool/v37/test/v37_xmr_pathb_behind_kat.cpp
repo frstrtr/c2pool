@@ -320,13 +320,11 @@ Share make_share(pb::PathbNode& n, Monero& m, const pathb_kat::KatNet& net, std:
 }
 // A share on a node's newest one that is given to nobody yet: its receipt, as another node would send it.
 std::vector<std::uint8_t> late_receipt(pb::PathbNode& n, Monero& m, const pathb_kat::KatNet& net, std::uint32_t nonce) {
-    std::vector<std::uint8_t> out;
     const std::optional<pb::PathbJob> job = job_of(n, m, net, pathb_kat::listed(n, n.make_template(0)), nonce);
-    if (!job) return out;
+    if (!job) return {};
     pb::ReceiptBodyV3 r = job->body;
     r.blob.nonce = nonce;
-    pb::encode_receipt_body_v3(r, out);
-    return out;
+    return pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{r}, pb::kRuledLaneParams).value_or(std::vector<std::uint8_t>{});
 }
 // `count` shares while Monero stands, each placed by both.
 bool even_shares(pb::PathbNode& a, pb::PathbNode& b, Monero& m, const pathb_kat::KatNet& net, std::uint32_t count,
@@ -551,7 +549,8 @@ void rise(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem::p
                                  "gone (" + std::to_string(under ? 1 : 0) + ")");
 
     // b stands on PARENT: it carries the late receipt, and goes on alone for longer than a did
-    const bool in_hand = !late.empty() && b.on_receipt_body(0, late).action == pb::NodeAction::Pending;
+    const std::vector<pb::NodeEventResult> took = late.empty() ? std::vector<pb::NodeEventResult>{} : b.on_receipts(0, late);
+    const bool in_hand = took.size() == 1 && took[0].action == pb::NodeAction::Pending;
     std::vector<std::vector<std::uint8_t>> branch;
     std::size_t carried = 0;
     for (std::uint32_t i = 0; in_hand && i < KEEP; ++i) {
