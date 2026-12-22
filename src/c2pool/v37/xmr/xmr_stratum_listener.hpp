@@ -61,6 +61,12 @@
 //   * a connection that sent no login within login_timeout_ms is BANNED;
 //   * BANNED = closed, and its address (IPv4, IPv6 /64; never 127.0.0.1 /
 //     ::1) refused at accept for ban_seconds;
+//   * a connection that ends (by its peer, an error or a ban) leaves its work
+//     here: the submits read before the end and those its socket still holds
+//     are taken by the same bounds, and they and the queued ones are verified
+//     without it (no reply, no score, no ban), when no open connection has a
+//     submit queued. Its place among max_clients is free at once; at most
+//     max_clients x max_pending_submits submits wait so;
 //   * a miner's "+diff" below min_difficulty is raised to it
 //     (XmrStratumServer::set_min_difficulty); the budget set from d_at
 //     replaces min_difficulty with max(1, d_at >> s).
@@ -88,8 +94,9 @@
 //                    (get_job/rebuild_blob — the source must be safe for a
 //                    concurrent reader), IPowVerifier, IShareSink callbacks.
 //   any thread:      notify_new_template(), set_stratum_budget(),
-//                    request_stop(), stats(), drain_log(), bound_port().
-//   main thread:     bind(), start(), stop() (joins), destructor;
+//                    request_stop(), stats(), drain_log(), bound_port(),
+//                    share_not_counted(), share_counted().
+//   main thread:     bind(), start(), stop() (joins), reopen(), destructor;
 //                    stop_intake() (waits for the loop's next pass);
 //                    drain_submits() (joins the loop, then runs the
 //                    listener thread's objects itself, with no other user).
@@ -198,6 +205,10 @@ struct StratumListenerOptions {
     bool          submit_vardiff = false;
     std::uint32_t vardiff_shares_per_window = kXmrVardiffSharesPerWindow;   // n*
     std::uint32_t min_diff_shift = pbs::kStratumMinDiffShiftDefault;        // s (--stratum-min-diff-shift)
+    // Tell a miner that a share answered OK did not count (share_not_counted): one line, once per connection and reason
+    // until a share of that connection counts again. Off: not one byte more goes to a miner; the node's log says it
+    // either way.
+    bool          tell_not_counted = false;
 };
 
 // Point-in-time counters (all monotone since start(), except `active`).
@@ -214,12 +225,11 @@ struct StratumListenerStats {
     std::uint64_t job_pushes = 0;        // `job` notifications pushed (broadcast)
     std::uint64_t template_signals = 0;  // notify_new_template() calls
     std::uint64_t malformed = 0;         // unparseable / too-deep request lines
-    // R-C rework-2 (lane SUSPEND): sessions dropped on the suspend EDGE (the job is
+    // R-C rework-2 (lane SUSPEND): sessions closed on the suspend EDGE (the job is
     // withdrawn by disconnect: a CryptoNote-stratum client cannot be told "stop
-    // hashing" -- a reconnect then PARKS its login until the lane resumes), and
-    // shares / network blocks refused at the sink because the lane was suspended
-    // between their validation and their hand-off (the trip->suspend race).
-    std::uint64_t suspend_edges = 0, suspend_disconnects = 0, suspended_sink_refused = 0;
+    // hashing" -- a reconnect then PARKS its login until the lane resumes). Their
+    // submits stay and are verified.
+    std::uint64_t suspend_edges = 0, suspend_disconnects = 0;
     // R-C rework-3 (D4): job pushes / first-job logins refused by the suspend
     // GATE (the flag re-checked under the gate lock right before the push).
     std::uint64_t suspended_push_refused = 0;
@@ -423,10 +433,11 @@ public:
     // passed since the call (a verification started before the bound may end
     // after it).
     // `bound` is a policy time with no value here: the caller passes it. A
-    // closed lane gate closes nothing: verify_submit refuses a queued submit
-    // before it is hashed. The submits still queued go at stop().
+    // closed lane gate changes nothing here: what a share or a Monero block on
+    // its job is worth is the template source's word. The submits still queued
+    // go at stop().
     struct SubmitDrain {
-        std::size_t verified = 0;   // taken from the queue and verified (refused unhashed with the gate closed)
+        std::size_t verified = 0;   // taken from the queue and verified
         std::size_t left = 0;       // still queued when the drain ended
     };
     SubmitDrain drain_submits(std::chrono::milliseconds bound) {
@@ -458,6 +469,7 @@ public:
         if (m_pending_total != 0)
             log("stop: " + std::to_string(m_pending_total) + " queued submit(s) dropped, not verified");
         m_pending_total = 0;   // NET-DOS: the queued submits went with their connections
+        m_kept_total = 0;
         m_stats.active.store(0, std::memory_order_relaxed);
         if (m_listen_fd >= 0) { ::close(m_listen_fd); m_listen_fd = -1; }
         if (m_wake[0] >= 0)   { ::close(m_wake[0]);   m_wake[0] = -1; }
@@ -466,37 +478,65 @@ public:
 
     bool running() const { return m_running.load(std::memory_order_acquire); }
 
-    // WITHDRAW the lane job + refuse new shares. Set while the node holds
-    // (HOLD) or the Monero fork fuse is blown (FORK-FUSE): the template stops
-    // and the outstanding job must not linger. Refuses "submit" for the lane
-    // while set; the node's non-lane function stays alive. Any thread.
+    // The loop was started and has ended by itself: its poll() failed. Asked by the thread that owns start() and stop().
+    bool ended() const { return m_thread.joinable() && !running(); }
+
+    // THE LOOP HAS ENDED BY ITSELF (ended()): the connections stand still and the port answers nobody. The thread that
+    // owns start() and stop() calls this until it returns "" (PortReopener paces it). Every connection is closed, with
+    // its last read (close_client), so its miner comes back; the listening socket is renewed and the loop starts again
+    // with the queued submits in it: it verifies them as those of any closed connection, the open ones first. The wake
+    // pipe stays, so wake() is right from any thread. Otherwise the reason why the port is not open: then no loop runs,
+    // and the queued submits are verified here for `judge` (drain_submits), so that they do not wait for the port.
+    std::string reopen(std::chrono::milliseconds judge) {
+        if (m_thread.joinable()) m_thread.join();
+        std::vector<std::uint64_t> ids;
+        for (auto& [cid, c] : m_clients)
+            if (!c.dead && c.fd >= 0) ids.push_back(cid);
+        for (const std::uint64_t cid : ids) close_client(cid, "the listener's thread ended (its port is opened again)");
+        if (m_listen_fd >= 0) { ::close(m_listen_fd); m_listen_fd = -1; }
+        if (std::string e = bind(); !e.empty()) {
+            (void)drain_submits(judge);
+            return e;
+        }
+        return start() ? std::string() : std::string("stratum: the listener thread did not start");
+    }
+
+    // WITHDRAW the lane job + give out none. Set while the node holds (HOLD),
+    // the Monero fork fuse is blown (FORK-FUSE) or the launch order is over:
+    // the template stops and no session may go on hashing its job. The node's
+    // non-lane function stays alive. Any thread.
     //
     // R-C rework-2: the flag alone was only an atomic flip -- nothing was pushed,
     // so a miner kept hashing the withdrawn (stale-root) job. Now the false->true
-    // EDGE (a) is visible to the share sink at once (a share validated before the
-    // flip is refused at hand-off, never submitted: the one-pass race closed), and
-    // (b) wakes the listener thread, which DISCONNECTS every session (the job is
+    // EDGE wakes the listener thread, which DISCONNECTS every session (the job is
     // withdrawn; xmrig reconnects) and answers parked logins "No job available".
     // While suspended a login is PARKED (as if no template existed) and getjob is
     // refused. The resume edge re-signals the template so parked logins are served.
     //
     // R-C rework-3 (D4, the one-pass suspend edge): the flag is flipped UNDER THE
     // SUSPEND GATE (m_gate_mtx), and every lane-job push (getjob, the template
-    // push, the first job a login hands out) and every share / network-block
-    // hand-off re-checks the flag under the same lock right before it happens.
-    // So when set_lane_suspended(true) RETURNS, no job can be pushed and no share
-    // can be accepted any more -- an in-flight hand-off either completed before
-    // the flip (and is logged before the "gate closed" line) or sees the flag.
-    // rework-2 only checked at the top of the template push: a seed-prefetch hook
-    // running while the flag flipped still pushed the job afterwards (verify D4:
-    // job push + share accepted after the suspend).
+    // push, the first job a login hands out) re-checks the flag under the same
+    // lock right before it happens. So when set_lane_suspended(true) RETURNS, no
+    // job can be given out any more. rework-2 only checked at the top of the
+    // template push: a seed-prefetch hook running while the flag flipped still
+    // pushed the job afterwards (verify D4).
+    //
+    // THE WORK ON THE JOBS OF BEFORE IS JUDGED, also after that return: a job is
+    // right by the rules at its own tip. The edge takes what each session's
+    // socket already holds, closes the session at once (it waits for no hash)
+    // and keeps its submits, which are verified without it. No other submit is
+    // taken: every session is closed and a login parks. Whether a share counts
+    // and whether a Monero block may go out is the template source's word: a
+    // source that has dropped the jobs (the launch order over) refuses both. A
+    // hand-off still holds the gate: one in flight ends before the flip returns.
     void set_lane_suspended(bool v) {
         if (m_lane_suspended.load(std::memory_order_acquire) == v) return;   // not an edge (only main flips it)
         bool was = false;
         {
             std::lock_guard<std::mutex> g(m_gate_mtx);
             was = m_lane_suspended.exchange(v, std::memory_order_acq_rel);
-            if (v && !was) log("lane SUSPEND: gate closed -- no job push and no share hand-off after this line");
+            if (v && !was) log("lane SUSPEND: gate closed -- no job is given out after this line; the work on the jobs of "
+                               "before is still judged");
             if (!v && was) log("lane RESUME: gate open");
         }
         if (v && !was) {
@@ -523,6 +563,26 @@ public:
         wake();
     }
 
+    // A SHARE THAT WAS ANSWERED OK AND DOES NOT COUNT (any thread). `client`: the connection it came on
+    // (AcceptedShare::client; 0: the node's own miner), `what` names the share, `why` the reason. One log line per
+    // share. With tell_not_counted the miner is told as well: the line is queued here and sent by the listener thread
+    // after its verification step, so it never touches the verdict on a submit, and to a connection looked up again
+    // then: nothing is sent to a closed one.
+    void share_not_counted(std::uint64_t client, const std::string& what, const std::string& why) {
+        log((client ? "client " + std::to_string(client) : std::string("the node's own miner")) + " share NOT COUNTED: " +
+            why + (what.empty() ? std::string() : " (" + what + ")"));
+        queue_word(client, why);
+    }
+    // A share of `client` counts (any thread): a reason told before is told again when it comes back.
+    void share_counted(std::uint64_t client) { queue_word(client, std::string()); }
+    // The line of share_not_counted. A CryptoNote-stratum miner reads a message with a method, an error object and no
+    // number as id as no answer to a request: it is printed in the miner's log and the connection stays (read for XMRig
+    // 6.27.0; other programs and proxies: not shown).
+    static std::string not_counted_line(const std::string& why) {
+        return "{\"id\":null,\"jsonrpc\":\"2.0\",\"method\":\"message\",\"error\":{\"message\":\"Share not counted: " + why +
+               ".\"}}\n";
+    }
+
     StratumListenerStats stats() const {
         StratumListenerStats s;
         s.connections      = m_stats.connections.load(std::memory_order_relaxed);
@@ -539,7 +599,6 @@ public:
         s.malformed        = m_stats.malformed.load(std::memory_order_relaxed);
         s.suspend_edges          = m_stats.suspend_edges.load(std::memory_order_relaxed);
         s.suspend_disconnects    = m_stats.suspend_disconnects.load(std::memory_order_relaxed);
-        s.suspended_sink_refused = m_stats.suspended_sink_refused.load(std::memory_order_relaxed);
         s.suspended_push_refused = m_stats.suspended_push_refused.load(std::memory_order_relaxed);
         s.submits_over_budget    = m_stats.submits_over_budget.load(std::memory_order_relaxed);
         s.submits_duplicate      = m_stats.submits_duplicate.load(std::memory_order_relaxed);
@@ -567,7 +626,7 @@ public:
         Client* c = held(client_id);
         if (!c) return false;
         classify_reply(*c, line);
-        if (c->stopped) return true;   // closed at the intake stop: not written; the verdict on the submit counts
+        if (c->stopped) return true;   // closed: not written; the verdict on the submit counts
         if (c->wbuf.empty()) {
             // Fast path: write straight to the socket; buffer only the rest.
             for (;;) {
@@ -612,12 +671,14 @@ private:
     struct Client {
         int         fd = -1;
         bool        dead = false;          // fd closed; erased by reap() after the current pass
-        bool        stopped = false;       // fd closed at the intake stop; the entry stays until its queue is verified
+        bool        stopped = false;       // fd closed, submits still queued; the entry stays until they are verified
         std::string peer;                  // "ip:port" for the log
         std::string rbuf;                  // unframed inbound bytes
         std::string wbuf;                  // unsent outbound bytes (slow reader)
         std::size_t empty_run = 0;         // consecutive blank lines seen so far
         std::size_t scan_pos = 0;          // rbuf bytes already scanned for '\n' (partial line)
+        std::size_t served = 0;            // rbuf bytes already dispatched (do_read's pass; 0 between two passes)
+        std::uint64_t arrived = 0;         // the source's number (ITemplateSource::arrival) taken after its last read
         std::optional<ParkedLogin> parked; // login waiting for the first template
         std::unique_ptr<strat::XmrStratumSession> session;
         std::optional<std::uint32_t> vote;  // the session's stated vote (login hook)
@@ -635,17 +696,22 @@ private:
         double tokens = 0;                           // submit budget
         std::chrono::steady_clock::time_point tokens_at{};
         int score = 0;
-        struct Pending { std::uint32_t req_id = 0; strat::SubmitFields f; };
+        struct Pending {
+            std::uint32_t req_id = 0;
+            strat::SubmitFields f;
+            std::uint64_t arrival = 0;               // the read that ended its line
+        };
         std::deque<Pending> pending;                 // submits awaiting verification
         std::set<std::pair<std::uint32_t, std::uint32_t>> seen;   // (job id, nonce) submitted
         std::deque<std::pair<std::uint32_t, std::uint32_t>> seen_order;
+        std::set<std::string> told;                  // the reasons told since a share of it last counted (tell_not_counted)
     };
 
     struct AtomicStats {
         std::atomic<std::uint64_t> connections{0}, active{0}, closed{0}, logins{0},
             parked_logins{0}, submits{0}, accepted_shares{0}, network_blocks{0},
             rejected_submits{0}, job_pushes{0}, template_signals{0}, malformed{0},
-            suspend_edges{0}, suspend_disconnects{0}, suspended_sink_refused{0},
+            suspend_edges{0}, suspend_disconnects{0},
             suspended_push_refused{0},
             submits_over_budget{0}, submits_duplicate{0}, submits_busy{0},
             bans{0}, refused_banned{0}, login_timeouts{0}, pending_max{0}, stop_closed{0};
@@ -653,18 +719,15 @@ private:
 
     // Forwarding IShareSink: counts + logs, then hands everything to the
     // assembler's sink unchanged (same thread, same order as X5 calls them:
-    // submit_network_block BEFORE on_accepted_share).
+    // submit_network_block BEFORE on_accepted_share). Under the suspend gate: a
+    // hand-off in flight ends before set_lane_suspended() returns; a closed gate
+    // refuses none.
     class SinkTap final : public strat::IShareSink {
     public:
         SinkTap(StratumListener& owner, strat::IShareSink& inner)
             : m_owner(owner), m_inner(inner) {}
         void on_accepted_share(const strat::AcceptedShare& s) override {
-            std::lock_guard<std::mutex> g(m_owner.m_gate_mtx);   // R-C rework-3 (D4): check + hand-off are atomic w.r.t. the flip
-            if (m_owner.m_lane_suspended.load(std::memory_order_acquire)) {   // R-C rework-2: suspended between validation and hand-off
-                m_owner.m_stats.suspended_sink_refused.fetch_add(1, std::memory_order_relaxed);
-                m_owner.log("share for template=" + std::to_string(s.template_id) + " DROPPED at hand-off: lane suspended");
-                return;
-            }
+            std::lock_guard<std::mutex> g(m_owner.m_gate_mtx);
             m_owner.m_stats.accepted_shares.fetch_add(1, std::memory_order_relaxed);
             m_owner.log("share ACCEPTED height=" + std::to_string(s.height) +
                         " template=" + std::to_string(s.template_id) +
@@ -675,13 +738,7 @@ private:
         }
         void submit_network_block(std::uint32_t template_id, std::uint32_t nonce,
                                   std::uint32_t extra_nonce) override {
-            std::lock_guard<std::mutex> g(m_owner.m_gate_mtx);   // R-C rework-3 (D4)
-            if (m_owner.m_lane_suspended.load(std::memory_order_acquire)) {   // R-C rework-2: never submit a withdrawn-job block
-                m_owner.m_stats.suspended_sink_refused.fetch_add(1, std::memory_order_relaxed);
-                m_owner.log("NETWORK BLOCK candidate template=" + std::to_string(template_id) +
-                            " REFUSED at hand-off: lane suspended between share validation and submit (the job was withdrawn)");
-                return;
-            }
+            std::lock_guard<std::mutex> g(m_owner.m_gate_mtx);
             m_owner.m_stats.network_blocks.fetch_add(1, std::memory_order_relaxed);
             m_owner.log("NETWORK BLOCK candidate: template=" + std::to_string(template_id) +
                         " nonce=" + hex_u32(nonce) + " extra_nonce=" + std::to_string(extra_nonce) +
@@ -810,30 +867,69 @@ private:
         if (it == m_clients.end() || it->second.dead || it->second.fd < 0) return nullptr;
         return &it->second;
     }
-    // A live connection's entry, or one closed at the intake stop whose submits still wait.
+    // A live connection's entry, or a closed one's whose submits still wait.
     Client* held(std::uint64_t cid) {
         auto it = m_clients.find(cid);
         return it == m_clients.end() || it->second.dead ? nullptr : &it->second;
     }
 
+    // The most submits of closed connections that wait here: as many as the open ones can have queued.
+    std::size_t kept_cap() const { return m_opts.max_clients * m_opts.max_pending_submits; }
+
     // Deferred close: shut the fd now, erase the entry in reap() so callers
     // iterating m_clients (broadcast, expiry) never see an invalidated iterator.
-    // The queued submits go with the connection; once the intake stop is asked for they stay, whatever closed it.
+    // What was read before the end and what the socket still holds is looked at first (last_read). The queued submits
+    // stay, whatever closed the connection, and are verified without it as after the intake stop, up to kept_cap() for
+    // all closed connections together (the intake stop keeps them all); those over it go, and the log says how many.
     void close_client(std::uint64_t cid, const std::string& why) {
         auto it = m_clients.find(cid);
         if (it == m_clients.end() || it->second.dead || it->second.stopped) return;
         Client& c = it->second;
+        last_read(c);
         if (c.fd >= 0) { ::close(c.fd); c.fd = -1; }
+        std::string().swap(c.wbuf);
+        trim_pending(c);
         c.parked.reset();
-        c.stopped = intake_stopped() && !c.pending.empty();
-        c.dead = !c.stopped;
-        if (c.dead) {
-            m_pending_total -= c.pending.size();   // NET-DOS: queued submits die with the connection
-            c.pending.clear();
+        c.seen.clear();   // nothing more is taken on it
+        c.seen_order.clear();
+        const std::size_t room =
+            intake_stopped() ? c.pending.size() : kept_cap() - std::min(kept_cap(), m_kept_total);
+        if (c.pending.size() > room) {
+            const std::size_t over = c.pending.size() - room;
+            c.pending.resize(room);
+            m_pending_total -= over;
+            log("client " + std::to_string(cid) + " (" + c.peer + "): " + std::to_string(over) +
+                " queued submit(s) dropped, not verified: " + std::to_string(m_kept_total) +
+                " of closed connections wait already");
         }
+        c.stopped = !c.pending.empty();
+        c.dead = !c.stopped;
+        m_kept_total += c.pending.size();
         m_stats.active.fetch_sub(1, std::memory_order_relaxed);
         m_stats.closed.fetch_add(1, std::memory_order_relaxed);
-        log("client " + std::to_string(cid) + " (" + c.peer + ") closed: " + why);
+        log("client " + std::to_string(cid) + " (" + c.peer + ") closed: " + why +
+            (c.stopped ? "; " + std::to_string(c.pending.size()) + " queued submit(s) stay to be verified"
+                       : std::string()));
+    }
+
+    // Of the submits that a closed connection leaves, what their check needs: one whose fields do not parse goes (it has
+    // no share, and there is no reply and no score left for it); of the others the job id is written anew and the
+    // login's id, which nothing reads after the parse, goes. So each is of a fixed small size, whatever its line was.
+    void trim_pending(Client& c) {
+        for (auto p = c.pending.begin(); p != c.pending.end();) {
+            strat::ParsedSubmit ps;
+            if (strat::StratumDialect::parse_submit(p->f, ps) != strat::SubmitError::None) {
+                p = c.pending.erase(p);
+                --m_pending_total;
+                m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            char id[9];
+            std::snprintf(id, sizeof(id), "%x", static_cast<unsigned>(ps.job_id));
+            std::string(id).swap(p->f.job_id);
+            std::string().swap(p->f.rpc_id);
+            ++p;
+        }
     }
 
     void reap() {
@@ -893,6 +989,7 @@ private:
             }
             service_submits();   // NET-DOS: at most one RandomX verification per pass
             if (intake) {   // after the intake stop no connection is open: no login is owed, none is parked
+                service_words();
                 service_login_deadline();
                 service_parked();
             }
@@ -917,6 +1014,7 @@ private:
             c.parked.reset();
             c.stopped = true;
             c.dead = c.pending.empty();
+            m_kept_total += c.pending.size();
             ++closed;
             m_stats.active.fetch_sub(1, std::memory_order_relaxed);
             m_stats.closed.fetch_add(1, std::memory_order_relaxed);
@@ -932,27 +1030,48 @@ private:
         m_intake_cv.notify_all();
     }
 
-    // The last read of a connection, before the intake stop closes it: the bytes its socket already holds, up to the
-    // inbound cap of do_read and never past it. Only the complete lines that are submits of a logged-in session are
-    // taken, by the same budget, duplicate test and queue bound as any other (take_submit); a line over the line cap, a
-    // line of another kind or one that does not parse is left out. Nothing here replies, bans, scores or clears. The
-    // first submit over the budget or the queue bound ends it: no later one would have room.
+    // The last read of a connection before its close: what was read before and not dispatched yet, with the number of its
+    // own read; then the bytes its socket already holds, up to the inbound cap of do_read and never past it. They are
+    // read from every connection (a close over unread bytes resets it, and a reply on its way could be lost); a session
+    // that is not logged in has no submit among them.
     void last_read(Client& c) {
+        const bool takes = c.session->logged_in() && take_read(c);
+        if (!takes) c.rbuf.clear();
         const std::size_t cap = inbound_cap();
         char buf[8192];
         while (c.rbuf.size() < cap) {
             const ssize_t n = ::recv(c.fd, buf, std::min(sizeof(buf), cap - c.rbuf.size()), 0);
-            if (n > 0) { c.rbuf.append(buf, static_cast<std::size_t>(n)); continue; }
+            if (n > 0) {
+                c.rbuf.append(buf, static_cast<std::size_t>(n));
+                c.arrived = m_templates.arrival();
+                continue;
+            }
             if (n < 0 && errno == EINTR) continue;
             break;   // nothing more now, or the peer is gone: what it sent before counts
         }
+        if (takes) (void)take_read(c);
+        std::string().swap(c.rbuf);
+        c.scan_pos = 0;
+        c.served = 0;
+    }
+
+    // What was read from a connection that ends and not dispatched yet. Only the complete lines that are submits are
+    // taken, by the same budget, duplicate test and queue bound as any other (take_submit); a line over the line cap, a
+    // line of another kind or one that does not parse is left out; an unfinished last line stays in the buffer. Nothing
+    // here replies, bans, scores or clears. false: a submit was over the budget or the queue bound, so no later one has
+    // room and nothing more is taken.
+    bool take_read(Client& c) {
         const std::string in = std::move(c.rbuf);
+        std::size_t rpos = c.served;
         c.rbuf.clear();
         c.scan_pos = 0;
-        if (!c.session->logged_in()) return;
-        for (std::size_t rpos = 0;;) {
+        c.served = 0;
+        for (;;) {
             const std::size_t nl = in.find('\n', rpos);
-            if (nl == std::string::npos) return;
+            if (nl == std::string::npos) {
+                c.rbuf = in.substr(rpos);
+                return true;
+            }
             std::size_t len = nl - rpos;
             if (len && in[nl - 1] == '\r') --len;   // "\r\n" terminator
             const std::string line = len <= m_opts.max_line_bytes ? in.substr(rpos, len) : std::string();
@@ -963,13 +1082,9 @@ private:
                 req["method"].as_string() != "submit")
                 continue;
             m_stats.submits.fetch_add(1, std::memory_order_relaxed);
-            if (m_lane_suspended.load(std::memory_order_acquire)) {   // the lane job is withdrawn: refused, as in dispatch()
-                m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
             strat::SubmitFields f = submit_fields(req["params"]);
             const Take t = take_submit(c, req_id_of(req["id"]), f);
-            if (t == Take::OverBudget || t == Take::Busy) return;
+            if (t == Take::OverBudget || t == Take::Busy) return false;
         }
     }
 
@@ -1044,6 +1159,7 @@ private:
             const ssize_t n = ::recv(c->fd, buf, sizeof(buf), 0);
             if (n > 0) {
                 c->rbuf.append(buf, static_cast<std::size_t>(n));
+                c->arrived = m_templates.arrival();   // the lines it ends came now
                 if (c->rbuf.size() > inbound_cap()) {
                     close_client(cid, "inbound backlog too large");
                     return;
@@ -1057,16 +1173,18 @@ private:
             return;
         }
         // Drain complete newline-framed requests: advance an offset, compact
-        // the buffer once at the end, and resume the '\n' scan of a partial
-        // line where the previous read left it (scan_pos). The line cap counts
-        // the line without its terminating "\n" or "\r\n".
-        std::size_t rpos = 0;
+        // the buffer once at the end (the offset is the client's, `served`: a
+        // close in between takes the lines behind it), and resume the '\n'
+        // scan of a partial line where the previous read left it (scan_pos).
+        // The line cap counts the line without its terminating "\n" or "\r\n".
         for (;;) {
             c = live(cid);
             if (!c) return;                          // dispatch closed us
+            const std::size_t rpos = c->served;
             const std::size_t nl = c->rbuf.find('\n', std::max(rpos, c->scan_pos));
             if (nl == std::string::npos) {
                 if (rpos) c->rbuf.erase(0, rpos);
+                c->served = 0;
                 c->scan_pos = c->rbuf.size();
                 const std::size_t pend = c->rbuf.size();
                 const std::size_t cr = (pend && c->rbuf.back() == '\r') ? 1 : 0;
@@ -1082,7 +1200,7 @@ private:
                 return;
             }
             std::string line = c->rbuf.substr(rpos, len);
-            rpos = nl + 1;
+            c->served = nl + 1;
             if (line.empty()) {
                 if (++c->empty_run > m_opts.max_empty_lines) {
                     close_client(cid, "too many empty request lines");
@@ -1167,14 +1285,6 @@ private:
             m_stats.submits.fetch_add(1, std::memory_order_relaxed);
             if (!s.logged_in()) {
                 send_line(cid, strat::StratumDialect::build_error(req_id, "Unauthenticated"));
-                return;
-            }
-            // The lane job is WITHDRAWN (HOLD or FORK-FUSE): the share is refused.
-            if (m_lane_suspended.load(std::memory_order_acquire)) {
-                m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
-                send_line(cid, strat::StratumDialect::build_error(req_id,
-                    "lane suspended: share refused, job withdrawn"));
-                log("client " + std::to_string(cid) + " submit REFUSED: lane suspended (job withdrawn)");
                 return;
             }
             queue_submit(cid, req_id, submit_fields(params));   // NET-DOS: budget, duplicate check, bounded queue
@@ -1369,8 +1479,9 @@ private:
         flush_parked(peek.template_id, true);
     }
 
-    // R-C rework-2: the SUSPEND edge, on the listener thread. Withdraw the job:
-    // parked logins get "No job available", every live session is closed.
+    // R-C rework-2: the SUSPEND edge, on the listener thread. Withdraw the job: parked logins get "No job available",
+    // every live session is closed after a last read of its socket. Its submits stay (close_client) and are verified
+    // after the edge: no session waits for a hash.
     void on_suspend_edge() {
         std::vector<std::uint64_t> ids;
         for (auto& [cid, c] : m_clients) if (!c.dead && c.fd >= 0) ids.push_back(cid);   // none after the intake stop
@@ -1385,7 +1496,8 @@ private:
             close_client(cid, "lane SUSPENDED: job withdrawn (reconnect parks until the lane resumes)");
             m_stats.suspend_disconnects.fetch_add(1, std::memory_order_relaxed);
         }
-        log("lane suspend edge: " + std::to_string(ids.size()) + " session(s) disconnected, job withdrawn");
+        log("lane suspend edge: " + std::to_string(ids.size()) + " session(s) disconnected, job withdrawn, " +
+            std::to_string(m_kept_total) + " submit(s) stay to be verified");
     }
 
     // The NEW-TEMPLATE PUSH, on the listener thread.
@@ -1565,7 +1677,7 @@ private:
                 c.seen_order.pop_front();
             }
         }
-        c.pending.push_back(Client::Pending{req_id, std::move(f)});
+        c.pending.push_back(Client::Pending{req_id, std::move(f), c.arrived});
         ++m_pending_total;
         const std::uint64_t depth = c.pending.size();
         if (depth > m_stats.pending_max.load(std::memory_order_relaxed))
@@ -1598,42 +1710,41 @@ private:
         }
     }
 
-    // One queued submit verified per call, round-robin over the connections.
+    // One queued submit verified per call, round-robin over the connections: those of the open ones first, so a live
+    // miner waits for no closed connection's submit but one already begun; with none queued, those of the closed ones.
     void service_submits() {
         if (!m_pending_total) return;
-        auto it = m_clients.upper_bound(m_rr_cursor);
+        const bool kept = m_pending_total == m_kept_total;   // only closed connections have one queued
+        std::uint64_t& cursor = kept ? m_rr_kept : m_rr_cursor;
+        const auto due = [kept](const Client& c) { return !c.dead && c.stopped == kept && !c.pending.empty(); };
+        auto it = m_clients.upper_bound(cursor);
         for (std::size_t n = 0; n <= m_clients.size(); ++n) {
             if (it == m_clients.end()) it = m_clients.begin();
             if (it == m_clients.end()) return;
-            if (!it->second.dead && !it->second.pending.empty()) break;
+            if (due(it->second)) break;
             ++it;
         }
-        if (it == m_clients.end() || it->second.dead || it->second.pending.empty()) return;
+        if (it == m_clients.end() || !due(it->second)) return;
         const std::uint64_t cid = it->first;
-        m_rr_cursor = cid;
+        cursor = cid;
         Client::Pending job = std::move(it->second.pending.front());
         it->second.pending.pop_front();
         --m_pending_total;
-        verify_submit(cid, job.req_id, job.f);
+        if (kept) --m_kept_total;
+        verify_submit(cid, job.req_id, job.f, job.arrival);
         if (Client* c = held(cid); c && c->stopped && c->pending.empty()) c->dead = true;   // its last one: reap() erases it
     }
 
-    // With the connection closed at the intake stop the submit is verified, and its share and Monero block go to the
-    // sink, as with it open: the session (its jobs, its login) is the entry's. Only the reply, the score and the ban are
-    // the connection's: none is left, so a malformed or low-difficulty submit just leaves the queue.
-    void verify_submit(std::uint64_t cid, std::uint32_t req_id, const strat::SubmitFields& f) {
+    // With the connection closed the submit is verified, and its share and Monero block go to the sink, as with it
+    // open: the session (its jobs, its login) is the entry's. Only the reply, the score and the ban are the
+    // connection's: none is left, so a malformed or low-difficulty submit just leaves the queue.
+    void verify_submit(std::uint64_t cid, std::uint32_t req_id, const strat::SubmitFields& f, std::uint64_t arrival) {
         Client* c = held(cid);
         if (!c) return;
-        if (m_lane_suspended.load(std::memory_order_acquire)) {   // suspended while it waited in the queue
-            m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
-            send_line(cid, strat::StratumDialect::build_error(req_id,
-                "lane suspended: share refused, job withdrawn"));
-            return;
-        }
         c->last_reply_error = false;
         c->last_reply_msg.clear();
         const bool was_closed = c->stopped;   // no reply can fail then: false says malformed
-        if (!m_server.handle_submit(*c->session, req_id, f)) {
+        if (!m_server.handle_submit(*c->session, req_id, f, arrival)) {
             if (was_closed) {
                 m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
                 log("client " + std::to_string(cid) + " submit REJECTED: malformed fields");
@@ -1654,6 +1765,33 @@ private:
                 score_share(cid, false, "low difficulty share");
         } else {
             score_share(cid, true, "");
+        }
+    }
+
+    // ── the words about shares that did not count (tell_not_counted) ───────
+    struct Word {
+        std::uint64_t client = 0;
+        std::string   why;   // empty: a share of it counts
+    };
+    void queue_word(std::uint64_t client, const std::string& why) {
+        if (!m_opts.tell_not_counted || client == 0) return;
+        {
+            std::lock_guard<std::mutex> lk(m_words_mtx);
+            m_words.push_back(Word{client, why});
+        }
+        wake();
+    }
+    void service_words() {
+        std::vector<Word> words;
+        {
+            std::lock_guard<std::mutex> lk(m_words_mtx);
+            words.swap(m_words);
+        }
+        for (const Word& w : words) {
+            Client* c = live(w.client);
+            if (!c) continue;   // closed meanwhile
+            if (w.why.empty()) c->told.clear();
+            else if (c->told.insert(w.why).second) (void)send_line(w.client, not_counted_line(w.why));
         }
     }
 
@@ -1691,9 +1829,9 @@ private:
     std::atomic<bool>        m_stop{false};
     std::atomic<bool>        m_running{false};
     std::atomic<bool>        m_template_dirty{false};
-    std::atomic<bool>        m_lane_suspended{false};   // R-C (defect 4): lane job withdrawn, shares refused
+    std::atomic<bool>        m_lane_suspended{false};   // R-C (defect 4): lane job withdrawn, none given out
     std::atomic<bool>        m_suspend_kick{false};     // R-C rework-2: suspend edge pending on the listener thread
-    std::mutex               m_gate_mtx;                // R-C rework-3 (D4): the suspend gate (flip vs push/hand-off)
+    std::mutex               m_gate_mtx;                // R-C rework-3 (D4): the suspend gate (flip vs push; a hand-off holds it)
     std::thread              m_thread;
 
     std::map<std::uint64_t, Client> m_clients;   // listener thread only
@@ -1708,12 +1846,16 @@ private:
     AtomicStats              m_stats;
     mutable std::mutex       m_log_mtx;
     std::deque<std::string>  m_log;
+    std::mutex               m_words_mtx;
+    std::vector<Word>        m_words;                  // guarded by m_words_mtx; taken once per pass (service_words)
 
     // NET-DOS
     NowFn                    m_now_fn;                 // set before start()
     ::c2pool::v37n::net::AddrBanTable m_bans;
     std::size_t              m_pending_total = 0;      // submits queued, all connections (listener thread)
-    std::uint64_t            m_rr_cursor = 0;          // last connection served by service_submits()
+    std::size_t              m_kept_total = 0;         // ... those of closed connections among them
+    std::uint64_t            m_rr_cursor = 0;          // last open connection served by service_submits()
+    std::uint64_t            m_rr_kept = 0;            // ... and the last closed one
 
     // INTAKE STOP (stop_intake): set once; close_intake() reports the sockets closed under m_intake_mtx
     std::atomic<bool>        m_intake_stop{false};
@@ -1725,6 +1867,46 @@ private:
     // the listener thread from the tip (update_submit_rate), read there in
     // queue_submit and from any thread via submit_rate_effective().
     std::atomic<double>      m_submit_rate_effective{0.0};
+};
+
+// THE PORT OF A LISTENER WHOSE LOOP ENDED BY ITSELF, opened again by the loop of the thread that owns the listener: one
+// try (StratumListener::reopen) per `every_ms`, however often that loop passes; the caller gives the time (monotonic
+// milliseconds). A try that finds the port taken verifies queued submits for one such interval, and the caller waits for
+// that. Its lines go to `say`: one when the end is seen, one for each new reason why the port is not open, one when it
+// listens again. A listener that was never started, or was stopped, is left alone.
+class PortReopener {
+public:
+    explicit PortReopener(std::uint64_t every_ms) : m_every_ms(every_ms) {}
+
+    // `l`: a StratumListener.
+    template <class Listener, class Say>
+    void pass(Listener& l, std::uint64_t now_ms, Say&& say) {
+        if (!m_down && !l.ended()) return;
+        if (m_tried && now_ms < m_tried_ms + m_every_ms) return;
+        m_tried = true;
+        m_tried_ms = now_ms;
+        if (!m_down)
+            say("ALARM: stratum: the listener's thread has ended: its miners are disconnected; the port will be opened again "
+                "and the shares it had read will be judged");
+        m_down = true;
+        const std::string e = l.reopen(std::chrono::milliseconds(m_every_ms));
+        if (e.empty()) {
+            m_down = false;
+            m_why.clear();
+            say("stratum: listening again on " + l.options().bind_host + ":" + std::to_string(l.bound_port()));
+        } else if (e != m_why) {
+            m_why = e;
+            say("ALARM: stratum: the miners' port is not open: " + e + "; tried again every " + std::to_string(m_every_ms) +
+                " ms");
+        }
+    }
+
+private:
+    std::uint64_t m_every_ms;
+    std::uint64_t m_tried_ms = 0;
+    bool          m_tried = false;   // m_tried_ms is a try's time
+    bool          m_down = false;    // the end was seen and the port is not open again yet
+    std::string   m_why;             // the last reason said
 };
 
 } // namespace c2pool::v37n::xmr::o2

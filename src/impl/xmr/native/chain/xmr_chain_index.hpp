@@ -406,6 +406,7 @@ public:
                 }
             }
             peers_[peer_key_(p)] = d;
+            told_max_ = std::max(told_max_, d.current_height);
             update_synced_locked_();
         }
         flush_events_();
@@ -803,6 +804,46 @@ public:
             return false;
         }
         return true;
+    }
+    // CAN ONE BLOCK ON `parent_id` STILL BE ON THE BEST CHAIN, by all this index knows. false: it knows of a chain with
+    // more work than the parent's chain has with one block more (at equal work per block: two blocks above the parent).
+    // Another block at the parent's next height is a race, verified here or only told: true. A chain whose work was not
+    // told is compared by its height. The chains it knows: the best one here; the blocks of proven work held beside it;
+    // what the connected peers last said of theirs, by the vote the synced flag takes (cohort_height_locked_: the upper
+    // median of the peers that are not behind us); with no peer connected, the highest height ever told, with a block or
+    // in sync data. A parent that is not held verified: false.
+    bool one_block_can_win(const Hash& parent_id) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!holds_verified_locked_(parent_id)) return false;
+        const RowRecord*    main = rows_.by_id(parent_id);
+        const AltBlock*     alt  = main ? nullptr : alt_.find(parent_id);
+        const std::uint64_t h    = main ? main->row.height : alt->height;
+        U128                d{};
+        std::string         why;
+        const bool priced = branch_difficulty_locked_(
+            parent_id, h, hf_rules_version(hf_version_for_height(opts_.net, h + 1)), d, why);
+        const U128 reach = u128_add(main ? main->row.cumulative_difficulty : alt->cumulative_difficulty, d);
+        const auto beyond = [&](std::uint64_t height, const U128& work) {
+            return priced && !work.empty() ? u128_greater(work, reach) : height > h + 1;
+        };
+        const RowRecord* tip = rows_.tip();
+        if (tip == nullptr || beyond(tip->row.height, tip->row.cumulative_difficulty)) return false;
+        bool held = false;
+        alt_.for_each([&](const AltBlock& b) {
+            held = held || (b.resolved && (b.pow_verified || b.adoptable) && beyond(b.height, b.cumulative_difficulty));
+        });
+        if (held) return false;
+        const std::uint64_t told = std::max(cohort_max_, told_max_);
+        if (peers_.empty()) return told == 0 || !beyond(told - 1, U128{});
+        const std::uint64_t level = std::max(view_.verified_frontier(), view_.anchor_height()) + 1;
+        std::size_t said = 0, over = 0;
+        for (const auto& kv : peers_) {
+            const PeerSyncData& p = kv.second;
+            if (p.current_height < level) continue;
+            ++said;
+            if (beyond(p.current_height - 1, p.cumulative_difficulty)) ++over;
+        }
+        return said == 0 || over < said - said / 2;   // the upper median of `said` is not beyond
     }
     // How many tx ids / key images the mined oracle currently covers.
     std::size_t mined_tx_count() const { std::lock_guard<std::mutex> lk(mu_); return mined_tx_.size(); }
@@ -3922,6 +3963,7 @@ private:
     std::uint64_t bytes_in_   = 0;
     std::uint64_t missed_ids_ = 0;
     std::uint64_t cohort_max_ = 0;
+    std::uint64_t told_max_   = 0;   // the highest height told in sync data (one_block_can_win only: not the synced flag's)
     std::uint64_t chain_entries_accepted_ = 0;
     std::uint64_t chain_entries_refused_  = 0;
     std::uint64_t chain_refusals_         = 0;

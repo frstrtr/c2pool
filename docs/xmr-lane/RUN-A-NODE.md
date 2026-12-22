@@ -410,6 +410,7 @@ What the flags do:
 | `--relay-discovery <on\|off>` | ask the peers for more peers, keep a list of them and dial them (default on) |
 | `--payout-address <addr>` | the payee of the in-process miner's jobs |
 | `--stratum-bind-host <ip>`, `--stratum-port <p>` | where miners connect (default `127.0.0.1:3333`) |
+| `--stratum-tell-not-counted` | tell a miner in one line when a share that was answered OK did not count (default off, see [Shares that do not count](#72-shares-that-do-not-count)) |
 | `--give-author-pct <p>` | the author's weight share in this node's jobs, in percent |
 | `--node-owner-fee-pct <p>`, `--node-owner-address <addr>` | the node owner's weight share in this node's jobs, and its standard address |
 | `--mine [threads]` | the in-process RandomX CPU miner on this node's jobs |
@@ -695,9 +696,13 @@ connections to the first one in a row, with `retry-pause` seconds between them.
 It keeps trying the first one and comes back when that login works again.
 
 The miner does **not** move while this node is up but has no work to give (the
-log says `template: none`). The node keeps its miners connected then, answers
-shares on the withdrawn job with `Stale share`, and sends a new job as soon as
-it has a template.
+log says `template: none`). The node keeps its miners connected then and sends
+a new job as soon as it has a template. Work on the job it took back still
+counts while the reason passes by itself (no peer, catching up, a missing
+input, a wait for a pool with the new rules), a Monero block on that job can
+still win, and the node can check the share. Such a block can still win while
+the node knows of one newer Monero block at most; with two it cannot. Any other
+share on that job is answered `Stale share`.
 
 If that lasts, put the second node first in the miner's list, or stop this
 node: its miners then move on. A stopped node does not catch up with the
@@ -719,6 +724,36 @@ there after `retries` failed tries, keeps trying this node, and comes back once
 the port is open and its login works. A restart of a node with its own store
 opens the port within moments when its Monero view and its chain are level with
 the network.
+
+### 7.2 Shares that do not count
+
+A share is checked before it is answered. `OK` says that its hash meets the
+difficulty of the job, no more. The pool's rules judge it before that answer
+goes out, or later when it waits for a missing block; then a carrier has to
+place it. If it does not count in the end, the log says so, one line each:
+
+`client 7 share NOT COUNTED: <reason> (<which share>)`
+
+| Reason | What it means |
+|---|---|
+| `its job was withdrawn`, `its job is not kept any more` | the share came too late for its job |
+| `too old for its place in the pool's chain`, `its block height is closed in the pool's chain` | the pool's chain went on without it |
+| `below the pool's share difficulty`, `refused by the pool's rules (row R..)` | the rules do not accept it |
+| `this node's data is broken`, `this node is still taking over the pool's chain`, `this node took over another chain of the pool`, `the chain switched and its body is not held`, `this node stops`, `this node could not judge it` | this node cannot count it. With broken data, restart the node. |
+
+With `--stratum-tell-not-counted` the miner gets the same reason in its own
+log, `Share not counted: <reason>.`, once per connection and reason until a
+share counts again. No reply changes and no connection is closed. It is off
+because it was read in the code of XMRig 6.27.0 only: other miner programs and
+proxies may answer such a line in another way.
+
+A miner whose connection breaks does not lose the shares that had reached
+this node by then: they are still checked, only the reply is missing. This
+holds while the node runs and still keeps their job, within the limits that
+every connection has for its submits, and up to a total of waiting shares of
+all closed connections: by default 6,144, that is 256 connections times
+`--stratum-submit-burst` (24). The log says how many went over that. What is
+not checked when the node stops is lost; the log gives the number.
 
 ## 8. Read the status block
 
@@ -818,6 +853,11 @@ default; more replies where the node's own chain once had more shares in those
 heights than two of them hold). If that chain goes no further than 96 Monero
 heights, or the limit runs out first, the node goes on with the new rules, at
 the latest one refresh of its job loop after the limit.
+
+In both cases the node still takes a share on a job it gave before and keeps it
+for a later carrier of its chain. If it goes over to the chain of a pool with the
+new rules instead, the log says for each such share `this node took over another
+chain of the pool` ([Shares that do not count](#72-shares-that-do-not-count)).
 
 The follower keeps its Monero rows across a restart in the node's data
 directory: `row_weights`, `row_weights_kept` (the rows within 720 blocks of the tip,
