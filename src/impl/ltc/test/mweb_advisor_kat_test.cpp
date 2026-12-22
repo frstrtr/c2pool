@@ -963,6 +963,23 @@ TEST_F(MwebAdvisorKat, K16_NodeEndsAreCloexec)
     a.stop();
 }
 
+// The shutdown's stop has a limit. A helper that hangs is killed and reaped
+// well inside it.
+TEST_F(MwebAdvisorKat, StopWithALimit)
+{
+    auto cfg = config(test_helper("hang"));
+    cfg.job_deadline = milliseconds(60'000);
+    MwebAdvisor a(cfg);
+    ASSERT_TRUE(a.available());
+    const Copy c = junk_copy(7);
+    a.post(c.post, tag_from("peer-a"), c.raw);
+    ASSERT_TRUE(wait_for([&] { return a.snapshot().jobs_run >= 1; }));
+    const auto t0 = Clock::now();
+    EXPECT_TRUE(a.stop_until(t0 + std::chrono::seconds(3)));
+    EXPECT_LT(Clock::now() - t0, std::chrono::seconds(3));
+    EXPECT_TRUE(a.stop_until(Clock::now())) << "a second call";
+}
+
 // K17: a spawn that fails leaves no pid: the kill hook is never called.
 TEST_F(MwebAdvisorKat, K17_PidGuard)
 {

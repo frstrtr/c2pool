@@ -672,6 +672,33 @@ TEST(MempoolScriptVerify, APoolDestroyedWithChecksPendingAppliesNone)
     EXPECT_EQ(gate.entered, 2) << "one job ran (its check and its mandatory re-check); those waiting were dropped";
 }
 
+// The shutdown's stop has a limit: a check still running at it is reported,
+// one that ends in time is joined, and a pool that never checked has nothing
+// to wait for.
+TEST(MempoolScriptVerify, TheStopWithALimitReportsACheckStillRunning)
+{
+    using namespace std::chrono_literals;
+    const auto in = [](std::chrono::milliseconds d) { return std::chrono::steady_clock::now() + d; };
+    {
+        Rig idle(false);
+        EXPECT_TRUE(idle.pool.stop_script_worker_until(in(-1ms))) << "no check runs: joined, the limit spent or not";
+    }
+    Gate gate;
+    Rig r(false, gate.fn());
+    OpenGateAtExit open_at_exit{gate};
+    ASSERT_FALSE(r.pool.admit(r.spend_of(Kind::p2pkh, 1, 0xa2), &r.view));
+    ASSERT_FALSE(r.pool.admit(r.spend_of(Kind::p2pkh, 1, 0xa3), &r.view));
+    gate.wait_entered(1);
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_FALSE(r.pool.stop_script_worker_until(in(200ms))) << "the check still runs";
+    EXPECT_GE(std::chrono::steady_clock::now() - t0, 200ms);
+    EXPECT_FALSE(r.pool.stop_script_worker_until(in(-1ms))) << "a limit already past";
+    gate.open(1'000'000);
+    EXPECT_TRUE(r.pool.stop_script_worker_until(in(10s))) << "ended in time: joined";
+    EXPECT_EQ(gate.entered, 1) << "the check that waited was dropped";
+    EXPECT_TRUE(r.pool.stop_script_worker_until(in(0ms))) << "a second call";
+}
+
 // MAX_SCRIPT_JOBS checks waiting: the next tx to check is refused
 // (verify_backlog), not remembered as refused.
 TEST(MempoolScriptVerify, TheCheckQueueIsBounded)
@@ -748,7 +775,7 @@ TEST(MempoolScriptVerify, MainLtcWiresBothPools)
         EXPECT_EQ(count(pool + "->require_script_flags();"), 1u) << pool;
         EXPECT_EQ(count(pool + "->set_script_flags("), 1u) << pool;
         EXPECT_EQ(count(pool + "->set_on_drop_peer("), 1u) << pool;
-        EXPECT_EQ(count(pool + "->stop_script_worker();"), 1u) << pool;
+        EXPECT_EQ(count(pool + "->stop_script_worker_until(checks_until)"), 1u) << pool;
     }
     EXPECT_EQ(count("ltc::coin::ltc_script_flags(h, heights)"), 1u);
     EXPECT_EQ(count("doge::coin::doge_script_flags(h, heights)"), 1u);

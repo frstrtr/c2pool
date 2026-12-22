@@ -2341,6 +2341,12 @@ What the units take from the source:
   `--ibd`, `--with-peer-verify`, `--leg-c-capture` and
   `--leg-c-capture-p2p` modes run their own loops without it (src:
   src/c2pool/main_bch.cpp:259, 387, 527, 605).
+- **Stop timeout.** `c2pool-ltc` stops its workers within 28 s and then closes
+  its stores. It sets no limit on the close and logs a line while a long one
+  goes on: systemd's `TimeoutStopSec` is the only bound, and a kill during a
+  close can leave a store to be recovered at the next start. Keep it well
+  above 28 s. The units set none, which leaves systemd's default, 90 s (src:
+  src/c2pool/main_ltc.cpp:3021-3029, src/core/shutdown_watch.hpp).
 - **State.** Without `--data-dir`, state goes to `$HOME/.c2pool` (src:
   src/core/filesystem.hpp:33-52). `c2pool-bip110` has no `--data-dir`
   (src: README.md:2089-2090), so its unit sets `HOME` to choose the directory.
