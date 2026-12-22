@@ -134,6 +134,10 @@
 //                its clock gone with an adoption; a node that compares and does
 //                not wait takes no peer's carrier for a stop and keeps a
 //                comparison that got an empty page;
+//   late_limit   that comparison's limit: two further pages, from the frame at
+//                Monero's least zone and the largest whole header; it covers
+//                a comparison that starts below the node's tip and whose proof
+//                comes with the second further page;
 //   open_link_moved_peer  a waiting node follows its linked peers: the newest
 //                carrier of each is the stop of the comparison with it, on the
 //                clock of its asks; a peer gone over to the new rules ends it;
@@ -9151,9 +9155,9 @@ void open_page_never_answered() {
     r.w.reconnect(r.o.node, r.j.node);
     for (int i = 0; i < 60 && r.status() != pb::TemplateStatus::LateCheck; ++i) r.second({p.relay.get()});
     const std::uint64_t t0 = h.now, limit = h[r.j.node].late_check_limit_s();
-    check(r.status() == pb::TemplateStatus::LateCheck && !h[r.j.node].hold_state().late && limit == timeout,
+    check(r.status() == pb::TemplateStatus::LateCheck && !h[r.j.node].hold_state().late && limit == 2 * timeout,
           "open_page_never_answered: the first page shows the old epoch at 24, the next one does not come: no job; the limit is "
-          "the abandon timeout of the one page that holds " + std::to_string(F) + " heights");
+          "two abandon timeouts, those of the two further pages that " + std::to_string(F) + " heights can need");
     bool closed = true;
     while (h.now < t0 + limit - 2) {
         if (h.now == t0 + limit / 2) {
@@ -9446,6 +9450,80 @@ void late_comparison() {
           "job for a limit of its own" + (st.report ? ": " + rep_desc(*st.report) : std::string()));
     h[j].set_join_transport(nullptr);
     h[s].set_join_transport(nullptr);
+}
+
+// late_limit: the limit of a comparison at the position 24, in pages as they are served. The smallest page: headers at the
+// largest size a carrier of Monero's least zone has, packed by the encoder into the frame of that zone. Then J, at 23 on
+// the old chain, compares from position 0, below its own tip, with a server that holds the chain to 72, 98 Monero heights
+// beyond 23. The first page ends at 24 and starts the clock; each further page of 24 headers comes a second before its
+// abandon timeout; the second one brings the proof.
+void late_limit() {
+    using K = pb::PathbNode::HeadersOutcome::Kind;
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t F = pb::kRuledLaneParams.open_bins, step = pb::kRuledLaneParams.fresh_max;
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0), timeout = pb::kAbandonTimeoutDefault;
+    ChainShape votes;  // window 0 votes for epoch 1; from 24 on the heights rise as fast as the rules allow
+    votes.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(x / kVoteRp.window == 0 ? 1 : 0, false);
+    };
+    votes.hof = [y, step](std::uint64_t x) { return x < y ? h_pos(x) : h_pos(y - 1) + step * (x + 1 - y); };
+    KatNode at23(net, kPruneJ, kVoteRp);
+    grow(at23, y - 1, votes);
+    // the largest header: a branch as deep as the least zone's receipt cap allows, an owner, every varint at its width
+    const std::uint64_t zone = pb::zone(pb::kHf16), frame = pb::transport_ceiling(pb::kHf16, zone).value();
+    pb::CarrierHeader big;
+    big.own = at23.bodies.get(at23.tree.best().id)->own;
+    big.own.branch.assign(pb::d_max(pb::kHf16, zone).value(), seq32(0x31));
+    big.own.blob.tx_count = std::uint64_t{1} << big.own.branch.size();
+    big.own.owner = net.refs[1];
+    big.own.side.owner = net.ids[1];
+    big.own.side.fee_rate_bp = 10;
+    big.n_carried = 16;
+    const std::optional<std::vector<std::uint8_t>> bytes = pb::header_bytes(big);
+    const std::uint64_t page = pb::PathbNode::smallest_headers_page();
+    std::size_t packed = 0;
+    const std::optional<std::vector<std::uint8_t>> full =
+            pb::encode_fc_headers(pb::HeadersReply{0, 1, std::vector<pb::CarrierHeader>(page + 1, big)}, frame, &packed);
+    Harness h(net);
+    KatNode old(at23);
+    grow(old, F / step + 1, votes);
+    h.nodes.push_back(node_from(h, old, kPruneJ, 0));
+    const std::size_t j = 1;
+    h.nodes.push_back(late_node_from(h, at23, with, kPruneJ, j));
+    h.mon_tip = at23.tree.best().H;
+    check(bytes && bytes->size() == 1 + pb::receipt_cap(pb::kHf16, zone).value() + 1 + 16 && full && packed == page
+                  && page == 644 && h[j].late_check_limit_s() == 2 * timeout,
+          "late_limit: the frame of the least zone holds 644 headers of the largest size, " + std::to_string(packed)
+                  + " packed by the encoder: the limit is two further pages, 22 s");
+    (void)h.hello(j, 0);
+    h.q.clear();
+    const auto status = [&] { return h[j].make_template(h.now).status; };
+    const auto answer = [&] {  // server 0 answers J's request in flight
+        if (h.q.empty()) return K::Unsolicited;
+        const std::vector<std::vector<std::uint8_t>> reply = h[0].serve_getheaders(j, h.q.front().frame, h.now).frames;
+        h.q.clear();
+        return reply.empty() ? K::Unsolicited : h[j].on_headers(0, reply.front(), h.now).kind;
+    };
+    const bool asked = h[j].request_headers(0, net.pool_id, old.tree.best().id, static_cast<std::uint16_t>(y), h.now);
+    const K first = answer();
+    bool closed = first == K::Continue && status() == pb::TemplateStatus::LateCheck;
+    const auto waits = [&] {  // the seconds to the next page: one less than the abandon timeout
+        for (std::uint64_t i = 0; i + 1 < timeout; ++i) {
+            h.now += 1;
+            (void)h[j].tick(h.now);
+            closed = closed && status() == pb::TemplateStatus::LateCheck;
+        }
+    };
+    waits();
+    const K second = answer();
+    closed = closed && second == K::Continue && status() == pb::TemplateStatus::LateCheck;
+    waits();
+    const K third = answer();
+    check(asked && closed && old.tree.best().pos == 3 * y && old.tree.best().H == at23.tree.best().H + F + 2
+                  && third == K::Paused && h[j].hold_state().late && status() == pb::TemplateStatus::LateWait,
+          "late_limit: a comparison that starts at position 0: the first page ends at 24, the proof comes with the second "
+          "further page, twenty seconds later: no job in between, then J waits");
 }
 
 // open_link_moved_peer, the header path: O's old chain goes on while J waits. Each ask names O's newest carrier, and the
@@ -26789,6 +26867,7 @@ int main(int argc, char** argv) {
                                 {"memory_passed", memory_passed, 31},
                                 {"late_joiner_hold", late_joiner_hold, 1},
                                 {"late_comparison", late_comparison, 1},
+                                {"late_limit", late_limit, 1},
                                 {"open_link_moved_peer", open_link_moved_peer, 3},
                                 {"hp_stale", hp_stale, 0},
                                 {"hp_tipkeep", hp_tipkeep, 2},

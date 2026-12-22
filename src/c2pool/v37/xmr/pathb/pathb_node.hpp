@@ -2057,14 +2057,24 @@ public:
     bool late_checking() const {
         return late_open_ && late_clock_ && clock_s_ < late_clock_->since_s + late_check_limit_s();
     }
-    // ... the limit: the header pages that hold open_bins Monero heights at journal_depth headers a page, each with the
-    // abandon timeout. Every depth a node starts with gives one page: the least one (journal_depth_refusal) is no less
-    // than the positions of open_bins heights, and a header request asks for the node's own depth. A frame can hold fewer
-    // headers than that (encode_fc_headers packs whole headers up to the frame's size); from the node's own tip the page
-    // that started the clock and this one more reach past those heights then as well.
+    // ... the limit counts pages as served: after the page that started the clock, as many further pages as open_bins
+    // Monero heights need at the smallest page of whole headers (smallest_headers_page), each with the abandon timeout.
+    // The page that started the clock shows this position, so the count holds for a comparison that starts lower than the
+    // node's own tip as well.
     std::uint64_t late_check_limit_s() const {
-        return ceil_div(positions_for_heights(cfg_.p, cfg_.p.open_bins), std::max<std::uint64_t>(cfg_.journal_depth, 1))
-               * cfg_.abandon_timeout_s;
+        return ceil_div(positions_for_heights(cfg_.p, cfg_.p.open_bins), smallest_headers_page()) * cfg_.abandon_timeout_s;
+    }
+    // The headers of the smallest page: the frame at Monero's least zone (transport_ceiling) over the largest whole
+    // header there. encode_fc_headers packs whole headers; one is its version, the carrier's own body, at most the receipt
+    // cap (a larger one fails its size row), the count of its carried and its work claim (header_bytes). A greater zone
+    // makes the frame grow faster than the header. The journal depth, the other bound of a page, is greater at every node:
+    // no node starts with less than the positions of open_bins heights (journal_depth_refusal).
+    static constexpr std::uint64_t smallest_headers_page() noexcept {
+        constexpr std::uint64_t least_zone = ::c2pool::xmr::pathb::zone(kHf16);
+        constexpr std::uint64_t header = kU8Bytes + receipt_cap(kHf16, least_zone).value() + kU8Bytes + 2 * kU64Bytes;
+        constexpr std::uint64_t page = (transport_ceiling(kHf16, least_zone).value() - kHeadersFrameHeadBytes) / header;
+        static_assert(page > 0, "a frame holds a whole header");
+        return page;
     }
     // A frame answering this node's FC_GETHEADERS to `peer` arrived (the caller pairs by link order; its handling may
     // wait behind the node lock): the request is answered, its P-53 clock stops. A retired request stays retired.
