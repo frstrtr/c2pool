@@ -1073,8 +1073,11 @@ private:
     // read from every connection (a close over unread bytes resets it, and a reply on its way could be lost); a session
     // that is not logged in has no submit among them.
     void last_read(Client& c) {
-        const bool takes = c.session->logged_in() && take_read(c);
-        if (!takes) c.rbuf.clear();
+        const bool takes = c.session->logged_in();
+        if (takes)
+            take_read(c);
+        else
+            c.rbuf.clear();
         const std::size_t cap = inbound_cap();
         char buf[8192];
         while (c.rbuf.size() < cap) {
@@ -1087,7 +1090,7 @@ private:
             if (n < 0 && errno == EINTR) continue;
             break;   // nothing more now, or the peer is gone: what it sent before counts
         }
-        if (takes) (void)take_read(c);
+        if (takes) take_read(c);
         std::string().swap(c.rbuf);
         c.scan_pos = 0;
         c.served = 0;
@@ -1097,10 +1100,11 @@ private:
     // taken, by the same budget, duplicate test and queue bound as any other (take_submit); a line over the line cap, a
     // line of another kind or one that does not parse is left out; an unfinished last line stays in the buffer. With the
     // queue full a later submit takes the place of the oldest one here too, so the newest stay and those that claim a
-    // Monero block; nobody is told. Nothing here replies, bans, scores or clears. false: a submit was over the budget, or
-    // over what a connection may displace without a verdict (none comes any more on this one), so nothing more is taken: a
-    // connection that was read no further when it ended leaves its unread lines.
-    bool take_read(Client& c) {
+    // Monero block; nobody is told. Nothing here replies, bans, scores or clears. Over the budget, or over what a
+    // connection may displace without a verdict (none comes any more on this one), the lines are left unchecked, all but
+    // those that claim a Monero block: such a one takes the place of a queued submit, so no hash more is made. The scan
+    // goes on for them to the end of what was read: two inbound caps of bytes at a close at the most.
+    void take_read(Client& c) {
         const std::string in = std::move(c.rbuf);
         std::size_t rpos = c.served;
         c.rbuf.clear();
@@ -1110,7 +1114,7 @@ private:
             const std::size_t nl = in.find('\n', rpos);
             if (nl == std::string::npos) {
                 c.rbuf = in.substr(rpos);
-                return true;
+                return;
             }
             std::size_t len = nl - rpos;
             if (len && in[nl - 1] == '\r') --len;   // "\r\n" terminator
@@ -1124,8 +1128,7 @@ private:
             m_stats.submits.fetch_add(1, std::memory_order_relaxed);
             strat::SubmitFields f = submit_fields(req["params"]);
             std::optional<std::uint32_t> untold;
-            const Take t = take_submit(c, req_id_of(req["id"]), f, untold);
-            if (t == Take::OverBudget || t == Take::Full) return false;
+            (void)take_submit(c, req_id_of(req["id"]), f, untold, /*last=*/true);
         }
     }
 
@@ -1772,10 +1775,12 @@ private:
     // bound, one token of the budget; it is queued for service_submits() (`f` is moved from then) or not. With the queue
     // full the first one out goes unverified: a queued one, its token and its pair given back (`displaced`: its request
     // id), or this one (Busy). A repeated one takes a token and displaces nobody. Full: the connection has displaced as
-    // many as it may since its last verdict; only a last read meets it, an open connection is not read then.
+    // many as it may since its last verdict; only a last read (`last`) meets it, an open connection is not read then. At
+    // a last read a submit that claims a Monero block displaces one past that bound too, and also when no token is left.
     // Counts the verdict; replies, bans and scores nothing: queue_submit() does that, the last read does not.
     enum class Take { Queued, OverBudget, Duplicate, Busy, Full };
-    Take take_submit(Client& c, std::uint32_t req_id, strat::SubmitFields& f, std::optional<std::uint32_t>& displaced) {
+    Take take_submit(Client& c, std::uint32_t req_id, strat::SubmitFields& f, std::optional<std::uint32_t>& displaced,
+                     bool last = false) {
         const auto t = now();
         const double dt = std::chrono::duration<double>(t - c.tokens_at).count();
         c.tokens_at = t;
@@ -1785,11 +1790,13 @@ private:
         const bool parsed = strat::StratumDialect::parse_submit(f, ps) == strat::SubmitError::None;
         const bool again = parsed && repeated(c, ps);
         const bool claims = parsed && claims_block(ps);
-        if (!again && c.pending.size() >= m_opts.max_pending_submits) {
-            if (reads_no_further(c)) return Take::Full;
-            ++c.displaced;
+        const bool last_claim = last && claims;
+        if (!again && (c.pending.size() >= m_opts.max_pending_submits ||
+                       (last_claim && c.tokens < 1.0 && !c.pending.empty()))) {
             m_stats.submits_busy.fetch_add(1, std::memory_order_relaxed);
             m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
+            if (reads_no_further(c) && !last_claim) return Take::Full;
+            ++c.displaced;
             if (c.pending.empty() || (!claims && c.claims == c.pending.size())) return Take::Busy;
             const Client::Pending out = take_out(c, first_out(c));
             if (out.pair) forget(c, *out.pair);
