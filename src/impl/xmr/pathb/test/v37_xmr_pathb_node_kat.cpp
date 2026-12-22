@@ -365,7 +365,8 @@
 //   launchwait   who builds a template at the first position: a launch order
 //                that counts, and every reason why it does not, as the node
 //                reads them at each template; two empty nodes that see each
-//                other; the waiting node takes the first carrier;
+//                other; the waiting node takes the first carrier; the
+//                starting block's row trimmed;
 //   launchjob    a job at the first position when the launch order stops
 //                counting: withdrawn with every session kept for a reason that
 //                passes, the lane suspended for one that does not, and when
@@ -12263,6 +12264,15 @@ Branches branches(Harness& h, FakeWire& w, const KatNet& net, int shared, int ow
     return o;
 }
 
+// The Monero rows of an index that holds none below `oldest`.
+void keep_rows_from(pb::PathbNodeIo& io, std::uint64_t oldest) {
+    io.monero_block_at = [oldest](std::uint64_t h) -> std::optional<pb::Hash32> {
+        if (h < oldest) return std::nullopt;
+        return mon_block(h);
+    };
+    io.monero_oldest_row = [oldest]() -> std::optional<std::uint64_t> { return oldest; };
+}
+
 // launchwait: who builds a template at the first position (launch_order's inputs as the node reads them, at every
 // template).
 //   pair      two empty nodes that see each other, no order: neither builds, neither is caught up; the same with one
@@ -12273,6 +12283,8 @@ Branches branches(Harness& h, FakeWire& w, const KatNet& net, int shared, int ow
 //   sign      the node's directory says it held a chain: the order does not count, whatever else holds;
 //   day       a derived identity: 59 blocks deep no, 60, 61 and 62 yes, 63 no, 62 again yes (nothing kept); another
 //             block at the starting height: no;
+//   trimmed   the starting block below the oldest row held: past the launch day the order is too late, inside it the
+//             order does not count; the starting block as the oldest row counts; no row and none older: not held;
 //   raw       a raw identity: at any depth;
 //   loaded    a store loaded at the first position waits without the order;
 //   meet      two chains begun at the first position meet: the lighter one's receipts are pending again, one of them with
@@ -12376,6 +12388,41 @@ void launchwait() {
         h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, std::move(other)));
         deep(60);
         check(waits(h, l + 1, R::BlockNotHeld), "launchwait: another block at the starting height: the order does not count");
+    }
+    {  // trimmed
+        Harness h(net);
+        pb::PathbNodeConfig cfg = h.config(table0(net), true);
+        cfg.identity.form = pb::GenesisForm::Derived;
+        const auto node = [&](const std::function<void(pb::PathbNodeIo&)>& edit) {
+            const std::size_t i = h.nodes.size();
+            pb::PathbNodeIo io = h.io(i);
+            edit(io);
+            h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, std::move(io)));
+            return i;
+        };
+        const std::size_t trimmed = node([](pb::PathbNodeIo& io) { keep_rows_from(io, kPoolH + 1); });
+        const std::size_t oldest = node([](pb::PathbNodeIo& io) { keep_rows_from(io, kPoolH); });
+        const std::size_t above = node([](pb::PathbNodeIo& io) {  // rows that end below the starting block
+            keep_rows_from(io, kPoolH + 1);
+            io.monero_oldest_row = []() -> std::optional<std::uint64_t> { return kPoolH - 1; };
+        });
+        const std::size_t unknown = node([](pb::PathbNodeIo& io) {
+            keep_rows_from(io, kPoolH + 1);
+            io.monero_oldest_row = nullptr;
+        });
+        h.mon_tip = kPoolH + pb::kLaunchDepthLast + 1;
+        check(waits(h, trimmed, R::TooLate) && waits(h, oldest, R::TooLate),
+              "launchwait: the starting block's row trimmed, past the launch day: the order is too late, as with the row");
+        check(waits(h, above, R::BlockNotHeld) && waits(h, unknown, R::BlockNotHeld),
+              "launchwait: no row at the starting block and none known above it: not on this chain, however far the tip is");
+        bool never = true, held = true;
+        for (std::uint64_t d = pb::kLaunchDepthFirst; d <= pb::kLaunchDepthLast; ++d) {
+            h.mon_tip = kPoolH + d;
+            never = never && waits(h, trimmed, R::BlockNotHeld);
+            held = held && builds(h, oldest);
+        }
+        check(never, "launchwait: the row trimmed inside the launch day: the order does not count at any of its depths");
+        check(held, "launchwait: the starting block as the oldest row held: the order counts on the launch day");
     }
     {  // raw, loaded
         Harness h(net);
@@ -12517,9 +12564,10 @@ std::size_t pages_served(Harness& h, std::size_t i, const pb::Hash32& at) {
     const std::size_t buckets = h[i].serve_getbuckets(9, bins, h.now).frames.size();
     return headers == 0 && buckets == 0 ? 0 : headers != 0 && buckets != 0 ? 2 : 1;
 }
-// A node loaded from a copy of `from` with the sign `f`.
+// A node loaded from a copy of `from` with the sign `f`; `edit` changes its I/O before it is there.
 std::size_t load_signed(Harness& h, const MemoryKv& from, const pb::PathbNodeConfig& cfg, pb::LaunchSignFile& f,
-                        std::function<void()> at = nullptr) {
+                        std::function<void()> at = nullptr,
+                        const std::function<void(pb::PathbNodeIo&)>& edit = nullptr) {
     h.kvs.push_back(std::make_unique<MemoryKv>(from));
     MemoryKv& kv = *h.kvs.back();
     pb::LoadInputs in;
@@ -12528,7 +12576,9 @@ std::size_t load_signed(Harness& h, const MemoryKv& from, const pb::PathbNodeCon
     pb::LoadResult lr = pb::pathb_load(kv, h.net.pool_id, h.net.rules_g, in);
     check(lr.fault == pb::StoreFault::None && lr.state.has_value(), "launchsign: the store loads");
     const std::size_t i = h.nodes.size();
-    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, sign_io(h, i, f, std::move(at)), std::move(*lr.state), &kv));
+    pb::PathbNodeIo io = sign_io(h, i, f, std::move(at));
+    if (edit) edit(io);
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, std::move(io), std::move(*lr.state), &kv));
     return i;
 }
 void launchsign() {
@@ -12813,6 +12863,27 @@ void launchsign() {
             const pb::NodeEventResult r = g.mine(w, 1, 4450, false);
             check(r.action == pb::NodeAction::Placed && goes_on(g, w) && carriers_out(g, w) == 1,
                   "launchsign: ... and does not stop when the starting block is less deep again: its chain is out");
+        }
+        {  // with the order, the starting block's row trimmed
+            const auto trimmed = [](pb::PathbNodeIo& io) { keep_rows_from(io, kPoolH + 1); };
+            Harness g(net);
+            g.mon_tip = kPoolH + pb::kLaunchDepthLast + 1;
+            SignDir d("trimmed");
+            pb::LaunchSignFile f = d.open(pool);
+            blocked(d);
+            const std::size_t w = load_signed(g, at_batch, cfg, f, nullptr, trimmed);
+            (void)g.add(table0(net));
+            check(goes_on(g, w) && tstatus(g, w) == pb::TemplateStatus::Ok,
+                  "launchsign: the sign's write refused, the starting block trimmed past the launch day: the node with the "
+                  "order goes on");
+            Harness k(net);
+            k.mon_tip = kPoolH + pb::kLaunchDepthLast;
+            SignDir e("trimmedday");
+            pb::LaunchSignFile fe = e.open(pool);
+            blocked(e);
+            const std::size_t s = load_signed(k, at_batch, cfg, fe, nullptr, trimmed);
+            check(k[s].sign_refused() && !k[s].sign_owed(),
+                  "launchsign: ... trimmed inside the launch day the depth is not known: the node with the order stops");
         }
         {  // a raw identity: no last depth
             Harness g(net);
