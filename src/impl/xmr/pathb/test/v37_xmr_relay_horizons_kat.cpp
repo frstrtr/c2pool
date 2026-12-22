@@ -25,7 +25,8 @@
 //       out-of-domain inputs give no value;
 //   (6) Monero rows kept: delta_win 734; k_alt 720 + 735 = 1,455 by default;
 //       rows_window above it (a carrier record far below the Monero tip)
-//       raises it; heights near genesis clamp.
+//       raises it; heights near genesis clamp; rows_floor, the lowest height
+//       of that window.
 // ---------------------------------------------------------------------------
 #include <cstdint>
 #include <cstdio>
@@ -174,6 +175,10 @@ int main() {
         check(pb::monero_rows_keep(p, pb::kAltDepth, 10000, 9000, 9500) == 1736, "rows_window above the default raises it");
         check(pb::rows_window(p, 500, 400, 500) == 501, "near genesis: h_floor clamps to 0, rows = M + 1");
         check(pb::monero_rows_keep(p, 2000, 10000, 9904, 10000) == 2735, "k_alt raised to 2,000: 2,735");
+        // the floor of each: the open bins' record decides the first, the record J back the second
+        check(pb::rows_floor(p, 9904, 10000) == 9168, "rows_floor = 9,903 - 1 - 734 = 9,168");
+        check(pb::rows_floor(p, 9000, 9500) == 8265, "rows_floor = 9,000 - 1 - 734 = 8,265");
+        check(pb::rows_floor(p, 400, 500) == 0, "near genesis: rows_floor clamps to 0");
     }
 
     return finish("v37_xmr_relay_horizons_kat");

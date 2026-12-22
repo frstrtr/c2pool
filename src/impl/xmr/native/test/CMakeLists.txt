@@ -421,6 +421,25 @@ if (BUILD_TESTING)
     endif()
     add_test(NAME xmr_native_reorg_follow_kat COMMAND xmr_native_reorg_follow_kat)
 
+    # xmr_native_rows_save_measure: a program to run by hand, no test -- how long a save of the chain image holds the
+    # index's lock at 2,048 to 332,597 rows. Its numbers are the machine's, so it is not registered, it is not
+    # part of ALL and no CI list builds it.
+    # ci-allowlist-exempt: xmr_native_rows_save_measure  -- a measurement run by hand, no verdict
+    find_package(Threads REQUIRED)
+    add_executable(xmr_native_rows_save_measure EXCLUDE_FROM_ALL xmr_rows_save_measure.cpp)
+    target_include_directories(xmr_native_rows_save_measure PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(xmr_native_rows_save_measure PRIVATE xmr_coin Threads::Threads)
+    target_compile_features(xmr_native_rows_save_measure PRIVATE cxx_std_20)
+    if (TARGET Boost::headers)
+        target_link_libraries(xmr_native_rows_save_measure PRIVATE Boost::headers)
+    elseif (TARGET Boost::boost)
+        target_link_libraries(xmr_native_rows_save_measure PRIVATE Boost::boost)
+    elseif (DEFINED Boost_INCLUDE_DIRS)
+        target_include_directories(xmr_native_rows_save_measure PRIVATE ${Boost_INCLUDE_DIRS})
+    endif()
+
     # ─────────────────────────────────────────────────────────────────────────
     # Wave 1 / C1c: the peer manager and DoS (../p2p/chain_seeds.hpp,
     # chain_locator.hpp, xmr_peer_store.hpp, xmr_dial_plan.hpp, xmr_p2p_dos.hpp,

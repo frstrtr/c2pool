@@ -25,7 +25,12 @@
 //                main-chain rows the index holds; `row_weights_kept` (encode_kept_rows) every
 //                row within k_alt (P-07) of the index tip with the row itself (main or off
 //                it, held or not), so it survives a restart as a connected row does; save
-//                drops the rows off the main chain below k_alt; `row_weights_kept_blobs`
+//                drops the rows off the main chain below k_alt, but for those a pool still
+//                needs (keep_for_pool): its newest share can stand on a Monero block that
+//                lost its race, and that row is on no chain a walk brings back; when they
+//                are more than the file has room for the highest rows stay, and before them
+//                the row of that share's parent with the rows under it down to the main
+//                chain; `row_weights_kept_blobs`
 //                (encode_kept_blobs) the block of each kept row off the main chain the
 //                index holds (or held before a restart), served as a Monero context
 //                (kept_blob) after a restart; each file is written whole, synced and
@@ -56,6 +61,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <tuple>
@@ -72,8 +78,8 @@
 
 namespace c2pool::xmr::pathb {
 
-// The kept rows' file (node-local): u32 n | n x (id 32 | prev 32 | u64 height | u64 timestamp |
-// u64 cumulative difficulty lo | u64 hi | RowWeights 33), integers LE, ids ascending: the rows within k_alt of the
+// The kept rows' file (node-local): u32 n | n x (id 32 | prev 32 | u64 height | u64 timestamp | u64 cumulative
+// difficulty lo | u64 hi | RowWeights 33), integers LE, ids ascending: the rows within k_alt (or the pool's floor) of the
 // index tip, each with its RowWeights, so that a row survives a restart as a connected row does (its block may
 // not be held after it: a pool-found block off the chain, or a tip a restart finds off the chain).
 struct KeptRow {
@@ -84,7 +90,8 @@ inline constexpr std::size_t kKeptRowBytes = 2 * kHashBytes + 4 * sizeof(std::ui
 
 // The kept file's sanity bound on its rows: those within k_alt (P-07) of the index tip, the main ones (k_alt + 1) plus
 // the alternatives the native index's alt store holds (alt_max_blocks, by default k_alt): 721 + 720 = 1,441 at the
-// code's values.
+// code's values. A pool's older alternatives (keep_for_pool) share that room; each of them is a Monero block that was
+// mined and lost.
 inline std::uint64_t kept_rows_cap(std::size_t alt_max_blocks = ::c2pool::xmr::native::ChainIndexOptions{}.alt_max_blocks) {
     return (kAltDepth + 1) + static_cast<std::uint64_t>(alt_max_blocks);
 }
@@ -256,14 +263,14 @@ public:
         const std::uint64_t tip_h = tip ? tip->height : 0;
         std::lock_guard<std::mutex> lk(mu_);
         const auto it = kept_.find(id);
-        if (it == kept_.end() || it->second.height + alt_keep_ < tip_h) return std::nullopt;
+        if (it == kept_.end() || !kept_at(it->second.height, tip_h)) return std::nullopt;
         return it->second;
     }
     // A kept row by id at the index tip height `tip_h` (the kept part of block()): the table mutex only, no index call.
     std::optional<BranchBlock> kept_row(const Hash32& id, std::uint64_t tip_h) const {
         std::lock_guard<std::mutex> lk(mu_);
         const auto it = kept_.find(id);
-        if (it == kept_.end() || it->second.height + alt_keep_ < tip_h) return std::nullopt;
+        if (it == kept_.end() || !kept_at(it->second.height, tip_h)) return std::nullopt;
         return it->second;
     }
     std::optional<BranchBlock> block_at_or_below_anchor(std::uint64_t height) const override {
@@ -359,7 +366,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         const auto b = kept_blobs_.find(id);
         const auto r = kept_.find(id);
-        if (b == kept_blobs_.end() || r == kept_.end() || r->second.height + alt_keep_ < tip_h) return false;
+        if (b == kept_blobs_.end() || r == kept_.end() || !kept_at(r->second.height, tip_h)) return false;
         out = b->second;
         return true;
     }
@@ -415,9 +422,22 @@ public:
         load_kept_blobs_locked(why, unix_s);
         return true;
     }
+    // The pool's word on the rows off the main chain: those at or above `floor` (the index's rows floor in force,
+    // ChainIndex::rows_floor) are served and saved however far below the tip, and `parent`, the Monero parent of the
+    // pool's newest share, has the first room in the file. Said at each pass of the serve loop (pool_rows_pass); before
+    // the first one a pool node says floor 0 and no parent: a start lets no row of the file go, and until the parent is
+    // known every row that no walk brings back has that first room. None: no pool, k_alt alone (P-07).
+    void keep_for_pool(std::optional<std::uint64_t> floor, const std::optional<Hash32>& parent) {
+        std::lock_guard<std::mutex> lk(mu_);
+        pool_floor_ = floor;
+        pool_parent_ = parent;
+    }
     // Writes the main-chain rows the index holds to `row_weights` and every row within k_alt of the index tip, with
     // the row, to `row_weights_kept` (each a temp file renamed over the old one); drops the rows off the main chain
-    // below k_alt. It waits for the disk: the serve loop has RowsSaver (below) make it. One save at a time, from any
+    // below k_alt and below the pool's floor (keep_for_pool).
+    // More of them than the file has room for (kept_cap): the lowest go, the pool's parent and the rows under it down to
+    // the main chain last of all. What goes and is older than k_alt leaves memory too, so a restart changes nothing.
+    // It waits for the disk: the serve loop has RowsSaver (below) make it. One save at a time, from any
     // thread. The bounds are taken once, as they are when it begins; a row recorded after that is the next save's.
     // true: the three files are in their places; `why`, if it is not empty, then says that their directory could not be
     // synced (a power cut may bring an earlier save's back). false: `why` says which file is the one it was.
@@ -463,6 +483,7 @@ private:
         }
         std::vector<std::uint8_t> bytes, kbytes;
         std::vector<std::pair<std::uint64_t, Hash32>> alt_ids;  // the kept rows off the main chain: (height, id)
+        std::set<Hash32> first;                                 // of them, the pool's parent and those under it
         {
             std::lock_guard<std::mutex> lk(mu_);
             std::map<Hash32, RowWeights> main;
@@ -475,7 +496,8 @@ private:
                 }
                 const auto w = table_.find(id);
                 if (w == table_.end()) continue;
-                const bool recent = row && row->height + alt_keep >= tip_h;
+                // a main-chain row the index holds comes back with its image or its walk: k_alt alone
+                const bool recent = row && (row->height + alt_keep >= tip_h || (!is_main && kept_at(row->height, tip_h)));
                 if (is_main) main.emplace(id, w->second);
                 if (recent) {
                     kept.emplace(id, KeptRow{*row, w->second});
@@ -491,12 +513,25 @@ private:
             }
             for (auto it = rows_.begin(); it != rows_.end();)  // rows of ids no longer in the table
                 it = table_.count(it->first) ? std::next(it) : rows_.erase(it);
+            if (pool_parent_)
+                for (auto it = kept.find(*pool_parent_); it != kept.end() && main.count(it->first) == 0 && first.insert(it->first).second;)
+                    it = kept.find(it->second.row.prev_id);
             const std::uint64_t cap = kept_rows_cap(alt_max_blocks);
-            if (kept.size() > cap) {  // the file's bound: the highest rows kept
-                std::vector<std::pair<std::uint64_t, Hash32>> by_h;
-                for (const auto& [id, kr] : kept) by_h.emplace_back(kr.row.height, id);
+            if (kept.size() > cap) {  // the file's bound: the pool's parent and those under it, then the highest rows
+                const bool unsaid = pool_floor_ && !pool_parent_;  // the parent not known yet: it can be any of them
+                std::vector<std::tuple<bool, std::uint64_t, Hash32>> by_h;
+                for (const auto& [id, kr] : kept)
+                    by_h.emplace_back(first.count(id) != 0 || (unsaid && main.count(id) == 0), kr.row.height, id);
                 std::sort(by_h.begin(), by_h.end());
-                for (std::size_t i = 0; i + cap < by_h.size(); ++i) kept.erase(by_h[i].second);
+                for (std::size_t i = 0; i + cap < by_h.size(); ++i) {
+                    const auto& [pool, h, id] = by_h[i];
+                    kept.erase(id);
+                    if (h + alt_keep >= tip_h) continue;
+                    first.erase(id);
+                    kept_.erase(id);
+                    table_.erase(id);
+                    rows_.erase(id);
+                }
             }
             bytes = encode_row_weights_table(main);
             kbytes = encode_kept_rows(kept);
@@ -504,8 +539,11 @@ private:
                 if (main.count(id) == 0) alt_ids.push_back(std::make_pair(kr.row.height, id));
         }
         // the blob of each kept row off the main chain: the index's (a PoW-checked alternative), else the one loaded
-        // before a restart; the highest rows first within the alt store's caps
-        std::sort(alt_ids.begin(), alt_ids.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+        // before a restart; the pool's parent and those under it, then the highest rows, within the alt store's caps
+        std::sort(alt_ids.begin(), alt_ids.end(), [&first](const auto& x, const auto& y) {
+            const bool px = first.count(x.second) != 0, py = first.count(y.second) != 0;
+            return px != py ? px : x.first > y.first;
+        });
         std::map<Hash32, std::vector<std::uint8_t>> blobs;
         std::uint64_t sum = 0;
         for (const auto& [h, id] : alt_ids) {
@@ -564,6 +602,12 @@ public:
     std::size_t kept_blobs_loaded() const noexcept { return kept_blobs_loaded_; }
 
 private:
+    // Under mu_: is a row off the main chain, or one the index does not hold, kept at the index tip `tip_h`? Within k_alt
+    // of it, or at or above the pool's floor.
+    bool kept_at(std::uint64_t height, std::uint64_t tip_h) const noexcept {
+        return height + alt_keep_ >= tip_h || (pool_floor_ && height >= *pool_floor_);
+    }
+
     // Under mu_: the kept blobs' file read against the caps (n, each len, the sum) before its bytes; each blob's id
     // recomputed from the blob and kept only for a kept row of that id. A file that does not decode is moved aside to
     // `<file>.corrupt-<unix s>` (-2, -3 ... if taken; nothing deleted) and the node starts with no kept blobs.
@@ -650,6 +694,8 @@ private:
     std::map<Hash32, BranchBlock> rows_;  // the row of every RowWeights recorded or loaded with one
     std::map<Hash32, BranchBlock> kept_;  // rows kept across a restart (served by block() when not held)
     std::uint64_t alt_keep_ = kAltDepth;
+    std::optional<std::uint64_t> pool_floor_;  // keep_for_pool: rows off the main chain from here up stay too; none: no pool
+    std::optional<Hash32> pool_parent_;        // the Monero parent of the pool's newest share: the first room in the file
     std::size_t alt_max_blocks_ = ::c2pool::xmr::native::ChainIndexOptions{}.alt_max_blocks;
     std::uint64_t alt_max_bytes_ = alt_verified_bytes_cap_max(::c2pool::xmr::native::ChainIndexOptions{}.alt_max_blocks);
     std::map<Hash32, std::vector<std::uint8_t>> kept_blobs_;  // kept alternative blocks' blobs from before a restart

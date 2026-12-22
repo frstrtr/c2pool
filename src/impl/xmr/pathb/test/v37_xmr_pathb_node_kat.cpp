@@ -44,6 +44,26 @@
 //   rrfix3       one depth measure: a joined-shape node (its base above tip -
 //                J) meets a heavier branch forked in [tip - J, base): the
 //                joiner path, no body fetched;
+//   rowsfloor    the lowest Monero height whose row a node keeps for its pool:
+//                at position 0, where the first floor of a start takes it from
+//                the identity as typed; in a chain never pruned, whatever the
+//                journal depth; in a joined store, at its root; an identity
+//                that does not parse keeps every row; what a pass of the serve
+//                loop says to the index and to the rows off the main chain;
+//   rowsroot     the same in stores the prune cut, at several ages of a pool:
+//                the rows go as deep as the pool blocks held; a node that keeps
+//                every body, or every header, has the same rows; a store whose
+//                prefix lies in a climb keeps the Monero blocks of the headers
+//                a join asks for; a depth asked for that the store does not
+//                carry moves nothing;
+//   nextweights  the weights of the next share's own Monero parent taken away:
+//                make_template defers with its window whole, and the owner's
+//                word names the weights;
+//   behindlines  the owner's words, by literal: how far the newest share held
+//                here is behind Monero; a template deferred for the rows under
+//                it, for their weights, for the weights of the next share's own
+//                parent, for a block that is not on this node's Monero chain,
+//                with an anchor that is too new; no word for the rest;
 //   joinserve    the serving side of a join: join_serve_floors at the best
 //                tip ({0, 0} on the young chain); an attempt's first request
 //                holds its floors while new items at or below its L follow
@@ -1503,13 +1523,19 @@ void c48() {
           "c48: penalised: R == reward_for_child(Z, T + c, B) + F and w == T + the coinbase size");
 }
 
-// A PathbNode holding a KatNode's state (tree, store, AR, bodies) and the net's key references.
-std::unique_ptr<pb::PathbNode> node_from(Harness& h, const KatNode& n, std::uint64_t J, std::size_t self) {
+// A PathbNode holding a KatNode's state (tree, store, AR, bodies) and the net's key references. `asked`: the
+// --journal-depth asked for when the store carried less (0: nothing more). `with` changes its configuration.
+std::unique_ptr<pb::PathbNode> node_from(Harness& h, const KatNode& n, std::uint64_t J, std::size_t self,
+                                         std::uint64_t asked = 0,
+                                         const std::function<void(pb::PathbNodeConfig&)>& with = {}) {
     pb::LoadedState st{kat_head(*n.net), n.tree, n.store, n.ar, n.bodies, 0, 0, {}};
     for (const auto& [id, ref] : n.net->book.refs) st.refs[id] = ref;
     st.refs[n.net->author_id] = n.net->author;
     st.caught_up = true;
-    return std::make_unique<pb::PathbNode>(h.config(n.T, true, J), h.io(self), std::move(st), nullptr);
+    pb::PathbNodeConfig c = h.config(n.T, true, J);
+    c.prune_for_depth = asked;
+    if (with) with(c);
+    return std::make_unique<pb::PathbNode>(c, h.io(self), std::move(st), nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -1565,6 +1591,218 @@ void rrfix3() {
           "rrfix3: heavier by its headers (" + std::to_string(pages) + " pages), forked at 3650 in [tip - J, base): the joiner path (kind "
                   + std::to_string(static_cast<int>(o.kind)) + ", indexed " + std::to_string(indexed) + ")");
     check(h.q.empty() && h[a].tree().best().pos == 3700, "rrfix3: no body of that branch fetched; the node's chain kept");
+}
+
+// ---------------------------------------------------------------------------
+void rowsfloor() {
+    const KatNet net;
+    const pb::LaneParams& p = pb::kRuledLaneParams;
+    {
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true, 64);
+
+        // position 0: its record is H + 1
+        const std::uint64_t at0 = h[a].monero_rows_floor().value_or(0);
+        const std::string typed = std::to_string(kPoolH) + ":" + pb::pid_detail::hex(mon_block(kPoolH)) + ":\"a headline\"";
+        const pb::RawStartInputs raw{std::nullopt, std::to_string(kPoolH)};
+        const std::uint64_t first = pb::first_rows_floor(p, pb::LaneNet::Regtest, 0, typed, {});
+        const std::uint64_t first_raw = pb::first_rows_floor(p, pb::LaneNet::Regtest, 0, std::nullopt, raw);
+        check(at0 == kPoolH - 831 && first == at0 && first_raw == at0,
+              "rowsfloor: position 0 needs the rows from H - 831 up, and the first floor of a start says the same from "
+              "the identity as typed (node " + std::to_string(at0) + ", derived " + std::to_string(first) + ", raw " +
+                      std::to_string(first_raw) + ", H " + std::to_string(kPoolH) + ")");
+        check(pb::first_rows_floor(p, pb::LaneNet::Regtest, 0, "a headline", {}) == 0 &&
+                      pb::first_rows_floor(p, pb::LaneNet::Mainnet, 0, std::nullopt, raw) == 0,
+              "rowsfloor: an identity that does not parse, or that the network refuses, lets no row go");
+    }
+    {   // one pass of the serve loop: the node's floor to the index, then the floor the index has in force and the Monero
+        // parent of the newest share to the rows off the main chain
+        struct Index {
+            std::optional<std::uint64_t> floor = 500;
+            void set_rows_floor(std::uint64_t h) { floor = std::max(*floor, h); }
+            std::optional<std::uint64_t> rows_floor() const { return floor; }
+        } index;
+        struct Rows {
+            std::optional<std::uint64_t> floor;
+            std::optional<pb::Hash32> parent;
+            int said = 0;
+            void keep_for_pool(std::optional<std::uint64_t> f, const std::optional<pb::Hash32>& on) {
+                floor = f;
+                parent = on;
+                ++said;
+            }
+        } rows;
+        const std::optional<pb::Hash32> on = mon_block(kPoolH);
+        pb::pool_rows_pass(index, rows, std::nullopt, on);
+        const bool silent = rows.said == 0 && index.floor == 500;
+        pb::pool_rows_pass(index, rows, 700, on);
+        const bool up = index.floor == 700 && rows.floor == 700 && rows.parent == on;
+        pb::pool_rows_pass(index, rows, 600, on);
+        check(silent && up && index.floor == 700 && rows.floor == 700 && rows.said == 2,
+              "rowsfloor: a pass says the node's floor to the index, and the floor in force with the share's parent to the "
+              "rows off the main chain; without a floor it says nothing (silent " + std::to_string(silent ? 1 : 0) + ", up " +
+                      std::to_string(up ? 1 : 0) + ")");
+    }
+    // 3,700 shares, twelve to a Monero block
+    KatStoreNode sn(net, 64);
+    store_chain(sn, 3700, 0x81, 1, 23);
+    KatNode& n = sn.n;
+    {   // never pruned: the lowest block held is position 0's, and its window reads the rows from H - 734 up. The journal of
+        // 64, the 80 asked for and the newest share's own record, B0 + 308, decide nothing
+        Harness h(net);
+        h.nodes.push_back(node_from(h, n, 64, 0));
+        h.nodes.push_back(node_from(h, n, 64, 1, 80));
+        const std::uint64_t run = h[0].monero_rows_floor().value_or(0), asked = h[1].monero_rows_floor().value_or(0);
+        check(n.tree.best().pos == 3700 && run == kPoolH - 734 && asked == run,
+              "rowsfloor: a chain never pruned keeps the rows of position 0's own window at the share 3,700 too (" +
+                      std::to_string(run) + "), whatever depth is asked for (" + std::to_string(asked) + ")");
+    }
+    // a joined store: its root lies at 2,300, its first record at 141
+    MemoryKv kv = joined_shape(sn.kv, n, 2300, 3690);
+    pb::LoadInputs in;
+    in.T = n.T;
+    in.journal_depth = 64;
+    pb::LoadResult lr = pb::pathb_load(kv, net.pool_id, net.rules_g, in);
+    check(lr.fault == pb::StoreFault::None, "rowsfloor: the joined-shape store loads");
+    if (!lr.state) return;
+    Harness h(net);
+    pb::PathbNodeConfig c = h.config(n.T, true, 64);
+    c.prune_for_depth = 3700;  // back to position 0, where this store holds nothing
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(c, h.io(0), std::move(*lr.state), nullptr));
+    // the depth asked reaches under the root: the record that far back is lower than the root's, and its rows would serve
+    // nothing, for no block lies there whose window could be read
+    const std::uint64_t root = h[0].tree().genesis().pos, first = h[0].store().first_record_pos();
+    const std::uint64_t floor = h[0].monero_rows_floor().value_or(0);
+    const std::optional<pb::Hash32> under = h[0].store().best_at(root - 1);
+    check(root == 2300 && first == 141 && floor == kLaneB0 + 191 - pb::DIFFICULTY_BLOCKS_COUNT && under &&
+                  h[0].bodies().get(*under) == nullptr,
+          "rowsfloor: a joined store keeps the rows of its root's window (position " + std::to_string(root) + ", from " +
+                  std::to_string(floor) + "), whatever depth is asked for: under it no block is held");
+    // the same store on a node that keeps every body: the prune without that flag would go no lower than the root and the
+    // first record this store has
+    pb::LoadResult again = pb::pathb_load(kv, net.pool_id, net.rules_g, in);
+    if (!again.state) return;
+    pb::PathbNodeConfig all = h.config(n.T, true, 64);
+    all.body_keep = UINT64_MAX;
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(all, h.io(1), std::move(*again.state), nullptr));
+    std::string said;
+    std::optional<std::uint64_t> kept;
+    try {
+        const pb::PathbNode::PruneReport r = h[1].prune(h.now);
+        said = " (root " + std::to_string(r.root) + ", first record " + std::to_string(r.first) + ")";
+        kept = h[1].monero_rows_floor();
+    } catch (const std::out_of_range& e) {
+        said = std::string("; ") + e.what();
+    }
+    check(kept == std::optional<std::uint64_t>(floor),
+          "rowsfloor: a joined store has the same rows with every body kept (" + std::to_string(kept.value_or(0)) + ")" + said);
+}
+
+// ---------------------------------------------------------------------------
+void behindlines() {
+    // kPoolH = 3,000,100, the Monero block of the newest share held; its window reads the rows from 2,999,366 up
+    const std::uint64_t fresh = pb::kRuledLaneParams.fresh_max;
+    check(!pb::status_behind_line(kPoolH, kPoolH + fresh, fresh) && !pb::status_behind_line(kPoolH, kPoolH - 1, fresh),
+          "behindlines: no line while the next share can stand on the Monero tip, or while this node's tip is below it");
+    const std::string behind = pb::status_behind_line(kPoolH, kPoolH + fresh + 1, fresh).value_or("-");
+    check(behind == "  behind Monero: the newest share this node holds is on Monero block 3000100, Monero is at 3000103: 3 "
+                    "blocks behind. The pool stood still or is slow, or this node has not taken its newer shares yet. A share "
+                    "climbs 2 blocks at most, and no work here can find a Monero block before it is level again; the recorded "
+                    "shares are paid by the blocks found after that",
+          "behindlines: one block past that reach: \"" + behind + "\"");
+
+    pb::PathbTemplate t;
+    t.status = pb::TemplateStatus::Defer;
+    pb::RowsHeld r{kPoolH, kPoolH + fresh + 1, kAnchorH, "chain.snap"};
+    const std::string need = "the newest share this node holds is on Monero block 3000100, the next one needs the rows from "
+                             "2999366 up, and this node has them from ";
+    const std::string walks = "start it again: it walks from block 3000000, gives no work meanwhile, and keeps what the pool needs";
+    const std::string again = ". Stop it, move the chain snapshot chain.snap aside and " + walks;
+    const std::string parent = pb::template_rows_reason(t, r);
+    r.oldest = kPoolH + fresh;
+    const std::string other = pb::template_rows_reason(t, r);
+    check(parent == need + "3000103 up" + again && other.empty(),
+          "behindlines: the row of the next share's own parent is gone (\"" + parent + "\"); while it is held the deferral has "
+          "another reason (\"" + other + "\")");
+    t.window.defer = pb::WindowDefer::MissingBlock;
+    r.oldest = 2999367;
+    const std::string gone = pb::template_rows_reason(t, r);
+    r.snapshot.clear();
+    const std::string bare = pb::template_rows_reason(t, r);
+    check(gone == need + "2999367 up" + again && bare == need + "2999367 up. Stop it and " + walks,
+          "behindlines: one row of the window gone (\"" + gone + "\"), and with no snapshot kept (\"" + bare + "\")");
+    r.anchor = kPoolH - 59;
+    const std::string late = pb::template_rows_reason(t, r);
+    r.anchor = kPoolH - 60;
+    const std::string edge = pb::template_rows_reason(t, r);
+    check(late == need + "2999367 up. Its Monero walk begins at block 3000041, too late for that share: stop it and start it "
+                         "again with the anchor of the release before this one and that anchor's output-set file "
+                         "(--native-anchor, --native-output-set), here and on every other node that says the same. Left as it "
+                         "is it gives no work for thousands of the pool's shares" &&
+                  edge.find("it walks from block 3000040, gives no work meanwhile") != std::string::npos,
+          "behindlines: an anchor less than 60 blocks below the share is too new (\"" + late + "\"), one 60 below is not (\"" +
+                  edge + "\")");
+    r = pb::RowsHeld{kPoolH, 2999366, kAnchorH, "chain.snap"};
+    const std::string lost = pb::template_rows_reason(t, r);
+    check(lost == "the newest share this node holds is on Monero block 3000100; that block or one under it is not on this "
+                  "node's Monero chain, and this node does not hold it: it goes on when it holds that block, and a pool node "
+                  "that holds it goes on now",
+          "behindlines: every main-chain row of the window is held: \"" + lost + "\"");
+    t.window.defer = pb::WindowDefer::MissingWeights;
+    const std::string weights = pb::template_rows_reason(t, r);
+    const std::string no_weights = "the newest share this node holds is on Monero block 3000100, and this node does not have the "
+                                   "weights recorded with the Monero rows the next share needs" + again;
+    check(weights == no_weights,
+          "behindlines: the weights are gone: \"" + weights + "\"");
+    // the window whole and the template deferred: make_template found no weights for the next share's own parent
+    t.window.defer = pb::WindowDefer::None;
+    t.window.window = std::make_shared<const pb::Window>();
+    const std::string next = pb::template_rows_reason(t, r);
+    check(next == no_weights, "behindlines: the next share's own parent is held and its weights are gone: \"" + next + "\"");
+    t.window.window.reset();
+    bool silent = true;
+    for (const pb::WindowDefer w : {pb::WindowDefer::None, pb::WindowDefer::MissingBucket, pb::WindowDefer::MissingEntries,
+                                    pb::WindowDefer::TipNotHeld}) {
+        t.window.defer = w;
+        silent = silent && pb::template_rows_reason(t, r).empty();
+    }
+    t.status = pb::TemplateStatus::Ok;
+    t.window.defer = pb::WindowDefer::MissingBlock;
+    check(silent && pb::template_rows_reason(t, r).empty(), "behindlines: no word for a deferral that is not about the rows, none without one");
+}
+
+// ---------------------------------------------------------------------------
+// nextweights: a node that holds every row the next share needs, but not the weights recorded with that share's own Monero
+// parent, as after a start whose chain image is newer than the row weights beside it.
+void nextweights() {
+    KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true);
+    bool mined = true;
+    for (int i = 0; i < 3; ++i) {
+        h.tick_monero(1);
+        mined = mined && h.mine(a, 1, 130 + i).action == pb::NodeAction::Placed;
+    }
+    h.tick_monero(1);
+    const std::uint64_t on = h[a].tree().best().h - 1;  // the block the newest share was made on; the next one's is above it
+    const pb::Hash32 next = mon_block(on + 1);
+    const pb::RowWeights weights = net.rows.w.at(next);
+    const pb::RowsHeld held{on, kAnchorH, kAnchorH, "chain.snap"};
+    net.rows.w.erase(next);
+    const pb::PathbTemplate t = h[a].make_template(h.now);
+    const std::string said = pb::template_rows_reason(t, held);
+    net.rows.w[next] = weights;
+    const pb::PathbTemplate back = h[a].make_template(h.now);
+    const std::string want = "the newest share this node holds is on Monero block " + std::to_string(on) +
+                             ", and this node does not have the weights recorded with the Monero rows the next share needs. Stop "
+                             "it, move the chain snapshot chain.snap aside and start it again: it walks from block 3000000, gives "
+                             "no work meanwhile, and keeps what the pool needs";
+    check(mined && t.p_r == next && t.fetch == next && t.status == pb::TemplateStatus::Defer && t.window.ok() && said == want,
+          "nextweights: without the weights of the next share's own Monero parent the template waits, its window whole, and the "
+          "owner's word names the weights (status " + std::to_string(static_cast<int>(t.status)) + ", window " +
+                  std::to_string(t.window.ok() ? 1 : 0) + ", \"" + said + "\")");
+    check(back.status == pb::TemplateStatus::Ok && back.p_r == next && pb::template_rows_reason(back, held).empty(),
+          "nextweights: with them the same template is made, and there is no word");
 }
 
 // ---------------------------------------------------------------------------
@@ -4328,6 +4566,95 @@ void prune_flags() {
 }
 
 // ---------------------------------------------------------------------------
+// rowsroot: the Monero rows go as deep as the pool blocks a store holds (PathbNode::monero_rows_floor): the 735 rows
+// under the root the prune left, and the Monero blocks of the headers a join asks for down from the first record. Over the
+// prune chain at three ages, and over a pool that climbed back from a pause.
+void rowsroot() {
+    constexpr std::uint64_t DW = pb::DIFFICULTY_BLOCKS_COUNT;
+    constexpr std::uint64_t UNDER = pb::kFreshMax + 1;  // the header below the first record, and the block a header is made on
+    const auto bodies = [](pb::PathbNodeConfig& k) { k.body_keep = UINT64_MAX; };
+    const auto headers = [](pb::PathbNodeConfig& k) { k.header_keep = UINT64_MAX; };
+    PruneChain& c = prune_chain();
+    for (const std::uint64_t L : {c.falls[1], c.falls[2], kPruneL}) {
+        const KatNode& n = L == kPruneL ? c.sn->n : *c.node_at.at(L);
+        Harness h(c.net);
+        h.nodes.push_back(node_from(h, n, kPruneJ, 0));
+        h.nodes.push_back(node_from(h, n, kPruneJ, 1, 0, bodies));
+        const std::uint64_t before = h[1].monero_rows_floor().value_or(0);
+        const pb::PathbNode::PruneReport r = h[0].prune(h.now), all = h[1].prune(h.now);
+        const PruneFloorsWant w = want_floors(L, kPruneJ);
+        const std::uint64_t want = std::min(h_pos(w.bodies) - DW, h_pos(w.records) - UNDER);
+        const std::uint64_t floor = h[0].monero_rows_floor().value_or(0), kept = h[1].monero_rows_floor().value_or(0);
+        check(r.root == w.bodies && r.root > 0 && before == kLaneB0 - DW && floor == want && want == h_pos(r.root) - DW,
+              "rowsroot: at the share " + std::to_string(L) + " the prune left the root at " + std::to_string(r.root) +
+                      ", and the rows are kept from its window's lowest one up (" + std::to_string(floor) + ")");
+        check(all.root == 0 && all.first == 0 && h[1].tree().genesis().pos == 0 && kept == want,
+              "rowsroot: at the share " + std::to_string(L) + " a node that keeps every body has the same rows (" +
+                      std::to_string(kept) + ")");
+    }
+    {   // the store cut at the default depth, then started with a depth asked for that reaches under its root: the record
+        // that far back would keep rows no block held here can read
+        Harness h(c.net);
+        const std::size_t a = load_node(h, c.sn->kv, h.config(kat_table(c.net), true, kPruneJ));
+        const pb::PathbNode::PruneReport r = h[a].prune(h.now);
+        const std::uint64_t cut = h[a].monero_rows_floor().value_or(0);
+        pb::PathbNodeConfig cfg = h.config(kat_table(c.net), true, kPruneJ);
+        cfg.prune_for_depth = kPruneL;
+        const std::size_t b = load_node(h, *h.kvs.back(), cfg);
+        const std::uint64_t started = h[b].monero_rows_floor().value_or(0);
+        const pb::PathbNode::PruneReport rb = h[b].prune(h.now);
+        const std::uint64_t later = h[b].monero_rows_floor().value_or(0);
+        const std::optional<pb::Hash32> under = h[b].store().best_at(r.root - 1);
+        check(r.written && rb.root == r.root && started == cut && later == cut && cut == h_pos(r.root) - DW &&
+                      h_pos(r.first) - (pb::kOpenBins + pb::kFreshMax - 1) - DW < cut && under &&
+                      h[b].tree().find(*under) == nullptr && h[b].bodies().get(*under) == nullptr,
+              "rowsroot: a depth asked for that the store does not carry moves nothing: no block is held under its root (cut " +
+                      std::to_string(cut) + ", started " + std::to_string(started) + ", pruned again " + std::to_string(later) + ")");
+    }
+    // 3,000 shares two Monero blocks apart, then 4,000 level ones
+    constexpr std::uint64_t CLIMB = 3000, TOP = CLIMB + 4000;
+    const HOf hof = climb_shape(0, CLIMB);
+    const JoinNet net(rows_for(hof, TOP));
+    KatNode n(net, kPruneJ);
+    scaffold_chain(n, n.tree.genesis().id, CLIMB, 0x92, hof);
+    {
+        Harness h(net);
+        h.nodes.push_back(node_from(h, n, kPruneJ, 0));
+        h.nodes.push_back(node_from(h, n, kPruneJ, 1, 0, bodies));
+        const pb::PathbNode::PruneReport r = h[0].prune(h.now), all = h[1].prune(h.now);
+        const std::uint64_t floor = h[0].monero_rows_floor().value_or(0), kept = h[1].monero_rows_floor().value_or(0);
+        check(r.root == 0 && all.root == 0 && floor == kLaneB0 - DW && kept == floor,
+              "rowsroot: a young pool that only climbed keeps the rows of position 0's window, with every body kept or not (" +
+                      std::to_string(floor) + ", " + std::to_string(kept) + ")");
+    }
+    scaffold_chain(n, n.tree.best().id, TOP - CLIMB, 0x92, hof);
+    Harness h(net);
+    h.nodes.push_back(node_from(h, n, kPruneJ, 0));
+    h.nodes.push_back(node_from(h, n, kPruneJ, 1, 0, bodies));
+    h.nodes.push_back(node_from(h, n, kPruneJ, 2, 0, headers));
+    const pb::PathbNode::PruneReport r = h[0].prune(h.now), all = h[1].prune(h.now), pre = h[2].prune(h.now);
+    const std::uint64_t floor = h[0].monero_rows_floor().value_or(0);
+    const auto rec = [&](std::uint64_t x) -> std::optional<std::uint64_t> { return hof(x); };
+    const pb::SpanResult sp = pb::span_bounds(pb::kRuledLaneParams, TOP, rec, kLaneB0);
+    const pb::PreStart ps = pb::pre_start(pb::kRuledLaneParams, sp.bounds.x0, rec);
+    const std::uint64_t asked = hof(ps.read_lo) - 1, windows = hof(r.root) - DW;
+    check(n.tree.best().pos == TOP && r.root == 2512 && r.first == 353 && floor == hof(r.first) - UNDER,
+          "rowsroot: after a climb the floor is the block under the first record, less one step of a share (root " +
+                  std::to_string(r.root) + ", first record " + std::to_string(r.first) + ", floor b0 + " +
+                  std::to_string(floor - kLaneB0) + ")");
+    check(!sp.bounds.young && ps.status == pb::SpanStatus::Ok && floor <= asked && floor <= hof(ps.x_pre) - 1 && windows > asked,
+          "rowsroot: a join at this share asks for the Monero block of the header " + std::to_string(ps.read_lo) + ", b0 + " +
+                  std::to_string(asked - kLaneB0) + ": held, where the root's window alone begins at b0 + " +
+                  std::to_string(windows - kLaneB0));
+    check(all.root == 0 && all.first == 0 && pre.root == r.root && pre.first == 0 &&
+                  h[1].monero_rows_floor() == std::optional<std::uint64_t>(floor) &&
+                  h[2].monero_rows_floor() == std::optional<std::uint64_t>(floor),
+          "rowsroot: after a climb too, a node that keeps every body (" +
+                  std::to_string(h[1].monero_rows_floor().value_or(0) - kLaneB0) + ") and one that keeps every header (" +
+                  std::to_string(h[2].monero_rows_floor().value_or(0) - kLaneB0) + ") have the same rows");
+}
+
+// ---------------------------------------------------------------------------
 // prune_side: the side branches of the tree: forking at the side floor (above the body floor) kept with their bodies;
 // forking one below dropped; one above kept.
 void prune_side() {
@@ -4425,9 +4752,15 @@ void prune_hold() {
     const pb::PathbNode::PruneReport r = h[a].prune(h.now + 5);
     check(r.root == f0.bodies && h[a].tree().genesis().pos == f0.bodies,
           "prune hold: the open hold's floor kept (root " + std::to_string(r.root) + ", the hold's " + std::to_string(f0.bodies) + ")");
+    const std::uint64_t held = h[a].monero_rows_floor().value_or(0);
     const pb::PathbNode::PruneReport r2 = h[a].prune(h.now + 40);
     check(!h[a].join_holding(9) && r2.root == f1.bodies,
           "prune hold: the hold ended; the current floor " + std::to_string(r2.root));
+    const std::uint64_t after = h[a].monero_rows_floor().value_or(0);
+    check(held == h_pos(f0.bodies) - pb::DIFFICULTY_BLOCKS_COUNT && after == h_pos(f1.bodies) - pb::DIFFICULTY_BLOCKS_COUNT &&
+                  after > held,
+          "prune hold: the Monero rows stay with the root while the hold stands (from " + std::to_string(held) +
+                  ") and follow it once it ends (from " + std::to_string(after) + ")");
 }
 
 // ---------------------------------------------------------------------------
@@ -29758,6 +30091,9 @@ int main(int argc, char** argv) {
                                 {"hold", hold_kind2, 0},
                                 {"c48", c48, 0},
                                 {"rrfix3", rrfix3, 3},
+                                {"rowsfloor", rowsfloor, 3},
+                                {"behindlines", behindlines, 0},
+                                {"nextweights", nextweights, 0},
                                 {"deep", deep, 0},
                                 {"joinserve", joinserve, 11},
                                 {"n7b2", n7b2, 1},
@@ -29906,6 +30242,7 @@ int main(int argc, char** argv) {
                                 {"prune_young", prune_young, 12, "prune_chain"},
                                 {"prune_default", prune_default, 5, "prune_chain"},
                                 {"prune_flags", prune_flags, 4, "prune_chain"},
+                                {"rowsroot", rowsroot, 16, "prune_chain"},
                                 {"prune_side", prune_side, 0, "prune_chain"},
                                 {"sideprune", sideprune, 5, "prune_chain"},
                                 {"prune_hold", prune_hold, 4, "prune_chain"},

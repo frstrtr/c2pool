@@ -407,7 +407,8 @@ static void say_missing_rows(const native::rt::NativeNode& nn, const pb::PathbFo
 // ---------------------------------------------------------------------------
 static std::unique_ptr<o2::NativeTemplateBackend> start_native_backend(
         const XmrNodeConfig& cfg, native::ChainIndex::RowSink row_sink,
-        std::function<void(const native::ChainIndex&)> before_snapshot, bool serve_monerod) {
+        std::function<void(const native::ChainIndex&)> before_snapshot, bool serve_monerod,
+        std::optional<std::uint64_t> rows_floor) {
     if (cfg.native_connect.empty() && !cfg.native_solo && !cfg.native_use_seeds) {
         std::printf("REFUSED: the native Monero node needs an address source -- at least one "
                     "--native-connect <ip:port> levin peer, or --native-seeds to bootstrap "
@@ -420,6 +421,7 @@ static std::unique_ptr<o2::NativeTemplateBackend> start_native_backend(
     ncfg.c2pool_commit      = C2POOL_VERSION;
     ncfg.row_sink           = std::move(row_sink);
     ncfg.before_snapshot    = std::move(before_snapshot);
+    ncfg.rows_floor         = rows_floor;
     if (serve_monerod) ncfg.serve = native::TemplateArm::Monerod;
 
     if (cfg.native_solo)
@@ -543,7 +545,7 @@ static int run_follow_only(XmrNodeConfig& cfg, const PathbFlags& pf) {
             cfg,
             [&rows](const native::ConsensusState& st, const native::ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); },
             pb::rows_before_snapshot(rows, [](const std::string& w) { std::printf("follow-only: row weights %s\n", w.c_str()); }),
-            false);
+            false, std::nullopt);
     if (!backend) return 2;
     native::rt::NativeNode* nn = backend->node();
     rows.bind(&nn->index());
@@ -1023,6 +1025,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::filesystem::create_directories(follower_dir, ec);
     pb::PathbFollowerRows rows((follower_dir / "row_weights").string());
     apply_alt_max_blocks(cfg, rows, "follower");
+    rows.keep_for_pool(0, std::nullopt);  // no kept row goes before the node has said which ones its pool needs
     {
         std::string why;
         if (!rows.load(why, unix_now_s())) std::printf("follower: %s -- starting with an empty table\n", why.c_str());
@@ -1031,11 +1034,14 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     }
     std::unique_ptr<LiveMonerodTransport> transport;
     if (plan.monerod_transport) transport = std::make_unique<LiveMonerodTransport>(cfg.monerod);
+    // the pool's Monero rows, from the identity as typed until the node reports (the serve loop's pool_rows_pass)
+    const std::uint64_t first_floor = pb::first_rows_floor(P, lnet, static_cast<std::uint32_t>(cfg.lane_chain), pf.genesis_from,
+                                                           pb::RawStartInputs{pf.pool_genesis, pf.pool_genesis_height});
     auto backend = start_native_backend(
             cfg,
             [&rows](const native::ConsensusState& st, const native::ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); },
             pb::rows_before_snapshot(rows, [](const std::string& w) { std::printf("follower: row weights %s\n", w.c_str()); }),
-            !p2p_first && cfg.template_source == TemplateSourceMode::Monerod);
+            !p2p_first && cfg.template_source == TemplateSourceMode::Monerod, first_floor);
     if (!backend) return 2;
     native::rt::NativeNode* nn = backend->node();
     rows.bind(&nn->index());
@@ -1835,6 +1841,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         pb::Hash32 best{};
         std::uint64_t pos = 0;
         std::uint64_t base = 0;  // the lowest fork its own switch rewinds to
+        std::optional<std::uint64_t> rows_floor;  // the lowest Monero height the pool can still need here
+        std::optional<pb::Hash32> best_parent;    // the Monero block its newest share was made on
+        std::uint64_t share_on = 0;               // that block's height
         std::string cum_work;
         pb::PathbNode::HoldState hold{};
         bool poisoned = false;
@@ -1868,6 +1877,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.best = b.id;
             v.pos = b.pos;
             v.base = n.rewind_base();
+            v.rows_floor = n.monero_rows_floor();
+            v.best_parent = n.best_monero_parent();
+            v.share_on = b.h > 0 ? b.h - 1 : 0;
             v.cum_work = u128_dec(b.cum_work.lo, b.cum_work.hi);
             v.hold = n.hold_state();
             v.poisoned = n.poisoned();
@@ -1978,6 +1990,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 
         // 2. the best tip and hold()
         const NodeView nv = node_view(now);
+        pb::pool_rows_pass(nn->index(), rows, nv.rows_floor, nv.best_parent);
         if (nv.sign_refused) {  // the store holds a carrier and the launch sign could not say so: the program ends
             std::printf("%s\n", pb::launch_sign_refused_line(sign).c_str());
             sign_refused = true;
@@ -2051,6 +2064,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 template_kept = jobs.has_template();   // the previous template stays (E2 step 8)
             } else if (t.status == pb::TemplateStatus::WaitingForChain) {
                 tstatus_why = pb::launch_reason_text(t.launch);
+            } else if (t.status == pb::TemplateStatus::Defer) {
+                tstatus_why = pb::template_rows_reason(
+                        t, pb::RowsHeld{nv.share_on, oldest_row().value_or(0), nn->boot_origin().boot_anchor_height,
+                                        cfg.native_snapshot_path});
             }
             return t;
         };
@@ -2274,6 +2291,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             std::printf("%s\n", pb::status_roots_line(cur ? &cur->tip : nullptr).c_str());
             if (const std::optional<std::string> jl = pb::journal_depth_line(nv.pos, nv.base, depth_asked))
                 std::printf("%s\n", jl->c_str());
+            if (const std::optional<std::string> bl =
+                        nv.first_position || nv.hold.late  // a late node's chain stands; its own line says why
+                                ? std::nullopt
+                                : pb::status_behind_line(nv.share_on, tipm ? tipm->height : 0, P.fresh_max))
+                std::printf("%s\n", bl->c_str());
             if (lane_state.late_since != 0)
                 std::printf("%s\n", LaneSuspendState::late_line(lane_state.late_since).c_str());
             if (nv.poisoned || fork_fuse || template_kept || nv.coinbase_internal != 0 || nv.hold.hold)
