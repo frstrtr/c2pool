@@ -3929,8 +3929,9 @@ private:
             if (!running_ || node_->poisoned()) return std::nullopt;
             const bool queued = node_->joiner().queue().ready() != 0;  // pairs waiting on a P_r are not attempted
             if (!queued && !reask_due_) return std::nullopt;
-            // P-40: a queued pair is attempted once HELLO tails of at least join_min_peers peers name the candidates
-            const bool tails = ready_peers().size() >= o_.join_min_peers;
+            // P-40: a queued pair is attempted once HELLO tails of at least join_min_peers peers name the candidates, and at
+            // a node on the old side of a passed vote once its Monero view is level
+            const bool tails = ready_peers().size() >= o_.join_min_peers && !node_->join_waits_for_monero();
             if (queued && !tails) st_.join_waits++;
             if (!reask_due_ && !tails) return std::nullopt;
             reask_due_ = false;

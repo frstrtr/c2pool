@@ -114,6 +114,8 @@
 //   cform_moves  a node updated late whose store went past that position: it
 //                goes on with the old chain under the older table; a heavier
 //                chain with the rules takes it over, the full table again;
+//   cform_level  such a node starts no join attempt before its Monero view is
+//                level with its peers; no other node waits for that;
 //   late_node_stands  a node below that position that finds only the pool that
 //                kept the old rules: no job, a share in hand stays a receipt;
 //                a chain with the rules ends the wait;
@@ -8986,6 +8988,51 @@ void cform_moves() {
           "cform_moves: once S shows the voted window no more (tip 154) the full table stands again, no hold, and the node "
           "goes on with epoch 0");
     g_relay_lines = nullptr;
+}
+
+// cform_level: C starts from the old chain's store at 30, as in cform_moves, and is linked to V, whose chain with the rules
+// is heavier. From C's start the Monero view is not level: its pair waits and no attempt starts. When the view is level C
+// goes over. V, on the chain with the rules, and E, an empty node, have the same view and wait for nothing.
+void cform_level() {
+    const KatNet net;
+    const pb::EpochTable with = vote_table(net);
+    const auto rules = [](pb::PathbNodeConfig& c) { c.rp = kVoteRp; };
+    bool level = true;
+    const auto view = [&level](pb::PathbNodeIo& io) { io.monero_synced = [&level] { return level; }; };
+    Harness h(net);
+    FakeWire w;
+    KatRelay v = kat_relay(h, w, with, true, false, nullptr, rules, view);
+    KatRelay o = kat_relay(h, w, table0(net), true, false, nullptr, rules, nullptr, /*persist=*/true);
+    w.connect(v.node, o.node);
+    w.run();
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0);
+    bool ok = mine_more(h, w, v, kVoteRp.window - 1, 49800) && mine_more(h, w, o, 30 - (kVoteRp.window - 1), 49900)
+              && h[v.node].tree().best().pos == y - 1;
+    w.links[v.node]->disconnect(w.id(v.node, o.node));
+    w.run();
+    ok = ok && mine_more(h, w, v, 60 - (y - 1), 50000) && h[v.node].ar().rows().size() == 1;
+    const pb::Hash32 tip = h[v.node].tree().best().id;
+    pb::PathbNodeConfig cfg = h.config(with, false);
+    cfg.rp = kVoteRp;
+    level = false;
+    KatRelay c = kat_relay_loaded(h, w, *h.kvs[0], cfg, one_tail, view, std::nullopt);
+    KatRelay e = kat_relay(h, w, with, false, false, nullptr, rules, view);
+    w.connect(c.node, v.node);
+    w.run();
+    for (std::uint64_t i = 0; i < 2 * pb::kAbandonTimeoutDefault; ++i)
+        join_second(h, w, {v.relay.get(), c.relay.get()}, *c.relay);
+    check(ok && h[c.node].tree().best().pos == 30 && h[c.node].joiner().queue().ready() == 1
+                  && c.relay->stats().join_attempts.load() == 0 && h[c.node].join_waits_for_monero(),
+          "cform_level: C's Monero view is not level: its pair with V's chain waits and no attempt starts");
+    check(!h[v.node].join_waits_for_monero() && !h[e.node].join_waits_for_monero(),
+          "cform_level: a node on the release's side and an empty one do not wait for a level view");
+    level = true;
+    int secs = 0;
+    for (; secs < 60 && h[c.node].tree().best().id != tip; ++secs)
+        join_second(h, w, {v.relay.get(), c.relay.get()}, *c.relay);
+    check(h[c.node].tree().best().id == tip && c.relay->stats().join_attempts.load() >= 1
+                  && h[c.node].table().attempts.size() == 1,
+          "cform_level: the view is level: C goes over in " + std::to_string(secs) + " s");
 }
 
 // The rig of the late node: V and J (their table lists the vote) and O (its table does not) share 1 .. 23, the last
@@ -27021,6 +27068,7 @@ int main(int argc, char** argv) {
                                 {"catchfull", catchfull, 0},
                                 {"latestart", latestart, 1},
                                 {"cform_moves", cform_moves, 3},
+                                {"cform_level", cform_level, 1},
                                 {"late_node_stands", late_node_stands, 1},
                                 {"on_time_node_activates", on_time_node_activates, 1},
                                 {"open_page_never_answered", open_page_never_answered, 1},

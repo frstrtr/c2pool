@@ -189,9 +189,11 @@ struct PathbNodeIo {
     std::function<bool(const Hash32& id, std::uint64_t timeout_s)> fetch_context;
     // the asks `peer` may take now: the relay's asked record of this node's own asks (unset: no bound)
     std::function<std::size_t(std::uint64_t peer)> ask_room;
-    // the launch order's inputs (read at every template at the first position): the Monero view synced (unset: synced);
-    // what the node's own directory says of a chain it held before (unset: nothing)
+    // the Monero view synced: the native index's sync state (unset: synced). Read by the launch order at every template at
+    // the first position, and by join_waits_for_monero
     std::function<bool()> monero_synced;
+    // the launch order's other input, read there too: what the node's own directory says of a chain it held before (unset:
+    // nothing)
     std::function<LaunchSign()> launch_sign;
     // writes into the node's own directory that it holds a chain of this pool (the launch sign), durable when it returns
     // true: called when the store holds a carrier above the first position, before a frame of that chain leaves the
@@ -827,6 +829,13 @@ public:
     }
     // An attempt runs (3.3a: A keeps building templates, relaying and judging meanwhile).
     bool attempting() const noexcept { return attempting_; }
+    // The caller starts no attempt now: the node's own chain is on the old side of a passed vote and its Monero view is not
+    // level yet. An attempt that ends on a Monero block it does not hold would spend its server's first turn by claim
+    // (Joiner::attempt_next). No other node waits.
+    bool join_waits_for_monero() const {
+        const std::optional<VoteSide> v = own_vote();
+        return v && v->older && io_.monero_synced && !io_.monero_synced();
+    }
     // The x1 deep_switch reads: a joined node's (not young), or a restarted joined store's; nullopt: none.
     std::optional<std::uint64_t> switch_x1() const {
         if (joined_ != nullptr) return joined_->young ? std::nullopt : std::optional<std::uint64_t>(joined_->x1);
