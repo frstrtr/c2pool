@@ -4788,6 +4788,35 @@ void compare() {
                       && c.j.adopted()->tip() == at_pos(*G, 3 * k),
               "compare: a later chain that counts the wait's time does not replace the best one: its new headers are "
               "counted first" + c.str());
+        // the later chain completed, and only headers without bodies stood against it: rule (4) meets it after the hand-over
+        const std::optional<pb::AttemptReport> r = c.j.run_next();
+        check(r && r->server == 502 && r->end == pb::AttemptEnd::Completed && c.j.last_switch().replaced && c.took(*C),
+              "compare: a completed chain that lost to headers alone is attempted again after the hand-over" +
+                      (r ? ": " + rep_desc(*r) : std::string(": no attempt")));
+    }
+    // the best chain's server moved on by more than a page shows: the later chain replaces it as it stands, and its server
+    // is asked again after the hand-over: rule (4) meets it at its tip of then
+    {
+        const std::unique_ptr<KatNode> G = young_chain(net, 5 * k, 780000), C = young_chain(net, 4 * k, 790000);
+        Comparing c(net);
+        c.je.in.headers_frame_bytes =  // a page: one batch of headers
+                pb::kJoinHeadersFrameHead + k * (1 + c.je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t));
+        KatServer g(*G, 503), l(*C, 504);
+        g.max_size_frame = l.max_size_frame = c.je.in.headers_frame_bytes;
+        g.top = 3 * k;
+        std::uint64_t pages = 0;
+        g.on_headers = [&](const pb::Hash32&, pb::ChainHeaders&) {
+            if (++pages == 3) g.top.reset();  // the list is read: up to 5 k from now on
+        };
+        c.up(g);
+        c.up(l);
+        const bool over = c.run(kLong);
+        check(over && c.count(503, pb::AttemptEnd::Completed) == 1 && c.took(*C),
+              "compare: the best chain is replaced as it stands where its server's page does not reach down to it" + c.str());
+        const std::optional<pb::AttemptReport> r = c.j.run_next();
+        check(r && r->server == 503 && r->end == pb::AttemptEnd::Completed && c.j.last_switch().replaced && c.took(*G),
+              "compare: a best chain replaced as it stood is attempted again after the hand-over" +
+                      (r ? ": " + rep_desc(*r) : std::string(": no attempt")));
     }
     // a chain that forks above the best one's x1, its server linked after the best completed: no node holds that best yet,
     // so the two sums decide
@@ -4893,6 +4922,10 @@ void compare() {
                       && c.j.a() == &full && g.header_requests == 1,
               std::string("compare: headers above the best chain's tip replace no chain the node holds (") +
                       (same ? "the best one further on" : "another one") + ")" + c.str());
+        // m's pair stays, uncompared; g's comes back where another chain stood against its old tip
+        check(c.j.queue().size() == (same ? 1u : 2u),
+              std::string("compare: ") + (same ? "the best chain, held by the own one, is not offered again"
+                                               : "the best chain that an own chain outgrew meanwhile is offered again"));
     }
     // nobody listed: S is the servers linked when the comparison begins; a later link is not waited for
     {

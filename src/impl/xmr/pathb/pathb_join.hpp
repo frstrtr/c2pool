@@ -2692,6 +2692,8 @@ public:
     // meanwhile rule (4) decides as at any completed attempt: on the bound work of the state itself, at its L, and on that
     // chain's of now. The headers counted above L (raise_best) decide nothing here: nobody holds their bodies, and their
     // #9 is not computed. A chain that holds the best chain's tip stays: it is that chain further on, or prefers another.
+    // A completed chain that stood behind by what the comparison could not settle (List::again) is offered again: rule (4)
+    // meets it as any later candidate, from its server's tip of then.
     bool hand_over() {
         if (!compared()) return false;
         const AdoptedChain* own = a();
@@ -2711,7 +2713,10 @@ public:
             own_ = nullptr;
         } else {
             switch_.kept = true;
+            if (!own->holds(best_->state->tip()))
+                if (const auto l = lists_.find(best_->addr); l != lists_.end()) l->second.again = true;
         }
+        offer_again();
         end_comparison();
         return true;
     }
@@ -2766,14 +2771,20 @@ private:
         BoundWork work;           // what its attempt counts (JoinAttempt::stated)
         bool bodies_due = false;  // it counts more than the best chain so far: its bodies' turn is due
         bool completed = false;   // its bodies' turn completed
+        // It completed, and time or headers alone decided against it: it lost only to headers counted above the best
+        // chain's L, whose bodies nobody has seen; or it was the best and was replaced as it stood, its servers' newer
+        // headers not counted; or it was the best at the end and an own chain that went on meanwhile counts more.
+        bool again = false;
     };
     struct BestChain {
+        std::string addr;  // its server
         std::uint64_t L = 0;
         std::unique_ptr<JoinedState> state;
         std::shared_ptr<JoinAttempt> list;
         BoundWork work;  // its counted work, with the headers counted since (raise_best), to `tip`
         Hash32 tip{};
         std::optional<CarrierTree::SideFold> fold;  // the state after `tip`
+        bool level = false;  // a server's page of the last raise_best shows `tip`: it is counted as far as its servers show
     };
     struct Turn {
         AttemptQueue::Pair pair;
@@ -2906,6 +2917,7 @@ private:
     // hashed at it. Where no such page comes, or none reaches down to that header, the best is compared as it stands.
     void raise_best() {
         if (!best_->fold) return;
+        best_->level = false;
         for (const auto& [addr, l] : lists_) {
             JoinServers::Server* s = shows_now(addr, l, *best_->list);
             if (s == nullptr) continue;
@@ -2920,6 +2932,7 @@ private:
         std::size_t i = page.size();
         while (i > 0 && receipt_id(page[i - 1].own) != best_->tip) --i;
         if (i == 0) return;  // the page does not show the last header counted
+        best_->level = true;
         std::vector<CarrierAnnounce> ann;
         for (std::size_t k = i; k < page.size(); ++k) {
             const ReceiptBodyV3& o = page[k].own;
@@ -2946,6 +2959,11 @@ private:
         }
         best_->fold = std::move(f);
     }
+    // The best chain's work at its L, its own computed #9 alone.
+    bool beats_best_at_L(const AttemptReport& rep) const {
+        const JoinedState& b = *best_->state;
+        return candidate_replaces(*rep.state->bound_work(), rep.tip, *b.bound_work(), b.tip());
+    }
 
     AttemptReport apply_turn(Attempted&& t) {
         running_.reset();
@@ -2960,8 +2978,12 @@ private:
                 lists_.at(t.turn).bodies_due = false;
                 lists_.at(t.turn).completed = true;
                 if (!best_ || beats_best(*rep.state->bound_work(), rep.tip)) {
+                    if (best_ && !best_->level)
+                        if (const auto l = lists_.find(best_->addr); l != lists_.end()) l->second.again = true;
                     take_best(rep, t.turn);
                     switch_.best = true;
+                } else if (beats_best_at_L(rep)) {
+                    lists_.at(t.turn).again = true;
                 }
                 break;
             case AttemptEnd::Lesser:
@@ -3021,6 +3043,7 @@ private:
     // server is asked again, while its clock lasts.
     void take_best(AttemptReport& rep, const std::string& addr) {
         BestChain b;
+        b.addr = addr;
         b.L = rep.L;
         b.state = std::move(rep.state);
         b.list = lists_.at(addr).att;
@@ -3041,6 +3064,16 @@ private:
                 l.bodies_due = false;
                 judged(*s, l.pair.server);
             }
+        }
+    }
+    // The pairs of the lists marked `again`, at the end of the queue, for an attempt after the hand-over.
+    void offer_again() {
+        for (const auto& [addr, l] : lists_) {
+            const JoinServers::Server* s = servers_.at(addr);
+            if (!l.again || s == nullptr || s->links.empty()) continue;
+            AttemptQueue::Pair p = l.pair;
+            p.server = *s->links.begin();  // the link it has now
+            queue_.put_back(p);
         }
     }
     void end_comparison() {
