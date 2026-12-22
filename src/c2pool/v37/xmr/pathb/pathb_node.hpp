@@ -924,6 +924,14 @@ public:
         joiner_->server_up(peer, addr, listed, dialled);
         if (comparing()) offer_servers();
     }
+    // The server behind `peer` is the one at the listed address `addr`, which its own link does not show (a name, say): the
+    // link is that server's. One that is listed already keeps its address.
+    void join_server_is(std::uint64_t peer, const std::string& addr) {
+        const JoinServers::Server* s = joiner_->servers().of(peer);
+        if (s == nullptr || s->listed || s->member) return;
+        const bool dialled = s->dialled;
+        join_server(peer, addr, true, dialled);
+    }
     // Each listed address was tried once.
     void join_listed_tried(bool all) {
         joiner_->listed_tried(all);

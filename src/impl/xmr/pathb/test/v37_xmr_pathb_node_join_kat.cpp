@@ -4051,6 +4051,51 @@ void waitset() {
           "waitset: with one peer left after the first completion the pair named before is still attempted");
 }
 
+// A list entry that is a name. Its node links in by itself, under its host's number: before this node dials the name (the
+// second link is dropped), or after the dialled link ended (the name is not dialled again while the node is linked). Either
+// way the link that is left is the listed server's: its chain is compared, not that of the other listed one alone.
+void waitname() {
+    const char* const name = "pool.name";
+    for (const bool before : {true, false}) {
+        WaitRig w;
+        const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
+        const std::uint64_t f = w.serve(*F), in = w.serve(*H);
+        w.links.servers.push_back(w.links.servers[in - 1]);  // a second link to H's node
+        const std::uint64_t out = w.links.servers.size();
+        w.links.at = {{at_port(kHostF), f}, {at_port(name), out}};
+        w.links.from = {{in, kHostH}};
+        w.links.port = {{in, kPort}, {out, kPort}};
+        const bool started = w.start(true, [name](pb::PathbRelayOptions& o) {
+            o.join_min_peers = 1;
+            o.discovery = true;
+            o.max_outbound = 0;  // the book dials nobody
+            o.peers = {{kHostF, kPort}, {name, kPort}};
+        });
+        if (before) {
+            w.links.connect(in);
+            w.links.run();
+        }
+        w.second();
+        const bool dialled = w.links.dials.size() == 2;
+        if (!before) {
+            w.links.disconnect(out);
+            w.links.run();
+            w.links.connect(in);
+            w.links.run();
+            for (int i = 0; i < 3; ++i) w.second();
+        }
+        check(started && dialled && w.links.dials.size() == 2 && w.relay->hello_ok(f) && w.relay->hello_ok(in)
+                      && w.links.up.count(out) == 0,
+              "waitname: setup (the name dialled once; H's node linked under its host's number alone)");
+        std::optional<pb::JoinStep> st;
+        for (int i = 0; i < 6 && !(st && st->switched); ++i) st = w.step();
+        check(st && st->switched && st->sw.servers == 2 && st->sw.uncompared == 0
+                      && w.node().tree().best().id == H->store.best_tip(),
+              std::string("waitname: a listed name's node that linked in by itself ") + (before ? "before" : "after") +
+                      " the dial is the listed server: its chain is compared and taken");
+    }
+}
+
 // No listed address answers: the servers linked when the last one was tried are compared, and no later one. The same
 // headers over two links are hashed once.
 void waitfallback() {
@@ -4158,6 +4203,7 @@ int main(int argc, char** argv) {
                                 {"waitlaunch", waitlaunch, 1},
                                 {"waitboot", waitboot, 1},
                                 {"waitset", waitset, 1},
+                                {"waitname", waitname, 1},
                                 {"waitfallback", waitfallback, 1},
                         },
                         argc, argv);

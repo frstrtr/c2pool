@@ -1553,6 +1553,16 @@ private:
     void note_tried_locked(const std::string& key) {
         if (const auto it = listed_.find(key); it != listed_.end()) it->second.tried = true;
     }
+    // The node behind link `p` is the one at the listed address `key`, known under another address: its link counts as the
+    // listed server's. Not under tmtx_ or pmtx_ (it takes the node lock).
+    void name_listed(const std::string& key, std::uint64_t p) {
+        {
+            std::lock_guard<std::mutex> lk(tmtx_);
+            if (listed_.count(key) == 0) return;
+        }
+        const NodeGuard g(*this);
+        node_->join_server_is(p, key);
+    }
     // A node that dials nobody (set_dialing) tries none.
     bool all_listed_tried() const {
         if (!dialing_ && !partitioned_) return true;
@@ -4654,14 +4664,15 @@ private:
         return k;
     }
     static constexpr std::size_t kAddrNonceMax = 4096;
-    std::set<std::string> linked_node_keys() const {
+    // The addresses whose node is linked now, by its nonce, each with that link.
+    std::map<std::string, std::uint64_t> linked_node_keys() const {
         std::lock_guard<std::mutex> lk(pmtx_);
-        std::set<std::uint64_t> live;
+        std::map<std::uint64_t, std::uint64_t> live;
         for (const auto& [p, s] : peers_)
-            if (s.hello_ok) live.insert(s.remote_nonce);
-        std::set<std::string> v;
+            if (s.hello_ok) live.emplace(s.remote_nonce, p);
+        std::map<std::string, std::uint64_t> v;
         for (const auto& [k, n] : addr_nonce_)
-            if (live.count(n) != 0) v.insert(k);
+            if (const auto l = live.find(n); l != live.end()) v.emplace(k, l->second);
         return v;
     }
     void dial_targets() {
@@ -4682,7 +4693,9 @@ private:
         std::vector<std::size_t> due;
         const std::vector<std::uint64_t> live = links_.peer_ids();
         const std::set<std::string> linked = o_.discovery ? linked_keys() : std::set<std::string>{};
-        const std::set<std::string> aliased = o_.discovery ? linked_node_keys() : std::set<std::string>{};
+        const std::map<std::string, std::uint64_t> aliased =
+                o_.discovery ? linked_node_keys() : std::map<std::string, std::uint64_t>{};
+        std::vector<std::pair<std::string, std::uint64_t>> named;
         {
             std::lock_guard<std::mutex> lk(tmtx_);
             // a comparison began: a bootstrap address not tried yet is dialled now (one link, as a learned one); the book
@@ -4712,7 +4725,7 @@ private:
                 if (t.pid == 0 && now >= t.next_try_ms) {
                     const std::string k = rly::peer_key(t.host, t.port);
                     if (linked.count(k) != 0 || aliased.count(k) != 0) {
-                        if (aliased.count(k) != 0) note_tried_locked(k);  // its node is linked, under another address
+                        if (const auto a = aliased.find(k); a != aliased.end()) named.push_back(*a);
                         t.next_try_ms = now + 5000;
                         if (t.learned) t.used = true;
                         continue;
@@ -4720,6 +4733,11 @@ private:
                     due.push_back(i);
                 }
             }
+        }
+        for (const auto& [k, p] : named) {  // its node is linked under another address: named first, then tried
+            name_listed(k, p);
+            std::lock_guard<std::mutex> lk(tmtx_);
+            note_tried_locked(k);
         }
         for (std::size_t i : due) {
             std::string host;
@@ -5013,6 +5031,7 @@ private:
         std::uint16_t out_port = 0;
         std::uint64_t dup = 0;
         bool dup_out = false;
+        std::string dup_key;
         {
             std::lock_guard<std::mutex> lk(pmtx_);
             const auto it = peers_.find(p);
@@ -5023,6 +5042,7 @@ private:
                 if (q != p && s.hello_ok && s.remote_nonce == their_nonce) {
                     dup = q;
                     dup_out = !s.out_host.empty();
+                    dup_key = s.addr_key;
                     break;
                 }
         }
@@ -5062,6 +5082,7 @@ private:
             } else {
                 const bool drop_p = pick == rly::DupPick::DropNew;
                 st_.disc_dup_dropped++;
+                name_listed(drop_p ? key : dup_key, drop_p ? dup : p);  // the link that stays is the listed server's too
                 links_.disconnect(drop_p ? p : dup);
                 if (drop_p) return false;
             }
@@ -5188,7 +5209,7 @@ private:
                 if (s.hello_ok && nowc - s.getaddr_tx_ms >= o_.addr_reask_ms) reask.push_back(p);
         }
         std::set<std::string> skip = linked_keys();
-        for (const std::string& k : linked_node_keys()) skip.insert(k);
+        for (const auto& kv : linked_node_keys()) skip.insert(kv.first);
         {
             std::lock_guard<std::mutex> lk(tmtx_);
             for (const Target& t : targets_) {
