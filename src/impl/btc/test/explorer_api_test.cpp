@@ -243,6 +243,7 @@ TEST(BtcExplorerApi, HttpDisabledIs404EnabledServesEveryMethod)
     core::WebServer web(ioc, "127.0.0.1", port, false, std::shared_ptr<core::IMiningNode>{},
                         c2pool::address::Blockchain::BITCOIN);
     web.set_stratum_port(0);
+    core::test::give_node_token(web);
     ASSERT_TRUE(web.start());
     auto guard = net::make_work_guard(ioc);
     std::thread t([&] { ioc.run(); });

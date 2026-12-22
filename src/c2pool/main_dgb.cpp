@@ -104,7 +104,7 @@
 #include <core/stratum_server.hpp>
 #include <core/web_server.hpp>     // H-STATS.944: operator dashboard + graph_db persist
 #include <core/analytics_tag.hpp>  // --analytics-id / web.analytics_id
-#include <core/web_local_auth.hpp>  // --web-local-host
+#include <core/web_local_auth.hpp>  // --web-local-auth / web.local_auth, --web-local-host
 #include <core/sha256_init.hpp>    // core::init_sha256 (SHA-256 implementation + self-test)
 #include <core/thread_stack_floor.hpp>  // core::ensure_thread_stack_floor (8 MiB thread stacks)
 #include <btclibs/util/strencodings.h>
@@ -209,13 +209,13 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "       [--stratum-tls-rate-per-ip R] [--stratum-tls-burst-per-ip N]\n"
         << "       [--stratum-tls-handshakes N] [--stratum-tls-handshakes-per-ip N]\n"
         << "       [--analytics-id ID] [--external-ip ADDR]\n"
-        << "       [--web-local-host NAME ...]\n"
+        << "       [--web-local-auth token|loopback] [--web-local-host NAME ...]\n"
         << "       [--data-dir PATH] [--dev-relax-algo-softforks]\n"
         << "       [--coin-p2p-discover] [--coin-p2p-exclusive] [--offline|--no-discovery]\n"
         << "       [--explorer|--no-explorer]\n\n"
         << "  --no-explorer    no /api/explorer (default on; with --http: the read-only\n"
-        << "                   explorer API explorer/explorer.py --c2pool reads, answering\n"
-        << "                   direct local requests only, with the bodies of at most the\n"
+        << "                   explorer API explorer/explorer.py --c2pool reads,\n"
+        << "                   local-only, with the bodies of at most the\n"
         << "                   last 288 blocks received kept in memory)\n"
         << "  --coin-p2p-exclusive  the coin peer pool dials only the --coin-daemon\n"
         << "                   pin (default: the pin, kept outside the target, and\n"
@@ -265,6 +265,11 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "        every HTML page --http serves shows a consent bar; only after a visitor\n"
         << "        accepts are GA4 page views sent, with addresses and query strings\n"
         << "        stripped. You are responsible for your own privacy notice.\n"
+        << "        --web-local-auth token|loopback: how local-only routes are\n"
+        << "        authorised. token (default): a loopback request with the token from\n"
+        << "        <data-dir>/web-admin.token (HTTP Basic, any user name). loopback: a\n"
+        << "        loopback request without the token; removed in the next release.\n"
+        << "        Settings key web.local_auth.\n"
         << "        --web-local-host NAME: also accept NAME as a local Host on\n"
         << "        local-only routes (repeatable; default localhost, 127.0.0.0/8, [::1]).\n"
         << "        Embedded P2P won-block relay + external digibyted\n"
@@ -380,7 +385,7 @@ int run_node(const core::CoinParams& params, bool testnet,
              // --offline / --no-discovery (impl/dgb/network_plan.hpp).
              bool offline = false,
              // web.explorer, --explorer / --no-explorer: with --http, the
-             // read-only /api/explorer (direct local requests only) and the
+             // read-only /api/explorer (local-only) and the
              // block bodies it keeps.
              bool explorer_enabled = true)
 {
@@ -2666,7 +2671,8 @@ int run_node(const core::CoinParams& params, bool testnet,
         mi->set_dashboard_always_ready(true);
         web_server->set_dashboard_dir("web-static");
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
-        web_server->set_local_auth(core::web_local_auth_setting());   // --web-local-host
+        // --web-local-auth, --web-local-host; the token is <data-dir>/web-admin.token.
+        web_server->set_local_auth(core::web_local_auth_setting(), core::filesystem::config_path());
         // Fees for /local_stats and /fee: the node-owner fee armed above, and
         // the donation of the shares the node mints now (core::author_fee_pct
         // of the version it mints).
@@ -2808,7 +2814,7 @@ int run_node(const core::CoinParams& params, bool testnet,
         if (explorer_enabled) {
             dgb::coin::wire_explorer(*mi, header_chain, explorer_ring, mempool,
                                      dgb::coin::explorer_net(testnet, regtest));
-            LOG_INFO << "[DGB] explorer API on (direct local requests only): /api/explorer/{getblockchaininfo,"
+            LOG_INFO << "[DGB] explorer API on (local-only): /api/explorer/{getblockchaininfo,"
                         "getblockhash,getblock,getmempoolinfo,getrawmempool,getmempoolentry}; block bodies kept for "
                      << "at most " << dgb::coin::kExplorerDepth << " heights";
         }
@@ -3597,7 +3603,13 @@ int main(int argc, char** argv)
                 return 1;
             }
         }
-        else if (std::strcmp(argv[i], "--web-local-host") == 0 && i + 1 < argc) {   // core/web_local_auth.hpp
+        else if (std::strcmp(argv[i], "--web-local-auth") == 0 && i + 1 < argc) {   // core/web_local_auth.hpp
+            if (!core::parse_web_local_auth(argv[++i], core::web_local_auth_setting().mode)) {
+                std::cerr << "bad value: --web-local-auth " << argv[i] << " (expected token or loopback)\n";
+                return 1;
+            }
+        }
+        else if (std::strcmp(argv[i], "--web-local-host") == 0 && i + 1 < argc) {
             if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
                 std::cerr << "bad value: --web-local-host " << argv[i]
                           << " (expected a host name or an IP address, no port)\n";
@@ -3790,6 +3802,9 @@ int main(int argc, char** argv)
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());
+        if (rc.file_set("web.local_auth"))   // --web-local-auth: a bad value is warned about and ignored
+            core::apply_web_local_auth_setting(rc.get_string("web.local_auth").value_or(""),
+                                               core::web_local_auth_setting().mode);
         if (rc.file_set("stratum.http"))   // --stratum-http: true / false / auto
             core::apply_stratum_http_setting(rc.get_string("stratum.http").value_or(""),
                                              core::stratum_http_mode_setting());

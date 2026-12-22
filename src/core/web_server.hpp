@@ -193,8 +193,9 @@ private:
     // None when it does:
     // - pow_refusal(): direct local, and Host, Origin and Sec-Fetch-Site pass.
     //   The JSON-RPC methods that hand out or take proof of work need this.
-    // - admin_refusal(): what every other local-only route and method needs,
-    //   and what a viewer needs to see peer addresses unmasked.
+    // - admin_refusal(): the same, and the node token (unless
+    //   --web-local-auth loopback). Every other local-only route and method
+    //   needs this, and a viewer to see peer addresses unmasked.
     LocalRefusal pow_refusal() const;
     LocalRefusal admin_refusal() const;
     bool admin_ok() const { return admin_refusal() == LocalRefusal::None; }
@@ -222,7 +223,7 @@ bool is_direct_local_request(const boost::asio::ip::address& peer,
                              const http::fields& headers);
 
 /// Coin peer rows (/broadcaster_status "peers" and "connected_peers",
-/// /merged_broadcaster_status "peers") for a viewer that is not direct local.
+/// /merged_broadcaster_status "peers") for a viewer that is not local (HttpSession::admin_ok).
 /// Every row is masked, outgoing and pinned (--coin-p2p-connect) peers
 /// included: a coin peer list names the hosts this node talks to. The rule
 /// holds at every depth: objects and arrays inside the rows are walked, and a
@@ -250,7 +251,7 @@ bool is_direct_local_request(const boost::asio::ip::address& peer,
 /// "[2001:db8::22]:22556".
 void mask_coin_peer_rows(nlohmann::json& rows);
 
-/// /api/coin_peers for a viewer that is not direct local. The route is also
+/// /api/coin_peers for a viewer that is not local. The route is also
 /// the HTTP peer-seed feed remote c2pool nodes fetch
 /// (CoinPeerManager::http_fetch_coin_peers). `feed` is
 /// {"<coin>": ["ip:port", ...]}; `in_use` is
@@ -432,9 +433,12 @@ public:
     /// The stratum server's own StratumServer (null when not started).
     StratumServer* get_stratum_server() const { return stratum_server_.get(); }
 
-    /// The local-only routes: `settings` as the command line gave them
-    /// (web_local_auth_setting()). Call before start().
-    void set_local_auth(const WebLocalAuthSettings& settings);
+    /// The local-only routes: `settings` as the command line and the settings
+    /// file gave them (web_local_auth_setting()). Reads the node token from
+    /// `data_dir`, creating it on the first start (core/web_local_auth.hpp),
+    /// and logs where it is. Call before start(). A server it was not called
+    /// for has no token: its local-only routes answer 403.
+    void set_local_auth(const WebLocalAuthSettings& settings, const std::filesystem::path& data_dir);
 
     // Dashboard directory for static file serving
     void set_dashboard_dir(const std::string& dir);

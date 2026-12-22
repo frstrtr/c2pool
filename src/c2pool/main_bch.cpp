@@ -56,7 +56,7 @@
 #include <core/stratum_http.hpp>           // --stratum-http (the web API on the stratum port)
 #include <core/stratum_tls.hpp>            // --stratum-tls (the TLS stratum listener)
 #include <core/analytics_tag.hpp>          // --analytics-id / web.analytics_id
-#include <core/web_local_auth.hpp>         // --web-local-host
+#include <core/web_local_auth.hpp>         // --web-local-auth / web.local_auth, --web-local-host
 #include <impl/bch/catalog_defaults.hpp>  // M0b L0 compiled defaults
 
 #include <cstdlib>
@@ -137,6 +137,13 @@ void print_banner(const char* argv0)
         << "                            are GA4 page views sent, with addresses and query\n"
         << "                            strings stripped. You are responsible for your own\n"
         << "                            privacy notice.\n"
+        << "  --web-local-auth token|loopback  how local-only routes are authorised.\n"
+        << "                            token (default): a loopback request with the\n"
+        << "                            token from <data-dir>/web-admin.token (HTTP\n"
+        << "                            Basic, any user name). loopback: a loopback\n"
+        << "                            request without the token; removed in the\n"
+        << "                            next release.\n"
+        << "                            Settings key web.local_auth.\n"
         << "  --web-local-host NAME     also accept NAME as a local Host on local-only\n"
         << "                            routes (repeatable; default localhost,\n"
         << "                            127.0.0.0/8, [::1])\n"
@@ -182,7 +189,7 @@ void print_banner(const char* argv0)
         << "                            at most 1048576)\n"
         << "  --explorer / --no-explorer  with --http: /api/explorer for\n"
         << "                            explorer/explorer.py --coin bch --c2pool,\n"
-        << "                            answering direct local requests only, plus the\n"
+        << "                            local-only, plus the\n"
         << "                            bodies of the last 288 best-chain blocks\n"
         << "                            (settings key web.explorer; default: on)\n"
         << "  --rpc-conf PATH           external BCHN-RPC fallback creds (host:port+auth)\n"
@@ -931,7 +938,7 @@ int main(int argc, char** argv)
     bool coin_p2p_discover = false;   // --coin-p2p-discover: CoinAddrMan-backed network-standalone coin-peer discovery (no explicit --peer needed)
     bool coin_p2p_exclusive = false;  // --coin-p2p-exclusive: the coin peer pool dials the --peer pin only
     bool offline = false;             // --offline / --no-discovery (impl/bch/network_plan.hpp)
-    bool explorer_enabled = true;     // --explorer (default on) / --no-explorer: /api/explorer, direct local requests only
+    bool explorer_enabled = true;     // --explorer (default on) / --no-explorer: /api/explorer, local-only
     uint32_t max_seconds = 600;
     std::string settings_path;       // --settings PATH (M0b; empty => default probe)
     bool want_dump_config = false;   // --dump-resolved-config (M0b)
@@ -1033,7 +1040,13 @@ int main(int argc, char** argv)
                 return 1;
             }
         }
-        else if (std::strcmp(argv[i], "--web-local-host") == 0 && i + 1 < argc) {   // core/web_local_auth.hpp
+        else if (std::strcmp(argv[i], "--web-local-auth") == 0 && i + 1 < argc) {   // core/web_local_auth.hpp
+            if (!core::parse_web_local_auth(argv[++i], core::web_local_auth_setting().mode)) {
+                std::cerr << "bad value: --web-local-auth " << argv[i] << " (expected token or loopback)\n";
+                return 1;
+            }
+        }
+        else if (std::strcmp(argv[i], "--web-local-host") == 0 && i + 1 < argc) {
             if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
                 std::cerr << "bad value: --web-local-host " << argv[i]
                           << " (expected a host name or an IP address, no port)\n";
@@ -1174,6 +1187,9 @@ int main(int argc, char** argv)
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());
+        if (rc.file_set("web.local_auth"))   // --web-local-auth: a bad value is warned about and ignored
+            core::apply_web_local_auth_setting(rc.get_string("web.local_auth").value_or(""),
+                                               core::web_local_auth_setting().mode);
         if (rc.file_set("stratum.http"))   // --stratum-http: true / false / auto
             core::apply_stratum_http_setting(rc.get_string("stratum.http").value_or(""),
                                              core::stratum_http_mode_setting());

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 // ---------------------------------------------------------------------------
-// c2pool-ltc's explorer setting: the /api/explorer surface (direct local
-// requests only) and the recent LTC and DOGE blocks kept for it
-// (explorer_depth_ltc, explorer_depth_doge). Pure policy, standard library
-// only.
+// c2pool-ltc's explorer setting: the /api/explorer surface (local-only)
+// and the recent LTC and DOGE blocks kept for it (explorer_depth_ltc,
+// explorer_depth_doge). Pure policy, standard library only.
 //
 // On by default. The command line (--explorer / --no-explorer; the last one
 // given wins) takes precedence over the config's "explorer" key, which

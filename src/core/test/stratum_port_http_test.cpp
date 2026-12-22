@@ -156,6 +156,7 @@ public:
         if (with_web) {
             web = std::make_unique<core::WebServer>(ioc, web_bind, 0, false);
             web->set_stratum_port(0);
+            core::test::give_node_token(*web);
             if (before_web_start) before_web_start(*web);
             if (!web->start()) return false;
         }
@@ -772,7 +773,7 @@ TEST(StratumHttpReadOnly, ATokenOpensNothingOnTheStratumPort)
     ASSERT_TRUE(head.ok);
     EXPECT_EQ(head.status, 405u);
     EXPECT_EQ(head.header("allow"), "POST");
-    // The web port serves the logs to a direct local request.
+    // The web port serves the logs to a local request with the node token.
     const auto log = exchange("127.0.0.1", node.web_port, request("GET", "/web/log"));
     ASSERT_TRUE(log.ok);
     EXPECT_EQ(log.status, 200u);

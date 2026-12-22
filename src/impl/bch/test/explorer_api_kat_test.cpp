@@ -38,6 +38,7 @@
 #include "../coin/merkle.hpp"
 #include "../coin/transaction.hpp"
 
+#include <core/test/web_local_auth_test_util.hpp>
 #include <core/pack.hpp>
 #include <core/settings_cli.hpp>
 #include <core/uint256.hpp>
@@ -129,6 +130,7 @@ int http_get(uint16_t port, const std::string& target, std::string& body)
     sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
     http::request<http::string_body> req{http::verb::get, target, 11};
     req.set(http::field::host, "127.0.0.1");
+    req.set(http::field::authorization, core::test::node_token_header());
     req.set(http::field::user_agent, "bch-explorer-kat");
     http::write(sock, req);
     beast::flat_buffer buffer;
@@ -156,6 +158,7 @@ std::unique_ptr<core::WebServer> make_server(net::io_context& ioc)
                                                 std::shared_ptr<core::IMiningNode>{},
                                                 c2pool::address::Blockchain::BITCOIN);
     ws->set_stratum_port(0);
+    core::test::give_node_token(*ws);
     return ws;
 }
 

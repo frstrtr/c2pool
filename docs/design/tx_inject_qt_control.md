@@ -24,7 +24,7 @@ current state, the design that follows is retained for rationale:
   - The runtime arm setter flips BOTH the M1 submit gate AND the p2p tx_inject
     sink together; the peer sink installs with `InjectOrigin::Peer` (M3 split
     preserved); disarm clears the sink.
-  - `POST /api/tx-inject/submit` (loopback-only) hands a raw consensus tx to
+  - `POST /api/tx-inject/submit` (local-only) hands a raw consensus tx to
     `submit_inject` with `InjectOrigin::Local` (the operator's own reserved
     budget). It is installed through `thread_safe_wrap`, so it runs on the node
     io_context strand, never the web thread; a wedged strand degrades to a 5xx.
@@ -93,7 +93,7 @@ DORMANT: not wired to any route, guarded by the 503 KAT.
 
 ## Slice 0 (THIS PR — safe, non-money-path, read-only)
 
-`GET /api/tx-inject-status` (loopback-only, same posture as `/api/config`). Pure
+`GET /api/tx-inject-status` (local-only, same posture as `/api/config`). Pure
 reader over `core::obs::inject_status()` (a new process-global snapshot the armed
 `NodeCoinState` mirrors into) plus the M2 `tx_inject` wire counters from
 `core::obs::p2p_stats()`. Response:

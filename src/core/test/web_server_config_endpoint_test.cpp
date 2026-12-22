@@ -35,6 +35,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "web_local_auth_test_util.hpp"
+
 #include <core/web_server.hpp>
 #include <core/config_endpoint.hpp>
 #include <core/settings_file.hpp>
@@ -61,6 +63,7 @@ std::string do_request(uint16_t port, http::verb method, const std::string& targ
 
     http::request<http::string_body> req{method, target, 11};
     req.set(http::field::host, "127.0.0.1");
+    req.set(http::field::authorization, core::test::node_token_header());
     req.set(http::field::user_agent, "m1-present-check");
     if (method == http::verb::post) {
         req.set(http::field::content_type, "application/json");
@@ -82,6 +85,7 @@ std::string do_request(uint16_t port, http::verb method, const std::string& targ
 // Stand up a WebServer with config fns installed; caller publishes first.
 std::unique_ptr<core::WebServer> make_wired_server(net::io_context& ioc) {
     auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(*ws);
     ws->set_stratum_port(0);  // no stratum acceptor for this test
     auto* mi = ws->get_mining_interface();
     mi->set_config_fns(
@@ -103,6 +107,7 @@ std::shared_ptr<ResolvedConfig> dash_snapshot() {
 // token (ce::set_control_token) — an unarmed wired server stays 503.
 std::unique_ptr<core::WebServer> make_apply_server(net::io_context& ioc) {
     auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(*ws);
     ws->set_stratum_port(0);
     auto* mi = ws->get_mining_interface();
     mi->set_config_fns(
@@ -127,6 +132,7 @@ std::unique_ptr<core::WebServer> make_submit_server(
         net::io_context& ioc,
         std::function<nlohmann::json(const std::string&)> submit_fn) {
     auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(*ws);
     ws->set_stratum_port(0);
     auto* mi = ws->get_mining_interface();
     mi->set_config_fns(
@@ -381,6 +387,7 @@ TEST(ConfigEndpointHttp, UnwiredInterfaceReturns404) {
     // A server WITHOUT set_config_fns must 404 (a main that forgot to wire).
     net::io_context ioc;
     auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(*ws);
     ws->set_stratum_port(0);
     ws->start();
 
@@ -733,6 +740,7 @@ TEST(ConfigEndpointHttp, SliceBSubmitRunsOnProducerThread) {
     auto guard = net::make_work_guard(producer);
 
     auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(*ws);
     ws->set_stratum_port(0);
     auto* mi = ws->get_mining_interface();
     mi->set_config_fns([]() { return ce::resolved_config_json(); },
@@ -787,6 +795,7 @@ TEST(ConfigEndpointHttp, SliceBSubmitTimeoutIs5xxNotHang) {
     net::io_context producer;   // NEVER run: the posted submit task is never serviced
 
     auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(*ws);
     ws->set_stratum_port(0);
     auto* mi = ws->get_mining_interface();
     mi->set_config_fns([]() { return ce::resolved_config_json(); },
@@ -824,6 +833,7 @@ TEST(ConfigEndpointHttp, StopEndsARequestThatWaitsForTheProducer) {
     net::io_context ioc;
     net::io_context producer;   // never run, as after the main loop's end
     auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(*ws);
     ws->set_stratum_port(0);
     auto* mi = ws->get_mining_interface();
     mi->set_config_fns([]() { return ce::resolved_config_json(); },
@@ -905,6 +915,7 @@ TEST(ConfigEndpointHttp, N3ValidateRouteGatesLikeTheSubmit) {
     net::io_context producer;
     auto guard = net::make_work_guard(producer);
     auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(*ws);
     ws->set_stratum_port(0);
     auto* mi = ws->get_mining_interface();
     std::promise<std::thread::id> ready;
@@ -946,6 +957,7 @@ TEST(ConfigEndpointHttp, N3ValidateRouteGatesLikeTheSubmit) {
         sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
         http::request<http::string_body> req{http::verb::post, "/api/tx-inject/validate", 11};
         req.set(http::field::host, "127.0.0.1");
+        req.set(http::field::authorization, core::test::node_token_header());
         req.set("X-Forwarded-For", "203.0.113.7");
         req.set(http::field::content_type, "application/json");
         req.body() = good.dump();
@@ -1064,6 +1076,7 @@ std::string get_with_header(uint16_t port, const std::string& target, int& statu
     sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
     http::request<http::string_body> req{http::verb::get, target, 11};
     req.set(http::field::host, "127.0.0.1");
+    req.set(http::field::authorization, core::test::node_token_header());
     req.set(http::field::user_agent, "s4-ledger-check");
     if (!header_name.empty()) req.set(header_name, header_value);
     http::write(sock, req);

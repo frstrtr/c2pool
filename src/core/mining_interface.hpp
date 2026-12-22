@@ -240,7 +240,8 @@ public:
     // Monitoring endpoints for Qt control panel
     nlohmann::json rest_uptime();
     nlohmann::json rest_connected_miners();
-    // reveal_ips: raw miner IPs only for a direct local viewer (#1985);
+    // reveal_ips: raw miner IPs only for a local viewer (a request that passes
+    // HttpSession::admin_ok; here and below, #1985);
     // otherwise each address is a core::mask_ip_endpoint() token.
     nlohmann::json rest_stratum_stats(bool reveal_ips = false);
     nlohmann::json rest_miner_thresholds();
@@ -293,7 +294,7 @@ public:
     nlohmann::json rest_difficulty();               // /difficulty — share difficulty (single number)
     nlohmann::json rest_user_stales();              // /user_stales — per-user stale proportions
     // reveal_ips on the peer views below: incoming peer addresses are raw only
-    // for a direct local viewer (#1985); outgoing peers are shown as before.
+    // for a local viewer (#1985); outgoing peers are shown as before.
     // /peer_addresses drops incoming peers instead of masking them.
     std::string    rest_peer_addresses(bool reveal_ips = false);  // /peer_addresses — space-separated peer list (text)
     nlohmann::json rest_peer_versions(bool reveal_ips = false);      // /peer_versions — p2pool version per peer
@@ -319,7 +320,7 @@ public:
     // Merged mining endpoints
     // /merged_stats — merged mining statistics. reveal_ips: networks.<SYM>
     // carries "rpc_host" (the merged daemon's configured host name or IP)
-    // only for a direct local viewer; for any other viewer the key is absent.
+    // only for a local viewer; for any other viewer the key is absent.
     // The default is the view without it.
     nlohmann::json rest_merged_stats(bool reveal_ips = false);
     nlohmann::json rest_current_merged_payouts();    // /current_merged_payouts — cached wrapper (legacy shape)
@@ -339,7 +340,7 @@ public:
     nlohmann::json rest_discovered_merged_blocks();  // /discovered_merged_blocks — merged block proofs
     // /broadcaster_status — parent chain broadcaster, and
     // /merged_broadcaster_status — merged broadcaster. reveal_ips: raw coin
-    // peer addresses only for a direct local viewer; otherwise every peer row
+    // peer addresses only for a local viewer; otherwise every peer row
     // goes through core::mask_coin_peer_rows(). The default is the masked view.
     nlohmann::json rest_broadcaster_status(bool reveal_ips = false);
     nlohmann::json rest_merged_broadcaster_status(bool reveal_ips = false);
@@ -766,10 +767,10 @@ public:
     // daemon.connected_peer() too); "pinned": the pinned and connect targets
     // (the local daemon, connect-only peers, --peer / --coin-daemon, and a
     // host-name pin as the IPs it resolved to). A feed key with no entry here
-    // is served empty to a viewer that is not direct local.
+    // is served empty to a viewer that is not local.
     void set_coin_peers_in_use_fn(coin_peers_fn_t fn) { m_coin_peers_in_use_fn = std::move(fn); }
     // /api/coin_peers, also the HTTP peer-seed feed other c2pool nodes fetch
-    // (CoinPeerManager::http_fetch_coin_peers). reveal_ips (a direct local
+    // (CoinPeerManager::http_fetch_coin_peers). reveal_ips (a local
     // viewer): the lane's feed as it is. Any other viewer:
     // core::coin_peer_seeds_for_remote_viewer() of the feed and the in-use
     // sets; with no in-use hook wired, a hook that throws or one that returns

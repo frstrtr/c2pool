@@ -76,7 +76,7 @@
 #include <core/stratum_server.hpp>
 #include <core/web_server.hpp>              // shared coin-generic dashboard + /node_info
 #include <core/analytics_tag.hpp>           // --analytics-id
-#include <core/web_local_auth.hpp>          // --web-local-host
+#include <core/web_local_auth.hpp>          // --web-local-auth, --web-local-host
 #include <core/filesystem.hpp>             // config_path() for graph_db stats persistence
 #include <core/log.hpp>
 #include <core/param_catalog.hpp>           // M0b catalog: C_BIP110 / BIN_BIP110
@@ -152,6 +152,11 @@ void print_banner(const char* argv0)
         "                       a consent bar; only after a visitor accepts are GA4\n"
         "                       page views sent, with addresses and query strings\n"
         "                       stripped. You are responsible for your own privacy notice.\n"
+        "  --web-local-auth token|loopback  how local-only routes are authorised.\n"
+        "                       token (default): a loopback request with the token from\n"
+        "                       ~/.c2pool/web-admin.token (HTTP Basic, any user name).\n"
+        "                       loopback: a loopback request without the token; removed\n"
+        "                       in the next release\n"
         "  --web-local-host NAME  also accept NAME as a local Host on local-only routes\n"
         "                       (repeatable; default localhost, 127.0.0.0/8, [::1])\n"
         "  --stratum-http[=true|false|auto]  also answer the web API (GET/HEAD,\n"
@@ -1875,7 +1880,7 @@ int run_embedded(bool coin_p2p_discover,
                         {"chain", "bip110"}};
                 });
 
-            LOG_INFO << "[EMB-BIP110] Explorer API wired (loopback-only): header browse + "
+            LOG_INFO << "[EMB-BIP110] Explorer API wired (local-only): header browse + "
                         "found-block coinbase + mempool, retention depth=" << EXPLORER_DEPTH;
         }
 
@@ -1956,7 +1961,8 @@ int run_embedded(bool coin_p2p_discover,
         // commit.
         web_server->set_dashboard_dir(dashboard_dir);
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
-        web_server->set_local_auth(core::web_local_auth_setting());   // --web-local-host
+        // --web-local-auth, --web-local-host; the token is <data-dir>/web-admin.token.
+        web_server->set_local_auth(core::web_local_auth_setting(), core::filesystem::config_path());
         // Fees for the Node fee card and local_stats.author_fee_percent.
         // With --bip110-sharechain the shares carry --give-author
         // (share_donation, sharechain_wiring.hpp) and the node fee is --fee.
@@ -3083,7 +3089,13 @@ int main(int argc, char** argv)
                 return 1;
             }
         }
-        else if (arg == "--web-local-host" && i + 1 < argc) {   // core/web_local_auth.hpp
+        else if (arg == "--web-local-auth" && i + 1 < argc) {   // core/web_local_auth.hpp
+            if (!core::parse_web_local_auth(argv[++i], core::web_local_auth_setting().mode)) {
+                std::fprintf(stderr, "bad value: --web-local-auth %s (expected token or loopback)\n", argv[i]);
+                return 1;
+            }
+        }
+        else if (arg == "--web-local-host" && i + 1 < argc) {
             if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
                 std::fprintf(stderr, "bad value: --web-local-host %s (expected a host name or an IP "
                                      "address, no port)\n", argv[i]);

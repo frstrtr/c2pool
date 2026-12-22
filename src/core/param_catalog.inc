@@ -482,10 +482,10 @@ C2P_PARAM("web.dashboard_dir", WebOps, PATH, RESTART, C_DASH|C_LTC|C_BIP110, LIT
   C2P_ALIAS("web.dashboard_dir", BIN_LTC, "--dashboard-dir", VALUE)
   C2P_ALIAS("web.dashboard_dir", BIN_BIP110, "--dashboard-dir", VALUE)
 
-C2P_PARAM("web.mempool_entry_probe", WebOps, BOOL, RESTART, C_DASH, LIT, "false", NONE, "direct-local GET /mempool_entry probe (fee-parity shadow tooling)")
+C2P_PARAM("web.mempool_entry_probe", WebOps, BOOL, RESTART, C_DASH, LIT, "false", NONE, "local-only GET /mempool_entry probe (fee-parity shadow tooling)")
   C2P_ALIAS("web.mempool_entry_probe", BIN_DASH, "--mempool-entry-probe", FLAG)
 
-C2P_PARAM("web.explorer", WebOps, TRISTATE_BOOL, RESTART, C_DASH|C_LTC|C_BTC|C_DGB|C_BIP110|C_BCH, NONE, "", NONE, "/api/explorer surface, direct local requests only (default on)")
+C2P_PARAM("web.explorer", WebOps, TRISTATE_BOOL, RESTART, C_DASH|C_LTC|C_BTC|C_DGB|C_BIP110|C_BCH, NONE, "", NONE, "/api/explorer surface, local-only (default on)")
   C2P_ALIAS("web.explorer", BIN_DASH, "--explorer", FLAG)
   C2P_ALIAS("web.explorer", BIN_DASH, "--no-explorer", FLAG_NO_PREFIX)
   C2P_ALIAS("web.explorer", BIN_LTC, "--explorer", FLAG)
@@ -509,6 +509,14 @@ C2P_PARAM("web.analytics_id", WebOps, STRING, LIVE, C_ALL, LIT, "", NONE, "Googl
   C2P_ALIAS("web.analytics_id", BIN_DGB, "--analytics-id", VALUE)
   C2P_ALIAS("web.analytics_id", BIN_BCH, "--analytics-id", VALUE)
   C2P_ALIAS("web.analytics_id", BIN_BIP110, "--analytics-id", VALUE)
+
+C2P_PARAM("web.local_auth", WebOps, ENUM_STR, RESTART, C_ALL, LIT, "token", ENUM_MEMBER, "how local-only routes are authorised. token (default): a loopback request with the token from <data-dir>/web-admin.token (HTTP Basic, any user name). loopback: a loopback request without the token; removed in the next release")
+  C2P_ALIAS("web.local_auth", BIN_DASH, "--web-local-auth", VALUE)
+  C2P_ALIAS("web.local_auth", BIN_LTC, "--web-local-auth", VALUE)
+  C2P_ALIAS("web.local_auth", BIN_BTC, "--web-local-auth", VALUE)
+  C2P_ALIAS("web.local_auth", BIN_DGB, "--web-local-auth", VALUE)
+  C2P_ALIAS("web.local_auth", BIN_BCH, "--web-local-auth", VALUE)
+  C2P_ALIAS("web.local_auth", BIN_BIP110, "--web-local-auth", VALUE)
 
 // Command line only (repeatable), so not a settings-file key.
 C2P_PARAM("web.local_host", WebOps, STRING, COMPILE_TIME_READONLY, C_ALL, LIT, "", NONE, "also accept NAME as a local Host on local-only routes (repeatable; default localhost, 127.0.0.0/8, [::1]); command line only")

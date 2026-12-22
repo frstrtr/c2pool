@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 // BCH /api/explorer feeds: the node side of explorer/explorer.py --c2pool
-// (chain "bch"). Direct local requests only (core http_session), read-only,
+// (chain "bch"). Local-only (core http_session), read-only,
 // display only.
 //
 //   getblockchaininfo  header chain tip

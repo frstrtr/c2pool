@@ -69,9 +69,10 @@ no_p2p_relay = false        # true = do not relay won blocks over the embedded c
 
 [dgb.web]
 port = 8084                 # dashboard TCP port, bound on 0.0.0.0; default 0 (off). For a loopback-only bind use the CLI: --http 127.0.0.1:8084
-# explorer = true            # with port set: the read-only /api/explorer for explorer/explorer.py --c2pool, answering direct local requests only, with the bodies of at most the last 288 blocks received kept in memory; default on. CLI --explorer / --no-explorer wins
+# explorer = true            # with port set: the read-only /api/explorer for explorer/explorer.py --c2pool, local-only, with the bodies of at most the last 288 blocks received kept in memory; default on. CLI --explorer / --no-explorer wins
 # external_ip = "pool.example.com"   # public IP or host name shown in /node_info and the dashboard Stratum URL (behind NAT); default: looked up once at start. CLI --external-ip wins
 # analytics_id = "G-XXXXXXXXXX"   # Google Analytics: GA4 page views only after the visitor accepts the consent bar, addresses and query strings stripped; you need your own privacy notice. Default "" (off). CLI --analytics-id wins
+# local_auth = "token"      # how local-only routes are authorised: "token" (default) = a loopback request with the token from <data-dir>/web-admin.token (HTTP Basic, any user name); "loopback" = a loopback request without the token, removed in the next release. CLI --web-local-auth wins
 
 [dgb.embedded]
 # serve_mempool_txs = true    # embedded fee-proof lane (S1). Unset (default) or true = ON; false = opt out (then serve_mempool_body stays off too). It does not arm serve_mempool_body

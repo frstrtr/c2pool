@@ -576,7 +576,16 @@ LocalRefusal HttpSession::pow_refusal() const
 
 LocalRefusal HttpSession::admin_refusal() const
 {
-    return pow_refusal();
+    if (const auto why = pow_refusal(); why != LocalRefusal::None)
+        return why;
+    const auto& auth = mining_interface_->web_local_auth();
+    if (auth.mode == WebLocalAuthMode::Loopback)
+        return LocalRefusal::None;
+    if (auth.token.empty())
+        return LocalRefusal::NoToken;
+    const auto given = header_values(request_, "Authorization");
+    return given.size() == 1 && has_basic_token(given[0], auth.token) ? LocalRefusal::None
+                                                                      : LocalRefusal::Token;
 }
 
 void HttpSession::note_refused_host(LocalRefusal why) const
@@ -1277,7 +1286,7 @@ void HttpSession::process_request()
                 }
 
                 // ── Coin peer sharing (public, rate-limited) ──────────────
-                // The full feed only for a direct local viewer; any other
+                // The full feed only for a local viewer (admin_ok); any other
                 // viewer (remote seed fetchers too) gets the publicly routable
                 // "ip:port" entries this node does not use now
                 // (core::coin_peer_seeds_for_remote_viewer).
@@ -1295,7 +1304,7 @@ void HttpSession::process_request()
                 }
 
                 else {
-                    // ── Admin API endpoints (loopback-only) ───────────────────
+                    // ── Admin API endpoints (local-only) ──────────────────────
                     if (target.substr(0, 16) == "/api/admin/pool/") {
                         if (!admin_ok())
                             return refuse_local_only(std::move(response), R"({"error":"Admin API is local-only"})");
@@ -1407,7 +1416,7 @@ void HttpSession::process_request()
                         }
                     }
                     else
-                    // ── Explorer API endpoints (direct local only) ────────────
+                    // ── Explorer API endpoints (local-only) ───────────────────
                     if (target.substr(0, 14) == "/api/explorer/") {
                         // Local-only (admin_ok), never on the stratum port.
                         if (!admin_ok())

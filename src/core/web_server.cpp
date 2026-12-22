@@ -175,6 +175,9 @@ void MiningInterface::setup_methods()
     };
     const auto require_local_admin = [refuse_not_local](const char* method, const char* hint = "") {
         t_local_only_method = true;
+        if (t_direct_local_request && !t_local_admin_request)
+            throw jsonrpccxx::JsonRpcException(-1, std::string(method) + " needs the token in "
+                                                   "<data-dir>/web-admin.token (HTTP Basic, any user name)");
         if (!t_local_admin_request)
             refuse_not_local(method, hint);
     };
@@ -8717,7 +8720,7 @@ nlohmann::json MiningInterface::rest_coin_peers(const std::string& remote_ip, bo
 
     nlohmann::json feed = m_coin_peers_fn();
     if (reveal_ips)
-        return feed;   // direct local viewer: the lane's feed as it is
+        return feed;   // local viewer: the lane's feed as it is
 
     // Any other viewer, a remote c2pool node fetching seeds included: the
     // publicly routable "ip:port" entries this node does not use now. With no
@@ -11492,8 +11495,8 @@ nlohmann::json MiningInterface::rest_merged_stats(bool reveal_ips)
         net["blocks_found"]   = m_mm_manager->get_chain_block_count(ci.chain_id);
         net["current_height"] = ci.current_height;
         net["current_tip"]    = ci.current_tip;
-        // The merged daemon's configured host name or IP: a direct local
-        // viewer only. No token for the others: the dashboard does not read
+        // The merged daemon's configured host name or IP: a local viewer
+        // only (HttpSession::admin_ok). No token for the others: the dashboard does not read
         // this key, and a host name is not an IP endpoint.
         if (reveal_ips)
             net["rpc_host"]   = ci.rpc_host;
@@ -12549,7 +12552,7 @@ nlohmann::json MiningInterface::rest_discovered_merged_blocks()
     return arr;
 }
 
-// ── Coin peer rows for a viewer that is not direct local ────────────────────
+// ── Coin peer rows for a viewer that is not local ───────────────────────────
 namespace {
 
 // A key whose value is a peer address, whatever the value's form.
@@ -16231,10 +16234,23 @@ void WebServer::set_merged_mining_manager(c2pool::merged::MergedMiningManager* m
     mining_interface_->set_merged_mining_manager(mgr);
 }
 
-void WebServer::set_local_auth(const WebLocalAuthSettings& settings)
+void WebServer::set_local_auth(const WebLocalAuthSettings& settings, const std::filesystem::path& data_dir)
 {
     WebLocalAuth auth;
+    auth.mode = settings.mode;
     auth.hosts = settings.hosts;
+    if (auth.mode == WebLocalAuthMode::Loopback) {
+        LOG_WARNING << "web: --web-local-auth loopback: local-only routes answer loopback requests "
+                       "without the token; removed in the next release";
+    } else {
+        auto file = load_or_create_web_admin_token(data_dir);
+        auth.token = std::move(file.token);
+        if (auth.token.empty())
+            LOG_WARNING << "web: token file " << file.path << " refused (" << file.reason
+                        << "); local-only routes answer 403";
+        else
+            LOG_INFO << "web: local-only routes need the token in " << file.path;
+    }
     mining_interface_->set_web_local_auth(std::move(auth));
 }
 
@@ -16278,7 +16294,7 @@ void WebServer::set_explorer_enabled(bool enabled)
 {
     mining_interface_->set_explorer_enabled(enabled);
     if (enabled)
-        LOG_INFO << "[Explorer] API enabled (direct local requests only)";
+        LOG_INFO << "[Explorer] API enabled (local-only)";
 }
 
 void WebServer::set_explorer_url(const std::string& url)

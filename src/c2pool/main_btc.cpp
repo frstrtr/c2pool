@@ -104,7 +104,7 @@
 #include <core/stratum_server.hpp>
 #include <core/address_utils.hpp>       // core::address_to_script (node-owner fee destination)
 #include <core/analytics_tag.hpp>        // --analytics-id / web.analytics_id
-#include <core/web_local_auth.hpp>       // --web-local-host
+#include <core/web_local_auth.hpp>       // --web-local-auth / web.local_auth, --web-local-host
 #include <core/web_server.hpp>          // H-STATS.944: operator dashboard + graph_db persist
 #include <btclibs/util/strencodings.h>
 
@@ -208,11 +208,16 @@ static void print_usage()
         "                  consent bar; only after a visitor accepts are GA4 page views\n"
         "                  sent, with addresses and query strings stripped. You are\n"
         "                  responsible for your own privacy notice.\n"
+        "  --web-local-auth token|loopback  how local-only routes are authorised.\n"
+        "                  token (default): a loopback request with the token from\n"
+        "                  <data-dir>/web-admin.token (HTTP Basic, any user name).\n"
+        "                  loopback: a loopback request without the token; removed\n"
+        "                  in the next release. Settings key web.local_auth.\n"
         "  --web-local-host NAME  also accept NAME as a local Host on local-only\n"
         "                  routes (repeatable; default localhost, 127.0.0.0/8, [::1]).\n"
         "  --explorer / --no-explorer  with --http: the read-only /api/explorer\n"
         "                  that explorer/explorer.py --coin btc --c2pool reads,\n"
-        "                  answering direct local requests only, plus the block\n"
+        "                  local-only, plus the block\n"
         "                  bodies within 288 heights of the header tip, kept for\n"
         "                  its getblock (default: on).\n"
         "  --sharechain-port P  bind the sharechain (pool P2P) listener on\n"
@@ -555,7 +560,14 @@ int main(int argc, char* argv[])
                 return 1;
             }
         }
-        else if (arg == "--web-local-host" && i + 1 < argc)   // core/web_local_auth.hpp
+        else if (arg == "--web-local-auth" && i + 1 < argc)   // core/web_local_auth.hpp
+        {
+            if (!core::parse_web_local_auth(argv[++i], core::web_local_auth_setting().mode)) {
+                std::cerr << "bad value: --web-local-auth " << argv[i] << " (expected token or loopback)\n";
+                return 1;
+            }
+        }
+        else if (arg == "--web-local-host" && i + 1 < argc)
         {
             if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
                 std::cerr << "bad value: --web-local-host " << argv[i]
@@ -660,6 +672,9 @@ int main(int argc, char* argv[])
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());
+        if (rc.file_set("web.local_auth"))   // --web-local-auth: a bad value is warned about and ignored
+            core::apply_web_local_auth_setting(rc.get_string("web.local_auth").value_or(""),
+                                               core::web_local_auth_setting().mode);
         if (rc.file_set("stratum.http"))   // --stratum-http: true / false / auto
             core::apply_stratum_http_setting(rc.get_string("stratum.http").value_or(""),
                                              core::stratum_http_mode_setting());
@@ -3301,7 +3316,8 @@ int main(int argc, char* argv[])
         mi->set_dashboard_always_ready(true);
         web_server->set_dashboard_dir("web-static");
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
-        web_server->set_local_auth(core::web_local_auth_setting());   // --web-local-host
+        // --web-local-auth, --web-local-host; the token is <data-dir>/web-admin.token.
+        web_server->set_local_auth(core::web_local_auth_setting(), core::filesystem::config_path());
 
         // D-BTC dashboard feeds (integrator 2026-08-03): mirror of D-BCH
         // (PR #1055) into the live MiningInterface the H-STATS.944 seam already
@@ -3798,7 +3814,7 @@ int main(int argc, char* argv[])
         // BTCWorkSource, which was never wired to the WebServer → /local_stats
         // showed "No miners connected" while rigs were live).
         // With --http: the read-only /api/explorer for explorer.py --coin btc
-        // --c2pool, answering direct local requests only; --no-explorer leaves
+        // --c2pool, local-only; --no-explorer leaves
         // it answering 404.
         if (explorer_enabled) {
             btc::coin::install_explorer_api(*mi, header_chain, utxo_db, mempool,
@@ -3819,7 +3835,7 @@ int main(int argc, char* argv[])
                         },
                         header_chain.height(), block);
                 });
-            LOG_INFO << "[BTC-POOL] Explorer API on (direct local requests only): /api/explorer, "
+            LOG_INFO << "[BTC-POOL] Explorer API on (local-only): /api/explorer, "
                      << btc::coin::EXPLORER_DEPTH << " block bodies kept";
         }
         mi->set_stratum_workers_fn([ws = work_source.get()]() {

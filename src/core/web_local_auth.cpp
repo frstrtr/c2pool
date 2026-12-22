@@ -2,11 +2,25 @@
 
 #include "web_local_auth.hpp"
 
+#include "config_endpoint.hpp"   // load_owner_token_file, ct_equal
+#include "durable_file.hpp"
+#include "log.hpp"
+#include "log_text.hpp"
+#include "os_random.hpp"
+
 #include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
 #include <optional>
+#include <system_error>
+#include <thread>
 
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/address_v6.hpp>
+
+#include <btclibs/util/strencodings.h>   // DecodeBase64, HexStr
 
 namespace core {
 
@@ -78,6 +92,27 @@ std::optional<HostPort> split_host_port(std::string_view s)
 
 } // namespace
 
+bool parse_web_local_auth(std::string_view value, WebLocalAuthMode& out)
+{
+    if (value == "token")
+        out = WebLocalAuthMode::Token;
+    else if (value == "loopback")
+        out = WebLocalAuthMode::Loopback;
+    else
+        return false;
+    return true;
+}
+
+bool apply_web_local_auth_setting(const std::string& value, WebLocalAuthMode& out)
+{
+    if (parse_web_local_auth(value, out))
+        return true;
+    LOG_WARNING << "settings: web.local_auth '" << log_text(value)
+                << "' is not token or loopback: ignored, it stays "
+                << (out == WebLocalAuthMode::Token ? "token" : "loopback");
+    return false;
+}
+
 WebLocalAuthSettings& web_local_auth_setting()
 {
     static WebLocalAuthSettings settings;
@@ -119,6 +154,73 @@ bool is_same_http_origin(std::string_view origin, std::string_view host)
         && equal_ignoring_case(origin.substr(kScheme.size()), host);
 }
 
+WebAdminToken load_or_create_web_admin_token(const std::filesystem::path& data_dir)
+{
+    namespace fs = std::filesystem;
+    using namespace std::chrono_literals;
+
+    WebAdminToken out;
+    const fs::path path = data_dir / fs::path(std::string(kWebAdminTokenFile));
+    out.path = path.string();
+    std::error_code ec;
+    fs::create_directories(data_dir, ec);   // the create below reports a failure
+
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    for (;;) {
+        if (fs::symlink_status(path, ec).type() == fs::file_type::not_found) {
+            std::array<unsigned char, 32> bytes{};
+            if (!os_random_bytes(bytes.data(), bytes.size())) {
+                out.reason = "no random bytes from the operating system";
+                return out;
+            }
+            const int rc = durable_file::create_new(out.path, HexStr(bytes) + "\n");
+            if (rc > 0 && rc != EEXIST) {
+                out.reason = std::string("cannot create file (") + std::strerror(rc) + ")";
+                return out;
+            }
+            if (rc < 0) {
+                fs::remove(path, ec);   // this process created it; it is not complete
+                out.reason = "cannot write file";
+                return out;
+            }
+        }
+        // Empty before the read: created by another process that has not
+        // written it yet (it writes the content at once).
+        const bool being_written = fs::file_size(path, ec) == 0 && !ec;
+        if (auto token = c2pool::config_endpoint::load_owner_token_file(out.path, &out.reason)) {
+            out.token = std::move(*token);
+            out.reason.clear();
+            return out;
+        }
+        const bool gone = fs::symlink_status(path, ec).type() == fs::file_type::not_found;
+        if (!(gone || being_written) || std::chrono::steady_clock::now() >= deadline) {
+            if (being_written)
+                out.reason = "file is empty; delete it and restart the node";
+            return out;
+        }
+        std::this_thread::sleep_for(20ms);
+    }
+}
+
+bool has_basic_token(std::string_view authorization, const std::string& token)
+{
+    static constexpr std::string_view kScheme = "basic ";
+    if (token.empty() || authorization.size() <= kScheme.size()
+        || !equal_ignoring_case(authorization.substr(0, kScheme.size()), kScheme))
+        return false;
+    authorization.remove_prefix(kScheme.size());
+    while (!authorization.empty() && authorization.front() == ' ')
+        authorization.remove_prefix(1);
+    const auto decoded = DecodeBase64(authorization);
+    if (!decoded)
+        return false;
+    // user-id ":" password; the user-id holds no colon (RFC 7617).
+    const std::string pair(decoded->begin(), decoded->end());
+    const auto colon = pair.find(':');
+    return colon != std::string::npos
+        && c2pool::config_endpoint::ct_equal(pair.substr(colon + 1), token);
+}
+
 std::string_view local_refusal_reason(LocalRefusal why)
 {
     switch (why) {
@@ -126,6 +228,10 @@ std::string_view local_refusal_reason(LocalRefusal why)
         return "Host must be localhost, a 127.0.0.0/8 address, [::1] or a --web-local-host name";
     case LocalRefusal::Origin:
         return "Origin and Sec-Fetch-Site must be this origin's own";
+    case LocalRefusal::Token:
+        return "send the token in <data-dir>/web-admin.token (HTTP Basic, any user name)";
+    case LocalRefusal::NoToken:
+        return "this node has loaded no token; its log says why";
     case LocalRefusal::None:
     case LocalRefusal::NotDirect:
         break;
