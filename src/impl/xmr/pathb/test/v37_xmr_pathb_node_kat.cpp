@@ -56,6 +56,15 @@
 //   startup      the start-up refusals in E1's order (the first failing
 //                step refuses; a later failing input does not decide); the
 //                wait for the starting block's depth;
+//   startblock   the starting block when the node's Monero rows do not hold
+//                it: the edges of the rows, the node's own store as a
+//                witness and its height against the one given, a raw
+//                identity, the depth by the heights;
+//   startwait    the wait of a start: its own walk, the Monero peers asked for
+//                the block by its id and every answer they can give, a stop at
+//                each place, the pump at every pass; when the miners' port
+//                opens after it;
+//   startlook    the look at the node's own store before it is opened for use;
 //   launchorder  does the launch order count: each condition alone, both
 //                ends of the launch day, a raw identity, the order of the
 //                reasons;
@@ -1642,27 +1651,35 @@ void startup() {
         s.genesis_from = right;
         s.hash_at = [](std::uint64_t) -> std::optional<pb::Hash32> { return std::nullopt; };
         const pb::StartupResult none = pb::startup_checks(s);
-        check(wrong.refused == pb::StartupStep::GenesisChain && !wrong.waits() && none.refused == pb::StartupStep::GenesisChain
-                      && !none.waits(),
-              "startup (8): another block at H, or none, refuses at once, however deep H is");
+        check(wrong.refused == pb::StartupStep::GenesisChain && !wrong.waits(),
+              "startup (8): another block at H refuses at once, however deep H is");
+        check(none.waits() && none.wait == pb::StartWait::Walk && none.identity.height == kPoolH,
+              "startup (8): no row at H and none known above it: no refusal, the start waits for the node's own walk");
     }
-    // start_when_deep: the checks again at each Monero tip
+    // start_when_ready: the checks again at each Monero tip
     const auto run = [&](const std::vector<std::optional<pb::StartupInputs>>& tips, std::size_t stop_after) {
         struct Run {
             pb::StartOutcome out;
             std::size_t checks = 0, pauses = 0, lines = 0, firsts = 0, no_weights = 0;
+            std::size_t drains = 0, asks = 0, said = 0;
         } r;
-        r.out = pb::start_when_deep(
-                [&]() -> std::optional<pb::StartupResult> {
+        r.out = pb::start_when_ready(pb::StartIo{
+                [&] { ++r.drains; },
+                [&](bool) -> std::optional<pb::StartupResult> {
                     const std::optional<pb::StartupInputs>& in = tips[std::min(r.checks++, tips.size() - 1)];
                     if (!in) return std::nullopt;
                     return pb::startup_checks(*in);
+                },
+                [&](const pb::GenesisSpec&, bool) {
+                    ++r.asks;
+                    return pb::StartAsk{};
                 },
                 [&] { return ++r.pauses < stop_after; },
                 [&](const pb::StartupResult* at, bool first) {
                     ++(at != nullptr ? r.lines : r.no_weights);
                     r.firsts += first ? 1 : 0;
-                });
+                },
+                [&](const std::string&) { ++r.said; }});
         return r;
     };
     const auto at_tip = [&](std::uint64_t tip) {
@@ -1676,6 +1693,9 @@ void startup() {
           "startup: the wait ends at the depth: the checks again at each tip, none while a tip's weights are not recorded");
     check(passes.no_weights == 1 && pb::start_weights_line().find("waiting for the weights") != std::string::npos,
           "startup: ... a tip without its weights is told too");
+    check(passes.asks == 0 && passes.said == 0 && !passes.out.walked && passes.out.result.genesis_prev == mon_block(kPoolH),
+          "startup: ... a wait for the depth asks no Monero peer and is no wait for a walk; the row's id is carried on");
+    check(passes.drains == passes.checks, "startup: ... the follower's pump runs before every check, without the weights too");
     std::optional<pb::StartupInputs> gone = at_tip(kPoolH + deep - 1);
     gone->hash_at = [](std::uint64_t h) -> std::optional<pb::Hash32> { return mon_block(h + 1); };
     const auto left = run({at_tip(kPoolH + deep - 2), gone, at_tip(kPoolH + deep)}, 100);
@@ -1696,6 +1716,410 @@ void startup() {
     check(w.refused == pb::StartupStep::LaneRules, "startup: no epoch-0 rules refused");
 }
 
+// ---------------------------------------------------------------------------
+// The start-up inputs of a derived or a raw identity at kPoolH, over a Monero view that holds the rows oldest .. tip.
+struct StartRig {
+    pb::StartupInputs in;
+    std::uint64_t oldest = kAnchorH, tip = kMonTop;
+    std::uint64_t shift = 0;  // the view's chain is another one: its block at h is mon_block(h + shift)
+    std::size_t reads = 0;    // of a row by its height
+
+    explicit StartRig(bool derived) {
+        in.net = pb::LaneNet::Regtest;
+        in.journal_depth = 1152;
+        in.T.compiled.push_back(pb::CompiledEpoch{0, pb::genesis_rules_digest(pb::LaneNet::Regtest),
+                                                  pb::epoch0_lane_rules(pb::LaneNet::Regtest)});
+        in.hf = 16;
+        in.z_lt_view = 300000;
+        in.buffers = pb::relay_buffers_default(16, 300000, pb::kRuledLaneParams.r_max).value();
+        if (derived)
+            in.genesis_from = std::to_string(kPoolH) + ":" + pb::pid_detail::hex(mon_block(kPoolH)) + ":\"a headline\"";
+        else
+            in.raw.pool_genesis_height = std::to_string(kPoolH);
+        in.hash_at = [this](std::uint64_t h) -> std::optional<pb::Hash32> {
+            ++reads;
+            if (h < oldest || h > tip) return std::nullopt;
+            return mon_block(h + shift);
+        };
+        in.oldest_row = [this]() -> std::optional<std::uint64_t> { return oldest; };
+        in.peers_tip = kMonTop;
+    }
+    StartRig(const StartRig&) = delete;
+    StartRig& operator=(const StartRig&) = delete;
+
+    // The node's own store of this pool, at best position `best_pos`, begun at the Monero block `began_at`.
+    void own_store(std::uint64_t best_pos, std::uint64_t began_at = kPoolH) {
+        in.store_head = [best_pos, began_at](const pb::PoolIdentity& id) {
+            pb::StoreHead h;
+            h.identity = id;  // its directory is named by the pool id: the same pool
+            h.genesis_id = id.pool_id;
+            h.h0 = began_at + 1;
+            h.best_pos = best_pos;
+            return std::optional<pb::StoreHead>(h);
+        };
+    }
+    pb::StartupResult run(bool confirmed = false) {
+        in.monero_tip = tip;
+        in.block_confirmed = confirmed;
+        return pb::startup_checks(in);
+    }
+};
+
+bool has(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+std::string at_height(std::uint64_t h) { return "H=" + std::to_string(h); }
+
+// startblock: the starting block when the node's Monero rows do not hold it.
+void startblock() {
+    using W = pb::StartWait;
+    constexpr std::uint64_t deep = pb::kLaunchDepthFirst;
+    const pb::Hash32 block = mon_block(kPoolH), zero{};
+    {  // the edges of the rows, a derived identity
+        StartRig d(true);
+        d.oldest = kPoolH;
+        d.tip = kPoolH + deep;
+        const pb::StartupResult at = d.run();
+        d.oldest = kPoolH + 1;
+        const pb::StartupResult below = d.run();
+        d.oldest = d.tip = kPoolH - 1;
+        const pb::StartupResult above = d.run();
+        check(at.ok() && at.genesis_prev == block, "startblock: the starting block is the oldest row held: the start passes on it");
+        check(below.wait == W::Peers && below.waits() && below.oldest == kPoolH + 1,
+              "startblock: it is one below the oldest row: the start waits for the Monero peers' answer");
+        check(above.wait == W::Walk && above.waits() && above.monero_tip == kPoolH - 1,
+              "startblock: it is one above the tip: the start waits for the node's own walk");
+    }
+    {  // the same edges, a raw identity
+        StartRig r(false);
+        r.oldest = r.tip = kPoolH;
+        const pb::StartupResult at = r.run();
+        r.oldest = kPoolH + 1;
+        r.tip = kPoolH + deep;
+        const pb::StartupResult below = r.run();
+        r.oldest = r.tip = kPoolH - 1;
+        const pb::StartupResult above = r.run();
+        check(at.ok() && at.genesis_prev == block, "startblock: a raw identity takes the row's id at any depth");
+        check(below.refused == pb::StartupStep::GenesisChain && has(below.why, at_height(kPoolH))
+                      && has(below.why, "older than the Monero rows") && has(below.why, "names no block"),
+              "startblock: a raw identity below the rows names no block to ask for: refused, in words: " + below.why);
+        check(above.wait == W::Walk, "startblock: a raw identity above the tip waits for the walk too");
+    }
+    {  // the row leaves the view right after the checks read it
+        StartRig d(true);
+        d.oldest = kPoolH;
+        d.in.hash_at = [&d](std::uint64_t h) -> std::optional<pb::Hash32> {
+            ++d.reads;
+            if (h < d.oldest) return std::nullopt;
+            d.oldest = h + 1;
+            return mon_block(h);
+        };
+        const pb::StartupResult r = d.run();
+        check(r.ok() && r.genesis_prev == block && d.reads == 1,
+              "startblock: the row trimmed right after the checks read it: its id goes on with the start, read once");
+    }
+    {  // the node's own store of the pool vouches where no row speaks
+        for (const bool derived : {true, false}) {
+            const std::string form = derived ? "derived" : "raw";
+            StartRig s(derived);
+            s.own_store(1);
+            s.oldest = kPoolH + 1;
+            const pb::StartupResult below = s.run();
+            s.oldest = s.tip = kPoolH - 1;
+            const pb::StartupResult above = s.run();
+            check(below.ok() && above.ok() && below.genesis_prev == (derived ? block : zero)
+                          && above.genesis_prev == below.genesis_prev,
+                  "startblock: the node's own store holds a chain of the pool: a " + form +
+                          " identity starts with no row at the starting block, below the rows and above them");
+            check(below.notes.size() == 1 && has(below.notes[0], "own store") && has(below.notes[0], at_height(kPoolH)),
+                  "startblock: ... and says so");
+            s.own_store(0);
+            const pb::StartupResult first_above = s.run();
+            s.oldest = kPoolH + 1;
+            s.tip = kMonTop;
+            const pb::StartupResult first_below = s.run();
+            check(first_above.wait == W::Walk && !first_below.ok()
+                          && (derived ? first_below.wait == W::Peers
+                                      : first_below.refused == pb::StartupStep::GenesisChain),
+                  "startblock: a store at its first position vouches for nothing (" + form + ")");
+        }
+    }
+    {  // the store's starting height against the one given, the row held or not
+        for (const bool derived : {true, false}) {
+            StartRig s(derived);
+            s.own_store(1, kPoolH + 1);
+            const pb::StartupResult held = s.run();
+            s.oldest = kPoolH + 1;
+            const pb::StartupResult below = s.run();
+            s.own_store(0, kPoolH - 1);
+            const pb::StartupResult first = s.run();
+            check(held.refused == pb::StartupStep::GenesisChain && has(held.why, at_height(kPoolH))
+                          && has(held.why, at_height(kPoolH + 1)) && below.refused == held.refused
+                          && first.refused == held.refused,
+                  std::string("startblock: the node's own store began at another height: refused at once with both named, "
+                              "with the row held too (") + (derived ? "derived" : "raw") + ")");
+        }
+    }
+    {  // the same pool given in the other form
+        StartRig s(true);
+        s.own_store(1);
+        const auto same = s.in.store_head;
+        s.in.store_head = [same](const pb::PoolIdentity& id) {
+            std::optional<pb::StoreHead> h = same(id);
+            h->identity.form = pb::GenesisForm::Raw;
+            return h;
+        };
+        const pb::StartupResult r = s.run();
+        check(r.ok() && r.notes.size() == 1 && has(r.notes[0], "written with a raw"),
+              "startblock: the own store was written with the other form of the identity: a line, the start goes on");
+    }
+    {  // the own store is asked last
+        StartRig s(true);
+        std::size_t looks = 0;
+        s.in.store_head = [&looks](const pb::PoolIdentity&) {
+            ++looks;
+            return std::optional<pb::StoreHead>();
+        };
+        s.in.owner_fee_bp = 9991;
+        s.in.give_author_bp = 10;
+        const pb::StartupResult fee = s.run();
+        const std::size_t before = looks;
+        s.in.owner_fee_bp = 0;
+        const pb::StartupResult r = s.run();
+        check(fee.refused == pb::StartupStep::FeeSum && before == 0 && r.ok() && looks == 1,
+              "startblock: the node's own store is looked at once every other check has passed, and not before");
+    }
+    {  // the depth of a block the peers confirmed, by the heights
+        StartRig d(true);
+        d.oldest = kPoolH + 1;
+        d.tip = kPoolH + deep - 1;
+        const pb::StartupResult w = d.run(true);
+        d.tip = kPoolH + deep;
+        const pb::StartupResult r = d.run(true);
+        check(w.wait == W::Depth && w.wait_blocks == 1 && r.ok() && r.genesis_prev == block,
+              "startblock: a confirmed block below the rows still waits for its depth, one block short; then it passes");
+    }
+}
+
+// A start that waits, over a StartRig: what the Monero peers answer, what happens in the pauses, and what was seen.
+struct WaitRig {
+    StartRig s;
+    std::vector<pb::StartAsk> answers{pb::StartAsk{}};  // one per call; the last one stays
+    std::function<void(std::size_t pause)> step;
+    std::size_t stop_after = 100;
+
+    std::size_t drains = 0, checks = 0, confirmed = 0, pauses = 0, begins = 0, polls = 0, firsts = 0;
+    pb::GenesisSpec asked_for;
+    std::vector<std::string> lines, said;
+
+    explicit WaitRig(bool derived) : s(derived) {}
+    pb::StartOutcome go() {
+        return pb::start_when_ready(pb::StartIo{
+                [this] { ++drains; },
+                [this](bool c) -> std::optional<pb::StartupResult> {
+                    ++checks;
+                    confirmed += c ? 1 : 0;
+                    return s.run(c);
+                },
+                [this](const pb::GenesisSpec& g, bool begin) {
+                    asked_for = g;
+                    begins += begin ? 1 : 0;
+                    return answers[std::min(polls++, answers.size() - 1)];
+                },
+                [this] {
+                    if (step) step(pauses);
+                    return ++pauses < stop_after;
+                },
+                [this](const pb::StartupResult* r, bool first) {
+                    firsts += first ? 1 : 0;
+                    lines.push_back(pb::start_line(r));
+                },
+                [this](const std::string& l) { said.push_back(l); }});
+    }
+    // The Monero tip at each pause, in turn.
+    void tips(std::vector<std::uint64_t> t) {
+        step = [this, t = std::move(t)](std::size_t k) { s.tip = t[std::min(k, t.size() - 1)]; };
+    }
+};
+
+// startwait: the wait of a start (start_when_ready).
+void startwait() {
+    using A = pb::StartAnswer;
+    constexpr std::uint64_t deep = pb::kLaunchDepthFirst;
+    const pb::Hash32 block = mon_block(kPoolH);
+    const pb::StartAsk pending{A::Pending, 0, 1}, yes{A::Confirmed, kPoolH, 2}, none{A::NoAnswer, 0, 4},
+            other{A::OtherHeight, kPoolH + 3, 1};
+    {  // the walk reaches the starting block, then its depth
+        WaitRig w(true);
+        w.s.tip = kPoolH - 2;
+        w.answers = {pending, yes};
+        w.tips({kPoolH - 1, kPoolH, kPoolH + deep - 1, kPoolH + deep});
+        const pb::StartOutcome o = w.go();
+        check(!o.stopped && o.result.ok() && o.result.genesis_prev == block && o.walked && w.checks == 5 && w.pauses == 4,
+              "startwait: a start above the node's rows waits for its own walk and then for the depth, and passes");
+        check(w.begins == 1 && w.polls == 2 && w.confirmed == 3 && w.asked_for.height == kPoolH
+                      && w.asked_for.block_hash == block,
+              "startwait: ... the Monero peers are asked for the block once, as soon as the walk is waited for");
+        check(w.said.size() == 1 && has(w.said[0], "asked 2 Monero peers") && has(w.said[0], at_height(kPoolH)),
+              "startwait: ... their answer is said once: " + (w.said.empty() ? std::string("-") : w.said[0]));
+        check(w.drains == w.checks, "startwait: ... the follower's pump runs before every check: the walk needs it");
+        const std::string port = "the miners' port opens once this node is level";
+        check(w.lines.size() == 4 && w.firsts == 2 && has(w.lines[0], "this node is at " + std::to_string(kPoolH - 2))
+                      && has(w.lines[0], at_height(kPoolH) + " (2 blocks to go)")
+                      && has(w.lines[0], "peers are at " + std::to_string(kMonTop)) && has(w.lines[0], port)
+                      && has(w.lines[2], "waiting for the starting block: ") && has(w.lines[2], port),
+              "startwait: ... each wait has its line: this node, H, the peers, and when the miners' port opens: " +
+                      (w.lines.empty() ? std::string("-") : w.lines[0]));
+    }
+    {  // a wrong height shows at once
+        WaitRig w(true);
+        w.s.tip = kPoolH - 2;
+        w.answers = {other};
+        const pb::StartOutcome o = w.go();
+        check(o.result.refused == pb::StartupStep::GenesisChain && w.pauses == 0 && has(o.result.why, at_height(kPoolH))
+                      && has(o.result.why, "at height " + std::to_string(kPoolH + 3)),
+              "startwait: the peers name another height for the block: refused at once, both named: " + o.result.why);
+    }
+    {  // nobody serves it: the walk decides
+        WaitRig w(true);
+        w.s.tip = kPoolH - 2;
+        w.answers = {none};
+        w.stop_after = 4;
+        const pb::StartOutcome o = w.go();
+        check(o.stopped && w.begins == 1 && w.polls == 1 && w.said.size() == 1 && has(w.said[0], "none served it"),
+              "startwait: nobody serves the block while the walk runs: a line, asked once, and the wait goes on");
+        WaitRig z(true);
+        z.s.tip = kPoolH - 2;
+        z.s.shift = 1;  // the block at H is another one
+        z.answers = {none};
+        z.tips({kPoolH});
+        const pb::StartOutcome r = z.go();
+        check(!r.stopped && r.result.refused == pb::StartupStep::GenesisChain && z.checks == 2 && has(r.result.why, "is not height"),
+              "startwait: ... and the walk ends at another block at H: refused there");
+    }
+    {  // level with the peers and still below H
+        WaitRig w(true);
+        w.s.tip = kPoolH - 2;
+        w.s.in.monero_synced = true;
+        w.s.in.peers_tip = kPoolH - 2;
+        w.answers = {none};
+        w.stop_after = 3;
+        const pb::StartOutcome o = w.go();
+        check(o.stopped && w.lines.size() == 3 && has(w.lines[2], "level with its peers") && has(w.lines[2], "check H"),
+              "startwait: this node is level with its peers and H is above them: a line that says it, not an exit");
+    }
+    {  // a block below the rows: the peers' answer decides
+        WaitRig w(true);
+        w.s.oldest = kPoolH + 1;
+        w.answers = {pending, pending, yes};
+        const pb::StartOutcome o = w.go();
+        check(o.result.ok() && o.result.genesis_prev == block && !o.walked && w.begins == 1 && w.polls == 3 && w.pauses == 2
+                      && w.checks == 4 && w.confirmed == 1,
+              "startwait: a block below the rows and no store here: the peers are asked, and their answer starts the node");
+        check(w.lines.size() == 3 && w.firsts == 1 && has(w.lines[0], pb::pid_detail::hex(block)) && w.said.size() == 1
+                      && has(w.said[0], "below this node's rows; asked 2 Monero peers: confirmed"),
+              "startwait: ... in words: " + (w.said.empty() ? std::string("-") : w.said[0]));
+        for (const bool anybody : {true, false}) {
+            WaitRig n(true);
+            n.s.oldest = kPoolH + 1;
+            n.answers = {anybody ? none : pb::StartAsk{A::NoAnswer, 0, 0}};
+            const pb::StartOutcome r = n.go();
+            check(r.result.refused == pb::StartupStep::GenesisChain && n.pauses == 0 && has(r.result.why, "none served it")
+                          && has(r.result.why, anybody ? "asked 4 Monero peers" : "no Monero peer was there to ask"),
+                  "startwait: ... nobody serves it: refused, with who was asked: " + r.result.why);
+        }
+        WaitRig x(true);
+        x.s.oldest = kPoolH + 1;
+        x.answers = {other};
+        const pb::StartOutcome r = x.go();
+        check(r.result.refused == pb::StartupStep::GenesisChain && has(r.result.why, std::to_string(kPoolH + 3)),
+              "startwait: ... it is at another height: refused");
+    }
+    {  // a stop while the peers are asked
+        for (const bool below : {true, false}) {
+            WaitRig w(true);
+            if (below) w.s.oldest = kPoolH + 1;
+            else w.s.tip = kPoolH - 2;
+            w.answers = {pending};
+            w.stop_after = 2;
+            const pb::StartOutcome o = w.go();
+            check(o.stopped && !o.result.ok() && w.polls == 2 && w.said.empty(),
+                  std::string("startwait: a stop while the peers are asked ends the start at the next pause (") +
+                          (below ? "below the rows" : "during the walk") + ")");
+        }
+    }
+    {  // a raw identity has no id to ask for
+        WaitRig w(false);
+        w.s.tip = kPoolH - 2;
+        w.tips({kPoolH - 1, kPoolH});
+        const pb::StartOutcome o = w.go();
+        check(o.result.ok() && o.result.genesis_prev == block && o.walked && w.polls == 0 && w.checks == 3,
+              "startwait: a raw identity waits for the walk, asks nobody, and starts on the row it reaches");
+    }
+    {  // the row passes through the view between two checks
+        WaitRig w(true);
+        w.s.tip = kPoolH - 1;
+        w.answers = {none, yes};
+        w.step = [&w](std::size_t) {
+            w.s.oldest = kPoolH + 1;
+            w.s.tip = kMonTop;
+        };
+        const pb::StartOutcome o = w.go();
+        check(o.result.ok() && w.begins == 2 && w.polls == 2 && w.checks == 3 && w.said.size() == 2,
+              "startwait: the walk took the starting block out of the rows between two checks: the peers are asked anew");
+    }
+    {  // a reorganisation at the edge of the rows
+        WaitRig w(true);
+        w.s.tip = kPoolH;
+        w.answers = {yes};
+        w.tips({kPoolH - 1, kPoolH, kPoolH + deep});
+        const pb::StartOutcome o = w.go();
+        check(o.result.ok() && o.walked && w.checks == 4 && w.firsts == 3 && w.begins == 1,
+              "startwait: the starting block leaves the tip and comes back: the start waits again and passes");
+    }
+    {  // the miners' port after the start
+        pb::StartOutcome walked, plain;
+        walked.walked = true;
+        pb::MinersPort late(walked), now(plain);
+        check(!now.later() && !now.due(true),
+              "startwait: a start that waited for no walk opens the miners' port at once: nothing is left for later");
+        const bool shut = late.later() && !late.due(false) && !late.due(false) && late.later();
+        const bool opens = late.due(true) && !late.later();
+        const bool once = !late.due(true) && !late.due(false);
+        check(shut && opens && once,
+              "startwait: a start that waited for its walk opens it once the Monero view is synced, and once only");
+        const std::string l = pb::miners_port_later_line("127.0.0.1", 9991);
+        check(has(l, "127.0.0.1:9991 is not open yet") && has(l, "level with its Monero peers"),
+              "startwait: ... and the start says so in place of the listener's line: " + l);
+    }
+}
+
+// startlook: the look at the node's own store before the store is opened for use (own_store_head).
+void startlook() {
+    namespace fs = std::filesystem;
+    const KatNet net;
+    const fs::path base = fs::temp_directory_path() / ("pathb_node_kat_look_" + std::to_string(::getpid()));
+    fs::remove_all(base);
+    const fs::path dir = base / "pathb_db" / pb::store_dir_name(net.pool_id, net.rules_g);
+    MemoryKv kv;
+    pb::StoreHead head = kat_head(net);
+    head.best_pos = 3;
+    kv.data[pb::store_keys::phead(0)] = pb::encode_phead(head);
+    std::vector<std::string> opened;
+    const auto open = [&](const std::string& p) -> std::unique_ptr<pb::PathbKv> {
+        opened.push_back(p);
+        return std::make_unique<MemoryKv>(kv);
+    };
+    const std::optional<pb::StoreHead> before = pb::own_store_head(dir, open, net.pool_id, net.rules_g);
+    check(!before && opened.empty() && !fs::exists(base),
+          "startlook: no directory of this pool: no store, nothing opened, and no directory made by the look");
+    fs::create_directories(dir);
+    const std::optional<pb::StoreHead> now = pb::own_store_head(dir, open, net.pool_id, net.rules_g);
+    check(now == head && opened == std::vector<std::string>{dir.string()}, "startlook: the store of this pool: its head");
+    const std::optional<pb::StoreHead> foreign = pb::own_store_head(dir, open, seq32(0x01), net.rules_g);
+    const std::optional<pb::StoreHead> shut = pb::own_store_head(
+            dir, [](const std::string&) { return std::unique_ptr<pb::PathbKv>(); }, net.pool_id, net.rules_g);
+    check(!foreign && !shut, "startlook: a head of another pool, or a store that does not open: none");
+    fs::remove_all(base);
+}
 
 // ---------------------------------------------------------------------------
 // launchorder: does the launch order count (launch_order): the decision alone, no node. Each condition failing alone
@@ -25597,6 +26021,9 @@ int main(int argc, char** argv) {
                                 {"joinserve", joinserve, 11},
                                 {"n7b2", n7b2, 1},
                                 {"startup", startup, 0},
+                                {"startblock", startblock, 0},
+                                {"startwait", startwait, 0},
+                                {"startlook", startlook, 0},
                                 {"launchorder", launchorder, 0},
                                 {"poison", poison, 0},
                                 {"joinpages", joinpages, 1},

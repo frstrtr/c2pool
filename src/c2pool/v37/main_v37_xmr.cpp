@@ -23,7 +23,8 @@
 //
 // Start: the flags (every flag recorded in given_flags; a removed flag is
 // refused), apply_follow_only, the mode refusals (mode_refusal), then the
-// pool's start-up checks (startup_checks), the store (pathb_load) and the node.
+// pool's start-up checks (startup_checks, again while the start waits:
+// start_when_ready), the store (pathb_load) and the node.
 //
 // Threading: every PathbNode call runs under the relay node's node lock
 // (PathbRelayNode::with_node): the relay threads, the stratum listener thread
@@ -1026,12 +1027,29 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         if (!b) return std::nullopt;
         return b->id;
     };
+    const auto oldest_row = [nn]() -> std::optional<std::uint64_t> {
+        const auto r = nn->index().oldest_row();
+        if (!r) return std::nullopt;
+        return r->height;
+    };
+    in.oldest_row = oldest_row;
+    // the head of this node's own store of the pool, read once: the identity given stays the same while the start waits
+    bool head_read = false;
+    std::optional<pb::StoreHead> own_head;
+    in.store_head = [&](const pb::PoolIdentity& id) {
+        if (!head_read) {
+            head_read = true;
+            own_head = pb::own_store_head(netdir / "pathb_db" / pb::store_dir_name(id.pool_id, G), pb::open_pathb_store,
+                                          id.pool_id, G);
+        }
+        return own_head;
+    };
     std::uint8_t hf = 0;
     std::uint64_t z_lt = 0;
     std::optional<pb::RelayBuffers> buffers;
     // the checks at the follower's tip of the moment: its hf, Z_lt and relay buffers read again each time (none: the
     // weights of a new tip are not recorded yet)
-    const auto checks_now = [&]() -> std::optional<pb::StartupResult> {
+    const auto checks_now = [&](bool confirmed) -> std::optional<pb::StartupResult> {
         const std::optional<node::ChainMainBlock> t = nn->index().tip();
         std::optional<pb::RowWeights> w;
         if (t) w = rows.weights(t->id);
@@ -1051,19 +1069,26 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         in.z_lt_view = z_lt;
         in.buffers = *buffers;
         in.monero_tip = t->height;
+        const auto sync = nn->index().sync_state();
+        in.monero_synced = sync.synced;
+        in.peers_tip = sync.cohort_height != 0 ? sync.cohort_height - 1 : 0;  // the peers name one past their tip
+        in.block_confirmed = confirmed;
         return pb::startup_checks(in);
     };
-    // a starting block not deep enough yet: the start waits here, before the store, the relay and the listener
+    // a starting block not deep enough yet, not reached by the node's own walk yet, or older than its rows: the start
+    // waits here, before the store, the relay and the listener
     std::signal(SIGINT, on_sigint);
     std::signal(SIGTERM, on_sigint);
     const auto wait_clock_s = []() { return pb::RelayClock::system().mono_ms() / 1000; };
     std::uint64_t last_wait_line_s = wait_clock_s();
-    const pb::StartOutcome so = pb::start_when_deep(
+    const pb::StartOutcome so = pb::start_when_ready(pb::StartIo{
+            [&] { pb::follower_pump(chain, rows); },  // the follower goes on as in the serve loop
             checks_now,
+            [nn](const pb::GenesisSpec& g, bool begin) {
+                if (begin) nn->begin_block_ask(g.height, g.block_hash);
+                return pb::start_ask_of(nn->poll_block_ask());
+            },
             [&] {
-                // the follower goes on as in the serve loop: the consumer frontier
-                if (chain.set_booking_frontier)
-                    if (const auto f = rows.frontier()) chain.set_booking_frontier(*f);
                 if (!g_stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 return !g_stop.load();
             },
@@ -1071,9 +1096,13 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 const std::uint64_t now = wait_clock_s();
                 if (!first && (cfg.status_every_s == 0 || now < last_wait_line_s + cfg.status_every_s)) return;
                 last_wait_line_s = now;
-                std::printf("%s\n", (r != nullptr ? pb::start_wait_line(*r) : pb::start_weights_line()).c_str());
+                std::printf("%s\n", pb::start_line(r).c_str());
                 std::fflush(stdout);
-            });
+            },
+            [](const std::string& l) {
+                std::printf("%s\n", l.c_str());
+                std::fflush(nullptr);
+            }});
     if (so.stopped) {
         std::string w;
         if (!rows.save(w)) std::printf("follower: row weights save FAILED: %s\n", w.c_str());
@@ -1088,18 +1117,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         return 2;
     }
     if (sr.raw_warning) std::printf("%s\n", std::string(pb::kRawGenesisWarning).c_str());
+    for (const std::string& l : sr.notes) std::printf("%s\n", l.c_str());
     std::printf("%s\n", pb::identity_line(sr.identity).c_str());
-    const auto p0 = nn->index().by_height(sr.identity.height);
-    if (!p0) {
-        std::printf("REFUSED: the Monero block at H=%llu is not on this node's chain (tip %llu)\n",
-                    static_cast<unsigned long long>(sr.identity.height), static_cast<unsigned long long>(tip->height));
-        backend->stop();
-        return 2;
-    }
 
     pb::PathbNodeConfig nc;
     nc.identity = sr.identity;
-    nc.genesis_prev = p0->id;
+    nc.genesis_prev = sr.genesis_prev;  // the id the checks read, whatever became of its row since
     nc.rules_g = G;
     nc.T = sr.T;
     nc.p = P;
@@ -1223,11 +1246,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         if (!b) return std::nullopt;
         return b->id;
     };
-    io.monero_oldest_row = [nn]() -> std::optional<std::uint64_t> {
-        const auto r = nn->index().oldest_row();
-        if (!r) return std::nullopt;
-        return r->height;
-    };
+    io.monero_oldest_row = oldest_row;
     io.tx_source = [&cur_cands]() { return cur_cands; };
     io.monero_synced = [nn]() { return nn->index().sync_state().synced; };
     io.launch_sign = [&sign]() { return sign.sign(); };
@@ -1531,16 +1550,24 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         s.stated_vote = vote;
         jobs.bind(en, s);
     });
-    if (const std::string e = listener.bind(); !e.empty()) {
+    // the miners' port: now, or by the serve loop for a start that waited for the node's own walk (MinersPort)
+    pb::MinersPort miners_port(so);
+    const auto open_miners_port = [&]() -> std::string {
+        if (std::string e = listener.bind(); !e.empty()) return e;
+        listener.start();
+        std::printf("stratum: listening on %s:%u (min-diff shift %u)\n", cfg.stratum_bind_host.c_str(),
+                    static_cast<unsigned>(listener.bound_port()), static_cast<unsigned>(g_stratum_min_diff_shift));
+        return {};
+    };
+    if (miners_port.later()) {
+        std::printf("%s\n", pb::miners_port_later_line(cfg.stratum_bind_host, cfg.stratum_bind_port).c_str());
+    } else if (const std::string e = open_miners_port(); !e.empty()) {
         std::printf("REFUSED: %s\n", e.c_str());
         rxio.keyer->stop();
         relay->stop();
         backend->stop();
         return 2;
     }
-    listener.start();
-    std::printf("stratum: listening on %s:%u (min-diff shift %u)\n", cfg.stratum_bind_host.c_str(),
-                static_cast<unsigned>(listener.bound_port()), static_cast<unsigned>(g_stratum_min_diff_shift));
 
     // ---- --mine: the in-process CPU miner on its own job slot ----
     std::unique_ptr<::c2pool::xmr::msr::MsrBoost> msr_boost;
@@ -1749,6 +1776,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 
     AltBytes alt_bytes;
     bool sign_refused = false;  // the loop ended by a launch sign that was not written, not by a stop signal
+    bool port_refused = false;  // the loop ended by a miners' port that did not open when its time came
     while (!g_stop.load()) {
         const std::uint64_t now = mono_s();
         apply_alt_bytes(cfg, rows, nn->index(), alt_bytes, "follower");
@@ -1783,6 +1811,13 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         for (const pb::NodeEventResult& r : own_runner.run_kept()) count_own(r);  // the kept own shares
         if (inject_pump) inject_pump();
         if (publisher) publisher->tick();
+        if (miners_port.later() && miners_port.due(nn->index().sync_state().synced)) {
+            if (const std::string e = open_miners_port(); !e.empty()) {
+                std::printf("REFUSED: %s\n", e.c_str());
+                port_refused = true;
+                break;
+            }
+        }
         if (g_relay_partition_req.exchange(false) && g_relay_partition_s) {
             relay->partition_for(std::chrono::seconds(g_relay_partition_s));
             std::printf("relay: PARTITION for %u s (SIGUSR1)\n", g_relay_partition_s);
@@ -2383,7 +2418,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     for (const std::string& l : listener.drain_log()) std::printf("  [stratum] %s\n", l.c_str());
     backend->stop();
     std::printf("c2pool-v37-xmr: stopped\n");
-    return sign_refused ? 2 : 0;
+    return sign_refused || port_refused ? 2 : 0;
 }
 
 // ---------------------------------------------------------------------------
