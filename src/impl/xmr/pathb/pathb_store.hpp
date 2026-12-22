@@ -289,6 +289,46 @@ inline std::optional<StoreHead> decode_phead(const std::string& v) {
     return h;
 }
 
+// Does a head name the pool_id and G its directory is named by?
+inline bool head_names(const StoreHead& h, const Hash32& dir_pool_id, const Hash32& dir_rules_g) {
+    return h.identity.pool_id == dir_pool_id && h.rules_g == dir_rules_g && h.genesis_id == h.identity.pool_id;
+}
+
+// K_PHEAD alone, before any load: what a start asks the store of the node's own directory. None: no head, one that does
+// not decode, or one that names another pool_id or G than the directory. Nothing else of the store is read: a head says
+// where the writer's chain began and how far it was, not that the store loads.
+inline std::optional<StoreHead> read_store_head(PathbKv& kv, const Hash32& dir_pool_id, const Hash32& dir_rules_g,
+                                                std::uint32_t chain = 0) {
+    const KvRead hv = kv.read(store_keys::phead(chain));
+    if (hv.status != KvRead::Status::Value) return std::nullopt;
+    std::optional<StoreHead> head = decode_phead(hv.value);
+    if (head && !head_names(*head, dir_pool_id, dir_rules_g)) return std::nullopt;
+    return head;
+}
+
+// The starting block's height a store was begun at: position 0 lies one block above it.
+inline std::uint64_t head_starting_height(const StoreHead& h) noexcept { return h.h0 == 0 ? 0 : h.h0 - 1; }
+
+// The height of the identity given at a start against the head of the node's own store of that pool. The pool id fixes
+// the network, the chain id, the block hash and the headline; the height is the one thing outside it, so it alone is
+// compared. "" = the store began there; else the refusal, both heights named.
+inline std::string store_height_refusal(const StoreHead& head, const PoolIdentity& id) {
+    const std::optional<GenesisPosition> g0 = genesis_position(id);
+    if (g0 && head.h0 == g0->height) return {};
+    return "genesis: the pool identity given says H=" + std::to_string(id.height) +
+           ", but this node's own store of this pool began at H=" + std::to_string(head_starting_height(head)) +
+           ": check the height given; the store stays as it is";
+}
+
+// One line when the same pool is given in the other form than the store was written with (derived, raw): the pool id is
+// the same and the start goes on.
+inline std::optional<std::string> store_form_line(const StoreHead& head, const PoolIdentity& id) {
+    if (head.identity.form == id.form) return std::nullopt;
+    const auto name = [](GenesisForm f) { return std::string(f == GenesisForm::Derived ? "derived" : "raw"); };
+    return "start: this node's own store of this pool was written with a " + name(head.identity.form) +
+           " pool genesis, the one given is " + name(id.form) + ": the pool is the same, the start goes on";
+}
+
 // ---------------------------------------------------------------------------
 // K_PCARRIER
 // ---------------------------------------------------------------------------
@@ -1031,8 +1071,7 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
     }
     const std::optional<StoreHead> head = decode_phead(hv.value);
     if (!head) return fail(StoreFault::BadHead);
-    if (head->identity.pool_id != dir_pool_id || head->rules_g != dir_rules_g || head->genesis_id != head->identity.pool_id)
-        return fail(StoreFault::Identity);
+    if (!head_names(*head, dir_pool_id, dir_rules_g)) return fail(StoreFault::Identity);
     const StoreHead& H = *head;
     const std::uint64_t tip = H.best_pos;
     if (tip < H.root_pos || H.root_pos < H.first_pos || H.base_pos < H.root_pos || H.base_pos > tip)
