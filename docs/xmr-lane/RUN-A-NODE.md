@@ -463,10 +463,10 @@ it cannot write the launch sign (below), a node without it goes on.
 
 **The pool's first share stands on the newest Monero block,** 60 to 62 blocks
 above the starting block, and can itself be a Monero block. Every node refuses
-a first share that stands less than 60 or more than 95 blocks above it, without
-a strike. A program from before this rule makes one two blocks above it, so
-every node of a new pool needs a program with the rule. The two programs do not
-link; each logs
+a first share that stands more than 95 blocks above it and, on every network but
+regtest, one that stands less than 60 above it. There is no strike. A program
+from before this rule makes one two blocks above it, so every node of a new pool
+needs a program with the rule. The two programs do not link; each logs
 `HELLO REFUSED: LANE_RULES_MISMATCH refused field=fresh_max -> drop`. Update
 the older one.
 
