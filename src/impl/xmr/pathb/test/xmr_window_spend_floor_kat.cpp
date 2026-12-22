@@ -343,6 +343,10 @@ void own_units() {
         const pb::WinEval w = eval(mid);
         check(w.oldest_bin == 10 && w.window.W == pb::Work(6020000) && w.window.weight.size() == 3,
               "no own share: the bin sets no bound and does not end the window: three bins, W 6,020,000");
+        // the bound read above such a bin holds below it: 3,000,000 x 47,885 is under 150,000,000,000
+        const pb::WinEval held = eval({{12, {e(1, 3000000, 40)}}, {11, {carried(2, 20000, 40, 70)}}, {10, {e(3, 150000000000ull, 20)}}});
+        check(held.oldest_bin == 11 && held.read == 3 && held.window.W == pb::Work(3020000),
+              "no own share: the bound of the newer bins holds past it");
         // the receipts' bin stands above the newest own share, 18,180, that fails alone at 900,018,180 > 870.5 million
         const std::vector<pb::WinBin> top{{12, {carried(1, 900000000, 40, 70)}}, {11, {e(2, 18180, 39), e(3, 18180, 38)}},
                                           {10, {e(4, 3000000, 20)}}};
