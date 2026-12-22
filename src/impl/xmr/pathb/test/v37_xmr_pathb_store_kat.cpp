@@ -640,7 +640,7 @@ void head_reads() {
         const std::string below = pb::store_height_refusal(*h, id);
         check(same.empty() && !below.empty() && above.find("says H=" + std::to_string(kPoolH + 1)) != std::string::npos
                       && above.find("began at H=" + std::to_string(kPoolH) + ":") != std::string::npos,
-              "(9) the store's starting height: the same one passes, another one is refused with both named: " + above);
+              "(9) the store's starting height: the same one passes, another one is refused with both named");
         // the same pool given in the other form: a line, no refusal
         pb::PoolIdentity derived = h->identity;
         derived.form = pb::GenesisForm::Derived;

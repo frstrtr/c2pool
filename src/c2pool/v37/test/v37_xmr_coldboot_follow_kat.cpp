@@ -31,6 +31,19 @@
 //   W2     the same walk with nobody draining the queue: the download stops at
 //          the queue's hold, far below the starting block, and the start is
 //          still waiting when it is stopped: what W1 holds on to.
+//   O1-O8  starts on an old pool: the index walked 3,000 blocks at the shipped
+//          2,048 rows, the starting block near the first of them and long
+//          trimmed. A node with its own store starts at once and asks nobody
+//          (also one that resumed its index from a snapshot); a newcomer asks
+//          a Monero peer and starts on its answer; a wrong height and a wrong
+//          hash are refused; another headline is another pool that starts, as
+//          it does while the row is held; a raw identity starts with its store
+//          only; a pool one day old starts on the row and asks nobody.
+//   L1     what "synced" means to the launch order: level with the connected
+//          Monero peers. A node whose only peer is itself still syncing at the
+//          launch day counts the order, however far the network is; one more
+//          peer at the network's tip and it does not. Pinned as it is: the
+//          guide says that the monerod a node connects to must be synced.
 //
 // Network-free, RandomX-free. Nonzero exit on any failure.
 // ===========================================================================
@@ -358,9 +371,9 @@ struct BlockPeer {
 struct NodeWalk {
     pb::StartOutcome out;
     bool started = false;
-    std::string why;
-    std::uint64_t tip = 0, events = 0, passes = 0, ask_lines = 0;
-    std::size_t asks = 0;
+    std::string why, say;
+    std::uint64_t tip = 0, events = 0, passes = 0;
+    std::size_t asks = 0, ask_lines = 0;
     nat::rt::NativeNode::ChainEventQueueStats queue{};
     Hash at_h{};
 };
@@ -407,7 +420,10 @@ NodeWalk node_walk(const std::filesystem::path& dir, bool drains) {
                 return ++r.passes < 2500;
             },
             [](const pb::StartupResult*, bool) {},
-            [&](const std::string&) { ++r.ask_lines; }});
+            [&](const std::string& l) {
+                ++r.ask_lines;
+                r.say += l;
+            }});
     if (const auto t = node.index().tip()) r.tip = t->height;
     if (const auto b = node.index().by_height(WALK_H)) r.at_h = b->id;
     r.events = node.mainchain_events_seen();
@@ -421,6 +437,66 @@ std::string walk_detail(const NodeWalk& w) {
            std::to_string(w.queue.high_water) + " dropped=" + std::to_string(w.queue.dropped) + " passes=" +
            std::to_string(w.passes) + " asks=" + std::to_string(w.asks) + (w.why.empty() ? "" : " why=" + w.why) +
            (w.out.result.why.empty() ? "" : " refused=" + w.out.result.why);
+}
+
+// ---- the start on an old pool ---------------------------------------------------
+// An index walked to `ix`'s network tip with its follower rows.
+void walk_up(Index& ix, Consumer& k) {
+    for (int i = 0; i < 2500 && ix.tip() < ix.net_tip; ++i) {
+        (void)ix.sync_round(); peer_sync(ix);
+        (void)k.pass(ix);
+    }
+}
+// A start over those checks to its end, with one Monero peer that holds the chain; at most `passes` pauses.
+struct StartRun {
+    pb::StartOutcome out;
+    std::size_t asks = 0, pauses = 0;
+    std::string say;
+};
+StartRun run_start(const Chain& c, StartChecks& checks) {
+    StartRun r;
+    BlockPeer peer(c);
+    r.out = pb::start_when_ready(pb::StartIo{
+            [] {},
+            [&](bool confirmed) { return checks(confirmed); },
+            [&](const pb::GenesisSpec& g, bool begin) { return peer(g, begin); },
+            [&] { return ++r.pauses < 5; },
+            [](const pb::StartupResult*, bool) {},
+            [&](const std::string& l) { r.say += l; }});
+    r.asks = peer.asks;
+    return r;
+}
+// The node's own store of the pool given, at a chain that began at `height`.
+void with_store(StartChecks& checks, std::uint64_t height) {
+    checks.in.store_head = [height](const pb::PoolIdentity& id) {
+        pb::StoreHead h;
+        h.identity = id;
+        h.genesis_id = id.pool_id;
+        h.h0 = height + 1;
+        h.best_pos = 1;
+        return std::optional<pb::StoreHead>(h);
+    };
+}
+void make_raw(StartChecks& checks, std::uint64_t height) {
+    checks.in.genesis_from.reset();
+    checks.in.raw.pool_genesis_height = std::to_string(height);
+}
+std::string start_detail(const StartRun& r) {
+    return "ok=" + std::to_string(r.out.result.ok()) + " stopped=" + std::to_string(r.out.stopped) + " asks=" +
+           std::to_string(r.asks) + " pauses=" + std::to_string(r.pauses) + (r.say.empty() ? "" : " \"" + r.say + "\"") +
+           (r.out.result.why.empty() ? "" : " refused: " + r.out.result.why);
+}
+bool refused_with(const StartRun& r, const std::string& text) {
+    return r.out.result.refused == pb::StartupStep::GenesisChain && r.out.result.why.find(text) != std::string::npos;
+}
+
+// What the launch order says of a launch node at the first position over this index, whose pool began at `height`.
+pb::LaunchReason launch_at(const Index& ix, std::uint64_t height) {
+    pb::LaunchInputs in;
+    in.given = in.first_position = in.derived = true;
+    in.synced = synced(ix);
+    in.depth = pb::starting_block_depth(ix.tip(), height);
+    return pb::launch_order(in);
 }
 
 } // namespace
@@ -456,12 +532,104 @@ int main() {
           W1.events == WALK_NT && W1.events > WALK_CAP && W1.queue.dropped == 0 && W1.queue.high_water < WALK_CAP / 2,
           walk_detail(W1));
     check("W1c a Monero peer was asked for the starting block once, when the wait began, and confirmed it",
-          W1.asks == 1 && W1.ask_lines == 1, walk_detail(W1));
+          W1.asks == 1 && W1.ask_lines == 1 && W1.say.find("it is at H=" + std::to_string(WALK_H)) != std::string::npos,
+          walk_detail(W1));
     const NodeWalk W2 = node_walk(tmp / "undrained", false);
     check("W2 with nobody draining the queue the download stops at the queue's hold and the start is still waiting",
           W2.started && W2.out.stopped && W2.out.result.waits() && W2.tip < WALK_H && W2.queue.high_water >= WALK_CAP / 2 &&
               W2.queue.dropped == 0,
           walk_detail(W2));
+
+    std::printf("-- O: starts on an old pool, its starting block long out of the rows --\n");
+    {
+        constexpr std::uint64_t OLD = pb::kGenesisMinDepth;        // near the first rows, deep enough ever since
+        constexpr std::uint64_t DAY = GAP - pb::kGenesisMinDepth;  // a pool whose starting block is still among the rows
+        Index ix(c, GAP, 2048, 1024, WINDOW);
+        Consumer k((tmp / "old_rows").string());
+        k.bind(ix);
+        peer_sync(ix);
+        walk_up(ix, k);
+        const auto oldest = ix.idx->oldest_row();
+        check("O1 the index walked 3,000 blocks and keeps 2,048 rows: the starting block's row is gone",
+              ix.tip() == GAP && oldest && oldest->height == GAP + 1 - 2048 && oldest->height > OLD && !ix.idx->by_height(OLD));
+        StartChecks own(*ix.idx, k.rows, genesis_from(c, OLD));
+        with_store(own, OLD);
+        const StartRun O2 = run_start(c, own);
+        check("O2 a restart with the node's own store: it starts at once, on the block the identity names, and asks nobody",
+              O2.out.result.ok() && O2.asks == 0 && O2.pauses == 0 && !O2.out.walked && O2.out.result.genesis_prev == c.ids[OLD],
+              start_detail(O2));
+        std::vector<std::uint8_t> image;
+        std::string why;
+        const bool saved = ix.idx->save_snapshot(image, why);
+        Index re(c, GAP, 2048, 1024, WINDOW);
+        Consumer kr((tmp / "resumed_rows").string());
+        kr.bind(re);
+        const bool resumed = saved && re.idx->load_snapshot(image, why);
+        StartChecks back(*re.idx, kr.rows, genesis_from(c, OLD));
+        with_store(back, OLD);
+        const StartRun O3 = run_start(c, back);
+        check("O3 the same on an index resumed from a snapshot, before any new row",
+              resumed && O3.out.result.ok() && O3.asks == 0 && O3.pauses == 0 && !re.idx->by_height(OLD),
+              start_detail(O3) + " " + why);
+        StartChecks fresh(*ix.idx, k.rows, genesis_from(c, OLD));
+        const StartRun O4 = run_start(c, fresh);
+        check("O4 a newcomer: a Monero peer is asked for the block once, its bytes and height are judged, the node starts",
+              O4.out.result.ok() && O4.asks == 1 && O4.out.result.genesis_prev == c.ids[OLD] &&
+                  O4.say.find("confirmed") != std::string::npos,
+              start_detail(O4));
+        StartChecks low(*ix.idx, k.rows, std::to_string(OLD + 1) + ":" + hex(c.ids[OLD]) + ":a headline");
+        const StartRun O5a = run_start(c, low);
+        StartChecks foreign(*ix.idx, k.rows, std::to_string(OLD) + ":" + hex(tag_id(OLD)) + ":a headline");
+        const StartRun O5b = run_start(c, foreign);
+        check("O5 a newcomer's wrong height, or a hash nobody has: refused, and nothing starts",
+              refused_with(O5a, "is at height " + std::to_string(OLD) + ",") && refused_with(O5b, "none served it"),
+              start_detail(O5a) + "; " + start_detail(O5b));
+        StartChecks title(*ix.idx, k.rows, std::to_string(OLD) + ":" + hex(c.ids[OLD]) + ":another headline");
+        const StartRun O6 = run_start(c, title);
+        StartChecks held(*ix.idx, k.rows, std::to_string(DAY) + ":" + hex(c.ids[DAY]) + ":another headline");
+        const StartRun O6h = run_start(c, held);
+        check("O6 another headline is another pool on the same block: it starts, below the rows as with the row held",
+              O6.out.result.ok() && O6h.out.result.ok() &&
+                  O6.out.result.identity.pool_id != O4.out.result.identity.pool_id,
+              start_detail(O6) + "; " + start_detail(O6h));
+        StartChecks raw(*ix.idx, k.rows, {});
+        make_raw(raw, OLD);
+        const StartRun O7a = run_start(c, raw);
+        with_store(raw, OLD);
+        const StartRun O7b = run_start(c, raw);
+        check("O7 a raw identity: a newcomer is refused in words, a node with its store starts; neither asks",
+              refused_with(O7a, "names no block") && O7b.out.result.ok() && O7a.asks == 0 && O7b.asks == 0,
+              start_detail(O7a) + "; " + start_detail(O7b));
+        StartChecks day(*ix.idx, k.rows, genesis_from(c, DAY));
+        const StartRun O8 = run_start(c, day);
+        check("O8 a pool whose starting block is among the rows: any node starts on the row and asks nobody",
+              O8.out.result.ok() && O8.asks == 0 && O8.pauses == 0 && O8.out.result.genesis_prev == c.ids[DAY],
+              start_detail(O8));
+    }
+
+    std::printf("-- L: what \"synced\" means to the launch order --\n");
+    {
+        constexpr std::uint64_t H = pb::kGenesisMinDepth;
+        Index ix(c, H + pb::kLaunchDepthFirst, 2048, 1024, WINDOW);
+        Consumer k((tmp / "launch_rows").string());
+        k.bind(ix);
+        peer_sync(ix);
+        walk_up(ix, k);
+        const bool counts = synced(ix) && launch_at(ix, H) == pb::LaunchReason::Counts;
+        nat::PeerRef p; p.peer_id = 8; p.addr = "127.0.0.1:2";
+        nat::PeerSyncData d; d.current_height = GAP + 1; d.top_id = c.ids[GAP]; d.top_version = 0;
+        ix.idx->on_peer_sync_data(p, d);
+        const bool waits = !synced(ix) && launch_at(ix, H) == pb::LaunchReason::NotSynced;
+        ix.net_tip = GAP;
+        peer_sync(ix);
+        walk_up(ix, k);
+        const bool late = synced(ix) && launch_at(ix, H) == pb::LaunchReason::TooLate;
+        check("L1 synced is level with the connected Monero peers: the order counts beside one still syncing at the launch "
+              "day, not once a peer at the network's tip is there, and is too late when the walk is done",
+              counts && waits && late,
+              "counts=" + std::to_string(counts) + " waits=" + std::to_string(waits) + " late=" + std::to_string(late) +
+                  " tip=" + std::to_string(ix.tip()));
+    }
 
     std::filesystem::remove_all(tmp);
     std::printf("== %s (%d failure(s)) ==\n", g_fail ? "FAIL" : "PASS", g_fail);
