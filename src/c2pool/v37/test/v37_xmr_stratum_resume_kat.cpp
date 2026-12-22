@@ -77,6 +77,9 @@
 //        on it is answered "Stale share", and one on a younger job is OK. A job
 //        the source dropped before the session was given its next one: "Stale
 //        share" too.
+//   SR16 a job that goes while 24 good shares on it wait in the listener's
+//        queue: each is answered "Stale share" without a hash and gives its
+//        token back, so the next good share, on the next job, is OK: no ban.
 // Stub verifier (no RandomX), no monerod. Ephemeral loopback port.
 // Nonzero exit on any failure.
 // ===========================================================================
@@ -1153,6 +1156,76 @@ int main() {
               "r5='" + r5.substr(0, 90) + "'");
         ::close(c);
         L15.stop();
+    }
+    // ── SR16: a job that goes while its shares wait in the queue ────────────
+    {
+        std::atomic<std::uint64_t> now16{0};
+        const std::uint64_t life = pb::PathbJobSource::job_life_ms(1000);   // as in SR15
+        pb::PathbJobSource js16(stub_make);
+        js16.set_job_life(life, pb::PathbJobSource::job_ids_most(1000, 10), [&now16] { return now16.load(); });
+        const pb::PathbTemplate t16 = stub_template(46);
+        const auto next = [&] { (void)js16.set_template(t16, stub_network(t16, 0)); };
+        next();
+        HeldVerifier v16;
+        JobSink s16(js16);
+        c2pool::v37n::xmr::o2::StratumListenerOptions o16;
+        o16.bind_host = "127.0.0.1"; o16.bind_port = 0;
+        c2pool::v37n::xmr::o2::StratumListener L16(js16, v16, s16, o16);
+        const auto base = Clock::now();
+        L16.set_now_fn([base] { return base; });   // the budget is not refilled
+        L16.set_session_binder([&js16](std::uint32_t en, const std::string&, const std::optional<std::uint32_t>&) {
+            js16.bind(en, pb::PathbSession{});
+        });
+        if (std::string e = L16.bind(); !e.empty()) { check("SR16 bind", false, e); return 1; }
+        L16.start();
+        const int b = connect_to(L16.bound_port());
+        send_line(b, kLogin);
+        const std::string jb = job_id_of(read_line(b, 3000));
+        const int a = connect_to(L16.bound_port());
+        send_line(a, kLogin);
+        const std::string ja = job_id_of(read_line(a, 3000));
+        // one share of each in its verification, then the next one of b, with 24 of a behind it (a turn each)
+        v16.allow(0);
+        send_line(b, submit_line(2, jb, 1));
+        bool held = comes_true([&] { return v16.hashes.load() == 1; });
+        send_line(a, submit_line(2, ja, 1));
+        v16.allow(1);
+        held = held && comes_true([&] { return v16.hashes.load() == 2; });
+        std::string many;
+        for (std::uint32_t i = 0; i < 24; ++i) many += submit_line(10 + i, ja, 100 + i) + (i < 23 ? "\n" : "");   // the burst
+        send_line(b, submit_line(3, jb, 2));
+        send_line(a, many);
+        v16.allow(2);
+        held = held && comes_true([&] { return v16.hashes.load() == 3; }) && L16.stats().submits == 27;
+        // the job goes at the source: four newer ids give a job each, and its time passes
+        now16 = 1;
+        for (std::uint32_t k = 0; k < pb::PathbJobSource::kKeptTemplates; ++k) {
+            next();
+            js16.bind(200 + k, pb::PathbSession{});
+            strat::TemplateJob tj;
+            (void)js16.get_job(200 + k, tj);
+        }
+        now16 = 1 + life;
+        next();
+        v16.allow(-1);
+        const std::string first = read_line(a, 3000);
+        int stale = 0;
+        for (int i = 0; i < 24; ++i) stale += read_line(a, 3000).find("Stale share") != std::string::npos ? 1 : 0;
+        const int hashed = v16.hashes.load();
+        L16.notify_new_template();
+        const std::string fresh = job_id_of(read_line(a, 3000));
+        send_line(a, submit_line(50, fresh, 500));
+        const std::string r50 = read_line(a, 3000);
+        const auto st = L16.stats();
+        check("SR16 24 good shares whose job goes while they wait in the queue are answered \"Stale share\" without a hash and "
+              "keep their tokens: the next good share, on the next job, is OK, no ban",
+              !ja.empty() && !jb.empty() && held && ok_to(first, 2) && stale == 24 && hashed == 3 && !fresh.empty() &&
+                  ok_to(r50, 50) && st.submits_over_budget == 0 && st.bans == 0 && st.closed == 0,
+              "stale " + std::to_string(stale) + ", hashed " + std::to_string(hashed) + ", r50='" + r50.substr(0, 60) +
+                  "' over " + std::to_string(st.submits_over_budget));
+        ::close(a);
+        ::close(b);
+        L16.stop();
     }
     std::printf("  timing: cold-boot first job %ld ms, resume a2 %ld ms / b %ld ms, gap-end %ld ms\n", dA, dA2, dB, dC);
     std::printf("== %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);

@@ -63,8 +63,9 @@
 //     submit over it is dropped unverified and the connection is BANNED. It
 //     bounds what is UNPROVEN: a submit whose hash meets its job's target gives
 //     its token back, whatever the reply says ("Stale share" too), and so does
-//     one that this node could not hash; nothing else does. The job's target is
-//     the lane's, or the miner's "+diff" down to min_difficulty: at
+//     one that this node could not hash, or whose job went while it waited in
+//     the queue; nothing else does. The job's target is the lane's, or the
+//     miner's "+diff" down to min_difficulty: at
 //     --stratum-min-diff-shift s a token comes back for d_at / 2^s hashes. The
 //     refill is submit_rate (2 x 2^s / T, s = --stratum-min-diff-shift; 0.2/s
 //     at s 0), or the budget set from d_at (set_stratum_budget). With
@@ -730,6 +731,7 @@ private:
             std::uint64_t arrival = 0;               // the read that ended its line
             std::optional<std::pair<std::uint32_t, std::uint32_t>> pair;   // its (job id, nonce); none: it does not parse
             bool claims = false;                     // its `result` claims a Monero block (the order only)
+            bool held = false;                       // its job was held when its line was read (job_held)
         };
         std::deque<Pending> pending;                 // submits awaiting verification, by arrival
         std::size_t claims = 0;                      // ... those that claim a Monero block among them
@@ -1697,7 +1699,7 @@ private:
         return f;
     }
 
-    // One token of the submit budget back: the submit proved its work, or this node could not hash it (verify_submit).
+    // One token of the submit budget back (verify_submit says when; a displaced submit's own: take_submit).
     void give_back(Client& c) const { c.tokens = std::min(m_opts.submit_burst, c.tokens + 1.0); }
 
     // A (job id, nonce) that this connection has submitted, its job still in the session's ring.
@@ -1722,6 +1724,13 @@ private:
     // ... and one that went unverified: it may come again.
     static void forget(Client& c, const std::pair<std::uint32_t, std::uint32_t>& pair) {
         if (const auto j = c.seen.find(pair.first); j != c.seen.end()) j->second.erase(pair.second);
+    }
+
+    // The session keeps the job and the template source holds it: a submit on it can be hashed now. Asked as its line is
+    // read; when its turn comes and the job is gone, it went while the submit waited here.
+    bool job_held(const Client& c, std::uint32_t job_id) const {
+        strat::XmrStratumSession::SavedJob job;
+        return c.session->find_job(job_id, job) && m_templates.holds_job(job.template_id, job.extra_nonce);
     }
 
     // The submit's `result` claims a Monero block, by the newest template's difficulty. Read for the order only: nobody
@@ -1796,10 +1805,11 @@ private:
             m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
             return Take::Duplicate;
         }
-        Client::Pending p{req_id, std::move(f), c.arrived, std::nullopt, claims};
+        Client::Pending p{req_id, std::move(f), c.arrived, std::nullopt, claims, false};
         if (parsed) {
             remember(c, ps);
             p.pair = std::make_pair(ps.job_id, ps.nonce);
+            p.held = job_held(c, ps.job_id);
         }
         c.pending.push_back(std::move(p));
         ++m_pending_total;
@@ -1879,7 +1889,7 @@ private:
         it->second.turn = m_turn;
         const bool waited = reads_no_further(it->second);
         const Client::Pending job = take_out(it->second, first_in(it->second));
-        verify_submit(cid, job.req_id, job.f, job.arrival);
+        verify_submit(cid, job);
         if (Client* c = held(cid); c && c->stopped && c->pending.empty()) c->dead = true;   // its last one: reap() erases it
         if (waited) serve_lines(cid);   // it has its verdict: the lines that waited for it are served
     }
@@ -1887,15 +1897,16 @@ private:
     // With the connection closed the submit is verified, and its share and Monero block go to the sink, as with it
     // open: the session (its jobs, its login) is the entry's. Only the reply, the score and the ban are the
     // connection's: none is left, so a malformed or low-difficulty submit just leaves the queue.
-    void verify_submit(std::uint64_t cid, std::uint32_t req_id, const strat::SubmitFields& f, std::uint64_t arrival) {
+    void verify_submit(std::uint64_t cid, const Client::Pending& s) {
         Client* c = held(cid);
         if (!c) return;
+        const strat::SubmitFields& f = s.f;
         c->last_reply_error = false;
         c->last_reply_msg.clear();
         c->displaced = 0;   // its verdict comes, whatever it is
         const bool was_closed = c->stopped;   // no reply can fail then: false says malformed
         strat::SubmitProof proof = strat::SubmitProof::None;
-        if (!m_server.handle_submit(*c->session, req_id, f, arrival, &proof)) {
+        if (!m_server.handle_submit(*c->session, s.req_id, f, s.arrival, &proof)) {
             if (was_closed) {
                 m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
                 log("client " + std::to_string(cid) + " submit REJECTED: malformed fields");
@@ -1906,7 +1917,10 @@ private:
         }
         c = held(cid);
         if (!c) return;
-        if (proof == strat::SubmitProof::Met || proof == strat::SubmitProof::NotChecked) give_back(*c);
+        // Its token comes back when its work is proven, and when it has no hash through this node's doing: none could be
+        // computed, or its job went while it waited here. No hash was made for it then, so none is wasted.
+        const bool went = proof == strat::SubmitProof::None && s.held;
+        if (proof == strat::SubmitProof::Met || proof == strat::SubmitProof::NotChecked || went) give_back(*c);
         if (c->last_reply_error) {
             m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
             log("client " + std::to_string(cid) + " submit REJECTED: " +
