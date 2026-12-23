@@ -2264,8 +2264,11 @@ public:
     // store). The MMR, K_BLHASH, K_BLEAF and K_AR are kept; A's bound-work
     // profile keeps the work it counted (its work below the floor in the same
     // batch, K_BWORK, loaded at a restart: a full node's, and a joined node's
-    // from x1 + 1). Nothing while poisoned, after a load failure, or while a
-    // join attempt runs (it reads A).
+    // from x1 + 1). Whether or not the root moves, the placements of the bins
+    // that no judgement reaches any more leave the memory, and the memory only
+    // (BinStore::prune_entries at its highest floor; their sealed buckets stay).
+    // Nothing while poisoned, after a load failure, or while a join attempt runs
+    // (it reads A).
     struct PruneReport {
         PruneFloors floors;
         bool floors_set = false;   // the floors computed (none while poisoned, after a load failure, during an attempt)
@@ -2296,6 +2299,7 @@ public:
         out.root = tree_->genesis().pos;
         out.first = store_->first_record_pos();
         if (stopped() || load_failed_ || attempting_) return out;
+        store_->prune_entries(UINT64_MAX);  // lowered there to entry_floor_limit()
         out.floors = prune_floors(now_s);
         out.floors_set = true;
         if (cfg_.body_keep || cfg_.header_keep) {  // the Monero rows as if neither were given (monero_rows_floor)

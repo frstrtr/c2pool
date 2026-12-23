@@ -761,6 +761,12 @@
 //                and on the sealed side carrier the same BAN and the same
 //                placement, windows and mmr_root; R - J_0 - 1 outside both
 //                view horizons;
+//   prunefloor   the prune step drops the placements of the bins that no
+//                judgement reaches any more, also where the root stays, not
+//                during a join attempt: beside a node that keeps them all,
+//                the same verdicts at the deepest forks, the same switch at
+//                the journal's base, the same chain mined, before and after
+//                a restart;
 //   eboldbranch  side carriers on R - J_0 and R - 1 settled before the
 //                prune: in the restarted node's tree only; a carrier on them
 //                DEFERs there (parked, not placed, no verdict);
@@ -6411,6 +6417,163 @@ void ebedges() {
               "ebedges (J 64, L 4,000, D_net 100 x): the store restarts: root_pos() = base_pos() = L - J, no adopt bound; "
               "the never-restarted node's base_pos() R");
         if (b != SIZE_MAX) ebedges_at(h, b, t, sn.n, R, 0xEE00000, "ebedges (J 64, L 4,000, D_net 100 x) ");
+    }
+}
+
+// prunefloor (J 64, L 4,000, R = L - J; the Monero difficulty 100 x the default: the windows read sealed buckets far below
+// their open bins; no bin is sealed at the body floor, so the prune leaves the tree's root at position 0). f(L) = f(L, J) as
+// in ebrestart. Two nodes on one chain, one of them pruned while it runs, the other never:
+//   floor    after the step entry_floor() = f(L), above b0, though the root stays; as many placed ids as placements in the
+//            bins, fewer than before; the bins from f(L) on hold what the never-pruned node's hold;
+//   edges    ebedges_at, at two nodes of its own: carriers and late receipts at the deepest forks a view opens;
+//   switch   a heavier branch on R, the deepest place the journal rewinds to: at both the same step switches, as many
+//            receipts wait again, the same lane digest; then 24 positions mined by both, the same digest after each;
+//   attempt  a step inside a join attempt leaves the floor; the next one after it moves it to f of the tip;
+//   restart  a node with a store, pruned while it runs 24 positions later (nothing written), and the node restarted from
+//            that store: the floor and the bins the same; 24 positions more, two bins sealed: the never-pruned node's digest.
+void prunefloor() {
+    using namespace ebn;
+    using TA = pb::PathbNodeTestAccess;
+    static const KatNet net(kMonDiff * 100);
+    const std::uint64_t J = 64, L = 4000, R = L - J;
+    KatStoreNode sn(net, J);
+    store_chain(sn, L, 0xE7, 2, 1301);
+    const auto placed = [](const pb::PathbNode& n) { return n.store().view_at(n.tree().best().id).placement_count(); };
+    const auto whole = [&placed](const pb::PathbNode& n) {  // as many placed ids as placements in the bins
+        std::size_t in_bins = 0;
+        for (const auto& [bin, v] : n.store().placements_by_bin()) in_bins += v.size();
+        return in_bins == placed(n);
+    };
+    const auto bins_as = [](const pb::PathbNode& x, const pb::PathbNode& y) {  // from x's floor on
+        const pb::CarrierNode& tip = x.tree().best();
+        return same_bins(x.store(), y.store(), tip.id, x.store().entry_floor(), tip.H + P.fresh_max);
+    };
+    Harness h(net);
+    constexpr std::size_t t = 0, b = 1;  // never pruned; pruned while it runs
+    h.nodes.push_back(node_from(h, sn.n, J, t));
+    h.nodes.push_back(node_from(h, sn.n, J, b));
+    const std::size_t all = placed(h[b]);
+    const bool before = h[b].store().entry_floor() == 0 && whole(h[b]);
+    const pb::PathbNode::PruneReport p1 = h[b].prune(h.now);
+    const std::uint64_t f1 = h[b].store().entry_floor();
+    std::printf("  prunefloor: %zu placements, %zu after the step; entry_floor %llu (b0 %llu), root %llu\n", all,
+                placed(h[b]), (unsigned long long)f1, (unsigned long long)kLaneB0, (unsigned long long)p1.root);
+    check(before && p1.floors_set && p1.root == 0 && p1.first == 0 && f1 == floor_at(L, J) && f1 > kLaneB0
+                  && h[t].store().entry_floor() == 0,
+          "prunefloor floor: the root stays at position 0 and the entry floor moves to f(L) = " + std::to_string(f1));
+    check(whole(h[b]) && placed(h[b]) < all && placed(h[t]) == all && bins_as(h[b], h[t]),
+          "prunefloor floor: the placed ids go with their bins; the bins from the floor on are the never-pruned node's");
+    // edges: two nodes of their own, because the last carrier of ebedges_at leaves both of them stopped (it has no view)
+    {
+        Harness g(net);
+        g.nodes.push_back(node_from(g, sn.n, J, t));
+        g.nodes.push_back(node_from(g, sn.n, J, b));
+        const pb::PathbNode::PruneReport p = g[b].prune(g.now);
+        check(p.floors_set && g[b].store().entry_floor() == f1, "prunefloor edges: the same step at a second pair of nodes");
+        ebedges_at(g, b, t, sn.n, R, 0xEF00000, "prunefloor edges (J 64, L 4,000, D_net 100 x; pruned, not restarted) ");
+    }
+    // switch
+    {
+        KatNode side(sn.n);
+        pb::Hash32 on = *sn.n.store.best_at(R);
+        bool alike = h[b].store().base_pos() == R && h[t].store().base_pos() == R, switched = false;
+        std::uint64_t repended = 0;
+        for (std::uint64_t x = R + 1; x <= L + 12 && alike && !switched; ++x) {
+            const pb::CarrierBodyV3 c = carrier_on(side, on, h_pos(x), {}, 1 + x % 3, 0xEF80000 + x);
+            const bool built = admit_place(side, c, pb::CarrierRole::Closure).placed;
+            const std::vector<std::uint8_t> fr = frame_of(c);
+            const pb::NodeEventResult rt = TA::settle(h[t], 7, fr, TA::admit_closure(h[t], 7, fr));
+            const pb::NodeEventResult rb = TA::settle(h[b], 7, fr, TA::admit_closure(h[b], 7, fr));
+            switched = rt.action == pb::NodeAction::Switched;
+            alike = built && (switched || rt.action == pb::NodeAction::SideBranch) && rb.action == rt.action
+                    && rb.repended == rt.repended && rb.lost == rt.lost;
+            repended = rb.repended;
+            on = pb::receipt_id(c.own);
+        }
+        const auto waiting = [](const pb::PathbNode& n) {
+            std::set<pb::Hash32> out;
+            for (const pb::PendingReceipt* r : n.pending().all()) out.insert(r->id);
+            return out;
+        };
+        std::printf("  prunefloor: the branch on R leads at %llu, %llu receipts wait again\n",
+                    (unsigned long long)h[b].tree().best().pos, (unsigned long long)repended);
+        check(alike && switched && repended > 0 && h[b].tree().best().id == on && waiting(h[b]) == waiting(h[t])
+                      && h[b].lane_digest() == h[t].lane_digest() && whole(h[b]) && bins_as(h[b], h[t]),
+              "prunefloor switch: from the journal's base both nodes switch at the same share, the same receipts wait again ("
+                      + std::to_string(repended) + "), the same lane digest");
+    }
+    check(!h[b].poisoned() && !h[t].poisoned(), "prunefloor switch: both nodes run on");
+    TA::clear_pending(h[b]);  // the chain's own receipts are a scaffold's, without a coinbase: no carrier takes them
+    TA::clear_pending(h[t]);
+    h.q.clear();
+    h.mon_tip = h_pos(L);
+    bool same = true;
+    for (std::uint32_t i = 0; i < 24 && same; ++i) {
+        if (i % 12 == 0) h.mon_tip += 1;
+        same = h.mine(i % 2 == 0 ? b : t, i % 3, 920 + i).action == pb::NodeAction::Placed
+               && h[b].lane_digest() == h[t].lane_digest();
+    }
+    check(same && h[b].alarms().count() == h[t].alarms().count(),
+          "prunefloor switch: 24 positions mined by both after it: the same lane digest after each, no alarm more");
+    // attempt
+    {
+        const std::uint64_t f2 = floor_at(h[b].store().tip_pos(), J);
+        (void)h.mine(t, 0, 950, false);  // a tip that b does not hold
+        h.q.clear();
+        KatTransport tr(h, b);
+        tr.fake = [](std::uint64_t, const std::vector<std::uint8_t>&) { return std::vector<std::vector<std::uint8_t>>{}; };
+        std::size_t inside = 0;
+        bool stood = true;
+        tr.on_request = [&] {
+            ++inside;
+            const pb::PathbNode::PruneReport in = h[b].prune(h.now);
+            stood = stood && h[b].attempting() && !in.floors_set && h[b].store().entry_floor() == f1;
+        };
+        h[b].set_join_transport(&tr);
+        (void)h.hello(b, t);
+        const bool offered = h[b].offer_empty_store_tip(t);
+        const pb::JoinStep st = h[b].run_join();
+        h[b].set_join_transport(nullptr);
+        check(offered && st.report && !st.switched && inside > 0 && stood && f2 > f1,
+              "prunefloor attempt: the prune step inside a join attempt leaves the entry floor (" + std::to_string(inside)
+                      + " step(s))" + (st.report ? ": " + rep_desc(*st.report) : std::string()));
+        const pb::PathbNode::PruneReport p2 = h[b].prune(h.now);
+        check(p2.floors_set && p2.root == 0 && h[b].store().entry_floor() == f2 && whole(h[b]) && bins_as(h[b], h[t]),
+              "prunefloor attempt: the step after it moves the floor to f of the tip, " + std::to_string(f2));
+    }
+    // restart
+    {
+        Harness g(net);
+        const std::size_t k = load_node(g, sn.kv, g.config(kat_table(net), true, J));
+        const std::size_t u = g.nodes.size();
+        g.nodes.push_back(node_from(g, sn.n, J, u));  // never pruned
+        g.mon_tip = h_pos(L);
+        const auto mined = [&](std::uint32_t from, std::uint32_t n) {
+            bool ok = true;
+            for (std::uint32_t i = from; i < from + n && ok; ++i) {
+                if (i % 12 == 0) g.mon_tip += 1;
+                ok = g.mine(i % 2 == 0 ? k : u, i % 3, 960 + i).action == pb::NodeAction::Placed;
+                for (const std::unique_ptr<pb::PathbNode>& x : g.nodes) ok = ok && x->lane_digest() == g[u].lane_digest();
+            }
+            return ok;
+        };
+        const bool ran = mined(0, 24);
+        const std::uint64_t f0 = g[k].store().entry_floor();
+        const pb::PathbNode::PruneReport p = g[k].prune(g.now);
+        const std::uint64_t f = floor_at(L + 24, J);
+        MemoryKv kv = *g.kvs.back();
+        pb::StoreFault fault = pb::StoreFault::None;
+        const std::size_t r = reload_node(g, kv, J, &fault);
+        const bool up = r != SIZE_MAX;
+        check(ran && up && p.floors_set && !p.written && p.root == 0 && f0 == floor_at(L, J) && f > f0
+                      && g[k].store().entry_floor() == f && g[r].store().entry_floor() == f && whole(g[k]) && whole(g[r])
+                      && bins_as(g[k], g[u]) && bins_as(g[r], g[u]),
+              "prunefloor restart: pruned while it runs, and restarted from its store: the entry floor " + std::to_string(f)
+                      + " and the never-pruned node's bins from it on");
+        const std::uint64_t sealed = g[u].store().head().leaf_count;
+        check(up && mined(24, 24) && g[u].store().head().leaf_count == sealed + 2 && g[k].alarms().count() == 0
+                      && g[r].alarms().count() == 0,
+              "prunefloor restart: 24 positions more by both, two bins sealed: the never-pruned node's lane digest after each");
     }
 }
 
@@ -37421,6 +37584,7 @@ int main(int argc, char** argv) {
                                 {"ebraise", ebraise, 70, "prune_chain"},
                                 {"ebraisewire", ebraisewire, 20, "prune_chain"},
                                 {"ebedges", ebedges, 25, "prune_chain"},
+                                {"prunefloor", prunefloor, 25},  // an estimate from ebedges, whose second chain it grows
                                 {"eboldbranch", eboldbranch, 18, "prune_chain"},
                                 {"ebratchet", ebratchet, 12, "prune_chain"},
                                 {"below", below, 111},
