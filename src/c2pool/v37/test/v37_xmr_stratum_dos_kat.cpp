@@ -175,8 +175,10 @@
 // Nonzero exit on any failure.
 // ===========================================================================
 #include <arpa/inet.h>
+#include <linux/sockios.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -394,6 +396,14 @@ bool comes_true(Pred p) {
     }
     return p();
 }
+// All that `fd` sent is in the listener's socket: its side has confirmed every byte. A send alone does not say so: while
+// an earlier one is not confirmed yet, the socket may keep a small one back, and no reply of the listener hurries it.
+bool arrived(int fd) {
+    return comes_true([&] {
+        int left = -1;
+        return ::ioctl(fd, SIOCOUTQ, &left) == 0 && left == 0;
+    });
+}
 void reset_peer(int fd) {   // close with a reset
     linger lg{};
     lg.l_onoff = 1;    // test input: linger on with a zero time, so the close resets the connection
@@ -469,8 +479,8 @@ struct Rig {
         return held && asked && through;
     }
 };
-// The loop stopped in the template hook (at the signal of the same template no job is pushed): what is sent, closed or
-// set meanwhile it finds together, in the one pass that follows.
+// The loop stopped in the template hook (at the signal of the same template no job is pushed): what is sent on `fd`,
+// closed or set meanwhile it finds together, in the one pass that follows. It goes on when all of it is in its socket.
 struct Gate {
     std::atomic<int> calls{0};      // the hook's: at a template signal, and before another try (the job's seed asked for)
     std::atomic<bool> shut{false};
@@ -479,14 +489,15 @@ struct Gate {
         const auto until = Clock::now() + std::chrono::milliseconds(kEventLimitMs);   // no broken rule can hang the rig
         while (shut.load() && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    bool one_pass(o2::StratumListener& L, const std::function<void()>& meanwhile) {
+    bool one_pass(o2::StratumListener& L, int fd, const std::function<void()>& meanwhile) {
         const int before = calls.load();
         shut = true;
         L.notify_new_template();
         const bool stands = comes_true([&] { return calls.load() == before + 1; });
         meanwhile();
+        const bool there = arrived(fd);
         shut = false;
-        return stands;
+        return stands && there;
     }
 };
 std::size_t count_lines(const std::vector<std::string>& log, const std::string& what) {
@@ -2777,7 +2788,7 @@ int main() {
         send_line(fd, submit_req(7755, jid, 1));
         const bool wait = comes_true([&] { return R.L.stats().unhashed == 1; });
         const int asked = gate.calls.load();
-        const bool one = gate.one_pass(R.L, [&] {
+        const bool one = gate.one_pass(R.L, fd, [&] {
             at = kPause;
             send_line(fd, submit_req(7756, jid, 2));
         });
@@ -2913,7 +2924,7 @@ int main() {
         const bool wait = comes_true([&] { return R.L.stats().unhashed == 2; });
         R.ver.allow(0);
         R.ver.keyed = true;   // the clock stands: the two that wait are not due
-        const bool one = gate.one_pass(R.L, [&] {
+        const bool one = gate.one_pass(R.L, fb, [&] {
             send_raw(fb, submit_req(7800, jb, 1) + "\n" + submit_req(7801, jb, 2) + "\n");
             ::shutdown(fb, SHUT_WR);
         });
@@ -2925,7 +2936,7 @@ int main() {
               "then the open one, and the one whose connection closed while it waited",
               alone && gone && twice && wait && one && fresh && all && order.text().rfind("2:2 ", 0) == 0 && told == "+0 ",
               "order=" + order.text() + " told=" + told);
-        const bool next = gate.one_pass(R.L, [&] {
+        const bool next = gate.one_pass(R.L, fe, [&] {
             send_line(fe, submit_req(7800, je, 1));
             ::shutdown(fe, SHUT_WR);
         });
@@ -2958,7 +2969,7 @@ int main() {
                              "\n");   // the first claims a Monero block
         const bool wait = comes_true([&] { return R.L.stats().unhashed == 3; });
         std::thread stop;
-        const bool one = gate.one_pass(R.L, [&] {   // read in the pass in which the stop was asked for: tried after it
+        const bool one = gate.one_pass(R.L, fd, [&] {   // read in the pass in which the stop was asked for: tried after it
             send_line(fd, submit_req(7813, jid, 23, 'f'));
             stop = std::thread([&] { R.L.stop_intake(); });
             (void)comes_true([&] { return R.L.intake_stopped(); });
