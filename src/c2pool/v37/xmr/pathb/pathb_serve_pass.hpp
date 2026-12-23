@@ -215,23 +215,31 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
 //               miner halted, its queued hits handed back and each run through withdraw_miner_job to the hit function
 //               (main's on_hit), the gate open or closed
 //   3 kept      one run_kept() pass over the kept own shares
-//   4 listener  the listener stopped and joined: from here on nobody finds a Monero block, so none can be parked
+//   4 listener  its loop joined and the queued submits taken over (take_over), then every own share that waits, those
+//               submits with it, written to its file (keep, WaitingSharesFile). Only then the queued submits that claim a
+//               Monero block are hashed (run_claims), so that a block goes out now: nobody believes a claim, so all that is
+//               queued can be one, and the service that runs the node ends it 120 s after the signal
+//               (scripts/xmr-node/c2pool-xmr.service). What is on the disk by then is kept. Then the listener stopped: from
+//               here on nobody finds a Monero block, so none can be parked
 //   5 announce  --arm-order p2p-first only: the parked Monero blocks re-announced once (P2pBlockPublisher::
-//               reannounce_parked), before the saves of 8 and 10. It reads the native index and the parked set, and
+//               reannounce_parked), before the saves of 8 and 10 (not before the first write of 4). It reads the native
+//               index and the parked set, and
 //               changes nothing that a later step reads. It ends no block: what reaches nobody stays parked for 9. For
 //               each parked block it waits for the network thread to take the frame, and everything below waits behind
 //               it: the time of a write, or, when that thread hangs, the bound in the peer pool's broadcast_notify
 //               (5 s a block). Nothing parked: no wait
 //   6 kept      one run_kept() pass more: an own share found between 3 and 4 and kept there has no other one. After 5,
 //               so no found block waits for it; before 7, because a share is judged and sent on by what 7 stops
-//   7 stop      the keyer, the relay
-//   8 save      the row weights' last save (after a running one), the listener's log printed
+//   7 stop      the keyer, the relay: the own shares that wait stand still from here on
+//   8 save      their file replaced by what waits now (keep, the last: it gives the stop's line, how many are kept and how
+//               many are not), then the row weights' last save (after a running one), the listener's log printed. Neither
+//               write goes through the pool's store, and one that fails leaves the stop to go on
 //   9 announce  as 5, with the same wait: a peer that came since then gets the blocks still parked; nothing is sent
 //               when none is. The last one: a block out of attempts or window, or not on our own best chain, ends here
 //  10 backend   the native node stopped (its clean-stop snapshot)
-// Two steps are written and NOT RUN here, because the policy number each needs has no value yet: the queued submits'
-// drain after step 2 (StratumListener::drain_submits, its time bound) and the send-queue wait before the relay's links
-// stop (wait_send_queues, its cap). The result names both in `not_run`, and the teardown prints them at every stop.
+// The queued submits are not drained: they are kept, whatever their number, and the next start hashes them. One step is
+// written and NOT RUN here, because the policy number it needs has no value yet: the send-queue wait before the relay's
+// links stop (wait_send_queues, its cap). The result names it in `not_run`, and the teardown prints it at every stop.
 struct OrderedStop {
     bool gate_closed = false;               // the gate read at step 2
     std::optional<MinerWithdraw> hits;      // step 2's withdraw; none: no CPU miner
@@ -245,6 +253,9 @@ struct OrderedStopOps {
     std::function<bool()> gate_closed;                                   // the listener's lane gate
     std::function<std::optional<MinerWithdraw>(bool closed)> run_hits;   // halt + hand back + withdraw_miner_job
     std::function<void()> run_kept;
+    std::function<void()> take_over;                                     // the listener's loop joined, its queue handed over
+    std::function<void(bool last)> keep;                                 // the own shares that wait written to their file
+    std::function<void()> run_claims;                                    // the queued claims of a Monero block hashed
     std::function<void()> stop_listener;
     std::function<void()> stop_keyer;
     std::function<void()> stop_relay;
@@ -260,14 +271,17 @@ OrderedStop ordered_stop(Ops& ops) {
     ops.stop_intake();
     s.gate_closed = ops.gate_closed();
     s.hits = ops.run_hits(s.gate_closed);
-    s.not_run.push_back("the queued stratum submits' drain (StratumListener::drain_submits): its time bound has no value");
     ops.run_kept();
+    ops.take_over();
+    ops.keep(/*last=*/false);
+    ops.run_claims();
     ops.stop_listener();
     if (ops.p2p_first) ops.reannounce(/*last=*/false);
     ops.run_kept();
     ops.stop_keyer();
     s.not_run.push_back("the relay send-queue wait (wait_send_queues): its cap has no value");
     ops.stop_relay();
+    ops.keep(/*last=*/true);
     ops.save();
     if (ops.p2p_first) ops.reannounce(/*last=*/true);
     s.reannounced = ops.p2p_first;

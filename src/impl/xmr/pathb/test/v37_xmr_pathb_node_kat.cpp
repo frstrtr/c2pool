@@ -517,6 +517,12 @@
 //                block on a held parent is submitted, one on an abandoned
 //                parent refused and logged by the gated lookup; with the
 //                launch order over none finds its job;
+//   stopkeep     the node's own shares in every kind of waiting across an
+//                ordered stop, a second one and a start: each is carried once
+//   stopkeep2    ... put out by a switch, under way, at a broken store, and
+//                asked for again at the first link
+//   waitfile     the file they wait in: a full disk, a run that has not read it,
+//                a store moved aside, a damaged file
 //   orderedstop  the teardown's ordered stop: the intake stop, the lane
 //                gate read once, the miner's queued hits (open or closed:
 //                every hit to the sink, a Monero block's submit before its
@@ -745,6 +751,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -5409,6 +5416,31 @@ void rowsroot() {
           "rowsroot: after a climb too, a node that keeps every body (" +
                   std::to_string(h[1].monero_rows_floor().value_or(0) - kLaneB0) + ") and one that keeps every header (" +
                   std::to_string(h[2].monero_rows_floor().value_or(0) - kLaneB0) + ") have the same rows");
+    // --pathb-body-keep and --pathb-header-keep as the daemon gives them (configure_keeps) raise what a node keeps and never
+    // lower it; the control: small numbers without that rule cut both. After this climb the node's own horizon is no floor
+    // for what a join from here reads
+    Harness k(net);
+    k.nodes.push_back(node_from(k, n, kPruneJ, 0, 0, [](pb::PathbNodeConfig& c) { pb::configure_keeps(c, 10, 8, std::nullopt); }));
+    k.nodes.push_back(node_from(k, n, kPruneJ, 1, 0, [](pb::PathbNodeConfig& c) {
+        c.body_keep = 10;
+        c.header_keep = 8;
+    }));
+    k.nodes.push_back(node_from(k, n, kPruneJ, 2, 0, [](pb::PathbNodeConfig& c) {
+        const std::uint64_t every = TOP;
+        pb::configure_keeps(c, every, every, std::nullopt);
+    }));
+    const pb::PathbNode::PruneFloors dflt = r.floors, less = k[0].prune(k.now).floors, cut = k[1].prune(k.now).floors,
+                                     more = k[2].prune(k.now).floors;
+    check(less.bodies == dflt.bodies && less.records == dflt.records && less.sides == dflt.sides && cut.bodies > dflt.bodies &&
+                  cut.records > dflt.records && more.bodies < dflt.bodies && more.records < dflt.records,
+          "rowsroot: a node whose owner set 10 and 8 keeps what it keeps by itself (" + floors_text(less) + "; by itself " +
+                  floors_text(dflt) + "; cut without the rule " + floors_text(cut) + "), larger numbers keep more (" +
+                  floors_text(more) + ")");
+    const std::string line = pb::keep_flags_line(10, 8);
+    check(line.find("--pathb-body-keep 10, --pathb-header-keep 8: raise only") != std::string::npos &&
+                  pb::keep_flags_line(std::nullopt, 8).find("--pathb-body-keep") == std::string::npos &&
+                  pb::keep_flags_line(std::nullopt, std::nullopt).empty(),
+          "rowsroot: the start says that a smaller number changes nothing: " + line);
 }
 
 // ---------------------------------------------------------------------------
@@ -15313,6 +15345,397 @@ void ownwait() {
               "ownwait: an own share that waits on asks each ready peer once, one per run (asked " + std::to_string(asks[0]) +
                       ", " + std::to_string(asks[1]) + ", " + std::to_string(asks[2]) + ")");
     }
+}
+
+// ---------------------------------------------------------------------------
+// The node's own shares that wait when it stops, and its next start (pathb_waiting_shares.hpp).
+struct StopKeep {
+    // A submit as the listener hands it over (StratumListener::Unjudged).
+    struct Submit {
+        std::uint32_t template_id = 0, extra_nonce = 0, nonce = 0;
+        std::uint64_t arrival = 0;
+    };
+    Harness h;
+    FakeWire w;
+    std::set<pb::Hash32> hidden;  // the Monero blocks no node here holds
+    std::string path;
+    KatRelay a, b;  // B, a node of the pool that A has no link to from its first share on
+    bool ok = true;
+
+    StopKeep(const KatNet& net, const std::string& leg)
+        : h(net),
+          path((std::filesystem::temp_directory_path() / ("pathb_node_kat_" + leg + "_" + std::to_string(::getpid()) + ".waiting"))
+                       .string()),
+          a(kat_relay(h, w, table0(net), true, false, nullptr, nullptr, hide(), /*persist=*/true)),
+          b(kat_relay(h, w, table0(net), false)) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        w.connect(a.node, b.node);
+        w.run();
+        ok = mine_on(h, w, a.node, 1, 800) && h[b.node].tree().best().id == h[a.node].tree().best().id;
+        w.links[a.node]->disconnect(w.id(a.node, b.node));
+        w.run();
+    }
+    ~StopKeep() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    StopKeep(const StopKeep&) = delete;
+    StopKeep& operator=(const StopKeep&) = delete;
+
+    std::function<void(pb::PathbNodeIo&)> hide() {
+        return [this](pb::PathbNodeIo& io) {
+            io.resolve_pr = [inner = io.resolve_pr, this](const pb::Hash32& p) {
+                return hidden.count(p) != 0 ? pb::PrInfo{} : inner(p);
+            };
+        };
+    }
+    // A job of A for extra nonce en whose tip A then leaves behind.
+    std::optional<pb::PathbJob> behind(std::uint32_t en) {
+        const std::optional<pb::PathbJob> j = h.job(a.node, 2, en);
+        h.tick_monero();
+        ok = ok && j && mine_on(h, w, a.node, 1, en + 1);
+        h.tick_monero();
+        return j;
+    }
+    pb::WaitingSharesFile file() const { return file_at(path); }
+    pb::WaitingSharesFile file_at(const std::string& p) const {
+        return pb::WaitingSharesFile(p, 0, h.config(table0(h.net)).buffers, pb::kRuledLaneParams);
+    }
+    // The next start of A, on a copy of its store.
+    KatRelay start() { return kat_relay_loaded(h, w, *h.kvs[0], h.config(table0(h.net), true), nullptr, hide(), std::nullopt); }
+    static pb::Hash32 id_of(const pb::PathbJob& j, std::uint32_t nonce) { return OwnWait::id_of(j, nonce); }
+    static std::set<pb::Hash32> ids(const std::vector<pb::WaitingShare>& rows) {
+        std::set<pb::Hash32> out;
+        for (const pb::WaitingShare& r : rows) out.insert(r.id);
+        return out;
+    }
+};
+
+// stopkeep: one share in every kind of waiting, an ordered stop, a second stop before any was judged, and a start:
+//   pending   judged good, no share carries it yet;
+//   parked    a receipt whose Monero block is not held;
+//   carrier   found on the best tip, whose Monero block is not held: in the deferred store;
+//   kept      a RandomX failure of its first run;
+//   queued    a miner's submit that nobody has hashed.
+// All five are written, all five are read and are this node's own, all five wait on after a second stop, and at the start
+// that holds the blocks each is hashed, pending and own; a peer's next share carries them, each once: given again each is a
+// duplicate. A submit whose job is gone is counted apart.
+void stopkeep() {
+    const KatNet net;
+    const pb::Hash32 zero{};
+    StopKeep s(net, "stopkeep");
+    pb::PathbRelayNode& ra = *s.a.relay;
+    const std::optional<pb::PathbJob> j = s.behind(810);
+    pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) { return s.h[s.a.node].make_job(t, ss); });
+    const pb::PathbTemplate t = listed(s.h[s.a.node], s.h[s.a.node].make_template(s.h.now));
+    const std::uint32_t tid = js.set_template(t, kat_job_network());
+    js.bind(7, s.h.session(1, 7));
+    ::v37::xmr::stratum::TemplateJob out;
+    const bool got = t.status == pb::TemplateStatus::Ok && js.get_job(7, out);
+    const std::optional<pb::IssuedJob> issued = js.issued(tid, 7);
+    const std::optional<pb::PathbJob> c = s.h.job(s.a.node, 2, 830);
+    if (!s.ok || !j || !got || !issued || !c) {
+        check(false, "stopkeep: setup (a job behind the best tip, an issued one, one on the best tip)");
+        return;
+    }
+    bool down = true;
+    pb::OwnShareRunner runner(
+            [&](const pb::OwnShare& o) -> pb::NodeEventResult {
+                if (down) throw pb::RandomxFailure("kat: RandomX down");
+                return ra.own_share(o.job, o.nonce, o.pow_hash, o.client);
+            },
+            [](const pb::OwnShare&) { return true; });
+    const bool pends = ra.own_share(*j, 810, zero, 7).action == pb::NodeAction::Pending;
+    s.hidden = {j->body.blob.prev_id, c->body.blob.prev_id};
+    const bool parks = ra.own_share(*j, 811, zero, 8).action == pb::NodeAction::Parked && ra.parked_receipts() == 1;
+    const bool waits = ra.own_share(*c, 830, zero, 9).action == pb::NodeAction::Parked && s.h[s.a.node].own_deferred() == 1;
+    const bool keeps = !runner.submit(pb::own_share_of(tid, 7, *issued, 901, zero)) && runner.kept() == 1;
+    const std::vector<StopKeep::Submit> queued{{tid, 7, 900, 0}, {tid + 5, 7, 902, 0}};
+    check(pends && parks && waits && keeps, "stopkeep: setup: one share in every kind of waiting");
+
+    ra.stop();
+    const std::map<std::string, pb::Hash32> kind{{"pending", StopKeep::id_of(*j, 810)},
+                                                 {"parked", StopKeep::id_of(*j, 811)},
+                                                 {"carrier", StopKeep::id_of(*c, 830)},
+                                                 {"kept", StopKeep::id_of(issued->job, 901)},
+                                                 {"queued", StopKeep::id_of(issued->job, 900)}};
+    const pb::StopShares ws = pb::waiting_at_stop(ra, runner, js, queued);
+    std::string missing;
+    for (const auto& [name, id] : kind)
+        if (StopKeep::ids(ws.rows).count(id) == 0) missing += " " + name;
+    check(missing.empty() && ws.rows.size() == kind.size() && ws.no_job == 1,
+          "stopkeep: the stop finds every own share that waits, each once, and the submit whose job is gone (missing:" +
+                  (missing.empty() ? std::string(" none") : missing) + "; rows " + std::to_string(ws.rows.size()) + ")");
+    js.clear();
+    const pb::StopShares late = pb::waiting_at_stop(ra, runner, js, std::vector<StopKeep::Submit>{{tid, 7, 903, 0}});
+    const pb::OwnShare share = pb::own_share_of(tid, 7, *issued, 904, zero);
+    check(late.no_job == 1 && StopKeep::ids(late.rows).count(StopKeep::id_of(issued->job, 903)) == 0 &&
+                  !pb::own_share_waits(js, share, std::nullopt, pb::kOpenBins) &&
+                  pb::own_share_waits(js, share, std::nullopt, pb::kOpenBins, /*can_judge=*/false),
+          "stopkeep: a submit that came after its job was taken back is stale at a node that can judge; where the node cannot, "
+          "a kept share waits on");
+    std::string why;
+    pb::WaitingSharesFile f1 = s.file();
+    const bool none = f1.read(1, why).empty() && why.empty();
+    const pb::WaitingSharesFile::Kept k1 = f1.write(ws.rows);
+    const std::string line = pb::waiting_kept_line(k1, ws.no_job, f1.path());
+    check(none && k1.kept == 5 && k1.not_kept == 0 && k1.why.empty() &&
+                  line.find("5 kept for the next start") != std::string::npos && line.find("0 NOT KEPT") != std::string::npos,
+          "stopkeep: all five are on the disk and the line gives both numbers: " + line);
+
+    // the first start is stopped before it judges one
+    KatRelay a2 = s.start();
+    pb::WaitingSharesFile f2 = s.file();
+    const pb::PathbRelayNode::TakenBack tb2 = a2.relay->take_back(f2.read(2, why));
+    a2.relay->stop();
+    const pb::StopShares ws2 = pb::waiting_at_stop(*a2.relay, runner, js, std::vector<StopKeep::Submit>{});
+    const pb::WaitingSharesFile::Kept k2 = f2.write(ws2.rows);
+    check(tb2.judged == 5 && tb2.closed == 0 && StopKeep::ids(ws2.rows) == StopKeep::ids(ws.rows) && k2.kept == 5,
+          "stopkeep: a second stop in a row, before any was judged, keeps the same five (" + std::to_string(k2.kept) + ")");
+
+    // the next start holds the blocks. A peer's copy of one comes before its own turn
+    s.hidden.clear();
+    KatRelay a3 = s.start();
+    pb::PathbNode& n3 = s.h[a3.node];
+    const std::vector<pb::WaitingShare> rows = s.file().read(3, why);
+    const pb::PathbRelayNode::TakenBack tb3 = a3.relay->take_back(rows);
+    const std::uint64_t hashed = n3.verify_calls();
+    std::size_t given = 0;
+    for (const pb::WaitingShare& r : rows)
+        if (r.id == kind.at("parked")) given += n3.on_receipts(77, r.frame).size();
+    const pb::PendingReceipt* early = n3.pending().get(kind.at("parked"));
+    check(tb3.judged == 5 && given == 1 && early != nullptr && early->own,
+          "stopkeep: a peer's copy that comes first is this node's own share all the same");
+    (void)a3.relay->pump();
+    std::size_t counted = 0;
+    for (const pb::PathbNode::OwnEnd& e : a3.relay->take_own_ends()) counted += e.why.empty() && e.tag == 0 ? 1 : 0;
+    check(n3.pending().size() == 5 && n3.pending().own() == 5 && n3.verify_calls() == hashed + 6 && counted == 5 &&
+                  a3.relay->own_waiting() == 0,
+          "stopkeep: at the start each is hashed again, pending and this node's own (" + std::to_string(n3.pending().own()) +
+                  " own pending, " + std::to_string(counted) + " count)");
+
+    s.w.connect(a3.node, s.b.node);
+    s.w.run();
+    for (int i = 0; i < 5; ++i) catch_second(s.h, s.w, {a3.relay.get(), s.b.relay.get()});
+    const std::size_t there = s.h[s.b.node].pending().size();
+    s.h.tick_monero();
+    const bool mined = mine_on(s.h, s.w, s.b.node, 1, 1200) && n3.tree().best().id == s.h[s.b.node].tree().best().id;
+    std::size_t placed = 0, twice = 0;
+    for (const pb::WaitingShare& r : rows) {
+        placed += n3.store().view_at(n3.tree().best().id).placed_open(r.id) ? 1 : 0;
+        const std::vector<pb::NodeEventResult> again = n3.on_receipts(77, r.frame);
+        twice += again.size() == 1 && again[0].admit.verdict == pb::AdmitVerdict::Duplicate ? 1 : 0;
+    }
+    check(mined && placed == 5 && twice == 5 && n3.pending().size() == 0,
+          "stopkeep: the next share of a peer carries all five, and each counts once: given again it is a duplicate (" +
+                  std::to_string(placed) + " placed, " + std::to_string(there) + " waited at the peer)");
+
+    // read once more by a start whose chain has them, or has closed their bin
+    std::vector<pb::WaitingShare> old = rows;
+    old.resize(2);
+    old[1].h = n3.best_record().value_or(0) - n3.config().p.open_bins;  // the first bin that is closed
+    const pb::PathbRelayNode::TakenBack tb4 = a3.relay->take_back(old);
+    const std::uint64_t before = n3.verify_calls();
+    (void)a3.relay->pump();
+    check(tb4.judged == 1 && tb4.closed == 1 && n3.verify_calls() == before && n3.pending().size() == 0,
+          "stopkeep: read again a share that has its place is a duplicate with no hash, and one whose bin is closed ends at "
+          "the read");
+}
+
+// stopkeep2: the kinds a one-node stop does not show, and the shares that wait on:
+//   put out     a switch put an own share out, its Monero block is not held, nobody has parked it yet;
+//   under way   an own share taken from the own queue and not settled, while another one's placement ends its lock;
+//   broken      the store fails a write: the node cannot judge, the share waits, is tried again and is written at the stop;
+//   asked       a start with no peer: the first link asks for the Monero block that a share waits for.
+void stopkeep2() {
+    const KatNet net;
+    const pb::Hash32 zero{};
+    const auto ids_of = [](pb::PathbRelayNode& r) { return StopKeep::ids(r.own_unplaced()); };
+    {  // put out
+        OwnWait r(net, 0);
+        r.w.edit = [](FakeWire::Msg& m) { m.f.clear(); };
+        bool ok = r.ok && mine_on(r.h, r.w, r.a.node, 2, 900);
+        r.h.tick_monero();
+        ok = ok && mine_on(r.h, r.w, r.b.node, 3, 901);
+        const pb::Hash32 ca = r.na().tree().best().id, cb = r.nb().tree().best().id;
+        const std::size_t lnode = ca < cb ? r.b.node : r.a.node, wnode = ca < cb ? r.a.node : r.b.node;
+        const pb::Hash32 loser = ca < cb ? cb : ca, winner = ca < cb ? ca : cb;
+        const pb::ReceiptBodyV3 lost = r.h[lnode].bodies().get(loser)->own;
+        r.hidden.insert(lost.blob.prev_id);
+        r.b_holds = false;
+        const pb::NodeEventResult sw =
+                r.h[lnode].on_carrier(wnode, *pb::encode_fc_carrier(0, *r.h[wnode].bodies().get(winner), 16));
+        pb::PathbRelayNode& rl = lnode == r.a.node ? *r.a.relay : *r.b.relay;
+        check(ok && sw.action == pb::NodeAction::Switched && rl.own_waiting() == 0 && ids_of(rl).count(loser) == 1,
+              "stopkeep2: an own share that a switch put out and nobody has parked yet is found by the stop");
+    }
+    {  // under way
+        OwnWait r(net, 0);
+        const std::optional<pb::PathbJob> j = r.behind(1310);
+        r.h.tick_monero();
+        const std::optional<pb::PathbJob> c = r.h.job(r.a.node, 2, 1320);
+        if (!r.ok || !j || !c) {
+            check(false, "stopkeep2: setup (a receipt and a carrier that wait)");
+            return;
+        }
+        pb::PathbRelayNode& ra = *r.a.relay;
+        r.hidden = {j->body.blob.prev_id, c->body.blob.prev_id};
+        const bool two = ra.own_share(*j, 1310, zero, 1).action == pb::NodeAction::Parked &&
+                         ra.own_share(*c, 1320, zero, 2).action == pb::NodeAction::Parked;
+        r.w.run();
+        const pb::Hash32 id = OwnWait::id_of(*j, 1310), next = OwnWait::id_of(*c, 1320);
+        bool seen = false, moved = false;
+        ra.set_on_best_moved([&] {  // the carrier has its place; the receipt was taken from the queue with it
+            if (!moved) seen = ids_of(ra).count(id) != 0;
+            moved = true;
+        });
+        r.held();
+        ra.set_on_best_moved([] {});
+        check(two && moved && seen && r.na().tree().best().id == next,
+              "stopkeep2: an own share under way to its judgement is found at every moment");
+    }
+    {  // broken
+        StopKeep s(net, "stopkeep2");
+        pb::PathbRelayNode& ra = *s.a.relay;
+        pb::PathbJobSource js(
+                [&](const pb::PathbTemplate& t, const pb::PathbSession& ss) { return s.h[s.a.node].make_job(t, ss); });
+        const std::uint32_t tid =
+                js.set_template(listed(s.h[s.a.node], s.h[s.a.node].make_template(s.h.now)), kat_job_network());
+        js.bind(7, s.h.session(1, 7));
+        ::v37::xmr::stratum::TemplateJob out;
+        const std::optional<pb::IssuedJob> issued = js.get_job(7, out) ? js.issued(tid, 7) : std::nullopt;
+        const std::optional<pb::PathbJob> j = s.h.job(s.a.node, 2, 1410);
+        if (!s.ok || !j || !issued) {
+            check(false, "stopkeep2: setup (two jobs on the best tip)");
+            return;
+        }
+        js.clear();
+        s.h[s.a.node].faults().fail_switch = true;
+        const pb::NodeEventResult r = ra.own_share(*j, 1410, zero, 5);
+        const pb::NodeEventResult later = ra.own_share(*j, 1411, zero, 6);
+        const std::uint64_t reruns = ra.stats().parked_reruns.load();
+        s.h.now += 1;
+        ra.tick();
+        (void)ra.pump();
+        const std::set<pb::Hash32> want{StopKeep::id_of(*j, 1410), StopKeep::id_of(*j, 1411)};
+        check(s.h[s.a.node].poisoned() && r.action == pb::NodeAction::Parked && r.own_refused.empty() &&
+                      later.action == pb::NodeAction::Parked && ra.stats().parked_reruns.load() == reruns + 2 &&
+                      ra.own_waiting() == 2 && ra.take_own_ends().empty() && ids_of(ra) == want,
+              "stopkeep2: shares that a node with a broken store cannot judge have no end: they are tried again and written at "
+              "the stop (" + std::to_string(ra.own_waiting()) + " wait)");
+        s.h.now += 1;
+        ra.tick();
+        (void)ra.pump();
+        check(ra.stats().parked_reruns.load() == reruns + 2,
+              "stopkeep2: ... and are not tried again while nothing has changed");
+        const pb::OwnShareRunner none([](const pb::OwnShare&) { return pb::NodeEventResult{}; },
+                                      [](const pb::OwnShare&) { return true; });
+        const pb::StopShares ws = pb::waiting_at_stop(ra, none, js, std::vector<StopKeep::Submit>{{tid, 7, 1412, 0}});
+        check(ws.no_job == 0 && ws.rows.size() == 3 &&
+                      StopKeep::ids(ws.rows).count(StopKeep::id_of(issued->job, 1412)) == 1,
+              "stopkeep2: ... and that this node cannot judge now leaves no queued submit out of what the stop keeps");
+    }
+    {  // asked
+        StopKeep s(net, "stopkeep2b");
+        const std::optional<pb::PathbJob> j = s.behind(1510);
+        if (!s.ok || !j) {
+            check(false, "stopkeep2: setup (a job behind the best tip, a start with no peer)");
+            return;
+        }
+        s.hidden.insert(j->body.blob.prev_id);
+        (void)s.a.relay->own_share(*j, 1510, zero, 5);
+        s.a.relay->stop();
+        KatRelay n = s.start();
+        const pb::PathbRelayNode::TakenBack tb = n.relay->take_back(s.a.relay->own_unplaced());
+        (void)n.relay->pump();
+        const bool alone = tb.judged == 1 && n.relay->own_waiting() == 1 && n.relay->parked_receipt_asks() == 0 &&
+                           n.relay->stats().ctx_wanted.load() == 0;
+        s.w.connect(n.node, s.b.node);
+        s.w.run();
+        s.h.now += 1;
+        n.relay->tick();
+        s.w.run();
+        check(alone && n.relay->own_waiting() == 1 && n.relay->parked_receipt_asks() == 1 &&
+                      n.relay->stats().ctx_wanted.load() == 1 && n.relay->take_own_ends().empty(),
+              "stopkeep2: with no peer nobody is asked for the Monero block; the first link asks for it");
+    }
+}
+
+// waitfile: the file of the shares that wait: a write that fails keeps what the last one wrote and says two numbers; a start
+// that has not read the file replaces nothing; a damaged file is moved aside, not deleted; a store that is moved aside takes
+// the file along and the shares read from it stay here too; no shares and no file: nothing is written.
+void waitfile() {
+    namespace fs = std::filesystem;
+    const KatNet net;
+    StopKeep s(net, "waitfile");
+    const std::optional<pb::PathbJob> j = s.h.job(s.a.node, 2, 1610);
+    if (!s.ok || !j) {
+        check(false, "waitfile: setup (a job)");
+        return;
+    }
+    std::vector<pb::WaitingShare> rows;
+    for (std::uint32_t k = 0; k < 5; ++k) {
+        pb::ReceiptBodyV3 b = j->body;
+        b.blob.nonce = 1610 + k;
+        rows.push_back(*pb::waiting_share(0, pb::kRuledLaneParams, b, j->h));
+    }
+    const std::vector<pb::WaitingShare> two(rows.begin(), rows.begin() + 2);
+    struct FullDisk : c2pool::xmr::native::rt::SyncedFileSys {
+        std::ptrdiff_t write_some(int, const unsigned char*, std::size_t, int& err) {
+            err = ENOSPC;
+            return -1;
+        }
+    } disk;
+    std::error_code ec;
+    std::string why;
+    pb::WaitingSharesFile f = s.file();
+    (void)f.read(1, why);
+    const pb::WaitingSharesFile::Kept nothing = f.write({});
+    check(!fs::exists(s.path, ec) && nothing.why.empty() && pb::waiting_kept_line(nothing, 0, s.path).empty(),
+          "waitfile: nothing waits and no file stands: nothing is written and no line said");
+    const pb::WaitingSharesFile::Kept first = f.write(rows, disk);
+    check(first.kept == 0 && first.not_kept == 5 && first.why.find("(write") != std::string::npos && !fs::exists(s.path, ec) &&
+                  !fs::exists(s.path + ".tmp", ec),
+          "waitfile: a full disk at the first write: none kept, five not, the step named: " + first.why);
+    const pb::WaitingSharesFile::Kept good = f.write(two);
+    const pb::WaitingSharesFile::Kept bad = f.write(rows, disk);
+    pb::WaitingSharesFile g = s.file();
+    const std::vector<pb::WaitingShare> back = g.read(2, why);
+    check(good.kept == 2 && bad.kept == 2 && bad.not_kept == 3 && StopKeep::ids(back) == StopKeep::ids(two) && back[0].h == j->h &&
+                  back[0].frame.size() == two[0].frame.size(),
+          "waitfile: a full disk at the second write leaves the first one's file whole: two kept, three not");
+    pb::WaitingSharesFile unread = s.file();
+    const pb::WaitingSharesFile::Kept no = unread.write(rows);
+    check(no.kept == 0 && no.not_kept == 5 && !no.why.empty() && StopKeep::ids(s.file().read(3, why)) == StopKeep::ids(two),
+          "waitfile: a run that has not read the file leaves it as it stands: " + no.why);
+    const pb::WaitingSharesFile::Kept gone = g.write({});
+    check(gone.why.empty() && s.file().read(4, why).empty() && why.empty() && fs::exists(s.path, ec),
+          "waitfile: when nothing waits any more the file is replaced by an empty one");
+    // a store moved aside
+    const std::string dir = s.path + ".store";
+    fs::create_directories(dir, ec);
+    (void)g.write(rows);
+    const std::string moved = g.move_along(dir, rows);
+    pb::WaitingSharesFile there = s.file_at((fs::path(dir) / "waiting_shares").string()), here = s.file();
+    check(!moved.empty() && there.read(5, why).size() == 5 && here.read(5, why).size() == 5,
+          "waitfile: the file goes with a store that is moved aside, one line says so, and what was read stays here: " + moved);
+    fs::remove_all(dir, ec);
+    // a damaged file
+    {
+        std::fstream d(s.path, std::ios::binary | std::ios::in | std::ios::out);
+        d.seekp(40);
+        d.put('\x55');
+    }
+    const std::uintmax_t size = fs::file_size(s.path, ec);
+    pb::WaitingSharesFile damaged = s.file();
+    const bool empty = damaged.read(6, why).empty();
+    const std::string aside = s.path + ".corrupt-6";
+    const bool kept_aside = fs::exists(aside, ec) && fs::file_size(aside, ec) == size;
+    const pb::WaitingSharesFile::Kept again = damaged.write(rows);
+    check(empty && !why.empty() && kept_aside && again.kept == 5,
+          "waitfile: a damaged file is moved aside whole, one line says so, and the next stop writes its own: " + why);
+    fs::remove(aside, ec);
 }
 
 // gonelist's start: shares of B's miner, found on a job whose tip both nodes leave behind, pending at A and at B; the Monero
@@ -28226,6 +28649,9 @@ void orderedstop() {
                 });
             };
             ops.run_kept = [&] { order.push_back("kept"); };
+            ops.take_over = [&] { order.push_back("take over"); };
+            ops.keep = [&](bool last) { order.push_back(last ? "keep(last)" : "keep"); };
+            ops.run_claims = [&] { order.push_back("claims"); };
             ops.stop_listener = [&] { order.push_back("listener"); };
             ops.stop_keyer = [&] { order.push_back("keyer"); };
             ops.stop_relay = [&] { order.push_back("relay"); };
@@ -28235,15 +28661,17 @@ void orderedstop() {
             ops.stop_backend = [&] { order.push_back("backend"); };
             const pb::OrderedStop s = pb::ordered_stop(ops);
             std::vector<std::string> want = {"intake", "gate", "hits", "block", "share(block)", "share"};
-            for (const char* e : {"kept", "listener"}) want.push_back(e);
+            for (const char* e : {"kept", "take over", "keep", "claims", "listener"}) want.push_back(e);
             if (p2p) want.push_back("reannounce");
-            for (const char* e : {"kept", "keyer", "relay", "save"}) want.push_back(e);
+            for (const char* e : {"kept", "keyer", "relay", "keep(last)", "save"}) want.push_back(e);
             if (p2p) want.push_back("reannounce(last)");
             want.push_back("backend");
             std::string got;
             for (const std::string& e : order) got += (got.empty() ? "" : ",") + e;
-            check(order == want, leg + "the order: intake stop, gate, hit run, kept, listener, re-announce (p2p-first " +
-                                         "only), kept, keyer, relay, save, the last re-announce, native node (" + got + ")");
+            check(order == want, leg + "the order: intake stop, gate, hit run, kept, the queue taken over, the waiting shares " +
+                                         "written, only then the claims hashed, listener, re-announce (p2p-first only), kept, " +
+                                         "keyer, relay, the waiting shares written again, save, the last re-announce, native " +
+                                         "node (" + got + ")");
             check(gate_reads == 1 && s.gate_closed == closed,
                   leg + "the lane gate is read once (" + std::to_string(gate_reads) + " reads)");
             const bool hits_ok = s.hits && s.hits->submitted == 2 && s.hits->network == 1 && sink.blocks == 1 &&
@@ -28251,9 +28679,8 @@ void orderedstop() {
             check(hits_ok && miner.cleared == 1,
                   leg + "every queued hit reaches on_hit: the Monero block submitted, then its share; the share");
             check(s.reannounced == p2p, leg + "the parked blocks re-announced under p2p-first only");
-            const bool named = s.not_run.size() == 2 && s.not_run[0].find("drain_submits") != std::string::npos &&
-                               s.not_run[1].find("wait_send_queues") != std::string::npos;
-            check(named, leg + "the submit drain and the send-queue wait are named as not run (no value yet)");
+            const bool named = s.not_run.size() == 1 && s.not_run[0].find("wait_send_queues") != std::string::npos;
+            check(named, leg + "the send-queue wait is named as not run (no value yet); the submits are kept, not drained");
         }
     }
 }
@@ -35272,6 +35699,9 @@ int main(int argc, char** argv) {
                                 {"relayrxbind2", relayrxbind2, 0},
                                 {"ownrxrun", ownrxrun, 0},
                                 {"ownwait", ownwait, 1},
+                                {"stopkeep", stopkeep, 1},
+                                {"stopkeep2", stopkeep2, 1},
+                                {"waitfile", waitfile, 0},
                                 {"gonelist", gonelist, 0},
                                 {"gonetip", gonetip, 0},
                                 {"ownputback", ownputback, 0},

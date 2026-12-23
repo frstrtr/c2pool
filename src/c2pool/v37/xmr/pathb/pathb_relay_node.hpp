@@ -89,6 +89,7 @@
 
 #include "c2pool/v37/xmr/pathb/pathb_join_link.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_node.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_waiting_shares.hpp"  // the own shares that wait, across a stop and a start
 
 namespace c2pool::xmr::pathb {
 
@@ -648,12 +649,20 @@ public:
         {
             const NodeGuard g(*this);
             r = node_->on_own_share(job, nonce, pow_hash, tag);
-            if (r.action != NodeAction::Parked) return r;
-            Job j{Job::Kind::Carrier, PathbNode::kOwnPeer, PathbNode::kOwnPeer, {}, 0, false, true};
+            if (r.action != NodeAction::Parked && r.action != NodeAction::NodeInternal) return r;
+            ReceiptBodyV3 body = job.body;
+            body.blob.nonce = nonce;
+            Job j{Job::Kind::Receipt, PathbNode::kOwnPeer, PathbNode::kOwnPeer,
+                  encode_fb_receipts(chain_id_, std::vector<ReceiptBodyV3>{body}, p_).value_or(std::vector<std::uint8_t>{}), 0,
+                  false, true};
             j.own_id = r.own_id;
             j.tag = tag;
             j.origin_h = job.h;
             own_settled_locked(j, r, fx);
+            if (r.action == NodeAction::NodeInternal && parked_receipts_.count(receipt_key(j.frame)) != 0) {  // it waits
+                r.action = NodeAction::Parked;
+                r.own_refused.clear();
+            }
         }
         run_effects(fx);
         return r;
@@ -666,7 +675,7 @@ public:
         own_ends_.clear();
         return out;
     }
-    // The own shares that wait for an input now (they are in memory only: a restart loses them).
+    // The own shares that wait for an input now (in memory: an ordered stop writes them, own_unplaced).
     std::size_t own_waiting() {
         std::size_t n = 0;
         {
@@ -678,6 +687,56 @@ public:
         for (const auto* q : {&own_q_, &own_retry_})
             for (const Job& j : *q) n += j.own() ? 1 : 0;
         return n;
+    }
+    // ---- ... across a stop and a start (pathb_waiting_shares.hpp) ----
+    // Every own share that waits here and has no place on the pool's chain yet, a row each: what the node holds
+    // (PathbNode::own_unplaced), the receipt park, the own queues and the jobs under way. After stop() nothing of it moves.
+    std::vector<WaitingShare> own_unplaced() {
+        std::vector<WaitingShare> out;
+        const NodeGuard g(*this);
+        for (const PathbNode::Unheld& u : node_->own_unplaced())
+            if (std::optional<WaitingShare> w = waiting_share(chain_id_, p_, u.body, u.h)) out.push_back(std::move(*w));
+        const auto add = [&](const Job& j) {
+            if (std::vector<std::uint8_t> f = j.own() ? receipt_frame(j) : std::vector<std::uint8_t>{}; !f.empty())
+                out.push_back(WaitingShare{j.own_id, j.origin_h, std::move(f)});
+        };
+        for (const auto& [key, e] : parked_receipts_) add(e.second);
+        std::lock_guard<std::mutex> lk(vmtx_);
+        for (const auto* q : {&own_q_, &own_retry_, &own_run_})
+            for (const Job& j : *q) add(j);
+        return out;
+    }
+    // Before start(), so before a link can come up: the rows that the last ordered stop wrote. Each is this node's own from
+    // now on, so a peer's copy that comes first is no other's share; then it is judged as any receipt, its RandomX included,
+    // by the own queue (run_own), the oldest bin first, one hash a hold of the node lock: a miner's job waits for one of them
+    // at the most. It comes back as a receipt, never as the pool's next share. No connection has it: the miner that found it
+    // is gone, and a connection of the same number is another one's. One whose bin the pool's chain has closed ends here.
+    struct TakenBack {
+        std::size_t judged = 0;
+        std::size_t closed = 0;
+    };
+    TakenBack take_back(std::vector<WaitingShare> rows) {
+        TakenBack out;
+        std::stable_sort(rows.begin(), rows.end(), [](const WaitingShare& a, const WaitingShare& b) { return a.h < b.h; });
+        std::vector<Job> jobs;
+        {
+            const NodeGuard g(*this);
+            const std::optional<std::uint64_t> H = node_->best_record();
+            for (WaitingShare& w : rows) {
+                if (H && !open_at(*H, w.h, p_.open_bins)) {
+                    ++out.closed;
+                    continue;
+                }
+                node_->note_own(w.id, w.h);
+                Job j{Job::Kind::Receipt, PathbNode::kOwnPeer, PathbNode::kOwnPeer, std::move(w.frame), 0, false, true};
+                j.own_id = w.id;
+                j.origin_h = w.h;
+                jobs.push_back(std::move(j));
+            }
+        }
+        out.judged = jobs.size();
+        for (Job& j : jobs) enqueue_job(std::move(j));
+        return out;
     }
 
     // ---- the link layer's handlers ----
@@ -894,6 +953,7 @@ public:
         node_tick();
         sweep_sealed_receipts();
         sweep_sealed_frames();
+        unjudged_due();
         rerun_due_receipts();
         reoffer_pump_all();
         rx_tick();
@@ -2445,6 +2505,7 @@ private:
         if (!own_q_.empty() && (!peers || own_turn_)) {
             Job j = std::move(own_q_.front());
             own_q_.pop_front();
+            own_run_.push_back(j);  // until run_own has settled it: no moment in which own_unplaced misses it
             return j;
         }
         carrier_turn_ = !carrier_q_.empty() && (receipt_q_.empty() || !carrier_turn_);
@@ -2587,6 +2648,15 @@ private:
     // back (park_unheld_locked). Judged as any object is, its RandomX computed here; no token is taken and nobody is
     // charged. A RandomX failure runs it again after park_retry_ms, however often (a seed not keyed: no alarm).
     void run_own(Job j) {
+        struct Settled {
+            PathbRelayNode& r;
+            Hash32 id;
+            ~Settled() {
+                std::lock_guard<std::mutex> lk(r.vmtx_);
+                const auto it = std::find_if(r.own_run_.begin(), r.own_run_.end(), [&](const Job& x) { return x.own_id == id; });
+                if (it != r.own_run_.end()) r.own_run_.erase(it);
+            }
+        } settled{*this, j.own_id};
         NodeEventResult r;
         Effects fx;
         bool later = false, alarm = false;  // run again: a RandomX failure, or the relay stops (own_waiting counts it)
@@ -2620,13 +2690,16 @@ private:
         run_effects(fx);
     }
     // Under the node lock: what follows a run of the node's own work `j` with the result `r`. One that waits for an input
-    // goes to the park of its kind with the asks it made; anything else ends an own share: it counts, or `own_end_locked`
-    // keeps why not.
+    // goes to the park of its kind with the asks it made; one that the node cannot judge now waits too
+    // (wait_unjudged_locked); anything else ends an own share: it counts, or `own_end_locked` keeps why not.
     void own_settled_locked(const Job& j, const NodeEventResult& r, Effects& fx) {
         const bool runs_again = r.action == NodeAction::Parked && r.admit.missing && rerun_cause(*r.admit.missing);
         if (r.own_parked && node_->parked_held(*r.own_parked)) {  // in the deferred store until its cause or its bin's end
-            if (runs_again) after_result_locked(PathbNode::kOwnPeer, r, *r.own_parked, fx, false, true);
-            return;
+            if (runs_again) {
+                after_result_locked(PathbNode::kOwnPeer, r, *r.own_parked, fx, false, true);
+                return;
+            }
+            (void)node_->take_parked(*r.own_parked);  // no input ends its cause: it waits as a receipt (wait_unjudged_locked)
         }
         if (runs_again && !r.own_receipt.empty()) {
             const Hash32 key = receipt_key(r.own_receipt);
@@ -2640,7 +2713,58 @@ private:
         if (r.action != NodeAction::Parked)
             after_result_locked(PathbNode::kOwnPeer, r, std::nullopt, fx, false, j.kind == Job::Kind::Carrier);
         if (!j.own()) return;
+        if ((r.action == NodeAction::Parked || r.action == NodeAction::NodeInternal) && wait_unjudged_locked(j)) return;
         own_end_locked(j, r.action == NodeAction::Parked ? std::string(node_->cannot_judge()) : node_->own_refusal(r));
+    }
+    // Under the node lock: an own share that the node cannot judge NOW, for a cause that no input ends: a takeover runs, a
+    // vote passes, its own chain or its data does not answer. That is no end of a share: it ends when it has its place, when
+    // its bin closes, or when a rule refuses it. So it waits in the receipt park, as a receipt, and is judged again when the
+    // best tip or the node's own flags have changed (unjudged_due); a node that is broken or stops writes it at its stop.
+    // False: its frame does not encode.
+    bool wait_unjudged_locked(const Job& j) {
+        Job k = j;
+        k.frame = receipt_frame(j);
+        k.kind = Job::Kind::Receipt;
+        if (k.frame.empty()) return false;
+        node_->note_own(j.own_id, j.origin_h, j.tag);
+        const Hash32 key = receipt_key(k.frame);
+        park_receipt_locked(key, k.asked, k);
+        own_unjudged_.insert(key);
+        return true;
+    }
+    // At the tick: the own shares that the node could not judge are due when what kept it from it can have changed.
+    void unjudged_due() {
+        const NodeGuard g(*this);
+        const std::pair<Hash32, bool> now{node_->tree().best().id, node_->can_judge_own()};
+        if (own_unjudged_.empty() || now == own_unjudged_at_) return;
+        own_unjudged_at_ = now;
+        for (const Hash32& key : own_unjudged_)
+            if (const auto it = parked_receipts_.find(key); it != parked_receipts_.end()) receipt_due_[it->second.first] = key;
+        own_unjudged_.clear();
+    }
+    // The FB_RECEIPTS frame of the one share that a job of the node itself holds: a receipt's own frame, a carrier's own body
+    // in one. Empty: it does not decode.
+    std::vector<std::uint8_t> receipt_frame(const Job& j) const {
+        if (j.kind == Job::Kind::Receipt) return j.frame;
+        CarrierBodyV3 c;
+        if (j.frame.size() <= kFrameHeaderBytes ||
+            decode_carrier_body_v3(j.frame.data() + kFrameHeaderBytes, j.frame.size() - kFrameHeaderBytes,
+                                   CarrierLimits{buffers_.receipt, p_.r_max}, c) != WireError::None)
+            return {};
+        return encode_fb_receipts(chain_id_, std::vector<ReceiptBodyV3>{c.own}, p_).value_or(std::vector<std::uint8_t>{});
+    }
+    // A link is ready: what the node itself has parked for an input that no peer ready now was asked for is due, so its next
+    // run asks one (own_ask_peer_locked). With no peer at all nobody can be asked: it waits, and ends with its bin.
+    void own_asks_again() {
+        const NodeGuard g(*this);
+        const std::vector<std::uint64_t> ready = ready_peers();
+        for (const auto& [key, e] : parked_receipts_) {
+            if (e.second.peer != PathbNode::kOwnPeer) continue;
+            const bool asked = std::any_of(e.second.asked.begin(), e.second.asked.end(), [&](const auto& a) {
+                return std::find(ready.begin(), ready.end(), std::get<0>(a)) != ready.end();
+            });
+            if (!asked) receipt_due_[e.first] = key;
+        }
     }
     // Under the node lock: an own share that waited is at its end: `why` it does not count; empty: it counts.
     void own_end_locked(const Job& j, const std::string& why) {
@@ -3989,6 +4113,7 @@ private:
         }
         log("relay: peer " + std::to_string(p) + " HELLO ok (listen=" + std::to_string(d.hello.listen_port) + ")");
         if (o_.discovery && !disc_hello_ok(p, d.hello.node_nonce, d.hello.listen_port)) return;
+        own_asks_again();
         after_hello(p, d.hello.tail);
     }
     // A HELLO the node refuses (TAG_MISMATCH, LANE_RULES_MISMATCH, K22 (frame version 0x01 or codec 1), malformed),
@@ -6186,6 +6311,8 @@ private:
     std::uint64_t parked_receipt_seq_ = 0;
     std::map<std::uint64_t, Hash32> receipt_due_;  // parked receipts whose cause resolved, by seq: run again with room
     std::vector<PathbNode::OwnEnd> own_ends_;      // own shares at their end, their note gone from the node (take_own_ends)
+    std::set<Hash32> own_unjudged_;                // own shares in the park that the node could not judge, by key
+    std::pair<Hash32, bool> own_unjudged_at_{};    // the best tip and can_judge_own as they were made due last
     std::uint64_t own_ask_turn_ = 0;               // own_ask_peer_locked: the requests with no record so far
     std::uint64_t swept_record_ = 0;               // the best chain's H(L) at the last seal sweep of the receipt park
     bool bucket_stalled_ = false;
@@ -6211,6 +6338,7 @@ private:
     JobLines parked_{job_turns_};    // the peers' jobs that wait for a token or for RandomX, up to parked_max
     std::deque<Job> own_q_;      // the node's own work to run again (run_own): no cap, never dropped
     std::deque<Job> own_retry_;  // ... after a RandomX failure, each at its time
+    std::deque<Job> own_run_;    // ... taken from own_q_ and not settled yet, a copy each: one a verify worker
     bool own_turn_ = false;      // the verify workers take the peers' jobs and own_q_'s in turn
     bool carrier_turn_ = false;  // ... and of the peers' the last one taken was a carrier
     struct SeedHeld {

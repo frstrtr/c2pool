@@ -136,7 +136,11 @@
 //   SD44 ... and one on a connection that ends while the submits of closed
 //        connections fill their total: it stays over it, at most max_clients
 //        such ones; the submits that claim nothing go
-// (The verification times, bounds and waits in SD9-SD44 are test inputs.)
+//   SD45 the queue handed over at the ordered stop (take_over): every submit
+//        that nobody has hashed is named once, by its job, nonce and number,
+//        and stays queued; then the ones that claim a Monero block are hashed
+//        (drain_claims); one that the node cannot hash is named again
+// (The verification times, bounds and waits in SD9-SD45 are test inputs.)
 // Nonzero exit on any failure.
 // ===========================================================================
 #include <arpa/inet.h>
@@ -2370,6 +2374,56 @@ int main() {
                   std::to_string(count_lines(log, "dropped, not verified")));
         for (const int fd : f)
             if (fd >= 0) ::close(fd);
+    }
+
+    // ── SD45 the queue handed over at the ordered stop ──────────────────────
+    for (const bool keyed : {true, false}) {
+        const std::string leg = keyed ? "SD45 " : "SD45 (no hash can be made) ";
+        Rig R(opts());
+        R.tpl.net_target = 1;   // test input: a result of zeros meets it, the hashes computed (top word 2) do not
+        R.ver.weighs = true;
+        R.ver.top = 2;
+        check((leg + "listener up").c_str(), R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.145", "");
+        R.ver.allow(0);
+        send_line(fd, submit_req(7500, jid, 1, 'f'));
+        const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
+        // the last read of the stop finds these: two claim a Monero block, three do not
+        send_raw(fd, submit_req(7501, jid, 11) + "\n" + submit_req(7502, jid, 21, 'f') + "\n" + submit_req(7503, jid, 22, 'f') +
+                             "\n" + submit_req(7504, jid, 12) + "\n" + submit_req(7505, jid, 23, 'f') + "\n");
+        std::thread stop([&] { R.L.stop_intake(); });
+        (void)comes_true([&] { return R.L.intake_stopped(); });
+        R.ver.allow(1);
+        stop.join();
+        const bool second = comes_true([&] { return R.ver.hashes.load() == 2; });   // the newest claim, held in its hash
+        R.L.request_stop();
+        R.ver.allow(2);
+        const auto nonces = [](const std::vector<o2::StratumListener::Unjudged>& v) {
+            std::string s;
+            std::set<std::uint32_t> in;
+            for (const auto& u : v) in.insert(u.template_id == 1 ? u.nonce : 0);
+            for (const std::uint32_t x : in) s += std::to_string(x) + " ";
+            return s + "of " + std::to_string(v.size());
+        };
+        const std::string first = nonces(R.L.take_over());
+        const std::size_t claims = R.L.claims_queued();
+        check((leg + "every submit that nobody has hashed is named once and stays queued").c_str(),
+              !jid.empty() && held && second && first == "11 21 22 23 of 4" && claims == 1 && R.ver.hashes.load() == 2,
+              first + ", claims " + std::to_string(claims));
+        R.ver.allow(-1);
+        R.ver.keyed = keyed;
+        const std::size_t drained = R.L.drain_claims();
+        const std::string left = nonces(R.L.take_over());
+        check((leg + "then the one that claims a Monero block is verified, and what has no hash after that is named").c_str(),
+              drained == 1 && R.L.claims_queued() == 0 && R.ver.hashes.load() == (keyed ? 3 : 2) &&
+                  R.sink.shares.load() == (keyed ? 3 : 2) && left == (keyed ? "21 22 23 of 3" : "11 21 22 23 of 4"),
+              left + ", drained " + std::to_string(drained));
+        R.L.stop();
+        const std::vector<std::string> log = R.L.drain_log();
+        check((leg + "the listener's stop says that the queue was handed over").c_str(),
+              count_lines(log, "3 queued submit(s) handed over, not verified") == 1 && count_lines(log, "dropped, not verified") == 0);
+        if (fd >= 0) ::close(fd);
     }
 
     std::printf("== v37_xmr_stratum_dos_kat: %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
