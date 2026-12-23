@@ -472,10 +472,6 @@ public:
         n.set_join_step([this] { const JoinRelease r(*this); });
         n.set_inbound_idle([this] { return inbound_idle(); });
         n.set_catchup_claim([this] { return catchup_claim_open(); });
-        n.set_join_delivered([this](std::uint64_t a) {
-            std::lock_guard<std::mutex> lk(kmtx_);
-            return a != 0 && join_mark_ == a;
-        });
         const PathbNodeConfig& c = n.config();
         chain_id_ = c.identity.chain_id;
         p_ = c.p;
@@ -490,14 +486,17 @@ public:
         claim_budget_ = ClaimAlarmBudget(p_, o_.claim_alarm_rate_milli.value_or(0));
     }
     // Before start(): called after every hold of the node lock that moved the best tip, whatever moved it: a carrier
-    // placed, a switch, an adoption, an own share. Once a hold, on the thread that held it, the node lock let go before;
-    // that thread can hold locks of its own, so the hook may take none but its own. The serve loop's wake
-    // (pathb_serve_wake.hpp).
+    // placed, a switch, an adoption, an own share; and after one that found the template gate open where the hold before
+    // it left it shut (PathbNode::gate_shut), though no tip moved: a job can be given from then on. Once a hold, on the
+    // thread that held it, the node lock let go before; that thread can hold locks of its own, so the hook may take none
+    // but its own. The serve loop's wake (pathb_serve_wake.hpp).
     void set_on_best_moved(std::function<void()> f) {
         const NodeGuard g(*this);
         if (node_ != nullptr) best_told_ = node_->tree().best().id;
         on_best_moved_ = std::move(f);
     }
+    // How often the gate opened since then: the serve loop asks for a template at each.
+    std::uint64_t gate_opens() const noexcept { return gate_opens_.load(); }
     // This thread holds the node lock (the KATs).
     bool holds_node() const noexcept { return t_node_held == this; }
     // The context source; its RandomX call leaves every exception as RandomxFailure (node-internal).
@@ -924,6 +923,15 @@ public:
     }
     // The node lock's busy total (ms).
     std::uint64_t node_busy_ms() { return lock_.busy_ms(); }
+    // The KATs: every parked frame runs again at `not_before_ms` (a time counted from an event of the section).
+    void test_repark(std::uint64_t not_before_ms) {
+        std::lock_guard<std::mutex> lk(vmtx_);
+        for (std::size_t n = parked_.size(); n > 0; --n) {  // each to the end once: the order stays
+            Job j = parked_.take(parked_.begin());
+            j.not_before_ms = not_before_ms;
+            parked_.push_back(j.line, std::move(j));
+        }
+    }
     // The KATs: a due K_CAUGHT is tried only at the tick (the window between the last judged frame and its end).
     void test_defer_ends(bool on) { defer_ends_ = on; }
     // Parks a frame of `peer` in the verify parked list, run again at `not_before_ms` (default: never; the parked-cap
@@ -1797,7 +1805,6 @@ private:
         std::uint64_t sent_ms = 0;
         std::uint64_t last_ms = 0;       // the send, then each frame
         bool closed = false;             // the peer disconnected
-        std::uint64_t attempt = 0;       // the open join attempt's id at the send (0: none)
     };
     struct HdrWait {
         bool node = true;                // a request of the node (else a ticket's)
@@ -1883,6 +1890,7 @@ private:
             r.lock_.lock();
             t_join_relay = join ? &r : nullptr;
             t_node_held = &r;
+            r.gate_clock_locked();
         }
         ~NodeGuard() {
             const bool moved = r.best_moved_locked();
@@ -1894,13 +1902,22 @@ private:
         NodeGuard(const NodeGuard&) = delete;
         NodeGuard& operator=(const NodeGuard&) = delete;
     };
-    // Under the node lock, as a hold of it ends: the best tip is not the one told last (set_on_best_moved). Every hold
-    // ends here, so no way of moving it is left out; what a join's hold moved before one of its pauses (JoinRelease) is
-    // told by the next hold that ends.
+    // Under the node lock, as a hold of it begins: the template gate's clock (E-194), so that its one wait ends by the clock
+    // also where no tick came.
+    void gate_clock_locked() {
+        if (node_ != nullptr) node_->gate_clock(now_ms(), lock_.busy_ms());
+    }
+    // Under the node lock, as a hold of it ends: the best tip is not the one told last, or the template gate opened
+    // (set_on_best_moved). Every hold ends here, so no way of moving it is left out; what a join's hold moved before one
+    // of its pauses (JoinRelease) is told by the next hold that ends.
     bool best_moved_locked() noexcept {
         if (!on_best_moved_ || node_ == nullptr) return false;
+        const bool shut = node_->gate_shut();
+        const bool opened = gate_shut_told_ && !shut;
+        gate_shut_told_ = shut;
+        if (opened) ++gate_opens_;
         const Hash32& id = node_->tree().best().id;
-        if (id == best_told_) return false;
+        if (id == best_told_) return opened;
         best_told_ = id;
         return true;
     }
@@ -4174,10 +4191,9 @@ private:
     }
     // Under the node lock and cumtx_: a store not caught up whose catch-ups all ended (those of peers whose connection
     // is open: each HELLO tip held, or a reply that ended its catch-up by the node's own decision; a hand-over to the
-    // joiner whose pair lives is no end, E-166 (v)) is caught up (the store gets its mark) once the node holds no
-    // frame it received and has not judged, and no parked frame whose parent it holds (E-193); until then the end is
-    // due and is tried again after each judged frame and at each tick. Evaluated also at a departure and at an
-    // attempt's end.
+    // joiner whose pair lives is no end, E-166 (v)) is caught up (the store gets its mark) once the node waits for no
+    // frame in hand any more (E-193, PathbNode::drain_done); until then the end is due and is tried again after each
+    // judged frame and at each tick. Evaluated also at a departure and at an attempt's end.
     void caught_up_locked() {
         if (node_->caught_up()) handed_over_.clear();
         if (node_->attempt_server_gone()) return;  // an attempt open with a server that left: its own end first
@@ -4829,7 +4845,6 @@ private:
             GetBuckets q;
             if (decode_getbuckets(req, chain_id_, q) == BucketsWireError::None) t.at = q.at;
         }
-        t.attempt = node_ != nullptr && node_->open_attempt() ? node_->join_seq() : 0;  // on the join worker, under the node lock
         const bool live = links_.has_peer(peer);
         std::uint64_t id = 0;
         {
@@ -4906,10 +4921,6 @@ private:
         const auto it = tickets_.find(id);
         if (it != tickets_.end()) finish_ticket_locked(it);
     }
-    // Under kmtx_: a reply frame of a join attempt's own request arrived (E-194 (vii)): its id marked.
-    void mark_join_locked(std::uint64_t attempt) {
-        if (attempt > join_mark_) join_mark_ = attempt;
-    }
     void finish_ticket_locked(std::map<std::uint64_t, Ticket>::iterator it) {
         const auto q = hdr_fifo_.find(it->second.peer);
         if (q != hdr_fifo_.end())
@@ -4973,7 +4984,6 @@ private:
             }
             it->second.frames.push_back(f);
             it->second.last_ms = now_ms();
-            if (f.size() <= headers_frame_) mark_join_locked(it->second.attempt);  // in the link's buffer (a larger one DROPs)
             kcv_.notify_all();
             return true;
         }
@@ -4994,7 +5004,6 @@ private:
                 if (id && t.ids.erase(*id) != 0) {
                     t.frames.push_back(f);
                     t.last_ms = now_ms();
-                    mark_join_locked(t.attempt);
                     kcv_.notify_all();
                     return true;
                 }
@@ -5002,7 +5011,6 @@ private:
             if (!id && oldest != nullptr) {  // does not decode: the asked server's reply (its link strikes it)
                 oldest->frames.push_back(f);
                 oldest->last_ms = now_ms();
-                mark_join_locked(oldest->attempt);
                 kcv_.notify_all();
                 return true;
             }
@@ -5020,7 +5028,6 @@ private:
                 if (ok && t.at == v.at) {
                     t.frames.push_back(f);
                     t.last_ms = now_ms();
-                    mark_join_locked(t.attempt);
                     kcv_.notify_all();
                     return true;
                 }
@@ -5028,7 +5035,6 @@ private:
             if (!ok && oldest != nullptr) {
                 oldest->frames.push_back(f);
                 oldest->last_ms = now_ms();
-                mark_join_locked(oldest->attempt);
                 kcv_.notify_all();
                 return true;
             }
@@ -5217,7 +5223,7 @@ private:
                 }
                 for (const std::uint64_t p : arrived) node_->headers_arrived(p);
             }
-            node_->gate_clock(now_ms(), lock_.busy_ms());  // the template gate's delivery clock (E-194)
+            gate_clock_locked();
             if (node_->tick(now_s()) > 0) rerun = true;  // a request abandoned (P-53): another peer
             {  // the asked record: the ids whose node record ended go
                 std::lock_guard<std::mutex> lk(kmtx_);
@@ -6110,6 +6116,8 @@ private:
     std::function<void()> on_best_moved_;  // set_on_best_moved, before start()
     // owned by the node lock
     Hash32 best_told_{};  // the best tip on_best_moved_ was called for last
+    bool gate_shut_told_ = false;               // the template gate as the last hold left it
+    std::atomic<std::uint64_t> gate_opens_{0};  // gate_opens (read without the lock)
     std::map<Missing, std::set<Hash32>> parked_by_cause_;
     std::map<std::pair<Missing, Hash32>, std::set<Hash32>> parked_ctx_;  // Monero-input DEFERs by (cause, id)
     std::uint64_t swept_frames_record_ = 0;
@@ -6194,7 +6202,6 @@ private:
     mutable std::mutex kmtx_;  // tickets
     std::condition_variable kcv_;
     std::map<std::uint64_t, Ticket> tickets_;
-    std::uint64_t join_mark_ = 0;  // the last join attempt id a reply frame of its own request reached (kmtx_)
     std::uint64_t took_ms_ = 0;    // the time of the last ticket's server (ticket_collect; the join worker's)
     std::map<std::uint64_t, std::deque<HdrWait>> hdr_fifo_;
     std::map<std::uint64_t, std::uint64_t> hdr_arrived_;  // replies to node requests arrived, not handled yet (kmtx_)

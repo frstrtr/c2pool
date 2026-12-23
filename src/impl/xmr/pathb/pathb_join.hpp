@@ -2598,12 +2598,11 @@ public:
     // The best chain waits only for its hand-over.
     bool compared() const { return servers_.begun() && best_.has_value() && servers_.closed() && open_servers() == 0; }
     // A chain of the node's own rose while it compares, each carrier of it verified here from the first position on, and no
-    // server showed more: neither a completed chain nor a held list, whose headers prove their work. Work on it goes on as at
-    // a node that compares nothing; which chain stays is decided at the end (hand_over). A turn that ended at a passed vote's
-    // hold before that chain rose is answered first (take_vote_end): the node may have to wait below that vote.
+    // server showed more: neither a completed chain nor a held list, whose headers prove their work. For the status line
+    // alone: the jobs on that chain go on either way, and which chain stays is decided at the end (hand_over).
     bool own_leads() const {
         const AdoptedChain* own = a();
-        if (own == nullptr || vote_end_ || (best_ && beats_own())) return false;
+        if (own == nullptr || (best_ && beats_own())) return false;
         const std::shared_ptr<const BoundWork> w = own->bound_work();
         return std::none_of(lists_.begin(), lists_.end(), [&](const auto& kv) {
             const List& l = kv.second;
@@ -2795,6 +2794,7 @@ public:
         std::uint64_t at_most_s = 0;  // the time those servers have left on their clocks, one after another
         bool level = true;            // the node's Monero view is level: until it is, what waits for it has no limit
         bool own_leads = false;       // a chain of the node's own rose, and no server showed more
+        bool own = false;             // such a chain rose
     };
     WaitState wait_state() const {
         WaitState w;
@@ -2804,6 +2804,7 @@ public:
         w.incoming_only = servers_.incoming_only();
         w.level = level();
         w.own_leads = own_leads();
+        w.own = a() != nullptr;
         if (best_) w.best_L = best_->L;
         const std::uint64_t now = now_ms();
         std::uint64_t left = 0;

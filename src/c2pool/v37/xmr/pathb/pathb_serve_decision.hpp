@@ -56,7 +56,7 @@ namespace c2pool::xmr::pathb {
 
 // ---- the due decision ----
 struct ServeDueIn {
-    bool best_moved = false;   // the view's best tip is not the last pass's (or no state yet)
+    bool best_moved = false;   // the view's best tip is not the last pass's (or no state yet), or the gate opened since
     bool tip_moved = false;    // the Monero tip moved (a follower event)
     bool prev_moved = false;   // the source's epoch moved with a new prev_id
     bool have_state = false;   // a pass ran before
