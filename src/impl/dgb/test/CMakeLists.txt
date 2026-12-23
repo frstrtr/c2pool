@@ -56,7 +56,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # share_late_end_test.cpp: a share's contents end where the share ends;
     # load_share and the real shares/sharereply handlers refuse the bytes after it.
     # pending_adds_cap_test.cpp: the deferred-batch queue cap, drop-oldest (LTC port). Same folding rule.
-    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp listen_port_guard_test.cpp merged_payout_hash_memo_test.cpp remembered_txs_cap_test.cpp one_link_per_peer_test.cpp ingest_lock_discipline_test.cpp ratchet_step_at_best_test.cpp raw_share_bytes_test.cpp ingest_ownership_test.cpp share_late_end_test.cpp send_shares_lock_test.cpp host_port_args_test.cpp pending_adds_cap_test.cpp own_share_store_test.cpp)
+    # stop_for_teardown_test.cpp: the stop joins the think/verify pools before
+    # the store's flush and before the node is freed (the order on the log),
+    # then clears the callbacks into main. Same folding rule.
+    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp listen_port_guard_test.cpp merged_payout_hash_memo_test.cpp remembered_txs_cap_test.cpp one_link_per_peer_test.cpp ingest_lock_discipline_test.cpp ratchet_step_at_best_test.cpp raw_share_bytes_test.cpp ingest_ownership_test.cpp share_late_end_test.cpp send_shares_lock_test.cpp host_port_args_test.cpp pending_adds_cap_test.cpp own_share_store_test.cpp stop_for_teardown_test.cpp)
     target_link_libraries(dgb_share_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
@@ -401,6 +404,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # explorer_api_test.cpp: the read-only /api/explorer over a loopback web server (explorer.py parity, off = 404, kept bodies).
     # explorer_self_addresses_test.cpp: the window's my_address / my_addresses (payout + stratum workers).
     # stale_report_test.cpp: the node's own orphan/DOA report in the stale_info byte (#2250; oracle vectors, wiring).
+    # won_block_stop_test.cpp: a won block at the stop (the relay's hold and the drain, the coin
+    # driver's ping after the block over 127.0.0.1, main_dgb's stop order).
     add_executable(dgb_work_source_test work_source_test.cpp aux_doge_payout_provider_test.cpp
                    stratum_best_share_test.cpp stratum_job_rig_test.cpp
                    mint_round_trip_test.cpp doge_p2sh_split_test.cpp
@@ -413,7 +418,8 @@ if (BUILD_TESTING AND GTest_FOUND)
                    gbt_poller_test.cpp network_plan_test.cpp stratum_won_block_test.cpp merged_pseudoshare_test.cpp
                    coin_dial_in_flight_test.cpp found_block_rules_test.cpp hash_link_state_test.cpp coin_peer_pool_test.cpp
                    mempool_job_body_test.cpp mempool_body_segwit_test.cpp
-                   explorer_api_test.cpp explorer_self_addresses_test.cpp stale_report_test.cpp)
+                   explorer_api_test.cpp explorer_self_addresses_test.cpp stale_report_test.cpp
+                   won_block_stop_test.cpp)
     target_link_libraries(dgb_work_source_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum
