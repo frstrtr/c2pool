@@ -1746,6 +1746,7 @@ public:
     // ---- the template (E2) ----
     PathbTemplate make_template(std::uint64_t now_ts) {
         PathbTemplate t;
+        template_lacks_.reset();
         if (poisoned_) return status(t, TemplateStatus::Poisoned);
         if (sign_refused_) return status(t, TemplateStatus::SignRefused);
         if (rests_on_claims()) return status(t, TemplateStatus::RestsOnClaims);
@@ -1785,10 +1786,7 @@ public:
         t.p_r = *p_r;
         t.h = cd.template_height;
         const PrInfo pr = io_.resolve_pr ? io_.resolve_pr(*p_r) : PrInfo{};
-        if (pr.status != PrInfo::Status::Held || pr.height + 1 != t.h) {
-            t.fetch = *p_r;
-            return status(t, TemplateStatus::Defer);
-        }
+        if (pr.status != PrInfo::Status::Held || pr.height + 1 != t.h) return lacks(t, Missing::MoneroBlock, *p_r);
         t.hf = pr.in.hf;
         if (amount_fork_fused(t.hf)) return status(t, TemplateStatus::ForkFuse);
         t.timestamp = std::max(now_ts, pr.in.median60.value_or(0));
@@ -1797,16 +1795,12 @@ public:
         t.d = *d;
         // the window inputs at A_t (window only)
         t.window = window_of(tip.id, *p_t, t.hf);
-        if (!t.window.ok()) {
-            t.fetch = t.window.missing_id;
-            return status(t, TemplateStatus::Defer);
-        }
+        if (!t.window.ok())
+            return lacks(t, t.window.defer == WindowDefer::MissingWeights ? Missing::MissingWeights : Missing::MissingBlock,
+                         t.window.missing_id);
         // the reward inputs at P_r
         const std::optional<WeightInputs> wi = io_.monero ? io_.monero->weights_at(*p_r) : std::nullopt;
-        if (!wi) {
-            t.fetch = *p_r;
-            return status(t, TemplateStatus::Defer);
-        }
+        if (!wi) return lacks(t, Missing::MissingWeights, *p_r);
         t.base = wi->base_reward;
         t.median = wi->zone;
         // the selection with the real coinbase size
@@ -1824,6 +1818,16 @@ public:
         t.coinbase = sel.coinbase;
         t.status = TemplateStatus::Ok;
         return t;
+    }
+    // The Monero block that the last template waited for (its `fetch`), while this node does without it: the best tip is
+    // still the one that template was for, and the input is not held. None for a block held without its weights: only the
+    // node's own Monero view records those. The relay asks its peers for it; the template itself asks nobody.
+    std::optional<Hash32> template_lacks() const {
+        if (stopped() || !template_lacks_ || template_lacks_->tip != tree_->best().id) return std::nullopt;
+        const TemplateLacks& l = *template_lacks_;
+        if (monero_input_held(l.cause, l.id) || (l.cause == Missing::MissingWeights && monero_block_held(l.id)))
+            return std::nullopt;
+        return l.id;
     }
 
     // ---- the job (E3) ----
@@ -2984,6 +2988,12 @@ private:
     static PathbTemplate status(PathbTemplate t, TemplateStatus s) {
         t.status = s;
         return t;
+    }
+    // The deferral of a template that waits for the Monero input `cause` of the block `id` (zero: for no block).
+    PathbTemplate lacks(PathbTemplate& t, Missing cause, const Hash32& id) {
+        t.fetch = id;
+        if (id != Hash32{}) template_lacks_ = TemplateLacks{t.tip, cause, id};
+        return status(t, TemplateStatus::Defer);
     }
 
     static StoreHead head_of(const PathbNodeConfig& cfg) {
@@ -4743,6 +4753,13 @@ private:
     const ClaimView* claims_ = nullptr;  // the adopted state's claim view (nullptr: a full node)
     const std::map<std::uint64_t, CarrierHeader>* prefix_ = nullptr;  // the claimed prefix headers served
     AlarmSink alarm_;
+    // What the last template waited for: the best tip it was for, the Monero input and its block (template_lacks).
+    struct TemplateLacks {
+        Hash32 tip{};
+        Missing cause = Missing::MoneroBlock;
+        Hash32 id{};
+    };
+    std::optional<TemplateLacks> template_lacks_;
     PendingSet pending_;
     DeferredCarriers deferred_;
     DeferredCarriers own_deferred_{UINT64_MAX};  // the own shares' carriers that wait: outside the cap P-47

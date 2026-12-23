@@ -1859,8 +1859,8 @@ void behindlines() {
     r = pb::RowsHeld{kPoolH, 2999366, kAnchorH, "chain.snap"};
     const std::string lost = pb::template_rows_reason(t, r);
     check(lost == "the newest share this node holds is on Monero block 3000100; that block or one under it is not on this "
-                  "node's Monero chain, and this node does not hold it: it goes on when it holds that block, and a pool node "
-                  "that holds it goes on now",
+                  "node's Monero chain, and this node does not hold it: it asks its peers for that block and goes on when it "
+                  "holds it; a pool node that holds it goes on now",
           "behindlines: every main-chain row of the window is held: \"" + lost + "\"");
     t.window.defer = pb::WindowDefer::MissingWeights;
     const std::string weights = pb::template_rows_reason(t, r);
@@ -1905,6 +1905,7 @@ void nextweights() {
     net.rows.w.erase(next);
     const pb::PathbTemplate t = h[a].make_template(h.now);
     const std::string said = pb::template_rows_reason(t, held);
+    const bool lacks = h[a].template_lacks().has_value();
     net.rows.w[next] = weights;
     const pb::PathbTemplate back = h[a].make_template(h.now);
     const std::string want = "the newest share this node holds is on Monero block " + std::to_string(on) +
@@ -1915,6 +1916,7 @@ void nextweights() {
           "nextweights: without the weights of the next share's own Monero parent the template waits, its window whole, and the "
           "owner's word names the weights (status " + std::to_string(static_cast<int>(t.status)) + ", window " +
                   std::to_string(t.window.ok() ? 1 : 0) + ", \"" + said + "\")");
+    check(!lacks, "nextweights: the block itself is held: there is none to ask a peer for");
     check(back.status == pb::TemplateStatus::Ok && back.p_r == next && pb::template_rows_reason(back, held).empty(),
           "nextweights: with them the same template is made, and there is no word");
 }
