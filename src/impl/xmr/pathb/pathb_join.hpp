@@ -2629,6 +2629,8 @@ public:
     // The adopted state (a joined one), and A as the attempts see it.
     const JoinedState* adopted() const noexcept { return adopted_.get(); }
     JoinedState* adopted() noexcept { return adopted_.get(); }
+    // The adopted state that a later one took the place of lives until the caller has read what it still needs of it.
+    void drop_left() noexcept { left_.reset(); }
     const AdoptedChain* a() const noexcept { return adopted_ ? static_cast<const AdoptedChain*>(adopted_.get()) : own_; }
     // 3.3a (2): A's answer; true only while the node has no adopted state.
     bool rests_on_claims() const noexcept { return a() == nullptr; }
@@ -2765,7 +2767,7 @@ public:
             switch_.adopted = own == nullptr;
             switch_.replaced = own != nullptr;
             if (own != nullptr) switch_.lost = own->open_placements();
-            adopted_ = std::move(best_->state);
+            left_ = std::exchange(adopted_, std::move(best_->state));
             own_ = nullptr;
         } else {
             switch_.kept = true;
@@ -3215,7 +3217,7 @@ private:
         if (candidate_replaces(*c, rep.tip, *ap, a_tip)) {
             switch_.replaced = true;
             switch_.lost = a()->open_placements();  // A's (joined or the full node's own): counted lost, never re-pended
-            adopted_ = std::move(rep.state);  // the old A is discarded with its store
+            left_ = std::exchange(adopted_, std::move(rep.state));  // the old A is discarded with its store (drop_left)
             own_ = nullptr;
             end_comparison();
             return;
@@ -3230,6 +3232,7 @@ private:
     std::optional<std::set<std::uint64_t>> turns_;  // the servers whose first turn by claim is not spent (attempt_next)
     std::map<std::uint64_t, JoinLink*> links_;
     std::unique_ptr<JoinedState> adopted_;
+    std::unique_ptr<JoinedState> left_;  // the one before it (drop_left)
     const AdoptedChain* own_ = nullptr;
     std::set<Hash32> known_;
     std::optional<AttemptQueue::Pair> running_;
