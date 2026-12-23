@@ -12,6 +12,9 @@
 //                      ::set_on_best_moved), on the thread that held it: a
 //                      relay worker, the join's worker, a miner connection's,
 //                      the serve loop's own
+//                      and that the template gate opened, though no tip moved
+//                      (a wait is over, the store is caught up): the first
+//                      job can be given
 //                      told by the built-in miner: a hit waits in its queue
 //                      (CpuMiner::set_on_hit), on its worker's thread. Only a
 //                      pass takes a hit; as an own share it moves the best tip,
