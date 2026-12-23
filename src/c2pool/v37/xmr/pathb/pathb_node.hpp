@@ -414,7 +414,9 @@ struct PendingReceipt {
     // and it leaves with its bin: at most the hashes this node can make while a bin is open (open_bins Monero blocks).
     // The miners' submit budget is no bound: a proven share takes nothing of it.
     bool own = false;
-    std::uint64_t from = UINT64_MAX;  // the peer that gave it first (none: this node's own, or put back by a switch)
+    // The link that gave it, the last one that did: a peer that comes back on a new link gives again what it holds (add).
+    // None: this node's own, or put back by a switch and not given since.
+    std::uint64_t from = UINT64_MAX;
 };
 
 class PendingSet {
@@ -442,7 +444,10 @@ public:
     // Adds r; over the cap, which counts the receipts of others only, the oldest origin bin of theirs goes first, then
     // the lowest tip position (then the lowest id). False: r was held already, or r itself went.
     bool add(PendingReceipt r) {
-        if (holds(r.id)) return false;
+        if (const auto had = by_id_.find(r.id); had != by_id_.end()) {
+            if (!had->second.own) had->second.from = r.from;
+            return false;
+        }
         r.seq = ++seq_;
         const Hash32 id = r.id;
         const bool own = r.own;

@@ -2694,12 +2694,12 @@ private:
         return std::nullopt;
     }
     // The jobs waiting for a seed's keying, by seed, under one cap for the whole set (parked_max); over it the source
-    // with the most jobs loses one (line_gives), the new one counted. They run again when their seed is keyed
-    // (on_seed_keyed), at once when it is keyed already (read under vmtx_, which on_seed_keyed takes after the keying is
-    // installed), and all of them at each Monero tip event (on_monero_tip); a job is dropped at the second tip event in
-    // its life that finds its seed's keying failed since the previous event and the seed not keyed (no strike, no ban).
-    // Two events that count so lie seed_fail_ms apart at the least; one between them runs the jobs again and leaves the
-    // count.
+    // with the most jobs loses one (line_gives, by the receipts' own turns), the new one counted. They run again when
+    // their seed is keyed (on_seed_keyed), at once when it is keyed already (read under vmtx_, which on_seed_keyed takes
+    // after the keying is installed), and all of them at each Monero tip event (on_monero_tip); a job is dropped at the
+    // second tip event in its life that finds its seed's keying failed since the previous event and the seed not keyed
+    // (no strike, no ban). Two events that count so lie seed_fail_ms apart at the least; one between them runs the jobs
+    // again and leaves the count.
     void hold_by_seed(Job j, const Hash32& seed) {
         if (j.peer == PathbNode::kOwnPeer) {  // the node's own work: no cap, no drop; tried again
             park_job(std::move(j), now_ms() + o_.park_retry_ms);
@@ -2715,7 +2715,7 @@ private:
                 return;
             } else {
                 const std::uint64_t q = ++seed_seq_;
-                seed_src_[j.src].push_back(SeedTurn{q, seed, j.kind == Job::Kind::Receipt});
+                seed_src_[j.src].push_back(SeedTurn{q, seed, j.turn});
                 seed_held_[seed].push_back(SeedHeld{q, std::move(j)});
                 if (++seed_held_n_ > o_.parked_max) evict_seed_held_locked();
                 return;
@@ -2729,7 +2729,9 @@ private:
             if (top == seed_src_.end() || it->second.size() > top->second.size()) top = it;
         if (top == seed_src_.end()) return;
         std::deque<SeedTurn>& line = top->second;
-        const auto goes = line_gives(line.begin(), line.end(), [](const SeedTurn& e) { return e.receipt; });
+        auto goes = line_gives(line.begin(), line.end(), [](const SeedTurn& e) { return e.turn != 0; });
+        if (goes->turn != 0)  // one that waited elsewhere first came here late: the last by its own turn goes, not that one
+            goes = std::max_element(line.begin(), line.end(), [](const SeedTurn& a, const SeedTurn& b) { return a.turn < b.turn; });
         const std::uint64_t q = goes->seq;
         const Hash32 seed = goes->seed;
         line.erase(goes);
@@ -5984,10 +5986,10 @@ private:
     struct SeedTurn {
         std::uint64_t seq = 0;
         Hash32 seed{};
-        bool receipt = false;
+        std::int64_t turn = 0;  // a receipt's (Job::turn); 0: a carrier
     };
     std::map<Hash32, std::deque<SeedHeld>> seed_held_;           // under vmtx_
-    std::map<std::uint64_t, std::deque<SeedTurn>> seed_src_;     // per source, oldest first
+    std::map<std::uint64_t, std::deque<SeedTurn>> seed_src_;     // per source, as they came here
     std::size_t seed_held_n_ = 0;
     std::uint64_t seed_seq_ = 0;
     std::function<bool(const Hash32&)> seed_resident_;
