@@ -1037,6 +1037,7 @@ public:
         bool waits_offer = false;  // its last attempt: no side header served; it waits for a new candidate of its server
         bool root_evidence = false;  // a root-evidence pair: its attempt checks E-78's condition (W); never cleared
         bool attempted = false;      // an attempt of this pair ran (re-queued after it)
+        std::optional<Hash32> sleeps;  // its last attempt met rules this program has not: A's tip then (Joiner::wake_sleepers)
     };
 
     // `root_evidence`: a marked offer; one that finds its pair queued and not yet attempted marks it.
@@ -1067,10 +1068,11 @@ public:
         q_.insert(q_.end(), moved.begin(), moved.end());
     }
 
-    // The next pair not waiting on a P_r or a new candidate (removed from the queue): the first in the queue. `turns`: the
-    // servers with a first turn come before, by their claimed work, the greatest first; the one taken has spent it.
+    // The next pair not waiting on a P_r or a new candidate, nor asleep (removed from the queue): the first in the queue.
+    // `turns`: the servers with a first turn come before, by their claimed work, the greatest first; the one taken has spent
+    // it.
     std::optional<Pair> next(std::set<std::uint64_t>* turns = nullptr) {
-        const auto ready = [](const Pair& p) { return !p.waits_on.has_value() && !p.waits_offer; };
+        const auto ready = [](const Pair& p) { return !p.waits_on.has_value() && !p.waits_offer && !p.sleeps; };
         auto pick = std::find_if(q_.begin(), q_.end(), ready);
         if (pick == q_.end()) return std::nullopt;
         for (auto it = pick; turns != nullptr && it != q_.end(); ++it)
@@ -1082,10 +1084,15 @@ public:
         if (turns != nullptr) turns->erase(p.server);
         return p;
     }
-    // The pairs that may be attempted now (not waiting on a P_r or a new candidate).
+    // The pairs that may be attempted now (not waiting on a P_r or a new candidate, not asleep).
     std::size_t ready() const {
         return static_cast<std::size_t>(
-                std::count_if(q_.begin(), q_.end(), [](const Pair& p) { return !p.waits_on && !p.waits_offer; }));
+                std::count_if(q_.begin(), q_.end(), [](const Pair& p) { return !p.waits_on && !p.waits_offer && !p.sleeps; }));
+    }
+    // The pairs asleep since another tip than `tip` wake (nullopt: all of them).
+    void wake(const std::optional<Hash32>& tip) {
+        for (Pair& p : q_)
+            if (p.sleeps && (!tip || *p.sleeps != *tip)) p.sleeps.reset();
     }
     // The (cause, id) inputs pairs wait on.
     std::vector<std::pair<Missing, Hash32>> waits() const {
@@ -1295,20 +1302,22 @@ public:
 
     AttemptReport run(const Hash32& candidate) {
         if (std::optional<AttemptReport> ended = read_headers(candidate)) return std::move(*ended);
+        if (past_known_rules()) return finish();
         return read_bodies();
     }
 
     // ---- a comparison before the first adoption: the attempt in two turns ----
     // The headers' turn, against the best chain so far (its work nullptr: none yet), on `clock`. nullopt: the list is held
-    // (its prefix below x0 - N_rt perhaps not: prefix), each header of its span hashed and at its window's difficulty, and it
-    // counts more than the best, or nothing can be said of it from headers; it waits for its bodies' turn. Else the attempt's
-    // end; Lesser: no body was asked, and the list stays for a later comparison (against, tip), its prefix perhaps not read.
+    // (its prefix below x0 - N_rt perhaps not: prefix), each header of its span hashed and at its window's difficulty (up to
+    // the first one under rules that the full table has not: proven), and it counts more than the best, or nothing can be
+    // said of it from headers; it waits for its bodies' turn. Else the attempt's end; Lesser: no body was asked, and the list
+    // stays for a later comparison (against, tip), its prefix perhaps not read.
     std::optional<AttemptReport> headers_turn(const Hash32& candidate, ServerClock& clock, const Best& best) {
         src_.front().clock = &clock;
         best_ = best;
         compares_ = true;
         std::optional<AttemptReport> ended = read_headers(candidate);
-        if (!ended && !proven()) ended = finish();
+        if (!ended && (past_known_rules() || !proven())) ended = finish();
         if (!ended) clock.list(served_, rest_requests());
         if (!ended || ended->end == AttemptEnd::Lesser) {
             const AttemptReport& r = ended ? *ended : rep_;
@@ -1537,13 +1546,15 @@ private:
     }
     // Row #8 over the header list: the difficulty each span header states is its window's next one. The hash was checked at
     // the stated difficulty, so only with this does the list prove its work. The windows below x0 read the prefix as the
-    // server gives it, hash-linked and without its hashes, as the replay's do.
+    // server gives it, hash-linked and without its hashes, as the replay's do. From the first header on that states rules
+    // the full table has not, the difficulty can be set in another way: the replay of the bodies says whether they stand
+    // there, and such a chain is never taken.
     bool proven() {
         const std::uint64_t from = rep_.span.young ? 1 : rep_.span.x0;
         RetargetWindow w(in_.p);
         for (std::uint64_t x = rep_.span.young ? from : x_pre_; x < from; ++x)
             w.push(RetargetEntry{header_at(x)->own.side.t_origin, *rec(x)});
-        for (std::uint64_t x = from; x <= rep_.L; ++x) {
+        for (std::uint64_t x = from, to = readable_to(from); x <= to; ++x) {
             const std::uint64_t d = w.next_difficulty();
             if (header_at(x)->own.side.t_origin != d) {
                 rep_.at = x;
@@ -2078,6 +2089,7 @@ private:
         s.x1 = sb.x1;
         s.L = rep_.L;
         const EpochTable table = candidate_table();
+        read_to_ = readable_to(sb.young ? 1 : sb.x0);
         if (sb.young) {
             s.tree.emplace(in_.p, in_.pool_id, in_.b0, table, std::span<const RetargetEntry>{}, in_.rp, in_.rules_g);
             s.store.emplace(in_.p, in_.journal_depth, in_.pool_id, in_.b0, 0);
@@ -2086,8 +2098,10 @@ private:
         }
         const std::uint64_t x0 = sb.x0;
         const std::uint64_t nrt = join_n_rt(in_.p);
-        if (!fetch_bodies(x0, x0) || !fetch_bodies(rep_.L, rep_.L)) return false;
-        if (!body_matches_header(x0) || !body_matches_header(rep_.L))
+        if (read_to_ < x0) read_to_ = rep_.L;  // the epoch falls along it: no such chain, judged as any other
+        const std::uint64_t upto = read_to_;    // L, or the last position before rules that the full table has not
+        if (!fetch_bodies(x0, x0) || !fetch_bodies(upto, upto)) return false;
+        if (!body_matches_header(x0) || !body_matches_header(upto))
             return fail(AttemptEnd::Contradiction, "a body is not its header");
         // the root (x0 - 1) and the claimed retarget prefix [x_pre, x0 - 1] (ruling 53, E-99; the tree's window keeps
         // its newest N_rt entries)
@@ -2106,7 +2120,7 @@ private:
             pre_rec.push_back(*rec(x));
         }
         const CarrierBodyV3& cx0 = *body(x0);
-        const CarrierBodyV3& cl = *body(rep_.L);
+        const CarrierBodyV3& cl = *body(upto);
         Hash32 root_id{};
         std::uint64_t root_h = in_.b0;
         RatchetState root_s = genesis_ratchet_state(in_.rules_g);
@@ -2165,16 +2179,16 @@ private:
         if (!st) return fail(AttemptEnd::Alarm, "the peaks of c_x0 do not number popcount(leaf_count)");
         s.store.emplace(std::move(*st));
         s.ar.seed_joiner(root_s, x0);
-        // fetch B at c_L: the bins sealed inside the span that can hold a placement before x0
+        // fetch B at c_L (or at the body at `upto`): the bins sealed inside the span that can hold a placement before x0
         const std::uint64_t F = in_.p.open_bins;
-        const std::optional<std::uint64_t> hl1 = rec(rep_.L - 1);
+        const std::optional<std::uint64_t> hl1 = rec(upto - 1);
         if (!hl1) return fail(AttemptEnd::NotServed, "the record of L - 1 not held");
         const std::uint64_t lo_b = root_H >= F ? root_H - F + 1 : in_.b0;
         const std::uint64_t hi_b = std::min(*hl1 >= F ? *hl1 - F : 0, root_H + in_.p.fresh_max);
         const std::uint64_t lo_bin = std::max(lo_b, in_.b0);
         if (lo_bin <= hi_b) {
             const AtHeader at_l{receipt_id(cl.own), join_detail::digest_of(header_of(cl)).value_or(Hash32{})};
-            const BucketsAnchor anchor{true, state_at(rep_.L - 1), *hl1, cl.own.side.mmr_root, cl.own.side.receipts_root,
+            const BucketsAnchor anchor{true, state_at(upto - 1), *hl1, cl.own.side.mmr_root, cl.own.side.receipts_root,
                                        ids_of(cl)};
             const BucketsFetch fb = fetch_buckets(anchor, at_l, lo_bin, hi_b);
             if (!take_fetch(fb, false)) return false;
@@ -2219,15 +2233,23 @@ private:
     // ---- the replay ----
     bool replay() {
         JoinedState& s = *st_;
-        const std::uint64_t from = s.young ? 1 : s.x0;
+        std::uint64_t from = s.young ? 1 : s.x0;
         if (rep_.L < from) return true;  // L = 0: position 0
         const std::uint64_t batch = 1 + in_.p.r_max;
         for (std::uint64_t x = from; x <= rep_.L; ++x) {
+            if (x > read_to_) {  // the first header under rules that the full table has not, its parent's state replayed
+                if (under_other_rules(header_at(x)->own)) {
+                    rep_.at = x;
+                    return ends_at_other_rules();
+                }
+                read_to_ = rep_.L;  // no vote brought them in: its carrier and those above are read and judged as any other
+                from = x;
+            }
             if ((x - from) % batch == 0) {
-                if (!fetch_bodies(x, std::min(rep_.L, x + batch - 1))) return false;
+                if (!fetch_bodies(x, std::min(read_to_, x + batch - 1))) return false;
                 // the next batch goes out before this one is placed (one outstanding)
-                if (x + batch <= rep_.L) {
-                    const std::vector<Hash32> next = batch_ids(x + batch, std::min(rep_.L, x + 2 * batch - 1));
+                if (x + batch <= read_to_) {
+                    const std::vector<Hash32> next = batch_ids(x + batch, std::min(read_to_, x + 2 * batch - 1));
                     if (!next.empty() && !spent(src_[cur_])) link().next_carriers(next, true, timeout_);
                 }
             }
@@ -2410,12 +2432,8 @@ private:
                 stack.pop_back();
                 continue;
             }
-            // no fault of the server's, and no chain for this node: the report says how much work its headers show
-            if (it.role == CarrierRole::Frame && under_other_rules(it.c)) {
-                rep_.missing = Missing::Hold;  // in a comparison a verdict on its server, as at a passed vote's hold
-                rep_.other_rules = shown_work();
-                return fail(AttemptEnd::NotServed, "the chain runs rules that this program does not know");
-            }
+            // the same number for the epoch, and other rules
+            if (it.role == CarrierRole::Frame && under_other_rules(it.c.own)) return ends_at_other_rules();
             if (r.verdict != AdmitVerdict::Defer) {
                 rep_.strike += r.strike;
                 return fail(AttemptEnd::Unplaceable, "a span carrier refused");
@@ -2525,12 +2543,39 @@ private:
     // `c`, a carrier of the candidate's own chain, stands under rules that the node's full table has not: the state at its
     // parent runs such rules, or it shows a passed vote that the table does not know and `c` takes the rules there. Read from
     // that state, which c_x0 binds or the replay made; a header that states another epoch without it says nothing.
-    bool under_other_rules(const CarrierBodyV3& c) const {
-        const CarrierNode* p = st_->tree->find(c.own.side.tip);
+    bool under_other_rules(const ReceiptBodyV3& c) const {
+        const CarrierNode* p = st_->tree->find(c.side.tip);
         if (p == nullptr) return false;
         if (!base(p->rs, in_.T)) return true;
         const std::optional<std::uint64_t> at = unknown_vote_at(in_.rp, p->rs, p->pos + 1, in_.T);
-        return at && *at <= p->pos + 1 && c.own.side.rules_epoch == std::uint32_t{p->rs.epoch_cur} + 1;
+        return at && *at <= p->pos + 1 && c.side.rules_epoch == std::uint32_t{p->rs.epoch_cur} + 1;
+    }
+    // The last position of [from, L] up to which every header states an epoch whose rules the full table has. What stands
+    // above it can have bodies, roots, buckets and a difficulty in a form this program does not know, so nothing of it is
+    // asked before the state below it has said that no vote brought those rules in (replay).
+    std::uint64_t readable_to(std::uint64_t from) const {
+        for (std::uint64_t x = from; x <= rep_.L; ++x)
+            if (!rules_of_table(in_.T, header_at(x)->own.side.rules_epoch)) return x - 1;
+        return rep_.L;
+    }
+    // Every header from x0 to L states an epoch whose rules the full table has not: the span lies past the change, and the
+    // attempt ends before it asks for a body, a root or a bucket. The state it would begin with is what the server gives,
+    // bound by the header at x0 alone, so it would prove no more. One header that states a known epoch, or a span from
+    // position 1 on: the replay decides.
+    bool past_known_rules() {
+        const SpanBounds& b = rep_.span;
+        if (b.young || b.x0 <= 1) return false;
+        for (std::uint64_t x = b.x0; x <= rep_.L; ++x)
+            if (rules_of_table(in_.T, header_at(x)->own.side.rules_epoch)) return false;
+        rep_.at = b.x0;
+        (void)ends_at_other_rules();
+        return true;
+    }
+    // No fault of the server's, and no chain for this node: the report says how much work its headers show. Always false.
+    bool ends_at_other_rules() {
+        rep_.missing = Missing::Hold;  // in a comparison a verdict on its server, as at a passed vote's hold
+        rep_.other_rules = shown_work();
+        return fail(AttemptEnd::NotServed, "the chain runs rules that this program does not know");
     }
     // The work of the whole list, for a chain whose replay ends below its top: each counted header with the difficulty it
     // states, but no more than its window's next one (row #8, as in proven). Its hash meets both, and other rules can set it
@@ -2653,6 +2698,7 @@ private:
     std::uint64_t scope_floor_ = 0;  // x0(L') - N_rt once x0 is known: the scope scan reads nothing below it
     std::uint64_t x_pre_ = 1;     // the claimed prefix start (ruling 53, E-99)
     bool prefix_due_ = false;     // the headers below x0 - N_rt are read at the bodies' turn (prefix)
+    std::uint64_t read_to_ = 0;   // the bodies' end: L, or the last position before rules that the full table has not
     std::map<Hash32, RatchetState> claimed_s_;  // S(f) taken per prefix node (ruling 47, E-83)
     std::map<Hash32, CarrierBodyV3> span_bodies_;
     std::set<Hash32> span_s_done_;  // side carriers whose S(f) fetch was attempted (ruling 47)
@@ -2812,7 +2858,14 @@ public:
         }
         return next.value_or(0);
     }
+    // A pair whose attempt met rules that this program has not is asked again only once that can change what this node does:
+    // no such chain counts more than A, or A's tip is another one. Its server's new link is a new pair. Until then the next
+    // attempt would read the same headers for the same answer.
+    void wake_sleepers() {
+        if (other_) queue_.wake(other_rules_lead() ? std::optional<Hash32>(own_tip()) : std::nullopt);
+    }
     std::optional<Attempted> attempt_next() {
+        wake_sleepers();
         if (begin()) return next_turn();
         for (;;) {
             // The first attempt with a pair queued that finds the own chain on the old side of a passed vote fixes turns_:
@@ -2858,6 +2911,7 @@ public:
                 q.waits_on = rep.unresolved_pr;  // re-attempted once that input moves (release_waits)
                 q.waits_cause = rep.unresolved_cause;
                 q.waits_offer = rep.side_unserved;  // re-attempted once its server offers a new candidate
+                if (rep.other_rules && other_rules_lead()) q.sleeps = own_tip();
                 queue_.requeue(q);
                 break;
             }
@@ -3271,6 +3325,7 @@ private:
                 q.waits_offer = rep.side_unserved;
                 q.waits_on = rep.unresolved_pr;  // asked again once that input is held (asks)
                 q.waits_cause = rep.unresolved_cause;
+                if (rep.other_rules && other_rules_lead()) q.sleeps = own_tip();  // for the time after the comparison
                 queue_.update(q);
                 if (rep.missing == Missing::Hold) {  // the old side of a passed vote: a verdict
                     s.done = true;
@@ -3391,6 +3446,7 @@ private:
         return weigh(*c, rep.tip, *ap, a()->tip());
     }
 
+    Hash32 own_tip() const { return a() != nullptr ? a()->tip() : Hash32{}; }
     // By how much a chain under other rules counts more than A, by the measure that decides between two chains (its sum in
     // A's tree, else weigh); nullopt: it does not. With no A all its work.
     std::optional<U128> leads_by(const OtherRules& c) const {

@@ -152,6 +152,8 @@ inline FrameDecode fail(FrameWireError e, WireError b = WireError::None) { retur
 
 // ---------------------------------------------------------------------------
 // The carrier header (FC_HEADERS): u8 ver | own body | u8 n_carried | LE128
+// More receipts than R_MAX: refused where the header states epoch 0. Rules that a vote brought in can allow more, and a
+// program without them still has to read the header, to see that change; its carrier it refuses (decode_carrier_body_v3).
 // ---------------------------------------------------------------------------
 inline WireError read_carrier_header(BlobReader& r, std::uint64_t r_max, CarrierHeader& out) {
     std::uint8_t ver = 0;
@@ -160,7 +162,7 @@ inline WireError read_carrier_header(BlobReader& r, std::uint64_t r_max, Carrier
     CarrierHeader h;
     if (WireError e = read_receipt_body_v3(r, h.own); e != WireError::None) return e;
     if (!r.read_byte(h.n_carried)) return WireError::Truncated;
-    if (h.n_carried > r_max) return WireError::CarriedCount;
+    if (h.n_carried > r_max && h.own.side.rules_epoch == 0) return WireError::CarriedCount;
     if (!detail::get_le(r, h.cum_work_claim.lo) || !detail::get_le(r, h.cum_work_claim.hi)) return WireError::Truncated;
     out = std::move(h);
     return WireError::None;

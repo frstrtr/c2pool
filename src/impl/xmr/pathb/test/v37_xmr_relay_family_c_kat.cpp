@@ -169,9 +169,14 @@ void fc_headers() {
           "(5) FC_HEADERS at frame version 0x01 refused");
     pb::HeadersReply over = r;
     over.headers[1].n_carried = 17;
+    over.headers[1].own.side.rules_epoch = 0;
     const std::optional<std::vector<std::uint8_t>> fo = pb::encode_fc_headers(over, 1u << 20);
     check(fo && pb::decode_fc_headers(*fo, kChain, 1u << 20, kP, d).body_error == pb::WireError::CarriedCount,
           "(5) a header with n_carried 17 > R_MAX refused");
+    over.headers[1].own.side.rules_epoch = 1;
+    const std::optional<std::vector<std::uint8_t>> later = pb::encode_fc_headers(over, 1u << 20);
+    check(later && pb::decode_fc_headers(*later, kChain, 1u << 20, kP, d).ok() && d == over,
+          "(5) a header with n_carried 17 that states epoch 1 is read: later rules can allow more");
     const std::size_t one = 16 + h0.size();
     std::size_t p1 = 0;
     const std::optional<std::vector<std::uint8_t>> small = pb::encode_fc_headers(r, one, &p1);
