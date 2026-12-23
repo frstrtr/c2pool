@@ -2642,7 +2642,7 @@ private:
     // `asked`); every other ask keeps them. At most one ask per id per P-53, at most as many ids as the deferred store
     // holds frames (P-47): the bound of reask_parents. No strike, no drop: a silent peer is only passed over.
     void relay_turns_locked() {
-        if (node_->stopped()) return;
+        if (node_->poisoned() || node_->sign_refused()) return;
         const std::uint64_t now = ask_now_s();
         std::vector<RelayTurns::Due> due;
         {
