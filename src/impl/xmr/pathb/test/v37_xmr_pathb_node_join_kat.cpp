@@ -54,8 +54,8 @@
 //              sides, one restarted, all end at the tip with more work above
 //              the fork, though the other side counts more at the heights that
 //              both count; none turns back;
-//   reask      E-72: claimed leaves asked again after a switch by the
-//              journal, rebound to a carrier of the new chain;
+//   reask      E-72: claimed leaves, from the first leaf on, asked again after
+//              a switch by the journal, rebound to a carrier of the new chain;
 //   adoptbelow a bucket below the joined MMR adopted after L enters the
 //              claimed leaves; on_hello compares no claimed node; a #13
 //              mismatch above L is ClaimLeaf (alarm + DEFER), never BAN;
@@ -165,6 +165,7 @@ namespace c2pool::xmr::pathb {
 struct PathbNodeTestAccess {
     static bool knows(const PathbNode& n, const Hash32& key) { return n.refs_->count(key) != 0; }  // a payee's payout key
     static void add_pending(PathbNode& n, PendingReceipt r) { n.pending_.add(std::move(r)); }
+    static AttemptQueue& queue(PathbNode& n) { return const_cast<AttemptQueue&>(n.joiner_->queue()); }
 };
 }  // namespace c2pool::xmr::pathb
 
@@ -1123,7 +1124,7 @@ void twogroups() {
 // ---------------------------------------------------------------------------
 // reask (E-72, 3.4): a joined node switches by its journal to a branch forking at L - 1 (c_L off its best chain); its
 // claimed leaves (at c_L) are asked again at a carrier of the new chain and, equal, rebound to it. Those of the bins below
-// its first leaf (at c_x0) are not: its own peaks prove these bins, on every branch it can switch to.
+// its first leaf (at c_x0) are not: its own peaks prove these bins, on every branch it can switch to (this rig claims none; oldbins and oldbinsr do).
 void reask() {
     const auto t0 = std::chrono::steady_clock::now();
     JoinNet net(900);
@@ -5589,6 +5590,22 @@ void oldkept() {
         const pb::JoinStep s2 = h[r].run_join();
         check(!s2.switched && !s2.report && !s2.room && stands() && h[r].store_room() && h[r].store_room()->free == needs - 1,
               "oldkept: no room: one byte short: no peer is asked again, nothing is said again");
+        // The one chain waits for an input: no change can be made now, so the node gives work. Tried again, it finds the
+        // room short as before, and says so.
+        pb::AttemptQueue& queue = pb::PathbNodeTestAccess::queue(h[r]);
+        std::optional<pb::AttemptQueue::Pair> pair = queue.next();
+        const bool alone = pair && queue.size() == 0 && !h[r].comparing();
+        if (pair) {
+            pair->waits_on = own;
+            queue.requeue(*pair);
+        }
+        const pb::JoinStep w1 = h[r].run_join();
+        const bool works = !w1.report && !h[r].store_room() && h[r].make_template(h.now).status != pb::TemplateStatus::NoRoom;
+        const std::size_t freed = queue.release_waits(own);
+        const pb::JoinStep w2 = h[r].run_join();
+        check(alone && works && freed == 1 && !w2.switched && w2.room && w2.room->needs == needs && stands()
+                      && h[r].make_template(h.now).status == pb::TemplateStatus::NoRoom,
+              "oldkept: no room: a chain that cannot be tried now stops no work; tried again, it waits for the room again");
         kv.free = needs;
         const pb::JoinStep s3 = h[r].run_join();
         const std::uint64_t fl = h[r].store().first_leaf();

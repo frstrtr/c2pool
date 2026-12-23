@@ -969,11 +969,11 @@ void serving_vectors() {
     const auto served = [&](const pb::BucketServeSource& from, std::uint64_t lo) {
         return pb::serve_buckets_from(from, pb::GetBuckets{kChain, ax.s.best_tip(), kB0 + lo, kB0 + 3}, kFrame, kNoServeCap);
     };
-    pb::BucketServeSource whole = src;
-    whole.mmr = &full;
-    check(served(src, 0) == none && served(src, 1) == none && served(whole, 0) != none,
+    pb::BucketServeSource whole_mmr = src;
+    whole_mmr.mmr = &full;
+    check(served(src, 0) == none && served(src, 1) == none && served(whole_mmr, 0) != none,
           "a prefix MMR of 3 leaves does not serve leaf 0 or 1 whose siblings were not kept");
-    check(served(src, 2) == served(whole, 2), "... and serves leaf 2, a peak among the 3, as the whole MMR does");
+    check(served(src, 2) == served(whole_mmr, 2), "... and serves leaf 2, a peak among the 3, as the whole MMR does");
     const auto path_of = [](const pb::BinMmr& m, std::uint64_t i, std::uint64_t n) {
         const pb::MmrProof pr = *m.prefix_proof(i, n);
         std::vector<pb::Hash32> p;
@@ -991,7 +991,7 @@ void serving_vectors() {
         const auto it = kept.find(bin);
         return it == kept.end() ? nullptr : &it->second;
     };
-    check(served(older, 0) == served(whole, 0), "... and with their siblings all of them, byte for byte as the whole MMR does");
+    check(served(older, 0) == served(whole_mmr, 0), "... and with their siblings all of them, byte for byte as the whole MMR does");
     kept.at(kB0).path.at(0)[0] ^= 1;
     check(served(older, 0) == none, "... but not a body whose siblings do not give the peak");
     {  // every leaf older than a prefix MMR's first, at every later leaf count: its path is the whole MMR's

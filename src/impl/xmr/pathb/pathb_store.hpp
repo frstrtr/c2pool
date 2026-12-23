@@ -71,8 +71,8 @@
 //                  Written in the adoption's batch, in the batch of the claim
 //                  that a later fetched bin becomes, and by an adoption for the
 //                  bins of the store it replaces (carry_old_bins). Deleted by
-//                  a load that cannot prove it, and by an adoption whose chain
-//                  does not prove it; no other step deletes one)
+//                  a load only where the tree holds that body itself; written
+//                  over by a proved body of the same bin)
 //   The poison mark v37s:poison:<chain> (one byte): a store write failed.
 //   The directory of a store is named by its pool_id and G (store_dir_name).
 //
@@ -968,6 +968,7 @@ inline CarriedBins read_old_bins(PathbKv& kv, std::uint32_t chain, BinStore& sto
                 --out.left;
                 out.bytes -= size(*bin, a->second);
                 out.apart.erase(a);
+                out.rows.erase(*bin);  // take enters it again where the row stays
             }
             take(std::move(*sb), *bin - store.b0(), true);
         } else if (store.below(*bin) == nullptr && a == out.apart.end()) {  // torn: it stays as it is

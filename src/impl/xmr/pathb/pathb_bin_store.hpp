@@ -85,7 +85,8 @@
 //   (a bin below a joined store's first leaf, with its siblings, the lowest
 //   first, up to the peak that holds it at that leaf, or further: written in the
 //   adoption's batch and in the batch that takes a bin fetched later; a load
-//   takes a row that the store's own peaks prove and deletes any other)
+//   holds a row that the store's own peaks prove; any other stays, but for a
+//   second copy of a bin whose body the tree holds)
 //   One batch per best-chain change (with the carrier record, the caller's):
 //   deletes K_BLHASH / K_BLEAF from lc(fork), writes the new branch's leaves and
 //   K_BMMR. load_lane: K_BMMR.tip == the carrier store's tip; leaf_count ==

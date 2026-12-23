@@ -1152,11 +1152,12 @@ public:
     }
     // The change to another chain waits for free room (has_room), or its write failed; none: neither.
     const std::optional<StoreRoom>& store_room() const noexcept { return store_room_; }
-    // It still waits. Read anew at each call: the wait ends with the room, and with the last chain that a peer offers.
+    // It still waits. Read anew at each call: the wait ends with the room, and with the last chain that can be taken now (a
+    // pair that waits for an input or a new offer cannot: a change it leads to finds the room short again, and waits then).
     bool lacks_room() {
         if (!store_room_ || store_room_->failed) return false;
         const std::optional<PathbKv::Room> r = kv_->room();
-        if (r && r->free < store_room_->needs && (comparing() || joiner_->queue().size() != 0)) {
+        if (r && r->free < store_room_->needs && (comparing() || joiner_->queue().ready() != 0)) {
             store_room_->free = r->free;
             return true;
         }
@@ -4343,11 +4344,12 @@ private:
         carried_.reset();
         write_old_bins(*kv_, cfg_.record_chain, *store_, old, cfg_.bucket_policy.frame_bytes);
         const std::optional<Hash32> c_x0 = store_->best_at(js->x0);
+        const std::optional<AtHeader> at_x0 = c_x0 ? std::optional<AtHeader>(at_header(*c_x0)) : std::nullopt;
         for (const std::uint64_t bin : old.bins) {
             learn_bucket_refs(store_->below(bin)->refs);
             // proved against that chain's claimed peaks, as a bin the join fetched: a claim at the same carrier, so that a
             // share whose window reads it is judged as it would be with the bin from a peer
-            if (c_x0) js->claimed.emplace(bin, at_header(*c_x0));
+            if (at_x0) js->claimed.emplace(bin, *at_x0);
         }
         out.old_kept = old.bins.size();
         out.old_left = old.left;

@@ -3273,7 +3273,7 @@ private:
             case NodeAction::Placed:
             case NodeAction::Switched:
                 if (r.action == NodeAction::Switched && node_->reask_pending()) {
-                    reask_due_ = true;  // a joined store (its session or a restart): the claimed leaves asked again
+                    reask_due_ = true;  // a joined store (its session or a restart): its claimed leaves from the first leaf on again
                     fx.join = true;
                 }
                 if (bucket_stalled_) {  // every peer was closed for the named carrier: a later carrier of the chain
