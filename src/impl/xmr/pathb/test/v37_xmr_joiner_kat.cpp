@@ -4556,6 +4556,28 @@ void turns() {
         check(!h && s.header_requests == 3 && c.headers == 3,
               "turns (young): no verdict before position 1 is held: the chain counts more, its list is held" + turn_desc(h));
     }
+    // the next header page is named ahead of its use, never to a server whose clock ended inside the page before: that page
+    // is heard to its end, and nothing more is asked
+    for (const bool ends : {false, true}) {
+        JoinerEnv je(net);
+        const std::uint64_t header = 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
+        je.in.headers_frame_bytes = pb::kJoinHeadersFrameHead + kBatch * header;  // three pages, one batch of headers each
+        KatServer s(a, 315);
+        s.max_size_frame = je.in.headers_frame_bytes;
+        s.reply_ms = 2000;
+        pb::ServerClock c = clock();
+        if (ends) c.spent_ms = c.limit_ms(kP53) - 1000;  // the first page takes a second more than is left
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        const std::optional<pb::AttemptReport> h = att.headers_turn(s.best_id(), c, {});
+        if (ends)
+            check(h && h->end == pb::AttemptEnd::NotServed && h->clock_spent && s.header_requests == 1 && s.pages_ahead == 0,
+                  "turns: no header page is named ahead to a server whose clock is over (" + std::to_string(s.pages_ahead) +
+                          ")" + turn_desc(h));
+        else
+            check(!h && s.header_requests == 3 && s.pages_ahead == 2,
+                  "turns: a server with time left has the next header page named ahead (" + std::to_string(s.pages_ahead) +
+                          " of " + std::to_string(s.header_requests) + ")" + turn_desc(h));
+    }
     // a header that states more than its window's difficulty: the hash at the stated one passes, the list does not
     {
         JoinerEnv je(net);
@@ -5220,8 +5242,8 @@ void compare() {
         const bool early = c.run(1000);
         c.j.set_own_chain(&full);
         check(c.j.own_leads() == heavier, std::string("compare: the best chain counts ") + (heavier ? "less" : "more") +
-                                                  " than the own chain that rose: work on that one " +
-                                                  (heavier ? "goes on" : "waits"));
+                                                  " than the own chain that rose: " +
+                                                  (heavier ? "that one leads" : "it does not lead"));
         const bool over = c.run(kLong);
         const pb::SwitchReport& sw = c.j.last_switch();
         check(!early && over && sw.compared
@@ -5230,7 +5252,7 @@ void compare() {
               std::string("compare: the own chain that rose meanwhile counts ") + (heavier ? "more: it stays" : "less: replaced") +
                       c.str());
     }
-    // work on that own chain goes on beside a server that shows nothing, and waits once its headers count more
+    // that own chain leads beside a server that shows nothing, and no more once that server's headers count more
     {
         const std::unique_ptr<KatNode> own = young_chain(net, k, 830000);
         FullChain full(*own);

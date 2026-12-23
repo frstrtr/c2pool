@@ -67,6 +67,7 @@ struct Harness {
     std::set<pb::Hash32> bad_served;  // P_r ids whose served context fails (BadServed)
     std::uint64_t rx_calls = 0;
     std::uint64_t verify_cost_s = 0;  // seconds a RandomX call takes (the clock moves)
+    std::optional<std::size_t> verify_cost_node;  // of this node alone: the clock is every node's (none: a call of any node)
     std::uint64_t verify_per_s = 0;   // or: this many RandomX calls take one second
     std::set<pb::Hash32> throw_pow;   // a RandomX call on one of these throws (once)
     // through verify_rx_at_d (the binary's verify): the hash function computes no hash on one of these (once)
@@ -140,9 +141,9 @@ struct Harness {
         o.monero = mon;
         o.resolve_pr = [this, mon](const pb::Hash32& p_r) { return resolve(*mon, p_r); };
         o.seed_of = [](const pb::Hash32&) -> std::optional<pb::Hash32> { return kat_seed(); };
-        o.verify = [this](const pb::HashingBlob& b, std::uint64_t d, const pb::Hash32& seed) {
+        o.verify = [this, self](const pb::HashingBlob& b, std::uint64_t d, const pb::Hash32& seed) {
             ++rx_calls;
-            now += verify_cost_s;
+            if (!verify_cost_node || *verify_cost_node == self) now += verify_cost_s;
             if (verify_per_s != 0 && rx_calls % verify_per_s == 0) ++now;
             if (throw_pow.erase(pb::receipt_id(b)) != 0) throw std::runtime_error("kat: RandomX worker failed");
             const bool nohash = nohash_pow.erase(pb::receipt_id(b)) != 0;

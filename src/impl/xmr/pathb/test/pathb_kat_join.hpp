@@ -204,12 +204,14 @@ struct KatServer final : pb::JoinLink {
     std::uint64_t requests = 0;
     std::uint64_t stall_after = 0;                    // throw StallError after this many requests (0: never)
     std::uint64_t header_requests = 0, body_requests = 0, bucket_requests = 0;
+    std::uint64_t pages_ahead = 0;  // header pages named ahead of their use (next_headers)
 
     KatServer(KatNode& node, std::uint64_t peer) : n(&node), id(peer) {}
 
     std::uint64_t peer() const override { return id; }
     std::uint64_t take_spent_ms() override { return std::exchange(spent_ms, 0); }
     void set_left_ms(std::optional<std::uint64_t> left) override { left_ms = left; }
+    void next_headers(const pb::Hash32&, std::uint64_t, std::uint64_t) override { ++pages_ahead; }
 
     pb::Hash32 best_id() const { return top ? at_pos(*n, *top) : n->store.best_tip(); }
     std::uint64_t best_pos() const { return n->node(best_id()).pos; }
