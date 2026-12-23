@@ -2164,10 +2164,12 @@ jobs:
           QT_QPA_PLATFORM=offscreen timeout 300 ./build-qt/c2pool-qt_test_pages
 
       # The wallet companion without Qt: scheduler, scan and CLI tests. They
-      # compare its route and cause lists with the node's sources.
+      # compare its route and cause lists with the node's sources. Release, as it
+      # is shipped: the key-free guards read the programs' symbols, and without
+      # optimization a small static helper (hexval) stays in them.
       - name: Build + run the c2wallet-qt companion tests
         run: |
-          cmake -S ui/c2wallet-qt/src/companion -B build-companion -DC2WALLET_QT_BUILD_TESTS=ON -DCMAKE_DISABLE_FIND_PACKAGE_Qt6=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake -S ui/c2wallet-qt/src/companion -B build-companion -DCMAKE_BUILD_TYPE=Release -DC2WALLET_QT_BUILD_TESTS=ON -DCMAKE_DISABLE_FIND_PACKAGE_Qt6=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-companion -j"${BUILD_J:-8}"
           ctest --test-dir build-companion --output-on-failure -j4
 
