@@ -4441,14 +4441,16 @@ private:
     // when a copy with its id holds another tip (a joined node does not run #12 for a tip below x1, D35)
     // (carried_omissions; S2.3 #14). O((n + s) log s) for n receipts pending and s placements on the parent's side path
     // (0 on the best chain), and the walks.
-    // THE GAP (`gap` asked for): those of them that the carrier's maker can be missing for good, the oldest bins first, at
-    // most one FB_RECEIPTS frame of them: of a Monero block below the carrier's own (a newer one may be on its way), and
-    // not given to `peer` at that block already: so receipts that the peer cannot take stand before no younger one. A FULL
-    // list shows a gap too: E3's order takes the oldest bins first, so a list in that order leaves out no receipt of a bin
-    // older than its newest one; it counts no omission. Its walk starts at the oldest bin held and ends at that newest bin
-    // or with the frame full: some R_MAX steps when the maker holds what this node holds, and one for each receipt given
-    // at this block. Once the link got as much as it gets in one block nothing more is looked for till the next one, so
-    // those are bounded too.
+    // THE GAP (`gap` asked for): those of them that the carrier's maker can be missing for good, the oldest bins first,
+    // at most one FB_RECEIPTS frame of them: of a Monero block below the carrier's own (a newer one may be on its way),
+    // and not given to `peer` at that block already: so receipts that the peer cannot take stand before no younger one. A
+    // FULL list shows a gap too, and counts no omission: E3's order takes the oldest bins first and those of one bin by a
+    // tiebreak at the parent, so a list in that order leaves out no receipt that stands before its last one. A receipt of
+    // its newest bin that does is missing there, and then the frame's rest goes to others of that bin: the maker, whose
+    // list may be of that bin alone, has few of them. A maker that holds what this node holds shows none and gets none.
+    // The walk starts at the oldest bin held and ends with the newest bin of the list or with the frame full: at the most
+    // one step and one hash for each receipt held of those bins, as the node's own list at that parent takes. Once the
+    // link got as much as it gets in one block nothing more is looked for till the next one.
     struct Omissions {
         std::uint64_t count = 0;  // the omission log's
         std::vector<Hash32> gap;
@@ -4473,10 +4475,15 @@ private:
         if (full)
             for (std::size_t k = 0; k < c.carried.size(); ++k) newest = std::max(newest, a.store_placements[k].bin);
         const std::set<Hash32> listed(carried.begin(), carried.end());
-        const std::uint64_t below = full ? std::min(h_c, newest) : h_c;
+        const std::uint64_t below = full ? std::min(h_c, newest + 1) : h_c;
         const bool enough = !gap || (io_.given_enough && io_.given_enough(peer, h_c));
         if (full && enough) return out;
         const std::size_t most = enough ? 0 : static_cast<std::size_t>(fc_ids_max(cfg_.p));
+        Hash32 last{};  // the tiebreak of a full list's last one, the greatest of its newest bin
+        for (std::size_t k = 0; full && k < carried.size(); ++k)
+            if (a.store_placements[k].bin == newest) last = std::max(last, carried_tiebreak(carried[k], parent));
+        std::vector<Hash32> rest;  // of that bin those that stand behind it: not shown missing by themselves
+        bool newest_short = false;
         const AdmitEnv e = env();
         std::optional<OwnChain> chain;  // the walk from the parent, built at the first receipt that needs it
         std::optional<ClosureWalk> walk;
@@ -4487,6 +4494,9 @@ private:
             if (p.id == own) return true;
             if (!open_at(H, p.h, cfg_.p.open_bins)) return true;
             if (!carried_upper_ok(p.h, h_c, cfg_.p.fresh_max)) return true;
+            const bool in_newest = full && p.h == newest;
+            const bool behind = in_newest && !(carried_tiebreak(p.id, parent) < last);
+            if (behind && rest.size() >= most) return true;
             if (!side) {
                 side.emplace(pv.side_placed());
                 carried_stats_.side_read += side->size();
@@ -4501,10 +4511,13 @@ private:
             if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) return true;  // Boundary, Closure, not held
             if (!full) known.push_back(p.id);
             if (out.gap.size() < most && p.h < below && listed.count(p.id) == 0 &&
-                !(io_.given_again && io_.given_again(peer, p.id, h_c)))
-                out.gap.push_back(p.id);
+                !(io_.given_again && io_.given_again(peer, p.id, h_c))) {
+                (behind ? rest : out.gap).push_back(p.id);
+                newest_short = newest_short || (in_newest && !behind);
+            }
             return !full || out.gap.size() < most;
         });
+        for (std::size_t k = 0; newest_short && k < rest.size() && out.gap.size() < most; ++k) out.gap.push_back(rest[k]);
         out.count = carried_omissions(carried, known);
         out.h = h_c;
         return out;

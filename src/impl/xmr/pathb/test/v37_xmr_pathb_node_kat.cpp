@@ -362,8 +362,11 @@
 //                gone link;
 //   gapshown     what a peer's carrier shows missing there: with room and
 //                with a full list; only bins older than the carrier's own
-//                (a full list: than its newest one), the oldest first, at
-//                most one frame; a full list in E3's order: nothing;
+//                (a full list: and only what stands before its last one),
+//                the oldest first, at most one frame; a full list in E3's
+//                order: nothing;
+//   gaponebin    a peer whose carriers' lists are full of one bin: a whole
+//                frame of that bin at each carrier;
 //   gapback      the peer gets it again, once a Monero block, and its next
 //                carrier carries it;
 //   gaptwo       the maker two links away: it comes through the node
@@ -9853,7 +9856,8 @@ bool best_carries(Harness& h, std::size_t i, const pb::Hash32& id) {
 
 // gapshown: the receipts that a peer's carrier shows missing there (NodeEventResult::gap), at B for A's carriers. q: a
 // receipt of block H that only B holds. A's carrier with room and without q: on block H nothing (q may be on its way), on
-// H + 1 q. A's full list of block H + 1, made on H + 2: q, an older bin than its newest, and not the 17th of H + 1. With q
+// H + 1 q. A's full list of block H + 1, made on H + 3: q, an older bin than its newest, and not the 17th of H + 1, which
+// A has: it stands behind the list's last; nor one of H + 2, a newer bin than the list's newest, which A has too. With q
 // at A too, a full list in E3's order: nothing, though two of its newest bin are left out. Twenty receipts of two blocks
 // that only B holds, A's carrier with room: 17 of them (one frame), the older block's ten first.
 void gapshown() {
@@ -9865,14 +9869,22 @@ void gapshown() {
         h.mine(a, 1, 300 + static_cast<std::uint32_t>(i));
     }
     const std::size_t r_max = static_cast<std::size_t>(pb::kRuledLaneParams.r_max);
-    // n receipts of B's miners on the current block, their ids; A gets them or not
-    const auto shares = [&](std::size_t n, std::uint32_t nonce, bool to_a) {
+    // n receipts of B's miners on the current block, their ids; A gets them or not. `newer`: one more, of the next block
+    const auto shares = [&](std::size_t n, std::uint32_t nonce, bool to_a, bool newer = false) {
         std::vector<pb::Hash32> ids;
         std::vector<pb::PathbJob> js;
         const pb::PathbTemplate t = listed(h[b], h[b].make_template(h.now));
         for (std::uint32_t i = 0; t.status == pb::TemplateStatus::Ok && i < n; ++i)
             if (const std::optional<pb::PathbJob> j = h.seeded(b, h[b].make_job(t, h.session(2 + (i % 3), nonce + i))))
                 js.push_back(*j);
+        if (newer) {
+            h.tick_monero();
+            const pb::PathbTemplate next = listed(h[b], h[b].make_template(h.now));
+            if (next.status == pb::TemplateStatus::Ok)
+                if (const std::optional<pb::PathbJob> j =
+                            h.seeded(b, h[b].make_job(next, h.session(2, nonce + static_cast<std::uint32_t>(n)))))
+                    js.push_back(*j);
+        }
         h.mine(a, 1, nonce + 90);
         if (!to_a) h.cut = {{b, a}};
         for (std::uint32_t i = 0; i < js.size(); ++i)
@@ -9900,13 +9912,13 @@ void gapshown() {
                   && r2.action == pb::NodeAction::Placed && r2.omitted == 1 && r2.gap == q && r2.gap_h == h[a].tree().best().H,
           "gapshown: a carrier with room and without B's receipt shows it missing from the next Monero block on, not on the "
           "receipt's own block (" + std::to_string(r1.gap.size()) + ", " + std::to_string(r2.gap.size()) + ")");
-    const std::vector<pb::Hash32> s17 = shares(r_max + 1, 500, true);
+    const std::vector<pb::Hash32> s17 = shares(r_max + 1, 500, true, true);
     h.tick_monero();
     const pb::NodeEventResult r3 = next(600);
-    check(s17.size() == r_max + 1 && r3.action == pb::NodeAction::Placed && carried() == r_max && r3.omitted == 0 && r3.gap == q
-                  && h[b].pending().size() == 2,
-          "gapshown: a full list shows the receipt of an older bin than its newest missing, not the one left of its newest bin, "
-          "and counts no omission (" + std::to_string(r3.gap.size()) + ")");
+    check(s17.size() == r_max + 2 && r3.action == pb::NodeAction::Placed && carried() == r_max && r3.omitted == 0 && r3.gap == q
+                  && h[b].pending().size() == 3,
+          "gapshown: a full list shows the receipt of an older bin than its newest missing, not the one left of its newest bin "
+          "nor one of a newer bin, and counts no omission (" + std::to_string(r3.gap.size()) + ")");
     std::vector<pb::ReceiptBodyV3> qb;
     if (const pb::PendingReceipt* p = q.empty() ? nullptr : h[b].pending().get(q[0])) qb.push_back(p->body);
     if (!qb.empty()) (void)h[a].on_receipts(b, *pb::encode_fb_receipts(0, qb, pb::kRuledLaneParams));
@@ -9934,6 +9946,55 @@ void gapshown() {
                   && r5.gap.size() == r_max + 1 && olds == 10 && news == r_max - 9,
           "gapshown: of twenty receipts missing at A one frame's worth is shown, the oldest bin first (" +
                   std::to_string(r5.gap.size()) + ": " + std::to_string(olds) + " + " + std::to_string(news) + ")");
+}
+
+// gaponebin: the oldest receipts at A are all of ONE Monero block, more than a carrier takes. B holds 61 of block H and A 27
+// of them, so A's first two carriers on block H + 1 have full lists of that block alone. What A has not and stands before a
+// list's last one shows it: each brings the frame of seventeen, 34 after two. Five carriers have carried all 61.
+void gaponebin() {
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    KatRelay b = kat_relay(h, w, table0(net), true);
+    w.connect(0, 1);
+    w.run();
+    const std::uint32_t r_max = static_cast<std::uint32_t>(pb::kRuledLaneParams.r_max), frame = r_max + 1;
+    const std::uint32_t there = 27, all = there + 2 * frame;
+    bool ok = mine_on(h, w, a.node, 1, 2700);
+    const std::optional<pb::PathbJob> j = h.job(b.node, 2, 2701);
+    ok = ok && j && mine_on(h, w, a.node, 1, 2702);  // the tip moves on: a share of that job is a receipt
+    for (std::uint32_t k = 0; ok && k < all; ++k) {
+        if (k == there) {
+            w.run();
+            w.edit = [from = b.node](FakeWire::Msg& m) {
+                if (m.from == from) m.f.clear();
+            };
+        }
+        ok = h[b.node].on_own_share(*j, 2710 + k, pb::Hash32{}).action == pb::NodeAction::Pending;
+    }
+    w.run();
+    w.edit = nullptr;
+    ok = ok && h[b.node].pending().size() == all && h[a.node].pending().size() == there;
+    const pb::PathbRelayStats& st = b.relay->stats();
+    h.tick_monero();
+    const auto next = [&](std::uint32_t nonce) {
+        ok = ok && mine_on(h, w, a.node, 1, nonce);
+        const pb::CarrierBodyV3* c = h[a.node].bodies().get(h[a.node].tree().best().id);
+        return c != nullptr ? c->carried.size() : std::size_t{0};
+    };
+    const bool full = next(2800) == r_max;
+    const std::uint64_t r1 = st.gap_offered.load();
+    const bool again = next(2801) == r_max;
+    const std::uint64_t r2 = st.gap_offered.load();
+    check(ok && full && again && r1 == frame && r2 == 2 * frame && st.gap_offers.load() == 2,
+          "gaponebin: a peer whose list is full of one Monero block, and which has not all of it, is given a frame at each "
+          "carrier (" + std::to_string(r1) + ", then " + std::to_string(r2) + " receipts)");
+    for (std::uint32_t k = 2; k < 5; ++k) (void)next(2800 + k);
+    check(ok && h[a.node].pending().size() == 0 && h[b.node].pending().size() == 0 &&
+                  b.relay->strikes_of(w.id(b.node, a.node)) == 0 && a.relay->strikes_of(w.id(a.node, b.node)) == 0,
+          "gaponebin: five carriers have carried all " + std::to_string(all) + " (" +
+                  std::to_string(h[b.node].pending().size()) + " left), no strike");
 }
 
 // gapback: B holds a receipt that A never got. A's carrier on the receipt's own Monero block: nothing. On the next block
@@ -32640,6 +32701,7 @@ int main(int argc, char** argv) {
                                 {"relayomit", relayomit, 0},
                                 {"relayomitgone", relayomitgone, 0},
                                 {"gapshown", gapshown, 0},
+                                {"gaponebin", gaponebin, 0},
                                 {"gapback", gapback, 0},
                                 {"gaptwo", gaptwo, 0},
                                 {"gapasked", gapasked, 0},
