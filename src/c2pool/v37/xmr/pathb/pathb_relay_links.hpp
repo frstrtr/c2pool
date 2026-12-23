@@ -18,12 +18,42 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "c2pool/v37/carrier_net.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_relay_node.hpp"
 
 namespace c2pool::xmr::pathb {
+
+// THE SEND-QUEUE WAIT AT A STOP (written for the ordered stop; no caller yet). ONE deadline for every link, `cap`
+// after the call, not one per link in turn: the links' writers drain in parallel. Each step reads the links' queued
+// bytes in turn (queued and in flight, released once written; 0 for a link that is gone) and stops at the first link
+// that reads more than 0; the wait returns true once a step finds every link at 0, false once the deadline has passed.
+// It polls at the step of the transport's own disconnect wait
+// (CarrierPeerNode::kDisconnectFlushStepMs). `cap` is a policy time with no value here: the caller passes it. `now` and
+// `sleep` are the clock and the step's sleep (a KAT passes its own).
+template <class Links, class Now, class Sleep>
+bool wait_send_queues(const Links& links, std::chrono::milliseconds cap, Now&& now, Sleep&& sleep) {
+    const auto deadline = now() + cap;
+    for (;;) {
+        bool empty = true;
+        for (const std::uint64_t p : links.peer_ids())
+            if (links.queued_bytes(p) != 0) {
+                empty = false;
+                break;
+            }
+        if (empty) return true;
+        if (now() >= deadline) return false;
+        sleep(std::chrono::milliseconds(::c2pool::v37n::CarrierPeerNode::kDisconnectFlushStepMs));
+    }
+}
+template <class Links>
+bool wait_send_queues(const Links& links, std::chrono::milliseconds cap) {
+    return wait_send_queues(
+            links, cap, [] { return std::chrono::steady_clock::now(); },
+            [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); });
+}
 
 class CarrierLinks final : public RelayLinks {
 public:

@@ -317,6 +317,14 @@
 //                block on a held parent is submitted, one on an abandoned
 //                parent refused and logged by the gated lookup; with the
 //                lane gate closed they are dropped and counted;
+//   orderedstop  the teardown's ordered stop: the intake stop, the lane
+//                gate read once, the miner's queued hits (open: every hit
+//                to the sink, a Monero block's submit before its share;
+//                closed: dropped), one run_kept() pass, then the listener,
+//                the re-announce under p2p-first only, one run_kept() pass
+//                more, the keyer, the relay, the save, the re-announce again,
+//                the native node last; the two waits with no value named as
+//                not run;
 //   listwithdraw a change of the carried list (the tick: changed, seq + 1)
 //                withdraws the jobs of the earlier list: their shares are
 //                receipts (own demoted, watched); the re-issued template's
@@ -458,6 +466,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -20894,6 +20903,108 @@ void minerflush() {
                   ")");
 }
 
+// orderedstop: the teardown's ordered stop (pathb_serve_pass.hpp, ordered_stop) with every step recorded in order. The
+// miner's hits go through withdraw_miner_job and miner_hit_to_sink (main's on_hit) into a recording share sink.
+struct StopHit {
+    std::uint32_t template_id = 0, extra_nonce = 0, nonce = 0;
+    std::uint64_t height = 0;
+    std::array<std::uint8_t, ::v37::xmr::stratum::HASH_SIZE> pow_hash{};
+    std::uint64_t achieved_target = 0;
+    bool network = false, share = false;
+};
+struct StopMiner {
+    std::vector<StopHit> queued;
+    int cleared = 0;
+    std::vector<StopHit> clear_job() {
+        ++cleared;
+        std::vector<StopHit> out;
+        out.swap(queued);
+        return out;
+    }
+};
+struct StopSink final : ::v37::xmr::stratum::IShareSink {
+    std::vector<std::string>* order = nullptr;
+    std::size_t shares = 0, blocks = 0;
+    void on_accepted_share(const ::v37::xmr::stratum::AcceptedShare& s) override {
+        ++shares;
+        order->push_back(s.is_network_block ? "share(block)" : "share");
+    }
+    void submit_network_block(std::uint32_t, std::uint32_t, std::uint32_t) override {
+        ++blocks;
+        order->push_back("block");
+    }
+};
+void orderedstop() {
+    for (const bool p2p : {true, false}) {
+        for (const bool closed : {false, true}) {
+            const std::string leg = std::string("orderedstop (") + (p2p ? "p2p-first" : "daemon-first") + ", gate " +
+                                    (closed ? "closed" : "open") + "): ";
+            std::vector<std::string> order;
+            StopSink sink;
+            sink.order = &order;
+            StopMiner miner;
+            StopHit block_hit, share_hit;   // test inputs: a Monero block (also a share) and a share
+            block_hit.template_id = 7;
+            block_hit.nonce = 1;
+            block_hit.network = true;
+            block_hit.share = true;
+            share_hit.template_id = 7;
+            share_hit.nonce = 2;
+            share_hit.share = true;
+            miner.queued = {block_hit, share_hit};
+            std::uint64_t blocks = 0, hits = 0;
+            int gate_reads = 0;
+            pb::OrderedStopOps ops;
+            ops.stop_intake = [&] { order.push_back("intake"); };
+            ops.gate_closed = [&] {
+                ++gate_reads;
+                order.push_back("gate");
+                return closed;
+            };
+            ops.run_hits = [&](bool c) -> std::optional<pb::MinerWithdraw> {
+                order.push_back("hits");
+                return pb::withdraw_miner_job(miner, c, [&](const StopHit& h) {
+                    pb::miner_hit_to_sink(sink, h, "kat-payout", blocks, hits);
+                });
+            };
+            ops.run_kept = [&] { order.push_back("kept"); };
+            ops.stop_listener = [&] { order.push_back("listener"); };
+            ops.stop_keyer = [&] { order.push_back("keyer"); };
+            ops.stop_relay = [&] { order.push_back("relay"); };
+            ops.save = [&] { order.push_back("save"); };
+            ops.p2p_first = p2p;
+            ops.reannounce = [&](bool last) { order.push_back(last ? "reannounce(last)" : "reannounce"); };
+            ops.stop_backend = [&] { order.push_back("backend"); };
+            const pb::OrderedStop s = pb::ordered_stop(ops);
+            std::vector<std::string> want = {"intake", "gate", "hits"};
+            if (!closed)
+                for (const char* e : {"block", "share(block)", "share"}) want.push_back(e);
+            for (const char* e : {"kept", "listener"}) want.push_back(e);
+            if (p2p) want.push_back("reannounce");
+            for (const char* e : {"kept", "keyer", "relay", "save"}) want.push_back(e);
+            if (p2p) want.push_back("reannounce(last)");
+            want.push_back("backend");
+            std::string got;
+            for (const std::string& e : order) got += (got.empty() ? "" : ",") + e;
+            check(order == want, leg + "the order: intake stop, gate, hit run, kept, listener, re-announce (p2p-first " +
+                                         "only), kept, keyer, relay, save, the last re-announce, native node (" + got + ")");
+            check(gate_reads == 1 && s.gate_closed == closed,
+                  leg + "the lane gate is read once (" + std::to_string(gate_reads) + " reads)");
+            const bool hits_ok = closed ? (s.hits && s.hits->dropped == 2 && s.hits->submitted == 0 && sink.shares == 0 &&
+                                           sink.blocks == 0 && blocks == 0 && hits == 0)
+                                        : (s.hits && s.hits->submitted == 2 && s.hits->network == 1 && s.hits->dropped == 0 &&
+                                           sink.blocks == 1 && sink.shares == 2 && blocks == 1 && hits == 2);
+            check(hits_ok && miner.cleared == 1,
+                  leg + (closed ? "the queued hits are dropped, none reaches the sink"
+                                : "every queued hit reaches on_hit: the Monero block submitted, then its share; the share"));
+            check(s.reannounced == p2p, leg + "the parked blocks re-announced under p2p-first only");
+            const bool named = s.not_run.size() == 2 && s.not_run[0].find("drain_submits") != std::string::npos &&
+                               s.not_run[1].find("wait_send_queues") != std::string::npos;
+            check(named, leg + "the submit drain and the send-queue wait are named as not run (no value yet)");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The carried list of a tick (E3) and the serve pass (pathb_serve_pass.hpp, pathb_serve_decision.hpp): one build per
 // pass, in the tick's node-lock hold; the list compared by (tip, ids) and numbered (seq); a share of a job whose list
@@ -26318,6 +26429,7 @@ int main(int argc, char** argv) {
                                 {"jobslot", jobslot, 1},
                                 {"minerwithdraw", minerwithdraw, 0},
                                 {"minerflush", minerflush, 0},
+                                {"orderedstop", orderedstop, 0},
                                 {"listwithdraw", listwithdraw, 0},
                                 {"listquiet", listquiet, 0},
                                 {"listonly", listonly, 0},

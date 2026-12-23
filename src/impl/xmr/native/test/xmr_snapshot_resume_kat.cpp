@@ -77,10 +77,10 @@
 //                    with the boot overlay written beside it: ring resolution
 //                    stays on, twice in a row (the clean stop writes both);
 //                    an image without a usable overlay (a snapshot of a build
-//                    that wrote none, a crash between the two writes: an
-//                    overlay of another image) is not resumed: the boot
-//                    re-walks from its root, and two later starts never resume
-//                    with ring resolution off.
+//                    that wrote none, an overlay of another image and none
+//                    waiting) is not resumed: the boot re-walks from its root,
+//                    and two later starts never resume with ring resolution
+//                    off.
 //   G  LATE REFUSAL -- an image refused by the row, evaluation or connection
 //                    test leaves the index as it was (its rows, state, output
 //                    counter, booking tail and seed table), with no event and
@@ -88,7 +88,29 @@
 //                    the node (whose refusal line names the image's sha256);
 //                    a good image resumes with one seeded row-sink call plus
 //                    one per tail block, also under a set clock.
-//   H  A START'S ASK -- the node with no peer asks for one block by its id: the
+//   H  ONE FILE    -- the synced write (node/xmr_synced_file.hpp) over a model
+//                    of the disk: its calls in order, short writes continued,
+//                    each call failing in turn (the old file stays, the step is
+//                    named, no temporary is left), and a cut before every call:
+//                    after a kill and after every state a power cut may leave,
+//                    the file is the old one or the new one, whole.
+//   I  THE PAIR    -- the image and its overlay: a cut before every call of two
+//                    saves in a row, and then before every call of the next
+//                    process's save, leaves one whole pair, after a kill and
+//                    after every state a power cut may leave; so does every
+//                    call that fails. The node: a start finishes the last step
+//                    of a save that was cut, or takes the pair as it is when
+//                    that step cannot be made (the stop then writes nothing
+//                    over it); a save finishes it before it writes; saves asked
+//                    for at once run one after the other on the snapshot's
+//                    loop, the clean stop's too; an image alone never takes the
+//                    place of a pair.
+//   J  BEFORE IT   -- NativeNodeConfig::before_snapshot: called once for a save,
+//                    with the node's index, off the caller's thread and off the
+//                    one that connects blocks, when the capture is made and none
+//                    of the files is written; what it throws is said and the
+//                    snapshot is written; an image alone does not ask for it.
+//   K  A START'S ASK -- the node with no peer asks for one block by its id: the
 //                    ask ends without an answer inside gate 4's own bound, as
 //                    a poll the caller goes on from; the rows, the boot and
 //                    gate 4 stay as they were.
@@ -106,15 +128,25 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <functional>
+#include <map>
+#include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 
 #include "impl/xmr/native/anchor/xmr_anchor_codec.hpp"
 #include "impl/xmr/native/anchor/xmr_anchor_load.hpp"
@@ -127,6 +159,7 @@
 #include "impl/xmr/native/node/xmr_chain_boot.hpp"
 #include "impl/xmr/native/node/xmr_chain_snapshot_store.hpp"
 #include "impl/xmr/native/node/xmr_native_node.hpp"
+#include "impl/xmr/native/node/xmr_synced_file.hpp"
 #include "impl/xmr/native/p2p/chain_seeds.hpp"
 #include "xmr_p2p_kat_util.hpp"
 
@@ -1122,8 +1155,8 @@ void test_refused_gate4_writes_nothing() {
 //    The image and the boot overlay beside it (`<snapshot>.outset`: sha256 of
 //    the image, then the set the boot built) resume together: ring resolution
 //    stays on. The node's clean stop writes both again, and the next start
-//    resumes with them. Without the overlay file the image resumes alone and
-//    ring resolution is off (the old posture, still the fallback).
+//    resumes with them. Without a usable overlay the image is not resumed: the
+//    boot re-walks from its root.
 // ===========================================================================
 void test_node_resumes_the_output_set() {
     GenesisChain              src;
@@ -1176,13 +1209,13 @@ void test_node_resumes_the_output_set() {
     // (1) an image with no overlay beside it (a snapshot of a build that wrote none, a lost overlay)
     std::remove((path + ".outset").c_str());
     rewalks("no overlay file (a snapshot of a build that wrote none)");
-    // (2) a crash between the two writes: the overlay of the next image beside the previous image
+    // (2) an overlay of another image and none waiting (a save of an earlier build cut between its two writes)
     {
         (void)write_pair(path, src, image);
         std::vector<std::uint8_t> ofile = read_file(path + ".outset");
         if (!ofile.empty()) ofile[0] ^= 0x01;   // bound to another image
         kat::check(!ofile.empty() && write_file(path + ".outset", ofile), "outset: the KAT writes an overlay of another image");
-        rewalks("a crash between the two writes (the overlay of another image)");
+        rewalks("an overlay of another image, none waiting (an earlier build's save cut between its two writes)");
     }
     // (3) two later starts: each resumes with ring resolution intact or re-walks; none resumes with it off
     for (int run = 4; run <= 5; ++run) {
@@ -1719,7 +1752,889 @@ void test_clock_not_judged() {
 } // namespace
 
 // ===========================================================================
-// H. A START'S ASK FOR ONE BLOCK, on the whole node
+// H. ONE FILE, WHOLE AT EVERY CUT (node/xmr_synced_file.hpp)
+// ===========================================================================
+namespace {
+
+struct CutHere {};   // thrown in place of a call: the writer ends there
+
+// The system calls of a synced write, made on real files and followed in a small model of the disk. A leg can end the
+// writer before any call and then look at what a kill leaves (the files as they are) and at what a power cut may
+// leave: each name given or taken since the last sync of the directory may or may not be on the disk, in any
+// combination, and bytes that were never synced are gone.
+struct ModelSys {
+    struct File {
+        std::vector<std::uint8_t> bytes;
+        bool                      synced = false;
+    };
+    using FileP = std::shared_ptr<File>;
+    using Names = std::map<std::string, FileP>;
+    struct Op {
+        std::string gone;   // the name that leaves the directory ("": none)
+        std::string name;   // the name that stands for `file` from here on (no file: none)
+        FileP       file;
+    };
+    static constexpr std::size_t kNever = static_cast<std::size_t>(-1);
+
+    std::vector<std::string> calls;                // every call made, by name
+    std::size_t              cut_at    = kNever;   // the index of the first call that is not made
+    std::size_t              write_max = 0;        // the most bytes one write takes (0: all it is given)
+    std::string              fail;                 // the call that fails, by name
+    std::size_t              fail_at   = kNever;   // the call that fails, by index
+    std::size_t              fail_dir  = kNever;   // the sync of the directory that fails, counted on its own
+    std::size_t              dirs      = 0;        // the syncs of the directory asked for so far
+    int                      fail_err  = EIO;      // what a failing call answers
+    Names                    now, disk;            // the names as the system has them, and as of the last directory sync
+    std::vector<Op>          since;                // what happened to them since that sync
+    std::map<int, FileP>     open;
+    std::size_t              looks_again = 0;      // files looked at once more because they could not be read
+    std::function<void()>    meanwhile;            // what happens between the two looks
+    rt::SyncedFileSys        real;
+
+    // A file that was on the disk before the writer began.
+    void had(const std::string& path, const std::vector<std::uint8_t>& bytes) {
+        kat::check(write_file(path, bytes), "model: the KAT writes the file that was there");
+        auto f    = std::make_shared<File>();
+        f->bytes  = bytes;
+        f->synced = true;
+        now[path]  = f;
+        disk[path] = f;
+    }
+
+    bool step(const char* name) {   // true: this call fails
+        if (calls.size() == cut_at) {
+            for (const auto& o : open) (void)real.close(o.first);
+            open.clear();
+            throw CutHere{};
+        }
+        calls.push_back(name);
+        return fail == name || calls.size() - 1 == fail_at;
+    }
+
+    int open_trunc(const std::string& path, int& err) {
+        if (step("open")) { err = fail_err; return -1; }
+        const int fd = real.open_trunc(path, err);
+        if (fd < 0) return fd;
+        FileP& f = now[path];
+        if (!f) {
+            f = std::make_shared<File>();
+            since.push_back(Op{"", path, f});
+        }
+        f->bytes.clear();
+        f->synced = false;
+        open[fd]  = f;
+        return fd;
+    }
+    std::ptrdiff_t write_some(int fd, const unsigned char* p, std::size_t n, int& err) {
+        if (step("write")) { err = fail_err; return -1; }
+        const std::ptrdiff_t w = real.write_some(fd, p, write_max == 0 ? n : std::min(n, write_max), err);
+        if (w > 0) {
+            File& f = *open[fd];
+            f.bytes.insert(f.bytes.end(), p, p + w);
+            f.synced = false;
+        }
+        return w;
+    }
+    int sync(int fd) {   // the model's own: no disk is waited for here
+        if (step("sync")) return fail_err;
+        open[fd]->synced = true;
+        return 0;
+    }
+    int close(int fd) {
+        const bool bad = step("close");
+        const int  e   = real.close(fd);
+        open.erase(fd);
+        return bad ? fail_err : e;
+    }
+    int rename_over(const std::string& from, const std::string& to) {
+        if (step("rename")) return fail_err;
+        const int e = real.rename_over(from, to);
+        if (e != 0) return e;
+        const FileP f = now[from];
+        now.erase(from);
+        now[to] = f;
+        since.push_back(Op{from, to, f});
+        return 0;
+    }
+    int sync_dir(const std::string&) {
+        const bool bad = step("dir");
+        if (dirs++ == fail_dir || bad) return fail_err;
+        disk = now;
+        since.clear();
+        return 0;
+    }
+    void remove(const std::string& path) {
+        if (step("remove")) return;
+        real.remove(path);
+        now.erase(path);
+        since.push_back(Op{path, "", nullptr});
+    }
+    void look_again(const std::string&) {   // no call to the system: not a step
+        ++looks_again;
+        if (meanwhile) meanwhile();
+    }
+
+    // Lays out every state a power cut may leave at this point, the names that begin with `from` under `to`, and asks
+    // `good` about each; false at the first state that is not.
+    template <class Good>
+    bool every_power_cut(const std::string& from, const std::string& to, Good good) const {
+        bool all = true;
+        for (std::size_t mask = 0; all && mask < (std::size_t{1} << since.size()); ++mask) {
+            Names left = disk;
+            for (std::size_t i = 0; i < since.size(); ++i) {
+                if (((mask >> i) & 1u) == 0) continue;
+                if (!since[i].gone.empty()) left.erase(since[i].gone);
+                if (since[i].file) left[since[i].name] = since[i].file;
+            }
+            std::vector<std::string> laid;
+            for (const auto& nf : left) {
+                laid.push_back(to + nf.first.substr(from.size()));
+                all = write_file(laid.back(), nf.second->synced ? nf.second->bytes : std::vector<std::uint8_t>{}) && all;
+            }
+            all = good() && all;
+            for (const std::string& f : laid) std::remove(f.c_str());
+        }
+        return all;
+    }
+};
+
+std::string joined(const std::vector<std::string>& v) {
+    std::string out;
+    for (const std::string& s : v) out += (out.empty() ? "" : " ") + s;
+    return out;
+}
+
+} // namespace
+
+void test_one_file_is_whole() {
+    namespace fs = std::filesystem;
+    const std::string path = "snapres_kat_file.snap", tmp = path + ".tmp", cut = "snapres_kat_filecut.snap";
+    // the old bytes and the new ones, both built from what this file has: the genesis blob, and its envelope
+    const std::vector<std::uint8_t> was = genesis_blob();
+    const std::vector<std::uint8_t> is  = rt::encode_snapshot_envelope(regtest_genesis_key(), was);
+    const std::size_t               one = sizeof(Hash);   // a short write: the bytes of one digest at a time
+
+    {   // the order, with every write short
+        ModelSys sys;
+        sys.had(path, was);
+        sys.write_max = one;
+        std::string why;
+        const bool  ok = rt::write_snapshot_file(path, is, why, sys);
+        std::vector<std::string> want{"open"};
+        for (std::size_t n = 0; n < is.size(); n += one) want.push_back("write");
+        for (const char* c : {"sync", "close", "rename", "dir"}) want.push_back(c);
+        kat::checkf(ok && read_file(path) == is && !fs::exists(tmp),
+                    "file: short writes are continued to the last byte (%s)", why.c_str());
+        kat::checkf(sys.calls == want, "file: written, synced, closed, renamed, the directory synced, in this order (%s)",
+                    joined(sys.calls).c_str());
+    }
+    {   // each call failing in turn
+        struct Case { const char* call; const char* says; bool in_place; };
+        for (const Case& c : {Case{"open", "cannot open ", false}, Case{"write", "short write on ", false},
+                              Case{"sync", "cannot sync snapres", false}, Case{"close", "cannot close ", false},
+                              Case{"rename", "cannot rename ", false}, Case{"dir", "cannot sync the directory of ", true}}) {
+            ModelSys sys;
+            sys.had(path, was);
+            sys.fail = c.call;
+            std::string why, unsynced;
+            const bool  ok = rt::write_snapshot_file(path, is, why, sys, &unsynced);
+            kat::checkf(ok == c.in_place && (ok ? unsynced : why).find(c.says) == 0 && (ok ? why : unsynced).empty(),
+                        "file: a failed '%s' %s (%s)", c.call,
+                        c.in_place ? "does not end the write, and what is missing is said" : "is an error that names it",
+                        (ok ? unsynced : why).c_str());
+            kat::checkf(read_file(path) == (c.in_place ? is : was) && !fs::exists(tmp),
+                        "file: after a failed '%s' the file is the %s one and no temporary is left", c.call,
+                        c.in_place ? "new" : "old");
+        }
+    }
+    {   // a directory whose sync fails once is asked again
+        ModelSys sys;
+        sys.had(path, was);
+        sys.fail_dir = 0;
+        std::string why, unsynced;
+        const bool  ok = rt::write_snapshot_file(path, is, why, sys, &unsynced);
+        kat::checkf(ok && unsynced.empty() && sys.dirs == 2 && sys.since.empty(),
+                    "file: one failed sync of the directory is made good by the next, nothing is missing (%s)",
+                    unsynced.c_str());
+    }
+    {   // a cut before every call
+        std::size_t points = 0;
+        bool        kill = true, power = true, ended = false;
+        for (std::size_t k = 0; !ended && kill && power; ++k, ++points) {
+            ModelSys sys;
+            sys.had(path, was);
+            sys.cut_at = k;
+            std::string why;
+            try {
+                ended = rt::write_snapshot_file(path, is, why, sys);
+            } catch (const CutHere&) {
+            }
+            const auto whole = [&](const std::string& p) {
+                const std::vector<std::uint8_t> got = read_file(p);
+                return ended ? got == is : (got == was || got == is);
+            };
+            kill  = whole(path);
+            power = sys.every_power_cut(path, cut, [&] { return whole(cut); });
+            std::remove(tmp.c_str());
+        }
+        kat::checkf(ended && kill, "file: a kill before any call leaves the old file or the new one, whole (point %llu)",
+                    (unsigned long long)points);
+        kat::checkf(ended && power, "file: so does a power cut, whatever it keeps of the names not yet synced (point %llu)",
+                    (unsigned long long)points);
+    }
+    {   // the system's own calls: the mode, and a refused open
+        std::remove(path.c_str());
+        std::string why;
+#if !defined(_WIN32)
+        const mode_t umask_was = ::umask(0);   // the widest one: what the writer asks for is what the file has
+#endif
+        const bool written = rt::write_snapshot_file(path, was, why);
+#if !defined(_WIN32)
+        (void)::umask(umask_was);
+        kat::check((fs::status(path).permissions() & fs::perms::mask) == static_cast<fs::perms>(0644),
+                   "file: nobody but its owner can write a new file, whatever the umask");
+#endif
+        kat::checkf(written && read_file(path) == was, "file: written through the system's own calls (%s)", why.c_str());
+        std::error_code ec;
+        fs::create_directory(tmp, ec);   // nothing can be opened for writing under this name
+        kat::checkf(!rt::write_snapshot_file(path, is, why) && why.find("cannot open ") == 0 && read_file(path) == was,
+                    "file: a temporary that cannot be opened is refused, the old file stays (%s)", why.c_str());
+        fs::remove(tmp, ec);
+    }
+    std::remove(path.c_str());
+}
+
+// ===========================================================================
+// I. THE PAIR: ONE WHOLE PAIR ON THE DISK AT EVERY CUT
+// ===========================================================================
+namespace {
+
+struct PairBytes {
+    std::vector<std::uint8_t> image, overlay, envelope;
+};
+
+// The n-th pair: the genesis blob n times as the image, and as its overlay the image's digest and the blob.
+PairBytes pair_bytes(std::size_t n) {
+    PairBytes p;
+    const std::vector<std::uint8_t> blob = genesis_blob();
+    for (std::size_t i = 0; i < n; ++i) p.image.insert(p.image.end(), blob.begin(), blob.end());
+    const Hash d = rt::snapshot_image_digest(p.image);
+    p.overlay.assign(d.begin(), d.end());
+    p.overlay.insert(p.overlay.end(), blob.begin(), blob.end());
+    p.envelope = rt::encode_snapshot_envelope(regtest_genesis_key(), p.image);
+    return p;
+}
+
+// Which of `all` (from 1) is on the disk at `path`, image and overlay whole, the overlay under either name; 0: none.
+std::size_t pair_at(const std::string& path, const std::vector<PairBytes>& all) {
+    std::vector<std::uint8_t> file, image;
+    std::string               why;
+    if (!rt::read_snapshot_file(path, file, why)) return 0;
+    if (!rt::decode_snapshot_envelope(file, regtest_genesis_key(), image, why)) return 0;
+    const rt::SnapshotOverlay at = rt::snapshot_overlay_of(path, rt::snapshot_image_digest(image));
+    if (at != rt::SnapshotOverlay::InPlace && at != rt::SnapshotOverlay::Waiting) return 0;
+    const std::vector<std::uint8_t> overlay = read_file(
+        at == rt::SnapshotOverlay::InPlace ? rt::snapshot_overlay_path(path) : rt::snapshot_overlay_next_path(path));
+    for (std::size_t i = 0; i < all.size(); ++i)
+        if (all[i].image == image && all[i].overlay == overlay) return i + 1;
+    return 0;
+}
+
+// A save as the node makes one: first what an earlier save left open, then the pair. true: all of it was done.
+// `unsynced` and `unread` as the node keeps them.
+bool save_pair(const std::string& path, const PairBytes& p, ModelSys& sys, std::string& why, std::string& unsynced,
+               bool& unread) {
+    bool finished = false;
+    return rt::settle_snapshot_pair(path, regtest_genesis_key(), finished, unread, why, unsynced, sys)
+           && rt::write_snapshot_pair(path, regtest_genesis_key(), p.overlay, p.envelope, why, unsynced, sys)
+                      == rt::SnapshotPairSave::Done;
+}
+bool save_pair(const std::string& path, const PairBytes& p, ModelSys& sys, std::string& why) {
+    std::string unsynced;
+    bool        unread = false;
+    return save_pair(path, p, sys, why, unsynced, unread);
+}
+
+void forget(const std::string& path) {   // every name a save of `path` uses
+    for (const char* s : {"", ".tmp", ".outset", ".outset.tmp", ".outset.next", ".outset.next.tmp"}) {
+        std::error_code ec;
+        std::filesystem::remove(path + s, ec);
+    }
+}
+
+} // namespace
+
+void test_the_pair_at_every_cut() {
+    const std::string path = "snapres_kat_pair.snap", cut = "snapres_kat_paircut.snap";
+    std::vector<PairBytes> all;
+    for (std::size_t n = 1; n <= 4; ++n) all.push_back(pair_bytes(n));   // 1: on the disk; 2 to 4: the three saves below
+
+    {   // One process saves 2 and 3 in a row and ends before its call k; the next one saves 4 (its start makes the same
+        // last step first, with the same calls) and ends before its call j. After each end: a pair no older than the
+        // last save that was through.
+        bool        kill = true, power = true, through = false;
+        std::size_t k = 0, states = 0;
+        std::string at;   // the first point with no whole pair
+        for (; !through && kill && power; ++k) {
+            bool through2 = false;
+            for (std::size_t j = 0; !through2 && kill && power; ++j) {
+                forget(path);
+                ModelSys sys;
+                sys.had(path, all[0].envelope);
+                sys.had(rt::snapshot_overlay_path(path), all[0].overlay);
+                std::size_t least = 1;
+                std::string why;
+                const auto  judge = [&](const char* who) {
+                    const auto good = [&](const std::string& p) { return pair_at(p, all) >= least; };
+                    kill  = good(path);
+                    power = sys.every_power_cut(path, cut, [&] { return good(cut); });
+                    ++states;
+                    if (at.empty() && !(kill && power))
+                        at = std::string(who) + " process, k=" + std::to_string(k) + " j=" + std::to_string(j)
+                             + (kill ? ", power cut" : ", kill") + " after: " + joined(sys.calls);
+                };
+                sys.cut_at = k;
+                try {
+                    if (save_pair(path, all[1], sys, why)) least = 2;
+                    if (save_pair(path, all[2], sys, why)) least = 3;
+                    through = true;
+                } catch (const CutHere&) {
+                }
+                judge("the first");
+                if (!kill || !power) break;
+                sys.cut_at = sys.calls.size() + j;
+                try {
+                    if (save_pair(path, all[3], sys, why)) least = 4;
+                    through2 = true;
+                } catch (const CutHere&) {
+                }
+                judge("the next");
+            }
+        }
+        kat::checkf(through && kill, "pair: a kill before any call of two saves in a row and of the next process's save "
+                    "leaves one whole pair (%llu states) %s", (unsigned long long)states, at.c_str());
+        kat::checkf(through && power, "pair: so does a power cut, whatever it keeps of the names not yet synced "
+                    "(%llu states) %s", (unsigned long long)states, at.c_str());
+    }
+    {   // each call of a save failing in turn: the pair stays whole, and the next save goes through
+        bool        whole = true, next = true, through = false;
+        std::size_t n = 0;
+        std::string at;
+        for (; !through && whole && next; ++n) {
+            forget(path);
+            ModelSys sys;
+            sys.had(path, all[0].envelope);
+            sys.had(rt::snapshot_overlay_path(path), all[0].overlay);
+            sys.fail_at = n;
+            std::string why;
+            through = save_pair(path, all[1], sys, why) && sys.calls.size() <= n;   // past the last call: nothing failed
+            whole   = pair_at(path, all) >= 1 && sys.every_power_cut(path, cut, [&] { return pair_at(cut, all) >= 1; });
+            sys.fail_at = ModelSys::kNever;
+            next = save_pair(path, all[2], sys, why) && pair_at(path, all) == 3
+                   && !std::filesystem::exists(rt::snapshot_overlay_next_path(path));
+            if (!whole || !next) at = "call " + std::to_string(n) + ": " + why;
+        }
+        kat::checkf(through && whole, "pair: a failed call anywhere in a save leaves one whole pair (%llu calls) %s",
+                    (unsigned long long)n, at.c_str());
+        kat::checkf(through && next, "pair: and the next save goes through and leaves its own pair, nothing waiting (%s)",
+                    at.c_str());
+    }
+    const auto lay_the_first = [&](ModelSys& sys) {
+        forget(path);
+        sys.had(path, all[0].envelope);
+        sys.had(rt::snapshot_overlay_path(path), all[0].overlay);
+    };
+    {   // a last step that cannot be made: the save writes nothing over the only overlay the image has
+        forget(path);
+        ModelSys sys;
+        sys.had(path, all[1].envelope);
+        sys.had(rt::snapshot_overlay_path(path), all[0].overlay);
+        sys.had(rt::snapshot_overlay_next_path(path), all[1].overlay);
+        sys.fail = "rename";
+        std::string why;
+        const bool  saved   = save_pair(path, all[2], sys, why);
+        const bool  no_open = std::count(sys.calls.begin(), sys.calls.end(), std::string("open")) == 0;
+        kat::checkf(!saved && no_open && pair_at(path, all) == 2 && !why.empty(),
+                    "pair: while the last step cannot be made a save writes nothing and says so (%s)", why.c_str());
+    }
+    {   // A directory whose sync fails ONCE, at any of them, and then a cut before any call: the rule above holds. The
+        // failure is in the two saves of one process, or in the save of the next one after a cut of the first.
+        bool        kill = true, power = true;
+        std::size_t states = 0, syncs = 0;   // the syncs that failed in turn
+        std::string at;
+        for (const bool in_first : {true, false}) {
+            bool met = true;
+            for (std::size_t d = 0; met && kill && power; ++d) {
+                met = false;
+                bool through = false;
+                for (std::size_t k = 0; !through && kill && power; ++k) {
+                    bool through2 = false;
+                    for (std::size_t j = 0; !through2 && kill && power; ++j) {
+                        ModelSys sys;
+                        lay_the_first(sys);
+                        std::size_t least = 1;
+                        std::string why;
+                        if (in_first) sys.fail_dir = d;
+                        sys.cut_at = k;
+                        try {
+                            if (save_pair(path, all[1], sys, why)) least = 2;
+                            if (save_pair(path, all[2], sys, why)) least = 3;
+                            through = true;
+                        } catch (const CutHere&) {
+                        }
+                        through2 = in_first;
+                        if (!in_first) {
+                            sys.fail_dir = sys.dirs + d;
+                            sys.cut_at   = sys.calls.size() + j;
+                            try {
+                                if (save_pair(path, all[3], sys, why)) least = 4;
+                                through2 = true;
+                            } catch (const CutHere&) {
+                            }
+                        }
+                        met = met || sys.dirs > sys.fail_dir;
+                        const auto good = [&](const std::string& p) { return pair_at(p, all) >= least; };
+                        kill  = good(path);
+                        power = sys.every_power_cut(path, cut, [&] { return good(cut); });
+                        ++states;
+                        if (!kill || !power)
+                            at = "sync " + std::to_string(d) + (in_first ? " of the first" : " of the next")
+                                 + " process, k=" + std::to_string(k) + " j=" + std::to_string(j)
+                                 + (kill ? ", power cut" : ", kill") + " after: " + joined(sys.calls);
+                    }
+                }
+                if (met) ++syncs;
+            }
+        }
+        kat::checkf(syncs > 1 && kill && power,
+                    "pair: a directory whose sync fails once keeps one whole pair at every kill and power cut "
+                    "(%llu syncs, %llu states) %s", (unsigned long long)syncs, (unsigned long long)states, at.c_str());
+    }
+    {   // A directory whose sync fails EVERY time: the saves go through, and a kill before any call leaves a whole pair,
+        // from which the next process's save goes through too.
+        bool        kill = true, next = true, through = false;
+        std::size_t k = 0;
+        std::string unsynced, at;
+        for (; !through && kill && next; ++k) {
+            ModelSys sys;
+            lay_the_first(sys);
+            sys.fail   = "dir";
+            sys.cut_at = k;
+            std::size_t least = 1;
+            std::string why;
+            bool        unread = false;
+            try {
+                if (save_pair(path, all[1], sys, why, unsynced, unread)) least = 2;
+                if (save_pair(path, all[2], sys, why, unsynced, unread)) least = 3;
+                through = true;
+            } catch (const CutHere&) {
+            }
+            kill       = pair_at(path, all) >= least && (!through || least == 3);
+            sys.cut_at = ModelSys::kNever;
+            next       = save_pair(path, all[3], sys, why) && pair_at(path, all) == 4
+                   && !std::filesystem::exists(rt::snapshot_overlay_next_path(path));
+            if (!kill || !next) at = "k=" + std::to_string(k) + " " + why + " after: " + joined(sys.calls);
+        }
+        kat::checkf(through && kill, "pair: a directory whose sync fails every time gets its saves, whole after a kill "
+                    "before any call (%llu points) %s", (unsigned long long)k, at.c_str());
+        kat::checkf(through && next, "pair: and the next process's save goes through there too, nothing waiting (%s)",
+                    at.c_str());
+        rt::SnapshotUnsyncedLine said;
+        const std::string        nothing = said.once(""), line = said.once(unsynced), again = said.once(unsynced);
+        kat::checkf(nothing.empty() && again.empty() && line.find("cannot sync the directory of " + path) != std::string::npos
+                            && line.find("a power cut may cost the snapshot") != std::string::npos,
+                    "pair: the log's line says once what is missing (%s)", line.c_str());
+    }
+    {   // The room. A new image that finds none leaves the old pair, says what a save needs, and its overlay gives its
+        // room back, unless that overlay is the only one the image on the disk has.
+        for (const bool same_image : {false, true}) {
+            std::size_t second_write = 0;
+            for (const bool full : {false, true}) {
+                forget(path);
+                ModelSys sys;
+                sys.had(path, all[same_image ? 1 : 0].envelope);
+                sys.had(rt::snapshot_overlay_path(path), all[0].overlay);
+                if (full) {
+                    sys.fail_at  = second_write;
+                    sys.fail_err = ENOSPC;
+                }
+                std::string why;
+                const bool  saved = save_pair(path, all[1], sys, why);
+                if (!full) {   // where the image's write stands in a save
+                    const auto first = std::find(sys.calls.begin(), sys.calls.end(), std::string("write"));
+                    const auto image = first == sys.calls.end() ? first
+                                                                : std::find(first + 1, sys.calls.end(), std::string("write"));
+                    second_write     = static_cast<std::size_t>(image - sys.calls.begin());
+                    continue;
+                }
+                kat::checkf(!saved && why.find("short write on " + path) == 0
+                                    && why.find("room for a second image and a second overlay") != std::string::npos,
+                            "room: a save with no room for the new image says what it needs (%s)", why.c_str());
+                kat::checkf(pair_at(path, all) == (same_image ? 2u : 1u)
+                                    && std::filesystem::exists(rt::snapshot_overlay_next_path(path)) == same_image,
+                            "room: a whole pair is left, and the new overlay %s",
+                            same_image ? "stays: it is the only one of the image on the disk" : "gives its room back");
+            }
+        }
+        ModelSys sys;   // an overlay left by a save that was cut before its switch
+        lay_the_first(sys);
+        sys.had(rt::snapshot_overlay_next_path(path), all[1].overlay);
+        sys.fail = "open";
+        std::string why;
+        const bool  saved = save_pair(path, all[2], sys, why);
+        kat::checkf(!saved && pair_at(path, all) == 1 && !std::filesystem::exists(rt::snapshot_overlay_next_path(path)),
+                    "room: an overlay that belongs to no image is taken away before a new one is written (%s)", why.c_str());
+    }
+#if !defined(_WIN32)
+    const std::string in_place = rt::snapshot_overlay_path(path), waits = rt::snapshot_overlay_next_path(path);
+    const auto shut = [](const std::string& name) {   // a name that cannot be read now: a link to itself
+        std::error_code ec;
+        std::filesystem::create_symlink(name, name, ec);
+        return !ec;
+    };
+    const auto is = [](const std::string& name, std::filesystem::file_type t) {   // the name itself, no link followed
+        std::error_code ec;
+        return std::filesystem::symlink_status(name, ec).type() == t;
+    };
+    constexpr auto kLink = std::filesystem::file_type::symlink, kNothing = std::filesystem::file_type::not_found;
+    for (const bool image : {true, false}) {   // The image cannot be read now, or neither of the two overlays can: one
+        // save writes nothing, the next one goes on.
+        forget(path);
+        ModelSys sys;
+        bool     laid = true;
+        if (image) {
+            laid = shut(path);
+            sys.had(in_place, all[0].overlay);
+            sys.had(waits, all[1].overlay);
+        } else {
+            sys.had(path, all[1].envelope);
+            laid = shut(in_place) && shut(waits);
+        }
+        const bool  may_be = laid && rt::snapshot_pair_on_disk(path, regtest_genesis_key());
+        std::string why, unsynced;
+        bool        unread  = false;
+        const bool  first   = save_pair(path, all[2], sys, why, unsynced, unread);
+        const bool  no_open = std::count(sys.calls.begin(), sys.calls.end(), std::string("open")) == 0;
+        kat::checkf(may_be && !first && no_open && unread && is(image ? path : waits, kLink)
+                            && why.find("may be the only overlay of the image") != std::string::npos,
+                    "unread: while the %s cannot be read a save writes nothing over it and says so (%s)",
+                    image ? "image" : "two overlays", why.c_str());
+        const bool second = save_pair(path, all[2], sys, why, unsynced, unread);
+        kat::checkf(second && pair_at(path, all) == 3 && is(waits, kNothing),
+                    "unread: what cannot be read at the next save either is written anew (%s)", why.c_str());
+    }
+    for (const bool image : {true, false}) {   // The same, but the second look, made at once, can read them: that save is
+        // made, after the last step that waited.
+        forget(path);
+        ModelSys sys;
+        bool     laid = true;
+        if (image) {
+            laid = shut(path);
+            sys.had(in_place, all[0].overlay);
+            sys.had(waits, all[1].overlay);
+        } else {
+            sys.had(path, all[1].envelope);
+            laid = shut(in_place) && shut(waits);
+        }
+        sys.meanwhile = [&] {
+            if (image) {
+                std::remove(path.c_str());
+                sys.had(path, all[1].envelope);
+                return;
+            }
+            std::remove(in_place.c_str());
+            std::remove(waits.c_str());
+            sys.had(in_place, all[0].overlay);
+            sys.had(waits, all[1].overlay);
+        };
+        std::string why, unsynced;
+        bool        finished = false, unread = false;
+        const bool  settled  = rt::settle_snapshot_pair(path, regtest_genesis_key(), finished, unread, why, unsynced, sys);
+        kat::checkf(laid && settled && finished && !unread && sys.looks_again == 1 && pair_at(path, all) == 2
+                            && is(waits, kNothing),
+                    "unread: one failed read of the %s costs no save: the second look is made at once (%s)",
+                    image ? "image" : "two overlays", why.c_str());
+    }
+    for (const bool waiting : {true, false}) {   // One overlay cannot be read now and the other was read and is not the
+        // image's. The one that waits is then finished, never taken away; the one in place stays and the other one goes.
+        forget(path);
+        ModelSys sys;
+        sys.had(path, all[1].envelope);
+        sys.had(waiting ? in_place : waits, all[0].overlay);
+        const bool  laid = shut(waiting ? waits : in_place);
+        std::string why, unsynced;
+        bool        finished = false, unread = false;
+        const bool  settled  = rt::settle_snapshot_pair(path, regtest_genesis_key(), finished, unread, why, unsynced, sys);
+        kat::checkf(laid && settled && finished == waiting && !unread && is(in_place, kLink) && is(waits, kNothing),
+                    "unread: an overlay that cannot be read %s (%s)",
+                    waiting ? "and waits is finished when the one in place is not the image's, and is not taken away"
+                            : "and is in place stays, and the one that waits and is not the image's goes",
+                    why.c_str());
+        const bool saved = rt::write_snapshot_pair(path, regtest_genesis_key(), all[2].overlay, all[2].envelope, why,
+                                                   unsynced, sys) == rt::SnapshotPairSave::Done;
+        kat::checkf(settled && saved && pair_at(path, all) == 3 && is(waits, kNothing),
+                    "unread: and that save is not refused (%s)", why.c_str());
+    }
+#endif
+    forget(path);
+    forget(cut);
+}
+
+void test_node_pair_on_the_disk() {
+    namespace fs = std::filesystem;
+    const std::string path = "snapres_kat_nodepair.snap";
+    const std::string overlay = rt::snapshot_overlay_path(path), next = rt::snapshot_overlay_next_path(path);
+    GenesisChain              src;
+    std::vector<std::uint8_t> image;
+    std::string               why;
+    if (!src.idx.save_snapshot(image, why)) {
+        kat::checkf(false, "nodepair: the fixture could not be snapshotted (%s)", why.c_str());
+        return;
+    }
+    const auto resumed = [&](const std::vector<std::string>& log) {
+        return log_has(log, "[snapshot] RESUMED") && log_has(log, "ring resolution intact");
+    };
+    // the disk after a save cut between the switch and its last step; the old overlay: one bound to another image
+    const auto cut_after_the_switch = [&]() -> std::vector<std::uint8_t> {
+        forget(path);
+        if (!write_pair(path, src, image)) return {};
+        const std::vector<std::uint8_t> good = read_file(overlay);
+        std::vector<std::uint8_t>       old  = good;
+        if (!old.empty()) old[0] ^= 0x01;
+        return write_file(next, good) && write_file(overlay, old) ? good : std::vector<std::uint8_t>{};
+    };
+    {   // (1) the start makes the last step and resumes
+        const std::vector<std::uint8_t> good = cut_after_the_switch();
+        rt::NativeNode node(node_cfg(path));
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        const std::vector<std::string> log = node.take_log();
+        kat::checkf(started && !good.empty() && resumed(log) && log_has(log, "finished the last step"),
+                    "nodepair: a start after a save cut behind its switch resumes the new image with its overlay (%s)",
+                    start_why.c_str());
+        kat::check(read_file(overlay) == good && !fs::exists(next), "nodepair: and the overlay has its own name now");
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(st.ok == 1 && st.failed == 0 && st.off_loop == 0,
+                    "nodepair: the clean stop's save runs on the snapshot's own loop (ok %llu, failed %llu, off the loop %llu)",
+                    (unsigned long long)st.ok, (unsigned long long)st.failed, (unsigned long long)st.off_loop);
+    }
+    {   // (2) the last step cannot be made (a directory stands under the overlay's name): the start takes the pair as it
+        // is, the stop writes nothing over it, and once the way is free the next start makes the step
+        const std::vector<std::uint8_t> good = cut_after_the_switch();
+        const std::vector<std::uint8_t> file = read_file(path);
+        std::error_code ec;
+        fs::remove(overlay, ec);
+        fs::create_directory(overlay, ec);
+        {
+            rt::NativeNode node(node_cfg(path));
+            std::string    start_why;
+            const bool     started = node.start(start_why);
+            const std::vector<std::string> log = node.take_log();
+            kat::checkf(started && resumed(log) && log_has(log, "takes the overlay where it is"),
+                        "nodepair: a last step that cannot be made does not cost the resume (%s)", start_why.c_str());
+            node.stop();
+            const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+            kat::checkf(st.ok == 0 && st.failed == 1 && st.last_failure.find("cannot rename") != std::string::npos
+                                && read_file(path) == file && read_file(next) == good,
+                        "nodepair: the stop writes nothing over that pair and says why (%s)", st.last_failure.c_str());
+        }
+        fs::remove(overlay, ec);
+        rt::NativeNode node(node_cfg(path));
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        kat::checkf(started && resumed(node.take_log()) && read_file(overlay) == good && !fs::exists(next),
+                    "nodepair: the next start makes the step and resumes (%s)", start_why.c_str());
+        node.stop();
+    }
+    {   // (3) a save finds the last step open: it makes it before it writes (here the new overlay cannot be written)
+        forget(path);
+        const bool laid = write_pair(path, src, image);
+        const std::vector<std::uint8_t> good = read_file(overlay), file = read_file(path);
+        rt::NativeNode node(node_cfg(path));
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        std::error_code ec;
+        fs::rename(overlay, next, ec);
+        fs::create_directory(next + ".tmp", ec);
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(laid && started && read_file(overlay) == good && !fs::exists(next) && read_file(path) == file,
+                    "nodepair: a save makes the open last step before it writes; its own failure leaves that pair (%s)",
+                    st.last_failure.c_str());
+        kat::checkf(st.ok == 0 && st.failed == 1 && st.last_failure.find("cannot open") != std::string::npos,
+                    "nodepair: and that failure is counted and named (%s)", st.last_failure.c_str());
+    }
+    {   // (4) saves asked for at once run one after the other on the snapshot's loop, the clean stop's last
+        forget(path);
+        const bool laid = write_pair(path, src, image);
+        rt::NativeNode node(node_cfg(path));
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        bool           first = false, second = false;
+        std::thread    a([&] { first = node.save_snapshot_now("asked for at once"); });
+        std::thread    b([&] { second = node.save_snapshot_now("asked for at once"); });
+        a.join();
+        b.join();
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(laid && started && first && second && st.ok == 3 && st.failed == 0 && st.off_loop == 0,
+                    "nodepair: two saves asked for at once and the clean stop's: three on the snapshot's loop (ok %llu, "
+                    "failed %llu, off the loop %llu)", (unsigned long long)st.ok, (unsigned long long)st.failed,
+                    (unsigned long long)st.off_loop);
+        kat::check(!node.save_snapshot_now("after the stop"), "nodepair: after the stop no save runs, and the caller is told");
+        rt::NativeNode again(node_cfg(path));
+        kat::check(again.start(start_why) && resumed(again.take_log()) && !fs::exists(next),
+                   "nodepair: what they left resumes, nothing waiting");
+        again.stop();
+    }
+    // (5) an index whose output set is not at its tip has only an image to save: it is written where there is no pair
+    // and never over one
+    for (const bool pair : {true, false}) {
+        forget(path);
+        rt::NativeNode node(node_cfg(path));
+        std::string    start_why;
+        const bool     started = node.start(start_why);                      // nothing on the disk: the boot path
+        const bool     loaded  = node.index().load_snapshot(image, why);     // the index moves, the output set does not
+        GenesisChain              older(kChainHeight - 1);
+        std::vector<std::uint8_t> older_image;
+        const bool laid = !pair || (older.idx.save_snapshot(older_image, why) && write_pair(path, older, older_image));
+        const std::vector<std::uint8_t> file = read_file(path), ovl = read_file(overlay);
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        if (pair)
+            kat::checkf(started && loaded && laid && st.ok == 0 && st.failed == 1 && read_file(path) == file
+                                && read_file(overlay) == ovl,
+                        "nodepair: an image alone does not take the place of a pair (%s)", st.last_failure.c_str());
+        else
+            kat::checkf(started && loaded && st.ok == 1 && st.failed == 0 && fs::exists(path) && !fs::exists(overlay),
+                        "nodepair: with no pair on the disk the image alone is written, as before (%s)",
+                        st.last_failure.c_str());
+    }
+    forget(path);
+    {   // (6) a directory that can be written and not read, so its sync fails every time: the saves go on and the log
+        // says once what is missing. A user who reads every directory syncs this one: then nothing is said.
+        const std::string dir = "snapres_kat_shut", in = dir + "/node.snap";
+        std::error_code   ec;
+        fs::remove_all(dir, ec);
+        fs::create_directory(dir, ec);
+        const bool     laid = write_pair(in, src, image);
+        rt::NativeNode node(node_cfg(in));
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        fs::permissions(dir, fs::perms::owner_write | fs::perms::owner_exec, ec);
+        std::error_code                  shut;
+        const fs::directory_iterator     look(dir, shut);
+        const bool first = node.save_snapshot_now("in a shut directory"), second = node.save_snapshot_now("and once more");
+        node.stop();
+        fs::permissions(dir, fs::perms::owner_all, ec);
+        std::size_t said = 0;
+        for (const std::string& l : node.take_log())
+            if (l.find("a power cut may cost the snapshot") != std::string::npos) ++said;
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(laid && started && first && second && st.ok == 3 && st.failed == 0 && said == (shut ? 1u : 0u),
+                    "nodepair: a directory that cannot be synced gets its saves, and the log says so once (ok %llu, failed "
+                    "%llu, said %llu; %s)", (unsigned long long)st.ok, (unsigned long long)st.failed,
+                    (unsigned long long)said, shut ? "shut" : "this user reads every directory");
+        rt::NativeNode again(node_cfg(in));
+        kat::check(again.start(start_why) && resumed(again.take_log()), "nodepair: what they left there resumes");
+        again.stop();
+        fs::remove_all(dir, ec);
+    }
+}
+
+void test_node_calls_before_it_writes_a_snapshot() {
+    const std::string path = "snapres_kat_before.snap";
+    const std::string overlay = rt::snapshot_overlay_path(path);
+    GenesisChain              src, older(kChainHeight - 1);
+    std::vector<std::uint8_t> image, older_image;
+    std::string               why;
+    if (!src.idx.save_snapshot(image, why) || !older.idx.save_snapshot(older_image, why)) {
+        kat::checkf(false, "beforesnap: the fixtures could not be snapshotted (%s)", why.c_str());
+        return;
+    }
+    {   // (1) between the capture and the files. At the call the index moves and the output set does not: a capture made
+        // later would hold no pair. Nothing stands on the disk then, so a file written earlier would be seen.
+        forget(path);
+        const bool laid = write_pair(path, older, older_image);
+        int             calls = 0;
+        bool            its_index = false, none_yet = false, moved = false;
+        std::thread::id on, connects;
+        rt::NativeNode* self = nullptr;
+        rt::NativeNodeConfig c = node_cfg(path);
+        // the start loads the snapshot on the loop that connects blocks: the first row it reports tells that thread
+        c.row_sink = [&connects](const native::ConsensusState&, const native::ChainRow&, bool) {
+            if (connects == std::thread::id{}) connects = std::this_thread::get_id();
+        };
+        c.before_snapshot = [&](const native::ChainIndex& ix) {
+            ++calls;
+            on = std::this_thread::get_id();
+            its_index = &ix == &self->index();
+            none_yet = true;
+            for (const char* s : {"", ".tmp", ".outset", ".outset.tmp", ".outset.next", ".outset.next.tmp"})
+                none_yet = none_yet && !std::filesystem::exists(path + s);
+            std::string w;
+            moved = self->index().load_snapshot(image, w);
+        };
+        rt::NativeNode node(c);
+        self = &node;
+        std::string start_why;
+        const bool  started = node.start(start_why);
+        forget(path);
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(laid && started && calls == 1 && its_index && none_yet && moved,
+                    "beforesnap: a save calls once, with the node's index, before any file of it is there (%d calls; %s)",
+                    calls, start_why.c_str());
+        kat::check(on != std::thread::id{} && on != std::this_thread::get_id() && connects != std::thread::id{} && on != connects,
+                   "beforesnap: neither the stop's thread nor the one that connects blocks makes the call");
+        rt::NativeNode again(node_cfg(path));
+        const bool     resumed = again.start(start_why) && log_has(again.take_log(), "[snapshot] RESUMED");
+        const auto     tip = again.index().tip();
+        kat::checkf(st.ok == 1 && st.failed == 0 && std::filesystem::exists(overlay) && resumed && tip
+                            && tip->height == kChainHeight - 1,
+                    "beforesnap: and writes the pair it captured before the call (ok %llu, failed %llu; %s)",
+                    (unsigned long long)st.ok, (unsigned long long)st.failed, st.last_failure.c_str());
+        again.stop();
+    }
+    {   // (2) what the call throws is said; the snapshot is written all the same
+        forget(path);
+        const bool laid = write_pair(path, src, image);
+        rt::NativeNodeConfig c = node_cfg(path);
+        c.before_snapshot = [](const native::ChainIndex&) { throw std::runtime_error("no room for it"); };
+        rt::NativeNode node(c);
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        forget(path);
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(laid && started && st.ok == 1 && st.failed == 0 && std::filesystem::exists(path)
+                            && std::filesystem::exists(overlay),
+                    "beforesnap: a call that throws does not cost the snapshot (ok %llu, failed %llu; %s)",
+                    (unsigned long long)st.ok, (unsigned long long)st.failed, st.last_failure.c_str());
+        kat::check(log_has(node.take_log(), "what goes to the disk before it FAILED: no room for it"),
+                   "beforesnap: and the log says what it threw");
+    }
+    {   // (3) an index whose output set is not at its tip has an image alone to save: that one resumes nothing
+        forget(path);
+        int calls = 0;
+        rt::NativeNodeConfig c = node_cfg(path);
+        c.before_snapshot = [&calls](const native::ChainIndex&) { ++calls; };
+        rt::NativeNode node(c);
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        const bool     loaded  = node.index().load_snapshot(image, why);
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(started && loaded && st.ok == 1 && !std::filesystem::exists(overlay) && calls == 0,
+                    "beforesnap: an image without its overlay asks for nothing (%d calls, ok %llu)", calls,
+                    (unsigned long long)st.ok);
+    }
+    forget(path);
+}
+
+// ===========================================================================
+// K. A START'S ASK FOR ONE BLOCK, on the whole node
 // ===========================================================================
 void test_node_block_ask() {
     GenesisChain              src;
@@ -1785,6 +2700,10 @@ int main() {
     test_anchor_late_refusal();
     test_good_image_sinks();
     test_clock_not_judged();
+    test_one_file_is_whole();
+    test_the_pair_at_every_cut();
+    test_node_pair_on_the_disk();
+    test_node_calls_before_it_writes_a_snapshot();
     test_node_block_ask();
     return kat::report("xmr_native_snapshot_resume_kat");
 }

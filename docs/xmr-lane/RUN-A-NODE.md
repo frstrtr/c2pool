@@ -753,6 +753,20 @@ chain index to `--native-snapshot-path` on a clean stop, and also every 300
 seconds (`--native-snapshot-every`), with the output-set overlay next to it
 (`<snapshot>.outset`).
 
+A save writes the new index and its new overlay beside the old ones
+(`<snapshot>.tmp`, `<snapshot>.outset.next`) and lets the old ones go only
+when both new files are whole. So the disk needs free room for a second copy
+of both files: two indexes and two overlays are there at once. With less, the
+log says `[snapshot] WRITE FAILED ... No space left on device; a save needs
+room for a second image and a second overlay ...`. The files on the disk stay
+as they were, and a restart resumes from that older index and walks the rest.
+Free some room and the next save goes through; or stop the node, copy both
+files to a larger disk and start it with `--native-snapshot-path` there.
+
+`[snapshot] cannot sync the directory of ...` (said once) means that this file
+system does not promise that new files keep their names over a power cut. The
+saves go on, and a stop or a kill costs nothing.
+
 Wait until the log ends with `c2pool-v37-xmr: stopped` and the process has
 exited (`kill -0 <pid>` fails) before you start it again.
 

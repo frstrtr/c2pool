@@ -393,12 +393,20 @@ static void apply_alt_max_blocks(const XmrNodeConfig& cfg, pb::PathbFollowerRows
                     "servable\n", who, n, static_cast<unsigned long long>(pb::kAltDepth), n);
 }
 
+// A start that resumed a snapshot without the rows of its blocks says so, in one line. It repairs nothing and stops nothing.
+static void say_missing_rows(const native::rt::NativeNode& nn, const pb::PathbFollowerRows& rows, const char* who) {
+    const auto origin = nn.boot_origin();
+    if (!origin.resumed) return;
+    const std::string missing = rows.missing(origin.boot_anchor_height);
+    if (!missing.empty()) std::printf("%s: row weights: %s\n", who, missing.c_str());
+}
+
 // ---------------------------------------------------------------------------
 // The embedded native Monero node. Returns null on refusal, the reason printed.
 // ---------------------------------------------------------------------------
-static std::unique_ptr<o2::NativeTemplateBackend> start_native_backend(const XmrNodeConfig& cfg,
-                                                                        native::ChainIndex::RowSink row_sink,
-                                                                        bool serve_monerod) {
+static std::unique_ptr<o2::NativeTemplateBackend> start_native_backend(
+        const XmrNodeConfig& cfg, native::ChainIndex::RowSink row_sink,
+        std::function<void(const native::ChainIndex&)> before_snapshot, bool serve_monerod) {
     if (cfg.native_connect.empty() && !cfg.native_solo && !cfg.native_use_seeds) {
         std::printf("REFUSED: the native Monero node needs an address source -- at least one "
                     "--native-connect <ip:port> levin peer, or --native-seeds to bootstrap "
@@ -410,6 +418,7 @@ static std::unique_ptr<o2::NativeTemplateBackend> start_native_backend(const Xmr
     ncfg.parity_ledger_path = (data_root(cfg) / net_dir(cfg.network) / "xmr_parity_ledger.json").string();
     ncfg.c2pool_commit      = C2POOL_VERSION;
     ncfg.row_sink           = std::move(row_sink);
+    ncfg.before_snapshot    = std::move(before_snapshot);
     if (serve_monerod) ncfg.serve = native::TemplateArm::Monerod;
 
     if (cfg.native_solo)
@@ -532,10 +541,12 @@ static int run_follow_only(XmrNodeConfig& cfg, const PathbFlags& pf) {
     auto backend = start_native_backend(
             cfg,
             [&rows](const native::ConsensusState& st, const native::ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); },
+            pb::rows_before_snapshot(rows, [](const std::string& w) { std::printf("follow-only: row weights %s\n", w.c_str()); }),
             false);
     if (!backend) return 2;
     native::rt::NativeNode* nn = backend->node();
     rows.bind(&nn->index());
+    say_missing_rows(*nn, rows, "follow-only");
     const pb::FollowerBranchView view(rows);
     const o2::NativeChainSource chain = o2::native_chain_source(*backend);
 
@@ -642,13 +653,15 @@ static int run_follow_only(XmrNodeConfig& cfg, const PathbFlags& pf) {
     };
     io.now_s = now_s;
     AltBytes alt_bytes;
+    pb::RowsSaver rows_saver([&rows](std::string& w) { return rows.save(w); }, [](const std::string& w) {
+        std::printf("follow-only: row weights %s\n", w.c_str());
+    });
     io.idle = [&]() {
         for (const std::string& l : nn->take_log()) std::printf("  node: %s\n", l.c_str());
         apply_alt_bytes(cfg, rows, nn->index(), alt_bytes, "follow-only");
         if (now_s() >= last_save_s + 60) {
             last_save_s = now_s();
-            std::string w;
-            if (!rows.save(w)) std::printf("follow-only: row weights save FAILED: %s\n", w.c_str());
+            rows_saver.ask();
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(std::min<std::uint32_t>(cfg.poll_ms, 1000)));
     };
@@ -660,8 +673,7 @@ static int run_follow_only(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::signal(SIGINT, on_sigint);
     std::signal(SIGTERM, on_sigint);
     const pb::FollowOnlyState st = pb::serve_follow_only(io, fo);
-    std::string w;
-    if (!rows.save(w)) std::printf("follow-only: row weights save FAILED: %s\n", w.c_str());
+    rows_saver.last();
     std::printf("follow-only: stopped (passes=%llu records=%llu none=%llu compares=%llu)\n",
                 static_cast<unsigned long long>(st.passes), static_cast<unsigned long long>(st.records),
                 static_cast<unsigned long long>(st.nones), static_cast<unsigned long long>(st.compares));
@@ -1018,10 +1030,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     auto backend = start_native_backend(
             cfg,
             [&rows](const native::ConsensusState& st, const native::ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); },
+            pb::rows_before_snapshot(rows, [](const std::string& w) { std::printf("follower: row weights %s\n", w.c_str()); }),
             !p2p_first && cfg.template_source == TemplateSourceMode::Monerod);
     if (!backend) return 2;
     native::rt::NativeNode* nn = backend->node();
     rows.bind(&nn->index());
+    say_missing_rows(*nn, rows, "follower");
     const pb::FollowerBranchView view(rows);
     const o2::NativeChainSource chain = o2::native_chain_source(*backend);
 
@@ -1146,7 +1160,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         // back the weights of its last blocks only, and the next start needs those of the blocks below the starting block
         // too
         std::string w;
-        if (!rows.save(w)) std::printf("follower: row weights save FAILED: %s\n", w.c_str());
+        const bool saved = rows.save(w);  // in place and `w` not empty: the directory could not be synced
+        if (!saved || !w.empty()) std::printf("follower: row weights save%s: %s\n", saved ? "d, but" : " FAILED", w.c_str());
     }
     if (so.stopped) {
         backend->stop();
@@ -1728,6 +1743,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     const std::uint64_t refresh_every_s = std::max<std::uint64_t>(cfg.native_backlog_refresh_s, 1);
     const std::uint64_t prune_every_s = 60;
     const std::uint64_t save_every_s = 60;
+    // the follower rows' periodic save, off this thread; declared after the rows and the native node, so it ends first
+    pb::RowsSaver rows_saver([&rows](std::string& w) { return rows.save(w); }, [](const std::string& w) {
+        std::printf("follower: row weights %s\n", w.c_str());
+    });
     LaneSuspendState lane_state;
     bool launch_job_out = false;                  // a job at the first position given out
     LaunchJobs launch_state = LaunchJobs::Stand;  // what becomes of such jobs (launch_jobs)
@@ -1827,6 +1846,14 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         });
     };
 
+    // the --mine hit path (the drain of step 3 and step 5, and the ordered stop's hit run): a Monero block to the exact
+    // gate, a share or a block to the own-share hook (miner_hit_to_sink); defined before the loop for the teardown
+#if defined(V37_XMR_O2_WITH_RANDOMX)
+    const auto on_hit = [&](const mine::MinerHit& h) {
+        pb::miner_hit_to_sink(sink, h, cfg.payout_address, mine_blocks, mine_hits);
+    };
+#endif
+
     AltBytes alt_bytes;
     bool sign_refused = false;  // the loop ended by a launch sign that was not written, not by a stop signal
     bool port_refused = false;  // the loop ended by a miners' port that did not open when its time came
@@ -1887,31 +1914,6 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             sign_owed = !sign_owed;
         }
         const bool best_moved = !have_state || nv.best != last_best;
-
-        // the --mine hit path (the drain of step 3 and step 5): a Monero block to the exact gate, a share or a block to
-        // the own-share hook
-#if defined(V37_XMR_O2_WITH_RANDOMX)
-        const auto on_hit = [&](const mine::MinerHit& h) {
-            if (h.network) {
-                ++mine_blocks;
-                sink.submit_network_block(h.template_id, h.nonce, h.extra_nonce);
-            }
-            if (h.share || h.network) {
-                ++mine_hits;
-                strat::AcceptedShare acc;
-                acc.template_id = h.template_id;
-                acc.extra_nonce = h.extra_nonce;
-                acc.nonce = h.nonce;
-                acc.pow_hash = h.pow_hash;
-                acc.achieved_target = h.achieved_target;
-                acc.height = h.height;
-                acc.is_network_block = h.network;
-                acc.worker = "cpu-miner";
-                acc.address = cfg.payout_address;
-                sink.on_accepted_share(acc);
-            }
-        };
-#endif
 
         // 3. the serve pass (pathb_serve_pass.hpp). 3a: the template (E2) without the carried list, at a new best tip,
         //    a Monero tip, the source's prev_id, or (behind the refresh throttle) the source's epoch or no template
@@ -2178,8 +2180,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         std::fflush(stdout);  // the pass's log lines
         if (now >= last_save_s + save_every_s) {
             last_save_s = now;
-            std::string w;
-            if (!rows.save(w)) std::printf("follower: row weights save FAILED: %s\n", w.c_str());
+            rows_saver.ask();
         }
         const std::optional<pb::PathbTemplate> cur = jobs.current();
         if (cfg.status_every_s != 0 && now >= last_status_s + cfg.status_every_s) {
@@ -2458,23 +2459,46 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         std::this_thread::sleep_for(std::chrono::milliseconds(catching_up ? std::min<std::uint32_t>(poll_ms, 200) : poll_ms));
     }
 
-    // ---- teardown ----
+    // ---- teardown: the ordered stop (pathb_serve_pass.hpp, ordered_stop) ----
+    pb::OrderedStopOps sops;
+    sops.stop_intake = [&] { listener.stop_intake(); };
+    sops.gate_closed = [&] { return listener.lane_suspended(); };
+    sops.run_hits = [&](bool closed) -> std::optional<pb::MinerWithdraw> {
 #if defined(V37_XMR_O2_WITH_RANDOMX)
-    if (cpu_miner) {
-        mine::MinerHit dropped;
-        while (cpu_miner->pop_hit(dropped)) {}
+        if (!cpu_miner) return std::nullopt;
+        const pb::MinerWithdraw w = pb::withdraw_miner_job(*cpu_miner, closed, on_hit);
+        mine_gate_dropped += w.dropped;
         cpu_miner.reset();
-    }
+        std::printf("  [cpu-miner] stop: queued hits: %zu submitted (%zu Monero blocks), %zu dropped (lane gate %s)\n",
+                    w.submitted, w.network, w.dropped, closed ? "closed" : "open");
+        return w;
+#else
+        (void)closed;
+        return std::nullopt;
 #endif
-    listener.stop();
-    rxio.keyer->stop();
-    relay->stop();
-    {
-        std::string w;
-        if (!rows.save(w)) std::printf("follower: row weights save FAILED: %s\n", w.c_str());
-    }
-    for (const std::string& l : listener.drain_log()) std::printf("  [stratum] %s\n", l.c_str());
-    backend->stop();
+    };
+    sops.run_kept = [&] {
+        for (const pb::NodeEventResult& r : own_runner.run_kept()) count_own(r);
+    };
+    sops.stop_listener = [&] { listener.stop(); };
+    sops.stop_keyer = [&] { rxio.keyer->stop(); };
+    sops.stop_relay = [&] { relay->stop(); };
+    sops.save = [&] {
+        rows_saver.last();  // after a running save; before the native node goes, whose index a save reads
+        for (const std::string& l : listener.drain_log()) std::printf("  [stratum] %s\n", l.c_str());
+    };
+    sops.p2p_first = p2p_first;
+    sops.reannounce = [&](bool last) {
+        if (!publisher) return;
+        const std::size_t parked = publisher->parked();
+        const std::uint64_t late = publisher->late_reached();
+        publisher->reannounce_parked(last);
+        std::printf("publish: stop: the parked set (%zu) re-announced once: %llu reached a peer, %zu still parked\n",
+                    parked, static_cast<unsigned long long>(publisher->late_reached() - late), publisher->parked());
+    };
+    sops.stop_backend = [&] { backend->stop(); };
+    const pb::OrderedStop ostop = pb::ordered_stop(sops);
+    for (const std::string& n : ostop.not_run) std::printf("stop: NOT RUN: %s\n", n.c_str());
     std::printf("c2pool-v37-xmr: stopped\n");
     return sign_refused || port_refused ? 2 : 0;
 }
