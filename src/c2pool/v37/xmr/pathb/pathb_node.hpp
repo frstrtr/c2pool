@@ -4162,7 +4162,8 @@ private:
     // closes at h_c, and when its tip lies on a side branch that forks J_0 below this tip, or whose own carried lists enter
     // one that does (branch_lists 0), however young its bin is; one that weighs nothing on this chain has no more to lose. A
     // receipt whose weight or place ends takes the place of one that loses neither, the last of the list first; what closes
-    // at h_c is of the oldest bins, which the canonical order puts first anyway, and keeps its place.
+    // at h_c is of the oldest bins, which the canonical order puts first anyway, and keeps its place. One found above this
+    // tip's place, on a branch longer than this chain, is not put back: its weight hangs on the records still to come here.
     //   What is put back is placed one share later, and a Monero block that the pool finds in that time does not pay it. The
     // next carrier takes it, its bin open there by the parent's record, when what was put back and what comes in meanwhile
     // of the same or older bins, or found on the newest share before yet another Monero block, is at most R_MAX together.
@@ -4173,13 +4174,17 @@ private:
     // time has its last one. Sure is one list for each fresh_max heights that its bin is still open after this carrier:
     // no later carrier stands more than that above its parent (S1.3 #5). So what is left after this list has a place in
     // time, in the canonical order alone; once younger ones that come in are too many for this, nothing of that bin or an
-    // older one is put back, and at each list R_MAX of these go or all of them. While the walk of one that waits needs what
-    // this node does not hold, the branches it would still read, and so its last list, are not known: no list after this
-    // one is sure then, and nothing is put back. What can still take a place is more of the same or older bins than there
-    // is room for, that this node did not hold when it made the list, carriers of nodes that lack a receipt put back here,
-    // or a set that fills up meanwhile. At the ruled values nothing is put back above 16 x (1 + 49) = 800 waiting, far below
-    // the least cap of the set (P-09); in a set that is full, whose next receipt pushes the oldest one out, nothing at all.
-    // Own receipts and others' alike. The list itself is in the canonical order in every case (row 28).
+    // older one is put back, and at each list R_MAX of these go or all of them.
+    //   The walk of one that waits can need what this node does not hold: its last list is not known then, and is taken to
+    // be the next one. One put back is of a younger bin, so that it does not stand before that one in any list, or all that
+    // waits fits into this list and the next.
+    //   What one put back can still lose its place to is more of the same or older bins than there is room for, that this
+    // node did not hold when it made the list, carriers of nodes that lack it, or a set that fills up meanwhile. One that
+    // stands behind it, there already or come in later, can lose its place or its weight to it when more come in once more.
+    // A share on a job with the list of before comes in as a receipt, as with every change of the list. At the ruled values
+    // nothing is put back above 16 x (1 + 49) = 800 waiting, far below the least cap of the set (P-09); in a set that is
+    // full, whose next receipt pushes the oldest one out, nothing at all. Own receipts and others' alike. The list itself is
+    // in the canonical order in every case (row 28).
     // Each eligible receipt is keyed once, (h(r), carried_tiebreak(id, tip)): the relation of carried_key_less.
     // The first m = min(n, R_MAX) are selected in that order by std::partial_sort; the ids are distinct, so the
     // relation is a strict total order and the m selected, in order, are the first m of a full sort. The case above adds
@@ -4205,18 +4210,19 @@ private:
                 Hash32 tb{};            // carried_tiebreak(id, tip)
                 const PendingReceipt* r = nullptr;
                 bool ends = false;      // left out of this list it weighs nothing (weight_ends) or has no place (branch_lists)
+                bool settled = false;   // found at or below this tip's place: else its weight can end in any later list
             };
             std::vector<Keyed> ok;
-            // the least branch_lists of those that have one; 0: of one that waits it is not known
-            std::uint64_t side = std::numeric_limits<std::uint64_t>::max();
+            std::uint64_t side = std::numeric_limits<std::uint64_t>::max();  // the least branch_lists of those that have one
+            std::uint64_t unread = 0;  // the youngest bin of those whose walk needs what is not held
             for (const PendingReceipt* r : pending_.all()) {
                 if (!open_at(H_parent, r->h, cfg_.p.open_bins) || !carried_upper_ok(r->h, h_c, cfg_.p.fresh_max)) continue;
                 if (bv.placed_open(r->id)) continue;
                 const WalkResult w = walk.walk_tip(r->body.side.tip, false);
                 carried_stats_.walked_copied += w.walked.size();
                 if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) {
-                    // Boundary, Closure: out for good on this chain. Else something is not held: its last list is not known
-                    if (w.v != WalkVerdict::Boundary && w.v != WalkVerdict::Closure) side = 0;
+                    // Boundary, Closure: out for good on this chain
+                    if (w.v != WalkVerdict::Boundary && w.v != WalkVerdict::Closure) unread = std::max(unread, r->h);
                     continue;
                 }
                 const std::uint64_t lists = branch_lists(bv, w, r->h, e.j0);
@@ -4226,7 +4232,7 @@ private:
                     continue;
                 }
                 ok.push_back(Keyed{r->h, key_tiebreak(r->id, tip), r,
-                                   weight_ends(r->h, w.pos_t + 1, bv.pos(), H_parent, h_c) || lists == 0});
+                                   weight_ends(r->h, w.pos_t + 1, bv.pos(), H_parent, h_c) || lists == 0, w.pos_t <= bv.pos()});
             }
             const std::size_t m = static_cast<std::size_t>(std::min<std::uint64_t>(ok.size(), cfg_.p.r_max));
             const auto before = [](const Keyed& a, const Keyed& b) { return a.bin != b.bin ? a.bin < b.bin : a.tb < b.tb; };
@@ -4234,8 +4240,9 @@ private:
             // all that waits here has a list before `bin` closes and before a side branch ends, one put back of `bin` too
             const std::uint64_t H_next = std::max(H_parent, h_c);
             const auto time_for_all = [&](std::uint64_t bin) {
+                const std::uint64_t branch = bin > unread ? side : std::min<std::uint64_t>(side, 1);  // unread: the next one
                 return open_at(H_next, bin, cfg_.p.open_bins) &&
-                       pending_.size() <= m * (1 + std::min(ceil_div(bin + cfg_.p.open_bins - H_next, cfg_.p.fresh_max), side));
+                       pending_.size() <= m * (1 + std::min(ceil_div(bin + cfg_.p.open_bins - H_next, cfg_.p.fresh_max), branch));
             };
             if (ok.size() > m && pending_.others() < pending_.cap() && time_for_all(ok[m - 1].bin)) {
                 const auto rest = ok.begin() + static_cast<std::ptrdiff_t>(m);
@@ -4243,7 +4250,7 @@ private:
                 std::partial_sort(rest, rest + std::min<std::ptrdiff_t>(left - rest, static_cast<std::ptrdiff_t>(m)), left, before);
                 auto in = rest;
                 for (std::size_t k = m; k-- > 0 && in != left && time_for_all(ok[k].bin);)
-                    if (!ok[k].ends) std::swap(ok[k], *in++);
+                    if (!ok[k].ends && ok[k].settled) std::swap(ok[k], *in++);
                 std::sort(ok.begin(), rest, before);
             }
             out->bodies.reserve(m);
