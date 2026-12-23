@@ -4408,7 +4408,7 @@ private:
             kept_due_ = false;
             handed_over_.clear();
             st_.caught_up_at_ms = now_ms();
-            log("relay: caught up (a join attempt completed; rule (4) kept the node's chain)" + at_pos_t_locked());
+            log("relay: caught up (a join attempt completed; the node's chain stays)" + at_pos_t_locked());
             return;
         }
         if (node_->adopt_due()) {
@@ -4941,7 +4941,7 @@ private:
                     const NodeGuard g(*this);
                     at = at_pos_t_locked();
                 }
-                log("relay: caught up (a join attempt completed; rule (4) kept the node's chain)" + at);
+                log("relay: caught up (a join attempt completed; the node's chain stays)" + at);
             } else if (s->adopt_caught_up) {  // the adoption wrote K_CAUGHT (E-193): the line
                 st_.caught_up_at_ms = now_ms();
                 std::string at;

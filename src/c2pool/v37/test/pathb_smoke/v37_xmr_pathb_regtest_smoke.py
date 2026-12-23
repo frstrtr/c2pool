@@ -130,7 +130,7 @@ TPL_TIP_RE = re.compile(r"^template \d+: tip=([0-9a-f]{16}) ")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 CAUGHT_RE = re.compile(r"^  relay: caught up \((.*)\) at pos (\d+) t=(\d+)$")
 CAUGHT_FORMS = ("the catch-up from every HELLO peer ended by its done test",
-                "a join attempt completed; rule (4) kept the node's chain")
+                "a join attempt completed; the node's chain stays")
 
 
 # ---------------------------------------------------------------------------

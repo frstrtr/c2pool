@@ -1277,11 +1277,12 @@ public:
         ServerClock* clock = nullptr;
         bool out = false;  // it missed a reply or sent bytes that failed: not asked again in this attempt
     };
-    // The best chain of such a comparison: its counted work, its tip and its header list.
+    // The best chain of such a comparison: its counted work, its tip, its header list and its state (none: its work alone).
     struct Best {
         const BoundWork* work = nullptr;
         Hash32 tip{};
         const JoinAttempt* list = nullptr;
+        const AdoptedChain* state = nullptr;
     };
 
     JoinAttempt(const JoinInputs& in, JoinLink& link, std::uint64_t timeout_s, const AdoptedChain* adopted,
@@ -1341,6 +1342,8 @@ public:
     // Monero height with the difficulty it states. The replay takes a carrier at no other difficulty (row #8), so the sum of
     // the stated ones bounds the finished one from above before a hash is computed.
     BoundWork stated() const { return stated_work(kept_.span); }
+    // This list against the best chain, by the rule that weighs a completed candidate (Joiner::weigh_completed).
+    Weighed against(const Best& o) const { return against(o, kept_.tip, kept_.span); }
     const Hash32& tip() const noexcept { return kept_.tip; }
     std::uint64_t top() const noexcept { return lo_pos_ + hdr_.size() - 1; }  // L, of a held list
     // The lowest position its attempt counts, and the lowest whose body it reads.
@@ -1470,6 +1473,25 @@ private:
             w.add(heights_[x - lo_pos_], header_at(x)->own.side.t_origin);
         return w;
     }
+    // Both counted from position 1: the whole sums. Else the work above the newest share of both, at x0 - 1 of this list or
+    // above (a verdict on headers has that position held: verdict_readable), where the best's tree has a sum: this list's
+    // stated work above it, in the measure of that tree. Else, and between the two sides of a vote, rule (4). What counts
+    // here was hashed on arrival, and it is at its window's difficulty before a body is asked (proven): no more is trusted
+    // than at the end of an attempt. o.work can hold headers above the state's tip (Joiner::raise_best): they stand in the
+    // best's sum.
+    Weighed against(const Best& o, const Hash32& tip, const SpanBounds& b) const {
+        const Weighed w = weigh(stated_work(b), tip, *o.work, o.tip);
+        const std::uint64_t lo = std::max(lo_pos_, b.young ? 1 : b.x0 - 1);
+        std::uint64_t x = w.by == WeighedBy::Start || o.state == nullptr ? 0 : top();
+        U128 sum{};
+        for (; x >= lo && !o.state->on_chain(receipt_id(header_at(x)->own)); --x)
+            sum = ::c2pool::xmr::native::u128_add(sum, U128{header_at(x)->own.side.t_origin, 0});
+        const std::optional<U128> at = x < lo || other_side(*o.state, x) ? std::nullopt : o.state->work_at(receipt_id(header_at(x)->own));
+        if (!at) return w;
+        const U128 all = ::c2pool::xmr::native::u128_add(o.state->best()->cum_work, o.work->from(0));
+        const ChainTip c{::c2pool::xmr::native::u128_add(*at, sum), tip}, a{bound_work_minus(all, o.state->bound_work()->from(0)), o.tip};
+        return Weighed{WeighedBy::Fork, c.cum_work, a.cum_work, fork_choice_prefers(c, a)};
+    }
     bool sealed(std::uint64_t record) const { return bin_leaf_count(record, in_.b0, in_.p.open_bins) != 0; }
     // No side branch of the span forks below the first sealed bin: the attempt cannot turn to the young path and count
     // other positions than the span's. That is so where the record at the prefix start x_pre has a sealed bin. It is known
@@ -1487,7 +1509,7 @@ private:
         return hy && *hy >= fr && sealed(*hy - fr + 1);
     }
     // The headers held are exactly those the finished attempt counts, or those and lower ones: one missing would change
-    // the lowest height, and with it both sums (candidate_replaces).
+    // the lowest height, and with it both sums (weigh).
     bool verdict_readable(const SpanBounds& b) const {
         if (b.young) return lo_pos_ <= 1;
         return lo_pos_ <= b.x1 + 1 && fallback_closed(b.x0);
@@ -1500,7 +1522,7 @@ private:
             return fail(AttemptEnd::Lesser, "the best chain so far, further on");
         if (!verdict_readable(b)) return true;
         verdict_read_ = true;
-        if (candidate_replaces(stated_work(b), rep_.tip, *best_.work, best_.tip)) return true;
+        if (against(best_, rep_.tip, b).takes) return true;
         return fail(AttemptEnd::Lesser, "its headers count no more than the best chain so far");
     }
     // Row #8 over the header list: the difficulty each span header states is its window's next one. The hash was checked at
@@ -1762,7 +1784,7 @@ private:
             scope_done_ = true;
             const std::uint64_t f = a_->pos_of(id).value_or(x);
             const std::optional<std::uint64_t> ax1 = a_->joined_x1();
-            const bool voted = other_side(f);
+            const bool voted = other_side(*a_, f);
             const bool deep = (ax1 && f <= *ax1) || f < a_->store_base() || voted;
             if (!deep) return fail(AttemptEnd::OutOfScope, "the fork lies above A's x1 and at or above its base");
             // read here: a prune between the attempt and its outcome can take the share out of A's tree
@@ -1775,10 +1797,10 @@ private:
         scope_lo_ = lo;
         return true;
     }
-    // The candidate forks at f below the activation position of a vote that A holds and states another epoch there:
-    // A's tree holds one side of a vote, so the fork is deep. The headers above f are held.
-    bool other_side(std::uint64_t f) const {
-        const std::optional<VoteSide> v = a_->vote();
+    // The candidate forks at f below the activation position of a vote that the chain `a` holds and states another epoch
+    // there: a's tree holds one side of a vote, so the fork is deep. The headers above f are held.
+    bool other_side(const AdoptedChain& a, std::uint64_t f) const {
+        const std::optional<VoteSide> v = a.vote();
         if (!v || f >= v->h_act || v->h_act > rep_.L) return false;
         const CarrierHeader* h = header_at(v->h_act);
         return h != nullptr && h->own.side.rules_epoch != v->epoch;
@@ -2814,7 +2836,8 @@ public:
     }
     // The comparison is over (compared()): the best chain is taken once. Against a chain of the node's own that rose
     // meanwhile their bound parts decide (weigh): that of the state itself, at its L, and that chain's of now; a share of
-    // both chains is not looked for here, only at a completed attempt (weigh_completed). The headers counted above L
+    // both chains is looked for between the servers' chains (JoinAttempt::against) and at a completed attempt
+    // (weigh_completed), not here: that chain is counted from its first share. The headers counted above L
     // (raise_best) decide nothing here: nobody holds their bodies, and their #9 is not computed. A chain that holds the best
     // chain's tip stays: it is that chain further on, or prefers another.
     // A completed chain that stood behind by what the comparison could not settle (List::again) is offered again: it is
@@ -2962,6 +2985,9 @@ private:
         for (const auto& [addr, s] : servers_.all()) n += holds(s) ? 1 : 0;
         return n;
     }
+    JoinAttempt::Best best_so_far() const { return {&best_->work, best_->tip, best_->list.get(), best_->state.get()}; }
+    bool beats_best(const JoinAttempt& list) const { return list.against(best_so_far()).takes; }
+    // The best chain's own headers of later: both parts begin at one position.
     bool beats_best(const BoundWork& w, const Hash32& tip) const {
         return candidate_replaces(w, tip, best_->work, best_->tip);
     }
@@ -2998,7 +3024,7 @@ private:
                 if (t->bodies) {
                     const std::shared_ptr<JoinAttempt> att = lists_.at(addr).att;
                     AttemptReport r = att->bodies_turn(sources(*att, p.server, s));
-                    if (r.end == AttemptEnd::Completed && best_ && beats_best(*r.state->bound_work(), r.tip)) raise_best();
+                    if (r.end == AttemptEnd::Completed && best_ && beats_best(*att)) raise_best();
                     return Attempted{p, std::move(r), addr};
                 }
                 List l;
@@ -3009,7 +3035,7 @@ private:
                 l.att->set_root_evidence(p.root_evidence);
                 (void)li->second->take_spent_ms();
                 JoinAttempt::Best b;
-                if (best_) b = JoinAttempt::Best{&best_->work, best_->tip, best_->list.get()};
+                if (best_) b = best_so_far();
                 std::optional<AttemptReport> ended = l.att->headers_turn(p.candidate, s.clock, b);
                 if (ended && ended->end != AttemptEnd::Lesser) return Attempted{p, std::move(*ended), addr};
                 l.work = l.att->stated();
@@ -3165,7 +3191,7 @@ private:
                 judged(s, q.server);
                 lists_.at(t.turn).bodies_due = false;
                 lists_.at(t.turn).completed = true;
-                if (!best_ || beats_best(*rep.state->bound_work(), rep.tip)) {
+                if (!best_ || beats_best(*lists_.at(t.turn).att)) {
                     if (best_ && !best_->level)
                         if (const auto l = lists_.find(best_->addr); l != lists_.end()) l->second.again = true;
                     take_best(rep, t.turn);
@@ -3245,7 +3271,7 @@ private:
             JoinServers::Server* s = servers_.at(at);
             if (l.completed || s == nullptr) continue;
             const bool same = l.att->goes_on_from(*best_->list) || best_->list->goes_on_from(*l.att);
-            const bool more = !same && beats_best(l.work, l.att->tip());
+            const bool more = !same && beats_best(*l.att);
             if (more && s->done) {
                 s->done = false;
                 l.bodies_due = false;  // its headers' turn first
@@ -3279,7 +3305,11 @@ private:
     // the whole sums (weigh). A share of both chains that both trees hold: below it the chains are the same, so the
     // difference of the whole sums is the difference of the work above it, and C's sum in the measure of A's tree is A's
     // there and C's work above it. Else rule (4) (weigh). C's tree begins at x0 - 1 and is A's after a switch: it still
-    // holds that share, so the replaced chain, offered back, is weighed by the same measure.
+    // holds that share, so the replaced chain, offered back, is weighed by the same measure, as long as it stands within the
+    // same reach: its own x0 - 1, at its tip of then, not above that share. Else rule (4), and the node can go back once.
+    // C's shares up to x1 count by their hash at their window's difficulty alone: S1.3 #9, the only row that ties a share's
+    // parent and difficulty to the block that was hashed (receipt_id is of the blob), is not run for them (RowClass::Coinbase),
+    // so the node knows that a hash of that difficulty was made, not that it was made for this place in this chain.
     Weighed weigh_completed(const AttemptReport& rep) const {
         const std::shared_ptr<const BoundWork> c = rep.state->bound_work();
         // a chain that came after the attempt's last look at A: its bound work of now, never an empty one

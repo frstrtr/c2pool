@@ -19751,7 +19751,7 @@ struct CaughtLine {
     std::uint64_t pos = 0, t = 0;
 };
 constexpr const char* kCaughtDone = "the catch-up from every HELLO peer ended by its done test";
-constexpr const char* kCaughtJoin = "a join attempt completed; rule (4) kept the node's chain";
+constexpr const char* kCaughtJoin = "a join attempt completed; the node's chain stays";
 std::optional<CaughtLine> parse_caught(const std::string& l) {
     static const std::string pre = "relay: caught up (", mid = ") at pos ", tk = " t=";
     if (l.rfind(pre, 0) != 0) return std::nullopt;
