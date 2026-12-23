@@ -833,13 +833,13 @@ that. What is not checked when the node stops is kept for its next start
 ([Restart and resume](#9-restart-and-resume)).
 
 A share whose hash this node cannot compute, because the machine is short of
-memory for example, waits too. The node tries again every `--poll-ms` (5
-seconds), one share at a time, and checks them all as soon as a hash works. The
-miner gets its answer then, and goes on mining meanwhile. A share waits so until
-its Monero height is 96 blocks old; then the answer is `Couldn't check PoW`. At a
-stop it is kept for the next start. The queue's limits hold here as well: when
-more than 24 shares of a connection wait, the oldest one gives way
-(`Busy: share not checked`).
+memory for example, waits too. The node tries one waiting share again every
+`--poll-ms` (5 seconds), a new share at once, and checks them all as soon as a hash
+works. The miner gets its answer then, and goes on mining meanwhile. A share whose
+Monero height is 96 blocks old counts no more; at its next try it gets the answer
+`Couldn't check PoW`. At a stop the waiting shares are kept for the next start. The
+queue's limits hold here as well: when more than 24 shares of a connection wait,
+the oldest one gives way (`Busy: share not checked`).
 
 A share that claims a Monero block goes over these limits: when a connection
 ends, one such share of it is kept and checked even when nothing else of it has
@@ -885,10 +885,9 @@ XMRig (read at version 6.27.0) goes on mining at any of these answers but
 only one. As the **second** entry it closes its connection at every error answer,
 `Busy` and `Stale share` among them, and is back after `retry-pause` (5 seconds).
 What had reached the node is still checked, but only when no connected miner has
-a share waiting, and while the node keeps its job. A node that gets more shares
-than it can check never comes to it, except to shares that claim a Monero block.
-So put the node a miner should use first in its list. [What miner programs
-do](miner-programs.md) has the details.
+a share waiting. A node that gets more shares than it can check never comes to it,
+except to shares that claim a Monero block. So put the node a miner should use
+first in its list. [What miner programs do](miner-programs.md) has the details.
 
 A node has 256 places for miners. One more connection is closed without an
 answer; the log says so once a status period and the status block counts them.

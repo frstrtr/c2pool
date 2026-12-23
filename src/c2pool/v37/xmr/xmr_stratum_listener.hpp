@@ -78,12 +78,15 @@
 //   * a submit that this node could not hash (no memory, no cache for the job's
 //     seed, an exception) goes back to its place in the queue, its token given
 //     back, and is tried again while its share can still count (ITemplateSource::
-//     hash_may_wait). One such try each hash_retry_ms for all connections
-//     together, the job's seed asked for again before it (TemplateHook); once a
-//     hash is computed the others follow in their turns. The miner is told once,
-//     by the verdict; "Couldn't check PoW" when the share can count no more. The
-//     same share sent again meanwhile is answered "Couldn't check PoW", with no
-//     points and no token taken. The bounds of the queue hold for it as for any;
+//     hash_may_wait). ONE WAITING submit is tried each hash_retry_ms, for all
+//     connections together, in their turns; a new submit is tried at once, and one
+//     that comes as a try is due is that try. The job's seed is asked for again
+//     before it (TemplateHook); once a hash is computed the others follow in their
+//     turns. The miner is told once, by the verdict; a share that can count no
+//     more gets "Couldn't check PoW" at its next try. The same share sent again
+//     meanwhile, its job still in the session's ring or not, is answered
+//     "Couldn't check PoW", with no points and no token taken. The bounds of the
+//     queue hold for it as for any;
 //   * a repeated (job id, nonce) is refused unverified ("Duplicate share"): a
 //     pair is remembered as long as its job is in the session's ring, so one
 //     finished work gives one token back; the pair of a submit that this node
@@ -1895,7 +1898,8 @@ private:
         }
         c.pending.insert(c.pending.begin() + static_cast<std::ptrdiff_t>(at), std::move(p));
     }
-    // The submit waits in the queue for its next try.
+    // The submit waits in the queue for its next try. Its place there says so, not the jobs that the session still knows
+    // (repeated): it can wait far longer than its job stays in the ring.
     static bool waits_again(const Client& c, const strat::ParsedSubmit& ps) {
         const auto pair = std::make_pair(ps.job_id, ps.nonce);
         return std::any_of(c.pending.begin(), c.pending.end(),
@@ -1949,7 +1953,7 @@ private:
         strat::ParsedSubmit ps;
         const bool parsed = strat::StratumDialect::parse_submit(f, ps) == strat::SubmitError::None;
         const bool again = parsed && repeated(c, ps);
-        if (again && waits_again(c, ps)) {
+        if (parsed && waits_again(c, ps)) {
             m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
             return Take::Waits;
         }
@@ -2022,15 +2026,17 @@ private:
     // with one that claims a Monero block, open or closed, the closed ones together once a turn: so a claim that is not
     // true costs the others one hash a turn at most. Then the open ones, so a live miner waits for no other submit of a
     // closed connection but one already begun; with none due on them, those of the closed ones. None at all: every queued
-    // submit waits for its next try.
+    // submit waits for its next try. The turn stands meanwhile, so the tries, one a pause, go round the connections.
     std::map<std::uint64_t, Client>::iterator next_due() {
         for (int again = 0; again < 2; ++again) {            // this turn, then the next one
             auto open = m_clients.end(), kept = m_clients.end();
-            bool open_due = false;                           // an open connection has one due, whether it had its turn or not
+            bool due = false;                                // a connection has one due, whether it had its turn or not
+            bool open_due = false;                           // ... an open one
             for (auto it = m_clients.begin(); it != m_clients.end(); ++it) {
                 const Client& c = it->second;
                 const std::size_t i = c.dead ? c.pending.size() : first_in(c);
                 if (i == c.pending.size()) continue;
+                due = true;
                 open_due = open_due || !c.stopped;
                 if (c.turn == m_turn) continue;
                 if (c.pending[i].claims && !(c.stopped && m_kept_claim_turn == m_turn)) {
@@ -2043,6 +2049,7 @@ private:
             }
             if (open != m_clients.end()) return open;
             if (!open_due && kept != m_clients.end()) return kept;
+            if (!due) break;
             ++m_turn;
         }
         return m_clients.end();
@@ -2067,7 +2074,8 @@ private:
     }
 
     // The job's seed is asked for again before another try, as at its template: that one try to make its cache may have been
-    // the one that failed.
+    // the one that failed. A new submit that is read as the pause ends goes before those that wait: it is that try then, and
+    // the seed is asked for before it too.
     void ask_seed(const Client::Pending& s) {
         strat::TemplateJob tj;
         if (!m_hook || !s.job || !m_templates.rebuild_blob(s.job->template_id, s.job->extra_nonce, tj)) return;
@@ -2077,7 +2085,7 @@ private:
         }
     }
     // This node could not compute a hash; and it computed one. A log line at the first one and at the end, when none waits.
-    // A new share that fails meanwhile does not put the next try off.
+    // A new share that fails during the pause does not put the next try off.
     void hash_failed() {
         if (const auto t = now(); t >= m_retry_at) m_retry_at = t + std::chrono::milliseconds(m_opts.hash_retry_ms);
         if (!m_hash_fails)
@@ -2105,7 +2113,7 @@ private:
         c->last_reply_msg.clear();
         c->displaced = 0;   // its verdict comes, whatever it is, or its try was made
         const bool was_closed = c->stopped;   // no reply can fail then: false says malformed
-        if (s.waits) ask_seed(s);
+        if (s.waits || m_retry) ask_seed(s);
         strat::SubmitProof proof = strat::SubmitProof::None;
         if (!m_server.handle_submit(*c->session, s.req_id, f, s.arrival, &proof, s.job ? &*s.job : nullptr)) {
             if (was_closed) {
