@@ -13,6 +13,8 @@
 //   P3  nothing crosses: a carrier mined at X never reaches A or B; a carrier mined at A reaches B
 //   P4  live: a program of the same pool whose list of rules lacks the first share's bounds: A refuses its HELLO and
 //       it refuses A's, each with "LANE_RULES_MISMATCH refused field=fresh_max"; no strike, no ban
+//   P5  live: the link of a refused HELLO ends before the node judges it (the other side refuses first and closes): the
+//       refusal is logged and counted all the same, once; no strike, no ban; a link of A's own pool is not touched
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -166,11 +168,62 @@ static void p4_old_rules(Checker& C) {
     raw.stop();
 }
 
+// Two pools refuse each other at once, and each closes the link after its refusal. A's reader posts X's HELLO to A's
+// owner and then reads the link's end, which takes the link's record there and then: an owner that comes later finds
+// the HELLO of a link that is gone. Here the end comes first by order: the test holds A's node lock, and the HELLO of a
+// link of A's own pool, posted before X's, waits for it at the head of the owner's queue.
+static void p5_link_gone_first(Checker& C) {
+    std::printf("-- P5 live: the link of a refused HELLO ends before the node judges it\n");
+    constexpr std::chrono::milliseconds kWait = 5000ms;
+    Rig rig;
+    pb::PathbRelayOptions o = Rig::opts(true);
+    o.hello_timeout_ms = static_cast<std::uint32_t>(5 * kWait.count());  // a HELLO is judged after at most four waits
+    std::unique_ptr<RNode> A = rig.make("A", o, /*launch=*/true);
+    C(A->start(), "P5 A starts");
+    std::atomic<int> got{0};
+    CarrierPeerNode raw;  // the links' other end: X, of another pool, and a node of A's pool
+    raw.set_inbound_from([&](CarrierPeerNode::PeerId, const std::vector<u8>& f) {
+        if (!f.empty() && f[0] == pb::kHelloOpcode) ++got;
+    });
+    const auto other = raw.add_peer_id("127.0.0.1", A->port());
+    const auto same = raw.add_peer_id("127.0.0.1", A->port());
+    C(other != 0 && same != 0 && wait_until([&] { return got.load() == 2; }, kWait), "P5 two links have A's HELLO");
+    const std::uint64_t nonce = A->r().node_nonce();
+    const std::vector<u8> right = A->hello_bytes(nonce ^ 1, 0);
+    pb::PathbHello h = A->r().with_node([&](pb::PathbNode& n) { return n.our_hello(nonce ^ 2, 0); });
+    h.pool_id = rig.other_pool;
+    const std::vector<u8> wrong = pb::encode_pathb_hello(h).value_or(std::vector<u8>{});
+    const std::string refused = "HELLO REFUSED";
+    bool ordered = false;
+    std::size_t early = 0;
+    A->r().with_node([&](pb::PathbNode&) {  // the owner waits in the first HELLO
+        ordered = raw.send_to(same, right) &&
+                  wait_until([&] { return A->links.handled(pb::kHelloOpcode) == 1; }, kWait) &&
+                  raw.send_to(other, wrong) &&
+                  wait_until([&] { return A->links.handled(pb::kHelloOpcode) == 2; }, kWait);
+        raw.disconnect(other);
+        ordered = ordered && wait_until([&] { return A->links.downs() == 1; }, kWait);
+        early = A->count_logs(refused);
+    });
+    C(ordered && early == 0, "P5 X's HELLO waits at A, its link has ended, nothing is said yet");
+    const auto third = raw.add_peer_id("127.0.0.1", A->port());  // A's HELLO to it stands behind X's in the queue
+    C(third != 0 && wait_until([&] { return got.load() == 3; }, kWait), "P5 A's owner is past X's HELLO");
+    C(A->count_logs(refused + " (link gone): TAG_MISMATCH field=pool_id") == 1,
+      "P5 A says all the same that it refused X");
+    C(A->count_logs(refused) == 1 && A->st().hello_tag_mismatch.load() == 1 && A->st().hello_rejected.load() == 1 &&
+              A->st().strikes.load() == 0 && A->st().bans.load() == 0,
+      "P5 one line, one count as another pool; no strike, no ban");
+    C(A->r().ready_links().size() == 1 && A->st().hello_ok.load() == 1, "P5 the link of A's own pool is ready");
+    std::printf("    %s\n", A->first_log(refused).substr(0, 140).c_str());
+    raw.stop();
+}
+
 int main() {
     Checker C;
     std::printf("== v37_xmr_relay_pool_id_kat ==\n");
     p1_wire(C);
     p2_p3_live(C);
     p4_old_rules(C);
+    p5_link_gone_first(C);
     return C.done("v37_xmr_relay_pool_id_kat");
 }
