@@ -2846,6 +2846,37 @@ TEST(DashMnPlaces, ABanFoundLaterReopensThePaymentForTheNextOfTheSameScript) {
     EXPECT_TRUE(k.b().place_certain()) << "loaded at 100: the set itself says A was payable at 101";
 }
 
+// How far two lists as of the same block differ in who is paid when, and to what.
+TEST(DashMnPlaces, CountsWhoStandsElsewhereInAnotherList)
+{
+    FourPlaces f;
+    const auto as_list = [&] {
+        std::vector<std::pair<uint256, MNState>> v;
+        for (const auto& [id, s] : f.m.entries()) v.emplace_back(id, s);
+        return v;
+    };
+    EXPECT_EQ(f.m.payment_queue_differences(as_list()), 0u);
+    const auto with = [&](auto edit) {
+        auto v = as_list();
+        for (auto& [id, s] : v) if (id == f.B) edit(s);
+        return f.m.payment_queue_differences(v);
+    };
+    EXPECT_EQ(with([](MNState& s) { s.nLastPaidHeight = 21; }), 1u);
+    EXPECT_EQ(with([](MNState& s) { s.nPoSeRevivedHeight = 25; }), 1u);
+    EXPECT_EQ(with([](MNState& s) { s.nPoSeRevivedHeight = 15; }), 0u) << "it stands where it was paid last";
+    EXPECT_EQ(with([](MNState& s) { s.isValid = false; }), 1u);
+    EXPECT_EQ(with([](MNState& s) { s.scriptPayout.m_data = script_bytes(0xE0); }), 1u);
+    EXPECT_EQ(with([](MNState& s) { s.keyIDVoting = raw160(0x99); }), 0u) << "nobody is paid by it";
+    auto fewer = as_list(); fewer.pop_back();
+    EXPECT_EQ(f.m.payment_queue_differences(fewer), 1u);
+    auto more = as_list(); more.emplace_back(raw256(0x81), more.back().second);
+    EXPECT_EQ(f.m.payment_queue_differences(more), 1u);
+    f.list(100, false);                       // A is banned here: its place counts no more
+    auto banned = as_list();
+    for (auto& [id, s] : banned) if (id == f.A) s.nLastPaidHeight = 77;
+    EXPECT_EQ(f.m.payment_queue_differences(banned), 0u);
+}
+
 // Both places of A stand in front of B, and the block pays B: A had to be paid
 // if it was payable. The list calls it banned, so it leaves the queue, and
 // nothing stays open.

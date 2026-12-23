@@ -11184,8 +11184,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                     std::chrono::steady_clock::now()
                                         .time_since_epoch()).count());
                         };
-                        pio.other_lane_fetching = [mnl]() {
-                            return std::strcmp(mnl->state_name(), "bridging") == 0;
+                        pio.other_lane_fetching = [mnl](uint32_t h) {
+                            return mnl->expects_body(h);
                         };
                         // FULL-STATE ANCHOR SEED (dashd-parity): the DIP-4-
                         // authenticated anchor SML is AUTHORITATIVE for every
@@ -11297,10 +11297,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                                " an oracle (re)seed -- store inert,"
                                                " callers unchanged.";
                         };
-                        pio.on_folded = [w](uint32_t h, const uint256& bh,
+                        pio.on_folded = [w, mnl, &ioc](uint32_t h, const uint256& bh,
                                             const dash::coin::BlockType& blk,
                                             const rp::FoldResult& fr) {
                             w->on_folded(h, bh, blk, fr);
+                            // The replay may be waiting for exactly this list.
+                            if (mnl->bridging_active())
+                                boost::asio::post(ioc, [mnl]() { mnl->on_store_advanced(); });
                         };
                         // members_for FALLBACK (design §4.2 item 1): a set the
                         // quorum lane cannot derive (a straddle quorum, or any
@@ -11496,6 +11499,16 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         return out;
                     };
                     mn_ckpt_lane->set_gap_repair(repair_fn);
+                    mn_ckpt_lane->set_store_progress_fn([po = pose_oracle.get()]()
+                        -> std::optional<dash::coin::MnCheckpointLane::StoreProgress> {
+                        if (!po) return std::nullopt;
+                        auto p = po->progress();
+                        if (!p) return std::nullopt;
+                        return dash::coin::MnCheckpointLane::StoreProgress{
+                            p->height, p->buffer, p->stand_still_ms, std::move(p->waiting_for)};
+                    });
+                    // A saved state is taken up before the replay looks at it.
+                    if (pose_oracle) pose_oracle->take_up_saved_state();
 
                     std::cout << "[run] MN DIFF STORE ARMED (cold bridge): the"
                                  " MN-CKPT bridge's clean folds feed a parallel"
