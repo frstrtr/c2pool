@@ -350,6 +350,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # that ends lets the next tick dial (real sockets on 127.0.0.1). Same
     # folding rule.
     #
+    # won_block_delivery_test.cpp: a won LTC or DOGE block at the stop: the
+    # ping after it, the answers to requests for it (getblocktxn; getdata of
+    # the type of the bytes sent, once), the drain ending at the last pong,
+    # the merged broadcaster's view of its slots, and main_ltc.cpp's relays
+    # and drain (read through C2POOL_IMPL_DIR). Same folding rule.
+    #
     # doge_p2p_raw_parser_test.cpp: NodeP2P with a raw (AuxPoW) parser: what
     # it cannot read is delivered by no standard-parse fallback. Same
     # folding rule.
@@ -703,6 +709,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         doge_mempool_validity_test.cpp
         doge_p2p_raw_parser_test.cpp
         coin_dial_in_flight_test.cpp
+        won_block_delivery_test.cpp
         doge_range_sync_test.cpp
         doge_schedule_witness_test.cpp
         doge_template_budget_test.cpp

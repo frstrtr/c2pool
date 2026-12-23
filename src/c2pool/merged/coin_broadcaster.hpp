@@ -22,6 +22,8 @@
 #include <memory>
 #include <cassert>
 #include <functional>
+#include <string>
+#include <vector>
 
 namespace c2pool {
 namespace merged {
@@ -520,6 +522,29 @@ public:
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         return static_cast<int>(m_peers.size());
+    }
+
+    /// No slot still waits for its peer's answer to the ping after a won
+    /// block (core/coin/won_block_drain.hpp). IO thread.
+    bool won_blocks_settled() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& [key, peer] : m_peers)
+            if (peer && peer->node_p2p.won_block_waiting())
+                return false;
+        return true;
+    }
+
+    /// One line per slot that still waits, naming the block and the peer.
+    /// IO thread.
+    std::vector<std::string> won_block_wait_texts() const
+    {
+        std::vector<std::string> out;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& [key, peer] : m_peers)
+            if (peer && peer->node_p2p.won_block_waiting())
+                out.push_back(peer->node_p2p.won_block_wait_text());
+        return out;
     }
 
     /// Return per-peer info JSON array (daemon-style getpeerinfo), each row
