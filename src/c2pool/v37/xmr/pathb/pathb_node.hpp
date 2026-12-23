@@ -332,7 +332,7 @@ struct PathbArrival {
 enum class TemplateStatus : std::uint8_t {
     Ok,
     NoPathbPeer,  // a store not caught up above the first position, with no Path B peer
-    CatchingUp,   // a store not caught up: its first catch-up round in flight, or verified heavier headers being fetched
+    CatchingUp,   // a store not caught up, its tip behind: its one wait for the pool nodes (P-53 at most)
     Poisoned,     // the store failed a write: no template until the joiner path at the next start
     RestsOnClaims,  // no adopted state (a load failure), or the adopted state still replayed to its L
     Hold,         // E13
@@ -1081,6 +1081,7 @@ public:
             // gate); the tail's best_cum_work is not read
             if (gate_applies() && first_round_ && !first_round_open_ && !holds_tip(theirs.tail.best_tip))
                 first_round_open_ = true;
+            begin_wait();
             if (transport_ != nullptr && links_.count(peer) == 0)
                 links_[peer] = std::make_shared<PathbJoinLink>(peer, *transport_, cfg_.identity.chain_id, cfg_.p,
                                                                cfg_.buffers, frame_bytes_headers(), window_);
@@ -2617,7 +2618,6 @@ public:
             // gate toward their tip (E-194 (v)); a frame that brought no new header is no delivery
             hp_win_ = ChainTip{fo.work, fo.last};
             hp_win_peer_ = peer;
-            note_chain(req.from, out.ids, f_pos, fresh > 0);
             if (fresh > 0) note_delivery(hp_page_, arrival);
         }
         // the next page from the last checked header, at the same server, with the same max (max bounds one request, not
@@ -2824,7 +2824,8 @@ public:
         return n;
     }
 
-    // The template gate's clock (E-194): the caller's time (ms) and its node lock's busy total (ms), given before tick.
+    // The template gate's clock (E-194): the caller's time (ms) and its node lock's busy total (ms), given at each hold of
+    // that lock.
     void gate_clock(std::uint64_t now_ms, std::uint64_t busy_ms) {
         gate_now_ms_ = std::max(gate_now_ms_, now_ms);
         gate_busy_ms_ = std::max(gate_busy_ms_, busy_ms);
@@ -3025,8 +3026,7 @@ private:
     // node's own share returns its own hash's result when its job's seed is
     // the seed asked, and is hashed as any body otherwise. An exception from
     // io.verify leaves as RandomxFailure (node-internal).
-    // `join`: asked by a join attempt.
-    bool verify_memo(const HashingBlob& blob, std::uint64_t d, const Hash32& seed, bool join = false) {
+    bool verify_memo(const HashingBlob& blob, std::uint64_t d, const Hash32& seed) {
         const Hash32 id = receipt_id(blob);
         if (own_pow_ && own_pow_->id == id) {
             if (own_pow_->seed && *own_pow_->seed == seed) {
@@ -3041,7 +3041,6 @@ private:
         if (const auto it = memo_.find(k); it != memo_.end()) return it->second;
         ++verify_calls_;
         bool ok = false;
-        const HashTime timed(*this, !join);
         try {
             ok = io_.verify && io_.verify(blob, d, seed);
         } catch (const RandomxFailure&) {
@@ -3059,23 +3058,6 @@ private:
         }
         return ok;
     }
-    // The time of one such hash, a failed one too, for wait_clock: it runs under the node lock, so between two ticks. A
-    // join attempt's is none of it: the lock is free meanwhile, and what it hashes is no frame in hand. The clock is read
-    // only while that count goes on.
-    struct HashTime {
-        PathbNode& n;
-        const bool on;
-        const std::uint64_t from;
-        HashTime(PathbNode& node, bool count)
-            : n(node), on(count && node.wait_on_ && node.transport_ != nullptr), from(on ? node.transport_->now_ms() : 0) {}
-        ~HashTime() {
-            if (!on) return;
-            const std::uint64_t to = n.transport_->now_ms();
-            n.wait_hashed_ms_ += to > from ? to - from : 0;
-        }
-        HashTime(const HashTime&) = delete;
-        HashTime& operator=(const HashTime&) = delete;
-    };
     std::size_t memo_cap() const noexcept { return static_cast<std::size_t>(2 * relay_horizons(cfg_.p).pending_cap); }
 
     AdmitEnv env() {
@@ -3537,7 +3519,7 @@ private:
         join_in_.key_cache_bytes = cfg_.key_cache_bytes;
         join_in_.resolve_pr = io_.resolve_pr;
         join_in_.seed_of = io_.seed_of;
-        join_in_.randomx = [this](const HashingBlob& b, std::uint64_t d, const Hash32& seed) { return verify_memo(b, d, seed, true); };
+        join_in_.randomx = [this](const HashingBlob& b, std::uint64_t d, const Hash32& seed) { return verify_memo(b, d, seed); };
         join_in_.fetch_context = io_.fetch_context;
         join_in_.now_ms = [this] { return transport_ != nullptr ? transport_->now_ms() : 0; };
         join_in_.monero_level = [this] { return !io_.monero_synced || io_.monero_synced(); };
@@ -3784,8 +3766,8 @@ private:
     // with it). False: the batch was not committed (the store poisoned).
     // `compared`: the best chain of a comparison (Joiner::hand_over). It ends at the tip its server showed when its headers
     // were read, as old as the comparison. So the node catches up first, toward the tips its peers name now, as a node that
-    // was behind does at its start: the gate's first round is open, no job is given on the old tip, and the store gets
-    // K_CAUGHT when those catch-ups end. Where no peer names a tip beyond, nothing is left to catch up.
+    // was behind does at its start: the first round is open (it holds a job back only at a tip that is behind, gate_holds),
+    // and the store gets K_CAUGHT when those catch-ups end. Where no peer names a tip beyond, nothing is left to catch up.
     bool adopt(bool& written, bool compared) {
         written = false;
         JoinedState* js = joiner_->adopted();
@@ -3858,8 +3840,7 @@ private:
         const std::vector<std::pair<std::uint64_t, Hash32>> ahead =
                 compared ? named_tips() : std::vector<std::pair<std::uint64_t, Hash32>>{};
         const bool behind = !ahead.empty();
-        wait_used_ms_ = 0;  // the wait for the neighbours has its whole time again, before drain_done asks for it
-        wait_on_ = false;
+        wait_from_ms_ = gate_now_ms_;  // the wait for the neighbours begins anew, before drain_done asks for it
         const bool drained = !behind && drain_done();
         not_caught_up_ = ncu && !drained;
         ncu_due_ = drained || behind ? NcuDue::None : NcuDue::Adopted;
@@ -4356,6 +4337,7 @@ private:
     // J_0) go; the pending set loses what the best chain placed and what
     // sealed; the per-tip caches stay valid (a tip's window is its own).
     void after_best_change() {
+        begin_wait();
         refresh_own_chain();
         follow_table();
         late_question();
@@ -4847,53 +4829,28 @@ private:
         const std::optional<std::uint64_t> m = io_.monero_tip ? io_.monero_tip() : std::nullopt;
         return !m || catchup_template(tree_->best().h, *m, cfg_.p).parent == TemplateParent::MainChainAt;
     }
-    // The node's one wait for its neighbours, for a delivery and for frames in hand together: only while its tip is
-    // behind, for only then can they change the Monero height it works for, and at most P-53 in all since the start, the
-    // last adoption or the last new heaviest chain (note_chain).
-    bool wait_left() const { return tip_behind() && wait_used_ms_ < cfg_.abandon_timeout_s * 1000; }
-    // It waits for its frames in hand. The gate and the end of a catch-up (drain_done) ask this one question.
+    // The node's one wait for its neighbours, for all it waits for together: the first catch-up round, a delivery, frames in
+    // hand and its own checks of them. Only while its tip is behind, for only then can they change the Monero height it
+    // works for, and until P-53 by the gate's clock after the wait began (begin_wait), whatever comes meanwhile.
+    bool wait_left() const {
+        return tip_behind() && (!wait_from_ms_ || gate_now_ms_ < *wait_from_ms_ + cfg_.abandon_timeout_s * 1000);
+    }
+    // The wait begins once after a start, where the node first has both a chain and a pool node linked (a HELLO, or the first
+    // carrier above the first position): without one of the two no job goes out for that reason alone (make_template). It
+    // begins anew at an adoption (adopt) and nowhere else: no frame, no page and no other chain begins it, so no neighbour
+    // can make it longer.
+    void begin_wait() {
+        if (!wait_from_ms_ && !at_first_position() && !peers_.empty()) wait_from_ms_ = gate_now_ms_;
+    }
+    // That wait has time left and frames are in hand: they hold the gate, and the end of a catch-up too (drain_done).
     bool hand_waits() const { return wait_left() && !nothing_in_hand(); }
-    // What else holds the gate at a store not caught up. Meanwhile that wait uses none of its time up.
-    bool other_hold() const { return at_first_position() || first_round_open_; }
-    // The count of that wait, at each tick after the gate's other timers. An interval counts only if the tick before it
-    // saw the wait too, or from the frame that began a delivery (note_delivery), so a long pass of the node's own in which
-    // frames came is not theirs; the node's own processing is left out beside a delivery, its hashing beside frames in
-    // hand alone.
-    void wait_clock() {
-        const bool page = delivery_hold();
-        const bool on = !other_hold() && (page || hand_waits());
-        const std::uint64_t dt = gate_now_ms_ > wait_at_.ms ? gate_now_ms_ - wait_at_.ms : 0;
-        const std::uint64_t busy = gate_busy_ms_ > wait_at_.busy_ms ? gate_busy_ms_ - wait_at_.busy_ms : 0;
-        if (on && wait_on_) wait_used_ms_ += dt - std::min(dt, page || wait_page_ ? busy : wait_hashed_ms_);
-        wait_on_ = on;
-        wait_page_ = page;
-        wait_at_ = Arrival{gate_now_ms_, gate_busy_ms_, true};
-        wait_hashed_ms_ = 0;
-    }
-    // A page won: hp_win_ is its chain so far, `ids` its headers above `from`, `fork_pos` where that chain leaves the
-    // node's own. The wait begins anew only for another chain with more checked header work than any since the start or
-    // the last adoption: one that brought new headers and does not go on from the heaviest of before, which would be held
-    // below the fork, `from` or in this page. The first such chain has the time that the frames in hand left.
-    void note_chain(const Hash32& from, const std::vector<Hash32>& ids, std::uint64_t fork_pos, bool news) {
-        if (hp_top_ && !::c2pool::xmr::native::u128_greater(hp_win_->cum_work, hp_top_->cum_work)) return;
-        if (hp_top_ && news) {
-            const Hash32& top = hp_top_->id;
-            const CarrierNode* own = tree_->find(top);
-            const bool below = own != nullptr && own->pos <= fork_pos && store_->best_at(own->pos) == top;
-            if (!below && from != top && std::find(ids.begin(), ids.end(), top) == ids.end()) {
-                wait_used_ms_ = 0;
-                wait_on_ = false;
-            }
-        }
-        hp_top_ = hp_win_;
-    }
-    // The template gate at a store not caught up (F-D2 as amended; E-194 (v), (vi); E-196): it holds in the first
-    // round, while the header path delivers or R-CU-1's drain clause is unmet (delivery_hold, hand_waits: at an old tip
-    // alone, for one P-53 between them), and, once R-CU-1's first conjunct is met (every HELLO catch-up ended by its
-    // done test or its reply's own decision, a completed attempt kept, or an adoption), until K_NCU ends. Before K_NCU
-    // ends it opens only where a claim alone opens it: a HELLO catch-up still open toward a tip the node does not hold,
-    // and no wait for a delivery or for frames in hand. A join attempt holds nothing (E-194 (vii)): its pair is such a
-    // claim until it ends, and the node's miners work on meanwhile, as at a node that has caught up. If the attempt's
+    // The template gate at a store not caught up (F-D2 as amended; E-194 (v), (vi); E-196). At a fresh tip nothing holds,
+    // and at an old one nothing holds longer than the one wait (wait_left). Inside it: the first round, the header path
+    // while it delivers (delivery_hold), R-CU-1's drain clause while frames are in hand, and, once R-CU-1's first conjunct
+    // is met (every HELLO catch-up ended by its done test or its reply's own decision, a completed attempt kept, or an
+    // adoption), what is left until K_NCU ends. Else it opens before K_NCU ends only where a claim alone opens it: a HELLO
+    // catch-up still open toward a tip the node does not hold. A join attempt holds nothing (E-194 (vii)): its pair is such
+    // a claim until it ends, and the node's miners work on meanwhile, as at a node that has caught up. If the attempt's
     // chain is adopted, the node's own shares since the fork are lost with the chain they stand on.
     // While a node without a chain compares its servers' chains the gate holds whatever else says. A chain of its own that
     // rose meanwhile has the rules below, as where nothing is compared, also where a server showed more: the comparison
@@ -4901,9 +4858,8 @@ private:
     // the comparison (drain_done), then holds nothing by itself.
     bool gate_holds() const {
         if (comparing() && !has_own_chain()) return true;
-        if (!gate_applies()) return false;
-        if (first_round_open_ || delivery_hold()) return true;
-        if (hand_waits()) return true;              // frames in hand, for what is left of the wait
+        if (!gate_applies() || !wait_left()) return false;
+        if (first_round_open_ || delivery_hold() || !nothing_in_hand()) return true;
         if (ncu_due_ != NcuDue::None) return true;  // a kept attempt or an adoption, until K_NCU ends
         // until K_NCU ends, but for a catch-up open by its claim alone, and for an attempt whose server left (its catch-up
         // is gone, and K_NCU's end waits for the attempt's own: attempt_server_gone)
@@ -4928,9 +4884,6 @@ private:
         if (!d.live || a.ms >= d.at.ms) d.at = a;
         d.live = true;
         expire(d);
-        if (!d.live || wait_on_) return;
-        if (a.ms > wait_at_.ms) wait_at_ = a;  // the wait counts from here
-        wait_on_ = wait_page_ = true;
     }
     // A body this node asked by FetchBodies arrived in reply (solicited, not held, not refuted at its cheap rows).
     void note_body_arrival(const CarrierTicket& t) {
@@ -4961,7 +4914,6 @@ private:
         hp_page_ = Delivery{};
         hp_body_.clear();
         hp_win_.reset();
-        hp_top_.reset();
     }
     // An open catch-up request (not retired) to any peer.
     bool catchup_request_open() const {
@@ -4985,7 +4937,6 @@ private:
             it = it->second.live ? std::next(it) : hp_body_.erase(it);
         }
         if (hp_win_ && !win_open()) hp_win_.reset();
-        wait_clock();
     }
 
     bool not_caught_up_ = false;          // K_NCU: in memory; in the store the absence of K_CAUGHT
@@ -4998,16 +4949,11 @@ private:
     std::function<bool()> catchup_claim_;  // the caller's catch-ups: one not ended toward an unheld tip
     std::optional<ChainTip> hp_win_;      // headers this node verified that win (their tip and work)
     std::uint64_t hp_win_peer_ = 0;
-    std::optional<ChainTip> hp_top_;      // the heaviest chain by checked headers since the start or the last adoption
     Delivery hp_page_;                    // the last page or side-header delivery (E-194 (v))
     std::map<std::uint64_t, Delivery> hp_body_;  // the last delivery of a body asked by FetchBodies, per server
     std::uint64_t gate_now_ms_ = 0;       // the gate clock: the caller's time (ms)
     std::uint64_t gate_busy_ms_ = 0;      // ... and the node lock's busy total then (ms)
-    std::uint64_t wait_used_ms_ = 0;      // how long deliveries and frames in hand held (wait_clock)
-    Arrival wait_at_;                     // the last count, or the frame that began a delivery after it
-    std::uint64_t wait_hashed_ms_ = 0;    // the node's own hashing since then
-    bool wait_on_ = false;                // that count saw them hold
-    bool wait_page_ = false;              // ... a delivery among them
+    std::optional<std::uint64_t> wait_from_ms_;  // where on it the wait for the neighbours began (begin_wait, adopt)
     bool poisoned_ = false;
     bool signed_ = false;        // the launch sign written in this session (sign_chain)
     bool sign_refused_ = false;  // ... or refused, and the node stopped

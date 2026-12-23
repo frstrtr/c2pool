@@ -1695,6 +1695,7 @@ private:
             r.lock_.lock();
             t_join_relay = join ? &r : nullptr;
             t_node_held = &r;
+            r.gate_clock_locked();
         }
         ~NodeGuard() {
             const bool moved = r.best_moved_locked();
@@ -1706,6 +1707,11 @@ private:
         NodeGuard(const NodeGuard&) = delete;
         NodeGuard& operator=(const NodeGuard&) = delete;
     };
+    // Under the node lock, as a hold of it begins: the template gate's clock (E-194), so that its one wait ends by the clock
+    // also where no tick came.
+    void gate_clock_locked() {
+        if (node_ != nullptr) node_->gate_clock(now_ms(), lock_.busy_ms());
+    }
     // Under the node lock, as a hold of it ends: the best tip is not the one told last, or the template gate opened
     // (set_on_best_moved). Every hold ends here, so no way of moving it is left out; what a join's hold moved before one
     // of its pauses (JoinRelease) is told by the next hold that ends.
@@ -4811,7 +4817,7 @@ private:
                 }
                 for (const std::uint64_t p : arrived) node_->headers_arrived(p);
             }
-            node_->gate_clock(now_ms(), lock_.busy_ms());  // the template gate's delivery clock (E-194)
+            gate_clock_locked();
             if (node_->tick(now_s()) > 0) rerun = true;  // a request abandoned (P-53): another peer
             {  // the asked record: the ids whose node record ended go
                 std::lock_guard<std::mutex> lk(kmtx_);

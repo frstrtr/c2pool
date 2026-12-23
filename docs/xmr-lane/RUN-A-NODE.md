@@ -343,16 +343,18 @@ While the node's Monero view is still syncing, a chain that waits for a Monero
 block has no limit. A restart begins the comparison again. An address can be a
 name: the node behind it counts as listed also where it linked in by itself.
 
-After it the node catches up with what the pool did meanwhile
-(`template=catching up ...`), and then the first job comes. It does not wait for
-shares that came in meanwhile and are not checked yet, nor for a chain with more
-work that a peer is still sending, unless the newest share of the node's own chain
-is more than two Monero blocks behind: then a job could not find a Monero block any
-more, and the node waits for them, 11 s at most in all, however long the peer goes
-on. Only another chain with more work than any before it starts the 11 s again. The
-time in which the node checks them itself does not count. When a peer offers
-another chain later, the node compares it beside the jobs, however long that peer
-takes. A `--pathb-launch` order does not count while the node compares.
+After it the node catches up with what the pool did meanwhile. Its jobs begin at
+once, unless the newest share of the chain it took is more than two Monero blocks
+behind. Then a job could not find a Monero block any more, and the node first waits
+for its peers (`template=catching up ...`): 11 s at most by the clock
+(`--pathb-abandon-timeout`) from the moment it took the chain, whatever is still
+missing by then, its own checks included. After that it gives jobs on the old block
+and goes on catching up beside them. The same wait comes once at a node that had a
+chain at its start and had not caught up before, from its first linked pool node on,
+and at one that verifies its chain itself, from the first share on. No peer can make
+it longer. When a peer offers another chain later, the node compares it beside the
+jobs, however long that peer takes. A `--pathb-launch` order does not count while the
+node compares.
 
 Open `STRATUM_PORT` to your miners and `RELAY_LISTEN` to the other pool
 nodes. The node opens no levin listen port. It only dials out: to

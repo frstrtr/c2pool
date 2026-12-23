@@ -899,7 +899,7 @@ static const char* template_status_name(pb::TemplateStatus s) {
         case pb::TemplateStatus::NoPathbPeer: return "no Path B peer (this node's chain may be behind: it waits for one)";
         case pb::TemplateStatus::WaitingForChain: return "waiting for the pool's chain";
         case pb::TemplateStatus::SignRefused: return "the launch sign was not written: the program ends";
-        case pb::TemplateStatus::CatchingUp: return "catching up (the first catch-up round, or verified headers being fetched)";
+        case pb::TemplateStatus::CatchingUp: return "catching up (the chain is behind Monero: one wait for the pool nodes)";
         case pb::TemplateStatus::Poisoned: return "store poisoned";
         case pb::TemplateStatus::RestsOnClaims: return "rests on claims (joiner path)";
         case pb::TemplateStatus::Hold: return "hold";
@@ -2202,11 +2202,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(serve_state.gate_mismatch),
                         static_cast<unsigned long long>(serve_state.drop_mismatch));
 
-        {  // a store not caught up building templates while a peer's HELLO tip is not held and no verified header wins
+        {  // a store not caught up building templates while a peer's HELLO tip is not held
             const bool uc = relay->with_node([](pb::PathbNode& n) { return n.unverified_claims(); });
             if (uc != last_unverified_claims) {
                 last_unverified_claims = uc;
-                if (uc) std::printf("catch-up: a peer's tip is not held; no verified header wins: templates continue\n");
+                if (uc) std::printf("catch-up: a peer's tip is not held yet: templates continue\n");
             }
         }
         if (const std::optional<std::string> tl =

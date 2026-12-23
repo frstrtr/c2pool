@@ -4044,8 +4044,10 @@ void waitlisted() {
 }
 
 // The pool moves on while the node compares: the best chain ends 3 k up, its server is at 4 k by then. After the hand-over
-// no job stands on the old tip; the node catches up first, then the store gets its mark.
-void waitbehind() {
+// the first round toward that tip is open. Where the chain taken is old by then, no job stands on it: the node catches up
+// first. Where it is fresh, jobs at once. Then the store gets its mark.
+void wait_behind(bool old) {
+    const std::string name = std::string("waitbehind, ") + (old ? "an old tip: " : "a fresh tip: ");
     WaitRig w;
     const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
     const std::uint64_t hh = w.serve(*H), m = w.serve(*F);
@@ -4053,6 +4055,7 @@ void waitbehind() {
         if (p == m && joiner_page(req)) w.hold_back(m);  // this server answers no page of the joiner, and nothing after one
     };
     const bool started = w.start(true);
+    w.h.mon_tip = h_pos(3 * kBatch) + 1 + (old ? pb::kRuledLaneParams.fresh_max - 1 : 0);
     w.links.connect_all();
     w.links.run();
     std::optional<pb::JoinStep> st;
@@ -4074,17 +4077,25 @@ void waitbehind() {
     const std::string mark = pb::store_keys::caught(0);
     const std::uint64_t at = w.node().tree().best().pos;
     const pb::TemplateStatus s0 = w.status();
-    check(started && best && st && st->switched && st->sw.uncompared == 1 && at == 3 * kBatch,
-          "waitbehind: setup (a server silent to its limit; the best chain taken at its tip of before)");
-    check(s0 == pb::TemplateStatus::CatchingUp && !w.node().caught_up() && w.kv->data.count(mark) == 0,
-          "waitbehind: no job on the tip that is as old as the comparison, no mark in the adoption batch (status " +
-                  std::to_string(static_cast<int>(s0)) + ")");
+    const bool behind = pb::catchup_template(w.node().tree().best().h, w.h.mon_tip, pb::kRuledLaneParams).parent
+                        == pb::TemplateParent::MainChainAt;
+    check(started && best && st && st->switched && st->sw.uncompared == 1 && at == 3 * kBatch && behind == old
+                  && w.node().first_round_open(),
+          name + "setup (a server silent to its limit; the best chain taken at its tip of before, the first round open)");
+    check((s0 == pb::TemplateStatus::CatchingUp) == old && s0 != pb::TemplateStatus::NoPathbPeer
+                  && s0 != pb::TemplateStatus::RestsOnClaims && !w.node().caught_up() && w.kv->data.count(mark) == 0,
+          name + (old ? "no job on the tip that is as old as the comparison" : "a job at once after the adoption") +
+                  "; no mark in the adoption batch (status " + std::to_string(static_cast<int>(s0)) + ")");
     w.edit = nullptr;
     w.let_come(m);  // it answers after all: the joiner's pages, too late for their requests, then the catch-up's
     for (int i = 0; i < 60 && !w.node().caught_up(); ++i) w.second();
     check(w.node().tree().best().id == H->store.best_tip() && w.node().caught_up() && w.kv->data.count(mark) != 0,
-          "waitbehind: the node catches up to the tip its peers name now, then the store gets its mark (" +
+          name + "the node catches up to the tip its peers name now, then the store gets its mark (" +
                   std::to_string(w.node().tree().best().pos) + ")");
+}
+void waitbehind() {
+    wait_behind(true);
+    wait_behind(false);
 }
 
 // An empty store: A serves nothing from position 0, so its tip goes to the joiner, and it answers no page there. No job.
