@@ -1841,6 +1841,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         std::printf("follower: row weights %s\n", w.c_str());
     });
     LaneSuspendState lane_state;
+    pb::UnknownRulesClock rules_clock;  // when the log says that the pool voted in rules this program does not know
     bool launch_job_out = false;                  // a job at the first position given out
     LaunchJobs launch_state = LaunchJobs::Stand;  // what becomes of such jobs (launch_jobs)
     bool have_state = false;
@@ -2307,6 +2308,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 while (found_web.size() > 64) found_web.pop_back();
             }
         }
+        if (rules_clock.due(nv.hold.unknown_at, now))
+            std::printf("%s\n", pb::unknown_rules_line(*nv.hold.unknown_at, nv.pos, P.carrier_interval_s).c_str());
         std::fflush(stdout);  // the pass's log lines
         if (now >= last_save_s + save_every_s) {
             last_save_s = now;
@@ -2344,6 +2347,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 std::printf("%s\n", cl->c_str());
             if (lane_state.late_since != 0)
                 std::printf("%s\n", LaneSuspendState::late_line(lane_state.late_since).c_str());
+            if (nv.hold.unknown_at)
+                std::printf("  %s\n", pb::unknown_rules_line(*nv.hold.unknown_at, nv.pos, P.carrier_interval_s).c_str());
             if (nv.poisoned || fork_fuse || template_kept || nv.coinbase_internal != 0 || nv.hold.hold)
                 std::printf("  ALARM:%s%s%s%s%s\n", nv.poisoned ? " store-poisoned(no template; the joiner path at the next start)" : "",
                             fork_fuse ? " fork-fuse" : "", template_kept ? " template-kept" : "",

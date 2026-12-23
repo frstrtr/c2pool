@@ -4165,10 +4165,10 @@ private:
         for (const std::uint64_t p : ps) reoffer_pump(p);
     }
     // E11: the receipts a switch by the journal re-pended (either switch path: a placement or the drain of the
-    // carriers it released) relayed as FB_RECEIPTS v3 to every ready peer, paged as the re-offer: put into each
-    // peer's re-offer queue, which reoffer_pump sends within the link's bound (P-67), skipping bodies no longer
+    // carriers it released), or an adoption, relayed as FB_RECEIPTS v3 to every ready peer, paged as the re-offer: put
+    // into each peer's re-offer queue, which reoffer_pump sends within the link's bound (P-67), skipping bodies no longer
     // pending. Run after each admission outcome's effects (run_effects; an own share extends the best tip and
-    // never switches); never under the node lock (the ids then wait for the next call).
+    // never switches) and after an adoption (join_step); never under the node lock (the ids then wait for the next call).
     void repend_offer() {
         if (t_node_held == this) return;
         std::vector<Hash32> ids;
@@ -4767,6 +4767,10 @@ private:
             s = node_->apply_join(std::move(t));
             applied_locked(*s);
         }
+        if (s->switched) repend_offer();
+        const std::string lost = "lost " + std::to_string(s->sw.lost - std::min(s->sw.lost, s->put_back)) + "; " +
+                                 std::to_string(s->still_wait) + " receipt(s) that waited here wait on, " +
+                                 std::to_string(s->put_back) + " that the old chain had placed wait again";
         if (s->report) {
             const AttemptReport& rep = *s->report;
             log("relay: join attempt at peer " + std::to_string(rep.server) + ": " + attempt_end_name(rep.end) + " (L " +
@@ -4774,12 +4778,12 @@ private:
                 ", tokens " + std::to_string(rep.strike) +
                 (rep.side_needs > 0 ? ", side branches " + std::to_string(rep.side_needs) : std::string()) +
                 (rep.what.empty() ? "" : ": " + rep.what) + ")" +
-                (s->switched && !s->sw.compared ? " -> adopted, lost " + std::to_string(s->sw.lost) : ""));
+                (s->switched && !s->sw.compared ? " -> adopted, " + lost : ""));
         }
         if (s->sw.compared)
             log("relay: the comparison is over: " + std::to_string(s->sw.servers) + " server(s), " +
                 std::to_string(s->sw.uncompared) + " of them without a verdict; " +
-                (s->switched ? "the chain up to position " + std::to_string(s->sw.L) + " is taken, lost " + std::to_string(s->sw.lost)
+                (s->switched ? "the chain up to position " + std::to_string(s->sw.L) + " is taken, " + lost
                              : "this node's own chain counts more than the one up to position " + std::to_string(s->sw.L) + " and stays"));
         // the end of a comparison can come with no attempt in the step: a server that was away spent its clock
         if (s->report || s->sw.compared) {
