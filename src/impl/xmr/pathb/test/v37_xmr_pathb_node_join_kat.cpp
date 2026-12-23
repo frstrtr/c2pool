@@ -121,7 +121,13 @@
 //              attempt ends OutOfScope before and after the restart;
 //   x8claim    a header of that branch whose t_origin is not the window's d
 //              at a position whose window reads a claim: ClaimLeaf (alarm,
-//              DEFER, no BAN), before and after the restart.
+//              DEFER, no BAN), before and after the restart;
+//   oldbins    a joined node whose windows read the bins below its first
+//              leaf, in its session: two switches by one share ask nobody for
+//              such a bin and leave the joiner path shut; work all the while;
+//   oldbinsr   the same node started again from its store: with no peer the
+//              work it had before; it goes over to the chain that grew on, from
+//              a tip that the pool left, and to a branch heavier by one share.
 // Shards and their gather: pathb_kat_shard.hpp.
 // ---------------------------------------------------------------------------
 #include <algorithm>
@@ -2617,6 +2623,7 @@ struct ServerLinks final : pb::RelayLinks {
     EventFn event;
     bool up = false;
     std::deque<std::vector<std::uint8_t>> inbox;
+    std::vector<std::vector<std::uint8_t>> bucket_asks;  // the bucket requests the relay sent, in order
     void bind(FrameFn f, FrameFn c, EventFn e) override {
         frame = std::move(f);
         control = std::move(c);
@@ -2629,6 +2636,7 @@ struct ServerLinks final : pb::RelayLinks {
     bool send_to(std::uint64_t p, const std::vector<std::uint8_t>& f) override {
         if (p != 1 || !up) return false;
         if (f.empty()) return true;
+        if (f[0] == pb::kOpFcGetBuckets) bucket_asks.push_back(f);
         pb::PathbNode& sv = *h->nodes[server];
         std::vector<std::vector<std::uint8_t>> out;
         if (f[0] == pb::kOpFbHello) out.push_back(*pb::encode_pathb_hello(sv.our_hello(5000 + server, 0)));
@@ -4737,6 +4745,349 @@ void bucketopen() {
     std::printf("  bucketopen: %.1f s\n", secs_since(t0));
 }
 
+// ---------------------------------------------------------------------------
+// The bins below a joined node's first leaf. The node holds the leaves there by their peaks alone, and the bins whole from
+// its join: every window that reads so far back needs them. With a network difficulty far above the pool's work a pay
+// window goes back to the pool's first bin, so here each window reads them.
+constexpr std::uint64_t kDeepDiff = 1000000000000ull;
+
+std::vector<std::uint8_t> frame_of(const KatNode& a, const pb::Hash32& id) {
+    return *pb::encode_fc_carrier(0, *a.bodies.get(id), pb::kRuledLaneParams.r_max);
+}
+
+// The bucket requests a node sent: those that name a bin below its first leaf, the bins they name, and the others.
+struct OldAsks {
+    std::uint64_t requests = 0;
+    std::uint64_t others = 0;
+    std::set<std::uint64_t> bins;
+    void add(const std::vector<std::uint8_t>& req, std::uint64_t first_leaf) {
+        pb::GetBuckets q;
+        if (req.empty() || req[0] != pb::kOpFcGetBuckets || pb::decode_getbuckets(req, 0, q) != pb::BucketsWireError::None)
+            return;
+        if (q.bin_lo >= kLaneB0 + first_leaf) {
+            ++others;
+            return;
+        }
+        ++requests;
+        for (std::uint64_t b = q.bin_lo; b <= q.bin_hi && b < kLaneB0 + first_leaf; ++b) bins.insert(b);
+    }
+    std::string text() const {
+        return std::to_string(requests) + " request(s) for " + std::to_string(bins.size()) + " old bin(s), " +
+               std::to_string(others) + " other(s)";
+    }
+};
+
+// How many of the bins below its first leaf a node holds whole.
+std::uint64_t old_bins_held(const pb::PathbNode& n) {
+    const pb::LaneView v = n.store().view_at(n.store().best_tip());
+    std::uint64_t held = 0;
+    for (std::uint64_t i = 0; i < n.store().first_leaf(); ++i) held += v.bucket(kLaneB0 + i) != nullptr ? 1 : 0;
+    return held;
+}
+
+// What a template says.
+std::string template_says(const pb::PathbTemplate& t) {
+    std::string s = "template status " + std::to_string(static_cast<int>(t.status)) + ", window " +
+                    std::to_string(static_cast<int>(t.window.defer));
+    if (t.window.defer == pb::WindowDefer::MissingBucket)
+        s += ", the pool's bin " + std::to_string(t.window.missing_bin - kLaneB0) + " missing" +
+             (t.fetch == pb::Hash32{} ? ", no carrier named to ask for it at" : ", a carrier named");
+    return s;
+}
+
+// oldbins: a joined node in its session. Its chain moves twice to a branch that is one share heavier, the fork above what
+// it joined at, so the old bins are the same on both branches and it holds them all. It should ask nobody for them, offer
+// the joiner nothing, and have work all the while.
+void oldbins() {
+    const auto t0 = std::chrono::steady_clock::now();
+    JoinNet net(900, kDeepDiff);
+    const std::uint64_t L = 4704;
+    ChainShape sb, sc;
+    sb.nonce0 = 7400000;
+    sc.nonce0 = 7410000;
+    KatNode a(net, kJ);
+    grow(a, L);
+    Harness h(net);
+    Joined jd = join_at(h, net, a, kJ);
+    check(jd.ok, "oldbins: joined at L");
+    if (!jd.ok) return;
+    const std::size_t j = jd.jn.j, s = jd.s;
+    grow(a, 5);
+    KatNode b(a);
+    grow(a, 1);
+    const pb::Hash32 b1 = grow(b, 1, sb).back();
+    KatNode c(b);
+    const pb::Hash32 b2 = grow(b, 1, sb).back();
+    const std::vector<pb::Hash32> cs = grow(c, 2, sc);
+    follow(h, j, s, a);
+    follow(h, s, j, a);
+    (void)h.hello(j, s);  // the server names the tip it has now, as on a link made now
+    h.mon_tip = h_pos(L + 8) + 1;
+    const std::uint64_t fl = h[j].store().first_leaf();
+    const std::uint64_t held = old_bins_held(h[j]);
+    const pb::PathbTemplate t = h[j].make_template(h.now);
+    check(h[j].tree().best().id == a.store.best_tip() && h[s].tree().best().id == a.store.best_tip() && fl > 0 && held > 0
+                  && t.status == pb::TemplateStatus::Ok && t.window.oldest_read < kLaneB0 + fl
+                  && h[j].joiner().queue().size() == 0,
+          "oldbins: setup (six shares past the join; the window reads below the first leaf " + std::to_string(fl) + "; " +
+                  std::to_string(held) + " old bins held; " + template_says(t) + ")");
+
+    KatTransport& tr = *jd.jn.tr;
+    std::uint64_t looks = 0, idle = 0, opened = 0, attempts = 0;
+    std::string ends;
+    const auto look = [&] {
+        ++looks;
+        if (h[j].make_template(h.now).status != pb::TemplateStatus::Ok) ++idle;
+    };
+    tr.on_request = look;  // while a request is out as well
+    const auto go = [&](const KatNode& n, const std::vector<pb::Hash32>& ids) {
+        OldAsks asks;
+        const std::size_t from = tr.log.size();
+        const std::uint64_t clock = h.now;
+        bool switched = false;
+        for (const pb::Hash32& id : ids) {
+            (void)h[s].on_carrier(j, frame_of(n, id));
+            switched = h[j].on_carrier(s, frame_of(n, id)).action == pb::NodeAction::Switched || switched;
+            look();
+        }
+        for (int k = 0; k < 3; ++k) {  // the claims asked again, an attempt that opened, and once more
+            const pb::JoinStep st = h[j].run_join();
+            opened += st.reask_joiner ? 1 : 0;
+            if (st.report) {
+                ++attempts;
+                ends += std::string(" ") + end_name(st.report->end);
+            }
+            look();
+        }
+        h.q.clear();
+        for (std::size_t i = from; i < tr.log.size(); ++i) asks.add(tr.log[i].request, fl);
+        check(switched && h[j].tree().best().id == ids.back() && h[s].tree().best().id == ids.back(),
+              "oldbins: setup (the chain moved to a branch heavier by one share)");
+        std::printf("  oldbins: a switch by one share: %s, %zu requests in all, %llu s\n", asks.text().c_str(),
+                    tr.log.size() - from, (unsigned long long)(h.now - clock));
+        return asks;
+    };
+    const OldAsks first = go(b, {b1, b2});
+    const OldAsks second = go(c, cs);
+    std::printf("  oldbins: joiner path opened %llu time(s), %llu attempt(s):%s; no template at %llu of %llu looks\n",
+                (unsigned long long)opened, (unsigned long long)attempts, ends.c_str(), (unsigned long long)idle,
+                (unsigned long long)looks);
+    check(first.requests == 0, "oldbins: a switch asks nobody for a bin the node holds: " + first.text());
+    check(second.requests == 0, "oldbins: nor does the next switch: " + second.text());
+    check(opened == 0 && attempts == 0 && h[j].joiner().queue().size() == 0,
+          "oldbins: the joiner path stays shut (opened " + std::to_string(opened) + ", attempts " +
+                  std::to_string(attempts) + ends + ")");
+    check(idle == 0,
+          "oldbins: work all the while (none at " + std::to_string(idle) + " of " + std::to_string(looks) + " looks)");
+    std::printf("  oldbins: %.1f s\n", secs_since(t0));
+}
+
+// A joined node started again from a copy of the store `from`, behind the relay in manual mode; its one peer is the harness
+// node `server`. Where the relay waits and no frame is there, a second passes, as it does for a running node.
+struct StartedJoined {
+    Harness* h = nullptr;
+    ServerLinks links;
+    std::unique_ptr<pb::PathbRelayNode> relay;
+    std::size_t node = 0;
+    bool work = false;  // a template at the last look
+    std::uint64_t looks = 0, idle = 0;  // the looks at the template, one a tick; those without one
+    std::uint64_t opened = 0, attempts = 0;
+    std::string ends;
+    StartedJoined() = default;
+    StartedJoined(const StartedJoined&) = delete;
+    StartedJoined& operator=(const StartedJoined&) = delete;
+    ~StartedJoined() {
+        if (relay) relay->stop();
+    }
+    pb::PathbNode& n() const { return *h->nodes[node]; }
+    // One second: the relay's tick, its join worker's step, and whether there is work.
+    void second() {
+        h->now += 1;
+        relay->tick();
+        links.run();
+        if (const std::optional<pb::JoinStep> st = relay->join_step()) {
+            opened += st->reask_joiner ? 1 : 0;
+            if (st->report) {
+                ++attempts;
+                ends += std::string(" ") + end_name(st->report->end);
+            }
+        }
+        links.run();
+        work = n().make_template(h->now).status == pb::TemplateStatus::Ok;
+        ++looks;
+        idle += work ? 0 : 1;
+    }
+    // Seconds pass until `done`, or `secs` of them have passed.
+    bool until(const std::function<bool()>& done, std::uint64_t secs) {
+        for (const std::uint64_t end = h->now + secs; h->now < end && !done();) second();
+        return done();
+    }
+    void give(const std::vector<std::uint8_t>& frame) {
+        relay->receive(1, frame);
+        links.run();
+    }
+    OldAsks asks() const {
+        OldAsks o;
+        for (const std::vector<std::uint8_t>& q : links.bucket_asks) o.add(q, h->nodes[node]->store().first_leaf());
+        return o;
+    }
+    bool clean() const { return relay->stats().strikes.load() == 0 && relay->stats().bans.load() == 0; }
+    std::string text() const {
+        return asks().text() + "; the joiner path opened " + std::to_string(opened) + " time(s), " +
+               std::to_string(attempts) + " attempt(s)" + ends + "; no template at " + std::to_string(idle) + " of " +
+               std::to_string(looks) + " looks; " + std::to_string(old_bins_held(n())) + " old bins held; " +
+               template_says(n().make_template(h->now));
+    }
+};
+std::unique_ptr<StartedJoined> started_joined(Harness& h, const JoinNet& net, const MemoryKv& from, std::size_t server) {
+    h.kvs.push_back(std::make_unique<MemoryKv>(from));
+    MemoryKv& kv = *h.kvs.back();
+    pb::LoadResult rl = pb::pathb_load(kv, net.pool_id, net.rules_g, load_inputs(net, kJ));
+    if (!rl.state) return nullptr;
+    auto o = std::make_unique<StartedJoined>();
+    o->h = &h;
+    o->links.h = &h;
+    o->links.server = server;
+    pb::PathbRelayOptions opt;
+    opt.threads = false;
+    opt.keepalive_ms = 0;
+    opt.join_min_peers = 1;  // its one peer is enough for an attempt
+    pb::RelayClock clock;
+    clock.mono_ms = [&h] { return h.now * 1000; };
+    clock.wall_s = [&h] { return h.now; };
+    o->relay = std::make_unique<pb::PathbRelayNode>(opt, o->links, clock);
+    o->links.relay = o->relay.get();
+    o->node = h.nodes.size();
+    o->links.self = o->node;
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(net), false, kJ),
+                                                      o->relay->bind_io(h.io(o->node)), std::move(*rl.state), &kv));
+    o->relay->attach(*h.nodes.back());
+    StartedJoined* const p = o.get();
+    o->relay->set_drive([p] {
+        if (!p->links.step()) p->h->now += 1;
+        return true;
+    });
+    std::string why;
+    if (!o->relay->start(why)) return nullptr;
+    o->links.connect();
+    o->links.run();
+    if (!o->relay->hello_ok(1)) return nullptr;
+    return o;
+}
+
+// oldbinsr: the node of oldbins started again from its store, six shares past its join. With no peer at all it should have
+// the work it had before. Behind the relay it should go over to the chain that grew on meanwhile; from a tip that its one
+// peer has left, to that peer's branch; and by one share to a branch that comes while it runs, with nobody asked for an old
+// bin, the joiner path shut and work from its first second.
+void oldbinsr() {
+    const auto t0 = std::chrono::steady_clock::now();
+    JoinNet net(900, kDeepDiff);
+    const std::uint64_t L = 4704;
+    const std::uint64_t kLong = 10 * pb::kSecondsPerMinute;  // ten windows of the bucket requests' minute
+    ChainShape sb;
+    sb.nonce0 = 7420000;
+    KatNode a(net, kJ);
+    grow(a, L);
+    Harness h(net);
+    Joined jd = join_at(h, net, a, kJ);
+    check(jd.ok, "oldbinsr: joined at L");
+    if (!jd.ok) return;
+    MemoryKv& kv = *h.kvs.back();
+    const std::size_t j = jd.jn.j, s = jd.s;
+    grow(a, 5);
+    KatNode b(a);
+    grow(a, 1);
+    follow(h, j, s, a);
+    follow(h, s, j, a);
+    MemoryKv saved = kv;  // the store as the node leaves it
+    const pb::Hash32 left = a.store.best_tip();
+    grow(a, 3);
+    const std::vector<pb::Hash32> bb = grow(b, 3, sb);
+    h.mon_tip = h_pos(L + 9) + 1;
+    const std::uint64_t fl = h[j].store().first_leaf();
+    const pb::PathbTemplate tj = h[j].make_template(h.now);
+    check(h[j].tree().best().id == left && h[s].tree().best().id == left && fl > 0 && old_bins_held(h[j]) > 0
+                  && tj.status == pb::TemplateStatus::Ok && tj.window.oldest_read < kLaneB0 + fl,
+          "oldbinsr: setup (six shares past the join; the window reads below the first leaf " + std::to_string(fl) + "; " +
+                  std::to_string(old_bins_held(h[j])) + " old bins held; " + template_says(tj) + ")");
+    const auto serve = [&h](const KatNode& n) {
+        const std::size_t i = h.nodes.size();
+        h.nodes.push_back(server_from(h, n, kJ, i));
+        return i;
+    };
+
+    {  // no peer
+        pb::StoreFault f = pb::StoreFault::None;
+        const std::size_t r = restarted(h, net, saved, nullptr, f, false);
+        if (r == SIZE_MAX) {
+            check(false, "oldbinsr: alone: the start");
+            return;
+        }
+        const pb::PathbTemplate t = h[r].make_template(h.now);
+        const std::optional<pb::PathbJob> jr = h.job(r, 1, 8800), js = h.job(j, 1, 8800);
+        std::printf("  oldbinsr: alone: %s; %llu of %llu old bins held\n", template_says(t).c_str(),
+                    (unsigned long long)old_bins_held(h[r]), (unsigned long long)old_bins_held(h[j]));
+        check(h[r].tree().best().id == left && h[r].caught_up() && js && !js->miner_tx.outs.empty(),
+              "oldbinsr: alone: setup (at the tip it left; the node that went on has a job)");
+        check(t.status == pb::TemplateStatus::Ok && t.window.window_root == tj.window.window_root && jr && js
+                      && jr->miner_tx.outs == js->miner_tx.outs,
+              "oldbinsr: a joined node started with no peer has the work it had before: " + template_says(t));
+    }
+    {  // the chain it was on grew by three shares
+        const std::unique_ptr<StartedJoined> o = started_joined(h, net, saved, serve(a));
+        if (!o) {
+            check(false, "oldbinsr: grew on: the start");
+            return;
+        }
+        const std::uint64_t from = h.now;
+        const bool over = o->until([&] { return o->work && o->n().tree().best().id == a.store.best_tip(); }, kLong);
+        std::printf("  oldbinsr: grew on: %s after %llu s; %s\n", over ? "over" : "not over",
+                    (unsigned long long)(h.now - from), o->text().c_str());
+        check(over && o->clean(), "oldbinsr: its chain grew on while it was down: it goes over and has work (" +
+                                          std::to_string(h.now - from) + " s)");
+    }
+    {  // its tip was left: the one peer is three shares up a branch that forks one share below it
+        const std::unique_ptr<StartedJoined> o = started_joined(h, net, saved, serve(b));
+        if (!o) {
+            check(false, "oldbinsr: left: the start");
+            return;
+        }
+        const std::uint64_t from = h.now;
+        const bool over = o->until([&] { return o->work && o->n().tree().best().id == bb.back(); }, kLong);
+        std::printf("  oldbinsr: left: %s after %llu s, at position %llu; %s\n", over ? "over" : "not over",
+                    (unsigned long long)(h.now - from), (unsigned long long)o->n().tree().best().pos, o->text().c_str());
+        check(o->clean(), "oldbinsr: left: no strike and no ban of the peer");
+        check(over, "oldbinsr: started on a tip that the pool left, with a peer that has every bin: it goes over and has "
+                    "work (" + std::to_string(h.now - from) + " s, " + o->text() + ")");
+    }
+    {  // it runs at the pool's tip, and the pool goes over to a branch heavier by one share
+        const std::unique_ptr<StartedJoined> o = started_joined(h, net, saved, s);
+        if (!o) {
+            check(false, "oldbinsr: one share: the start");
+            return;
+        }
+        o->second();
+        const bool at_once = o->work;
+        const std::string first_says = template_says(o->n().make_template(h.now));
+        o->give(frame_of(b, bb[0]));
+        const bool placed = o->until([&] { return o->n().tree().find(bb[0]) != nullptr; }, kLong);
+        const OldAsks before = o->asks();
+        for (std::size_t i = 0; i < 2; ++i) (void)h[s].on_carrier(o->node, frame_of(b, bb[i]));
+        h.q.clear();
+        o->give(frame_of(b, bb[1]));
+        const bool over = o->until([&] { return o->n().tree().best().id == bb[1]; }, kLong);
+        for (std::uint64_t k = 0; k < pb::kSecondsPerMinute; ++k) o->second();  // the claims asked again, and what it opens
+        std::printf("  oldbinsr: one share: before the switch %s; in all %s\n", before.text().c_str(), o->text().c_str());
+        check(placed && over && o->clean(), "oldbinsr: one share: the node goes over, no strike and no ban");
+        check(at_once, "oldbinsr: one share: work from the first second: " + first_says);
+        check(o->asks().requests == 0, "oldbinsr: one share: nobody is asked for an old bin: " + o->asks().text());
+        check(o->opened == 0 && o->attempts == 0,
+              "oldbinsr: one share: the joiner path stays shut (opened " + std::to_string(o->opened) + ", attempts " +
+                      std::to_string(o->attempts) + o->ends + ")");
+    }
+    std::printf("  oldbinsr: %.1f s\n", secs_since(t0));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4809,6 +5160,8 @@ int main(int argc, char** argv) {
                                 {"waitset", waitset, 1},
                                 {"waitname", waitname, 1},
                                 {"waitfallback", waitfallback, 1},
+                                {"oldbins", oldbins, 65},    // an estimate from the joiner KAT's jc5: one long chain, one join
+                                {"oldbinsr", oldbinsr, 95},  // the same chain and join, four starts
                         },
                         argc, argv);
 }
