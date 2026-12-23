@@ -414,6 +414,7 @@ struct PendingReceipt {
     // and it leaves with its bin: at most the hashes this node can make while a bin is open (open_bins Monero blocks).
     // The miners' submit budget is no bound: a proven share takes nothing of it.
     bool own = false;
+    std::uint64_t from = UINT64_MAX;  // the peer that gave it first (none: this node's own, or put back by a switch)
 };
 
 class PendingSet {
@@ -3968,7 +3969,7 @@ private:
             learn_refs(r);
             const CarrierNode* t = tree_->find(r.side.tip);
             PendingReceipt pr{out.admit.id, r, out.admit.store_placements.empty() ? 0 : out.admit.store_placements[0].bin,
-                              t ? t->pos : 0, 0, own_ids_.count(out.admit.id) != 0};
+                              t ? t->pos : 0, 0, own_ids_.count(out.admit.id) != 0, peer};
             note_amount(r, pr.h);
             if (!pending_.add(std::move(pr))) {  // evicted at once (P-09): not held, not relayed
                 out.action = NodeAction::None;
@@ -4446,11 +4447,13 @@ private:
     // and not given to `peer` at that block already: so receipts that the peer cannot take stand before no younger one. A
     // FULL list shows a gap too, and counts no omission: E3's order takes the oldest bins first and those of one bin by a
     // tiebreak at the parent, so a list in that order leaves out no receipt that stands before its last one. A receipt of
-    // its newest bin that does is missing there, and then the frame's rest goes to others of that bin: the maker, whose
-    // list may be of that bin alone, has few of them. A maker that holds what this node holds shows none and gets none.
-    // The walk starts at the oldest bin held and ends with the newest bin of the list or with the frame full: at the most
-    // one step and one hash for each receipt held of those bins, as the node's own list at that parent takes. Once the
-    // link got as much as it gets in one block nothing more is looked for till the next one.
+    // its newest bin that does is missing there. Then, or when this link was given one of that bin before, the maker is
+    // short of that bin, which may be the only one in its list: the frame's rest goes to others of it, whether the maker
+    // has them or not, but for those that came here from `peer`. These would take the places of what else this node
+    // brings there. A maker that holds what this node holds shows none and gets none. The walk starts at the oldest bin
+    // held and ends with the newest bin of the list or with the frame full: at the most one step and one hash for each
+    // receipt held of those bins, as the node's own list at that parent takes. Once the link got as much as it gets in
+    // one block nothing more is looked for till the next one.
     struct Omissions {
         std::uint64_t count = 0;  // the omission log's
         std::vector<Hash32> gap;
@@ -4482,8 +4485,8 @@ private:
         Hash32 last{};  // the tiebreak of a full list's last one, the greatest of its newest bin
         for (std::size_t k = 0; full && k < carried.size(); ++k)
             if (a.store_placements[k].bin == newest) last = std::max(last, carried_tiebreak(carried[k], parent));
-        std::vector<Hash32> rest;  // of that bin those that stand behind it: not shown missing by themselves
-        bool newest_short = false;
+        std::vector<Hash32> rest;   // of that bin those that stand behind it: not shown missing by themselves
+        bool newest_short = false;  // the maker is short of that bin
         const AdmitEnv e = env();
         std::optional<OwnChain> chain;  // the walk from the parent, built at the first receipt that needs it
         std::optional<ClosureWalk> walk;
@@ -4496,7 +4499,8 @@ private:
             if (!carried_upper_ok(p.h, h_c, cfg_.p.fresh_max)) return true;
             const bool in_newest = full && p.h == newest;
             const bool behind = in_newest && !(carried_tiebreak(p.id, parent) < last);
-            if (behind && rest.size() >= most) return true;
+            if (in_newest && !newest_short) newest_short = io_.given_again && io_.given_again(peer, p.id, 0);
+            if (behind && (p.from == peer || rest.size() >= most)) return true;
             if (!side) {
                 side.emplace(pv.side_placed());
                 carried_stats_.side_read += side->size();

@@ -1722,11 +1722,12 @@ private:
             auto node = jobs_.extract(it);
             return std::move(node.mapped());
         }
-        void drop_from_longest() {
+        // The one that goes when too many wait, off its line.
+        std::optional<Job> drop_from_longest() {
             const std::set<std::int64_t>* l = lines_.longest();
-            if (l == nullptr) return;
+            if (l == nullptr) return std::nullopt;
             const auto receipt = [this](std::int64_t turn) { return jobs_.at(turn).kind == Job::Kind::Receipt; };
-            (void)take(jobs_.find(*line_gives(l->begin(), l->end(), receipt)));
+            return take(jobs_.find(*line_gives(l->begin(), l->end(), receipt)));
         }
         // A link has gone: its jobs keep their turns.
         void link_gone(std::uint64_t link) {
@@ -2290,17 +2291,31 @@ private:
             st_.p15_drops++;
             return;
         }
+        std::optional<Job> out;
         {
             std::lock_guard<std::mutex> lk(vmtx_);
             JobLines& q = queue_of(j);
             q.push_back(line_of(j), std::move(j));  // it counts on its line before one goes
-            if (q.size() > o_.verify_queue_max) {
-                q.drop_from_longest();  // no penalty
-                st_.queue_dropped++;
-                st_.verify_queue_drops++;
-            }
+            if (q.size() > o_.verify_queue_max) out = q.drop_from_longest();  // no penalty
         }
         vcv_.notify_one();
+        if (!out) return;
+        if (out->kind == Job::Kind::Receipt && (out->rerun || out->line.first)) {
+            post([this, kept = std::move(*out)] { back_to_park(kept); });
+            return;
+        }
+        st_.queue_dropped++;
+        st_.verify_queue_drops++;
+    }
+    // A receipt pushed out of the full verify queue that waited here before (for an input or a key), or whose link has gone
+    // and cannot send it again, is not dropped: it goes among those that wait for an input, on its line there, and is due:
+    // it runs again with room. One event for each, and there are no more of them than the queue has places.
+    void back_to_park(const Job& j) {
+        const NodeGuard g(*this);
+        const Hash32 key = receipt_key(j.frame);
+        park_receipt_locked(key, j.asked, j);
+        const auto it = parked_receipts_.find(key);
+        if (it != parked_receipts_.end()) receipt_due_[it->second.first] = key;
     }
     // Under vmtx_: the peers' carriers and their receipts wait apart, each kind up to verify_queue_max: neither pushes the
     // other out.
@@ -2325,7 +2340,7 @@ private:
         if (o_.parked_max == 0) return;
         parked_.push_back(line_of(j), std::move(j));
         if (parked_.size() > o_.parked_max) {
-            parked_.drop_from_longest();  // no penalty
+            (void)parked_.drop_from_longest();  // no penalty
             st_.queue_dropped++;
             st_.rx_park_drops++;
         }

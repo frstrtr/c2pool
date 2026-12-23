@@ -367,6 +367,9 @@
 //                order: nothing;
 //   gaponebin    a peer whose carriers' lists are full of one bin: a whole
 //                frame of that bin at each carrier;
+//   gapshort     a full list that shows none missing: nothing for a peer that
+//                was given none of that bin, a frame for one that was;
+//   gaptheirs    what fills a frame is never what came from that peer;
 //   gapback      the peer gets it again, once a Monero block, and its next
 //                carrier carries it;
 //   gaptwo       the maker two links away: it comes through the node
@@ -436,8 +439,8 @@
 //   onlylink     a miner whose only link has a full verify queue of known
 //                receipts, their sender back each step on a new link: his
 //                receipt is taken at once and carried, theirs go;
-//   linegone     the jobs of a link that has gone count too: theirs go, not
-//                the receipt of the only-link miner;
+//   linegone     the jobs of a link that has gone count too: theirs make
+//                room, not the receipt of the only-link miner, and run later;
 //   gonelines    the links that have gone count as one line; when it gives,
 //                the longest among them pays; a tie with a link that is up,
 //                and one between two that are up;
@@ -8655,8 +8658,8 @@ void revrepend2() {
 // parked once, asked once. (c) Its cause resolving with two honest receipts queued: the re-run takes the queue's free
 // room (two), drops no queued job, keeps its asks (no new header request); the rest run on the next tick. (d) The verify
 // queue full of re-run jobs: four honest receipts of the same peer are the last of its line and go themselves; one of
-// another peer, C, pushes out the last re-run job, which leaves the park with its asks. (e) An honest receipt parked on its
-// unknown tip and admitted on its re-run is counted in P-15 once.
+// another peer, C, pushes out the last re-run job, which goes back to the park with its asks and is due. (e) An honest
+// receipt parked on its unknown tip, in place of the oldest junk there, and admitted on its re-run is counted in P-15 once.
 void relayrpark() {
     const KatNet net;
     Harness h(net);
@@ -8778,20 +8781,19 @@ void relayrpark() {
     std::printf("  (d) queued %zu re-runs, %llu dropped by four honest frames, then %llu: parked %zu asks %zu due %zu index "
                 "%zu\n", vq3, (unsigned long long)qd3, (unsigned long long)vd3, rb.parked_receipts(), rb.parked_receipt_asks(),
                 rb.parked_receipts_due(), rb.parked_index_size());
-    check(vq3 == 4 && qd3 == 4 && waiting == 0 && vd3 == 5 && h[b.node].pending().holds(pb::receipt_id(rs[2])),
+    check(vq3 == 4 && qd3 == 4 && waiting == 0 && vd3 == 4 && h[b.node].pending().holds(pb::receipt_id(rs[2])),
           "relayrpark (d): receipts behind a full queue of the same peer's go themselves; one of another peer stays");
-    check(rb.parked_receipts() == 5 && rb.parked_receipt_asks() == 5 && rb.parked_receipts_due() == 2 &&
+    check(rb.parked_receipts() == 6 && rb.parked_receipt_asks() == 6 && rb.parked_receipts_due() == 3 &&
                   rb.parked_index_size() == 3,
-          "relayrpark (d): a re-run job dropped from the full verify queue leaves the park with its asks; the others park "
-          "again");
+          "relayrpark (d): a re-run job pushed out of the full verify queue is back in the park with its asks and due; the "
+          "others park again");
     for (std::size_t k = 3; k < 6; ++k) rb.receive(pa, frame_of(rs[k]));  // the queue is empty: B takes them now
     w.run();
     // (e) an honest receipt whose tip B lacks: parked, then admitted on its re-run once the tip's branch arrives; counted
-    // in P-15 once, at that admission (its DEFER run not)
+    // in P-15 once, at that admission (its DEFER run not). The park is full: it is of the junk's bin, so the oldest goes
     w.edit = [](FakeWire::Msg& m) {
         if (m.from == 0 && m.to == 1) m.f.clear();
     };
-    h.tick_monero();
     bool eok = mine_on(h, w, a.node, 1, 830);
     const std::optional<pb::PathbJob> uj = h.job(a.node, 3, 831);
     eok = eok && uj && mine_on(h, w, a.node, 1, 832);
@@ -9995,6 +9997,96 @@ void gaponebin() {
                   b.relay->strikes_of(w.id(b.node, a.node)) == 0 && a.relay->strikes_of(w.id(a.node, b.node)) == 0,
           "gaponebin: five carriers have carried all " + std::to_string(all) + " (" +
                   std::to_string(h[b.node].pending().size()) + " left), no strike");
+}
+
+// gapshort: a full list of one bin that shows none of it missing. B holds seventy receipts of block H; before each of its
+// carriers A gets sixteen of those that still wait, chosen by the tiebreak at its tip. The first sixteen: A lacks more, but
+// its list cannot show it, and nothing is given. All but the first of seventeen: that one is missing, and a whole frame is
+// given (it is lost on the way). On the next Monero block the first sixteen again: the list shows nothing, but this link was
+// given some of that bin: a whole frame again.
+void gapshort() {
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    KatRelay b = kat_relay(h, w, table0(net), true);
+    w.connect(0, 1);
+    w.run();
+    const std::size_t r_max = static_cast<std::size_t>(pb::kRuledLaneParams.r_max), frame = r_max + 1;
+    bool ok = mine_on(h, w, a.node, 1, 2900);
+    const std::optional<pb::PathbJob> j = h.job(b.node, 2, 2901);
+    ok = ok && j && mine_on(h, w, a.node, 1, 2902);  // the tip moves on: a share of that job is a receipt
+    std::size_t frames = 0;
+    w.edit = receipts_dropped(b.node, a.node, frames);
+    std::vector<pb::ReceiptBodyV3> all;
+    for (std::uint32_t k = 0; ok && k < 70; ++k) {
+        ok = h[b.node].on_own_share(*j, 2910 + k, pb::Hash32{}).action == pb::NodeAction::Pending;
+        all.push_back(j->body);
+        all.back().blob.nonce = 2910 + k;
+    }
+    w.run();
+    ok = ok && h[b.node].pending().size() == 70 && h[a.node].pending().size() == 0;
+    const pb::PathbRelayStats& st = b.relay->stats();
+    // A gets sixteen of those that wait at B, from the `skip`th on, and mines; how many receipts B has given till then
+    const auto next = [&](std::size_t skip, std::uint32_t nonce) {
+        const pb::Hash32 tip = h[a.node].tree().best().id;
+        std::vector<std::pair<pb::Hash32, pb::ReceiptBodyV3>> line;
+        for (const pb::ReceiptBodyV3& r : all) {
+            const pb::Hash32 id = pb::receipt_id(r);
+            if (h[b.node].pending().holds(id)) line.emplace_back(pb::carried_tiebreak(id, tip), r);
+        }
+        std::sort(line.begin(), line.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+        for (std::size_t i = skip; i < skip + r_max && i < line.size(); ++i)
+            a.relay->receive(w.id(a.node, b.node), *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{line[i].second},
+                                                                           pb::kRuledLaneParams));
+        w.run();
+        ok = ok && h[a.node].pending().size() == r_max && mine_on(h, w, a.node, 1, nonce) && h[a.node].pending().size() == 0;
+        return st.gap_offered.load();
+    };
+    h.tick_monero();
+    const std::uint64_t r1 = next(0, 3000);
+    const std::uint64_t r2 = next(1, 3001);
+    h.tick_monero();
+    const std::uint64_t r3 = next(0, 3002);
+    check(ok && r1 == 0,
+          "gapshort: a full list that shows none missing: nothing is given to a peer that was given none of that bin (" +
+                  std::to_string(r1) + ")");
+    check(ok && r2 == frame && r3 == 2 * frame && h[b.node].pending().size() == 70 - 3 * r_max,
+          "gapshort: one missing before the list's last brings a whole frame, and the next full list too, though it shows "
+          "none (" + std::to_string(r2) + ", then " + std::to_string(r3) + ")");
+}
+
+// gaptheirs: A holds thirty receipts of its own miners on block H, which B has from A, and B fifteen of its own on the same
+// block that A lacks. A's list is full of that block: B gives its fifteen in one frame, and in the two places left none of
+// A's, now or later. Three carriers have carried all.
+void gaptheirs() {
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    KatRelay b = kat_relay(h, w, table0(net), true);
+    w.connect(0, 1);
+    w.run();
+    bool ok = mine_on(h, w, a.node, 1, 3100);
+    const std::optional<pb::PathbJob> ja = h.job(a.node, 2, 3101), jb = h.job(b.node, 3, 3102);
+    ok = ok && ja && jb && mine_on(h, w, a.node, 1, 3103);  // the tip moves on: a share of these jobs is a receipt
+    for (std::uint32_t k = 0; ok && k < 30; ++k)
+        ok = h[a.node].on_own_share(*ja, 3110 + k, pb::Hash32{}).action == pb::NodeAction::Pending;
+    w.run();
+    std::size_t frames = 0;
+    w.edit = receipts_dropped(b.node, a.node, frames);
+    for (std::uint32_t k = 0; ok && k < 15; ++k)
+        ok = h[b.node].on_own_share(*jb, 3150 + k, pb::Hash32{}).action == pb::NodeAction::Pending;
+    w.run();
+    w.edit = nullptr;
+    ok = ok && h[a.node].pending().size() == 30 && h[b.node].pending().size() == 45;
+    h.tick_monero();
+    for (std::uint32_t k = 0; k < 3; ++k) ok = ok && mine_on(h, w, a.node, 1, 3200 + k);
+    const pb::PathbRelayStats& st = b.relay->stats();
+    check(ok && st.gap_offered.load() == 15 && st.gap_offers.load() == 1 && h[a.node].pending().size() == 0 &&
+                  h[b.node].pending().size() == 0,
+          "gaptheirs: a frame is filled with nothing that came from that peer (" + std::to_string(st.gap_offered.load()) +
+                  " receipts in " + std::to_string(st.gap_offers.load()) + " frames), and all are carried");
 }
 
 // gapback: B holds a receipt that A never got. A's carrier on the receipt's own Monero block: nothing. On the next block
@@ -15510,7 +15602,8 @@ void onlylink() {
 }
 
 // linegone: four known receipts of Z wait at A when Z's link goes; then B's frame with q comes. What a gone link left counts
-// on the one line of those gone: one of these goes, q stays.
+// on the one line of those gone: one of these makes room, q stays. Its link cannot send it again: it waits in the park and
+// runs at the next tick.
 void linegone() {
     const KatNet net;
     OnlyLink r(net);
@@ -15527,10 +15620,14 @@ void linegone() {
     const std::size_t waiting = ra.verify_queue_size();
     const std::uint64_t gone = r.drops() - d;
     r.w.run();
-    check(left == 4 && waiting == 4 && gone == 1 && r.na().pending().holds(r.q.id),
+    const bool kept = ra.parked_receipts() == 1 && ra.parked_receipts_due() == 1;
+    r.h.now += 1;
+    ra.tick();
+    r.w.run();
+    check(left == 4 && waiting == 4 && gone == 0 && kept && ra.parked_receipts() == 0 && r.na().pending().holds(r.q.id),
           "linegone: the jobs of a link that has gone stay and count: one of them makes room for the only-link miner's "
-          "receipt (" + std::to_string(left) + ", then " + std::to_string(waiting) + " jobs wait, " + std::to_string(gone) +
-                  " dropped)");
+          "receipt, waits in the park and runs at the next tick (" + std::to_string(left) + ", then " +
+                  std::to_string(waiting) + " jobs wait, " + std::to_string(gone) + " dropped)");
 }
 
 // gonelines: who pays for the links that have gone, on the list of jobs without a token (four). B left one job there, the
@@ -32702,6 +32799,8 @@ int main(int argc, char** argv) {
                                 {"relayomitgone", relayomitgone, 0},
                                 {"gapshown", gapshown, 0},
                                 {"gaponebin", gaponebin, 0},
+                                {"gapshort", gapshort, 0},
+                                {"gaptheirs", gaptheirs, 0},
                                 {"gapback", gapback, 0},
                                 {"gaptwo", gaptwo, 0},
                                 {"gapasked", gapasked, 0},
