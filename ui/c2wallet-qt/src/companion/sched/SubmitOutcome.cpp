@@ -20,7 +20,7 @@ bool is_rebuild_cause(const std::string& c)
            c == cause::SpentShapedOutput || c == cause::SandboxTooManyInputs ||
            c == cause::SandboxTooManyOutputs || c == cause::SandboxScriptsigTooLarge ||
            c == cause::SandboxTotalScriptsigTooLarge || c == cause::SandboxTooManySigops ||
-           c == cause::ScriptInvalid || c == cause::BadAssetLock;
+           c == cause::ScriptInvalid || c == cause::BadAssetLock || c == cause::Dust;
 }
 
 // Names the node's submit route never answers: its own unreachable switch
@@ -48,6 +48,7 @@ const char* const kNodeCauses[] = {
     cause::ScriptInvalid,
     cause::SpentShapedOutput,
     cause::BadAssetLock,
+    cause::Dust,
     cause::GateUnknown,
     cause::PoolDuplicate,
     cause::PoolFull,
