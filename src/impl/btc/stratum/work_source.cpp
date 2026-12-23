@@ -354,6 +354,9 @@ BTCWorkSource::cached_template(uint32_t* reserve_w_out, int64_t* reserve_s_out) 
 
 nlohmann::json BTCWorkSource::get_current_work_template() const
 {
+    // The share gate: no template, so the stratum layer sends no job.
+    if (job_gate_.held())
+        return nlohmann::json::object();
     // TemplateBuilder::build_template already shapes the result as a
     // GBT-style nlohmann::json in WorkData::m_data — exactly what stratum
     // sessions expect (previousblockhash, bits, version, curtime, mintime,
@@ -503,6 +506,14 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase(
     const std::vector<unsigned char>& payout_script,
     const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs) const
 {
+    if (job_gate_.refuses_job_on(prev_share_hash)) {
+        // A job on no share starts a chain, and this node may not start one
+        // now: no job, the session tries again.
+        core::stratum::CoinbaseResult held;
+        held.held = true;
+        held.held_reason = pool::JobGate::kNoShareToBuildOn;
+        return held;
+    }
     // The job's block must fit MAX_BLOCK_WEIGHT and MAX_BLOCK_SIGOPS_COST
     // (bad-blk-weight / bad-blk-sigops). A coinbase too large for the
     // template's room raises the mark (build_connection_coinbase_once); when
@@ -1748,6 +1759,9 @@ void BTCWorkSource::set_author_version_fn(std::function<int64_t()> fn)
 
 std::string BTCWorkSource::authorize_refusal(const std::string& username) const
 {
+    // The share gate first: no login while the node still downloads shares.
+    if (std::string why = job_gate_.reason(); !why.empty())
+        return why;
     std::function<int64_t()> author_version_fn;
     {
         std::lock_guard<std::mutex> lk(callback_mutex_);

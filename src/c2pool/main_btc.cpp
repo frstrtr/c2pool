@@ -102,6 +102,7 @@
 #include <core/pack.hpp>
 #include <core/hash.hpp>
 #include <core/stratum_server.hpp>
+#include <pool/share_gate_wiring.hpp>   // pool::run_share_gate, the mint's side of the share gate
 #include <core/address_utils.hpp>       // core::address_to_script (node-owner fee destination)
 #include <core/analytics_tag.hpp>        // --analytics-id / web.analytics_id
 #include <core/web_local_auth.hpp>       // --web-local-auth / web.local_auth, --web-local-host
@@ -2286,8 +2287,9 @@ int main(int argc, char* argv[])
     // Wire best-share lookup: BTCWorkSource asks via this fn to determine
     // prev_share_hash for new jobs. Returns the sharechain tip the local
     // node has built up to. Empty (uint256::ZERO) on cold start; the
-    // ref_hash callback then falls into its genesis branch — that ref_hash
-    // won't match peers, but it's the right answer pre-bootstrap.
+    // ref_hash callback then falls into its genesis branch, a new chain's
+    // first share. Whether such a job is built is the share gate's question
+    // (pool::run_share_gate below).
     work_source->set_best_share_hash_fn(
         [p2p_node_raw]() -> uint256 {
             if (!p2p_node_raw) return uint256::ZERO;
@@ -2817,6 +2819,13 @@ int main(int argc, char* argv[])
                 return uint256::ZERO;
             }
 
+            // A solve on a job that builds on no share starts a chain: only while
+            // the share gate serves and the node has no best share. A block it
+            // solved was submitted before the mint.
+            if (!pool::mint_makes_share("BTC-CREATE-SHARE", job.prev_share_hash, p2p_node_raw->share_gate_inputs(lk)))
+                return uint256::ZERO;
+            const std::size_t unverified = p2p_node_raw->tracker().chain.size() - p2p_node_raw->tracker().verified.size();
+
             // ── Call into btc::create_local_share ──
             // v35 path: dispatches internally based on share_version arg.
             // No merged_addrs (BTC v35 has no merged mining).
@@ -2938,6 +2947,7 @@ int main(int argc, char* argv[])
             lk.unlock();
 
             if (!share_hash.IsNull()) {
+                pool::log_chain_start("BTC-CREATE-SHARE", job.prev_share_hash, unverified);
                 // Retain the template's non-coinbase tx set keyed by THIS share's
                 // hash for the won-block reconstructor (#840 decode contract:
                 // [{"data": <raw-tx-hex>}, ...] in template order). A capture MISS
@@ -3148,6 +3158,17 @@ int main(int argc, char* argv[])
     // if a signal arrived during early init. That's fine — the `if` guard in
     // the lambda handles it.
     stratum_server_for_shutdown = std::move(stratum_server);
+
+    // The share gate (core/share_gate.hpp): no miners while this node has no
+    // best share and still asks peers for one. Set here, before ioc runs, so
+    // before the first login is read; then once a second. It ends with the
+    // first verified share, or once no peer gives what is asked for. With no
+    // peer connected it does not hold, except at a start with an empty store:
+    // until a peer answers or the first dials (start_outbound_connections()
+    // above) have ended.
+    if (p2p_node)
+        pool::run_share_gate(ioc, *p2p_node, work_source,
+                             [&stratum_server_for_shutdown] { return stratum_server_for_shutdown.get(); });
 
     // ââ Operator dashboard + graph_db stats persistence (H-STATS.944) ââ
     // Mirror of bch standup_pool_run (PR #1040 "stand up core::WebServer + graph_db

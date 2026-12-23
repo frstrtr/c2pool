@@ -99,6 +99,13 @@ inline uint256 mint_submitted_share(bip110::pool::Node* node_raw,
         return uint256::ZERO;
     }
 
+    // A solve on a job that builds on no share starts a chain: only while
+    // the share gate serves and the node has no best share. A block it
+    // solved was submitted before the mint.
+    if (!::pool::mint_makes_share("BIP110-CREATE-SHARE", job.prev_share_hash, node_raw->share_gate_inputs(lk)))
+        return uint256::ZERO;
+    const std::size_t unverified = node_raw->tracker().chain.size() - node_raw->tracker().verified.size();
+
     // (5) Caller-side mint-freshness gate — PoolConfig::STALE_SHARES
     // (=30). Refuse to extend a stale verified tip (a private low-diff
     // fork peers would reject). Genesis / unknown prev is exempt so the
@@ -192,6 +199,7 @@ inline uint256 mint_submitted_share(bip110::pool::Node* node_raw,
     lk.unlock();
 
     if (!share_hash.IsNull()) {
+        ::pool::log_chain_start("BIP110-CREATE-SHARE", job.prev_share_hash, unverified);
         // (3) F3: hand the template tx set to the node BEFORE broadcast
         // so the share is backable ([{"data": <raw-tx-hex>}, ...]).
         nlohmann::json tmpl_txs = nlohmann::json::array();

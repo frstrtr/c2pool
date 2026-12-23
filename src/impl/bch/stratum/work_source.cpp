@@ -316,6 +316,9 @@ BCHWorkSource::cached_template() const
 
 nlohmann::json BCHWorkSource::get_current_work_template() const
 {
+    // The share gate: no template, so the stratum layer sends no job.
+    if (job_gate_.held())
+        return nlohmann::json::object();
     // TemplateBuilder::build_template already shapes WorkData::m_data as the
     // GBT-style json stratum sessions consume (previousblockhash, bits,
     // version, curtime, mintime, height, coinbasevalue, transactions[]).
@@ -439,6 +442,9 @@ void BCHWorkSource::set_node_owner_fee(double pct, std::vector<unsigned char> sc
 // byte-for-byte.
 std::string BCHWorkSource::authorize_refusal(const std::string& username) const
 {
+    // The share gate first: no login while the node still downloads shares.
+    if (std::string why = job_gate_.reason(); !why.empty())
+        return why;
     // The login's payout: own legacy Base58, else CashAddr.
     std::vector<unsigned char> script;
     const auto match = core::classify_address_for_coin(
@@ -519,6 +525,14 @@ core::stratum::CoinbaseResult BCHWorkSource::build_connection_coinbase(
     // (require_job_snapshot) -- never a job whose shares cannot be minted.
     if (payout_script.empty())
         return {};
+    if (job_gate_.refuses_job_on(prev_share_hash)) {
+        // A job on no share starts a chain, and this node may not start one
+        // now: no job, the session tries again.
+        core::stratum::CoinbaseResult held;
+        held.held = true;
+        held.held_reason = pool::JobGate::kNoShareToBuildOn;
+        return held;
+    }
 
     auto wd = cached_template();
     if (!wd) return {};

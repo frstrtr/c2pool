@@ -71,6 +71,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         one_link_per_peer_test.cpp
         serve_from_storage_test.cpp
         own_share_store_test.cpp
+        share_gate_test.cpp   # the share gate on the node and work source, main_btc wiring
         share_remove_owns_data_test.cpp
         share_test.cpp
         stale_submit_classifier_test.cpp

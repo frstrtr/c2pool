@@ -550,12 +550,16 @@ add_executable(bip110_peer_info_snapshot_kat
     test/bip110_best_share_lock_kat.cpp     # best_share_hash reader discipline
     test/bip110_think_slot_kat.cpp          # think slot: released only by its cycle
     test/bip110_send_shares_lock_kat.cpp    # send_shares under the caller's lock
+    test/bip110_share_gate_kat.cpp          # no miners while shares are downloading (shared KAT)
     node.cpp
     protocol_actual.cpp
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
 )
 target_compile_definitions(bip110_peer_info_snapshot_kat PRIVATE __C2POOL_COIN_BIP110__=1
-    BIP110_POOL_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/node.cpp")
+    BIP110_POOL_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/node.cpp"
+    BIP110_MAIN_SRC="${CMAKE_SOURCE_DIR}/src/c2pool/main_bip110.cpp"
+    BIP110_SHARECHAIN_WIRING_SRC="${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/sharechain_wiring.hpp")
 target_link_libraries(bip110_peer_info_snapshot_kat
     bip110_coin
     c2pool_payout
