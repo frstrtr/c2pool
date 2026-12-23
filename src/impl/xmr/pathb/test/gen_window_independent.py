@@ -37,15 +37,19 @@
 #
 #  N rule (C13, K10). N(B) = max(1, floor((Z - 2 x OVH) / (2 x OUT))), OVH(16)
 #  = 89, OUT(16) = 34 + the varint length of the base reward B. Payees are the
-#  identities whose weight after shares is > 0. "whole oldest bins leave the
-#  window while payees exceed N(B), then the last bin is cut by carrier
-#  position ... kept while payees <= N(B)". READING (G4, mode 'A'): whole
-#  oldest bins leave while payees > N and more than one bin is left; if the one
-#  bin left still has payees > N, its entries are kept in the order q desc, id
-#  asc while payees <= N, and the first entry that would break it ends the
-#  cut. Mode 'B' (the other reading, printed only as a comment): the oldest
-#  bins leave until payees <= N, then the last bin that left comes back cut,
-#  entries kept in that order while payees <= N.
+#  identities whose weight after shares is > 0. "the bins are taken newest
+#  first while the payees that count stay <= N(B); the first bin that does not
+#  fit, when it is open at the tip ..., keeps its entries in the order q
+#  descending ..., then id ascending, while the payees stay <= N(B); when it is
+#  sealed it leaves whole; every older bin leaves". That is mode 'B' (the
+#  default): the oldest bins leave until payees <= N, then the last bin that
+#  left comes back cut, entries kept in that order while payees <= N, and the
+#  first entry that would break it ends the cut. Every bin of these cases is
+#  open, and every entry is a share of the chain's own, so the newest one, which
+#  the canon counts first, is the first in that order. Mode 'A' (the rule of
+#  n_rule_version 1, named only in a comment where it differs): whole oldest
+#  bins leave while payees > N and more than one bin is left; only the one bin
+#  left is cut.
 #
 #  Merge-back (C38, K11). "an owner or author identity whose aggregated window
 #  weight w (its own raw entries included) has w x B(A_t) < W x f_spend
@@ -149,8 +153,8 @@ def take_bins(bins, D_net, f_spend, B):
     return kept, 'end'
 
 
-def n_cut(kept, N, mode='A'):
-    """C13 N rule on kept bins (newest first); G4."""
+def n_cut(kept, N, mode='B'):
+    """C13 N rule on kept bins (newest first)."""
     def flat(bs):
         return [e for b in bs for e in b]
     bins = [list(b) for b in kept]
@@ -210,7 +214,7 @@ def split(R, wts):
     return amt
 
 
-def payout(case, n_mode='A'):
+def payout(case, n_mode='B'):
     kept, stop = take_bins(case['bins'], case['D_net'], case['f_spend'], case['B'])
     N = n_rule(case['hf'], case['Z'], case['B'])
     entries = n_cut(kept, N, n_mode)
@@ -308,6 +312,18 @@ def cases():
                base(Z=zN3, f_spend=10 ** 6, D_net=10 ** 18,
                     bins=[[E(5, 10 ** 9, 221), E(4, 10 ** 9, 222), E(3, 10 ** 9, 223)],
                           [E(2, 10 ** 9, 221), E(1, 10 ** 9, 224)]])))
+    six = [E(10 + i, 10 ** 9 + i, 240 + i) for i in range(6, 0, -1)]
+    older = [E(5, 10 ** 9 + 5, 249)]
+    cs.append(('n_fill_one_above', 'N = 5: one payee in the newest bin, six in the next: its newest four stay',
+               base(Z=178 + 80 * 5, f_spend=10 ** 6, D_net=10 ** 18,
+                    bins=[[Entry(17, 16, 10 ** 9, 250)], six, older])))
+    cs.append(('n_fill_one_later', 'N = 5: the same one share later: three of the next bin stay',
+               base(Z=178 + 80 * 5, f_spend=10 ** 6, D_net=10 ** 18,
+                    bins=[[E(18, 10 ** 9 + 7, 247), Entry(17, 16, 10 ** 9, 250)], six, older])))
+    cs.append(('n_fill_same_position', 'N = 3: three entries of one position in the next bin: the two lowest ids stay',
+               base(Z=zN3, f_spend=10 ** 6, D_net=10 ** 18,
+                    bins=[[E(9, 10 ** 9, 261)], [Entry(3, 8, 10 ** 9 + 3, 263), Entry(1, 8, 10 ** 9 + 1, 264),
+                                                Entry(2, 8, 10 ** 9 + 2, 262)]])))
     cs.append(('n_one_more_payee_in_entry', 'N = 3: the fourth payee is an owner share',
                base(Z=zN3, f_spend=10 ** 6, D_net=10 ** 18,
                     bins=[[E(3, 10 ** 9, 231), E(2, 10 ** 9, 232)], [E(1, 10 ** 9, 233, p=100)]])))
@@ -389,11 +405,11 @@ def emit(out):
     names = []
     for name, what, c in cs:
         amt, stop, N, kept = payout(c)
-        alt, _, _, _ = payout(c, 'B')
+        alt, _, _, _ = payout(c, 'A')
         assert c['R'] < 2 ** 64 and c['B'] < 2 ** 64 and c['f_spend'] < 2 ** 64
         w('// %s: %s. stop=%s, N=%d, payees=%d%s\n' % (
             name, what, stop, N, len(amt),
-            '' if alt == amt else '; N-cut reading B would differ'))
+            '' if alt == amt else '; the N rule of version 1 would differ'))
         w('inline constexpr Entry %s_e[] = {\n' % name)
         if not c['bins']:
             w('    {0, 0, 0, "0", 0, 0, 0, 0, 0},  // placeholder, n_entries = 0\n')

@@ -15,6 +15,8 @@
 //   n_rule(Z, hf, S_A) = N(B) = max(1, floor((Z - 2 OVH) / (2 OUT)))
 //                              = floor((Z/2 - OVH) / OUT) exactly; hf >= 17 capped
 //       at FCMP_PLUS_PLUS_MAX_MINER_OUTPUTS. [K10, K25, ruling 25 K-5]
+//   outputs_fit(Z, hf, S_A) = max(1, floor((Z - OVH) / OUT)), the same cap: the
+//       outputs a block holds for certain, N(B) without the Z/2 reserve. [K10]
 //   ovh(hf)         = 89 (hf 16) / 61 (hf 17).            [K24a]
 //   out_size(hf,S)  = 34 + V(S) (hf 16) / 84 + V(S) (hf 17); V = varint length of
 //       the base reward S_A. [K24b, ruling 17 H-3 / 20 Q-G]
@@ -111,6 +113,20 @@ inline std::uint64_t n_rule_half_form(std::uint64_t z, std::uint8_t hf, std::uin
         n = static_cast<std::uint64_t>(num) / out_size(hf, s_a);
         if (n < 1) n = 1;
     }
+    if (hf >= HF_VERSION_CARROT && n > FCMP_PLUS_PLUS_MAX_MINER_OUTPUTS)
+        n = FCMP_PLUS_PLUS_MAX_MINER_OUTPUTS;
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// outputs_fit (K10): how many outputs a coinbase in the zone Z holds whatever
+// their amounts are, N(B) without the Z/2 reserve and with N(B)'s own cap. It is
+// never under N(B). An output is counted at OUT, so a coinbase of that many
+// outputs weighs at most Z while no amount needs a longer varint than S_A.
+// ---------------------------------------------------------------------------
+inline std::uint64_t outputs_fit(std::uint64_t z, std::uint8_t hf, std::uint64_t s_a) noexcept {
+    std::uint64_t n = z > ovh(hf) ? (z - ovh(hf)) / out_size(hf, s_a) : 0;
+    if (n < 1) n = 1;
     if (hf >= HF_VERSION_CARROT && n > FCMP_PLUS_PLUS_MAX_MINER_OUTPUTS)
         n = FCMP_PLUS_PLUS_MAX_MINER_OUTPUTS;
     return n;
