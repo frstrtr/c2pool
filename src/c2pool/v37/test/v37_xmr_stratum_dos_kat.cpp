@@ -1363,35 +1363,40 @@ int main() {
     }
 
     // ── SD22 the open connections' submits first ────────────────────────────
+    // The open one is the last that logged in, and two closed ones wait before it: neither the order of the logins nor a
+    // round over all of them would take it first.
     {
         Rig R(opts());
         check("SD22 listener up", R.up());
-        int fy = -1, f1 = -1, f2 = -1;
-        const std::string jy = R.login(fy, "127.0.0.90", "");
+        int f1 = -1, f2 = -1, f3 = -1, fy = -1;
         const std::string j1 = R.login(f1, "127.0.0.91", "");
         const std::string j2 = R.login(f2, "127.0.0.92", "");
+        const std::string j3 = R.login(f3, "127.0.0.93", "");
+        const std::string jy = R.login(fy, "127.0.0.90", "");
         R.ver.allow(0);
         send_raw(f1, submit_req(1100, j1, 11000) + "\n" + submit_req(1101, j1, 11001) + "\n");
         const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
         send_line(f2, submit_req(1110, j2, 11010));
+        send_line(f3, submit_req(1130, j3, 11030));
         ::shutdown(f1, SHUT_WR);
         ::shutdown(f2, SHUT_WR);
+        ::shutdown(f3, SHUT_WR);
         R.ver.allow(1);
-        const bool closed = comes_true([&] { return R.L.stats().closed == 2 && R.ver.hashes.load() == 2; });
+        const bool closed = comes_true([&] { return R.L.stats().closed == 3 && R.ver.hashes.load() == 2; });
         send_line(fy, submit_req(1120, jy, 11020));   // unread while the first closed connection's submit is verified
         R.ver.allow(3);
         const std::string told = read_line(fy, 3000);
         const int shares = R.sink.shares.load();
         R.ver.allow(-1);
-        const bool all = comes_true([&] { return R.sink.shares.load() == 4; });
+        const bool all = comes_true([&] { return R.sink.shares.load() == 5; });
         R.L.stop();
         check("SD22 an open connection's submit is verified before the next one of a closed connection that waited longer; "
               "that one follows",
-              !jy.empty() && !j1.empty() && !j2.empty() && held && closed && reply_to(told, 1120) && !is_error(told) &&
-                  shares == 3 && all && R.L.stats().bans == 0,
+              !jy.empty() && !j1.empty() && !j2.empty() && !j3.empty() && held && closed && reply_to(told, 1120) &&
+                  !is_error(told) && shares == 3 && all && R.L.stats().bans == 0,
               "told='" + told.substr(0, 60) + "' shares then=" + std::to_string(shares) + " in all=" +
                   std::to_string(R.sink.shares.load()));
-        for (const int fd : {fy, f1, f2})
+        for (const int fd : {f1, f2, f3, fy})
             if (fd >= 0) ::close(fd);
     }
 
