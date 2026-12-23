@@ -20,11 +20,11 @@
 
 namespace c2w::companion::sched {
 
-// Every name below is copied string-for-string from master 7ab5099b0:
-//   node_coin_state.hpp:827,831,1088     inject-disabled, inject-type-unsupported,
+// Every name below is copied string-for-string from master 73d18430a:
+//   node_coin_state.hpp:832,836,1114     inject-disabled, inject-type-unsupported,
 //                                        inject-pool-parent-refused
-//   mempool.hpp:931-946                  inject_gate_name()
-//   tx_inject_pool.hpp:100-108           admit_name()
+//   mempool.hpp:1101-1119                inject_gate_name()
+//   tx_inject_pool.hpp:101-110           admit_name()
 //   inject_rate_limiter.hpp:83-98        verdict_name() / scoped_name()
 //   inject_sandbox.hpp:91-97             the sandbox verdict names
 // The `*-unknown` names are the node's own unreachable switch defaults;
@@ -48,6 +48,7 @@ inline constexpr const char* FeeAboveMax = "inject-fee-above-max";
 inline constexpr const char* ScriptInvalid = "inject-script-invalid";
 inline constexpr const char* SpentShapedOutput = "inject-spent-shaped-output";
 inline constexpr const char* BadAssetLock = "inject-bad-assetlocktx";
+inline constexpr const char* Dust = "inject-dust";
 inline constexpr const char* GateUnknown = "inject-unknown";
 // tx_inject_pool.hpp
 inline constexpr const char* PoolDuplicate = "inject-pool-duplicate";

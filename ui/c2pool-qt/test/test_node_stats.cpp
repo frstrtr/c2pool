@@ -16,8 +16,9 @@
 //   * hashrates print with the unit that puts the mantissa in [1, 1000).
 //   * call sites (source pins): PageOverview::refresh and PageMining::refresh
 //     read the payloads through these parsers, not the old keys.
+//   * the requests ApiClient sends: test_api_client.cpp.
 //
-// Links Qt6::Core only, runs headless.
+// Links Qt6::Core and Qt6::Network, runs headless.
 
 #include "../src/NodeStats.hpp"
 #include "SourcePin.hpp"
@@ -32,6 +33,8 @@
 #include <string>
 
 using namespace c2pool_qt;
+
+int apiClientFailures(int argc, char** argv);   // test_api_client.cpp
 
 namespace {
 
@@ -269,12 +272,13 @@ void testCallSites()
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     testDash();
     testLtc();
     testEdges();
     testCallSites();
+    failures += apiClientFailures(argc, argv);
     std::printf("%s (%d failure(s))\n", failures == 0 ? "OK" : "FAILED", failures);
     return failures == 0 ? 0 : 1;
 }

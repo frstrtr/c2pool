@@ -28,8 +28,8 @@ public:
     // (never the file content).
     static bool read(const std::string& path, c2w::secure::SecureString& out, std::string& why);
 
-    // Identity of the file without reading it: "ino:size:mtime_ns", or
-    // "missing" when it cannot be stat'ed. A blocked_token item retries when
+    // Identity of the file without reading it: "ino:size:mtime_ns:mode:owner",
+    // or "missing" when it cannot be stat'ed. A blocked_token item retries when
     // this changes (the operator fixed or rotated the file).
     static std::string fingerprint(const std::string& path);
 };

@@ -104,6 +104,7 @@ set(COMPANION_SOURCES
     sched/ChainView.cpp
     sched/ArmPolicy.cpp
     sched/TokenFile.cpp
+    sched/AdminToken.cpp
     sched/Config.cpp
     # The runner side of the queue file (merge + locks) and the operator
     # command line of c2wallet-qt-schedd (slice S2), still Qt-free.

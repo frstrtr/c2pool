@@ -255,6 +255,7 @@ std::string queue_to_json(const Queue& q)
     J node = J::object();
     node["url"] = q.node.url;
     node["token_file"] = q.node.token_file;
+    node["admin_token_file"] = q.node.admin_token_file;
     root["node"] = std::move(node);
 
     J d = J::object();
@@ -498,6 +499,7 @@ bool queue_from_json(const std::string& text, Queue& out, std::string& why)
     if (const J* n = rd.obj(root, "node", "queue")) {
         q.node.url = rd.str(*n, "url", "queue.node", q.node.url);
         q.node.token_file = rd.str(*n, "token_file", "queue.node");
+        q.node.admin_token_file = rd.str(*n, "admin_token_file", "queue.node");
     }
     if (const J* d = rd.obj(root, "defaults", "queue")) {
         Defaults& df = q.defaults;

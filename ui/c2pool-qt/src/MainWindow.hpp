@@ -42,6 +42,12 @@ private:
     void updateDaemonState(bool api_online);
     void loadSettings();
     void saveSettings() const;
+    /** Hand ApiClient the node token saved for its base URL in the active
+     *  profile (NodeToken.hpp), or none. */
+    void loadNodeToken();
+    /** Save the token in `text` for the current base URL and use it. */
+    void saveNodeToken(const QString& text);
+    void forgetNodeToken();
     /** Rebuild the profile combo contents from SettingsStore and
      *  select the currently active profile; signals are blocked so
      *  this is safe to call from change handlers. */
@@ -75,4 +81,5 @@ private:
 
     QTimer refreshTimer_;
     bool lastApiOnline_{false};
+    int nodeTokenChange_{0};   // counts the changes of ApiClient's node token
 };

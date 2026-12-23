@@ -13,7 +13,8 @@
 // the Scan & Plan commands), the system clock,
 // stdout/stderr and SIGTERM/SIGINT-aware sleeping between ticks. The control
 // token is never read from argv or the environment: only the runner reads it,
-// from the 0600 --token-file, at the moment of each request.
+// from the 0600 --token-file, at the moment of each request; the node token
+// (--admin-token-file) likewise, by the node transport.
 
 #include "../scan/QtRpcApi.hpp"
 #include "../sched/Clock.hpp"
@@ -65,10 +66,17 @@ int main(int argc, char** argv)
     env.out = &std::cout;
     env.err = &std::cerr;
     env.clock = &clock;
-    env.make_api = [](const std::string& url, std::string& why) -> std::unique_ptr<sched::NodeApi> {
-        auto api = sched::QtNodeApi::create(url, why);
-        if (api) api->set_stop_check([] { return g_stop != 0; });
+    const auto make_api = [](const std::string& url, const std::string& admin_token_file, std::string& why,
+                             int timeout_ms) -> std::unique_ptr<sched::NodeApi> {
+        auto api = sched::QtNodeApi::create(url, why, timeout_ms);
+        if (api) {
+            api->set_admin_token_file(admin_token_file);
+            api->set_stop_check([] { return g_stop != 0; });
+        }
         return api;
+    };
+    env.make_api = [make_api](const std::string& url, const std::string& admin_token_file, std::string& why) {
+        return make_api(url, admin_token_file, why, sched::QtNodeApi::kDefaultTimeoutMs);
     };
     // Scan & Plan: dashd over the loopback JSON-RPC (credentials from the 0600
     // file at each request), and the node scan with the node's own 120 s cap
@@ -78,10 +86,8 @@ int main(int argc, char** argv)
                       std::string& why) -> std::unique_ptr<c2w::companion::scan::RpcApi> {
         return c2w::companion::scan::QtRpcApi::create(url, auth_file, why);
     };
-    env.make_scan_api = [](const std::string& url, std::string& why) -> std::unique_ptr<sched::NodeApi> {
-        auto api = sched::QtNodeApi::create(url, why, 130000);
-        if (api) api->set_stop_check([] { return g_stop != 0; });
-        return api;
+    env.make_scan_api = [make_api](const std::string& url, const std::string& admin_token_file, std::string& why) {
+        return make_api(url, admin_token_file, why, 130000);
     };
     env.sleep_ms = [](int64_t ms) {
         while (ms > 0 && !g_stop) {

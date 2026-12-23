@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "SubmitOutcome.hpp"
 
+#include "AdminToken.hpp"
 #include "Json.hpp"
 
 namespace c2w::companion::sched {
@@ -20,7 +21,7 @@ bool is_rebuild_cause(const std::string& c)
            c == cause::SpentShapedOutput || c == cause::SandboxTooManyInputs ||
            c == cause::SandboxTooManyOutputs || c == cause::SandboxScriptsigTooLarge ||
            c == cause::SandboxTotalScriptsigTooLarge || c == cause::SandboxTooManySigops ||
-           c == cause::ScriptInvalid || c == cause::BadAssetLock;
+           c == cause::ScriptInvalid || c == cause::BadAssetLock || c == cause::Dust;
 }
 
 // Names the node's submit route never answers: its own unreachable switch
@@ -48,6 +49,7 @@ const char* const kNodeCauses[] = {
     cause::ScriptInvalid,
     cause::SpentShapedOutput,
     cause::BadAssetLock,
+    cause::Dust,
     cause::GateUnknown,
     cause::PoolDuplicate,
     cause::PoolFull,
@@ -206,10 +208,16 @@ Outcome classify_submit(const HttpReply& r, const std::string& our_txid)
                         "blocked: node refused the control token (no --control-plane-token-file on the node, "
                         "or a different token file); retries when the token file changes",
                         403);
+        std::string text;
+        switch (local_refusal(r, text)) {
+        case LocalRefusal::Token:
+            return make(State::BlockedToken, RetryClass::TokenChange, "http-403", "blocked: " + text, 403);
+        case LocalRefusal::NotLocal:
+            return make(State::BlockedNode, RetryClass::Operator, "http-403", "blocked: " + text, 403);
+        case LocalRefusal::None: break;
+        }
         return make(State::BlockedNode, RetryClass::Operator, "http-403",
-                    "blocked: node refused the request as not local (" + (err.empty() ? c : err) +
-                        "); is a proxy in the path?",
-                    403);
+                    "blocked: node refused the request (HTTP 403: " + (err.empty() ? c : err) + ")", 403);
     }
     if (r.status == 503)
         return make(State::BlockedNode, RetryClass::Slow, "http-503",

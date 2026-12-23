@@ -56,6 +56,7 @@ inline constexpr int64_t kRestartSlackSeconds = 5;
 
 struct SchedulerOptions {
     std::string token_file;         // overrides queue.node.token_file when non-empty
+    std::string admin_token_file;   // the node token's (AdminToken.hpp): a blocked_token item retries when either changes
     int64_t is_hold_secs = 600;     // WAIT_FOR_ISLOCK_TIMEOUT_SECS (mempool.hpp:223)
     int64_t reorg_check_every = 10; // ticks between getblockhash re-checks of a mined item
     int64_t body_window = kBodyWindow;
@@ -84,6 +85,7 @@ public:
 
     Queue& queue() { return q_; }
     std::string token_path() const;
+    std::string tokens_fingerprint() const; // of both token files
 
 private:
     enum class ArmTry { Armed, NotArmed, Diverted };
