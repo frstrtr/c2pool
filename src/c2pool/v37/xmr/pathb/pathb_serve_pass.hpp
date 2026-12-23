@@ -215,14 +215,16 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
 //               miner halted, its queued hits handed back and each run through withdraw_miner_job to the hit function
 //               (main's on_hit), the gate open or closed
 //   3 kept      one run_kept() pass over the kept own shares
-//   4 listener  its loop joined and the queued submits taken over (take_over), then every own share that waits, those
-//               submits with it, written to its file (keep, WaitingSharesFile). Only then the queued submits that claim a
+//   4 listener  its loop joined and the queued submits taken over (take_over). --arm-order p2p-first: the parked Monero
+//               blocks re-announced, as in 5: a block found before the stop waits neither for the write nor for the claims
+//               that follow. Then every own share that waits, those submits with it, written to its file (keep,
+//               WaitingSharesFile). Only then the queued submits that claim a
 //               Monero block are hashed (run_claims), so that a block goes out now: nobody believes a claim, so all that is
 //               queued can be one, and the service that runs the node ends it 120 s after the signal
 //               (scripts/xmr-node/c2pool-xmr.service). What is on the disk by then is kept. Then the listener stopped: from
 //               here on nobody finds a Monero block, so none can be parked
-//   5 announce  --arm-order p2p-first only: the parked Monero blocks re-announced once (P2pBlockPublisher::
-//               reannounce_parked), before the saves of 8 and 10 (not before the first write of 4). It reads the native
+//   5 announce  --arm-order p2p-first only: the parked Monero blocks re-announced once more, for one found among those
+//               claims (P2pBlockPublisher::reannounce_parked), before the saves of 8 and 10. It reads the native
 //               index and the parked set, and
 //               changes nothing that a later step reads. It ends no block: what reaches nobody stays parked for 9. For
 //               each parked block it waits for the network thread to take the frame, and everything below waits behind
@@ -243,7 +245,7 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
 struct OrderedStop {
     bool gate_closed = false;               // the gate read at step 2
     std::optional<MinerWithdraw> hits;      // step 2's withdraw; none: no CPU miner
-    bool reannounced = false;               // steps 5 and 9 ran
+    bool reannounced = false;               // the re-announces of steps 4, 5 and 9 ran
     std::vector<std::string> not_run;       // the written steps not run, by name
 };
 
@@ -261,7 +263,7 @@ struct OrderedStopOps {
     std::function<void()> stop_relay;
     std::function<void()> save;
     bool p2p_first = false;                                              // --arm-order p2p-first
-    std::function<void(bool last)> reannounce;                           // false: step 5's, it ends no block; true: 9's
+    std::function<void(bool last)> reannounce;                           // false: 4's and 5's, they end no block; true: 9's
     std::function<void()> stop_backend;
 };
 
@@ -273,6 +275,7 @@ OrderedStop ordered_stop(Ops& ops) {
     s.hits = ops.run_hits(s.gate_closed);
     ops.run_kept();
     ops.take_over();
+    if (ops.p2p_first) ops.reannounce(/*last=*/false);  // the blocks found before the stop: nothing below may delay them
     ops.keep(/*last=*/false);
     ops.run_claims();
     ops.stop_listener();

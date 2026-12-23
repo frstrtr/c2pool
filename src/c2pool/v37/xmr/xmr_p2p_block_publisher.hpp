@@ -280,12 +280,12 @@ public:
     // it; one frame from the retained bytes; THE found event when a peer
     // took it; else abandoned or parked again, as a tick leaves it). Nothing
     // parked: nothing sent.
-    // A stop that makes two passes ends no block in the first one (`last`
-    // false): what reached nobody stays parked, also when it is out of
+    // A stop that makes more than one pass ends no block before the last one
+    // (`last` false): what reached nobody stays parked, also when it is out of
     // attempts or window, and one our own best chain does not carry now stays
-    // without a frame. The first pass's frame counts as an attempt; the last
+    // without a frame. The frames of those passes count as attempts; the last
     // pass sends its own and then ends what is out of attempts, so at a stop,
-    // and only there, a block may get one frame above max_attempts.
+    // and only there, a block may get a frame a pass above max_attempts.
     // Each frame waits for the peer pool's thread, up to the bound in its
     // broadcast_notify when that thread hangs.
     void reannounce_parked(bool last = true) { run_parked(now_ms(), /*every=*/true, /*ends=*/last); }

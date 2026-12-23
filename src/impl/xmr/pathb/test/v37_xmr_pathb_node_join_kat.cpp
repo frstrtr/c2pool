@@ -43,9 +43,11 @@
 //              rows it keeps from before that join it takes the heavier side,
 //              over those of its chain alone it cannot; they go by themselves
 //              after 1,152 shares
-//   joinagain  over the Monero rows a joined node keeps, a new node makes the
-//              same join again; with the lowest of them gone it cannot: no row
-//              more is kept than that join reads;
+//   joinagain  over the Monero rows that a joined node's chain asks for by
+//              itself (chain_rows_floor), a new node makes the same join again;
+//              with the lowest of them gone it cannot: the chain asks for no
+//              row more than that join reads. For its first 1,152 shares the
+//              node keeps the rows of before too (shutout);
 //   x1         a joined node: a fork at or below x1 (above the journal base)
 //              takes the joiner path by a body and by headers;
 //   reask      E-72: claimed leaves asked again after a switch by the

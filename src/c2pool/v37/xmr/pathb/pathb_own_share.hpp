@@ -205,8 +205,10 @@ private:
 };
 
 // EVERY OWN SHARE THAT HAS NO END YET as the node stops, a row each and each once (WaitingSharesFile::write):
-//   submits   the queued submits that no hash was made for (StratumListener::take_over): the job by the arrival rule. When
-//             the node cannot judge an own share now, that is no reason to leave one out: its job is enough then
+//   submits   the queued submits that no hash was made for, or that are proven and were called stale here
+//             (StratumListener::take_over): the job by the arrival rule. When the node cannot judge an own share now, that is
+//             no reason to leave one out: its job is enough then. A job is read once, and the late rule, which may wait for
+//             the node, is asked once for a Monero parent, however many submits stand on it
 //   kept      the shares that a RandomX failure keeps (OwnShareRunner)
 //   relay     what waits for an input, for the node or for a place in a list (PathbRelayNode::own_unplaced)
 // `no_job`: the submits whose job is not held any more, or was taken back for good before they came: they are stale, as a
@@ -229,20 +231,35 @@ StopShares waiting_at_stop(Relay& relay, const OwnShareRunner& runner, const Pat
     const auto add = [&](std::optional<WaitingShare> w) {
         if (w) rows.insert_or_assign(w->id, std::move(*w));
     };
-    const auto share = [&](const PathbJob& job, std::uint32_t nonce) {
-        ReceiptBodyV3 r = job.body;
+    const auto share = [&](ReceiptBodyV3 r, std::uint64_t h, std::uint32_t nonce) {
         r.blob.nonce = nonce;
-        add(waiting_share(chain_id, p, r, job.h));
+        add(waiting_share(chain_id, p, r, h));
     };
+    struct JobOf {  // what a row takes of a job
+        ReceiptBodyV3 body;
+        std::uint64_t h = 0;
+    };
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::optional<JobOf>> held;  // by template id and extra nonce
+    std::map<Hash32, bool> late;  // the late rule's answer by the job's Monero parent
     for (const auto& s : submits) {
-        std::optional<IssuedJob> j = jobs.issued(s.template_id, s.extra_nonce, s.arrival);
-        if (!j && !can_judge) j = jobs.network_job(s.template_id, s.extra_nonce);
-        if (j)
-            share(j->job, s.nonce);
+        const auto [it, first] = held.try_emplace(std::make_pair(s.template_id, s.extra_nonce));
+        if (first)
+            if (const std::optional<IssuedJob> j = jobs.network_job(s.template_id, s.extra_nonce))
+                it->second = JobOf{j->job.body, j->job.h};
+        const std::optional<JobOf>& job = it->second;
+        std::optional<bool> counts = job ? jobs.counts_by_order(s.template_id, s.arrival) : std::optional<bool>(false);
+        if (job && !can_judge) counts = true;
+        if (!counts) {
+            const auto [a, ask] = late.try_emplace(job->body.blob.prev_id, false);
+            if (ask) a->second = jobs.share_counts(s.template_id, a->first, s.arrival);
+            counts = a->second;
+        }
+        if (*counts)
+            share(job->body, job->h, s.nonce);
         else
             ++out.no_job;
     }
-    for (const OwnShare& o : runner.kept_shares()) share(o.job, o.nonce);
+    for (const OwnShare& o : runner.kept_shares()) share(o.job.body, o.job.h, o.nonce);
     for (WaitingShare& w : relay.own_unplaced()) add(std::move(w));
     for (auto& [id, w] : rows) out.rows.push_back(std::move(w));
     return out;

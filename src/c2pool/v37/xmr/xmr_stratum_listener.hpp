@@ -488,8 +488,10 @@ public:
 
     // THE SUBMITS THAT NOBODY HAS HASHED, for the caller, who keeps them for the next start (after stop_intake; not on the
     // listener thread). The loop ends; a queued submit is named by its job, its nonce and its number, and stays queued.
-    // With them those that left the queue after the intake stop without a hash, because this node could not compute one:
-    // their miner is gone and cannot send them again. One whose fields do not parse, or whose job has left the ring of its
+    // With them those that left the queue after the intake stop without a hash, because this node could not compute one, and
+    // those whose work is proven and which do not count here ("Stale share"): a node that cannot judge has taken its jobs
+    // back, and that is no end of a share, so the caller decides (waiting_at_stop).
+    // Their miner is gone and cannot send them again. One whose fields do not parse, or whose job has left the ring of its
     // session, is no share here. Called again it names what is left.
     struct Unjudged {
         std::uint32_t template_id = 0;
@@ -526,6 +528,11 @@ public:
             }
         }
         return n;
+    }
+    // The most submits that can be queued with `o`: those of the open connections and as many of closed ones (kept_cap), and
+    // of each connection, open or closed, one more that claims a Monero block (keep_claim, close_client).
+    static std::size_t queue_most(const StratumListenerOptions& o) {
+        return 2 * o.max_clients * o.max_pending_submits + 2 * o.max_clients;
     }
     // The queued submits that claim a Monero block (after take_over()).
     std::size_t claims_queued() const { return m_claims; }
@@ -2012,8 +2019,10 @@ private:
         if (proof == strat::SubmitProof::Met || proof == strat::SubmitProof::NotChecked || went) give_back(*c);
         // not judged: the same share may come again and is no repeated one then
         if (proof == strat::SubmitProof::NotChecked && s.pair) forget(*c, *s.pair);
-        // after the intake stop nobody can send it again: it goes to the next start (take_over)
-        if (proof == strat::SubmitProof::NotChecked && intake_stopped())
+        // after the intake stop nobody can send it again: it goes to the next start (take_over), and so does one with proven
+        // work that does not count here: a proven one gets no other error than "Stale share"
+        if ((proof == strat::SubmitProof::NotChecked || (proof == strat::SubmitProof::Met && c->last_reply_error)) &&
+            intake_stopped())
             if (const std::optional<Unjudged> u = unjudged(*c, s)) m_unhashed.push_back(*u);
         if (c->last_reply_error) {
             m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
@@ -2116,7 +2125,7 @@ private:
     std::size_t              m_pending_total = 0;      // submits queued, all connections (listener thread)
     std::size_t              m_kept_total = 0;         // ... those of closed connections among them
     std::size_t              m_claims = 0;             // ... those that claim a Monero block among them
-    std::vector<Unjudged>    m_unhashed;               // left the queue after the intake stop without a hash: at most what was queued
+    std::vector<Unjudged>    m_unhashed;               // left the queue after the intake stop with no hash, or proven and stale: at most what was queued
     bool                     m_taken_over = false;     // take_over() was called since the start
     std::uint64_t            m_mainchain_target = 0;   // the newest template's Monero target (0: none)
     std::uint64_t            m_turn = 1;               // the turn of service_submits() (next_due)
