@@ -17235,7 +17235,7 @@ bool gate_open(Harness& h, std::size_t i) {
 }
 // Monero goes on by Fresh + 1 heights and no carrier comes: a tip on Monero's newest block is too old then for work at
 // the current height. Only from there on does anything hold the gate, and frames in hand the mark: for one P-53 = 11 s by the
-// clock, from the first HELLO on (an empty store: from its first carrier on) or from an adoption on.
+// clock, once: from the first HELLO on, at an empty store from its first carrier or its adoption on.
 void old_tip(Harness& h) { h.tick_monero(pb::kRuledLaneParams.fresh_max + 1); }
 bool tip_old(Harness& h, std::size_t i) {
     return h.mon_tip + 1 > h[i].tree().best().h + pb::kRuledLaneParams.fresh_max;
@@ -28602,8 +28602,9 @@ void viikept() {
 //            behind): these 6 s of the node's own hashing are part of the 11 s: open at 11 s by the clock. J sends each
 //            carrier on to A, and A checks it too: that takes no time here (the harness has one clock).
 // gatekept's rig (C's claim open, B's tip handed to the joiner), the frame in hand at an old tip:
-//   adopted  it comes after the wait: open by the claim. B's chain is heavier: J adopts it, its tip old too: no mark in
-//            that batch, shut for P-53 from the adoption on, then the line;
+//   adopted  B's chain is heavier: J adopts it, its tip old too. The adoption begins no second wait. After the first one the
+//            gate is open by the claim, and after the adoption too, the mark in its batch, the frame still in hand. 5 s
+//            into the first one: no mark in that batch, shut for the 6 s that are left, then the line;
 //   attempt  5 s of the wait, then a join attempt that B leaves unserved after its first page: the attempt holds nothing,
 //            the frame alone does for the 6 s that are left; open from then on, in the attempt and after it.
 struct StarveOut {
@@ -28731,29 +28732,35 @@ void gatestarved() {
                   && s.line_pos == s.a_pos && s.at_a,
           "gatestarved hashing: the node's own hashing is part of the 11 s: jobs at P-53 by the clock (after " +
                   std::to_string(s.open_s) + " s; " + s.str() + ")");
-    {
-        KeptRig r(7700, true);
+    for (const bool inside : {false, true}) {  // the adoption after the wait, and 5 s into it
+        const std::string name = std::string("gatestarved adopted, ") + (inside ? "inside the wait: " : "after the wait: ");
+        const int gone = inside ? 5 : 4;  // the seconds of J with the frame in hand before the attempt
+        KeptRig r(inside ? 7720 : 7700, true, !inside);
         pb::PathbNode& n = r.nj();
         old_tip(r.h);
         r.rj().test_park(77, r.copies[0]);
         ViiReads before, after;
-        r.pace(4, before);
+        r.pace(static_cast<std::uint64_t>(gone), before);
         const bool ncu = !n.caught_up() && r.n_lines() == 0;
         const std::optional<pb::JoinStep> st = r.rj().join_step();
         const bool adopted = st && st->report && st->report->end == pb::AttemptEnd::Completed && st->switched && st->sw.replaced;
         const bool old_too = r.h.mon_tip + 1 > n.tree().best().h + fresh;
+        const bool in_hand = !n.nothing_in_hand();
+        const bool mark = st && st->adopt_caught_up && !n.adopt_due() && n.caught_up();
         const bool no_mark = st && !st->adopt_caught_up && n.adopt_due() && !n.caught_up() && r.n_lines() == 0;
         r.pace(static_cast<std::uint64_t>(p53) + 4, after);
-        std::printf("  gatestarved adopted: before %s; K_NCU %d; the attempt's end %s, adopted %d, its tip old %d, no mark %d; "
-                    "after %s; lines %zu\n",
-                    before.str().c_str(), ncu ? 1 : 0, vii_end_text(st).c_str(), adopted ? 1 : 0, old_too ? 1 : 0,
-                    no_mark ? 1 : 0, after.str().c_str(), r.n_lines());
-        check(r.ok && r.handed && r.round_over && ncu && before.held == 0 && before.open == 4 && adopted && old_too,
-              "gatestarved adopted: setup (the wait over before the frame came, the gate open by a claim; B's heavier chain "
-              "adopted)");
-        check(no_mark, "gatestarved adopted: the frame still in hand: no mark in the adoption's batch");
-        check(after.held == p53 - 1 && after.open == 5 && r.n_lines() == 1 && n.caught_up(),
-              "gatestarved adopted: shut for P-53 from the adoption on, then the line (" + after.str() + ")");
+        std::printf("  %sbefore %s; K_NCU %d; the attempt's end %s, adopted %d, its tip old %d, the frame in hand %d; the mark "
+                    "with it %d, none %d; after %s; lines %zu\n",
+                    name.c_str(), before.str().c_str(), ncu ? 1 : 0, vii_end_text(st).c_str(), adopted ? 1 : 0,
+                    old_too ? 1 : 0, in_hand ? 1 : 0, mark ? 1 : 0, no_mark ? 1 : 0, after.str().c_str(), r.n_lines());
+        check(r.ok && r.handed && r.round_over && ncu && before.held == (inside ? gone : 0)
+                      && before.open == (inside ? 0 : gone) && adopted && old_too && in_hand,
+              name + "setup (B's heavier chain adopted, the frame still in hand)");
+        check(inside ? no_mark : mark, name + (inside ? "no mark in the adoption's batch" : "the mark is in the adoption's batch"));
+        const int left = inside ? p53 - 1 - gone : 0;  // the shut reads that are left of the one wait
+        check(after.held == left && after.open == p53 + 4 - left && r.n_lines() == 1 && n.caught_up(),
+              name + "the adoption begins no second wait: shut for " + std::to_string(left) + " s, then open to the end, one line ("
+                      + after.str() + ")");
     }
     {
         KeptRig r(7750, false, false);
@@ -28794,18 +28801,23 @@ void gatestarved() {
 // nothing else to wait for. Read at the HELLO, then after each tick for 30 s:
 //   fresh  Monero exactly Fresh heights past J's tip: the HELLO itself opens the gate, and that is told; a job then, and
 //          open at every read;
-//   old    one height more: shut for P-53 from the HELLO on, then open to the end.
+//   old    one height more: shut for P-53 from the HELLO on, then open to the end;
+//   turns  as fresh, with a frame in hand from the HELLO on, and Monero goes one height further at 5 s: open until then, shut
+//          for what is left of the wait since the HELLO, open from its 11th second to the end.
 struct RoundOut {
     bool ok = false, round = false, at_hello = false, job = false;
     int held = 0, open = 0, late = 0;  // the reads; `late`: shut after an open one
     std::uint64_t opens = 0, open_s = 0;  // the openings told by the HELLO; the first open read after it
+    std::uint64_t shut_s = 0;             // the last shut read after it
     std::string str() const {
         return "open at the HELLO " + std::to_string(at_hello ? 1 : 0) + " (told " + std::to_string(opens) + ", a job " +
                std::to_string(job ? 1 : 0) + "); held " + std::to_string(held) + ", open " + std::to_string(open) +
-               ", the first after " + std::to_string(open_s) + " s, shut again " + std::to_string(late);
+               ", the first after " + std::to_string(open_s) + " s, shut again " + std::to_string(late) +
+               ", the last shut one after " + std::to_string(shut_s) + " s";
     }
 };
-RoundOut round_alone(std::uint32_t nonce, std::uint64_t ahead) {
+// `turns_s`: Monero goes one height further in that second after the HELLO, and a frame is in hand all the time (0: neither).
+RoundOut round_alone(std::uint32_t nonce, std::uint64_t ahead, std::uint64_t turns_s = 0) {
     RoundOut o;
     DepRig r(nonce, false, 0, ahead);
     o.ok = r.walked;
@@ -28817,11 +28829,14 @@ RoundOut round_alone(std::uint32_t nonce, std::uint64_t ahead) {
     o.at_hello = gate_open(r.h, r.j.node);
     o.opens = r.rj().gate_opens();
     o.job = r.h.job(r.j.node, 3, nonce + 50).has_value();
+    if (turns_s != 0) r.rj().test_park(77, r.copies[0]);  // never run again
     for (std::uint64_t k = 1; k <= 30; ++k) {
         r.h.now += 1;
+        if (k == turns_s) r.h.tick_monero();
         r.rj().tick();
         const bool open = gate_open(r.h, r.j.node);
         if (open && o.open == 0) o.open_s = k;
+        if (!open) o.shut_s = k;
         if (!open && o.open > 0) ++o.late;
         ++(open ? o.open : o.held);
         r.rj().pump();
@@ -28843,6 +28858,15 @@ void gateround() {
     check(o.ok && o.round, "gateround old: setup (the first round open, nothing in hand, Monero Fresh + 1 past J's tip)");
     check(!o.at_hello && !o.job && o.held == p53 - 1 && o.open_s == pb::kAbandonTimeoutDefault && o.late == 0,
           "gateround old: shut for P-53 from the HELLO on, then open to the end (" + o.str() + ")");
+    const int turns = 5;
+    const RoundOut t = round_alone(7990, fresh, static_cast<std::uint64_t>(turns));
+    std::printf("  gateround turns: %s\n", t.str().c_str());
+    check(t.ok && t.round && t.at_hello && t.job && t.open_s == 1,
+          "gateround turns: setup (the first round open, Monero Fresh heights past J's tip; a job at the HELLO, and one second "
+          "later with a frame in hand)");
+    check(t.held == p53 - turns && t.late == t.held && t.shut_s == pb::kAbandonTimeoutDefault - 1 && t.open == 30 - t.held,
+          "gateround turns: the tip turns old at 5 s, a frame in hand: shut for what is left of the wait since the HELLO, then "
+          "open to the end (" + t.str() + ")");
 }
 
 // gatewake (pathb_serve_wake.hpp): the opening of the template gate is told, so that the first job does not wait for the

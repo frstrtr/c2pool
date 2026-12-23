@@ -3670,11 +3670,15 @@ struct WaitRig {
     // From the reply in the hands of `edit` on, the server behind `peer` is late; then its frames come.
     void hold_back(std::uint64_t peer) { late.try_emplace(peer); }
     void let_come(std::uint64_t peer) {
+        due(peer);
+        links.run();
+    }
+    // The same, not delivered yet.
+    void due(std::uint64_t peer) {
         if (const auto l = late.find(peer); l != late.end()) {
             for (std::vector<std::uint8_t>& f : l->second) links.inbox.emplace_back(peer, std::move(f));
             late.erase(l);
         }
-        links.run();
     }
     // The server behind `peer` places the carriers of `a` it does not hold.
     void follow(std::uint64_t peer, const KatNode& a) {
@@ -4045,7 +4049,8 @@ void waitlisted() {
 
 // The pool moves on while the node compares: the best chain ends 3 k up, its server is at 4 k by then. After the hand-over
 // the first round toward that tip is open. Where the chain taken is old by then, no job stands on it: the node catches up
-// first. Where it is fresh, jobs at once. Then the store gets its mark.
+// first. Where it is fresh, jobs at once and to the end: a frame in hand from the adoption on (parked, never run again) and
+// the catch-up's page with its bodies to come hold none, no more than the round. Then the store gets its mark.
 void wait_behind(bool old) {
     const std::string name = std::string("waitbehind, ") + (old ? "an old tip: " : "a fresh tip: ");
     WaitRig w;
@@ -4082,13 +4087,43 @@ void wait_behind(bool old) {
     check(started && best && st && st->switched && st->sw.uncompared == 1 && at == 3 * kBatch && behind == old
                   && w.node().first_round_open(),
           name + "setup (a server silent to its limit; the best chain taken at its tip of before, the first round open)");
-    check((s0 == pb::TemplateStatus::CatchingUp) == old && s0 != pb::TemplateStatus::NoPathbPeer
-                  && s0 != pb::TemplateStatus::RestsOnClaims && !w.node().caught_up() && w.kv->data.count(mark) == 0,
+    check(s0 == (old ? pb::TemplateStatus::CatchingUp : pb::TemplateStatus::Ok) && !w.node().caught_up()
+                  && w.kv->data.count(mark) == 0,
           name + (old ? "no job on the tip that is as old as the comparison" : "a job at once after the adoption") +
                   "; no mark in the adoption batch (status " + std::to_string(static_cast<int>(s0)) + ")");
+    if (!old)
+        w.relay->test_park(m, *pb::encode_fc_carrier(0, *F->bodies.get(F->store.best_tip()), pb::kRuledLaneParams.r_max));
+    int reads = 0, shut = 0, coming = 0;  // until the mark, before each frame of the wire; `coming`: bodies still to come
+    bool in_hand = true, page = false;    // a frame in hand at every read; a page of headers of the best chain's server came
+    const auto deliver = [&] {
+        w.relay->pump();
+        do {
+            const pb::PathbNode& n = w.node();
+            if (!n.caught_up()) {
+                ++reads;
+                if (n.gate_held()) ++shut;
+                if (page && !n.holds_tip(H->store.best_tip())) ++coming;
+                in_hand = in_hand && !n.nothing_in_hand();
+            }
+            if (!w.links.inbox.empty()) {
+                const auto& [p, f] = w.links.inbox.front();
+                page = page || (p == hh && f.size() > 100 && f[0] == pb::kOpFcHeaders);
+            }
+        } while (w.links.step());
+    };
     w.edit = nullptr;
-    w.let_come(m);  // it answers after all: the joiner's pages, too late for their requests, then the catch-up's
-    for (int i = 0; i < 60 && !w.node().caught_up(); ++i) w.second();
+    w.due(m);  // it answers after all: the joiner's pages, too late for their requests, then the catch-up's
+    deliver();
+    for (int i = 0; i < 60 && !w.node().caught_up(); ++i) {
+        w.h.now += 1;
+        w.relay->tick();
+        deliver();
+    }
+    if (!old)
+        check(coming >= 1 && in_hand && shut == 0,
+              name + "a frame in hand and a page with its bodies to come hold no job after the adoption (reads " +
+                      std::to_string(reads) + ", shut " + std::to_string(shut) + ", bodies to come at " +
+                      std::to_string(coming) + ")");
     check(w.node().tree().best().id == H->store.best_tip() && w.node().caught_up() && w.kv->data.count(mark) != 0,
           name + "the node catches up to the tip its peers name now, then the store gets its mark (" +
                   std::to_string(w.node().tree().best().pos) + ")");

@@ -3840,7 +3840,7 @@ private:
         const std::vector<std::pair<std::uint64_t, Hash32>> ahead =
                 compared ? named_tips() : std::vector<std::pair<std::uint64_t, Hash32>>{};
         const bool behind = !ahead.empty();
-        wait_from_ms_ = gate_now_ms_;  // the wait for the neighbours begins anew, before drain_done asks for it
+        begin_wait();  // the first chain of a node that started without one; before drain_done asks for it
         const bool drained = !behind && drain_done();
         not_caught_up_ = ncu && !drained;
         ncu_due_ = drained || behind ? NcuDue::None : NcuDue::Adopted;
@@ -4835,10 +4835,10 @@ private:
     bool wait_left() const {
         return tip_behind() && (!wait_from_ms_ || gate_now_ms_ < *wait_from_ms_ + cfg_.abandon_timeout_s * 1000);
     }
-    // The wait begins once after a start, where the node first has both a chain and a pool node linked (a HELLO, or the first
-    // carrier above the first position): without one of the two no job goes out for that reason alone (make_template). It
-    // begins anew at an adoption (adopt) and nowhere else: no frame, no page and no other chain begins it, so no neighbour
-    // can make it longer.
+    // The wait begins once after a start, where the node first has both a chain and a pool node linked (a HELLO, the first
+    // carrier above the first position, or the adoption at a node that started without a chain): without one of the two no
+    // job goes out for that reason alone (make_template). Nothing begins it again: no frame, no page, no other chain, and no
+    // adoption at a node that has a chain. So no neighbour can make it longer.
     void begin_wait() {
         if (!wait_from_ms_ && !at_first_position() && !peers_.empty()) wait_from_ms_ = gate_now_ms_;
     }
@@ -4953,7 +4953,7 @@ private:
     std::map<std::uint64_t, Delivery> hp_body_;  // the last delivery of a body asked by FetchBodies, per server
     std::uint64_t gate_now_ms_ = 0;       // the gate clock: the caller's time (ms)
     std::uint64_t gate_busy_ms_ = 0;      // ... and the node lock's busy total then (ms)
-    std::optional<std::uint64_t> wait_from_ms_;  // where on it the wait for the neighbours began (begin_wait, adopt)
+    std::optional<std::uint64_t> wait_from_ms_;  // where on it the wait for the neighbours began (begin_wait)
     bool poisoned_ = false;
     bool signed_ = false;        // the launch sign written in this session (sign_chain)
     bool sign_refused_ = false;  // ... or refused, and the node stopped

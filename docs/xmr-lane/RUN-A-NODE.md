@@ -349,10 +349,11 @@ behind. Then a job could not find a Monero block any more, and the node first wa
 for its peers (`template=catching up ...`): 11 s at most by the clock
 (`--pathb-abandon-timeout`) from the moment it took the chain, whatever is still
 missing by then, its own checks included. After that it gives jobs on the old block
-and goes on catching up beside them. The same wait comes once at a node that had a
-chain at its start and had not caught up before, from its first linked pool node on,
-and at one that verifies its chain itself, from the first share on. No peer can make
-it longer. When a peer offers another chain later, the node compares it beside the
+and goes on catching up beside them. At a node that had a chain at its start and had
+not caught up before, the wait runs from its first linked pool node on, and at one
+that verifies its chain itself from the first share on. It comes once after a start:
+no peer can make it longer, and a chain that the node takes over later does not begin
+it again. When a peer offers another chain later, the node compares it beside the
 jobs, however long that peer takes. A `--pathb-launch` order does not count while the
 node compares.
 
