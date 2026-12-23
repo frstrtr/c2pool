@@ -317,7 +317,7 @@ inline std::string store_room_line(const StoreRoom& r) {
     const std::string has = r.path.empty() ? std::string() : ", and " + std::to_string(r.free) + " bytes are free in " + r.path;
     if (r.failed)
         return "store: a write failed when this node took over another chain of the pool: " + needs + has +
-               ". No old share was deleted. Stop the node, make that room if it is not there, and start it again: it gives no "
+               ". No old share was deleted. Make that room if it is not there, then stop the node and start it again: it gives no "
                "work until then";
     return "store: too little free room to take over the pool's chain: " + needs + has +
            ". Nothing was written and nothing was deleted, and the miners of this node get no work. Make room: it goes on by "

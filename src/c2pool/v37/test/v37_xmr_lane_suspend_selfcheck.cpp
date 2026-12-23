@@ -43,11 +43,18 @@
 //   LS15 the late node's cause and its line; while it stands the launch order
 //        says nothing (launch_jobs);
 //   LS16 the cause of a program without the pool's new rules, and which causes
-//        have words for the door: those that end with the owner's new program;
+//        have words for the door: those that end with the owner's new program,
+//        too little room (LS18) and broken data (LS19);
 //   LS17 the door with words: the edge says them to a session before its
 //        connection closes, a login is refused with them and closed, one parked
 //        for another cause gets them when that cause joins; without them, and
-//        when the lane is open again, all is as before.
+//        when the lane is open again, all is as before;
+//   LS18 the cause of a node without room on its disk to take over the pool's
+//        chain: its words, and the lane resumes with the room;
+//   LS19 the cause of a node whose data is broken: once there it stays, also
+//        when its flag falls; its words for the door, before every other
+//        cause's, and the owner's line; a session is told and closed, and a
+//        login is refused, also after the flag fell.
 // Stub template source + stub verifier (no RandomX). Port 5771 (loopback;
 // falls back to an ephemeral port if taken).
 // Nonzero exit on any failure.
@@ -527,11 +534,17 @@ int main() {
               S::names(e1.causes) == "outdated-program",
               "n outdated/late/resume=" + std::to_string(st.n_outdated) + "/" + std::to_string(st.n_late) + "/" +
               std::to_string(st.n_resume) + " names=" + S::names(e1.causes));
-        const std::string words = S::door_words(S::kOutdated);
+        const std::string words = S::door_words(S::kOutdated), broken = S::door_words(S::kBroken),
+                          no_room = S::door_words(S::kNoRoom);
         std::string wrong;
-        for (unsigned c = 0; c < 32; ++c)
-            if (S::door_words(c) != ((c & (S::kHold | S::kOutdated)) != 0 ? words : std::string())) wrong += " " + S::names(c);
-        check("LS16 the door has words for a hold and for a program without the new rules, and for no other cause",
+        for (unsigned c = 0; c < 128; ++c)  // every set of the seven causes
+            if (S::door_words(c) != ((c & S::kBroken) != 0                  ? broken
+                                     : (c & (S::kHold | S::kOutdated)) != 0 ? words
+                                     : (c & S::kNoRoom) != 0                ? no_room
+                                                                            : std::string()))
+                wrong += " " + S::names(c);
+        check("LS16 the door has words for a hold and for a program without the new rules, for broken data before them, for too "
+              "little room after them, and for no other cause",
               wrong.empty() && words == "This pool has new rules, and this node runs an old program: it gives no work until its "
                                         "owner updates it. Go to your next pool. The shares you found before the change still "
                                         "count",
@@ -598,6 +611,78 @@ int main() {
               late == refused && over == "<EOF>", "read=" + late + " then " + over);
         ::close(d);
         L17.stop();
+    }
+    // ── LS19: a node whose data is broken ──────────────────────────────────
+    {
+        using S = c2pool::v37n::xmr::LaneSuspendState;
+        S st;
+        const auto e1 = st.update(false, false, false, false, false, false, true);  // the pass that sees it -> suspend
+        const auto e2 = st.update(false, false, false, false, false, false, true);  // still: no edge
+        const auto e3 = st.update(false, false);                                    // its flag falls: the cause stays
+        const auto e4 = st.update(true, false);                                     // a HOLD joins
+        const auto e5 = st.update(false, false);                                    // ... and ends: the lane stays closed
+        const auto e6 = st.update(false, false, false, false, false, true, true);   // too little room joins
+        const auto e7 = st.update(false, false);                                    // ... room is made: still closed
+        check("LS19 a node whose data is broken closes the lane by a cause of its own, once, at the pass that sees it, and "
+              "nothing opens the lane again",
+              e1.suspend_edge && e1.added == S::kBroken && e1.causes == S::kBroken && e2.added == 0 && !e2.suspend_edge &&
+              e3.cleared == 0 && !e3.resume_edge && e3.causes == S::kBroken && e4.added == S::kHold && !e4.suspend_edge &&
+              e5.cleared == S::kHold && !e5.resume_edge && e6.added == S::kNoRoom &&
+              e6.causes == (S::kNoRoom | S::kBroken) && S::names(e6.causes) == "no-room+broken-data" &&
+              e7.cleared == S::kNoRoom && e7.causes == S::kBroken && !e7.resume_edge && st.suspended() &&
+              st.n_broken == 1 && st.n_no_room == 1 && st.n_outdated == 0 && st.n_resume == 0 &&
+              S::names(e1.causes) == "broken-data",
+              "n broken/outdated/resume=" + std::to_string(st.n_broken) + "/" + std::to_string(st.n_outdated) + "/" +
+              std::to_string(st.n_resume) + " names=" + S::names(st.causes));
+        const std::string words = S::door_words(S::kBroken), owner = S::broken_line();
+        check("LS19 the words for the miners: the node has stopped and needs its owner",
+              words == "This node has stopped: its data is broken, and it gives no work until its owner starts it again. Go to "
+                       "your next pool",
+              words);
+        check("LS19 the owner's line: that the node has stopped, what to look at, and what to do",
+              owner.find("THIS NODE HAS STOPPED") == 0 && owner.find("Look at the disk first") != std::string::npos &&
+              owner.find("start it again") != std::string::npos && owner.find("A clean stop keeps the shares") != std::string::npos,
+              owner);
+    }
+    {
+        using S = c2pool::v37n::xmr::LaneSuspendState;
+        using Listener = c2pool::v37n::xmr::o2::StratumListener;
+        StubTemplates t19; StubVerifier v19; CountingSink s19;
+        c2pool::v37n::xmr::o2::StratumListenerOptions o19 = lo; o19.bind_port = 0;
+        Listener L19(t19, v19, s19, o19);
+        if (std::string e = L19.bind(); !e.empty()) { check("LS19 bind", false, e); return 1; }
+        L19.notify_new_template(); L19.start();
+        S st;
+        const auto pass = [&](bool broken) {  // as the serve loop's
+            (void)st.update(false, false, false, false, false, false, broken);
+            (void)c2pool::v37n::xmr::apply_lane_gate(L19, st.suspended(), S::door_words(st.causes), [] { return true; });
+        };
+        const auto line = [](std::string s) { return s.substr(0, s.find('\n')); };
+        const std::string words = S::door_words(S::kBroken), told = line(Listener::word_line(words)),
+                          refused = line(strat::StratumDialect::build_error(1, words));
+        pass(false);
+        const int a = connect_to(L19.bound_port());
+        send_line(a, kLogin);
+        const std::string first = read_line(a, kEventLimitMs);
+        pass(true);
+        const std::string word = read_line(a, kEventLimitMs), end = read_line(a, kEventLimitMs);
+        ::close(a);
+        const int b = connect_to(L19.bound_port());
+        send_line(b, kLogin);
+        const std::string no = read_line(b, kEventLimitMs), gone = read_line(b, kEventLimitMs);
+        ::close(b);
+        check("LS19 the pass that sees broken data: the session gets the words and its connection closes, a login is refused with "
+              "them and closed",
+              first.find("\"job\"") != std::string::npos && word == told && end == "<EOF>" && no == refused && gone == "<EOF>",
+              "read=" + word + " then " + end + "; login=" + no + " then " + gone);
+        pass(false);
+        const int c = connect_to(L19.bound_port());
+        send_line(c, kLogin);
+        const std::string still = read_line(c, kEventLimitMs), closed = read_line(c, kEventLimitMs);
+        ::close(c);
+        check("LS19 the flag fell while the program runs: a login is refused as before", still == refused && closed == "<EOF>",
+              "read=" + still + " then " + closed);
+        L19.stop();
     }
     std::printf("== %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
     return fails ? 1 : 0;

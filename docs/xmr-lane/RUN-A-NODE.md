@@ -797,6 +797,18 @@ no chain of the pool yet, learns it from the first pool node with the new rules
 whose chain it has checked, and does the same from then on. Until then the first
 one gives work and the second one keeps its miners waiting.
 
+The same goes for a node whose data is broken, for example because a write to a
+full disk failed. It can judge no share any more and nothing mends it while it
+runs, so it closes its miners' connections and refuses every login, and the
+miner's log says why: `This node has stopped: its data is broken, ...`. Your own
+log says `THIS NODE HAS STOPPED: ...` once, and every status block has
+`ALARM: store-poisoned`. Look at the disk first, then stop the node and start it
+again: it takes the pool's chain from another pool node. A clean stop keeps the
+shares that wait, if the disk can take their file. Too little free disk to take
+over the pool's chain is another state, with words of its own (`This pool node
+has too little free disk ...`): nothing is broken then, and the node goes on by
+itself, without a restart, when there is room.
+
 A node whose Monero rows do not hold the pool's starting block when it starts
 keeps the miners' port closed until it is level with its Monero peers and has a
 job to give. That is a first start that has to walk up to the starting block, and

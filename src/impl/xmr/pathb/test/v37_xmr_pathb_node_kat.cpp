@@ -29966,7 +29966,8 @@ struct PassRig {
                                                             status == pb::TemplateStatus::Ok, nv.late || nv.outdated);
             if (::c2pool::v37n::xmr::launch_jobs_gone(launch_state) && (js.has_template() || launch_state != was))
                 js.clear(launch_state == LaunchJobs::Over ? pb::TakenBack::Over : pb::TakenBack::Final);
-            (void)lane.update(hold, fork_fuse, launch_state == LaunchJobs::Over, nv.late, nv.outdated);
+            (void)lane.update(hold, fork_fuse, launch_state == LaunchJobs::Over, nv.late, nv.outdated, h[a].lacks_room(),
+                              h[a].poisoned());
         };
         o.lane_suspended = [this] { return lane.suspended(); };
         o.listener_suspended = [this] { return gate.lane_suspended(); };
