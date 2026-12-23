@@ -12,6 +12,9 @@
 
 #include <fstream>
 #include <sstream>
+#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 33)
+#include <malloc.h>
+#endif
 
 using namespace dash_utxo_full;
 using dash::coin::DASH_MIN_BLOCKS_TO_KEEP;
@@ -104,7 +107,7 @@ struct Rig
     void answer_check()
     {
         const auto a = std::exchange(asked_by_hash, {});
-        for (const auto& h : a) EXPECT_TRUE(lane->on_body(h, made.at(h)));
+        for (const auto& h : a) EXPECT_TRUE(lane->on_body(h, made.at(h)) || lane->start_overs() != 0);
     }
     uint256 id(uint32_t h) const { return chain.hashes.at(h); }
     /// The set as an earlier version leaves it: blocks up to `best` connected
@@ -125,6 +128,26 @@ struct Rig
         ASSERT_TRUE(lane->db()->put_sync_state({}));
         open();
     }
+    /// More rows in the set, as an earlier version left them.
+    void add_rows(const std::vector<std::pair<Outpoint, uint32_t>>& rows)
+    {
+        for (const auto& [op, h] : rows) lane->cache()->add_coin(op, Coin(7, script(p2pkh(3)), h, false));
+        ASSERT_TRUE(lane->cache()->flush(lane->cache()->get_best_block(), best()));
+        open();
+    }
+    /// The check reads all it can, except for the block `last`, whose answer is lost.
+    void check_all_but(uint32_t last)
+    {
+        lane->on_header_tip(best());
+        while (std::count(asked_by_hash.begin(), asked_by_hash.end(), id(last)) == 0) {
+            ASSERT_FALSE(asked_by_hash.empty());
+            answer_check();
+        }
+        std::erase(asked_by_hash, id(last));
+        answer_check();
+        ASSERT_EQ(lane->check_left(), 1u);
+    }
+    Outpoint first_coin(uint32_t h) const { return Outpoint(dash_txid(blocks.at(h).m_txs[0]), 0); }
     bool marked() const { return lane->db()->get_sync_state().ordered != 0; }
     void start_at(uint32_t h) { give(h); answer(); ASSERT_EQ(best(), h); }
     uint32_t best() const { return lane->cache()->get_best_height(); }
@@ -639,6 +662,223 @@ TEST(DashUtxoPartial, ALeftoverThatIsMinedDuringTheCheckStays)
     EXPECT_TRUE(r.holds(r.leftover));
 }
 
+// The rows are counted by the height they name. Where the count is not zero in the
+// end, a row is judged by its whole outpoint.
+TEST(DashUtxoPartial, ALeftoverIsToldFromTheCoinsItSharesAHeightWith)
+{
+    Rig r;
+    r.start_at(500);
+    r.make_old(600, SPENT);
+    Outpoint below = r.first_coin(450), above = below;   // all but one byte of the txid is the same
+    below.txid.data()[31] = 0x00;
+    above.txid.data()[31] = 0xff;
+    ASSERT_TRUE(below.txid != r.first_coin(450).txid && above.txid != r.first_coin(450).txid);
+    const std::vector<std::pair<Outpoint, uint32_t>> leftovers{
+        {below, 450}, {above, 450},
+        {Outpoint(r.first_coin(451).txid, 1), 451}, {Outpoint(r.first_coin(451).txid, 65536), 451},
+        {Outpoint(fake_hash(56), 0), 598}, {Outpoint(fake_hash(57), 0), 700}};
+    r.add_rows(leftovers);
+    r.add_rows({{r.first_coin(599), 598}, {r.first_coin(598), 650}});   // coins under another height
+    r.give(601);
+    r.answer();
+    EXPECT_TRUE(r.marked());
+    EXPECT_EQ(r.lane->start_overs(), 0u);
+    for (const auto& [op, h] : leftovers) EXPECT_FALSE(r.holds(op)) << h << " index " << op.index;
+    EXPECT_FALSE(r.holds(r.leftover));
+    EXPECT_EQ(r.lane->check_dropped(), leftovers.size() + 2) << "and the spent coin";
+    for (uint32_t h = 500 - KEEP; h <= 601; ++h)
+        if (h != SPENT) EXPECT_TRUE(r.holds(r.first_coin(h))) << h;
+}
+
+// A transaction of a block the check has read is mined again, in a block it still
+// has to read. Counted twice, it would hide the leftover of the same height.
+TEST(DashUtxoPartial, AReadBlockThatIsReplacedMakesTheCheckBeginAgain)
+{
+    Rig r;
+    r.start_at(500);
+    const auto tx = spend({Outpoint(fake_hash(91), 0)}, {out(50'000, p2pkh(4))}, 91);
+    r.put(600, r.id(599), {coinbase(1600, 600), tx}, 600);
+    r.put(601, r.id(600), {coinbase(1601, 601)}, 601);
+    r.make_old(599, SPENT);
+    const Outpoint at_600(fake_hash(56), 0);
+    r.add_rows({{at_600, 600}});
+    r.give(600);
+    r.give(601);
+    r.open();
+    r.check_all_but(601);
+    r.put(600, r.id(599), {coinbase(5, 6600)}, 6600);
+    r.put(601, r.id(600), {coinbase(5, 6601), tx}, 6601);
+    r.lane->on_header_tip(601);
+    EXPECT_EQ(r.lane->check_left(), 599 - (500 - KEEP) + 1);
+    r.answer();
+    EXPECT_EQ(r.best(), 601u);
+    EXPECT_TRUE(r.marked());
+    EXPECT_EQ(r.lane->start_overs(), 0u);
+    EXPECT_FALSE(r.holds(at_600));
+    EXPECT_TRUE(r.holds(Outpoint(dash_txid(tx), 0)));
+    EXPECT_EQ(r.lane->check_dropped(), 3u) << "the two leftovers, and the spent coin the first time";
+}
+
+TEST(DashUtxoPartial, ANewBlockThatIsReplacedDoesNotDisturbTheCheck)
+{
+    Rig r;
+    r.start_at(500);
+    r.make_old(600, SPENT);
+    r.give(601);
+    for (int i = 0; i < 6; ++i) r.answer_check();
+    const uint32_t left = r.lane->check_left();
+    r.put(601, r.id(600), {coinbase(5, 6601)}, 6601);
+    r.lane->on_header_tip(601);
+    EXPECT_EQ(r.lane->check_left(), left);
+    r.answer();
+    EXPECT_EQ(r.best(), 601u);
+    EXPECT_TRUE(r.marked());
+    EXPECT_FALSE(r.holds(r.leftover));
+}
+
+// The clock moves a millisecond with every look at it.
+TEST(DashUtxoPartial, TheLastPassOverTheRowsLeavesRoomForTheOtherWork)
+{
+    for (const bool cut : {false, true}) {
+        SCOPED_TRACE(cut);
+        Rig r;
+        r.start_at(500);
+        r.make_old(600, SPENT);
+        r.check_all_but(600);
+        r.lane->arm_stall_timer(r.ioc, std::chrono::hours(1));
+        r.lane->set_clock_fn([&r] { return r.now += std::chrono::milliseconds(1); });
+        EXPECT_TRUE(r.lane->on_body(r.id(600), r.blocks[600]));
+        EXPECT_FALSE(r.marked());
+        EXPECT_EQ(dash::coin::utxo_status_json(*r.lane)["state"], "checking");
+        r.give(601);
+        EXPECT_EQ(r.best(), 601u);
+        EXPECT_FALSE(r.marked());
+        if (cut) {
+            r.open();
+            EXPECT_EQ(r.lane->check_left(), 601 - (500 - KEEP) + 1);
+            r.give(602);
+            r.answer();
+        } else {
+            r.ioc.run_for(std::chrono::seconds(20));   // it returns as soon as the pass is over
+        }
+        EXPECT_TRUE(r.marked());
+        EXPECT_EQ(r.lane->check_left(), 0u);
+        EXPECT_FALSE(r.holds(r.leftover));
+        EXPECT_FALSE(r.holds(r.coin()));
+        EXPECT_TRUE(r.holds(r.first_coin(400)));
+    }
+}
+
+TEST(DashUtxoPartial, ASlowDiskDoesNotStopTheLastPass)
+{
+    Rig r;
+    r.start_at(500);
+    r.make_old(600, SPENT);
+    r.check_all_but(600);
+    r.lane->set_clock_fn([&r] { return r.now += std::chrono::seconds(1); });
+    EXPECT_TRUE(r.lane->on_body(r.id(600), r.blocks[600]));
+    for (int i = 0; i < 1000 && !r.marked(); ++i) r.lane->on_header_tip(600);
+    EXPECT_TRUE(r.marked());
+    EXPECT_FALSE(r.holds(r.leftover));
+}
+
+// One coin's row names another height than the block that made it.
+TEST(DashUtxoPartial, ASetWithoutLeftoversNeedsNoLastPass)
+{
+    Rig r;
+    r.start_at(500);
+    r.make_old(600, SPENT);
+    ASSERT_TRUE(r.lane->cache()->spend_coin(r.leftover));
+    r.add_rows({{r.first_coin(599), 598}});
+    r.check_all_but(600);
+    r.lane->set_clock_fn([&r] { return r.now += std::chrono::seconds(1); });
+    EXPECT_TRUE(r.lane->on_body(r.id(600), r.blocks[600]));
+    EXPECT_TRUE(r.marked());
+    EXPECT_EQ(r.lane->check_dropped(), 1u) << "the spent coin";
+}
+
+TEST(DashUtxoPartial, ACheckWhoseRowsCannotBeReadStartsOver)
+{
+    for (const bool last_pass : {false, true}) {
+        SCOPED_TRACE(last_pass);
+        Rig r;
+        r.start_at(500);
+        r.make_old(600, SPENT);
+        r.check_all_but(600);
+        if (last_pass) {
+            r.lane->set_clock_fn([&r] { return r.now += std::chrono::milliseconds(1); });
+            EXPECT_TRUE(r.lane->on_body(r.id(600), r.blocks[600]));
+            r.lane->set_clock_fn([&r] { return r.now; });
+        }
+        ASSERT_EQ(r.lane->start_overs(), 0u);
+        r.lane->db()->close();                 // the rows at the opening are gone
+        ASSERT_TRUE(r.lane->db()->open());
+        if (last_pass) r.lane->on_header_tip(600);
+        else           EXPECT_TRUE(r.lane->on_body(r.id(600), r.blocks[600]));
+        EXPECT_EQ(r.lane->start_overs(), 1u);
+        EXPECT_FALSE(r.holds(r.leftover));
+        r.answer();
+        EXPECT_EQ(r.best(), 600u);
+        EXPECT_TRUE(r.marked());
+    }
+}
+
+// One leftover: the only transaction of block 480 has to be remembered.
+TEST(DashUtxoPartial, ACheckWithTooMuchToRememberStartsOver)
+{
+    for (const size_t room : {1, 0}) {
+        SCOPED_TRACE(room);
+        Rig r;
+        r.start_at(500);
+        r.make_old(600, SPENT);
+        r.lane->set_check_txs_max(room);
+        r.lane->on_header_tip(600);
+        r.answer();                            // what a check that is over had asked for comes too
+        EXPECT_EQ(r.lane->start_overs(), room ? 0u : 1u);
+        EXPECT_FALSE(r.holds(r.leftover));
+        EXPECT_EQ(r.best(), 600u);
+        EXPECT_TRUE(r.marked());
+    }
+}
+
+// A mainnet set had 25 million coins at the end of 2026.
+TEST(DashUtxoPartial, TheMemoryOfTheCheckDoesNotGrowWithTheSet)
+{
+#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 33)
+    const auto used = [] { const auto m = mallinfo2(); return m.uordblks + m.hblkhd; };
+    {
+        const size_t before = used();
+        const std::vector<char> some(10'000'000);
+        if (used() < before + some.size()) GTEST_SKIP() << "the allocator does not count";
+    }
+    Rig r;
+    r.start_at(500);
+    r.make_old(600, SPENT);
+    constexpr uint32_t COINS = 300'000;
+    std::vector<std::pair<Outpoint, uint32_t>> rows;
+    for (uint32_t i = 0; i < COINS; ++i) rows.push_back({Outpoint(fake_hash(1000 + i), 0), 480});
+    r.add_rows(rows);
+    const auto opened = [&](bool ordered) {
+        auto st = r.lane->db()->get_sync_state();
+        st.ordered = ordered;
+        st.anchor_height = ordered ? 500 - KEEP : 0;
+        EXPECT_TRUE(r.lane->db()->put_sync_state(st));
+        r.open();
+        EXPECT_EQ(r.lane->check_left() == 0, ordered);
+        return used();
+    };
+    const size_t without = opened(true), with = opened(false);
+    EXPECT_LT(with, without + 1'000'000) << COINS << " coins";
+    r.check_all_but(600);
+    EXPECT_LT(used(), without + 1'000'000);
+    r.lane->on_block_connected(r.blocks[600], 600);
+    EXPECT_TRUE(r.marked());
+    EXPECT_EQ(r.lane->check_dropped(), COINS + 2);
+#else
+    GTEST_SKIP() << "no count of the allocator's";
+#endif
+}
+
 TEST(DashUtxoPartial, ALostBlockThatWasReplacedIsNotWaitedFor)
 {
     Rig r;
@@ -765,11 +1005,32 @@ TEST(DashUtxoPartial, ALostBlockOfTheCheckIsAskedForAgain)
     auto lost = std::exchange(r.asked_by_hash, {});
     ASSERT_FALSE(lost.empty());
     ASSERT_NE(std::find(lost.begin(), lost.end(), hash_of(r.blocks[459])), lost.end());
-    r.now += std::chrono::seconds(UtxoLane::BootstrapState::STALL_TIMEOUT_SEC);
+    ioc.run_for(std::chrono::milliseconds(20));
+    EXPECT_TRUE(r.asked_by_hash.empty()) << "not before its time";
+    r.now += std::chrono::seconds(10);
     ioc.run_for(std::chrono::milliseconds(20));
     std::sort(lost.begin(), lost.end());
     std::sort(r.asked_by_hash.begin(), r.asked_by_hash.end());
     EXPECT_EQ(r.asked_by_hash, lost);
+}
+
+// One peer of eight never answers. Its blocks are asked for again while those of
+// the others arrive.
+TEST(DashUtxoPartial, ALostBlockDoesNotHoldUpTheOthers)
+{
+    Rig r;
+    r.start_at(500);
+    r.make_old(600, SPENT);
+    r.lane->on_header_tip(600);
+    size_t n = 0, seconds = 0;
+    while (!r.marked() && ++seconds < 1000) {
+        for (const auto& h : std::exchange(r.asked_by_hash, {}))
+            if (++n % 8 != 0) EXPECT_TRUE(r.lane->on_body(h, r.made.at(h)));
+        r.now += std::chrono::seconds(1);
+        if (r.asked_by_hash.empty()) r.lane->on_header_tip(600);   // the timer
+    }
+    EXPECT_LT(seconds, 160u) << "389 blocks";
+    EXPECT_EQ(r.lane->check_dropped(), 2u);
 }
 
 TEST(DashUtxoPartial, AReplacedBlockAfterTheCheckGivesItsCoinBack)

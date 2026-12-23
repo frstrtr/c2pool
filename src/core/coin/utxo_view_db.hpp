@@ -178,10 +178,12 @@ public:
     LevelDBStore::Snapshot snapshot() { return m_store.snapshot(); }
 
     /// The raw records under `prefix` as `at` holds them, in key order, the
-    /// bytes in place (false: scan error).
+    /// bytes in place (false: scan error). `from`: the key under `prefix` to
+    /// begin at.
     bool for_each_record_at(const LevelDBStore::Snapshot& at, const std::string& prefix,
-                            const std::function<bool(std::string_view, std::string_view)>& fn) {
-        return m_store.for_each_prefix_at(at, prefix, fn);
+                            const std::function<bool(std::string_view, std::string_view)>& fn,
+                            const std::string& from = {}) {
+        return m_store.for_each_prefix_at(at, prefix, fn, from);
     }
 
     // ── Batch write (atomic block connection) ───────────────────────────
