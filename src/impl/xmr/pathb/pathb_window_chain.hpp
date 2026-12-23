@@ -20,7 +20,7 @@
 //                       never asked for, and a bin it needs is never skipped.
 //   win_bins_at(store, t)  every bin of t down to b0 (or the first one missing).
 //   window_params(in, v)   B = B(A_t); f_spend(B, M(A_t), v); N(B) = n_rule(Z(A_t),
-//                       v, B); D_net(t).
+//                       v, B); outs_fit = outputs_fit(Z(A_t), v, B); D_net(t).
 //   tip_window(store, t, params, v)  window(t, v), window_root, sum and
 //                       mmr_root_at(t) on t's chain; or the DEFER that stopped it.
 //   evaluate_window_at(store, t, P_t, mon, v, author)  the inputs read on P_t's
@@ -139,6 +139,7 @@ struct WindowParams {
     std::uint64_t B = 0;         // B(A_t)
     std::uint64_t f_spend = 0;   // f_spend(B(A_t), M(A_t), v)
     std::uint64_t N = 0;         // N(B) = n_rule(Z(A_t), v, B(A_t))
+    std::uint64_t outs_fit = 0;  // the outputs a block holds for certain: outputs_fit(Z(A_t), v, B(A_t))
     Hash32 author{};             // the donation identity (K16)
 };
 
@@ -148,6 +149,7 @@ inline WindowParams window_params(const WindowInputs& in, std::uint8_t v, const 
     p.B = in.weights.base_reward;
     p.f_spend = f_spend(p.B, in.weights.fee_median, v);
     p.N = n_rule(in.weights.zone, v, p.B);
+    p.outs_fit = outputs_fit(in.weights.zone, v, p.B);
     p.author = author;
     return p;
 }
@@ -161,7 +163,7 @@ enum class WindowDefer : std::uint8_t {
     Inconsistent,    // missing_id: a parent whose height does not follow its child
     MissingBucket,   // missing_bin: a sealed bin's bucket (fetch)
     MissingEntries,  // missing_bin: an open bin's placements (rebuild)
-    SealedCut,       // a cut by carrier position in a sealed bin (t's own receipt not placed)
+    SealedCut,       // missing_bin: a sealed bin that does not fit, nobody paid without it (t's own receipt not placed)
 };
 
 struct TipWindow {
@@ -178,10 +180,13 @@ struct TipWindow {
     Hash32 mmr_root{};          // mmr_root_at(t) on t's chain
     std::uint64_t bins_read = 0;   // bins read newest first from H(pos(t)) + Fresh
     std::uint64_t oldest_bin = 0;  // the oldest bin in the window (0: none)
-    std::uint64_t oldest_selected = 0;  // the oldest bin the window was cut from (WinEval)
-    // output only (logs): the N rule dropped bins / cut the newest bin by position; a merge-back fired
+    std::uint64_t oldest_read = 0;  // the oldest bin read, in the window or not (WinEval)
+    // output only (logs): the N rule dropped bins / cut the oldest bin left by position; the bound on the outputs did; a
+    // merge-back fired
     bool n_dropped_bins = false;
     bool n_cut_position = false;
+    bool outs_dropped_bins = false;
+    bool outs_cut_position = false;
     bool merged_back = false;
 
     bool ok() const noexcept { return defer == WindowDefer::None && window != nullptr; }
@@ -225,16 +230,17 @@ inline TipWindow tip_window(const BinStore& s, const Hash32& t, const WindowPara
         return out;
     }
     const Hash32 mmr_root = view.mmr_root_at(view.pos());
-    WinEval e = window_from(src, wp.d_net, wp.B, wp.f_spend, wp.N, wp.author);
+    WinEval e = window_from(src, wp.d_net, wp.B, wp.f_spend, wp.N, wp.author, wp.outs_fit);
     out.bins_read = e.read;
     out.oldest_bin = e.oldest_bin;
-    out.oldest_selected = e.oldest_selected;
+    // a bin that a cut dropped decided too, and so did one that was read and not selected: its work and its lowest own
+    // share ended the reading there, or it held nothing
+    out.oldest_read = e.oldest_read;
     out.n_dropped_bins = e.n_dropped_bins;
     out.n_cut_position = e.n_cut_position;
+    out.outs_dropped_bins = e.outs_dropped_bins;
+    out.outs_cut_position = e.outs_cut_position;
     out.merged_back = e.window.merged_back;
-    // a bin that was read and not selected decided too: its work and its lowest own share ended the reading there, or
-    // it held nothing
-    if (e.oldest_read != 0) out.oldest_selected = e.oldest_read;
     if (e.status != WinStatus::Ok) {
         out.defer = defer_of(e.status);
         out.missing_bin = e.missing_bin;
@@ -250,7 +256,7 @@ inline TipWindow tip_window(const BinStore& s, const Hash32& t, const WindowPara
 // The window was made from the rows of bin b or of an older one, whether they are still in it or a cut dropped them. A
 // node that took such a bin from a peer and did not compute it itself (claims up to b) judges no peer by that window.
 inline bool window_reads(const TipWindow& w, std::uint64_t b) noexcept {
-    return w.ok() && w.oldest_selected != 0 && w.oldest_selected <= b;
+    return w.ok() && w.oldest_read != 0 && w.oldest_read <= b;
 }
 
 // window(t, v) with every Monero input read on the branch ending at p_t (the

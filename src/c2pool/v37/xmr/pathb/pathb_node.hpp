@@ -735,12 +735,14 @@ public:
         std::uint64_t no_body = 0;         // undone carriers whose body is not held
     };
     const SwitchCounts& switch_counts() const noexcept { return switches_; }
-    // The windows evaluated since start (each once, the cache) and how many had the N rule drop bins, cut the newest bin
-    // by position, or merge an owner or the author back (logs only).
+    // The windows evaluated since start (each once, the cache) and how many had the N rule drop bins, cut the oldest bin
+    // left by position, were shortened because a block does not hold their outputs, or merged an owner or the author back
+    // (logs only).
     struct WindowFlagCounts {
         std::uint64_t evaluated = 0;
         std::uint64_t n_dropped_bins = 0;
         std::uint64_t n_cut_position = 0;
+        std::uint64_t outs_shortened = 0;
         std::uint64_t merged_back = 0;
     };
     const WindowFlagCounts& window_flags() const noexcept { return win_flags_; }
@@ -3128,6 +3130,7 @@ private:
                 ++win_flags_.evaluated;
                 win_flags_.n_dropped_bins += w.n_dropped_bins ? 1 : 0;
                 win_flags_.n_cut_position += w.n_cut_position ? 1 : 0;
+                win_flags_.outs_shortened += w.outs_dropped_bins || w.outs_cut_position ? 1 : 0;
                 win_flags_.merged_back += w.merged_back ? 1 : 0;
             }
             return w;
