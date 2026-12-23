@@ -807,6 +807,13 @@ place it. If it does not count in the end, the log says so, one line each:
 | `below the pool's share difficulty`, `refused by the pool's rules (row R..)` | the rules do not accept it |
 | `this node's data is broken`, `this node is still taking over the pool's chain`, `this node took over another chain of the pool`, `the chain switched and its body is not held`, `this node stops`, `this node could not judge it` | this node cannot count it. With broken data, restart the node. |
 
+A node that takes over another chain of the pool keeps the shares that count
+there too: those found on a part of the chain that both have, while their block
+height is open. They wait for a carrier of the new chain, and no line is
+printed for them. `this node took over another chain of the pool` stands for the
+others: they were found on shares that the new chain does not have, or for the
+very position where a change of rules parts the two chains.
+
 With `--stratum-tell-not-counted` the miner gets the same reason in its own
 log, `Share not counted: <reason>.`, once per connection and reason until a
 share counts again. No reply changes and no connection is closed. It is off
@@ -887,6 +894,8 @@ The lines to watch:
 | `roots: tip=<16 hex>` | the line after `time: t=`: the tip of the current template; `window_root` and `mmr_root` on `status: up=` are that tip's (`-`: no template). The web view's `roots_tip` is the same tip. |
 | `behind Monero: the newest share this node holds is on Monero block ...` | that share stands more than two blocks below the Monero tip. After a restart this is usual for a while: the node has not taken the newer shares yet. If it stays, the pool stood still or is slow, or this node has no pool peer or says `template=defer`. A pool climbs back by itself, two blocks a share at most. Until it is level no Monero block can be found; the recorded shares are paid by the blocks found after that. No line: level with Monero, or the node says `Waiting since ...` instead ([Restart and resume](#9-restart-and-resume)). |
 | `comparing: this node has not taken a chain of the pool yet ...` | a node new to the pool, or one whose store did not load, compares the chains of its peers before it takes one ([Before you start](#5-before-you-start)). The line says how many are left and for how long at most, or that the node works on a chain it verified itself meanwhile. The log line `relay: the comparison is over: ...` ends it. |
+| `new pool rules were voted in, and this program does not know them. They take effect at position <n> ...` | the pool's miners decided on new rules by a vote, and your program is older than they are. The line stands in every status block and comes into the log once a day. Install the new program before the pool reaches that position; `best pos` says where it is now. From that position on the nodes with the new rules do not pay what your miners find. Once it is passed the line says `took effect`. No line: your program knows the rules, or there was no vote. A node that has no chain of the pool cannot know of a vote, and the line ends about four months after it. |
+| `relay: join attempt at peer ... -> adopted, lost <n>; <k> receipt(s) that waited here wait on, <m> that the old chain had placed wait again` | this node took over another chain of the pool. `<k>` and `<m>` are shares, this node's own and the others', that count on the new chain too and wait there for a carrier. |
 | `template=defer (...) the newest share this node holds is on Monero block ...` | this node does not have the Monero rows under that share, or their weights, and gives no work. The line says what is missing and what to do ([Restart and resume](#9-restart-and-resume)). When it says that there is nothing to do, or that the node asks its peers for a block, leave the node as it is: it goes on by itself. |
 | `window: payees=... floor-left-out=<n> floor-left-out-work=<w>` | the split of the block this node works on: the addresses it pays, and how many it leaves out because their whole part is too small to spend, with their work together in hashes. The others share that part. Such an address is paid again as soon as its part is large enough. The log names none of them. The web view has the same two numbers under `floor_left_out`. `shortened-to-fit=1`: the block would have had more payouts than fit in it, so the oldest shares are not paid by this one. |
 | `template <n>: tip=... x=... h=... d=... R=... n_tx=...` | a new template: the carrier tip it builds on, the Monero height `h`, the pool's `d`, the reward `R`, the transactions |
@@ -1098,8 +1107,9 @@ the latest one refresh of its job loop after the limit.
 
 In both cases the node still takes a share on a job it gave before and keeps it
 for a later carrier of its chain. If it goes over to the chain of a pool with the
-new rules instead, the log says for each such share `this node took over another
-chain of the pool` ([Shares that do not count](#72-shares-that-do-not-count)).
+new rules instead, a share that counts there too waits on; for each of the
+others the log says `this node took over another chain of the pool`
+([Shares that do not count](#72-shares-that-do-not-count)).
 
 The follower keeps its Monero rows across a restart in the node's data
 directory: `row_weights`, `row_weights_kept` (the rows within 720 blocks of the tip,
