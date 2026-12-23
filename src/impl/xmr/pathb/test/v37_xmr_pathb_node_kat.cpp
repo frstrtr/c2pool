@@ -2911,7 +2911,7 @@ void launchorder() {
 // gives a G of its own (rules_digest of the rig list) and K30 of its own, the start-up checks pass, and a kind-2
 // file naming epoch 1 (not compiled) passes the table checks at fixed = start + GRACE; refused off regtest.
 void regtestk30() {
-    const pb::Hash32 golden = pb::hash_from_hex("b39e349a27d09b4e3b321478214e72d4894784d3dc13e13256259f1315b723aa");
+    const pb::Hash32 golden = pb::hash_from_hex("3aee6fa74287356095d6092d4bc79c6a3908c5d26cb4e887c185eaac0f6f3af7");
     const pb::PathbLaneRules def = pb::epoch0_lane_rules(pb::LaneNet::Regtest);
     const std::optional<pb::Hash32> g0 = pb::genesis_digest_for(pb::LaneNet::Regtest, def);
     const pb::RatchetParams k30{4, 8, 40};
@@ -9675,7 +9675,8 @@ void wingolden() {
     const std::string d = hex_of_bytes(g.data(), g.size());
     check(d == "8d5a2beac04242d9270da2832a7bbc820ea3eabc6774e9221aa6985c8a0ae603", "wingolden: the jobs, coinbases and digests of the fixed run equal the golden (" + d + ")");
     const pb::PathbNode::WindowFlagCounts wf = h[a].window_flags();
-    check(wf.evaluated >= 1 && wf.n_dropped_bins == 0 && wf.n_cut_position == 0 && wf.merged_back <= wf.evaluated,
+    check(wf.evaluated >= 1 && wf.n_dropped_bins == 0 && wf.n_cut_position == 0 && wf.outs_shortened == 0
+                  && wf.merged_back <= wf.evaluated,
           "wingolden: A counted its evaluated windows (" + std::to_string(wf.evaluated) + "; N-rule drops " +
                   std::to_string(wf.n_dropped_bins) + ", position cuts " + std::to_string(wf.n_cut_position) +
                   ", merge-backs " + std::to_string(wf.merged_back) + ")");
@@ -9722,7 +9723,8 @@ void wingoldenmb() {
     const std::string d = hex_of_bytes(g.data(), g.size());
     check(d == "43fe942fcf89c486f5df737e96f83663972938c3cd15ce5b41e85dbb9ee420f6", "wingoldenmb: the jobs, coinbases and digests of the fixed run equal the golden (" + d + ")");
     const pb::PathbNode::WindowFlagCounts wf = h[a].window_flags();
-    check(wf.evaluated >= 1 && wf.merged_back >= 1 && wf.n_dropped_bins == 0 && wf.n_cut_position == 0,
+    check(wf.evaluated >= 1 && wf.merged_back >= 1 && wf.n_dropped_bins == 0 && wf.n_cut_position == 0
+                  && wf.outs_shortened == 0,
           "wingoldenmb: A's windows merged the owner back (" + std::to_string(wf.merged_back) + " of " +
                   std::to_string(wf.evaluated) + " evaluated)");
 }

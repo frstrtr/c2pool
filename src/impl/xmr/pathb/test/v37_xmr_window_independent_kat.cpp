@@ -17,7 +17,9 @@
 // Every vector runs a second time with its bins sealed: each bucket passes
 // bucket_check, and the window of the buckets pays the same listed amounts. A
 // vector whose newest bin alone is above W_max or N has no such window: a sealed
-// bin is not cut by carrier position. The vector with entry work at the top of
+// bin is not cut by carrier position. A vector whose N cut falls in an older bin
+// pays less there: that bin, sealed, leaves whole, and the window is the one of
+// the bins above it. The vector with entry work at the top of
 // u64 also has its window_root fixed: the value was computed outside this code
 // from the leaf and node byte forms of pathb_window.hpp.
 //
@@ -94,6 +96,7 @@ static bool to_u128(const char* s, pb::DNet& out) {
 int main() {
     int skipped = 0;
     int compared = 0;
+    int older_cuts = 0;  // vectors whose N cut falls in an older bin
     const pb::Hash32 author = id_of(iv::kAuthorIdentity);
     for (const iv::Case& c : iv::kCases) {
         const std::string tag = std::string("[") + c.name + "] ";
@@ -202,6 +205,16 @@ int main() {
         check(es.status == (newest_cut ? pb::WinStatus::SealedCut : pb::WinStatus::Ok),
               tag + "sealed: a window unless the newest bin has to be cut");
         if (es.status != pb::WinStatus::Ok) continue;
+        const pb::WinEval eo = pb::window_from(pb::ListedBins{bins}, d_net, c.B, c.f_spend, N, author);
+        if (eo.n_cut_position && eo.oldest_bin < bins[0].bin) {
+            ++older_cuts;
+            const std::vector<pb::WinBin> above(bins.begin(),
+                                                bins.begin() + static_cast<std::ptrdiff_t>(bins[0].bin - eo.oldest_bin));
+            const pb::Window a = pb::window(above, d_net, c.B, c.f_spend, N, author);
+            check(es.window.W == a.W && es.window.weight == a.weight && es.window.W < w.W,
+                  tag + "sealed: the older bin that does not fit leaves whole, the bins above it stay");
+            continue;
+        }
         check(es.window.W == w.W && es.window.weight == w.weight && pb::window_root(es.window) == root,
               tag + "sealed: W, the weights and the window_root of the open bins");
         std::map<std::uint64_t, std::uint64_t> listed, paid;
@@ -215,5 +228,6 @@ int main() {
     std::printf("v37_xmr_window_independent_kat: %d vectors compared, %d skipped (not representable)\n", compared,
                 skipped);
     check(compared > 0, "at least one vector compared");
+    check(older_cuts == 4, "four vectors whose N cut falls in an older bin (" + std::to_string(older_cuts) + ")");
     return finish("v37_xmr_window_independent_kat");
 }

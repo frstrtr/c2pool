@@ -425,7 +425,7 @@ void hello_diagnostics() {
     const pb::DescriptorBytes b = pb::encode_descriptor(d);
     check(b.size() == 59, "9 descriptor preimage 59 B");
     // The descriptor names mainnet's epoch-0 rules: this golden moves with every change of that list's digest.
-    check(hx(pb::descriptor_digest(d)) == "7d0b37f64992c08a56f98732a93a40a95de963375d72ba996104bb9cdfe8e7bd",
+    check(hx(pb::descriptor_digest(d)) == "045402baaf4be1eee4ffe2634bf2d4a6e52e4b68d4be308b7275b06c15cd224a",
           "9 descriptor digest golden: " + hx(pb::descriptor_digest(d)));
     // The same descriptor over a digest written out here: this one moves only with the 59 bytes themselves.
     pb::Deployment fixed = d;

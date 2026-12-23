@@ -7710,7 +7710,7 @@ inline constexpr Payout n_exactly_fits_x[] = {
     {212, 200004115226ULL},
     {213, 200004115226ULL},
 };
-// n_one_more_two_bins: N = 3: three payees in the newest bin, one more in an older bin. stop=end, N=3, payees=3; N-cut reading B would differ
+// n_one_more_two_bins: N = 3: three payees in the newest bin, one more in an older bin. stop=end, N=3, payees=3; the N rule of version 1 would differ
 inline constexpr Entry n_one_more_two_bins_e[] = {
     {0, 5, 5, "3b9aca00", 221, 0, 0, 0, 0},
     {0, 4, 4, "3b9aca00", 222, 0, 0, 0, 0},
@@ -7719,9 +7719,58 @@ inline constexpr Entry n_one_more_two_bins_e[] = {
     {1, 1, 1, "3b9aca00", 224, 0, 0, 0, 0},
 };
 inline constexpr Payout n_one_more_two_bins_x[] = {
-    {221, 200004115226ULL},
-    {222, 200004115226ULL},
-    {223, 200004115226ULL},
+    {221, 300006172839ULL},
+    {222, 150003086420ULL},
+    {223, 150003086419ULL},
+};
+// n_fill_one_above: N = 5: one payee in the newest bin, six in the next: its newest four stay. stop=end, N=5, payees=5; the N rule of version 1 would differ
+inline constexpr Entry n_fill_one_above_e[] = {
+    {0, 17, 16, "3b9aca00", 250, 0, 0, 0, 0},
+    {1, 16, 16, "3b9aca06", 246, 0, 0, 0, 0},
+    {1, 15, 15, "3b9aca05", 245, 0, 0, 0, 0},
+    {1, 14, 14, "3b9aca04", 244, 0, 0, 0, 0},
+    {1, 13, 13, "3b9aca03", 243, 0, 0, 0, 0},
+    {1, 12, 12, "3b9aca02", 242, 0, 0, 0, 0},
+    {1, 11, 11, "3b9aca01", 241, 0, 0, 0, 0},
+    {2, 5, 5, "3b9aca05", 249, 0, 0, 0, 0},
+};
+inline constexpr Payout n_fill_one_above_x[] = {
+    {243, 120002469063ULL},
+    {244, 120002469184ULL},
+    {245, 120002469304ULL},
+    {246, 120002469424ULL},
+    {250, 120002468703ULL},
+};
+// n_fill_one_later: N = 5: the same one share later: three of the next bin stay. stop=end, N=5, payees=5; the N rule of version 1 would differ
+inline constexpr Entry n_fill_one_later_e[] = {
+    {0, 18, 18, "3b9aca07", 247, 0, 0, 0, 0},
+    {0, 17, 16, "3b9aca00", 250, 0, 0, 0, 0},
+    {1, 16, 16, "3b9aca06", 246, 0, 0, 0, 0},
+    {1, 15, 15, "3b9aca05", 245, 0, 0, 0, 0},
+    {1, 14, 14, "3b9aca04", 244, 0, 0, 0, 0},
+    {1, 13, 13, "3b9aca03", 243, 0, 0, 0, 0},
+    {1, 12, 12, "3b9aca02", 242, 0, 0, 0, 0},
+    {1, 11, 11, "3b9aca01", 241, 0, 0, 0, 0},
+    {2, 5, 5, "3b9aca05", 249, 0, 0, 0, 0},
+};
+inline constexpr Payout n_fill_one_later_x[] = {
+    {244, 120002469087ULL},
+    {245, 120002469208ULL},
+    {246, 120002469328ULL},
+    {247, 120002469448ULL},
+    {250, 120002468607ULL},
+};
+// n_fill_same_position: N = 3: three entries of one position in the next bin: the two lowest ids stay. stop=end, N=3, payees=3; the N rule of version 1 would differ
+inline constexpr Entry n_fill_same_position_e[] = {
+    {0, 9, 9, "3b9aca00", 261, 0, 0, 0, 0},
+    {1, 3, 8, "3b9aca03", 263, 0, 0, 0, 0},
+    {1, 1, 8, "3b9aca01", 264, 0, 0, 0, 0},
+    {1, 2, 8, "3b9aca02", 262, 0, 0, 0, 0},
+};
+inline constexpr Payout n_fill_same_position_x[] = {
+    {261, 200004115026ULL},
+    {262, 200004115426ULL},
+    {264, 200004115226ULL},
 };
 // n_one_more_payee_in_entry: N = 3: the fourth payee is an owner share. stop=end, N=3, payees=2
 inline constexpr Entry n_one_more_payee_in_entry_e[] = {
@@ -7921,6 +7970,9 @@ inline constexpr Case kCases[] = {
     {"n_one_more_single_bin", "N = 3747 at tail emission, N + 1 payees in one bin: cut by q desc keeps N", 16, 600012345678ULL, 600000000000ULL, 300000ULL, "de0b6b3a7640000", 80042689ULL, 1, 3747, n_one_more_single_bin_e, 3748, 1, n_one_more_single_bin_x, 3747, "end"},
     {"n_exactly_fits", "Z small: N = 3, three payees in one bin: all paid", 16, 600012345678ULL, 600000000000ULL, 418ULL, "de0b6b3a7640000", 1000000ULL, 1, 3, n_exactly_fits_e, 3, 1, n_exactly_fits_x, 3, "end"},
     {"n_one_more_two_bins", "N = 3: three payees in the newest bin, one more in an older bin", 16, 600012345678ULL, 600000000000ULL, 418ULL, "de0b6b3a7640000", 1000000ULL, 1, 3, n_one_more_two_bins_e, 5, 2, n_one_more_two_bins_x, 3, "end"},
+    {"n_fill_one_above", "N = 5: one payee in the newest bin, six in the next: its newest four stay", 16, 600012345678ULL, 600000000000ULL, 578ULL, "de0b6b3a7640000", 1000000ULL, 1, 5, n_fill_one_above_e, 8, 3, n_fill_one_above_x, 5, "end"},
+    {"n_fill_one_later", "N = 5: the same one share later: three of the next bin stay", 16, 600012345678ULL, 600000000000ULL, 578ULL, "de0b6b3a7640000", 1000000ULL, 1, 5, n_fill_one_later_e, 9, 3, n_fill_one_later_x, 5, "end"},
+    {"n_fill_same_position", "N = 3: three entries of one position in the next bin: the two lowest ids stay", 16, 600012345678ULL, 600000000000ULL, 418ULL, "de0b6b3a7640000", 1000000ULL, 1, 3, n_fill_same_position_e, 4, 2, n_fill_same_position_x, 3, "end"},
     {"n_one_more_payee_in_entry", "N = 3: the fourth payee is an owner share", 16, 600012345678ULL, 600000000000ULL, 418ULL, "de0b6b3a7640000", 1000000ULL, 1, 3, n_one_more_payee_in_entry_e, 3, 2, n_one_more_payee_in_entry_x, 2, "end"},
     {"n_Z_one_below", "Z one below the N = 3 line: N = 2", 16, 600012345678ULL, 600000000000ULL, 417ULL, "de0b6b3a7640000", 1000000ULL, 1, 2, n_Z_one_below_e, 3, 1, n_Z_one_below_x, 2, "end"},
     {"n_small_Z", "Z small: N = 3, five payees over three bins", 16, 600012345678ULL, 600000000000ULL, 418ULL, "de0b6b3a7640000", 1000000ULL, 1, 3, n_small_Z_e, 5, 3, n_small_Z_x, 3, "end"},

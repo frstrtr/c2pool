@@ -2356,19 +2356,21 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             std::printf("  open-state: placements=%llu bytes=%llu evaluated=%llu\n",
                         static_cast<unsigned long long>(nv.open.placements), static_cast<unsigned long long>(nv.open.bytes),
                         static_cast<unsigned long long>(nv.open_evaluated));
-            std::printf("  windows: evaluated=%llu n-dropped-bins=%llu n-cut-position=%llu merged-back=%llu\n",
+            std::printf("  windows: evaluated=%llu n-dropped-bins=%llu n-cut-position=%llu merged-back=%llu shortened-to-fit=%llu\n",
                         static_cast<unsigned long long>(nv.wflags.evaluated),
                         static_cast<unsigned long long>(nv.wflags.n_dropped_bins),
                         static_cast<unsigned long long>(nv.wflags.n_cut_position),
-                        static_cast<unsigned long long>(nv.wflags.merged_back));
+                        static_cast<unsigned long long>(nv.wflags.merged_back),
+                        static_cast<unsigned long long>(nv.wflags.outs_shortened));
             std::printf("  liveness: live=%llu dead=%llu hash=%s\n", static_cast<unsigned long long>(nv.liveness.live),
                         static_cast<unsigned long long>(nv.liveness.dead), hex_of(nv.liveness.hash).substr(0, 16).c_str());
             if (cur && cur->window.window) {
                 const std::vector<pb::SplitOutput> so = pb::split(cur->reward, *cur->window.window);
                 const pb::Window& cw = *cur->window.window;
-                std::printf("  window: payees=%zu R=%llu n-dropped-bins=%d n-cut-position=%d merged-back=%d%s\n", so.size(),
+                std::printf("  window: payees=%zu R=%llu n-dropped-bins=%d n-cut-position=%d merged-back=%d shortened-to-fit=%d%s\n", so.size(),
                             static_cast<unsigned long long>(cur->reward), cur->window.n_dropped_bins ? 1 : 0,
                             cur->window.n_cut_position ? 1 : 0, cur->window.merged_back ? 1 : 0,
+                            cur->window.outs_dropped_bins || cur->window.outs_cut_position ? 1 : 0,
                             pb::status_left_out_text(cw.left_out, u128_dec(cw.left_out_work.v[0], cw.left_out_work.v[1])).c_str());
             }
             const o2::StratumListenerStats ls = listener.stats();
