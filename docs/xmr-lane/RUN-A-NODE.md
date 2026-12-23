@@ -322,8 +322,10 @@ chain is stored or named to other nodes, your miners stay connected and get no
 job, and the status block has a line `comparing: ...`. List the pool nodes you
 trust: one honest node on the list is enough for its chain to be compared.
 In the first hours of a pool it is different: its nodes still give every share
-from the first one, so the node can verify a whole chain itself meanwhile. It
-gives jobs on that chain as long as no peer shows one with more work.
+from the first one, so the node can verify a whole chain itself meanwhile. From
+then on it gives jobs on that chain and compares beside them. If it takes a peer's
+chain in the end, the shares your miners found since the two chains parted count
+no more.
 
 How long: a few minutes with peers that answer well. A peer that answers slowly,
 or not at all, holds the node until it used the time its own chain needs: the
@@ -341,9 +343,19 @@ While the node's Monero view is still syncing, a chain that waits for a Monero
 block has no limit. A restart begins the comparison again. An address can be a
 name: the node behind it counts as listed also where it linked in by itself.
 
-After it the node catches up with what the pool did meanwhile
-(`template=catching up ...`), and then the first job comes. A `--pathb-launch`
-order does not count while the node compares.
+After it the node catches up with what the pool did meanwhile. Its jobs begin at
+once, unless the newest share of the chain it took is more than two Monero blocks
+behind. Then a job could not find a Monero block any more, and the node first waits
+for its peers (`template=catching up ...`): 11 s at most by the clock
+(`--pathb-abandon-timeout`) from the moment it took the chain, whatever is still
+missing by then, its own checks included. After that it gives jobs on the old block
+and goes on catching up beside them. At a node that had a chain at its start and had
+not caught up before, the wait runs from its first linked pool node on, and at one
+that verifies its chain itself from the first share on. It comes once after a start:
+no peer can make it longer, and a chain that the node takes over later does not begin
+it again. When a peer offers another chain later, the node compares it beside the
+jobs, however long that peer takes. A `--pathb-launch` order does not count while the
+node compares.
 
 Open `STRATUM_PORT` to your miners and `RELAY_LISTEN` to the other pool
 nodes. The node opens no levin listen port. It only dials out: to
