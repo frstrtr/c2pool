@@ -788,21 +788,19 @@ private:
 
     void begin_check()
     {
-        const uint64_t dropped = m_check.dropped;
-        m_check = Check{};
-        m_check.dropped = dropped;
+        end_check();
         m_check.rows = m_db->snapshot();
         const uint32_t best_h = m_db->get_best_height();
         std::vector<uint32_t> count(best_h + 2);
-        const auto scan = m_cache->scan_coins(
-            [](const uint8_t*, size_t) { return true; },
-            [&](const Outpoint&, const Coin& c) {
-                ++count[std::min(c.height, best_h + 1)];
-                return true;
-            });
+        uint64_t coins = 0;
+        const bool read = each_row({}, {}, [&](std::string_view, const Outpoint&, const Coin& row) {
+            ++count[std::min(row.height, best_h + 1)];
+            ++coins;
+            return true;
+        });
         const auto lowest = std::find_if(count.begin(), count.end(), [](uint32_t n) { return n != 0; });
         const uint32_t first = static_cast<uint32_t>(lowest - count.begin());
-        if (!scan.ok || first == 0 || first > best_h) {
+        if (!read || first == 0 || first > best_h) {
             start_over("it has no sync record and its coins cannot be read");
             return;
         }
@@ -815,7 +813,7 @@ private:
         m_first_height = first;
         LOG_INFO << "[EMB-DASH] UTXO: the partial set has no sync record; the blocks h=" << first
                  << ".." << best_h << " are read once more beside the normal work ("
-                 << scan.scanned << " coins to check)";
+                 << coins << " coins to check)";
     }
 
     void ask_check(const uint256& hash, uint32_t height)
@@ -882,8 +880,18 @@ private:
         sift();
     }
 
-    /// The rows under `prefix` at the opening, from the key `from` on. `fn`
-    /// returns false to stop. False: they cannot be read.
+    /// No check runs any more. The snapshot of the store goes with it.
+    void end_check()
+    {
+        const uint64_t dropped = m_check.dropped;
+        m_check = Check{};
+        m_check.dropped = dropped;
+        m_check_left = 0;
+    }
+
+    /// The rows under `prefix` at the opening, from the key `from` on. The count
+    /// and every later look at the rows come here, to one snapshot. `fn` returns
+    /// false to stop. False: they cannot be read.
     bool each_row(const std::string& prefix, const std::string& from,
                   const std::function<bool(std::string_view key, const Outpoint&, const Coin&)>& fn)
     {
@@ -892,9 +900,15 @@ private:
             m_check.rows, 'C' + prefix, [&](std::string_view key, std::string_view value) {
                 Outpoint op;
                 Coin coin;
+                const auto* v = reinterpret_cast<const uint8_t*>(value.data());
+                size_t pos = 0;
+                uint64_t code = 0, amount = 0, script = 0;
                 good = key.size() == 1 + sizeof(uint256) + 4
-                       && ::core::coin::deserialize_coin(
-                              reinterpret_cast<const uint8_t*>(value.data()), value.size(), coin);
+                       && ::core::coin::read_varint_checked(v, value.size(), pos, code)
+                       && ::core::coin::read_varint_checked(v, value.size(), pos, amount)
+                       && ::core::coin::read_varint_checked(v, value.size(), pos, script)
+                       && script == value.size() - pos
+                       && ::core::coin::deserialize_coin(v, value.size(), coin);
                 if (!good) return false;
                 std::memcpy(op.txid.data(), key.data() + 1, sizeof(uint256));
                 for (size_t b = 4; b-- > 0;)
@@ -905,10 +919,12 @@ private:
     }
 
     /// The rows this block made. Every row is counted out once at most: one chain
-    /// holds a transaction once (see rewind_steps for the change of chains).
+    /// holds a transaction once (see rewind_steps for the change of chains). A
+    /// count that would go below zero says otherwise, and the set starts over.
     bool count_made(const BlockType& block, uint32_t height)
     {
         std::map<uint256, uint32_t> outputs;
+        bool twice = false;
         for (const auto& tx : block.m_txs) {
             const uint256 txid = dash_txid(tx);
             const uint32_t n = outputs[txid] = static_cast<uint32_t>(tx.vout.size());
@@ -916,12 +932,15 @@ private:
                 std::string(reinterpret_cast<const char*>(txid.data()), sizeof(uint256)), {},
                 [&](std::string_view, const Outpoint& op, const Coin& row) {
                     if (op.index >= n) return true;
+                    twice = m_check.rows_of(row.height) == 0;
+                    if (twice) return false;
                     --m_check.rows_of(row.height);
                     if (row.height != height) m_check.txs.emplace(txid, n);
                     return true;
                 });
-            if (!read) {
-                if (start_over("its rows cannot be read")) reopen_at_tip();
+            if (!read || twice) {
+                if (start_over(twice ? "its blocks made a coin twice" : "its rows cannot be read"))
+                    reopen_at_tip();
                 return false;
             }
         }
@@ -970,10 +989,7 @@ private:
         LOG_INFO << "[EMB-DASH] UTXO: the partial set is checked from h=" << m_check.first
                  << " to h=" << m_check.last << ": " << m_check.dropped << " coin(s) dropped";
         begin_window(m_check.first);
-        const uint64_t dropped = m_check.dropped;
-        m_check = Check{};
-        m_check.dropped = dropped;
-        m_check_left = 0;
+        end_check();
     }
 
     bool write_check(uint64_t dropped, uint32_t height)
@@ -1363,6 +1379,7 @@ private:
         if (m_mode != Mode::Full) {   // nothing is waited for any more
             m_bs.active = false;
             m_bs.buffer.clear();
+            end_check();
             if (m_stall_timer) m_stall_timer->cancel();
         }
         m_withheld_event = event;

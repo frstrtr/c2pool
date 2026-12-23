@@ -354,8 +354,10 @@ public:
     // ── Raw block storage (explorer) ────────────────────────────────────
 
     /// Store raw serialized block at given height (for lite explorer API).
+    /// False (not stored) while a view that has ended is being wiped: a body for
+    /// the explorer is no reason to finish that in one go.
     bool put_raw_block(uint32_t height, const std::vector<uint8_t>& data) {
-        return (!m_wiping || wipe()) && m_store.put(make_block_key(height), data);
+        return !m_wiping && m_store.put(make_block_key(height), data);
     }
 
     /// Retrieve raw serialized block at given height.
@@ -445,8 +447,8 @@ public:
     ///
     /// False: the caller must NOT connect the current block. If the first commit
     /// failed, nothing has changed. Otherwise wiping() is true and no coin is
-    /// found any more; the next write or the next open() finishes the wipe before
-    /// anything else.
+    /// found any more; the next write of the view (write_batch, put_block_undo,
+    /// put_sync_state) or the next open() finishes the wipe before anything else.
     bool reset() { return begin_reset() && wipe(); }
 
     /// The first commit of reset(). wipe() does the rest.

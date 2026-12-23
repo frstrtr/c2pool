@@ -708,6 +708,8 @@ TEST(DashUtxoPartial, AReadBlockThatIsReplacedMakesTheCheckBeginAgain)
     r.check_all_but(601);
     r.put(600, r.id(599), {coinbase(5, 6600)}, 6600);
     r.put(601, r.id(600), {coinbase(5, 6601), tx}, 6601);
+    const Outpoint unwritten(fake_hash(58), 0);   // not in the store yet when the chain changes
+    r.lane->cache()->add_coin(unwritten, Coin(7, script(p2pkh(3)), 470, false));
     r.lane->on_header_tip(601);
     EXPECT_EQ(r.lane->check_left(), 599 - (500 - KEEP) + 1);
     r.answer();
@@ -715,8 +717,26 @@ TEST(DashUtxoPartial, AReadBlockThatIsReplacedMakesTheCheckBeginAgain)
     EXPECT_TRUE(r.marked());
     EXPECT_EQ(r.lane->start_overs(), 0u);
     EXPECT_FALSE(r.holds(at_600));
+    EXPECT_FALSE(r.holds(unwritten));
     EXPECT_TRUE(r.holds(Outpoint(dash_txid(tx), 0)));
-    EXPECT_EQ(r.lane->check_dropped(), 3u) << "the two leftovers, and the spent coin the first time";
+    EXPECT_EQ(r.lane->check_dropped(), 4u) << "the three leftovers, and the spent coin the first time";
+}
+
+// No chain does this. If one did, the counts would not hold.
+TEST(DashUtxoPartial, ATransactionInTwoBlocksMakesTheCheckedSetStartOver)
+{
+    Rig r;
+    const auto tx = spend({Outpoint(fake_hash(91), 0)}, {out(50'000, p2pkh(4))}, 91);
+    r.put(600, r.id(599), {coinbase(1600, 600), tx}, 600);
+    r.put(601, r.id(600), {coinbase(1601, 601), tx}, 601);
+    r.start_at(500);
+    r.make_old(601, SPENT);
+    r.lane->on_header_tip(601);
+    r.answer();
+    EXPECT_EQ(r.lane->start_overs(), 1u);
+    EXPECT_EQ(r.best(), 601u);
+    EXPECT_TRUE(r.marked());
+    EXPECT_FALSE(r.holds(r.leftover));
 }
 
 TEST(DashUtxoPartial, ANewBlockThatIsReplacedDoesNotDisturbTheCheck)
@@ -1093,6 +1113,8 @@ TEST(DashUtxoPartial, ASetThatStartsOverDropsItsRowsBesideTheOtherWork)
         EXPECT_FALSE(r.holds(unspent)) << "but no coin is found any more";
         EXPECT_FALSE(r.lane->mining_utxo_ready());
         EXPECT_FALSE(r.lane->utxo_current_at(r.id(502)));
+        EXPECT_FALSE(r.lane->db()->put_raw_block(502, {1, 2, 3})) << "the explorer's body has to wait";
+        EXPECT_TRUE(r.lane->dropping()) << "and does not drop the rest in one go";
         switch (how) {
         case TIMER:
             while (r.asked.empty() && r.ioc.run_one_for(std::chrono::seconds(5))) {}
@@ -1202,6 +1224,7 @@ TEST(DashUtxoPartial, ADiskErrorStopsTheSetAndTheAlertSaysSo)
         if (where == CHECK) r.lane->on_body(r.id(SPENT), r.blocks[SPENT]);
         r.give(502);
         EXPECT_TRUE(r.lane->withheld());
+        EXPECT_EQ(r.lane->check_left(), 0u) << "the check and its snapshot are gone";
         EXPECT_EQ(r.lane->cache()->cache_size(), 0u);
         EXPECT_FALSE(r.lane->utxo_current_at(r.lane->cache()->get_best_block()));
         EXPECT_EQ(dash::coin::utxo_status_json(*r.lane)["state"], "withheld");

@@ -231,8 +231,8 @@ TEST(UtxoViewWipe, AWipeThatStopsHalfwayIsFinishedBeforeAnythingElse)
 #else
     if (::geteuid() == 0) GTEST_SKIP() << "root may write everywhere";
     namespace fs = std::filesystem;
-    enum How { COINS_WRITTEN, UNDO_WRITTEN, BLOCK_WRITTEN, STATE_WRITTEN, OPENED };
-    for (const How how : {COINS_WRITTEN, UNDO_WRITTEN, BLOCK_WRITTEN, STATE_WRITTEN, OPENED}) {
+    enum How { COINS_WRITTEN, UNDO_WRITTEN, STATE_WRITTEN, OPENED };
+    for (const How how : {COINS_WRITTEN, UNDO_WRITTEN, STATE_WRITTEN, OPENED}) {
         SCOPED_TRACE(int(how));
         utxo_kat::TempDir tmp("halfwipe");
         const std::string path = tmp.sub("db");
@@ -268,10 +268,12 @@ TEST(UtxoViewWipe, AWipeThatStopsHalfwayIsFinishedBeforeAnythingElse)
         EXPECT_FALSE(db.put_sync_state({}));
         EXPECT_FALSE(db.write_batch({{coin_no(1), a_coin(5)}}, coin_no(1).txid, 5));
         fs::permissions(path, fs::perms::owner_all);
+        EXPECT_FALSE(db.put_raw_block(5, body(5)));
+        EXPECT_TRUE(db.wiping()) << "a raw block does not finish the wipe";
+        EXPECT_EQ(rows_left(db), left);
         switch (how) {
         case COINS_WRITTEN: EXPECT_TRUE(db.write_batch({{coin_no(1), a_coin(5)}}, coin_no(1).txid, 5)); break;
         case UNDO_WRITTEN:  EXPECT_TRUE(db.put_block_undo(5, undo)); break;
-        case BLOCK_WRITTEN: EXPECT_TRUE(db.put_raw_block(5, body(5))); break;
         case STATE_WRITTEN: EXPECT_TRUE(db.put_sync_state({})); break;
         case OPENED:        db.close(); ASSERT_TRUE(db.open()); break;
         }
