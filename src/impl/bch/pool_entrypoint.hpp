@@ -1718,6 +1718,23 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     // may be inside a won block, calling the sink into `daemon`) and clear its
     // callbacks, so no node code runs against a destroyed object.
     node.stop_for_teardown();
+    // A block that think() found reached the pool leg as a post to ioc
+    // (broadcast_won_block_pool), and ioc.run() has returned: run ioc again
+    // until those posts have run and every pool peer a won block went to has
+    // answered the ping after it (its requests for the block's parts are
+    // answered meanwhile), bounded as core::BlockRelays' drain.
+    {
+        constexpr auto WON_BLOCK_DRAIN_LIMIT = std::chrono::seconds(5);
+        if (!core::coin::drain_won_block_posts(ioc, daemon.won_block_posts(),
+                                              [&daemon]() { return daemon.won_blocks_settled(); },
+                                              WON_BLOCK_DRAIN_LIMIT)) {
+            LOG_ERROR << "Shutdown: the won-block relays did not end within "
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(WON_BLOCK_DRAIN_LIMIT).count()
+                      << " ms; " << daemon.won_block_posts().pending() << " still queued";
+            for (const auto& line : daemon.won_block_wait_texts())
+                LOG_ERROR << "Shutdown: " << line;
+        }
+    }
     // stratum_notify is emptied by stratum_notify_guard, before stratum_server
     // is destroyed.
 
