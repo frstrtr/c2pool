@@ -47,18 +47,28 @@
 //                output set holds the index tip.
 //
 // D/E/F are RED on 826898d2 (TXPOOL-RESUME) and GREEN on the fix.
+//
+//   G  EIGHT     Old blocks of the output set are served from files. What the
+//                pool asks about a key image of theirs is answered by its first
+//                eight bytes, in memory: a second spend is refused at the
+//                admission although the row in the file is damaged, before that is
+//                known and after. An honest key image alike in those eight is
+//                refused too; both are counted, and no peer is blamed.
 
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "impl/xmr/native/anchor/xmr_anchor_codec.hpp"
 #include "impl/xmr/native/chain/xmr_chain_index.hpp"
+#include "impl/xmr/native/chain/xmr_output_set.hpp"
 #include "impl/xmr/native/chain/xmr_pow_gate.hpp"
 #include "impl/xmr/native/consensus/xmr_block_id.hpp"
 #include "impl/xmr/native/consensus/xmr_block_parse.hpp"
@@ -597,6 +607,87 @@ void test_f_hold(Golden& g) {
 #endif
 }
 
+// ===========================================================================
+// An output set whose one block spent `ki` and stands in a part; `bytes` are what the part is served from.
+struct Parted {
+    using Set = native::ChainOutputSet;
+    Set                                        set{0};
+    Set::PartRef                               ref;
+    std::shared_ptr<std::vector<std::uint8_t>> bytes = std::make_shared<std::vector<std::uint8_t>>();
+    bool                                       ok    = false;
+
+    explicit Parted(const Hash& ki) {
+        native::BlockTxEvent ev;
+        ev.height   = 1;
+        ev.block_id = tag_hash(1, 0x51);
+        ev.key_images.push_back(ki);
+        Set::PartDraft draft;
+        Set::ReadyPart ready;
+        Set::FileBytes file;
+        std::string    why;
+        ok = set.on_block_connected(ev) && set.copy_part(1, 1, draft) && Set::part_bytes(draft, *bytes, ref, why);
+        file.data = std::shared_ptr<const std::uint8_t>(bytes, bytes->data());
+        file.size = bytes->size();
+        ok = ok && Set::ready_part(ref, std::move(file), ready, why) && set.take_part(ready, why);
+    }
+    // The row of its key image, the last 32 bytes, is not the one that was written any more.
+    void damage() {
+        for (std::size_t i = 1; i <= 32 && i <= bytes->size(); ++i) (*bytes)[bytes->size() - i] ^= 0xff;
+    }
+};
+
+Hash first_key_image(const std::vector<std::uint8_t>& blob) {
+    native::DecodedTx d;
+    if (native::decode_relayed_tx(blob.data(), blob.size(), d) != native::TxDecodeStatus::Ok || d.rct.key_images.empty()) return Hash{};
+    return d.rct.key_images.front();
+}
+
+void test_g_spent_in_a_part(Golden& g) {
+    std::printf("== G. eight bytes: a second spend of what a part holds is refused at the admission, damaged or not ==\n");
+    using Reason = TxRelayVerdict::Reason;
+    const Hash a = first_key_image(g.blobs[0]), b = first_key_image(g.blobs[1]);
+    // The pool as a node wires it, but for the rings, which are the golden ones.
+    const auto open_over = [&g](RelayedTxPool& pool, const Parted& p) {
+        pool.set_input_consensus_sources(&g.rings, &p.set);
+        (void)seat_tip_(pool, kAnchorHeight);
+        pool.set_synced(true);
+    };
+    const auto refused = [](const TxRelayVerdict& v) { return v.reason == Reason::KeyImageSpent && !v.drop_offense; };
+    {
+        Parted p(a);   // the first transaction spends what this block had spent
+        p.damage();
+        RelayedTxPool pool;
+        open_over(pool, p);
+        const auto v      = pool.on_relayed(peer(1), {g.blobs[0], g.blobs[1]}, /*fluff=*/true);
+        const bool before = v.size() == 2 && refused(v[0]) && v[1].reason == Reason::Accepted;
+        const bool told   = p.set.part_is_damaged(p.ref);
+        const auto w      = pool.on_relayed(peer(2), {g.blobs[0]}, /*fluff=*/true);
+        const bool after  = w.size() == 1 && refused(w[0]);
+        const auto n      = pool.stats().rejected_key_image_spent;
+        kat::checkf(p.ok && before && told && after && n == 2 && pool.key_images_of(g.ids[0]).empty(),
+                    "G1 a second spend of a key image whose row is damaged is refused, before the damage is known (%d) and after (%d), "
+                    "and counted (%llu); one that touches nothing of the part is taken",
+                    before ? 1 : 0, after ? 1 : 0, (unsigned long long)n);
+    }
+    {
+        Hash in_eight = b, in_seven = b;   // old key images: like the second transaction's in eight bytes, and in seven
+        in_eight[8] ^= 1;
+        in_seven[7] ^= 1;
+        Parted p(in_eight), q(in_seven);
+        RelayedTxPool pool, other;
+        open_over(pool, p);
+        open_over(other, q);
+        const auto v = pool.on_relayed(peer(1), {g.blobs[0], g.blobs[1]}, /*fluff=*/true);
+        const auto w = other.on_relayed(peer(1), {g.blobs[1]}, /*fluff=*/true);
+        const bool priced = v.size() == 2 && v[0].reason == Reason::Accepted && refused(v[1]);
+        const bool taken  = w.size() == 1 && w[0].reason == Reason::Accepted;
+        const auto n      = pool.stats().rejected_key_image_spent;
+        kat::checkf(p.ok && q.ok && priced && taken && n == 1,
+                    "G2 the price: an honest key image alike in eight bytes with an old one is refused too (%d) and counted (%llu), alike "
+                    "in seven it is taken (%d)", priced ? 1 : 0, (unsigned long long)n, taken ? 1 : 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -609,6 +700,7 @@ int main() {
         test_d_credit();
         test_e_regain();
         test_f_hold(g);
+        test_g_spent_in_a_part(g);
     }
     return kat::report("xmr_native_txpool_resume_kat");
 }

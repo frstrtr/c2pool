@@ -83,6 +83,27 @@
 // ~22 GB settled (~38 GB peak) to the index (4 bytes per spent key image) and
 // the per-block leaves.
 //
+// FINAL BLOCKS SERVED FROM FILES (the parts). What the chain adds after the
+// anchor would grow in the heap, and in every save, with the anchor's age. Blocks
+// that no switch can take back (ChainIndex::final_height) therefore go out in
+// PARTS: some blocks in the serialize() form, written once to a file of their own
+// (node/xmr_output_parts.hpp) and served from its mapping. What stays in memory
+// of such a block: its two leaves, and sixteen bytes a key image
+// (xmr_part_key_table.hpp).
+//
+//   copy_part    the oldest blocks of the heap, copied out, when they are final
+//   part_bytes   the bytes of their file and its digest       (no lock)
+//   ready_part   a file's bytes, checked and indexed          (no lock)
+//   take_part    the set serves them from the file and lets them go
+//
+// Under the lock copy_part and take_part cost one part, whatever the set holds.
+//
+// A PART'S LEAVES ARE TAKEN AS THEY WERE WRITTEN: its file has no block ids to
+// derive them from, so part_bytes() does that before the file is made, and at a
+// start its digest vouches for them. NO PRODUCT CODE READS A LEAF, A PROOF OR A
+// ROOT OF THIS SET: the first that does has to bring a derivation of the parts'
+// leaves at the load with it.
+//
 // Header-only; the STL, POSIX mmap, the shipped lane MMR statics (STL-only),
 // and the rct ops (linked into xmr_native_txpool, which every consumer of this
 // header -- the node and the output-set KAT -- already links). One mutex,
@@ -91,13 +112,17 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -114,6 +139,8 @@
 #include <sharechain/v37/v37_fixed.hpp>   // ::v37::u64
 #include <sharechain/v37/v37_lane.hpp>    // ::v37::PeakSet, ::v37::Lane MMR statics
 
+#include "impl/xmr/native/anchor/xmr_anchor_sha256.hpp"      // the digest of a part's file
+#include "impl/xmr/native/chain/xmr_part_key_table.hpp"
 #include "impl/xmr/native/contracts/anchor.hpp"
 #include "impl/xmr/native/contracts/outputs.hpp"
 #include "impl/xmr/native/contracts/types.hpp"
@@ -132,6 +159,46 @@ public:
     // Domain tags for the leaf and digest payloads (lane "V37P" analogue).
     // OUTPUT leaf, SPENT-key-image leaf, and the SET digest.
     static constexpr std::uint8_t LEAF_VER = 1;
+
+    // A part as the overlay lists it.
+    struct PartRef {
+        std::uint64_t first_height = 0;
+        std::uint64_t blocks       = 0;
+        Hash          sha256{};           // of the whole file
+
+        bool operator==(const PartRef& o) const noexcept {
+            return first_height == o.first_height && blocks == o.blocks && sha256 == o.sha256;
+        }
+    };
+
+    // The bytes of a file; `data` owns them, a read-only mapping or a copy.
+    struct FileBytes {
+        std::shared_ptr<const std::uint8_t> data;
+        std::size_t                         size   = 0;
+        bool                                mapped = false;
+    };
+
+    // What copy_part() copies out: the blocks, and the rows and key images of all of them one after the other.
+    struct PartDraft {
+        struct Block {
+            std::uint64_t height             = 0;
+            Hash          block_id{};
+            std::uint64_t first_output_index = 0;
+            std::size_t   outputs            = 0;   // how many of each list below are this block's
+            std::size_t   key_images         = 0;
+            std::size_t   skipped            = 0;
+            bytes32       output_leaf{};            // as the set holds them
+            bytes32       spent_leaf{};
+        };
+        std::uint64_t             base = 0;         // the global index of the first output of the first block
+        std::vector<Block>        blocks;
+        std::vector<OutputRecord> outputs;
+        std::vector<Hash>         key_images;       // entered as spent by these blocks
+        std::vector<Hash>         skipped;          // listed by them and spent before; only their leaves need them
+    };
+
+    // A part's file, checked and indexed (ready_part), for take_part() and load_overlay(). Defined below.
+    struct ReadyPart;
 
     // `first_output_index` = the anchor's rct_output_count (0 for regtest from
     // genesis). Nothing below it is ever resolvable from this set.
@@ -181,16 +248,22 @@ public:
             if (off < base_) return false;                 // below the anchor
             const std::uint64_t idx = off - base_;
             if (idx >= total_outputs_()) return false;     // beyond our frontier
-            if (idx < snap_.n) out.push_back(snap_output_(idx));   // anchor snapshot
-            else out.push_back(outputs_[static_cast<std::size_t>(idx - snap_.n)]);
+            const Part* part = part_of_row_(idx);
+            if (part != nullptr && part->damaged) return false;   // part_is_damaged()
+            out.push_back(output_at_(idx));
         }
         return true;
     }
 
     // --- ISpentKeyImageView -------------------------------------------------
+    // Spent: in the heap, in the anchor snapshot, or alike in its first eight bytes with a key image of a part. These
+    // eight are in memory, taken when the part's bytes gave their digest, so a file that is damaged later lets no
+    // second spend pass. The price: with ten million key images in parts about one honest key image in 10^12 is
+    // called spent. This node then goes without that transaction's fee; the peer that sent it is not blamed, and
+    // every other node takes it.
     bool is_spent(const Hash& ki) const override {
         std::lock_guard<std::mutex> lk(mu_);
-        return spent_.find(ki) != spent_.end() || snap_has_ki_(ki);
+        return spent_.find(ki) != spent_.end() || part_begins_like_(ki) || snap_has_ki_(ki);
     }
 
     // --- chain feed ---------------------------------------------------------
@@ -206,6 +279,47 @@ public:
     }
 
 private:
+    // OUTPUT leaf: "XMRO"|ver|height|block_id|first_output_index|n|compose,
+    // compose = sha256d(pubkey||commitment||unlock_time per output).
+    static bytes32 output_leaf_of_(std::uint64_t height, const Hash& block_id, std::uint64_t first_output_index,
+                                   const OutputRecord* outs, std::size_t n) {
+        std::vector<std::uint8_t> rows;
+        rows.reserve(n * (32 + 32 + 8));
+        for (std::size_t i = 0; i < n; ++i) {
+            const OutputRecord& o = outs[i];
+            rows.insert(rows.end(), o.pubkey.begin(), o.pubkey.end());
+            rows.insert(rows.end(), o.commitment.begin(), o.commitment.end());
+            put_u64(rows, o.unlock_time);
+        }
+        std::vector<std::uint8_t> p;
+        put_tag(p, 'X','M','R','O');
+        p.push_back(LEAF_VER);
+        put_u64(p, height);
+        p.insert(p.end(), block_id.begin(), block_id.end());
+        put_u64(p, first_output_index);
+        put_u32(p, static_cast<std::uint32_t>(n));
+        const bytes32 compose = ::v37::sha256d(rows);
+        p.insert(p.end(), compose.begin(), compose.end());
+        return leaf_hash(p);
+    }
+
+    // SPENT leaf: "XMRK"|ver|height|block_id|n|sha256d(sorted key images).
+    static bytes32 spent_leaf_of_(std::uint64_t height, const Hash& block_id, std::vector<Hash> kis) {
+        std::sort(kis.begin(), kis.end());
+        std::vector<std::uint8_t> kib;
+        kib.reserve(kis.size() * 32);
+        for (const Hash& ki : kis) kib.insert(kib.end(), ki.begin(), ki.end());
+        std::vector<std::uint8_t> p;
+        put_tag(p, 'X','M','R','K');
+        p.push_back(LEAF_VER);
+        put_u64(p, height);
+        p.insert(p.end(), block_id.begin(), block_id.end());
+        put_u32(p, static_cast<std::uint32_t>(kis.size()));
+        const bytes32 compose = ::v37::sha256d(kib);
+        p.insert(p.end(), compose.begin(), compose.end());
+        return leaf_hash(p);
+    }
+
     bool connect_locked_(const BlockTxEvent& ev) {
         // Materialise this block's outputs in global order: v2 coinbase outputs
         // (commitment = zeroCommit(public amount)) first, then the non-coinbase
@@ -235,54 +349,19 @@ private:
         f.prev_tip_height  = tip_height_;
         f.prev_tip_id      = tip_id_;
 
-        // OUTPUT leaf: "XMRO"|ver|height|block_id|first_output_index|n|compose,
-        // compose = sha256d(pubkey||commitment||unlock_time per output).
-        {
-            std::vector<std::uint8_t> rows;
-            rows.reserve(block_outs.size() * (32 + 32 + 8));
-            for (const OutputRecord& o : block_outs) {
-                rows.insert(rows.end(), o.pubkey.begin(), o.pubkey.end());
-                rows.insert(rows.end(), o.commitment.begin(), o.commitment.end());
-                put_u64(rows, o.unlock_time);
-            }
-            std::vector<std::uint8_t> p;
-            put_tag(p, 'X','M','R','O');
-            p.push_back(LEAF_VER);
-            put_u64(p, ev.height);
-            p.insert(p.end(), ev.block_id.begin(), ev.block_id.end());
-            put_u64(p, ev.first_output_index);
-            put_u32(p, static_cast<std::uint32_t>(block_outs.size()));
-            const bytes32 compose = ::v37::sha256d(rows);
-            p.insert(p.end(), compose.begin(), compose.end());
-            out_leaf_first_.push_back(ev.first_output_index);
-            out_leaves_.push_back(leaf_hash(p));
-            ::v37::Lane::mmr_append(out_peaks_, out_leaves_.back());
-        }
-
-        // SPENT leaf: "XMRK"|ver|height|block_id|n|sha256d(sorted key images).
-        {
-            std::vector<Hash> sorted(ev.key_images.begin(), ev.key_images.end());
-            std::sort(sorted.begin(), sorted.end());
-            std::vector<std::uint8_t> kib;
-            kib.reserve(sorted.size() * 32);
-            for (const Hash& ki : sorted) kib.insert(kib.end(), ki.begin(), ki.end());
-            std::vector<std::uint8_t> p;
-            put_tag(p, 'X','M','R','K');
-            p.push_back(LEAF_VER);
-            put_u64(p, ev.height);
-            p.insert(p.end(), ev.block_id.begin(), ev.block_id.end());
-            put_u32(p, static_cast<std::uint32_t>(sorted.size()));
-            const bytes32 compose = ::v37::sha256d(kib);
-            p.insert(p.end(), compose.begin(), compose.end());
-            ki_leaves_.push_back(leaf_hash(p));
-            ::v37::Lane::mmr_append(ki_peaks_, ki_leaves_.back());
-        }
+        out_leaf_first_.push_back(ev.first_output_index);
+        out_leaves_.push_back(output_leaf_of_(ev.height, ev.block_id, ev.first_output_index, block_outs.data(),
+                                              block_outs.size()));
+        ::v37::Lane::mmr_append(out_peaks_, out_leaves_.back());
+        ki_leaves_.push_back(spent_leaf_of_(ev.height, ev.block_id, ev.key_images));
+        ::v37::Lane::mmr_append(ki_peaks_, ki_leaves_.back());
 
         for (const OutputRecord& o : block_outs) outputs_.push_back(o);
         for (const Hash& ki : ev.key_images) {
-            // A key image already in the anchor snapshot is not "inserted" (the
-            // set semantics the heap table had), so a disconnect never erases it.
-            if (!snap_has_ki_(ki) && spent_.insert(ki).second)
+            // A key image already in the anchor snapshot or in a part is not
+            // "inserted" (the set semantics the heap table had), so a disconnect
+            // never erases it.
+            if (!snap_has_ki_(ki) && !part_has_ki_(ki) && spent_.insert(ki).second)
                 f.key_image_list.push_back(ki);
             else
                 f.key_images_skipped.push_back(ki);   // kept only so the overlay can
@@ -298,6 +377,8 @@ public:
 
     // Roll back the most-recent connected block: restore both peak sets bit-
     // exact, truncate both leaf logs, pop the outputs, erase the key images.
+    // false: it is not the block at that height, or the heap holds none: what a
+    // part holds is final and is not given back.
     bool on_block_disconnected(const BlockTxEvent& ev) {
         std::lock_guard<std::mutex> lk(mu_);
         if (undo_.empty()) return false;
@@ -410,11 +491,13 @@ public:
         put_u64(s, base_);
         put_u64(s, tip_height_);
         s.append(reinterpret_cast<const char*>(tip_id_.data()), tip_id_.size());
-        // outputs (anchor-snapshot rows verbatim -- same encoding -- then overlay)
+        // outputs (anchor-snapshot rows and the parts' verbatim -- same encoding -- then overlay)
         put_u64(s, total_outputs_());
         if (snap_.n)
             s.append(reinterpret_cast<const char*>(snap_.out_rows),
                      static_cast<std::size_t>(snap_.n * OUT_ROW));
+        for (const Part& p : parts_)
+            if (p.n) s.append(reinterpret_cast<const char*>(p.out_rows), static_cast<std::size_t>(p.n * OUT_ROW));
         for (const OutputRecord& o : outputs_) {
             s.append(reinterpret_cast<const char*>(o.pubkey.data()), 32);
             s.append(reinterpret_cast<const char*>(o.commitment.data()), 32);
@@ -432,12 +515,14 @@ public:
         for (const bytes32& h : ki_leaves_)
             s.append(reinterpret_cast<const char*>(h.data()), 32);
         // spent set (order-independent; re-inserted on load)
-        put_u64(s, snap_.ns_distinct + spent_.size());
+        put_u64(s, snap_.ns_distinct + part_keys_.size() + spent_.size());
         for (std::size_t i = 0; i < snap_.ki_order.size(); ++i) {
             const std::uint8_t* k = snap_ki_(snap_.ki_order[i]);
             if (i != 0 && std::memcmp(k, snap_ki_(snap_.ki_order[i - 1]), 32) == 0) continue;
             s.append(reinterpret_cast<const char*>(k), 32);
         }
+        for (const Part& p : parts_)
+            if (p.ns) s.append(reinterpret_cast<const char*>(p.ki_rows), static_cast<std::size_t>(p.ns * 32));
         for (const Hash& ki : spent_)
             s.append(reinterpret_cast<const char*>(ki.data()), 32);
         return s;
@@ -452,7 +537,6 @@ public:
         set->base_       = t.base;
         set->tip_height_ = t.tip_height;
         set->tip_id_     = t.tip_id;
-        set->outputs_.reserve(static_cast<std::size_t>(t.n));
         for (std::uint64_t i = 0; i < t.n; ++i)
             set->outputs_.push_back(decode_row_(t.out_rows + i * OUT_ROW));
         set->out_peaks_      = t.out_peaks;
@@ -506,30 +590,46 @@ public:
     // answers to seed_from_snapshot(read the whole file, ...). The file must not
     // be modified while the node runs (it is a pinned, sha256-checked input).
     bool seed_from_snapshot_file(const std::string& path, const AnchorBundle& b, std::string& why) {
+        FileBytes f;
+        if (!map_file(path, "output-set snapshot", f, why)) return false;
+        if (f.size == 0) { why = "output-set snapshot does not deserialize"; return false; }
+        const std::size_t len    = f.size;
+        const bool        mapped = f.mapped;
+        return seed_bytes_(std::move(f.data), len, mapped, b, why);
+    }
+
+    // The file at `path`, mapped read-only and served from the page cache; where there is no mapping it is read into
+    // the heap. false: `why`, which calls it `what`. An empty file is taken: it has no bytes.
+    static bool map_file(const std::string& path, const std::string& what, FileBytes& out, std::string& why) {
+        out = FileBytes{};
 #if defined(_WIN32)
         std::ifstream f(path, std::ios::binary);
-        if (!f) { why = "cannot open output-set snapshot '" + path + "'"; return false; }
-        const std::string blob((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        return seed_from_snapshot(blob, b, why);
+        if (!f) { why = "cannot open " + what + " '" + path + "'"; return false; }
+        const auto keep = std::make_shared<const std::string>((std::istreambuf_iterator<char>(f)),
+                                                              std::istreambuf_iterator<char>());
+        out.data = std::shared_ptr<const std::uint8_t>(keep, reinterpret_cast<const std::uint8_t*>(keep->data()));
+        out.size = keep->size();
 #else
         const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) { why = "cannot open output-set snapshot '" + path + "'"; return false; }
+        if (fd < 0) { why = "cannot open " + what + " '" + path + "'"; return false; }
         struct stat st {};
         if (::fstat(fd, &st) != 0 || st.st_size < 0) {
             ::close(fd);
-            why = "cannot stat output-set snapshot '" + path + "'";
+            why = "cannot stat " + what + " '" + path + "'";
             return false;
         }
         const std::size_t len = static_cast<std::size_t>(st.st_size);
-        if (len == 0) { ::close(fd); why = "output-set snapshot does not deserialize"; return false; }
+        if (len == 0) { ::close(fd); return true; }
         void* m = ::mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
         ::close(fd);   // the mapping keeps the file referenced
-        if (m == MAP_FAILED) { why = "cannot map output-set snapshot '" + path + "'"; return false; }
-        std::shared_ptr<const std::uint8_t> bytes(
+        if (m == MAP_FAILED) { why = "cannot map " + what + " '" + path + "'"; return false; }
+        out.data = std::shared_ptr<const std::uint8_t>(
             static_cast<const std::uint8_t*>(m),
             [len](const std::uint8_t* p) { ::munmap(const_cast<std::uint8_t*>(p), len); });
-        return seed_bytes_(std::move(bytes), len, /*mapped=*/true, b, why);
+        out.size   = len;
+        out.mapped = true;
 #endif
+        return true;
     }
 
     // Membership check for a single global output index against the seeded root:
@@ -566,7 +666,7 @@ public:
     }
     std::size_t spent_count() const {
         std::lock_guard<std::mutex> lk(mu_);
-        return static_cast<std::size_t>(snap_.ns_distinct) + spent_.size();
+        return static_cast<std::size_t>(snap_.ns_distinct) + part_keys_.size() + spent_.size();
     }
     // How many outputs / key images are served in place from the anchor
     // snapshot (0 when nothing was seeded) rather than held in the heap.
@@ -590,10 +690,210 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return tip_id_;
     }
-    // How many post-anchor blocks the overlay holds (one undo frame each).
+    // How many post-anchor blocks the set holds: those of its parts and those of the heap (one undo frame each).
     std::size_t overlay_block_count() const {
         std::lock_guard<std::mutex> lk(mu_);
+        return static_cast<std::size_t>(part_blocks_()) + undo_.size();
+    }
+    // The blocks of the heap alone: what a save writes, and all a disconnect can give back.
+    std::size_t heap_block_count() const {
+        std::lock_guard<std::mutex> lk(mu_);
         return undo_.size();
+    }
+    // The parts it serves, in order, as an overlay lists them.
+    std::vector<PartRef> parts() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<PartRef> out;
+        out.reserve(parts_.size());
+        for (const Part& p : parts_) out.push_back(p.ref);
+        return out;
+    }
+    // The same with the bytes each is served from.
+    std::vector<std::pair<PartRef, FileBytes>> served_parts() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<std::pair<PartRef, FileBytes>> out;
+        out.reserve(parts_.size());
+        for (const Part& p : parts_) out.emplace_back(p.ref, p.file);
+        return out;
+    }
+    // About what the blocks of the heap take on the disk, in an overlay or in the parts they go into.
+    std::size_t overlay_room() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return overlay_room_locked_();
+    }
+    // The part a key image cast doubt on since the last call: the eight bytes in memory were its own and the rest of the
+    // row in the file was not. Two honest key images are not alike in eight bytes: the file may be damaged.
+    std::optional<PartRef> take_doubted_part() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return std::exchange(doubted_, std::nullopt);
+    }
+    // The bytes the part `ref` is served from are not those of its digest any more. From here on no ring with a member
+    // in it is resolved (one judged by wrong bytes is held against the peer that sent it), and none of its rows is
+    // compared with a key image: the eight bytes in memory answer alone. Everything else is answered as before. true:
+    // it was not known. Until the set is loaded anew; a start reads the file, names it and walks.
+    bool part_is_damaged(const PartRef& ref) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (Part& p : parts_) {
+            if (p.ref == ref) return !std::exchange(p.damaged, true);
+        }
+        return false;
+    }
+    std::size_t damaged_parts() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::size_t n = 0;
+        for (const Part& p : parts_) {
+            if (p.damaged) ++n;
+        }
+        return n;
+    }
+    // The highest block a part holds; 0: there is no part.
+    std::uint64_t parts_end_height() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return parts_.empty() ? 0 : parts_.back().ref.first_height + parts_.back().ref.blocks - 1;
+    }
+    // Where the row of an output of the heap stands; nullptr: the heap does not hold it.
+    const OutputRecord* heap_row(std::uint64_t global_index) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        const std::uint64_t first = base_ + parts_end_();
+        if (global_index < first || global_index - first >= outputs_.size()) return nullptr;
+        return &outputs_[static_cast<std::size_t>(global_index - first)];
+    }
+
+    // --- final blocks in files ----------------------------------------------
+    // The oldest `blocks` blocks of the heap, when the heap holds that many and all of them lie at or below
+    // `final_height`. false: no part is due. O(the part).
+    bool copy_part(std::uint64_t final_height, std::size_t blocks, PartDraft& out) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        out = PartDraft{};
+        if (blocks == 0 || undo_.size() < blocks || undo_[blocks - 1].height > final_height) return false;
+        std::size_t no = 0, nk = 0, ns = 0;
+        for (std::size_t k = 0; k < blocks; ++k) {
+            no += undo_[k].outputs_added;
+            nk += undo_[k].key_image_list.size();
+            ns += undo_[k].key_images_skipped.size();
+        }
+        if (no > outputs_.size()) return false;   // serialize_overlay() says what is wrong then
+        out.base = base_ + parts_end_();
+        out.outputs.assign(outputs_.begin(), outputs_.begin() + static_cast<std::ptrdiff_t>(no));
+        out.blocks.reserve(blocks);
+        out.key_images.reserve(nk);
+        out.skipped.reserve(ns);
+        const std::size_t leaf0 = out_leaves_.size() - undo_.size(), ki_leaf0 = ki_leaves_.size() - undo_.size();
+        for (std::size_t k = 0; k < blocks; ++k) {
+            const UndoFrame& f = undo_[k];
+            PartDraft::Block b;
+            b.height             = f.height;
+            b.block_id           = f.block_id;
+            b.first_output_index = out_leaf_first_[leaf0 + k];
+            b.outputs            = f.outputs_added;
+            b.key_images         = f.key_image_list.size();
+            b.skipped            = f.key_images_skipped.size();
+            b.output_leaf        = out_leaves_[leaf0 + k];
+            b.spent_leaf         = ki_leaves_[ki_leaf0 + k];
+            out.blocks.push_back(b);
+            out.key_images.insert(out.key_images.end(), f.key_image_list.begin(), f.key_image_list.end());
+            out.skipped.insert(out.skipped.end(), f.key_images_skipped.begin(), f.key_images_skipped.end());
+        }
+        return true;
+    }
+
+    // The bytes of the file of what copy_part() copied, and how an overlay lists it. The leaves of each block are
+    // derived from the copied rows and key images first: false (`why`) when they are not the ones the set holds.
+    static bool part_bytes(const PartDraft& d, std::vector<std::uint8_t>& out, PartRef& ref, std::string& why) {
+        out.clear();
+        std::size_t no = 0, nk = 0, ns = 0;
+        for (const PartDraft::Block& b : d.blocks) {
+            const auto ki = d.key_images.begin() + static_cast<std::ptrdiff_t>(nk);
+            const auto sk = d.skipped.begin() + static_cast<std::ptrdiff_t>(ns);
+            std::vector<Hash> listed(ki, ki + static_cast<std::ptrdiff_t>(b.key_images));
+            listed.insert(listed.end(), sk, sk + static_cast<std::ptrdiff_t>(b.skipped));
+            if (output_leaf_of_(b.height, b.block_id, b.first_output_index, d.outputs.data() + no, b.outputs) != b.output_leaf
+                || spent_leaf_of_(b.height, b.block_id, std::move(listed)) != b.spent_leaf) {
+                why = "the rows of the block at height " + std::to_string(b.height)
+                    + " do not give the leaves the output set holds for it";
+                return false;
+            }
+            no += b.outputs;
+            nk += b.key_images;
+            ns += b.skipped;
+        }
+        const PartDraft::Block& last = d.blocks.back();
+        out.reserve(1 + 8 + 8 + 32 + 8 + no * OUT_ROW + 8 + d.blocks.size() * 40 + 8 + d.blocks.size() * 32 + 8 + nk * 32);
+        out.push_back(SER_VER);
+        put_u64(out, d.base);
+        put_u64(out, last.height);
+        put_h32_(out, last.block_id);
+        put_u64(out, no);
+        for (const OutputRecord& o : d.outputs) put_row_(out, o);
+        put_u64(out, d.blocks.size());
+        for (const PartDraft::Block& b : d.blocks) {
+            put_h32_(out, b.output_leaf);
+            put_u64(out, b.first_output_index);
+        }
+        put_u64(out, d.blocks.size());
+        for (const PartDraft::Block& b : d.blocks) put_h32_(out, b.spent_leaf);
+        put_u64(out, nk);
+        for (const Hash& ki : d.key_images) put_h32_(out, ki);
+
+        ref.first_height = d.blocks.front().height;
+        ref.blocks       = d.blocks.size();
+        anchor_hash::Sha256 h;
+        h.update(out.data(), out.size());
+        ref.sha256 = h.finish();
+        return true;
+    }
+
+    // The bytes of the part `ref`, checked for its form and for the blocks it is listed with, and what the set needs
+    // of them in memory. The caller has compared their digest with the listed one. false: `why`.
+    static bool ready_part(const PartRef& ref, FileBytes file, ReadyPart& out, std::string& why) {
+        out = ReadyPart{};
+        if (!parse_(file.data.get(), file.size, out.t)) { why = "it does not deserialize"; return false; }
+        if (ref.blocks == 0 || out.t.out_leaves.size() != ref.blocks || out.t.ki_leaves.size() != ref.blocks
+            || out.t.tip_height + 1 != ref.first_height + ref.blocks) {
+            why = "it does not hold the blocks it is listed with";
+            return false;
+        }
+        out.first8.reserve(static_cast<std::size_t>(out.t.ns));
+        for (std::uint64_t i = 0; i < out.t.ns; ++i) out.first8.push_back(be_prefix_(out.t.ki_rows + i * 32));
+#if !defined(_WIN32)
+        // rows are read one at a time from here on, as the anchor snapshot's are
+        if (file.mapped)
+            (void)::madvise(page_floor_(file.data.get()), page_span_(file.data.get(), file.size), MADV_RANDOM);
+#endif
+        out.ref  = ref;
+        out.file = std::move(file);
+        return true;
+    }
+
+    // The set serves these blocks from the part and lets go what the heap holds of them. They have to be its oldest
+    // ones. false: they are not, and nothing changed; nothing changes either when an allocation throws. O(the part).
+    bool take_part(ReadyPart& part, std::string& why) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const std::uint64_t blocks = part.ref.blocks;
+        bool        same = blocks != 0 && blocks <= undo_.size() && undo_.front().height == part.ref.first_height
+                           && part.t.base == base_ + parts_end_();
+        std::size_t no = 0, nk = 0;
+        for (std::uint64_t k = 0; same && k < blocks; ++k) {
+            no += undo_[static_cast<std::size_t>(k)].outputs_added;
+            nk += undo_[static_cast<std::size_t>(k)].key_image_list.size();
+        }
+        if (same) {
+            const UndoFrame& last = undo_[static_cast<std::size_t>(blocks - 1)];
+            same = last.height == part.t.tip_height && last.block_id == part.t.tip_id && no == part.t.n
+                   && nk == part.t.ns && no <= outputs_.size();
+        }
+        if (!same) { why = "the output set's oldest blocks are not the part's"; return false; }
+        const std::uint64_t root_height = boot_tip_height_locked_();   // read off the first frame, which goes
+        const Hash          root_id     = boot_tip_id_locked_();
+        adopt_part_locked_(part);
+        root_tip_height_ = root_height;
+        root_tip_id_     = root_id;
+        for (std::uint64_t k = 0; k < blocks; ++k) {
+            for (const Hash& ki : undo_.front().key_image_list) spent_.erase(ki);
+            undo_.pop_front();
+        }
+        for (std::size_t i = 0; i < no; ++i) outputs_.pop_front();
+        return true;
     }
 
     // --- post-anchor OVERLAY persistence (restart resume) -------------------
@@ -616,28 +916,47 @@ public:
     // caller can fall back to the from-anchor re-walk. Consensus answers are
     // unchanged: after a successful load the set is bit-identical (roots,
     // counts, resolve, is_spent, reorg frames) to the one that was saved.
+    //
+    // A set that serves parts writes version 2: behind the head the list of them
+    // (first height, number of blocks, sha256 of the file, each), then the blocks
+    // above them alone. Without a part it writes version 1, byte for byte as
+    // before, so an earlier build reads it. A load is given the listed parts,
+    // opened and checked, of whatever number of blocks each.
     static constexpr std::uint64_t OVERLAY_MAGIC = 0x31594C564F583243ull;   // "C2XOVLY1"
     static constexpr std::uint64_t OVERLAY_VER   = 1;
+    static constexpr std::uint64_t OVERLAY_VER_PARTS = 2;
 
     // With no anchor snapshot seeded (a genesis boot, an anchor boot without --native-output-set) the overlay sits
     // on the EMPTY set the boot started from: base, no snapshot rows or leaves, and the tip the set had before its
     // first block (the boot tip); load_overlay() replays it onto an empty set the same way.
     bool serialize_overlay(std::vector<std::uint8_t>& out, std::string& why) const {
+        if (!capture_overlay(out, why)) return false;
+        seal_overlay(out);
+        return true;
+    }
+    // The same in two steps, for a caller that holds up the chain while it copies: the blocks of the heap, under the
+    // set's lock, and then the digest over them, which needs neither the lock nor the caller's thread.
+    static void seal_overlay(std::vector<std::uint8_t>& p) {
+        const bytes32 d = ::v37::sha256d(p);
+        p.insert(p.end(), d.begin(), d.end());
+    }
+    bool capture_overlay(std::vector<std::uint8_t>& out, std::string& why) const {
         std::lock_guard<std::mutex> lk(mu_);
         out.clear();
         const std::size_t so = static_cast<std::size_t>(snap_.out_peaks.leaf_count);
         const std::size_t sk = static_cast<std::size_t>(snap_.ki_peaks.leaf_count);
+        const std::size_t in_parts = static_cast<std::size_t>(part_blocks_());
         const std::uint64_t sth = snap_.bytes ? snap_.tip_height : boot_tip_height_locked_();
         const Hash          sti = snap_.bytes ? snap_.tip_id : boot_tip_id_locked_();
-        if (out_leaves_.size() != so + undo_.size() || ki_leaves_.size() != sk + undo_.size()
+        if (out_leaves_.size() != so + in_parts + undo_.size() || ki_leaves_.size() != sk + in_parts + undo_.size()
             || out_leaf_first_.size() != out_leaves_.size()) {
             why = "overlay undo frames disagree with the leaf logs";
             return false;
         }
         std::vector<std::uint8_t> p;
-        p.reserve(256 + outputs_.size() * OUT_ROW + spent_.size() * 32 + undo_.size() * 80);
+        p.reserve(overlay_room_locked_());
         put_u64(p, OVERLAY_MAGIC);
-        put_u64(p, OVERLAY_VER);
+        put_u64(p, parts_.empty() ? OVERLAY_VER : OVERLAY_VER_PARTS);
         put_u64(p, base_);
         put_u64(p, snap_.n);
         put_u64(p, snap_.out_peaks.leaf_count);
@@ -653,45 +972,76 @@ public:
         put_h32_(p, ::v37::Lane::mmr_bag(out_peaks_.peaks));
         put_u64(p, ki_peaks_.leaf_count);
         put_h32_(p, ::v37::Lane::mmr_bag(ki_peaks_.peaks));
+        if (!parts_.empty()) {
+            put_u64(p, parts_.size());
+            for (const Part& part : parts_) {
+                put_u64(p, part.ref.first_height);
+                put_u64(p, part.ref.blocks);
+                put_h32_(p, part.ref.sha256);
+            }
+        }
         put_u64(p, undo_.size());
         std::size_t oi = 0;
         for (std::size_t k = 0; k < undo_.size(); ++k) {
             const UndoFrame& f = undo_[k];
             put_u64(p, f.height);
             put_h32_(p, f.block_id);
-            put_u64(p, out_leaf_first_[so + k]);
+            put_u64(p, out_leaf_first_[so + in_parts + k]);
             put_u64(p, f.outputs_added);
             if (f.outputs_added > outputs_.size() - oi) { why = "overlay frames overrun the output table"; return false; }
-            for (std::size_t i = 0; i < f.outputs_added; ++i, ++oi) {
-                const OutputRecord& o = outputs_[oi];
-                p.insert(p.end(), o.pubkey.begin(), o.pubkey.end());
-                p.insert(p.end(), o.commitment.begin(), o.commitment.end());
-                put_u64(p, o.unlock_time);
-                put_u64(p, o.height);
-            }
+            for (std::size_t i = 0; i < f.outputs_added; ++i, ++oi) put_row_(p, outputs_[oi]);
             put_u64(p, f.key_image_list.size());
             for (const Hash& ki : f.key_image_list) p.insert(p.end(), ki.begin(), ki.end());
             put_u64(p, f.key_images_skipped.size());
             for (const Hash& ki : f.key_images_skipped) p.insert(p.end(), ki.begin(), ki.end());
         }
         if (oi != outputs_.size()) { why = "overlay output table is longer than its frames"; return false; }
-        const bytes32 d = ::v37::sha256d(p);
-        p.insert(p.end(), d.begin(), d.end());
         out = std::move(p);
         why.clear();
         return true;
     }
 
+    // The parts an overlay lists, in order; none in one of version 1. Its digest is looked at first: a damaged overlay
+    // is called that, and not one that lacks a file, and load_overlay() need not look at it again. false: `why`.
+    static bool overlay_parts(const std::uint8_t* blob, std::size_t size, std::vector<PartRef>& out, std::string& why) {
+        out.clear();
+        if (!overlay_whole_(blob, size, why)) return false;
+        const std::size_t len = size - 32;
+        if (len < OVERLAY_HEAD || rd_u64_(blob) != OVERLAY_MAGIC || rd_u64_(blob + 8) != OVERLAY_VER_PARTS) return true;
+        std::size_t o = OVERLAY_HEAD;
+        if (!read_part_list_(blob, len, o, out)) { why = "overlay header is truncated"; return false; }
+        return true;
+    }
+
     bool load_overlay(const std::vector<std::uint8_t>& blob, std::string& why) {
+        std::vector<ReadyPart> none;
+        return load_overlay(blob.data(), blob.size(), none, why);
+    }
+    // What the caller of the load below knows of the bytes, and learns beside `why`.
+    struct LoadNote {
+        bool digest_checked = false;   // overlay_parts() has compared them with their digest: not done again
+        bool no_memory      = false;   // out: an allocation failed, which says nothing about the bytes
+    };
+    // An overlay over the parts it lists (overlay_parts), each made ready from its file. An allocation that fails on the
+    // way is a refusal as any other: the set is back at the bare anchor snapshot, and `why` says it.
+    bool load_overlay(const std::uint8_t* blob, std::size_t size, std::vector<ReadyPart>& parts, std::string& why,
+                      LoadNote* note = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!undo_.empty() || !outputs_.empty() || !spent_.empty()
+        if (!undo_.empty() || !outputs_.empty() || !spent_.empty() || !parts_.empty()
             || out_peaks_.leaf_count != snap_.out_peaks.leaf_count
             || ki_peaks_.leaf_count != snap_.ki_peaks.leaf_count
             || tip_height_ != snap_.tip_height || tip_id_ != snap_.tip_id) {
             why = "output set has already advanced past its anchor snapshot";
             return false;
         }
-        const bool ok = load_overlay_locked_(blob, why);
+        bool ok = false;
+        try {
+            const bool whole = (note != nullptr && note->digest_checked) || overlay_whole_(blob, size, why);
+            ok = whole && load_overlay_locked_(blob, size, parts, why);
+        } catch (const std::exception& e) {
+            why = std::string("the overlay cannot be taken in: ") + e.what();
+            if (note != nullptr) note->no_memory = true;
+        }
         if (!ok) rollback_to_snapshot_locked_();
         return ok;
     }
@@ -707,21 +1057,58 @@ public:
     }
 
 private:
+    std::size_t overlay_room_locked_() const {
+        return OVERLAY_HEAD + 64 + parts_.size() * PART_ROW + outputs_.size() * OUT_ROW + spent_.size() * 32 + undo_.size() * 80;
+    }
     static void put_h32_(std::vector<std::uint8_t>& s, const bytes32& h) {
         s.insert(s.end(), h.begin(), h.end());
     }
+    // One flat output row (OUT_ROW).
+    static void put_row_(std::vector<std::uint8_t>& s, const OutputRecord& o) {
+        s.insert(s.end(), o.pubkey.begin(), o.pubkey.end());
+        s.insert(s.end(), o.commitment.begin(), o.commitment.end());
+        put_u64(s, o.unlock_time);
+        put_u64(s, o.height);
+    }
 
     // The boot tip of an unseeded set: the height below its first block (a genesis boot: 0; an anchor boot: the
-    // anchor's height) and the tip id the set had then.
+    // anchor's height) and the tip id the set had then. Once the first block went into a part they are kept apart.
     std::uint64_t boot_tip_height_locked_() const {
+        if (!parts_.empty()) return root_tip_height_;
         return undo_.empty() ? tip_height_ : (undo_.front().height > 0 ? undo_.front().height - 1 : 0);
     }
-    Hash boot_tip_id_locked_() const { return undo_.empty() ? tip_id_ : undo_.front().prev_tip_id; }
+    Hash boot_tip_id_locked_() const {
+        if (!parts_.empty()) return root_tip_id_;
+        return undo_.empty() ? tip_id_ : undo_.front().prev_tip_id;
+    }
+
+    // The set serves the part from its file; its leaves are the caller's. Nothing changed when an allocation throws.
+    void adopt_part_locked_(const ReadyPart& r) {
+        Part p;
+        p.ref       = r.ref;
+        p.file      = r.file;
+        p.out_rows  = r.t.out_rows;
+        p.n         = r.t.n;
+        p.first_row = parts_end_();
+        p.ki_rows   = r.t.ki_rows;
+        p.ns        = r.t.ns;
+        p.first_key = part_keys_.size();
+        parts_.push_back(std::move(p));
+        try {
+            part_keys_.append(r.first8);
+        } catch (...) {
+            parts_.pop_back();
+            throw;
+        }
+    }
 
     void rollback_to_snapshot_locked_() {
-        std::vector<OutputRecord>().swap(outputs_);
+        outputs_.clear();
         spent_.clear();
         undo_.clear();
+        parts_.clear();
+        part_keys_.clear();
+        doubted_.reset();
         out_leaves_.resize(static_cast<std::size_t>(snap_.out_peaks.leaf_count));
         out_leaf_first_.resize(static_cast<std::size_t>(snap_.out_peaks.leaf_count));
         ki_leaves_.resize(static_cast<std::size_t>(snap_.ki_peaks.leaf_count));
@@ -731,17 +1118,39 @@ private:
         tip_id_     = snap_.tip_id;
     }
 
-    bool load_overlay_locked_(const std::vector<std::uint8_t>& blob, std::string& why) {
-        if (blob.size() < 32) { why = "overlay is truncated (shorter than its digest)"; return false; }
-        const std::size_t len = blob.size() - 32;
-        const std::uint8_t* d = blob.data();
-        {
-            const bytes32 dg = ::v37::sha256d(d, len);
-            if (std::memcmp(dg.data(), d + len, 32) != 0) {
-                why = "overlay digest does not match its contents (truncated or corrupt)";
-                return false;
-            }
+    // The overlay is as long as it was, and its bytes are the ones its digest was made of.
+    static bool overlay_whole_(const std::uint8_t* blob, std::size_t size, std::string& why) {
+        if (size < 32) { why = "overlay is truncated (shorter than its digest)"; return false; }
+        const bytes32 dg = ::v37::sha256d(blob, size - 32);
+        if (std::memcmp(dg.data(), blob + (size - 32), 32) != 0) {
+            why = "overlay digest does not match its contents (truncated or corrupt)";
+            return false;
         }
+        return true;
+    }
+
+    // The list of parts at `o` in d[0, len). false: it is cut short.
+    static bool read_part_list_(const std::uint8_t* d, std::size_t len, std::size_t& o, std::vector<PartRef>& out) {
+        if (len - o < 8) return false;
+        const std::uint64_t n = rd_u64_(d + o);
+        o += 8;
+        if (n > (len - o) / PART_ROW) return false;
+        out.reserve(static_cast<std::size_t>(n));
+        for (std::uint64_t i = 0; i < n; ++i, o += PART_ROW) {
+            PartRef r;
+            r.first_height = rd_u64_(d + o);
+            r.blocks       = rd_u64_(d + o + 8);
+            std::memcpy(r.sha256.data(), d + o + 16, 32);
+            out.push_back(r);
+        }
+        return true;
+    }
+
+    // overlay_whole_() was true of these bytes.
+    bool load_overlay_locked_(const std::uint8_t* blob, std::size_t size, std::vector<ReadyPart>& parts,
+                              std::string& why) {
+        const std::size_t len = size - 32;
+        const std::uint8_t* d = blob;
         std::size_t o = 0;
         bool bad = false;
         auto u64 = [&]() -> std::uint64_t {
@@ -754,7 +1163,11 @@ private:
             std::memcpy(h.data(), d + o, 32); o += 32; return h;
         };
         if (u64() != OVERLAY_MAGIC) { why = "overlay magic is wrong"; return false; }
-        if (u64() != OVERLAY_VER)   { why = "overlay version is not one this build writes"; return false; }
+        const std::uint64_t ver = u64();
+        if (ver != OVERLAY_VER && ver != OVERLAY_VER_PARTS) {
+            why = "overlay version is not one this build writes";
+            return false;
+        }
         const std::uint64_t base = u64(), sn = u64();
         const std::uint64_t sol = u64(); const bytes32 sor = h32();
         const std::uint64_t skl = u64(); const bytes32 skr = h32();
@@ -763,6 +1176,8 @@ private:
         const std::uint64_t fr  = u64();
         const std::uint64_t ol  = u64(); const bytes32 orr = h32();
         const std::uint64_t kl  = u64(); const bytes32 krr = h32();
+        std::vector<PartRef> listed;
+        if (!bad && ver == OVERLAY_VER_PARTS && !read_part_list_(d, len, o, listed)) bad = true;
         const std::uint64_t nb  = u64();
         if (bad) { why = "overlay header is truncated"; return false; }
         if (base != base_ || sn != snap_.n
@@ -777,11 +1192,36 @@ private:
             tip_height_ = sth;
             tip_id_     = sti;
         }
-        if (nb != th - sth || th < sth) {
+        std::uint64_t expect_h = sth + 1;
+        // The parts, below the blocks: each has to begin where the one under it ends, in heights and in outputs.
+        if (parts.size() != listed.size()) {
+            why = "overlay lists " + std::to_string(listed.size()) + " parts, " + std::to_string(parts.size()) + " were opened";
+            return false;
+        }
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const ReadyPart& r = parts[i];
+            if (!(r.ref == listed[i]) || r.ref.first_height != expect_h || r.t.base != base_ + parts_end_()) {
+                why = "overlay part " + std::to_string(i) + " does not follow the blocks below it";
+                return false;
+            }
+            for (std::size_t k = 0; k < r.t.out_leaves.size(); ++k) {
+                out_leaf_first_.push_back(r.t.out_leaf_first[k]);
+                out_leaves_.push_back(r.t.out_leaves[k]);
+                ::v37::Lane::mmr_append(out_peaks_, r.t.out_leaves[k]);
+                ki_leaves_.push_back(r.t.ki_leaves[k]);
+                ::v37::Lane::mmr_append(ki_peaks_, r.t.ki_leaves[k]);
+            }
+            adopt_part_locked_(r);
+            root_tip_height_ = sth;
+            root_tip_id_     = sti;
+            tip_height_      = r.t.tip_height;
+            tip_id_          = r.t.tip_id;
+            expect_h += r.ref.blocks;
+        }
+        if (th < sth || (expect_h - sth - 1) + nb != th - sth) {
             why = "overlay block count disagrees with its tip height";
             return false;
         }
-        std::uint64_t expect_h = sth + 1;
         for (std::uint64_t k = 0; k < nb; ++k, ++expect_h) {
             BlockTxEvent ev;
             ev.kind               = BlockTxEvent::Kind::Connected;
@@ -836,6 +1276,11 @@ private:
 
     // One flat output row of the serialize() form: pubkey|commitment|unlock|height.
     static constexpr std::size_t OUT_ROW = 32 + 32 + 8 + 8;
+    // One part in an overlay's list: first height|number of blocks|sha256 of the file.
+    static constexpr std::size_t PART_ROW = 8 + 8 + 32;
+    // An overlay up to its list of parts: magic|version|base|snapshot rows, the snapshot's two logs and its tip, the
+    // set's own tip, its frontier, its two logs. A log is a count and a root, a tip a height and an id.
+    static constexpr std::size_t OVERLAY_HEAD = 4 * 8 + 3 * (8 + 32) + (8 + 32) + 8 + 2 * (8 + 32);
 
     // The immutable anchor-snapshot part, served in place. `bytes` owns the
     // backing (a read-only file mapping or an owned blob copy); out_rows / ki_rows
@@ -877,6 +1322,29 @@ private:
         std::uint64_t              ns = 0;
     };
 
+    // One part the set serves. Its rows are numbered from first_row among the rows above base_, its key images from
+    // first_key among those of all parts.
+    struct Part {
+        PartRef             ref;
+        FileBytes           file;
+        const std::uint8_t* out_rows  = nullptr;
+        std::uint64_t       n         = 0;
+        std::uint64_t       first_row = 0;
+        const std::uint8_t* ki_rows   = nullptr;
+        std::uint64_t       ns        = 0;
+        std::uint64_t       first_key = 0;
+        bool                damaged   = false;   // part_is_damaged()
+    };
+
+public:
+    struct ReadyPart {
+        PartRef                    ref;
+        FileBytes                  file;
+        Parsed_                    t;
+        std::vector<std::uint64_t> first8;   // of each of its key images, for the table in memory
+    };
+
+private:
     // False on any malformation (unknown version, truncation, trailing garbage)
     // -- exactly the inputs the heap deserialize() refused.
     static bool parse_(const std::uint8_t* d, std::size_t len, Parsed_& t) {
@@ -940,7 +1408,49 @@ private:
         return o;
     }
 
-    std::uint64_t total_outputs_() const { return snap_.n + outputs_.size(); }
+    std::uint64_t total_outputs_() const { return parts_end_() + outputs_.size(); }
+    // The rows of the anchor snapshot and of the parts: where the heap's begin.
+    std::uint64_t parts_end_() const { return parts_.empty() ? snap_.n : parts_.back().first_row + parts_.back().n; }
+    std::uint64_t part_blocks_() const {
+        return parts_.empty() ? 0
+                              : parts_.back().ref.first_height + parts_.back().ref.blocks - parts_.front().ref.first_height;
+    }
+
+    // The part that holds row i above base_; nullptr: the anchor snapshot or the heap does.
+    const Part* part_of_row_(std::uint64_t i) const {
+        if (i < snap_.n || i >= parts_end_()) return nullptr;
+        // the last part that begins at or below i: the ones before it that begin at the same row have none
+        const auto above = std::upper_bound(parts_.begin(), parts_.end(), i,
+                                            [](std::uint64_t row, const Part& p) { return row < p.first_row; });
+        return &*(above - 1);
+    }
+
+    // Row i above base_, i < total_outputs_(): the anchor snapshot's, a part's or the heap's.
+    OutputRecord output_at_(std::uint64_t i) const {
+        if (i < snap_.n) return snap_output_(i);
+        if (const Part* p = part_of_row_(i)) return decode_row_(p->out_rows + (i - p->first_row) * OUT_ROW);
+        return outputs_[static_cast<std::size_t>(i - parts_end_())];
+    }
+
+    // Whether this very key image is one of a part's: the table in memory says which row it may be, and all thirty-two
+    // bytes of the file decide, as long as they are the ones that were written. A row that begins like it and goes on
+    // otherwise casts a doubt on its part (take_doubted_part).
+    bool part_has_ki_(const Hash& ki) const {
+        return part_keys_.any(be_prefix_(ki.data()), [&](std::uint64_t number) {
+            const auto above = std::upper_bound(parts_.begin(), parts_.end(), number,
+                                                [](std::uint64_t key, const Part& p) { return key < p.first_key; });
+            const Part& p = *(above - 1);
+            const bool same = p.damaged || std::memcmp(p.ki_rows + (number - p.first_key) * 32, ki.data(), 32) == 0;
+            if (!same) doubted_ = p.ref;
+            return same;
+        });
+    }
+    // Whether one of a part's begins like it, whatever the file says now.
+    bool part_begins_like_(const Hash& ki) const {
+        (void)part_has_ki_(ki);   // for the doubt it may cast
+        return part_keys_.any(be_prefix_(ki.data()), [](std::uint64_t) { return true; });
+    }
+
     OutputRecord snap_output_(std::uint64_t i) const { return decode_row_(snap_.out_rows + i * OUT_ROW); }
     const std::uint8_t* snap_ki_(std::uint32_t row) const { return snap_.ki_rows + std::size_t(row) * 32; }
 
@@ -1157,10 +1667,20 @@ private:
     // The immutable anchor snapshot, served in place (outputs [0, snap_.n) above
     // base_, and the snapshot's spent key images). Empty unless seeded.
     SnapshotPart                     snap_;
-    // The heap OVERLAY: outputs from blocks after the snapshot (global index
-    // base_ + snap_.n + i) and post-snapshot spent key images (never one the
-    // snapshot already holds), so a reorg only ever touches the overlay.
-    std::vector<OutputRecord>        outputs_;    // random-access resolve table
+    // The final blocks after the snapshot, served from their files, and where a
+    // key image of theirs may stand. The boot tip of an unseeded set, once the
+    // first of them is there (boot_tip_height_locked_).
+    std::vector<Part>                parts_;
+    PartKeyTable                     part_keys_;
+    mutable std::optional<PartRef>   doubted_;    // take_doubted_part()
+    std::uint64_t                    root_tip_height_ = 0;
+    Hash                             root_tip_id_{};
+    // The heap OVERLAY: outputs from blocks after the snapshot and the parts
+    // (global index base_ + parts_end_() + i) and spent key images (never one the
+    // snapshot or a part already holds), so a reorg only ever touches the
+    // overlay. A part takes its rows and frames from the front; the rest stays
+    // where it is.
+    std::deque<OutputRecord>         outputs_;    // random-access resolve table
     std::unordered_set<Hash, HashHasher> spent_;  // random-access spent oracle
 
     // Authenticated append-only logs (one leaf per connected block), reusing the
@@ -1173,7 +1693,7 @@ private:
 
     std::uint64_t                    tip_height_ = 0;
     Hash                             tip_id_{};
-    std::vector<UndoFrame>           undo_;
+    std::deque<UndoFrame>            undo_;
 };
 
 } // namespace c2pool::xmr::native

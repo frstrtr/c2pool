@@ -975,6 +975,25 @@ if (BUILD_TESTING)
     # loaded runner.
     set_tests_properties(xmr_native_snapshot_resume_kat PROPERTIES TIMEOUT 300)
 
+    # xmr_native_output_parts_measure: a program to run by hand, no test -- what a save, the taking in of a part, a
+    # start and the memory of the output set come to at 65,203 and 262,800 blocks since the anchor, with every block in
+    # the heap and with the final ones in parts. Its numbers are the machine's, so it is not registered, it is not part
+    # of ALL and no CI list builds it.
+    # ci-allowlist-exempt: xmr_native_output_parts_measure  -- a measurement run by hand, no verdict
+    add_executable(xmr_native_output_parts_measure EXCLUDE_FROM_ALL xmr_output_parts_measure.cpp)
+    target_include_directories(xmr_native_output_parts_measure PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(xmr_native_output_parts_measure PRIVATE xmr_native_txpool xmr_coin)
+    target_compile_features(xmr_native_output_parts_measure PRIVATE cxx_std_20)
+    if (TARGET Boost::headers)
+        target_link_libraries(xmr_native_output_parts_measure PRIVATE Boost::headers)
+    elseif (TARGET Boost::boost)
+        target_link_libraries(xmr_native_output_parts_measure PRIVATE Boost::boost)
+    elseif (DEFINED Boost_INCLUDE_DIRS)
+        target_include_directories(xmr_native_output_parts_measure PRIVATE ${Boost_INCLUDE_DIRS})
+    endif()
+
     # ─────────────────────────────────────────────────────────────────────────
     #   xmr_native_neartip_stall_kat -- an anchor-booted node (FORMAT-2 bundle,
     #   output set seeded from the committed snapshot) that catches up across a
