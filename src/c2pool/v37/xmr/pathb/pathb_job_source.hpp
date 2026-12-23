@@ -66,6 +66,12 @@
 // past it the oldest of those that only their time still keeps goes (cut_early
 // counts them), and a share on one is answered as stale, as on any job that has
 // gone.
+// A submit that waits in the stratum's queue HOLDS its job (hold_job): the end
+// of the job's time and the bound of ids take it from everybody else, and it
+// goes when the last such submit lets it go. The withdrawals that it can meet
+// are kept as long. Memory: at most one job for each submit that waits, with
+// one set of an id's shared parts for each id among them. A launch order that
+// is over takes a held job too.
 // WHAT A KEPT JOB IS. Only what is a job's own is kept with it (kept_bytes):
 // the receipt body, the hashing blob, the miner tx's keys, hashes and extra.
 // What all jobs of an id share is held once an id: the transactions' ids, the
@@ -87,6 +93,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -208,6 +215,10 @@ public:
 
     explicit PathbJobSource(MakeJob make) : make_(std::move(make)) {}
     void set_late_rule(LateRule f) { late_ = std::move(f); }  // before the first submit
+    // The open rule: is a share at Monero height `h` still open at the best chain. Unset: a share that this node could not
+    // hash is not tried again. Called without this source's lock.
+    using OpenRule = std::function<bool(std::uint64_t h)>;
+    void set_open_rule(OpenRule f) { open_ = std::move(f); }  // before the first submit
     // The time an issued job is kept at the least once a newer id has given one: what kKeptTemplates ids take from that
     // one on when there is one a `poll_ms`.
     static constexpr std::uint64_t job_life_ms(std::uint32_t poll_ms) noexcept {
@@ -424,10 +435,33 @@ public:
         return true;
     }
 
-    // A session keeps the wire id of a job for as long.
+    // A session keeps the wire id of a job for as long. A job that only submits hold is over for a session.
     bool holds_job(std::uint32_t template_id, std::uint32_t extra_nonce) override {
         std::lock_guard<std::mutex> lk(mu_);
-        return jobs_.count({template_id, extra_nonce}) != 0;
+        return ids_.count(template_id) != 0 && jobs_.count({template_id, extra_nonce}) != 0;
+    }
+
+    // One more submit that waits for its hash holds the job until its handle goes, on whatever thread; the handles go
+    // before this source does. None: the job is not kept.
+    std::shared_ptr<const void> hold_job(std::uint32_t template_id, std::uint32_t extra_nonce) override {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const auto it = jobs_.find({template_id, extra_nonce});
+            if (it == jobs_.end()) return nullptr;
+            ++it->second.holds;
+        }
+        return std::shared_ptr<const void>(this, [this, template_id, extra_nonce](const void*) {
+            let_go(template_id, extra_nonce);
+        });
+    }
+
+    // A share that this node could not hash can still count: its job is not withdrawn for good, and its height is open.
+    bool hash_may_wait(const ::v37::xmr::stratum::TemplateJob& job) override {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (job.template_id <= final_) return false;
+        }
+        return open_ && open_(job.height);
     }
 
     std::uint32_t max_extra_nonces() const override { return UINT32_MAX; }
@@ -502,6 +536,7 @@ private:
         IssuedJob job;
         Parts parts;
         bool prefix = false;  // the miner tx's prefix is what serialize_miner_tx_prefix writes
+        std::size_t holds = 0;  // the submits that wait for their hash on it (hold_job)
     };
     // The job, and without its miner tx's prefix when that is written anew the same.
     static KeptJob kept_of(IssuedJob&& j, const PathbTemplate& t) {
@@ -569,7 +604,10 @@ private:
             if (k.h < tpl_->h) pass(k, now);
         ids_[tid_].h = tpl_->h;
         drop_passed_locked();
-        while (!marks_.empty() && marks_.front().upto < ids_.begin()->first) marks_.pop_front();
+        // the oldest id that a share can still come on: a held job can be older than the ids followed
+        std::uint32_t oldest = ids_.begin()->first;
+        if (!jobs_.empty()) oldest = std::min(oldest, jobs_.begin()->first.first);
+        while (!marks_.empty() && marks_.front().upto < oldest) marks_.pop_front();
         return tid_;
     }
     // A job was built for `id`: the id, none when it is not followed any more. Its first job counts for every older id
@@ -608,8 +646,16 @@ private:
         }
     }
     std::map<std::uint32_t, Id>::iterator drop_locked(std::map<std::uint32_t, Id>::iterator it) {
-        jobs_.erase(jobs_.lower_bound({it->first, 0}), jobs_.upper_bound({it->first, UINT32_MAX}));
+        for (auto j = jobs_.lower_bound({it->first, 0}); j != jobs_.end() && j->first.first == it->first;)
+            j = j->second.holds != 0 ? std::next(j) : jobs_.erase(j);
         return ids_.erase(it);
+    }
+    // A submit lets its job go: the last one takes it, when the job's own time is over.
+    void let_go(std::uint32_t template_id, std::uint32_t extra_nonce) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = jobs_.find({template_id, extra_nonce});
+        if (it == jobs_.end() || it->second.holds == 0) return;  // the launch order was over: the job went
+        if (--it->second.holds == 0 && ids_.count(template_id) == 0) jobs_.erase(it);
     }
     // An id that gave no job, builds none and is not the newest can give none any more.
     void forget_locked(std::uint32_t id) {
@@ -682,6 +728,7 @@ private:
     std::deque<Mark> marks_;             // the withdrawals the followed ids can meet, the oldest first
     std::uint32_t final_ = 0;            // every id up to it is withdrawn for good
     LateRule late_;                      // set before the first submit
+    OpenRule open_;                      // set before the first submit
     std::map<std::pair<std::uint32_t, std::uint32_t>, KeptJob> jobs_;
     std::map<std::uint32_t, PathbSession> sessions_;
     std::optional<std::pair<std::uint32_t, PathbSession>> own_;  // the CPU miner's slot

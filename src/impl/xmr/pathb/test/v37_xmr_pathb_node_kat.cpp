@@ -543,6 +543,10 @@
 //                the pace of the templates; the bound of ids; the launch order
 //                over; what a kept job holds of its own, and that it is given
 //                back as it was issued;
+//   jobhold      a submit that waits in the stratum's queue holds its job past
+//                the job's time and the bound of ids; the withdrawals it can
+//                meet are kept as long; the launch order over; whether a share
+//                that could not be hashed may wait;
 //   canjudge     whether the node can judge an own share now, with its words:
 //                a sound node yes; one whose store failed a write and one that
 //                rests on claims no;
@@ -29404,6 +29408,132 @@ void joblife() {
     }
 }
 
+// jobhold: a submit that waits for its hash holds its job (PathbJobSource::hold_job), over a clock of the test, at a
+// --poll-ms of 5 s.
+//   past    the job's time over: no session keeps it any more, a submit that holds it still gets it, for its share, for a
+//           Monero block and for the stop's file; it goes with the last of two handles, and one of the same time that nobody
+//           holds went before. A job in its time stays when its handle goes;
+//   bound   the bound of ids passes over a held job and does not count it as cut;
+//   marks   a withdrawal is kept as long as a held job of before it: a share that came before it counts, one that came after
+//           does not, however many templates came since;
+//   over    the launch order over: a held job goes, and its handle does no harm later; withdrawn for good, it stays for a
+//           Monero block and no share on it counts;
+//   wait    a share that could not be hashed may wait while the job's own height is open at the best chain, not a block
+//           longer; not on a job withdrawn for good; with no open rule never.
+void jobhold() {
+    const std::uint64_t life = pb::PathbJobSource::job_life_ms(5000);
+    const std::size_t most = pb::PathbJobSource::job_ids_most(5000, pb::kServeRestLeastMs);
+    constexpr std::size_t kNewer = pb::PathbJobSource::kKeptTemplates;
+    std::uint64_t now = 0;
+    const auto clock = [&now] { return now; };
+    // one template more than a job outlives, a life apart
+    const auto time_over = [&](pb::PathbJobSource& js, std::uint32_t en) {
+        for (std::uint32_t k = 0; k <= kNewer; ++k) {
+            now += life;
+            (void)stub_job(js, slot_template(1), en + k);
+        }
+    };
+    {
+        pb::PathbJobSource js(slot_make(nullptr));
+        js.set_job_life(life, most, clock);
+        const std::uint32_t t1 = stub_job(js, slot_template(1), 9), t2 = stub_job(js, slot_template(1), 10);
+        std::shared_ptr<const void> one = js.hold_job(t1, 9), two = js.hold_job(t1, 9);
+        const std::uint64_t early = js.arrival();
+        time_over(js, 11);
+        ::c2pool::v37n::xmr::submit::BlockCandidate c;
+        const auto there = [&] {
+            return share_word(js, t1, 9, early) == 1 && js.network_job(t1, 9).has_value() && js.candidate(t1, 9, c);
+        };
+        check(t1 != 0 && t2 != 0 && one && two && there() && !js.holds_job(t1, 9) && !js.network_job(t2, 10) &&
+                      !js.hold_job(t2, 10),
+              "jobhold: its time over, a job goes on for the submit that holds it, not for a session; one that nobody holds "
+              "is gone");
+        one.reset();
+        const bool still = there();
+        const std::size_t kept = js.jobs_kept();
+        two.reset();
+        check(still && !js.network_job(t1, 9) && js.jobs_kept() + 1 == kept,
+              "jobhold: it goes with the last submit that holds it, not with the first (" + std::to_string(js.jobs_kept()) +
+                      " of " + std::to_string(kept) + " kept)");
+        const std::uint32_t t3 = stub_job(js, slot_template(1), 30);
+        one = js.hold_job(t3, 30);
+        one.reset();
+        check(t3 != 0 && js.holds_job(t3, 30), "jobhold: a job in its time stays when the submit lets it go");
+    }
+    {
+        now = 0;
+        pb::PathbJobSource js(slot_make(nullptr));
+        js.set_job_life(2 * life, most, clock);
+        std::uint32_t first = 0;
+        std::shared_ptr<const void> hold;
+        for (std::uint32_t k = 0; k <= most; ++k) {  // one more than the bound
+            if (k != 0) now += pb::kServeRestLeastMs;
+            const std::uint32_t t = stub_job(js, slot_template(1), 100 + k);
+            if (k == 0) {
+                first = t;
+                hold = js.hold_job(t, 100);
+            }
+        }
+        const bool passed = js.cut_early() == 0 && js.jobs_kept() == most + 1 && !js.holds_job(first, 100) &&
+                            js.network_job(first, 100).has_value();
+        now += pb::kServeRestLeastMs;
+        (void)stub_job(js, slot_template(1), 100 + static_cast<std::uint32_t>(most) + 1);
+        check(passed && js.cut_early() == 1 && js.network_job(first, 100).has_value(),
+              "jobhold: the bound of ids leaves a held job to its submit and counts it not (" + std::to_string(js.cut_early()) +
+                      " cut)");
+    }
+    {
+        now = 0;
+        pb::PathbJobSource js(slot_make(nullptr));
+        js.set_job_life(life, most, clock);
+        const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
+        const std::shared_ptr<const void> hold = js.hold_job(t1, 9);
+        const std::uint64_t before = js.arrival();
+        js.clear();
+        const std::uint64_t after = js.arrival();
+        time_over(js, 10);
+        const int b = share_word(js, t1, 9, before), a = share_word(js, t1, 9, after);
+        check(t1 != 0 && b == 1 && a == 0,
+              "jobhold: the withdrawal of a held job is not forgotten: the share of before counts (" + std::to_string(b) +
+                      "), the one of after does not (" + std::to_string(a) + ")");
+    }
+    {
+        now = 0;
+        pb::PathbJobSource js(slot_make(nullptr));
+        js.set_job_life(life, most, clock);
+        const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
+        std::shared_ptr<const void> hold = js.hold_job(t1, 9);
+        const std::uint64_t early = js.arrival();
+        js.clear(pb::TakenBack::Final);
+        const bool block = js.network_job(t1, 9).has_value() && share_word(js, t1, 9, early) == 0;
+        js.clear(pb::TakenBack::Over);
+        const bool gone = !js.network_job(t1, 9) && js.jobs_kept() == 0;
+        hold.reset();
+        const std::uint32_t t2 = stub_job(js, slot_template(1), 9);
+        check(block && gone && t2 != 0 && js.jobs_kept() == 1,
+              "jobhold: withdrawn for good a held job is there for a Monero block alone; the launch order over takes it");
+    }
+    {
+        pb::PathbJobSource js(slot_make(nullptr));
+        const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
+        ::v37::xmr::stratum::TemplateJob o;
+        const bool got = js.rebuild_blob(t1, 9, o);
+        const bool no_rule = js.hash_may_wait(o);
+        std::uint64_t best = 0;
+        js.set_open_rule([&](std::uint64_t h) { return pb::open_at(best, h, pb::kRuledLaneParams.open_bins); });
+        best = slot_template(1).h + pb::kRuledLaneParams.open_bins - 1;
+        const bool open = js.hash_may_wait(o);
+        best = slot_template(1).h + pb::kRuledLaneParams.open_bins;
+        const bool closed = !js.hash_may_wait(o);
+        best = slot_template(1).h;
+        js.clear();
+        const bool passing = js.hash_may_wait(o);
+        js.clear(pb::TakenBack::Final);
+        check(got && !no_rule && open && closed && passing && !js.hash_may_wait(o),
+              "jobhold: a share that could not be hashed may wait while its height is open and its job not withdrawn for good");
+    }
+}
+
 // canjudge: PathbNode::can_judge_own, one half of the serve loop's late rule, and the words of cannot_judge: a sound
 // node; a node whose store failed a write (its own share is refused with those words); a node after a load failure (its
 // state rests on claims).
@@ -35735,6 +35865,7 @@ int main(int argc, char** argv) {
                                 {"arrivalrule", arrivalrule, 0},
                                 {"arrivalkept", arrivalkept, 0},
                                 {"joblife", joblife, 0},
+                                {"jobhold", jobhold, 0},
                                 {"canjudge", canjudge, 0},
                                 {"laterule", laterule, 0},
                                 {"jobring", jobring, 1},

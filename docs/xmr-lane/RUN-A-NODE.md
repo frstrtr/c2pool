@@ -824,12 +824,22 @@ proxies may answer such a line in another way.
 
 A miner whose connection breaks does not lose the shares that had reached
 this node by then: they are still checked, after those of the connected miners,
-only the reply is missing. This holds while the node runs and still keeps their
-job, within the limits that every connection has for its submits, and up to a
+only the reply is missing. A share that waits to be checked keeps its job, however
+long the queue is; only a job that the node has taken back for good ends it. This
+holds within the limits that every connection has for its submits, and up to a
 total of waiting shares of all closed connections: by default 6,144, that is 256
 connections times `--stratum-submit-burst` (24). The log says how many went over
 that. What is not checked when the node stops is kept for its next start
 ([Restart and resume](#9-restart-and-resume)).
+
+A share whose hash this node cannot compute, because the machine is short of
+memory for example, waits too. The node tries again every `--poll-ms` (5
+seconds), one share at a time, and checks them all as soon as a hash works. The
+miner gets its answer then, and goes on mining meanwhile. A share waits so until
+its Monero height is 96 blocks old; then the answer is `Couldn't check PoW`. At a
+stop it is kept for the next start. The queue's limits hold here as well: when
+more than 24 shares of a connection wait, the oldest one gives way
+(`Busy: share not checked`).
 
 A share that claims a Monero block goes over these limits: when a connection
 ends, one such share of it is kept and checked even when nothing else of it has
@@ -842,7 +852,7 @@ room any more, for up to 256 connections at a time.
 | `OK` | its hash meets the difficulty of the job (section 7.2) |
 | `Stale share` | it came too late: its job is too old, or was taken back and no longer counts |
 | `Busy: share not checked` | more shares of this connection waited than the node keeps (24). The oldest one goes unchecked, the newest are checked first |
-| `Couldn't check PoW` | this node could not compute the hash. The same share may come again |
+| `Couldn't check PoW` | this node could not compute the hash, and the share can count no more. Or the miner sent a share again that waits here for its hash: the first one is still answered |
 | `Low diff share`, `Duplicate share` | the hash does not meet the difficulty; the same share came twice |
 | `Invalid job id` | the connection was never given such a job |
 
@@ -905,7 +915,8 @@ The lines to watch:
 | `found h=... id=... landed=...` | a Monero block found on this node's job |
 | `relay: peers in= out= ready= ... hello ok= rej= ...` | relay links to other pool nodes. `ready` should equal your peer count. |
 | `stratum: conns= ... own receipts=` | miner connections and the shares this node booked |
-| `miners' door: not checked busy= ... bans= ... refused banned= no-place=` | since the start: shares that went unchecked, connections that were banned or refused ([what a miner is told](#73-what-a-miner-is-told-and-when-it-is-turned-away)). `busy` grows: the miners send more than this node can check. `no-place` grows: all places are taken. |
+| `miners' door: not checked busy= ... bans= ... refused banned= no-place=` | since the start: shares that went unchecked, connections that were banned or refused ([what a miner is told](#73-what-a-miner-is-told-and-when-it-is-turned-away)). `busy` grows: the miners send more than this node can check. `no-place` grows: all places are taken. `wait for this node's hash=<n>` at its end: see the next row |
+| `ALARM: this node could not compute a share's RandomX hash ...` | the machine has no memory for the hash (some 256 MB for its cache), or the hash engine failed. The shares wait and are tried again; `this node computes RandomX hashes again` says that none waits any more. When it lasts, free memory or restart the node: a clean stop keeps the shares |
 | `receipts: waiting own= others= ... oldest= blocks old ...` | receipts that wait for a place in a carrier, this node's own and the others'. One that finds no place within 96 Monero blocks is lost; `oldest` says how near that is. The numbers after `dropped at the peers' door` count what this node did not take from its peers. When more waits there than fits, the peer with the most waiting gives way first, of its receipts the newest. A receipt dropped so is no loss by itself: a peer that holds it gives it again once a carrier shows it missing. `others over the cap` is another list: when more receipts of others wait for a place than `at most` says, the oldest go. |
 | `omissions: total= peers= given-again=` | receipts that the peers' carriers left out although they had room, and receipts this node gave to a peer again because a carrier of it showed them, or others of their Monero block, missing |
 | `txpool: gate= ... warm=` | the transaction pool gate and the warm latch after a restart. `rings=OFF` or `damaged_parts=N` at its end: the node takes no relayed transactions, or not all of them, see [Restart and resume](#9-restart-and-resume) |
