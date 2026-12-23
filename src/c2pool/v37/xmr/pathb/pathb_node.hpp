@@ -3885,6 +3885,7 @@ private:
         JoinedState* js = joiner_->adopted();
         if (js == nullptr || !js->tree || !js->store) return false;
         const bool ncu = not_caught_up_ || compared;
+        joiner_->drop_left();
         joined_ = js;
         prefix_ = &js->prefix_headers;
         tree_ = &*js->tree;
