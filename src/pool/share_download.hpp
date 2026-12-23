@@ -59,6 +59,11 @@ inline constexpr std::size_t STOPS_CAP = 100;
 // (permanent blacklisting stalls bootstrap: ltc node.cpp:1603-1608).
 inline constexpr int MAX_EMPTY_RETRIES = 3;
 
+// A share request with no reply ends after this many seconds: the timeout a
+// node gives its share getter (ReplyMatcher; p2pool p2p.py:80). A lane whose
+// node.hpp does not name it has the same 15 there.
+inline constexpr int SHARE_REQUEST_TIMEOUT_SEC = 15;
+
 // De-dup + retry gate for in-flight share downloads. IO-thread only (all
 // mutation happens on the io_context thread: think()'s IO phase, the
 // sharereply callbacks, and the ReplyMatcher timeout timers).

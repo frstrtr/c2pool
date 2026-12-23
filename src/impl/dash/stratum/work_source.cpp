@@ -2581,6 +2581,9 @@ std::shared_ptr<const coin::DashWorkData> DASHWorkSource::cached_work() const
 
 nlohmann::json DASHWorkSource::get_current_work_template() const
 {
+    // The share gate: no template, so the stratum layer sends no job.
+    if (job_gate_.held())
+        return nlohmann::json::object();
     // GBT-shaped template with exactly the fields StratumSession::
     // send_notify_work() consumes: previousblockhash (BE display hex),
     // version (int), bits (8-char BE hex string), curtime, height. Empty
@@ -2693,6 +2696,15 @@ core::stratum::CoinbaseResult DASHWorkSource::serve_connection_coinbase(
     // pool's sharechain is EMPTY, so the single connecting miner carries the
     // whole worker_payout -- weights {payout_script: 1}, total 1 -- plus the
     // GBT-mandated masternode/superblock outputs and the donation tail.
+    if (job_gate_.refuses_job_on(prev_share_hash)) {
+        // A job on no share starts a chain, and this node may not start one
+        // now: no job, the session tries again.
+        core::stratum::CoinbaseResult held;
+        held.held = true;
+        held.held_reason = pool::JobGate::kNoShareToBuildOn;
+        return held;
+    }
+
     const auto coinbase_t0 = std::chrono::steady_clock::now();
     auto wd = cached_work();
     if (!wd) return {};   // no template -> no job (session retries)
