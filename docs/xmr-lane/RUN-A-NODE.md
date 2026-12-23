@@ -668,10 +668,11 @@ you begin a second one, and work is lost when the two meet.
    Each carrier is on the disk before the node goes on, so a power cut loses
    none. The node then goes on alone after a restart too.
 3. Take your miners off and wait until the `status:` line shows `pending=0`.
-   Pending shares are not on the disk, and without a peer no other node has
-   them: they are lost when the node stops. If the number stays above 0,
-   connect one miner until its next share has taken them in. With `--mine`,
-   stop at a moment when the line shows `pending=0`.
+   A clean stop writes the pending shares beside the store and the next start
+   takes them back ([Restart and resume](#9-restart-and-resume)), but a kill or a
+   power cut loses them, and without a peer no other node has them. If the number
+   stays above 0, connect one miner until its next share has taken them in. With
+   `--mine`, stop at a moment when the line shows `pending=0`.
 4. Stop the node and start it with its usual flags. Its peers take the chain
    from it. The launch sign keeps it from beginning a second one.
 
@@ -805,7 +806,7 @@ place it. If it does not count in the end, the log says so, one line each:
 | `its job was withdrawn`, `its job is not kept any more` | the share came too late for its job |
 | `too old for its place in the pool's chain`, `its block height is closed in the pool's chain` | the pool's chain went on without it |
 | `below the pool's share difficulty`, `refused by the pool's rules (row R..)` | the rules do not accept it |
-| `this node's data is broken`, `this node is still taking over the pool's chain`, `this node took over another chain of the pool`, `the chain switched and its body is not held`, `this node stops`, `this node could not judge it` | this node cannot count it. With broken data, restart the node. |
+| `this node's data is broken`, `this node is still taking over the pool's chain`, `this node took over another chain of the pool`, `the chain switched and its body is not held`, `this node stops`, `this node could not judge it` | this node cannot count it. With broken data, restart the node. A share that was already with the node waits meanwhile, and a clean stop keeps it. |
 
 A node that takes over another chain of the pool keeps the shares that count
 there too: those found on a part of the chain that both have, while their block
@@ -826,7 +827,8 @@ only the reply is missing. This holds while the node runs and still keeps their
 job, within the limits that every connection has for its submits, and up to a
 total of waiting shares of all closed connections: by default 6,144, that is 256
 connections times `--stratum-submit-burst` (24). The log says how many went over
-that. What is not checked when the node stops is lost; the log gives the number.
+that. What is not checked when the node stops is kept for its next start
+([Restart and resume](#9-restart-and-resume)).
 
 A share that claims a Monero block goes over these limits: when a connection
 ends, one such share of it is kept and checked even when nothing else of it has
@@ -925,6 +927,36 @@ Stop the node with `SIGINT` (Ctrl-C, or `kill -INT <pid>`). It saves the
 chain index to `--native-snapshot-path` on a clean stop, and also every 300
 seconds (`--native-snapshot-every`), with the output-set overlay next to it
 (`<snapshot>.outset`).
+
+**The shares that wait.** A clean stop writes your miners' shares that have no
+place in the pool's chain yet into one file beside the pool's store,
+`pathb_db/<pool>-<rules>.waiting` in the data directory: the ones that wait for a
+carrier, for a missing block or for their check, and what the miners had sent and
+nobody had checked. The next start takes them back and judges each again as it
+judges a share from any other node. The log says both:
+
+- at the stop, `stop: own shares that wait: <n> kept for the next start in
+  <file>, <m> NOT KEPT`, with the reason when the file cannot be written. A full
+  disk leaves the pool's store as it is;
+- at the start, `store: <n> own share(s) that waited when this node stopped last
+  are judged again; <m> more NOT COUNTED: its block height is closed in the
+  pool's chain`.
+
+A share counts while its block height is open, 96 Monero blocks, about 3.2 hours:
+so start the node again soon. Its miner gets no second reply. Do not move or
+delete the file. Each clean stop replaces it, and one that a start cannot read is
+moved aside to `<file>.corrupt-<time>`. When the store itself is moved aside, the
+file goes with it, and its shares are judged all the same. A kill, a crash or a
+power cut writes nothing: what waited is lost, but for what the other nodes have.
+At the stop the shares are on the disk before the ones that claim a Monero block
+are checked, so a service that ends the node after its time limit costs none.
+
+**A pool of one node.** The first new share after the start takes in up to 16 of
+the shares that waited, the oldest block heights first. When more than 16 wait
+that were found on the pool's newest share, those beyond the 16 weigh nothing once
+Monero has a new block, on average two minutes later. So before a stop look at
+`pending=` on the `status:` line. With another node linked that goes on, nothing
+of this happens: it carries them while yours is off.
 
 **The files of a snapshot.** They stand beside each other, and a restart needs
 all of them:
@@ -1048,9 +1080,15 @@ takes them from its chain snapshot, so keep `--native-snapshot-path`.
 Under its newest share it keeps them as deep as the pool's shares it holds: about
 1,200 rows, up to 13,300 (some 9 megabytes) after a pool has climbed back from a
 long pause. So it can also join the heavier side of a split while the pool is far
-behind Monero, when that side's newest share is about as new as its own.
+behind Monero, when that side's newest share is about as new as its own. A node
+that is new to the pool can meet the lighter side first: for 1,152 shares after it
+joined, about 3.2 hours, it keeps the rows from the pool's start on, which it had
+before, so that it can still take the heavier side. That costs about half a megabyte
+for each day of the pool's age and ends by itself.
 `--pathb-body-keep` and `--pathb-header-keep` add no row: a node that keeps every
-share of the pool has the same rows as one that does not. While another node joins
+share of the pool has the same rows as one that does not. They raise what the node
+keeps by itself and never lower it: with less it could not join the other side of a
+split. A smaller number changes nothing and saves no disk; the start says so. While another node joins
 from this one, the rows under its oldest shares stay until that join ends, about a
 day at most.
 
