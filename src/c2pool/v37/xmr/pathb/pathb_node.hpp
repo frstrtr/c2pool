@@ -1043,7 +1043,7 @@ public:
     // attempt uses stay alive to its end; a server that disconnected meanwhile
     // answers nothing and its pairs go when the attempt is applied.
     // While a node without a chain compares, a step is a turn of that comparison, or its end: then the best chain is
-    // adopted (apply_join), against a chain of the node's own by rule (4).
+    // adopted (apply_join), weighed against a chain of the node's own if one rose meanwhile (Joiner::hand_over).
     // attempt: the queued pair's attempt runs (false: the re-ask only; P-40 not met).
     JoinAttempted attempt_join(bool attempt = true) {
         JoinAttempted out;
@@ -5223,7 +5223,7 @@ private:
     // chain is adopted, the node's own shares since the fork are lost with the chain they stand on.
     // While a node without a chain compares its servers' chains the gate holds whatever else says. A chain of its own that
     // rose meanwhile has the rules below, as where nothing is compared, also where a server showed more: the comparison
-    // goes on beside the jobs, and rule (4) decides at its end alone (Joiner::hand_over). K_NCU, which ends no sooner than
+    // goes on beside the jobs, and the two are weighed at its end (Joiner::hand_over). K_NCU, which ends no sooner than
     // the comparison (drain_done), then holds nothing by itself.
     bool gate_holds() const {
         if (comparing() && !has_own_chain()) return true;

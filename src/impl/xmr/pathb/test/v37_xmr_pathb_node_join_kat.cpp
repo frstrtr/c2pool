@@ -4413,7 +4413,7 @@ void wait_own(bool old) {
     check(placed && own_tip, name + "a share found then stands on the own chain as long as the comparison goes on");
     check(st && st->switched && st->sw.compared && st->sw.replaced && st->sw.lost >= 1
                   && w.node().tree().best().id == H->store.best_tip() && w.node().tree().find(share) == nullptr,
-          name + "rule (4) decides at the end: the greater chain replaces that one, and the share is gone with it");
+          name + "at the end the greater chain replaces that one, and the share is gone with it");
     check(waits && st && st->still_wait == 1 && st->put_back == 1 && w.node().pending().holds(pb::receipt_id(zero))
                   && w.node().pending().holds(at_pos(*F, 1)) && w.node().pending().size() == 2
                   && w.said("1 receipt(s) that waited here wait on, 1 that the old chain had placed wait again"),

@@ -1278,6 +1278,7 @@ public:
         bool out = false;  // it missed a reply or sent bytes that failed: not asked again in this attempt
     };
     // The best chain of such a comparison: its counted work, its tip, its header list and its state (none: its work alone).
+    // Or a chain that this node holds, without a list (Joiner::weigh_list).
     struct Best {
         const BoundWork* work = nullptr;
         Hash32 tip{};
@@ -1299,7 +1300,7 @@ public:
     // The headers' turn, against the best chain so far (its work nullptr: none yet), on `clock`. nullopt: the list is held
     // (its prefix below x0 - N_rt perhaps not: prefix), each header of its span hashed and at its window's difficulty, and it
     // counts more than the best, or nothing can be said of it from headers; it waits for its bodies' turn. Else the attempt's
-    // end; Lesser: no body was asked, and the list stays for a later comparison (stated, tip), its prefix perhaps not read.
+    // end; Lesser: no body was asked, and the list stays for a later comparison (against, tip), its prefix perhaps not read.
     std::optional<AttemptReport> headers_turn(const Hash32& candidate, ServerClock& clock, const Best& best) {
         src_.front().clock = &clock;
         best_ = best;
@@ -1342,7 +1343,8 @@ public:
     // Monero height with the difficulty it states. The replay takes a carrier at no other difficulty (row #8), so the sum of
     // the stated ones bounds the finished one from above before a hash is computed.
     BoundWork stated() const { return stated_work(kept_.span); }
-    // This list against the best chain, by the rule that weighs a completed candidate (Joiner::weigh_completed).
+    // This list against the best chain, or against a chain that this node holds (Joiner::weigh_list), by the rule that
+    // weighs a completed candidate (Joiner::weigh_completed).
     Weighed against(const Best& o) const { return against(o, kept_.tip, kept_.span); }
     const Hash32& tip() const noexcept { return kept_.tip; }
     std::uint64_t top() const noexcept { return lo_pos_ + hdr_.size() - 1; }  // L, of a held list
@@ -1474,10 +1476,13 @@ private:
         return w;
     }
     // Both counted from position 1: the whole sums. Else the work above the newest share of both, at x0 - 1 of this list or
-    // above (a verdict on headers has that position held: verdict_readable), where the best's tree has a sum: this list's
+    // above (a verdict on headers has that position held: verdict_readable), where the other's tree has a sum: this list's
     // stated work above it, in the measure of that tree. Else, and between the two sides of a vote, rule (4). What counts
-    // here was hashed on arrival, and it is at its window's difficulty before a body is asked (proven): no more is trusted
-    // than at the end of an attempt. o.work can hold headers above the state's tip (Joiner::raise_best): they stand in the
+    // here was hashed on arrival, and it is at its window's difficulty before a body is asked (proven). An id says nothing
+    // of the difficulty and the parent stated beside it (shows): where the other's list is at hand, a share is one of both
+    // only if that list shows the same header there; it then carries the other's own difficulty, which this list's window
+    // has to give as well where it stands at x0 or above (proven). Without such a list (Joiner::weigh_list) the id decides,
+    // as at the end of an attempt. o.work can hold headers above the state's tip (Joiner::raise_best): they stand in the
     // best's sum.
     Weighed against(const Best& o, const Hash32& tip, const SpanBounds& b) const {
         const Weighed w = weigh(stated_work(b), tip, *o.work, o.tip);
@@ -1486,7 +1491,10 @@ private:
         U128 sum{};
         for (; x >= lo && !o.state->on_chain(receipt_id(header_at(x)->own)); --x)
             sum = ::c2pool::xmr::native::u128_add(sum, U128{header_at(x)->own.side.t_origin, 0});
-        const std::optional<U128> at = x < lo || other_side(*o.state, x) ? std::nullopt : o.state->work_at(receipt_id(header_at(x)->own));
+        const CarrierHeader* const h = x < lo ? nullptr : header_at(x);
+        const CarrierHeader* const m = h && o.list ? o.list->header_at(x) : nullptr;
+        const bool common = h && (!o.list || (m && m->own == h->own)) && !other_side(*o.state, x);
+        const std::optional<U128> at = common ? o.state->work_at(receipt_id(h->own)) : std::nullopt;
         if (!at) return w;
         const U128 all = ::c2pool::xmr::native::u128_add(o.state->best()->cum_work, o.work->from(0));
         const ChainTip c{::c2pool::xmr::native::u128_add(*at, sum), tip}, a{bound_work_minus(all, o.state->bound_work()->from(0)), o.tip};
@@ -2687,15 +2695,15 @@ public:
     // The best chain waits only for its hand-over.
     bool compared() const { return servers_.begun() && best_.has_value() && servers_.closed() && open_servers() == 0; }
     // A chain of the node's own rose while it compares, each carrier of it verified here from the first position on, and no
-    // server showed more: neither a completed chain nor a held list, whose headers prove their work. For the status line
-    // alone: the jobs on that chain go on either way, and which chain stays is decided at the end (hand_over).
+    // server showed more, by the rule of the end (weigh_list): neither a completed chain nor a held list, whose headers
+    // prove their work. For the status line alone: the jobs on that chain go on either way, and which chain stays is decided
+    // at the end (hand_over).
     bool own_leads() const {
         const AdoptedChain* own = a();
         if (own == nullptr || (best_ && beats_own())) return false;
-        const std::shared_ptr<const BoundWork> w = own->bound_work();
         return std::none_of(lists_.begin(), lists_.end(), [&](const auto& kv) {
             const List& l = kv.second;
-            return l.bodies_due && !own->holds(l.att->tip()) && candidate_replaces(l.work, l.att->tip(), *w, own->tip());
+            return l.bodies_due && !own->holds(l.att->tip()) && weigh_list(*l.att, *own).takes;
         });
     }
 
@@ -2835,11 +2843,11 @@ public:
         return rep;
     }
     // The comparison is over (compared()): the best chain is taken once. Against a chain of the node's own that rose
-    // meanwhile their bound parts decide (weigh): that of the state itself, at its L, and that chain's of now; a share of
-    // both chains is looked for between the servers' chains (JoinAttempt::against) and at a completed attempt
-    // (weigh_completed), not here: that chain is counted from its first share. The headers counted above L
-    // (raise_best) decide nothing here: nobody holds their bodies, and their #9 is not computed. A chain that holds the best
-    // chain's tip stays: it is that chain further on, or prefers another.
+    // meanwhile it is weighed as two servers' chains are (weigh_list): what its state counts, at its L, and that chain as it
+    // stands now. One that the node read from the first share of an old chain can have a share in common with the best. One
+    // that it began itself has none: rule (4) between it and an old chain, here and at each later attempt. The headers
+    // counted above L (raise_best) decide nothing here: nobody holds their bodies, and their #9 is not computed. A chain
+    // that holds the best chain's tip stays: it is that chain further on, or prefers another.
     // A completed chain that stood behind by what the comparison could not settle (List::again) is offered again: it is
     // weighed as any later candidate, from its server's tip of then.
     bool hand_over() {
@@ -2848,7 +2856,7 @@ public:
         const bool takes = own == nullptr || beats_own();
         switch_ = SwitchReport{};
         if (own != nullptr && !own->holds(best_->state->tip()))
-            switch_.weighed = weigh(*best_->state->bound_work(), best_->state->tip(), *own->bound_work(), own->tip());
+            switch_.weighed = weigh_list(*best_->list, *own);
         switch_.compared = true;
         switch_.L = best_->L;
         for (const auto& [addr, s] : servers_.all()) {
@@ -2922,7 +2930,6 @@ private:
     struct List {
         AttemptQueue::Pair pair;
         std::shared_ptr<JoinAttempt> att;
-        BoundWork work;           // what its attempt counts (JoinAttempt::stated)
         bool bodies_due = false;  // it counts more than the best chain so far: its bodies' turn is due
         bool completed = false;   // its bodies' turn completed
         // It completed, and time or headers alone decided against it: it lost only to headers counted above the best
@@ -2991,10 +2998,13 @@ private:
     bool beats_best(const BoundWork& w, const Hash32& tip) const {
         return candidate_replaces(w, tip, best_->work, best_->tip);
     }
-    bool beats_own() const {
-        const JoinedState& b = *best_->state;
-        return !a()->holds(b.tip()) && candidate_replaces(*b.bound_work(), b.tip(), *a()->bound_work(), a()->tip());
+    // A server's list, by what its attempt counts, against a chain that this node holds: its own, or the best one's state at
+    // its L. The rule is that of a completed attempt, and a share of both is known by its id, as there (weigh_completed).
+    static Weighed weigh_list(const JoinAttempt& list, const AdoptedChain& o) {
+        const std::shared_ptr<const BoundWork> w = o.bound_work();
+        return list.against({w.get(), o.tip(), nullptr, &o});
     }
+    bool beats_own() const { return !a()->holds(best_->state->tip()) && weigh_list(*best_->list, *a()).takes; }
 
     // The next turn, in the order of offer: every headers' turn before the first bodies' turn. A server in its pause is
     // passed over while another can be asked.
@@ -3038,7 +3048,6 @@ private:
                 if (best_) b = best_so_far();
                 std::optional<AttemptReport> ended = l.att->headers_turn(p.candidate, s.clock, b);
                 if (ended && ended->end != AttemptEnd::Lesser) return Attempted{p, std::move(*ended), addr};
-                l.work = l.att->stated();
                 l.bodies_due = !ended;
                 lists_.insert_or_assign(addr, std::move(l));
                 if (ended) return Attempted{p, std::move(*ended), addr};
@@ -3074,9 +3083,9 @@ private:
     // it. A server's chain can have left that header meanwhile (another share at its position): then what stands above the
     // highest header that the best's own state holds is counted, in place of the state's work above that one. Where no
     // server's pages reach down to such a header, the best is compared as it stands. This work decides only which completed
-    // chain waits for an attempt after the hand-over: what is taken is the state (beats_own reads nothing else). A raise comes
-    // once a completed rival, so S servers give at most S x S of a server's pages; hashing them is this node's own time, on
-    // no server's clock.
+    // chain waits for an attempt after the hand-over: what is taken is the state, counted to its L (beats_own). A raise
+    // comes once a completed rival, so S servers give at most S x S of a server's pages; hashing them is this node's own
+    // time, on no server's clock.
     void raise_best() {
         if (!best_->fold) return;
         best_->level = false;
@@ -3173,11 +3182,8 @@ private:
         best_->tip = tip;
         best_->fold = std::move(f);
     }
-    // The best chain's work at its L, its own computed #9 alone.
-    bool beats_best_at_L(const AttemptReport& rep) const {
-        const JoinedState& b = *best_->state;
-        return candidate_replaces(*rep.state->bound_work(), rep.tip, *b.bound_work(), b.tip());
-    }
+    // A completed chain's list against the best chain's work at its L, its own computed #9 alone.
+    bool beats_best_at_L(const JoinAttempt& list) const { return weigh_list(list, *best_->state).takes; }
 
     AttemptReport apply_turn(Attempted&& t) {
         running_.reset();
@@ -3196,7 +3202,7 @@ private:
                         if (const auto l = lists_.find(best_->addr); l != lists_.end()) l->second.again = true;
                     take_best(rep, t.turn);
                     switch_.best = true;
-                } else if (beats_best_at_L(rep)) {
+                } else if (beats_best_at_L(*lists_.at(t.turn).att)) {
                     lists_.at(t.turn).again = true;
                 }
                 break;

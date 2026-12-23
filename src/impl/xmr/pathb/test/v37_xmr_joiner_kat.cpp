@@ -4495,9 +4495,11 @@ pb::BoundWork counted(const KatNode& n, std::uint64_t from, std::uint64_t to) {
     }
     return w;
 }
-pb::JoinAttempt::Best best_of(const pb::BoundWork& w, const pb::AdoptedChain* state = nullptr) {
+pb::JoinAttempt::Best best_of(const pb::BoundWork& w, const pb::AdoptedChain* state = nullptr,
+                              const pb::JoinAttempt* list = nullptr) {
     pb::JoinAttempt::Best b;
     b.work = &w;
+    b.list = list;
     b.state = state;
     return b;  // the tip id zero: an equal sum stays with it
 }
@@ -4670,14 +4672,14 @@ void spanverdict() {
     KatNode stem(a);  // the chain up to there
     grow(a, L - f);
     const auto run = [&](std::uint64_t top, bool young, const pb::BoundWork& best, KatServer& s,
-                         const pb::AdoptedChain* state = nullptr) {
+                         const pb::AdoptedChain* state = nullptr, const pb::JoinAttempt* list = nullptr) {
         JoinerEnv je(net);
         s.top = top;
         pb::ServerClock c;
         c.headers = kFirst;
         pb::JoinAttempt att(je.in, s, kP53, nullptr);
         att.set_force_young(young);
-        return att.headers_turn(s.best_id(), c, best_of(best, state));
+        return att.headers_turn(s.best_id(), c, best_of(best, state, list));
     };
     // L of the chain: the fallback is closed
     {
@@ -4757,6 +4759,28 @@ void spanverdict() {
               "spanverdict: less work above the last common share: released on its headers" + turn_desc(less));
         check(past && past->end == pb::AttemptEnd::Lesser,
               "spanverdict: the common share below the list's x0 - 1: rule (4), as before" + turn_desc(past));
+        // the first list again, with another difficulty beside the same blob at f than the best chain's own list shows: the
+        // id is the same, the share is not one of both
+        JoinerEnv je(net);
+        KatServer s4(stem, 348), s5(a, 349);
+        pb::ServerClock c4;
+        c4.headers = kFirst;
+        pb::JoinAttempt shown(je.in, s4, kP53, nullptr);
+        shown.set_force_young(true);
+        const bool held = !shown.headers_turn(s4.best_id(), c4, {});
+        bool changed = false;
+        s5.on_headers = [&](const pb::Hash32&, pb::ChainHeaders& out) {
+            for (pb::CarrierHeader& h : out.headers)
+                if (pb::receipt_id(h.own) == at_pos(a, f)) {
+                    ++h.own.side.t_origin;
+                    changed = true;
+                }
+        };
+        const std::optional<pb::AttemptReport> other = run(L, false, late, s5, &state, &shown);
+        check(held && changed && other && other->end == pb::AttemptEnd::Lesser && s5.body_requests == 0
+                      && other->what.find("count no more") != std::string::npos,
+              "spanverdict: another difficulty beside the blob of the last common share: rule (4), released, no body asked" +
+                      turn_desc(other));
     }
 }
 
@@ -5322,7 +5346,7 @@ void compare() {
         const bool over = c.run(kLong);
         check(over && c.je.ms == 0 && c.took(*F), "compare: at a level view a block that nobody brings holds nobody" + c.str());
     }
-    // a chain of the node's own that rose meanwhile: rule (4) decides on its bound work, never on an empty one
+    // a chain of the node's own that rose meanwhile is weighed by its bound work, never by an empty one
     for (const bool heavier : {true, false}) {
         const std::unique_ptr<KatNode> own = young_chain(net, heavier ? 4 * k : k, heavier ? 820000 : 830000);
         FullChain full(*own);
@@ -5640,7 +5664,8 @@ void weighing() {
                       c.str());
     }
     // A's server moved on meanwhile and has more work than B now: its headers above the kept tip count in the same measure,
-    // and B, which has more than A had at that tip, does not replace it
+    // and B, which has more than A had at that tip, does not replace it. Nobody holds the bodies of those headers: B is
+    // offered again after the comparison
     {
         KatNode on(a);
         ChainShape more;
@@ -5658,8 +5683,32 @@ void weighing() {
         check(::c2pool::xmr::native::u128_greater(on.tree.best().cum_work, all_b),
               "weighing (A moves on): setup (A has more work than B at its new tip)");
         check(over && c.count(617, pb::AttemptEnd::Completed) == 1 && c.count(618, pb::AttemptEnd::Completed) == 1
-                      && c.j.adopted() != nullptr && c.j.adopted()->tip() == at_pos(a, La),
-              "weighing: B does not replace A, whose server has more work than B by now" + c.str());
+                      && c.j.adopted() != nullptr && c.j.adopted()->tip() == at_pos(a, La) && c.j.queue().size() == 1,
+              "weighing: B does not replace A, whose server has more work than B by now, and is offered again" + c.str());
+    }
+    // a chain of the node's own that it read from A's first share on while the comparison went on: the last common share is
+    // in its tree, and B, the only chain compared, has more work above it. B's headers say so while its bodies come, and B
+    // is taken at the end; by the heights that both count A would lead and stay
+    {
+        FullChain full(a);
+        Comparing c(net);
+        KatServer s3(b, 619);
+        s3.top = edge;
+        std::optional<bool> leads;
+        s3.on_bodies = [&](const std::vector<pb::Hash32>&, pb::CarrierFrames&) {
+            if (leads) return;
+            c.j.set_own_chain(&full);
+            leads = c.j.own_leads();
+        };
+        c.up(s3);
+        const bool over = c.run(kLong);
+        const pb::SwitchReport& w = c.j.last_switch();
+        check(leads == std::optional<bool>(false),
+              "weighing: an own chain read from A's first share does not lead while B's headers count more" + c.str());
+        check(over && w.compared && w.replaced && !w.kept && sums(w.weighed, pb::WeighedBy::Fork, all_b, all_a)
+                      && w.weighed.takes && c.j.adopted() != nullptr && c.j.adopted()->tip() == at_pos(b, edge),
+              "weighing: at the end of the comparison B replaces an own chain read from A's first share (" +
+                      std::string(pb::weighed_by_name(w.weighed.by)) + ")" + c.str());
     }
     // the best chain of a comparison changes: a server released against the old one is asked again. Rule (4) still stands
     // between a joined chain and one counted from its first share, so three chains can go round: J (A up to 4,600) counts
@@ -5787,10 +5836,10 @@ int main(int argc, char** argv) {
                                 {"chainrose", chainrose, 1},     // an estimate: two young chains, two attempts
                                 {"waitset", waitset, 1},         // an estimate: no chain
                                 {"turns", turns, 2},             // an estimate: two young chains, some twelve turns
-                                {"spanverdict", spanverdict, 115},  // an estimate: 6,805 positions grown, seven lists, a replay
+                                {"spanverdict", spanverdict, 115},  // an estimate: 6,805 positions grown, nine lists, a replay
                                 {"compare", compare, 8},         // an estimate: some sixteen young chains, forty attempts
                                 {"comparevote", comparevote, 40},  // an estimate: 3,033 positions grown, three replays
-                                {"weighing", weighing, 120},     // an estimate: 14,026 positions grown, eleven replays
+                                {"weighing", weighing, 120},     // an estimate: 14,026 positions grown, twelve replays
                                 {"weighvote", weighvote, 30},    // an estimate: 3,518 positions placed, one replay
                         },
                         argc, argv);
