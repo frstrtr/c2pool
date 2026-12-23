@@ -124,10 +124,12 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "c2pool/v37/xmr/pathb/pathb_relay_node.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_startup.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_status.hpp"
 
 #include "pathb_kat_join.hpp"
 #include "pathb_kat_node.hpp"
@@ -2722,7 +2724,7 @@ void joinedstall() {
 // ---------------------------------------------------------------------------
 // Relay links to several harness nodes: peer i + 1 is the harness node servers[i]; each request is answered in this
 // thread by that node's serve_* and its HELLO answers the relay's; the replies wait for step(), in arrival order.
-struct MultiServerLinks final : pb::RelayLinks {
+struct MultiServerLinks : pb::RelayLinks {
     Harness* h = nullptr;
     std::vector<std::size_t> servers;  // the harness node behind peer i + 1
     std::size_t self = 0;              // the relayed node (its peer id at every server)
@@ -3517,8 +3519,9 @@ void viiwaitg1() {
 
 // viialarm (RC 11.6 item 5): joinedfresh's setup; the attempt's server answers fetch A with its S_parent changed (one
 // bit, re-encoded): AttemptEnd::Alarm, the server excluded with all its pairs (P-52). Read inside the attempt after its
-// first frame. Two servers: the other server's pair stays; between attempts the gate is open by its hand-over claim,
-// K_NCU set. One server (join_min_peers 1): no pair is left; K_NCU's end stays due at the first position; the gate holds.
+// first frame. Two servers: the other server's pair stays; between attempts the gate holds, since the comparison goes on
+// with that server; K_NCU set. One server (join_min_peers 1): no pair is left; K_NCU's end stays due at the first position;
+// the gate holds.
 struct ViiAlarm {
     bool setup = false, edited = false, alarm = false, excluded = false, ncu = false, open_after = false;
     std::size_t pairs = 0, pairs_after = 0;
@@ -3581,9 +3584,9 @@ void viialarm() {
     check(t.setup && t.pairs == 2, "viialarm: setup (two servers; fetch A's S_parent changed: Alarm, a bucket reply "
                                    "against a claimed at header)");
     check(t.in.held_alone(1), "viialarm: held by (vii) alone (" + t.in.str() + ")");
-    check(t.excluded && t.pairs_after == 1 && t.between.all_open(10) && t.ncu,
-          "viialarm: the excluded server's delivered frame holds nothing after the end (" + t.between.str() +
-                  "); the other pair queued; K_NCU set");
+    check(t.excluded && t.pairs_after == 1 && t.between.open == 0 && t.between.held >= 10 && t.ncu,
+          "viialarm: after the end the gate holds for the server still to be compared (" + t.between.str() +
+                  "); its pair queued; K_NCU set");
     const ViiAlarm one = vii_alarm(false);
     std::printf("  viialarm (one server): pairs %zu; edited %d; the attempt %s; excluded %d; pairs after %zu; in the "
                 "attempt: %s; K_NCU %d; the gate open %d\n",
@@ -3593,6 +3596,868 @@ void viialarm() {
     check(one.in.held_alone(1), "viialarm: held by (vii) alone, one server (" + one.in.str() + ")");
     check(one.excluded && one.pairs_after == 0 && one.ncu && !one.open_after,
           "viialarm: one server: excluded, no pair left; at the first position the store is not caught up; the gate held");
+}
+
+// ---------------------------------------------------------------------------
+// A relayed node with no chain of its own (a load failure, or an empty store) behind a relay in manual mode, and servers
+// that hold young chains, a few body batches long.
+constexpr std::uint64_t kBatch = 1 + pb::kRuledLaneParams.r_max;  // one FC_GETCARRIER
+
+// MultiServerLinks with addresses: a dial to the address of peer p opens its link; a server can hold back its HELLO, and
+// say a port in it.
+struct WaitLinks final : MultiServerLinks {
+    std::map<std::string, std::uint64_t> at;    // dialled: "host:port" -> the peer
+    std::map<std::uint64_t, std::string> from;  // accepted: the peer's host
+    std::map<std::uint64_t, std::uint16_t> port;  // the port a peer's HELLO announces
+    std::set<std::uint64_t> mute;  // peers whose HELLO is held back
+    std::vector<std::string> dials;
+    std::uint64_t dial(const std::string& host, std::uint16_t p) override {
+        dials.push_back(host + ":" + std::to_string(p));
+        const auto it = at.find(dials.back());
+        if (it == at.end() || up.count(it->second) != 0) return 0;
+        connect(it->second);
+        return it->second;
+    }
+    std::string remote_ip(std::uint64_t p) const override {
+        const auto it = from.find(p);
+        return it == from.end() ? std::string() : it->second;
+    }
+    void connect(std::uint64_t p) {
+        up.insert(p);
+        event(p, true);
+    }
+    // The HELLO of the server behind `p`, as it says it now; said after it was held back.
+    std::vector<std::uint8_t> hello_of(std::uint64_t p) const {
+        const std::size_t s = servers[p - 1];
+        const auto it = port.find(p);
+        return *pb::encode_pathb_hello(h->nodes[s]->our_hello(5000 + s, it != port.end() ? it->second : std::uint16_t{0}));
+    }
+    void say_hello(std::uint64_t p) {
+        mute.erase(p);
+        inbox.emplace_back(p, hello_of(p));
+    }
+};
+
+struct WaitRig {
+    JoinNet net{900};
+    Harness h{net};
+    WaitLinks links;
+    // a request's reply frames edited, after the links' own part (unset: none)
+    std::function<void(std::uint64_t, const std::vector<std::uint8_t>&, std::vector<std::vector<std::uint8_t>>&)> edit;
+    std::unique_ptr<pb::PathbRelayNode> relay;
+    std::size_t r = 0;
+    MemoryKv* kv = nullptr;
+    std::vector<std::string> lines;  // the relay's log
+    // The frames of a server that is late: its first reply held back, and every later frame of it behind that one, since a
+    // link keeps their order. (The relay pairs the header replies of a link with its requests in order; a reply that never
+    // came on a link that goes on would leave each later one to the request before.)
+    std::map<std::uint64_t, std::vector<std::vector<std::uint8_t>>> late;
+
+    WaitRig() { h.program_headers_frame(); }  // a silent server holds a comparison for 6 requests, 66 s
+    ~WaitRig() {
+        if (relay) relay->stop();
+    }
+    // A server that holds the chain of `a`; the peer id of its link.
+    std::uint64_t serve(const KatNode& a) {
+        const std::size_t s = h.nodes.size();
+        h.nodes.push_back(server_from(h, a, kJ, s));
+        links.servers.push_back(s);
+        return links.servers.size();
+    }
+    // From the reply in the hands of `edit` on, the server behind `peer` is late; then its frames come.
+    void hold_back(std::uint64_t peer) { late.try_emplace(peer); }
+    void let_come(std::uint64_t peer) {
+        if (const auto l = late.find(peer); l != late.end()) {
+            for (std::vector<std::uint8_t>& f : l->second) links.inbox.emplace_back(peer, std::move(f));
+            late.erase(l);
+        }
+        links.run();
+    }
+    // The server behind `peer` places the carriers of `a` it does not hold.
+    void follow(std::uint64_t peer, const KatNode& a) {
+        pb::PathbNode& s = *h.nodes[links.servers[peer - 1]];
+        for (std::uint64_t x = s.tree().best().pos + 1; x <= a.store.tip_pos(); ++x)
+            (void)s.on_carrier(r, *pb::encode_fc_carrier(0, *a.bodies.get(at_pos(a, x)), pb::kRuledLaneParams.r_max));
+        h.q.clear();
+    }
+    bool start(bool load_failed, const std::function<void(pb::PathbRelayOptions&)>& set = {}, bool launch = false) {
+        links.h = &h;
+        links.on_reply = [this](std::uint64_t p, const std::vector<std::uint8_t>& req,
+                                std::vector<std::vector<std::uint8_t>>& out) {
+            if (req[0] == pb::kOpFbHello) {
+                out.clear();
+                if (links.mute.count(p) == 0) out.push_back(links.hello_of(p));
+            }
+            if (edit) edit(p, req, out);
+            if (const auto l = late.find(p); l != late.end()) {
+                for (std::vector<std::uint8_t>& f : out) l->second.push_back(std::move(f));
+                out.clear();
+            }
+        };
+        pb::PathbRelayOptions o;
+        o.threads = false;
+        o.keepalive_ms = 0;
+        if (set) set(o);
+        pb::RelayClock clock;
+        clock.mono_ms = [this] { return h.now * 1000; };
+        clock.wall_s = [this] { return h.now; };
+        relay = std::make_unique<pb::PathbRelayNode>(o, links, clock, [this](const std::string& s) { lines.push_back(s); });
+        links.relay = relay.get();
+        r = h.nodes.size();
+        links.self = r;
+        h.kvs.push_back(std::make_unique<MemoryKv>());
+        kv = h.kvs.back().get();
+        const pb::PathbNodeConfig c = h.config(kat_table(net), launch, kJ);
+        pb::PathbNodeIo io = relay->bind_io(h.io(r));
+        h.nodes.push_back(load_failed ? std::make_unique<pb::PathbNode>(c, std::move(io), kv, pb::PathbNode::LoadFailed{})
+                                      : std::make_unique<pb::PathbNode>(c, std::move(io), kv));
+        relay->attach(*h.nodes[r]);
+        relay->set_drive([this] { return links.step(); });
+        std::string why;
+        return relay->start(why);
+    }
+    pb::PathbNode& node() { return *h.nodes[r]; }
+    // One join step, then the wire; its end and its adoption noted.
+    std::optional<pb::JoinStep> step() {
+        std::optional<pb::JoinStep> st = relay->join_step();
+        links.run();
+        return st;
+    }
+    void second() {
+        h.now += 1;
+        relay->tick();
+        links.run();
+    }
+    pb::TemplateStatus status() { return node().make_template(h.now).status; }
+    bool said(const std::string& part) const {
+        for (const std::string& l : lines)
+            if (l.find(part) != std::string::npos) return true;
+        return false;
+    }
+};
+
+// secondhello: a server says HELLO again on its link and names another tip: the node keeps the tip of the first one, and
+// the joiner its one pair.
+void secondhello() {
+    WaitRig w;
+    KatNode a(w.net, kJ);
+    grow(a, 2 * kBatch);
+    const std::uint64_t p = w.serve(a);
+    const bool started = w.start(true);
+    w.links.connect_all();
+    w.links.run();
+    const pb::Hash32 first = a.store.best_tip();
+    check(started && w.relay->hello_ok(p) && w.node().hello_tip(p) == first && w.node().joiner().queue().size() == 1,
+          "secondhello: setup (a load failure; the server's HELLO tip is the joiner's one pair)");
+    grow(a, kBatch);
+    w.follow(p, a);
+    const std::size_t s = w.links.servers[p - 1];
+    w.links.frame(p, *pb::encode_pathb_hello(w.h[s].our_hello(5000 + s, 0)));
+    w.links.run();
+    check(w.h[s].tree().best().id != first && w.relay->hello_ok(p) && w.node().hello_tip(p) == first
+                  && w.node().joiner().queue().size() == 1,
+          "secondhello: the second HELLO names another tip: the first one's stands, no second pair (" +
+                  std::to_string(w.node().joiner().queue().size()) + ")");
+}
+
+// bucketclock: only the abandon timeout shows the end of a bucket reply: that wait is on the clock of the server asked, with
+// the reply's own time; a header page is the server's to its frame.
+void bucketclock() {
+    WaitRig w;
+    KatNode a(w.net, kJ);
+    grow(a, 2 * kBatch);
+    const std::uint64_t p = w.serve(a);
+    const bool started = w.start(true);
+    w.links.connect_all();
+    w.links.run();
+    const std::uint64_t T = w.node().config().abandon_timeout_s;
+    auto* l = const_cast<pb::PathbJoinLink*>(w.node().join_link(p));
+    check(started && l != nullptr, "bucketclock: setup (a server past HELLO)");
+    if (l == nullptr) return;
+    (void)l->take_spent_ms();
+    const pb::ChainHeaders h = l->headers(pb::Hash32{}, kBatch, T);
+    const std::uint64_t page = l->take_spent_ms();
+    const pb::BucketFrames b = l->buckets(pb::GetBuckets{0, a.store.best_tip(), kLaneB0, kLaneB0}, T);
+    const std::uint64_t bucket = l->take_spent_ms();
+    check(h.status == pb::LinkStatus::Served && page == 0 && b.frames.size() == 1 && bucket == T * 1000,
+          "bucketclock: a bucket reply that came at once costs its server the abandon timeout, a header page nothing (" +
+                  std::to_string(bucket) + ", " + std::to_string(page) + " ms)");
+}
+
+// bucketleft: a request that is still open counts on its server's clock: it ends where the clock does, with the frames that
+// came, however they keep coming, and nothing is sent after it. A slow server inside its clock is heard to the end. The wait
+// for the bucket window ends there too.
+void bucketleft() {
+    {
+        WaitRig w;
+        KatNode a(w.net, kJ);
+        grow(a, 2 * kBatch);
+        const std::uint64_t p = w.serve(a);
+        std::vector<std::uint8_t> frame;  // the reply's one frame; `more` copies of it follow, `gap` s apart
+        std::uint64_t more = 0;
+        w.edit = [&](std::uint64_t, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
+            if (req[0] == pb::kOpFcGetBuckets && !out.empty()) frame = out.front();
+        };
+        const bool started = w.start(true);
+        w.links.connect_all();
+        w.links.run();
+        const std::uint64_t T = w.node().config().abandon_timeout_s, gap = T - 1;
+        auto* l = const_cast<pb::PathbJoinLink*>(w.node().join_link(p));
+        check(started && l != nullptr, "bucketleft: setup (a server past HELLO)");
+        if (l == nullptr) return;
+        w.relay->set_drive([&] {
+            if (w.links.step()) return true;
+            if (more == 0) return false;
+            --more;
+            w.h.now += gap;
+            w.links.inbox.emplace_back(p, frame);
+            return true;
+        });
+        const pb::GetBuckets q{0, a.store.best_tip(), kLaneB0, kLaneB0};
+        (void)l->take_spent_ms();
+        const std::uint64_t slow = 3 * gap + T;  // four frames, then the silence that shows the end
+        more = 3;
+        l->set_left_ms((slow + 1) * 1000);
+        const pb::BucketFrames whole = l->buckets(q, T);
+        const std::uint64_t whole_ms = l->take_spent_ms();
+        check(whole.frames.size() == 4 && whole_ms == slow * 1000,
+              "bucketleft: a slow server with a second more than its reply takes is not cut (" +
+                      std::to_string(whole.frames.size()) + " frames, " + std::to_string(whole_ms) + " ms)");
+        const std::uint64_t left = 2 * gap + 1;
+        more = 10 * left;
+        l->set_left_ms(left * 1000);
+        const pb::BucketFrames cut = l->buckets(q, T);
+        const std::uint64_t asked = l->requests();
+        const pb::BucketFrames next = l->buckets(q, T);
+        const std::uint64_t cut_ms = l->take_spent_ms();
+        check(cut.status == pb::LinkStatus::Served && cut.frames.size() == 3 && cut_ms == left * 1000,
+              "bucketleft: frames that keep coming end with the clock; those that came are handed over (" +
+                      std::to_string(cut.frames.size()) + " frames, " + std::to_string(cut_ms) + " ms)");
+        check(next.status == pb::LinkStatus::NoReply && next.frames.empty() && l->requests() == asked,
+              "bucketleft: nothing is sent to a server whose clock is spent");
+        more = 0;
+        const std::uint64_t drops = w.relay->stats().drops.load();
+        w.links.run();
+        check(w.relay->stats().drops.load() == drops + 1 && w.relay->stats().strikes.load() == 0,
+              "bucketleft: a frame after that end is dropped, no strike");
+    }
+    WaitRig w;
+    w.h.bucket_policy = pb::BucketWirePolicy{12000, 1, 12000};  // one frame closes the window
+    KatNode a(w.net, kJ);
+    grow(a, 2 * kBatch);
+    const std::uint64_t p = w.serve(a);
+    const bool started = w.start(true);
+    w.links.connect_all();
+    w.links.run();
+    const std::uint64_t T = w.node().config().abandon_timeout_s;
+    auto* l = const_cast<pb::PathbJoinLink*>(w.node().join_link(p));
+    check(started && l != nullptr && T < pb::kSecondsPerMinute, "bucketleft: setup (a window of one frame)");
+    if (l == nullptr) return;
+    w.relay->set_drive([&] {
+        if (!w.links.step()) w.h.now += 1;
+        return true;
+    });
+    const pb::GetBuckets q{0, a.store.best_tip(), kLaneB0, kLaneB0};
+    const pb::BucketFrames first = l->buckets(q, T);  // the window opens as this reply is read
+    (void)l->take_spent_ms();
+    const std::uint64_t asked = l->requests();
+    l->set_left_ms(T * 1000);
+    const pb::BucketFrames none = l->buckets(q, T);
+    const std::uint64_t none_ms = l->take_spent_ms();
+    check(first.frames.size() == 1 && none.frames.empty() && l->requests() == asked && none_ms == T * 1000,
+          "bucketleft: the wait for the window ends with the clock, nothing is sent (" + std::to_string(none_ms) + " ms)");
+    l->set_left_ms((pb::kSecondsPerMinute + T) * 1000);
+    const pb::BucketFrames later = l->buckets(q, T);
+    const std::uint64_t later_ms = l->take_spent_ms();
+    check(later.frames.size() == 1 && later_ms == pb::kSecondsPerMinute * 1000,
+          "bucketleft: a clock that outlasts the window is asked after it (" + std::to_string(later_ms) + " ms)");
+}
+
+// bodiesleft: a body reply has at most one frame an id asked, so it ends by itself: where its server's clock ends before it,
+// it is heard to its last body. A frame that is no further body of it gives it no time.
+void bodiesleft() {
+    WaitRig w;
+    KatNode a(w.net, kJ);
+    grow(a, kBatch);
+    const std::uint64_t p = w.serve(a);
+    std::deque<std::vector<std::uint8_t>> held;  // the reply's frames; they come `gap` s apart
+    std::size_t bodies = kBatch;                 // the bodies in it; copies of its first one stand for the rest
+    w.edit = [&](std::uint64_t, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
+        if (req[0] != pb::kOpFcGetCarrier) return;
+        for (std::size_t i = 0; i < out.size(); ++i) held.push_back(i < bodies ? out[i] : out[0]);
+        out.clear();
+    };
+    const bool started = w.start(true);
+    w.links.connect_all();
+    w.links.run();
+    held.clear();
+    const std::uint64_t T = w.node().config().abandon_timeout_s, gap = T - 1;
+    auto* l = const_cast<pb::PathbJoinLink*>(w.node().join_link(p));
+    check(started && l != nullptr, "bodiesleft: setup (a server past HELLO)");
+    if (l == nullptr) return;
+    w.relay->set_drive([&] {
+        if (w.links.step()) return true;
+        if (held.empty()) return false;
+        w.h.now += gap;
+        w.links.inbox.emplace_back(p, std::move(held.front()));
+        held.pop_front();
+        return true;
+    });
+    std::vector<pb::Hash32> ids;
+    for (std::uint64_t x = 1; x <= kBatch; ++x) ids.push_back(at_pos(a, x));
+    (void)l->take_spent_ms();
+    l->set_left_ms(1000);
+    const pb::CarrierFrames whole = l->carriers(ids, true, T);
+    const std::uint64_t whole_ms = l->take_spent_ms();
+    check(whole.bodies.size() == kBatch && whole_ms == kBatch * gap * 1000,
+          "bodiesleft: a slow server asked in time is heard to its last body (" + std::to_string(whole.bodies.size()) +
+                  " bodies, " + std::to_string(whole_ms) + " ms)");
+    bodies = 2;
+    l->set_left_ms(1000);
+    const pb::CarrierFrames part = l->carriers(ids, true, T);
+    const std::uint64_t part_ms = l->take_spent_ms();
+    check(part.bodies.size() == 2 && part_ms == (2 * gap + T) * 1000,
+          "bodiesleft: copies of a body give the reply no time (" + std::to_string(part.bodies.size()) + " bodies, " +
+                  std::to_string(part_ms) + " ms)");
+}
+
+// clockahead: a chain of two body requests at a server whose clock ends inside the reply to the first one. That reply is
+// heard to its last body, and the second request, which goes out ahead of its use, is not sent.
+void clockahead() {
+    WaitRig w;
+    KatNode a(w.net, kJ);
+    grow(a, 2 * kBatch);
+    const std::uint64_t p = w.serve(a);
+    std::deque<std::vector<std::uint8_t>> held;  // the bodies not come yet; they come `gap` s apart
+    bool turn = false;                           // the joiner's turn runs
+    std::uint64_t asked = 0;                     // the body requests of that turn
+    w.edit = [&](std::uint64_t, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
+        if (!turn || req[0] != pb::kOpFcGetCarrier) return;
+        ++asked;
+        for (std::vector<std::uint8_t>& f : out) held.push_back(std::move(f));
+        out.clear();
+    };
+    const bool started = w.start(true, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; });
+    w.links.connect(p);
+    w.links.run();
+    const std::uint64_t gap = w.node().config().abandon_timeout_s - 1, t0 = w.h.now;
+    w.relay->set_drive([&] {
+        if (w.links.step()) return true;
+        if (held.empty()) return false;
+        w.h.now += gap;
+        w.links.inbox.emplace_back(p, std::move(held.front()));
+        held.pop_front();
+        return true;
+    });
+    turn = true;
+    std::optional<pb::JoinStep> st;
+    for (int i = 0; i < 4 && asked == 0; ++i) st = w.relay->join_step();  // to the end of the turn that asks bodies
+    turn = false;
+    check(started && st && st->report && st->report->end == pb::AttemptEnd::NotServed && st->report->clock_spent
+                  && w.h.now - t0 == kBatch * gap,
+          "clockahead: setup (the first body reply is heard to its end, and the server's clock is over by then: " +
+                  std::to_string(w.h.now - t0) + " s)");
+    check(asked == 1, "clockahead: no further request to a server whose clock is over (" + std::to_string(asked) +
+                              " body requests)");
+}
+
+// ---------------------------------------------------------------------------
+// waitnode: a node without a chain behind the relay compares its servers' chains before it takes one. F is a false chain
+// of 2 k carriers, H the honest one of 3 k (k: one body batch).
+// ---------------------------------------------------------------------------
+std::unique_ptr<KatNode> chain_of(const JoinNet& net, std::uint64_t count, std::uint64_t nonce0) {
+    auto n = std::make_unique<KatNode>(net, kJ);
+    ChainShape s;
+    s.nonce0 = nonce0;
+    grow(*n, count, s);
+    return n;
+}
+const char* kHostF = "10.0.4.1";
+const char* kHostH = "10.0.4.2";
+const char* kHostX = "10.0.4.3";
+constexpr std::uint16_t kPort = 18;  // one port for every address here
+std::string at_port(const char* host) { return std::string(host) + ":" + std::to_string(kPort); }
+// The replies of a peer to the joiner's header requests go nowhere.
+bool joiner_page(const std::vector<std::uint8_t>& req) {
+    pb::GetHeaders q;
+    return !req.empty() && req[0] == pb::kOpFcGetHeaders && pb::decode_fc_getheaders(req, 0, q).ok() && q.from == pb::Hash32{};
+}
+
+// The status block's line for a comparison, as the program builds it.
+std::string status_line(const pb::PathbNode& n) {
+    const pb::Joiner::WaitState w = n.comparison();
+    return pb::status_comparison_line({w.stands, w.tries, w.level, w.servers, w.open, w.best_L, w.at_most_s, w.own_leads})
+            .value_or("none");
+}
+
+// The owner lists F and H. H's link is up and its HELLO late: the first completed chain, F, waits in memory. Nothing of it
+// is stored, named or signed, no job is given. Then H is compared and taken, and no work is lost.
+void waitlisted() {
+    WaitRig w;
+    const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
+    const std::uint64_t f = w.serve(*F), hh = w.serve(*H);
+    w.links.at = {{at_port(kHostF), f}, {at_port(kHostH), hh}};
+    w.links.mute = {hh};
+    const bool started = w.start(true, [](pb::PathbRelayOptions& o) {
+        o.join_min_peers = 1;
+        o.peers = {{kHostF, kPort}, {kHostH, kPort}};
+    });
+    const pb::LaneKv before = w.kv->data;
+    w.second();
+    check(started && w.relay->hello_ok(f) && !w.relay->hello_ok(hh) && w.links.dials.size() == 2,
+          "waitlisted: setup (both listed addresses dialled, F past HELLO, H's HELLO late)");
+    std::optional<pb::JoinStep> st = w.step();
+    const bool kept = st && st->report && st->report->end == pb::AttemptEnd::Completed && st->report->server == f
+                      && !st->switched && st->comparing;
+    for (int i = 0; i < 3; ++i) {
+        w.second();
+        st = w.step();
+    }
+    const pb::PathbHello ours = w.node().our_hello(1, 0);
+    check(kept && st && !st->switched && w.node().joined() == nullptr && w.node().tree().best().pos == 0
+                  && w.kv->data == before && ours.tail.best_tip == w.net.pool_id && w.node().gate_held()
+                  && w.status() == pb::TemplateStatus::RestsOnClaims,
+          "waitlisted: the first completed chain is kept in memory: not stored, not named in HELLO, no job");
+    check(w.said("it compares the chains of its servers before it takes one") && w.said("1 server(s) so far"),
+          "waitlisted: the log says that the comparison begins");
+    check(status_line(w.node()) == "  comparing: this node has not taken a chain of the pool yet and gives no job: it compares "
+                                   "the chains of 1 server(s) first, 0 of them still to go; the greatest chain so far ends at "
+                                   "position " + std::to_string(2 * kBatch) + "; an address of its lists is not tried yet",
+          "waitlisted: the status says what it waits for: " + status_line(w.node()));
+    w.links.say_hello(hh);
+    w.links.run();
+    const bool joins = w.node().joiner().servers().of(hh) != nullptr && w.node().joiner().servers().of(hh)->member;
+    for (int i = 0; i < 6 && !(st && st->switched); ++i) st = w.step();
+    check(joins && st && st->switched && st->sw.compared && st->sw.adopted && st->sw.lost == 0 && st->sw.servers == 2
+                  && st->sw.uncompared == 0 && w.node().tree().best().id == H->store.best_tip() && w.kv->data != before,
+          "waitlisted: an own dial past HELLO after the first completion is compared too, and its greater chain is taken");
+    check(w.said("the comparison is over: 2 server(s), 0 of them without a verdict"), "waitlisted: the log says how it ended");
+    check(status_line(w.node()) == "none", "waitlisted: no comparison, no status line");
+    for (int i = 0; i < 40 && !w.node().caught_up(); ++i) w.second();
+    check(w.node().caught_up() && w.kv->data.count(pb::store_keys::caught(0)) != 0
+                  && w.node().tree().best().id == H->store.best_tip(),
+          "waitlisted: the catch-up toward F's tip ends by F's own headers; the store is caught up on H");
+}
+
+// The pool moves on while the node compares: the best chain ends 3 k up, its server is at 4 k by then. After the hand-over
+// no job stands on the old tip; the node catches up first, then the store gets its mark.
+void waitbehind() {
+    WaitRig w;
+    const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
+    const std::uint64_t hh = w.serve(*H), m = w.serve(*F);
+    w.edit = [&w, m](std::uint64_t p, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>&) {
+        if (p == m && joiner_page(req)) w.hold_back(m);  // this server answers no page of the joiner, and nothing after one
+    };
+    const bool started = w.start(true);
+    w.links.connect_all();
+    w.links.run();
+    std::optional<pb::JoinStep> st;
+    bool best = false;
+    for (int i = 0; i < 4 && !best; ++i) {
+        st = w.step();
+        best = w.node().comparison().best_L == std::optional<std::uint64_t>(3 * kBatch);
+    }
+    ChainShape more;
+    more.nonce0 = 870000;
+    grow(*H, kBatch, more);
+    w.follow(hh, *H);
+    w.links.inbox.emplace_back(hh, *pb::encode_fc_carrier(0, *H->bodies.get(H->store.best_tip()), pb::kRuledLaneParams.r_max));
+    w.links.run();
+    for (int i = 0; i < 12 && !(st && st->switched); ++i) {
+        w.h.now += w.node().config().abandon_timeout_s;
+        st = w.relay->join_step();
+    }
+    const std::string mark = pb::store_keys::caught(0);
+    const std::uint64_t at = w.node().tree().best().pos;
+    const pb::TemplateStatus s0 = w.status();
+    check(started && best && st && st->switched && st->sw.uncompared == 1 && at == 3 * kBatch,
+          "waitbehind: setup (a server silent to its limit; the best chain taken at its tip of before)");
+    check(s0 == pb::TemplateStatus::CatchingUp && !w.node().caught_up() && w.kv->data.count(mark) == 0,
+          "waitbehind: no job on the tip that is as old as the comparison, no mark in the adoption batch (status " +
+                  std::to_string(static_cast<int>(s0)) + ")");
+    w.edit = nullptr;
+    w.let_come(m);  // it answers after all: the joiner's pages, too late for their requests, then the catch-up's
+    for (int i = 0; i < 60 && !w.node().caught_up(); ++i) w.second();
+    check(w.node().tree().best().id == H->store.best_tip() && w.node().caught_up() && w.kv->data.count(mark) != 0,
+          "waitbehind: the node catches up to the tip its peers name now, then the store gets its mark (" +
+                  std::to_string(w.node().tree().best().pos) + ")");
+}
+
+// An empty store: A serves nothing from position 0, so its tip goes to the joiner, and it answers no page there. B comes
+// later with a chain that the catch-up places: a chain of the node's own, above the first position. While A holds the
+// comparison and shows nothing, the jobs go on as where nothing is compared (the claim of A's HELLO alone holds none), and
+// the store gets no mark. A answers, one batch of headers a page: with the first one here and its turn open that delivery
+// alone holds the jobs (E-194 (vii)); its headers count more, no job while its bodies come, and its chain replaces the own
+// one.
+void waitown() {
+    WaitRig w;
+    w.h.headers_frame.reset();  // a frame of 16 headers at their greatest size: a page of one batch is not a short one
+    const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
+    const std::uint64_t a = w.serve(*H), b = w.serve(*F);
+    bool silent = true;
+    std::optional<bool> at_bodies;  // the gate at A's first body request
+    int pages = 0;                  // A's header pages asked since it answers
+    bool page_due = false, leads = false;
+    NjViiReads in_turn;  // the gate while A's second page is on its way
+    w.edit = [&, a](std::uint64_t p, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
+        if (p == a && req[0] == pb::kOpFcGetCarrier && !silent && !at_bodies) at_bodies = w.node().gate_held();
+        if (p != a || req[0] != pb::kOpFcGetHeaders) return;
+        if (joiner_page(req)) {
+            if (silent) {
+                w.hold_back(a);
+                return;
+            }
+            for (std::vector<std::uint8_t>& f : out) {  // the newest batch of the page
+                pb::HeadersReply r;
+                if (!pb::decode_fc_headers(f, 0, 1u << 22, pb::kRuledLaneParams, r).ok() || r.headers.size() <= kBatch) continue;
+                const std::size_t cut = r.headers.size() - kBatch;
+                r.headers.erase(r.headers.begin(), r.headers.begin() + static_cast<std::ptrdiff_t>(cut));
+                r.first_pos += cut;
+                f = *pb::encode_fc_headers(r, 1u << 22);
+            }
+            page_due = ++pages == 2;
+        } else {
+            out = {*pb::encode_fc_headers(pb::HeadersReply{0, 0, {}}, 1u << 22)};  // nothing after position 0
+        }
+    };
+    const bool started = w.start(false, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; });
+    w.h.mon_tip = h_pos(3 * kBatch) + 1;
+    w.links.connect(a);
+    w.links.run();
+    std::optional<pb::JoinStep> st = w.step();
+    const bool begins = st && st->comparing;
+    w.links.connect(b);
+    w.links.run();
+    for (int i = 0; i < 8 && w.node().tree().best().pos == 0; ++i) w.second();
+    for (int i = 0; i < 30 && w.node().gate_held(); ++i) w.second();
+    check(started && begins && w.node().tree().best().id == F->store.best_tip() && w.node().comparing(),
+          "waitown: setup (the comparison waits for A; B's chain is the node's own by the catch-up)");
+    check(!w.node().gate_held() && w.status() != pb::TemplateStatus::CatchingUp && !w.node().caught_up()
+                  && w.kv->data.count(pb::store_keys::caught(0)) == 0
+                  && status_line(w.node()).find("works on a chain it verified itself") != std::string::npos,
+          "waitown: jobs on the chain it verified itself while A shows nothing, and no mark in the store (status " +
+                  std::to_string(static_cast<int>(w.status())) + ")");
+    silent = false;
+    w.let_come(a);  // the page of before, too late for its request
+    w.relay->set_drive([&] {
+        if (std::exchange(page_due, false)) {
+            leads = w.node().joiner().own_leads();
+            in_turn.read(w.h, w.r);
+        }
+        return w.links.step();
+    });
+    for (int i = 0; i < 6 && !(st && st->switched); ++i) st = w.step();
+    w.relay->set_drive([&w] { return w.links.step(); });
+    check(leads && in_turn.held_alone(1),
+          "waitown: held by (vii) alone while the own chain leads and A's turn is open, its first page here (" +
+                  in_turn.str() + ")");
+    check(at_bodies == std::optional<bool>(true), "waitown: no job once A's headers count more, while its bodies come");
+    check(st && st->switched && st->sw.compared && st->sw.replaced && w.node().tree().best().id == H->store.best_tip(),
+          "waitown: rule (4) decides against that chain at the end: the greater one replaces it");
+}
+
+// A launch order on an empty store: the best chain is kept while a silent server holds the comparison, then every server
+// leaves. The order does not count: no first carrier of a second pool. The limits pass, and the kept chain is taken, in a
+// step without an attempt; a frame the relay holds at that moment is judged later, and the store gets its mark then.
+void waitlaunch() {
+    WaitRig w;
+    const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
+    const std::uint64_t a = w.serve(*H), m = w.serve(*F);
+    w.edit = [m](std::uint64_t p, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
+        if (req[0] != pb::kOpFcGetHeaders) return;
+        if (!joiner_page(req))
+            out = {*pb::encode_fc_headers(pb::HeadersReply{0, 0, {}}, 1u << 22)};  // nothing after position 0
+        else if (p == m)
+            out.clear();
+    };
+    const bool started = w.start(false, {}, true);
+    const bool counts = w.status() == pb::TemplateStatus::Ok;
+    const pb::LaneKv before = w.kv->data;
+    w.links.connect_all();
+    w.links.run();
+    std::optional<pb::JoinStep> st;
+    bool best = false;
+    for (int i = 0; i < 4 && !best; ++i) {
+        st = w.step();
+        best = w.node().comparison().best_L.has_value();
+    }
+    // the silent server used one reply's time and one pause; its need: the smallest span's headers, as nothing is known of it
+    const pb::JoinInputs in = [&] {
+        pb::JoinInputs x;
+        x.journal_depth = w.node().config().journal_depth;
+        x.buffers = w.node().config().buffers;
+        x.headers_frame_bytes = w.node().frame_bytes_headers();
+        return x;
+    }();
+    const std::uint64_t left = (pb::join_first_requests(in) - 2) * w.node().config().abandon_timeout_s;
+    check(status_line(w.node()).find("the chains of 2 server(s) first, 1 of them still to go") != std::string::npos
+                  && status_line(w.node()).find("; " + std::to_string(left) + " s more at most") != std::string::npos,
+          "waitlaunch: the status gives the time left on the silent server's clock: " + status_line(w.node()));
+    w.links.disconnect(a);
+    w.links.disconnect(m);
+    w.links.run();
+    const pb::PathbTemplate t = w.node().make_template(w.h.now);
+    check(started && counts && best && !w.node().has_pathb_peer(),
+          "waitlaunch: setup (the order counts before any peer; then a chain is kept and every server is gone)");
+    check(t.status == pb::TemplateStatus::WaitingForChain && t.launch == pb::LaunchReason::PeerTip
+                  && w.node().joiner().servers().members() == 2 && w.kv->data == before,
+          "waitlaunch: a kept chain stops the launch order with no peer left (status " +
+                  std::to_string(static_cast<int>(t.status)) + "); nothing stored: a restart starts empty again");
+    const pb::LoadResult l = pb::pathb_load(*w.kv, w.net.pool_id, w.net.rules_g, load_inputs(w.net, kJ));
+    check(l.fault == pb::StoreFault::None && l.state && l.state->tree.best().pos == 0,
+          "waitlaunch: the store of that moment loads as an empty one");
+    // a copy of H's tip in the relay's hands until past the limit
+    const std::uint64_t judged_s = w.h.now + 2 * left;
+    w.relay->test_park(77, *pb::encode_fc_carrier(0, *H->bodies.get(H->store.best_tip()), pb::kRuledLaneParams.r_max),
+                       judged_s * 1000);
+    for (int i = 0; i < 80 && !(st && st->switched); ++i) {
+        w.second();
+        st = w.step();
+    }
+    check(st && st->switched && !st->report && st->sw.uncompared == 1 && w.h.now < judged_s
+                  && w.node().tree().best().id == H->store.best_tip(),
+          "waitlaunch: the server that left holds the node to its limit, then the kept chain is taken");
+    const bool marked = w.node().caught_up() || w.kv->data.count(pb::store_keys::caught(0)) != 0;
+    for (int i = 0; i < 80 && !w.node().caught_up(); ++i) w.second();
+    check(!marked && w.node().caught_up() && w.h.now >= judged_s && w.kv->data.count(pb::store_keys::caught(0)) != 0,
+          "waitlaunch: the store gets its mark when that frame is judged");
+}
+
+// The bootstrap list: its address is dialled when a comparison begins, also where the book has no place to dial it. It
+// answers nobody: the server linked then is compared.
+void waitboot() {
+    WaitRig w;
+    const std::unique_ptr<KatNode> H = chain_of(w.net, 3 * kBatch, 870000);
+    const std::uint64_t hh = w.serve(*H);
+    const bool started = w.start(true, [](pb::PathbRelayOptions& o) {
+        o.join_min_peers = 1;
+        o.discovery = true;
+        o.max_outbound = 0;  // the book dials nobody
+        o.seeds = {{kHostX, kPort}};
+    });
+    w.links.connect(hh);
+    w.links.run();
+    for (int i = 0; i < 3; ++i) w.second();
+    const bool none = w.links.dials.empty();
+    std::optional<pb::JoinStep> st = w.step();
+    const bool waits = st && st->comparing && !st->report && w.node().joiner().servers().members() == 0;
+    w.second();
+    for (int i = 0; i < 3 && !(st && st->switched); ++i) st = w.step();
+    check(started && none && waits, "waitboot: setup (the bootstrap address is not dialled before the comparison)");
+    check(w.links.dials == std::vector<std::string>{at_port(kHostX)} && st && st->switched && st->sw.servers == 1
+                  && w.node().tree().best().id == H->store.best_tip(),
+          "waitboot: it is dialled once the comparison begins; nobody answers: the server linked then is compared");
+}
+
+// The set by address. The owner lists F, H and X; X answers nobody. H linked in by itself, with the port of its address in
+// its HELLO: it is the listed server. A learned link is not in the set. The count of two is asked before the first chain
+// completed only.
+void waitset() {
+    WaitRig w;
+    const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
+    const std::uint64_t f = w.serve(*F), hh = w.serve(*H), learned = w.serve(*F);
+    w.links.at = {{at_port(kHostF), f}};
+    w.links.from = {{hh, kHostH}, {learned, "10.0.4.9"}};
+    w.links.port = {{hh, kPort}, {learned, kPort}};
+    const bool started = w.start(true, [](pb::PathbRelayOptions& o) {
+        o.peers = {{kHostF, kPort}, {kHostH, kPort}, {kHostX, kPort}};
+    });
+    w.second();  // F dialled; the dials to H's and X's addresses fail
+    w.links.connect(hh);
+    w.links.connect(learned);
+    w.links.run();
+    std::optional<pb::JoinStep> st = w.step();
+    const auto member = [&](std::uint64_t p) {
+        const pb::JoinServers::Server* s = w.node().joiner().servers().of(p);
+        return s != nullptr && s->member;
+    };
+    check(started && member(f) && member(hh) && !member(learned) && w.node().joiner().servers().closed(),
+          "waitset: the listed servers, whoever dialled; not a learned one; the address nobody answers at was tried once");
+    check(w.said("2 server(s), 1 of them known only by an incoming link"),
+          "waitset: the line at the start counts the servers known only by an incoming link");
+    // F completed. It and the learned one leave: one peer is left, below the count of two
+    const bool first = st && st->report && st->report->end == pb::AttemptEnd::Completed && st->report->server == f;
+    w.links.disconnect(f);
+    w.links.disconnect(learned);
+    w.links.run();
+    for (int i = 0; i < 4 && !(st && st->switched); ++i) st = w.step();
+    check(first && w.relay->ready_peers().size() == 1 && st && st->switched && w.node().tree().best().id == H->store.best_tip(),
+          "waitset: with one peer left after the first completion the pair named before is still attempted");
+}
+
+// A list entry that is a name. Its node links in by itself, under its host's number: before this node dials the name (the
+// second link is dropped), or after the dialled link ended (the name is not dialled again while the node is linked). Either
+// way the link that is left is the listed server's: its chain is compared, not that of the other listed one alone.
+void waitname() {
+    const char* const name = "pool.name";
+    for (const bool before : {true, false}) {
+        WaitRig w;
+        const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
+        const std::uint64_t f = w.serve(*F), in = w.serve(*H);
+        w.links.servers.push_back(w.links.servers[in - 1]);  // a second link to H's node
+        const std::uint64_t out = w.links.servers.size();
+        w.links.at = {{at_port(kHostF), f}, {at_port(name), out}};
+        w.links.from = {{in, kHostH}};
+        w.links.port = {{in, kPort}, {out, kPort}};
+        const bool started = w.start(true, [name](pb::PathbRelayOptions& o) {
+            o.join_min_peers = 1;
+            o.discovery = true;
+            o.max_outbound = 0;  // the book dials nobody
+            o.peers = {{kHostF, kPort}, {name, kPort}};
+        });
+        if (before) {
+            w.links.connect(in);
+            w.links.run();
+        }
+        w.second();
+        const bool dialled = w.links.dials.size() == 2;
+        if (!before) {
+            w.links.disconnect(out);
+            w.links.run();
+            w.links.connect(in);
+            w.links.run();
+            for (int i = 0; i < 3; ++i) w.second();
+        }
+        check(started && dialled && w.links.dials.size() == 2 && w.relay->hello_ok(f) && w.relay->hello_ok(in)
+                      && w.links.up.count(out) == 0,
+              "waitname: setup (the name dialled once; H's node linked under its host's number alone)");
+        std::optional<pb::JoinStep> st;
+        for (int i = 0; i < 6 && !(st && st->switched); ++i) st = w.step();
+        check(st && st->switched && st->sw.servers == 2 && st->sw.uncompared == 0
+                      && w.node().tree().best().id == H->store.best_tip(),
+              std::string("waitname: a listed name's node that linked in by itself ") + (before ? "before" : "after") +
+                      " the dial is the listed server: its chain is compared and taken");
+    }
+}
+
+// No listed address answers: the servers linked when the last one was tried are compared, and no later one. The same
+// headers over two links are hashed once.
+void waitfallback() {
+    WaitRig w;
+    const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
+    const std::uint64_t h1 = w.serve(*H), h2 = w.serve(*H), late = w.serve(*F);
+    const bool started = w.start(true, [](pb::PathbRelayOptions& o) { o.peers = {{kHostX, kPort}}; });
+    w.links.connect(h1);
+    w.links.connect(h2);
+    w.links.run();
+    const std::uint64_t rx0 = w.h.rx_calls;
+    std::optional<pb::JoinStep> st = w.step();
+    const bool waits = st && st->comparing && !st->report && w.node().joiner().servers().members() == 0;
+    w.links.connect(late);
+    w.links.run();
+    const std::size_t linked = w.relay->ready_peers().size();
+    w.links.disconnect(late);
+    w.links.run();
+    w.second();  // the listed address is dialled, in vain
+    std::uint64_t after = 0;
+    w.edit = [&](std::uint64_t, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>&) {
+        if (after == 0 && joiner_page(req)) {
+            after = w.serve(*F);
+            w.links.connect(after);
+        }
+    };
+    std::uint64_t rx = 0;  // the comparison's hashes: after it the catch-up toward F's tip hashes F's headers
+    for (int i = 0; i < 4 && !(st && st->switched); ++i) {
+        st = w.relay->join_step();
+        rx = w.h.rx_calls - rx0;
+        w.links.run();
+    }
+    check(started && waits && linked == 3 && w.links.dials.size() == 1,
+          "waitfallback: setup (two servers linked; while the listed address is not tried nobody is asked)");
+    check(after != 0 && st && st->switched && st->sw.servers == 2 && w.node().tree().best().id == H->store.best_tip(),
+          "waitfallback: no listed address answers: the servers linked then are compared, a later link is not waited for");
+    // each blob once: H's carriers, and the receipts they carry
+    std::set<pb::Hash32> blobs;
+    for (std::uint64_t x = 1; x <= H->store.tip_pos(); ++x) {
+        const pb::CarrierBodyV3* c = H->bodies.get(at_pos(*H, x));
+        blobs.insert(pb::receipt_id(c->own));
+        for (const pb::ReceiptBodyV3& rc : c->carried) blobs.insert(pb::receipt_id(rc));
+    }
+    check(rx <= blobs.size(), "waitfallback: the same headers over two links are hashed once (" + std::to_string(rx) + " of " +
+                                      std::to_string(blobs.size()) + ")");
+}
+
+// bucketopen: two listed servers of one pool whose chain rests on claims. E's bucket reply goes on without an end, each frame
+// inside the abandon timeout; S passes HELLO while that request is open. The request ends E's turn where E's clock ends; then
+// S has its turn, slow at its buckets but inside its clock, its chain is taken, and the node gives jobs.
+void bucketopen() {
+    const auto t0 = std::chrono::steady_clock::now();
+    WaitRig w;
+    w.h.headers_frame.reset();
+    const std::uint64_t L = 4704;
+    KatNode a(w.net, kJ);
+    grow(a, L);
+    w.h.mon_tip = h_pos(L) + 1;
+    const std::uint64_t e = w.serve(a), s = w.serve(a);
+    w.links.at = {{at_port(kHostF), e}, {at_port(kHostH), s}};
+    w.links.mute = {s};
+    const auto clock_of = [&w](std::uint64_t p) {
+        const pb::JoinServers::Server* v = w.node().joiner().servers().of(p);
+        return v != nullptr ? v->clock : pb::ServerClock{};
+    };
+    std::uint64_t T = 0;
+    std::vector<std::uint8_t> frame;  // E's: a bucket frame with no bin in it
+    std::uint64_t sent = 0, left = 0, fed = 0, late = 0;
+    bool wait = false;  // S's bucket reply is on its way
+    w.edit = [&](std::uint64_t p, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
+        pb::GetBuckets q;
+        if (req[0] != pb::kOpFcGetBuckets || pb::decode_getbuckets(req, 0, q) != pb::BucketsWireError::None) return;
+        if (p == s) {
+            wait = true;
+            ++late;
+            return;
+        }
+        out.clear();
+        if (!frame.empty()) return;
+        frame = pb::encode_buckets_not_served(0, q.at);
+        const pb::ServerClock c = clock_of(e);
+        sent = w.h.now * 1000;
+        left = c.limit_ms(T) - c.spent_ms;
+    };
+    const bool started = w.start(true, [](pb::PathbRelayOptions& o) {
+        o.join_min_peers = 1;
+        o.peers = {{kHostF, kPort}, {kHostH, kPort}};
+    });
+    T = w.node().config().abandon_timeout_s;
+    w.second();
+    const bool ready = w.relay->hello_ok(e) && !w.relay->hello_ok(s);
+    w.relay->set_drive([&] {
+        if (std::exchange(wait, false)) w.h.now += T - 1;
+        if (w.links.step()) return true;
+        if (frame.empty() || fed * (T - 1) * 1000 >= 2 * left) return false;  // twice its time: it ends if nobody ends it
+        w.h.now += T - 1;
+        w.links.inbox.emplace_back(e, frame);
+        if (++fed == 3) w.links.say_hello(s);
+        return true;
+    });
+    std::optional<pb::JoinStep> st = w.step();
+    const std::uint64_t took = w.h.now * 1000 - sent;
+    const pb::ServerClock c = clock_of(e);
+    const bool ends = st && st->report && st->report->server == e && st->report->end == pb::AttemptEnd::NotServed;
+    check(started && ready && ends && fed > 3 && w.relay->hello_ok(s) && w.node().comparing() && w.node().gate_held(),
+          "bucketopen: setup (E's bucket reply goes on; S past HELLO meanwhile; no job)" +
+                  (st && st->report ? ": " + rep_desc(*st->report) : std::string()));
+    check(took >= left && took < left + (T - 1) * 1000 && c.spent_ms == c.limit_ms(T) + T * 1000,
+          "bucketopen: the open request ends where its server's clock ends, " + std::to_string(left) + " ms after its send (" +
+                  std::to_string(took) + " ms; on the clock " + std::to_string(c.spent_ms) + " of " +
+                  std::to_string(c.limit_ms(T)) + ", the pause included)");
+    const std::uint64_t drops = w.relay->stats().drops.load();
+    for (int i = 0; i < 6 && !(st && st->switched); ++i) st = w.step();
+    check(st && st->switched && st->sw.compared && st->sw.adopted && st->sw.servers == 2 && st->sw.uncompared == 1 && late >= 1
+                  && w.node().tree().best().id == a.store.best_tip(),
+          "bucketopen: the next server has its turn; each of its bucket replies comes " + std::to_string(T - 1) +
+                  " s late and is not cut (" + std::to_string(late) + "); its chain is taken" +
+                  (st && st->report ? ": " + rep_desc(*st->report) : std::string()));
+    check(w.relay->stats().drops.load() > drops && w.relay->stats().strikes.load() == 0 && w.relay->stats().bans.load() == 0,
+          "bucketopen: E's frames after its turn are dropped, no strike");
+    w.relay->set_drive([&w] { return w.links.step(); });
+    for (int i = 0; i < 40 && !w.node().caught_up(); ++i) w.second();
+    const pb::TemplateStatus s1 = w.status();
+    check(w.node().caught_up() && !w.node().gate_held() && s1 != pb::TemplateStatus::CatchingUp
+                  && s1 != pb::TemplateStatus::RestsOnClaims && s1 != pb::TemplateStatus::WaitingForChain
+                  && s1 != pb::TemplateStatus::NoPathbPeer,
+          "bucketopen: the node gives jobs (status " + std::to_string(static_cast<int>(s1)) + ")");
+    std::printf("  bucketopen: %.1f s\n", secs_since(t0));
 }
 
 }  // namespace
@@ -3651,6 +4516,20 @@ int main(int argc, char** argv) {
                                 {"sideoffer", sideoffer, 1},
                                 {"viiwaitg1", viiwaitg1, 30},
                                 {"viialarm", viialarm, 45},
+                                {"secondhello", secondhello, 1},  // an estimate: one young chain
+                                {"bucketclock", bucketclock, 1},  // an estimate: one young chain
+                                {"bucketleft", bucketleft, 1},    // an estimate: two young chains
+                                {"bodiesleft", bodiesleft, 1},    // an estimate: one young chain
+                                {"clockahead", clockahead, 1},    // an estimate: one young chain
+                                {"bucketopen", bucketopen, 45},   // an estimate: one long chain, one join of it
+                                {"waitlisted", waitlisted, 1},    // estimates: young chains, a few attempts each
+                                {"waitbehind", waitbehind, 1},
+                                {"waitown", waitown, 1},
+                                {"waitlaunch", waitlaunch, 1},
+                                {"waitboot", waitboot, 1},
+                                {"waitset", waitset, 1},
+                                {"waitname", waitname, 1},
+                                {"waitfallback", waitfallback, 1},
                         },
                         argc, argv);
 }
