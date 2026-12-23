@@ -521,8 +521,9 @@ public:
     // counters (JoinResult)
     std::uint64_t full_bodies = 0;   // bodies whose every row ran (tips at or above x1)
     std::uint64_t span_claims = 0;   // bodies with a tip below x1 (D35)
-    // The pending set of the result: EMPTY (a switch by the joiner path holds
-    // no abandoned placement and re-pends none; ruling 40).
+    // The pending set of the result: EMPTY (the attempt holds no abandoned
+    // placement; what the taken chain can still place of them the node itself
+    // puts back at the adoption).
     std::vector<Placement> pending;
 
     std::uint64_t server() const noexcept { return server_; }
@@ -2574,7 +2575,7 @@ struct SwitchReport {
     std::size_t uncompared = 0;  // ... and those of them that got no verdict: their clock was spent, or they could only sleep
     std::uint64_t L = 0;         // ... the best chain's tip position
     std::uint64_t lost = 0;  // the replaced A's open-bin placements, a joined state or a full node's own chain
-                             // (counted lost; nothing re-pended; the caller logs it)
+                             // (the caller puts back what the taken chain can still place, and logs it)
 };
 
 // A node without a chain does not take the first one it completed. While the caller names its servers (server_up), the
@@ -2628,6 +2629,8 @@ public:
     // The adopted state (a joined one), and A as the attempts see it.
     const JoinedState* adopted() const noexcept { return adopted_.get(); }
     JoinedState* adopted() noexcept { return adopted_.get(); }
+    // The adopted state that a later one took the place of lives until the caller has read what it still needs of it.
+    void drop_left() noexcept { left_.reset(); }
     const AdoptedChain* a() const noexcept { return adopted_ ? static_cast<const AdoptedChain*>(adopted_.get()) : own_; }
     // 3.3a (2): A's answer; true only while the node has no adopted state.
     bool rests_on_claims() const noexcept { return a() == nullptr; }
@@ -2764,7 +2767,7 @@ public:
             switch_.adopted = own == nullptr;
             switch_.replaced = own != nullptr;
             if (own != nullptr) switch_.lost = own->open_placements();
-            adopted_ = std::move(best_->state);
+            left_ = std::exchange(adopted_, std::move(best_->state));
             own_ = nullptr;
         } else {
             switch_.kept = true;
@@ -3215,8 +3218,8 @@ private:
         const Hash32 a_tip = a()->tip();
         if (candidate_replaces(*c, rep.tip, *ap, a_tip)) {
             switch_.replaced = true;
-            switch_.lost = a()->open_placements();  // A's (joined or the full node's own): counted lost, never re-pended
-            adopted_ = std::move(rep.state);  // the old A is discarded with its store
+            switch_.lost = a()->open_placements();  // A's (joined or the full node's own); the caller puts back what it can
+            left_ = std::exchange(adopted_, std::move(rep.state));  // the old A is discarded with its store (drop_left)
             own_ = nullptr;
             end_comparison();
             return;
@@ -3231,6 +3234,7 @@ private:
     std::optional<std::set<std::uint64_t>> turns_;  // the servers whose first turn by claim is not spent (attempt_next)
     std::map<std::uint64_t, JoinLink*> links_;
     std::unique_ptr<JoinedState> adopted_;
+    std::unique_ptr<JoinedState> left_;  // the one before it (drop_left)
     const AdoptedChain* own_ = nullptr;
     std::set<Hash32> known_;
     std::optional<AttemptQueue::Pair> running_;

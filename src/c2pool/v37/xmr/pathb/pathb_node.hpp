@@ -310,6 +310,7 @@ struct JoinStep {
     bool caught_up = false;      // a completed attempt that rule (4) did not take: caught up (the store got K_CAUGHT)
     bool adopt_caught_up = false;  // the adoption, its drain done: caught up (the store got K_CAUGHT)
     std::uint64_t still_wait = 0;  // the adoption: the receipts that waited here and go on waiting on the adopted chain
+    std::uint64_t put_back = 0;    // ... and those the chain given up had placed, pending again there
     bool comparing = false;      // after the step a node without a chain still compares its servers' chains
     std::uint64_t pause_ms = 0;  // ... and no server can be asked before this time passed (Joiner::pause_ms)
     // The end of a comparison (SwitchReport::compared): the tips linked peers name now and this node does not hold. The
@@ -728,7 +729,8 @@ public:
     // The switches by the journal: their count, the re-pend and lost counts of the last one, and the totals; of the
     // re-pended receipts, those later carried on the best chain, those whose bin sealed while they were pending and
     // those the pending set evicted (P-09) while watched; the joiner-path switches (rule (4) replaced the running
-    // state) and the placements they lost; the adoptions with no state before (a fresh start, a load failure). Of the
+    // state) and the placements they lost, less what they put back (counted as re-pended too); the adoptions with no
+    // state before (a fresh start, a load failure). Of the
     // carried ones: H(q) - H_s by bucket 0 / 1 / 2 / 3 and above, and its maximum (q the placing position, H_s the
     // record at the new tip at the switch); the abandoned placements the re-pend step did not re-pend (P_r not held,
     // or evicted at once by the pending set) (logs only).
@@ -769,8 +771,7 @@ public:
     // receipt with a Monero input that is not held any more: each went in as a receipt (own). Of those admitted pending,
     // each is watched until it leaves the pending set: placed on the best chain live or dead, or its origin bin sealed
     // while pending; an adoption on whose chain it does not count ends the watch (logs only). evicted: one that left in no
-    // such way. Own receipts are
-    // outside the pending cap, so it reads 0; above 0 an own share was dropped.
+    // such way. Own receipts are outside the pending cap, so it reads 0; above 0 an own share was dropped.
     struct DemotedCounts {
         std::uint64_t own = 0;
         std::uint64_t live = 0;
@@ -1064,7 +1065,7 @@ public:
         if (out.switched) {
             if (out.sw.replaced) {
                 ++switches_.joiner_switches;
-                switches_.joiner_lost += out.sw.lost;
+                switches_.joiner_lost += out.sw.lost - std::min(out.sw.lost, out.put_back);
             } else {
                 ++switches_.joiner_adopted;
             }
@@ -1506,7 +1507,7 @@ public:
         std::uint64_t gap_h = 0;
     };
     std::vector<DrainedResult> take_drained() { return std::exchange(drained_, {}); }
-    // The receipts the switches by the journal put back into the pending set (E11), in re-pend order, since the last
+    // The receipts the switches by the journal and the adoptions put back into the pending set, in that order, since the last
     // call: the caller relays them as FB_RECEIPTS v3 (a receipt no longer pending then is skipped there).
     std::vector<Hash32> take_repended() { return std::exchange(repended_out_, {}); }
     std::vector<ParkedFrame> take_rewalk_frames() {
@@ -3884,6 +3885,8 @@ private:
         JoinedState* js = joiner_->adopted();
         if (js == nullptr || !js->tree || !js->store) return false;
         const bool ncu = not_caught_up_ || compared;
+        const std::vector<ReceiptBodyV3> left = left_placed(*js);
+        joiner_->drop_left();
         joined_ = js;
         prefix_ = &js->prefix_headers;
         tree_ = &*js->tree;
@@ -3908,7 +3911,7 @@ private:
         own_keys_ = KeyCache{cfg_.key_cache_bytes};
         own_refs_.clear();
         own_prefix_.clear();
-        keep_waiting(out);
+        keep_waiting(out, left);
         carried_void();         // the current list was built on the replaced state
         amounts_.clear();
         deferred_ = DeferredCarriers(cfg_.waiting_cap ? cfg_.waiting_cap : waiting_cap_default());
@@ -4547,17 +4550,41 @@ private:
         watch_own_carriers();
     }
 
+    // Before an adoption, the chain given up still the node's: the receipts it placed above the fork whose tip the taken
+    // chain `js` holds, the oldest position first. The others stand on the chain given up alone. The walk goes from its tip
+    // down and ends at the fork, or where no bin that a carrier there can fill is open on the taken chain (h(r) <= h(c) +
+    // Fresh): under the node's lock at most the positions of open_bins + fresh_max Monero heights, 1 + R_MAX receipts each,
+    // one look-up a receipt, as many as a switch by the journal undoes. No hash.
+    std::vector<ReceiptBodyV3> left_placed(const JoinedState& js) const {
+        std::vector<ReceiptBodyV3> out;
+        const LaneView v = js.store->view_at(js.store->best_tip());
+        const CarrierNode* n = v.ok() ? tree_->find(store_->best_tip()) : nullptr;
+        for (; n != nullptr && !js.on_chain(n->id) && open_at(v.record(v.pos()), n->H + cfg_.p.fresh_max, cfg_.p.open_bins);
+             n = tree_->find(n->parent)) {
+            const CarrierBodyV3* b = bodies_->get(n->id);
+            if (b == nullptr) continue;
+            if (js.holds(b->own.side.tip)) out.push_back(b->own);
+            for (auto r = b->carried.rbegin(); r != b->carried.rend(); ++r)
+                if (js.holds(r->side.tip)) out.push_back(*r);
+        }
+        std::reverse(out.begin(), out.end());
+        return out;
+    }
+
     // An adoption, its chain in place and what waited on the old one still here. A receipt that the adopted chain can still
     // take (receipt_stands) stays where it is, this node's own and the others', with its place in the order and its count:
     // it was judged, and the next list on the new tip has it. So does an own carrier that waits for an input, while its
     // receipt stands: its second run is a receipt's. The rest go: a receipt whose tip the adopted tree does not hold counts
     // on the chain given up alone. Under the node's lock, once for each that waits (at most the pending cap, and this
     // node's own) what a carried list asks of it (carried_build): no RandomX, no window, no request.
+    // `left`, the receipts the chain given up had placed (left_placed): each that stands is pending again, as after a
+    // switch by the journal, its body verified before, and is relayed (take_repended). One whose Monero block is not held
+    // is out: its bin is not known. At most the pending cap of the others' stay.
     // Then the own shares that are left without a place get their end: those that went, and those that counted on the
     // chain given up, each unless the adopted chain holds it (placed_open, the rules' own duplicate test). It answers for
     // the bins open there only: for a placed one whose bin that chain has closed no word is said. One that waits in the
     // caller's park keeps its note: it is judged on the adopted chain.
-    void keep_waiting(JoinStep& out) {
+    void keep_waiting(JoinStep& out, const std::vector<ReceiptBodyV3>& left) {
         const LaneView v = store_->view_at(store_->best_tip());
         const AdmitEnv e = env();
         const OwnChain chain(e, store_->best_tip());
@@ -4585,6 +4612,16 @@ private:
                 ++out.still_wait;
             else
                 gone.insert(f.id);
+        }
+        for (const ReceiptBodyV3& r : left) {
+            const Hash32 id = receipt_id(r);
+            const std::optional<std::uint64_t> h = held_origin(r.blob.prev_id);
+            if (!h || pending_.holds(id) || !stands(r, id, *h)) continue;
+            if (!pending_.add(PendingReceipt{id, r, *h, tree_->find(r.side.tip)->pos, 0, own_ids_.count(id) != 0})) continue;
+            ++out.put_back;
+            ++switches_.repended;
+            repended_out_.push_back(id);
+            repend_watch_[id] = v.record(v.pos());
         }
         std::erase_if(repend_watch_, [&](const auto& w) { return !pending_.holds(w.first); });
         std::erase_if(demoted_watch_, [&](const Hash32& id) { return !pending_.holds(id); });
