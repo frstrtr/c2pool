@@ -2811,11 +2811,13 @@ void below_rows() {
         check(cb.bins.size() == 130 && cb.left == 0 && rows_under(o2, below) == 130 && r3 && r3->path.size() == 7,
               "(14) a first leaf under a higher peak: the rows get the siblings that the old store's tree has above theirs: " + kept(cb));
     }
-    {  // another chain, parted from this one in the middle of a peak: the first share of leaf 40 is another one
+    {  // another chain, parted from this one in the middle of a peak: from the first share of leaf 40 on, other payees (a
+       // leaf holds payees and their work, not the shares' ids)
         KatStoreNode sn2(net, 64);
         for (std::uint64_t x = 1; x <= 3700; ++x) {
             const std::uint64_t nonce = x < 480 ? x : x + 100000;
-            if (sn2.place(scaffold_carrier(sn2.n, sn2.n.tree.best().id, h_pos(x), 0x87, nonce, x <= 600 ? 19 : x % 7, {})).outcome
+            const std::uint64_t payee = x < 480 ? 19 : x <= 600 ? 18 : (x + 1) % 7;
+            if (sn2.place(scaffold_carrier(sn2.n, sn2.n.tree.best().id, h_pos(x), 0x87, nonce, payee, {})).outcome
                 != pb::WriteOutcome::Extended) {
                 check(false, "(14) the other chain: share " + std::to_string(x));
                 return;

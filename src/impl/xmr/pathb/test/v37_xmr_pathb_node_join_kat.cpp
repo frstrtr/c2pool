@@ -94,9 +94,12 @@
 //   joinedfresh a fresh store whose only servers are joined nodes: its
 //              catch-up from position 0 gets no header, the tip is offered to
 //              the joiner, the attempt is adopted: caught up, templates;
-//   joinedlag  the same with the servers 6 past their own join: the newest
-//              bin the joiner proves is older than their first leaf, and they
-//              serve it; the store follows them on; K_NCU ends;
+//   joinedlag  the same with the servers 6 past their own join: attempts
+//              NotServed; once the servers pass one Monero height (12 more,
+//              the same links) an attempt completes; K_NCU ends;
+//   joinedlagold  the same in a pool whose windows go back to its first bin:
+//              the servers hold the bins below their own first leaf and serve
+//              the one the joiner starts from: it joins at once and follows;
 //   joinrx     a RandomX failure in a join attempt: NodeInternal, an alarm,
 //              no token, the pair kept; the next attempt joins;
 //   joinnohash the same through the binary's verify (no hash computed);
@@ -3101,18 +3104,21 @@ void joinedfresh() {
 }
 
 // joinedlag: joinedfresh with the two joined servers only 6 positions past their own join (L + 6): the bin with the peaks
-// that the joiner starts from is older than the servers' own first leaf. They hold it and serve it: the attempt completes
-// at their tip and K_NCU ends. The servers then follow 12 more carriers (past L + 12, one Monero height), relayed to the
-// store as floods on the same links: it follows, with no other attempt.
+// that the joiner starts from is older than the servers' own first leaf. This pool's windows end above that leaf, so a
+// joined node never asked for such a bin and has none to serve: the fresh store's attempts end NotServed (fetch A). The
+// servers then follow 12 more carriers (past L + 12, one Monero height), relayed to the store as floods on the same links:
+// an attempt completes at the servers' tip and K_NCU ends.
+// joinedlagold: the same in a pool whose windows go back to its first bin: the servers hold these bins and serve the one
+// that is asked, so the attempt completes at L + 6, and the store follows them on, with no other attempt.
 struct LagPhase {
     std::uint64_t offers = 0, attempts = 0, pos = 0;
     int secs = 0;
     bool caught = false, ncu = false, at_tip = false;
     std::string last;
 };
-void joinedlag() {
+void lag(const std::string& leg, std::uint64_t mon_diff, bool old_bins) {
     const auto t0 = std::chrono::steady_clock::now();
-    JoinNet net(900);
+    JoinNet net(900, mon_diff);
     const std::uint64_t L = 4704, k = 6, more = 12;
     KatNode a(net, kJ);
     grow(a, L);
@@ -3122,7 +3128,7 @@ void joinedlag() {
     h.hello(j2.j, j1.s);
     const pb::JoinStep st2 = h[j2.j].run_join();
     const bool joined = j1.ok && st2.switched && h[j2.j].joined() != nullptr;
-    check(joined, "joinedlag: two nodes joined at L");
+    check(joined, leg + ": two nodes joined at L");
     if (!joined) return;
     const auto follow_k = [&](std::uint64_t n) {
         const std::vector<pb::Hash32> next = grow(a, n);
@@ -3134,6 +3140,11 @@ void joinedlag() {
         return next;
     };
     (void)follow_k(k);
+    std::size_t older = 0, all = 0;  // the bins below their own first leaf that the two servers hold
+    for (const std::size_t j : {j1.jn.j, j2.j}) {
+        older += h[j].store().below_count();
+        all += static_cast<std::size_t>(h[j].store().first_leaf());
+    }
     MultiServerLinks links;
     links.h = &h;
     links.servers = {j1.jn.j, j2.j};
@@ -3175,9 +3186,9 @@ void joinedlag() {
         return ph;
     };
     const auto show = [&](const char* name, const LagPhase& ph) {
-        std::printf("  joinedlag %s: servers at %llu; after %d s the store at %llu (at the tip %d); empty-store offers %llu; "
+        std::printf("  %s %s: servers at %llu; after %d s the store at %llu (at the tip %d); empty-store offers %llu; "
                     "join attempts %llu; caught up %d; K_NCU %d; last attempt: %s\n",
-                    name, (unsigned long long)h[j1.jn.j].tree().best().pos, ph.secs, (unsigned long long)ph.pos,
+                    leg.c_str(), name, (unsigned long long)h[j1.jn.j].tree().best().pos, ph.secs, (unsigned long long)ph.pos,
                     ph.at_tip ? 1 : 0,
                     (unsigned long long)ph.offers, (unsigned long long)ph.attempts, ph.caught ? 1 : 0, ph.ncu ? 1 : 0,
                     ph.last.c_str());
@@ -3194,21 +3205,39 @@ void joinedlag() {
     links.run();
     const LagPhase p2 = phase(static_cast<int>(6 * p53));
     show("(L + 18, the same links)", p2);
-    check(started && fresh, "joinedlag: setup (servers at L + 6, a fresh store with K_NCU)" + (why.empty() ? "" : "; " + why));
-    check(p1.at_tip && p1.attempts >= 1 && p1.last.rfind("Completed", 0) == 0,
-          "joinedlag: at L + 6 the servers serve the bin that is older than their own first leaf: the attempt completes (" +
-                  std::to_string(p1.secs) + " s, attempts " + std::to_string(p1.attempts) + ")" +
-                  (p1.last.empty() ? "" : ": " + p1.last));
-    check(p2.attempts == p1.attempts && p2.offers == p1.offers,
-          "joinedlag: past one Monero height it needs no other attempt (offers " + std::to_string(p1.offers) + " -> " +
-                  std::to_string(p2.offers) + ", attempts " + std::to_string(p1.attempts) + " -> " +
-                  std::to_string(p2.attempts) + ")");
-    check(p2.at_tip && p2.caught && !p2.ncu && h[r].joined() != nullptr && relay.stats().bans.load() == 0,
-          "joinedlag: the store follows them past one Monero height on the same links and K_NCU is ended (" +
-                  std::to_string(p2.secs) + " s)");
+    if (old_bins) {
+        check(started && fresh && older == all && all > 0,
+              leg + ": setup (servers at L + 6 that hold " + std::to_string(older) + " of " + std::to_string(all) +
+                      " older bins, a fresh store with K_NCU)" + (why.empty() ? "" : "; " + why));
+        check(p1.at_tip && p1.attempts >= 1 && p1.last.rfind("Completed", 0) == 0,
+              leg + ": at L + 6 the servers serve the bin that is older than their own first leaf: the attempt completes (" +
+                      std::to_string(p1.secs) + " s, attempts " + std::to_string(p1.attempts) + ")" +
+                      (p1.last.empty() ? "" : ": " + p1.last));
+        check(p2.attempts == p1.attempts && p2.offers == p1.offers,
+              leg + ": past one Monero height it needs no other attempt (offers " + std::to_string(p1.offers) + " -> " +
+                      std::to_string(p2.offers) + ", attempts " + std::to_string(p1.attempts) + " -> " +
+                      std::to_string(p2.attempts) + ")");
+        check(p2.at_tip && p2.caught && !p2.ncu && h[r].joined() != nullptr && relay.stats().bans.load() == 0,
+              leg + ": the store follows them past one Monero height on the same links and K_NCU is ended (" +
+                      std::to_string(p2.secs) + " s)");
+    } else {
+        check(older == 0, leg + ": the servers hold none of the older bins (" + std::to_string(older) + " of " +
+                                  std::to_string(all) + ")");
+        check(started && !p1.at_tip && p1.ncu, leg + ": setup (servers at L + 6: the store not at their tip, K_NCU)" +
+                                                       (why.empty() ? "" : "; " + why));
+        check(p1.attempts >= 2 && p1.last.rfind("NotServed", 0) == 0 && p1.last.find("fetch A not served") != std::string::npos,
+              leg + ": at L + 6 the attempts end NotServed at fetch A (" + std::to_string(p1.attempts) + " attempts)");
+        check(p2.attempts == p1.attempts + 1 && p2.last.rfind("Completed", 0) == 0 && p2.offers == p1.offers,
+              leg + ": past one Monero height one attempt completes; no new pair (offers " + std::to_string(p1.offers) +
+                      " -> " + std::to_string(p2.offers) + ", attempts " + std::to_string(p2.attempts - p1.attempts) + ")");
+        check(p2.at_tip && p2.caught && !p2.ncu && h[r].joined() != nullptr && relay.stats().bans.load() == 0,
+              leg + ": once the servers pass one Monero height the join completes on the same links and K_NCU ends (" +
+                      std::to_string(p2.secs) + " s, attempts " + std::to_string(p2.attempts - p1.attempts) + ")");
+    }
     relay.stop();
-    std::printf("  joinedlag: %.1f s\n", secs_since(t0));
+    std::printf("  %s: %.1f s\n", leg.c_str(), secs_since(t0));
 }
+void joinedlag() { lag("joinedlag", kMonDiff, false); }
 
 // ---------------------------------------------------------------------------
 // joinrx: a RandomX failure inside a join attempt (a header's PoW of the server's chain): the attempt ends
@@ -4788,6 +4817,7 @@ void bucketopen() {
 // its join: every window that reads so far back needs them. With a network difficulty far above the pool's work a pay
 // window goes back to the pool's first bin, so here each window reads them.
 constexpr std::uint64_t kDeepDiff = 1000000000000ull;
+void joinedlagold() { lag("joinedlagold", kDeepDiff, true); }
 
 std::vector<std::uint8_t> frame_of(const KatNode& a, const pb::Hash32& id) {
     return *pb::encode_fc_carrier(0, *a.bodies.get(id), pb::kRuledLaneParams.r_max);
@@ -5670,6 +5700,7 @@ int main(int argc, char** argv) {
                                 {"joinedstall", joinedstall, 60},
                                 {"joinedfresh", joinedfresh, 60},
                                 {"joinedlag", joinedlag, 90},
+                                {"joinedlagold", joinedlagold, 90},  // as joinedlag
                                 {"joinrx", joinrx, 27},
                                 {"joinnohash", joinnohash, 45},
                                 {"keycache", keycache, 17},
