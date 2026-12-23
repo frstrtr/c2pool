@@ -58,8 +58,8 @@
 //                   a carrier c is held only from a served bucket of a carrier
 //                   of that branch (fill_side_seal): until then it is pending
 //                   at c (no root at c; a window reading it DEFERs MissingBucket).
-//   retention       P-37 / P-38 (policy, ruling 23): by default every placement
-//                   and every sealed bucket body is kept (leaf hashes always).
+//   retention       P-37 / P-38 (policy, ruling 23): every sealed bucket body
+//                   is kept by default (leaf hashes always).
 //                   A node may drop the placements of bins below a floor (at
 //                   most H(L - J - J_0) - 2 x (F + Fresh) + 1, L the best tip;
 //                   its prune step sets that one)
@@ -194,10 +194,11 @@ struct SealedBin {
 };
 
 // ---------------------------------------------------------------------------
-// Retention (policy, ruling 23). Defaults keep everything.
-//   P-37 placements: kept for every bin; a floor drops the placements of the
-//        bins below it, clamped to H(L - J - J_0) - 2 x (F + Fresh) + 1. Flag
-//        --pathb-entry-retention.
+// Retention (policy, ruling 23).
+//   P-37 placements: the prune step of a node drops those of the bins below
+//        H(L - J - J_0) - 2 x (F + Fresh) + 1 from memory; a store that no
+//        step prunes keeps every bin. A floor given here is clamped to that
+//        one. Flag --pathb-entry-retention.
 //   P-38 bucket bodies: kept for every sealed bin from b0, leaf hashes always;
 //        a floor drops the bodies of the bins below it. Flag
 //        --pathb-bucket-retention.
