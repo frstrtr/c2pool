@@ -3159,6 +3159,26 @@ TEST(DashCoinStateMaintainer, MainDashParsesBothNamesOfThePublicationSwitch) {
         << "the flag must reach the maintainer";
 }
 
+// main_dash gives the maintainer the store that folds beside it, and tells it
+// about every block that store folds at the serve tip. Comments are stripped.
+TEST(DashCoinStateMaintainer, MainDashConnectsThePayeeStore) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::string code;
+    for (std::string line; std::getline(in, line);) {
+        const auto c = line.find("//");
+        for (const char ch : c == std::string::npos ? line : line.substr(0, c))
+            if (ch != ' ') code += ch;
+    }
+    EXPECT_NE(code.find("maintainer->set_payee_store({[po](uint32_th,constuint256&bh){"
+                        "returnpo->next_payee(h,bh);}"), std::string::npos);
+    const auto fold = code.find("pio.on_folded=[");
+    ASSERT_NE(fold, std::string::npos);
+    EXPECT_NE(code.substr(fold, 700).find("h==m->serve_tip_height())boost::asio::post("
+                                          "ioc,[m](){m->on_payee_store_advanced();});"),
+              std::string::npos);
+}
+
 // Legacy default pinned: with body-first NOT enabled, on_new_tip promotes the
 // serve tip immediately (header-first) — byte-identical pre-split behaviour
 // for every existing posture (KATs, dashd-RPC/ZMQ tip feed with no body feed).
@@ -3501,6 +3521,67 @@ TEST(DashCoinStateMaintainer, BodyFirstRacedBodyPromotionOnHeaderFiresStateDirty
     EXPECT_FALSE(m.tip_body_pending());
     EXPECT_GT(dirty, dirty_before)
         << "immediate promotion must fire the re-issue sink (bump + notify)";
+}
+
+// Whatever completes the inputs of the new tip last, the next payee is settled
+// with the masternode store before the work for it is issued.
+TEST(DashCoinStateMaintainer, ThePayeeIsSettledBeforeTheWorkForANewTipIsIssued) {
+    enum Last { BODY, HEADER, DIFF };
+    for (const Last last : {BODY, HEADER, DIFF}) {
+        SCOPED_TRACE(last == BODY ? "body last" : last == HEADER ? "header last" : "list last");
+        NodeCoinState st;
+        CoinStateMaintainer m(st);
+        m.set_body_first_serve_tip(true);
+        st.set_require_fresh_credit_pool(true);
+        const auto script = p2pkh_script(0x30);
+        auto b1 = make_cbtx_block(H - 1, 111'000'000LL, script);
+        auto queue = single_mn(script);
+        const uint256 ours = queue[0].first, theirs = raw256(0x7E);
+
+        uint256 tip_hash;
+        m.set_payee_store({[&](uint32_t h, const uint256& bh) -> std::optional<uint256> {
+                               if (h != H || bh != tip_hash) return std::nullopt;
+                               return theirs;
+                           },
+                           [&] {
+                               auto list = queue;
+                               list[0].second.nLastPaidHeight = H;
+                               list.push_back(queue[0]);
+                               list[1].first = theirs;
+                               list[1].second.nLastPaidHeight = H - 9;
+                               return list;
+                           }});
+        std::vector<std::optional<uint256>> named;    // at every new work on H
+        m.set_on_state_dirty([&] {
+            if (m.serve_tip_height() == H)
+                named.push_back(std::as_const(st).mnstates().find_expected_payee());
+        });
+
+        if (last == DIFF) {
+            tip_hash = raw256(0x54);
+            m.on_mn_list_update(queue, H);
+            m.on_new_tip(H, tip_hash, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER, CURTIME, VERSION);
+            ASSERT_EQ(m.serve_tip_height(), 0u);
+            m.on_mnlistdiff(diff_with_seed(uint256::ZERO, tip_hash, H, 111'000'000LL,
+                                           sml_entry(0x40)));
+        } else {
+            m.on_mn_list_update(queue);
+            m.on_new_tip(H - 1, block_hash_of(b1), BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER,
+                         CURTIME, VERSION);
+            m.on_block_connected(b1, H - 1);
+            ASSERT_EQ(m.serve_tip_height(), H - 1);
+            ASSERT_EQ(std::as_const(st).mnstates().find_expected_payee(), ours);
+            auto b2 = make_cbtx_block(H, next_balance(st, 111'000'000LL, H), script);
+            tip_hash = block_hash_of(b2);
+            if (last == HEADER) m.on_block_connected(b2, H);
+            m.on_new_tip(H, tip_hash, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER, CURTIME, VERSION);
+            if (last == BODY) m.on_block_connected(b2, H);
+        }
+        ASSERT_EQ(m.serve_tip_height(), H);
+        EXPECT_EQ(m.payee_check_stats().taken, 1u);
+        ASSERT_FALSE(named.empty());
+        for (const auto& n : named) EXPECT_EQ(n, theirs);
+    }
 }
 
 // Cold-start diff-before-seed order: the authoritative snapshot as-of the

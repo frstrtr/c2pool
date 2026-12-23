@@ -242,6 +242,19 @@ public:
 
     bool seeded() const { return m_eng.size() != 0; }
 
+    /// The masternode the block after (height, hash) must pay, by the list of
+    /// this store. Nothing while it stands on another block, or before a block it
+    /// folded has paid the masternode it expected.
+    std::optional<uint256> next_payee(uint32_t height, const uint256& hash) const
+    {
+        const auto cur = cursor();
+        if (!cur || !m_payee_proven || *cur != std::make_pair(height, hash))
+            return std::nullopt;
+        return m_eng.project_payee(static_cast<int32_t>(height) + 1);
+    }
+    /// The list next_payee() is taken from.
+    const DmlFoldEngine::Entries& entries() const { return m_eng.entries(); }
+
     /// How far this store is, for a replay that stays with it.
     struct Progress {
         uint32_t    height{0};         // the last block whose list it has; the one
@@ -249,6 +262,7 @@ public:
         uint32_t    buffer{0};         // bodies kept ahead of that
         int64_t     stand_still_ms{0}; // longer than this without a new height is
                                        // no normal wait: see progress()
+        int64_t     refetch_ms{0};     // when it asks again for a body
         std::string waiting_for;
     };
     /// Nothing once it has failed for good. The longest normal wait is one for
@@ -261,6 +275,7 @@ public:
         p.buffer         = static_cast<uint32_t>(m_cfg.buffer_cap);
         p.stand_still_ms = int64_t(std::max(m_cfg.bootstrap_give_up_ms, m_cfg.qrinfo_retry_ms))
                          + m_cfg.refetch_ms;
+        p.refetch_ms     = m_cfg.refetch_ms;
         if (!seeded()) {
             p.height      = m_resume_height != 0 ? m_resume_height
                           : m_cfg.anchor_height != 0 ? m_cfg.anchor_height - 1 : 0;
@@ -519,6 +534,7 @@ private:
     bool     m_resumed_from_file{false};
     uint32_t m_resume_height{0};   // a snapshot that waits for its header
     bool     m_reseed_after_poison_tried{false};
+    bool     m_payee_proven{false};     // the last block folded paid whom we expected
     bool     m_poison_logged{false};
     bool     m_quorum_err_logged{false};
     uint32_t m_last_persist_h{0};
@@ -684,6 +700,7 @@ private:
         m_last_persist_h    = S;
         m_ring.clear();
         m_poison_logged = false;
+        m_payee_proven = false;
         for (auto it = m_buf.begin(); it != m_buf.end();)
             it = (it->first <= S) ? m_buf.erase(it) : std::next(it);
         start_bootstrap(S);
@@ -734,6 +751,7 @@ private:
         auto on_chain = m_io.hash_at(h);
         if (!on_chain || *on_chain == m_eng.block_hash()) return false;
         ++m_stats.rollbacks;
+        m_payee_proven = false;
         LOG_WARNING << "[POSE-ORACLE] REORG: cursor h=" << h << " block "
                     << m_eng.block_hash().GetHex().substr(0, 16)
                     << " left the best chain";
@@ -1147,6 +1165,7 @@ private:
                 return;
             }
             ++m_stats.folded;
+            m_payee_proven = r.payee_paid_verified;
             m_stats.root_resolved_bans   += r.root_resolved_bans;
             m_stats.root_resolved_nobans += r.root_resolved_nobans;
             if (m_stats.first_fold_h == 0) m_stats.first_fold_h = h;
