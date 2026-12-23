@@ -1567,7 +1567,7 @@ public:
         return out;
     }
     // FC_CARRIER from `peer` in reply to this node's FC_GETCARRIER (want_bodies 1) for a walked carrier: its carried
-    // bodies as that peer's body set of the carrier (its references learned). False: the frame does not decode.
+    // bodies as that peer's body set of the carrier. False: the frame does not decode.
     bool on_body_set(std::uint64_t peer, std::span<const std::uint8_t> frame) {
         if (stopped() || !check_fc_carrier(frame, cfg_.identity.chain_id, cfg_.buffers).ok()) return false;
         CarrierBodyV3 c;
@@ -1576,8 +1576,6 @@ public:
             != WireError::None)
             return false;
         const Hash32 id = receipt_id(c.own);
-        for (const ReceiptBodyV3& b : c.carried) learn_refs(b);
-        learn_refs(c.own);
         const IndexAdd a = headers_->add_body_set(peer, id, c.carried, header_digest(header_of(c)));
         if (a == IndexAdd::Added || a == IndexAdd::Replaced) touch_deferred({id});
         return true;
@@ -2042,10 +2040,15 @@ public:
         }
         r.side.give_author_bp = cfg_.give_author_bp;
         r.reward_total = t.reward;
-        (*refs_)[r.side.payee] = s.payee;
-        // the canonical miner tx of the receipt (the function every node checks it with)
-        const CanonicalTx ct = canonical_miner_tx(r, window_at(t.window), t.tip, t.p_r, t.h, t.hf, *keys_, ref_lookup(),
-                                                  cfg_.author);
+        // the canonical miner tx of the receipt (the function every node checks it with). A login stores nothing: the
+        // payee's keys are for this tx alone until a share of it is taken in (learn_refs)
+        const RefLookup held = ref_lookup();
+        const RefLookup refs = [&](const Hash32& id) {
+            std::optional<XmrKeyRef> k = held(id);
+            if (!k && id == r.side.payee) k = s.payee;
+            return k;
+        };
+        const CanonicalTx ct = canonical_miner_tx(r, window_at(t.window), t.tip, t.p_r, t.h, t.hf, *keys_, refs, cfg_.author);
         if (ct.stop != CoinbaseCheck::Match || !ct.tx) return std::nullopt;
         job.miner_tx = *ct.tx;
         std::vector<::xmr::coin::Hash256> hashes;
@@ -3251,6 +3254,7 @@ private:
         };
     }
 
+    // From a body whose work was checked, and no other: a receipt taken in, or the carrier being placed.
     void learn_refs(const ReceiptBodyV3& r) {
         (*refs_)[key_ref_identity(r.payee)] = r.payee;
         if (r.owner) (*refs_)[key_ref_identity(*r.owner)] = *r.owner;

@@ -36,6 +36,9 @@
 //   fiveshares   five shares of one miner on one job: a carrier and four
 //                receipts, each at full weight, the pay of five shares on five
 //                jobs; a sixth later, eighteen, a restart, a switch and back;
+//   keymap       a payee's keys are stored with a share of it, not with a login
+//                and not from the bodies of a carrier that is not placed; both
+//                nodes pay it from then on;
 //   weightfirst  more shares wait than a list takes: those that would weigh
 //                nothing in the next one go first, and so do those of a side
 //                branch that no later list can take, for its own depth or for
@@ -868,6 +871,7 @@ struct PathbNodeTestAccess {
         n.pending_.erase_if([](const PendingReceipt&) { return true; });
     }
     static const HeaderIndex& headers(const PathbNode& n) { return *n.headers_; }
+    static const std::map<Hash32, XmrKeyRef>& refs(const PathbNode& n) { return *n.refs_; }  // the key references held
     static bool seen(const PathbNode& n, std::uint64_t p) { return n.seen_.count(p) != 0; }  // shown by a comparison
     static std::uint64_t max_settle_depth(const PathbNode& n) { return n.max_settle_depth_; }
     static std::size_t closed(const PathbNode& n) { return n.closed_.size(); }
@@ -5088,6 +5092,58 @@ void fiveshares() {
         check(j && none && live_of(h[a], miner, j->h) == LiveOf{5, 5 * j->d} && pay_of(h, a).same(pay_of(h, o)),
               "fiveshares: and back: each is placed once and counts, the pay is that of the node that never left");
     }
+}
+
+// keymap: the key references a node holds (a payee's two public keys, under the hash that rows and coinbases name). They
+// come with the shares it takes in and with nothing else:
+//   login  jobs for two payees that B never saw: its map stays as it was. The one's share is placed: both nodes hold its keys
+//          and their next blocks pay it alike; the other's is a receipt, and paid once a carrier took it;
+//   body   the bodies of a carrier that B does not place (on_body_set): taken, the map stays as it was; then that carrier's
+//          frame: placed, and its finder and the finder of the receipt in it are paid at B as at A.
+void keymap() {
+    using TA = pb::PathbNodeTestAccess;
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(i % 2 == 0 ? a : b, 1, 500 + i);
+    }
+    const auto knows = [&](std::size_t i, std::size_t payee) { return TA::refs(h[i]).count(net.ids[payee]) != 0; };
+    const auto pays = [&](std::size_t payee) {  // both nodes' next blocks, the same one
+        const PayOf x = pay_of(h, a), y = pay_of(h, b);
+        return x.same(y) && x.weight.count(net.ids[payee]) != 0;
+    };
+    // login
+    const std::size_t held = TA::refs(h[b]).size();
+    const std::optional<pb::PathbJob> j7 = h.job(b, 7, 510), j8 = h.job(b, 8, 511);
+    check(j7 && j8 && TA::refs(h[b]).size() == held && !knows(b, 7) && !knows(b, 8),
+          "keymap login: jobs for two new payees store no keys (" + std::to_string(TA::refs(h[b]).size()) + " held)");
+    const bool first = j7 && h[b].on_own_share(*j7, 510, pb::Hash32{}).action == pb::NodeAction::Placed;
+    h.pump();
+    check(first && knows(a, 7) && knows(b, 7) && pays(7), "keymap login: a share on the one's job is placed; both nodes pay it");
+    const bool second = j8 && h[b].on_own_share(*j8, 511, pb::Hash32{}).action == pb::NodeAction::Pending && knows(b, 8);
+    h.pump();
+    h.tick_monero();
+    const std::optional<pb::PathbJob> j11 = h.job(a, 11, 520);
+    const bool third = h.mine(a, 1, 521).action == pb::NodeAction::Placed;
+    check(second && third && pays(8), "keymap login: a share on the other's job is a receipt; the next carrier takes it, both pay it");
+    // body
+    h.cut = {{a, b}, {b, a}};
+    const bool waits = j11 && h[a].on_own_share(*j11, 520, pb::Hash32{}).action == pb::NodeAction::Pending;
+    const bool made = h.mine(a, 10, 530).action == pb::NodeAction::Placed;
+    h.q.clear();
+    h.cut.clear();
+    const pb::CarrierBodyV3 c = *h[a].bodies().get(h[a].tree().best().id);
+    const std::vector<std::uint8_t> frame = *pb::encode_fc_carrier(0, c, pb::kRuledLaneParams.r_max);
+    const std::size_t was = TA::refs(h[b]).size();
+    const bool taken = h[b].on_body_set(a, frame);
+    check(waits && made && c.carried.size() == 1 && taken && TA::refs(h[b]).size() == was && !knows(b, 10) && !knows(b, 11),
+          "keymap body: the bodies of a carrier that is not placed store no keys (" + std::to_string(was) + " held)");
+    const bool placed = h[b].on_carrier(a, frame).action == pb::NodeAction::Placed;
+    h.q.clear();
+    check(placed && knows(b, 10) && knows(b, 11) && pays(10) && pays(11) && !knows(a, 9) && !knows(b, 9),
+          "keymap body: the carrier placed: both nodes pay its finder and the finder of the receipt in it");
 }
 
 std::size_t count_keys(const MemoryKv& kv, const std::string& prefix) {
@@ -9347,6 +9403,12 @@ void relayrxbind2() {
     std::string esc;
     std::uint64_t placed_at_fail = 0, walk_before = 0;
     bool sa1_at_fail = false, captured = false;
+    // the keys of sa2's finder and of u's, whose shares stand on this branch first
+    const auto keys_of_branch = [&] {
+        const auto& refs = pb::PathbNodeTestAccess::refs(h[x.node]);
+        return refs.count(net.ids[2]) + refs.count(net.ids[6]);
+    };
+    std::size_t keys_unplaced = 0;
     try {
         w.connect(a.node, x.node);
         w.run();
@@ -9358,6 +9420,7 @@ void relayrxbind2() {
         walk_before = st.walk_placed.load();
         // sa2's body set into X's index (as A's reply would put it), then sa1's body set
         const bool injected = h[x.node].on_body_set(a.node + 1, *pb::encode_fc_carrier(0, *h[a.node].bodies().get(sa2), 16));
+        keys_unplaced = keys_of_branch();
         const bool both = sets.size() == 1 && injected && h[x.node].tree().find(sa1) == nullptr;
         if (!both) {
             w.edit = nullptr;
@@ -9389,6 +9452,9 @@ void relayrxbind2() {
                   && h[x.node].tree().best().id == c && st.strikes.load() == 0 && st.bans.load() == 0,
           "relayrxbind2: one walk placed a walked carrier, then the bind of the next failed on RandomX: the placed one kept "
           "and counted, the failure counted; the re-run places the rest and the tip");
+    check(keys_unplaced == 0 && keys_of_branch() == 2,
+          "relayrxbind2: sa2's body set stores no keys while sa2 is not placed (" + std::to_string(keys_unplaced)
+                  + " of 2); placed, its finder's and its receipt's are held (" + std::to_string(keys_of_branch()) + ")");
 }
 
 
@@ -37395,6 +37461,7 @@ int main(int argc, char** argv) {
                                 {"m23", m23, 0},
                                 {"restart", restart, 1},
                                 {"fiveshares", fiveshares, 0},
+                                {"keymap", keymap, 0},
                                 {"weightfirst", weightfirst, 1},
                                 {"n5", n5, 0},
                                 {"hold", hold_kind2, 0},
