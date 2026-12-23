@@ -6,6 +6,7 @@ set(bip110_coin_impl
     p2p_node.cpp p2p_node.hpp
     p2p_messages.hpp
     local_addr.hpp           # self-address advertise + self-connect nonce (Knots net.cpp)
+    served_blocks.hpp        # the blocks relayed to a coin peer, served by hash
     inbound_listener.hpp     # coin-p2p INBOUND accept path (:8333)
     node.hpp
     coin_node.hpp coin_node.cpp

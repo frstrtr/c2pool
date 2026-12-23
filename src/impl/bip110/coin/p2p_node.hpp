@@ -8,6 +8,7 @@
 #include "mempool.hpp"
 #include "idle_progress_gate.hpp"
 #include "local_addr.hpp"        // LocalAddrTable, SelfNonceRegistry (self-advertise)
+#include "served_blocks.hpp"     // ServedBlocks: relayed blocks, by hash
 
 #include <chrono>
 #include <memory>
@@ -159,12 +160,10 @@ private:
     // Compact block reconstruction state: pending compact block awaiting blocktxn
     std::unique_ptr<CompactBlock> m_pending_cmpct;
     std::vector<uint32_t> m_pending_missing_indexes;
-    // Last compact block we SENT — cached to serve getblocktxn requests
-    BlockType m_sent_cmpct_block;
-    uint256   m_sent_cmpct_hash;
-    // Last full block we RELAYED — cached raw bytes + hash to serve a
-    // follow-up getdata(MSG_BLOCK / MSG_WITNESS_BLOCK) from our single peer.
-    std::vector<unsigned char> m_served_block_bytes;
+    // The blocks we RELAYED to the peer, by hash — they serve its getblocktxn
+    // and its follow-up getdata(MSG_BLOCK / MSG_WITNESS_BLOCK).
+    ServedBlocks               m_served_blocks;
+    // The hash of the one relayed last.
     uint256                    m_served_block_hash;
     // External mempool for compact block tx matching
     Mempool* m_mempool{nullptr};
@@ -713,10 +712,8 @@ public:
 
                 auto blockhash = header_hash(static_cast<BlockHeaderType&>(block));
 
-                // Cache the full block so we can serve getblocktxn requests.
-                m_sent_cmpct_block = std::move(block);
-                m_sent_cmpct_hash  = blockhash;
-                // Also cache raw bytes so a getdata(MSG_BLOCK) fallback (peer
+                // Keep the block: getblocktxn requests are served from it, and a
+                // peer that asks by getdata(MSG_BLOCK) after all (its side
                 // failed compact reconstruction) can be served the full body.
                 cache_served_block(block_bytes);
 
@@ -762,13 +759,13 @@ public:
     /// request. Additive: no effect on the relay itself.
     void cache_served_block(const std::vector<unsigned char>& block_bytes)
     {
-        m_served_block_bytes = block_bytes;
-        m_served_block_hash  = uint256();
+        m_served_block_hash = uint256();
         try {
             PackStream hp(block_bytes);
             BlockHeaderType hdr;
             hp >> hdr;
             m_served_block_hash = header_hash(hdr);
+            m_served_blocks.add(m_served_block_hash, block_bytes);
         } catch (const std::exception& e) {
             LOG_WARNING << "[" << m_chain_label
                         << "] cache_served_block: header hash failed: " << e.what();
@@ -1399,10 +1396,20 @@ private:
     {
         auto& req = msg->m_request;
 
-        // Only serve our most recently sent compact block
-        if (req.blockhash != m_sent_cmpct_hash || m_sent_cmpct_block.m_txs.empty()) {
+        // Only serve a block relayed to this peer
+        const auto* block_bytes = m_served_blocks.find(req.blockhash);
+        if (!block_bytes) {
             LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn for unknown block "
                             << req.blockhash.GetHex() << " — ignoring";
+            return;
+        }
+        BlockType block;
+        try {
+            PackStream ps(*block_bytes);
+            ps >> block;
+        } catch (const std::exception& e) {
+            LOG_WARNING << "[" << m_chain_label << "] getblocktxn for " << req.blockhash.GetHex()
+                        << ": the relayed block cannot be read: " << e.what();
             return;
         }
 
@@ -1411,12 +1418,12 @@ private:
         resp.txs.reserve(req.indexes.size());
 
         for (uint32_t idx : req.indexes) {
-            if (idx >= m_sent_cmpct_block.m_txs.size()) {
+            if (idx >= block.m_txs.size()) {
                 LOG_WARNING << "[" << m_chain_label << "] getblocktxn: index " << idx
-                            << " out of range (block has " << m_sent_cmpct_block.m_txs.size() << " txs)";
+                            << " out of range (block has " << block.m_txs.size() << " txs)";
                 return;  // malformed request — drop
             }
-            resp.txs.push_back(m_sent_cmpct_block.m_txs[idx]);
+            resp.txs.push_back(block.m_txs[idx]);
         }
 
         auto rmsg = message_blocktxn::make_raw(resp);
@@ -1541,7 +1548,7 @@ private:
 
     ADD_P2P_HANDLER(getdata)
     {
-        // Serve the body of our most-recently-relayed block on demand. After
+        // Serve the body of a block relayed to this peer on demand. After
         // our inv/compact announcement bitcoind requests it via
         // getdata(MSG_BLOCK) or getdata(MSG_WITNESS_BLOCK); without serving it
         // the single c2pool peer never delivers the body and bitcoind drops the
@@ -1552,17 +1559,18 @@ private:
         size_t served = 0;
         for (const auto& req : msg->m_requests) {
             if (req.base_type() != inventory_type::block) continue;
-            if (m_served_block_bytes.empty() || req.m_hash != m_served_block_hash) {
+            const auto* block_bytes = m_served_blocks.find(req.m_hash);
+            if (!block_bytes) {
                 LOG_DEBUG_COIND << "[" << m_chain_label << "] getdata(block) for unknown "
                                 << req.m_hash.GetHex() << " — ignoring";
                 continue;
             }
-            PackStream ps(m_served_block_bytes);
+            PackStream ps(*block_bytes);
             auto rmsg = std::make_unique<RawMessage>("block", std::move(ps));
             m_peer->write(rmsg);
             ++served;
             LOG_INFO << "[" << m_chain_label << "] Served full block via getdata "
-                     << req.m_hash.GetHex() << " (" << m_served_block_bytes.size()
+                     << req.m_hash.GetHex() << " (" << block_bytes->size()
                      << " bytes)";
         }
         if (served == 0)

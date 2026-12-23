@@ -17,7 +17,9 @@
 // The own miner's share fires the hook too. A block the submit path relayed is
 // not relayed again and one it recorded is not recorded again
 // (WonBlockMarks). A submit that reached no peer leaves the block unmarked, so
-// the hook relays it.
+// the hook relays it, when its generation transaction is its only one (THE
+// BLOCK, below). The marks hold for one run of the program: they are not
+// stored.
 //
 // THE BLOCK. A share holds its block's header without the merkle root. The
 // generation transaction is rebuilt from the share and the share chain
@@ -29,12 +31,15 @@
 //
 // THE CHECKS before a relay: the header carries the bits our header chain
 // computes for its parent (a parent at most FOUND_BLOCK_MAX_PARENT_DEPTH below
-// the tip), hashes to the share, meets the target of those bits, is a v2 header
-// from the fork height on and commits the height after its parent's, has a time
-// after its parent's median time past and at most MAX_FUTURE_BLOCK_TIME after
-// this node's clock; and the body keeps the lane's block rules
+// the tip, or on a side branch that leaves the best chain at such a block),
+// hashes to the share, meets the target of those bits, is a v2 header from the
+// fork height on and commits the height after its parent's, has a time after
+// its parent's median time past and at most MAX_FUTURE_BLOCK_TIME after this
+// node's clock; and the body keeps the lane's block rules
 // (coin/block_body_check.hpp). A block that fails one is neither relayed nor
-// recorded, and one ERROR names the share and the rule. Not checked: the
+// recorded, and one ERROR names the share and the rule. The median time past is
+// known only when the parent's 11 headers are all held; when it is not, the
+// other checks decide and one WARNING names the block. Not checked: the
 // generation transaction's value and the height in its script.
 //
 // THREADS. The hook runs where a share is verified: on the compute thread in
@@ -59,10 +64,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
-#include <deque>
 #include <exception>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -75,38 +80,48 @@
 namespace bip110::stratum {
 
 /// The blocks this node relayed to at least one peer and, apart from that, the
-/// blocks it recorded: the last kRemembered of each, by identity hash. The io
-/// thread sets the marks, the io and the compute thread read them. The mutex
-/// covers one lookup or insert, never a relay or a record.
+/// blocks it recorded, by identity hash. The io thread sets the marks, the io
+/// and the compute thread read them. The mutex covers one lookup or insert,
+/// never a relay or a record.
+///
+/// A mark is kept as long as the hook can still fire for its block. The hook
+/// takes a parent at most FOUND_BLOCK_MAX_PARENT_DEPTH below the tip. A block
+/// marked at height H had its parent in our header chain, so the tip is at
+/// H - 1 or above, and the parent of a block more than that depth below H is
+/// too deep: its marks are dropped. Each mark is a block at the network's bits,
+/// of the last FOUND_BLOCK_MAX_PARENT_DEPTH + 1 heights.
 class WonBlockMarks
 {
 public:
-    static constexpr std::size_t kRemembered = 64;
-
     bool relayed(const uint256& hash) const  { return has(m_relayed, hash); }
     bool recorded(const uint256& hash) const { return has(m_recorded, hash); }
-    void mark_relayed(const uint256& hash)   { add(m_relayed, hash); }
-    void mark_recorded(const uint256& hash)  { add(m_recorded, hash); }
+    void mark_relayed(const uint256& hash, uint32_t height)  { add(m_relayed, hash, height); }
+    void mark_recorded(const uint256& hash, uint32_t height) { add(m_recorded, hash, height); }
 
 private:
-    bool has(const std::deque<uint256>& set, const uint256& hash) const
+    using Marks = std::map<uint256, uint32_t>;   // block -> height
+
+    bool has(const Marks& marks, const uint256& hash) const
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        return std::find(set.begin(), set.end(), hash) != set.end();
+        return marks.count(hash) != 0;
     }
-    void add(std::deque<uint256>& set, const uint256& hash)
+    void add(Marks& marks, const uint256& hash, uint32_t height)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (std::find(set.begin(), set.end(), hash) != set.end())
-            return;
-        set.push_back(hash);
-        if (set.size() > kRemembered)
-            set.pop_front();
+        marks[hash] = height;
+        m_highest = std::max(m_highest, height);
+        const auto too_deep = [this](const auto& mark) {
+            return m_highest - mark.second > pool::FOUND_BLOCK_MAX_PARENT_DEPTH;
+        };
+        std::erase_if(m_relayed, too_deep);
+        std::erase_if(m_recorded, too_deep);
     }
 
-    mutable std::mutex  m_mutex;
-    std::deque<uint256> m_relayed;
-    std::deque<uint256> m_recorded;
+    mutable std::mutex m_mutex;
+    Marks              m_relayed;
+    Marks              m_recorded;
+    uint32_t           m_highest{0};   // of the blocks marked so far
 };
 
 /// Where a won block goes. Both functions run on the io thread and are set
@@ -116,7 +131,9 @@ struct WonBlockSinks
     /// Relays the serialized block; true when it reached at least one peer.
     std::function<bool(const std::vector<unsigned char>& block)> relay;
     /// Records the block, read off the header `block` starts with. found_here:
-    /// this node's own miner solved it. Unset without a dashboard.
+    /// the submit path records it, this node's own miner solved it. Every record
+    /// of the hook has it false, whichever node's share it was. Unset without a
+    /// dashboard.
     std::function<void(const std::vector<unsigned char>& block, uint32_t height, bool found_here)> record;
     WonBlockMarks marks;
 };
@@ -142,10 +159,10 @@ inline bool submit_won_block(WonBlockSinks& sinks, const std::vector<unsigned ch
     const bool reached = sinks.relay(block);
     const uint256 hash = won_block_hash(block);
     if (reached)
-        sinks.marks.mark_relayed(hash);
+        sinks.marks.mark_relayed(hash, height);
     if (sinks.record) {
         sinks.record(block, height, /*found_here=*/true);
-        sinks.marks.mark_recorded(hash);
+        sinks.marks.mark_recorded(hash, height);
     }
     return reached;
 }
@@ -173,7 +190,7 @@ inline void post_won_block(boost::asio::io_context& ioc, std::shared_ptr<WonBloc
                 LOG_ERROR << "[BIP110-WON-BLOCK] relay of block " << won.hash.GetHex() << " threw: " << e.what();
             }
             if (reached) {
-                sinks->marks.mark_relayed(won.hash);
+                sinks->marks.mark_relayed(won.hash, won.height);
                 LOG_INFO << "[BIP110-WON-BLOCK] relayed block " << won.hash.GetHex()
                          << " height=" << won.height << " bytes=" << won.bytes.size();
             } else {
@@ -184,7 +201,7 @@ inline void post_won_block(boost::asio::io_context& ioc, std::shared_ptr<WonBloc
         if (sinks->record && !sinks->marks.recorded(won.hash)) {
             try {
                 sinks->record(won.bytes, won.height, /*found_here=*/false);
-                sinks->marks.mark_recorded(won.hash);
+                sinks->marks.mark_recorded(won.hash, won.height);
             } catch (const std::exception& e) {
                 LOG_WARNING << "[BIP110-WON-BLOCK] record of block " << won.hash.GetHex() << " threw: " << e.what();
             }
@@ -237,7 +254,7 @@ struct WonHeaderVerdict
 
 /// The header rules a won block keeps before it is relayed (see the top of the
 /// file). `now`: this node's clock. A median time past that is not known here
-/// (its 11 headers are not all held) refuses nothing.
+/// (its 11 headers are not all held) refuses nothing; the caller logs it.
 inline WonHeaderVerdict check_won_header(const coin::BlockHeaderType& header, const uint256& share_hash,
                                          const coin::HeaderChain& chain, int64_t now)
 {
@@ -308,9 +325,13 @@ inline void on_share_solved_block(pool::ShareTracker& tracker, const coin::Heade
             ? pack(rebuilt.block) : pack(static_cast<const coin::BlockHeaderType&>(rebuilt.block));
         const auto* p = reinterpret_cast<const unsigned char*>(packed.data());
         won.bytes.assign(p, p + packed.size());
+        if (!v.parent_median_time)
+            LOG_WARNING << "[BIP110-WON-BLOCK] block " << share_hash.GetHex() << " height=" << won.height
+                        << ": its time was not checked against its parent's median time past, which is not known"
+                           " here (the 11 headers it is taken over are not all held)";
         if (won.complete)
             LOG_INFO << "[BIP110-WON-BLOCK] share " << share_hash.GetHex() << " solved the block at height "
-                     << won.height << (v.parent_median_time ? "" : " (its parent's median time past is not known here)");
+                     << won.height;
         else
             LOG_WARNING << "[BIP110-WON-BLOCK] share " << share_hash.GetHex() << " solved the block at height "
                         << won.height << ", but its header commits transactions the share does not name: the block"

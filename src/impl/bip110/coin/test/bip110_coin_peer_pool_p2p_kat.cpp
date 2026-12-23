@@ -35,11 +35,17 @@
 //       both make it negotiated; negotiated, a MSG_WTX inv and request_wtx
 //       ask by MSG_WTX and a MSG_TX inv is ignored; not negotiated, a MSG_TX
 //       inv asks by MSG_WITNESS_TX and a MSG_WTX inv is ignored.
+//   [S] the blocks relayed to a peer answer its getblocktxn and getdata, over a
+//       loopback socket: this node's own block after another pool node's was
+//       relayed, to a compact-block peer and to one without; the last 11
+//       blocks, no more; no answer for a block that cannot be read; the
+//       connections hold one copy of a block.
 
 #include <impl/bip110/coin/coin_peer_pool_p2p.hpp>
 #include <impl/bip110/coin/header_chain.hpp>
 #include <impl/bip110/coin/node_interface.hpp>
 #include <impl/bip110/coin/p2p_node.hpp>
+#include <impl/bip110/coin/served_blocks.hpp>
 
 #include <core/hash.hpp>
 #include <core/pack.hpp>
@@ -740,6 +746,185 @@ int run_coin_peer_pool_p2p_kat()
         late.node->handle(p2p::message_wtxidrelay::make_raw(), from);
         CHECK(!late.node->peer_wtxidrelay() && !late.node->wtxidrelay_negotiated(),
               "[T] a wtxidrelay after verack is ignored");
+    }
+
+    // ── [S] the blocks relayed to a peer answer its requests ──────────────────
+    {
+        using Bytes = std::vector<unsigned char>;
+        using Message = std::pair<std::string, Bytes>;
+        const NetService from("127.0.0.1", 8333);
+        const auto bytes_of = [](PackStream stream) {
+            const auto sp = stream.get_span();
+            const auto* p = reinterpret_cast<const unsigned char*>(sp.data());
+            return Bytes(p, p + sp.size());
+        };
+
+        // A driver with the BIP-110 identity, connected over loopback;
+        // `compact`: its peer takes BIP 152 version 2.
+        struct Relay {
+            boost::asio::io_context ioc;
+            KatConfig cfg;
+            bip110::interfaces::Node sink;
+            std::shared_ptr<KatNode> node = std::make_shared<KatNode>(&ioc, &sink, &cfg, "kat");
+            Loopback lo{ioc};
+            NetService from;
+            Bytes buf;
+            Relay(bool compact, const NetService& peer) : from(peer)
+            {
+                pool_peer_setup<KatConfig>()(*node);
+                node->connected(core::make_socket(std::move(lo.client), core::connection_type::outgoing, node.get()));
+                if (compact)
+                    node->handle(p2p::message_sendcmpct::make_raw(false, 2), from);
+            }
+            /// The block messages the driver wrote since the last call, up to
+            /// its answer to a ping.
+            std::vector<Message> sent()
+            {
+                std::vector<Message> out;
+                node->handle(p2p::message_ping::make_raw(uint64_t{7}), from);
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                while (std::chrono::steady_clock::now() < until) {
+                    ioc.restart();
+                    ioc.run_for(std::chrono::milliseconds(5));
+                    Bytes chunk(lo.server.available());
+                    if (!chunk.empty())
+                        boost::asio::read(lo.server, boost::asio::buffer(chunk));
+                    buf.insert(buf.end(), chunk.begin(), chunk.end());
+                    while (buf.size() >= 24) {
+                        const uint32_t len = static_cast<uint32_t>(buf[16]) | (static_cast<uint32_t>(buf[17]) << 8)
+                            | (static_cast<uint32_t>(buf[18]) << 16) | (static_cast<uint32_t>(buf[19]) << 24);
+                        if (buf.size() < size_t{24} + len) break;
+                        std::string cmd(reinterpret_cast<const char*>(&buf[4]), 12);
+                        cmd = cmd.substr(0, cmd.find('\0'));
+                        Bytes payload(buf.begin() + 24, buf.begin() + 24 + static_cast<long>(len));
+                        buf.erase(buf.begin(), buf.begin() + 24 + static_cast<long>(len));
+                        if (cmd == "pong") return out;
+                        if (cmd == "cmpctblock" || cmd == "block" || cmd == "blocktxn")
+                            out.emplace_back(cmd, std::move(payload));
+                    }
+                }
+                out.emplace_back("no pong", Bytes{});
+                return out;
+            }
+            std::vector<Message> ask(std::unique_ptr<RawMessage> request)
+            {
+                try {
+                    node->handle(std::move(request), from);
+                } catch (const std::exception&) {
+                    return {{"threw", Bytes{}}};
+                }
+                return sent();
+            }
+        };
+
+        // The nth block: a v2 block of a generation transaction and `spends`
+        // transactions.
+        const auto make_block = [](uint32_t n, uint32_t spends) {
+            BlockType b;
+            static_cast<BlockHeaderType&>(b) = v2_header(1000 + n);
+            for (uint32_t i = 0; i <= spends; ++i) {
+                MutableTransaction tx;
+                TxIn in;
+                in.prevout.index = i == 0 ? 0xffffffffu : i;
+                in.scriptSig.m_data = {0x02, static_cast<unsigned char>(n), static_cast<unsigned char>(i)};
+                in.sequence = 0xffffffffu;
+                tx.vin.push_back(in);
+                TxOut out;
+                out.value = 1000 + i;
+                out.scriptPubKey.m_data.assign(25, 0x51);
+                tx.vout.push_back(out);
+                b.m_txs.push_back(tx);
+            }
+            b.m_txcount = static_cast<uint16_t>(b.m_txs.size());
+            return b;
+        };
+        const auto getdata = [](const BlockType& b, p2p::inventory_type::inv_type type) {
+            return p2p::message_getdata::make_raw({p2p::inventory_type(type, block_hash(b))});
+        };
+        const auto getblocktxn = [](const BlockType& b, std::vector<uint32_t> indexes) {
+            return p2p::message_getblocktxn::make_raw(BlockTransactionsRequest{block_hash(b), std::move(indexes)});
+        };
+        const auto body = [&](const BlockType& b) { return std::vector<Message>{{"block", bytes_of(pack(b))}}; };
+        const auto parts = [&](const BlockType& b, const std::vector<uint32_t>& indexes) {
+            BlockTransactionsResponse r;
+            r.blockhash = block_hash(b);
+            for (uint32_t i : indexes) r.txs.push_back(b.m_txs.at(i));
+            return std::vector<Message>{{"blocktxn", bytes_of(p2p::message_blocktxn::make_raw(r)->m_data)}};
+        };
+        const auto relay = [&](Relay& r, const BlockType& b) { return r.node->submit_block_raw(bytes_of(pack(b))); };
+        constexpr auto kBlock = p2p::inventory_type::block;
+        constexpr auto kWitnessBlock = p2p::inventory_type::witness_block;
+
+        // This node's own block carries transactions; the block of another pool
+        // node's share is its generation transaction alone.
+        const BlockType own = make_block(1, 2), other = make_block(2, 0);
+        {
+            Relay r(true, from);
+            CHECK(relay(r, own) && relay(r, other), "[S] two blocks relayed to a compact-block peer");
+            const auto wire = r.sent();
+            CHECK(wire.size() == 2 && wire[0].first == "cmpctblock" && wire[1].first == "cmpctblock",
+                  "[S] both went out as compact blocks");
+            CHECK(r.ask(getblocktxn(own, {1, 2})) == parts(own, {1, 2}),
+                  "[S] getblocktxn for the first block: its transactions");
+            CHECK(r.ask(getdata(own, kWitnessBlock)) == body(own) && r.ask(getdata(own, kBlock)) == body(own),
+                  "[S] getdata for the first block: its bytes");
+            CHECK(r.ask(getblocktxn(other, {0})) == parts(other, {0})
+                      && r.ask(getdata(other, kWitnessBlock)) == body(other),
+                  "[S] both requests for the second block: answered too");
+            CHECK(r.ask(getblocktxn(own, {3})).empty() && r.ask(getblocktxn(make_block(3, 2), {1})).empty()
+                      && r.ask(getdata(make_block(3, 2), kBlock)).empty(),
+                  "[S] an index the block does not have, a block not relayed: no answer");
+        }
+        {
+            Relay r(false, from);
+            CHECK(relay(r, own) && relay(r, other), "[S] two blocks relayed to a peer without compact blocks");
+            const auto wire = r.sent();
+            CHECK(wire.size() == 2 && wire[0] == body(own)[0] && wire[1] == body(other)[0],
+                  "[S] both went out as full blocks");
+            CHECK(r.ask(getdata(own, kWitnessBlock)) == body(own) && r.ask(getdata(other, kWitnessBlock)) == body(other),
+                  "[S] getdata for each of them: its bytes");
+        }
+        // The number itself, not its name.
+        {
+            Relay r(true, from);
+            for (uint32_t n = 10; n <= 20; ++n) (void)relay(r, make_block(n, 2));
+            (void)r.sent();
+            const BlockType first = make_block(10, 2), second = make_block(11, 2);
+            CHECK(r.ask(getblocktxn(first, {1})) == parts(first, {1}) && r.ask(getdata(first, kBlock)) == body(first),
+                  "[S] 10 blocks later the first is still answered");
+            (void)relay(r, make_block(21, 2));
+            (void)r.sent();
+            CHECK(r.ask(getblocktxn(first, {1})).empty() && r.ask(getdata(first, kBlock)).empty()
+                      && r.ask(getblocktxn(second, {1})) == parts(second, {1}),
+                  "[S] 11 blocks later it is not, the second is");
+        }
+        {
+            Relay r(true, from);
+            (void)relay(r, other);
+            for (int i = 0; i < 2; ++i) (void)relay(r, own);
+            for (uint32_t n = 10; n < 19; ++n) (void)relay(r, make_block(n, 0));
+            (void)r.sent();
+            CHECK(r.ask(getdata(other, kBlock)) == body(other), "[S] a block relayed twice takes one place");
+        }
+        {
+            Relay r(false, from);
+            Bytes cut = bytes_of(pack(own));
+            cut.resize(cut.size() - 10);
+            (void)r.node->submit_block_raw(cut);
+            (void)r.sent();
+            CHECK(r.ask(getblocktxn(own, {1})).empty(), "[S] getblocktxn for a block that cannot be read: no answer");
+        }
+        {
+            p2p::ServedBlocks a, b;
+            const Bytes one = bytes_of(pack(own)), two = bytes_of(pack(other));
+            for (auto* connection : {&a, &b}) connection->add(block_hash(own), Bytes(one));
+            for (auto* connection : {&a, &b}) connection->add(block_hash(other), Bytes(two));
+            const auto* mine = a.find(block_hash(own));
+            const auto* theirs = a.find(block_hash(other));
+            CHECK(mine && theirs && *mine == one && *theirs == two && mine == b.find(block_hash(own))
+                      && theirs == b.find(block_hash(other)),
+                  "[S] two connections hold one copy of a block");
+        }
     }
 
     std::printf("%s\n", g_fail == 0 ? "bip110_coin_peer_pool_p2p_kat PASS" : "bip110_coin_peer_pool_p2p_kat FAIL");

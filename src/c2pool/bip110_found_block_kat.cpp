@@ -10,8 +10,10 @@
 //
 //   [24a] the header chain's two found-block answers: the bits after a recent
 //         parent and that parent's median time past;
-//   [24b] the marks: separate for relay and record, bounded, one relay and one
-//         record per block whatever comes first;
+//   [24b] the marks: separate for relay and record, kept as long as the hook can
+//         still fire for a block of that height, one relay and one record per
+//         block whatever comes first; the hook fires at the network's bits only,
+//         and the refusals' log is throttled;
 //   [24c] a node's own block: one relay and one record in total, from the
 //         submit; the hook adds none;
 //   [24d] a peer's share that solves a block: one relay, of the very bytes the
@@ -20,8 +22,10 @@
 //   [24e] a submit that reached no peer: the hook relays the block, once, after
 //         the submit has returned; still one record;
 //   [24f] a verified share at each header rule: relayed and recorded only when
-//         the coin network would take the block; with transactions the share
-//         does not name: recorded, not relayed;
+//         it keeps the rule; marked as a block's solution only at the network's
+//         bits; with transactions the share does not name: recorded, not
+//         relayed; a parent that arrives after the share: nothing; no median
+//         time past known: relayed, with one warning;
 //   [24g] a share that meets the share target only: nothing;
 //   [24h] the hook taken off: nothing;
 //   [24i] main_bip110 binds the hook, before the first peer is dialed, and
@@ -41,6 +45,7 @@
 #include <core/pack.hpp>
 #include <core/stratum_types.hpp>
 #include <core/target_utils.hpp>
+#include <core/test/log_record_capture.hpp>
 #include <core/uint256.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
@@ -245,17 +250,24 @@ void marks_and_post()
 {
     std::printf("(24b) one relay and one record per block\n");
     bs::WonBlockMarks m;
-    m.mark_relayed(uint256(1));
+    m.mark_relayed(uint256(1), 100);
     expect("[24b] a relay marks no record", m.relayed(uint256(1)) && !m.recorded(uint256(1)));
-    m.mark_recorded(uint256(2));
+    m.mark_recorded(uint256(2), 100);
     expect("[24b] a record marks no relay", m.recorded(uint256(2)) && !m.relayed(uint256(2)));
-    m.mark_relayed(uint256(1));   // again: takes no second place
-    for (uint64_t i = 0; i < 63; ++i)   // the number itself, not kRemembered
-        m.mark_relayed(uint256(100 + i));
-    expect("[24b] 64 relayed blocks are remembered", m.relayed(uint256(1)));
-    m.mark_relayed(uint256(99));
-    expect("[24b] the 65th takes the place of the first", !m.relayed(uint256(1)) && m.relayed(uint256(99))
-               && m.relayed(uint256(100)) && m.recorded(uint256(2)));
+    // The depth itself, not its name: with a block at 106 the tip is at 105 or
+    // above, and the parent of a block at 100 is 6 below it.
+    for (uint64_t i = 0; i < 100; ++i)
+        m.mark_relayed(uint256(1000 + i), 101);
+    m.mark_relayed(uint256(3), 106);
+    expect("[24b] a block 6 below the highest one is remembered, however many came between",
+           m.relayed(uint256(1)) && m.recorded(uint256(2)) && m.relayed(uint256(3)));
+    m.mark_recorded(uint256(4), 107);
+    expect("[24b] a block 7 below it is not", !m.relayed(uint256(1)) && !m.recorded(uint256(2))
+               && m.relayed(uint256(1000)) && m.relayed(uint256(1099)) && m.relayed(uint256(3))
+               && m.recorded(uint256(4)));
+    m.mark_relayed(uint256(5), 102);
+    expect("[24b] a mark at a lower height drops none",
+           m.relayed(uint256(5)) && m.relayed(uint256(1000)) && m.recorded(uint256(4)));
 
     boost::asio::io_context ioc;
     auto sinks = std::make_shared<bs::WonBlockSinks>();
@@ -275,10 +287,10 @@ void marks_and_post()
     expect("[24b] a new block: one relay, one record", relays == 1 && records == 1);
     post(10, true);
     expect("[24b] again: none", relays == 0 && records == 0);
-    sinks->marks.mark_relayed(uint256(11));
+    sinks->marks.mark_relayed(uint256(11), 5);
     post(11, true);
     expect("[24b] relayed, not recorded: the record only", relays == 0 && records == 1);
-    sinks->marks.mark_recorded(uint256(12));
+    sinks->marks.mark_recorded(uint256(12), 5);
     post(12, true);
     expect("[24b] recorded, not relayed: the relay only", relays == 1 && records == 0);
     reach = false;
@@ -299,6 +311,15 @@ void marks_and_post()
     post(16, true);
     expect("[24b] without a dashboard: the relay only", relays == 1 && !sinks->marks.recorded(uint256(16)));
     expect("[24b] bytes without a header: no hash", bs::won_block_hash(Bytes{1, 2, 3}).IsNull());
+    {
+        boost::asio::io_context stopped;
+        relays = 0;
+        bs::post_won_block(stopped, sinks, bs::WonBlock{uint256(17), 5, Bytes{1, 2, 3}, true});
+        stopped.stop();
+        stopped.run();
+    }
+    expect("[24b] a task still queued when the io context stops: no relay, no mark",
+           relays == 0 && !sinks->marks.relayed(uint256(17)));
 }
 
 // The tracker's gate alone: which answers of the header chain fire the hook.
@@ -324,6 +345,35 @@ void tracker_gate()
     expect("[24b] the network's bits: fired once", fire(kEasyBits) == 1);
     expect("[24b] asked for the header's parent, at the header's time", asked == uint256(2) && asked_at == 4000000000);
     expect("[24b] other bits: not fired", fire(kEasyBits - 1) == 0);
+
+    // The log of the refusals: the first 3 of each tracker, then every 10th.
+    const auto refusals = [](bp::ShareTracker& r, int n, uint32_t bits) {
+        core::test::LogRecordCapture log;
+        for (int i = 0; i < n; ++i)
+            (void)r.fire_block_found_checked(uint256(1), uint256(2), bits, 0);
+        std::vector<std::string> lines;
+        for (const std::string& line : log.records())
+            if (line.find("[BLOCK-FOUND]") != std::string::npos && line.find(uint256(1).GetHex()) != std::string::npos)
+                lines.push_back(line);
+        return lines;
+    };
+    const auto says = [](const std::vector<std::string>& lines, std::size_t i, const char* what) {
+        return i < lines.size() && lines[i].find(what) != std::string::npos;
+    };
+    bp::ShareTracker r;
+    r.set_on_block_found([](const uint256&) {});
+    const auto none = refusals(r, 1, kEasyBits);
+    r.m_expected_block_bits = [&](const uint256&, int64_t) { return answer; };
+    answer.reset();
+    const auto unknown = refusals(r, 1, kEasyBits);
+    answer = kEasyBits;
+    const auto other = refusals(r, 28, kEasyBits - 1);   // the 3rd to the 30th
+    expect("[24b] one line names the share and the reason", none.size() == 1 && says(none, 0, "no coin header chain")
+               && unknown.size() == 1 && says(unknown, 0, "are unknown here")
+               && says(other, 0, "0x207ffffe are not the network's 0x207fffff"));
+    expect("[24b] of 30 refusals the first 3 and every 10th are logged", other.size() == 4
+               && says(other, 0, "(refusal #3)") && says(other, 1, "(refusal #10)")
+               && says(other, 2, "(refusal #20)") && says(other, 3, "(refusal #30)"));
 }
 
 // ── real nodes ──────────────────────────────────────────────────────────────
@@ -523,6 +573,24 @@ public:
         });
     }
 
+    void receive(const bp::MergedMiningShare& s)
+    {
+        bp::ShareType wire(new bp::MergedMiningShare(s));   // does not own the share
+        const chain::RawShare raw(36, pack(wire));
+        wire.destroy();
+        receive(raw);
+    }
+
+    // The tracker's scan for block solutions, from `tip` down.
+    void scan(const uint256& tip)
+    {
+        on_io([&] {
+            std::unique_lock lock(node->tracker_mutex());
+            node->tracker().scan_chain_for_blocks(tip, 10);
+            return true;
+        });
+    }
+
     std::size_t relays() { return on_io([&] { return relayed.size(); }); }
     std::size_t records() { return on_io([&] { return rows.size(); }); }
 
@@ -610,10 +678,11 @@ void own_and_peer_blocks()
     // The chain scan names both blocks again.
     peer.on_io([&] {
         std::unique_lock lock(peer.node->tracker_mutex());
-        peer.node->tracker().scan_chain_for_blocks(second, 10);
-        return true;
+        return peer.node->tracker().chain.get_index(first)->is_block_solution = false;
     });
+    peer.scan(second);
     expect("[24d] a scan of the chain adds none", peer.relays() == 2 && peer.records() == 2);
+    expect("[24d] it marks a block's solution", peer.block_solution(first) && peer.block_solution(second));
 }
 
 void submit_reached_no_peer()
@@ -678,32 +747,33 @@ void header_rules()
         s.m_min_header.m_timestamp = now;
     };
     using Mutate = std::function<void(bp::MergedMiningShare&)>;
-    struct Case { const char* what; std::size_t relays, records; Mutate mutate; };
+    // marked: as a block's solution, that is at the network's bits
+    struct Case { const char* what; std::size_t relays, records; bool marked; Mutate mutate; };
     const Case cases[] = {
-        {"on the tip: relayed", 1, 1, [&](auto& s) { on(s, 13); }},
-        {"on a block 6 below the tip: relayed", 1, 1, [&](auto& s) { on(s, 7); }},
-        {"on a block 7 below the tip: nothing", 0, 0, [&](auto& s) { on(s, 6); }},
-        {"on an unknown block: nothing", 0, 0,
+        {"on the tip: relayed", 1, 1, true, [&](auto& s) { on(s, 13); }},
+        {"on a block 6 below the tip: relayed", 1, 1, true, [&](auto& s) { on(s, 7); }},
+        {"on a block 7 below the tip: nothing", 0, 0, false, [&](auto& s) { on(s, 6); }},
+        {"on an unknown block: nothing", 0, 0, false,
          [&](auto& s) { on(s, 13); s.m_min_header.m_previous_block = uint256(77); }},
-        {"other bits than the network's: nothing", 0, 0,
+        {"other bits than the network's: nothing", 0, 0, false,
          [&](auto& s) { on(s, 13); s.m_min_header.m_bits = 0x207ffffe; }},
-        {"a height that is not its parent's + 1: nothing", 0, 0,
+        {"a height that is not its parent's + 1: nothing", 0, 0, true,
          [&](auto& s) { on(s, 13); s.m_min_header.m_height = 13; }},
-        {"at its parent's median time past: nothing", 0, 0,
+        {"at its parent's median time past: nothing", 0, 0, true,
          [&](auto& s) { on(s, 13); s.m_min_header.m_timestamp = mtp; }},
-        {"one second after it: relayed", 1, 1,
+        {"one second after it: relayed", 1, 1, true,
          [&](auto& s) { on(s, 13); s.m_min_header.m_timestamp = mtp + 1; }},
-        {"more than 2 h after the clock: nothing", 0, 0,
+        {"more than 2 h after the clock: nothing", 0, 0, true,
          [&](auto& s) { on(s, 13); s.m_min_header.m_timestamp = now + 7200 + 1800; }},
-        {"less than 2 h after the clock: relayed", 1, 1,
+        {"less than 2 h after the clock: relayed", 1, 1, true,
          [&](auto& s) { on(s, 13); s.m_min_header.m_timestamp = now + 7200 - 1800; }},
-        {"a version without the fork's bit: nothing", 0, 0,
+        {"a version without the fork's bit: nothing", 0, 0, true,
          [&](auto& s) { on(s, 13); s.m_min_header.m_version = 0x20000000; }},
-        {"a transaction count of 2 over one transaction: nothing", 0, 0,
+        {"a transaction count of 2 over one transaction: nothing", 0, 0, true,
          [&](auto& s) { on(s, 13); s.m_min_header.m_txcount = 2; }},
-        {"a witness root the body does not have: nothing", 0, 0,
+        {"a witness root the body does not have: nothing", 0, 0, true,
          [&](auto& s) { on(s, 13); s.m_segwit_data->m_wtxid_merkle_root = uint256(5); }},
-        {"transactions the share does not name: recorded, not relayed", 0, 1,
+        {"transactions the share does not name: recorded, not relayed", 0, 1, true,
          [&](auto& s) {
              on(s, 13);
              s.m_min_header.m_txcount = 2;
@@ -718,10 +788,7 @@ void header_rules()
             m.m_min_header.m_nonce3 = ++salt;   // each share its own hash
         });
         const std::size_t relays = peer.relays(), records = peer.records();
-        bp::ShareType wire(new bp::MergedMiningShare(s));   // does not own the share
-        const chain::RawShare raw(36, pack(wire));
-        wire.destroy();
-        peer.receive(raw);
+        peer.receive(s);
         const bool verified = peer.settle([&] { return peer.verified(s.m_hash); });
         const std::size_t relayed = peer.relays() - relays, recorded = peer.records() - records;
         // The lists are read only when the counts are right.
@@ -732,6 +799,40 @@ void header_rules()
                                    && (c.relays == 1 || peer.rows.back().bytes == 164)));
         std::printf("      %s: verified=%d relays=%zu records=%zu\n", c.what, verified ? 1 : 0, relayed, recorded);
         expect(std::string("[24f] ") + c.what, verified && right);
+        if (!c.marked)
+            peer.scan(s.m_hash);
+        expect(std::string("[24f]   marked as a block's solution: ") + (c.marked ? "yes" : "no, nor by a scan"),
+               verified && peer.block_solution(s.m_hash) == c.marked);
+    }
+
+    // Not checked: the value the generation transaction pays and the height its
+    // script names (1, the height the finder's job was for).
+    {
+        const bp::MergedMiningShare s = remake(base, [&](bp::MergedMiningShare& m) {
+            on(m, 13);
+            m.m_subsidy += 1;
+            m.m_min_header.m_nonce3 = ++salt;
+        });
+        const std::size_t relays = peer.relays();
+        peer.receive(s);
+        (void)peer.settle([&] { return peer.verified(s.m_hash); });
+        const auto generation = [](const Bytes& bytes) {
+            bc::BlockType block;
+            PackStream ps(bytes);
+            ps >> block;
+            return block.m_txs.at(0);
+        };
+        bool same = peer.relays() == relays + 1 && is_the_shares_block(peer.relayed.back(), s.m_hash);
+        if (same) {
+            const auto sent = generation(peer.relayed.back()), first = generation(finder.relayed.at(0));
+            const auto paid = [](const auto& tx) {
+                int64_t sum = 0;
+                for (const auto& out : tx.vout) sum += out.value;
+                return sum;
+            };
+            same = paid(sent) == paid(first) + 1 && sent.vin.at(0).scriptSig == first.vin.at(0).scriptSig;
+        }
+        expect("[24f] another value, and a script for another height: relayed", same);
     }
 
     // The header check alone, one broken field at a time.
@@ -785,6 +886,55 @@ void header_rules()
     const auto taken = bs::check_won_header(open, bc::block_hash(open), from, now);
     expect("[24f] no median time past known: taken", taken.refusal.empty() && taken.height == 102
                && !taken.parent_median_time);
+
+    // The same on a node whose header chain holds two headers above its root.
+    PoolNode young(rooted_params(), 2);
+    young.start();
+    const bp::MergedMiningShare early = remake(base, [&](bp::MergedMiningShare& m) {
+        m.m_min_header.m_previous_block = young.parents.at(1);
+        m.m_min_header.m_height = 103;
+        m.m_min_header.m_timestamp = now;
+    });
+    const auto time_warnings = [](const core::test::LogRecordCapture& log, const uint256& block) {
+        const auto lines = log.warnings();
+        return std::count_if(lines.begin(), lines.end(), [&](const std::string& line) {
+            return line.find("its time was not checked") != std::string::npos
+                && line.find(block.GetHex()) != std::string::npos;
+        });
+    };
+    {
+        core::test::LogRecordCapture log;
+        young.receive(early);
+        const bool verified = young.settle([&] { return young.verified(early.m_hash); });
+        expect("[24f] no median time past known: relayed and recorded, with one warning",
+               verified && young.relays() == 1 && young.records() == 1 && time_warnings(log, early.m_hash) == 1);
+    }
+
+    // The parent's header arrives after the share: the share is looked at once.
+    // Another share on the same parent is relayed.
+    const bc::BlockHeaderType next = mined([](auto&) {});
+    const auto on_next = [&] {
+        return remake(base, [&](bp::MergedMiningShare& m) {
+            m.m_min_header.m_previous_block = bc::block_hash(next);
+            m.m_min_header.m_height = 15;
+            m.m_min_header.m_timestamp = now;
+            m.m_min_header.m_nonce3 = ++salt;
+        });
+    };
+    core::test::LogRecordCapture log;
+    const bp::MergedMiningShare before = on_next(), after = on_next();
+    const std::size_t relays = peer.relays(), records = peer.records();
+    peer.receive(before);
+    (void)peer.settle([&] { return peer.verified(before.m_hash); });
+    const bool known = peer.on_io([&] { return peer.chain.add_header(next); });
+    peer.receive(before);
+    peer.receive(after);
+    const bool verified = peer.settle([&] { return peer.verified(before.m_hash) && peer.verified(after.m_hash); });
+    expect("[24f] a parent that arrives after the share: nothing for that share", known && verified
+               && peer.relays() == relays + 1 && peer.records() == records + 1
+               && !peer.sinks->marks.relayed(before.m_hash) && !peer.block_solution(before.m_hash));
+    expect("[24f] the next share on that parent: relayed", peer.sinks->marks.relayed(after.m_hash)
+               && peer.block_solution(after.m_hash) && time_warnings(log, after.m_hash) == 0);
 }
 
 void below_the_block_target_and_unbound()
