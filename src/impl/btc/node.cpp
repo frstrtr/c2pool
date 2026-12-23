@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <random>
 #include <utility>
@@ -2177,6 +2178,44 @@ void NodeImpl::shutdown()
         m_removal_flush_buf.clear();
     }
     LOG_INFO << "[Pool] NodeImpl shutdown complete";
+}
+
+bool NodeImpl::stop_for_teardown(std::chrono::milliseconds deadline)
+{
+    if (m_torn_down)
+        return *m_torn_down;
+
+    // Compute side first: stop() drops the queued tasks and lets a running
+    // think()/verify task end; the joiner waits for it. A block the last cycle
+    // found has its relay posted to the IO context by then.
+    m_think_pool.stop();
+    m_verify_pool.stop();
+    auto joined = std::make_shared<std::promise<void>>();
+    auto done = joined->get_future();
+    std::thread joiner([this, joined]() {
+        m_think_pool.join();
+        m_verify_pool.join();
+        joined->set_value();
+    });
+    if (done.wait_for(deadline) != std::future_status::ready) {
+        joiner.detach();  // the caller exits without destroying the node
+        LOG_ERROR << "[Pool] compute thread still running after "
+                  << deadline.count() << " ms";
+        m_torn_down = false;
+        return false;
+    }
+    joiner.join();
+    // The stop's order is checked on this line: it comes before any store
+    // closes and before the node can be freed.
+    LOG_INFO << "[Pool] compute pools joined";
+
+    // Nothing left can call these: clear the ones that point into main.
+    m_tracker.set_on_block_found(nullptr);
+    m_on_best_share_changed = nullptr;
+    m_on_bestblock = nullptr;
+    m_on_share_chain_sample = nullptr;
+    m_torn_down = true;
+    return true;
 }
 
 void NodeImpl::start_outbound_connections()
