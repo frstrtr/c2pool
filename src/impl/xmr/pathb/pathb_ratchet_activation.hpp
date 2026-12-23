@@ -307,6 +307,21 @@ inline std::optional<std::uint64_t> passed_h_act(const RatchetParams& p, const R
     return y;
 }
 
+// The activation position of a vote for epoch_cur + 1 that the chain of S passed and no attempt of `T` takes: a program
+// that has `T` alone goes on with the old rules there. Read from S alone, before that position and after it, as long as S
+// remembers the earliest window of level >= 1 (the kept and the remembered ones): every program counts the ballots for the
+// next epoch, with an attempt or without. nullopt: no such window, or `T` knows the vote (or a fixed position instead).
+inline std::optional<std::uint64_t> unknown_vote_at(const RatchetParams& p, const RatchetState& s, std::uint64_t x,
+                                                    const EpochTable& T) noexcept {
+    const Deployment* d = next_attempt(s, T);
+    if (d != nullptr && (d->kind != kKindVote || lock_window(p, s, x, *d))) return std::nullopt;
+    Deployment any;
+    any.timeout = std::numeric_limits<std::uint64_t>::max();
+    const std::optional<std::uint64_t> k = lock_window(p, s, x, any);
+    if (!k) return std::nullopt;
+    return window_h_act(p, *k);
+}
+
 // The table of a chain that went past a vote without taking its rules: `T` less the attempts for an epoch above
 // `epoch`, the chain's own. The compiled rules stay.
 inline EpochTable older_table(const EpochTable& T, std::uint16_t epoch) {

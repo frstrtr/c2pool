@@ -1582,6 +1582,23 @@ inline AdmitResult admit_receipt(const AdmitEnv& env, std::span<const std::uint8
     return out;
 }
 
+// A receipt that this node judged on another chain, asked on the best chain here (`bv` the view at its tip, `walk` from
+// it): the rows of admit_receipt_decoded that the chain answers: 17 (its tip is held, on the chain or placed), 18 (the
+// epoch: at the position where a vote takes effect one tip has two, one on each side), 21 and 22 (`h`, its origin bin, is
+// open, and it has no place yet). Every other row reads the receipt, its Monero block and the state its tip commits: what
+// they said holds on each chain that has this tip. No RandomX, no window, no request.
+inline bool receipt_stands(const AdmitEnv& env, ClosureWalk& walk, const LaneView& bv, const ReceiptBodyV3& r,
+                           const Hash32& id, std::uint64_t h) {
+    const CarrierNode* t = env.tree.find(r.side.tip);
+    if (t == nullptr || !open_at(bv.record(bv.pos()), h, env.p.open_bins) || bv.placed_open(id)) return false;
+    const WalkVerdict w = walk.walk_tip(t->id, false).v;
+    if (w != WalkVerdict::OnChain && w != WalkVerdict::Placed) return false;
+    admit_detail::Body b;
+    b.r = &r;
+    b.id = id;
+    return !admit_detail::epoch_row(env, b, *t, std::optional<RatchetState>(t->rs), RowId::R18, 0);
+}
+
 // C-1 (0): with a claim view, a copy the view does not judge now is DEFERred
 // (CopyDeferred), no row run. `peer`: the arriving peer.
 inline AdmitResult admit_frame_from(const AdmitEnv& env, std::uint64_t peer, std::span<const std::uint8_t> frame,

@@ -46,6 +46,19 @@ warm cache), `REPRO_KEEP=1` (keeps the trees for inspection), and
 and a warm Conan cache: about 5.5 min. That is 2 × ~90 s of compile, about 70 s
 of `conan cache save/restore`, and the 65 s gap.
 
+## Before a release is tagged
+
+- **The first rules do not move after the launch.** A pool's store and the
+  state in each of its carriers name the digest of the rules it was launched
+  with (epoch 0). A release that moves it cannot read the pool's chain. After
+  the launch of a network's pool, rules change by a vote of its miners only.
+- **At the launch tag of a network, freeze that digest.** One line to do: in
+  `src/impl/xmr/pathb/test/pathb_epoch0_frozen.hpp`, put the digest that
+  `v37_xmr_lane_rules_kat` prints for the network in the place of
+  `kNotFrozenYet` in its line. No later release changes that line.
+- For each release after it, `v37_xmr_lane_rules_kat` passes and does not say
+  `not frozen yet` for a network whose pool has begun.
+
 ## The recipe (what the release builder runs)
 
 ```sh
