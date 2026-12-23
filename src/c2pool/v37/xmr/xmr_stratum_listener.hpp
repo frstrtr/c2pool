@@ -43,18 +43,39 @@
 //
 // NET-DOS (network policy; the defaults are in StratumListenerOptions):
 //   * a submit is QUEUED on its connection (at most max_pending_submits) and
-//     verified later on the listener thread, ONE RandomX hash per loop pass,
-//     round-robin over the connections with queued submits; socket I/O and
-//     logins are served between two hashes, so a connection that floods
-//     submits delays the others by at most one hash per pass;
+//     verified later on the listener thread, ONE RandomX hash per loop pass, in
+//     turns: one of each connection with queued submits a turn, its newest
+//     first; socket I/O and logins are served between two hashes, so a
+//     connection that floods submits delays the others by at most one hash per
+//     turn;
+//   * a submit whose `result` claims a Monero block goes before the others of
+//     its connection, and that connection before the others once a turn. An
+//     order only: the claim is believed by nobody, the hash decides;
+//   * with the queue full the OLDEST queued submit goes unverified ("Busy:
+//     share not checked"), its token and its pair given back; one that claims a
+//     Monero block goes last, a repeated submit displaces nobody. After
+//     submit_burst such answers without a verdict the connection is read no
+//     further until its next verdict (also "Couldn't check PoW" is one): the
+//     rest waits in its buffer and its socket, no ban, no close. A miner
+//     program may close the connection at "Busy" by itself; what is queued is
+//     verified all the same;
 //   * per-connection submit budget (submit_burst, then a refill per s): a
-//     submit over it is dropped unverified and the connection is BANNED. The
+//     submit over it is dropped unverified and the connection is BANNED. It
+//     bounds what is UNPROVEN: a submit whose hash meets its job's target gives
+//     its token back, whatever the reply says ("Stale share" too), and so does
+//     one that this node could not hash, or whose job went while it waited in
+//     the queue; nothing else does. The job's target is the lane's, or the
+//     miner's "+diff" down to min_difficulty: at
+//     --stratum-min-diff-shift s a token comes back for d_at / 2^s hashes. The
 //     refill is submit_rate (2 x 2^s / T, s = --stratum-min-diff-shift; 0.2/s
 //     at s 0), or the budget set from d_at (set_stratum_budget). With
 //     submit_vardiff (off by default) the refill is 2 x S_t from the tip,
 //     S_t = 2^s x n* / t_W, t_W = COVERAGE x 120 / s_pool, clamped at
 //     s_pool = 100 %; s_pool unknown: the refill above;
-//   * a repeated (job id, nonce) is refused unverified ("Duplicate share");
+//   * a repeated (job id, nonce) is refused unverified ("Duplicate share"): a
+//     pair is remembered as long as its job is in the session's ring, so one
+//     finished work gives one token back; the pair of a submit that this node
+//     could not hash is forgotten: it may come again;
 //   * share score per connection: a low-difficulty or duplicate share
 //     bad_share_points, an accepted one good_share_points (capped at
 //     max_score); at ban_score or below the connection is BANNED;
@@ -63,10 +84,12 @@
 //     ::1) refused at accept for ban_seconds;
 //   * a connection that ends (by its peer, an error or a ban) leaves its work
 //     here: the submits read before the end and those its socket still holds
-//     are taken by the same bounds, and they and the queued ones are verified
-//     without it (no reply, no score, no ban), when no open connection has a
-//     submit queued. Its place among max_clients is free at once; at most
-//     max_clients x max_pending_submits submits wait so;
+//     are taken by the same bounds (past them it has one place more, for a
+//     submit that claims a Monero block), and they and the queued ones are
+//     verified without it (no reply, no score, no ban), when no open connection
+//     has a submit queued. Its place among max_clients is free at once; at most
+//     max_clients x max_pending_submits submits wait so, and over them one that
+//     claims a Monero block of each connection, at most max_clients of those;
 //   * a miner's "+diff" below min_difficulty is raised to it
 //     (XmrStratumServer::set_min_difficulty); the budget set from d_at
 //     replaces min_difficulty with max(1, d_at >> s).
@@ -127,6 +150,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -171,6 +195,9 @@ struct StratumListenerOptions {
     std::uint16_t bind_port = 3333;          // cfg.stratum_bind_port (0 = ephemeral; see bound_port())
     int           backlog = 16;
     std::size_t   max_clients = 256;         // beyond this, accept() + close immediately
+    // A connection closed at once because every place is taken gets a log line, at most one in this time (the status
+    // period); all are counted. 0: a line each.
+    std::uint32_t full_line_every_s = 0;
     std::size_t   max_line_bytes = 64 * 1024;      // one JSON request line
     std::size_t   max_write_backlog = 1u << 20;    // pending bytes per slow client before drop
     int           poll_timeout_ms = 250;     // idle tick (parked-login re-probe granularity)
@@ -197,7 +224,6 @@ struct StratumListenerOptions {
     int           good_share_points = 1;     // accepted share
     int           ban_score = -9;            // banned at or below this score
     int           max_score = 0;             // the score never rises above this
-    std::size_t   max_seen_submits = 256;    // (job id, nonce) pairs remembered per connection
     // VARDIFF (policy). Off (the default): the refill is submit_rate. On: the
     // refill is 2 x S_t, S_t = 2^s x n* / t_W, t_W = COVERAGE x 120 / s_pool,
     // s_pool read from the job's lane target vs the Monero target, S_t clamped
@@ -233,12 +259,15 @@ struct StratumListenerStats {
     // R-C rework-3 (D4): job pushes / first-job logins refused by the suspend
     // GATE (the flag re-checked under the gate lock right before the push).
     std::uint64_t suspended_push_refused = 0;
-    // NET-DOS: submits dropped over the budget / refused as duplicates / refused
-    // with the connection's queue full; connections banned (any cause) and
-    // refused at accept as banned; logins timed out; the most submits queued
-    // on one connection.
+    // NET-DOS: submits dropped over the budget / refused as duplicates / gone
+    // unverified for want of room in the connection's queue (one kept all the
+    // same for the Monero block it claims is counted too); connections banned
+    // (any cause; over the budget among them) and refused at accept as banned;
+    // logins timed out; the most submits queued on one connection; connections
+    // closed at once because every place was taken.
     std::uint64_t submits_over_budget = 0, submits_duplicate = 0, submits_busy = 0;
     std::uint64_t bans = 0, refused_banned = 0, login_timeouts = 0, pending_max = 0;
+    std::uint64_t over_budget_bans = 0, refused_full = 0;
     // Connections closed by the intake stop (stop_intake), also counted in `closed`.
     std::uint64_t stop_closed = 0;
 };
@@ -259,6 +288,7 @@ public:
                     StratumListenerOptions opts = {})
         : m_opts(std::move(opts)),
           m_templates(templates),
+          m_verifier(verifier),
           m_tap(*this, sink),
           m_server(templates, verifier, m_tap, *this) {
         m_server.set_min_difficulty(m_opts.min_difficulty);   // NET-DOS
@@ -428,10 +458,10 @@ public:
 
     // THE SUBMIT DRAIN of the ordered stop (after stop_intake; not on the
     // listener thread). The loop ends, then the queued submits are verified one
-    // by one, round-robin over the connections they came from, as the loop
-    // verifies them (service_submits), until none is queued or `bound` has
-    // passed since the call (a verification started before the bound may end
-    // after it).
+    // by one, in turns over the connections they came from, the newest of each
+    // first, as the loop verifies them (service_submits), until none is queued
+    // or `bound` has passed since the call (a verification started before the
+    // bound may end after it).
     // `bound` is a policy time with no value here: the caller passes it. A
     // closed lane gate changes nothing here: what a share or a Monero block on
     // its job is worth is the template source's word. The submits still queued
@@ -470,6 +500,7 @@ public:
             log("stop: " + std::to_string(m_pending_total) + " queued submit(s) dropped, not verified");
         m_pending_total = 0;   // NET-DOS: the queued submits went with their connections
         m_kept_total = 0;
+        m_claims = 0;
         m_stats.active.store(0, std::memory_order_relaxed);
         if (m_listen_fd >= 0) { ::close(m_listen_fd); m_listen_fd = -1; }
         if (m_wake[0] >= 0)   { ::close(m_wake[0]);   m_wake[0] = -1; }
@@ -607,6 +638,8 @@ public:
         s.refused_banned         = m_stats.refused_banned.load(std::memory_order_relaxed);
         s.login_timeouts         = m_stats.login_timeouts.load(std::memory_order_relaxed);
         s.pending_max            = m_stats.pending_max.load(std::memory_order_relaxed);
+        s.over_budget_bans       = m_stats.over_budget_bans.load(std::memory_order_relaxed);
+        s.refused_full           = m_stats.refused_full.load(std::memory_order_relaxed);
         s.stop_closed            = m_stats.stop_closed.load(std::memory_order_relaxed);
         return s;
     }
@@ -700,10 +733,20 @@ private:
             std::uint32_t req_id = 0;
             strat::SubmitFields f;
             std::uint64_t arrival = 0;               // the read that ended its line
+            std::optional<std::pair<std::uint32_t, std::uint32_t>> pair;   // its (job id, nonce); none: it does not parse
+            bool claims = false;                     // its `result` claims a Monero block (the order only)
+            bool held = false;                       // its job was held when its line was read (job_held)
         };
-        std::deque<Pending> pending;                 // submits awaiting verification
-        std::set<std::pair<std::uint32_t, std::uint32_t>> seen;   // (job id, nonce) submitted
-        std::deque<std::pair<std::uint32_t, std::uint32_t>> seen_order;
+        std::deque<Pending> pending;                 // submits awaiting verification, by arrival
+        std::size_t claims = 0;                      // ... those that claim a Monero block among them
+        bool end_place_taken = false;                // the one place more that it has at its end (keep_claim)
+        std::size_t displaced = 0;                   // submits that went unverified since its last verdict
+        std::uint64_t turn = 0;                      // the last turn in which one of it was verified (next_due)
+        // The nonces submitted, by job id (remember). For the jobs of the session's ring: what this node verified on them
+        // and what is queued. For one other id, never given or gone, until the next first submit on a job: what the budget
+        // lets by, since nothing is hashed on it. All connections together: the verifications of the time a job stays in a
+        // ring, the queues and the budgets.
+        std::map<std::uint32_t, std::set<std::uint32_t>> seen;
         std::set<std::string> told;                  // the reasons told since a share of it last counted (tell_not_counted)
     };
 
@@ -714,7 +757,8 @@ private:
             suspend_edges{0}, suspend_disconnects{0},
             suspended_push_refused{0},
             submits_over_budget{0}, submits_duplicate{0}, submits_busy{0},
-            bans{0}, refused_banned{0}, login_timeouts{0}, pending_max{0}, stop_closed{0};
+            bans{0}, refused_banned{0}, login_timeouts{0}, pending_max{0},
+            over_budget_bans{0}, refused_full{0}, stop_closed{0};
     };
 
     // Forwarding IShareSink: counts + logs, then hands everything to the
@@ -873,14 +917,17 @@ private:
         return it == m_clients.end() || it->second.dead ? nullptr : &it->second;
     }
 
-    // The most submits of closed connections that wait here: as many as the open ones can have queued.
+    // The most submits of closed connections that wait here: as many as the open ones can have queued. Over it one that
+    // claims a Monero block of each connection, at most max_clients of those (close_client).
     std::size_t kept_cap() const { return m_opts.max_clients * m_opts.max_pending_submits; }
 
     // Deferred close: shut the fd now, erase the entry in reap() so callers
     // iterating m_clients (broadcast, expiry) never see an invalidated iterator.
     // What was read before the end and what the socket still holds is looked at first (last_read). The queued submits
     // stay, whatever closed the connection, and are verified without it as after the intake stop, up to kept_cap() for
-    // all closed connections together (the intake stop keeps them all); those over it go, and the log says how many.
+    // all closed connections together (the intake stop keeps them all); those over it go, in the order of a full queue
+    // (first_out), and the log says how many. With no room at all one that claims a Monero block stays all the same, the
+    // newest: it is verified in its turn before the others, so it does not wait for the room.
     void close_client(std::uint64_t cid, const std::string& why) {
         auto it = m_clients.find(cid);
         if (it == m_clients.end() || it->second.dead || it->second.stopped) return;
@@ -891,13 +938,13 @@ private:
         trim_pending(c);
         c.parked.reset();
         c.seen.clear();   // nothing more is taken on it
-        c.seen_order.clear();
         const std::size_t room =
             intake_stopped() ? c.pending.size() : kept_cap() - std::min(kept_cap(), m_kept_total);
-        if (c.pending.size() > room) {
-            const std::size_t over = c.pending.size() - room;
-            c.pending.resize(room);
-            m_pending_total -= over;
+        const bool claim_stays = room == 0 && c.claims != 0 && m_kept_total < kept_cap() + m_opts.max_clients;
+        const std::size_t stay = claim_stays ? 1 : room;
+        if (c.pending.size() > stay) {
+            const std::size_t over = c.pending.size() - stay;
+            for (std::size_t k = 0; k < over; ++k) (void)take_out(c, first_out(c));
             log("client " + std::to_string(cid) + " (" + c.peer + "): " + std::to_string(over) +
                 " queued submit(s) dropped, not verified: " + std::to_string(m_kept_total) +
                 " of closed connections wait already");
@@ -916,19 +963,19 @@ private:
     // no share, and there is no reply and no score left for it); of the others the job id is written anew and the
     // login's id, which nothing reads after the parse, goes. So each is of a fixed small size, whatever its line was.
     void trim_pending(Client& c) {
-        for (auto p = c.pending.begin(); p != c.pending.end();) {
+        for (std::size_t i = 0; i < c.pending.size();) {
+            Client::Pending& p = c.pending[i];
             strat::ParsedSubmit ps;
-            if (strat::StratumDialect::parse_submit(p->f, ps) != strat::SubmitError::None) {
-                p = c.pending.erase(p);
-                --m_pending_total;
+            if (strat::StratumDialect::parse_submit(p.f, ps) != strat::SubmitError::None) {
+                (void)take_out(c, i);
                 m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
             char id[9];
             std::snprintf(id, sizeof(id), "%x", static_cast<unsigned>(ps.job_id));
-            std::string(id).swap(p->f.job_id);
-            std::string().swap(p->f.rpc_id);
-            ++p;
+            std::string(id).swap(p.f.job_id);
+            std::string().swap(p.f.rpc_id);
+            ++i;
         }
     }
 
@@ -963,7 +1010,7 @@ private:
             pfds.push_back(pollfd{m_wake[0], POLLIN, 0});
             for (auto& [cid, c] : m_clients) {
                 if (c.dead || c.fd < 0) continue;
-                short ev = POLLIN;
+                short ev = reads_no_further(c) ? 0 : POLLIN;
                 if (!c.wbuf.empty()) ev |= POLLOUT;
                 pfds.push_back(pollfd{c.fd, ev, 0});
                 ids.push_back(cid);
@@ -1035,8 +1082,11 @@ private:
     // read from every connection (a close over unread bytes resets it, and a reply on its way could be lost); a session
     // that is not logged in has no submit among them.
     void last_read(Client& c) {
-        const bool takes = c.session->logged_in() && take_read(c);
-        if (!takes) c.rbuf.clear();
+        const bool takes = c.session->logged_in();
+        if (takes)
+            take_read(c);
+        else
+            c.rbuf.clear();
         const std::size_t cap = inbound_cap();
         char buf[8192];
         while (c.rbuf.size() < cap) {
@@ -1049,7 +1099,7 @@ private:
             if (n < 0 && errno == EINTR) continue;
             break;   // nothing more now, or the peer is gone: what it sent before counts
         }
-        if (takes) (void)take_read(c);
+        if (takes) take_read(c);
         std::string().swap(c.rbuf);
         c.scan_pos = 0;
         c.served = 0;
@@ -1057,10 +1107,13 @@ private:
 
     // What was read from a connection that ends and not dispatched yet. Only the complete lines that are submits are
     // taken, by the same budget, duplicate test and queue bound as any other (take_submit); a line over the line cap, a
-    // line of another kind or one that does not parse is left out; an unfinished last line stays in the buffer. Nothing
-    // here replies, bans, scores or clears. false: a submit was over the budget or the queue bound, so no later one has
-    // room and nothing more is taken.
-    bool take_read(Client& c) {
+    // line of another kind or one that does not parse is left out; an unfinished last line stays in the buffer. With the
+    // queue full a later submit takes the place of the oldest one here too, so the newest stay and those that claim a
+    // Monero block; nobody is told. Nothing here replies, bans, scores or clears. Over the budget, or over what a
+    // connection may displace without a verdict (none comes any more on this one), the lines are left unchecked, all but
+    // the first one that claims a Monero block: it has a place of its own (keep_claim), so one hash more is made at the
+    // most. The scan goes on for it to the end of what was read: two inbound caps of bytes at a close at the most.
+    void take_read(Client& c) {
         const std::string in = std::move(c.rbuf);
         std::size_t rpos = c.served;
         c.rbuf.clear();
@@ -1070,7 +1123,7 @@ private:
             const std::size_t nl = in.find('\n', rpos);
             if (nl == std::string::npos) {
                 c.rbuf = in.substr(rpos);
-                return true;
+                return;
             }
             std::size_t len = nl - rpos;
             if (len && in[nl - 1] == '\r') --len;   // "\r\n" terminator
@@ -1083,8 +1136,8 @@ private:
                 continue;
             m_stats.submits.fetch_add(1, std::memory_order_relaxed);
             strat::SubmitFields f = submit_fields(req["params"]);
-            const Take t = take_submit(c, req_id_of(req["id"]), f);
-            if (t == Take::OverBudget || t == Take::Busy) return false;
+            std::optional<std::uint32_t> untold;
+            (void)take_submit(c, req_id_of(req["id"]), f, untold);
         }
     }
 
@@ -1115,7 +1168,12 @@ private:
                 continue;
             }
             if (m_stats.active.load(std::memory_order_relaxed) >= m_opts.max_clients) {
-                log("refused " + peer + ": client cap (" + std::to_string(m_opts.max_clients) + ")");
+                const std::uint64_t n = m_stats.refused_full.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (!m_full_logged || t - *m_full_logged >= std::chrono::seconds(m_opts.full_line_every_s)) {
+                    m_full_logged = t;
+                    log("refused " + peer + ": all " + std::to_string(m_opts.max_clients) +
+                        " places for miners are taken (" + std::to_string(n) + " connection(s) refused so since the start)");
+                }
                 ::close(fd);
                 continue;
             }
@@ -1148,22 +1206,24 @@ private:
         }
     }
 
-    // The most unframed bytes a connection may have waiting here.
+    // The most unframed bytes a connection may have waiting here; what is over it waits in its socket.
     std::size_t inbound_cap() const { return 4 * m_opts.max_line_bytes; }
+
+    // The connection's queue is full and submit_burst of its submits went unverified since its last verdict: nothing more
+    // of it is read or served until the next one (service_submits), which its queue makes sure of.
+    bool reads_no_further(const Client& c) const {
+        return !c.pending.empty() && c.displaced >= static_cast<std::size_t>(m_opts.submit_burst);
+    }
 
     void do_read(std::uint64_t cid) {
         Client* c = live(cid);
-        if (!c) return;
+        if (!c || reads_no_further(*c)) return;
         char buf[8192];
-        for (;;) {
-            const ssize_t n = ::recv(c->fd, buf, sizeof(buf), 0);
+        while (c->rbuf.size() < inbound_cap()) {
+            const ssize_t n = ::recv(c->fd, buf, std::min(sizeof(buf), inbound_cap() - c->rbuf.size()), 0);
             if (n > 0) {
                 c->rbuf.append(buf, static_cast<std::size_t>(n));
                 c->arrived = m_templates.arrival();   // the lines it ends came now
-                if (c->rbuf.size() > inbound_cap()) {
-                    close_client(cid, "inbound backlog too large");
-                    return;
-                }
                 continue;
             }
             if (n == 0) { close_client(cid, "peer closed"); return; }
@@ -1172,15 +1232,25 @@ private:
             close_client(cid, std::string("recv failed: ") + std::strerror(errno));
             return;
         }
+        serve_lines(cid);
+    }
+
+    void serve_lines(std::uint64_t cid) {
         // Drain complete newline-framed requests: advance an offset, compact
         // the buffer once at the end (the offset is the client's, `served`: a
         // close in between takes the lines behind it), and resume the '\n'
         // scan of a partial line where the previous read left it (scan_pos).
         // The line cap counts the line without its terminating "\n" or "\r\n".
         for (;;) {
-            c = live(cid);
+            Client* c = live(cid);
             if (!c) return;                          // dispatch closed us
             const std::size_t rpos = c->served;
+            if (reads_no_further(*c)) {              // the lines behind it wait here for its next verdict
+                c->rbuf.erase(0, rpos);
+                c->served = 0;
+                c->scan_pos = 0;
+                return;
+            }
             const std::size_t nl = c->rbuf.find('\n', std::max(rpos, c->scan_pos));
             if (nl == std::string::npos) {
                 if (rpos) c->rbuf.erase(0, rpos);
@@ -1570,9 +1640,10 @@ private:
     }
 
     // The per-connection submit-rate budget refill for `peek` (the current
-    // tip), submits/s, and the budget set from d_at. Listener thread; call on
-    // every template peek.
+    // tip), submits/s, the budget set from d_at, and the Monero target that a
+    // claim is read by. Listener thread; call on every template peek.
     void update_submit_rate(const strat::TemplateJob& peek) {
+        m_mainchain_target = peek.mainchain_target;
         if (m_budget_dirty.exchange(false, std::memory_order_acq_rel)) {
             const std::uint64_t md = m_budget_min_diff.load(std::memory_order_relaxed);
             if (md != 0) {
@@ -1641,59 +1712,164 @@ private:
         return f;
     }
 
-    // A "submit" of a logged-in session against its connection's bounds: one token of the budget, the repeated (job id,
-    // nonce) test, the queue bound; with room in all three it is queued for service_submits() (`f` is moved from then).
-    // Counts the verdict; replies, bans and scores nothing: queue_submit() does that, the last read does not.
-    enum class Take { Queued, OverBudget, Duplicate, Busy };
-    Take take_submit(Client& c, std::uint32_t req_id, strat::SubmitFields& f) {
+    // One token of the submit budget back (verify_submit says when; a displaced submit's own: take_submit).
+    void give_back(Client& c) const { c.tokens = std::min(m_opts.submit_burst, c.tokens + 1.0); }
+
+    // A (job id, nonce) that this connection has submitted, its job still in the session's ring.
+    static bool repeated(const Client& c, const strat::ParsedSubmit& ps) {
+        const auto j = c.seen.find(ps.job_id);
+        return j != c.seen.end() && j->second.count(ps.nonce) != 0;
+    }
+    // ... and one that it submits now. At the first one on a job the jobs that have left the ring are forgotten: on those
+    // nothing is hashed any more, so nothing on them gives a token back.
+    static void remember(Client& c, const strat::ParsedSubmit& ps) {
+        const auto [at, first] = c.seen.try_emplace(ps.job_id);
+        at->second.insert(ps.nonce);
+        if (!first) return;
+        strat::XmrStratumSession::SavedJob job;
+        for (auto j = c.seen.begin(); j != c.seen.end();) {
+            if (j == at || c.session->find_job(j->first, job))
+                ++j;
+            else
+                j = c.seen.erase(j);
+        }
+    }
+    // ... and one that went unverified: it may come again.
+    static void forget(Client& c, const std::pair<std::uint32_t, std::uint32_t>& pair) {
+        if (const auto j = c.seen.find(pair.first); j != c.seen.end()) j->second.erase(pair.second);
+    }
+
+    // The session keeps the job and the template source holds it: a submit on it can be hashed now. Asked as its line is
+    // read; when its turn comes and the job is gone, it went while the submit waited here.
+    bool job_held(const Client& c, std::uint32_t job_id) const {
+        strat::XmrStratumSession::SavedJob job;
+        return c.session->find_job(job_id, job) && m_templates.holds_job(job.template_id, job.extra_nonce);
+    }
+
+    // The submit's `result` claims a Monero block, by the newest template's difficulty. Read for the order only: nobody
+    // believes it, the hash that this node computes decides.
+    bool claims_block(const strat::ParsedSubmit& ps) const {
+        return m_mainchain_target != 0 && m_verifier.meets_target(ps.result, m_mainchain_target);
+    }
+    // The queued submit that goes when there is no room for another one: the oldest that claims no Monero block, else the
+    // oldest.
+    static std::size_t first_out(const Client& c) {
+        if (c.claims != c.pending.size())
+            for (std::size_t i = 0; i < c.pending.size(); ++i)
+                if (!c.pending[i].claims) return i;
+        return 0;
+    }
+    // ... and the one that is verified next: the newest that claims a Monero block, else the newest (its job is held the
+    // longest). The queue is not empty.
+    static std::size_t first_in(const Client& c) {
+        if (c.claims != 0)
+            for (std::size_t i = c.pending.size(); i-- > 0;)
+                if (c.pending[i].claims) return i;
+        return c.pending.size() - 1;
+    }
+    // One submit leaves the queue of `c`: verified, displaced or dropped.
+    Client::Pending take_out(Client& c, std::size_t i) {
+        Client::Pending p = std::move(c.pending[i]);
+        c.pending.erase(c.pending.begin() + static_cast<std::ptrdiff_t>(i));
+        --m_pending_total;
+        if (c.stopped) --m_kept_total;
+        if (p.claims) {
+            --c.claims;
+            --m_claims;
+        }
+        return p;
+    }
+    // ... and one joins it, the newest (`f` is moved from).
+    void put_in(Client& c, std::uint32_t req_id, strat::SubmitFields& f, const strat::ParsedSubmit& ps, bool parsed,
+                bool claims) {
+        Client::Pending p{req_id, std::move(f), c.arrived, std::nullopt, claims, false};
+        if (parsed) {
+            remember(c, ps);
+            p.pair = std::make_pair(ps.job_id, ps.nonce);
+            p.held = job_held(c, ps.job_id);
+        }
+        c.pending.push_back(std::move(p));
+        ++m_pending_total;
+        if (claims) {
+            ++c.claims;
+            ++m_claims;
+        }
+        const std::uint64_t depth = c.pending.size();
+        if (depth > m_stats.pending_max.load(std::memory_order_relaxed))
+            m_stats.pending_max.store(depth, std::memory_order_relaxed);
+    }
+    // A submit that its connection's bounds refuse as the connection ends, by the budget's ban or in a last read: when it
+    // claims a Monero block it has a place of its own, one for a connection. It needs no token and displaces nobody, so a
+    // connection costs one hash more at the most, whether the claim is true or not. One that claims none, or that finds the
+    // place taken, is left.
+    void keep_claim(Client& c, std::uint32_t req_id, strat::SubmitFields& f, const strat::ParsedSubmit& ps, bool claims) {
+        if (!claims || c.end_place_taken) return;
+        c.end_place_taken = true;
+        put_in(c, req_id, f, ps, true, true);
+    }
+
+    // A "submit" of a logged-in session against its connection's bounds: the repeated (job id, nonce) test, the queue
+    // bound, one token of the budget; it is queued for service_submits() (`f` is moved from then) or not. With the queue
+    // full the first one out goes unverified: a queued one, its token and its pair given back (`displaced`: its request
+    // id), or this one (Busy). A repeated one takes a token and displaces nobody. Full: the connection has displaced as
+    // many as it may since its last verdict; only a last read meets it, an open connection is not read then. OverBudget: it
+    // is the end of an open connection. At both a submit that claims a Monero block may be queued all the same
+    // (keep_claim); it is counted as refused like the others. Counts the verdict; replies, bans and scores nothing:
+    // queue_submit() does that, the last read does not.
+    enum class Take { Queued, OverBudget, Duplicate, Busy, Full };
+    Take take_submit(Client& c, std::uint32_t req_id, strat::SubmitFields& f, std::optional<std::uint32_t>& displaced) {
         const auto t = now();
         const double dt = std::chrono::duration<double>(t - c.tokens_at).count();
         c.tokens_at = t;
         const double rate = m_submit_rate_effective.load(std::memory_order_relaxed);   // VARDIFF refill
         if (dt > 0) c.tokens = std::min(m_opts.submit_burst, c.tokens + dt * rate);
+        strat::ParsedSubmit ps;
+        const bool parsed = strat::StratumDialect::parse_submit(f, ps) == strat::SubmitError::None;
+        const bool again = parsed && repeated(c, ps);
+        const bool claims = parsed && claims_block(ps);
+        if (!again && c.pending.size() >= m_opts.max_pending_submits) {
+            m_stats.submits_busy.fetch_add(1, std::memory_order_relaxed);
+            m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
+            if (reads_no_further(c)) {
+                keep_claim(c, req_id, f, ps, claims);
+                return Take::Full;
+            }
+            ++c.displaced;
+            if (c.pending.empty() || (!claims && c.claims == c.pending.size())) return Take::Busy;
+            const Client::Pending out = take_out(c, first_out(c));
+            if (out.pair) forget(c, *out.pair);
+            give_back(c);
+            displaced = out.req_id;
+        }
         if (c.tokens < 1.0) {
             m_stats.submits_over_budget.fetch_add(1, std::memory_order_relaxed);
+            if (!again) keep_claim(c, req_id, f, ps, claims);
             return Take::OverBudget;
         }
         c.tokens -= 1.0;
-        strat::ParsedSubmit ps;
-        const bool parsed = strat::StratumDialect::parse_submit(f, ps) == strat::SubmitError::None;
-        const std::pair<std::uint32_t, std::uint32_t> key{ps.job_id, ps.nonce};   // read only when parsed
-        if (parsed && c.seen.count(key)) {
+        if (again) {
             m_stats.submits_duplicate.fetch_add(1, std::memory_order_relaxed);
             m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
             return Take::Duplicate;
         }
-        if (c.pending.size() >= m_opts.max_pending_submits) {
-            m_stats.submits_busy.fetch_add(1, std::memory_order_relaxed);
-            m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
-            return Take::Busy;
-        }
-        if (parsed) {
-            c.seen.insert(key);
-            c.seen_order.push_back(key);
-            while (c.seen_order.size() > m_opts.max_seen_submits) {
-                c.seen.erase(c.seen_order.front());
-                c.seen_order.pop_front();
-            }
-        }
-        c.pending.push_back(Client::Pending{req_id, std::move(f), c.arrived});
-        ++m_pending_total;
-        const std::uint64_t depth = c.pending.size();
-        if (depth > m_stats.pending_max.load(std::memory_order_relaxed))
-            m_stats.pending_max.store(depth, std::memory_order_relaxed);
+        put_in(c, req_id, f, ps, parsed, claims);
         return Take::Queued;
     }
 
     // A "submit" of a logged-in session, on the listener thread: over the budget the connection is banned and the
-    // submit not verified; a repeated (job id, nonce) is refused unverified; one over the queue bound is answered busy.
+    // submit not verified, unless it claims a Monero block (keep_claim); a repeated (job id, nonce) is refused
+    // unverified; the one that goes for want of room in the queue is answered busy.
     void queue_submit(std::uint64_t cid, std::uint32_t req_id, strat::SubmitFields f) {
         Client* c = live(cid);
         if (!c) return;
-        switch (take_submit(*c, req_id, f)) {
+        std::optional<std::uint32_t> displaced;
+        const Take took = take_submit(*c, req_id, f, displaced);
+        if (displaced) send_line(cid, strat::StratumDialect::build_error(*displaced, "Busy: share not checked"));
+        switch (took) {
             case Take::Queued:
                 return;
             case Take::OverBudget:
+                m_stats.over_budget_bans.fetch_add(1, std::memory_order_relaxed);
                 ban_client(cid, "submit budget exceeded (" + std::to_string(m_opts.submit_burst) + " burst, " +
                                     std::to_string(m_submit_rate_effective.load(std::memory_order_relaxed)) + "/s)");
                 return;
@@ -1705,46 +1881,65 @@ private:
                 score_share(cid, false, "duplicate share");
                 return;
             case Take::Busy:
+            case Take::Full:
                 send_line(cid, strat::StratumDialect::build_error(req_id, "Busy: share not checked"));
                 return;
         }
     }
 
-    // One queued submit verified per call, round-robin over the connections: those of the open ones first, so a live
-    // miner waits for no closed connection's submit but one already begun; with none queued, those of the closed ones.
+    // Whose queued submit is verified next, in turns: a turn takes one of each connection with one queued. First those
+    // with one that claims a Monero block, open or closed, the closed ones together once a turn: so a claim that is not
+    // true costs the others one hash a turn at most. Then the open ones, so a live miner waits for no other submit of a
+    // closed connection but one already begun; with none queued on them, those of the closed ones.
+    std::map<std::uint64_t, Client>::iterator next_due() {
+        const bool kept = m_pending_total == m_kept_total;   // only closed connections have one queued
+        for (int again = 0; again < 2; ++again) {            // this turn, then the next one
+            auto pick = m_clients.end();
+            for (auto it = m_clients.begin(); it != m_clients.end(); ++it) {
+                const Client& c = it->second;
+                if (c.dead || c.pending.empty() || c.turn == m_turn) continue;
+                if (c.claims != 0 && !(c.stopped && m_kept_claim_turn == m_turn)) {
+                    if (c.stopped) m_kept_claim_turn = m_turn;
+                    return it;
+                }
+                if (pick == m_clients.end() && c.stopped == kept) {
+                    pick = it;
+                    if (m_claims == 0) break;   // none goes before it
+                }
+            }
+            if (pick != m_clients.end()) return pick;
+            ++m_turn;
+        }
+        return m_clients.end();
+    }
+
+    // One queued submit verified per call.
     void service_submits() {
         if (!m_pending_total) return;
-        const bool kept = m_pending_total == m_kept_total;   // only closed connections have one queued
-        std::uint64_t& cursor = kept ? m_rr_kept : m_rr_cursor;
-        const auto due = [kept](const Client& c) { return !c.dead && c.stopped == kept && !c.pending.empty(); };
-        auto it = m_clients.upper_bound(cursor);
-        for (std::size_t n = 0; n <= m_clients.size(); ++n) {
-            if (it == m_clients.end()) it = m_clients.begin();
-            if (it == m_clients.end()) return;
-            if (due(it->second)) break;
-            ++it;
-        }
-        if (it == m_clients.end() || !due(it->second)) return;
+        const auto it = next_due();
+        if (it == m_clients.end()) return;
         const std::uint64_t cid = it->first;
-        cursor = cid;
-        Client::Pending job = std::move(it->second.pending.front());
-        it->second.pending.pop_front();
-        --m_pending_total;
-        if (kept) --m_kept_total;
-        verify_submit(cid, job.req_id, job.f, job.arrival);
+        it->second.turn = m_turn;
+        const bool waited = reads_no_further(it->second);
+        const Client::Pending job = take_out(it->second, first_in(it->second));
+        verify_submit(cid, job);
         if (Client* c = held(cid); c && c->stopped && c->pending.empty()) c->dead = true;   // its last one: reap() erases it
+        if (waited) serve_lines(cid);   // it has its verdict: the lines that waited for it are served
     }
 
     // With the connection closed the submit is verified, and its share and Monero block go to the sink, as with it
     // open: the session (its jobs, its login) is the entry's. Only the reply, the score and the ban are the
     // connection's: none is left, so a malformed or low-difficulty submit just leaves the queue.
-    void verify_submit(std::uint64_t cid, std::uint32_t req_id, const strat::SubmitFields& f, std::uint64_t arrival) {
+    void verify_submit(std::uint64_t cid, const Client::Pending& s) {
         Client* c = held(cid);
         if (!c) return;
+        const strat::SubmitFields& f = s.f;
         c->last_reply_error = false;
         c->last_reply_msg.clear();
+        c->displaced = 0;   // its verdict comes, whatever it is
         const bool was_closed = c->stopped;   // no reply can fail then: false says malformed
-        if (!m_server.handle_submit(*c->session, req_id, f, arrival)) {
+        strat::SubmitProof proof = strat::SubmitProof::None;
+        if (!m_server.handle_submit(*c->session, s.req_id, f, s.arrival, &proof)) {
             if (was_closed) {
                 m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
                 log("client " + std::to_string(cid) + " submit REJECTED: malformed fields");
@@ -1755,6 +1950,12 @@ private:
         }
         c = held(cid);
         if (!c) return;
+        // Its token comes back when its work is proven, and when it has no hash through this node's doing: none could be
+        // computed, or its job went while it waited here. No hash was made for it then, so none is wasted.
+        const bool went = proof == strat::SubmitProof::None && s.held;
+        if (proof == strat::SubmitProof::Met || proof == strat::SubmitProof::NotChecked || went) give_back(*c);
+        // not judged: the same share may come again and is no repeated one then
+        if (proof == strat::SubmitProof::NotChecked && s.pair) forget(*c, *s.pair);
         if (c->last_reply_error) {
             m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
             log("client " + std::to_string(cid) + " submit REJECTED: " +
@@ -1812,6 +2013,7 @@ private:
     // ── members (declaration order == construction order; m_tap before m_server)
     StratumListenerOptions   m_opts;
     strat::ITemplateSource&  m_templates;
+    strat::IPowVerifier&     m_verifier;             // claims_block; the hashes are m_server's
     SinkTap                  m_tap;
     strat::XmrStratumServer  m_server;
     TemplateHook             m_hook;
@@ -1854,8 +2056,10 @@ private:
     ::c2pool::v37n::net::AddrBanTable m_bans;
     std::size_t              m_pending_total = 0;      // submits queued, all connections (listener thread)
     std::size_t              m_kept_total = 0;         // ... those of closed connections among them
-    std::uint64_t            m_rr_cursor = 0;          // last open connection served by service_submits()
-    std::uint64_t            m_rr_kept = 0;            // ... and the last closed one
+    std::size_t              m_claims = 0;             // ... those that claim a Monero block among them
+    std::uint64_t            m_mainchain_target = 0;   // the newest template's Monero target (0: none)
+    std::uint64_t            m_turn = 1;               // the turn of service_submits() (next_due)
+    std::uint64_t            m_kept_claim_turn = 0;    // the last turn in which a closed connection's claim went first
 
     // INTAKE STOP (stop_intake): set once; close_intake() reports the sockets closed under m_intake_mtx
     std::atomic<bool>        m_intake_stop{false};
@@ -1863,11 +2067,22 @@ private:
     std::condition_variable  m_intake_cv;
     bool                     m_intake_seen = false;    // guarded by m_intake_mtx
     std::chrono::steady_clock::time_point m_refusal_logged{};
+    std::optional<std::chrono::steady_clock::time_point> m_full_logged;   // the last line about a taken last place
     // VARDIFF: the submit-rate budget refill in force (submits/s). Written on
     // the listener thread from the tip (update_submit_rate), read there in
     // queue_submit and from any thread via submit_rate_effective().
     std::atomic<double>      m_submit_rate_effective{0.0};
 };
+
+// The status block's line about the miners' door: the submits that went unchecked, the connections that were banned and
+// the ones that were refused at once, all since the start. `places`: max_clients.
+inline std::string stratum_door_line(const StratumListenerStats& s, std::size_t places) {
+    const auto n = [](std::uint64_t v) { return std::to_string(v); };
+    return "  miners' door: not checked busy=" + n(s.submits_busy) + " repeated=" + n(s.submits_duplicate) + " over-budget=" +
+           n(s.submits_over_budget) + " | bans=" + n(s.bans) + " (over budget " + n(s.over_budget_bans) + ", no login " +
+           n(s.login_timeouts) + ") | refused banned=" + n(s.refused_banned) + " no-place=" + n(s.refused_full) + " (places " +
+           std::to_string(s.active) + " of " + std::to_string(places) + " taken)";
+}
 
 // THE PORT OF A LISTENER WHOSE LOOP ENDED BY ITSELF, opened again by the loop of the thread that owns the listener: one
 // try (StratumListener::reopen) per `every_ms`, however often that loop passes; the caller gives the time (monotonic

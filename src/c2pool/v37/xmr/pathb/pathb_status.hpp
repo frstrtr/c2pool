@@ -21,6 +21,8 @@
 //                            mmr_root= on status: up=
 //   behind Monero:           while the newest share held here stands too far
 //                            below the Monero tip for the next one to reach it
+//   receipts:                what waits for a carrier here, and what the peers'
+//                            door dropped, by its places
 //
 // Header-only.
 // ---------------------------------------------------------------------------
@@ -153,6 +155,30 @@ inline std::optional<std::string> status_behind_line(std::uint64_t share_on, std
             "most, and no work here can find a Monero block before it is level again; the recorded shares are paid by the "
             "blocks found after that",
             u(share_on), u(monero), u(monero - share_on), u(fresh));
+}
+
+// serve_pathb's status block: the receipts that wait here for a place in a carrier, and those that went without one or at
+// the peers' door. A receipt dropped at the door is no end while a neighbour holds it: that one gives it again once a
+// carrier shows it missing here.
+struct ReceiptsStatus {
+    std::uint64_t own = 0;                   // this node's own miners', outside the cap
+    std::uint64_t others = 0, cap = 0;       // the other nodes', at most cap
+    std::optional<std::uint64_t> oldest_bin; // the Monero block of the oldest one (none: none waits)
+    std::uint64_t record = 0;                // the Monero block of the pool's newest share here
+    std::uint64_t evicted = 0;               // others' receipts that went over the cap
+    // dropped at the peers' door: frames over the frame meter, objects over the peer's rate of valid ones, jobs over a full
+    // verify queue, jobs that waited too many for a token or for RandomX, for a missing input, for a RandomX key
+    std::uint64_t frames = 0, objects = 0, queue = 0, parked = 0, input = 0, key = 0;
+};
+inline std::string receipts_line(const ReceiptsStatus& v) {
+    using status_detail::u;
+    const std::string age = !v.oldest_bin ? std::string("-")
+                                          : std::to_string(v.record > *v.oldest_bin ? v.record - *v.oldest_bin : 0);
+    return status_detail::fmt(
+            "  receipts: waiting own=%llu others=%llu (at most %llu) oldest=%s blocks old, others over the cap=%llu | dropped at "
+            "the peers' door: frames=%llu objects=%llu queue=%llu parked=%llu input=%llu key=%llu",
+            u(v.own), u(v.others), u(v.cap), age.c_str(), u(v.evicted), u(v.frames), u(v.objects), u(v.queue), u(v.parked),
+            u(v.input), u(v.key));
 }
 
 // serve_pathb's status block: the line after `  time: t=`: the first 16 hex digits of the current template's tip, the

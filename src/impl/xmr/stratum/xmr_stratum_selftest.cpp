@@ -403,8 +403,9 @@ static void test_extra_nonce_uniqueness() {
 // says of no job that it holds it, only the last JOBS_RING(=4) (p2pool
 // StratumClient::m_jobs). Issue 5 jobs; the 1st must age out and every later one
 // stay resolvable — both at the SavedJob layer and end-to-end (a submit naming
-// the evicted job id is rejected "Invalid job id"). With one that holds older
-// jobs (c): as long as it does, and the last 4 in any case.
+// the evicted job id is rejected "Stale share", one naming an id that was never
+// given "Invalid job id"). With one that holds older jobs (c): as long as it
+// does, and the last 4 in any case.
 // ---------------------------------------------------------------------------
 static void test_job_ring_eviction() {
     // (a) direct SavedJob layer
@@ -424,7 +425,7 @@ static void test_job_ring_eviction() {
               "ring newest job bookkeeping");
         CHECK(!s.find_job(0, out), "ring job id 0 never resolves");
     }
-    // (b) end-to-end: submit against an evicted job id -> Invalid job id
+    // (b) end-to-end: submit against an evicted job id -> Stale share; against the id after the last one -> Invalid job id
     {
         FakeTemplateSource ts; FakeVerifier vf; FakeSink sk; FakeTransport tx;
         XmrStratumServer srv(ts, vf, sk, tx);
@@ -435,8 +436,11 @@ static void test_job_ring_eviction() {
         f.nonce = "01000000"; f.result.assign(64, '0');
         tx.clear();
         srv.handle_submit(s, 2, f);
-        CHECK(contains(tx.last(), "Invalid job id"), "ring evicted submit rejected");
+        CHECK(contains(tx.last(), "Stale share"), "ring evicted submit answered stale");
         CHECK(sk.accepted == 0, "ring evicted submit not accepted");
+        f.job_id = "00000006";
+        srv.handle_submit(s, 3, f);
+        CHECK(contains(tx.last(), "Invalid job id"), "a job id never given is invalid");
     }
     // (c) the source holds the jobs: a share and a network block on one older than the last 4 are taken; the jobs it
     //     holds no more go at the next job, the last 4 stay in any case
@@ -459,7 +463,7 @@ static void test_job_ring_eviction() {
         tx.clear();
         srv.handle_submit(s, 3, f);
         XmrStratumSession::SavedJob out;
-        CHECK(contains(tx.last(), "Invalid job id") && sk.accepted == 1, "ring job gone at the source: submit rejected");
+        CHECK(contains(tx.last(), "Stale share") && sk.accepted == 1, "ring job gone at the source: submit answered stale");
         CHECK(s.jobs_kept() == 5 && !s.find_job(2, out) && s.find_job(3, out) && out.extra_nonce == 2 &&
                   s.find_job(7, out) && !s.find_job(8, out), "ring the held ones stay");
         ts.held_from = UINT32_MAX;

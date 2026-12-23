@@ -840,6 +840,7 @@ static o2::StratumListenerOptions listener_options_of(const XmrNodeConfig& cfg) 
     }
     if (g_stratum_login_timeout_ms) lo.login_timeout_ms = static_cast<int>(*g_stratum_login_timeout_ms);
     lo.tell_not_counted = g_stratum_tell_not_counted;
+    lo.full_line_every_s = cfg.status_every_s;
     return lo;
 }
 
@@ -1875,6 +1876,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         bool rests_on_claims = false;
         std::size_t pending = 0;
         std::size_t deferred = 0;
+        pb::ReceiptsStatus receipts;           // what waits here; the relay's counts are added as it is printed
         std::uint64_t pending_digest = 0;
         std::vector<std::string> pending_ids;  // the first 64, 12 hex digits each (the relay log's form)
         std::uint64_t leaf_count = 0;
@@ -1914,6 +1916,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.rests_on_claims = n.rests_on_claims();
             v.pending = n.pending().size();
             v.deferred = n.deferred().size();
+            v.receipts.own = n.pending().own();
+            v.receipts.others = n.pending().others();
+            v.receipts.cap = n.pending().cap();
+            v.receipts.oldest_bin = n.pending().oldest_bin();
+            v.receipts.record = b.H;
+            v.receipts.evicted = n.pending().evicted();
             for (const pb::PendingReceipt* r : n.pending().all()) {
                 std::uint64_t x = 0;
                 for (std::size_t i = 0; i < 8; ++i) x |= std::uint64_t{r->id[i]} << (8 * i);
@@ -2386,6 +2394,18 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(nv.carried_seq), static_cast<unsigned long long>(serve_state.reissues),
                         static_cast<unsigned long long>(serve_state.drops), jobs.jobs_kept(),
                         static_cast<unsigned long long>(jobs.cut_early()));
+            std::printf("%s\n", o2::stratum_door_line(ls, listener.options().max_clients).c_str());
+            {
+                const pb::PathbRelayStats& rs = relay->stats();
+                pb::ReceiptsStatus door = nv.receipts;
+                door.frames = rs.frame_dropped.load();
+                door.objects = rs.p15_drops.load();
+                door.queue = rs.verify_queue_drops.load();
+                door.parked = rs.rx_park_drops.load();
+                door.input = rs.parked_receipt_drops.load();
+                door.key = rs.seed_held_evicted.load() + rs.seed_held_expired.load();
+                std::printf("%s\n", pb::receipts_line(door).c_str());
+            }
             if (miners_port.later())
                 std::printf("  %s\n",
                             pb::miners_port_later_line(cfg.stratum_bind_host, cfg.stratum_bind_port,
@@ -2486,8 +2506,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 const std::map<std::uint64_t, std::uint64_t> om = relay->omission_counts();
                 std::string per;
                 for (const auto& [link, n] : om) per += " " + std::to_string(link) + ":" + std::to_string(n);
-                std::printf("  omissions: total=%llu peers=%zu%s\n", static_cast<unsigned long long>(relay->omitted_total()),
-                            om.size(), per.c_str());
+                std::printf("  omissions: total=%llu peers=%zu given-again=%llu%s\n",
+                            static_cast<unsigned long long>(relay->omitted_total()), om.size(),
+                            static_cast<unsigned long long>(relay->stats().gap_offered.load()), per.c_str());
                 static const char* const kVerdictName[] = {"strike", "refuse", "defer", "duplicate", "ban", "carrier",
                                                            "pending", "drop"};
                 static_assert(std::size(kVerdictName) == pb::PathbRelayNode::kVerdictKinds, "a name per verdict");
@@ -2878,6 +2899,8 @@ static void print_help() {
             " stratum and mining:\n"
             "  --stratum-bind-host <ip>  --stratum-port <p>   default 127.0.0.1:3333\n"
             "  --stratum-min-diff-shift <s> min-diff = max(1, d >> s), submit refill 2 << s per T (default 0)\n"
+            "                               (the budget bounds unproven submits: one that meets its job's target costs\n"
+            "                               nothing of it, and that target may be d >> s)\n"
             "  --stratum-share-rate <r>     fixed submit refill per connection, submits/s\n"
             "  --stratum-vardiff-shares <n> vardiff on: n shares per lane window per connection\n"
             "  --stratum-submit-burst <n>   submit burst and queue bound per connection (default 24)\n"
