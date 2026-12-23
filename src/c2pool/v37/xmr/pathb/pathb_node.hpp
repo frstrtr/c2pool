@@ -48,7 +48,8 @@
 //                     root
 //   on_own_share      E5: the node's own receipt with its own hash: a carrier
 //                     on the best tip when its job's list is the current one
-//                     (its seq), else pending
+//                     (its seq) and the Monero blocks of the receipts in it are
+//                     held, else pending
 //   hold_state        E13
 //   tick              the abandon timers
 //   poison            a store write failure (3.3): the latch first in every
@@ -743,11 +744,11 @@ public:
     // The re-pended receipts still pending (at most the pending cap): each leaves at its placement, its seal, its
     // eviction or an adoption (the joiner path).
     std::size_t repend_watch_size() const noexcept { return repend_watch_.size(); }
-    // The own shares on a job of the best tip with h >= H whose list was no longer the current one (its seq): each went
-    // in as a receipt (own). Of those admitted pending, each is watched until it leaves the pending set: placed on the
-    // best chain live or dead, or its origin bin sealed while pending; an adoption ends the watch (logs only). evicted:
-    // one that left in no such way. Own receipts are outside the pending cap, so it reads 0; above 0 an own share was
-    // dropped.
+    // The own shares on a job of the best tip with h >= H whose list was no longer the current one (its seq), or had a
+    // receipt whose Monero block is not held any more: each went in as a receipt (own). Of those admitted pending, each
+    // is watched until it leaves the pending set: placed on the best chain live or dead, or its origin bin sealed while
+    // pending; an adoption ends the watch (logs only). evicted: one that left in no such way. Own receipts are outside
+    // the pending cap, so it reads 0; above 0 an own share was dropped.
     struct DemotedCounts {
         std::uint64_t own = 0;
         std::uint64_t live = 0;
@@ -3917,11 +3918,30 @@ private:
         return store_->tip_pos();
     }
 
+    // Whether the Monero blocks of receipts are held now, as the relay asks before it runs a parked object again
+    // (monero_input_held). One question a block: whatever comes or goes meanwhile, a list gets one answer for all its
+    // receipts.
+    class BlocksHeld {
+    public:
+        explicit BlocksHeld(const PathbNode& n) : n_(n) {}
+        bool operator()(const Hash32& p_r) {
+            const auto [it, fresh] = held_.try_emplace(p_r, false);
+            if (fresh) it->second = n_.monero_input_held(Missing::MoneroBlock, p_r);
+            return it->second;
+        }
+
+    private:
+        const PathbNode& n_;
+        std::map<Hash32, bool> held_;
+    };
+
     // ---- E3: the carried list ----
-    // Every pending receipt a carrier on `tip` may carry: its origin bin open on
-    // the chain at tip, h(r) <= h(c) + Fresh, not placed on that chain, and its
-    // tip's branch judged by the S3b-4a walk from tip (the ruling-40 boundary
-    // and the closure leave it out); the first R_MAX in the canonical order.
+    // The pending receipts that a carrier on `tip` may carry and that this node can judge now: the origin bin open on
+    // the chain at tip, h(r) <= h(c) + Fresh, not placed on that chain, the tip's branch judged by the S3b-4a walk from
+    // tip (the ruling-40 boundary and the closure leave it out), and the receipt's own Monero block held. A receipt whose
+    // block is not held stays pending, and the first list after the block is back takes it: with it in the list this
+    // node could not place its own carrier (row 19). Which receipts a carrier takes is its maker's choice, never a
+    // reason to refuse it (C36). Of these the first R_MAX in the canonical order.
     // Each eligible receipt is keyed once, (h(r), carried_tiebreak(id, tip)): the relation of carried_key_less.
     // The first m = min(n, R_MAX) are selected in that order by std::partial_sort; the ids are distinct, so the
     // relation is a strict total order and the m selected, in order, are the first m of a full sort.
@@ -3938,6 +3958,7 @@ private:
             const AdmitEnv e = env();
             const OwnChain chain(e, tip);
             ClosureWalk walk(e, chain);
+            BlocksHeld held(*this);
             struct Keyed {
                 std::uint64_t bin = 0;  // h(r)
                 Hash32 tb{};            // carried_tiebreak(id, tip)
@@ -3950,6 +3971,7 @@ private:
                 const WalkResult w = walk.walk_tip(r->body.side.tip, false);
                 carried_stats_.walked_copied += w.walked.size();
                 if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
+                if (!held(r->body.blob.prev_id)) continue;
                 ok.push_back(Keyed{r->h, key_tiebreak(r->id, tip), r});
             }
             const std::size_t m = static_cast<std::size_t>(std::min<std::uint64_t>(ok.size(), cfg_.p.r_max));
@@ -4449,12 +4471,14 @@ private:
     // The receipts this node holds pending that a carrier with room for more (fewer than R_MAX carried) did not carry
     // although the honest carried list at its parent holds them (E3, carried_build's predicate at the carrier's parent):
     // the origin bin open there, h(r) <= h(c) + Fresh, not placed on the parent's chain, the tip's branch passing the
-    // S3b-4a walk from it (on the chain, or placed within J_0); never a receipt whose tip is the carrier's parent: it
-    // competes for the carrier's own position, so the carrier could not carry it; never the carrier's own receipt, also
-    // when a copy with its id holds another tip (a joined node does not run #12 for a tip below x1, D35)
+    // S3b-4a walk from it (on the chain, or placed within J_0), the receipt's own Monero block held here (this node's
+    // list leaves out one whose block is not); never a receipt whose tip is the carrier's parent: it competes for the
+    // carrier's own position, so the carrier could not carry it; never the carrier's own receipt, also when a copy with
+    // its id holds another tip (a joined node does not run #12 for a tip below x1, D35)
     // (carried_omissions; S2.3 #14). O((n + s) log s) for n receipts pending and s placements on the parent's side path
-    // (0 on the best chain), and the walks.
-    // THE GAP (`gap` asked for): those of them that the carrier's maker can be missing for good, the oldest bins first, at
+    // (0 on the best chain), the walks, and one question a Monero block for the receipts left out.
+    // THE GAP (`gap` asked for): those of them that the carrier's maker can be missing for good, also one whose Monero
+    // block is not held here any more (the maker can hold it and carry the receipt), the oldest bins first, at
     // most one FB_RECEIPTS frame of them: of a Monero block below the carrier's own (a newer one may be on its way), and
     // not given to `peer` at that block already: so receipts that the peer cannot take stand before no younger one. A FULL
     // list shows a gap too: E3's order takes the oldest bins first, so a list in that order leaves out no receipt of a bin
@@ -4495,6 +4519,7 @@ private:
         std::optional<ClosureWalk> walk;
         std::optional<LaneView::SidePlaced> side;  // the parent's side path, read at the first receipt that needs it
         std::vector<Hash32> known;
+        BlocksHeld held(*this);
         pending_.each_below(full ? below : std::numeric_limits<std::uint64_t>::max(), [&](const PendingReceipt& p) {
             if (p.body.side.tip == parent) return true;  // competes for the carrier's own position
             if (p.id == own) return true;
@@ -4512,8 +4537,9 @@ private:
             const WalkResult w = walk->walk_tip(p.body.side.tip, false);
             carried_stats_.walked_copied += w.walked.size();
             if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) return true;  // Boundary, Closure, not held
-            if (!full) known.push_back(p.id);
-            if (out.gap.size() < most && p.h < below && listed.count(p.id) == 0 &&
+            const bool left_out = listed.count(p.id) == 0;
+            if (!full && left_out && held(p.body.blob.prev_id)) known.push_back(p.id);
+            if (out.gap.size() < most && p.h < below && left_out &&
                 !(io_.given_again && io_.given_again(peer, p.id, h_c)))
                 out.gap.push_back(p.id);
             return !full || out.gap.size() < most;
@@ -4523,9 +4549,10 @@ private:
         return out;
     }
 
-    // An own share into the admission: its job on the best tip with the current carried list, and the node does not wait
-    // for another pool: a carrier; else a receipt (on the best tip: watched while pending). Parked: how it waits
-    // (own_parked, own_receipt). Its first run, and each later one of a share that was kept or waited for an input.
+    // An own share into the admission: its job on the best tip with the current carried list, the Monero blocks of that
+    // list held, and the node does not wait for another pool: a carrier; else a receipt (on the best tip: watched while
+    // pending). Parked: how it waits (own_parked, own_receipt). Its first run, and each later one of a share that was kept
+    // or waited for an input.
     NodeEventResult own_share_in(const CarrierBodyV3& c, const Hash32& job_tip, const Hash32& own_id, std::uint64_t h,
                                  std::uint64_t seq) {
         NodeEventResult out;
@@ -4544,13 +4571,22 @@ private:
                     own_watch_[own_id] = n->pos;
                     ++own_carriers_;
                 }
-            if (out.action == NodeAction::Parked)
+            if (out.action == NodeAction::Parked) {
                 out.own_parked = out.admit.digest != Hash32{} ? out.admit.digest : ::v37::sha256d(*f);
-        } else {
+                // the Monero block that is not held is one of a receipt in its list, not its own: the next list leaves
+                // that receipt out (carried_build), so this list is an older one from now on. The share does not wait
+                if (out.admit.missing == Missing::MoneroBlock && out.admit.body > 0) {
+                    (void)take_parked(*out.own_parked);
+                    out = NodeEventResult{};
+                    f.reset();
+                }
+            }
+        }
+        if (!f) {
             std::vector<std::uint8_t> body;
             encode_receipt_body_v3(c.own, body);
             out = on_receipt_body(kOwnPeer, body);
-            if (on_best) {  // the job's list is not the current one, or the node waits: a receipt (watched while pending)
+            if (on_best) {  // its list is not the current one, or the node waits: a receipt (watched while pending)
                 ++demoted_.own;
                 if (out.action == NodeAction::Pending) demoted_watch_.insert(own_id);
             }
