@@ -142,7 +142,30 @@
 //        (drain_claims); one that the node cannot hash is named again, and so
 //        is one with proven work whose job was taken back meanwhile ("Stale
 //        share"); the most that can be queued
-// (The verification times, bounds and waits in SD9-SD45 are test inputs.)
+//   SD46 a queued submit holds its job: four newer jobs later, when neither
+//        the session nor the template source keeps it for anybody else, it is
+//        verified and accepted, and so with its connection closed; a submit
+//        that is displaced lets its job go
+//   SD47 ... and what the ordered stop takes over holds its job until the
+//        caller lets it go, past the listener's stop
+//   SD48 shares that this node cannot hash, by a "no" and by an exception: they
+//        wait, nothing is replied, their tokens are back; one try each
+//        hash_retry_ms (test clock), the job's seed asked for before it; sent
+//        again meanwhile one is answered "Couldn't check PoW" with no points
+//        and no token taken; once a hash is made they are all accepted, each
+//        answered once
+//   SD49 one try each pause for all connections together, and no new share that
+//        fails puts it off; a hash made ends the pause for all of them
+//   SD50 the tokens of the shares that waited: one that proves nothing in the
+//        end pays its token; one that is displaced gives none back again
+//   SD51 a share that can count no more after another try is answered
+//        "Couldn't check PoW", once, and may come again
+//   SD52 a share that waits for its next try holds up no other one, of an open
+//        connection or of a closed one; its own connection closed, it waits on
+//        and counts
+//   SD53 the ordered stop with shares that wait for a hash: each is named once
+//        (take_over); one that claims a Monero block has one try more
+// (The verification times, bounds and waits in SD9-SD53 are test inputs.)
 // Nonzero exit on any failure.
 // ===========================================================================
 #include <arpa/inet.h>
@@ -158,11 +181,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <random>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "c2pool/v37/xmr/xmr_stratum_listener.hpp"
@@ -198,6 +225,8 @@ struct Templates final : strat::ITemplateSource {
     std::atomic<std::uint32_t> tid{1};
     std::atomic<bool> withdrawn{false};                       // the jobs are taken back: a share on them does not count
     std::atomic<bool> gone{false};                            // the templates of the jobs given out are not held any more
+    std::atomic<std::uint32_t> gone_upto{0};                  // ... of these ids: gone, but for a submit that holds its job
+    std::atomic<bool> later{false};                           // a share that could not be hashed may be tried again
     bool get_job(std::uint32_t extra_nonce, strat::TemplateJob& out) override {
         ++reads;
         return fill(extra_nonce, out);
@@ -214,12 +243,39 @@ struct Templates final : strat::ITemplateSource {
         out.withdrawn = withdrawn.load();
         return true;
     }
-    bool rebuild_blob(std::uint32_t, std::uint32_t en, strat::TemplateJob& out) override {
-        return !gone.load() && fill(en, out);
+    bool rebuild_blob(std::uint32_t id, std::uint32_t en, strat::TemplateJob& out) override {
+        return !gone.load() && (id > gone_upto.load() || holds(id, en) != 0) && fill(en, out);
     }
+    std::shared_ptr<const void> hold_job(std::uint32_t id, std::uint32_t en) override {
+        if (gone.load() || id <= gone_upto.load()) return nullptr;
+        {
+            std::lock_guard<std::mutex> lk(m);
+            ++held[{id, en}];
+        }
+        return std::shared_ptr<const void>(this, [this, id, en](const void*) {
+            std::lock_guard<std::mutex> lk(m);
+            --held[{id, en}];
+        });
+    }
+    int holds(std::uint32_t id, std::uint32_t en) {
+        std::lock_guard<std::mutex> lk(m);
+        return held[{id, en}];
+    }
+    int holds() {   // the submits that hold a job
+        std::lock_guard<std::mutex> lk(m);
+        int n = 0;
+        for (const auto& [job, k] : held) n += k;
+        return n;
+    }
+    bool hash_may_wait(const strat::TemplateJob&) override { return later.load(); }
     std::uint32_t max_extra_nonces() const override { return 1u << 20; }
+private:
+    std::mutex m;
+    std::map<std::pair<std::uint32_t, std::uint32_t>, int> held;   // guarded by m
 };
 struct Verifier final : strat::IPowVerifier {
+    std::atomic<int> tries{0};   // the calls, those that compute no hash too
+    std::atomic<bool> throws{false};   // no hash is computed: by an exception instead of a "no"
     std::atomic<int> hashes{0};
     std::atomic<int> sleep_ms{0};
     std::atomic<bool> good{true};
@@ -234,6 +290,8 @@ struct Verifier final : strat::IPowVerifier {
     }
     bool randomx_hash(const std::uint8_t*, std::size_t, std::uint64_t, const std::array<std::uint8_t, strat::HASH_SIZE>&,
                       std::array<std::uint8_t, strat::HASH_SIZE>& out, bool) override {
+        ++tries;
+        if (!keyed.load() && throws.load()) throw std::bad_alloc();
         if (!keyed.load()) return false;
         const int at = ++hashes;
         if (const int ms = sleep_ms.load()) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
@@ -437,6 +495,13 @@ std::string replies(int fd, long from, int n) {
         out += (!is_error(l) ? "+" : l.find("Busy") != std::string::npos ? "-" : "!") + std::to_string(id_in(l) - from) + " ";
     }
     return out;
+}
+// The reply to request `id`; what comes before it is passed over. "" or "<EOF>" as read_line says it.
+std::string reply_of(int fd, std::uint32_t id) {
+    for (;;) {
+        const std::string l = read_line(fd, kEventLimitMs);
+        if (l.empty() || l == "<EOF>" || reply_to(l, id)) return l;
+    }
 }
 // The shares in the order of their verification, each as "<connection>:<nonce>", for nonces below 256. The connections
 // are numbered from 1 as they come.
@@ -2432,6 +2497,345 @@ int main() {
     // 256 connections with 24 each, as many of closed ones, and of each of these 512 one claim more
     check("SD45 the most submits that the default options can have queued",
           o2::StratumListener::queue_most(o2::StratumListenerOptions{}) == 2 * 256 * 24 + 2 * 256);
+
+    // ── SD46 a queued submit holds its job ──────────────────────────────────
+    {
+        Rig R(opts());
+        check("SD46 listener up", R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.146", "");
+        R.ver.allow(0);
+        send_line(fd, submit_req(7600, jid, 1));
+        bool ok = jid == "00000001" && comes_true([&] { return R.ver.hashes.load() == 1; });
+        send_raw(fd, submit_req(7601, jid, 2) + "\n" + submit_req(7602, jid, 3) + "\n");   // the newer one goes first
+        R.ver.allow(1);
+        ok = ok && comes_true([&] { return R.ver.hashes.load() == 2; });
+        const bool holds = R.tpl.holds() == 2;   // the one in its hash and the one that waits
+        R.tpl.gone_upto = 1;
+        for (int k = 1; k <= static_cast<int>(strat::XmrStratumSession::JOBS_RING); ++k) {
+            // the pass gives job k + 1 and then reads a submit on it, which goes before the one that waits
+            R.tpl.tid = static_cast<std::uint32_t>(k + 1);
+            R.L.notify_new_template();
+            send_line(fd, submit_req(7602 + static_cast<std::uint32_t>(k), std::to_string(k + 1), 10));
+            R.ver.allow(k + 1);
+            ok = ok && comes_true([&] { return R.ver.hashes.load() == k + 2; });
+        }
+        send_line(fd, submit_req(7610, jid, 4));   // the same job, now: it is over for this one
+        R.ver.allow(-1);
+        const std::string late = reply_of(fd, 7610);
+        const std::string told = reply_of(fd, 7601);
+        check("SD46 a submit that waited until its job was let go by its session and by its source is verified and accepted; "
+              "one that comes on that job now is stale",
+              ok && holds && reply_to(told, 7601) && !is_error(told) && late.find("Stale share") != std::string::npos &&
+                  R.sink.shares.load() == 7 && comes_true([&] { return R.tpl.holds() == 0; }),
+              "told='" + told.substr(0, 80) + "' shares=" + std::to_string(R.sink.shares.load()) + " held=" +
+                  std::to_string(R.tpl.holds()));
+        if (fd >= 0) ::close(fd);
+        R.L.stop();
+    }
+    {
+        auto o = opts();
+        o.max_pending_submits = 4;   // as in SD23
+        Rig R(o);
+        check("SD46 listener up (a queue of 4)", R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.147", "");
+        R.ver.allow(0);
+        send_line(fd, submit_req(7620, jid, 1));
+        const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
+        std::string six;
+        for (std::uint32_t i = 1; i <= 6; ++i) six += submit_req(7620 + i, jid, 1 + i) + "\n";
+        send_raw(fd, six);
+        ::shutdown(fd, SHUT_WR);
+        R.ver.allow(1);
+        const bool closed = comes_true([&] { return R.L.stats().closed == 1 && R.ver.hashes.load() == 2; });
+        const int holds = R.tpl.holds();
+        R.tpl.gone_upto = 1;
+        R.ver.allow(-1);
+        const bool all = comes_true([&] { return R.sink.shares.load() == 5 && R.tpl.holds() == 0; });
+        check("SD46 of six submits that a closed connection leaves the four in its queue hold their job, the two displaced ones "
+              "do not; the four count when the job is over for everybody else",
+              !jid.empty() && held && closed && holds == 4 && all && R.ver.hashes.load() == 5,
+              "held=" + std::to_string(holds) + " shares=" + std::to_string(R.sink.shares.load()));
+        if (fd >= 0) ::close(fd);
+        R.L.stop();
+    }
+
+    // ── SD47 the jobs of the submits handed over at the stop ────────────────
+    {
+        Rig R(opts());
+        check("SD47 listener up", R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.148", "");
+        const bool stopped = R.stop_held(fd, submit_req(7630, jid, 1) + "\n", [&] {
+            send_raw(fd, submit_req(7631, jid, 2) + "\n" + submit_req(7632, jid, 3) + "\n" + submit_req(7633, jid, 4) + "\n");
+        });
+        const bool second = comes_true([&] { return R.ver.hashes.load() == 2; });
+        R.L.request_stop();
+        R.ver.allow(-1);
+        std::vector<o2::StratumListener::Unjudged> left = R.L.take_over();
+        R.L.stop();
+        R.tpl.gone_upto = 1;
+        const int holds = R.tpl.holds();
+        strat::TemplateJob t;
+        bool there = !left.empty();
+        for (const auto& u : left) there = there && R.tpl.rebuild_blob(u.template_id, u.extra_nonce, t);
+        const std::size_t named = left.size();
+        left.clear();
+        check("SD47 the submits handed over hold their job past the listener's stop, until the caller lets them go",
+              !jid.empty() && stopped && second && named == 2 && holds == 2 && there && R.tpl.holds() == 0,
+              "named=" + std::to_string(named) + " held=" + std::to_string(holds) + ", then " + std::to_string(R.tpl.holds()));
+        if (fd >= 0) ::close(fd);
+    }
+
+    // ── SD48 shares that this node cannot hash ──────────────────────────────
+    const int kPause = static_cast<int>(o2::StratumListenerOptions{}.hash_retry_ms);
+    for (const bool throws : {false, true}) {
+        const std::string leg = throws ? "SD48 (an exception) " : "SD48 ";
+        auto o = opts();
+        o.submit_burst = 4;   // as in SD3
+        o.submit_rate = 0;
+        Rig R(o);
+        const auto base = Clock::now();
+        std::atomic<int> at{0};
+        R.L.set_now_fn([&] { return base + std::chrono::milliseconds(at.load()); });
+        std::atomic<int> seeds{0};
+        R.L.set_template_hook([&](const strat::TemplateJob&) { ++seeds; });
+        check((leg + "listener up (budget 4, no refill, test clock)").c_str(), R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, throws ? "127.0.0.150" : "127.0.0.149", "");
+        R.tpl.later = true;
+        R.ver.throws = throws;
+        R.ver.keyed = false;
+        for (std::uint32_t i = 0; i < 6; ++i) {   // two more than the budget
+            send_line(fd, submit_req(7700 + i, jid, 100 + i));
+            (void)comes_true([&] { return R.ver.tries.load() == static_cast<int>(i) + 1; });
+        }
+        const bool wait = comes_true([&] { return R.L.stats().unhashed == 6; });
+        const int keyed_before = seeds.load();
+        at = kPause - 1;
+        const std::string silent = read_line(fd, 300);   // several idle ticks (50 ms): no reply, no try
+        const int early = R.ver.tries.load();
+        at = kPause;
+        const bool one = comes_true([&] { return R.ver.tries.load() == 7; });
+        const std::string silent2 = read_line(fd, 300);
+        check((leg + "six shares wait, more than the budget holds; nothing is replied; one try after the pause and no other "
+                     "before the next, the seed asked for before it").c_str(),
+              !jid.empty() && wait && silent.empty() && early == 6 && one && silent2.empty() && R.ver.tries.load() == 7 &&
+                  seeds.load() == keyed_before + 1 && R.L.stats().bans == 0 && R.L.stats().closed == 0,
+              "tries=" + std::to_string(R.ver.tries.load()) + " waiting=" + std::to_string(R.L.stats().unhashed) + " bans=" +
+                  std::to_string(R.L.stats().bans) + " line='" + (silent + silent2).substr(0, 80) + "'");
+        const int again = answered(fd, 7720, jid, 100, 6, "Couldn't check PoW");
+        check((leg + "the same shares sent again meanwhile: told that none could be checked, no repeated one among them, none "
+                     "queued twice").c_str(),
+              again == 6 && R.L.stats().submits_duplicate == 0 && R.L.stats().unhashed == 6 && R.L.stats().bans == 0 &&
+                  R.ver.tries.load() == 7,
+              "told=" + std::to_string(again) + " waiting=" + std::to_string(R.L.stats().unhashed));
+        R.ver.keyed = true;
+        at = 2 * kPause;
+        const std::string told = replies(fd, 7700, 6);
+        const auto s = R.L.stats();
+        check((leg + "once a hash is made they are all verified in that pause and accepted, each answered once").c_str(),
+              told == "+5 +4 +3 +2 +1 +0 " && R.ver.hashes.load() == 6 && R.sink.shares.load() == 6 && s.unhashed == 0 &&
+                  s.submits_duplicate == 0 && s.bans == 0,
+              "order=" + told + " shares=" + std::to_string(R.sink.shares.load()));
+        const int proven = answered(fd, 7740, jid, 200, 6, "");
+        const std::vector<std::string> log = R.L.drain_log();
+        check((leg + "the budget is whole after them: six more are accepted; the log says once that no hash could be made and "
+                     "once that hashes are made again").c_str(),
+              proven == 6 && R.L.stats().bans == 0 && count_lines(log, "ALARM: this node could not compute") == 1 &&
+                  count_lines(log, "computes RandomX hashes again") == 1,
+              std::to_string(proven));
+        if (fd >= 0) ::close(fd);
+        R.L.stop();
+    }
+
+    // ── SD49 one try each pause for all connections ─────────────────────────
+    {
+        Rig R(opts());
+        const auto base = Clock::now();
+        std::atomic<int> at{0};
+        R.L.set_now_fn([&] { return base + std::chrono::milliseconds(at.load()); });
+        check("SD49 listener up (defaults, test clock)", R.up());
+        int f[4] = {-1, -1, -1, -1};
+        std::string j[4];
+        for (int i = 0; i < 4; ++i)
+            j[i] = R.login(f[i], ("127.0.0." + std::to_string(151 + i)).c_str(), "");
+        R.tpl.later = true;
+        R.ver.keyed = false;
+        for (int i = 0; i < 3; ++i) send_line(f[i], submit_req(7750, j[i], 1));
+        const bool wait = comes_true([&] { return R.L.stats().unhashed == 3 && R.ver.tries.load() == 3; });
+        std::string tries;
+        for (int k = 1; k <= 3; ++k) {
+            at = k * kPause;
+            (void)comes_true([&] { return R.ver.tries.load() >= 3 + k; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));   // several idle ticks (50 ms)
+            tries += std::to_string(R.ver.tries.load()) + " ";
+        }
+        check("SD49 three connections with a waiting share each: one try a pause for all of them", wait && tries == "4 5 6 ",
+              "tries=" + tries);
+        at = 4 * kPause - 1;
+        send_line(f[3], submit_req(7750, j[3], 1));   // it fails just before the next try is due
+        const bool fourth = comes_true([&] { return R.L.stats().unhashed == 4 && R.ver.tries.load() == 7; });
+        at = 4 * kPause;
+        const bool due = comes_true([&] { return R.ver.tries.load() == 8; });
+        check("SD49 a new share that fails does not put the next try off", fourth && due,
+              "tries=" + std::to_string(R.ver.tries.load()));
+        R.ver.keyed = true;   // the clock stands: no pause ends by itself
+        const int fresh = answered(f[3], 7751, j[3], 2, 1, "");
+        const bool all = comes_true([&] { return R.sink.shares.load() == 5 && R.L.stats().unhashed == 0; });
+        check("SD49 a hash made for a new share ends the pause for all that wait", fresh == 1 && all && R.ver.tries.load() == 13,
+              "tries=" + std::to_string(R.ver.tries.load()) + " shares=" + std::to_string(R.sink.shares.load()));
+        for (const int fd : f)
+            if (fd >= 0) ::close(fd);
+        R.L.stop();
+    }
+
+    // ── SD50 the tokens of the shares that waited ───────────────────────────
+    {
+        auto o = opts();
+        o.submit_burst = 4;   // as in SD3
+        o.submit_rate = 0;
+        o.max_pending_submits = 2;
+        o.bad_share_points = 0;   // the budget alone
+        Rig R(o);
+        const auto base = Clock::now();
+        std::atomic<int> at{0};
+        R.L.set_now_fn([&] { return base + std::chrono::milliseconds(at.load()); });
+        check("SD50 listener up (budget 4, no refill, a queue of 2, test clock)", R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.155", "");
+        R.ver.good = false;
+        const int weak = answered(fd, 7760, jid, 1, 2, "Low diff share");   // two tokens are left
+        R.tpl.later = true;
+        R.ver.keyed = false;
+        for (std::uint32_t i = 0; i < 3; ++i) {   // the third displaces the first
+            send_line(fd, submit_req(7770 + i, jid, 11 + i));
+            (void)comes_true([&] { return R.ver.tries.load() == 3 + static_cast<int>(i); });
+        }
+        const std::string busy = replies(fd, 7770, 1);
+        const bool two = comes_true([&] { return R.L.stats().unhashed == 2; });
+        R.ver.keyed = true;
+        at = kPause;
+        const std::string told = replies(fd, 7770, 2);
+        const bool open = R.L.stats().bans == 0;
+        send_line(fd, submit_req(7780, jid, 21));
+        const bool closed = closed_within(fd, kEventLimitMs);
+        check("SD50 of four tokens two go for weak shares and two for weak ones that waited; the displaced one gives none back "
+              "again, so the next submit is over the budget",
+              !jid.empty() && weak == 2 && busy == "-0 " && two && told == "!2 !1 " && open && closed &&
+                  R.L.stats().submits_over_budget == 1 && R.ver.hashes.load() == 4,
+              "weak=" + std::to_string(weak) + " busy=" + busy + " told=" + told + " hashes=" +
+                  std::to_string(R.ver.hashes.load()));
+        if (fd >= 0) ::close(fd);
+        R.L.stop();
+    }
+
+    // ── SD51 a share that can count no more ─────────────────────────────────
+    {
+        Rig R(opts());
+        const auto base = Clock::now();
+        std::atomic<int> at{0};
+        R.L.set_now_fn([&] { return base + std::chrono::milliseconds(at.load()); });
+        check("SD51 listener up (defaults, test clock)", R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.156", "");
+        R.tpl.later = true;
+        R.ver.keyed = false;
+        send_line(fd, submit_req(7790, jid, 1));
+        const bool wait = comes_true([&] { return R.L.stats().unhashed == 1; });
+        R.tpl.later = false;   // its height closes
+        at = kPause;
+        const std::string told = read_line(fd, kEventLimitMs);
+        const std::string more = read_line(fd, 200);
+        const std::vector<std::string> log = R.L.drain_log();
+        R.ver.keyed = true;
+        const int again = answered(fd, 7791, jid, 1, 1, "");
+        check("SD51 a share that can count no more is answered \"Couldn't check PoW\" once, with its line in the log; it may "
+              "come again and is no repeated one",
+              !jid.empty() && wait && reply_to(told, 7790) && told.find("Couldn't check PoW") != std::string::npos &&
+                  more.empty() && count_lines(log, "tried again until its share could count no more") == 1 && again == 1 &&
+                  R.L.stats().unhashed == 0 && R.L.stats().submits_duplicate == 0,
+              "told='" + told.substr(0, 80) + "'");
+        if (fd >= 0) ::close(fd);
+        R.L.stop();
+    }
+
+    // ── SD52 a share that waits holds up no other one ───────────────────────
+    {
+        Order order;
+        Rig R(opts());
+        R.sink.then = [&](const strat::AcceptedShare& s) { order.add(s); };
+        const auto base = Clock::now();
+        std::atomic<int> at{0};
+        R.L.set_now_fn([&] { return base + std::chrono::milliseconds(at.load()); });
+        check("SD52 listener up (defaults, test clock)", R.up());
+        int fa = -1, fb = -1, fc = -1;
+        const std::string ja = R.login(fa, "127.0.0.157", ""), jb = R.login(fb, "127.0.0.158", ""),
+                          jc = R.login(fc, "127.0.0.159", "");
+        R.tpl.later = true;
+        R.ver.keyed = false;
+        send_line(fa, submit_req(7800, ja, 1));
+        send_line(fc, submit_req(7800, jc, 1));
+        const bool wait = comes_true([&] { return R.L.stats().unhashed == 2; });
+        ::shutdown(fc, SHUT_WR);   // its share waits on without it
+        const bool gone = comes_true([&] { return R.L.stats().closed == 1; });
+        R.ver.keyed = true;
+        R.ver.allow(0);   // the clock stands: the two that wait are not due
+        send_raw(fb, submit_req(7800, jb, 1) + "\n" + submit_req(7801, jb, 2) + "\n");
+        ::shutdown(fb, SHUT_WR);
+        const bool fresh = comes_true([&] { return R.ver.hashes.load() == 1 && R.L.stats().closed == 2; });
+        R.ver.allow(-1);
+        const bool all = comes_true([&] { return R.sink.shares.load() == 4; });
+        const std::string told = replies(fa, 7800, 1);
+        check("SD52 with a share of an open connection waiting for its next try, the two of a closed connection are verified; "
+              "then the open one, and the one whose connection closed while it waited",
+              wait && gone && fresh && all && order.text().rfind("2:2 ", 0) == 0 && told == "+0 " &&
+                  R.L.stats().unhashed == 0,
+              "order=" + order.text() + " told=" + told);
+        for (const int fd : {fa, fb, fc})
+            if (fd >= 0) ::close(fd);
+        R.L.stop();
+    }
+
+    // ── SD53 the ordered stop with shares that wait for a hash ──────────────
+    {
+        Rig R(opts());
+        R.tpl.net_target = 1;   // as in SD45
+        R.ver.weighs = true;
+        R.ver.top = 2;
+        const auto base = Clock::now();
+        R.L.set_now_fn([&] { return base; });
+        check("SD53 listener up (defaults, the test clock stands)", R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.160", "");
+        R.tpl.later = true;
+        R.ver.keyed = false;
+        send_raw(fd, submit_req(7810, jid, 11) + "\n" + submit_req(7811, jid, 21, 'f') + "\n" + submit_req(7812, jid, 22, 'f') +
+                             "\n");   // the first claims a Monero block
+        const bool wait = comes_true([&] { return R.L.stats().unhashed == 3; });
+        send_line(fd, submit_req(7813, jid, 23, 'f'));
+        R.L.stop_intake();
+        const bool tried = comes_true([&] { return R.ver.tries.load() == 4; });   // after the stop or before it: once
+        const auto names = [](const std::vector<o2::StratumListener::Unjudged>& v) {
+            std::multiset<std::uint32_t> in;
+            for (const auto& u : v) in.insert(u.nonce >> 24);
+            std::string s;
+            for (const std::uint32_t x : in) s += std::to_string(x) + " ";
+            return s;
+        };
+        const std::string first = names(R.L.take_over());
+        const std::size_t claims = R.L.claims_queued();
+        const std::size_t drained = R.L.drain_claims();   // still no hash
+        const std::string second = names(R.L.take_over());
+        check("SD53 the shares that wait are named once each, and one that could not be hashed after the stop; the one that "
+              "claims a Monero block has its try and is named again",
+              !jid.empty() && wait && tried && first == "11 21 22 23 " && claims == 1 && drained == 1 && second == first &&
+                  R.ver.tries.load() == 5,
+              "first " + first + "second " + second + "tries " + std::to_string(R.ver.tries.load()));
+        R.L.stop();
+        if (fd >= 0) ::close(fd);
+    }
 
     std::printf("== v37_xmr_stratum_dos_kat: %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
     return fails ? 1 : 0;

@@ -151,6 +151,7 @@ enum class SubmitError {
 enum class SubmitProof {
     None,        // no hash was asked for: refused by its fields, its job or its template
     NotChecked,  // this node could not compute the hash
+    Later,       // ... and may try it again, for the share can still count then (ITemplateSource::hash_may_wait): no reply
     Below,       // the hash misses the job's target
     Met,         // the hash meets the job's target, whatever the reply says ("Stale share" too)
 };

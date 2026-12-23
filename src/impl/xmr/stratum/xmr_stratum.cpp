@@ -29,6 +29,7 @@
 #include "xmr_stratum.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <random>
 #include <string>
 
@@ -363,7 +364,7 @@ bool XmrStratumServer::handle_login(XmrStratumSession& s, std::uint32_t req_id,
 
 bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
                                      const SubmitFields& fields, std::uint64_t arrival,
-                                     SubmitProof* proof) {
+                                     SubmitProof* proof, const XmrStratumSession::SavedJob* held) {
     const auto shows = [proof](SubmitProof p) {
         if (proof) *proof = p;
     };
@@ -384,7 +385,9 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
     // ("Invalid job id" makes a miner program close its connection). An id that
     // the session was never given is.
     XmrStratumSession::SavedJob sj;
-    if (!s.find_job(ps.job_id, sj)) {
+    if (held) {
+        sj = *held;
+    } else if (!s.find_job(ps.job_id, sj)) {
         return m_transport.send_line(
             s.client_id(),
             StratumDialect::build_error(req_id,
@@ -417,8 +420,18 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
     // AUTHORITATIVE check: recompute the RandomX hash ourselves. The client's
     // `result` is never trusted for PoW (only cross-checked for logging).
     std::array<std::uint8_t, HASH_SIZE> pow_hash{};
-    if (!m_verifier.randomx_hash(tj.blob.data(), tj.blob.size(), tj.height,
-                                 tj.seed_hash, pow_hash)) {
+    bool hashed = false;
+    try {
+        hashed = m_verifier.randomx_hash(tj.blob.data(), tj.blob.size(), tj.height,
+                                         tj.seed_hash, pow_hash);
+    } catch (const std::exception&) {   // no memory for it, say: a hash that could not be computed
+    }
+    if (!hashed) {
+        // the caller tries it again as long as its share can count: it is answered then, once
+        if (proof && m_templates.hash_may_wait(tj)) {
+            shows(SubmitProof::Later);
+            return true;
+        }
         shows(SubmitProof::NotChecked);
         return m_transport.send_line(
             s.client_id(),

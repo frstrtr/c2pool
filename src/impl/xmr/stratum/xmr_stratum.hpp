@@ -100,6 +100,22 @@ public:
         return false;
     }
 
+    // A submit that waits for its hash HOLDS the job it answers: while the handle lives rebuild_blob answers for the job,
+    // also when its time is over (holds_job says no then: nobody else is given longer). A job taken back so that nothing
+    // on it is taken any more goes all the same. None: the job is not there. A source that keeps no count of its own: the
+    // handle holds nothing.
+    virtual std::shared_ptr<const void> hold_job(std::uint32_t template_id, std::uint32_t extra_nonce) {
+        return holds_job(template_id, extra_nonce) ? std::shared_ptr<const void>(this, [](const void*) {}) : nullptr;
+    }
+
+    // This node could not compute the hash of a share on `job`: can the share still count when a later try can? No: it is
+    // answered SubmitError::CouldNotCheck. Asked after each such try, and only of a host that reads the SubmitProof; a
+    // source may wait for a lock here. A source that says nothing of it: no.
+    virtual bool hash_may_wait(const TemplateJob& job) {
+        (void)job;
+        return false;
+    }
+
     // THE ORDER of a submit and of the withdrawal of its template: one counter of the source, moved on by every call
     // here and by every withdrawal; no clock. The host takes a number when it has read a submit's whole line and hands
     // it on with the submit. A source that keeps no order answers 0.
@@ -307,10 +323,14 @@ public:
     // OK or the specific error. Returns false to drop the client.
     // `arrival`: the submit's number (ITemplateSource::arrival; 0: none).
     // `proof` (when given): what the hash showed, set before the source is asked
-    // whether the share counts.
+    // whether the share counts. SubmitProof::Later: nothing was replied, the
+    // caller hands the same submit on again.
+    // `held` (when given): the job that the submit answers, which the caller
+    // holds for it (ITemplateSource::hold_job); the session is not asked.
     bool handle_submit(XmrStratumSession& s, std::uint32_t req_id,
                        const SubmitFields& fields, std::uint64_t arrival = 0,
-                       SubmitProof* proof = nullptr);
+                       SubmitProof* proof = nullptr,
+                       const XmrStratumSession::SavedJob* held = nullptr);
 
     // Broadcast a fresh template to all logged-in sessions (p2pool on_block ->
     // on_blobs_ready). The host supplies the live session list; each gets a
