@@ -325,6 +325,10 @@ struct NativeNodeConfig {
     // The alt store's block count (ChainIndexOptions::alt_max_blocks). 0 = its default (k_alt).
     std::size_t              alt_max_blocks = 0;
 
+    // The rows floor until its consumer's first report (ChainIndexOptions::rows_floor). nullopt: nobody reports one.
+    // In force before the snapshot is read and before the walk begins: a row let go there does not come back.
+    std::optional<std::uint64_t> rows_floor;
+
     // READ-ONLY PROBE against somebody else's daemon: handshake, TIMED_SYNC,
     // one NOTIFY_REQUEST_CHAIN, and not one block requested. See
     // SyncDriverConfig::probe_only.
@@ -1540,6 +1544,7 @@ private:
         o.consumer_window = cfg_.consumer_window;   // COLD-BOOT-2
         if (cfg_.unknown_fork_stall_ms) o.unknown_fork_stall_ms = cfg_.unknown_fork_stall_ms;
         if (cfg_.alt_max_blocks) o.alt_max_blocks = cfg_.alt_max_blocks;
+        o.rows_floor = cfg_.rows_floor;
         return o;
     }
 

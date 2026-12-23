@@ -27,6 +27,13 @@
 // node will ever service, the horizon a peer may ask us to supplement from, and
 // far more than the 60-block burial the settlement clock needs.
 //
+// THE FLOOR. A consumer can need rows for longer than that count: a pool whose
+// newest share stands far behind the Monero tip is judged on the rows under it.
+// raise_floor names the lowest height that has to stay; the count then lets go
+// only of what lies below it, so it is the least that is kept and no longer the
+// most. The floor goes up only: what left is gone. Without one the count alone
+// decides.
+//
 // SEED ANCHORS ARE NOT ROWS. The id at an epoch height (h % 2048 == 0) keys a
 // RandomX cache for the 2048 heights that follow it, so it must stay reachable
 // after its own row has been trimmed -- otherwise a node that has been running
@@ -36,6 +43,7 @@
 // ---------------------------------------------------------------------------
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -61,6 +69,7 @@ struct RowRecord {
 
 class RowStore {
 public:
+    // The rows go; the retention and the floor are the owner's settings and stay.
     void clear() {
         rows_.clear();
         by_id_.clear();
@@ -75,6 +84,18 @@ public:
         trim_();
     }
     std::size_t retention() const noexcept { return retention_; }
+    // The lowest height the retention may not trim; none: the count alone decides.
+    std::optional<std::uint64_t> floor() const noexcept { return floor_; }
+    // Up only: a lower one changes nothing.
+    void raise_floor(std::uint64_t h) {
+        floor_ = floor_ ? std::max(*floor_, h) : h;
+        trim_();
+    }
+    // Before install(): the rows about to be restored reach down to `h`, and stay whole until the floor is next raised,
+    // also where they begin below it. No floor: nothing, the count alone decides about them too.
+    void hold_from(std::uint64_t h) {
+        if (floor_) floor_ = std::min(*floor_, h);
+    }
     // COLD-BOOT-4: told about every row the retention trims (the index keeps the
     // ids of the ones its consumer has not booked yet: the booking tail).
     void set_trim_observer(std::function<void(const RowRecord&)> fn) { on_trim_ = std::move(fn); }
@@ -278,7 +299,7 @@ private:
     }
 
     void trim_() {
-        while (rows_.size() > retention_) {
+        while (rows_.size() > retention_ && (!floor_ || rows_.front().row.height < *floor_)) {
             if (on_trim_) on_trim_(rows_.front());
             by_id_.erase(key_(rows_.front().row.id));
             // The seed anchor deliberately survives: see the header comment.
@@ -293,6 +314,7 @@ private:
     std::uint64_t                 pre_begin_ = 0;
     std::uint64_t                 pre_end_   = 0;
     std::size_t                   retention_ = 2048;   // D-9
+    std::optional<std::uint64_t>  floor_;              // rows at or above it stay, whatever the count
     std::function<void(const RowRecord&)> on_trim_;    // COLD-BOOT-4
 };
 

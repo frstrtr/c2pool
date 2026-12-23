@@ -81,6 +81,14 @@
 //                   rows below its base: how many, from which height to which,
 //                   as far down as a share may read; nothing when they are
 //                   there.
+//   Q  THE POOL'S ROWS -- an alt row at or above the floor a pool names is
+//                   served, saved and loaded however far below the tip, one
+//                   below it is not; with one row more than the kept file has
+//                   room for the Monero parent of the pool's newest share and
+//                   the row under it stay, the lowest of the others goes, from
+//                   memory too; with room for one block it is that parent's.
+//                   Before the pool has named that parent the main-chain row
+//                   goes, which a walk brings back.
 //   D  BOUNDS    -- the relaxation buys no new powers. Deeper than
 //                   max_reorg_depth is refused and journaled; equal work
 //                   against our own block is KEPT (D-14) and the rival is held
@@ -2017,6 +2025,173 @@ static void test_rows_saver() {
     fs::remove_all(dir);
 }
 
+// Q. THE POOL'S ROWS OFF THE MAIN CHAIN (keep_for_pool). A pool's newest share can stand on a Monero block that lost its
+// race. No walk brings that row back, so a restarted node has it from the kept file or not at all, and the pool may need
+// it for longer than k_alt.
+static void test_pool_rows() {
+    namespace fs = std::filesystem;
+    namespace pbn = c2pool::xmr::pathb;
+    const fs::path dir = fs::temp_directory_path() / ("xmr_reorg_follow_kat_pool_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string table = (dir / "row_weights").string();
+    Hash p{};
+    BlockEntry pe;
+    {
+        Rig f(8);
+        pbn::PathbFollowerRows rows(table);
+        rows.bind(f.idx);
+        f.idx->subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+        pe = build_branch(*f.idx, f.main_ids[6], 7, 1, /*salt_base=*/71)[0];
+        p = id_of(pe);
+        const OfferResult r = f.idx->offer_block(&f.them, pe, /*own_mined=*/false);
+        const OfferResult r9 = f.idx->offer_block(nullptr, Rig::block_for(f.main_ids[7], 9, agc_at(*f.idx, 8), 0, 0), true);
+        std::string why;
+        const bool saved = rows.save(why);
+        checkf(r.outcome == OfferOutcome::StoredAsAlt && r9.outcome == OfferOutcome::Connected && saved,
+               "poolrows: P held as an alternative at 8, the main chain at 9, saved (%s)", why.c_str());
+    }
+    {
+        Rig g(12);  // restarted, P not held; P and the main-chain row at 9 more than k_alt = 2 below the tip
+        pbn::PathbFollowerRows rows(table);
+        rows.bind(g.idx);
+        rows.set_alt_keep(2);
+        rows.keep_for_pool(8, p);
+        std::string why;
+        const bool ok = rows.load(why) && rows.save(why);
+        std::vector<std::uint8_t> blob;
+        const bool served = rows.block(p).has_value() && rows.kept_row(p, 12).has_value() && rows.kept_blob(p, blob)
+                            && blob == pe.block_blob;
+        const std::uintmax_t file = fs::file_size(table + "_kept");
+        pbn::PathbFollowerRows again(table);
+        again.bind(g.idx);
+        again.set_alt_keep(2);
+        again.keep_for_pool(8, p);
+        const bool kept = again.load(why) && again.block(p).has_value() && again.weights(p).has_value();
+        checkf(ok && served && kept,
+               "poolrows: at the pool's floor P is served %d, and kept across a save %d (%s)", served ? 1 : 0, kept ? 1 : 0,
+               why.c_str());
+        checkf(file == 4 + pbn::kKeptRowBytes,
+               "poolrows: the floor is for the rows off the main chain: the kept file holds %llu B, expected P's row alone",
+               static_cast<unsigned long long>(file));
+        rows.keep_for_pool(9, p);
+        const bool gone = !rows.block(p).has_value() && !rows.kept_row(p, 12).has_value() && !rows.kept_blob(p, blob);
+        const bool resaved = rows.save(why);
+        pbn::PathbFollowerRows after(table);
+        after.bind(g.idx);
+        after.set_alt_keep(2);
+        after.keep_for_pool(8, p);
+        const bool dropped = after.load(why) && !after.weights(p).has_value();
+        checkf(gone && resaved && dropped, "poolrows: below the pool's floor P is served no more %d, and dropped by a save %d (%s)",
+               gone ? 1 : 0, dropped ? 1 : 0, why.c_str());
+    }
+    {
+        // the very bound, at --alt-max-blocks 10 (test_kept_cap: 731 rows): a full file of alternatives, the pool's parent
+        // at 3 on another one at 2, every other alone; then one row more
+        const std::string full = (dir / "full").string();
+        const std::size_t alts = 10;
+        const std::uint64_t cap = pbn::kept_rows_cap(alts);
+        const auto id_at = [](std::uint64_t h) {
+            pbn::Hash32 id{};
+            id[0]  = static_cast<std::uint8_t>(h >> 8);
+            id[1]  = static_cast<std::uint8_t>(h);
+            id[31] = 0x5c;
+            return id;
+        };
+        {
+            std::map<pbn::Hash32, pbn::KeptRow> t;
+            for (std::uint64_t h = 2; h < 2 + cap; ++h) {
+                pbn::KeptRow r;
+                r.row.id = id_at(h);
+                r.row.height = h;
+                if (h == 3) r.row.prev_id = id_at(2);
+                r.w = pbn::RowWeights{1, 300000, 300000, 300000, 16};
+                t.emplace(r.row.id, r);
+            }
+            const std::vector<std::uint8_t> main = pbn::encode_row_weights_table({});
+            const std::vector<std::uint8_t> kept = pbn::encode_kept_rows(t);
+            std::ofstream(full, std::ios::binary).write(reinterpret_cast<const char*>(main.data()), static_cast<std::streamsize>(main.size()));
+            std::ofstream(full + "_kept", std::ios::binary).write(reinterpret_cast<const char*>(kept.data()), static_cast<std::streamsize>(kept.size()));
+        }
+        const std::string early = (dir / "early").string();  // the same files, for a start before the pool's first word
+        fs::copy_file(full, early);
+        fs::copy_file(full + "_kept", early + "_kept");
+        Rig g(12);
+        pbn::PathbFollowerRows rows(full);
+        rows.bind(g.idx);
+        rows.set_alt_max_blocks(alts);
+        rows.set_alt_keep(3);
+        rows.keep_for_pool(0, id_at(3));
+        g.idx->subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+        std::string why;
+        const bool loaded = rows.load(why);
+        const OfferResult one = g.idx->offer_block(nullptr, Rig::block_for(g.main_ids[11], 13, agc_at(*g.idx, 12), 0, 0), true);
+        const bool saved = loaded && one.outcome == OfferOutcome::Connected && rows.save(why);
+        pbn::PathbFollowerRows again(full);
+        again.bind(g.idx);
+        again.set_alt_max_blocks(alts);
+        again.keep_for_pool(0, id_at(3));
+        const bool back = saved && again.load(why);
+        checkf(back && again.loaded() == cap && again.block(id_at(3)).has_value() && again.block(id_at(2)).has_value()
+                       && !again.weights(id_at(4)).has_value() && again.weights(id_at(5)).has_value(),
+               "poolrows: a full kept file and one row more: %zu rows kept of room for %llu; the pool's parent at 3: %d, the row "
+               "under it: %d, the lowest other one (4): %d (%s)", again.loaded(), static_cast<unsigned long long>(cap),
+               again.block(id_at(3)) ? 1 : 0, again.block(id_at(2)) ? 1 : 0, again.weights(id_at(4)) ? 1 : 0, why.c_str());
+        checkf(back && !rows.weights(id_at(4)).has_value() && rows.weights(id_at(3)).has_value(),
+               "poolrows: the row the file has no room for is older than k_alt and still in memory");
+
+        Rig e(12);
+        pbn::PathbFollowerRows start(early);
+        start.bind(e.idx);
+        start.set_alt_max_blocks(alts);
+        start.keep_for_pool(0, std::nullopt);
+        e.idx->subscribe_rows([&start](const ConsensusState& st, const ChainRow& row, bool seeded) { start.on_row(st, row, seeded); });
+        const bool read = start.load(why);
+        const OfferResult two = e.idx->offer_block(nullptr, Rig::block_for(e.main_ids[11], 13, agc_at(*e.idx, 12), 0, 0), true);
+        const bool wrote = read && two.outcome == OfferOutcome::Connected && start.save(why);
+        pbn::PathbFollowerRows next(early);
+        next.bind(e.idx);
+        next.set_alt_max_blocks(alts);
+        next.keep_for_pool(0, std::nullopt);
+        const bool whole = wrote && next.load(why);
+        checkf(whole && next.loaded() == cap + 1 && next.weights(id_at(2)).has_value(),
+               "poolrows: before the pool's first word a full kept file lets the main-chain row go: %zu rows after the start, "
+               "expected its %llu and one main row (%s)", next.loaded(), static_cast<unsigned long long>(cap), why.c_str());
+    }
+    {
+        // room for one block: P's, and not that of Q one above it
+        const std::string t2 = (dir / "one_blob").string();
+        Hash q{};
+        std::string why;
+        bool ok = false;
+        {
+            Rig f(8);
+            pbn::PathbFollowerRows rows(t2);
+            rows.bind(f.idx);
+            f.idx->subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+            const BlockEntry qe = build_branch(*f.idx, f.main_ids[7], 8, 1, /*salt_base=*/75)[0];
+            q = id_of(qe);
+            const OfferResult r = f.idx->offer_block(&f.them, pe, /*own_mined=*/false);
+            const OfferResult r9 = f.idx->offer_block(nullptr, Rig::block_for(f.main_ids[7], 9, agc_at(*f.idx, 8), 0, 0), true);
+            const OfferResult rq = f.idx->offer_block(&f.them, qe, /*own_mined=*/false);
+            rows.set_alt_max_blocks(1);
+            rows.keep_for_pool(8, p);
+            ok = r.outcome == OfferOutcome::StoredAsAlt && r9.outcome == OfferOutcome::Connected
+                 && rq.outcome == OfferOutcome::StoredAsAlt && rows.save(why);
+        }
+        Rig g(8);
+        pbn::PathbFollowerRows rows(t2);
+        rows.bind(g.idx);
+        rows.set_alt_max_blocks(1);
+        const bool back = ok && rows.load(why);
+        std::vector<std::uint8_t> b;
+        checkf(back && rows.kept_blob(p, b) && !rows.kept_blob(q, b) && rows.block(q).has_value(),
+               "poolrows: with room for one kept block it is not that of the pool's parent (%zu loaded; %s)", rows.kept_blobs_loaded(),
+               why.c_str());
+    }
+    fs::remove_all(dir);
+}
+
 int main() {
     test_young_window();
     test_follow_after_race_loss();
@@ -2030,6 +2205,7 @@ int main() {
     test_alt_rows_restart();
     test_resume_reorg_below();
     test_kept_cap();
+    test_pool_rows();
     test_kept_blobs();
     test_alt_classes();
     test_alt_bytes_lower_only();

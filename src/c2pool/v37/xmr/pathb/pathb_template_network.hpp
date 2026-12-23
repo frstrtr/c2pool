@@ -13,6 +13,9 @@
 //                            that parent's branch (seed_of), or no seed: the
 //                            template is set and no job is built from it
 //   template_network_reason  the status reason of that decision
+//   template_rows_reason     the status reason of a template deferred because
+//                            this node does not hold the Monero rows under the
+//                            pool's newest share, and what its owner can do
 //   TemplateSeedCounts       templates set with no seed; templates set on a
 //                            branch's seed (stepped at a set)
 //   template_seeds_line      the status block's line of the two counts
@@ -71,7 +74,7 @@ TemplateNetwork template_network(const PathbTemplate& t, const ::c2pool::xmr::no
     //   720 (policy: k_alt, kAltDepth and the index's max_reorg_depth): the depth below its tip to which this node
     //     keeps and follows alternative Monero blocks; it bounds which side-branch parents have rows for a seed walk.
     //     Node-local.
-    //   2,048 (policy: the index's row_retention): the main rows the index keeps; it bounds how far down a seed walk
+    //   2,048 (policy: the index's row_retention): the least main rows the index keeps; it bounds how far down a seed walk
     //     reads a main row before it reads the seed table (not the epoch length 2,048, a different number of the
     //     same value).
     const std::optional<Hash32> s = seed_of(t.p_r);
@@ -91,6 +94,51 @@ inline std::string template_network_reason(const TemplateNetwork& r) {
     if (r.no_seed) return kTemplateNoSeedReason;
     if (r.branch_seed) return kTemplateBranchSeedReason;
     return std::string();
+}
+
+// The Monero side of a node as template_rows_reason reads it.
+struct RowsHeld {
+    std::uint64_t share_on = 0;  // the height of the Monero block the newest share held here was made on
+    std::uint64_t oldest = 0;    // of the oldest main-chain row held
+    std::uint64_t anchor = 0;    // of the block this node's walk begins at when it starts without its chain snapshot
+    std::string snapshot;        // the chain snapshot's file (empty: the node keeps none)
+};
+
+// Why a synced node defers the template on the newest share it holds for ever: Monero rows that share's window or the next
+// share's own parent needs are not here, or their weights are not. A pool node keeps them for as long as the pool stands;
+// they can be gone when the chain snapshot was used for another pool or by a follow-only node, when the snapshot on the
+// disk is newer than the row weights beside it, or when the node walked from an anchor that is too new. Empty: the
+// template is not deferred, or for another reason.
+inline std::string template_rows_reason(const PathbTemplate& t, const RowsHeld& r) {
+    if (t.status != TemplateStatus::Defer) return std::string();
+    const WindowDefer w = t.window.defer;
+    // make_template looks the next share's own parent up before the window, and that parent's weights after it: its row can
+    // be gone, and it can stand without weights while the window is whole
+    const bool parent_gone = w == WindowDefer::None && !t.window.ok() && r.oldest > r.share_on + kFreshMax;
+    const bool weights_gone = w == WindowDefer::MissingWeights || t.window.ok();
+    if (!parent_gone && !weights_gone && w != WindowDefer::MissingBlock) return std::string();
+    const auto s = [](std::uint64_t v) { return std::to_string(v); };
+    const std::uint64_t need = r.share_on > kRowsWindowDelta ? r.share_on - kRowsWindowDelta : 0;
+    std::string l = "the newest share this node holds is on Monero block " + s(r.share_on);
+    if (w == WindowDefer::MissingBlock && r.oldest <= need)
+        return l + "; that block or one under it is not on this node's Monero chain, and this node does not hold it: it goes "
+                   "on when it holds that block, and a pool node that holds it goes on now";
+    if (weights_gone)
+        l += ", and this node does not have the weights recorded with the Monero rows the next share needs";
+    else
+        l += ", the next one needs the rows from " + s(need) + " up, and this node has them from " + s(r.oldest) + " up";
+    // a walk brings back every row from its first block up, with its weights; the window's weights lie 60 blocks under the
+    // share's parent, and below an anchor its bundle has the rest
+    if (r.anchor + CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW > r.share_on)
+        // its own store keeps it from joining anew: it asks its peers only for what follows its newest share, and that
+        // stays deferred here for as long as a peer still has that share
+        return l + ". Its Monero walk begins at block " + s(r.anchor) + ", too late for that share: stop it and start it "
+                   "again with the anchor of the release before this one and that anchor's output-set file (--native-anchor, "
+                   "--native-output-set), here and on every other node that says the same. Left as it is it gives no work for "
+                   "thousands of the pool's shares";
+    l += r.snapshot.empty() ? std::string(". Stop it and start it again")
+                            : ". Stop it, move the chain snapshot " + r.snapshot + " aside and start it again";
+    return l + ": it walks from block " + s(r.anchor) + ", gives no work meanwhile, and keeps what the pool needs";
 }
 
 // The two counts, stepped at a template's set (a re-issue is the same template and is not counted).

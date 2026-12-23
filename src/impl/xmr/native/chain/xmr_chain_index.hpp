@@ -102,6 +102,12 @@ inline constexpr std::size_t MAX_CHAIN_ENTRY_IDS = 25000;   // BLOCKS_IDS_SYNCHR
 struct ChainIndexOptions {
     XmrNet        net             = XmrNet::Mainnet;
     std::size_t   row_retention   = 2048;                  // D-9, one RandomX epoch
+    // The rows floor: the lowest height whose row the consumer still needs, however far below the tip. With it
+    // row_retention is the least the row store keeps, not the most; the consensus state's own rows and the mined oracle
+    // stay at row_retention. Set: a consumer reports floors (set_rows_floor), and this one holds until the first report.
+    // nullopt: nobody reports one, set_rows_floor does nothing and the count alone decides (every node without a pool:
+    // a floor nobody raises would keep every row there ever was).
+    std::optional<std::uint64_t> rows_floor;
     std::uint64_t max_reorg_depth = 720;                   // bounded; never genesis (k_alt, P-07)
     // the alt store's blocks: one full context climb (max_reorg_depth = k_alt alternative blocks) servable
     std::size_t   alt_max_blocks  = static_cast<std::size_t>(max_reorg_depth);
@@ -263,6 +269,7 @@ public:
                 opts.level) {
         rows_.set_retention(opts_.row_retention);
         rows_.set_trim_observer([this](const RowRecord& r) { keep_trimmed_locked_(r); });   // COLD-BOOT-4
+        if (opts_.rows_floor) rows_.raise_floor(*opts_.rows_floor);
         uf_watch_ = UnknownForkWatch(opts_.unknown_fork_stall_ms);
         alt_.set_caps(opts_.alt_max_blocks);
         alt_.set_verified_bytes_cap(opts_.alt_verified_max_bytes);
@@ -1386,6 +1393,19 @@ public:
             lift_pacing_locked_("the consumer frontier is HELD at " + std::to_string(h) + " (" + std::to_string(consumer_stall_n_) +
                                 " reports without progress while the download waited at the ceiling " +
                                 std::to_string(h + opts_.consumer_window) + ")");
+    }
+    // THE ROWS FLOOR (ChainIndexOptions::rows_floor): the consumer needs the
+    // rows from `h` up. It goes up only: a report below an earlier one changes
+    // nothing, since the rows under the earlier one may be gone. A risen floor
+    // lets go at once what lies below it and over the count. Nothing on an index
+    // that declares no such consumer.
+    void set_rows_floor(std::uint64_t h) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (opts_.rows_floor) rows_.raise_floor(h);
+    }
+    std::optional<std::uint64_t> rows_floor() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return rows_.floor();
     }
     // COLD-BOOT-3: the catch-up pacing was lifted for the rest of this process
     // (why; empty = still pacing, or pacing off). Once lifted it never re-arms.
@@ -3481,6 +3501,7 @@ private:
     static constexpr std::uint64_t SNAPSHOT_MAGIC   = 0x3143584449433243ull;  // "C2CIDXC1"
     static constexpr std::uint64_t SNAPSHOT_VERSION = 1;
     static constexpr std::uint64_t SNAPSHOT_TAIL_MAGIC = 0x344C494154424332ull;  // "2CBTAIL4": COLD-BOOT-4 trailer
+    static constexpr std::uint64_t SNAPSHOT_FLOOR_MAGIC = 0x524F4F4C46424332ull;  // "2CBFLOOR": the rows floor trailer
 
     static void put_row_(std::vector<std::uint8_t>& o, const RowRecord& r) {
         put_u64_(o, r.row.height);
@@ -3671,11 +3692,19 @@ private:
 
         // COLD-BOOT-4: the booking tail, as an optional trailer (absent when
         // empty, so such a snapshot is byte-identical to the pre-COLD-BOOT-4
-        // format; an older build reading one stops before it).
-        if (!booking_tail_.empty()) {
+        // format; an older build reading one stops before it). The rows floor
+        // follows it as a second trailer, on an index that has one: the rows
+        // below the base may then be more than the count, and the reader holds
+        // their number against this floor. The tail is written with it even when
+        // it is empty: an older build reads the tail and stops behind it.
+        if (!booking_tail_.empty() || rows_.floor()) {
             put_u64_(body, SNAPSHOT_TAIL_MAGIC);
             put_u64_(body, booking_tail_.size());
             for (const auto& kv : booking_tail_) { put_u64_(body, kv.first); put_hash_(body, kv.second); }
+        }
+        if (rows_.floor()) {
+            put_u64_(body, SNAPSHOT_FLOOR_MAGIC);
+            put_u64_(body, *rows_.floor());
         }
 
         anchor_hash::Sha256 h;
@@ -3753,7 +3782,8 @@ private:
 
         std::vector<RowRecord> below;
         const std::uint64_t nbelow = r.u64();
-        if (nbelow > opts_.row_retention) { why = "snapshot row window is oversized"; return false; }
+        // Bounded by the image's own bytes here; their number is judged once the
+        // floor at the image's end is read.
         for (std::uint64_t i = 0; i < nbelow && !r.bad; ++i) below.push_back(get_row_(r));
 
         struct Above { bool pow; bool own; Hash pow_hash; BlockEntry entry; };
@@ -3788,7 +3818,18 @@ private:
                 tail.push_back({th, r.hash()});
             }
         }
+        // The rows floor of the index that wrote the image; what else may follow is not read.
+        std::optional<std::uint64_t> file_floor;
+        if (!r.bad && r.n - r.off >= 16 && r.u64() == SNAPSHOT_FLOOR_MAGIC) file_floor = r.u64();
         if (r.bad) { why = "snapshot is truncated"; return false; }
+        // An index keeps the count, or every row from its floor up: more rows
+        // below the base than either explains is not an image an index wrote.
+        const std::uint64_t floor_keeps =
+            file_floor && *file_floor < base_h ? base_h - *file_floor : 0;
+        if (nbelow > std::max<std::uint64_t>(opts_.row_retention, floor_keeps)) {
+            why = "snapshot row window is oversized";
+            return false;
+        }
 
         // --- validate fully, before anything changes ------------------------------------
         // Every test the install below applies, run on the image and a scratch consensus
@@ -3825,6 +3866,7 @@ private:
         bound_booking_tail_locked_();
         struct LoadingFlag { bool& f; explicit LoadingFlag(bool& x) : f(x) { f = true; } ~LoadingFlag() { f = false; } } loading(tail_loading_);
         view_.seed_direct(base.row, dwin, st, lt, ts, seeds);
+        rows_.hold_from(all.front().row.height);
         if (!rows_.install(all)) {
             why = "internal invariant failure: snapshot rows are not contiguous after the pre-check passed";
             return false;
