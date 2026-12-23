@@ -2443,13 +2443,15 @@ public:
         return most;
     }
     // The headers of the smallest page: the frame at Monero's least zone (transport_ceiling) over the largest whole
-    // header there. encode_fc_headers packs whole headers; one is its version, the carrier's own body, at most the receipt
-    // cap (a larger one fails its size row), the count of its carried and its work claim (header_bytes). A greater zone
-    // makes the frame grow faster than the header. The journal depth, the other bound of a page, is greater at every node:
-    // no node starts with less than the positions of open_bins heights (journal_depth_refusal).
+    // header there. encode_fc_headers packs whole headers, each behind its length; one is its version, the carrier's own
+    // body, at most the receipt cap (a larger one fails its size row), the count of its carried and its work claim
+    // (header_bytes). A greater zone makes the frame grow faster than the header. The journal depth, the other bound of a
+    // page, is greater at every node: no node starts with less than the positions of open_bins heights
+    // (journal_depth_refusal).
     static constexpr std::uint64_t smallest_headers_page() noexcept {
         constexpr std::uint64_t least_zone = ::c2pool::xmr::pathb::zone(kHf16);
-        constexpr std::uint64_t header = kU8Bytes + receipt_cap(kHf16, least_zone).value() + kU8Bytes + 2 * kU64Bytes;
+        constexpr std::uint64_t header =
+                kHeaderLengthBytes + kU8Bytes + receipt_cap(kHf16, least_zone).value() + kU8Bytes + 2 * kU64Bytes;
         constexpr std::uint64_t page = (transport_ceiling(kHf16, least_zone).value() - kHeadersFrameHeadBytes) / header;
         static_assert(page > 0, "a frame holds a whole header");
         return page;
@@ -3510,9 +3512,9 @@ private:
         for (std::uint64_t x = p; x >= 1 && page.size() < max; --x) {
             const auto it = prefix_->find(x);
             if (it == prefix_->end() || (!page.empty() && receipt_id(it->second.own) != want)) break;
-            const std::optional<std::vector<std::uint8_t>> hb = header_bytes(it->second);
-            if (!hb || bytes + hb->size() > room) break;
-            bytes += hb->size();
+            const std::optional<std::uint64_t> hb = framed_header_bytes(it->second);
+            if (!hb || bytes + *hb > room) break;
+            bytes += *hb;
             page.push_back(it->second);
             want = it->second.own.side.tip;
         }
@@ -3546,9 +3548,9 @@ private:
         std::vector<CarrierHeader> page;  // newest first
         const auto take = [&](const CarrierHeader& h) {
             if (page.size() >= max) return false;
-            const std::optional<std::vector<std::uint8_t>> hb = header_bytes(h);
-            if (!hb || bytes + hb->size() > room) return false;
-            bytes += hb->size();
+            const std::optional<std::uint64_t> hb = framed_header_bytes(h);
+            if (!hb || bytes + *hb > room) return false;
+            bytes += *hb;
             page.push_back(h);
             return true;
         };

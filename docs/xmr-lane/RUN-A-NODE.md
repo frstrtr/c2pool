@@ -1195,10 +1195,11 @@ chain that does. Both need an honest peer: without one the stop does not end by
 itself. Nothing of it is stored: a restarted node gives work on its own chain until
 it has checked such headers again.
 
-It cannot see every change. A vote that changes the form of a share's header, how
-its number or its hash is made, that lowers the least difficulty of a share, or
-that changes how nodes greet each other and serve headers and the shares from
-before the change, can be invisible to it: a node that was off then works for
+It cannot see every change. A vote that changes the first part of a share's header
+(the hashed part, or where the number of the rules, the difficulty and the parent
+stand), how its number or its hash is made, that lowers the least difficulty of a
+share, or that changes how nodes greet each other and serve headers and the shares
+from before the change, can be invisible to it: a node that was off then works for
 nothing until its owner updates it. Where a vote changes the difficulty, the order
 of heights, the time or the size of a share, a node on a lighter chain without the
 vote goes on working there, apart from the pool. And any node that was off works

@@ -3723,7 +3723,8 @@ void jc_v13(const JoinNet& net) {
     check(j.adopted() && j.adopted()->tree->find(br.back()) != nullptr, "V13: the branch's tip placed in J's tree");
 }
 
-// N-1 (the cards check; E-86): FC_HEADERS frames of B bytes holding headers at their maximum size h_max, with
+// N-1 (the cards check; E-86): FC_HEADERS frames of B bytes holding headers at their maximum size, h_max with the length
+// before each, with
 // (B - 8) mod h_max < 8: an honest full frame holds (B - 16) / h_max headers after its v0x02 head (FH 6 | u64
 // first_pos | u16 n); the attempt takes such replies as full and completes (a head of 8 B would expect one more header
 // and end the attempt as a short reply).
@@ -3732,7 +3733,7 @@ void jc_n1(const JoinNet& net) {
     KatNode a(net, 9000);
     grow(a, L + 10);
     JoinerEnv je(net);
-    const std::uint64_t h_max = 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
+    const std::uint64_t h_max = pb::kHeaderLengthBytes + 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
     const std::uint64_t n = 3, B = (n + 1) * h_max + 8 + 3;
     je.in.headers_frame_bytes = B;
     auto s = jc_server(a, 650, L, false);
@@ -4441,7 +4442,7 @@ void chainrose() {
 // waitset: whose chains a node compares before it takes one, and each server's clock (JoinServers). A server is its
 // address; S grows until each listed address was tried once; where none answered it is the servers linked then.
 // ---------------------------------------------------------------------------
-const std::uint64_t kFirst = pb::ceil_div(kNrt + kSpan, 623);  // 6: the smallest span's headers, 623 in the smallest frame
+const std::uint64_t kFirst = pb::ceil_div(kNrt + kSpan, 621);  // 6: the smallest span's headers, 621 in the smallest frame
 
 void waitset() {
     const std::uint64_t ms = kP53 * 1000;
@@ -4604,7 +4605,7 @@ void turns() {
     // page's heights and less than the chain
     {
         JoinerEnv je(net);
-        const std::uint64_t header = 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
+        const std::uint64_t header = pb::kHeaderLengthBytes + 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
         je.in.headers_frame_bytes = pb::kJoinHeadersFrameHead + kBatch * header;  // a page: one batch of headers
         KatServer s(a, 313);
         s.max_size_frame = je.in.headers_frame_bytes;
@@ -4625,7 +4626,7 @@ void turns() {
     // is heard to its end, and nothing more is asked
     for (const bool ends : {false, true}) {
         JoinerEnv je(net);
-        const std::uint64_t header = 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
+        const std::uint64_t header = pb::kHeaderLengthBytes + 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
         je.in.headers_frame_bytes = pb::kJoinHeadersFrameHead + kBatch * header;  // three pages, one batch of headers each
         KatServer s(a, 315);
         s.max_size_frame = je.in.headers_frame_bytes;
@@ -5236,7 +5237,8 @@ void compare() {
         const std::unique_ptr<KatNode> G = young_chain(net, 5 * k, 780000), C = young_chain(net, 4 * k, 790000);
         Comparing c(net);
         c.je.in.headers_frame_bytes =  // a page: one batch of headers
-                pb::kJoinHeadersFrameHead + k * (1 + c.je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t));
+                pb::kJoinHeadersFrameHead
+                + k * (pb::kHeaderLengthBytes + 1 + c.je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t));
         const std::uint64_t id = answers ? 503 : 505;
         KatServer g(*G, id), l(*C, id + 1);
         g.max_size_frame = l.max_size_frame = c.je.in.headers_frame_bytes;

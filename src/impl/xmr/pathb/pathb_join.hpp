@@ -1244,7 +1244,7 @@ struct AttemptReport {
 };
 
 // The FC_HEADERS 0x53 frame head at frame version 0x02 (ruling 48 JC-3L (a), E-86): FH (opcode, version, chain_id:
-// 6 B) | u64 first_pos | u16 n, before the n headers.
+// 6 B) | u64 first_pos | u16 n, before the n headers, each behind its length (kHeaderLengthBytes).
 inline constexpr std::uint64_t kJoinHeadersFrameHead = kFrameHeaderBytes + sizeof(std::uint64_t) + kU16Bytes;
 static_assert(kJoinHeadersFrameHead == 6 + 8 + 2, "the FC_HEADERS v0x02 frame head: FH 6 + first_pos 8 + n 2");
 
@@ -1270,10 +1270,10 @@ inline bool header_path_ok(const JoinInputs& in, const CarrierHeader& h) {
 inline std::uint64_t join_header_page(const JoinInputs& in) {
     return std::min<std::uint64_t>(std::max<std::uint64_t>(1, in.journal_depth), join_n_rt(in.p));
 }
-// What one FC_HEADERS frame can carry of whole headers at their maximum size: its head at frame version 0x02 is
-// FH | u64 first_pos | u16 n (E-86).
+// What one FC_HEADERS frame can carry of whole headers at their maximum size, each behind its length: its head at frame
+// version 0x02 is FH | u64 first_pos | u16 n (E-86).
 inline std::uint64_t join_frame_fit(const JoinInputs& in) {
-    const std::uint64_t max_header = 1 + in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
+    const std::uint64_t max_header = kHeaderLengthBytes + 1 + in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
     const std::uint64_t room =
             in.headers_frame_bytes > kJoinHeadersFrameHead ? in.headers_frame_bytes - kJoinHeadersFrameHead : 0;
     return std::max<std::uint64_t>(1, room / max_header);

@@ -83,6 +83,9 @@ inline std::optional<std::vector<std::uint8_t>> header_bytes(const CarrierHeader
     return out;
 }
 
+// In an FC_HEADERS frame the header's length stands before it, u16 (pathb_relay_wire.hpp).
+inline constexpr std::size_t kHeaderLengthBytes = kU16Bytes;
+
 inline std::optional<Hash32> header_digest(const CarrierHeader& h) {
     const std::optional<std::vector<std::uint8_t>> b = header_bytes(h);
     if (!b) return std::nullopt;

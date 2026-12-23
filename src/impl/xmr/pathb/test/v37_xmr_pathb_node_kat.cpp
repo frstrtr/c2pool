@@ -3269,6 +3269,18 @@ void joinpages() {
     check(!r6.headers.empty() && r6.headers.size() < 20 && pb::receipt_id(r6.headers.back().own) == g[s].tree().best().id
                   && r6.first_pos + r6.headers.size() - 1 == 20 && links(r6),
           "joinpages: a frame-limited page (" + std::to_string(r6.headers.size()) + " headers) ends at stop: the newest kept");
+    // the length before each header counts: a frame with room for three headers, not for their lengths, holds two
+    Harness tight(net);
+    tight.headers_frame = pb::kHeadersFrameHeadBytes + 3 * pb::header_bytes(r6.headers.back()).value().size() + 1;
+    const std::size_t server = tight.add(table0(net), true);
+    for (int i = 0; i < 6; ++i) {
+        if (i % 3 == 0) tight.tick_monero();
+        tight.mine(server, 1, 700 + i);
+    }
+    const pb::HeadersReply r7 = page_of(tight, server, pb::Hash32{}, 6);
+    check(r7.headers.size() == 2 && pb::receipt_id(r7.headers.back().own) == tight[server].tree().best().id && links(r7),
+          "joinpages: in a frame with room for three headers without their lengths a page holds two and ends at stop ("
+                  + std::to_string(r7.headers.size()) + ")");
 }
 
 // ---------------------------------------------------------------------------
@@ -12530,8 +12542,8 @@ void late_limit() {
     h.nodes.push_back(late_node_from(h, at23, with, kPruneJ, j));
     h.mon_tip = at23.tree.best().H;
     check(bytes && bytes->size() == 1 + pb::receipt_cap(pb::kHf16, zone).value() + 1 + 16 && full && packed == page
-                  && page == 644 && h[j].late_check_limit_s() == 2 * timeout,
-          "late_limit: the frame of the least zone holds 644 headers of the largest size, " + std::to_string(packed)
+                  && page == 643 && h[j].late_check_limit_s() == 2 * timeout,
+          "late_limit: the frame of the least zone holds 643 headers of the largest size, " + std::to_string(packed)
                   + " packed by the encoder: the limit is two further pages, 22 s");
     (void)h.hello(j, 0);
     h.q.clear();
@@ -12564,8 +12576,8 @@ void late_limit() {
 }
 
 // late_limit_dense: the limit follows the node's own chain where that had more positions in 96 Monero heights than the
-// average. Two pages hold 1,288 headers: a chain with 1,288 positions in 92 heights keeps two, one more position makes it
-// three; 1,289 positions over 107 heights have no more than the average in any 96 and keep two.
+// average. Two pages hold 1,286 headers: a chain with 1,286 positions in 91 heights keeps two, one more position makes it
+// three; 1,287 positions over 107 heights have no more than the average in any 96 and keep two.
 void late_limit_dense() {
     const KatNet net;
     const std::uint64_t two = 2 * pb::PathbNode::smallest_headers_page(), timeout = pb::kAbandonTimeoutDefault;
@@ -12582,11 +12594,11 @@ void late_limit_dense() {
     h.nodes.push_back(late_node_from(h, past_two, with, kPruneJ, 1));
     h.nodes.push_back(late_node_from(h, average, with, kPruneJ, 2));
     const std::uint64_t F = pb::kRuledLaneParams.open_bins;
-    check(two == 1288 && past_two.tree.best().H - kLaneB0 < F && average.tree.best().H - kLaneB0 >= F
+    check(two == 1286 && past_two.tree.best().H - kLaneB0 < F && average.tree.best().H - kLaneB0 >= F
                   && past_two.tree.best().pos == two + 1 && average.tree.best().pos == two + 1,
-          "late_limit_dense: set-up: 1,288 and 1,289 positions within 96 Monero heights, and 1,289 over more of them");
+          "late_limit_dense: set-up: 1,286 and 1,287 positions within 96 Monero heights, and 1,287 over more of them");
     check(h[0].late_check_limit_s() == 2 * timeout && h[1].late_check_limit_s() == 3 * timeout,
-          "late_limit_dense: 1,288 positions in 96 heights: two further pages, 22 s; one position more: three, 33 s");
+          "late_limit_dense: 1,286 positions in 96 heights: two further pages, 22 s; one position more: three, 33 s");
     check(h[2].most_positions() == pb::positions_for_heights(pb::kRuledLaneParams, F) && h[2].late_check_limit_s() == 2 * timeout,
           "late_limit_dense: as many positions over more heights: the most in any 96 are the average 1,152: two further pages");
 }
@@ -31085,20 +31097,30 @@ void more_transactions(pb::ReceiptBodyV3& b, std::uint64_t x) {
     b.blob.tx_count = 2 + x % 3;
     b.branch.assign(static_cast<std::size_t>(pb::receipt_depth_for(b.blob.major, b.blob.tx_count)), seq32(0x5c));
 }
-// A value that a header's side data or the refs behind them hold at its old place, and that the old rules refuse.
+// A value that a header's side data or the refs behind them hold at its old place, and that the old rules refuse; or
+// another form of all that stands behind the parent.
 struct HeaderValue {
     std::string name;
     std::function<void(std::uint8_t* side)> set;  // on the side data of a header and the refs behind them
+    std::optional<std::size_t> rest = {};         // so many other bytes stand behind the parent, and nothing else
 };
-// Sets `v` in each header of the frame whose id `past` picks: no encoder here writes such a value.
+// Sets `v` in each header of the frame whose id `past` picks: no encoder here writes such a header.
 void set_in_headers(std::vector<std::uint8_t>& f, const HeaderValue& v, const std::function<bool(const pb::Hash32&)>& past) {
     pb::HeadersReply r;
     if (!pb::decode_fc_headers(f, 0, 1u << 22, pb::kRuledLaneParams, r).ok()) return;
-    std::size_t at = pb::kHeadersFrameHeadBytes;
+    f.resize(pb::kHeadersFrameHeadBytes);
     for (const pb::CarrierHeader& e : r.headers) {
-        const std::size_t side = at + 2 + f[at + 1] + pb::kExtraNonceBytes + 1 + e.own.branch.size() * pb::kHashBytes;
-        if (past(pb::receipt_id(e.own))) v.set(f.data() + side);
-        at += pb::header_bytes(e).value().size();
+        std::vector<std::uint8_t> one = pb::header_bytes(e).value();
+        const std::size_t side = 2 + one[1] + pb::kExtraNonceBytes + 1 + e.own.branch.size() * pb::kHashBytes;
+        if (past(pb::receipt_id(e.own))) {
+            if (v.set) v.set(one.data() + side);
+            if (v.rest) {
+                one.resize(side + pb::side_v3::kReceiptsRootOff);
+                one.resize(one.size() + *v.rest, 0x5A);
+            }
+        }
+        pb::detail::put_le(f, static_cast<std::uint16_t>(one.size()));
+        f.insert(f.end(), one.begin(), one.end());
     }
 }
 
@@ -31109,10 +31131,11 @@ void set_in_headers(std::vector<std::uint8_t>& f, const HeaderValue& v, const st
 // B is a release with rules of its own under the same number. E and G, empty stores, compare two servers: no work, with the
 // words, and neither server is worse for it. P stands at 20 on the pool's chain: a page of headers across the change brings
 // it to 23, where it stops by its own chain. So it does where the headers themselves hold what the old rules refuse: a value
-// at its old place (another kind of payee, other fees, another owner field), another order of heights; and so it reads them
-// page after page, to their end, and where its own chain goes past their fork by more than its journal. A difficulty below
-// the least one is the exception: such headers are not read on, and the node works on. The blocks of the pool's chains hold
-// two to four transactions, so that each header has a branch.
+// at its old place (another kind of payee, other fees, another owner field), another form of all that stands behind the
+// parent, shorter and longer than the old one, another order of heights; and so it reads them page after page, to their end,
+// and where its own chain goes past their fork by more than its journal. A difficulty below the least one is the exception:
+// such headers are not read on, and the node works on. The blocks of the pool's chains hold two to four transactions, so that
+// each header has a branch.
 void outdated_forms() {
     using K = pb::PathbNode::HeadersOutcome::Kind;
     using Lane = ::c2pool::v37n::xmr::LaneSuspendState;
@@ -31195,7 +31218,10 @@ void outdated_forms() {
     const std::vector<HeaderValue> values = {
             {"another kind of payee", [](std::uint8_t* s) { ++s[pb::side_v3::kSize]; }},
             {"fees above the old limit", [](std::uint8_t* s) { s[pb::side_v3::kGiveAuthorOff + 1] = 0xff; }},
-            {"another owner field", [](std::uint8_t* s) { s[pb::side_v3::kOwnerOff] = 1; }}};
+            {"another owner field", [](std::uint8_t* s) { s[pb::side_v3::kOwnerOff] = 1; }},
+            {"nothing behind the parent", nullptr, 0},
+            // 223: the old bytes behind the parent of a header without an owner; the page of 1,152 still fits its frame
+            {"a longer form behind the parent", nullptr, 240}};
     // the servers write what stands from `change` on in the new form; `value`: that one in the headers
     const auto linked = [&](std::size_t j, std::uint64_t change, const HeaderValue* value = nullptr) -> KatTransport& {
         links.emplace_back(h, j);
@@ -31403,6 +31429,7 @@ void outdated_forms() {
     };
     for (const Crossing& c : {Crossing{kTwice, "another difficulty"}, Crossing{kStamp, "another rule for the time"},
                               Crossing{kOnce, "another form of the bodies"}, Crossing{kOnce, values[0].name, &values[0]},
+                              Crossing{kOnce, values[3].name, &values[3]}, Crossing{kOnce, values[4].name, &values[4]},
                               Crossing{kOnce, "another order of heights", nullptr, true}}) {
         const std::size_t s = c.s;
         const std::string& name = c.name;
@@ -31434,16 +31461,16 @@ void outdated_forms() {
               "outdated_forms: " + name + ": then it asks that server for " + (whole ? "a page" : "one header") + " at a time ("
                       + std::to_string(again.max) + ")");
     }
-    {  // a program that has the rules of that epoch
+    for (const HeaderValue* v : {&values[0], &values[4]}) {  // a program that has the rules of that epoch
         const std::size_t j = h.nodes.size();
         h.nodes.push_back(late_node_from(h, at20, with, kPruneJ, j));
         std::vector<pb::Hash32> none_asked;
-        const K kind = page(j, at20.tree.best().id, kOnce, none_asked, &values[0]).kind;
+        const K kind = page(j, at20.tree.best().id, kOnce, none_asked, v).kind;
         check(kind == K::Undecodable && none_asked.empty(),
-              "outdated_forms: a node with the new rules refuses a page with another kind of payee as before (kind "
+              "outdated_forms: a node with the new rules refuses a page with " + v->name + " as before (kind "
                       + std::to_string(static_cast<int>(kind)) + ")");
     }
-    {  // the headers in pages of twelve, another kind of payee in each from 24 on
+    for (const HeaderValue* v : {&values[0], &values[4]}) {  // the headers in pages of twelve, `v` in each from 24 on
         KatNode at23(at20);
         grow(at23, 3, voted(y, 1));
         const std::size_t j = starts(at23);
@@ -31457,16 +31484,17 @@ void outdated_forms() {
             std::vector<std::vector<std::uint8_t>> reply = h[kOnce].serve_getheaders(j, h.q.front().frame, h.now).frames;
             h.q.clear();
             if (reply.empty()) break;
-            set_in_headers(reply.front(), values[0], [&](const pb::Hash32& id) { return stands_past(kOnce, y, id); });
+            set_in_headers(reply.front(), *v, [&](const pb::Hash32& id) { return stands_past(kOnce, y, id); });
             o = h[j].on_headers(kOnce, reply.front(), h.now);
             ++pages;
         }
         check(at23.tree.best().id == at_pos(once, y - 1) && o.kind == K::Paused && pages == 4 && h[j].comparison_paused(kOnce)
                       && h[j].joiner().other_rules() && h[j].joiner().other_rules()->tip == once.tree.best().id,
-              "outdated_forms: a node that stopped at 23 reads the headers with " + values[0].name + " page after page, twelve "
+              "outdated_forms: a node that stopped at 23 reads the headers with " + v->name + " page after page, twelve "
               "at a time, up to 60 (" + std::to_string(pages) + " pages, kind " + std::to_string(static_cast<int>(o.kind)) + ")");
     }
-    {  // the side headers of an attempt: both chains go on from 9; the pool's votes in window 2, for rules from 34 on
+    // the side headers of an attempt: both chains go on from 9; the pool's votes in window 2, for rules from 34 on
+    for (const HeaderValue* v : {&values[0], &values[4]}) {
         const std::uint64_t at34 = pb::window_h_act(kVoteRp, 2);
         ChainShape calm, vote;
         calm.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t x) {
@@ -31488,14 +31516,14 @@ void outdated_forms() {
         const std::size_t s = h.nodes.size(), j = s + 1;
         h.nodes.push_back(node_from(h, pools, kPruneJ, s));
         h.nodes.push_back(late_node_from(h, mine, table0(net), kShortJ, j));
-        KatTransport& t = linked(j, at34, &values[0]);
+        KatTransport& t = linked(j, at34, v);
         const bool works = status(j) == S::Ok && common && at34 == 34;
         (void)h.hello(j, s);
         (void)h[j].offer_empty_store_tip(s, /*root_evidence=*/true);
         const pb::JoinStep st = h[j].run_join();
         check(works && ends(st, at34) && t.requests_of(pb::kOpFcGetCarrier) != 0 && status(j) == S::Outdated,
               "outdated_forms: a node at 40 on a chain without the vote, the fork at 9, below its journal: the headers from the "
-              "fork on, " + values[0].name + " in each from 34 on, are in scope, and it stops" + said(st));
+              "fork on, " + v->name + " in each from 34 on, are in scope, and it stops" + said(st));
     }
     const std::size_t p = starts(at20), n = starts(quiet);
     std::vector<pb::Hash32> asks;

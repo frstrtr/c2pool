@@ -278,7 +278,8 @@ struct KatServer final : pb::JoinLink {
         }
         std::vector<pb::Hash32> ids;
         if (max_size_frame != 0) {
-            const std::uint64_t h_max = 1 + n->buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
+            const std::uint64_t h_max =
+                    pb::kHeaderLengthBytes + 1 + n->buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
             const std::uint64_t head = pb::kFrameHeaderBytes + sizeof(std::uint64_t) + pb::kU16Bytes;
             max = std::min<std::uint64_t>(max, max_size_frame > head ? (max_size_frame - head) / h_max : 0);
         }
