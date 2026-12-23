@@ -1036,6 +1036,8 @@ void x1() {
 // shares, 230 of twelve; B: 80 of twelve, 237 of ten and six on the next. B has more work above the fork, A more at the
 // heights that both count. The fork is the lowest share of the tree that a node joined at B has. A full node and a joined
 // one on each side; the one joined at B is restarted from its store. B's two stay and A's two come over, once each.
+std::size_t restarted(Harness& h, const KatNet& net, MemoryKv& kv, const std::function<void(pb::PathbNodeConfig&)>& tweak,
+                      pb::StoreFault& fault, bool writes = false);
 void twogroups() {
     const auto t0 = std::chrono::steady_clock::now();
     JoinNet net(900);
@@ -1645,7 +1647,7 @@ Joining joining_node_cfg(Harness& h, const KatNet& net, std::uint64_t J, const s
 
 // The node of `kv` restarted (its configuration from `tweak`; `writes`: it writes to kv); SIZE_MAX: a load failure.
 std::size_t restarted(Harness& h, const KatNet& net, MemoryKv& kv, const std::function<void(pb::PathbNodeConfig&)>& tweak,
-                      pb::StoreFault& fault, bool writes = false) {
+                      pb::StoreFault& fault, bool writes) {
     pb::LoadResult rl = pb::pathb_load(kv, net.pool_id, net.rules_g, load_inputs(net, kJ));
     fault = rl.fault;
     if (!rl.state) return SIZE_MAX;
