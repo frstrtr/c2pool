@@ -993,7 +993,7 @@ void serving_vectors() {
     };
     check(served(older, 0) == served(whole, 0), "... and with their siblings all of them, byte for byte as the whole MMR does");
     kept.at(kB0).path.at(0)[0] ^= 1;
-    check(served(older, 0) == refused, "... but not a body whose siblings do not give the peak");
+    check(served(older, 0) == none, "... but not a body whose siblings do not give the peak");
     {  // every leaf older than a prefix MMR's first, at every later leaf count: its path is the whole MMR's
         pb::BinMmr all;
         std::vector<pb::SealedBin> sbs(40);

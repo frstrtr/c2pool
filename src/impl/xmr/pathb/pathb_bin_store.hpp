@@ -843,6 +843,8 @@ public:
         const auto it = below_.find(bin);
         return it == below_.end() ? nullptr : &it->second;
     }
+    // How many of them are held.
+    std::size_t below_count() const noexcept { return below_.size(); }
     // The nodes of the tree under the peaks at the first leaf that the bins held there show, by (height, index).
     std::map<std::pair<std::size_t, std::uint64_t>, Hash32> below_nodes() const {
         std::map<std::pair<std::size_t, std::uint64_t>, Hash32> out;
