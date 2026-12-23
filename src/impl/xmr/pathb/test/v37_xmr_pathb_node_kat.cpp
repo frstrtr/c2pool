@@ -33,6 +33,9 @@
 //                cheap rows, RandomX not again;
 //   restart      a node reloaded from its store has the live lane digest and
 //                builds the same coinbase bytes;
+//   fiveshares   five shares of one miner on one job: a carrier and four
+//                receipts, each at full weight, the pay of five shares on five
+//                jobs; a sixth later, eighteen, a restart, a switch and back;
 //   n5           a store refusing switch_best after the marks: NodeInternal,
 //                the tree's best at c's parent, the store poisoned, no
 //                template (REVIEW-1976 N-5 after the merged undo);
@@ -4451,6 +4454,224 @@ std::size_t reload_node(Harness& h, MemoryKv& kv, std::uint64_t J, pb::StoreFaul
     const std::size_t i = h.nodes.size();
     h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(h.net), true, J), h.io(i), std::move(*lr.state), nullptr));
     return i;
+}
+
+// ---------------------------------------------------------------------------
+// fiveshares: five shares of one miner on one job: one template, one extra nonce, five nonces. A's miner finds them, B only
+// receives them.
+//   become   the first is the pool's next carrier; the other four are receipts on the same parent and of the same bin,
+//            pending at both nodes; the next carrier takes them, whoever finds it;
+//   pay      at both nodes the miner's weight, the window's sum and a job's amounts are those of a pool where the same five
+//            shares were found on five jobs, one after the other; five times the weight of a miner with one share;
+//   sixth    one more on that job, two carriers later: a receipt, and it counts; a nonce handed in twice counts once;
+//   many     eighteen on one job: a carrier takes sixteen, the next one the seventeenth, and all eighteen count;
+//   restart  before the four are carried: they are not on the disk, B gives them back, they count; after: all five are there;
+//   switch   the best tip goes to a branch without them and back: pending and carried there, placed once each here.
+struct LiveOf {
+    std::size_t n = 0;
+    std::uint64_t work = 0;
+    friend bool operator==(const LiveOf&, const LiveOf&) = default;
+};
+// The receipts of payee `who` in origin bin `bin` that count on node n's best chain, and their work.
+LiveOf live_of(const pb::PathbNode& n, const pb::Hash32& who, std::uint64_t bin) {
+    LiveOf out;
+    const pb::LaneView v = n.store().view_at(n.tree().best().id);
+    if (!v.ok()) return out;
+    for (const pb::Placement* x : v.live_entries(bin, v.pos()))
+        if (x->payee == who) {
+            ++out.n;
+            out.work += x->work;
+        }
+    return out;
+}
+// What the next Monero block of node i pays: the window's weights and sum, the reward, a job's output amounts.
+struct PayOf {
+    bool ok = false;
+    std::map<pb::Hash32, pb::Work> weight;
+    pb::Work sum{};
+    std::uint64_t reward = 0;
+    std::vector<std::uint64_t> amounts;
+    bool same(const PayOf& o) const {
+        return ok && o.ok && weight == o.weight && sum == o.sum && reward == o.reward && amounts == o.amounts;
+    }
+};
+PayOf pay_of(Harness& h, std::size_t i) {
+    PayOf out;
+    const pb::PathbTemplate t = listed(h[i], h[i].make_template(h.now));
+    if (t.status != pb::TemplateStatus::Ok || !t.window.ok()) return out;
+    const std::optional<pb::PathbJob> j = h[i].make_job(t, h.session(9, 4242));
+    if (!j) return out;
+    out.ok = true;
+    out.weight = t.window.window->weight;
+    out.sum = t.window.sum;
+    out.reward = t.reward;
+    for (const pb::MinerOut& o : j->miner_tx.outs) out.amounts.push_back(o.amount);
+    return out;
+}
+void fiveshares() {
+    const KatNet net;
+    constexpr std::size_t P = 5, Q = 6, R = 8;  // the miner of the five; the finders of later carriers
+    constexpr std::uint32_t kFirst = 7000;      // the first of the five nonces
+    const pb::Hash32 miner = pb::key_ref_identity(net.refs[P]), once = pb::key_ref_identity(net.refs[Q]);
+    // four carriers of another miner, then the job
+    const auto begin = [&](Harness& h, std::size_t i) {
+        for (int k = 0; k < 4; ++k) {
+            h.tick_monero();
+            h.mine(i, 1, 40 + k);
+        }
+    };
+    const auto job = [&](Harness& h, std::size_t i) { return h.job(i, P, kFirst); };
+    // `n` shares on j, handed in at node i one after the other: is the first a carrier, how many others are receipts
+    struct Found {
+        bool carrier = false;
+        std::size_t receipts = 0;
+        std::set<pb::Hash32> ids;
+    };
+    const auto find = [&](Harness& h, std::size_t i, const pb::PathbJob& j, std::uint32_t n) {
+        Found out;
+        for (std::uint32_t k = 0; k < n; ++k) {
+            const pb::NodeEventResult r = h[i].on_own_share(j, kFirst + k, pb::Hash32{});
+            if (k == 0) out.carrier = r.action == pb::NodeAction::Placed;
+            else out.receipts += r.action == pb::NodeAction::Pending ? 1 : 0;
+            out.ids.insert(share_id(j, kFirst + k));
+        }
+        h.pump();
+        return out;
+    };
+    const auto carried = [](const pb::PathbNode& n) {
+        const pb::CarrierBodyV3* b = n.bodies().get(n.tree().best().id);
+        return b != nullptr ? b->carried.size() : std::size_t{0};
+    };
+
+    // the same five shares on five jobs, one after the other
+    Harness g(net);
+    const std::size_t c = g.add(table0(net), true);
+    begin(g, c);
+    const std::optional<pb::PathbJob> g1 = job(g, c);
+    for (std::uint32_t k = 0; k < 5; ++k) g.mine(c, P, kFirst + k);
+    g.mine(c, Q, 7100);
+    const PayOf five_jobs = pay_of(g, c);
+
+    {  // become, pay, sixth
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+        begin(h, a);
+        const std::optional<pb::PathbJob> j = job(h, a);
+        if (!j || !g1) {
+            check(false, "fiveshares: setup (a job on the fifth position)");
+            return;
+        }
+        const Found f = find(h, a, *j, 5);
+        bool there = h[a].tree().best().id == share_id(*j, kFirst) && h[b].tree().best().id == h[a].tree().best().id;
+        for (std::uint32_t k = 1; k < 5; ++k)
+            for (const std::size_t i : {a, b}) {
+                const pb::PendingReceipt* r = h[i].pending().get(share_id(*j, kFirst + k));
+                there = there && r != nullptr && r->h == j->h && r->body.side.tip == j->tip;
+            }
+        check(f.carrier && f.receipts == 4 && f.ids.size() == 5 && there && h[a].pending().size() == 4 && h[b].pending().size() == 4,
+              "fiveshares: five shares on one job: the first is the next carrier, the other four are receipts on the same "
+              "parent and of the same bin, pending at the finder's node and at the one that only received them (" +
+                      std::to_string(f.receipts) + ")");
+        h.mine(b, Q, 7100);
+        const LiveOf want{5, 5 * j->d};
+        check(carried(h[b]) == 4 && live_of(h[a], miner, j->h) == want && live_of(h[b], miner, j->h) == want
+                      && h[a].pending().size() == 0 && h[b].pending().size() == 0,
+              "fiveshares: another miner's carrier at the other node takes the four; all five count at both nodes (" +
+                      std::to_string(live_of(h[a], miner, j->h).n) + ")");
+        const PayOf pa = pay_of(h, a), pb_ = pay_of(h, b);
+        pb::Work times{};
+        const auto one = pa.weight.find(once), all = pa.weight.find(miner);
+        for (int k = 0; k < 5 && one != pa.weight.end(); ++k) times += one->second;
+        check(pa.same(five_jobs) && pb_.same(five_jobs) && g1->d == j->d,
+              "fiveshares: the pay is that of the five shares found on five jobs: weights, sum, reward and amounts, at both "
+              "nodes");
+        check(one != pa.weight.end() && all != pa.weight.end() && all->second == times,
+              "fiveshares: the five weigh five times the one share of another miner");
+        // the job has been replaced twice since
+        const pb::NodeEventResult late = h[a].on_own_share(*j, kFirst + 5, pb::Hash32{});
+        const pb::NodeEventResult again = h[a].on_own_share(*j, kFirst + 1, pb::Hash32{});
+        h.pump();
+        h.mine(a, R, 7101);
+        const LiveOf six{6, 6 * j->d};
+        check(late.action == pb::NodeAction::Pending && again.action == pb::NodeAction::Verdict
+                      && again.admit.verdict == pb::AdmitVerdict::Duplicate && live_of(h[a], miner, j->h) == six
+                      && live_of(h[b], miner, j->h) == six,
+              "fiveshares: a sixth on that job two carriers later is a receipt and counts; a nonce handed in again counts once (" +
+                      std::to_string(live_of(h[a], miner, j->h).n) + ")");
+    }
+    {  // many
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true);
+        begin(h, a);
+        const std::optional<pb::PathbJob> j = job(h, a);
+        const Found f = j ? find(h, a, *j, 18) : Found{};
+        h.mine(a, Q, 7100);
+        const std::size_t first = carried(h[a]);
+        h.mine(a, R, 7101);
+        const std::size_t second = carried(h[a]);
+        check(j && f.carrier && f.receipts == 17 && first == pb::kRuledLaneParams.r_max && second == 1
+                      && live_of(h[a], miner, j->h) == LiveOf{18, 18 * j->d},
+              "fiveshares: eighteen on one job: the next carrier takes sixteen (" + std::to_string(first) + "), the one after it "
+              "the seventeenth (" + std::to_string(second) + "), and all eighteen count");
+    }
+    {  // restart
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true, 1152, true), b = h.add(table0(net), true);
+        begin(h, a);
+        const std::optional<pb::PathbJob> j = job(h, a);
+        const Found f = j ? find(h, a, *j, 5) : Found{};
+        const std::size_t z = load_node(h, *h.kvs[0], h.config(table0(net), true));
+        h[z].note_caught_up();
+        const bool alone = f.receipts == 4 && h[z].pending().size() == 0 && h[z].tree().best().id == h[a].tree().best().id;
+        std::vector<pb::ReceiptBodyV3> held;
+        for (const pb::PendingReceipt* r : h[b].pending().all()) held.push_back(r->body);
+        const std::optional<std::vector<std::uint8_t>> again = pb::encode_fb_receipts(0, held, pb::kRuledLaneParams);
+        if (again) (void)h[z].on_receipts(b, *again);
+        const std::size_t back = h[z].pending().size();
+        h.q.clear();
+        h.mine(z, Q, 7100, false);
+        h.q.clear();
+        check(j && alone && back == 4 && carried(h[z]) == 4 && live_of(h[z], miner, j->h) == LiveOf{5, 5 * j->d},
+              "fiveshares: a restart before the four are carried: the node has the first alone, its peer gives the four back (" +
+                      std::to_string(back) + "), and all five count");
+        const std::size_t y = load_node(h, *h.kvs.back(), h.config(table0(net), true));
+        h[y].note_caught_up();
+        check(j && live_of(h[y], miner, j->h) == LiveOf{5, 5 * j->d} && pay_of(h, y).same(five_jobs),
+              "fiveshares: a restart after they were carried: all five count and the pay is the same");
+    }
+    {  // switch
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true), o = h.add(table0(net), true), w = h.add(table0(net), true);
+        begin(h, a);
+        h.cut = {{a, w}, {w, a}, {o, w}, {w, o}};
+        const std::optional<pb::PathbJob> j = job(h, a);
+        const Found f = j ? find(h, a, *j, 5) : Found{};
+        h.mine(a, Q, 7100);
+        const bool set = j && f.receipts == 4 && carried(h[a]) == 4 && h[o].tree().best().id == h[a].tree().best().id;
+        for (std::uint32_t k = 0; k < 3; ++k) h.mine(w, R, 7300 + k);  // a branch of three beside the two
+        // node `from`'s best chain from position x on, given to a
+        const auto give = [&](std::size_t from, std::uint64_t x) {
+            for (; x <= h[from].tree().best().pos; ++x)
+                (void)h[a].on_carrier(from, *pb::encode_fc_carrier(0, *h[from].bodies().get(*h[from].store().best_at(x)), 16));
+            h.q.clear();
+        };
+        give(w, 5);
+        bool all = set && h[a].tree().best().id == h[w].tree().best().id;
+        for (const pb::Hash32& id : f.ids) all = all && h[a].pending().holds(id);
+        h.mine(a, R, 7400, false);  // a's own carrier there
+        h.q.clear();
+        const LiveOf there = j ? live_of(h[a], miner, j->h) : LiveOf{};
+        for (std::uint32_t k = 0; k < 3; ++k) h.mine(o, 7, 7500 + k, false);
+        h.q.clear();
+        give(o, 7);
+        bool none = h[a].tree().best().id == h[o].tree().best().id;
+        for (const pb::Hash32& id : f.ids) none = none && !h[a].pending().holds(id);
+        check(j && all && there == LiveOf{5, 5 * j->d},
+              "fiveshares: the best tip goes to a branch without them: all five are pending again, and the next carrier there "
+              "takes them: they count (" + std::to_string(there.n) + ")");
+        check(j && none && live_of(h[a], miner, j->h) == LiveOf{5, 5 * j->d} && pay_of(h, a).same(pay_of(h, o)),
+              "fiveshares: and back: each is placed once and counts, the pay is that of the node that never left");
+    }
 }
 
 std::size_t count_keys(const MemoryKv& kv, const std::string& prefix) {
@@ -30689,6 +30910,7 @@ int main(int argc, char** argv) {
                                 {"own", own_share, 0},
                                 {"m23", m23, 0},
                                 {"restart", restart, 1},
+                                {"fiveshares", fiveshares, 0},
                                 {"n5", n5, 0},
                                 {"hold", hold_kind2, 0},
                                 {"c48", c48, 0},
