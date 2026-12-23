@@ -511,6 +511,7 @@ TEST_F(MwebStateClientTest, StartsThatFailOtherwiseLeaveTheStateInPlace)
 {
     MwebStateClient::Config cfg = config();
     fs::create_directories(cfg.dir);
+    size_t n = 0;
     for (const char* body : {"exit 11", "kill -KILL $$", "head -c 4000 /dev/zero >&3; exec sleep 30"}) {
         cfg.helper_path = script(body);
         MwebStateClient c(cfg);
@@ -519,8 +520,9 @@ TEST_F(MwebStateClientTest, StartsThatFailOtherwiseLeaveTheStateInPlace)
         EXPECT_EQ(c.snapshot().failed_starts, 3u) << body;
         EXPECT_EQ(c.snapshot().starts, 0u) << body;
         EXPECT_FALSE(fs::exists(cfg.dir + ".bad")) << body;
+        // While the client lives: one that stops ends an open request as Stopped.
+        EXPECT_EQ(results.at(n++).end, End::Off) << body;
     }
-    for (size_t i = 0; i < 3; ++i) EXPECT_EQ(results.at(i).end, End::Off);
     cfg.helper_path = script("exec sleep 30");
     cfg.ready_deadline = Ms(50);
     MwebStateClient slow(cfg);
