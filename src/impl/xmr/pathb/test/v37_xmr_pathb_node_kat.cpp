@@ -444,9 +444,15 @@
 //                after one of them;
 //   parklines    the full list of jobs without a token drops the oldest of
 //                the longest line, a gone link's jobs counted;
+//   tokenline    receipts in that list: the last receipt of the longest line
+//                goes, and they come back in the order they came in;
+//   keyline      the same for the jobs that wait for a RandomX key;
+//   inputline    a receipt that waited for an input stands before those of
+//                its link that came after it;
 //   rparklines   the park of receipts that wait for an input drops from the
 //                longest line too: the only-link miner's stays there; who
-//                gave it first, its re-run, the order of the bins;
+//                gave it first, its re-run, the order of the bins; what the
+//                links that have gone left there;
 //   putbackpark  a receipt that a switch could not put back waits outside
 //                that park's cap, whoever's it is;
 //   relayrxbind2 one walk placed a walked carrier, then the bind of the next
@@ -15367,6 +15373,34 @@ struct OnlyLink {
         h.tick_monero(na().config().p.fresh_max);
         return mine_on(h, w, a.node, 1, nonce);
     }
+    // `n` receipts that nobody has yet, of one job whose tip has passed: their bodies, their ids and a frame of each.
+    struct Fresh {
+        std::vector<pb::ReceiptBodyV3> bodies;
+        std::vector<pb::Hash32> ids;
+        std::vector<std::vector<std::uint8_t>> f;
+    };
+    Fresh fresh(std::uint32_t nonce, std::uint32_t n) {
+        Fresh out;
+        const std::optional<pb::PathbJob> j = h.job(a.node, 2, nonce);
+        if (!j || !carrier(nonce + 1)) return out;
+        for (std::uint32_t k = 0; k < n; ++k) {
+            pb::ReceiptBodyV3 r = j->body;
+            r.blob.nonce = nonce + 2 + k;
+            out.bodies.push_back(r);
+            out.ids.push_back(pb::receipt_id(r));
+            out.f.push_back(frame_of(std::vector<pb::ReceiptBodyV3>{r}));
+        }
+        return out;
+    }
+    // Whether A hashed all of `ids`, in this order (others may stand between them).
+    bool judged_in_order(const std::vector<pb::Hash32>& ids) const {
+        auto at = judged.begin();
+        for (const pb::Hash32& id : ids) {
+            at = std::find(at, judged.end(), id);
+            if (at == judged.end()) return false;
+        }
+        return true;
+    }
 };
 
 // onlylink: Z comes back each step on a new link, a new sender each time. Each step A's carrier shows q missing and B gives
@@ -15587,11 +15621,139 @@ void parklines() {
                   std::to_string(ra.stats().rx_park_drops.load()) + " dropped)");
 }
 
+// tokenline: receipts in the list of jobs without a token, four places here. A strike has taken Z's token: two receipts of
+// Z wait there, and two more after them. The first two run again, find no token and wait again: at their place, before the
+// two that came after them. Two carriers and one more receipt of Z come: each time the last receipt of the line goes, the
+// first two stay. With a token again they are hashed in the order they came in, before one that came meanwhile.
+void tokenline() {
+    const KatNet net;
+    OnlyLink r(net);
+    const OnlyLink::Fresh x = r.fresh(2900, 5);
+    if (!r.ok || x.f.size() != 5) {
+        check(false, "tokenline: setup");
+        return;
+    }
+    pb::PathbRelayNode& ra = r.relay();
+    const std::uint64_t lz = r.from_z();
+    pb::CarrierBodyV3 bad = *r.na().bodies().get(r.na().tree().best().id);
+    bad.own.side.t_origin += 1;  // as in relayp15once
+    ra.receive(lz, *pb::encode_fc_carrier(0, bad, 16));
+    r.w.run();
+    const bool spent = ra.strikes_of(lz) == 1;
+    ra.receive(lz, x.f[0]);
+    ra.receive(lz, x.f[1]);
+    r.w.run();
+    const auto there = [&](const std::set<std::size_t>& ks, std::size_t carriers) {
+        bool ok = ra.parked_size() == ks.size() + carriers;
+        for (std::size_t k = 0; k < x.f.size(); ++k) ok = ok && ra.parked_has(x.f[k]) == (ks.count(k) != 0);
+        return ok;
+    };
+    const bool two = there({0, 1}, 0);
+    ra.test_park(lz, x.f[2]);  // never due here
+    ra.test_park(lz, x.f[3]);
+    const std::uint64_t waited = ra.stats().rx_deferred.load();
+    r.h.now += 1;
+    r.w.run();
+    const bool again = there({0, 1, 2, 3}, 0) && ra.stats().rx_deferred.load() == waited + 2;
+    ra.test_park(lz, OnlyLink::job(8));
+    const bool one = there({0, 1, 2}, 1);
+    ra.test_park(lz, OnlyLink::job(9));
+    const bool other = there({0, 1}, 2);
+    ra.test_park(lz, x.f[4]);
+    const bool last = there({0, 1}, 2) && ra.parked_has(OnlyLink::job(8)) && ra.parked_has(OnlyLink::job(9));
+    check(spent && two && again && one && other && last && ra.stats().rx_park_drops.load() == 3,
+          "tokenline: of a link's jobs without a token the last receipt goes, also when a carrier stands behind it; one that "
+          "finds no token again keeps its place (" + std::to_string(ra.stats().rx_park_drops.load()) + " dropped)");
+    r.h.now += 200;  // time for a token (relay_budget_default)
+    ra.receive(lz, x.f[4]);
+    r.judged.clear();
+    r.w.run();
+    check(r.judged_in_order({x.ids[0], x.ids[1], x.ids[4]}) && r.na().pending().holds(x.ids[0]) &&
+                  r.na().pending().holds(x.ids[1]) && ra.parked_size() == 2,
+          "tokenline: they come back in the order they came in, before one that came meanwhile");
+}
+
+// keyline: receipts in the list of jobs that wait for a RandomX key, four places here, on two seeds in turn. Z's fifth goes
+// itself; for a carrier of Z and for a receipt of B the last receipt of Z goes. The one seed keyed, then a Monero tip event
+// that lets all run: they are hashed in the order they came in, before one that came meanwhile.
+void keyline() {
+    const KatNet net;
+    OnlyLink r(net);
+    const OnlyLink::Fresh x = r.fresh(2900, 7);
+    if (!r.ok || x.f.size() != 7) {
+        check(false, "keyline: setup");
+        return;
+    }
+    pb::PathbRelayNode& ra = r.relay();
+    const std::uint64_t lb = r.from_b(), lz = r.from_z();
+    pb::Hash32 s1, s2, s3;  // the least first: the list is kept by seed
+    s1.fill(0x31);
+    s2.fill(0x32);
+    s3.fill(0x33);
+    const std::vector<std::uint8_t> c = *pb::encode_fc_carrier(0, *r.na().bodies().get(r.na().tree().best().id), 16);
+    const auto there = [&](const std::set<std::size_t>& ks) {
+        bool ok = ra.seed_held() == 4;
+        for (std::size_t k = 0; k < x.f.size(); ++k) ok = ok && ra.seed_held_has(x.f[k]) == (ks.count(k) != 0);
+        return ok;
+    };
+    for (std::size_t k = 0; k < 5; ++k) ra.test_hold(lz, x.f[k], k % 2 == 0 ? s2 : s1);
+    const bool own = there({0, 1, 2, 3});
+    ra.test_hold(lz, c, s3);
+    const bool one = there({0, 1, 2});
+    ra.test_hold(lb, x.f[5], s1);
+    const bool two = there({0, 1, 5}) && ra.seed_held_has(c);
+    check(own && one && two && ra.stats().seed_held_evicted.load() == 3,
+          "keyline: of the jobs that wait for a key the last receipt of the link with the most goes, the new one counted (" +
+                  std::to_string(ra.stats().seed_held_evicted.load()) + " dropped)");
+    ra.receive(lz, x.f[6]);
+    ra.on_seed_keyed(s2);
+    ra.on_monero_tip();
+    r.judged.clear();
+    r.w.run();
+    check(ra.seed_held() == 0 && r.judged_in_order({x.ids[0], x.ids[1], x.ids[5], x.ids[6]}) &&
+                  ra.stats().strikes.load() == 0 && ra.stats().bans.load() == 0,
+          "keyline: they come back in the order they came in, before one that came meanwhile; no strike and no ban");
+}
+
+// inputline: a receipt that waited for an input keeps its place. B's first one names a tip that nobody has; then three of B
+// wait in the queue of four. The first runs again and takes the last place; two of Z come: B's last two go, not that one.
+void inputline() {
+    const KatNet net;
+    OnlyLink r(net);
+    const OnlyLink::Fresh x = r.fresh(2900, 4);
+    if (!r.ok || x.f.size() != 4) {
+        check(false, "inputline: setup");
+        return;
+    }
+    pb::PathbRelayNode& ra = r.relay();
+    const std::uint64_t lb = r.from_b(), lz = r.from_z();
+    pb::ReceiptBodyV3 u = x.bodies[3];
+    u.side.tip.fill(0x5a);
+    const std::vector<std::uint8_t> first = OnlyLink::frame_of(std::vector<pb::ReceiptBodyV3>{u});
+    ra.receive(lb, first);
+    r.w.run();
+    const bool parked = ra.receipt_parked(first);
+    const std::uint64_t d = r.drops();
+    for (std::size_t k = 0; k < 3; ++k) ra.receive(lb, x.f[k]);
+    ra.test_rerun(pb::Missing::TipUnknown);
+    const bool back = ra.verify_queue_size() == 4 && ra.test_job_src(first) && r.drops() == d;
+    for (std::size_t k = 0; k < 2; ++k) ra.receive(lz, OnlyLink::frame_of(std::vector<pb::ReceiptBodyV3>{r.known[k]}));
+    const bool stays = ra.test_job_src(first) && ra.test_job_src(x.f[0]);
+    const bool gone = !ra.test_job_src(x.f[1]) && !ra.test_job_src(x.f[2]) && r.drops() == d + 2;
+    r.w.run();
+    check(parked && back && stays && gone && ra.receipt_parked(first) && r.na().pending().holds(x.ids[0]),
+          "inputline: a receipt that waited for an input stands before those of its link that came after it: these go (" +
+                  std::to_string(r.drops() - d) + " dropped)");
+}
+
 // rparklines: the park of receipts that wait for an input, four places here for what the peers gave. Every receipt of this
 // leg names a tip that nobody has. (a) B's one waits and Z gives five: Z's oldest go, B's stays. (b) Z gives B's too, all
 // run again and wait again, and Z gives four more: B's stays on B's line. (c) B gives a receipt of a newer Monero block:
 // Z has the most and loses its oldest; then one whose Monero parent A does not hold: B has the most, and this one goes;
-// then one of the first block: the one of the newer block goes, for its bin ends last, and B's first one stays.
+// then one of the first block: the one of the newer block goes, for its bin ends last, and B's first one stays. (d) Both
+// links go, two of each wait; Z is back and gives two of the newer block: for the first the older of the two lines of those
+// gone gives, B's. For the second those gone have three together, more than Z has now: the longest of them gives, Z's old
+// one, and what Z gives now stays.
 void rparklines() {
     const KatNet net;
     OnlyLink r(net, 4);
@@ -15619,6 +15781,8 @@ void rparklines() {
     pb::ReceiptBodyV3 u = j->body;
     u.blob.prev_id.fill(0xee);
     add(u);  // 12
+    add(newer->body);  // 13
+    add(newer->body);  // 14
     const auto give = [&](std::uint64_t link, std::size_t k) {
         ra.receive(link, f[k]);
         r.w.run();
@@ -15650,6 +15814,16 @@ void rparklines() {
     check(one && two && parked({0, 8, 9, 10}) && drops() == 9,
           "rparklines (c): of the longest line one whose bin is not known goes first, then the one whose bin ends last (" +
                   std::to_string(drops()) + " dropped)");
+    r.w.links[0]->disconnect(lb);
+    r.w.links[0]->disconnect(lz);
+    r.w.reconnect(0, 2);
+    r.w.run();
+    give(r.from_z(), 13);
+    const bool older = parked({8, 9, 10, 13});
+    give(r.from_z(), 14);
+    check(older && parked({9, 10, 13, 14}) && drops() == 11,
+          "rparklines (d): what the links that have gone left in the park counts on their one line: one of theirs goes, not of "
+          "the link that is up and has fewer (" + std::to_string(drops()) + " dropped)");
     check(ra.stats().strikes.load() == 0 && ra.stats().bans.load() == 0, "rparklines: no strike and no ban");
 }
 
@@ -32563,6 +32737,9 @@ int main(int argc, char** argv) {
                                 {"gonelines", gonelines, 0},
                                 {"kindlines", kindlines, 0},
                                 {"parklines", parklines, 0},
+                                {"tokenline", tokenline, 0},
+                                {"keyline", keyline, 0},
+                                {"inputline", inputline, 0},
                                 {"rparklines", rparklines, 0},
                                 {"parkidx", parkidx, 0},
                                 {"catchjoin", catchjoin, 0},
