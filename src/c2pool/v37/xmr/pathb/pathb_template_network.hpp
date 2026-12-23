@@ -121,8 +121,8 @@ inline std::string template_rows_reason(const PathbTemplate& t, const RowsHeld& 
     const std::uint64_t need = r.share_on > kRowsWindowDelta ? r.share_on - kRowsWindowDelta : 0;
     std::string l = "the newest share this node holds is on Monero block " + s(r.share_on);
     if (w == WindowDefer::MissingBlock && r.oldest <= need)
-        return l + "; that block or one under it is not on this node's Monero chain, and this node does not hold it: it goes "
-                   "on when it holds that block, and a pool node that holds it goes on now";
+        return l + "; that block or one under it is not on this node's Monero chain, and this node does not hold it: it asks "
+                   "its peers for that block and goes on when it holds it; a pool node that holds it goes on now";
     if (weights_gone)
         l += ", and this node does not have the weights recorded with the Monero rows the next share needs";
     else
