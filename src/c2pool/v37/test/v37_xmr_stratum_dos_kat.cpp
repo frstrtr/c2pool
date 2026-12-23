@@ -39,8 +39,8 @@
 //        submit is read and no connection accepted after it; the submits
 //        queued before it stay queued and are still verified, with no reply
 //   SD10 the submit drain (drain_submits): it ends at its time bound and
-//        leaves the rest queued; with the lane gate closed it refuses every
-//        queued submit unhashed
+//        leaves the rest queued; with the lane gate closed it goes on
+//        verifying them
 //   SD11 the submit drain within its bound verifies every queued submit
 //   SD12 a connection whose login is unread at the intake stop is closed by
 //        it: not banned, not counted as a login timeout (test clock)
@@ -62,9 +62,37 @@
 //   SD18 a peer gone before the close (the reply cannot be sent): its queued
 //        submits are still verified
 //   SD19 the lane gate closed after the intake stop, and before its last
-//        read: every submit not verified yet is refused unhashed
+//        read: every submit not verified yet is verified all the same
 //   SD20 stop_intake with no running loop closes the sockets itself
-// (The verification times, bounds and waits in SD9-SD20 are test inputs.)
+//   SD21 a connection that ends without a stop (its peer goes, a reply cannot
+//        be sent, a line is refused, the budget's ban): the submits read with
+//        the end and the queued ones are verified, with no reply and no ban
+//        for them
+//   SD22 an open connection's submit is verified before those of closed ones
+//   SD23 a closed connection's place is free at once while its submits wait;
+//        the total of the waiting ones is bounded
+//   SD24 the lane gate's suspend edge: every session is closed before a second
+//        submit is verified; the queued submits and those its socket holds are
+//        verified after the close, a Monero block among them reaches the sink;
+//        no job is pushed and a login parks
+//   SD25 a share answered OK that does not count: one log line each. With
+//        tell_not_counted off the miner gets not one byte more; on, it gets
+//        one line per reason until a share counts again, after the reply, no
+//        verdict or score is touched, the session lives, and nothing is sent
+//        for a connection that is closed
+//   SD26 the loop has ended (reopen): the connection is closed and the port is
+//        open again before any queued submit is verified; the new loop verifies
+//        the queued submit and the one the socket held, and serves; a port that
+//        is taken is named and tried again, the queued submits verified within
+//        the time that the caller gives
+//   SD27 the tries to open the port again go by time (PortReopener): many
+//        passes in one interval make one try; one line for the end, one per
+//        new reason, one when it listens again; a listener that was never
+//        started is left alone
+//   SD28 the last look at a connection that ends: the submits its socket holds
+//        at a ban are verified without it; a submit that does not parse is not
+//        kept, one with a long job id is and counts
+// (The verification times, bounds and waits in SD9-SD28 are test inputs.)
 // Nonzero exit on any failure.
 // ===========================================================================
 #include <arpa/inet.h>
@@ -166,9 +194,11 @@ private:
 struct Sink final : strat::IShareSink {
     std::atomic<int> shares{0}, blocks{0};
     std::atomic<int> named{0};   // shares that carry the login's worker and address
+    std::function<void(const strat::AcceptedShare&)> then;   // main's hook after it; set before the first share
     void on_accepted_share(const strat::AcceptedShare& s) override {
         ++shares;
         if (s.worker == "w1" && !s.address.empty()) ++named;
+        if (then) then(s);
     }
     void submit_network_block(std::uint32_t, std::uint32_t, std::uint32_t) override { ++blocks; }
 };
@@ -657,19 +687,17 @@ int main() {
               !jid.empty() && d1.left > 0 && d1.verified >= 1 && hashed1 < 8 && d1_ms < 250 + slack * 100,
               "verified=" + std::to_string(d1.verified) + " left=" + std::to_string(d1.left) + " in " +
                       std::to_string(d1_ms) + " ms");
-        const int shares_at_close = R.sink.shares.load();
         R.L.set_lane_suspended(true);   // the loop has ended: the queued submits meet the closed gate in the drain
         const o2::StratumListener::SubmitDrain d2 = R.L.drain_submits(std::chrono::milliseconds(10000));   // test input
         bool eof = false;
         const std::string seen = lines_to_eof(fa, 3000, eof);
         const auto refused = R.L.stats().rejected_submits;
-        check("SD10 with the lane gate closed the drain refuses every queued submit before it is hashed (counted; the "
-              "miner's connection is closed since the intake stop and gets no reply)",
-              d2.left == 0 && d2.verified == d1.left && R.ver.hashes.load() == hashed1 &&
-                      R.sink.shares.load() == shares_at_close && refused == d1.left && eof &&
-                      seen.find("lane suspended") == std::string::npos,
-              "refused=" + std::to_string(refused) + " hashed=" + std::to_string(R.ver.hashes.load()) +
-                      (eof ? " closed" : " open"));
+        check("SD10 with the lane gate closed the drain verifies every queued submit all the same: each share reaches the "
+              "sink (the miner's connection is closed since the intake stop)",
+              d2.left == 0 && d2.verified == d1.left && R.ver.hashes.load() == 8 && R.sink.shares.load() == 8 && refused == 0 &&
+                      eof && seen.find("lane suspended") == std::string::npos,
+              "refused=" + std::to_string(refused) + " hashed=" + std::to_string(R.ver.hashes.load()) + " shares=" +
+                      std::to_string(R.sink.shares.load()) + (eof ? " closed" : " open"));
         ::close(fa);
         R.L.stop();
     }
@@ -1000,13 +1028,13 @@ int main() {
         const bool second = comes_true([&] { return R.ver.hashes.load() == 2; });   // held in the second verification
         R.L.set_lane_suspended(true);
         R.ver.allow(-1);
-        const bool refused = comes_true([&] { return R.L.stats().rejected_submits == 2; });
+        const bool all = comes_true([&] { return R.sink.shares.load() == 4; });
         R.L.stop();
         const auto s = R.L.stats();
-        check("SD19 the lane gate closed after the intake stop: the submit in verification is refused at the hand-off, the "
-              "two behind it before they are hashed; no session is left to disconnect",
-              !jid.empty() && order && second && refused && R.ver.hashes.load() == 2 && R.sink.shares.load() == 1 &&
-                  s.suspended_sink_refused == 1 && s.suspend_disconnects == 0 && s.stop_closed == 1,
+        check("SD19 the lane gate closed after the intake stop: the submit in verification and the two behind it reach the "
+              "sink all the same; no session is left to disconnect",
+              !jid.empty() && order && second && all && R.ver.hashes.load() == 4 && s.rejected_submits == 0 &&
+                  s.suspend_disconnects == 0 && s.stop_closed == 1,
               "refused=" + std::to_string(s.rejected_submits) + " hashed=" + std::to_string(R.ver.hashes.load()) +
                   " shares=" + std::to_string(R.sink.shares.load()));
         ::close(fa);
@@ -1019,12 +1047,12 @@ int main() {
             send_line(fb, submit_req(912, jb, 9102));
             Q.L.set_lane_suspended(true);
         });
-        const bool refused2 = comes_true([&] { return Q.L.stats().rejected_submits == 2; });
-        Q.ver.allow(-1);   // if one of them is hashed after all it must end, or the stop waits for it
+        Q.ver.allow(-1);
+        const bool all2 = comes_true([&] { return Q.sink.shares.load() == 3; });
         Q.L.stop();
         const auto t = Q.L.stats();
-        check("SD19 the lane gate closed before the last read: the submit in it and the queued one are refused unhashed",
-              !jb.empty() && order2 && refused2 && Q.ver.hashes.load() == 1 && Q.sink.shares.load() == 0 &&
+        check("SD19 the lane gate closed before the last read: the submit in it and the queued one are verified all the same",
+              !jb.empty() && order2 && all2 && Q.ver.hashes.load() == 3 && t.rejected_submits == 0 &&
                   t.suspend_disconnects == 0 && t.stop_closed == 1,
               "refused=" + std::to_string(t.rejected_submits) + " hashed=" + std::to_string(Q.ver.hashes.load()));
         ::close(fb);
@@ -1048,6 +1076,446 @@ int main() {
         if (fb >= 0) ::close(fb);
         ::close(fa);
         R.L.stop();
+    }
+
+    // ── SD21 a connection that ends keeps its queue ─────────────────────────
+    {
+        // The first submit is held in its verification with a second one queued behind it, then `end` happens; the
+        // connection is closed before the second one is verified. `judged`: the submits verified in all.
+        const auto ends = [&](const char* what, const o2::StratumListenerOptions& o, const char* src, int judged,
+                              std::uint64_t bans, const char* why,
+                              const std::function<void(int& fd, const std::string& jid)>& end) {
+            Rig R(o);
+            check((std::string("SD21 listener up (") + what + ")").c_str(), R.up());
+            int fa = -1;
+            const std::string jid = R.login(fa, src, "");
+            R.ver.allow(0);
+            send_raw(fa, submit_req(1000, jid, 10000) + "\n" + submit_req(1001, jid, 10001) + "\n");
+            const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
+            end(fa, jid);
+            R.ver.allow(1);
+            const bool closed = comes_true([&] { return R.L.stats().closed == 1 && R.ver.hashes.load() == 2; });
+            const int before = R.sink.shares.load();   // the second one is in its verification, the connection closed
+            bool eof = fa < 0;
+            const std::string seen = fa >= 0 ? lines_to_eof(fa, 3000, eof) : std::string();
+            R.ver.allow(-1);
+            const bool all = comes_true([&] { return R.sink.shares.load() == judged; });
+            R.L.stop();
+            const auto s = R.L.stats();
+            const std::vector<std::string> log = R.L.drain_log();
+            check((std::string("SD21 ") + what + ": the queued submit and those read with the end are verified after the "
+                   "close, once each").c_str(),
+                  !jid.empty() && held && closed && before == 1 && all && R.ver.hashes.load() == judged &&
+                      s.submits_duplicate == 0 && s.closed == 1 && s.stop_closed == 0 && s.active == 0,
+                  "shares=" + std::to_string(R.sink.shares.load()) + " hashed=" + std::to_string(R.ver.hashes.load()) +
+                      " closed=" + std::to_string(s.closed) + " duplicates=" + std::to_string(s.submits_duplicate));
+            check((std::string("SD21 ") + what + ": no reply and no ban for them, the log names the end and the number that "
+                   "stays").c_str(),
+                  eof && seen.find("\"id\":1001,") == std::string::npos && seen.find("\"id\":1002,") == std::string::npos &&
+                      s.bans == bans && count_lines(log, why) == 1 &&
+                      count_lines(log, "; " + std::to_string(judged - 1) + " queued submit(s) stay to be verified") == 1 &&
+                      count_lines(log, "malformed fields") == 0,
+                  "bans=" + std::to_string(s.bans) + " replies='" + seen + "'");
+            if (fa >= 0) ::close(fa);
+        };
+        ends("the peer goes", opts(), "127.0.0.86", 3, 0, "closed: peer closed", [](int& fd, const std::string& jid) {
+            const std::string half = submit_req(1003, jid, 10003);
+            send_raw(fd, submit_req(1002, jid, 10002) + "\n" + half.substr(0, half.size() / 2));
+            ::shutdown(fd, SHUT_WR);
+        });
+        ends("a reply cannot be sent", opts(), "127.0.0.87", 2, 0, "failed: ", [](int& fd, const std::string&) {
+            reset_peer(fd);
+            fd = -1;
+        });
+        ends("a line is refused", opts(), "127.0.0.88", 4, 0, "closed: malformed JSON", [](int& fd, const std::string& jid) {
+            // the first of the three is dispatched before the refused line: it is not taken a second time
+            send_raw(fd, submit_req(1002, jid, 10002) + "\n{\n" + submit_req(1003, jid, 10003) + "\n");
+        });
+        auto budget = opts();
+        budget.submit_burst = 4;   // as in SD3: the first two take two of the four
+        budget.submit_rate = 0;
+        ends("the submit budget's ban", budget, "127.0.0.89", 4, 1, "closed: banned: ", [](int& fd, const std::string& jid) {
+            std::string more;
+            for (std::uint32_t i = 2; i < 6; ++i) more += submit_req(1000 + i, jid, 10000 + i) + "\n";
+            send_raw(fd, more);
+        });
+    }
+
+    // ── SD22 the open connections' submits first ────────────────────────────
+    {
+        Rig R(opts());
+        check("SD22 listener up", R.up());
+        int fy = -1, f1 = -1, f2 = -1;
+        const std::string jy = R.login(fy, "127.0.0.90", "");
+        const std::string j1 = R.login(f1, "127.0.0.91", "");
+        const std::string j2 = R.login(f2, "127.0.0.92", "");
+        R.ver.allow(0);
+        send_raw(f1, submit_req(1100, j1, 11000) + "\n" + submit_req(1101, j1, 11001) + "\n");
+        const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
+        send_line(f2, submit_req(1110, j2, 11010));
+        ::shutdown(f1, SHUT_WR);
+        ::shutdown(f2, SHUT_WR);
+        R.ver.allow(1);
+        const bool closed = comes_true([&] { return R.L.stats().closed == 2 && R.ver.hashes.load() == 2; });
+        send_line(fy, submit_req(1120, jy, 11020));   // unread while the first closed connection's submit is verified
+        R.ver.allow(3);
+        const std::string told = read_line(fy, 3000);
+        const int shares = R.sink.shares.load();
+        R.ver.allow(-1);
+        const bool all = comes_true([&] { return R.sink.shares.load() == 4; });
+        R.L.stop();
+        check("SD22 an open connection's submit is verified before the next one of a closed connection that waited longer; "
+              "that one follows",
+              !jy.empty() && !j1.empty() && !j2.empty() && held && closed && reply_to(told, 1120) && !is_error(told) &&
+                  shares == 3 && all && R.L.stats().bans == 0,
+              "told='" + told.substr(0, 60) + "' shares then=" + std::to_string(shares) + " in all=" +
+                  std::to_string(R.sink.shares.load()));
+        for (const int fd : {fy, f1, f2})
+            if (fd >= 0) ::close(fd);
+    }
+
+    // ── SD23 the bound on what waits, and the freed place ───────────────────
+    {
+        auto o = opts();
+        o.max_clients = 1;           // test input: one place, so the total that may wait is 1 x 4
+        o.max_pending_submits = 4;
+        Rig R(o);
+        check("SD23 listener up (one place, a queue of 4)", R.up());
+        int fa = -1, fb = -1;
+        const std::string ja = R.login(fa, "127.0.0.93", "");
+        R.ver.allow(0);
+        send_line(fa, submit_req(1200, ja, 12000));
+        const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
+        std::string four;
+        for (std::uint32_t i = 1; i <= 4; ++i) four += submit_req(1200 + i, ja, 12000 + i) + "\n";
+        send_raw(fa, four);
+        ::shutdown(fa, SHUT_WR);
+        R.ver.allow(1);
+        const bool closed = comes_true([&] { return R.L.stats().closed == 1 && R.ver.hashes.load() == 2; });
+        fb = dial_from("127.0.0.94", R.L.bound_port());
+        send_line(fb, login_req(""));
+        R.ver.allow(3);   // the login is read in the pass after the one that accepts
+        const std::string jb = field_of(read_line(fb, 3000), "job_id");
+        const bool wait_on = comes_true([&] { return R.ver.hashes.load() == 4; }) && R.sink.shares.load() == 3;
+        check("SD23 with the only place taken by a connection that ended and three of its submits waiting, another miner is "
+              "let in at once",
+              !ja.empty() && held && closed && !jb.empty() && wait_on,
+              "job='" + jb + "' shares=" + std::to_string(R.sink.shares.load()));
+        four.clear();
+        for (std::uint32_t i = 1; i <= 4; ++i) four += submit_req(1210 + i, jb, 12010 + i) + "\n";
+        send_raw(fb, four);
+        ::shutdown(fb, SHUT_WR);
+        R.ver.allow(-1);
+        const bool all = comes_true([&] { return R.sink.shares.load() == 8 && R.L.stats().closed == 2; });
+        R.L.stop();
+        const std::vector<std::string> log = R.L.drain_log();
+        check("SD23 the submits of closed connections wait up to max_clients x max_pending_submits (4): one waits, three of "
+              "the next four stay, the fourth goes and the log says so",
+              all && R.ver.hashes.load() == 8 &&
+                  count_lines(log, "1 queued submit(s) dropped, not verified: 1 of closed connections wait already") == 1,
+              "shares=" + std::to_string(R.sink.shares.load()) + " hashed=" + std::to_string(R.ver.hashes.load()));
+        if (fa >= 0) ::close(fa);
+        if (fb >= 0) ::close(fb);
+    }
+
+    // ── SD24 the suspend edge closes first and judges after ─────────────────
+    {
+        Rig R(opts());
+        check("SD24 listener up", R.up());
+        int fa = -1, fb = -1;
+        const std::string ja = R.login(fa, "127.0.0.95", "");
+        const std::string jb = R.login(fb, "127.0.0.96", "");   // a session with nothing sent
+        R.ver.allow(0);
+        send_raw(fa, submit_req(1300, ja, 13000) + "\n" + submit_req(1301, ja, 13001) + "\n");
+        const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
+        const auto pushes = R.L.stats().job_pushes;
+        R.tpl.net_target = kMax;   // every submit verified after the first is a Monero block too
+        send_raw(fa, submit_req(1302, ja, 13002) + "\n" + submit_req(1303, ja, 13003) + "\n");   // in the socket at the edge
+        R.L.set_lane_suspended(true);
+        R.L.notify_new_template();
+        const int fc = dial_from("127.0.0.97", R.L.bound_port());
+        send_line(fc, login_req(""));
+        R.ver.allow(1);
+        const bool closed = comes_true([&] { return R.L.stats().suspend_disconnects == 2 && R.ver.hashes.load() == 2; });
+        bool eof_a = false, eof_b = false;
+        const std::string seen_a = lines_to_eof(fa, 3000, eof_a);
+        (void)lines_to_eof(fb, 3000, eof_b);
+        const int before = R.sink.shares.load();
+        check("SD24 at the suspend edge every session is closed while the second queued submit is still in its verification: no "
+              "session waits for a hash",
+              !ja.empty() && !jb.empty() && held && closed && eof_a && eof_b && before == 1 && reply_to(seen_a, 1300) &&
+                  seen_a.find("\"id\":130", seen_a.find("\"id\":1300") + 1) == std::string::npos,
+              std::string(eof_a && eof_b ? "closed" : "open") + " shares=" + std::to_string(before) + " replies='" + seen_a + "'");
+        R.ver.allow(-1);
+        const bool all = comes_true([&] { return R.sink.shares.load() == 4; });
+        const bool parked = comes_true([&] { return R.L.stats().parked_logins == 1; });
+        const std::string told = read_line(fc, 300);   // test input: no job may come in this time
+        const auto s = R.L.stats();
+        check("SD24 the queued submit and the two its socket held at the edge are verified after the close, the Monero blocks "
+              "among them reach the sink",
+              all && R.ver.hashes.load() == 4 && R.sink.blocks.load() == 3 && s.rejected_submits == 0 && s.bans == 0,
+              "shares=" + std::to_string(R.sink.shares.load()) + " blocks=" + std::to_string(R.sink.blocks.load()) +
+                  " refused=" + std::to_string(s.rejected_submits));
+        check("SD24 no job is given out after the edge: none pushed, a login parks",
+              s.job_pushes == pushes && parked && told.empty() && s.logins == 2,
+              "pushes +" + std::to_string(s.job_pushes - pushes) + " told='" + told.substr(0, 60) + "'");
+        for (const int fd : {fa, fb, fc})
+            if (fd >= 0) ::close(fd);
+        R.L.stop();
+    }
+
+    // ── SD25 the words about shares that do not count ───────────────────────
+    {
+        // Six submits, one after the other: the reason the sink gives for each ("": it counts).
+        const std::vector<std::string> why = {"", "reason A", "reason A", "reason B", "", "reason A"};
+        // The lines a miner gets for them (every reply is an OK), and what the listener counted and logged.
+        struct Seen {
+            bool ok = false;
+            std::string lines;
+            std::uint64_t rejected = 0, bans = 0, closed = 0, client = 0;
+            std::size_t logged = 0;
+            bool open = false;
+        };
+        const auto run = [&](const char* src, bool tell, bool words) {
+            Seen out;
+            auto o = opts();
+            o.tell_not_counted = tell;
+            Rig R(o);
+            std::atomic<std::uint64_t> client{0};
+            R.sink.then = [&](const strat::AcceptedShare& s) {
+                client = s.client;
+                const std::string& w = why[static_cast<std::size_t>(R.sink.shares.load() - 1) % why.size()];
+                if (!words) return;
+                if (w.empty()) R.L.share_counted(s.client);
+                else R.L.share_not_counted(s.client, "share " + std::to_string(R.sink.shares.load()), w);
+            };
+            if (!R.up()) return out;
+            int fd = -1;
+            const std::string jid = R.login(fd, src, "");
+            out.ok = !jid.empty();
+            for (std::uint32_t i = 0; i < why.size(); ++i) {
+                send_line(fd, submit_req(1400 + i, jid, 14000 + i));
+                const std::string l = read_line(fd, 3000);
+                out.ok = out.ok && reply_to(l, 1400 + i) && !is_error(l);
+                out.lines += l + "\n";
+                if (const std::string more = read_line(fd, 300); !more.empty()) out.lines += more + "\n";   // test input: 300 ms
+            }
+            out.open = !closed_within(fd, 200);
+            const auto s = R.L.stats();
+            out.rejected = s.rejected_submits;
+            out.bans = s.bans;
+            out.closed = s.closed;
+            out.client = client.load();
+            if (fd >= 0) ::close(fd);
+            (void)comes_true([&] { return R.L.stats().closed == 1; });
+            if (words) R.L.share_not_counted(out.client, "", "reason C");   // from another thread, the connection closed
+            R.L.stop();
+            const std::vector<std::string> log = R.L.drain_log();
+            out.logged = count_lines(log, "client " + std::to_string(out.client) + " share NOT COUNTED: reason ");
+            return out;
+        };
+        const Seen none = run("127.0.0.98", false, false), off = run("127.0.0.99", false, true), on = run("127.0.0.100", true, true);
+        check("SD25 with the setting off a miner gets not one byte more than without any word, and the log has one line per "
+              "share that did not count",
+              none.ok && off.ok && !none.lines.empty() && off.lines == none.lines && off.logged == 5 && none.logged == 0,
+              "logged " + std::to_string(off.logged) + " lines='" + off.lines.substr(0, 90) + "'");
+        std::string want;
+        {
+            // the replies of the run without a word, and after the ones that need it the line: A, B, and A again after a
+            // share that counted
+            std::vector<std::string> replies;
+            for (std::size_t p = 0, q = 0; (q = none.lines.find('\n', p)) != std::string::npos; p = q + 1)
+                replies.push_back(none.lines.substr(p, q - p + 1));
+            for (std::size_t i = 0; i < replies.size(); ++i) {
+                want += replies[i];
+                if (i == 1 || i == 3 || i == 5) want += o2::StratumListener::not_counted_line(why[i]);
+            }
+        }
+        check("SD25 with it on the line follows the OK, once per reason until a share counts again",
+              on.ok && on.lines == want && on.logged == 5, "lines='" + on.lines.substr(0, 260) + "'");
+        const std::string line = o2::StratumListener::not_counted_line("reason A");
+        check("SD25 the line has a method, an error with the text and no number as id; no share is counted as refused, no "
+              "ban, the session lives",
+              line.find("\"id\":null") != std::string::npos && line.find("\"method\":\"") != std::string::npos &&
+                  line.find("\"error\":{\"message\":\"Share not counted: reason A.\"}") != std::string::npos &&
+                  on.rejected == 0 && on.bans == 0 && on.closed == 0 && on.open && on.client != 0,
+              line);
+    }
+
+    // ── SD26 the ended loop, opened again ───────────────────────────────────
+    {
+        auto o = opts();
+        {
+            Rig P(opts());   // for a port that is free now
+            if (P.up()) o.bind_port = P.L.bound_port();
+            P.L.stop();
+        }
+        Rig R(o);
+        check("SD26 listener up", o.bind_port != 0 && R.up());
+        int fa = -1;
+        const std::string ja = R.login(fa, "127.0.0.101", "");
+        R.ver.allow(0);
+        send_raw(fa, submit_req(1500, ja, 15000) + "\n" + submit_req(1501, ja, 15001) + "\n");
+        const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
+        send_line(fa, submit_req(1502, ja, 15002));   // stays in the socket
+        const bool runs = R.L.running() && !R.L.ended();
+        R.L.request_stop();                           // the loop ends as after a failed poll()
+        R.ver.allow(1);                               // the later verifications wait
+        const bool ended = comes_true([&] { return R.L.ended(); });
+        std::string again = "it does not return";
+        std::atomic<bool> returned{false};
+        std::thread main_loop([&] {
+            again = R.L.reopen(std::chrono::milliseconds(0));
+            returned = true;
+        });
+        const bool at_once = comes_true([&] { return returned.load(); });
+        const int before = R.sink.shares.load();
+        const bool open = R.L.running();
+        R.ver.allow(-1);
+        main_loop.join();
+        const bool all = comes_true([&] { return R.sink.shares.load() == 3; });
+        bool eof = false;
+        (void)lines_to_eof(fa, 3000, eof);
+        check("SD26 with the loop ended the port is open again before a queued submit is verified; the new loop verifies the "
+              "queued one and the one its socket held, the connection is closed",
+              !ja.empty() && held && runs && ended && at_once && before == 1 && open && again.empty() && all &&
+                  R.ver.hashes.load() == 3 && eof && R.L.stats().bans == 0,
+              "shares " + std::to_string(before) + " -> " + std::to_string(R.sink.shares.load()) + " said='" + again + "'");
+        int fb = -1;
+        const std::string jb = R.login(fb, "127.0.0.102", "");
+        send_line(fb, submit_req(1510, jb, 15010));
+        const std::string told = read_line(fb, 3000);
+        check("SD26 the port is open again: a miner logs in and its share is accepted",
+              R.L.running() && R.L.bound_port() == o.bind_port && !jb.empty() && reply_to(told, 1510) && !is_error(told),
+              "told='" + told.substr(0, 60) + "'");
+        R.ver.allow(R.ver.hashes.load());
+        send_raw(fb, submit_req(1511, jb, 15011) + "\n" + submit_req(1512, jb, 15012) + "\n");
+        const bool waits = comes_true([&] { return R.ver.hashes.load() == 5; });   // 1511 in its verification
+        send_line(fb, submit_req(1513, jb, 15013));
+        R.L.request_stop();
+        R.ver.allow(5);
+        const bool ended2 = comes_true([&] { return R.L.ended(); });
+        R.L.stop_intake();   // the port is free and two submits stay queued
+        R.ver.allow(-1);
+        Rig Q(o);            // another one has the port meanwhile
+        const bool taken = Q.up();
+        const std::string refused = R.L.reopen(std::chrono::milliseconds(0));
+        const bool still_down = !R.L.running();
+        const int none = R.sink.shares.load();
+        if (still_down) (void)R.L.reopen(std::chrono::milliseconds(kEventLimitMs));   // it ends with the queue
+        const int both = R.sink.shares.load();
+        Q.L.stop();
+        const std::string later =
+            R.L.running() ? std::string("the loop runs already") : R.L.reopen(std::chrono::milliseconds(0));
+        check("SD26 a port that is taken is named, a call verifies the queued submits within the time it is given, and the next "
+              "call opens the port once it is free",
+              waits && ended2 && taken && refused.find("bind") != std::string::npos && still_down && none == 5 && both == 7 &&
+                  later.empty() && R.L.running(),
+              "refused='" + refused + "' later='" + later + "' shares " + std::to_string(none) + ", " + std::to_string(both));
+        if (fa >= 0) ::close(fa);
+        if (fb >= 0) ::close(fb);
+        R.L.stop();
+    }
+
+    // ── SD27 the tries to open the port again go by time ────────────────────
+    {
+        struct Stub {   // what PortReopener asks of a listener
+            o2::StratumListenerOptions o = opts();
+            bool over = false;
+            int tries = 0;
+            long long judge_ms = 0;             // the time the tries were given, all together
+            std::vector<std::string> answers;   // of the tries, in order; after the last "": it listens
+            bool ended() const { return over; }
+            std::string reopen(std::chrono::milliseconds judge) {
+                judge_ms += judge.count();
+                const std::string a = static_cast<std::size_t>(tries) < answers.size() ? answers[static_cast<std::size_t>(tries)] : "";
+                ++tries;
+                over = false;   // its thread was joined
+                return a;
+            }
+            const o2::StratumListenerOptions& options() const { return o; }
+            std::uint16_t bound_port() const { return 1; }
+        };
+        constexpr std::uint64_t kEvery = 1000;   // test input: the interval
+        Stub l;
+        l.answers = {"taken", "taken", "other", ""};
+        o2::PortReopener port(kEvery);
+        std::vector<std::string> lines;
+        std::string tries;
+        std::uint64_t t = 7 * kEvery;
+        // the passes of one interval, ten of them: "<tries so far>/<lines so far> "
+        const auto interval = [&] {
+            for (int k = 0; k < 10; ++k, t += kEvery / 10) port.pass(l, t, [&](const std::string& s) { lines.push_back(s); });
+            tries += std::to_string(l.tries) + "/" + std::to_string(lines.size()) + " ";
+        };
+        interval();        // never started
+        l.over = true;
+        interval();        // it ended: a try, the line of the end and the one of the reason
+        interval();        // the same reason: no line
+        interval();        // another reason
+        interval();        // it listens again
+        interval();        // it runs
+        l.over = true;
+        interval();        // it ended again
+        check("SD27 ten passes inside one interval make one try to open the port again; the end, a new reason and the open port "
+              "are said once each; a listener that was never started is left alone",
+              tries == "0/0 1/2 2/2 3/3 4/4 4/4 5/6 " && lines.size() == 6 && l.judge_ms == 5 * static_cast<long long>(kEvery) &&
+                  lines[0].find("thread has ended") != std::string::npos &&
+                  lines[1].find("not open: taken") != std::string::npos && lines[2].find("not open: other") != std::string::npos &&
+                  lines[3].find("listening again") != std::string::npos && lines[4] == lines[0] && lines[5] == lines[3],
+              "tries/lines " + tries);
+    }
+
+    // ── SD28 the last look at a connection that ends ────────────────────────
+    {
+        auto o = opts();
+        o.ban_score = o.bad_share_points;   // the first bad share bans
+        Rig R(o);
+        check("SD28 listener up (a ban at the first bad share)", R.up());
+        R.ver.low_from = 1;
+        R.ver.low_to = 1;
+        int fa = -1;
+        const std::string ja = R.login(fa, "127.0.0.103", "");
+        R.ver.allow(0);
+        send_line(fa, submit_req(1600, ja, 16000));
+        const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
+        send_raw(fa, submit_req(1601, ja, 16001) + "\n" + submit_req(1602, ja, 16002) + "\n");   // unread at the ban
+        R.ver.allow(-1);
+        const bool all = comes_true([&] { return R.sink.shares.load() == 2; });
+        bool eof = false;
+        const std::string seen = fa >= 0 ? lines_to_eof(fa, 3000, eof) : std::string();
+        const auto s = R.L.stats();
+        check("SD28 the submits a banned connection's socket still holds are verified after the ban, with no reply",
+              !ja.empty() && held && all && R.ver.hashes.load() == 3 && s.bans == 1 && s.closed == 1 && eof &&
+                  seen.find("\"id\":1601,") == std::string::npos && seen.find("\"id\":1602,") == std::string::npos,
+              "shares=" + std::to_string(R.sink.shares.load()) + " hashed=" + std::to_string(R.ver.hashes.load()) +
+                  " bans=" + std::to_string(s.bans));
+        if (fa >= 0) ::close(fa);
+        R.L.stop();
+    }
+    {
+        Rig R(opts());
+        check("SD28 listener up", R.up());
+        int fa = -1;
+        const std::string ja = R.login(fa, "127.0.0.104", "");
+        R.ver.allow(0);
+        send_line(fa, submit_req(1610, ja, 16010));
+        const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
+        std::string bad = submit_req(1611, ja, 16011);
+        bad.replace(bad.find("\"nonce\":\"") + 9, 8, "not hex!");
+        send_raw(fa, bad + "\n" + submit_req(1612, std::string(1000, '0') + ja, 16012) + "\n");   // test input: 1,000 zeros
+        ::shutdown(fa, SHUT_WR);
+        R.ver.allow(-1);
+        const bool all = comes_true([&] { return R.sink.shares.load() == 2 && R.L.stats().closed == 1; });
+        R.L.stop();
+        const std::vector<std::string> log = R.L.drain_log();
+        check("SD28 of the submits a connection leaves one that does not parse goes at its close, one whose job id has a "
+              "thousand leading zeros stays and counts",
+              !ja.empty() && held && all && R.ver.hashes.load() == 2 && R.L.stats().rejected_submits == 1 &&
+                  count_lines(log, "; 1 queued submit(s) stay to be verified") == 1 && count_lines(log, "malformed fields") == 0,
+              "shares=" + std::to_string(R.sink.shares.load()) + " refused=" +
+                  std::to_string(R.L.stats().rejected_submits));
+        if (fa >= 0) ::close(fa);
     }
 
     std::printf("== v37_xmr_stratum_dos_kat: %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
