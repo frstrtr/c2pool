@@ -22,8 +22,9 @@
 //           not a point); proofs against the wrong prefix root (peaks, path);
 //           the shifted index; a two-bin leaf; rows whose weights pass 2^256 in
 //           sum (the largest sum that fits is taken); rows_total above raw_sum /
-//           d_min (no row allocated); S_parent with one byte changed (pending,
-//           then struck; refused when at's body is held).
+//           K02 (no row allocated), d_min above raw_sum; an honest server's bins with d_min 0 and
+//           with d_min above the receipts' work, taken without a strike; S_parent with one byte
+//           changed (pending, then struck; refused when at's body is held).
 //   paging  a 5-row bin over 3 pages reassembled; a missing page asked from a
 //           second server; pages out of order; every frame within the buffer
 //           for a range of buffers.
@@ -278,6 +279,22 @@ struct ChainR {
         ok = ok && step(s, cid(0x50, 2), cid(0x50, 1), kB0 + 1, {rc(16, kB0 + 1, 2, kf, 50000, ko, 1000, kf_ref)});
         ok = ok && step(s, cid(0x50, 3), cid(0x50, 2), kB0 + 97, {});
         ok = ok && step(s, cid(0x50, 4), cid(0x50, 3), kB0 + 97, {});
+    }
+};
+
+// D: the carrier of position 1 stands in bin b0 + 1 at difficulty 45,000 and carries five receipts of 18,180: two of bin
+// b0, where no share of the chain's own stands, and three of its own bin.
+struct ChainD {
+    pb::BinStore s{P, 64, cid(0x60, 0), kB0, kChain};
+    bool ok = true;
+    ChainD() {
+        pb::Placement own = rc(21, kB0 + 1, 1, kc, 45000);
+        own.id = cid(0x60, 1);
+        ok = ok && step(s, cid(0x60, 1), cid(0x60, 0), kB0 + 1,
+                        {rc(22, kB0, 1, ka, 18180), rc(23, kB0, 1, kb, 18180), rc(24, kB0 + 1, 1, ka, 18180),
+                         rc(25, kB0 + 1, 1, kb, 18180), rc(26, kB0 + 1, 1, kd, 18180), own});
+        ok = ok && step(s, cid(0x60, 2), cid(0x60, 1), kB0 + 98, {});
+        ok = ok && step(s, cid(0x60, 3), cid(0x60, 2), kB0 + 99, {});
     }
 };
 
@@ -685,13 +702,45 @@ void lying_vectors() {
         check(go.verdict == pb::BucketsFrameVerdict::Accepted && go.bins_completed == 1,
               "rows of 2^256 - 1 in sum under that raw_sum: the bucket is taken");
     }
-    // rows_total against raw_sum / d_min, before any row is allocated
+    // rows_total against raw_sum / K02 (the least work of a receipt), before any row is allocated
     {
         pb::BucketsReply x = r;
         x.entries.at(0).rows_total = 1000;
         pb::BucketsAssembly as(req, kB0, F, kFrame);
         check(refused(as.add_frame(kServerA, enc(x), an), pb::BucketsFault::RowsTotal) && as.rows_allocated() == 0,
-              "rows_total 1000 > raw_sum / d_min = 1 -> refused before any row is allocated");
+              "rows_total 1000 > raw_sum / K02 = 1 -> refused before any row is allocated");
+        pb::L1Bucket leaf;  // 50,000 of raw work: at most two rows of 18,180 or more
+        leaf.raw_sum = pb::Work(50000);
+        for (const std::uint64_t d : {std::uint64_t{0}, std::uint64_t{18180}, std::uint64_t{45000}, std::uint64_t{50000}}) {
+            leaf.d_min = d;
+            check(pb::rows_total_ok(leaf, 1) && pb::rows_total_ok(leaf, 2) && !pb::rows_total_ok(leaf, 3)
+                          && !pb::rows_total_ok(leaf, 0),
+                  "rows_total 1 and 2 of 50,000, never 0 or 3, whatever d_min says (" + std::to_string(d) + ")");
+        }
+        leaf.d_min = 50001;
+        check(!pb::rows_total_ok(leaf, 1), "d_min above raw_sum -> RowsTotal");
+        // an honest server's bins whose own bound says nothing of their rows
+        ChainD d;
+        const pb::GetBuckets dq{kChain, cid(0x60, 3), kB0, kB0 + 1};
+        const pb::BucketsAnchor da = anchor_of(d.s, dq.at);
+        const std::vector<std::uint8_t> df = pb::serve_buckets(d.s, dq, kS, kFrame, kNoServeCap).at(0);
+        const pb::BucketsReply y = dec(df);
+        check(d.ok && y.entries.size() == 2 && y.entries.at(0).payload.d_min == 0 && y.entries.at(0).rows_total == 2
+                      && y.entries.at(1).payload.d_min == 45000 && y.entries.at(1).rows_total == 4
+                      && y.entries.at(1).payload.raw_sum == pb::Work(99540),
+              "chain D serves two rows with d_min 0 and four rows of 99,540 with d_min 45,000");
+        pb::BucketsAssembly das(dq, kB0, F, kFrame);
+        const pb::FrameOutcome dout = das.add_frame(kServerA, df, da);
+        check(dout.verdict == pb::BucketsFrameVerdict::Accepted && dout.strike == 0 && dout.bins_completed == 2 && das.complete(),
+              "chain D: a bin without an own share and one with receipts under its d_min are taken, no strike");
+        for (const auto& [k, n] : std::vector<std::pair<std::size_t, std::uint32_t>>{{0, 3}, {1, 6}}) {
+            pb::BucketsReply z = y;
+            z.entries.at(k).rows_total = n;
+            pb::BucketsAssembly zas(dq, kB0, F, kFrame);
+            check(refused(zas.add_frame(kServerA, enc(z), da), pb::BucketsFault::RowsTotal) && zas.rows_allocated() == 0,
+                  "chain D: rows_total " + std::to_string(n) + " of bin b0 + " + std::to_string(k)
+                          + ", one more than raw_sum / K02 -> refused before any row is allocated");
+        }
         x = r;
         x.entries.at(0).rows_total = 0;
         check(refused(one(req, enc(x), an), pb::BucketsFault::RowsTotal), "rows_total 0 for a non-empty leaf -> RowsTotal");

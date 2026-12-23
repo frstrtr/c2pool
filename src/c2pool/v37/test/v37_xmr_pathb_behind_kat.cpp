@@ -9,7 +9,8 @@
 // src/c2pool/v37/test/v37_xmr_pathb_behind_kat.cpp
 //
 // A pool that falls behind Monero goes on. Each share stands on Monero blocks
-// near the share before it, at most two above it, and its window reads the 735
+// near the share before it, at most two above it (the pool's first share alone
+// climbs up to 95), and its window reads the 735
 // rows under that share's parent. A pool falls behind in two ways: it makes no
 // share for a while, or its shares come so slowly that Monero makes more than
 // two blocks between them. A node that kept its newest 2,048 rows and no more
@@ -41,8 +42,9 @@
 //                   again 500 blocks later, its index walked on before its
 //                   store is opened: from its chain image, and without one, from
 //                   the boot row, with neither image nor row weights.
-//   R  THE RISE     a journal of 64 and 158 shares: a climb to the Monero tip,
-//                   two days of pause, a climb of 92 shares. The rows go as deep
+//   R  THE RISE     a journal of 64 and 118 shares: the first share 95 blocks
+//                   above the start, a climb to the Monero tip, two days of
+//                   pause, a climb of 98 shares. The rows go as deep
 //                   as the pool blocks held, and none here is let go: the floor
 //                   comes up to the window of position 0, and the index lets the
 //                   rows under it go. That window has its last row and no row
@@ -495,10 +497,10 @@ void pause(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem::
 void rise(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem::path& dir) {
     constexpr std::uint64_t DEEP = 64;                                  // the journal of node a
     constexpr std::uint64_t UNDER = pb::kOpenBins + pb::kFreshMax - 1;  // 97: a carried receipt's tip under its carrier's parent
-    constexpr std::uint32_t LEVEL = 66;                                 // the share that reaches the Monero tip
-    constexpr std::uint32_t TOP = LEVEL + 92;                           // the last share, 158
-    constexpr std::uint32_t PARENT = TOP - 64;                          // the oldest parent a may judge then: L - J, 94
-    constexpr std::uint32_t LATE = 45;                                  // the share 97 blocks under it
+    constexpr std::uint32_t LEVEL = 20;                                 // the share that reaches the Monero tip
+    constexpr std::uint32_t TOP = LEVEL + 98;                           // the last share, 118
+    constexpr std::uint32_t PARENT = TOP - 64;                          // the oldest parent a may judge then: L - J, 54
+    constexpr std::uint32_t LATE = 5;                                   // the share 97 blocks under it
     constexpr std::uint32_t KEEP = 72;                                  // a's own shares above PARENT are 64: a heavier branch
     // a's index hears a's floor; b's keeps every row from the first floor up. b is Monero blocks ahead, so its shares climb.
     Monero one(dir / "rise_rows", first_floor()), two(dir / "rise_all", first_floor());
@@ -509,12 +511,12 @@ void rise(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem::p
     pathb_kat::MemoryKv store_a;
     pb::PathbNode a(ca, one.io(), &store_a), b(config(net, c, false), two.io(), nullptr);
 
-    // The pool climbs from its first share to block H + 132, on the Monero tip, pauses for two days and climbs again: the
-    // record of the share 94 is H + 188, that of the share 45 H + 91.
+    // The pool climbs from its first share, at H + 96, to block H + 133, on the Monero tip, pauses for two days and climbs
+    // again: the record of the share 54 is H + 201, that of the share 5 H + 104.
     std::vector<pb::Hash32> ids{a.tree().genesis().id};
     std::vector<std::uint8_t> late;
     std::uint64_t rows_bad = 0;
-    bool ok = one.walk(c, POOL_H + 131) && two.walk(c, POOL_H + 131 + PAUSE);
+    bool ok = one.walk(c, POOL_H + 132) && two.walk(c, POOL_H + 132 + PAUSE);
     for (std::uint32_t x = 1; ok && x <= TOP; ++x) {
         if (x == LEVEL + 1) ok = one.walk(c, one.tip() + PAUSE);
         rows_pass(one, a);
@@ -531,7 +533,7 @@ void rise(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem::p
     const pb::LaneView v = a.store().view_at(a.store().best_tip());
     const bool as_meant = ok && v.pos() == TOP && one.tip() == two.tip() && a.store().base_pos() == PARENT &&
                           v.record(LATE) + UNDER == v.record(PARENT);
-    check(as_meant, "rise: 158 shares are built and placed: a climb to the Monero tip, two days of pause, a climb (" +
+    check(as_meant, "rise: 118 shares are built and placed: a climb to the Monero tip, two days of pause, a climb (" +
                             std::to_string(ids.size() - 1) + " placed)");
     if (!as_meant) return;
     check(rows_bad == 0 && one.oldest() == floor_due(a) && one.oldest() > first_floor(),
