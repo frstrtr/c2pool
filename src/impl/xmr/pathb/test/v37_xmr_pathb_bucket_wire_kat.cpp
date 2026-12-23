@@ -7,7 +7,7 @@
 // v37_xmr_pathb_bucket_wire_kat (pathb_bucket_wire.hpp; ruling 31 P-7; E-8,
 // E-9; C25, C27, C43):
 //   codec   FC_GETBUCKETS 54 B and FC_BUCKETS round trips; the not-served
-//           frame (187 B); every byte refusal; S (134 B) decode; P-14 / P-39 /
+//           frame (213 B); every byte refusal; S (160 B) decode; P-14 / P-39 /
 //           P-41 / P-42 defaults.
 //   honest  the dense FR-B1 chain served from the bin store at `at` = c4
 //           (H = b0 + 99) and verified against c4's header: leaf_count(tip(at))
@@ -130,6 +130,8 @@ pb::RatchetState s_at() {
     pb::RatchetState s = pb::genesis_ratchet_state(pb::kGenesisRulesDigestMainnet);
     s.all = pb::RsWork(36360);
     s.levels = {0, 1, 0, 2};
+    s.remembered.front() = pb::kLevelNext;
+    s.remembered.back() = pb::kLevelNext;
     return s;
 }
 const pb::RatchetStateBytes kS = pb::encode_ratchet_state(s_at());
@@ -141,6 +143,7 @@ pb::BucketsAnchor anchor_of(const pb::BinStore& s, const pb::Hash32& at, bool wi
     const pb::LaneView v = s.view_at(at);
     pb::BucketsAnchor a;
     a.header_held = true;
+    a.s_at = pb::StateAt{pb::kRuledRatchetParams, pb::kRuledLaneParams.r_max, v.pos() - 1};
     a.tip_record = v.record(v.pos() - 1);
     a.mmr_root = v.mmr_root_at(v.pos() - 1);
     a.receipts_root = pb::carrier_receipts_root_over(kCarried, s_at());
@@ -319,16 +322,16 @@ void codec_vectors() {
     check(f[0] == 0x55 && f[1] == 1 && r.leaf_count == 3 && r.peaks.size() == 2 && r.refs.size() == 1 &&
                   r.entries.size() == 3 && r.s_parent == kS,
           "FC_BUCKETS fields: leaf_count 3, 2 peaks, 1 reference, 3 entries, S");
-    // offsets: n_peaks at 46; peaks 47..110; S 111..244; n_refs 245; first reference 249
-    check(f[46] == 2 && f[245] == 1 && f[249] == pb::kPayeeKindXmrStd && f[250] == 64,
-          "FC_BUCKETS offsets: n_peaks 46, n_refs 245, reference kind / len 249 / 250");
-    const std::size_t expect = 187 + 2 * 32 + 66 + 3 * 107 + 2 * 160 + (1 + 1 + 0) * 32;
-    check(f.size() == expect, "FC_BUCKETS size = 187 + peaks + references + entries (" + std::to_string(f.size()) + ")");
+    // offsets: n_peaks at 46; peaks 47..110; S 111..270; n_refs 271; first reference 275
+    check(f[46] == 2 && f[271] == 1 && f[275] == pb::kPayeeKindXmrStd && f[276] == 64,
+          "FC_BUCKETS offsets: n_peaks 46, n_refs 271, reference kind / len 275 / 276");
+    const std::size_t expect = 213 + 2 * 32 + 66 + 3 * 107 + 2 * 160 + (1 + 1 + 0) * 32;
+    check(f.size() == expect, "FC_BUCKETS size = 213 + peaks + references + entries (" + std::to_string(f.size()) + ")");
     const std::vector<std::uint8_t> ns = pb::encode_buckets_not_served(kChain, req.at);
     const pb::BucketsReply nsr = dec(ns);
-    check(ns.size() == 187 && nsr.leaf_count == 0 && nsr.peaks.empty() && nsr.entries.empty() && nsr.refs.empty() &&
+    check(ns.size() == 213 && nsr.leaf_count == 0 && nsr.peaks.empty() && nsr.entries.empty() && nsr.refs.empty() &&
                   nsr.s_parent == pb::RatchetStateBytes{},
-          "not served: 187 B, leaf_count 0, no peaks, S zero, no references, n 0");
+          "not served: 213 B, leaf_count 0, no peaks, S zero (160 B), no references, n 0");
 
     pb::BucketsFrameView v;
     const auto derr = [&](std::vector<std::uint8_t> b, std::uint32_t chain = kChain) {
@@ -346,17 +349,17 @@ void codec_vectors() {
     check(derr(b) == pb::BucketsWireError::Truncated, "FC_BUCKETS one byte short refused");
     b = f, b.push_back(0);
     check(derr(b) == pb::BucketsWireError::Trailing, "FC_BUCKETS a trailing byte refused");
-    b = f, b[249] = 0x11;
+    b = f, b[275] = 0x11;
     check(derr(b) == pb::BucketsWireError::RefKind, "FC_BUCKETS reference kind other than XMR_STD refused");
-    b = f, b[250] = 63;
+    b = f, b[276] = 63;
     check(derr(b) == pb::BucketsWireError::RefLength, "FC_BUCKETS reference len 63 refused");
-    // the not-served frame cut after n_refs = 2^32 - 1 (n_refs at 181)
-    b.assign(ns.begin(), ns.begin() + 185);
-    b[181] = b[182] = b[183] = b[184] = 0xff;
+    // the not-served frame cut after n_refs = 2^32 - 1 (n_refs at 207)
+    b.assign(ns.begin(), ns.begin() + 211);
+    b[207] = b[208] = b[209] = b[210] = 0xff;
     check(derr(b) == pb::BucketsWireError::Truncated && v.refs.empty(),
           "FC_BUCKETS n_refs 2^32 - 1 with no bytes after it: refused as truncated, nothing allocated");
     // the first entry's n_rows (after the reference table and u16 n)
-    const std::size_t e0 = 249 + 66 + 2;
+    const std::size_t e0 = 275 + 66 + 2;
     b = f, b[e0 + 96 + 8] = 0xff, b[e0 + 96 + 9] = 0xff;
     check(derr(b) == pb::BucketsWireError::Truncated, "FC_BUCKETS entry n_rows 65535 refused as truncated");
 
@@ -367,11 +370,11 @@ void codec_vectors() {
               "the K16 author reference is an XmrKeyRef with the identity of record (mainnet author 0bf5439f...)");
     }
 
-    // the 134-byte ratchet state
-    std::array<std::uint8_t, 134> sb{};
+    // the 160-byte ratchet state
+    std::array<std::uint8_t, 160> sb{};
     for (std::size_t i = 0; i < sb.size(); ++i) sb[i] = static_cast<std::uint8_t>(i * 7 + 3);
     check(pb::encode_ratchet_state(pb::decode_ratchet_state(sb)) == sb && pb::decode_ratchet_state(kS) == s_at(),
-          "S (134 B): decode inverts encode");
+          "S (160 B): decode inverts encode");
 
     // policy defaults
     check(pb::transport_ceiling(16, pb::zone(16)) == std::optional<std::uint64_t>(600093) &&
@@ -413,9 +416,79 @@ void honest_vectors() {
           "FR-B1 reply: the reference of the one identity");
     check(as.s_pending(), "FR-B1 reply: S pending until at's carried ids are held");
     const pb::SResolution sr = as.resolve_s(anchor_of(a.s, at, true));
-    check(!sr.pending && sr.adopted == std::optional<pb::RatchetState>(s_at()) && sr.struck.empty() && !as.s_pending(),
-          "FR-B1 reply: S folds with at's receipts_root and is adopted");
+    check(!sr.pending && !sr.adopted && sr.struck == std::vector<std::uint64_t>{kServerA} && !as.s_pending(),
+          "FR-B1 reply: S folds with at's receipts_root and carries a level-2 slot: not adopted, struck once");
     check(as.rows_allocated() == 2, "FR-B1 reply: 2 rows allocated");
+    // the same reply over the fixture's tip-form twin (levels within kLevelNext, y2 zero): its S folds and is adopted
+    {
+        pb::RatchetState tw = s_at();
+        tw.levels.back() = pb::kLevelNext;
+        pb::BucketsAnchor ta = anchor_of(a.s, at, true);
+        ta.receipts_root = pb::carrier_receipts_root_over(kCarried, tw);
+        const std::vector<std::uint8_t> tf = pb::serve_buckets(a.s, req, pb::encode_ratchet_state(tw), kFrame, kNoServeCap).at(0);
+        pb::BucketsAssembly ts(req, kB0, F, kFrame);
+        const pb::FrameOutcome to = ts.add_frame(kServerA, tf, ta);
+        const pb::SResolution tr = ts.resolve_s(ta);
+        check(to.verdict == pb::BucketsFrameVerdict::Accepted && to.strike == 0 && !tr.pending
+                      && tr.adopted == std::optional<pb::RatchetState>(tw) && tr.struck.empty(),
+              "the reply over a state with no level above 1 and y2 zero: S folds with at's receipts_root and is adopted");
+        check(tr.adopted && tr.adopted->remembered == s_at().remembered && tr.adopted->remembered.front() == pb::kLevelNext
+                      && tr.adopted->remembered.back() == pb::kLevelNext,
+              "remembered_fold: the adopted S holds the server's remembered levels");
+    }
+    // the same reply over an S whose newest remembered level alone differs: it does not fold, struck once
+    {
+        pb::RatchetState other = s_at();
+        other.levels.back() = pb::kLevelNext;
+        pb::BucketsAnchor ta = anchor_of(a.s, at, true);
+        ta.receipts_root = pb::carrier_receipts_root_over(kCarried, other);
+        other.remembered.back() = pb::kLevelNone;
+        const std::vector<std::uint8_t> tf = pb::serve_buckets(a.s, req, pb::encode_ratchet_state(other), kFrame, kNoServeCap).at(0);
+        pb::BucketsAssembly ts(req, kB0, F, kFrame);
+        const pb::FrameOutcome to = ts.add_frame(kServerA, tf, anchor_of(a.s, at));
+        const pb::SResolution tr = ts.resolve_s(ta);
+        check(to.verdict == pb::BucketsFrameVerdict::Accepted && to.strike == 0 && !tr.pending && !tr.adopted
+                      && tr.struck == std::vector<std::uint64_t>{kServerA},
+              "remembered_fold: S with one remembered level changed does not fold with at's receipts_root: struck once, "
+              "not adopted");
+    }
+    // a folding S that is no state rs_step makes at that position, by one line of ratchet_state_takeable alone: answered
+    // as one that does not fold, with at's carried ids held or once they are
+    for (const char* what : {"a level above 1", "a remembered level above 1", "y2 != 0", "y1 above all",
+                             "more work than the window's positions hold", "a tally at a window's last position",
+                             "an epoch above the ballot's 15 bits"}) {
+        const std::string w = what;
+        pb::RatchetState t = s_at();
+        t.levels.back() = pb::kLevelNext;
+        pb::BucketsAnchor ta = anchor_of(a.s, at, true);
+        if (w == "a level above 1")
+            t.levels.front() = pb::kLevelNextButOne;
+        else if (w == "a remembered level above 1")
+            t.remembered.front() = pb::kLevelNextButOne;
+        else if (w == "y2 != 0")
+            t.y2 = t.all;
+        else if (w == "y1 above all")
+            t.y1 = t.all + pb::RsWork(1);
+        else if (w == "more work than the window's positions hold")
+            t.all = pb::most_tallied(ta.s_at) + pb::RsWork(1);
+        else if (w == "a tally at a window's last position")
+            ta.s_at.x = pb::kRuledRatchetParams.window - 1;
+        else
+            t.epoch_cur = static_cast<std::uint16_t>(pb::kBallotEpochMask + 1);
+        ta.receipts_root = pb::carrier_receipts_root_over(kCarried, t);
+        const std::vector<std::uint8_t> tf = pb::serve_buckets(a.s, req, pb::encode_ratchet_state(t), kFrame, kNoServeCap).at(0);
+        pb::BucketsAssembly ts(req, kB0, F, kFrame), later(req, kB0, F, kFrame);
+        const pb::FrameOutcome to = ts.add_frame(kServerA, tf, ta);
+        const pb::SResolution tr = ts.resolve_s(ta);
+        pb::BucketsAnchor no_ids = ta;
+        no_ids.carried_ids.reset();
+        const pb::FrameOutcome lo = later.add_frame(kServerA, tf, no_ids);
+        const pb::SResolution lr = later.resolve_s(ta);
+        check(refused(to, pb::BucketsFault::SParent) && !tr.adopted && tr.struck.empty()
+                      && lo.verdict == pb::BucketsFrameVerdict::Accepted && lo.strike == 0 && !lr.pending && !lr.adopted
+                      && lr.struck == std::vector<std::uint64_t>{kServerA} && !later.s_pending(),
+              "a folding S with " + w + ": refused as one that does not fold: SParent, or struck once when the ids come later");
+    }
 
     // Bin b0 + 3 seals at `at` (c4) itself: leaf_count(at) = 4 = leaf_count(tip(at)) + 1. The reply is bound to
     // at's own header (ruling 38): 3 leaves, at's header mmr_root.
@@ -771,7 +844,7 @@ void receiver_vectors() {
     // every frame within the buffer; the reply complete for every buffer from the smallest that holds one row
     {
         bool all = true;
-        const std::uint64_t smallest = 187 + 32 + 107 + 32 + 160 + 2 * 66;
+        const std::uint64_t smallest = 213 + 32 + 107 + 32 + 160 + 2 * 66;
         for (std::uint64_t lim : {smallest, smallest + 1, std::uint64_t{700}, std::uint64_t{1000},
                                   std::uint64_t{1500}, std::uint64_t{2500}, kFrame}) {
             const std::vector<std::vector<std::uint8_t>> ps = pb::serve_buckets(c.s, rq, kS, lim, kNoServeCap);
@@ -783,7 +856,7 @@ void receiver_vectors() {
             all = all && as.complete();
         }
         const std::vector<std::vector<std::uint8_t>> tiny = pb::serve_buckets(c.s, rq, kS, smallest - 1, kNoServeCap);
-        check(all && tiny.size() == 1 && tiny[0].size() == 187, "every frame within the buffer at 7 buffers; below "
+        check(all && tiny.size() == 1 && tiny[0].size() == 213, "every frame within the buffer at 7 buffers; below "
                                                                  "the smallest the server answers n = 0");
     }
 }
@@ -935,16 +1008,25 @@ void refuse_vectors() {
         check(!sr.pending && sr.struck.empty() && !sr.adopted,
               "refuse: at's carried ids held: resolve_s strikes nobody (A holds its one token) and adopts nothing from A");
     }
-    // an honest S pending, then a refusal: nothing adopted from the refused server
+    // an honest S pending, then a refusal: nothing adopted from the refused server. The S is the fixture's tip-form
+    // twin (levels within kLevelNext, y2 zero) and at's receipts_root folds over it: resolve_s would adopt it from a
+    // server whose S the refusal did not reset
     {
-        pb::BucketsReply x = r;
+        pb::RatchetState tw = s_at();
+        tw.levels.back() = pb::kLevelNext;
+        pb::BucketsAnchor ta = anchor_of(a.s, at);
+        ta.receipts_root = pb::carrier_receipts_root_over(kCarried, tw);
+        pb::BucketsAnchor ti = anchor_of(a.s, at, true);
+        ti.receipts_root = ta.receipts_root;
+        const std::vector<std::uint8_t> tf = pb::serve_buckets(a.s, req, pb::encode_ratchet_state(tw), kFrame, kNoServeCap).at(0);
+        pb::BucketsReply x = dec(tf);
         x.entries.pop_back();
         pb::BucketsAssembly as(req, kB0, F, kFrame);
-        const pb::FrameOutcome o1 = as.add_frame(kServerA, enc(x), an);
-        std::vector<std::uint8_t> bad = f;
+        const pb::FrameOutcome o1 = as.add_frame(kServerA, enc(x), ta);
+        std::vector<std::uint8_t> bad = tf;
         bad[0] = 0x54;
-        const pb::FrameOutcome o2 = as.add_frame(kServerA, bad, an);
-        const pb::SResolution sr = as.resolve_s(anchor_of(a.s, at, true));
+        const pb::FrameOutcome o2 = as.add_frame(kServerA, bad, ta);
+        const pb::SResolution sr = as.resolve_s(ti);
         check(o1.verdict == pb::BucketsFrameVerdict::Accepted && refused(o2, pb::BucketsFault::Wire) && !sr.pending &&
                       sr.struck.empty() && !sr.adopted,
               "refuse: a server refused after an accepted frame: its S is neither adopted nor struck again");

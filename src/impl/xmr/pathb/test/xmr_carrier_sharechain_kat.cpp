@@ -43,8 +43,8 @@
 //   (j) receipts_root fold with nothing carried (carried_root 0, ballots 0,
 //       no deployment): genesis S = epoch 0, rules_cur = the genesis
 //       digest; after three carriers of d 18,180 only `all` moves (54,540);
-//       the fourth carrier commits rs_root 33c0bf81... and receipts_root
-//       9c6c4c42... (the vector of v37_xmr_side_data_v3_kat); a wrong fold
+//       the fourth carrier commits rs_root a61c79c0... and receipts_root
+//       6f7b26bc... (the vector of v37_xmr_side_data_v3_kat); a wrong fold
 //       (a flipped bit, the state of another position, a non-zero
 //       carried_root) is FoldMismatch (strike) and not placed; a released
 //       carrier with a wrong fold is FoldMismatch and the two-level chain waiting on
@@ -54,13 +54,14 @@
 //       appended; a ballot epoch 1 carrier moves y1 and its child commits
 //       that S;
 //   (k) carried lists: next_receipts_root over carried ids seq32(1..3)
-//       (carried_root 75e683fc...) on the position-3 state is a9ddf8c4...;
+//       (carried_root 75e683fc...) on the position-3 state is c65cd422...;
 //       carriers carrying 1, 2 and 16 receipts are placed (the fold over
 //       their ids) and the same carriers committing carried_root 0 are
 //       FoldMismatch; the tree's fold verdict equals check_carried_fold for
 //       0..16 ids; the fold follows the list order, not the byte order of
 //       the ids; the ratchet tally covers every placement: a live carried
-//       receipt adds its work to `all` and by its ballot to y1 / y2, a dead
+//       receipt adds its work to `all` and, when its ballot names epoch_cur + 1,
+//       to y1 (y2 stays 0), a dead
 //       one adds 0, then the carrier adds d; a child committing the
 //       carrier-only S is FoldMismatch; cum_work counts carriers only;
 //   (l) activation inside the tree (L 5, GRACE 20, kind 2 fixed at 20):
@@ -300,12 +301,12 @@ auto pow_all = [](const pb::CarrierAnnounce&, std::uint64_t) { return true; };
 
 // The S1 fold vector (gen_pathb_golden.py; v37_xmr_side_data_v3_kat): S after
 // three carriers of d 18,180 on a genesis with rules digest seq32(0x11).
-const char* kFoldRsRootHex = "33c0bf81942281b70e7a5aff7a18e509ab663453f85ebc3e2e73d5d7c5c83a96";
-const char* kFoldReceiptsRootHex = "9c6c4c423ea279867e47120c92c2d67d2bac5c3ff052e3dfaf5e8a7c7294bf55";
+const char* kFoldRsRootHex = "a61c79c0e229b9455741dbc5f53287e4ad99f98a86221c94a17f85999228ce6a";
+const char* kFoldReceiptsRootHex = "6f7b26bcebf12b4a17567163ccbe98b0b2c92874c3e0e174ff52d5ab46a0c347";
 // carried_root over seq32(0x01), seq32(0x02), seq32(0x03) (E-10 n = 3), and
 // its fold with the rs_root above.
 const char* kCarried3Hex = "75e683fcba0f631eea34521cf0c7cceb72cca7c99fb168e7ff8ba2888436dfdd";
-const char* kFoldCarried3Hex = "a9ddf8c4c22124167b5ee4c411a9639055c2e00b864c97b637261cdd10329ba9";
+const char* kFoldCarried3Hex = "c65cd4225f65137d14d3cfea10b9227ef5b3c128d198bfbcd1c31b71c1bd357a";
 
 std::string hx(const pb::Hash32& h) { return hex(h.data(), h.size()); }
 
@@ -607,7 +608,7 @@ int main() {
         const pb::Hash32 rs3 = pb::rs_root(n3->rs);
         const pb::Hash32 rr4 = *t.next_receipts_root(c[2].id, {});
         check(hex(rs3.data(), rs3.size()) == kFoldRsRootHex && hex(rr4.data(), rr4.size()) == kFoldReceiptsRootHex,
-              "fold vector: position 4 commits rs_root 33c0bf81..., receipts_root 9c6c4c42...");
+              "fold vector: position 4 commits rs_root a61c79c0..., receipts_root 6f7b26bc...");
         bool committed = true;
         pb::Hash32 parent = kGenesis;
         for (const auto& x : c) {
@@ -704,9 +705,9 @@ int main() {
         const std::vector<pb::Hash32> ids3{seq32(0x01), seq32(0x02), seq32(0x03)};
         check(hx(pb::carried_root(ids3)) == kCarried3Hex && hx(pb::rs_root(nt.rs)) == kFoldRsRootHex
                       && hx(*t.next_receipts_root(tip, ids3)) == kFoldCarried3Hex,
-              "(k) next_receipts_root over three carried ids: carried_root 75e683fc..., receipts_root a9ddf8c4...");
+              "(k) next_receipts_root over three carried ids: carried_root 75e683fc..., receipts_root c65cd422...");
         check(hx(*t.next_receipts_root(tip, {})) == kFoldReceiptsRootHex,
-              "(k) next_receipts_root over no carried id: receipts_root 9c6c4c42...");
+              "(k) next_receipts_root over no carried id: receipts_root 6f7b26bc...");
 
         // 1, 2 and 16 carried receipts
         for (const std::uint8_t n : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{16}}) {
@@ -782,8 +783,8 @@ int main() {
         all += pb::RsWork(25000);
         all += pb::RsWork(nm.d);
         check(nm.rs.all == all, "(k) all += the live carried work and d; the dead receipt adds 0");
-        check(nm.rs.y1 == pb::RsWork(55000) && nm.rs.y2 == pb::RsWork(25000),
-              "(k) y1 / y2 by the carried ballots; the dead receipt adds 0");
+        check(nm.rs.y1 == pb::RsWork(30000) && nm.rs.y2.is_zero(),
+              "(k) y1 by the carried ballot naming epoch_cur + 1 (the one naming 2 counts as no); y2 stays 0; the dead receipt adds 0");
         check(nm.cum_work == nat::u128_add(nt.cum_work, nat::U128{nm.d, 0}), "(k) cum_work counts the carrier only");
         check(put(t, on_tip(t, cid(0x27, 5), cm.id, steady_h(5))).verdict == pb::PlaceVerdict::Placed,
               "(k) its child commits the S of every placement: placed");

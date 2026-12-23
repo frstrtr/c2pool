@@ -6,8 +6,8 @@
 // ---------------------------------------------------------------------------
 // v37_xmr_ballot_kat (C23; ballot_to_write, side_data_v3 offset 35):
 //   the ballot is under the receipt's own PoW (a changed ballot changes the
-//   mm_root the tree root binds); a ballot for e' is yes for every e <= e'; a
-//   ballot <= epoch_cur is no; any u16 decodes (no range check); default yes
+//   mm_root the tree root binds); a ballot is yes only when it names
+//   epoch_cur + 1, any other is no; any u16 decodes (no range check); default yes
 //   on an upgraded build (source default); --vote no writes epoch_cur
 //   (opt-out); a stated vote=n sets the own flag (own), vote=0 is own no; the
 //   login reply's vote object; a stated vote expires with its deployment;
@@ -116,12 +116,12 @@ int main() {
     }
     check(all, "any u16 ballot is admitted by the codec");
 
-    // yes(r, e) = epoch_no(r) >= e: a ballot for e' is yes for every e <= e'; <= epoch_cur is no
+    // yes(r) = epoch_no(r) == epoch_cur + 1: a ballot naming any other epoch, above or at or below epoch_cur, is no
     pb::RatchetState s = pb::genesis_ratchet_state(kG);
     s.epoch_cur = 3;
     const pb::RatchetPlacement for5{10, pb::make_ballot(5, true)};
     const pb::RatchetState t = pb::rs_step(P, s, 7, std::span<const pb::RatchetPlacement>(&for5, 1));
-    check(t.y1 == pb::RsWork(10) && t.y2 == pb::RsWork(10), "a ballot for e' = 5 counts yes for e = 4 and e = 5 at epoch_cur 3");
+    check(t.y1.is_zero() && t.y2.is_zero() && t.all == pb::RsWork(10), "a ballot for e' = 5 at epoch_cur 3 is a no: it counts in all only");
     const pb::RatchetPlacement for3{10, pb::make_ballot(3, false)};
     const pb::RatchetState u = pb::rs_step(P, s, 7, std::span<const pb::RatchetPlacement>(&for3, 1));
     check(u.y1.is_zero() && u.y2.is_zero() && u.all == pb::RsWork(10), "a ballot <= epoch_cur is no");

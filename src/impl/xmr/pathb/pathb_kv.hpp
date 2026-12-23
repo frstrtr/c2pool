@@ -12,7 +12,7 @@
 // "empty".
 // The binding to a database is outside this tree (xmr_pathb_store).
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

@@ -41,7 +41,7 @@
 //   deploy_digest and next_digest are diagnostics (a local alarm, never a
 //   verdict). No deployment table is on the wire.
 //
-// Header-only. Not included by any running component.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

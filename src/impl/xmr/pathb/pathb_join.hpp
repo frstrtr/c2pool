@@ -53,7 +53,7 @@
 //   each with its own tree, store, AR, header index, window and key caches; an
 //   attempt never changes A; an ended attempt leaves nothing.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 
@@ -291,7 +291,7 @@ private:
 struct JoinInputs {
     LaneParams p = kRuledLaneParams;
     RatchetParams rp = kRuledRatchetParams;
-    EpochTable T;
+    EpochTable T;                            // the node's full table
     Hash32 pool_id{};
     std::uint64_t b0 = 0;                    // H(0) = b0
     Hash32 genesis_prev{};                   // P_0: the pool identity's Monero block
@@ -329,6 +329,36 @@ inline std::uint64_t open_bin_placements(const BinStore& store) {
 }
 
 // ---------------------------------------------------------------------------
+// The state a node's own chain is read from for a passed vote (its table, its side of the vote). The best tip's while it
+// shows the vote, or where nothing below it matters any more; else that of the highest carrier of the tree that shows it
+// (vote_seen), as long as a receipt found on such a carrier can still be carried by a carrier judged here. With the full
+// table that receipt would be held back for the vote, and with it every carrier that carries it.
+// A carrier judged here stands on the best chain or on a branch that forks at the journal base or above. A receipt's bin
+// is at most fresh_max heights above its tip; it is open until the record of the carrier's parent is open_bins above it.
+// So the last such receipt is gone when the record at the journal base is fresh_max + open_bins above that carrier; the
+// states at and above the base show the vote no more by then.
+// Only a best tip that forgot the vote is read by that carrier. One below the vote's activation position is read by its own
+// state, as before the vote; and so is one whose chain took the rules there: the tree can still hold an old-side carrier of
+// before. Its epoch tells it apart: a chain's epoch moves at an activation and nowhere else, so a chain that went past the
+// vote without the rules has the carrier's own epoch for as long as the vote counts, and one that took them a later one. No
+// other activation comes between: under the older table no later attempt is left, and one can start only after the vote was
+// forgotten (its timeout and grace are longer than the windows a state remembers).
+// ---------------------------------------------------------------------------
+inline VoteSeen vote_from(const CarrierTree& tree, const BinStore& store, const LaneParams& p, const RatchetParams& rp,
+                          const EpochTable& T) {
+    const CarrierNode& b = tree.best();
+    const VoteSeen own{b.pos, b.H, b.rs};
+    const std::optional<VoteSeen>& v = tree.vote_seen();
+    if (!v || passed_h_act(rp, b.rs, b.pos + 1, T)) return own;
+    const std::optional<std::uint64_t> y = passed_h_act(rp, v->rs, v->pos + 1, T);
+    if (!y || b.pos < *y || b.rs.epoch_cur != v->rs.epoch_cur) return own;
+    const std::optional<Hash32> id = store.best_at(store.base_pos());
+    const CarrierNode* low = id ? tree.find(*id) : nullptr;
+    const std::uint64_t record = low != nullptr ? low->H : tree.genesis().H;  // not held: the tree's root is the lowest
+    return open_at(record, v->H + p.fresh_max, p.open_bins) ? *v : own;
+}
+
+// ---------------------------------------------------------------------------
 // The adopted state A as an attempt sees it (3.3a (4), (6)).
 // ---------------------------------------------------------------------------
 // The work state of A at a held id (E-78's condition): the header path's fold state there and its cum_work.
@@ -358,6 +388,8 @@ public:
     virtual std::optional<WorkSeed> seed_at(const Hash32&) const { return std::nullopt; }
     // A's best tip (cum_work, id); nullopt: not given.
     virtual std::optional<ChainTip> best() const { return std::nullopt; }
+    // A's side of a vote, from A's own state and record under the node's full table; nullopt: none.
+    virtual std::optional<VoteSide> vote() const { return std::nullopt; }
 };
 
 class JoinedState;
@@ -499,7 +531,7 @@ public:
                         in_->author,
                         in_->p,
                         in_->rp,
-                        in_->T,
+                        tree->epoch_table(),
                         ar,
                         in_->pool_id,
                         admit_j0(in_->p),
@@ -509,7 +541,8 @@ public:
                         in_->seed_of,
                         in_->randomx,
                         alarm,
-                        &claims_};
+                        &claims_,
+                        &in_->T};
     }
 
     // The references a body brings (its payee and owner keys).
@@ -558,6 +591,11 @@ public:
 
     // The open-bin placements of the best chain (the lost count of a switch by the joiner path).
     std::uint64_t open_placements() const override { return store ? open_bin_placements(*store) : 0; }
+    std::optional<VoteSide> vote() const override {
+        if (!tree || !store) return std::nullopt;
+        const VoteSeen s = vote_from(*tree, *store, in_->p, in_->rp, in_->T);
+        return vote_side(in_->rp, s.rs, s.pos, ar, in_->T);
+    }
 
 private:
     struct Counted {
@@ -710,8 +748,9 @@ inline bool JoinClaims::at_servable(const Hash32& at_id, const Hash32& at_digest
 // JoinBuckets: the bucket fetches of a join (3.4). One BucketsAssembly per
 // (peer, at); inside an attempt every fetch goes to the attempt's server and a
 // prefix is continued there from the next bin. BW's refusals that compare a
-// reply with a claimed at header (leaf_count, peaks, the MMR proof, the
-// S_parent fold) are an alarm and end the attempt, no strike; the refusals of
+// reply with a claimed at header (leaf_count, peaks, the MMR proof,
+// S_parent: its fold, and whether a node takes that state at at's parent) are
+// an alarm and end the attempt, no strike; the refusals of
 // the server's own bytes keep their strike.
 // ---------------------------------------------------------------------------
 enum class BucketsEnd : std::uint8_t {
@@ -734,7 +773,7 @@ struct BucketsFetch {
     std::map<Hash32, XmrKeyRef> refs;
     std::optional<std::vector<Hash32>> peaks;  // the peaks of the first accepted frame
     std::uint64_t leaf_count = 0;
-    std::optional<RatchetState> s_parent;      // S_parent(at), folded with at's receipts_root
+    std::optional<RatchetState> s_parent;      // S_parent(at), folded with at's receipts_root and takeable
 };
 
 class JoinBuckets {
@@ -785,7 +824,7 @@ public:
             }
             if (!accepted) return out;
             const SResolution sr = a.resolve_s(anchor);
-            if (!sr.struck.empty()) {  // the S_parent fold against the claimed at header
+            if (!sr.struck.empty()) {  // S_parent against the claimed at header: no fold, or a state no node takes
                 closed_.insert(key);
                 out.end = BucketsEnd::AtClaim;
                 out.fault = BucketsFault::SParent;
@@ -907,7 +946,7 @@ public:
     struct Pair {
         Hash32 candidate{};
         std::uint64_t server = 0;
-        U128 claimed_work{};  // the HELLO claim (orders nothing)
+        U128 claimed_work{};  // the HELLO claim (orders the first turns of next(turns), nothing else)
         std::uint64_t seq = 0;
         bool young = false;   // the pair runs the young path (the ruling-47 fallback; not attempt state)
         std::optional<Hash32> waits_on;  // a Monero input the pair's last attempt could not resolve (NotServed)
@@ -945,13 +984,19 @@ public:
         q_.insert(q_.end(), moved.begin(), moved.end());
     }
 
-    // The next pair not waiting on a P_r or a new candidate (removed from the queue).
-    std::optional<Pair> next() {
-        const auto pick =
-                std::find_if(q_.begin(), q_.end(), [](const Pair& p) { return !p.waits_on.has_value() && !p.waits_offer; });
+    // The next pair not waiting on a P_r or a new candidate (removed from the queue): the first in the queue. `turns`: the
+    // servers with a first turn come before, by their claimed work, the greatest first; the one taken has spent it.
+    std::optional<Pair> next(std::set<std::uint64_t>* turns = nullptr) {
+        const auto ready = [](const Pair& p) { return !p.waits_on.has_value() && !p.waits_offer; };
+        auto pick = std::find_if(q_.begin(), q_.end(), ready);
         if (pick == q_.end()) return std::nullopt;
+        for (auto it = pick; turns != nullptr && it != q_.end(); ++it)
+            if (ready(*it) && turns->count(it->server) != 0 && (turns->count(pick->server) == 0
+                    || ::c2pool::xmr::native::u128_greater(it->claimed_work, pick->claimed_work)))
+                pick = it;
         Pair p = *pick;
         q_.erase(pick);
+        if (turns != nullptr) turns->erase(p.server);
         return p;
     }
     // The pairs that may be attempted now (not waiting on a P_r or a new candidate).
@@ -1051,6 +1096,11 @@ struct AttemptReport {
     std::uint64_t at = 0;                  // the position of the frame the attempt ended on (0: none)
     RowId row = RowId::None;
     std::optional<Missing> missing;
+    std::uint64_t vote_at = 0;             // NotServed at the hold: the activation position of the passed vote where the
+                                           // candidate states the old epoch (0: none)
+    std::uint64_t vote_h = 0;              // ... and the Monero height the candidate reaches: its newest header's, whose
+                                           // P_r the follower holds (header check (3)) and whose RandomX hash meets the
+                                           // difficulty it states (check (5)); never a height a peer claims
     AdmitVerdict verdict = AdmitVerdict::Defer;
     std::uint32_t strike = 0;              // tokens of computed rows on the server's own bytes
     std::uint64_t alarms = 0;              // local alarms raised (claims, node-internal)
@@ -1337,7 +1387,8 @@ private:
     // below the held headers (the retarget-prefix start x0(L') - N_rt). "L held
     // by A" (any node) is tested first. The newest candidate header on A's best
     // chain is the fork: at or below A's x1, or below A's base -> deep, in
-    // scope; above both -> out of scope. If no candidate header lies on A's
+    // scope; above both -> out of scope, but for a candidate on the other side
+    // of a vote A holds (other_side). If no candidate header lies on A's
     // chain down to the floor, the fork is below it and the candidate is in
     // scope (rule (4) decides).
     bool scope_on_page() { return a_ == nullptr || scope_scan(); }
@@ -1351,7 +1402,7 @@ private:
             scope_done_ = true;
             const std::uint64_t f = a_->pos_of(id).value_or(x);
             const std::optional<std::uint64_t> ax1 = a_->joined_x1();
-            const bool deep = (ax1 && f <= *ax1) || f < a_->store_base();
+            const bool deep = (ax1 && f <= *ax1) || f < a_->store_base() || other_side(f);
             if (!deep) return fail(AttemptEnd::OutOfScope, "the fork lies above A's x1 and at or above its base");
             // a root-evidence pair at a full node (no x1), the fork held (at or above A's root) below its base: W
             if (root_evidence_ && !ax1) return w_condition(id, f);
@@ -1359,6 +1410,26 @@ private:
         }
         scope_lo_ = lo;
         return true;
+    }
+    // The candidate forks at f below the activation position of a vote that A holds and states another epoch there:
+    // A's tree holds one side of a vote, so the fork is deep. The headers above f are held.
+    bool other_side(std::uint64_t f) const {
+        const std::optional<VoteSide> v = a_->vote();
+        if (!v || f >= v->h_act || v->h_act > rep_.L) return false;
+        const CarrierHeader* h = header_at(v->h_act);
+        return h != nullptr && h->own.side.rules_epoch != v->epoch;
+    }
+    // The table the candidate's chain is read with: the node's full one. The older one only where A, the node's own
+    // chain, went past the activation position of a passed vote without its rules, and the candidate's newest header
+    // lies there or above and states no newer epoch than A (the epoch never falls along a chain: a candidate that took
+    // the rules states the new one there). Nothing of the server's is read for A's side; a node without a chain of its
+    // own reads the full table.
+    EpochTable candidate_table() const {
+        const std::optional<VoteSide> v = a_ != nullptr ? a_->vote() : std::nullopt;
+        if (!v || !v->older || rep_.L < v->h_act) return in_.T;
+        const CarrierHeader* top = header_at(rep_.L);
+        if (top == nullptr || top->own.side.rules_epoch > v->epoch) return in_.T;
+        return older_table(in_.T, v->epoch);
     }
     // W: E-78's condition over the branch the attempt holds from f up to L, from A's own records at f; each header
     // with the header path's rows at d (#6 h against the record, #8 t_origin == d, #7 the header fields against P_r's
@@ -1554,8 +1625,9 @@ private:
         s.x0 = sb.x0;
         s.x1 = sb.x1;
         s.L = rep_.L;
+        const EpochTable table = candidate_table();
         if (sb.young) {
-            s.tree.emplace(in_.p, in_.pool_id, in_.b0, in_.T, std::span<const RetargetEntry>{}, in_.rp, in_.rules_g);
+            s.tree.emplace(in_.p, in_.pool_id, in_.b0, table, std::span<const RetargetEntry>{}, in_.rp, in_.rules_g);
             s.store.emplace(in_.p, in_.journal_depth, in_.pool_id, in_.b0, 0);
             s.root_prev = in_.genesis_prev;
             return true;  // AR: the genesis AR (no rows, no joiner flag)
@@ -1606,7 +1678,8 @@ private:
         // fetch A: the peaks at lc(H(x0 - 1)) and S_{x0-1}, at c_x0
         const AtHeader at_x0{receipt_id(cx0.own), join_detail::digest_of(header_of(cx0)).value_or(Hash32{})};
         at_x0_ = at_x0;
-        anchor_x0_ = BucketsAnchor{true, root_H, cx0.own.side.mmr_root, cx0.own.side.receipts_root, ids_of(cx0)};
+        anchor_x0_ = BucketsAnchor{true, state_at(x0 - 1), root_H, cx0.own.side.mmr_root, cx0.own.side.receipts_root,
+                                   ids_of(cx0)};
         if (x0 > 1) {
             const std::uint64_t bin = in_.b0 + (lc0 > 0 ? lc0 - 1 : 0);
             const BucketsFetch fa = jb_.fetch(link_, anchor_x0_, at_x0, bin, bin, timeout_);
@@ -1627,7 +1700,7 @@ private:
             }
         }
         // the tree, the store, AR
-        s.tree.emplace(CarrierTree::joined(in_.p, root_id, x0 - 1, root_h, root_s, in_.T, pre, in_.rp, pre_nodes));
+        s.tree.emplace(CarrierTree::joined(in_.p, root_id, x0 - 1, root_h, root_s, table, pre, in_.rp, pre_nodes));
         BinStore::JoinedStart js;
         js.b0 = in_.b0;
         js.first_pos = x0 == 1 ? 0 : pre_lo;
@@ -1649,7 +1722,8 @@ private:
         const std::uint64_t lo_bin = std::max(lo_b, in_.b0);
         if (lo_bin <= hi_b) {
             const AtHeader at_l{receipt_id(cl.own), join_detail::digest_of(header_of(cl)).value_or(Hash32{})};
-            const BucketsAnchor anchor{true, *hl1, cl.own.side.mmr_root, cl.own.side.receipts_root, ids_of(cl)};
+            const BucketsAnchor anchor{true, state_at(rep_.L - 1), *hl1, cl.own.side.mmr_root, cl.own.side.receipts_root,
+                                       ids_of(cl)};
             const BucketsFetch fb = jb_.fetch(link_, anchor, at_l, lo_bin, hi_b, timeout_);
             if (!take_fetch(fb, false)) return false;
             for (const auto& [bin, sv] : fb.bins) {
@@ -1664,6 +1738,7 @@ private:
         return true;
     }
 
+    StateAt state_at(std::uint64_t x) const { return StateAt{in_.rp, in_.p.r_max, x}; }
     static std::vector<Hash32> ids_of(const CarrierBodyV3& c) {
         std::vector<Hash32> out;
         for (const ReceiptBodyV3& r : c.carried) out.push_back(receipt_id(r));
@@ -1782,7 +1857,7 @@ private:
                     for (const ReceiptBodyV3& b : bs.front()->bodies) cids.push_back(receipt_id(b));
             }
             const AtHeader at_t{t, join_detail::digest_of(y).value_or(Hash32{})};
-            const BucketsAnchor anchor{true, fn->H, y.own.side.mmr_root, y.own.side.receipts_root, cids};
+            const BucketsAnchor anchor{true, state_at(fn->pos), fn->H, y.own.side.mmr_root, y.own.side.receipts_root, cids};
             const std::uint64_t bin = in_.b0 + lc - 1;
             const BucketsFetch f = jb_.fetch(link_, anchor, at_t, bin, bin, timeout_);
             for (const auto& [id, k] : f.refs) s.refs.emplace(id, k);
@@ -1816,7 +1891,7 @@ private:
         ++rep_.side_needs;  // a side branch's bins from the server (soak count)
         const std::vector<std::uint64_t> bins = d->pending;
         const AtHeader at{receipt_id(c.own), join_detail::digest_of(header_of(c)).value_or(Hash32{})};
-        const BucketsAnchor anchor{true, pn.H, c.own.side.mmr_root, c.own.side.receipts_root, ids_of(c)};
+        const BucketsAnchor anchor{true, state_at(pn.pos), pn.H, c.own.side.mmr_root, c.own.side.receipts_root, ids_of(c)};
         const BucketsFetch f = jb_.fetch(link_, anchor, at, bins.front(), bins.back(), timeout_);
         if (!take_fetch(f, "a side bin's bucket not served")) return false;
         for (const std::uint64_t bin : bins) {
@@ -1957,11 +2032,30 @@ private:
                 case Missing::MissingBucket:
                     if (!fetch_below(r.fetch_bin)) return false;
                     break;
-                case Missing::Hold: return fail(AttemptEnd::NotServed, "an H_hold DEFER");
+                case Missing::Hold:
+                    rep_.vote_at = vote_at(it.c);
+                    rep_.vote_h = rec(rep_.L).value_or(0);
+                    return fail(AttemptEnd::NotServed, "an H_hold DEFER");
                 default: return fail(AttemptEnd::NotServed, "a DEFER the attempt cannot resolve");
             }
         }
         return true;
+    }
+    // The activation position of a passed vote at or below `c`, a carrier that states the epoch before it: from the
+    // state at its parent, where the chain went past that position, takes the new rules with `c`, or took them. 0: none.
+    std::uint64_t vote_at(const CarrierBodyV3& c) const {
+        const JoinedState& s = *st_;
+        const CarrierNode* p = s.tree->find(c.own.side.tip);
+        if (p == nullptr) return 0;
+        const EpochTable& T = s.tree->epoch_table();
+        const std::uint32_t stated = c.own.side.rules_epoch;
+        if (stated == p->rs.epoch_cur) {
+            if (const std::optional<std::uint64_t> y = passed_h_act(in_.rp, p->rs, p->pos + 1, T)) return *y;
+            return vote_acts(in_.rp, p->rs, p->pos + 1, T) ? p->pos + 1 : 0;
+        }
+        if (stated + 1 != p->rs.epoch_cur) return 0;
+        const std::optional<VoteSide> v = vote_side(in_.rp, p->rs, p->pos, s.ar, T);
+        return v && !v->older ? v->h_act : 0;
     }
     // Side headers of a walked id from the server; one variant per id and attempt.
     bool fetch_side_headers(const Hash32& id) {
@@ -2140,7 +2234,16 @@ public:
     };
     std::optional<Attempted> attempt_next() {
         for (;;) {
-            const std::optional<AttemptQueue::Pair> p = queue_.next();
+            // The first attempt with a pair queued that finds the own chain on the old side of a passed vote fixes turns_:
+            // the servers that have a pair at that moment, a waiting one too, each for one first turn. Nobody adds to them,
+            // no new connection and no later server; the first attempt that finds the own chain there no more drops them
+            const std::optional<VoteSide> v = a() != nullptr ? a()->vote() : std::nullopt;
+            if (!v || !v->older) turns_.reset();
+            else if (!turns_ && queue_.size() != 0) {
+                turns_.emplace();
+                for (const AttemptQueue::Pair& q : queue_.pairs()) turns_->insert(q.server);
+            }
+            const std::optional<AttemptQueue::Pair> p = queue_.next(turns_ ? &*turns_ : nullptr);
             if (!p) return std::nullopt;
             const auto li = links_.find(p->server);
             if (li == links_.end()) continue;
@@ -2222,6 +2325,7 @@ private:
     const JoinInputs& in_;
     std::uint64_t timeout_;
     AttemptQueue queue_;
+    std::optional<std::set<std::uint64_t>> turns_;  // the servers whose first turn by claim is not spent (attempt_next)
     std::map<std::uint64_t, JoinLink*> links_;
     std::unique_ptr<JoinedState> adopted_;
     const AdoptedChain* own_ = nullptr;

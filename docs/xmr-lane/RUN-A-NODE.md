@@ -788,6 +788,37 @@ with the reason: check the identity, and start again if it is right. In both
 cases the miners' port opens once the node has work to give. A new node first has
 to join the pool from its peers.
 
+A start that prints `store: the pool's rules changed at position <H> and this
+store's chain kept the old ones (epoch <e>): the node goes on with its chain,
+the miners keep their work` is a node updated late. The chain in its store
+went past the position where the new release changes the pool's rules, and did
+not change them. The node loads that chain with the older rules and goes on
+with it. If it meets a heavier chain that took the new rules, it moves to that
+chain by itself. If the second load fails as well, the start prints
+`store: ... load failed (fault ...)`: the node gives miners no jobs and joins a
+peer's chain, and the store stays on disk as it is until then.
+
+A node that prints `Waiting since <time> UTC, miners get no jobs: new pool rules
+were due, and the pool this node found went on with the old ones` is late for
+the pool's change of rules, and the pool it found did not take that change. It
+keeps its chain, follows the pool's headers and gives its miners no jobs, so
+that no share is made on a chain nobody else mines. A pool with the new rules
+ends the wait by itself, without a restart. If the pool stays with the old
+rules, install the next program or the old one again. The line stands in every
+status print until the wait ends. Nothing of it is stored: a restarted node
+looks again. An empty node waits at once, with `--pathb-launch` too: that pool's
+chain has begun. So does a node whose own chain lies more than 96 Monero
+heights behind that pool's, because it was off for long. A node level with the
+pool gives jobs up to the position of the change.
+At that position a node may also give no jobs
+(`template=comparing with a pool that kept the old rules`) while it counts how
+far the other chain goes, up to a limit of 22 seconds by default (two more
+replies of the other node, each with `--pathb-abandon-timeout`, 11 seconds by
+default; more replies where the node's own chain once had more shares in those
+heights than two of them hold). If that chain goes no further than 96 Monero
+heights, or the limit runs out first, the node goes on with the new rules, at
+the latest one refresh of its job loop after the limit.
+
 The follower keeps its Monero rows across a restart in the node's data
 directory: `row_weights`, `row_weights_kept` (the rows within 720 blocks of the tip,
 off the main chain too) and `row_weights_kept_blobs` (the blocks of the
@@ -824,8 +855,10 @@ accepts it (`landed=own-index`).
 ```
 
 **The regtest K30 set.** `--pathb-regtest-k30 <L,GRACE,TIMEOUT>` sets the
-regtest rig's K30 values; the pool identity's G follows from it. Any other
-network refuses it: `REFUSED: --pathb-regtest-k30 is regtest only`.
+regtest rig's K30 values; the pool identity's G follows from it. A set whose
+kept windows (floor((GRACE - 1) / L) + 1) exceed 4 or whose vote windows
+(floor(TIMEOUT / L)) exceed 26 is refused at start. Any other network refuses
+it: `REFUSED: --pathb-regtest-k30 is regtest only`.
 
 ## 11. Mainnet
 

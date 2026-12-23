@@ -885,7 +885,7 @@ static void name_other_stores(const XmrNodeConfig& cfg, const std::filesystem::p
 static pb::BallotChoice ballot_now(pb::PathbNode& n, const std::optional<std::uint32_t>& vote) {
     const pb::CarrierNode& b = n.tree().best();
     const pb::PathbNodeConfig& c = n.config();
-    return pb::ballot_to_write(c.rp, b.rs, b.pos + 1, c.T, vote, c.vote_no);
+    return pb::ballot_to_write(c.rp, b.rs, b.pos + 1, n.table(), vote, c.vote_no);
 }
 
 static const char* template_status_name(pb::TemplateStatus s) {
@@ -898,6 +898,8 @@ static const char* template_status_name(pb::TemplateStatus s) {
         case pb::TemplateStatus::Poisoned: return "store poisoned";
         case pb::TemplateStatus::RestsOnClaims: return "rests on claims (joiner path)";
         case pb::TemplateStatus::Hold: return "hold";
+        case pb::TemplateStatus::LateWait: return "waiting for a pool with the new rules";
+        case pb::TemplateStatus::LateCheck: return "comparing with a pool that kept the old rules";
         case pb::TemplateStatus::ForkFuse: return "fork-fuse";
         case pb::TemplateStatus::Defer: return "defer (a Monero input, a weight input or a bucket is missing)";
         case pb::TemplateStatus::NoTemplate: return "no template fits";
@@ -1232,7 +1234,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     pb::StoreForStart started = pb::load_store_for_start(
             [&](std::uint64_t depth) {
                 li.journal_depth = depth;
-                return pb::pathb_load(*kv, sr.identity.pool_id, G, li);
+                return pb::pathb_load_own_chain(*kv, sr.identity.pool_id, G, li);
             },
             depth_floor, depth_asked);
     pb::configure_depths(nc, started, depth_asked);
@@ -1378,6 +1380,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                                         .c_str());
         std::printf("store: side carriers (K_PSIDE): %zu placed, %zu skipped, %zu torn rows moved aside\n",
                     side_loaded, side_skipped, side_aside);
+        if (lr.past_vote)
+            std::printf("store: the pool's rules changed at position %llu and this store's chain kept the old ones "
+                        "(epoch %u): the node goes on with its chain, the miners keep their work\n",
+                        static_cast<unsigned long long>(lr.past_vote->h_act),
+                        static_cast<unsigned>(lr.past_vote->epoch));
     } else {
         node = std::make_unique<pb::PathbNode>(nc, io, kv.get(), pb::PathbNode::LoadFailed{});
         // the joiner path
@@ -1917,9 +1924,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 
         // 3. the serve pass (pathb_serve_pass.hpp). 3a: the template (E2) without the carried list, at a new best tip,
         //    a Monero tip, the source's prev_id, or (behind the refresh throttle) the source's epoch or no template
-        //    held; a status other than Ok and NoTemplate clears the job source. 3a': the lane state (HOLD,
-        //    FORK-FUSE, a launch order that cannot count again); a launch order that waits clears the job source.
-        //    The --mine hits drained under the gate this pass computes. 3b: one carried-list tick (one
+        //    held; a status other than Ok and NoTemplate clears the job source (LateCheck pauses it). 3a': the lane state
+        //    (HOLD, FORK-FUSE, a launch order that cannot count again, a late node's wait); a launch order that waits
+        //    clears the job source. The --mine hits drained under the gate this pass computes. 3b: one carried-list tick (one
         //    build) on the template made this pass, or on the held one on a NoTemplate pass or a check (the throttle
         //    passed, nothing else due): the made template set with its list, the held one re-issued when its list
         //    changed; a subject off the best tip voids the list (a made template is dropped, the next pass attempts).
@@ -1974,11 +1981,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             return t;
         };
         ops.clear = [&] { jobs.clear(); };
+        ops.pause = [&] { jobs.pause(); };
         ops.lane_update = [&] {
             const LaunchJobs launch_was = launch_state;
             launch_state = launch_jobs(launch_was, nv.first_position, nv.launch == pb::LaunchReason::Counts,
                                        pb::launch_can_count_again(nv.launch), launch_job_out,
-                                       tstatus == pb::TemplateStatus::Ok);
+                                       tstatus == pb::TemplateStatus::Ok, nv.hold.late);
             // as after a DEFER: no new job, a share on an old one is stale, a Monero block on it still goes out
             if (launch_jobs_gone(launch_state) && jobs.has_template()) jobs.clear();
             if (launch_state == LaunchJobs::Withdrawn && launch_was != LaunchJobs::Withdrawn)
@@ -1986,7 +1994,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                             "get work when the order counts again or the pool's chain is here\n",
                             pb::launch_reason_text(nv.launch).c_str());
             const LaneSuspendState::Edge edge =
-                    lane_state.update(nv.hold.hold, fork_fuse, launch_state == LaunchJobs::Over);
+                    lane_state.update(nv.hold.hold, fork_fuse, launch_state == LaunchJobs::Over, nv.hold.late);
+            if (lane_state.late_wait(nv.hold.late, nv.hold.late_from, nv.hold.late_s, unix_now_s()))
+                std::printf("%s\n", LaneSuspendState::late_line(lane_state.late_since).c_str());
             if (edge.suspend_edge || edge.resume_edge)
                 std::printf("lane %s: causes=%s (epoch %u, H_hold %llu)\n", edge.suspend_edge ? "SUSPEND" : "RESUME",
                             LaneSuspendState::names(edge.causes).c_str(), static_cast<unsigned>(nv.hold.epoch_cur),
@@ -2205,6 +2215,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             std::printf("%s\n", pb::status_roots_line(cur ? &cur->tip : nullptr).c_str());
             if (const std::optional<std::string> jl = pb::journal_depth_line(nv.pos, nv.base, depth_asked))
                 std::printf("%s\n", jl->c_str());
+            if (lane_state.late_since != 0)
+                std::printf("%s\n", LaneSuspendState::late_line(lane_state.late_since).c_str());
             if (nv.poisoned || fork_fuse || template_kept || nv.coinbase_internal != 0 || nv.hold.hold)
                 std::printf("  ALARM:%s%s%s%s%s\n", nv.poisoned ? " store-poisoned(no template; the joiner path at the next start)" : "",
                             fork_fuse ? " fork-fuse" : "", template_kept ? " template-kept" : "",
@@ -2435,7 +2447,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             w.pathb.pending_ids = nv.pending_ids;
             w.pathb.repended_last_switch = nv.sw.last_repended;
             w.pathb.switches = nv.sw.switches;
-            w.pathb.template_status = template_status_name(tstatus);
+            w.pathb.template_status = lane_state.late_since != 0 ? LaneSuspendState::late_line(lane_state.late_since)
+                                                                 : template_status_name(tstatus);
             w.pathb.hold = nv.hold.hold;
             w.pathb.fork_fuse = fork_fuse;
             w.pathb.template_kept = template_kept;
