@@ -26,10 +26,15 @@
 // the next pass retries. Every other pass is exactly
 // listener.set_lane_suspended().
 //
+// With `words` (LaneSuspendState::door_words) the listener gets them first, each
+// pass: the edge that closes the sessions then says them, and a login while the
+// gate is closed is refused with them instead of parked. Empty: logins park.
+//
 // Returns the gate state for this pass: true = closed (suspended or held).
 // ===========================================================================
 #pragma once
 
+#include <string>
 #include <utility>
 
 namespace c2pool::v37n::xmr {
@@ -40,6 +45,12 @@ bool apply_lane_gate(Listener& listener, bool lane_suspend, RefreshFresh&& refre
         return true;   // resume HELD: no fresh template yet; the gate stays closed until one is built
     listener.set_lane_suspended(lane_suspend);
     return lane_suspend;
+}
+
+template <class Listener, class RefreshFresh>
+bool apply_lane_gate(Listener& listener, bool lane_suspend, const std::string& words, RefreshFresh&& refresh_fresh) {
+    listener.set_lane_refusal(words);
+    return apply_lane_gate(listener, lane_suspend, std::forward<RefreshFresh>(refresh_fresh));
 }
 
 } // namespace c2pool::v37n::xmr

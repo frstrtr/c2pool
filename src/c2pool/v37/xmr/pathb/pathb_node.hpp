@@ -352,6 +352,7 @@ enum class TemplateStatus : std::uint8_t {
     Hold,         // E13
     LateWait,     // the pool this node found went past a passed vote with the old rules: no job until another one is found
     LateCheck,    // at that position: a comparison that shows the old rules there goes on
+    Outdated,     // the pool voted in rules this program does not know, and the next position is under them (outdated)
     ForkFuse,     // hf >= 17 (O-01)
     Defer,        // a Monero input, a weight input or a bucket is missing (fetch)
     NoTemplate,   // no selection fits (keep the previous template; a status alarm)
@@ -1831,6 +1832,7 @@ public:
         std::uint64_t late_from = 0;  // ... from this second of the node's clock: another one, another wait
         // the position where rules take effect that the pool voted in and this program does not know (its full table)
         std::optional<std::uint64_t> unknown_at;
+        bool outdated = false;      // ... and the next position is that one or a later one: this node gives no work
     };
     HoldState hold_state() const {
         const CarrierNode& b = tree_->best();
@@ -1839,7 +1841,8 @@ public:
         s.epoch_cur = b.rs.epoch_cur;
         s.h_hold = h_hold(cfg_.rp, b.rs, s.x, table());
         s.hold = hold(cfg_.rp, b.rs, b.pos, table());
-        s.unknown_at = unknown_vote_at(cfg_.rp, b.rs, s.x, cfg_.T);
+        s.unknown_at = unknown_at();
+        s.outdated = outdated();
         if (late_) {
             s.late = true;
             s.late_h = late_->h_act;
@@ -1847,6 +1850,22 @@ public:
             s.late_from = late_->since_s;
         }
         return s;
+    }
+
+    // ---- a program without the pool's new rules ----
+    // The position where rules take effect that the pool's miners voted in and this program does not know, from the best
+    // chain's own state and the full table: a program that lists the vote is not outdated, whatever its chain did there.
+    std::optional<std::uint64_t> unknown_at() const {
+        const CarrierNode& b = tree_->best();
+        return unknown_vote_at(cfg_.rp, b.rs, b.pos + 1, cfg_.T);
+    }
+    // The next position of the best chain is under those rules. A carrier of this program there would state the old ones,
+    // and the pool goes on without it: so the last job is the one for the position before, and nobody works for nothing.
+    // Read anew at every call: a best chain whose state shows no such vote ends it. Everything else goes on: this node
+    // judges and relays by the rules it has, keeps its store, and takes a share on a job of before.
+    bool outdated() const {
+        const std::optional<std::uint64_t> at = unknown_at();
+        return at && tree_->best().pos + 1 >= *at;
     }
 
     // ---- the launch order ----
@@ -1891,6 +1910,8 @@ public:
             t.launch = launch_reason();
             if (t.launch != LaunchReason::Counts) return status(t, TemplateStatus::WaitingForChain);
         } else {
+            // the pool's new rules are not in this program: no job, with peers or without
+            if (outdated()) return status(t, TemplateStatus::Outdated);
             // above the first position the launch order does nothing
             if (not_caught_up_ && peers_.empty()) return status(t, TemplateStatus::NoPathbPeer);
             // not caught up (K_NCU): the template gate (gate_holds)

@@ -126,6 +126,10 @@
 // lane resumed. xmrig 6.22 closes a connection whose login got no reply for
 // 20 s, but ANY line it receives resets that timer: a parked login is sent a
 // benign keepalive every parked_keepalive_ms, so it stays connected and parked.
+// The one exception: a suspension that does not end by itself (set_lane_refusal).
+// Its login gets the reason as an error AND its connection is closed. A miner
+// leaves its first pool only after closes in a row (docs/xmr-lane/miner-programs.md),
+// so parked it would never go to its next one.
 //
 // THREADING CONTRACT (see the O-2 survey §E):
 //   listener thread: sockets, sessions, XmrStratumServer, ITemplateSource reads
@@ -657,6 +661,21 @@ public:
     }
     bool lane_suspended() const { return m_lane_suspended.load(std::memory_order_acquire); }
 
+    // THE DOOR'S WORDS while the lane is suspended for a reason that does not end by itself; empty: none, logins park. Call
+    // it before set_lane_suspended, from the same thread: the suspend edge says them to every session it closes, and a
+    // login while suspended is refused with them and closed. Words that come while the lane is suspended already (another
+    // cause joined) go to the logins parked until then. With no words and the lane open the next login gets a job.
+    void set_lane_refusal(const std::string& words) {
+        {
+            std::lock_guard<std::mutex> g(m_refusal_mtx);
+            if (m_refusal == words) return;
+            m_refusal = words;
+        }
+        if (words.empty() || !m_lane_suspended.load(std::memory_order_acquire)) return;
+        m_suspend_kick.store(true, std::memory_order_release);
+        wake();
+    }
+
     // The port actually bound (differs from options only when 0 was asked for).
     std::uint16_t bound_port() const { return m_bound_port.load(std::memory_order_acquire); }
     const StratumListenerOptions& options() const { return m_opts; }
@@ -683,13 +702,14 @@ public:
     }
     // A share of `client` counts (any thread): a reason told before is told again when it comes back.
     void share_counted(std::uint64_t client) { queue_word(client, std::string()); }
-    // The line of share_not_counted. A CryptoNote-stratum miner reads a message with a method, an error object and no
+    // A word to a logged-in miner. A CryptoNote-stratum miner reads a message with a method, an error object and no
     // number as id as no answer to a request: it is printed in the miner's log and the connection stays (read for XMRig
     // 6.27.0; other programs and proxies: not shown).
-    static std::string not_counted_line(const std::string& why) {
-        return "{\"id\":null,\"jsonrpc\":\"2.0\",\"method\":\"message\",\"error\":{\"message\":\"Share not counted: " + why +
-               ".\"}}\n";
+    static std::string word_line(const std::string& text) {  // text: no quote, no backslash, no full stop at the end
+        return "{\"id\":null,\"jsonrpc\":\"2.0\",\"method\":\"message\",\"error\":{\"message\":\"" + text + ".\"}}\n";
     }
+    // The line of share_not_counted.
+    static std::string not_counted_line(const std::string& why) { return word_line("Share not counted: " + why); }
 
     StratumListenerStats stats() const {
         StratumListenerStats s;
@@ -1404,15 +1424,13 @@ private:
             }
             if (m_login_hook) {
                 const LoginDecision d = m_login_hook(login, pass);
-                if (!d.refusal.empty()) {
-                    send_line(cid, strat::StratumDialect::build_error(req_id, d.refusal));
-                    close_client(cid, "login refused: " + log_clip(d.refusal, m_opts.max_log_field));
-                    return;
-                }
+                if (!d.refusal.empty()) return refuse_login(cid, req_id, d.refusal);
                 c->vote = d.vote;
             }
             strat::TemplateJob peek;
             const bool suspended = m_lane_suspended.load(std::memory_order_acquire);
+            if (suspended)
+                if (const std::string words = lane_refusal(); !words.empty()) return refuse_login(cid, req_id, words);
             if (suspended || !m_templates.get_job(0, peek)) {
                 // No template yet (or the lane is SUSPENDED -- R-C rework-2: the
                 // withdrawn job must not be handed out on a reconnect): park,
@@ -1466,6 +1484,16 @@ private:
         }
 
         send_line(cid, strat::StratumDialect::build_error(req_id, "Unknown method"));
+    }
+
+    // A login that gets no job here, now or later: the reason, then the close.
+    void refuse_login(std::uint64_t cid, std::uint32_t req_id, const std::string& why) {
+        send_line(cid, strat::StratumDialect::build_error(req_id, why));
+        close_client(cid, "login refused: " + log_clip(why, m_opts.max_log_field));
+    }
+    std::string lane_refusal() {
+        std::lock_guard<std::mutex> g(m_refusal_mtx);
+        return m_refusal;
     }
 
     // `from`: the park this try was taken from (its times go to a re-park after a failed own job read); none for a
@@ -1631,8 +1659,10 @@ private:
 
     // R-C rework-2: the SUSPEND edge, on the listener thread. Withdraw the job: parked logins get "No job available",
     // every live session is closed after a last read of its socket. Its submits stay (close_client) and are verified
-    // after the edge: no session waits for a hash.
+    // after the edge: no session waits for a hash. With words (set_lane_refusal) each of them is told those first; this
+    // runs once more when words come while the lane is suspended already: then only logins without a session are left.
     void on_suspend_edge() {
+        const std::string words = lane_refusal();
         std::vector<std::uint64_t> ids;
         for (auto& [cid, c] : m_clients) if (!c.dead && c.fd >= 0) ids.push_back(cid);   // none after the intake stop
         for (std::uint64_t cid : ids) {
@@ -1641,9 +1671,12 @@ private:
             if (c->parked) {
                 const std::uint32_t rid = c->parked->req_id;
                 c->parked.reset();
-                send_line(cid, strat::StratumDialect::build_error(rid, "No job available"));
+                send_line(cid, strat::StratumDialect::build_error(rid, words.empty() ? "No job available" : words));
+            } else if (!words.empty() && c->session->logged_in()) {
+                send_line(cid, word_line(words));
             }
-            close_client(cid, "lane SUSPENDED: job withdrawn (reconnect parks until the lane resumes)");
+            close_client(cid, words.empty() ? "lane SUSPENDED: job withdrawn (reconnect parks until the lane resumes)"
+                                            : "lane SUSPENDED: job withdrawn, the reason told (a login is refused with it)");
             m_stats.suspend_disconnects.fetch_add(1, std::memory_order_relaxed);
         }
         log("lane suspend edge: " + std::to_string(ids.size()) + " session(s) disconnected, job withdrawn, " +
@@ -2228,6 +2261,8 @@ private:
     std::atomic<bool>        m_lane_suspended{false};   // R-C (defect 4): lane job withdrawn, none given out
     std::atomic<bool>        m_suspend_kick{false};     // R-C rework-2: suspend edge pending on the listener thread
     std::mutex               m_gate_mtx;                // R-C rework-3 (D4): the suspend gate (flip vs push; a hand-off holds it)
+    std::mutex               m_refusal_mtx;             // m_refusal alone; no other lock is taken under it
+    std::string              m_refusal;                 // the door's words while the lane is suspended (set_lane_refusal)
     std::thread              m_thread;
 
     std::map<std::uint64_t, Client> m_clients;   // listener thread only

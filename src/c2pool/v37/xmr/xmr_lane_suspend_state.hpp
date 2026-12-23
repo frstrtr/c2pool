@@ -19,7 +19,10 @@
 //              reason that does not pass, while a job at the first position is
 //              out (launch_jobs); no template until the pool's chain is here;
 //   late       the pool this node found went past a passed vote with the old
-//              rules: no template until a pool with the new rules is found.
+//              rules: no template until a pool with the new rules is found;
+//   outdated   the pool's miners voted in rules this program does not know, and
+//              the next position is under them: no template; the node goes on
+//              relaying and judging by the rules it has.
 // Every cause is counted on its own rising edge, whether or not the lane was
 // already suspended, and the active cause set is reported with the edge.
 // ===========================================================================
@@ -66,7 +69,7 @@ constexpr LaunchJobs launch_jobs(LaunchJobs was, bool first, bool counts, bool a
 constexpr bool launch_jobs_gone(LaunchJobs s) { return s != LaunchJobs::Stand; }
 
 struct LaneSuspendState {
-    enum Cause : unsigned { kHold = 1u, kForkFuse = 2u, kLaunchOver = 4u, kLate = 8u };
+    enum Cause : unsigned { kHold = 1u, kForkFuse = 2u, kLaunchOver = 4u, kLate = 8u, kOutdated = 16u };
 
     struct Edge {
         bool     suspend_edge = false;   // the lane went from served to suspended
@@ -77,18 +80,19 @@ struct LaneSuspendState {
     };
 
     unsigned      causes = 0;
-    std::uint64_t n_hold = 0, n_fork_fuse = 0, n_launch_over = 0, n_late = 0, n_resume = 0, n_suspend = 0;
+    std::uint64_t n_hold = 0, n_fork_fuse = 0, n_launch_over = 0, n_late = 0, n_outdated = 0, n_resume = 0, n_suspend = 0;
     std::uint64_t late_since = 0;   // the wait of the late cause began (unix seconds; 0: no wait)
     std::uint64_t late_from = 0;    // ... at this second of the node's clock
 
     bool suspended() const { return causes != 0; }
 
-    Edge update(bool hold, bool fork_fuse, bool launch_over = false, bool late = false) {
+    Edge update(bool hold, bool fork_fuse, bool launch_over = false, bool late = false, bool outdated = false) {
         unsigned now = 0;
         if (hold)      now |= kHold;
         if (fork_fuse) now |= kForkFuse;
         if (launch_over) now |= kLaunchOver;
         if (late)      now |= kLate;
+        if (outdated)  now |= kOutdated;
         Edge e;
         e.added   = now & ~causes;
         e.cleared = causes & ~now;
@@ -98,6 +102,7 @@ struct LaneSuspendState {
         if (e.added & kForkFuse) ++n_fork_fuse;
         if (e.added & kLaunchOver) ++n_launch_over;
         if (e.added & kLate)     ++n_late;
+        if (e.added & kOutdated) ++n_outdated;
         if (e.suspend_edge) ++n_suspend;
         if (e.resume_edge)  ++n_resume;
         causes = now;
@@ -112,7 +117,17 @@ struct LaneSuspendState {
         if (c & kForkFuse) add("fork-fuse");
         if (c & kLaunchOver) add("launch-order-over");
         if (c & kLate)     add("late");
+        if (c & kOutdated) add("outdated-program");
         return s.empty() ? "-" : s;
+    }
+
+    // What the stratum door says while the pool's rules are not this program's (hold, outdated): that ends with the owner's
+    // new program, not by itself. With these words a miner is refused and its connection closed (apply_lane_gate), so one
+    // with another pool in its list goes there. Empty for every other set of causes: a login waits for the next job.
+    static std::string door_words(unsigned c) {
+        if ((c & (kHold | kOutdated)) == 0) return {};
+        return "This pool has new rules, and this node runs an old program: it gives no work until its owner updates it. "
+               "Go to your next pool. The shares you found before the change still count";
     }
 
     // The late node's wait as the node counts it, once per pass: `from` the second of the node's clock it began at,
@@ -144,7 +159,7 @@ struct LaneSuspendState {
         return "Waiting since " + std::string(when) +
                ", miners get no jobs: new pool rules were due, and the pool this node found went on with the old ones. "
                "Work starts by itself when a pool with the new rules is found. If the pool stays with the old rules, "
-               "install the next program, or the old one again.";
+               "install the next program.";
     }
 };
 
