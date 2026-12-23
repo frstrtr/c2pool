@@ -266,6 +266,13 @@
 //                each with its own PathbNode: HELLO both ways, the catch-up,
 //                a carrier mined by one placed by the other; a HELLO of frame
 //                version 0x01 refused and its link closed, no strike, no ban.
+//   tipwake      the rest between two passes of the serve loop: how long, and
+//                that a move of the best tip ends it: one told between the
+//                look and the wait too, many end one rest, none ends it
+//                before its least; the relay tells every way the tip moves (an
+//                own share, a catch-up, a carrier, a switch, an adoption), with
+//                the node lock let go; a loop on a thread of its own looks at a
+//                new tip long before its rest is over.
 //   relayp15     P-15: the default capacity P-09; a first-seen receipt counts
 //                one, a duplicate none; above the budget a frame is DROPPED,
 //                no strike, no ban, the link kept; refilled at (1 + R_MAX) / T;
@@ -456,6 +463,10 @@
 //                it drops it no more, nor does the job source's memory; one
 //                that came after the withdrawal leaves, and one whose bin
 //                closed;
+//   joblife      an issued job lives by time and by the newer ones, whatever
+//                the pace of the templates; the bound of ids; the launch order
+//                over; what a kept job holds of its own, and that it is given
+//                back as it was issued;
 //   canjudge     whether the node can judge an own share now, with its words:
 //                a sound node yes; one whose store failed a write and one that
 //                rests on claims no;
@@ -646,6 +657,7 @@
 #include "c2pool/v37/xmr/pathb/pathb_own_share.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_job_source.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_serve_pass.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_serve_wake.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_template_network.hpp"
 #include "c2pool/v37/xmr/xmr_lane_resume_fresh.hpp"
 #include "c2pool/v37/xmr/xmr_lane_suspend_state.hpp"
@@ -4303,6 +4315,165 @@ void relaysmoke() {
                                                  "), its link closed, no strike, no ban");
     rb.stop();
     ra.stop();
+}
+
+// ---------------------------------------------------------------------------
+// The serve loop's rest ends when the best tip moves (pathb_serve_wake.hpp).
+void tipwake() {
+    // how long it rests
+    const auto is = [](const pb::ServeRest& r, std::uint32_t least, std::uint32_t most) {
+        return r.least_ms == least && r.most_ms == most;
+    };
+    check(is(pb::serve_rest(5000, false), 50, 5000) && is(pb::serve_rest(5000, true), 50, 200) &&
+                  is(pb::serve_rest(100, true), 50, 100) && is(pb::serve_rest(50, false), 50, 50),
+          "tipwake: the rest is --poll-ms, at most 200 ms while the Monero follower catches up, and 50 ms at least");
+
+    // the wake alone; a rest that a move does not end lasts its 3 s
+    pb::ServeWake w;
+    const pb::ServeRest rest{0, 3000};
+    const std::uint64_t s0 = w.seen();
+    w.moved();  // after the look, before the wait
+    const bool between = w.rest(rest, s0);
+    const std::uint64_t s1 = w.seen();
+    for (int i = 0; i < 300; ++i) w.moved();
+    const bool many = w.rest(rest, s1);
+    const bool more = w.rest(pb::ServeRest{0, 1}, w.seen());
+    check(between && many && !more,
+          "tipwake: a move told between the look and the wait ends the rest (" + std::to_string(between ? 1 : 0) +
+                  "); 300 moves end one rest (" + std::to_string(many ? 1 : 0) + ") and leave none for the next (" +
+                  std::to_string(more ? 1 : 0) + ")");
+    const std::uint64_t s2 = w.seen();
+    w.moved();
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ended = w.rest(pb::serve_rest(3000, false), s2);
+    const bool least = std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(pb::kServeRestLeastMs);
+    check(ended && least, "tipwake: a move already told ends the rest (" + std::to_string(ended ? 1 : 0) + "), but not before its least (" +
+                                  std::to_string(least ? 1 : 0) + ")");
+
+    // who tells it: the relay, after each hold of the node lock that moved the best tip
+    const KatNet net;
+    Harness h(net);
+    FakeWire wire;
+    KatRelay a = kat_relay(h, wire, table0(net), true);
+    KatRelay b = kat_relay(h, wire, table0(net), true);
+    struct Told {
+        std::uint64_t n = 0;
+        bool held = false;
+    } ta, tb, tj;
+    const auto hear = [](KatRelay& k, Told& t) {
+        k.relay->set_on_best_moved([r = k.relay.get(), &t] {
+            ++t.n;
+            t.held = t.held || r->holds_node();
+        });
+    };
+    hear(a, ta);
+    hear(b, tb);
+    const auto best = [](KatRelay& k) { return k.relay->with_node([](pb::PathbNode& n) { return n.tree().best().id; }); };
+    const auto put = [](KatRelay& k, const std::optional<pb::PathbJob>& j, std::uint32_t nonce) {
+        return k.relay->with_node([&](pb::PathbNode& n) {
+            return j ? n.on_own_share(*j, nonce, pb::Hash32{}).action : pb::NodeAction::None;
+        });
+    };
+    bool mined = true;
+    for (std::uint32_t i = 0; i < 40; ++i) {
+        if (i % 12 == 0) h.tick_monero();
+        mined = mined && put(a, h.job(a.node, i % 5, 100 + i), 100 + i) == pb::NodeAction::Placed;
+    }
+    const std::uint64_t own = ta.n;
+    (void)best(a);
+    const std::optional<pb::PathbJob> j1 = h.job(a.node, 0, 500), j2 = h.job(a.node, 1, 501);  // two on one tip
+    const bool carrier = put(a, j1, 500) == pb::NodeAction::Placed;
+    const std::uint64_t after = ta.n;
+    const bool receipt = put(a, j2, 501) == pb::NodeAction::Pending;
+    check(mined && own == 40 && carrier && after == 41 && receipt && ta.n == 41,
+          "tipwake: the relay tells each own share that became the best tip (" + std::to_string(own) + " of 40), no look (" +
+                  std::to_string(after) + " after one more) and no share that became a receipt (" + std::to_string(ta.n) + ")");
+
+    wire.connect(0, 1);
+    wire.run();
+    // a page of headers is one frame, here fewer than the 41 shares, and the tick asks for the next one: the daemon's
+    // maintenance thread ticks 4 times a second, this rig here
+    const auto pos_of = [](KatRelay& k) { return k.relay->with_node([](pb::PathbNode& n) { return n.tree().best().pos; }); };
+    const std::uint64_t page = pos_of(b);
+    int ticks = 0;
+    for (; ticks < 8 && best(b) != best(a); ++ticks) {
+        h.now += 1;
+        for (KatRelay* k : {&a, &b}) k->relay->tick();
+        wire.run();
+    }
+    const std::uint64_t to = pos_of(a), at = pos_of(b);
+    std::printf("  tipwake: B at %llu of %llu before its first tick, at %llu after %d\n", static_cast<unsigned long long>(page),
+                static_cast<unsigned long long>(to), static_cast<unsigned long long>(at), ticks);
+    const std::uint64_t caught = tb.n;
+    const bool level = best(b) == best(a);
+    const bool one = put(a, h.job(a.node, 2, 600), 600) == pb::NodeAction::Placed;
+    wire.run();
+    check(level && caught >= 1 && caught <= 41 && one && best(b) == best(a) && tb.n == caught + 1,
+          "tipwake: a peer's catch-up of 41 shares is told (" + std::to_string(caught) + "), at most once a share, and one carrier "
+          "more once (" + std::to_string(tb.n) + ")");
+
+    b.relay->with_node([](pb::PathbNode& n) {
+        n.note_caught_up();
+        return 0;
+    });
+    const std::uint64_t a1 = ta.n, b1 = tb.n;
+    const std::optional<pb::PathbJob> ja = h.job(a.node, 3, 700), jb = h.job(b.node, 4, 701);  // two siblings
+    const bool both = put(a, ja, 700) == pb::NodeAction::Placed && put(b, jb, 701) == pb::NodeAction::Placed;
+    const bool apart = best(a) != best(b);
+    wire.run();
+    check(both && apart && best(a) == best(b) && ta.n - a1 + tb.n - b1 == 3,
+          "tipwake: two siblings and the switch of the node whose own lost: three moves told (" +
+                  std::to_string(ta.n - a1 + tb.n - b1) + ")");
+
+    KatRelay j = kat_relay(h, wire, table0(net), false, true, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; });
+    hear(j, tj);
+    wire.connect(0, 2);
+    wire.run();
+    // J can have moves before it: a receipt A re-offers names a tip J does not hold, and J places the carriers it asks for
+    // beside its failed store. The adoption is one move more, told as its step ends
+    const std::uint64_t before = tj.n;
+    const bool behind = best(j) != best(a);
+    const std::optional<pb::JoinStep> step = j.relay->join_step();
+    const std::uint64_t told = tj.n - before;
+    wire.run();
+    check(behind && step && step->switched && best(j) == best(a) && told == 1,
+          "tipwake: an adoption is told (" + std::to_string(before) + " before it, " + std::to_string(told) + " by it)");
+    check(!ta.held && !tb.held && !tj.held, "tipwake: it is told with the node lock let go");
+
+    // a loop on a thread of its own, as the daemon's: it rests half a minute, and looks at a peer's new carrier at once
+    pb::ServeWake wake;
+    b.relay->set_on_best_moved([&wake] { wake.moved(); });
+    std::atomic<bool> stop{false};
+    std::mutex lm;
+    pb::Hash32 looked{};
+    std::thread loop([&] {
+        while (!stop.load()) {
+            const std::uint64_t moves = wake.seen();
+            const pb::Hash32 id = best(b);
+            {
+                std::lock_guard<std::mutex> lk(lm);
+                looked = id;
+            }
+            (void)wake.rest(pb::serve_rest(30000, false), moves);
+        }
+    });
+    const auto sees = [&](const pb::Hash32& id) {
+        return wait_for([&] {
+            std::lock_guard<std::mutex> lk(lm);
+            return looked == id;
+        }, 10000);
+    };
+    const bool first = sees(best(b));
+    std::this_thread::sleep_for(std::chrono::milliseconds(4 * pb::kServeRestLeastMs));  // the least is over: the loop waits
+    const bool next = put(a, h.job(a.node, 0, 800), 800) == pb::NodeAction::Placed;
+    wire.run();
+    const bool second = sees(best(a));
+    stop = true;
+    wake.moved();
+    loop.join();
+    check(first && next && second,
+          "tipwake: a loop that rests 30 s has looked at the tip (" + std::to_string(first ? 1 : 0) +
+                  ") and at a peer's next carrier at once (" + std::to_string(second ? 1 : 0) + ")");
 }
 
 // ---------------------------------------------------------------------------
@@ -22910,6 +23081,7 @@ struct GkRig {
     std::vector<std::uint8_t> frame;
     std::uint32_t mined = 0;
     bool caught = false, placed_l = false;
+    std::uint32_t seed_fail_ms = 0;  // V's option of that name, set before start()
     GkRig() : h(with_br2(net)) {}
     pb::PathbRelayNode& rv() { return *v.relay; }
     pb::RxKeyer& K() { return *V.io.keyer; }
@@ -22920,7 +23092,9 @@ struct GkRig {
         L.rows.tip = kBr2Top;
         V.rows.rows = &net.rows;
         l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
-        v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+        v = kat_relay(
+                h, w, table0(net), false, false, [this](pb::PathbRelayOptions& o) { o.seed_fail_ms = seed_fail_ms; }, nullptr,
+                rx_io(V, net));
         rx_wire(V, rv());
         mined = mine_br2(h, l.node, 7000);
         w.connect(0, 1);
@@ -23278,6 +23452,9 @@ void keyerorder() {
 //                    (d) a job at 1, its retry
 //                    failed, the seed keyed with no callback before the event: released, placed; (e) a job at 1, its
 //                    retry queued and not pumped across the next event: not counted, held; pumped: placed
+//   seedfailtime     seed_fail_ms: a second failure and a tip event right after the one that counted (the next pass of the
+//                    serve loop): the job runs again, asked again and held, not counted; that failure counts at the first
+//                    event after the time: dropped
 //   seedcarry        a job at 1 through each copy of the count: (a) test_effects' not_keyed, retry and rerun frames;
 //                    (b) the placement re-hold; (c) the node's park, taken back at 1; (d) a frame parked by V's node at 1
 //                    run again through rerun_digests; (e) a receipt job at 1 parked on its seed, taken back and run
@@ -23401,6 +23578,40 @@ void seedfailend() {
     check(placed_e, "seedfailend (e): a job at 1, its retry queued and not pumped across the next event: not counted, "
                     "held; pumped: placed");
     g.counts();
+}
+
+void seedfailtime() {
+    GkRig g;
+    g.seed_fail_ms = 5000;
+    g.start();
+    pb::RxKeyer& K = g.K();
+    pb::PathbRelayNode& rv = g.rv();
+    const bool setup = g.mined > 0 && g.caught && g.placed_l && rv.seed_held(g.seed) == 1 && K.queued() == 1;
+    g.V.eng.failing(true);
+    (void)K.pump();
+    g.w.run();
+    g.event();  // counted: the job at 1
+    const bool first = K.queued() == 1 && rv.seed_held(g.seed) == 1 && g.expired() == 0;
+    (void)K.pump();
+    g.w.run();
+    const std::uint64_t again0 = rv.stats().seed_held_released.load();
+    g.event();  // at the same time
+    const std::uint64_t again = rv.stats().seed_held_released.load() - again0;
+    const bool kept = K.queued() == 1 && rv.seed_held(g.seed) == 1 && g.expired() == 0;
+    g.h.now += g.seed_fail_ms / 1000 - 1;
+    g.event();
+    const bool still = rv.seed_held(g.seed) == 1 && g.expired() == 0;
+    g.h.now += 1;
+    g.event();
+    const bool gone = rv.seed_held() == 0 && g.expired() == 1 && rv.strikes_of(1) == 0 && rv.stats().bans.load() == 0;
+    g.V.eng.failing(false);
+    std::printf("  seedfailtime: setup %d, first %d, kept %d (run again %llu), still %d, gone %d (dropped %llu)\n", setup ? 1 : 0,
+                first ? 1 : 0, kept ? 1 : 0, (unsigned long long)again, still ? 1 : 0, gone ? 1 : 0,
+                (unsigned long long)g.expired());
+    check(setup && first && kept && again == 1 && still,
+          "seedfailtime: a second failure inside seed_fail_ms: the tip events run the held job again and do not count (" +
+                  std::to_string(kept ? 1 : 0) + ", " + std::to_string(still ? 1 : 0) + ")");
+    check(first && kept && gone, "seedfailtime: that failure counts at the first event after the time: dropped, no strike, no ban");
 }
 
 // seedcarry's rig: GkRig; V's held job placed; L's next carriers c1 (on V's tip) and c2 (on c1) not delivered; branch
@@ -25278,6 +25489,197 @@ void arrivalkept() {
     check(open && runner.kept() == 0 && runner.stats().stale == 2 && left.size() == 2 &&
                   left[1] == std::string("3 of 43: ") + pb::PathbNode::kOwnSealed,
           "arrivalkept: a kept share leaves when its bin closes at the best chain, not a block earlier; its end is named");
+}
+
+// joblife: how long an issued job lives (PathbJobSource::set_job_life), over a clock of the test, at a --poll-ms of 5 s.
+//   fast    five templates inside one least rest: a share and a Monero block on the job before them are taken;
+//   end     ... until three times --poll-ms after the first of them, and the next template then takes it, not the
+//           younger ones;
+//   few     its time long over, but one newer job too few: it stays;
+//   pace    a template every 50 ms, as fast as a loop at the least --poll-ms: the bound of ids takes nothing, every job
+//           lives its time;
+//   bound   with a longer --poll-ms it takes the oldest first and counts it, not before the time of the default; a share
+//           on that job is no more taken, and the reason is named;
+//   over    the launch order over: the jobs go at once, whatever their time;
+//   whole   two miners' jobs of one template with 16 carried receipts and a full block: each is given back as it was
+//           issued, and keeps less of its own than its block blob or its carried list;
+//   parts   the outputs that all jobs of a template have are kept once; a job with others of its own keeps them;
+//   own     ... and so with a carried list that is not the template's, and with a prefix of the miner tx that is not
+//           written again the same.
+void joblife() {
+    const std::uint64_t life = pb::PathbJobSource::job_life_ms(5000);
+    const std::size_t most = pb::PathbJobSource::job_ids_most(5000, pb::kServeRestLeastMs);
+    constexpr std::size_t kNewer = pb::PathbJobSource::kKeptTemplates;
+    std::uint64_t now = 0;
+    const auto clock = [&now] { return now; };
+    {
+        pb::PathbJobSource js(slot_make(nullptr));
+        js.set_job_life(life, most, clock);
+        const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
+        std::uint32_t t3 = 0;
+        for (std::uint32_t k = 0; k <= kNewer; ++k) {  // the first at 10 ms, the last at 50
+            now += 10;
+            const std::uint32_t t = stub_job(js, slot_template(1), 10 + k);
+            if (k == 1) t3 = t;
+        }
+        ::c2pool::v37n::xmr::submit::BlockCandidate c;
+        check(now == pb::kServeRestLeastMs && t1 != 0 && share_word(js, t1, 9, js.arrival()) == 1 &&
+                      js.network_job(t1, 9).has_value() && js.candidate(t1, 9, c) && c.height == slot_template(1).h,
+              "joblife: five templates inside one rest: a share and a Monero block on the job before them are taken");
+        now = 10 + life - 1;
+        (void)stub_job(js, slot_template(1), 20);
+        const bool held = js.holds_job(t1, 9);
+        now = 10 + life;
+        (void)stub_job(js, slot_template(1), 21);
+        check(life == 3 * std::uint64_t{5000} && held && !js.holds_job(t1, 9) && !js.network_job(t1, 9) &&
+                      share_word(js, t1, 9, js.arrival()) == 0 && t3 != 0 && share_word(js, t3, 11, js.arrival()) == 1,
+              "joblife: a job is kept until three times --poll-ms after the first newer one (" + std::to_string(held ? 1 : 0) +
+                      "), then the next template takes it and not the younger ones");
+        js.clear(pb::TakenBack::Over);
+        check(!js.network_job(t3, 11) && js.jobs_kept() == 0,
+              "joblife: the launch order over: the jobs go at once, whatever their time");
+    }
+    {
+        now = 0;
+        pb::PathbJobSource js(slot_make(nullptr));
+        js.set_job_life(life, most, clock);
+        const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
+        for (std::uint32_t k = 0; k + 1 < kNewer; ++k) {
+            now += life;
+            (void)stub_job(js, slot_template(1), 10 + k);
+        }
+        const bool few = share_word(js, t1, 9, js.arrival()) == 1 && js.network_job(t1, 9).has_value();
+        (void)stub_job(js, slot_template(1), 20);
+        check(few && !js.network_job(t1, 9),
+              "joblife: its time over, a job stays until kKeptTemplates newer ones were given (" + std::to_string(few ? 1 : 0) +
+                      ")");
+    }
+    {
+        now = 0;
+        pb::PathbJobSource js(slot_make(nullptr));
+        js.set_job_life(life, most, clock);
+        for (std::uint32_t k = 0; k < 2 * most; ++k) {
+            if (k != 0) now += pb::kServeRestLeastMs;
+            (void)stub_job(js, slot_template(1), 100 + k);
+        }
+        // the newest, and those whose first newer one is younger than the life
+        const std::size_t want = static_cast<std::size_t>(life / pb::kServeRestLeastMs) + 1;
+        check(js.jobs_kept() == want && js.cut_early() == 0,
+              "joblife: a template every 50 ms: every job lives its time, the bound takes none (" +
+                      std::to_string(js.jobs_kept()) + " kept, " + std::to_string(js.cut_early()) + " cut)");
+    }
+    {
+        now = 0;
+        pb::PathbJobSource js(slot_make(nullptr));
+        js.set_job_life(2 * life, most, clock);
+        std::uint32_t first = 0, second = 0;
+        for (std::uint32_t k = 0; k < most; ++k) {
+            if (k != 0) now += pb::kServeRestLeastMs;
+            const std::uint32_t t = stub_job(js, slot_template(1), 100 + k);
+            if (k == 0) first = t;
+            if (k == 1) second = t;
+        }
+        const bool all = js.jobs_kept() == most && js.cut_early() == 0 && js.holds_job(first, 100);
+        now += pb::kServeRestLeastMs;
+        (void)stub_job(js, slot_template(1), 100 + static_cast<std::uint32_t>(most));
+        const std::uint64_t lived = now - pb::kServeRestLeastMs;  // since the first newer one
+        ::v37::xmr::stratum::TemplateJob o;
+        check(all && js.jobs_kept() == most && js.cut_early() == 1 && !js.rebuild_blob(first, 100, o) &&
+                      !js.network_job(first, 100) && share_word(js, second, 101, js.arrival()) == 1 && lived >= life &&
+                      pb::job_refusal(js, first, 100, "") == std::string("its job is not kept any more"),
+              "joblife: a longer --poll-ms: past " + std::to_string(most) + " ids the oldest job goes first, counted (" +
+                      std::to_string(js.cut_early()) + ") and named, after " + std::to_string(lived) + " ms");
+    }
+    {
+        const KatNet net;
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true);
+        for (int i = 0; i < 6; ++i) {
+            h.tick_monero();
+            h.mine(a, 1 + i % 3, 70 + i);
+        }
+        h.txs.clear();
+        std::vector<pb::PathbJob> jobs;
+        for (std::uint32_t k = 0; k < 17; ++k) jobs.push_back(*h.job(a, k + 2, 600 + k));
+        h.mine(a, 1, 90);
+        for (std::uint32_t k = 0; k < 17; ++k) (void)h[a].on_own_share(jobs[k], 600 + k, pb::Hash32{});
+        h.txs = blob_txs(240, 1400, 37, 0x60);
+        std::map<std::uint32_t, pb::PathbJob> made;  // as make_job gave them
+        pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) {
+            std::optional<pb::PathbJob> j = h[a].make_job(t, ss);
+            std::uint32_t en = 0;
+            for (std::size_t i = 0; i < pb::kExtraNonceBytes; ++i) en |= std::uint32_t{ss.extra_nonce[i]} << (8 * i);
+            if (j) made[en] = *j;
+            return j;
+        });
+        const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
+        const std::uint32_t tid = js.set_template(t, kat_job_network());
+        bool whole = t.status == pb::TemplateStatus::Ok, small = whole;
+        std::size_t own = 0, blob = 0, carried = 0;
+        for (std::uint32_t en = 12; en < 14; ++en) {
+            js.bind(en, h.session(en - 10, en));
+            ::v37::xmr::stratum::TemplateJob o;
+            whole = whole && js.get_job(en, o) && made.count(en) == 1;
+        }
+        for (std::uint32_t en = 12; whole && en < 14; ++en) {
+            const std::optional<pb::IssuedJob> j = js.network_job(tid, en);
+            const pb::PathbJob& m = made[en];
+            whole = j && j->job.body == m.body && j->job.carried == m.carried && j->job.miner_tx.outs == m.miner_tx.outs &&
+                    j->job.miner_tx.extra == m.miner_tx.extra && j->job.miner_tx.prefix == m.miner_tx.prefix &&
+                    j->job.miner_tx.tx_hash == m.miner_tx.tx_hash &&
+                    j->block_blob == pb::job_block_blob(m, j->hashing_blob, j->nonce_offset, t.txs) && m.carried.size() == 16 &&
+                    j->n_outputs == m.miner_tx.outs.size() && !m.miner_tx.prefix.empty();
+            own = js.kept_bytes(tid, en);
+            blob = j ? j->block_blob.size() : 0;
+            carried = m.carried.size() * sizeof(pb::ReceiptBodyV3);
+            small = small && own != 0 && own < blob && own < carried;
+        }
+        check(whole, "joblife: two miners' jobs of one template: each is given back as it was issued, its block blob too");
+        check(whole && small, "joblife: ... and keeps " + std::to_string(own) + " B of its own (its block blob " +
+                                      std::to_string(blob) + " B, its carried list " + std::to_string(carried) + " B)");
+    }
+    {
+        const pb::PathbJobSource::MakeJob stub = slot_make(nullptr);
+        const auto body = [](std::uint32_t nonce) {
+            pb::ReceiptBodyV3 r;
+            r.blob.nonce = nonce;
+            return std::vector<pb::ReceiptBodyV3>{r};
+        };
+        const auto list = std::make_shared<pb::CarriedSet>();
+        list->bodies = body(1);
+        pb::PathbTemplate tpl = slot_template(1);
+        tpl.carried = list;
+        std::size_t n_outs = 0;
+        pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) {
+            const bool own = ss.extra_nonce[0] == 11;  // the third job's outputs, carried list and prefix are its own
+            std::optional<pb::PathbJob> j = stub(t, ss);
+            for (std::size_t i = 0; j && i < most; ++i) {
+                pb::MinerOut m;
+                m.amount = i;
+                m.key = seq32(own ? 0x77 : 0x76);
+                j->miner_tx.outs.push_back(m);
+            }
+            if (j) j->carried = own ? body(2) : t.carried->bodies;
+            if (j && own) j->miner_tx.prefix = {1, 2, 3};
+            if (j) n_outs = j->miner_tx.outs.size() * sizeof(pb::MinerOut);
+            return j;
+        });
+        const std::uint32_t tid = stub_job(js, tpl, 9);
+        ::v37::xmr::stratum::TemplateJob o;
+        for (std::uint32_t en = 10; en < 12; ++en) {
+            js.bind(en, pb::PathbSession{});
+            (void)js.get_job(en, o);
+        }
+        const std::optional<pb::IssuedJob> x = js.network_job(tid, 10), y = js.network_job(tid, 11);
+        check(x && y && x->job.miner_tx.outs.size() == most && y->job.miner_tx.outs.size() == most &&
+                      x->job.miner_tx.outs[0].key == seq32(0x76) && y->job.miner_tx.outs[0].key == seq32(0x77) &&
+                      js.kept_bytes(tid, 9) < n_outs && js.kept_bytes(tid, 10) < n_outs && js.kept_bytes(tid, 11) > n_outs,
+              "joblife: the outputs that all jobs of a template have are kept once, a job with others of its own keeps them");
+        check(x && y && x->job.carried == body(1) && y->job.carried == body(2),
+              "joblife: a job whose carried list is not its template's keeps its own");
+        check(x && y && x->job.miner_tx.prefix.empty() && y->job.miner_tx.prefix == std::vector<std::uint8_t>{1, 2, 3},
+              "joblife: a miner tx prefix that is not written again the same is kept with its job");
+    }
 }
 
 // canjudge: PathbNode::can_judge_own, one half of the serve loop's late rule, and the words of cannot_judge: a sound
@@ -30988,6 +31390,7 @@ int main(int argc, char** argv) {
                                 {"relaybudget", relaybudget, 0},
                                 {"relayfetch", relayfetch, 0},
                                 {"relaysmoke", relaysmoke, 0},
+                                {"tipwake", tipwake, 0},
                                 {"relayq", relayq, 0},
                                 {"relayindex", relayindex, 0},
                                 {"relayp15", relayp15, 0},
@@ -31088,6 +31491,7 @@ int main(int argc, char** argv) {
                                 {"orderedstop", orderedstop, 0},
                                 {"arrivalrule", arrivalrule, 0},
                                 {"arrivalkept", arrivalkept, 0},
+                                {"joblife", joblife, 0},
                                 {"canjudge", canjudge, 0},
                                 {"laterule", laterule, 0},
                                 {"jobring", jobring, 1},
@@ -31222,6 +31626,7 @@ int main(int argc, char** argv) {
                                 {"keyerfail", keyerfail, 2},
                                 {"keyerorder", keyerorder, 0},
                                 {"seedfailend", seedfailend, 2},
+                                {"seedfailtime", seedfailtime, 2},
                                 {"seedcarry", seedcarry, 18},
                                 {"seedheldrelease", seedheldrelease, 1},
                                 {"foldwaitgone", foldwaitgone, 2},

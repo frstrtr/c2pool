@@ -51,8 +51,10 @@
 //   * set_job() / stop() / pop_hit() / stats(): CALLER thread only (in
 //     main_v37_xmr.cpp that is the main loop thread, the same thread that owns
 //     the template provider).
-//   * Worker threads only read the job snapshot and push hits. They never call
-//     back into caller code, so there is no re-entrancy to reason about.
+//   * Worker threads only read the job snapshot and push hits. They call back
+//     into caller code at one place, set_on_hit()'s hook: after a hit is in
+//     the queue, with none of the miner's locks held. The hook says that a hit
+//     waits and does no more: it calls nothing of the miner.
 //   * A seed change quiesces every worker, re-keys the cache (and, in fast
 //     mode, rebuilds the dataset) and restarts them. That costs a couple of
 //     seconds once per Monero epoch (2048 blocks, ~2.8 days) and buys an
@@ -449,6 +451,11 @@ public:
         }
         return true;
     }
+
+    // Called after each hit is queued, on the thread of the worker that found
+    // it, so that the caller need not wait to look. Before the first set_job().
+    // It takes no lock but its own and outlives the miner.
+    void set_on_hit(std::function<void()> f) { m_on_hit = std::move(f); }
 
     // Drain one hit. Returns false when the queue is empty.
     bool pop_hit(MinerHit& out) {
@@ -1092,12 +1099,15 @@ private:
     }
 
     void push_hit(const MinerHit& h) {
-        std::lock_guard<std::mutex> lk(m_hit_mtx);
-        if (m_hits.size() >= m_opt.hit_queue_cap) {
-            m_hits.pop_front();
-            m_dropped.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(m_hit_mtx);
+            if (m_hits.size() >= m_opt.hit_queue_cap) {
+                m_hits.pop_front();
+                m_dropped.fetch_add(1, std::memory_order_relaxed);
+            }
+            m_hits.push_back(h);
         }
-        m_hits.push_back(h);
+        if (m_on_hit) m_on_hit();
     }
 
     // The hot loop. ONE thread, ONE VM, its own nonce lane (base + i, stride
@@ -1225,6 +1235,7 @@ private:
 
     mutable std::mutex         m_hit_mtx;
     std::deque<MinerHit>       m_hits;
+    std::function<void()>      m_on_hit;  // set_on_hit, before the first job
 
     // Set to the job generation that already produced a network block, so no
     // worker mines a competitor to our own win; cleared by the anti-stall

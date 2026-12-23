@@ -16,7 +16,7 @@ what was deliberately dropped (all of p2pool's pool model).
 | File | License | What |
 |---|---|---|
 | `xmr_stratum_messages.hpp` | AGPL-3.0 (fresh) | wire schemas: `LoginString`, `JobNotify`, `SubmitFields`/`ParsedSubmit`, `SubmitError`; fixed sizes; the 76-B blob / offset-39 contract; `ALGO="rx/0"` |
-| `xmr_stratum.hpp` | AGPL-3.0 (fresh) | the four seams (`ITemplateSource`, `IPowVerifier`, `IShareSink`, `ITransport`), `XmrStratumSession` (4-deep job ring), `StratumDialect` (pure build/parse), `XmrStratumServer` |
+| `xmr_stratum.hpp` | AGPL-3.0 (fresh) | the four seams (`ITemplateSource`, `IPowVerifier`, `IShareSink`, `ITransport`), `XmrStratumSession` (its newest 4 jobs, and older ones while the template source holds them), `StratumDialect` (pure build/parse), `XmrStratumServer` |
 | `xmr_stratum.cpp` | AGPL-3.0 (fresh) | skeleton logic: JSON build/parse, login/job/submit flow, nonce insertion, two-stage submit |
 | `xmr_stratum_selftest.cpp` | AGPL-3.0 (fresh) | 53 KATs with fake seams (no socket, no engine) |
 | `PROVENANCE.md`, `README.md` | docs | provenance map + this file |

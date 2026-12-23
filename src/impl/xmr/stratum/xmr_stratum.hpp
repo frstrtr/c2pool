@@ -40,6 +40,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -89,6 +90,15 @@ public:
     // overload taking template_id in on_share_found (L1071).
     virtual bool rebuild_blob(std::uint32_t template_id, std::uint32_t extra_nonce,
                               TemplateJob& out) = 0;
+
+    // Is the job given for (template_id, extra_nonce) still held, so that rebuild_blob answers for it? A session keeps a
+    // job's wire id past its newest JOBS_RING for as long as this says so: how long a job lives is the source's word
+    // alone. A source that says nothing of it: the newest JOBS_RING, no more.
+    virtual bool holds_job(std::uint32_t template_id, std::uint32_t extra_nonce) {
+        (void)template_id;
+        (void)extra_nonce;
+        return false;
+    }
 
     // THE ORDER of a submit and of the withdrawal of its template: one counter of the source, moved on by every call
     // here and by every withdrawal; no clock. The host takes a number when it has read a submit's whole line and hands
@@ -191,7 +201,7 @@ public:
 // ===========================================================================
 class XmrStratumSession {
 public:
-    enum : std::size_t { JOBS_RING = 4 };   // p2pool JOBS_SIZE
+    enum : std::size_t { JOBS_RING = 4 };   // p2pool JOBS_SIZE: the newest jobs, kept in any case
 
     struct SavedJob {                        // p2pool StratumClient::SavedJob
         std::uint32_t job_id = 0;
@@ -207,13 +217,17 @@ public:
     std::uint32_t rpc_id() const { return m_rpcId; }
     void set_rpc_id(std::uint32_t v) { m_rpcId = v; }
 
-    // Allocate the next per-connection job id and record its SavedJob. Returns
-    // the new job id. Ring-indexed by job_id % JOBS_RING (p2pool L316/L918).
+    // Allocate the next per-connection job id and record its SavedJob (p2pool
+    // L316/L918). Returns the new job id. Past the newest JOBS_RING the oldest
+    // go, as long as `held` does not say that the source holds them still
+    // (ITemplateSource::holds_job; unset: they go).
+    using Held = std::function<bool(const SavedJob&)>;
     std::uint32_t remember_job(std::uint32_t extra_nonce, std::uint32_t template_id,
-                               std::uint64_t target);
+                               std::uint64_t target, const Held& held = {});
 
-    // Look up a SavedJob by wire job id; false if it aged out of the ring.
+    // Look up a SavedJob by wire job id; false if it is not kept any more.
     bool find_job(std::uint32_t job_id, SavedJob& out) const;
+    std::size_t jobs_kept() const { return m_jobs.size(); }
 
     const LoginString& login() const { return m_login; }
     void set_login(LoginString v) { m_login = std::move(v); }
@@ -222,7 +236,7 @@ private:
     std::uint64_t m_clientId;
     std::uint32_t m_rpcId = 0;             // 0 == not logged in
     std::uint32_t m_perConnectionJobId = 0;
-    std::array<SavedJob, JOBS_RING> m_jobs{};
+    std::deque<SavedJob> m_jobs;           // the newest last; their ids follow one another
     LoginString m_login;
 };
 
