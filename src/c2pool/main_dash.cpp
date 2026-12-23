@@ -10075,21 +10075,35 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // is active, so dead sends and lost bodies recover without waiting
             // for the next live block.
             utxo_lane.arm_stall_timer(ioc);
-            // S2 full set: the header chain places the base, judges every body
-            // and drives the rewind; a withhold reaches the alert relay.
-            if (utxo_lane.full()) {
-                utxo_lane.set_hash_at_fn(
-                    [hc = header_chain.get()](uint32_t h) -> std::optional<uint256> {
-                        if (auto e = hc->get_header_by_height(h)) return e->hash;
-                        return std::nullopt;
-                    });
-                utxo_lane.set_alert_fn(
-                    [&alert_relay](const std::string& event, const std::string& detail) {
-                        if (alert_relay)
-                            alert_relay->raise_utxo_withheld(event + ": " + detail, core::timestamp());
-                    });
-                utxo_lane.on_header_tip(header_chain->height());
-            }
+            // The header chain judges every body and drives the rewind; in full
+            // mode it places the base too. A withhold reaches the alert relay.
+            utxo_lane.set_hash_at_fn(
+                [hc = header_chain.get()](uint32_t h) -> std::optional<uint256> {
+                    if (auto e = hc->get_header_by_height(h)) return e->hash;
+                    return std::nullopt;
+                });
+            utxo_lane.set_alert_fn(
+                [&alert_relay](const std::string& event, const std::string& detail) {
+                    if (alert_relay)
+                        alert_relay->raise_utxo_withheld(event + ": " + detail, core::timestamp());
+                });
+            utxo_lane.set_replay_next_fn([&mn_ckpt_lane]() -> std::optional<uint32_t> {
+                if (!mn_ckpt_lane || !mn_ckpt_lane->bridging_active()
+                    || mn_ckpt_lane->cursor_height() == 0) return std::nullopt;
+                return mn_ckpt_lane->cursor_height() + 1;
+            });
+            utxo_lane.set_request_hash_fn(
+                [cp = coin_p2p.get()](const uint256& hash) { return cp->request_block(hash); });
+            utxo_lane.set_parent_of_fn(
+                [hc = header_chain.get()](const uint256& hash) -> std::optional<uint256> {
+                    if (auto e = hc->get_header(hash)) return e->prev_hash;
+                    return std::nullopt;
+                });
+            coin_p2p->add_block_body_claim(
+                [&utxo_lane](const uint256& hash, const dash::coin::BlockType& b) {
+                    return utxo_lane.on_body(hash, b);
+                });
+            utxo_lane.on_header_tip(header_chain->height());
         }
 
         // Peer's reported chain height -> header-chain sync-progress gauge.

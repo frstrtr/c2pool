@@ -21,7 +21,7 @@
 ///   - coinbase-maturity mining gate      (~1785-1801) -> mining_utxo_ready()
 ///   - block-connect leg: connect_block + put_block_undo + flush +
 ///     prune_undo + mempool remove_for_block + recompute_unknown_fees
-///     (~2385-2433) -> on_block_connected() / connect_one()
+///     (~2385-2433) -> on_block_connected() / connect_accrual()
 ///   - cold-start ordered-download pipeline over the N-block window
 ///     (core/coin/block_bootstrapper.hpp, main_ltc.cpp ~2160-2379)
 ///     -> the BlockBootstrapState<BlockType> branch, window = 288
@@ -79,6 +79,30 @@
 ///   - a flush that fails drops the unflushed changes (discard_pending) and
 ///     withholds, so nothing prices from coins the DB does not have.
 ///
+/// ACCRUAL MODE (no full set): a PARTIAL set, every coin the chain made since
+/// its first height (SyncState::anchor_height) and has not spent. It holds that
+/// only while no block is missing, so it connects as strictly as the full set:
+///   - a block connects as best+1 only, on top of best, and only if it is the
+///     header chain's block at its height;
+///   - a gap of any size is filled in order from the header chain. The blocks a
+///     running replay is about to bring are asked for only if they stay away
+///     for the stall time of the fill;
+///   - an empty set begins with the replay, if that has at least 288 blocks
+///     before it, else 288 blocks below the first block that arrives;
+///   - a best block that left the header chain's best is taken back from its
+///     undo record;
+///   - the set starts over at the tip (every row dropped, 288 blocks read) only
+///     when there is no way on: no usable undo record for a block that left the
+///     chain, a next block that does not stand on best though the header chain
+///     cannot place best, or no header for the next block for HEADERLESS_WAIT_SEC;
+///   - a set without SyncState::ordered was not built by these rules alone. It is
+///     checked once, beside the normal work: the blocks since its lowest coin are
+///     read again, and every coin they spent, or that none of them made, is
+///     dropped. Blocks below the header chain's index are read downwards, each by
+///     the hash its child names. No other part of the node sees these blocks. The
+///     set serves meanwhile;
+///   - rows that cannot be dropped or written: the set withholds, as in full mode.
+///
 /// THREADS. Every lane entry point runs on the node io thread. The HTTP thread
 /// (/local_stats) reads full_status(), the copy the io thread publishes when
 /// an entry point returns (the AlertRelayService status_json pattern); the
@@ -90,6 +114,7 @@
 /// prod) never touches this file.
 
 #include "block.hpp"
+#include "block_producer.hpp"   // block_body_binds_to_header
 #include "mempool.hpp"
 #include "utxo_adapter.hpp"
 
@@ -105,16 +130,19 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -147,6 +175,17 @@ public:
     /// Requests in flight while a full set fills best+1 .. tip (the DOGE
     /// branch's ordered-fill window, DESIGN 4.3).
     static constexpr size_t FULL_WINDOW = 64;
+    /// Accrual mode: how long the next block of a fill may have no header before
+    /// the set starts over at the tip. A version with a later start checkpoint
+    /// holds no header between the set's best and that checkpoint. Ten stall
+    /// times, so that headers still on their way are not missed.
+    static constexpr int HEADERLESS_WAIT_SEC = 10 * BootstrapState::STALL_TIMEOUT_SEC;
+    /// The next block the masternode replay will bring (nothing: none runs).
+    using ReplayNextFn = std::function<std::optional<uint32_t>()>;
+    /// Ask a peer for a block by its hash. False: the request died locally.
+    using RequestHashFn = std::function<bool(const uint256& hash)>;
+    /// The parent a held header names (nothing: that header is not held).
+    using ParentOfFn = std::function<std::optional<uint256>(const uint256& hash)>;
 
     /// What a full set is doing, for /local_stats and [EMBED-STATUS].
     struct FullStatus {
@@ -207,6 +246,13 @@ public:
         LOG_INFO << "[EMB-DASH] UTXO set opened: best_height="
                  << m_db->get_best_height() << " best_block="
                  << m_db->get_best_block().GetHex().substr(0, 16);
+        const auto sync = m_db->get_sync_state();
+        if (sync.tracked() && sync.ordered)
+            m_first_height = sync.anchor_height;
+        else if (m_db->get_best_height() != 0)
+            begin_check();
+        else if (!m_cache->reanchor())
+            withhold("utxo-reset-failed", "the rows of the partial set could not be dropped");
         return true;
     }
 
@@ -242,7 +288,26 @@ public:
     bool withheld() const { return m_withheld; }
     bool base_verified() const { return m_base_verified; }
     void set_hash_at_fn(HashAtFn fn) { m_hash_at = std::move(fn); }
-    void set_alert_fn(AlertFn fn) { m_alert = std::move(fn); }
+    /// A withhold from before the alert was connected is told at once.
+    void set_alert_fn(AlertFn fn)
+    {
+        m_alert = std::move(fn);
+        if (m_alert && m_withheld) m_alert(m_withheld_event, m_withheld_detail);
+    }
+    void set_replay_next_fn(ReplayNextFn fn) { m_replay_next = std::move(fn); }
+    void set_request_hash_fn(RequestHashFn fn) { m_request_hash = std::move(fn); }
+    void set_parent_of_fn(ParentOfFn fn) { m_parent_of = std::move(fn); }
+    uint64_t start_overs() const { return m_start_overs; }
+    /// The check of a set without a sync record (see ACCRUAL MODE).
+    /// Any thread: blocks it still has to read (0: no check runs).
+    uint32_t check_left() const { return m_check_left; }
+    /// Any thread, accrual mode.
+    const char* partial_state() const
+    {
+        return m_withheld ? "withheld" : m_filling ? "catching-up" : m_check_left ? "checking" : "serving";
+    }
+    uint64_t check_dropped() const { return m_check.dropped; }
+    uint32_t first_height() const { return m_first_height; }
     /// #2121: main_dash wires NodeCoinState::reconcile_inject_pool here, so
     /// the inject ledger follows every mempool change the lane makes.
     void set_mempool_changed_fn(MempoolChangedFn fn) { m_mempool_changed = std::move(fn); }
@@ -256,10 +321,30 @@ public:
 
     /// Full mode: the header tip moved. Places the base, rewinds a best block
     /// that left the best chain, and asks for best+1 .. tip without waiting
-    /// for a block to be announced. No-op in accrual mode.
+    /// for a block to be announced.
+    /// Accrual mode: a missing block is asked for when the next one arrives, and
+    /// after a rewind.
     void on_header_tip(uint32_t tip_height)
     {
-        if (m_mode != Mode::Full || !m_cache) return;
+        if (!m_cache) return;
+        if (m_mode != Mode::Full) {
+            const MempoolChangedOnReturn mempool_changed{*this};
+            m_header_tip = tip_height;
+            if (m_withheld) return;
+            const uint64_t before = m_rewinds;
+            if (!rewind_to_best_chain()) return;
+            if (m_bs.active && m_bs.end_height > tip_height) {
+                // The tip moved down: nothing above it is waited for.
+                m_bs.end_height = std::max(tip_height, next_height() - 1);
+                m_bs.next_request = m_bs.next_height;   // what was asked may be the other branch's
+                m_bs.buffer.erase(m_bs.buffer.upper_bound(m_bs.end_height), m_bs.buffer.end());
+                fill_step();
+            }
+            if (m_reopen) reopen_at_tip();
+            else if (m_rewinds != before) fill_up_to(tip_height);
+            ask_for_check();
+            return;
+        }
         const PublishOnReturn publish{*this};
         if (m_withheld) return;
         if (!verify_base() || !rewind_to_best_chain()) return;
@@ -324,7 +409,11 @@ private:
     /// Accrual mode's entry point: the mempool-changed hook only.
     struct MempoolChangedOnReturn {
         UtxoLane& lane;
-        ~MempoolChangedOnReturn() { lane.notify_mempool_changed(); }
+        ~MempoolChangedOnReturn()
+        {
+            lane.m_filling = lane.m_bs.active;
+            lane.notify_mempool_changed();
+        }
     };
 
 public:
@@ -411,7 +500,8 @@ public:
         // carry mempool txs is utxo_current_at()'s answer (best == tip, not
         // withheld).
         if (m_mode == Mode::Full) return m_base_verified;
-        const auto connected = m_cache->blocks_connected();
+        const auto connected = m_first_height != 0 && best_height() >= m_first_height
+            ? best_height() - m_first_height + 1 : m_cache->blocks_connected();
         const bool ready = connected >= DASH_MINING_GATE_DEPTH;
         if (!ready) {
             static int s_log_ctr = 0;
@@ -426,10 +516,10 @@ public:
     ///
     /// Reports whether the embedded UTXO view has ALREADY connected the block
     /// identified by `tip_hash` -- i.e. its spends are applied and (because
-    /// connect_one calls Mempool::remove_for_block on the same block, same io
+    /// the connect calls Mempool::remove_for_block on the same block, same io
     /// thread, before returning) that block's txs + newly-conflicting mempool
     /// txs are evicted. `get_best_block()` is set atomically by the per-block
-    /// flush() inside connect_one, so equality is exact.
+    /// flush() inside the connect, so equality is exact.
     ///
     /// The serve tip can be promoted to a height H by a DIFFERENT, earlier
     /// event than the UTXO connect: the diff-driven promotion in
@@ -446,7 +536,7 @@ public:
     /// (header arrival vs body arrival) that c2pool cannot hold one lock over.
     bool utxo_current_at(const uint256& tip_hash) const
     {
-        if (m_mode == Mode::Full && (!m_base_verified || m_withheld)) return false;
+        if (m_withheld || (m_mode == Mode::Full && !m_base_verified)) return false;
         return m_cache && m_cache->get_best_block() == tip_hash;
     }
 
@@ -471,134 +561,359 @@ public:
             on_block_full(block, height, block_hash);
             return;
         }
-        // Accrual mode removes confirmed txs too (connect_one, the raced
+        // Accrual mode removes confirmed txs too (the connect, the raced
         // branch below): the inject ledger hears of it when this returns.
         const MempoolChangedOnReturn mempool_changed{*this};
 
-        constexpr uint32_t DASH_KEEP = DASH_MIN_BLOCKS_TO_KEEP;  // 288
+        on_block_accrual(block, height, block_hash);
+    }
 
-        // ═══ BOOTSTRAP PIPELINE (cold start) ══════════════════════════════
-        // 1. Trigger — fires BEFORE connecting the first block so
-        //    best_height isn't set prematurely (else every bootstrap block
-        //    below the tip silently fails the height > best_height guard).
-        if (!m_bootstrap_done && !m_bs.active && height > DASH_KEEP) {
-            m_bootstrap_done = true;
-            const uint32_t utxo_best = m_cache->get_best_height();
-            const uint32_t start_from =
-                (utxo_best > 0 && utxo_best >= height - DASH_KEEP)
-                ? utxo_best + 1 : height - DASH_KEEP;
-
-            if (start_from < height) {
-                m_bs.active       = true;
-                m_bs.next_height  = start_from;
-                m_bs.end_height   = height;
-                m_bs.next_request = start_from;
-                m_bs.total        = height - start_from + 1;
-                m_bs.buffer[height] = {block, block_hash};
-                m_bs.last_drain_time = now_();
-
-                int requested = 0;
-                while (m_bs.next_request <= m_bs.end_height &&
-                       (m_bs.next_request - m_bs.next_height)
-                           < m_bs.WINDOW_SIZE) {
-                    if (!m_bs.buffer.count(m_bs.next_request)
-                        && request_block(m_bs.next_request))
-                        ++requested;
-                    ++m_bs.next_request;
-                }
-                LOG_INFO << "[EMB-DASH] Bootstrap pipeline: " << m_bs.total
-                         << " blocks [" << start_from << ".." << height << "]"
-                         << " window=" << m_bs.WINDOW_SIZE
-                         << " requests=" << requested
-                         << " dead=" << m_dead_sends.size();
-                schedule_stall_tick();
-                return;
-            }
-            LOG_INFO << "[EMB-DASH] UTXO warm restart: best=" << utxo_best
-                     << " — no bootstrap needed";
-        }
-
-        // 2. Bootstrap active: buffer -> drain in height order -> refill.
-        if (m_bs.active) {
-            if (height >= m_bs.next_height && height <= m_bs.end_height) {
-                m_bs.buffer.try_emplace(height,
-                                        std::make_pair(block, block_hash));
-            } else if (height > m_bs.end_height) {
-                // New block mined during bootstrap — extend range.
-                m_bs.end_height = height;
-                m_bs.total = m_bs.processed
-                    + (m_bs.end_height - m_bs.next_height + 1);
-                m_bs.buffer.try_emplace(height,
-                                        std::make_pair(block, block_hash));
-            }
-
-            // Dead-send retry + stall re-request (also run by the timer).
-            service_bootstrap();
-
-            // Drain consecutive blocks in height order.
-            bool drained_any = false;
-            while (m_bs.buffer.count(m_bs.next_height)) {
-                auto node = m_bs.buffer.extract(m_bs.next_height);
-                auto& [b, bh] = node.mapped();
-                connect_one(b, m_bs.next_height, bh);
-                drained_any = true;
-                ++m_bs.next_height;
-                ++m_bs.processed;
-                m_bs.last_drain_time = now_();
-            }
-
-            static int bs_log = 0;
-            if (++bs_log % 20 == 0 || m_bs.next_height > m_bs.end_height) {
-                LOG_INFO << "[EMB-DASH] Bootstrap: " << m_bs.processed << "/"
-                         << m_bs.total << " buf=" << m_bs.buffer.size();
-            }
-
-            // Refill sliding window.
-            while (m_bs.next_request <= m_bs.end_height
-                   && (m_bs.next_request - m_bs.next_height)
-                       < m_bs.WINDOW_SIZE) {
-                if (!m_bs.buffer.count(m_bs.next_request))
-                    request_block(m_bs.next_request);
-                ++m_bs.next_request;
-            }
-
-            if (m_bs.next_height > m_bs.end_height) {
-                m_bs.active = false;
-                m_dead_sends.clear();
-                if (m_stall_timer) m_stall_timer->cancel();
-                LOG_INFO << "[EMB-DASH] Bootstrap complete: "
-                         << m_bs.processed << " blocks";
-            }
-
-            if (drained_any) recompute_fees();
-            return;
-        }
-
-        // 3. Normal processing (after bootstrap or warm restart) —
-        //    main_ltc.cpp ~2385-2433.
-        if (height > m_cache->get_best_height()) {
-            connect_one(block, height, block_hash);
-
-            static int utxo_log = 0;
-            if (utxo_log++ % 10 == 0) {
-                LOG_INFO << "[EMB-DASH] UTXO: block " << height << " hash="
-                         << block_hash.GetHex().substr(0, 16)
-                         << " txs=" << block.m_txs.size()
-                         << " cache=" << m_cache->cache_size();
-            }
-        } else if (m_pool) {
-            // UTXO already past this height (duplicate / raced delivery):
-            // still clear confirmed txs from the mempool, as the LTC handler
-            // does outside its height guard.
-            m_pool->remove_for_block(block);
-        }
-        recompute_fees();
+    /// Every block body a peer sends, before any other part of the node sees it.
+    /// True: the check asked for it, and nobody else needs it. A running replay may.
+    bool on_body(const uint256& hash, const BlockType& block)
+    {
+        if (!m_check.active || m_withheld) return false;
+        const auto it = m_check.asked.find(hash);
+        if (it == m_check.asked.end()) return false;
+        if (!block_body_binds_to_header(block)) return true;   // asked for again
+        const MempoolChangedOnReturn mempool_changed{*this};
+        const uint32_t height = it->second;
+        m_check.asked.erase(it);
+        const auto hh = m_hash_at ? m_hash_at(height) : std::nullopt;
+        if (hh && *hh != hash) m_check.next_ask = std::min(m_check.next_ask, height);
+        else                   check_block(block, height);
+        ask_for_check();
+        return !(m_replay_next && m_replay_next());
     }
 
 private:
-    // ═══ FULL MODE ═══════════════════════════════════════════════════════
+    // ═══ ACCRUAL MODE ════════════════════════════════════════════════════
 
+    static constexpr uint32_t KEEP = DASH_MIN_BLOCKS_TO_KEEP;   // 288
+    const char* set_name() const { return m_mode == Mode::Full ? "full" : "partial"; }
     enum class FullConnect : uint8_t { Connected, Dropped, Refused, Rewound };
+
+    /// The set's best height. An ephemeral set has no store to keep it.
+    uint32_t best_height() const { return m_db ? m_cache->get_best_height() : m_mem_best; }
+
+    void on_block_accrual(const BlockType& block, uint32_t height, const uint256& block_hash)
+    {
+        if (m_withheld) {
+            if (m_pool) m_pool->remove_for_block(block);
+            return;
+        }
+        if (m_hash_at) {
+            const auto hh = m_hash_at(height);
+            if (!hh) return;   // not placed (yet)
+            if (*hh != block_hash) {
+                ++m_bad_bodies;
+                LOG_WARNING << "[EMB-DASH] UTXO: h=" << height << " body "
+                            << block_hash.GetHex().substr(0, 16)
+                            << " is not the header chain's block there; dropped";
+                return;
+            }
+        }
+        if (!rewind_to_best_chain()) return;
+
+        if (m_first_height == 0) begin_window(first_for(height));
+        if (height < next_height()) {
+            // Seen already: the check may still want it, and the mempool.
+            check_block(block, height);
+            if (m_pool) m_pool->remove_for_block(block);
+            recompute_fees();
+        } else {
+            // The body waits in the buffer if its turn comes soon. Else it is
+            // asked for again when it does.
+            if (height <= next_height() + KEEP) {
+                start_fill(next_height() - 1);
+                if (height >= m_bs.next_height)
+                    m_bs.buffer.try_emplace(height, std::make_pair(block, block_hash));
+            } else if (m_pool) {
+                m_pool->remove_for_block(block);
+            }
+            fill_up_to(height);
+        }
+        ask_for_check();
+    }
+
+    /// Fill in order up to `height`.
+    void fill_up_to(uint32_t height)
+    {
+        if (height < next_height()) return;
+        start_fill(next_height() - 1);
+        if (height > m_bs.end_height) m_bs.end_height = height;
+        fill_step();
+        service_headerless();
+    }
+
+    /// Where an empty set begins when the block at `height` arrives.
+    uint32_t first_for(uint32_t height) const
+    {
+        const auto n = m_replay_next ? m_replay_next() : std::nullopt;
+        if (n && *n != 0 && *n <= height && m_header_tip >= *n + KEEP) return *n;
+        return height > KEEP ? height - KEEP : 1;
+    }
+
+    /// The header tip is the first block a set that starts over can go by.
+    void reopen_at_tip()
+    {
+        if (m_header_tip == 0) return;
+        begin_window(m_header_tip > KEEP ? m_header_tip - KEEP : 1);
+        fill_up_to(m_header_tip);
+    }
+
+    /// The next block the set connects.
+    uint32_t next_height() const
+    {
+        return best_height() != 0 ? best_height() + 1 : m_first_height;
+    }
+
+    /// The first block of a window has nothing below it in the set.
+    bool on_top_of_best(const BlockType& block) const
+    {
+        const uint256 best = m_cache->get_best_block();
+        return best.IsNull() || block.m_previous_block == best;
+    }
+
+    /// A running replay is about to bring the block at `height`: it stands
+    /// there, or no more than its own body buffer below.
+    bool replay_brings(uint32_t height) const
+    {
+        const auto n = m_replay_next ? m_replay_next() : std::nullopt;
+        return n && *n <= height && height - *n <= KEEP;
+    }
+
+    /// The set begins at `first`: from there on no block may be missing.
+    void begin_window(uint32_t first)
+    {
+        m_first_height = first;
+        m_reopen = false;
+        if (!m_db) return;
+        ::core::coin::SyncState st;
+        st.anchor_height = first;
+        st.ordered = 1;
+        if (!m_db->put_sync_state(st))
+            LOG_WARNING << "[EMB-DASH] UTXO: could not record that the set begins at h=" << first
+                        << "; it is checked at the next start";
+    }
+
+    /// Drop every row. The set begins again at the header tip, or with the next
+    /// block, whichever comes first. False = withheld.
+    bool start_over(const std::string& why)
+    {
+        LOG_WARNING << "[EMB-DASH] UTXO: the partial set (best h=" << best_height()
+                    << ") starts over: " << why;
+        m_bs.active = false;
+        m_bs.buffer.clear();
+        m_dead_sends.clear();
+        m_headerless_since.reset();
+        m_check = Check{};
+        m_check_left = 0;
+        if (!m_cache->reanchor()) {
+            withhold("utxo-reset-failed", "the rows of the partial set could not be dropped");
+            return false;
+        }
+        m_first_height = 0;
+        m_mem_best = 0;
+        m_reopen = true;
+        ++m_start_overs;
+        return true;
+    }
+
+    // ── The one check of a set without a sync record ─────────────────────
+
+    struct Check {
+        bool     active{false};
+        uint32_t first{0}, last{0};        // heights to read: lowest coin .. best at the opening
+        uint32_t next_ask{0};
+        std::map<uint256, uint32_t> asked; // by hash: asked, not here yet
+        std::vector<bool>  read;           // by height - first
+        std::unordered_set<Outpoint, ::core::coin::OutpointHasher> unproven;   // coins no block read so far made
+        uint64_t dropped{0};
+        Clock::time_point last_arrival{};
+        static constexpr size_t WINDOW = 8;
+        bool is_read(uint32_t h) const { return read[h - first]; }
+        bool is_asked(uint32_t h) const
+        {
+            return std::any_of(asked.begin(), asked.end(), [h](const auto& a) { return a.second == h; });
+        }
+    };
+
+    void begin_check()
+    {
+        m_check = Check{};
+        const uint32_t best_h = m_db->get_best_height();
+        uint32_t first = best_h + 1;
+        const auto scan = m_cache->scan_coins(
+            [](const uint8_t*, size_t) { return true; },
+            [&](const Outpoint& op, const Coin& c) {
+                m_check.unproven.insert(op);
+                first = std::min(first, c.height);
+                return true;
+            });
+        if (!scan.ok || first == 0 || first > best_h) {
+            if (start_over("it has no sync record and its coins cannot be read")) reopen_at_tip();
+            return;
+        }
+        m_check.active = true;
+        m_check.first  = m_check.next_ask = first;
+        m_check.last   = m_unnamed_undo = best_h;
+        m_check_left   = best_h - first + 1;
+        m_check.read.assign(m_check_left, false);
+        m_first_height = first;
+        LOG_INFO << "[EMB-DASH] UTXO: the partial set has no sync record; the blocks h=" << first
+                 << ".." << best_h << " are read once more beside the normal work ("
+                 << m_check.unproven.size() << " coins to check)";
+    }
+
+    void ask_check(const uint256& hash, uint32_t height)
+    {
+        m_check.asked[hash] = height;
+        if (m_request_hash) m_request_hash(hash);
+    }
+
+    /// Ask for the next blocks of the check, once the set is at rest.
+    void ask_for_check()
+    {
+        if (!m_check.active || m_bs.active || m_withheld || !m_hash_at) return;
+        if (m_replay_next && m_replay_next()) return;   // its blocks count as well
+        if (!m_hash_at(m_check.last)) return;           // the headers are not there yet
+        const auto now = now_();
+        if (now - m_check.last_arrival >= std::chrono::seconds(BootstrapState::STALL_TIMEOUT_SEC)) {
+            for (auto it = m_check.asked.begin(); it != m_check.asked.end();) {
+                const auto hh = m_hash_at(it->second);
+                if (hh && *hh != it->first) {   // no longer the chain's block there
+                    m_check.next_ask = std::min(m_check.next_ask, it->second);
+                    it = m_check.asked.erase(it);
+                    continue;
+                }
+                if (m_request_hash) m_request_hash(it->first);
+                ++it;
+            }
+            m_check.last_arrival = now;
+        }
+        while (m_check.asked.size() < Check::WINDOW && m_check.next_ask <= m_check.last) {
+            const uint32_t h = m_check.next_ask++;
+            const auto hh = m_check.is_read(h) || m_check.is_asked(h) ? std::nullopt : m_hash_at(h);
+            if (hh) ask_check(*hh, h);
+        }
+        schedule_stall_tick();
+    }
+
+    /// The chain's block at `height`, at or below the set's best: drop what it
+    /// spent, and note what it made.
+    void check_block(const BlockType& block, uint32_t height)
+    {
+        if (!m_check.active || height < m_check.first || height > m_check.last
+            || m_check.is_read(height)) return;
+        m_check.last_arrival = now_();
+        note_made(block);
+        uint64_t n = 0;
+        for (size_t t = 1; t < block.m_txs.size(); ++t)
+            for (const auto& vin : block.m_txs[t].vin)
+                if (m_cache->spend_coin(Outpoint(vin.prevout.hash, vin.prevout.index))) ++n;
+        if (!write_check(n, height)) return;
+        m_check.read[height - m_check.first] = true;
+        --m_check_left;
+        // A block below that was passed over, since the header chain did not
+        // place it: this one names it.
+        if (height > m_check.first && !m_check.is_read(height - 1)
+            && height - 1 < m_check.next_ask && !m_check.is_asked(height - 1))
+            ask_check(block.m_previous_block, height - 1);
+        if (m_check_left == 0) finish_check();
+    }
+
+    void note_made(const BlockType& block)
+    {
+        for (const auto& tx : block.m_txs) {
+            const uint256 txid = dash_txid(tx);
+            for (uint32_t i = 0; i < static_cast<uint32_t>(tx.vout.size()); ++i)
+                m_check.unproven.erase(Outpoint(txid, i));
+        }
+    }
+
+    /// Every block is read: a coin of these heights that none of them made comes
+    /// from a block that is not on the chain.
+    void finish_check()
+    {
+        uint64_t n = 0;
+        for (const auto& op : m_check.unproven)
+            if (m_cache->spend_coin(op)) ++n;
+        if (!write_check(n, m_check.last)) return;
+        LOG_INFO << "[EMB-DASH] UTXO: the partial set is checked from h=" << m_check.first
+                 << " to h=" << m_check.last << ": " << m_check.dropped << " coin(s) dropped";
+        begin_window(m_check.first);
+        const uint64_t dropped = m_check.dropped;
+        m_check = Check{};
+        m_check.dropped = dropped;
+    }
+
+    bool write_check(uint64_t dropped, uint32_t height)
+    {
+        m_check.dropped += dropped;
+        if (dropped == 0 || m_cache->flush(m_cache->get_best_block(), m_cache->get_best_height()))
+            return true;
+        m_cache->discard_pending();
+        withhold("utxo-flush-failed", "check h=" + std::to_string(height));
+        return false;
+    }
+
+    /// A fill whose next block has no header can't go on (a fill never reaches
+    /// above the header tip, see on_header_tip). That passes while headers are on
+    /// their way; if it does not, the set starts over.
+    void service_headerless()
+    {
+        if (m_mode == Mode::Full || m_withheld) return;
+        if (!m_bs.active || !m_hash_at || m_hash_at(m_bs.next_height)) {
+            m_headerless_since.reset();
+            return;
+        }
+        const auto now = now_();
+        if (!m_headerless_since) m_headerless_since = now;
+        if (now - *m_headerless_since < std::chrono::seconds(HEADERLESS_WAIT_SEC)) return;
+        if (start_over("no header for its next block h=" + std::to_string(m_bs.next_height)))
+            reopen_at_tip();
+    }
+
+    /// Single-block connect of a partial set: UTXO spend/add + undo persist +
+    /// flush + prune + mempool confirm-eviction. Mirrors the per-block body of
+    /// both the LTC drain loop (~2303-2311) and normal leg (~2387-2391).
+    FullConnect connect_accrual(const BlockType& block, uint32_t height, const uint256& block_hash)
+    {
+        if (m_hash_at) {
+            const auto hh = m_hash_at(height);
+            if (!hh || *hh != block_hash) {
+                ++m_bad_bodies;
+                return FullConnect::Dropped;
+            }
+            if (!on_top_of_best(block)) {
+                if (!rewind_to_best_chain()) return FullConnect::Refused;
+                if (next_height() != height) return FullConnect::Rewound;
+                // The chain's block does not stand on best, and the header chain
+                // cannot tell where best left it: its index begins above best.
+                if (!on_top_of_best(block))
+                    return start_over("the chain's block h=" + std::to_string(height)
+                                      + " does not stand on its best block")
+                        ? FullConnect::Rewound : FullConnect::Refused;
+            }
+        }
+        auto undo = m_cache->connect_block(
+            block, height, [](const MutableTransaction& tx) { return dash_txid(tx); }, block_hash);
+        if (m_db) {
+            if (!m_db->put_block_undo(height, undo) || !m_cache->flush(block_hash, height)) {
+                m_cache->discard_pending();
+                withhold("utxo-flush-failed", "h=" + std::to_string(height));
+                return FullConnect::Refused;
+            }
+        }
+        m_mem_best = height;
+        if (m_check.active) note_made(block);
+        m_cache->prune_undo(height, DASH_MIN_BLOCKS_TO_KEEP);
+        if (m_pool) m_pool->remove_for_block(block);
+        return FullConnect::Connected;
+    }
+
+    // ═══ FULL MODE ═══════════════════════════════════════════════════════
 
     void on_block_full(const BlockType& block, uint32_t height, const uint256& block_hash)
     {
@@ -661,11 +976,20 @@ private:
     /// the rewind is done (parents before children, VERIFY-S2 S-2).
     bool rewind_to_best_chain()
     {
-        if (!m_hash_at) return true;
+        if (!m_hash_at || best_height() == 0) return true;
         uint32_t lowest = 0;   // the lowest height disconnected (0: none)
         const bool ok = rewind_steps(lowest);
         if (lowest != 0) put_back_injects(lowest);
         return ok;
+    }
+
+    /// A best block that left the chain can't be taken back: the full set waits
+    /// for the operator, a partial one starts over.
+    bool no_way_back(const std::string& why)
+    {
+        if (m_mode != Mode::Full) return start_over(why);
+        withhold("utxo-reorg-beyond-undo", why);
+        return false;
     }
 
     bool rewind_steps(uint32_t& lowest)
@@ -675,36 +999,47 @@ private:
             const uint256 best = m_cache->get_best_block();
             const auto hh = m_hash_at(bh);
             if (!hh || *hh == best) return true;
-            if (bh <= m_assumed.base_height) {
+            if (m_mode == Mode::Full && bh <= m_assumed.base_height) {
                 withhold("utxo-reorg-below-snapshot-base",
                          "best h=" + std::to_string(bh) + " " + best.GetHex() + " left the best chain");
                 return false;
             }
+            if (m_mode != Mode::Full && bh <= m_first_height)
+                return start_over("its first block left the best chain");
             BlockUndo u;
-            if (!m_db || !m_db->get_block_undo(bh, u) || u.block_hash != best || !u.restorable()) {
-                withhold("utxo-reorg-beyond-undo", "no restorable undo record for h=" + std::to_string(bh));
-                return false;
+            const bool found = m_db && m_db->get_block_undo(bh, u);
+            // A record is written with the connect that makes its block the best.
+            // An earlier version of the partial set wrote no name into it: then
+            // only the record at the best height of the opening is known to be the
+            // best block's. The ones below may be another branch's.
+            const bool unnamed = m_mode != Mode::Full && u.block_hash.IsNull() && bh == m_unnamed_undo;
+            if (!found || (u.block_hash != best && !unnamed) || !u.restorable()) {
+                return no_way_back("no restorable undo record for h=" + std::to_string(bh));
             }
             uint256 prev;
             if (bh - 1 == m_assumed.base_height) {
                 prev = m_assumed.base_hash;
             } else {
                 BlockUndo pu;
-                if (!m_db->get_block_undo(bh - 1, pu) || pu.block_hash.IsNull()) {
-                    withhold("utxo-reorg-beyond-undo", "no undo record for h=" + std::to_string(bh - 1));
-                    return false;
+                const bool got = m_db->get_block_undo(bh - 1, pu);
+                if (m_mode != Mode::Full && pu.block_hash.IsNull() && m_parent_of)
+                    if (const auto up = m_parent_of(best)) pu.block_hash = *up;
+                if ((!got && m_mode == Mode::Full) || pu.block_hash.IsNull()) {
+                    return no_way_back("no undo record for h=" + std::to_string(bh - 1));
                 }
                 prev = pu.block_hash;
             }
             // A strict record holds no unknown coin: restore every one, a
-            // (value 0, empty script) coin too (VERIFY-S2b section 3).
-            if (!m_cache->disconnect_from_undo(u, /*every_coin_known=*/true) ||
+            // (value 0, empty script) coin too (VERIFY-S2b section 3). A
+            // partial set's record may name coins it never held.
+            if (!m_cache->disconnect_from_undo(u, /*every_coin_known=*/m_mode == Mode::Full) ||
                 !m_cache->flush(prev, bh - 1)) {
                 m_cache->discard_pending();   // the view is the DB's again (S-4)
                 withhold("utxo-rewind-failed", "h=" + std::to_string(bh));
                 return false;
             }
             m_db->remove_block_undo(bh);
+            m_mem_best = bh - 1;
             ++m_rewinds;
             lowest = bh;
             LOG_WARNING << "[EMB-DASH] UTXO rewind: h=" << bh << " " << best.GetHex().substr(0, 16)
@@ -749,7 +1084,7 @@ private:
     /// bodies above it (each is re-checked against the header chain).
     void restart_fill()
     {
-        const uint32_t best_h = m_cache->get_best_height();
+        const uint32_t best_h = m_mode == Mode::Full ? best_height() : next_height() - 1;
         m_bs.next_height = best_h + 1;
         m_bs.next_request = best_h + 1;
         for (auto it = m_bs.buffer.begin(); it != m_bs.buffer.end();)
@@ -765,7 +1100,8 @@ private:
         while (!m_withheld && m_bs.buffer.count(m_bs.next_height)) {
             auto node = m_bs.buffer.extract(m_bs.next_height);
             auto& [b, bh] = node.mapped();
-            const FullConnect res = connect_full(b, m_bs.next_height, bh);
+            const FullConnect res = m_mode == Mode::Full ? connect_full(b, m_bs.next_height, bh)
+                                                        : connect_accrual(b, m_bs.next_height, bh);
             if (res == FullConnect::Connected) {
                 drained_any = true;
                 ++m_bs.next_height;
@@ -782,16 +1118,23 @@ private:
             if (m_stall_timer) m_stall_timer->cancel();
             return;
         }
+        if (!m_bs.active) {   // the connect made the partial set start over
+            reopen_at_tip();
+            return;
+        }
         if (m_bs.next_request < m_bs.next_height) m_bs.next_request = m_bs.next_height;
         while (m_bs.next_request <= m_bs.end_height
                && (m_bs.next_request - m_bs.next_height) < m_bs.window) {
-            if (!m_bs.buffer.count(m_bs.next_request))
+            // A block the replay brings counts as asked: if it does not come,
+            // the stall re-ask fetches it.
+            if (!m_bs.buffer.count(m_bs.next_request)
+                && (m_mode == Mode::Full || !replay_brings(m_bs.next_height)))
                 request_block(m_bs.next_request);
             ++m_bs.next_request;
         }
         static int fill_log = 0;
         if (drained_any && (++fill_log % 50 == 0 || m_bs.next_height > m_bs.end_height)) {
-            LOG_INFO << "[EMB-DASH] UTXO full catch-up: best=" << m_cache->get_best_height()
+            LOG_INFO << "[EMB-DASH] UTXO " << set_name() << " catch-up: best=" << best_height()
                      << " target=" << m_bs.end_height << " buf=" << m_bs.buffer.size()
                      << " dead=" << m_dead_sends.size();
         }
@@ -799,9 +1142,10 @@ private:
             m_bs.active = false;
             m_dead_sends.clear();
             if (m_stall_timer) m_stall_timer->cancel();
-            LOG_INFO << "[EMB-DASH] UTXO full set at the tip: best=" << m_cache->get_best_height()
-                     << " " << m_cache->get_best_block().GetHex().substr(0, 16)
-                     << " (" << m_bs.processed << " blocks connected this fill)";
+            if (m_mode == Mode::Full || m_bs.processed > 1 || best_height() % 10 == 0)
+                LOG_INFO << "[EMB-DASH] UTXO " << set_name() << " set at the tip: best="
+                         << best_height() << " " << m_cache->get_best_block().GetHex().substr(0, 16)
+                         << " (" << m_bs.processed << " blocks connected this fill)";
         }
         if (drained_any) recompute_fees();
     }
@@ -886,25 +1230,17 @@ private:
     {
         if (m_withheld) return;
         m_withheld = true;
+        if (m_mode != Mode::Full) {   // nothing is waited for any more
+            m_bs.active = false;
+            m_bs.buffer.clear();
+            if (m_stall_timer) m_stall_timer->cancel();
+        }
+        m_withheld_event = event;
+        m_withheld_detail = detail;
         m_withheld_reason = event + ": " + detail;
-        LOG_ERROR << "[EMB-DASH] UTXO full set WITHHELD (" << m_withheld_reason
+        LOG_ERROR << "[EMB-DASH] UTXO " << set_name() << " set WITHHELD (" << m_withheld_reason
                   << "): the set stops advancing; templates carry no mempool tx until the operator acts";
         if (m_alert) m_alert(event, detail);
-    }
-
-    /// Single-block connect: UTXO spend/add + undo persist + flush + prune
-    /// + mempool confirm-eviction. Mirrors the per-block body of both the
-    /// LTC drain loop (~2303-2311) and normal leg (~2387-2391).
-    void connect_one(const BlockType& block, uint32_t height,
-                     const uint256& block_hash)
-    {
-        auto undo = m_cache->connect_block(
-            block, height,
-            [](const MutableTransaction& tx) { return dash_txid(tx); });
-        if (m_db) m_db->put_block_undo(height, undo);
-        m_cache->flush(block_hash, height);
-        m_cache->prune_undo(height, DASH_MIN_BLOCKS_TO_KEEP);
-        if (m_pool) m_pool->remove_for_block(block);
     }
 
     /// Post-connect fee revalidation (main_ltc.cpp:2428): the block's
@@ -958,13 +1294,20 @@ private:
                      << m_dead_sends.size() << " still dead";
     }
 
+    bool waits_for_blocks() const { return m_bs.active || (m_check.active && !m_withheld); }
+
     void schedule_stall_tick()
     {
-        if (!m_stall_timer || !m_bs.active) return;
+        if (!m_stall_timer || !waits_for_blocks()) return;
         m_stall_timer->expires_after(m_stall_interval);
         m_stall_timer->async_wait([this](const boost::system::error_code& ec) {
-            if (ec || !m_bs.active) return;
+            if (ec || !waits_for_blocks()) return;
             service_bootstrap();
+            if (m_mode != Mode::Full) {
+                const MempoolChangedOnReturn mempool_changed{*this};
+                service_headerless();
+                ask_for_check();
+            }
             schedule_stall_tick();
         });
     }
@@ -976,7 +1319,17 @@ private:
     Mempool*                       m_pool{nullptr};
     RequestBlockFn                 m_request_fn;
     BootstrapState                 m_bs;
-    bool                           m_bootstrap_done{false};
+    // Accrual mode.
+    uint32_t                       m_first_height{0};   // the set misses nothing from here on
+    uint32_t                       m_mem_best{0};       // best height of an ephemeral set
+    uint32_t                       m_header_tip{0};
+    bool                           m_reopen{false};     // start over at the next header tip or block
+    std::optional<Clock::time_point> m_headerless_since;
+    std::atomic<uint32_t>          m_check_left{0};
+    uint32_t                       m_unnamed_undo{0};   // see rewind_steps
+    std::atomic<bool>              m_filling{false};
+    uint64_t                       m_start_overs{0};
+    Check                          m_check;
     std::set<uint32_t>             m_dead_sends;
     std::function<Clock::time_point()> m_now_fn;
     std::unique_ptr<boost::asio::steady_timer> m_stall_timer;
@@ -988,10 +1341,14 @@ private:
     ::core::coin::AssumedBase      m_assumed;
     uint32_t                       m_min_base_height{0};
     HashAtFn                       m_hash_at;
+    ReplayNextFn                   m_replay_next;
+    RequestHashFn                  m_request_hash;
+    ParentOfFn                     m_parent_of;
     AlertFn                        m_alert;
     MempoolChangedFn               m_mempool_changed;
     std::atomic<bool>              m_base_verified{false};
     std::atomic<bool>              m_withheld{false};
+    std::string                    m_withheld_event, m_withheld_detail;
     std::string                    m_withheld_reason;
     std::set<uint32_t>             m_refused_heights;
     uint64_t                       m_full_connected{0};
