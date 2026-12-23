@@ -238,7 +238,7 @@ inline std::string unknown_rules_line(const std::optional<std::uint64_t>& at_or_
     if (there || pos + 1 >= at)
         return "new pool rules are in force" + (at_or_none ? status_detail::fmt(" from position %llu on", u(at)) : std::string())
                + ", and this program does not know them. This node gives no work and closes its miners' connections, so that "
-                 "nobody works for nothing; the shares they found before count as usual. Install the new program now.";
+                 "nobody works for nothing; the shares found before the change count as usual. Install the new program now.";
     return status_detail::fmt(
             "new pool rules were voted in, and this program does not know them. They take effect at position %llu, %llu positions "
             "after this node's newest share, about %llu hours of the pool's work. From that position on this node gives no work "

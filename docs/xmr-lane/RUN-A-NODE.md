@@ -1179,10 +1179,11 @@ the new rules that holds more work.
 
 The same node gives no work either when it was off at the change, or is empty, or
 goes over to another chain without the vote, as long as it has seen a chain with
-the new rules that holds more work than its own. It checks that chain itself:
-what a peer only says stops no node, and neither does a chain with less work.
-Nothing of this is stored: a restarted node gives work on its own chain until it
-has checked such a chain again, as a rule within minutes.
+the new rules that holds more work than its own. The work of that chain it checks
+itself, header by header. What stands behind the headers past the change it cannot
+check, for it does not know those rules. So what a peer only says stops no node,
+and neither does a chain with less work. Nothing of this is stored: a restarted
+node gives work on its own chain until it has checked such a chain again.
 
 A start that prints `store: the pool's rules changed at position <H> and this
 store's chain kept the old ones (epoch <e>): the node goes on with its chain,

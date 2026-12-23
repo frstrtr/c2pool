@@ -5504,6 +5504,7 @@ private:
             }
             if (done_any || caught_due_.load()) caught_up_locked();
             if (kept_due_.load()) kept_locked();
+            node_->wake_join_pairs();
             join = (node_->joiner().queue().ready() > 0 || reask_due_ || node_->comparing())
                    && now_ms() >= join_not_before_ms_;
         }

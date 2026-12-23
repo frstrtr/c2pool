@@ -1309,6 +1309,8 @@ public:
     std::size_t release_join_waits(const std::optional<Hash32>& id, const std::optional<Missing>& cause = std::nullopt) {
         return joiner_->release_waits(id, cause);
     }
+    // The join pairs asleep behind a chain under rules that this program has not, asked again where that can change something.
+    void wake_join_pairs() { joiner_->wake_sleepers(); }
 
     // ---- the node's own shares: its miners' and its CPU miner's ----
     // What is remembered of each while its bin is open: the bin, the sequence of its job's carried list, the caller's
@@ -2389,6 +2391,7 @@ public:
             r.first = owner == HeaderOwner::CatchUp && hf_round_.erase(peer) != 0;
             r.fold = new_fold(*seed, stop, max);
         }
+        if (owner == HeaderOwner::CatchUp && one_header_.count(peer) != 0) r.max = 1;
         const GetHeaders q{cfg_.identity.chain_id, r.from, r.stop, r.max};
         header_req_[peer] = std::move(r);
         timers_.sent(Req{peer, ReqKind::Headers, Hash32{}}, now_s);
@@ -2486,7 +2489,8 @@ public:
             Defer,        // a P_r not resolved yet
             Strike,       // a header failed S1.3 #6, #7 or #8: refuse + 1 strike (the request ends)
             Retired,      // the reply to a request retired at P-53: DROP (no verdict, no token, nothing indexed)
-            Paused,       // a continuation answered with no header: the catch-up's comparison paused (no verdict)
+            Paused,       // a continuation answered with no header, or a page that ended at rules this program has not
+                          // before it decided: the catch-up goes on, its comparison paused (no verdict)
         } kind = Kind::Unsolicited;
         // the request this frame answered: its owner, fork and stop (None: no request consumed)
         HeaderOwner owner = HeaderOwner::None;
@@ -2676,9 +2680,19 @@ public:
             pause_fold(peer, req);
             throw;
         }
+        bool cut = false;  // the page ended before a header under rules that this program has not
         for (std::size_t i = 0; i < side.size(); ++i) {
             const SideHeader& sh = side[i];
             if (sh.check != HeaderCheck::Passed) {
+                // #7 or #8 at a header that states such rules: they can set both in another way, so it is judged neither good
+                // nor bad. The page ends before it, no token; what stands below is taken, so this node comes up to the change
+                if (k == i + 1 && (pow_row == 7 || pow_row == 8) && !has_rules(rep.headers[i].own.side.rules_epoch)) {
+                    cut = true;
+                    rep.headers.erase(rep.headers.begin() + static_cast<std::ptrdiff_t>(i), rep.headers.end());
+                    ann.erase(ann.begin() + static_cast<std::ptrdiff_t>(i), ann.end());
+                    side.erase(side.begin() + static_cast<std::ptrdiff_t>(i), side.end());
+                    break;
+                }
                 if (claim_fail && *claim_fail == i) {  // #8 on a claim: alarm + DEFER, no token, nothing indexed
                     alarm_.raise(RowId::R9, claim_basis, sh.id, Missing::ClaimAlarm);
                     out.kind = HeadersOutcome::Kind::Defer;
@@ -2738,6 +2752,17 @@ public:
                 return out;
             }
         }
+        // nothing below that header is new: asked again on the P-53 clock, as a request with no reply
+        const HeadersOutcome::Kind undecided =
+                req.owner == HeaderOwner::CatchUp ? HeadersOutcome::Kind::Paused : HeadersOutcome::Kind::Keep;
+        if (side.empty()) {
+            out.kind = undecided;
+            out.fork_pos = fo.f_pos;
+            if (req.owner == HeaderOwner::CatchUp) one_header_.insert(peer);  // the next one alone says whether that changed
+            pause_fold(peer, req);
+            return out;
+        }
+        one_header_.erase(peer);
         // the page passed: the comparison carries it (its work, its record, F, the ids above F)
         fo.st = std::move(st);
         for (std::size_t i = 0; i < side.size(); ++i) {
@@ -2784,7 +2809,7 @@ public:
             fo.above.clear();
         }
         if (req.owner == HeaderOwner::CatchUp) {  // what this comparison has shown, for the question before a job
-            seen_[peer] = SeenChain{fo.epochs, fo.own_h, fo.last != req.stop && !fo.ended};
+            seen_[peer] = SeenChain{fo.epochs, fo.own_h, fo.last != req.stop && !fo.ended && !cut};
             late_question();
         }
         // it is under rules that this program has not: remembered with its work so far, for the question before a job
@@ -2802,6 +2827,7 @@ public:
         const auto next_page = [&] {
             out.kind = HeadersOutcome::Kind::Continue;
             req.from = fo.last;
+            req.max = fo.max;
             req.sent_s = now_s;
             req.arrived = false;
             req.first = false;
@@ -2826,7 +2852,7 @@ public:
             if (other || stops_at_vote(fo)) {
                 if (req.owner != HeaderOwner::CatchUp) {
                     out.kind = HeadersOutcome::Kind::Keep;
-                } else if (late_ || fo.last == req.stop || fo.ended) {
+                } else if (late_ || fo.last == req.stop || fo.ended || cut) {
                     out.kind = HeadersOutcome::Kind::Paused;
                     if (late_ || other) pause_fold(peer, req);  // else the caller's next request compares anew from the own tip
                 } else {
@@ -2848,8 +2874,16 @@ public:
             // F deep when fixed (the ids above it not kept) and not deep now (the base dropped): the win stands; the
             // last id is named, the catch-up's next round pages the rest
             const std::vector<Hash32> named = fo.keep_above ? std::vector<Hash32>{} : std::vector<Hash32>{fo.last};
+            // a body under rules that this program has not is asked only where each one below it is placed: the state there
+            // says whether a vote brought them in (takes_other_rules), and its form may be one this program cannot read
+            const std::optional<Hash32> change = change_above(fo);
+            bool lower = false, past = false;
             const PageWant pw = page_want(fo.keep_above ? fo.above : named, room, rec, [&](const Hash32& id) {
-                return tree_->find(id) != nullptr || tree_->is_waiting(id);
+                const bool here = tree_->find(id) != nullptr;
+                past = past || (change && id == *change);
+                if (past && lower) return true;
+                lower = lower || !here;
+                return here || tree_->is_waiting(id);
             });
             const std::vector<Hash32>& want = pw.want;
             for (const Hash32& id : want) bodies_asked_[id] = now_s;  // only the ids sent
@@ -2863,6 +2897,12 @@ public:
                 for (std::size_t j = i; j < want.size() && q.ids.size() < per; ++j) q.ids.push_back(want[j]);
                 if (const std::optional<std::vector<std::uint8_t>> f = encode_fc_getcarrier(q, cfg_.p)) send(peer, *f);
             }
+            return out;
+        }
+        // no heavier up to rules that this program has not, and more of that chain above: nothing decided, no next page
+        if (cut && !fo.ended) {
+            out.kind = undecided;
+            pause_fold(peer, req);
             return out;
         }
         // walked to `stop` without winning: the node's chain kept; the owner's end: no next page
@@ -3933,10 +3973,19 @@ private:
         return at && *at <= n->pos + 1
                && f.epochs.at(n->pos + 1) == std::optional<std::uint16_t>(static_cast<std::uint16_t>(n->rs.epoch_cur + 1));
     }
+    // The full table has the rules of epoch `e`.
+    bool has_rules(std::uint32_t e) const { return rules_of_table(cfg_.T, e).has_value(); }
+    // The lowest carrier above F whose header states another epoch than those below it, where this program has not its rules.
+    std::optional<Hash32> change_above(const HeaderFold& f) const {
+        const std::uint64_t n = f.epochs.turn > f.above_from ? f.epochs.turn - f.above_from : 0;  // its place in f.above
+        if (!f.keep_above || n == 0 || n > f.above.size() || has_rules(f.epochs.turn_epoch)) return std::nullopt;
+        return f.above[n - 1];
+    }
     // The comparison with `peer` is over: its paused state and what it has shown go.
     void drop_comparison(std::uint64_t peer) {
         paused_.erase(peer);
         seen_.erase(peer);
+        one_header_.erase(peer);
     }
 
     // A (candidate, server) pair for the joiner (P-52; the server's link).
@@ -5390,6 +5439,7 @@ private:
     std::optional<LateWait> late_;                // the node waits below this activation position (memory only)
     std::optional<LateWait> late_clock_;          // the one clock of the question's open comparisons
     bool late_open_ = false;                      // such a comparison was open at the last question
+    std::set<std::uint64_t> one_header_;          // peers whose next header is under rules this program has not: asked alone
     std::map<std::uint64_t, Hash32> moved_to_;    // follows_peers: its peers' newest carrier with no held parent, by peer
     std::map<std::uint64_t, Hash32> named_;       // a node that compares: the same (named_tips)
     std::map<Hash32, std::uint64_t> bodies_asked_;  // FetchBodies ids not placed yet: their last ask time (s)

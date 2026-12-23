@@ -613,6 +613,9 @@
 //                the change, with none, and with a lighter one after its stop:
 //                no work once it has checked the pool's chain past the change;
 //                a node on the heaviest chain works on;
+//   outdated_forms  the same where the new rules change what such a program
+//                can read: the bodies, the buckets, the difficulty: it stops
+//                by the headers and by what stands below the change;
 //   outdated_follows  a stopped node reads its peer's headers on past the
 //                change, as far as the peer goes;
 //   servedecision the pass's decisions as tables (due, tick, the gate preview);
@@ -13371,7 +13374,7 @@ void rulesnotice() {
                   "node gives no work and closes its miners' connections. Install the new program before then."
                   && past == "new pool rules are in force from position 156840 on, and this program does not know them. This "
                              "node gives no work and closes its miners' connections, so that nobody works for nothing; the "
-                             "shares they found before count as usual. Install the new program now."
+                             "shares found before the change count as usual. Install the new program now."
                   && pb::unknown_rules_line(156840, 156838, every).find("They take effect at position 156840, 2 positions")
                              != std::string::npos,
           "rulesnotice: the line before the change (" + soon + ") and from the share before it on (" + past + ")");
@@ -31042,6 +31045,286 @@ void outdated_seen() {
                   + said(alone));
 }
 
+// outdated_forms: the program without the rules that the pool voted in, where those rules also change what it can read: the
+// bodies and buckets from the change on (here a version it refuses, and more receipts in a carrier than it allows), or the
+// difficulty (here twice the old rule's). D's own chain ends at 20. It stops at a chain that stands past the change wherever
+// it looks, at 4,600, without one body or bucket of it, and at one whose span lies across the change, by the bodies below.
+// B is a release with rules of its own under the same number. E and G, empty stores, compare two servers: no work, with the
+// words, and neither server is worse for it. P stands at 20 on the pool's chain: a page of headers across the change brings
+// it to 23, where it stops by its own chain.
+void outdated_forms() {
+    using K = pb::PathbNode::HeadersOutcome::Kind;
+    using Lane = ::c2pool::v37n::xmr::LaneSuspendState;
+    using S = pb::TemplateStatus;
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0), top = 60, far_top = 4600;
+    const auto voted = [](std::uint64_t change, std::uint64_t times, std::uint64_t nonce0 = 1) {
+        ChainShape s;
+        s.nonce0 = nonce0;
+        s.tweak = [change, times](pb::ReceiptBodyV3& b, std::uint64_t x) {
+            b.side.ballot = pb::make_ballot(1, false);
+            if (x < change) return;
+            b.side.rules_epoch = 1;
+            b.side.t_origin *= times;
+        };
+        return s;
+    };
+    KatNode at20(net, kPruneJ, kVoteRp);  // the pool's chain up to 20
+    grow(at20, y - 4, voted(y, 1));
+    KatNode once(net, kPruneJ, kVoteRp, with), twice(net, kPruneJ, kVoteRp, with);
+    grow(once, top, voted(y, 1));
+    grow(twice, top, voted(y, 2));
+    KatNode far(twice);
+    grow(far, far_top - top, voted(y, 2));
+    KatNode stamp(net, kPruneJ, kVoteRp, with);  // from 24 on another rule for a header's time
+    ChainShape early = voted(y, 1);
+    early.tweak = [y, all = early.tweak](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        all(b, x);
+        if (x >= y) b.blob.timestamp = 0;
+    };
+    grow(stamp, top, early);
+    KatNode liar(at20);  // the known epoch, and twice its difficulty
+    ChainShape wrong = voted(y, 1);
+    wrong.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t) { b.side.t_origin *= 2; };
+    grow(liar, 1, wrong);
+    KatNode own(net, kPruneJ, kVoteRp);  // another chain, further on by one below
+    grow(own, y - 4, voted(y, 1, 7300000));
+    KatNode own21(own);
+    grow(own21, 1, voted(y, 1, 7300000));
+    KatNode quiet(net, kPruneJ, kVoteRp);  // one without the vote, more work than the pool's chain has at 23
+    ChainShape none;
+    none.nonce0 = 8800000;
+    none.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t) { b.side.ballot = pb::make_ballot(0, false); };
+    grow(quiet, y + 6, none);
+    // the span across the change: window 15, GRACE 60, the change at 74. The chain climbs two heights a share up to 60 and
+    // stands at 3,398: its span begins at 63
+    constexpr pb::RatchetParams wide{3 * kVoteRp.window, 3 * kVoteRp.grace, 3 * kVoteRp.timeout};
+    const std::uint64_t z = pb::window_h_act(wide, 0);
+    ChainShape climbs = voted(z, 1), climbs_too = voted(z, 1, 7300000);
+    climbs.hof = climbs_too.hof = climb_shape(0, 60);
+    KatNode across(net, kPruneJ, wide, with), own_wide(net, kPruneJ, wide);
+    grow(across, 3398, climbs);
+    grow(own_wide, y - 4, climbs_too);
+
+    Harness h(net);
+    h.program_headers_frame();
+    enum : std::size_t { kOnce, kTwice, kTwin, kFar, kFarTwin, kStamp, kLiar, kAcross };
+    for (const KatNode* n : {&once, &twice, &twice, &far, &far, &stamp, &liar, &across})
+        h.nodes.push_back(node_from(h, *n, kPruneJ, h.nodes.size()));
+    std::deque<KatTransport> links;
+    const auto stands_past = [&h](std::uint64_t server, std::uint64_t change, const pb::Hash32& id) {
+        const pb::CarrierNode* n = h[server].tree().find(id);
+        return n != nullptr && n->pos >= change;
+    };
+    // the bodies and buckets of server s from `change` on that were asked over t
+    const auto asked_past = [&](const KatTransport& t, std::size_t s, std::uint64_t change) {
+        std::size_t n = 0;
+        for (const KatTransport::Logged& l : t.log) {
+            pb::GetCarrier c;
+            pb::GetBuckets b;
+            if (l.op == pb::kOpFcGetCarrier && pb::decode_fc_getcarrier(l.request, 0, pb::kRuledLaneParams, c).ok())
+                for (const pb::Hash32& id : c.ids) n += stands_past(s, change, id) ? 1 : 0;
+            if (l.op == pb::kOpFcGetBuckets && pb::decode_getbuckets(l.request, 0, b) == pb::BucketsWireError::None)
+                n += stands_past(s, change, b.at) ? 1 : 0;
+        }
+        return n;
+    };
+    // the servers write what stands from `change` on in the new form
+    const auto linked = [&](std::size_t j, std::uint64_t change) -> KatTransport& {
+        links.emplace_back(h, j);
+        KatTransport& t = links.back();
+        t.edit = [&t, change, stands_past](std::uint64_t peer, std::uint8_t op, std::vector<std::vector<std::uint8_t>>& out) {
+            const auto past = [&](const pb::Hash32& id) { return stands_past(peer, change, id); };
+            pb::GetBuckets q;
+            const bool buckets = op == pb::kOpFcGetBuckets
+                                 && pb::decode_getbuckets(t.log.back().request, 0, q) == pb::BucketsWireError::None
+                                 && past(q.at);
+            for (std::vector<std::uint8_t>& f : out) {
+                pb::HeadersReply r;
+                pb::CarrierBodyV3 c;
+                if (op == pb::kOpFcGetHeaders && pb::decode_fc_headers(f, 0, 1u << 22, pb::kRuledLaneParams, r).ok()) {
+                    for (pb::CarrierHeader& e : r.headers)
+                        if (past(pb::receipt_id(e.own))) e.n_carried = static_cast<std::uint8_t>(pb::kRuledLaneParams.r_max + 1);
+                    f = *pb::encode_fc_headers(r, 1u << 22);
+                } else if (op == pb::kOpFcGetCarrier
+                           && pb::decode_carrier_body_v3(f.data() + pb::kFrameHeaderBytes, f.size() - pb::kFrameHeaderBytes,
+                                                         pb::CarrierLimits{1u << 20, pb::kRuledLaneParams.r_max}, c)
+                                      == pb::WireError::None
+                           && past(pb::receipt_id(c.own))) {
+                    ++f[pb::kFrameHeaderBytes];  // the body's version
+                } else if (buckets) {
+                    ++f[1];  // the frame's version
+                }
+            }
+        };
+        h[j].set_join_transport(&t);
+        return t;
+    };
+    const auto starts = [&](const KatNode& n) {
+        const std::size_t j = h.nodes.size();
+        h.nodes.push_back(late_node_from(h, n, table0(net), kPruneJ, j));
+        return j;
+    };
+    const auto status = [&](std::size_t j) {
+        h.mon_tip = h[j].tree().best().H;
+        return h[j].make_template(h.now).status;
+    };
+    const auto ends = [&](const pb::JoinStep& st, std::uint64_t at) {
+        return st.report && st.report->end == pb::AttemptEnd::NotServed && st.report->other_rules && st.report->at == at
+               && st.report->strike == 0 && !st.switched;
+    };
+    const auto said = [](const pb::JoinStep& st) { return st.report ? ": " + rep_desc(*st.report) : std::string(": no attempt"); };
+    check(y == 24 && z == 74 && at_pos(once, y - 1) == at_pos(twice, y - 1) && at_pos(once, y - 4) == at20.tree.best().id
+                  && far.ar.rows().size() == 1 && across.ar.rows().size() == 1,
+          "outdated_forms: set-up: the pool's chain takes the new rules at 24, the long one of the other rig at 74");
+
+    // D: a chain past the change, asked again only where that can change something
+    const std::size_t d = starts(own);
+    KatTransport& td = linked(d, y);
+    const bool works = status(d) == S::Ok;
+    (void)h.hello(d, kFar);
+    (void)h[d].offer_empty_store_tip(kFar);
+    const pb::JoinStep beyond = h[d].run_join();
+    check(works && ends(beyond, beyond.report ? beyond.report->span.x0 : 0) && !beyond.report->span.young
+                  && td.requests_of(pb::kOpFcGetCarrier) == 0 && td.requests_of(pb::kOpFcGetBuckets) == 0
+                  && td.requests_of(pb::kOpFcGetHeaders) != 0
+                  && h[d].hold_state().outdated && status(d) == S::Outdated,
+          "outdated_forms: a node whose own chain ends at 20 has no work once it has read the headers of a chain that stands "
+          "past the change; no body and no bucket is asked" + said(beyond));
+    const std::size_t asked = td.log.size();
+    const bool rests = h[d].joiner().queue().size() == 1 && h[d].joiner().queue().ready() == 0 && !h[d].run_join().report
+                       && td.log.size() == asked;
+    (void)h[d].on_carrier(9, *pb::encode_fc_carrier(0, *own21.bodies.get(own21.tree.best().id), pb::kRuledLaneParams.r_max));
+    h.q.clear();
+    const pb::JoinStep anew = h[d].run_join();
+    check(rests && h[d].tree().best().id == own21.tree.best().id && ends(anew, anew.report ? anew.report->span.x0 : 0)
+                  && !h[d].run_join().report && status(d) == S::Outdated,
+          "outdated_forms: that server is not asked again while its chain leads and the node's own stands still; one share more "
+          "on the own chain, and it is asked once" + said(anew));
+
+    // B: a release that gave the same number to rules of its own; the bodies are in a form it reads
+    pb::PathbLaneRules rules = pb::epoch0_lane_rules(pb::LaneNet::Regtest);
+    rules.coverage = static_cast<std::uint8_t>(rules.coverage + 2);
+    const pb::Hash32 digest = pb::rules_digest(rules);
+    pb::EpochTable another = table0(net);
+    another.compiled.push_back(pb::CompiledEpoch{1, digest, rules});
+    another.attempts.push_back(pb::Deployment{1, digest, pb::kKindVote, 0, kVoteRp.timeout, 0});
+    const std::size_t b = h.nodes.size();
+    h.nodes.push_back(late_node_from(h, own, another, kPruneJ, b));
+    links.emplace_back(h, b);
+    h[b].set_join_transport(&links.back());
+    const bool has_work = status(b) == S::Ok;
+    (void)h.hello(b, kFar);
+    (void)h[b].offer_empty_store_tip(kFar);
+    const pb::JoinStep same = h[b].run_join();
+    check(has_work && ends(same, same.report ? same.report->span.x0 : 0) && status(b) == S::Outdated,
+          "outdated_forms: a release that has other rules under that number stops by the state at the first body" + said(same));
+
+    // W: a span across the change
+    const std::size_t w = h.nodes.size();
+    h.nodes.push_back(node_from(h, own_wide, kPruneJ, w, 0, [&](pb::PathbNodeConfig& c) { c.rp = wide; }));
+    KatTransport& tw = linked(w, z);
+    (void)h.hello(w, kAcross);
+    (void)h[w].offer_empty_store_tip(kAcross);
+    const pb::JoinStep cross = h[w].run_join();
+    check(ends(cross, z) && !cross.report->span.young && cross.report->span.x0 == 63
+                  && tw.requests_of(pb::kOpFcGetBuckets) != 0 && asked_past(tw, kAcross, z) == 0 && h[w].hold_state().outdated,
+          "outdated_forms: a node that finds the pool's chain with its span across the change reads the bodies below it, none "
+          "above, and stops" + said(cross));
+
+    // E and G: two servers compared
+    for (const bool far_on : {false, true}) {
+        const std::size_t j = h.nodes.size();
+        pb::PathbNodeConfig cfg = h.config(table0(net), false);
+        cfg.rp = kVoteRp;
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(j)));
+        (void)linked(j, y);
+        PassRig rig(h, j);
+        const std::size_t one = far_on ? kFar : kTwice, two = far_on ? kFarTwin : kTwin;
+        for (const std::size_t s : {one, two}) {
+            (void)h.hello(j, s);
+            h[j].join_server(s, "10.0.7." + std::to_string(s) + ":18", true, true);
+            (void)h[j].offer_empty_store_tip(s);
+        }
+        const pb::JoinStep first = h[j].run_join();
+        (void)rig.pass(in_attempt(true));
+        const bool told = rig.status == S::Outdated && rig.lane.causes == Lane::kOutdated && rig.gate.suspended
+                          && rig.gate.words == Lane::door_words(Lane::kOutdated) && !rig.gate.words.empty();
+        const pb::JoinStep second = h[j].run_join();
+        const auto at = [&](const pb::JoinStep& st) { return far_on && st.report ? st.report->span.x0 : y; };
+        check(ends(first, at(first)) && told && ends(second, at(second)) && !h[j].joiner().queue().excluded(one)
+                      && !h[j].joiner().queue().excluded(two) && !h[j].run_join().report && !h[j].comparing(),
+              std::string("outdated_forms: an empty store that compares two servers, their chains at ") + (far_on ? "4,600" : "60")
+                      + " with twice the difficulty: no work and the words for the miners from the first answer on; neither server "
+                        "is excluded, nor asked again" + said(first) + said(second));
+    }
+
+    // a page of headers across the change
+    const auto page = [&](std::size_t j, const pb::Hash32& from, std::size_t s, std::vector<pb::Hash32>& bodies) {
+        h.q.clear();
+        (void)h.hello(j, s);
+        h.q.clear();
+        (void)h[j].request_headers(s, from, h[s].tree().best().id, static_cast<std::uint16_t>(kPruneJ), h.now);
+        pb::PathbNode::HeadersOutcome o;
+        if (!h.q.empty()) {
+            const std::vector<std::vector<std::uint8_t>> reply = h[s].serve_getheaders(j, h.q.front().frame, h.now).frames;
+            h.q.clear();
+            if (!reply.empty()) o = h[j].on_headers(s, reply.front(), h.now);
+        }
+        for (const auto& m : h.q) {
+            pb::GetCarrier q;
+            if (pb::decode_fc_getcarrier(m.frame, 0, pb::kRuledLaneParams, q).ok())
+                bodies.insert(bodies.end(), q.ids.begin(), q.ids.end());
+        }
+        h.q.clear();
+        return o;
+    };
+    for (const std::size_t s : {kTwice, kStamp, kOnce}) {
+        const KatNode& theirs = s == kTwice ? twice : s == kStamp ? stamp : once;
+        const std::string name = s == kTwice   ? "another difficulty"
+                                 : s == kStamp ? "another rule for the time"
+                                               : "another form of the bodies";
+        const std::size_t p = starts(at20);
+        std::vector<pb::Hash32> asks, more;
+        const pb::PathbNode::HeadersOutcome o = page(p, at20.tree.best().id, s, asks);
+        const std::vector<pb::Hash32> below{at_pos(theirs, y - 3), at_pos(theirs, y - 2), at_pos(theirs, y - 1)};
+        const bool worked = status(p) == S::Ok;
+        for (const pb::Hash32& id : asks)
+            if (const pb::CarrierBodyV3* c = theirs.bodies.get(id))
+                (void)h[p].on_carrier(s, *pb::encode_fc_carrier(0, *c, pb::kRuledLaneParams.r_max));
+        const bool stops = h[p].tree().best().pos == y - 1 && status(p) == S::Outdated;
+        const pb::PathbNode::HeadersOutcome next = page(p, h[p].tree().best().id, s, more);
+        check(o.kind == K::FetchBodies && (s == kOnce ? o.ids.size() > below.size() : o.ids == below) && asks == below && worked
+                      && stops,
+              "outdated_forms: a node at 20 on the pool's chain, " + name + " from 24 on: the page brings the bodies up to 23, no "
+              "strike, and the node stops there by its own chain (kind " + std::to_string(static_cast<int>(o.kind)) + ", "
+                      + std::to_string(o.ids.size()) + " headers, " + std::to_string(asks.size()) + " bodies)");
+        check(next.kind == K::Paused && more.empty() && h[p].comparison_paused(s) == (s == kOnce),
+              "outdated_forms: " + name + ": the next page decides nothing: no strike, no body, and the catch-up goes on (kind "
+                      + std::to_string(static_cast<int>(next.kind)) + ")");
+        (void)h[p].request_headers(s, h[p].tree().best().id, h[s].tree().best().id, static_cast<std::uint16_t>(kPruneJ), h.now);
+        pb::GetHeaders again;
+        const bool read = !h.q.empty() && pb::decode_fc_getheaders(h.q.front().frame, 0, again).ok();
+        h.q.clear();
+        check(read && again.max == (s == kOnce ? kPruneJ : 1),
+              "outdated_forms: " + name + ": then it asks that server for " + (s == kOnce ? "a page" : "one header") + " at a time ("
+                      + std::to_string(again.max) + ")");
+    }
+    const std::size_t p = starts(at20), n = starts(quiet);
+    std::vector<pb::Hash32> asks;
+    const K lies = page(p, at20.tree.best().id, kLiar, asks).kind;
+    const pb::PathbNode::HeadersOutcome o = page(n, h[n].tree().genesis().id, kTwice, asks);
+    check(lies == K::Strike && asks.empty(),
+          "outdated_forms: a header that states a known epoch and another difficulty is a strike as before");
+    check(o.kind == K::Paused && o.ids.size() == y - 1 && h[n].comparison_paused(kTwice)
+                  && h[n].tree().best().id == quiet.tree.best().id && status(n) == S::Ok,
+          "outdated_forms: a node on a chain without the vote, with more work than the pool's has below the change, reads the "
+          "headers up to 23 and works on; that catch-up goes on (kind " + std::to_string(static_cast<int>(o.kind)) + ", "
+                  + std::to_string(o.ids.size()) + " headers)");
+    for (std::size_t j = kAcross + 1; j < h.nodes.size(); ++j) h[j].set_join_transport(nullptr);
+}
+
 // outdated_follows: O, the program without the rules, and V, which has them, share the pool's chain up to 23, linked. V goes
 // on with the new rules. O places nothing past 23 and gives no work, and it follows V's headers: it knows how much work
 // V's chain holds, up to V's newest carrier, now and after V went on.
@@ -36362,6 +36645,7 @@ int main(int argc, char** argv) {
                                 {"rulesnotice", rulesnotice, 1},
                                 {"outdated_stop", outdated_stop, 1},
                                 {"outdated_seen", outdated_seen, 1},
+                                {"outdated_forms", outdated_forms, 1},
                                 {"outdated_follows", outdated_follows, 1},
                                 {"servedecision", servedecision, 0},
                                 {"mineorder", mineorder, 0},
