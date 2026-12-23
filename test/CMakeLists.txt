@@ -535,6 +535,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     target_compile_definitions(test_dash_node PRIVATE
         C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl")
 
+    # test_dash_share_gate.cpp: the share gate (core/share_gate.hpp) on the
+    # real node, work source and mint body, wired by pool/share_gate_wiring.hpp
+    # as main_dash.cpp does; DASHWorkSource needs dash_stratum.
+    target_sources(test_dash_node PRIVATE test_dash_share_gate.cpp)
+    target_link_libraries(test_dash_node PRIVATE dash_stratum)
+
     # Registered last: gtest_add_tests(... AUTO) reads the target's SOURCES
     # when it is called, so the TESTs of a file added to test_dash_node after
     # this line compile but never reach ctest. Every source of the target

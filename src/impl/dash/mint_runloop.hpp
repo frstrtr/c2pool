@@ -1831,9 +1831,11 @@ inline std::optional<dash::stratum::MintedShare> mint_from_inputs_any(
 // policy is KAT-able and the dash node method is a thin delegate. Mirrors
 // p2pool: think()'s best is authoritative WHEN it sits on the verified chain;
 // otherwise the heaviest verified head; with peers but no verified chain the
-// answer is ZERO (never build work on an unverifiable head — p2pool's
-// best_share_var None); a true genesis node (no peers) bootstraps from the
-// tallest raw head.
+// answer is ZERO (an unverified head is not built on — p2pool's
+// best_share_var None). ZERO alone stops nothing: a job built on it starts a
+// new chain, and whether one may be built is the share gate's question
+// (NodeImpl::share_gate_inputs, core/share_gate.hpp). With no peer connected
+// the tallest stored head is the best share.
 template <typename TrackerT>
 inline uint256 elect_best_share(TrackerT& tracker,
                                 const uint256& think_best,
@@ -1863,9 +1865,9 @@ inline uint256 elect_best_share(TrackerT& tracker,
             return best;
     }
 
-    // Verified chain empty. With peers: refuse (ZERO) — never mint on an
-    // unverified foreign chain. Without peers: genesis bootstrap off the
-    // tallest raw head.
+    // Verified chain empty. With peers: ZERO, an unverified head is not built
+    // on (what ZERO lets start is the share gate's question). Without peers:
+    // the tallest raw head.
     if (has_peers)
         return uint256::ZERO;
 

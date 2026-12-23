@@ -174,6 +174,7 @@
 #include <impl/dash/coin/v36_work_policy.hpp>    // dash::coin::resolve_v36_work_policy (DASH v36 network: work source)
 #include <impl/dash/stratum/tip_refresh.hpp>   // dash::stratum::fire_share_tip_refresh — bump + notify_all + dashboard refresh
 #include <impl/dash/local_mint_ledger.hpp>     // dash::mint::LocalMintLedger — display-only local orphan/sibling gauge
+#include <pool/share_gate_wiring.hpp>          // pool::run_share_gate — no miners while shares are downloading
 #include <impl/dash/deferred_mint_dash.hpp>    // dash::mint::DeferredSolve / mint_solve_once — deferred-mint queue binding
 #include <impl/dash/share_messages.hpp>        // dash::validate_message_data — operator message-blob validation (EMIT side, mirrors main_ltc.cpp)
 #include <c2pool/storage/found_block_store.hpp>  // FoundBlockStore/Record + LevelDBStore + MergedBlockStore (persistence, main_ltc parity)
@@ -5278,8 +5279,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                   << (split_without_owner ? " (no owner: pplns)" : "") << "\n";
 
         // Best-share election: prev_share_hash for new jobs = the live tip
-        // think() elected (verified-work-first; ZERO with peers-but-no-
-        // verified-chain so we never mint on an unverified foreign chain).
+        // think() elected (verified-work-first; ZERO with a peer connected and
+        // no share verified). ZERO alone stops nothing: a job built on it
+        // starts a new chain. What stops it while this node still asks peers
+        // for a chain is the share gate (pool::run_share_gate below).
         work_source->set_best_share_hash_fn(
             [node_ptr]() -> uint256 { return node_ptr->best_share_hash(); });
 
@@ -6023,6 +6026,16 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                      core::stratum_http_limits_setting());
     // The TLS stratum listener (--stratum-tls), when set.
     core::configure_stratum_tls(stratum_server.get(), core::stratum_tls_setting());
+
+    // The share gate (core/share_gate.hpp): no miners while this node has no
+    // best share and still asks peers for one. Set here, before ioc runs, so
+    // before the first login is read; then once a second. It ends with the
+    // first verified share, or once no peer gives what is asked for. With no
+    // peer connected it does not hold, except at a start with an empty store:
+    // until a peer answers or the first dials (start_outbound_connections()
+    // above) have ended.
+    pool::run_share_gate(ioc, p2p_node, work_source,
+                         [&stratum_server] { return stratum_server.get(); });
 
     // ── #866 action 2: staged stratum drain on SIGUSR1 (opt-in) ───────────
     // kill -USR1 <pid> starts it: refuse new stratum connections, then shed
