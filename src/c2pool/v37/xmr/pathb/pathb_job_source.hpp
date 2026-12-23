@@ -50,16 +50,31 @@
 //   * neither counts once the job was withdrawn for good (TakenBack::Final: the
 //     node's data is broken, its state rests on claims, the launch order's
 //     jobs), and of a launch order that is over (Over) the jobs themselves go.
-// THE RING OF JOBS. An issued job goes when kKeptTemplates newer ids have each
-// given a job or stand at a higher Monero height; until then it is kept for a
-// share and for a found block. An id counts from its first job, not from the
-// moment it is taken, so a template that gives no job (no seed, a build that
-// fails) pushes no good job out while Monero is not past that job. The lowest id
-// goes, whichever build ended first: two builds can run at once (the listener's
-// and the CPU miner's). At most kKeptTemplates ids have jobs, as many as a
-// stratum session's job ring (JOBS_RING) can name. The sessions held are the
-// binds whose get_job has not run yet (a bind and its get_job run in one
-// make_job) and the own slot.
+// THE LIFE OF A JOB. An issued job is kept for a share and for a found block
+// until both have come about (set_job_life; unset: the first alone):
+//   * kKeptTemplates newer ids have each given a job or stand at a higher Monero
+//     height. An id counts from its first job, not from the moment it is taken,
+//     so a template that gives no job (no seed, a build that fails) pushes no
+//     good job out while Monero is not past that job;
+//   * the time since the first of them reached job_life_ms: what those ids took
+//     at the least while one pass a --poll-ms made them. A new share of the pool
+//     makes a new id at once, so in a fast pool four of them pass in less time
+//     than a share needs on its way.
+// The lowest id goes, whichever build ended first: two builds can run at once
+// (the listener's and the CPU miner's). A stratum session keeps a job's wire id
+// for as long as the job is held here (holds_job). The bound: job_ids_most ids;
+// past it the oldest of those that only their time still keeps goes (cut_early
+// counts them), and a share on one is answered as stale, as on any job that has
+// gone.
+// WHAT A KEPT JOB IS. Only what is a job's own is kept with it (kept_bytes):
+// the receipt body, the hashing blob, the miner tx's keys, hashes and extra.
+// What all jobs of an id share is held once an id: the transactions' ids, the
+// carried list, the outputs of the miner tx. The block blob and the miner tx's
+// prefix are written anew when a share or a found block asks for the job
+// (whole). A part that is not the shared one, or is not written anew the same,
+// is kept as it is.
+// The sessions held are the binds whose get_job has not run yet (a bind and its
+// get_job run in one make_job) and the own slot.
 // MinerSlot: the CPU miner's job per template; a template the miner got no job
 // for is counted once and named.
 //
@@ -193,6 +208,34 @@ public:
 
     explicit PathbJobSource(MakeJob make) : make_(std::move(make)) {}
     void set_late_rule(LateRule f) { late_ = std::move(f); }  // before the first submit
+    // The time an issued job is kept at the least once a newer id has given one: what kKeptTemplates ids take from that
+    // one on when there is one a `poll_ms`.
+    static constexpr std::uint64_t job_life_ms(std::uint32_t poll_ms) noexcept {
+        return (kKeptTemplates - 1) * std::uint64_t{poll_ms};
+    }
+    // The most ids kept: the newest kKeptTemplates and as many as the loop can make in the life of a job at the default
+    // --poll-ms, one a least rest. So up to the default the bound takes nothing, and with a longer --poll-ms a job is
+    // kept for the default's time at the least, at any pace.
+    static constexpr std::size_t job_ids_most(std::uint32_t default_poll_ms, std::uint32_t least_rest_ms) noexcept {
+        return kKeptTemplates + static_cast<std::size_t>(job_life_ms(default_poll_ms) / least_rest_ms);
+    }
+    // The life of an issued job in time, and the most ids kept for it, before the first template. `now_ms`: a monotonic
+    // clock; it is read under this source's lock and takes none.
+    void set_job_life(std::uint64_t life_ms, std::size_t most_ids, std::function<std::uint64_t()> now_ms) {
+        std::lock_guard<std::mutex> lk(mu_);
+        life_ms_ = life_ms;
+        most_ids_ = std::max(most_ids, kKeptTemplates);
+        now_ms_ = std::move(now_ms);
+    }
+    // The issued jobs kept now, and those that the bound of ids took before their time was over.
+    std::size_t jobs_kept() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return jobs_.size();
+    }
+    std::uint64_t cut_early() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return cut_early_;
+    }
     std::uint64_t arrival() override {
         std::lock_guard<std::mutex> lk(mu_);
         return ++order_;
@@ -246,7 +289,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             const auto it = jobs_.find({job.template_id, extra_nonce});
             if (it == jobs_.end()) return false;
-            p_r = it->second.p_r;
+            p_r = it->second.job.p_r;
         }
         return share_counts(job.template_id, p_r, arrival);
     }
@@ -318,7 +361,7 @@ public:
             tid = tid_;
             const auto j = jobs_.find({tid, extra_nonce});
             if (j != jobs_.end()) {
-                fill(j->second, out);
+                fill(j->second.job, out);
                 return true;
             }
             if (s) ++ids_[tid].building;
@@ -344,7 +387,6 @@ public:
         ij.job.seed = net.seed;  // the seed the miner hashes under (fill: seed_hash); the own share is checked by it
         encode_hashing_blob(job->body.blob, ij.hashing_blob);
         ij.nonce_offset = hashing_nonce_offset(job->body.blob);
-        ij.block_blob = job_block_blob(*job, ij.hashing_blob, ij.nonce_offset, t.txs);
         ij.tip = t.tip;
         ij.p_r = t.p_r;
         ij.window_root = t.window.window_root;
@@ -359,9 +401,13 @@ public:
         ij.f_spend = wp.f_spend;
         ij.base = wp.B;
         ij.zone = t.window.inputs.weights.zone;
+        KeptJob kj = kept_of(std::move(ij), t);
         std::lock_guard<std::mutex> lk(mu_);
-        fill(ij, out);
-        if (gave_job_locked(tid)) jobs_[{tid, extra_nonce}] = std::move(ij);
+        fill(kj.job, out);
+        if (Id* id = gave_job_locked(tid)) {
+            share_locked(kj, id->parts, t);
+            jobs_[{tid, extra_nonce}] = std::move(kj);
+        }
         ++issued_;
         return true;
     }
@@ -373,9 +419,15 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         const auto it = jobs_.find({template_id, extra_nonce});
         if (it == jobs_.end()) return false;
-        fill(it->second, out);
+        fill(it->second.job, out);
         out.withdrawn = template_id <= final_ || withdrawn_at_locked(template_id) != 0;
         return true;
+    }
+
+    // A session keeps the wire id of a job for as long.
+    bool holds_job(std::uint32_t template_id, std::uint32_t extra_nonce) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return jobs_.count({template_id, extra_nonce}) != 0;
     }
 
     std::uint32_t max_extra_nonces() const override { return UINT32_MAX; }
@@ -389,10 +441,14 @@ public:
     }
     // An issued job for a Monero block found on it: while its template is kept, withdrawn or not.
     std::optional<IssuedJob> network_job(std::uint32_t template_id, std::uint32_t extra_nonce) const {
-        std::lock_guard<std::mutex> lk(mu_);
-        const auto it = jobs_.find({template_id, extra_nonce});
-        if (it == jobs_.end()) return std::nullopt;
-        return it->second;
+        KeptJob k;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const auto it = jobs_.find({template_id, extra_nonce});
+            if (it == jobs_.end()) return std::nullopt;
+            k = it->second;
+        }
+        return whole(std::move(k));
     }
 
     // The publish arms' candidate of an issued job.
@@ -421,15 +477,86 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return make_failed_;
     }
+    // The bytes one kept job holds of its own; its id's shared parts are left out.
+    std::size_t kept_bytes(std::uint32_t template_id, std::uint32_t extra_nonce) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = jobs_.find({template_id, extra_nonce});
+        if (it == jobs_.end()) return 0;
+        const KeptJob& k = it->second;
+        const PathbJob& j = k.job.job;
+        return sizeof(KeptJob) + j.body.branch.capacity() * sizeof(Hash32) + j.carried.capacity() * sizeof(ReceiptBodyV3) +
+               j.miner_tx.extra.capacity() + j.miner_tx.outs.capacity() * sizeof(MinerOut) + j.miner_tx.prefix.capacity() +
+               k.job.hashing_blob.capacity() + k.job.block_blob.capacity();
+    }
 
 private:
-    // An id the ring follows: every id with jobs, every id a job is being built for, and the newest id.
+    // What the jobs of one id share, held once: set by its first job.
+    struct Parts {
+        std::shared_ptr<const std::vector<TemplateTx>> txs;
+        std::shared_ptr<const CarriedSet> carried;
+        std::shared_ptr<const std::vector<MinerOut>> outs;
+    };
+    // An issued job as it is kept: `job` with no block blob (whole writes it) and without what one of `parts` holds or
+    // `prefix` says is written anew.
+    struct KeptJob {
+        IssuedJob job;
+        Parts parts;
+        bool prefix = false;  // the miner tx's prefix is what serialize_miner_tx_prefix writes
+    };
+    // The job, and without its miner tx's prefix when that is written anew the same.
+    static KeptJob kept_of(IssuedJob&& j, const PathbTemplate& t) {
+        KeptJob k;
+        k.job = std::move(j);
+        MinerTx& tx = k.job.job.miner_tx;
+        if (!tx.outs.empty() && tx.prefix == serialize_miner_tx_prefix(t.h, tx.outs, tx.extra)) {
+            k.prefix = true;
+            tx.prefix = std::vector<std::uint8_t>();
+        }
+        return k;
+    }
+    // The job's parts that its id's jobs share go to the id; one that differs stays with the job.
+    static void share_locked(KeptJob& k, Parts& id, const PathbTemplate& t) {
+        PathbJob& j = k.job.job;
+        if (!id.txs) id.txs = std::make_shared<const std::vector<TemplateTx>>(t.txs);
+        k.parts.txs = id.txs;
+        if (!id.carried) id.carried = t.carried;
+        if (id.carried && id.carried->bodies == j.carried) {
+            k.parts.carried = id.carried;
+            j.carried = std::vector<ReceiptBodyV3>();
+        }
+        if (!id.outs) id.outs = std::make_shared<const std::vector<MinerOut>>(j.miner_tx.outs);
+        if (*id.outs == j.miner_tx.outs) {
+            k.parts.outs = id.outs;
+            j.miner_tx.outs = std::vector<MinerOut>();
+        }
+        j.body.branch.shrink_to_fit();
+        j.miner_tx.extra.shrink_to_fit();
+        k.job.hashing_blob.shrink_to_fit();
+    }
+    // The job as it was issued.
+    static IssuedJob whole(KeptJob&& k) {
+        IssuedJob out = std::move(k.job);
+        PathbJob& j = out.job;
+        if (k.parts.carried) j.carried = k.parts.carried->bodies;
+        if (k.parts.outs) j.miner_tx.outs = *k.parts.outs;
+        if (k.prefix) j.miner_tx.prefix = serialize_miner_tx_prefix(out.h, j.miner_tx.outs, j.miner_tx.extra);
+        out.block_blob = job_block_blob(j, out.hashing_blob, out.nonce_offset, *k.parts.txs);
+        return out;
+    }
+
+    // An id whose jobs' lives are followed: every id with jobs, every id a job is being built for, and the newest id.
     struct Id {
         std::uint64_t h = 0;        // its template's Monero height
         std::size_t passed = 0;     // the newer ids that gave a job or stand at a higher Monero height
+        std::uint64_t old_ms = 0;   // when the first of them did
         std::size_t building = 0;   // the builds under way
         bool jobs = false;          // it gave a job
+        Parts parts;
     };
+    std::uint64_t now_locked() const { return now_ms_ ? now_ms_() : 0; }
+    static void pass(Id& k, std::uint64_t now) {
+        if (k.passed++ == 0) k.old_ms = now;
+    }
     // The next template id for the current template.
     std::uint32_t next_id_locked() {
         ++next_tid_;
@@ -437,35 +564,52 @@ private:
         const std::uint32_t before = tid_;
         tid_ = next_tid_;
         forget_locked(before);
+        const std::uint64_t now = now_locked();
         for (auto& [id, k] : ids_)
-            if (k.h < tpl_->h) ++k.passed;
+            if (k.h < tpl_->h) pass(k, now);
         ids_[tid_].h = tpl_->h;
         drop_passed_locked();
         while (!marks_.empty() && marks_.front().upto < ids_.begin()->first) marks_.pop_front();
         return tid_;
     }
-    // A job was built for `id`: true when the ring still follows the id. Its first job counts for every older id that
-    // its height did not count for already.
-    bool gave_job_locked(std::uint32_t id) {
+    // A job was built for `id`: the id, none when it is not followed any more. Its first job counts for every older id
+    // that its height did not count for already.
+    Id* gave_job_locked(std::uint32_t id) {
         const auto it = ids_.find(id);
-        if (it == ids_.end()) return false;  // passed kKeptTemplates times while it was built, or the jobs are gone
+        if (it == ids_.end()) return nullptr;  // its life ended while it was built, or the jobs are gone
         if (!it->second.jobs) {
             it->second.jobs = true;
+            const std::uint64_t now = now_locked();
             for (auto k = ids_.begin(); k != it; ++k)
-                if (k->second.h >= it->second.h) ++k->second.passed;
+                if (k->second.h >= it->second.h) pass(k->second, now);
             drop_passed_locked();
         }
-        return true;
+        const auto left = ids_.find(id);  // a slow build's own life can have ended here
+        return left == ids_.end() ? nullptr : &left->second;
     }
     void drop_passed_locked() {
+        const std::uint64_t now = now_locked();
         for (auto it = ids_.begin(); it != ids_.end();) {
+            if (it->second.passed < kKeptTemplates || now - it->second.old_ms < life_ms_) {
+                ++it;
+                continue;
+            }
+            it = drop_locked(it);
+        }
+        // the bound: the oldest of the ids that only their time keeps
+        for (auto it = ids_.begin(); ids_.size() > most_ids_ && it != ids_.end();) {
             if (it->second.passed < kKeptTemplates) {
                 ++it;
                 continue;
             }
-            jobs_.erase(jobs_.lower_bound({it->first, 0}), jobs_.upper_bound({it->first, UINT32_MAX}));
-            it = ids_.erase(it);
+            const std::size_t before = jobs_.size();
+            it = drop_locked(it);
+            cut_early_ += before - jobs_.size();
         }
+    }
+    std::map<std::uint32_t, Id>::iterator drop_locked(std::map<std::uint32_t, Id>::iterator it) {
+        jobs_.erase(jobs_.lower_bound({it->first, 0}), jobs_.upper_bound({it->first, UINT32_MAX}));
+        return ids_.erase(it);
     }
     // An id that gave no job, builds none and is not the newest can give none any more.
     void forget_locked(std::uint32_t id) {
@@ -529,12 +673,16 @@ private:
     JobNetwork net_;
     std::uint32_t tid_ = 0;
     std::uint32_t next_tid_ = 0;
-    std::map<std::uint32_t, Id> ids_;    // the ring of jobs, by id
+    std::map<std::uint32_t, Id> ids_;    // the ids whose jobs are kept, and the newest
+    std::uint64_t life_ms_ = 0;          // set_job_life
+    std::size_t most_ids_ = SIZE_MAX;
+    std::function<std::uint64_t()> now_ms_;
+    std::uint64_t cut_early_ = 0;
     std::uint64_t order_ = 0;            // the arrival rule's counter: submits and withdrawals
     std::deque<Mark> marks_;             // the withdrawals the followed ids can meet, the oldest first
     std::uint32_t final_ = 0;            // every id up to it is withdrawn for good
     LateRule late_;                      // set before the first submit
-    std::map<std::pair<std::uint32_t, std::uint32_t>, IssuedJob> jobs_;
+    std::map<std::pair<std::uint32_t, std::uint32_t>, KeptJob> jobs_;
     std::map<std::uint32_t, PathbSession> sessions_;
     std::optional<std::pair<std::uint32_t, PathbSession>> own_;  // the CPU miner's slot
     std::uint64_t issued_ = 0;

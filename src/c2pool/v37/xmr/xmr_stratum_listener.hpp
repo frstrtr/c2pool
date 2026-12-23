@@ -17,7 +17,7 @@
 // What it owns:
 //   * one POSIX poll() event loop on ONE background thread ("the listener
 //     thread"): listen fd + a self-pipe wake fd + every client fd;
-//   * one XmrStratumSession per connection (the X5 4-deep job ring);
+//   * one XmrStratumSession per connection (its newest 4 jobs, and older ones while the template source holds them);
 //   * the XmrStratumServer itself, constructed over the three X5 seams the
 //     assembler passes in (ITemplateSource / IPowVerifier / IShareSink) and
 //     over `*this` as the transport;
