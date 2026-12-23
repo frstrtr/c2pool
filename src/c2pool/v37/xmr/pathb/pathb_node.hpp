@@ -360,9 +360,9 @@ enum class TemplateStatus : std::uint8_t {
     SignRefused,      // the launch sign was not written (sign_refused): nothing more is built or sent, the program ends
 };
 
-// One carried list (E3) at `tip` for a carrier of Monero height h_c: the first R_MAX eligible pending receipts in the
-// ruled order, their ids, the receipts root over them (none: no job), and the list's sequence number (the node's
-// carried_seq at the tick that made it current).
+// One carried list (E3) at `tip` for a carrier of Monero height h_c: at most R_MAX of the eligible pending receipts, those
+// that carried_build takes, in the ruled order, their ids, the receipts root over them (none: no job), and the list's
+// sequence number (the node's carried_seq at the tick that made it current).
 struct CarriedSet {
     Hash32 tip{};
     std::uint64_t h_c = 0;
@@ -4264,10 +4264,42 @@ private:
     // stays pending, and the first list after the input is back takes it: with it in the list this node could not place
     // its own carrier (rows 19, 23, 26, 29). An input that never comes keeps it out until its bin closes. Which receipts
     // a carrier takes is its maker's choice, never a reason to refuse it (C36). Of these the first R_MAX in the canonical
-    // order. The oldest one left out for a block that a peer can give is kept for list_lacks.
+    // order, but for the one case below. The oldest one left out for a block that a peer can give is kept for list_lacks.
+    //   WHO GOES FIRST when more wait than a list takes: those that lose their weight or their place when this list leaves
+    // them out. That is known now, by the parent's record H and this carrier's own Monero height h_c: the next parent's
+    // record is the higher of the two. The weight is lost when the receipt was found on the best tip below h_c
+    // (weight_ends): one on an older share has its weight settled, whatever comes later. The place is lost when its bin
+    // closes at h_c, and when its tip lies on a side branch that forks J_0 below this tip, or whose own carried lists enter
+    // one that does (branch_lists 0), however young its bin is; one that weighs nothing on this chain has no more to lose. A
+    // receipt whose weight or place ends takes the place of one that loses neither, the last of the list first; what closes
+    // at h_c is of the oldest bins, which the canonical order puts first anyway, and keeps its place. One found above this
+    // tip's place, on a branch longer than this chain, is not put back: its weight hangs on the records still to come here.
+    //   What is put back is placed one share later, and a Monero block that the pool finds in that time does not pay it. The
+    // next carrier takes it, its bin open there by the parent's record, when what was put back and what comes in meanwhile
+    // of the same or older bins, or found on the newest share before yet another Monero block, is at most R_MAX together.
+    // Else it can be put back again, once for each list on yet another Monero block or for the last one of a side branch, or
+    // stands behind older ones.
+    //   NONE IS HELD BACK UNTIL ITS PLACE IS LOST. A receipt is put back only while all that waits here, carriable or not,
+    // fits into this list and those that are sure to come before its bin closes and before the side branch with the least
+    // time has its last one. Sure is one list for each fresh_max heights that its bin is still open after this carrier:
+    // no later carrier stands more than that above its parent (S1.3 #5). So what is left after this list has a place in
+    // time, in the canonical order alone; once younger ones that come in are too many for this, nothing of that bin or an
+    // older one is put back, and at each list R_MAX of these go or all of them.
+    //   The walk of one that waits can need what this node does not hold: its last list is not known then, and is taken to
+    // be the next one. One put back is of a younger bin, so that it does not stand before that one in any list, or all that
+    // waits fits into this list and the next.
+    //   What one put back can still lose its place to is more of the same or older bins than there is room for, that this
+    // node did not hold when it made the list, carriers of nodes that lack it, or a set that fills up meanwhile. One that
+    // stands behind it, there already or come in later, can lose its place or its weight to it when more come in once more.
+    // A share on a job with the list of before comes in as a receipt, as with every change of the list. At the ruled values
+    // nothing is put back above 16 x (1 + 49) = 800 waiting, far below the least cap of the set (P-09); in a set that is
+    // full, whose next receipt pushes the oldest one out, nothing at all. Own receipts and others' alike. The list itself is
+    // in the canonical order in every case (row 28).
     // Each eligible receipt is keyed once, (h(r), carried_tiebreak(id, tip)): the relation of carried_key_less.
     // The first m = min(n, R_MAX) are selected in that order by std::partial_sort; the ids are distinct, so the
-    // relation is a strict total order and the m selected, in order, are the first m of a full sort.
+    // relation is a strict total order and the m selected, in order, are the first m of a full sort. The case above adds
+    // tests of a few numbers a receipt, one record looked up for each off the chain; when something can be put back, one pass
+    // over the others, the first R_MAX of those that end selected from them, and the list sorted again.
     // The set: the bodies, their ids and receipts_root = next_receipts_root(tip, ids) (a view at tip that is not ok:
     // the empty list).
     std::shared_ptr<CarriedSet> carried_build(const Hash32& tip, std::uint64_t h_c) {
@@ -4287,23 +4319,50 @@ private:
                 std::uint64_t bin = 0;  // h(r)
                 Hash32 tb{};            // carried_tiebreak(id, tip)
                 const PendingReceipt* r = nullptr;
+                bool ends = false;      // left out of this list it weighs nothing (weight_ends) or has no place (branch_lists)
+                bool settled = false;   // found at or below this tip's place: else its weight can end in any later list
             };
             std::vector<Keyed> ok;
+            std::uint64_t side = std::numeric_limits<std::uint64_t>::max();  // the least branch_lists of those that have one
+            std::uint64_t unread = 0;  // the youngest bin of those whose walk needs what is not held
             for (const PendingReceipt* r : pending_.all()) {
                 if (!open_at(H_parent, r->h, cfg_.p.open_bins) || !carried_upper_ok(r->h, h_c, cfg_.p.fresh_max)) continue;
                 if (bv.placed_open(r->id)) continue;
                 const WalkResult w = walk.walk_tip(r->body.side.tip, false);
                 carried_stats_.walked_copied += w.walked.size();
-                if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
+                if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) {
+                    // Boundary, Closure: out for good on this chain
+                    if (w.v != WalkVerdict::Boundary && w.v != WalkVerdict::Closure) unread = std::max(unread, r->h);
+                    continue;
+                }
+                const std::uint64_t lists = branch_lists(bv, w, r->h, e.j0);
+                if (lists != 0) side = std::min(side, lists);
                 if (const std::optional<MoneroInput> n = held.lacks(*r)) {
                     if ((!list_lacks_ || r->h < list_lacks_->h) && peer_gives(*n)) list_lacks_ = ListLacks{r->id, r->h, *n};
                     continue;
                 }
-                ok.push_back(Keyed{r->h, key_tiebreak(r->id, tip), r});
+                ok.push_back(Keyed{r->h, key_tiebreak(r->id, tip), r,
+                                   weight_ends(r->h, w.pos_t + 1, bv.pos(), H_parent, h_c) || lists == 0, w.pos_t <= bv.pos()});
             }
             const std::size_t m = static_cast<std::size_t>(std::min<std::uint64_t>(ok.size(), cfg_.p.r_max));
-            std::partial_sort(ok.begin(), ok.begin() + static_cast<std::ptrdiff_t>(m), ok.end(),
-                              [](const Keyed& a, const Keyed& b) { return a.bin != b.bin ? a.bin < b.bin : a.tb < b.tb; });
+            const auto before = [](const Keyed& a, const Keyed& b) { return a.bin != b.bin ? a.bin < b.bin : a.tb < b.tb; };
+            std::partial_sort(ok.begin(), ok.begin() + static_cast<std::ptrdiff_t>(m), ok.end(), before);
+            // all that waits here has a list before `bin` closes and before a side branch ends, one put back of `bin` too
+            const std::uint64_t H_next = std::max(H_parent, h_c);
+            const auto time_for_all = [&](std::uint64_t bin) {
+                const std::uint64_t branch = bin > unread ? side : std::min<std::uint64_t>(side, 1);  // unread: the next one
+                return open_at(H_next, bin, cfg_.p.open_bins) &&
+                       pending_.size() <= m * (1 + std::min(ceil_div(bin + cfg_.p.open_bins - H_next, cfg_.p.fresh_max), branch));
+            };
+            if (ok.size() > m && pending_.others() < pending_.cap() && time_for_all(ok[m - 1].bin)) {
+                const auto rest = ok.begin() + static_cast<std::ptrdiff_t>(m);
+                const auto left = std::partition(rest, ok.end(), [](const Keyed& k) { return k.ends; });
+                std::partial_sort(rest, rest + std::min<std::ptrdiff_t>(left - rest, static_cast<std::ptrdiff_t>(m)), left, before);
+                auto in = rest;
+                for (std::size_t k = m; k-- > 0 && in != left && time_for_all(ok[k].bin);)
+                    if (!ok[k].ends && ok[k].settled) std::swap(ok[k], *in++);
+                std::sort(ok.begin(), rest, before);
+            }
             out->bodies.reserve(m);
             for (std::size_t i = 0; i < m; ++i) out->bodies.push_back(ok[i].r->body);
         }
@@ -4311,6 +4370,26 @@ private:
         for (const ReceiptBodyV3& c : out->bodies) out->ids.push_back(receipt_id(c));
         out->receipts_root = tree_->next_receipts_root(tip, out->ids);
         return out;
+    }
+
+    // A receipt of origin bin h that competes for position p_own, waiting on a chain whose tip stands at `pos` with the
+    // record H, weighs in full in a carrier on that tip and nothing in the one after it, when that carrier stands on the
+    // Monero height h_c. Exact by live(): its height is read against the record at min(q - 1, p_own), at q = pos + 1 the
+    // tip's, and for p_own > pos one share later that carrier's; for p_own <= pos the same record at every q.
+    static constexpr bool weight_ends(std::uint64_t h, std::uint64_t p_own, std::uint64_t pos, std::uint64_t H,
+                                      std::uint64_t h_c) noexcept {
+        return p_own > pos && h >= H && h < h_c;
+    }
+    // The lists after the one on v's tip that can take a receipt of origin bin h whose tip lies off v's chain (`w`: its walk
+    // from there): one a share, until the walk ends in Boundary (ruling 40) or in Closure (ruling 41). 0: that one is the
+    // last. Both ask the same of each branch they read, that it forks at most J_0 below; so the least fork of them all
+    // (f_least) is the first to end the walk. No bound on the chain itself, nor for one that weighs nothing there, by the
+    // rule that weighs it: it has no more to lose.
+    static std::uint64_t branch_lists(const LaneView& v, const WalkResult& w, std::uint64_t h, std::uint64_t j0) {
+        const auto record = [&](std::uint64_t x) { return v.record(x); };
+        if (w.v == WalkVerdict::OnChain || !live(h, v.pos() + 1, own_pos(w.pos_t), record))
+            return std::numeric_limits<std::uint64_t>::max();
+        return deep_tip_deferred(v.pos() + 1, w.f_least, j0) ? 0 : w.f_least + j0 - v.pos();
     }
 
     // The carried-list tiebreak of one eligible receipt (one per receipt per build).
@@ -4882,14 +4961,16 @@ private:
     // at most one FB_RECEIPTS frame of them: of a Monero block below the carrier's own (a newer one may be on its way),
     // and not given to `peer` at that block already: so receipts that the peer cannot take stand before no younger one. A
     // FULL list shows a gap too, and counts no omission: E3's order takes the oldest bins first and those of one bin by a
-    // tiebreak at the parent, so a list in that order leaves out no receipt that stands before its last one. A receipt of
-    // its newest bin that does is missing there. Then, or when this link was given one of that bin before, the maker is
-    // short of that bin, which may be the only one in its list: the frame's rest goes to others of it, whether the maker
-    // has them or not, but for those that came here from `peer`. These would take the places of what else this node
-    // brings there. A maker that holds what this node holds shows none and gets none. The walk starts at the oldest bin
-    // held and ends with the newest bin of the list or with the frame full: at the most one step and one hash for each
-    // receipt held of those bins, as the node's own list at that parent takes. Once the link got as much as it gets in
-    // one block nothing more is looked for till the next one.
+    // tiebreak at the parent, so a list in that order leaves out no receipt that stands before its last one (those that
+    // go first for their weight or their place, carried_build, are no measure: its last one is the last of the others).
+    // What the maker lacks and what stands behind that one is not shown now: its next carrier shows it, however many wait
+    // there. A receipt of its newest bin that stands before that one is missing there. Then, or when this link was given
+    // one of that bin before, the maker is short of that bin, which may be the only one in its list: the frame's rest
+    // goes to others of it, whether the maker has them or not, but for those that came here from `peer`. These would take
+    // the places of what else this node brings there. A maker that holds what this node holds shows none and gets none.
+    // The walk starts at the oldest bin held and ends with the newest bin of the list or with the frame full: at the most
+    // one step and one hash for each receipt held of those bins, as the node's own list at that parent takes. Once the
+    // link got as much as it gets in one block nothing more is looked for till the next one.
     struct Omissions {
         std::uint64_t count = 0;  // the omission log's
         std::vector<Hash32> gap;
@@ -4910,9 +4991,28 @@ private:
         const Hash32 own = receipt_id(c.own);
         std::vector<Hash32> carried;
         for (const ReceiptBodyV3& b : c.carried) carried.push_back(receipt_id(b));
-        std::uint64_t newest = 0;  // the newest bin in the list
+        const AdmitEnv e = env();
+        std::optional<OwnChain> chain;  // the walk from the parent, built at the first receipt that needs it
+        std::optional<ClosureWalk> walk;
+        const auto walk_of = [&](const Hash32& tip) {
+            if (!walk) {
+                chain.emplace(e, parent);
+                walk.emplace(e, *chain);
+            }
+            WalkResult w = walk->walk_tip(tip, false);
+            carried_stats_.walked_copied += w.walked.size();
+            return w;
+        };
+        // the k-th carried one can have gone before an older one, for its weight or its place (carried_build): it shows nothing
+        const auto went_first = [&](std::size_t k) {
+            const Placement& x = a.store_placements[k];
+            return weight_ends(x.bin, x.p_own, pv.pos(), H, h_c) ||
+                   branch_lists(pv, walk_of(c.carried[k].side.tip), x.bin, e.j0) == 0;
+        };
+        std::uint64_t newest = 0;  // the newest bin in the list, of the others
         if (full)
-            for (std::size_t k = 0; k < c.carried.size(); ++k) newest = std::max(newest, a.store_placements[k].bin);
+            for (std::size_t k = 0; k < c.carried.size(); ++k)
+                if (!went_first(k)) newest = std::max(newest, a.store_placements[k].bin);
         const std::set<Hash32> listed(carried.begin(), carried.end());
         const std::uint64_t below = full ? std::min(h_c, newest + 1) : h_c;
         const bool enough = !gap || (io_.given_enough && io_.given_enough(peer, h_c));
@@ -4920,12 +5020,10 @@ private:
         const std::size_t most = enough ? 0 : static_cast<std::size_t>(fc_ids_max(cfg_.p));
         Hash32 last{};  // the tiebreak of a full list's last one, the greatest of its newest bin
         for (std::size_t k = 0; full && k < carried.size(); ++k)
-            if (a.store_placements[k].bin == newest) last = std::max(last, carried_tiebreak(carried[k], parent));
+            if (a.store_placements[k].bin == newest && !went_first(k))
+                last = std::max(last, carried_tiebreak(carried[k], parent));
         std::vector<Hash32> rest;   // of that bin those that stand behind it: not shown missing by themselves
         bool newest_short = false;  // the maker is short of that bin
-        const AdmitEnv e = env();
-        std::optional<OwnChain> chain;  // the walk from the parent, built at the first receipt that needs it
-        std::optional<ClosureWalk> walk;
         std::optional<LaneView::SidePlaced> side;  // the parent's side path, read at the first receipt that needs it
         std::vector<Hash32> known;
         InputsHeld held(*this);
@@ -4943,12 +5041,7 @@ private:
                 carried_stats_.side_read += side->size();
             }
             if (pv.placed_open(p.id, *side)) return true;
-            if (!walk) {
-                chain.emplace(e, parent);
-                walk.emplace(e, *chain);
-            }
-            const WalkResult w = walk->walk_tip(p.body.side.tip, false);
-            carried_stats_.walked_copied += w.walked.size();
+            const WalkResult w = walk_of(p.body.side.tip);
             if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) return true;  // Boundary, Closure, not held
             const bool left_out = listed.count(p.id) == 0;
             if (!full && left_out && !held.lacks(p)) known.push_back(p.id);
