@@ -13,7 +13,9 @@
 //   gap > Fresh       -> parent = the main-chain block at height h(t) + Fresh - 1
 //                        (template height h(t) + Fresh)
 // Template freshness against its tip: 0 <= h(r) - h(t) <= Fresh.
-// Builder rule only; admission is unchanged.
+// On position 0 the most is F - 1 in place of Fresh (fresh_range): the pool's
+// first share stands on the Monero tip, not two heights above the start.
+// Builder rule only; admission reads the same range and leaves the choice in it.
 // ---------------------------------------------------------------------------
 #pragma once
 
@@ -57,6 +59,13 @@ inline constexpr CatchupDecision catchup_template(std::uint64_t h_tip, std::uint
         return CatchupDecision{TemplateParent::MoneroTip, monero_tip, monero_tip + 1};
     }
     return CatchupDecision{TemplateParent::MainChainAt, h_tip + fresh_max - 1, h_tip + fresh_max};
+}
+
+// By the range of the tip (fresh_range): its `most` in place of Fresh. The least is the caller's to see to: a Monero tip
+// that stands lower has no parent for a share there.
+inline constexpr CatchupDecision catchup_template(std::uint64_t h_tip, std::uint64_t monero_tip,
+                                                  const FreshRange& r) noexcept {
+    return catchup_template(h_tip, monero_tip, r.most);
 }
 
 inline constexpr CatchupDecision catchup_template(std::uint64_t h_tip, std::uint64_t monero_tip,

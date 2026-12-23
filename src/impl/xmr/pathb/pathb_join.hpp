@@ -303,6 +303,7 @@ struct JoinInputs {
     std::uint64_t headers_frame_bytes = 0;   // what one FC_HEADERS frame holds (P-14, the caller's)
     std::uint64_t bucket_frame_bytes = 0;    // P-39
     std::uint32_t chain_id = 0;
+    std::uint64_t first_least = kGenesisMinDepth;  // first_share_least of the pool's network
     std::size_t key_cache_bytes = kKeyCacheBytesDefault;  // P-36: the key cache of a joined state
     std::function<PrInfo(const Hash32& p_r)> resolve_pr;
     std::function<std::optional<Hash32>(const Hash32& p_r)> seed_of;
@@ -542,7 +543,8 @@ public:
                         in_->randomx,
                         alarm,
                         &claims_,
-                        &in_->T};
+                        &in_->T,
+                        in_->first_least};
     }
 
     // The references a body brings (its payee and owner keys).
@@ -559,8 +561,7 @@ public:
         const Hash32 author_id = key_ref_identity(in_->author);
         const TipWindow tw = windows_->get(
                 tip, kHf16, [&] { return evaluate_window_at(*store, tip, *pt, *in_->monero, kHf16, author_id); });
-        if (!tw.ok() || tw.oldest_bin == 0) return false;
-        return tw.oldest_bin <= claimed.rbegin()->first;
+        return window_reads(tw, claimed.rbegin()->first);
     }
     bool has_claimed_leaves() const noexcept { return !claimed.empty() || (store && store->first_leaf() > 0); }
 

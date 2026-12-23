@@ -13,7 +13,7 @@
 //                  ascending; integers little-endian; digests and key
 //                  references raw
 //   rules_digest = sha256d("c2pool-v37-xmr-lane-rules-v1" || rules block)
-//                  (the 28 domain bytes without a terminator; 294 preimage
+//                  (the 28 domain bytes without a terminator; 310 preimage
 //                  bytes at epoch 0)
 //   G(net)       = rules_digest of the epoch-0 list of the network
 //
@@ -24,11 +24,11 @@
 //   0x04 open_bins            K04     96                                    u64
 //   0x05 liveness_delta       K05     1                                     u64
 //   0x06 seal_depth           K06     0                                     u64
-//   0x07 fresh_max            K07     2                                     u64
+//   0x07 fresh_max            K07     2; the first share: least(net), 95    3 x u64
 //   0x08 r_max                K08     16                                    u64
 //   0x09 coverage             K09     2                                     u8
 //   0x0a n_rule_version       K10     1                                     u8
-//   0x0b w_max_rule_version   K11     1                                     u8
+//   0x0b w_max_rule_version   K11     2                                     u8
 //   0x0f owner_fee_version    K15     1                                     u8
 //   0x10 donation             K16     give_author_bp 10, author_ref(net)    u16 ref[66]
 //   0x11 payment_groups       K17     1                                     u8
@@ -40,7 +40,7 @@
 //   0x19 coinbase_reserve     K25     divisor 2, N_min 1                    u8 u8
 //   0x1d split_rule_version   K29     1                                     u8
 //   0x1e ratchet              K30     rule 1, L, GRACE, TIMEOUT             u8 3 x u64
-//   22 entries, 263 B at epoch 0. K22 is the codec byte; epoch_cur travels in
+//   22 entries, 279 B at epoch 0. K22 is the codec byte; epoch_cur travels in
 //   the HELLO trailer (pathb_hello.hpp); the pool identity is not an entry.
 //
 //   monero_rules_digest (K20) = sha256d("c2pool-v37-xmr-monero-rules-v1" || TLV)
@@ -95,6 +95,18 @@ inline constexpr std::string_view lane_net_name(LaneNet n) noexcept {
         case LaneNet::Mainnet: break;
     }
     return "mainnet";
+}
+
+// The depth the pool's starting block needs under the newest Monero block (pathb_pool_identity.hpp).
+inline constexpr std::uint64_t kGenesisMinDepth = CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW;
+
+// The least height a share on position 0 stands above it (fresh_range). A share stands one above its Monero parent and
+// position 0 one above the starting block, so this is the starting block's depth under the newest Monero block: the depth
+// the identity needs. Without it whoever makes such a share could stand it low, and the pool's difficulty would count the
+// hours before the pool as its own again. Regtest has none: a pool there may begin with the Monero chain itself, and its
+// own miner makes the first blocks. By the network alone: the pool id holds it, so every node of a pool reads one value.
+inline constexpr std::uint64_t first_share_least(LaneNet network) noexcept {
+    return network == LaneNet::Regtest ? 0 : kGenesisMinDepth;
 }
 
 // ---------------------------------------------------------------------------
@@ -269,7 +281,9 @@ inline constexpr std::string_view kLaneRulesMismatchText = "LANE_RULES_MISMATCH"
 // Rule and format versions of the epoch-0 list.
 inline constexpr std::uint8_t kRetargetFormulaVersion = 1;   // K03b
 inline constexpr std::uint8_t kNRuleVersion = 1;             // K10
-inline constexpr std::uint8_t kWMaxRuleVersion = 1;          // K11
+// K11: 2 = the reach by the chain's own shares, the spend floor by payee on raw work before the count
+// (1 = the reach by the lowest entry of any kind, no payee floor)
+inline constexpr std::uint8_t kWMaxRuleVersion = 2;
 inline constexpr std::uint8_t kOwnerFeeVersion = 1;          // K15
 inline constexpr std::uint8_t kPaymentGroups = 1;            // K17
 inline constexpr std::uint8_t kReceiptSizeRuleVersion = 1;   // K18
@@ -290,6 +304,8 @@ struct PathbLaneRules {
     std::uint64_t liveness_delta = 0;          // 0x05 K05
     std::uint64_t seal_depth = 0;              // 0x06 K06
     std::uint64_t fresh_max = 0;               // 0x07 K07
+    std::uint64_t first_least = 0;             //      K07 on position 0: the least height above it, by the network
+    std::uint64_t first_most = 0;              //      K07 on position 0: the most
     std::uint64_t r_max = 0;                   // 0x08 K08
     std::uint8_t coverage = 0;                 // 0x09 K09
     std::uint8_t n_rule_version = 0;           // 0x0a K10
@@ -327,7 +343,7 @@ struct PathbLaneRules {
     X(0x04, open_bins, 8)                    \
     X(0x05, liveness_delta, 8)               \
     X(0x06, seal_depth, 8)                   \
-    X(0x07, fresh_max, 8)                    \
+    X(0x07, fresh_max, 24)                   \
     X(0x08, r_max, 8)                        \
     X(0x09, coverage, 1)                     \
     X(0x0a, n_rule_version, 1)               \
@@ -366,7 +382,7 @@ inline constexpr std::size_t pathb_lane_rules_tlv_bytes() noexcept {
     for (const LaneRuleField& f : kPathbLaneRuleFields) n += kHeaderBytes + f.len;
     return n;
 }
-static_assert(pathb_lane_rules_tlv_bytes() == 263);
+static_assert(pathb_lane_rules_tlv_bytes() == 279);
 
 inline constexpr const LaneRuleField* lane_rule_field(std::uint8_t id) noexcept {
     for (const LaneRuleField& f : kPathbLaneRuleFields)
@@ -388,6 +404,9 @@ inline PathbLaneRules epoch0_lane_rules(LaneNet n) {
     r.liveness_delta = kLivenessDelta;
     r.seal_depth = seal_depth(p);
     r.fresh_max = p.fresh_max;
+    const FreshRange first = fresh_range(0, p, first_share_least(n));
+    r.first_least = first.least;
+    r.first_most = first.most;
     r.r_max = p.r_max;
     r.coverage = static_cast<std::uint8_t>(kCoverage);
     r.n_rule_version = kNRuleVersion;
@@ -431,7 +450,11 @@ inline std::vector<std::uint8_t> lane_rule_value(const PathbLaneRules& r, std::u
         case 0x04: put_le(v, r.open_bins, kU64Bytes); break;
         case 0x05: put_le(v, r.liveness_delta, kU64Bytes); break;
         case 0x06: put_le(v, r.seal_depth, kU64Bytes); break;
-        case 0x07: put_le(v, r.fresh_max, kU64Bytes); break;
+        case 0x07:
+            put_le(v, r.fresh_max, kU64Bytes);
+            put_le(v, r.first_least, kU64Bytes);
+            put_le(v, r.first_most, kU64Bytes);
+            break;
         case 0x08: put_le(v, r.r_max, kU64Bytes); break;
         case 0x09: put_le(v, r.coverage, kU8Bytes); break;
         case 0x0a: put_le(v, r.n_rule_version, kU8Bytes); break;
@@ -608,7 +631,11 @@ inline LaneRulesDecode decode_rules_block(std::span<const std::uint8_t> b) {
             case 0x04: r.open_bins = get_le(q, 8); break;
             case 0x05: r.liveness_delta = get_le(q, 8); break;
             case 0x06: r.seal_depth = get_le(q, 8); break;
-            case 0x07: r.fresh_max = get_le(q, 8); break;
+            case 0x07:
+                r.fresh_max = get_le(q, 8);
+                r.first_least = get_le(q + 8, 8);
+                r.first_most = get_le(q + 16, 8);
+                break;
             case 0x08: r.r_max = get_le(q, 8); break;
             case 0x09: r.coverage = q[0]; break;
             case 0x0a: r.n_rule_version = q[0]; break;
@@ -723,13 +750,13 @@ inline constexpr Hash32 hash_from_hex(const char* h) noexcept {
 }
 
 inline constexpr Hash32 kGenesisRulesDigestMainnet =
-        hash_from_hex("31ac3ccf21f4aa825bb1ef657fe418b9f58861c1698bbfe357649176fac54e55");
+        hash_from_hex("330acb65b915e6997c65b1977352fb20671f10f211e69a9efd26ce5738f85012");
 inline constexpr Hash32 kGenesisRulesDigestTestnet =
-        hash_from_hex("bf2df9c500f3cee6344b862917ab0234ec5e65e0fbccf10ad568bfc6080ae213");
+        hash_from_hex("59732aab74dfb81346f41e6146abae95eaace8ec4c96274197296109bb4e2eda");
 inline constexpr Hash32 kGenesisRulesDigestStagenet =
-        hash_from_hex("45744e8c486eac5068f5e8179c8e96b7ecdb264ab43610447318b46ff3ffda49");
+        hash_from_hex("f1318c0a81a9b868fcae7b59bc17173bb0866e044a79a7124295ea8bdea17f2e");
 inline constexpr Hash32 kGenesisRulesDigestRegtest =
-        hash_from_hex("f91737946910674cbe8dac71618f5c02ab5c6c7d4a431163c9b4d2222ce67e0e");
+        hash_from_hex("b39e349a27d09b4e3b321478214e72d4894784d3dc13e13256259f1315b723aa");
 
 inline constexpr Hash32 genesis_rules_digest(LaneNet n) noexcept {
     switch (n) {

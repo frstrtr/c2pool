@@ -153,6 +153,7 @@ static void s3b_store_vectors() {
         const pb::Placement p2 = rcpt(idn(0xA1, 2), b, 5, rep(0x12), 25000);   // q 50, tip at 4: live
         const pb::Placement pa = rcpt(idn(0xA1, 3), b, 3, rep(0x13), 40000);   // q = f, tip at 2: live
         const pb::Placement pb_late = rcpt(idn(0xA1, 4), b, 3, rep(0x14), 50000);  // q = f + 1
+        const pb::Placement own = rcpt(idn(0xC0, 11), b, 11, rep(0x15), 45000);    // q 11: that carrier's own share
         bool built = true;
         std::optional<pb::Ingest> at_f, at_f1;
         std::size_t count_before = 0, count_after = 0, delta_before = 0, delta_after = 0;
@@ -160,6 +161,7 @@ static void s3b_store_vectors() {
             const pb::Hash32 id = idn(0xC0, x), parent = idn(0xC0, x - 1);
             built = s.add_carrier(id, parent, h_at(x)) == pb::AddVerdict::Added;
             if (x == 10) built = built && s.ingest(id, p1) == pb::Ingest::Accepted;
+            if (x == 11) built = built && s.ingest(id, own) == pb::Ingest::Accepted;
             if (x == 50) built = built && s.ingest(id, p2) == pb::Ingest::Accepted;
             if (x == f) at_f = s.ingest(id, pa);
             if (x == f + 1) {
@@ -180,23 +182,25 @@ static void s3b_store_vectors() {
 
         const pb::LaneView v = s.view_at(s.best_tip());
         check(v.ok() && v.pos() == 1180, "best view at 1,180");
-        // V5: S(b) = {q 10, q 50, q f}; the q f + 1 attempt is not in it.
+        // V5: S(b) = {q 10, q 11 (the carrier's own share), q 50, q f}; the q f + 1 attempt is not in it.
         const pb::SealedBin* sb = v.bucket(b);
         const pb::L1Bucket want = [&] {
             std::vector<pb::WinEntry> e;
-            pb::Placement a = p1, c = p2, d = pa;
+            pb::Placement a = p1, o = own, c = p2, d = pa;
             a.q = 10;
+            o.q = 11;
+            o.carrier = o.id;
             c.q = 50;
             d.q = f;
-            for (const pb::Placement* x : {&a, &c, &d}) e.push_back(pb::win_entry_of(*x));
+            for (const pb::Placement* x : {&a, &o, &c, &d}) e.push_back(pb::win_entry_of(*x));
             return pb::seal_from_entries(b, e);
         }();
         check(sb != nullptr && sb->sealed_at == f, "V5 bin b sealed at f");
         check(sb != nullptr && pb::mmr_leaf_of(sb->bucket) == pb::mmr_leaf_of(want),
-              "V5 S(b) = the live placements with q <= f (q 10, q 50, q f)");
-        check(sb != nullptr && sb->bucket.raw_sum == pb::Work(95000) && sb->bucket.miner_count == 3
-                      && sb->bucket.d_min == 25000 && sb->bucket.rows.size() == 3,
-              "V5 raw_sum 95,000, miner_count 3, d_min 25,000 from the rows");
+              "V5 S(b) = the live placements with q <= f (q 10, q 11, q 50, q f)");
+        check(sb != nullptr && sb->bucket.raw_sum == pb::Work(140000) && sb->bucket.miner_count == 4
+                      && sb->bucket.d_min == 45000 && sb->bucket.rows.size() == 4,
+              "V5 raw_sum 140,000, miner_count 4 from the rows; d_min 45,000, the carrier's own share, not the receipts' 25,000");
         check(sb != nullptr && pb::bucket_consistent(sb->bucket), "V5 the sealed bucket is consistent");
         // V6: the leaf_count law on the chain's own record.
         check(v.record(1151) == b + 95 && v.leaf_count_at(1151) == 0, "V6 H = b0 + 95 -> leaf_count 0");
@@ -253,8 +257,8 @@ static void s3b_store_vectors() {
     run_vector("V3 FR-B1 gap: dense MMR (E-8)", [&] {
         pb::BinStore s(P, kJ, idn(0xF0, 0), kB0);
         const pb::Hash32 aa = rep(0xAA);
-        bool ok = extend(s, idn(0xF0, 1), idn(0xF0, 0), kB0, {rcpt(idn(0xA3, 1), kB0, 1, aa, 18180)}, true);
-        ok = ok && extend(s, idn(0xF0, 2), idn(0xF0, 1), kB0 + 2, {rcpt(idn(0xA3, 2), kB0 + 2, 2, aa, 18180)}, true);
+        bool ok = extend(s, idn(0xF0, 1), idn(0xF0, 0), kB0, {rcpt(idn(0xF0, 1), kB0, 1, aa, 18180)}, true);
+        ok = ok && extend(s, idn(0xF0, 2), idn(0xF0, 1), kB0 + 2, {rcpt(idn(0xF0, 2), kB0 + 2, 2, aa, 18180)}, true);
         ok = ok && s.add_carrier(idn(0xF0, 3), idn(0xF0, 2), kB0 + 98) == pb::AddVerdict::Added;
         const std::optional<std::uint64_t> n_sealed = s.seal(idn(0xF0, 3));
         ok = ok && s.switch_best(idn(0xF0, 3)) == pb::SwitchVerdict::Switched;
@@ -366,11 +370,14 @@ static void s3b_store_vectors() {
         std::swap(bad.rows[0], bad.rows[1]);
         check(pb::bucket_check(bad) == pb::BucketFault::RowOrder, "V8 rows out of order fail");
         bad = good;
-        bad.d_min = 0;
-        check(pb::bucket_check(bad) == pb::BucketFault::Empty, "V8 d_min 0 in a non-empty bucket fails");
-        bad = good;
+        check(bad.d_min == 0, "V8 a bucket of carried receipts alone: d_min 0, consistent");
         bad.d_min = 25001;
-        check(pb::bucket_check(bad) == pb::BucketFault::RowBound, "V8 rows x d_min > raw_sum fails");
+        check(pb::bucket_consistent(bad), "V8 a row under d_min: a receipt may be lower than every share of the chain's own");
+        bad.d_min = 50001;
+        check(pb::bucket_check(bad) == pb::BucketFault::OwnBound, "V8 d_min > raw_sum fails");
+        bad = pb::seal_from_entries(kB0, {});
+        bad.d_min = 1;
+        check(pb::bucket_check(bad) == pb::BucketFault::Empty, "V8 d_min 1 in the empty bucket fails");
         bad = good;
         bad.bin_hi = bad.bin_lo + 1;
         check(pb::bucket_check(bad) == pb::BucketFault::BinRange, "V8 bin_lo != bin_hi fails");

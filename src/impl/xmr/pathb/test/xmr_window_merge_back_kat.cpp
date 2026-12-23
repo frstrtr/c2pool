@@ -21,9 +21,13 @@
 //   sealed) give byte-equal weights, W and window_root, for every vector
 //   above; the N rule reads owners from sealed rows: N = C - 1 with an owner
 //   that is not a miner in a sealed bin drops the oldest bin.
+// One pass over the rows for all owners that return their parts: 60 made-up
+//   windows, 1,727 returning owners in all, give the bytes of a pass for each.
 // ---------------------------------------------------------------------------
 #include <algorithm>
 #include <cstdint>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -49,6 +53,38 @@ static pb::WinEntry mk(std::uint8_t miner, std::uint8_t owner, std::uint64_t wor
 }
 
 static constexpr pb::DNet kHugeDnet = pb::DNet{1} << 100;
+
+// The weights a set of bins pays, with one pass over the rows for EACH owner: `returned` / `kept`, the owners whose
+// parts go back to the miners and those who keep them.
+static std::map<pb::Hash32, pb::Work> a_pass_for_each_owner(const std::vector<pb::WinBin>& bins, std::uint64_t B,
+                                                            std::uint64_t f, const pb::Hash32& author,
+                                                            const std::set<pb::Hash32>& left_out,
+                                                            std::size_t& returned, std::size_t& kept) {
+    pb::Work W;
+    const std::vector<pb::BucketRow> rows = pb::detail_win::rows_of_bins(bins, W);
+    const std::map<pb::Hash32, pb::detail_win::Holding> h = pb::detail_win::holdings_of(rows, author);
+    const std::set<pb::Hash32> out = pb::detail_win::under_floor(h, W, B, f, left_out);
+    const auto goes_back = [&](const pb::Hash32& x) {
+        return out.count(x) != 0 || pb::detail_win::below_floor(h.at(x).total, B, W, f);
+    };
+    std::map<pb::Hash32, pb::Work> weight;
+    std::set<pb::Hash32> owners;
+    for (const pb::BucketRow& r : rows) {
+        weight[r.miner] += r.w_miner;
+        if (!(r.owner == pb::kZeroHash)) owners.insert(r.owner);
+    }
+    for (const pb::Hash32& o : owners) {
+        const bool back = goes_back(o);
+        ++(back ? returned : kept);
+        for (const pb::BucketRow& r : rows)
+            if (r.owner == o) weight[back ? r.miner : o] += r.w_owner;
+    }
+    const bool author_back = goes_back(author);
+    for (const pb::BucketRow& r : rows) weight[author_back ? r.miner : author] += r.w_author;
+    for (auto it = weight.begin(); it != weight.end();)
+        it = it->second.is_zero() || out.count(it->first) != 0 ? weight.erase(it) : std::next(it);
+    return weight;
+}
 
 // The receipts E as one open bin, four open bins, four sealed bins and a mixed
 // window (bin 4 open, bins 3..1 sealed): one window.
@@ -312,6 +348,62 @@ int main() {
               "N = C - 1: the sealed owner O counts, bin 1 (D) leaves the window, W 900,000");
         check(ws.weight == wo.weight && pb::window_root(ws) == pb::window_root(wo),
               "N = C - 1: sealed and open give one window");
+    }
+
+    // ---- one pass over the rows for all owners that return their parts == a pass for each of them ----
+    // 400 entries a window, 40 miners, 40 owners who may mine too, the floor at 1 / 80 of the work (B / f_spend); every
+    // third window with owners left out before, every fifth with an author under the floor, every second with a sealed
+    // bin
+    {
+        const std::uint64_t b80 = 80000, f80 = 1000;
+        const auto who = [](std::uint8_t kind, std::uint64_t i) {
+            pb::Hash32 h{};
+            h[0] = kind;
+            h[31] = static_cast<std::uint8_t>(i);
+            return h;
+        };
+        const pb::Hash32 au = who(5, 0);
+        std::uint64_t seed = 1;
+        const auto draw = [&seed](std::uint64_t n) {
+            seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+            return (seed >> 33) % n;
+        };
+        std::size_t same = 0, returned = 0, kept = 0;
+        for (int k = 0; k < 60; ++k) {
+            std::vector<pb::WinBin> bins(3);
+            for (std::size_t b = 0; b < 3; ++b) bins[b].bin = 9 - b;
+            for (std::size_t i = 0; i < 400; ++i) {
+                pb::WinEntry x;
+                const std::uint8_t kind = draw(8) == 0 ? 2 : 1;
+                x.miner = who(kind, draw(40));
+                x.work = 18180 + draw(100000);
+                if (draw(4) != 0) {
+                    x.owner = who(2, draw(40));
+                    x.p = static_cast<std::uint16_t>(1 + draw(10000));
+                }
+                std::uint64_t ga = draw(10001 - x.p);
+                if (k % 5 == 0) ga %= 40;
+                x.give_author_bp = static_cast<std::uint16_t>(ga);
+                bins[i % 3].entries.push_back(x);
+            }
+            const pb::L1Bucket oldest = pb::seal_from_entries(7, bins[2].entries);
+            if (k % 2 == 1) {
+                bins[2].entries.clear();
+                bins[2].sealed = &oldest;
+            }
+            std::set<pb::Hash32> left_out;
+            if (k % 3 == 0)
+                for (int i = 0; i < 10; ++i) left_out.insert(who(2, draw(40)));
+            const pb::Window w = pb::detail_win::resolve_bins(bins, b80, f80, au, left_out);
+            pb::Window each;
+            each.weight = a_pass_for_each_owner(bins, b80, f80, au, left_out, returned, kept);
+            for (const auto& [id, wt] : each.weight) each.W += wt;
+            same += w.weight == each.weight && w.W == each.W && pb::window_root(w) == pb::window_root(each) ? 1 : 0;
+        }
+        check(same == 60, "one pass: the weights, W and window_root of a pass for each owner, in "
+                                  + std::to_string(same) + " of 60 windows");
+        check(returned == 1727 && kept == 673, "one pass: owners who return their parts and who keep them ("
+                                                       + std::to_string(returned) + ", " + std::to_string(kept) + ")");
     }
 
     return finish("xmr_window_merge_back_kat");

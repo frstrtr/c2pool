@@ -13,8 +13,9 @@
 //   for the pool's chain and gives out no work.
 //   launch_order is that decision, the one place it is made: it reads no flag,
 //   file, clock or chain itself. A pool with a raw identity (test networks)
-//   names its starting height only: there the order has no first and no last
-//   depth, and the age of the newest Monero block says nothing; every other
+//   names its starting height only: there the order has no last depth, its
+//   first is what the pool's first share needs (first_share_least: none on
+//   regtest), and the age of the newest Monero block says nothing; every other
 //   condition holds. launch_tip_recent is that age's rule, with its derivation:
 //   the launch order alone reads it.
 //
@@ -54,6 +55,9 @@ inline constexpr std::uint64_t kLaunchDepthFirst = 60;
 inline constexpr std::uint64_t kLaunchDepthLast = 62;
 static_assert(kLaunchDepthFirst == kGenesisMinDepth, "the launch day begins at the depth the pool identity needs");
 static_assert(kLaunchDepthFirst <= kLaunchDepthLast);
+static_assert(first_share_least(LaneNet::Mainnet) == kLaunchDepthFirst && first_share_least(LaneNet::Testnet) == kLaunchDepthFirst
+                      && first_share_least(LaneNet::Stagenet) == kLaunchDepthFirst,
+              "on its first day the pool's first share can stand on the newest Monero block");
 
 // How deep the block at `height` is under the chain's best height `tip`.
 constexpr std::uint64_t starting_block_depth(std::uint64_t tip, std::uint64_t height) noexcept {
@@ -92,8 +96,9 @@ struct LaunchInputs {
     bool synced = false;     // the node's Monero view is synced
     bool tip_recent = true;  // the newest block of that view is recent by the node's clock (launch_tip_recent)
     bool derived = false;  // the pool's identity is derived from the starting block (else: raw)
-    // derived: the starting block's depth; none: no Monero tip, or the starting block is not on the node's Monero chain
+    // the starting block's depth; none: no Monero tip, or (derived) the starting block is not on the node's Monero chain
     std::optional<std::uint64_t> depth;
+    std::uint64_t first_least = kGenesisMinDepth;  // first_share_least of the pool's network
     bool peer_tip = false;  // a connected peer names a best tip this node does not hold
 };
 
@@ -125,6 +130,8 @@ inline LaunchReason launch_order(const LaunchInputs& in) noexcept {
         if (!in.depth) return LaunchReason::BlockNotHeld;
         if (*in.depth < kLaunchDepthFirst) return LaunchReason::TooEarly;
         if (*in.depth > kLaunchDepthLast) return LaunchReason::TooLate;
+    } else if (in.depth && *in.depth < in.first_least) {
+        return LaunchReason::TooEarly;  // no Monero block yet that the pool's first share may stand on
     }
     if (in.peer_tip) return LaunchReason::PeerTip;
     return LaunchReason::Counts;

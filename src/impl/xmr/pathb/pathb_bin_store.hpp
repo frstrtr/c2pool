@@ -132,7 +132,8 @@ inline constexpr std::uint64_t bin_leaf_count(std::uint64_t H, std::uint64_t b0,
 // ---------------------------------------------------------------------------
 // S(b) -> the sealed L1 bucket (E-8; P-2 = ruling 31): rows =
 // rows_of(entries); raw_sum = the sum of work; miner_count = distinct row.miner;
-// d_min = the smallest live receipt work; no entry -> the E-8 empty bucket.
+// d_min = the lowest work of the chain's own shares in the bin, 0 when only
+// carried receipts stand in it; no entry -> the E-8 empty bucket.
 // Every committed field is computed from the entries, none is an input.
 // ---------------------------------------------------------------------------
 inline L1Bucket seal_from_entries(std::uint64_t bin, const std::vector<WinEntry>& entries) {
@@ -140,11 +141,9 @@ inline L1Bucket seal_from_entries(std::uint64_t bin, const std::vector<WinEntry>
     b.bin_lo = bin;
     b.bin_hi = bin;
     b.rows = detail_win::rows_of(entries);
-    bool first = true;
     for (const WinEntry& e : entries) {
         b.raw_sum += Work(e.work);
-        if (first || e.work < b.d_min) b.d_min = e.work;
-        first = false;
+        if (e.own) b.d_min = detail_win::lower_own(b.d_min, e.work);
     }
     b.miner_count = miner_count_of(b.rows);
     b.comp_root_v = comp_root(b.rows);
@@ -170,6 +169,8 @@ struct Placement {
     std::optional<XmrKeyRef> owner_ref;
 };
 
+// The entry is the chain's own share iff the placement is its placing carrier's (id == carrier): the carrier stands in
+// the chain at the difficulty the chain asked for; every other placement is a carried receipt.
 inline WinEntry win_entry_of(const Placement& x) {
     WinEntry e;
     e.miner = x.payee;
@@ -179,6 +180,7 @@ inline WinEntry win_entry_of(const Placement& x) {
     e.give_author_bp = x.give_author_bp;
     e.position = x.q;
     e.id = x.id;
+    e.own = x.id == x.carrier;
     return e;
 }
 

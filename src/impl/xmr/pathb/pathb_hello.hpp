@@ -15,7 +15,7 @@
 //                 whatever its value: no refusal, no strike, no link close,
 //                 no alarm (ruling 52); a frame too short for it is a HELLO
 //                 that does not decode, as any other
-//   483 B at epoch 0 (53 + 330 + 32 + 68). A frame version 0x01 (a pre-Path-B
+//   499 B at epoch 0 (53 + 346 + 32 + 68). A frame version 0x01 (a pre-Path-B
 //   peer, codec 1) is refused naming K22.
 //   pathb_hello_check: network, chain_id or pool_id differ -> TAG_MISMATCH;
 //   at equal epoch_cur the rules blocks are compared (LANE_RULES_MISMATCH);

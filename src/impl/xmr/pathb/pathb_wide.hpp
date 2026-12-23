@@ -22,7 +22,7 @@
 //                U320; quotient <= R (fits u64) while w_i <= W, which holds in
 //                a window whose weights add up to W (weights_sum_to_W);
 //                remainder < W (fits U256).
-//   W_max      : (W + w_b) x f_spend  <=  B x min(d_min, d_min(b)), both U320.
+//   W_max      : (W + w_b) x f_spend  <=  B x min(d_own, d_own(b)), both U320.
 //   merge-back : w_X x B  <  W x f_spend, both U320.
 //
 // Header-only.
