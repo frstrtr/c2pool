@@ -100,7 +100,7 @@
 ///     read again, and every coin they spent, or that none of them made, is
 ///     dropped. Blocks below the header chain's index are read downwards, each by
 ///     the hash its child names. No other part of the node sees these blocks. The
-///     set serves meanwhile;
+///     set serves meanwhile. The memory this takes does not grow with the set;
 ///   - rows that cannot be dropped or written: the set withholds, as in full mode.
 ///
 /// THREADS. Every lane entry point runs on the node io thread. The HTTP thread
@@ -134,6 +134,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -141,8 +142,8 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -249,8 +250,10 @@ public:
         const auto sync = m_db->get_sync_state();
         if (sync.tracked() && sync.ordered)
             m_first_height = sync.anchor_height;
-        else if (m_db->get_best_height() != 0)
+        else if (m_db->get_best_height() != 0) {
+            m_unnamed_undo = m_db->get_best_height();
             begin_check();
+        }
         else if (!m_cache->reanchor())
             withhold("utxo-reset-failed", "the rows of the partial set could not be dropped");
         return true;
@@ -301,12 +304,18 @@ public:
     /// The check of a set without a sync record (see ACCRUAL MODE).
     /// Any thread: blocks it still has to read (0: no check runs).
     uint32_t check_left() const { return m_check_left; }
+    /// Any thread: the set starts over, and rows of the old one are left.
+    bool dropping() const { return m_cache && m_cache->wiping(); }
     /// Any thread, accrual mode.
     const char* partial_state() const
     {
-        return m_withheld ? "withheld" : m_filling ? "catching-up" : m_check_left ? "checking" : "serving";
+        return m_withheld ? "withheld" : dropping() ? "starting-over"
+             : m_filling ? "catching-up" : m_check_left ? "checking" : "serving";
     }
     uint64_t check_dropped() const { return m_check.dropped; }
+    /// The check gives up above this many transactions to remember (Check::txs).
+    static constexpr size_t CHECK_TXS_MAX = 500'000;   // about 50 MB
+    void set_check_txs_max(size_t n) { m_check_txs_max = n; }
     uint32_t first_height() const { return m_first_height; }
     /// #2121: main_dash wires NodeCoinState::reconcile_inject_pool here, so
     /// the inject ledger follows every mempool change the lane makes.
@@ -330,7 +339,7 @@ public:
         if (m_mode != Mode::Full) {
             const MempoolChangedOnReturn mempool_changed{*this};
             m_header_tip = tip_height;
-            if (m_withheld) return;
+            if (m_withheld || !old_rows_gone()) return;
             const uint64_t before = m_rewinds;
             if (!rewind_to_best_chain()) return;
             if (m_bs.active && m_bs.end_height > tip_height) {
@@ -577,7 +586,7 @@ public:
         if (it == m_check.asked.end()) return false;
         if (!block_body_binds_to_header(block)) return true;   // asked for again
         const MempoolChangedOnReturn mempool_changed{*this};
-        const uint32_t height = it->second;
+        const uint32_t height = it->second.height;
         m_check.asked.erase(it);
         const auto hh = m_hash_at ? m_hash_at(height) : std::nullopt;
         if (hh && *hh != hash) m_check.next_ask = std::min(m_check.next_ask, height);
@@ -598,7 +607,7 @@ private:
 
     void on_block_accrual(const BlockType& block, uint32_t height, const uint256& block_hash)
     {
-        if (m_withheld) {
+        if (m_withheld || !old_rows_gone()) {
             if (m_pool) m_pool->remove_for_block(block);
             return;
         }
@@ -657,7 +666,7 @@ private:
     /// The header tip is the first block a set that starts over can go by.
     void reopen_at_tip()
     {
-        if (m_header_tip == 0) return;
+        if (m_header_tip == 0 || dropping()) return;
         begin_window(m_header_tip > KEEP ? m_header_tip - KEEP : 1);
         fill_up_to(m_header_tip);
     }
@@ -697,8 +706,9 @@ private:
                         << "; it is checked at the next start";
     }
 
-    /// Drop every row. The set begins again at the header tip, or with the next
-    /// block, whichever comes first. False = withheld.
+    /// The set ends here, and its rows go, STRETCH at a time beside the normal
+    /// work. Then it begins again at the header tip, or with the next block,
+    /// whichever comes first. False = withheld.
     bool start_over(const std::string& why)
     {
         LOG_WARNING << "[EMB-DASH] UTXO: the partial set (best h=" << best_height()
@@ -709,7 +719,7 @@ private:
         m_headerless_since.reset();
         m_check = Check{};
         m_check_left = 0;
-        if (!m_cache->reanchor()) {
+        if (!m_cache->begin_reanchor()) {
             withhold("utxo-reset-failed", "the rows of the partial set could not be dropped");
             return false;
         }
@@ -717,6 +727,30 @@ private:
         m_mem_best = 0;
         m_reopen = true;
         ++m_start_overs;
+        return drop_old_rows();
+    }
+
+    static constexpr std::chrono::milliseconds STRETCH{50}, PAUSE{50};   // of long work beside the normal
+
+    /// One stretch of dropping the rows of a set that has ended. False = withheld.
+    bool drop_old_rows()
+    {
+        const auto begin = now_();
+        if (!m_cache->wipe([&] { return now_() - begin >= STRETCH; })) {
+            withhold("utxo-reset-failed", "the rows of the partial set could not be dropped");
+            return false;
+        }
+        schedule_stall_tick();
+        return true;
+    }
+
+    /// No block is taken before the rows of the old set are gone.
+    bool old_rows_gone()
+    {
+        if (!dropping()) return true;
+        if (!drop_old_rows() || dropping()) return false;
+        LOG_INFO << "[EMB-DASH] UTXO: the rows of the old partial set are gone";
+        reopen_at_tip();
         return true;
     }
 
@@ -726,71 +760,90 @@ private:
         bool     active{false};
         uint32_t first{0}, last{0};        // heights to read: lowest coin .. best at the opening
         uint32_t next_ask{0};
-        std::map<uint256, uint32_t> asked; // by hash: asked, not here yet
+        struct Ask { uint32_t height; Clock::time_point at; };
+        std::map<uint256, Ask> asked;      // by hash: asked, not here yet
         std::vector<bool>  read;           // by height - first
-        std::unordered_set<Outpoint, ::core::coin::OutpointHasher> unproven;   // coins no block read so far made
+        // The coins are not listed, only counted: a mainnet set has tens of
+        // millions. `rows` is the set at the opening, whatever changes since.
+        ::core::LevelDBStore::Snapshot rows;
+        std::vector<uint32_t> not_made;    // by height - first: rows that name this height and that no
+                                           // block read so far made. Last: every height above `last`
+        std::map<uint256, uint32_t> txs;   // number of outputs, of the transactions a row of a height
+                                           // that does not come to zero can have
+        bool     sifting{false};           // every block is read, see sift()
+        std::string next_row;              // where that goes on
+        bool     again{false};             // a block it has read left the chain
         uint64_t dropped{0};
-        Clock::time_point last_arrival{};
         static constexpr size_t WINDOW = 8;
+        // The next peer is asked then: one that does not answer holds up no more
+        // than its own share.
+        static constexpr std::chrono::seconds ASK_AGAIN{10};
+        uint32_t& rows_of(uint32_t h) { return not_made[std::min(h, last + 1) - first]; }
         bool is_read(uint32_t h) const { return read[h - first]; }
         bool is_asked(uint32_t h) const
         {
-            return std::any_of(asked.begin(), asked.end(), [h](const auto& a) { return a.second == h; });
+            return std::any_of(asked.begin(), asked.end(), [h](const auto& a) { return a.second.height == h; });
         }
     };
 
     void begin_check()
     {
-        m_check = Check{};
+        end_check();
+        m_check.rows = m_db->snapshot();
         const uint32_t best_h = m_db->get_best_height();
-        uint32_t first = best_h + 1;
-        const auto scan = m_cache->scan_coins(
-            [](const uint8_t*, size_t) { return true; },
-            [&](const Outpoint& op, const Coin& c) {
-                m_check.unproven.insert(op);
-                first = std::min(first, c.height);
-                return true;
-            });
-        if (!scan.ok || first == 0 || first > best_h) {
-            if (start_over("it has no sync record and its coins cannot be read")) reopen_at_tip();
+        std::vector<uint32_t> count(best_h + 2);
+        uint64_t coins = 0;
+        const bool read = each_row({}, {}, [&](std::string_view, const Outpoint&, const Coin& row) {
+            ++count[std::min(row.height, best_h + 1)];
+            ++coins;
+            return true;
+        });
+        const auto lowest = std::find_if(count.begin(), count.end(), [](uint32_t n) { return n != 0; });
+        const uint32_t first = static_cast<uint32_t>(lowest - count.begin());
+        if (!read || first == 0 || first > best_h) {
+            start_over("it has no sync record and its coins cannot be read");
             return;
         }
         m_check.active = true;
         m_check.first  = m_check.next_ask = first;
-        m_check.last   = m_unnamed_undo = best_h;
+        m_check.last   = best_h;
         m_check_left   = best_h - first + 1;
         m_check.read.assign(m_check_left, false);
+        m_check.not_made.assign(lowest, count.end());
         m_first_height = first;
         LOG_INFO << "[EMB-DASH] UTXO: the partial set has no sync record; the blocks h=" << first
                  << ".." << best_h << " are read once more beside the normal work ("
-                 << m_check.unproven.size() << " coins to check)";
+                 << coins << " coins to check)";
     }
 
     void ask_check(const uint256& hash, uint32_t height)
     {
-        m_check.asked[hash] = height;
+        m_check.asked[hash] = {height, now_()};
         if (m_request_hash) m_request_hash(hash);
     }
 
     /// Ask for the next blocks of the check, once the set is at rest.
     void ask_for_check()
     {
-        if (!m_check.active || m_bs.active || m_withheld || !m_hash_at) return;
+        if (!m_check.active || m_withheld) return;
+        if (m_check.sifting) return sift();
+        if (m_bs.active || !m_hash_at) return;
         if (m_replay_next && m_replay_next()) return;   // its blocks count as well
         if (!m_hash_at(m_check.last)) return;           // the headers are not there yet
         const auto now = now_();
-        if (now - m_check.last_arrival >= std::chrono::seconds(BootstrapState::STALL_TIMEOUT_SEC)) {
-            for (auto it = m_check.asked.begin(); it != m_check.asked.end();) {
-                const auto hh = m_hash_at(it->second);
-                if (hh && *hh != it->first) {   // no longer the chain's block there
-                    m_check.next_ask = std::min(m_check.next_ask, it->second);
+        for (auto it = m_check.asked.begin(); it != m_check.asked.end();) {
+            auto& [hash, ask] = *it;
+            if (now - ask.at >= Check::ASK_AGAIN) {
+                const auto hh = m_hash_at(ask.height);
+                if (hh && *hh != hash) {   // no longer the chain's block there
+                    m_check.next_ask = std::min(m_check.next_ask, ask.height);
                     it = m_check.asked.erase(it);
                     continue;
                 }
-                if (m_request_hash) m_request_hash(it->first);
-                ++it;
+                ask.at = now;
+                if (m_request_hash) m_request_hash(hash);
             }
-            m_check.last_arrival = now;
+            ++it;
         }
         while (m_check.asked.size() < Check::WINDOW && m_check.next_ask <= m_check.last) {
             const uint32_t h = m_check.next_ask++;
@@ -806,46 +859,137 @@ private:
     {
         if (!m_check.active || height < m_check.first || height > m_check.last
             || m_check.is_read(height)) return;
-        m_check.last_arrival = now_();
-        note_made(block);
         uint64_t n = 0;
         for (size_t t = 1; t < block.m_txs.size(); ++t)
             for (const auto& vin : block.m_txs[t].vin)
                 if (m_cache->spend_coin(Outpoint(vin.prevout.hash, vin.prevout.index))) ++n;
-        if (!write_check(n, height)) return;
+        if (!write_check(n, height) || !count_made(block, height)) return;
         m_check.read[height - m_check.first] = true;
-        --m_check_left;
         // A block below that was passed over, since the header chain did not
         // place it: this one names it.
         if (height > m_check.first && !m_check.is_read(height - 1)
             && height - 1 < m_check.next_ask && !m_check.is_asked(height - 1))
             ask_check(block.m_previous_block, height - 1);
-        if (m_check_left == 0) finish_check();
+        if (m_check_left > 1) { --m_check_left; return; }
+        m_check.sifting = true;
+        uint64_t rows = 0, heights = 0;
+        for (const uint32_t n : m_check.not_made) rows += n, heights += n != 0;
+        LOG_INFO << "[EMB-DASH] UTXO: the blocks of the partial set are read; " << rows << " coin(s) at "
+                 << heights << " height(s) are of none of them (" << m_check.txs.size()
+                 << " transaction(s) remembered)";
+        sift();
     }
 
-    void note_made(const BlockType& block)
+    /// No check runs any more. The snapshot of the store goes with it.
+    void end_check()
     {
-        for (const auto& tx : block.m_txs) {
-            const uint256 txid = dash_txid(tx);
-            for (uint32_t i = 0; i < static_cast<uint32_t>(tx.vout.size()); ++i)
-                m_check.unproven.erase(Outpoint(txid, i));
-        }
-    }
-
-    /// Every block is read: a coin of these heights that none of them made comes
-    /// from a block that is not on the chain.
-    void finish_check()
-    {
-        uint64_t n = 0;
-        for (const auto& op : m_check.unproven)
-            if (m_cache->spend_coin(op)) ++n;
-        if (!write_check(n, m_check.last)) return;
-        LOG_INFO << "[EMB-DASH] UTXO: the partial set is checked from h=" << m_check.first
-                 << " to h=" << m_check.last << ": " << m_check.dropped << " coin(s) dropped";
-        begin_window(m_check.first);
         const uint64_t dropped = m_check.dropped;
         m_check = Check{};
         m_check.dropped = dropped;
+        m_check_left = 0;
+    }
+
+    /// The rows under `prefix` at the opening, from the key `from` on. The count
+    /// and every later look at the rows come here, to one snapshot. `fn` returns
+    /// false to stop. False: they cannot be read.
+    bool each_row(const std::string& prefix, const std::string& from,
+                  const std::function<bool(std::string_view key, const Outpoint&, const Coin&)>& fn)
+    {
+        bool good = true;
+        const bool read = m_db->for_each_record_at(
+            m_check.rows, 'C' + prefix, [&](std::string_view key, std::string_view value) {
+                Outpoint op;
+                Coin coin;
+                const auto* v = reinterpret_cast<const uint8_t*>(value.data());
+                size_t pos = 0;
+                uint64_t code = 0, amount = 0, script = 0;
+                good = key.size() == 1 + sizeof(uint256) + 4
+                       && ::core::coin::read_varint_checked(v, value.size(), pos, code)
+                       && ::core::coin::read_varint_checked(v, value.size(), pos, amount)
+                       && ::core::coin::read_varint_checked(v, value.size(), pos, script)
+                       && script == value.size() - pos
+                       && ::core::coin::deserialize_coin(v, value.size(), coin);
+                if (!good) return false;
+                std::memcpy(op.txid.data(), key.data() + 1, sizeof(uint256));
+                for (size_t b = 4; b-- > 0;)
+                    op.index = op.index << 8 | static_cast<uint8_t>(key[1 + sizeof(uint256) + b]);
+                return fn(key, op, coin);
+            }, from);
+        return read && good;
+    }
+
+    /// The rows this block made. Every row is counted out once at most: one chain
+    /// holds a transaction once (see rewind_steps for the change of chains). A
+    /// count that would go below zero says otherwise, and the set starts over.
+    bool count_made(const BlockType& block, uint32_t height)
+    {
+        std::map<uint256, uint32_t> outputs;
+        bool twice = false;
+        for (const auto& tx : block.m_txs) {
+            const uint256 txid = dash_txid(tx);
+            const uint32_t n = outputs[txid] = static_cast<uint32_t>(tx.vout.size());
+            const bool read = each_row(
+                std::string(reinterpret_cast<const char*>(txid.data()), sizeof(uint256)), {},
+                [&](std::string_view, const Outpoint& op, const Coin& row) {
+                    if (op.index >= n) return true;
+                    twice = m_check.rows_of(row.height) == 0;
+                    if (twice) return false;
+                    --m_check.rows_of(row.height);
+                    if (row.height != height) m_check.txs.emplace(txid, n);
+                    return true;
+                });
+            if (!read || twice) {
+                if (start_over(twice ? "its blocks made a coin twice" : "its rows cannot be read"))
+                    reopen_at_tip();
+                return false;
+            }
+        }
+        if (m_check.rows_of(height) != 0) m_check.txs.merge(outputs);
+        if (m_check.txs.size() > m_check_txs_max) {
+            if (start_over("too many of its rows are not of the block they name")) reopen_at_tip();
+            return false;
+        }
+        return true;
+    }
+
+    /// Every block is read. A row that none of them made comes from a block that
+    /// is not on the chain. It names a height that did not come to zero; if there
+    /// is one, the rows are read once more, STRETCH at a time beside the normal
+    /// work. All parts read the snapshot of the opening, the one the counts are of.
+    /// A coin that a new block made meanwhile has a new row in the set, which names
+    /// that block's height.
+    void sift()
+    {
+        const auto& left = m_check.not_made;
+        bool more = false;
+        uint64_t n = 0, seen = 0;
+        if (std::any_of(left.begin(), left.end(), [](uint32_t rows) { return rows != 0; })) {
+            const auto begin = now_();
+            const bool read = each_row({}, m_check.next_row, [&](std::string_view key, const Outpoint& op,
+                                                                 const Coin& row) {
+                if (seen++ != 0 && now_() - begin >= STRETCH) {
+                    m_check.next_row = std::string(key);
+                    more = true;
+                    return false;
+                }
+                if (m_check.rows_of(row.height) == 0) return true;
+                const auto tx = m_check.txs.find(op.txid);
+                if (tx != m_check.txs.end() && op.index < tx->second) return true;
+                Coin now;
+                if (m_cache->get_coin(op, now) && now.height == row.height && m_cache->spend_coin(op)) ++n;
+                return true;
+            });
+            if (!read) {
+                if (start_over("its rows cannot be read")) reopen_at_tip();
+                return;
+            }
+        }
+        if (!write_check(n, m_check.last)) return;
+        if (more) return schedule_stall_tick();
+        LOG_INFO << "[EMB-DASH] UTXO: the partial set is checked from h=" << m_check.first
+                 << " to h=" << m_check.last << ": " << m_check.dropped << " coin(s) dropped";
+        begin_window(m_check.first);
+        end_check();
     }
 
     bool write_check(uint64_t dropped, uint32_t height)
@@ -907,7 +1051,6 @@ private:
             }
         }
         m_mem_best = height;
-        if (m_check.active) note_made(block);
         m_cache->prune_undo(height, DASH_MIN_BLOCKS_TO_KEEP);
         if (m_pool) m_pool->remove_for_block(block);
         return FullConnect::Connected;
@@ -980,7 +1123,8 @@ private:
         uint32_t lowest = 0;   // the lowest height disconnected (0: none)
         const bool ok = rewind_steps(lowest);
         if (lowest != 0) put_back_injects(lowest);
-        return ok;
+        if (ok && m_check.again) begin_check();
+        return ok && !m_withheld;
     }
 
     /// A best block that left the chain can't be taken back: the full set waits
@@ -1040,6 +1184,8 @@ private:
             }
             m_db->remove_block_undo(bh);
             m_mem_best = bh - 1;
+            // Its transactions are counted, and the next blocks may hold them too.
+            if (m_check.active && bh <= m_check.last && m_check.is_read(bh)) m_check.again = true;
             ++m_rewinds;
             lowest = bh;
             LOG_WARNING << "[EMB-DASH] UTXO rewind: h=" << bh << " " << best.GetHex().substr(0, 16)
@@ -1233,6 +1379,7 @@ private:
         if (m_mode != Mode::Full) {   // nothing is waited for any more
             m_bs.active = false;
             m_bs.buffer.clear();
+            end_check();
             if (m_stall_timer) m_stall_timer->cancel();
         }
         m_withheld_event = event;
@@ -1294,19 +1441,23 @@ private:
                      << m_dead_sends.size() << " still dead";
     }
 
-    bool waits_for_blocks() const { return m_bs.active || (m_check.active && !m_withheld); }
+    /// Long work in stretches is under way.
+    bool in_stretches() const { return m_check.sifting || dropping(); }
+    bool waits() const { return m_bs.active || ((m_check.active || dropping()) && !m_withheld); }
 
     void schedule_stall_tick()
     {
-        if (!m_stall_timer || !waits_for_blocks()) return;
-        m_stall_timer->expires_after(m_stall_interval);
+        if (!m_stall_timer || !waits()) return;
+        m_stall_timer->expires_after(in_stretches() ? PAUSE : m_stall_interval);
         m_stall_timer->async_wait([this](const boost::system::error_code& ec) {
-            if (ec || !waits_for_blocks()) return;
+            if (ec || !waits()) return;
             service_bootstrap();
             if (m_mode != Mode::Full) {
                 const MempoolChangedOnReturn mempool_changed{*this};
-                service_headerless();
-                ask_for_check();
+                if (old_rows_gone()) {
+                    service_headerless();
+                    ask_for_check();
+                }
             }
             schedule_stall_tick();
         });
@@ -1330,6 +1481,7 @@ private:
     std::atomic<bool>              m_filling{false};
     uint64_t                       m_start_overs{0};
     Check                          m_check;
+    size_t                         m_check_txs_max{CHECK_TXS_MAX};
     std::set<uint32_t>             m_dead_sends;
     std::function<Clock::time_point()> m_now_fn;
     std::unique_ptr<boost::asio::steady_timer> m_stall_timer;
