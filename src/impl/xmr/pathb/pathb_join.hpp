@@ -1094,6 +1094,11 @@ public:
         for (Pair& p : q_)
             if (p.sleeps && (!tip || *p.sleeps != *tip)) p.sleeps.reset();
     }
+    // The pairs of `server` asleep wake.
+    void wake_server(std::uint64_t server) {
+        for (Pair& p : q_)
+            if (p.server == server) p.sleeps.reset();
+    }
     // The (cause, id) inputs pairs wait on.
     std::vector<std::pair<Missing, Hash32>> waits() const {
         std::vector<std::pair<Missing, Hash32>> v;
@@ -1483,13 +1488,14 @@ private:
         BoundWork w;
         w.from_start = b.young && lo_pos_ <= 1;
         for (std::uint64_t x = std::max(lo_pos_, b.young ? 1 : b.x1 + 1); x < lo_pos_ + hdr_.size(); ++x)
-            w.add(heights_[x - lo_pos_], header_at(x)->own.side.t_origin);
+            w.add(*rec(x), header_at(x)->own.side.t_origin);
         return w;
     }
     // Both counted from position 1: the whole sums. Else the work above the newest share of both, at x0 - 1 of this list or
     // above (a verdict on headers has that position held: verdict_readable), where the other's tree has a sum: this list's
     // stated work above it, in the measure of that tree. Else, and between the two sides of a vote, rule (4). What counts
-    // here was hashed on arrival, and it is at its window's difficulty before a body is asked (proven). An id says nothing
+    // here was hashed on arrival, and it is at its window's difficulty before a body is asked (proven), up to the first
+    // header under rules that the full table has not; a list with such a header is never taken. An id says nothing
     // of the difficulty and the parent stated beside it (shows): where the other's list is at hand, a share is one of both
     // only if that list shows the same header there; it then carries the other's own difficulty, which this list's window
     // has to give as well where it stands at x0 or above (proven). Without such a list (Joiner::weigh_list) the id decides,
@@ -1619,6 +1625,11 @@ private:
     // contradiction; an unresolved P_r (3) is non-service. The PRE headers,
     // once x0 is known, stay hash-linked with no PoW (P-43): (5) is skipped for
     // positions below x0.
+    // Where the full table has not the rules of the epoch that a header states, those rules can order the heights in another
+    // way, so (4) is not asked of it. (5) is, with the least difficulty: it ends a list of headers without work, however
+    // long, and it sets the least work with which such a list can stop this node (shown_work). So a chain whose rules lower
+    // the least difficulty is not known by its headers here.
+    bool has_rules(const CarrierHeader& h) const { return rules_of_table(in_.T, h.own.side.rules_epoch).has_value(); }
     bool pow_ok(const CarrierHeader& h) const {
         return h.own.side.t_origin >= in_.p.d_min && join_detail::header_path_ok(in_, h);
     }
@@ -1626,6 +1637,12 @@ private:
     // Adds one reply's headers below what is held; false: the attempt ended.
     bool take_headers(const ChainHeaders& r, const std::optional<Hash32>& stop) {
         if (r.status != LinkStatus::Served || r.headers.empty()) return fail(AttemptEnd::NotServed, "headers not served");
+        // another form than its own rules', which the table has: refused as a page that does not decode (PathbJoinLink)
+        if (std::any_of(r.headers.begin(), r.headers.end(),
+                        [&](const CarrierHeader& h) { return h.other_form && has_rules(h); })) {
+            rep_.strike += 1;
+            return fail(AttemptEnd::NotServed, "a header in another form than its rules'");
+        }
         // (1) the reply must link and end at stop
         for (std::size_t i = 1; i < r.headers.size(); ++i)
             if (r.headers[i].own.side.tip != receipt_id(r.headers[i - 1].own))
@@ -1635,9 +1652,9 @@ private:
             return fail(AttemptEnd::Contradiction, "claimed positions contradict");
         // (2)-(4) per header, oldest (lowest position) first; (5) is a separate pass (check_span_pow), run only on
         // the span [x0, L] so the PRE's hash-linked headers (no PoW, P-43) are not rejected before x0 is known.
-        std::optional<std::uint64_t> prev_h;
-        std::vector<std::uint64_t> page_h;  // h of the page's headers (check (3)): its records
-        page_h.reserve(r.headers.size());
+        std::vector<std::uint64_t> page_rec;  // the running greatest h of the page (check (3)): its records
+        page_rec.reserve(r.headers.size());
+        std::uint64_t H = 0, h0 = 0;  // that greatest h so far; h of the page's lowest header
         for (std::size_t i = 0; i < r.headers.size(); ++i) {
             const CarrierHeader& h = r.headers[i];
             const Hash32 id = receipt_id(h.own);
@@ -1646,23 +1663,26 @@ private:
             // (3) its P_r resolves, else non-service after P-53
             const std::optional<std::uint64_t> hh = h_of(h.own);
             if (!hh) return fail(AttemptEnd::NotServed, "a header's P_r not resolved");
-            // (4) h does not decrease along the chain (S1.3 #6)
-            if (prev_h && *hh < *prev_h) return fail(AttemptEnd::Header, "h decreases along the header chain");
-            prev_h = hh;
-            page_h.push_back(*hh);
+            // (4) h does not decrease along the chain (S1.3 #6), where the table has the header's rules
+            if (*hh < H && has_rules(h)) return fail(AttemptEnd::Header, "h decreases along the header chain");
+            if (i == 0) h0 = *hh;
+            H = std::max(H, *hh);
+            page_rec.push_back(H);
         }
         // (4) at the page boundary: the existing lowest held header's h >= this page's top h
-        if (lo_h_ && prev_h && *lo_h_ < *prev_h) return fail(AttemptEnd::Header, "h decreases at a page boundary");
-        lo_h_ = page_h.front();  // h at the new lowest position
+        if (lo_h_ && *lo_h_ < H && has_rules(hdr_.front()))
+            return fail(AttemptEnd::Header, "h decreases at a page boundary");
+        lo_h_ = h0;  // h at the new lowest position
         std::vector<CarrierHeader> merged = r.headers;
         merged.insert(merged.end(), hdr_.begin(), hdr_.end());
         hdr_ = std::move(merged);
-        heights_.insert(heights_.begin(), page_h.begin(), page_h.end());
         // the records, incremental: with (4) in the page and at its boundary every held record above is at least
-        // the page's top h, so only the page's own records are new (the running max of h within it)
-        std::vector<std::uint64_t> page_rec(page_h.size());
-        std::uint64_t H = 0;
-        for (std::size_t i = 0; i < page_h.size(); ++i) page_rec[i] = H = std::max(H, page_h[i]);
+        // the page's top h, so only the page's own records are new (the running max of h within it); above a header whose
+        // rules order the heights in another way those that stand lower rise to it
+        for (std::uint64_t& above : records_) {
+            if (above >= H) break;
+            above = H;
+        }
         records_.insert(records_.begin(), page_rec.begin(), page_rec.end());
         lo_pos_ = r.first_pos;
         return true;
@@ -2588,7 +2608,7 @@ private:
         for (std::uint64_t x = b.young ? 1 : x_pre_; x <= rep_.L; ++x) {
             std::uint64_t d = header_at(x)->own.side.t_origin;
             if (b.young || x >= b.x0) d = std::min(d, win.next_difficulty());
-            if (b.young || x > b.x1) w.add(heights_[x - lo_pos_], d);
+            if (b.young || x > b.x1) w.add(*rec(x), d);
             win.push(RetargetEntry{d, *rec(x)});
         }
         return w;
@@ -2619,6 +2639,7 @@ private:
             const std::optional<std::uint64_t> hh = h_of(h.own);
             if (!hh) return fail(AttemptEnd::NotServed, "a side header's P_r not resolved");
             const IndexAdd a = s.headers.add(s.server(), h, *hh, join_detail::header_path_ok(in_, h));
+            if (a == IndexAdd::Unencodable) return fail(AttemptEnd::NotServed, "a side header in another form");
             if (a == IndexAdd::Replaced) return fail(AttemptEnd::Contradiction, "a second variant of an id");
             if (a == IndexAdd::Added) fresh = true;
         }
@@ -2684,7 +2705,6 @@ private:
     std::vector<CarrierHeader> hdr_;  // positions lo_pos_ .. L
     std::uint64_t lo_pos_ = 0;
     std::deque<std::uint64_t> records_;  // H(x) for x in lo_pos_ .. L (take_headers, page by page)
-    std::deque<std::uint64_t> heights_;  // h(x), the same positions
     std::set<Hash32> phase_ids_;  // ids seen in the header phase (header check (2))
     std::optional<std::uint64_t> lo_h_;  // h at the current lowest held header (header check (4) at a page boundary)
     bool x0_known_ = false;       // x0 fixed by bounds(): below it the PRE is hash-linked, no PoW (header check (5))
@@ -2776,8 +2796,8 @@ public:
     bool compared() const { return servers_.begun() && best_.has_value() && servers_.closed() && open_servers() == 0; }
     // A chain of the node's own rose while it compares, each carrier of it verified here from the first position on, and no
     // server showed more, by the rule of the end (weigh_list): neither a completed chain nor a held list, whose headers
-    // prove their work. For the status line alone: the jobs on that chain go on either way, and which chain stays is decided
-    // at the end (hand_over).
+    // prove their work up to the first one under rules that the full table has not (proven). For the status line alone: the
+    // jobs on that chain go on either way, and which chain stays is decided at the end (hand_over).
     bool own_leads() const {
         const AdoptedChain* own = a();
         if (own == nullptr || (best_ && beats_own())) return false;
@@ -2859,11 +2879,13 @@ public:
         return next.value_or(0);
     }
     // A pair whose attempt met rules that this program has not is asked again only once that can change what this node does:
-    // no such chain counts more than A, or A's tip is another one. Its server's new link is a new pair. Until then the next
-    // attempt would read the same headers for the same answer.
+    // no such chain counts more than A, A's tip is another one, or its server showed a chain that this program can read
+    // (server_moved). Its server's new link is a new pair. Until then the next attempt would read the same headers for the
+    // same answer.
     void wake_sleepers() {
         if (other_) queue_.wake(other_rules_lead() ? std::optional<Hash32>(own_tip()) : std::nullopt);
     }
+    void server_moved(std::uint64_t server) { queue_.wake_server(server); }
     std::optional<Attempted> attempt_next() {
         wake_sleepers();
         if (begin()) return next_turn();

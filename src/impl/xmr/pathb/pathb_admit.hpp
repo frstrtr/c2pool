@@ -17,7 +17,7 @@
 //     #3   parent = tip held                                     DEFER ParentUnknown
 //          role Frame: parent's fork with the store's best chain
 //          (store.best_tip()) below base_pos                     DEFER OwnChainDeep
-//     #2   rules_epoch (frame_verdict, epoch_at (i))             STRIKE / DEFER
+//     #2   rules_epoch (frame_verdict, epoch_at (i))             STRIKE / DEFER / REFUSE
 //     #4   P_r                                                   DEFER / BAN the server
 //     #5   0 <= h - h(tip) <= Fresh                              REFUSE
 //     #6   h >= H(pos(tip))                                      else a receipt (PENDING)
@@ -1149,6 +1149,12 @@ inline std::optional<AdmitResult> epoch_row(const AdmitEnv& env, const Body& b, 
                 && other_side_of_vote(env.rp, tip.rs, x, b.r->side.rules_epoch, ea.epoch,
                                       env.full != nullptr ? *env.full : env.T))
                 return defer(Missing::Hold, row, idx);
+            // the next epoch at the very position where a passed vote that this program's table does not know takes
+            // effect: the first carrier by the new rules, or a receipt found for that position. It has no place here, and
+            // its sender is honest: refused, no strike. One carried by a carrier is struck as before
+            if (held && std::uint32_t{b.r->side.rules_epoch} == std::uint32_t{tip.rs.epoch_cur} + 1
+                && unknown_vote_at(env.rp, tip.rs, x, env.full != nullptr ? *env.full : env.T) == x)
+                return fail_row(env, AdmitVerdict::Refuse, row, basis, b.id, idx);
             return fail_row(env, AdmitVerdict::Strike, row, basis, b.id, idx);
         case FrameVerdict::Defer:
             return defer(ea.kind == EpochAtKind::Defer ? Missing::EpochGrace : Missing::Hold, row, idx);

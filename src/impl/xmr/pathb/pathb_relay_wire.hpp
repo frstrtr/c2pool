@@ -23,7 +23,9 @@
 //   0x52 FC_GETHEADERS  FH | from[32] | stop[32] | u16 max
 //   0x53 FC_HEADERS     FH | u64 first_pos | u16 n | n x header
 //                       header = u8 ver 3 | own body | u8 n_carried
-//                       | u128 cum_work_claim (LE); n_carried <= R_MAX
+//                       | u128 cum_work_claim (LE); n_carried <= R_MAX; one
+//                       that states an epoch other than 0 and holds a value
+//                       outside these is read by its places (read_other_form)
 //   0x41 FB_RECEIPTS    FH | u8 n | n x v3 receipt body (no length prefix);
 //                       1 <= n <= 1 + R_MAX
 //
@@ -152,8 +154,6 @@ inline FrameDecode fail(FrameWireError e, WireError b = WireError::None) { retur
 
 // ---------------------------------------------------------------------------
 // The carrier header (FC_HEADERS): u8 ver | own body | u8 n_carried | LE128
-// More receipts than R_MAX: refused where the header states epoch 0. Rules that a vote brought in can allow more, and a
-// program without them still has to read the header, to see that change; its carrier it refuses (decode_carrier_body_v3).
 // ---------------------------------------------------------------------------
 inline WireError read_carrier_header(BlobReader& r, std::uint64_t r_max, CarrierHeader& out) {
     std::uint8_t ver = 0;
@@ -162,10 +162,41 @@ inline WireError read_carrier_header(BlobReader& r, std::uint64_t r_max, Carrier
     CarrierHeader h;
     if (WireError e = read_receipt_body_v3(r, h.own); e != WireError::None) return e;
     if (!r.read_byte(h.n_carried)) return WireError::Truncated;
-    if (h.n_carried > r_max && h.own.side.rules_epoch == 0) return WireError::CarriedCount;
+    if (h.n_carried > r_max) return WireError::CarriedCount;
     if (!detail::get_le(r, h.cum_work_claim.lo) || !detail::get_le(r, h.cum_work_claim.hi)) return WireError::Truncated;
     out = std::move(h);
     return WireError::None;
+}
+// The same bytes where read_carrier_header refuses a value: read by their places alone, where the header states an epoch
+// other than 0. Rules that a vote brought in can allow another kind of payee, other fees, another owner field or more
+// receipts, and a program without them still has to read the header, to see that change. Kept are the hashed blob, the
+// depth of the branch (as many empty hashes: the size rules of a header read their number), the epoch, the difficulty and
+// the parent; nothing else of it is judged or kept, and it is never encoded (header_bytes), so neither indexed, stored nor
+// served. Its carrier is refused as before (decode_carrier_body_v3). false: not such a header.
+inline bool read_other_form(BlobReader& r, CarrierHeader& out) {
+    std::uint8_t ver = 0, blob_len = 0, depth = 0, side_ver = 0;
+    CarrierHeader h;
+    SideDataV3& s = h.own.side;
+    if (!r.read_byte(ver) || ver != kCarrierBodyVersion || !r.read_byte(blob_len) || blob_len > kHashingBlobMaxBytes
+        || detail::read_hashing_blob(r, blob_len, h.own.blob) != WireError::None)
+        return false;
+    if (!r.skip(kExtraNonceBytes) || !r.read_byte(depth) || !r.skip(depth * kHashBytes)) return false;
+    h.own.branch.resize(depth);  // after the skip: no more bytes than the frame held
+    std::uint16_t fee_rate = 0;
+    if (!r.read_byte(side_ver) || side_ver != kSideDataV3Version || !r.skip(side_v3::kRulesEpochOff - side_v3::kPoolIdOff)
+        || !detail::get_le(r, s.rules_epoch) || s.rules_epoch == 0 || !r.skip(side_v3::kTOriginOff - side_v3::kBallotOff)
+        || !detail::get_le(r, s.t_origin) || !detail::get_hash(r, s.tip)
+        || !r.skip(side_v3::kFeeRateOff - side_v3::kReceiptsRootOff) || !detail::get_le(r, fee_rate)
+        || !r.skip(side_v3::kSize - side_v3::kOwnerOff))
+        return false;
+    for (int k = 0; k < (fee_rate > 0 ? 2 : 1); ++k) {  // payee_ref, owner_ref: kind, length, that many bytes
+        std::uint8_t len = 0;
+        if (!r.skip(kU8Bytes) || !r.read_byte(len) || !r.skip(len)) return false;
+    }
+    if (!r.skip(kU64Bytes + kU8Bytes + 2 * kU64Bytes)) return false;  // reward_total, n_carried, cum_work_claim
+    h.other_form = true;
+    out = std::move(h);
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -316,8 +347,11 @@ inline FrameDecode decode_fc_headers(std::span<const std::uint8_t> f, std::uint3
     if (!detail::get_le(r, q.first_pos) || !detail::get_le(r, n)) return rw_detail::fail(FrameWireError::Truncated);
     for (std::size_t i = 0; i < n; ++i) {
         CarrierHeader h;
-        if (const WireError e = read_carrier_header(r, p.r_max, h); e != WireError::None)
-            return rw_detail::fail(FrameWireError::Body, e);
+        const BlobReader at = r;
+        if (const WireError e = read_carrier_header(r, p.r_max, h); e != WireError::None) {
+            r = at;
+            if (!read_other_form(r, h)) return rw_detail::fail(FrameWireError::Body, e);
+        }
         q.headers.push_back(std::move(h));
     }
     if (r.remaining() != 0) return rw_detail::fail(FrameWireError::Trailing);

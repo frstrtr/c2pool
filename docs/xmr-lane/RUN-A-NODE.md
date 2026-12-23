@@ -1181,12 +1181,29 @@ the vote no more, and the node gives work on it, unless it knows of a chain with
 the new rules that holds more work.
 
 The same node gives no work either when it was off at the change, or is empty, or
-goes over to another chain without the vote, as long as it has seen a chain with
-the new rules that holds more work than its own. The work of that chain it checks
-itself, header by header. What stands behind the headers past the change it cannot
-check, for it does not know those rules. So what a peer only says stops no node,
-and neither does a chain with less work. Nothing of this is stored: a restarted
-node gives work on its own chain until it has checked such a chain again.
+goes over to another chain without the vote, as long as it has seen headers with
+the new rules that hold more work than its own chain at the same Monero heights.
+It computes the hash of each of these headers itself, and none may be below the
+pool's least difficulty: a peer's word alone stops no node. What stands behind the
+headers past the change it cannot check, for it does not know those rules. An
+empty node, or one whose chain ends below those heights, has no work of its own to
+set against them. The least that stops it is 3,336 headers in a row at the least
+difficulty, some 61 million hashes. It then gives no work, its miners' connections
+stay closed, and it goes on asking its peers for the pool's chain. The stop ends
+when the node's own chain holds more work at those heights, or when it takes a
+chain that does. Both need an honest peer: without one the stop does not end by
+itself. Nothing of it is stored: a restarted node gives work on its own chain until
+it has checked such headers again.
+
+It cannot see every change. A vote that changes the form of a share's header, how
+its number or its hash is made, that lowers the least difficulty of a share, or
+that changes how nodes greet each other and serve headers and the shares from
+before the change, can be invisible to it: a node that was off then works for
+nothing until its owner updates it. Where a vote changes the difficulty, the order
+of heights, the time or the size of a share, a node on a lighter chain without the
+vote goes on working there, apart from the pool. And any node that was off works
+for nothing from its first job until it has read the first pages of the pool's
+chain. So look for a new release before you start a node that was off for long.
 
 A start that prints `store: the pool's rules changed at position <H> and this
 store's chain kept the old ones (epoch <e>): the node goes on with its chain,

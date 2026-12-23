@@ -175,8 +175,46 @@ void fc_headers() {
           "(5) a header with n_carried 17 > R_MAX refused");
     over.headers[1].own.side.rules_epoch = 1;
     const std::optional<std::vector<std::uint8_t>> later = pb::encode_fc_headers(over, 1u << 20);
-    check(later && pb::decode_fc_headers(*later, kChain, 1u << 20, kP, d).ok() && d == over,
-          "(5) a header with n_carried 17 that states epoch 1 is read: later rules can allow more");
+    // read by its places: the number, the depth of the branch, the epoch, the difficulty and the parent, nothing else, and
+    // no bytes to store or serve
+    const auto by_places = [&](const std::vector<std::uint8_t>& g) {
+        if (!pb::decode_fc_headers(g, kChain, 1u << 20, kP, d).ok() || d.headers.size() != 3) return false;
+        const pb::CarrierHeader& h = d.headers[1];
+        pb::CarrierHeader want;
+        want.own.blob = over.headers[1].own.blob;
+        want.own.branch.resize(over.headers[1].own.branch.size());
+        want.own.side.rules_epoch = 1;
+        want.own.side.t_origin = over.headers[1].own.side.t_origin;
+        want.own.side.tip = over.headers[1].own.side.tip;
+        want.other_form = true;
+        return !want.own.branch.empty() && h == want && !pb::header_bytes(h) && !pb::header_digest(h) && d.headers[0] == r.headers[0]
+               && d.headers[2] == r.headers[2];
+    };
+    check(later && by_places(*later), "(5) a header with n_carried 17 that states epoch 1 is read by its places");
+    // a value that these rules refuse, at its old place in the side data of header 1 or in the ref behind them
+    struct Refused {
+        const char* name;
+        std::size_t at;  // from the side data on
+        std::uint8_t value;
+        pb::WireError error;
+    };
+    for (const Refused& v : {Refused{"another payee kind", pb::side_v3::kSize, 9, pb::WireError::PayeeRefKind},
+                             Refused{"a fee above the limit", pb::side_v3::kGiveAuthorOff + 1, 0xff,
+                                     pb::WireError::GiveAuthorRange},
+                             Refused{"an owner without a fee", pb::side_v3::kOwnerOff, 1, pb::WireError::OwnerIdentity}}) {
+        over = r;
+        for (const std::uint16_t epoch : {std::uint16_t{0}, std::uint16_t{1}}) {
+            over.headers[1].own.side.rules_epoch = epoch;
+            std::vector<std::uint8_t> g = pb::encode_fc_headers(over, 1u << 20).value();
+            // header 1: ver, blob_len, the blob, the extra nonce, the depth, the branch, the side data
+            const std::size_t h1 = 16 + h0.size(), branch = over.headers[1].own.branch.size() * pb::kHashBytes;
+            g[h1 + 2 + g[h1 + 1] + pb::kExtraNonceBytes + 1 + branch + v.at] = v.value;
+            const bool read = by_places(g);
+            check(epoch == 1 ? read : pb::decode_fc_headers(g, kChain, 1u << 20, kP, d).body_error == v.error,
+                  std::string("(5) a header with ") + v.name + (epoch == 1 ? " that states epoch 1 is read by its places"
+                                                                           : " that states epoch 0 is refused"));
+        }
+    }
     const std::size_t one = 16 + h0.size();
     std::size_t p1 = 0;
     const std::optional<std::vector<std::uint8_t>> small = pb::encode_fc_headers(r, one, &p1);

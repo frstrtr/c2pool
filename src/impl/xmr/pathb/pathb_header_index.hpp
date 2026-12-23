@@ -63,12 +63,17 @@ struct CarrierHeader {
     ReceiptBodyV3 own;
     std::uint8_t n_carried = 0;
     ::c2pool::xmr::native::U128 cum_work_claim{};
+    // Read by its places (pathb_relay_wire.hpp, read_other_form): own holds the hashed blob, the depth of the branch, the
+    // epoch, the difficulty and the parent alone. For the comparison of chains, no more: it has no bytes here.
+    bool other_form = false;
 
     friend bool operator==(const CarrierHeader&, const CarrierHeader&) = default;
 };
 
-// The header bytes: u8 ver | own body | u8 n_carried | LE128 cum_work_claim.
+// The header bytes: u8 ver | own body | u8 n_carried | LE128 cum_work_claim. nullopt: not encodable, or one whose other
+// values were not read.
 inline std::optional<std::vector<std::uint8_t>> header_bytes(const CarrierHeader& h) {
+    if (h.other_form) return std::nullopt;
     std::vector<std::uint8_t> out;
     out.push_back(kCarrierBodyVersion);
     if (encode_receipt_body_v3(h.own, out) != WireError::None) return std::nullopt;

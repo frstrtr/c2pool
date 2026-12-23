@@ -2543,7 +2543,11 @@ public:
             return out;
         }
         HeadersReply rep;
-        const bool decoded = decode_fc_headers(frame, cfg_.identity.chain_id, frame_bytes_headers(), cfg_.p, rep).ok();
+        // a header in another form than its own rules', which the table has, does not decode
+        const bool decoded = decode_fc_headers(frame, cfg_.identity.chain_id, frame_bytes_headers(), cfg_.p, rep).ok()
+                             && std::none_of(rep.headers.begin(), rep.headers.end(), [this](const CarrierHeader& h) {
+                                    return h.other_form && has_rules(h.own.side.rules_epoch);
+                                });
         // a reply whose first header's parent is not the open request's `from` answers no request of this node: DROP
         // (no verdict, no token); the open request and its P-53 clock stay
         if (decoded && !rep.headers.empty() && rep.headers.front().own.side.tip != it->second.from) {
@@ -2684,9 +2688,12 @@ public:
         for (std::size_t i = 0; i < side.size(); ++i) {
             const SideHeader& sh = side[i];
             if (sh.check != HeaderCheck::Passed) {
-                // #7 or #8 at a header that states such rules: they can set both in another way, so it is judged neither good
-                // nor bad. The page ends before it, no token; what stands below is taken, so this node comes up to the change
-                if (k == i + 1 && (pow_row == 7 || pow_row == 8) && !has_rules(rep.headers[i].own.side.rules_epoch)) {
+                // #6, #7 or #8 at a header that states such rules: they can set each in another way, so it is judged neither
+                // good nor bad. The page ends before it, no token; what stands below is taken, so this node comes up to the
+                // change. #6 fails before pow_ok runs on the header
+                const bool low = k == i && ann[i].parent == (i == 0 ? fo.last : ann[i - 1].id);
+                if ((low || (k == i + 1 && (pow_row == 7 || pow_row == 8)))
+                    && !has_rules(rep.headers[i].own.side.rules_epoch)) {
                     cut = true;
                     rep.headers.erase(rep.headers.begin() + static_cast<std::ptrdiff_t>(i), rep.headers.end());
                     ann.erase(ann.begin() + static_cast<std::ptrdiff_t>(i), ann.end());
@@ -4537,9 +4544,11 @@ private:
         f.cause = *r.missing;
         f.claim_based = r.claim_based;
         f.walked = r.walked;
+        std::optional<std::uint32_t> epoch;  // the one the carrier states
         if (r.carrier) {
             f.id = receipt_id(r.carrier->own);
             f.parent = r.carrier->own.side.tip;
+            epoch = r.carrier->own.side.rules_epoch;
         } else {
             CarrierBodyV3 c;
             if (frame.size() > kFrameHeaderBytes
@@ -4548,6 +4557,7 @@ private:
                            == WireError::None) {
                 f.id = receipt_id(c.own);
                 f.parent = c.own.side.tip;
+                epoch = c.own.side.rules_epoch;
             }
         }
         if (placed_copy(f.id, frame)) return;  // a byte-identical copy of a placed carrier: not parked
@@ -4571,6 +4581,8 @@ private:
         if (*r.missing == Missing::ParentUnknown && stored && id != Hash32{} && peers_.count(peer) != 0
             && parent_asked_.count(id) == 0 && follows_peers()) {
             moved_to_[peer] = id;
+            // on rules that this program has: its join pair, asleep behind a chain without them, is asked again
+            if (epoch && has_rules(*epoch)) joiner_->server_moved(peer);
         }
         // a node that compares: the same, for the catch-up that follows (named_tips)
         if (*r.missing == Missing::ParentUnknown && stored && id != Hash32{} && peers_.count(peer) != 0

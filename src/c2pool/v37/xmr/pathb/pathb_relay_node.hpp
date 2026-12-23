@@ -5438,7 +5438,8 @@ private:
             bool done_any = false;
             // a late node follows the chains its linked peers move to: the newest carrier of each is the stop of the
             // comparison with it; a peer with none open gets one, asked a full abandon timeout after its last ask. A pair
-            // at the joiner needs none: each of its attempts asks for the server's chain of that moment
+            // at the joiner needs none: each of its attempts asks for the server's chain of that moment, and one asleep
+            // behind rules that this program has not wakes at such a carrier under rules that it has (server_moved)
             for (const auto& [p, tip] : node_->moved_to()) {
                 const auto ho = handed_over_.find(p);
                 if (node_->holds_tip(tip) || (ho != handed_over_.end() && node_->pair_lives(ho->second, p))) continue;
