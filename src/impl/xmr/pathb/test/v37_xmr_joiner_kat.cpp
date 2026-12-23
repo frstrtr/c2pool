@@ -2358,7 +2358,15 @@ void latejoin() {
         return sh;
     };
     KatNode o(net, kJ0, rp), c(net, kJ0, rp), a(net, kJ0, rp, T);
-    grow(o, 8500, voted({0, 4}));
+    grow(o, 2999, voted({0, 4}));
+    KatNode neither(o);  // o's chain to 2,999, then the new epoch at 3,000 and the old one again above it
+    grow(o, 8500 - 2999, voted({0, 4}));
+    ChainShape once = voted({0, 4});
+    once.tweak = [old = once.tweak](pb::ReceiptBodyV3& r, std::uint64_t x) {
+        old(r, x);
+        if (x == 3000) r.side.rules_epoch = 1;
+    };
+    grow(neither, 4600 - 2999, once);
     grow(c, 4600, voted({1}));
     ChainShape up;  // the release's chain: activated at 1,499
     up.tweak = [h0](pb::ReceiptBodyV3& r, std::uint64_t x) {
@@ -2489,6 +2497,15 @@ void latejoin() {
                       js->tree->epoch_table().attempts.empty() && js->tree->best().rs.epoch_cur == 0,
               "cform_back: only the old chain is there: the first attempt reads it with the older table and adopts it" +
                       tail(one));
+        // the epoch never falls along a chain: one that states the new epoch at 3,000 and the old one above it keeps to neither
+        // side. It is read with the older table; the full one says that 3,000 states the vote's other side
+        KatServer sn(neither, 259);
+        OneJoin mix = back({&sn});
+        mix.r = mix.j->run_next();
+        check(at_pos(neither, 2999) == at_pos(o, 2999) && at_pos(neither, 3000) != at_pos(o, 3000) && waits(mix, sn) &&
+                      mix.r->span.x1 + 1 < 3000 && mix.r->at == 3000,
+              "cform_back: a chain that takes the new epoch and leaves it again is not adopted: the attempt ends where it "
+              "states the other side's epoch, not served, no token, the server kept" + tail(mix));
         so.top = 4600;
         sa.top = 4900;
         OneJoin two = back({&so, &sa});
@@ -4309,6 +4326,1024 @@ void claimread() {
                   + desc(rj) + ", A " + desc(ra) + ")");
 }
 
+// ---------------------------------------------------------------------------
+// chainrose: a node with no chain begins an attempt, and its own chain rises while the first FC_GETHEADERS is out, or
+// later, while the bodies are asked. The attempt reads that chain where it records L: a tip it holds ends the attempt, and
+// a lesser candidate does not replace it; one that rose later is read at the end. The chains are young: two and three body
+// batches long.
+// ---------------------------------------------------------------------------
+const std::uint64_t kBatch = 1 + pb::kRuledLaneParams.r_max;  // one FC_GETCARRIER
+
+void chainrose() {
+    JoinNet net(rows_for(4 * kBatch));
+    KatNode a(net, kJ0), o(net, kJ0);
+    ChainShape other;
+    other.nonce0 = 700000;
+    grow(a, 2 * kBatch);
+    grow(o, 3 * kBatch, other);
+    enum class Rise { HoldsL, CountsMore, Later };
+    for (const Rise rise : {Rise::HoldsL, Rise::CountsMore, Rise::Later}) {
+        const bool same = rise == Rise::HoldsL, later = rise == Rise::Later;
+        const std::string tag = same    ? "chainrose (the own chain holds L)"
+                                : later ? "chainrose (the own chain counts more, risen while the bodies are asked)"
+                                        : "chainrose (the own chain counts more)";
+        FullChain own(same ? a : o);
+        KatServer s(a, 301);
+        JoinerEnv je(net);
+        pb::Joiner j(je.in, kP53);
+        s.before = [&](KatServer& k) {
+            if (later ? k.header_requests == 1 && k.body_requests == 0 : k.header_requests == 0) j.set_own_chain(&own);
+        };
+        j.offer(s.best_id(), s);
+        check(j.a() == nullptr, tag + ": no chain when the attempt begins");
+        const std::optional<pb::AttemptReport> r = j.run_next();
+        const std::string what = r ? ": " + rep_desc(*r) : std::string(": no attempt");
+        if (same) {
+            check(r && r->end == pb::AttemptEnd::OutOfScope && r->what == "L held by A" && s.body_requests == 0,
+                  tag + ": the attempt ends at the first reply, no body asked" + what);
+        } else {
+            if (later)
+                check(r && r->end == pb::AttemptEnd::Completed && !r->a_profile_read,
+                      tag + ": the attempt completes, that chain not read by it" + what);
+            else
+                check(r && r->end == pb::AttemptEnd::Completed && r->a_profile_read && r->a_profile
+                              && same_profile(*r->a_profile, *own.bound_work()),
+                      tag + ": the attempt completes with that chain's bound work read" + what);
+            check(!j.last_switch().adopted && !j.last_switch().replaced,
+                  tag + ": the lesser candidate does not replace it");
+        }
+        check(j.a() == &own && j.adopted() == nullptr, tag + ": the node keeps its own chain");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// waitset: whose chains a node compares before it takes one, and each server's clock (JoinServers). A server is its
+// address; S grows until each listed address was tried once; where none answered it is the servers linked then.
+// ---------------------------------------------------------------------------
+const std::uint64_t kFirst = pb::ceil_div(kNrt + kSpan, 623);  // 6: the smallest span's headers, 623 in the smallest frame
+
+void waitset() {
+    const std::uint64_t ms = kP53 * 1000;
+    const auto member = [](const pb::JoinServers& s, std::uint64_t peer) { return s.of(peer) != nullptr && s.of(peer)->member; };
+    // the links that make S: a listed address, whoever dialled; a learned one is not in it while a listed one answered
+    {
+        pb::JoinServers s;
+        check(!s.told(), "waitset: nobody named a server: no comparison");
+        s.set_tried(false);
+        s.link(1, "10.0.0.1:18", true, true, 0);
+        s.link(2, "10.0.0.2:18", true, false, 0);   // listed, and it dialled this node
+        s.link(3, "10.0.0.3:18", false, true, 0);   // learned, and this node dialled it
+        s.begin(kFirst);
+        check(s.told() && member(s, 1) && member(s, 2) && !member(s, 3) && s.members() == 2 && s.incoming_only() == 1,
+              "waitset: S is the listed addresses, whoever dialled whom; one of them known only by an incoming link");
+        s.link(4, "10.0.0.4:18", true, true, 0);
+        check(member(s, 4) && s.members() == 3, "waitset: an own dial that comes up while the comparison goes on joins S");
+        s.set_tried(true);
+        s.link(5, "10.0.0.5:18", true, true, 0);
+        s.link(6, "10.0.0.6:18", false, false, 0);
+        check(s.closed() && !member(s, 5) && !member(s, 6) && !member(s, 3) && s.members() == 3,
+              "waitset: once each listed address was tried S does not grow");
+        check(s.of(1)->clock.headers == kFirst && s.of(1)->clock.limit_ms(kP53) == kFirst * ms,
+              "waitset: before its chain is known a server has the smallest span's requests");
+    }
+    // no listed address answered: the servers linked when the last one was tried, and no later one
+    {
+        pb::JoinServers s;
+        s.set_tried(false);
+        s.link(1, "10.0.1.1:18", false, false, 0);
+        s.link(2, "", false, false, 0);  // no address known: a server of its own
+        s.begin(kFirst);
+        check(s.members() == 0 && !s.closed(), "waitset: while a listed address is not tried nobody else is in S");
+        s.set_tried(true);
+        s.link(3, "10.0.1.3:18", false, false, 0);
+        check(s.closed() && member(s, 1) && member(s, 2) && !member(s, 3) && s.members() == 2 && s.incoming_only() == 2,
+              "waitset: no listed address answers: S is the servers linked then, a later one is not in it");
+    }
+    // one clock by address: a new link id is the same server; the time without a link is on it; a verdict ends it
+    {
+        pb::JoinServers s;
+        s.link(1, "10.0.2.1:18", true, true, 0);
+        s.begin(kFirst);
+        s.of(1)->clock.spent_ms = 3 * ms;
+        s.unlink(1, 5 * ms);
+        const auto at = s.all().find("10.0.2.1:18");
+        const pb::JoinServers::Server* gone = at != s.all().end() ? &at->second : nullptr;
+        check(gone != nullptr && s.of(1) == nullptr && gone->member && gone->away && pb::JoinServers::open(*gone, kP53, 5 * ms)
+                      && pb::JoinServers::open(*gone, kP53, 7 * ms) && !pb::JoinServers::open(*gone, kP53, 8 * ms),
+              "waitset: a server that left holds until its clock is spent, its absence counted");
+        s.link(9, "10.0.2.1:18", true, false, 6 * ms);
+        check(gone != nullptr && s.of(9) == gone && !gone->away && gone->clock.spent_ms == 4 * ms && gone->dialled
+                      && s.members() == 1,
+              "waitset: back under another link id it is the same server, with the time it spent");
+        s.of(9)->done = true;
+        check(gone != nullptr && !pb::JoinServers::open(*gone, kP53, 6 * ms),
+              "waitset: a server with its verdict holds nothing");
+        s.end();
+        check(!s.begun() && s.members() == 0 && s.of(9) != nullptr && s.of(9)->clock.spent_ms == 0,
+              "waitset: the end of the comparison leaves the links and no clock");
+    }
+    // a link named again under another address is a link of that server alone
+    {
+        pb::JoinServers s;
+        s.link(1, "10.0.4.1:18", false, false, 0);
+        s.link(1, "pool.name:18", true, false, 0);
+        s.begin(kFirst);
+        check(s.all().size() == 1 && s.of(1) != nullptr && s.of(1)->listed && s.of(1)->links.size() == 1 && s.members() == 1
+                      && s.addr_of(1) == "pool.name:18",
+              "waitset: a link named again under another address leaves its old server");
+    }
+    // the limit is the requests the server's own chain needs
+    {
+        pb::ServerClock c;
+        c.headers = kFirst;
+        c.header_page(kFirst);
+        check(c.limit_ms(kP53) == (kFirst + 1) * ms, "waitset: a list that goes on past the first count has one request more");
+        c.list(9, 201);
+        check(c.limit_ms(kP53) == 210 * ms, "waitset: with its list held: 9 header requests and 201 more, 2,310 s");
+        c.list(5, 100);
+        c.needs(202);
+        c.needs(202);
+        check(c.limit_ms(kP53) == 211 * ms, "waitset: a later list lowers no limit; the same need again raises none");
+        pb::JoinServers s;
+        s.link(1, "10.0.4.1:18", true, true, 0);
+        s.begin(kFirst);
+        s.of(1)->clock.list(1, 1);
+        check(s.of(1)->clock.limit_ms(kP53) == kFirst * ms && s.of(1)->clock.headers + s.of(1)->clock.rest == 2,
+              "waitset: a short chain's list does not lower the limit under the one before it was held");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// turns: an attempt in two turns (JoinAttempt::headers_turn, bodies_turn), each server on its own clock: the verdict on
+// headers, the difficulty of each header, bodies from another server that showed the same headers.
+// ---------------------------------------------------------------------------
+// n's best chain at the positions from .. to, as a finished attempt counts it.
+pb::BoundWork counted(const KatNode& n, std::uint64_t from, std::uint64_t to) {
+    pb::BoundWork w;
+    for (std::uint64_t x = from; x <= to; ++x) {
+        const pb::CarrierNode* c = n.tree.find(at_pos(n, x));
+        w.add(c->h, c->d);
+    }
+    return w;
+}
+pb::JoinAttempt::Best best_of(const pb::BoundWork& w) {
+    pb::JoinAttempt::Best b;
+    b.work = &w;
+    return b;  // the tip id zero: an equal sum stays with it
+}
+std::string turn_desc(const std::optional<pb::AttemptReport>& r) {
+    return r ? ": " + rep_desc(*r) : std::string(": the list is held");
+}
+
+void turns() {
+    JoinNet net(900);
+    KatNode a(net, kJ0);
+    const std::uint64_t L = 3 * kBatch;
+    grow(a, L);
+    const std::uint64_t d = a.P.d_min;
+    const auto clock = [] {
+        pb::ServerClock c;
+        c.headers = kFirst;
+        return c;
+    };
+    // no best so far: no verdict, the list waits for its bodies; its limit is its own chain's requests
+    {
+        JoinerEnv je(net);
+        KatServer s(a, 311);
+        s.reply_ms = 1000;
+        pb::ServerClock c = clock();
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        const std::optional<pb::AttemptReport> h = att.headers_turn(s.best_id(), c, {});
+        check(!h && s.header_requests == 1 && s.body_requests == 0 && c.list_held && c.headers == 1 && c.rest == L / kBatch
+                      && c.spent_ms == 1000 && att.top() == L && same_profile(att.stated(), counted(a, 1, L)),
+              "turns: a header list with nothing to compare with is held: one page, then " + std::to_string(c.rest) +
+                      " body requests; its stated work is the chain's" + turn_desc(h));
+        const pb::AttemptReport r = att.bodies_turn({{&s, &c}});
+        check(r.end == pb::AttemptEnd::Completed && r.state && r.state->tip() == at_pos(a, L) && r.L == L
+                      && same_profile(*r.state->bound_work(), att.stated()) && c.spent_ms == 1000 * s.requests,
+              "turns: its bodies' turn completes at L; the finished work is what the headers stated: " + rep_desc(r));
+    }
+    // a verdict on headers: lesser than the best so far, no body asked; the very sum is no more either
+    for (const std::uint64_t more : {std::uint64_t{1}, std::uint64_t{0}}) {
+        JoinerEnv je(net);
+        KatServer s(a, 312);
+        pb::ServerClock c = clock();
+        pb::BoundWork best = counted(a, 1, L);
+        if (more != 0) best.add(best.lowest().value_or(0), d);
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        const std::optional<pb::AttemptReport> h = att.headers_turn(s.best_id(), c, best_of(best));
+        check(h && h->end == pb::AttemptEnd::Lesser && s.body_requests == 0 && s.bucket_requests == 0,
+              "turns: a list that counts no more than the best is released on its headers, no body asked" + turn_desc(h));
+    }
+    // a young chain is judged when its position 1 is held, not on the pages above it: the best counts more than the top
+    // page's heights and less than the chain
+    {
+        JoinerEnv je(net);
+        const std::uint64_t header = 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
+        je.in.headers_frame_bytes = pb::kJoinHeadersFrameHead + kBatch * header;  // a page: one batch of headers
+        KatServer s(a, 313);
+        s.max_size_frame = je.in.headers_frame_bytes;
+        pb::ServerClock c = clock();
+        pb::BoundWork best;
+        best.add(kLaneB0, d);
+        for (std::uint64_t i = 0; i < 2 * kBatch; ++i) best.add(a.node(at_pos(a, L)).h, d);
+        const pb::BoundWork page = counted(a, 2 * kBatch + 1, L), whole = counted(a, 1, L);
+        const pb::Hash32 tip = at_pos(a, L);
+        check(!pb::candidate_replaces(page, tip, best, {}) && pb::candidate_replaces(whole, tip, best, {}),
+              "turns (young): setup (the top page counts less than the best, the chain more)");
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        const std::optional<pb::AttemptReport> h = att.headers_turn(s.best_id(), c, best_of(best));
+        check(!h && s.header_requests == 3 && c.headers == 3,
+              "turns (young): no verdict before position 1 is held: the chain counts more, its list is held" + turn_desc(h));
+    }
+    // a header that states more than its window's difficulty: the hash at the stated one passes, the list does not
+    {
+        JoinerEnv je(net);
+        KatServer s(a, 314);
+        s.on_headers = [&](const pb::Hash32&, pb::ChainHeaders& out) { out.headers.back().own.side.t_origin += d; };
+        pb::ServerClock c = clock();
+        const pb::BoundWork best = counted(a, 1, L);
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        const std::optional<pb::AttemptReport> h = att.headers_turn(s.best_id(), c, best_of(best));
+        check(h && h->end == pb::AttemptEnd::Header && h->row == pb::RowId::R8 && h->at == L && s.body_requests == 0,
+              "turns: a list that counts more by a raised difficulty ends at that header, no body asked" + turn_desc(h));
+    }
+    // bodies from another server that showed the same headers: each request on the clock of the server it went to; a body
+    // that is not its header is charged to the server that sent it
+    {
+        KatNode o(net, kJ0);
+        ChainShape other;
+        other.nonce0 = 710000;
+        grow(o, L, other);
+        JoinerEnv je(net);
+        KatServer own(a, 321), bad(a, 322), good(a, 323), far(o, 324);
+        pb::ServerClock c1 = clock(), c2 = clock(), c3 = clock(), c4 = clock();
+        pb::JoinAttempt att(je.in, own, kP53, nullptr), at2(je.in, bad, kP53, nullptr), at3(je.in, good, kP53, nullptr),
+                at4(je.in, far, kP53, nullptr);
+        const bool held = !att.headers_turn(own.best_id(), c1, {}) && !at2.headers_turn(bad.best_id(), c2, {})
+                          && !at3.headers_turn(good.best_id(), c3, {}) && !at4.headers_turn(far.best_id(), c4, {});
+        check(held && at2.shows(att, att.bodies_from()) && at3.shows(att, att.bodies_from()) && !at4.shows(att, att.bodies_from()),
+              "turns: two servers show the same headers, a third another chain's");
+        own.reply_ms = 1000;
+        bad.reply_ms = 2000;
+        good.reply_ms = 3000;
+        own.carriers_withheld = [](std::uint64_t pos) { return pos > kBatch; };
+        bad.on_bodies = [](const std::vector<pb::Hash32>&, pb::CarrierFrames& out) {
+            if (!out.bodies.empty()) ++out.bodies.back().own.side.t_origin;
+        };
+        const pb::AttemptReport r = att.bodies_turn({{&own, &c1}, {&bad, &c2}, {&good, &c3}});
+        check(r.end == pb::AttemptEnd::Completed && r.what.empty() && r.at_fault == std::vector<std::uint64_t>{322},
+              "turns: the bodies one server withholds come from another; the server that sent a wrong one is at fault: " +
+                      rep_desc(r));
+        check(own.body_requests == 2 && bad.body_requests == 1 && good.body_requests == 2 && c1.spent_ms == 2 * 1000
+                      && c2.spent_ms == 2000 && c3.spent_ms == 2 * 3000,
+              "turns: each server is charged its own requests (" + std::to_string(own.body_requests) + ", " +
+                      std::to_string(bad.body_requests) + ", " + std::to_string(good.body_requests) + ")");
+        const pb::AttemptReport q = att.bodies_turn({{&own, &c1}, {&bad, &c2}});
+        check(q.end == pb::AttemptEnd::Contradiction && q.at_fault == std::vector<std::uint64_t>{322} && q.server == 321,
+              "turns: with no other server left the end is charged to the sender, not to the chain's first server: " +
+                      rep_desc(q));
+    }
+    // a server whose clock is spent is asked nothing; each request before that is told what the clock has left
+    {
+        JoinerEnv je(net);
+        KatServer s(a, 331);
+        s.reply_ms = kP53 * 1000;
+        pb::ServerClock c = clock();
+        std::uint64_t told = 0;
+        s.before = [&](KatServer& k) { told += k.left_ms == std::optional<std::uint64_t>(c.limit_ms(kP53) - c.spent_ms) ? 1 : 0; };
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        const bool held = !att.headers_turn(s.best_id(), c, {});
+        c.spent_ms = c.limit_ms(kP53) - kP53 * 1000;  // one request left
+        const pb::AttemptReport r = att.bodies_turn({{&s, &c}});
+        check(held && r.end == pb::AttemptEnd::NotServed && r.clock_spent && s.body_requests == 1,
+              "turns: at its limit the server is asked nothing more: " + rep_desc(r));
+        check(told == s.requests && s.requests == 2 && !s.left_ms,
+              "turns: each request is told what its server's clock has left, and nothing stays told after it (" +
+                      std::to_string(told) + " of " + std::to_string(s.requests) + ")");
+    }
+}
+
+// spanverdict: the verdict on headers of a chain that is not young. It counts the positions above x1, and is read once it
+// is sure that the attempt cannot turn to the young path, which counts others.
+void spanverdict() {
+    JoinNet net(900);
+    KatNode a(net, kJ0);
+    // the shortest pool in which the lowest prefix record has a sealed bin (12 carriers a height), by pre_start: H at
+    // x0 - 1 - J_0 is F + (F + Fresh) - 1 above b0
+    const std::uint64_t F = a.P.open_bins, fr = F + a.P.fresh_max;
+    const std::uint64_t L = 12 * (F + fr - 1) + 1 + kJ0 + (kSpan - 1) + kNrt;
+    grow(a, L);
+    const auto run = [&](std::uint64_t top, bool young, const pb::BoundWork& best, KatServer& s) {
+        JoinerEnv je(net);
+        s.top = top;
+        pb::ServerClock c;
+        c.headers = kFirst;
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        att.set_force_young(young);
+        return att.headers_turn(s.best_id(), c, best_of(best));
+    };
+    // L of the chain: the fallback is closed
+    {
+        const pb::SpanBounds b = span_of(L, h_pos).bounds;
+        pb::BoundWork best = counted(a, b.x1 + 1, L);
+        best.add(best.lowest().value_or(0), a.P.d_min);
+        KatServer s(a, 341);
+        const std::optional<pb::AttemptReport> h = run(L, false, best, s);
+        const std::uint64_t pages = pb::ceil_div(L + 1 - (b.x0 - kNrt), kJ0);
+        check(!b.young && h && h->end == pb::AttemptEnd::Lesser && s.header_requests == pages && s.body_requests == 0,
+              "spanverdict: lesser over the positions above x1: released after the pages down to x0 - N_rt (" +
+                      std::to_string(s.header_requests) + ")" + turn_desc(h));
+    }
+    // with nothing to compare with, its list is held after the same pages. The prefix below them is read at the bodies' turn,
+    // each of its requests beside the counted ones, and the attempt completes on it
+    {
+        const pb::SpanBounds b = span_of(L, h_pos).bounds;
+        const pb::PreStart ps = pb::pre_start(
+                a.P, b.x0, [](std::uint64_t x) -> std::optional<std::uint64_t> { return h_pos(x); });
+        const std::uint64_t pages = pb::ceil_div(L + 1 - (b.x0 - kNrt), kJ0), below = b.x0 - kNrt - ps.read_lo;
+        JoinerEnv je(net);
+        KatServer s(a, 344);
+        pb::ServerClock c;
+        c.headers = kFirst;
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        const std::optional<pb::AttemptReport> h = att.headers_turn(s.best_id(), c, {});
+        const std::uint64_t read = s.header_requests, rest = c.rest;
+        check(!h && below != 0 && read == pages && c.headers == pages,
+              "spanverdict: a list with nothing to compare with is held without the " + std::to_string(below) +
+                      " headers below x0 - N_rt (" + std::to_string(read) + " requests)" + turn_desc(h));
+        const pb::AttemptReport r = att.bodies_turn({{&s, &c}});
+        check(r.end == pb::AttemptEnd::Completed && r.state && r.state->tip() == at_pos(a, L)
+                      && same_profile(*r.state->bound_work(), att.stated()) && s.header_requests == read + below
+                      && c.headers == pages && c.rest >= rest + below,
+              "spanverdict: the bodies' turn reads that prefix, one request a header, and completes (" +
+                      std::to_string(s.header_requests - read) + "): " + rep_desc(r));
+    }
+    // a pool below that length: its attempt can turn to the young path and count [1, L]: the span's sum releases nobody.
+    // The best: the span's own sum, and one carrier at b0, where only [1, L] is compared
+    {
+        const std::uint64_t T = 4600;
+        const pb::SpanBounds b = span_of(T, h_pos).bounds;
+        pb::BoundWork best = counted(a, b.x1 + 1, T);
+        best.add(kLaneB0, a.P.d_min);
+        KatServer s(a, 342), y(a, 343);
+        const std::optional<pb::AttemptReport> h = run(T, false, best, s);
+        check(!b.young && !h, "spanverdict: where the young path can follow, the span's sum releases nobody" + turn_desc(h));
+        const std::optional<pb::AttemptReport> f = run(T, true, best, y);
+        check(!f, "spanverdict: a pair marked for the young path counts [1, L]: more than that best" + turn_desc(f));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// compare: a node without a chain compares the chains of its servers before it takes one (Joiner, JoinServers), stepped
+// as the node steps it. The chains are young; one of more carriers counts more. F and F2 are false chains, H the honest.
+// ---------------------------------------------------------------------------
+struct Comparing {
+    JoinerEnv je;
+    pb::Joiner j;
+    std::vector<std::pair<std::uint64_t, pb::AttemptEnd>> ends;  // the ends, in order: the server, how it ended
+    std::vector<std::pair<std::uint64_t, bool>> asked;  // requests: the server, and whether it was one after its first
+
+    explicit Comparing(const JoinNet& net) : je(net), j(je.in, kP53) {}
+    static std::string addr(std::uint64_t n) { return "10.0.3." + std::to_string(n) + ":18"; }
+    // The server passes HELLO on a link of its id and offers its tip.
+    void up(KatServer& s, bool listed = true) {
+        s.time = &je.ms;
+        j.server_up(s.id, addr(s.id), listed, true);
+        j.offer(s.best_id(), s);
+    }
+    // Steps until the comparison is over (true) or the time passes `until_ms`: the pauses are kept, a second goes by where
+    // nobody is asked.
+    bool run(std::uint64_t until_ms) {
+        while (je.ms <= until_ms && ends.size() < 1000) {
+            if (j.pause_ms() != 0) {
+                je.ms += 1000;
+                continue;
+            }
+            std::optional<pb::Joiner::Attempted> t = j.attempt_next();
+            const bool ran = t.has_value();
+            if (t) {
+                const pb::AttemptReport r = j.apply(std::move(*t));
+                ends.emplace_back(r.server, r.end);
+            }
+            if (j.hand_over()) return true;
+            if (!ran) je.ms += 1000;
+        }
+        return false;
+    }
+    std::size_t count(std::uint64_t server, pb::AttemptEnd e) const {
+        return static_cast<std::size_t>(std::count(ends.begin(), ends.end(), std::make_pair(server, e)));
+    }
+    std::string str() const {
+        std::string s = " (" + std::to_string(je.ms / 1000) + " s:";
+        for (std::size_t i = 0; i < ends.size() && i < 12; ++i)
+            s += " " + std::to_string(ends[i].first) + " " + end_name(ends[i].second);
+        return s + ")";
+    }
+    bool took(const KatNode& n) const { return j.adopted() != nullptr && j.adopted()->tip() == n.store.best_tip(); }
+};
+// Longer than any clock of a young chain's server here: a wait without an end shows.
+const std::uint64_t kLong = 1000 * 1000 * kP53;
+
+std::unique_ptr<KatNode> young_chain(const JoinNet& net, std::uint64_t count, std::uint64_t nonce0, HOf hof = h_pos) {
+    auto n = std::make_unique<KatNode>(net, kJ0);
+    ChainShape s;
+    s.nonce0 = nonce0;
+    s.hof = std::move(hof);
+    grow(*n, count, s);
+    return n;
+}
+
+// No reply to a header request.
+void silent(const pb::Hash32&, pb::ChainHeaders& out) { out = pb::ChainHeaders{}; }
+
+void compare() {
+    JoinNet net(900);
+    const std::uint64_t k = kBatch;
+    const std::unique_ptr<KatNode> F = young_chain(net, 2 * k, 720000), H = young_chain(net, 3 * k, 730000);
+    // the first completed chain is kept, not taken; a server that shows the honest tip's id over another chain is
+    // released on its headers; the honest one, dialled late, is still compared, and taken once
+    {
+        Comparing c(net);
+        KatServer f(*F, 401), x(*H, 402), h(*H, 403);
+        c.j.listed_tried(false);
+        c.up(f);
+        const bool early = c.run(5000);
+        check(!early && c.count(401, pb::AttemptEnd::Completed) == 1 && c.j.waits() && c.j.a() == nullptr
+                      && c.j.adopted() == nullptr && c.j.wait_state().best_L == std::optional<std::uint64_t>(2 * k)
+                      && !c.j.compared(),
+              "compare: the first completed chain is kept in memory while a listed address is not tried" + c.str());
+        // x: F's first carriers, and on them the honest tip's header with its parent changed: the same id
+        x.on_headers = [&](const pb::Hash32&, pb::ChainHeaders& out) {
+            const pb::CarrierHeader top = out.headers.back();
+            out.first_pos = 1;
+            out.headers.clear();
+            for (std::uint64_t p = 1; p < k; ++p) out.headers.push_back(pb::header_of(*F->bodies.get(at_pos(*F, p))));
+            out.headers.push_back(top);
+            out.headers.back().own.side.tip = at_pos(*F, k - 1);
+        };
+        c.up(x);
+        c.up(h);
+        c.j.listed_tried(true);
+        const bool over = c.run(kLong);
+        check(over && c.count(402, pb::AttemptEnd::Lesser) == 1 && x.body_requests == 0 && c.took(*H)
+                      && c.j.last_switch().compared && c.j.last_switch().adopted && !c.j.waits(),
+              "compare: a lesser list is released, no body asked; its tip id marks nothing: the honest chain with that id "
+              "is taken" + c.str());
+        const bool again = c.j.hand_over() || c.j.attempt_next().has_value();
+        check(!again, "compare: it is taken once, nothing is left to do");
+    }
+    // every headers' turn before the first bodies' turn, both in the order of offer
+    {
+        Comparing c(net);
+        KatServer f(*F, 411), h(*H, 412);
+        for (KatServer* s : {&f, &h})
+            s->before = [&c](KatServer& me) { c.asked.emplace_back(me.id, me.header_requests != 0); };
+        c.up(f);
+        c.up(h);
+        const bool over = c.run(kLong);
+        // the headers of each, F's two batches of bodies, H's three, and F's top page before H replaces it
+        const std::vector<std::pair<std::uint64_t, bool>> want = {{411, false}, {412, false}, {411, true}, {411, true},
+                                                                  {412, true},  {412, true},  {412, true}, {411, true}};
+        check(over && c.took(*H) && c.asked == want,
+              "compare: two headers' turns, then the bodies of the first, then those of the greater one" + c.str());
+    }
+    // one unserved request does not release a server: before the first completion, and after it
+    for (const bool before : {true, false}) {
+        Comparing c(net);
+        KatServer f(*F, 421), h(*H, 422);
+        bool missed = false;
+        if (before) {
+            h.on_headers = [&](const pb::Hash32& stop, pb::ChainHeaders& out) {
+                if (!missed) silent(stop, out);
+                missed = true;
+            };
+            c.up(h);
+            c.up(f);
+        } else {
+            h.on_bodies = [&](const std::vector<pb::Hash32>&, pb::CarrierFrames& out) {
+                if (!missed) out = pb::CarrierFrames{};
+                missed = true;
+            };
+            c.up(f);
+            c.up(h);
+        }
+        const bool over = c.run(kLong);
+        check(over && missed && c.count(422, pb::AttemptEnd::NotServed) == 1 && c.took(*H),
+              std::string("compare: one unserved request ") + (before ? "before" : "after") +
+                      " the first completion: the server still holds the node, and its chain is taken" + c.str());
+    }
+    // the replies a server missed before its list was held cost it no more than its first count allows: its short chain needs
+    // two requests, and two missed ones with their pauses took that long
+    {
+        Comparing c(net);
+        const std::unique_ptr<KatNode> S = young_chain(net, k - 4, 735000), G = young_chain(net, k, 736000);
+        KatServer f(*S, 423), h(*G, 424);
+        std::uint64_t missed = 0;
+        h.on_headers = [&](const pb::Hash32& stop, pb::ChainHeaders& out) {
+            if (missed == 2) return;
+            silent(stop, out);
+            ++missed;
+        };
+        c.up(f);
+        c.up(h);
+        const bool over = c.run(kLong);
+        check(over && missed == 2 && c.count(424, pb::AttemptEnd::NotServed) == 2 && h.requests == 2 + 2
+                      && c.j.last_switch().uncompared == 0 && c.took(*G),
+              "compare: a server that missed two replies and shows a chain of two requests then is compared, and its chain is "
+              "taken" + c.str());
+    }
+    // no idle turn: after an unserved end the next server is asked at once
+    {
+        Comparing c(net);
+        KatServer m(*F, 431), h(*H, 432);
+        m.on_headers = silent;
+        std::optional<std::uint64_t> at;
+        h.before = [&](KatServer&) {
+            if (!at) at = c.je.ms;
+        };
+        c.up(m);
+        c.up(h);
+        const bool over = c.run(kLong);
+        check(over && at == std::optional<std::uint64_t>(0) && c.took(*H),
+              "compare: no pause after an unserved end while another server can be asked" + c.str());
+    }
+    // the limit is the candidate's own: a short first chain sets nothing; the honest server answers each request at the
+    // abandon timeout, and its chain needs more requests than the first count allows
+    {
+        Comparing c(net);
+        const std::unique_ptr<KatNode> S = young_chain(net, k, 740000), L = young_chain(net, 7 * k, 741000);
+        KatServer f(*S, 441), h(*L, 442);
+        h.reply_ms = kP53 * 1000;
+        c.up(f);
+        c.up(h);
+        const bool over = c.run(kLong);
+        check(over && h.requests == 1 + 7 && 1 + 7 > kFirst && c.took(*L),
+              "compare: a short first chain does not limit a longer one: the honest server has its own requests" + c.str());
+    }
+    // a chain whose span names two side branches: each attempt asks for both, and its limit is what one attempt needs. The
+    // server answers all of it at once and holds back the bodies after them, again and again: it is released at that limit
+    {
+        KatNode a(net, kJ0);
+        ChainShape sh;
+        sh.nonce0 = 900000;
+        grow(a, 10, sh);
+        std::vector<pb::ReceiptBodyV3> named;
+        bool placed = true;
+        for (const std::uint64_t x : {std::uint64_t{7}, std::uint64_t{6}}) {  // a side carrier on each, a receipt on it
+            const pb::Hash32 fork = at_pos(a, x);
+            const pb::CarrierBodyV3 s = carrier_on(a, fork, a.node(fork).h, {}, x % 4, 901000 + x);
+            placed = placed && admit_place(a, s).placed;
+            const pb::Hash32 sid = pb::receipt_id(s.own);
+            named.push_back(body_on(a, sid, a.node(sid).h, 7, 902000 + x));
+        }
+        placed = placed && admit_place(a, carrier_on(a, a.store.best_tip(), h_pos(11), named, 3, 903000)).placed;
+        grow(a, 3 * k - 11, sh);
+        check(placed && a.store.tip_pos() == 3 * k && a.bodies.get(at_pos(a, 11))->carried.size() == 2,
+              "compare (side branches): setup (a carrier with two receipts, each on a side branch of its own)");
+        Comparing c(net);
+        KatServer m(a, 443), f(*F, 444);
+        m.carriers_withheld = [k](std::uint64_t pos) { return pos > k; };
+        c.up(m);
+        c.up(f);
+        const bool over = c.run(kLong);
+        // one page, the three body batches, the two side branches; each attempt costs its pause
+        const std::uint64_t need = 1 + 3 + 2;
+        check(over && c.count(443, pb::AttemptEnd::NotServed) == need && m.header_requests == need * (1 + 2) && c.took(*F),
+              "compare: the side branches an attempt names again raise no limit: released after " + std::to_string(need) +
+                      " attempts (" + std::to_string(m.header_requests) + " header requests)" + c.str());
+    }
+    // replies without content that come at once: the pause is on the clock, the server is released at its limit
+    {
+        Comparing c(net);
+        KatServer m(*H, 451), f(*F, 452);
+        m.on_headers = silent;
+        c.up(m);
+        c.up(f);
+        const bool over = c.run(kLong);
+        check(over && c.count(451, pb::AttemptEnd::NotServed) == kFirst && c.je.ms == (kFirst - 1) * kP53 * 1000
+                      && c.took(*F) && c.j.last_switch().uncompared == 1,
+              "compare: empty replies at once: released after six attempts, 6 x P-53 on its clock" + c.str());
+    }
+    // one limit a server, whatever tip each of its attempts shows; its pair is attempted after the hand-over
+    {
+        Comparing c(net);
+        KatServer m(*H, 461), f(*F, 462);
+        m.top = 2 * k + 1;
+        m.reply_ms = kP53 * 1000;
+        bool honest_now = false;
+        m.on_bodies = [&](const std::vector<pb::Hash32>&, pb::CarrierFrames& out) {
+            if (honest_now) return;
+            out = pb::CarrierFrames{};
+            m.top = std::min<std::uint64_t>(*m.top + 1, 3 * k);  // another tip at its next attempt
+        };
+        c.up(m);
+        c.up(f);
+        const bool over = c.run(kLong);
+        // an attempt: the headers, one missed body request, the pause; its need: one page and its three body batches
+        const std::uint64_t need = 1 + pb::ceil_div(3 * k, k), most = pb::ceil_div(need, 3);
+        check(over && c.count(461, pb::AttemptEnd::NotServed) <= most && c.took(*F) && c.j.last_switch().uncompared == 1,
+              "compare: a new tip at each attempt renews no clock" + c.str());
+        honest_now = true;
+        m.reply_ms = 0;
+        m.top.reset();
+        const std::optional<pb::AttemptReport> r = c.j.run_next();
+        check(r && r->server == 461 && r->end == pb::AttemptEnd::Completed && c.j.last_switch().replaced && c.took(*H),
+              "compare: a server released by its clock is attempted after the hand-over; rule (4) decides" +
+                      (r ? ": " + rep_desc(*r) : std::string(": no attempt")));
+    }
+    // a server that leaves and comes back under another link id has the time it spent
+    {
+        Comparing c(net);
+        KatServer m(*H, 471), again(*H, 472), f(*F, 473);
+        m.on_headers = silent;
+        again.on_headers = silent;
+        c.up(f);
+        c.up(m);
+        const bool early = c.run(2 * kP53 * 1000);
+        const std::size_t first = c.count(471, pb::AttemptEnd::NotServed);
+        c.j.disconnect(471);
+        again.time = &c.je.ms;
+        c.j.server_up(472, Comparing::addr(471), true, false);
+        c.j.offer(again.best_id(), again);
+        const bool over = c.run(kLong);
+        check(!early && first == 3 && over && first + c.count(472, pb::AttemptEnd::NotServed) == kFirst && c.took(*F),
+              "compare: a server back under another link id goes on with the time it spent" + c.str());
+    }
+    // a server that is away: its absence is on its clock, so the wait ends without it
+    {
+        Comparing c(net);
+        KatServer m(*H, 481), f(*F, 482);
+        m.on_headers = silent;
+        c.up(m);
+        c.up(f);
+        const bool early = c.run(1000);
+        c.j.disconnect(481);
+        const bool over = c.run(kLong);
+        check(!early && over && c.je.ms <= (kFirst + 1) * kP53 * 1000 && c.took(*F),
+              "compare: a server that left for good holds the node to its limit, no longer" + c.str());
+    }
+    // the best chain changes: a server released against the old one is compared again. The honest chain has most of its
+    // work below b0 + Fresh, so it counts less than F from there up, and more than F2, which reaches down to b0
+    {
+        const std::uint64_t up = F->P.fresh_max;
+        const HOf high = [up](std::uint64_t) { return kLaneB0 + up; };
+        const HOf honest = [up, k](std::uint64_t x) { return x <= 3 * k ? kLaneB0 : kLaneB0 + up; };
+        const HOf low = [up](std::uint64_t x) { return x <= 1 ? kLaneB0 : kLaneB0 + up; };
+        const std::unique_ptr<KatNode> f1 = young_chain(net, 2 * k, 750000, high),
+                                       hh = young_chain(net, 4 * k, 760000, honest),
+                                       f2 = young_chain(net, 2 * k + 2, 770000, low);
+        const auto beats = [](const KatNode& a, const KatNode& b) {
+            return pb::candidate_replaces(counted(a, 1, a.store.tip_pos()), a.store.best_tip(),
+                                          counted(b, 1, b.store.tip_pos()), b.store.best_tip());
+        };
+        check(!beats(*hh, *f1) && beats(*f2, *f1) && beats(*hh, *f2),
+              "compare (again): setup (F counts more than the honest chain, F2 more than F, the honest one more than F2)");
+        Comparing c(net);
+        KatServer sf(*f1, 491), sh(*hh, 492), s2(*f2, 493);
+        c.up(sf);
+        c.up(sh);
+        c.up(s2);
+        const bool over = c.run(kLong);
+        check(over && c.count(491, pb::AttemptEnd::Completed) == 1 && c.count(493, pb::AttemptEnd::Completed) == 1
+                      && c.count(492, pb::AttemptEnd::Completed) == 1 && c.took(*hh),
+              "compare: when the best chain changes, a server released against the old one is asked again" + c.str());
+        // a chain of the node's own that holds the best chain's tip on a side branch: the pair's work would take the best
+        // (its lowest height is above most of the own work), the node's own tree has judged both and prefers its own
+        KatNode own(*hh);
+        for (std::uint64_t x = 1; x <= f1->store.tip_pos(); ++x) (void)place_direct(own, *f1->bodies.get(at_pos(*f1, x)));
+        FullChain full(own);
+        check(full.holds(f1->store.best_tip()) && full.tip() == hh->store.best_tip()
+                      && pb::candidate_replaces(counted(*f1, 1, f1->store.tip_pos()), f1->store.best_tip(), *full.bound_work(),
+                                                full.tip()),
+              "compare (own chain holds): setup (the own tree holds F on a side branch; by the pair F counts more)");
+        Comparing d(net);
+        KatServer s1(*f1, 494), m(*H, 495);
+        m.on_headers = silent;
+        d.up(s1);
+        d.up(m);
+        const bool early = d.run(1000);
+        d.j.set_own_chain(&full);
+        const bool end = d.run(kLong);
+        check(!early && end && d.j.last_switch().compared && d.j.last_switch().kept && d.j.a() == &full,
+              "compare: an own chain that holds the best chain's tip stays" + d.str());
+    }
+    // the best chain is brought up before a later one replaces it: it stands at 3 k while its server moves on to 5 k. The
+    // later one's first attempt can end on a Monero block that the node's view gets a little later
+    for (const bool waited : {false, true}) {
+        const std::unique_ptr<KatNode> G = young_chain(net, 5 * k, 780000), C = young_chain(net, 4 * k, 790000);
+        Comparing c(net);
+        KatServer g(*G, 501), l(*C, 502);
+        const pb::Hash32 pr = C->bodies.get(C->store.best_tip())->own.blob.prev_id;
+        if (waited) {
+            c.je.hidden.insert(pr);
+            c.je.unservable.insert(pr);
+            c.je.level = false;
+        }
+        g.top = 3 * k;
+        g.on_headers = [&](const pb::Hash32&, pb::ChainHeaders&) { g.top.reset(); };
+        c.up(g);
+        c.up(l);
+        if (waited) {
+            const bool early = c.run(1000);
+            check(!early && c.count(502, pb::AttemptEnd::NotServed) == 1 && c.count(501, pb::AttemptEnd::Completed) == 1,
+                  "compare: setup (the later chain waits for a Monero block)" + c.str());
+            c.je.level = true;
+            c.je.hidden.clear();
+            c.je.unservable.clear();
+        }
+        const bool over = c.run(kLong);
+        check(over && c.count(502, pb::AttemptEnd::Completed) == 1 && g.header_requests == 2 && c.j.adopted() != nullptr
+                      && c.j.adopted()->tip() == at_pos(*G, 3 * k),
+              "compare: a later chain that counts the wait's time does not replace the best one: its new headers are "
+              "counted first" + c.str());
+        // the later chain completed, and only headers without bodies stood against it: rule (4) meets it after the hand-over
+        const std::optional<pb::AttemptReport> r = c.j.run_next();
+        check(r && r->server == 502 && r->end == pb::AttemptEnd::Completed && c.j.last_switch().replaced && c.took(*C),
+              "compare: a completed chain that lost to headers alone is attempted again after the hand-over" +
+                      (r ? ": " + rep_desc(*r) : std::string(": no attempt")));
+    }
+    // the best chain's server moved on by more than a page shows: its pages are read down to the last header counted, so the
+    // later chain does not replace it. Where no page comes the later one replaces it as it stands, and its server is asked
+    // again after the hand-over: rule (4) meets it at its tip of then
+    for (const bool answers : {true, false}) {
+        const std::unique_ptr<KatNode> G = young_chain(net, 5 * k, 780000), C = young_chain(net, 4 * k, 790000);
+        Comparing c(net);
+        c.je.in.headers_frame_bytes =  // a page: one batch of headers
+                pb::kJoinHeadersFrameHead + k * (1 + c.je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t));
+        const std::uint64_t id = answers ? 503 : 505;
+        KatServer g(*G, id), l(*C, id + 1);
+        g.max_size_frame = l.max_size_frame = c.je.in.headers_frame_bytes;
+        g.top = 3 * k;
+        std::uint64_t pages = 0;
+        bool quiet = !answers;
+        g.on_headers = [&](const pb::Hash32& stop, pb::ChainHeaders& out) {
+            if (++pages == 3) g.top.reset();  // the list is read: up to 5 k from now on
+            if (pages > 3 && quiet) silent(stop, out);
+        };
+        c.up(g);
+        c.up(l);
+        const bool over = c.run(kLong);
+        if (answers) {
+            check(over && c.count(id, pb::AttemptEnd::Completed) == 1 && c.count(id + 1, pb::AttemptEnd::Completed) == 1
+                          && g.header_requests == 3 + 2 && c.j.adopted() != nullptr
+                          && c.j.adopted()->tip() == at_pos(*G, 3 * k),
+                  "compare: the best chain's server moved on by two pages: both are counted, the later chain does not replace "
+                  "it (" + std::to_string(g.header_requests) + " header requests)" + c.str());
+            continue;
+        }
+        check(over && c.count(id, pb::AttemptEnd::Completed) == 1 && c.took(*C),
+              "compare: the best chain is replaced as it stands where its server's pages do not come" + c.str());
+        quiet = false;
+        const std::optional<pb::AttemptReport> r = c.j.run_next();
+        check(r && r->server == id && r->end == pb::AttemptEnd::Completed && c.j.last_switch().replaced && c.took(*G),
+              "compare: a best chain replaced as it stood is attempted again after the hand-over" +
+                      (r ? ": " + rep_desc(*r) : std::string(": no attempt")));
+    }
+    // the best chain's server left its last counted header meanwhile: another share came at a position the best counts. What
+    // stands above the highest header the best's own state holds is counted, on the state's work up to there alone. `leaves`:
+    // the last position both chains have; `to`: the server's new tip; `page`: the headers a page of it holds. The later
+    // chain has 4 k. (1) 5 k against it: it waits. (2) 3 k + 1: it replaces the best; with the state's work above k left in
+    // the sum, two branches at the same heights, the best would count 5 k + 1. (3) that branch is not reached in the pages
+    // the best's list allows: the best is compared as it stands
+    struct Left {
+        std::uint64_t leaves, to, page;
+        bool stays;
+    };
+    for (const Left& w : {Left{3 * k - 1, 5 * k, UINT64_MAX, true}, Left{k, 3 * k + 1, UINT64_MAX, false},
+                          Left{k, 5 * k, 1, false}}) {
+        const std::unique_ptr<KatNode> G = young_chain(net, w.leaves, 781000), C = young_chain(net, 4 * k, 790000);
+        auto moved = std::make_unique<KatNode>(*G);
+        ChainShape first, other;
+        first.nonce0 = 782000;
+        other.nonce0 = 783000;
+        grow(*G, 3 * k - w.leaves, first);
+        grow(*moved, w.to - w.leaves, other);
+        Comparing c(net);
+        KatServer g(*G, 507), now(*moved, 507), l(*C, 508);
+        g.on_headers = [&](const pb::Hash32& stop, pb::ChainHeaders& out) {
+            if (g.header_requests == 1) return;
+            g.n = moved.get();  // it holds the new branch from now on: a later page ends at a header of it
+            out = now.headers(stop, w.page, kP53);
+        };
+        c.up(g);
+        c.up(l);
+        const bool over = c.run(kLong);
+        const std::string at = " (left at " + std::to_string(w.leaves) + ", " + std::to_string(w.to) + " now, " +
+                               std::to_string(now.header_requests) + " pages)" + c.str();
+        check(over && c.count(507, pb::AttemptEnd::Completed) == 1 && c.count(508, pb::AttemptEnd::Completed) == 1
+                      && now.header_requests == (w.page == 1 ? kFirst : 1) && c.took(w.stays ? *G : *C),
+              std::string("compare: the best chain's server left its last header: ") +
+                      (w.stays ? "its branch counts more than the later chain, which waits"
+                               : w.page == 1 ? "no more pages than its list allows, and the best as it stands"
+                                             : "the state's work above that header is not in the sum") + at);
+        if (!w.stays) continue;
+        const std::optional<pb::AttemptReport> r = c.j.run_next();
+        check(r && r->server == 508 && r->end == pb::AttemptEnd::Completed && c.j.last_switch().replaced && c.took(*C),
+              "compare: a completed chain that lost to such a branch is attempted again after the hand-over" +
+                      (r ? ": " + rep_desc(*r) : std::string(": no attempt")));
+    }
+    // a chain that forks above the best one's x1, its server linked after the best completed: no node holds that best yet,
+    // so the two sums decide
+    {
+        auto fork = std::make_unique<KatNode>(*F), base = std::make_unique<KatNode>(*F);
+        ChainShape more, other;
+        more.nonce0 = 800000;
+        other.nonce0 = 810000;
+        grow(*fork, k, more);
+        grow(*base, 1, other);
+        Comparing c(net);
+        KatServer b(*base, 511), l(*fork, 512);
+        c.j.listed_tried(false);
+        c.up(b);
+        const bool early = c.run(1000);
+        c.up(l);
+        c.j.listed_tried(true);
+        const bool over = c.run(kLong);
+        check(!early && over && c.count(512, pb::AttemptEnd::Completed) == 1 && c.took(*fork),
+              "compare: a fork above the best chain's x1 is decided by the sums" + c.str());
+    }
+    // two servers of one chain, one a carrier further: the second is the best one further on, no body is asked of it
+    {
+        Comparing c(net);
+        KatServer s(*H, 521), t(*H, 522);
+        s.top = 3 * k - 1;
+        c.up(s);
+        c.up(t);
+        const bool over = c.run(kLong);
+        check(over && t.body_requests == 0 && c.j.adopted() != nullptr && c.j.adopted()->tip() == at_pos(*H, 3 * k - 1),
+              "compare: a server that shows the best chain further on is released, no body asked" + c.str());
+    }
+    // a Monero block the node's own view does not have yet: the server holds while that view is not level, off its clock,
+    // and is asked again when the block is held; at a level view a block nobody brings releases it
+    {
+        Comparing c(net);
+        KatServer f(*F, 531), h(*H, 532);
+        const pb::Hash32 pr = H->bodies.get(H->store.best_tip())->own.blob.prev_id;
+        c.je.hidden.insert(pr);
+        c.je.unservable.insert(pr);
+        c.je.level = false;
+        c.up(f);
+        c.up(h);
+        const std::uint64_t past = 2 * kFirst * kP53 * 1000;
+        const bool early = c.run(past);
+        const pb::JoinServers::Server* s = c.j.servers().of(532);
+        check(!early && c.j.waits() && c.count(531, pb::AttemptEnd::Completed) == 1
+                      && c.count(532, pb::AttemptEnd::NotServed) == 1 && s != nullptr && s->clock.spent_ms == 0,
+              "compare: an end on a block the node's own view lacks releases nobody while that view is not level" + c.str());
+        c.je.level = true;
+        c.je.hidden.clear();
+        c.je.unservable.clear();
+        const bool over = c.run(past + kLong);
+        check(over && c.took(*H), "compare: the view is level: that server is asked again and wins" + c.str());
+    }
+    {
+        Comparing c(net);
+        KatServer f(*F, 533), m(*H, 534);
+        const pb::Hash32 pr = H->bodies.get(H->store.best_tip())->own.blob.prev_id;
+        c.je.hidden.insert(pr);
+        c.je.unservable.insert(pr);
+        c.up(f);
+        c.up(m);
+        const bool over = c.run(kLong);
+        check(over && c.je.ms == 0 && c.took(*F), "compare: at a level view a block that nobody brings holds nobody" + c.str());
+    }
+    // a chain of the node's own that rose meanwhile: rule (4) decides on its bound work, never on an empty one
+    for (const bool heavier : {true, false}) {
+        const std::unique_ptr<KatNode> own = young_chain(net, heavier ? 4 * k : k, heavier ? 820000 : 830000);
+        FullChain full(*own);
+        Comparing c(net);
+        KatServer f(*F, 541), m(*H, 542);
+        m.on_headers = silent;
+        c.up(f);
+        c.up(m);
+        const bool early = c.run(1000);
+        c.j.set_own_chain(&full);
+        check(c.j.own_leads() == heavier, std::string("compare: the best chain counts ") + (heavier ? "less" : "more") +
+                                                  " than the own chain that rose: work on that one " +
+                                                  (heavier ? "goes on" : "waits"));
+        const bool over = c.run(kLong);
+        const pb::SwitchReport& sw = c.j.last_switch();
+        check(!early && over && sw.compared
+                      && (heavier ? sw.kept && !sw.replaced && c.j.a() == &full && c.j.adopted() == nullptr
+                                  : sw.replaced && !sw.kept && c.took(*F)),
+              std::string("compare: the own chain that rose meanwhile counts ") + (heavier ? "more: it stays" : "less: replaced") +
+                      c.str());
+    }
+    // work on that own chain goes on beside a server that shows nothing, and waits once its headers count more
+    {
+        const std::unique_ptr<KatNode> own = young_chain(net, k, 830000);
+        FullChain full(*own);
+        Comparing c(net);
+        KatServer m(*H, 545);
+        bool quiet = true;
+        std::optional<bool> at_bodies;
+        m.on_headers = [&](const pb::Hash32& stop, pb::ChainHeaders& out) {
+            if (quiet) silent(stop, out);
+        };
+        m.on_bodies = [&](const std::vector<pb::Hash32>&, pb::CarrierFrames&) {
+            if (!at_bodies) at_bodies = c.j.own_leads();
+        };
+        c.up(m);
+        const bool early = c.run(1000);
+        const bool none = c.j.own_leads();
+        c.j.set_own_chain(&full);
+        const bool leads = c.j.own_leads();
+        quiet = false;
+        const bool over = c.run(kLong);
+        check(!early && !none && leads && at_bodies == std::optional<bool>(false) && over && c.j.last_switch().replaced
+                      && c.took(*H),
+              "compare: an own chain leads while a server shows nothing, not while its headers count more" + c.str());
+    }
+    // the headers a server shows above the best chain's L decide nothing against a chain of the node's own, whose carriers
+    // the node holds: that chain is the best one further on, or another one that counts more than the best at its L
+    for (const bool same : {true, false}) {
+        const std::unique_ptr<KatNode> G = young_chain(net, 5 * k, 780000),
+                                       own = young_chain(net, 4 * k, same ? 780000 : 830000);
+        FullChain full(*own);
+        Comparing c(net);
+        KatServer g(*G, 543), m(*H, 544);
+        m.on_headers = silent;
+        g.top = 3 * k;
+        g.on_headers = [&](const pb::Hash32&, pb::ChainHeaders&) { g.top.reset(); };  // its next page: up to 5 k
+        c.up(g);
+        c.up(m);
+        const bool early = c.run(1000);
+        c.j.set_own_chain(&full);
+        const bool over = c.run(kLong);
+        check(!early && over && full.holds(at_pos(*G, 3 * k)) == same && c.j.last_switch().kept && !c.j.last_switch().replaced
+                      && c.j.a() == &full && g.header_requests == 1,
+              std::string("compare: headers above the best chain's tip replace no chain the node holds (") +
+                      (same ? "the best one further on" : "another one") + ")" + c.str());
+        // m's pair stays, uncompared; g's comes back where another chain stood against its old tip
+        check(c.j.queue().size() == (same ? 1u : 2u),
+              std::string("compare: ") + (same ? "the best chain, held by the own one, is not offered again"
+                                               : "the best chain that an own chain outgrew meanwhile is offered again"));
+    }
+    // nobody listed: S is the servers linked when the comparison begins; a later link is not waited for
+    {
+        Comparing c(net);
+        KatServer f(*F, 551), late(*H, 552);
+        c.up(f, false);
+        f.before = [&](KatServer& me) {
+            if (me.header_requests == 0) c.up(late, false);
+        };
+        const bool over = c.run(kLong);
+        check(over && c.je.ms == 0 && late.requests == 0 && c.took(*F) && c.j.last_switch().servers == 1,
+              "compare: nobody listed: a link that comes while the comparison goes on is not waited for" + c.str());
+    }
+}
+
+// comparevote: the comparison across a passed vote (ratchet's: window 1,000, GRACE 500, activation at 1,499), the chains
+// young and a body batch longer than that position. The old side's chain, offered first, is a carrier longer: it counts more
+// on its headers, and its attempt ends at the activation position with nothing fetched wrong. That end is its verdict: it is
+// not asked again, and the chain with the voted rules is taken.
+void comparevote() {
+    JoinNet net(900);
+    const pb::RatchetParams rp{1000, 500, 26000};
+    const pb::Hash32 r1 = seq32(0xA1);
+    pb::EpochTable T = kat_table(net);
+    T.compiled.push_back(pb::CompiledEpoch{1, r1, std::nullopt});
+    T.attempts.push_back(pb::Deployment{1, r1, pb::kKindVote, 0, 26000, 0});
+    const std::uint64_t h_act = pb::window_h_act(rp, 0);
+    ChainShape old_side, new_side;
+    old_side.nonce0 = 840000;
+    old_side.tweak = [](pb::ReceiptBodyV3& r, std::uint64_t) { r.side.ballot = pb::make_ballot(1, false); };
+    new_side.nonce0 = 850000;
+    new_side.tweak = [h_act](pb::ReceiptBodyV3& r, std::uint64_t x) {
+        r.side.ballot = pb::make_ballot(1, false);
+        if (x >= h_act) r.side.rules_epoch = 1;
+    };
+    KatNode o(net, kJ0, rp), a(net, kJ0, rp, T);
+    grow(o, h_act + kBatch + 1, old_side);
+    grow(a, h_act + kBatch, new_side);
+    check(o.ar.rows().empty() && a.ar.rows().size() == 1 && a.ar.rows()[0].h_act == h_act,
+          "comparevote: setup (one chain went past " + std::to_string(h_act) + " with the old rules, one with the new)");
+    Comparing c(net);
+    c.je.in.rp = rp;
+    c.je.in.T = T;
+    KatServer so(o, 561), sa(a, 562);
+    c.up(so);
+    c.up(sa);
+    const bool over = c.run(kLong);
+    check(over && c.je.ms == 0 && c.count(561, pb::AttemptEnd::NotServed) == 1 && c.ends.size() == 2 && c.took(a)
+                  && c.j.last_switch().uncompared == 0,
+          "comparevote: the end at a passed vote's hold is that server's verdict: asked once, the other chain is taken" +
+                  c.str());
+    // the old side alone: no chain is taken, and the caller learns where that chain stood
+    Comparing d(net);
+    d.je.in.rp = rp;
+    d.je.in.T = T;
+    KatServer s1(o, 563);
+    d.up(s1);
+    std::optional<pb::Joiner::Attempted> t = d.j.attempt_next();
+    if (t) (void)d.j.apply(std::move(*t));
+    const std::optional<pb::Joiner::VoteEnd> v = d.j.take_vote_end();
+    check(!d.j.waits() && !d.j.hand_over() && d.j.a() == nullptr && v && v->at == h_act && v->h == h_pos(o.store.tip_pos())
+                  && !d.j.take_vote_end(),
+          "comparevote: with that server alone the comparison ends with no chain, its end at the vote handed on once");
+}
+
 int main(int argc, char** argv) {
     return run_sections("v37_xmr_joiner_kat",
                         {
@@ -4324,7 +5359,7 @@ int main(int argc, char** argv) {
                                 {"d1", d1, 41},
                                 {"fastpool", fastpool, 22},
                                 {"ratchet", ratchet, 24},
-                                {"latejoin", latejoin, 115},  // an estimate from ratchet: 18,000 positions grown, 2 joins replayed
+                                {"latejoin", latejoin, 125},  // an estimate from ratchet: 19,600 positions grown, 3 joins replayed
                                 {"jc1", jc1, 156},  // ruling 53: V1, V5, V16
                                 {"jc2", jc2, 281},  // ruling 53: V2, V2b, V3, V15
                                 {"jc3", jc3, 183},  // ruling 53: V4, V6, V14
@@ -4338,6 +5373,12 @@ int main(int argc, char** argv) {
                                 {"wpre", wpre, 30},              // W over the retarget prefix; an input W cannot decide
                                 {"cheap", cheap, 60},            // C38: receipts of the least difficulty end no window
                                 {"claimread", claimread, 60},    // C43: a claimed bin that the window read and dropped
+                                {"chainrose", chainrose, 1},     // an estimate: two young chains, two attempts
+                                {"waitset", waitset, 1},         // an estimate: no chain
+                                {"turns", turns, 2},             // an estimate: two young chains, some twelve turns
+                                {"spanverdict", spanverdict, 110},  // an estimate: 6,804 positions grown, four lists, a replay
+                                {"compare", compare, 8},         // an estimate: some sixteen young chains, forty attempts
+                                {"comparevote", comparevote, 40},  // an estimate: 3,033 positions grown, three replays
                         },
                         argc, argv);
 }
