@@ -84,6 +84,7 @@
 
 #include <core/log.hpp>
 #include <core/stratum_server.hpp>
+#include <pool/share_gate_wiring.hpp>   // pool::run_share_gate, the mint's side of the share gate
 #include <core/web_server.hpp>       // H-STATS.944: operator dashboard + graph_db persist
 #include <core/analytics_tag.hpp>    // --analytics-id (core::analytics_id_setting)
 #include <core/web_local_auth.hpp>   // --web-local-auth, --web-local-host (core::web_local_auth_setting)
@@ -900,6 +901,13 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                 return uint256::ZERO;
             }
 
+            // A solve on a job that builds on no share starts a chain: only while
+            // the share gate serves and the node has no best share. A block it
+            // solved was submitted before the mint.
+            if (!pool::mint_makes_share("BCH-CREATE-SHARE", job.prev_share_hash, node.share_gate_inputs(lk)))
+                return uint256::ZERO;
+            const std::size_t unverified = node.tracker().chain.size() - node.tracker().verified.size();
+
             // Author at the current tip's version (35 on an empty chain), voting
             // desired=36. Same-version authoring never trips the 60%-by-work
             // accept gate; the ratchet-driven upgrade to v36 is a follow-up slice.
@@ -963,6 +971,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             // own locks / post to the io_context).
             lk.unlock();
             if (!share_hash.IsNull()) {
+                pool::log_chain_start("BCH-CREATE-SHARE", job.prev_share_hash, unverified);
                 // #2250: remember the mint (p2pool work.py my_share_hashes,
                 // my_doa_share_hashes) with the byte it announces.
                 stale_ledger->record_mint(share_hash, solve_doa, job_stale);
@@ -1037,6 +1046,15 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         LOG_INFO << "[BCH-POOL] stratum disabled (no --stratum bind given);"
                  << " embedded daemon run-loop only.";
     }
+
+    // The share gate (core/share_gate.hpp): no miners while this node has no
+    // best share and still asks peers for one. Set here, before ioc runs, so
+    // before the first login is read; then once a second. It ends with the
+    // first verified share, or once no peer gives what is asked for. With no
+    // peer connected it does not hold, except at a start with an empty store:
+    // until a peer answers or the first dials (start_outbound_connections()
+    // above) have ended.
+    pool::run_share_gate(ioc, node, work_source, [&stratum_server] { return stratum_server.get(); });
 
     // ── Operator-facing dashboard + graph_db stats persistence (H-STATS.944) ─
     // Option A (integrator 2026-08-03): construct core::WebServer INSIDE this

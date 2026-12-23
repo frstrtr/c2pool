@@ -102,6 +102,7 @@ int run_own_share_store_checks(); // own_share_store_test.cpp
 int run_known_txs_reconstruct_race_checks();   // known_txs_reconstruct_race_test.cpp
 int run_raw_share_bytes_checks();   // raw_share_bytes_kat_test.cpp
 int run_ingest_ownership_checks();  // ingest_ownership_kat_test.cpp
+int run_share_gate_checks();        // share_gate_test.cpp
 
 int main() {
     boost::asio::io_context ioc;
@@ -256,6 +257,8 @@ int main() {
     failures += run_raw_share_bytes_checks();
     // Inbound shares: freed unless the sharechain adopted them.
     failures += run_ingest_ownership_checks();
+    // No miners while the node still downloads shares (core/share_gate.hpp).
+    failures += run_share_gate_checks();
     // Relayed transactions: admission rules, fee floor, refusal cache, relay
     // quorum, admission queue.
     failures += run_relay_admission_checks();
