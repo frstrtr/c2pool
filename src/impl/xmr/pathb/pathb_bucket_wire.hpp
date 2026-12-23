@@ -813,7 +813,7 @@ private:
 struct BucketServeSource {
     std::uint64_t b0 = 0;
     std::uint64_t leaf_count = 0;                                   // leaf_count(tip(at)); 0: nothing to serve
-    const BinMmr* mmr = nullptr;                                    // proves leaves below leaf_count
+    const BinMmr* mmr = nullptr;                                    // proves leaves below leaf_count (older_path)
     std::function<const SealedBin*(std::uint64_t bin)> bucket;      // a sealed bin's body; nullptr when not held
     RatchetStateBytes s_parent{};                                   // S at at's parent
 };
@@ -836,6 +836,24 @@ inline bool refs_complete(const SealedBin& sb, std::map<Hash32, XmrKeyRef>& by_i
     }
     for (const auto& [id, ref] : add) by_id.emplace(id, ref);
     return true;
+}
+
+// The proof path at n leaves of a bin (leaf i) older than the first leaf the tree has of its own, as a joined node holds
+// it. The siblings up to the peak that was over the leaf there came with the body and are kept (SealedBin::path); those
+// above that peak are nodes of the tree itself: the path of a node that has every leaf. nullopt: the body is not under
+// that peak, or its siblings are not kept.
+inline std::optional<std::vector<Hash32>> older_path(const BinMmr& mmr, const SealedBin& sb, std::uint64_t i, std::uint64_t n) {
+    const std::optional<unsigned> from = mmr_peak_height(i, mmr.first_provable());
+    const std::optional<unsigned> to = mmr_peak_height(i, n);
+    if (!from || !to || sb.path.size() != *from) return std::nullopt;
+    if (mmr.stored(*from, i >> *from) != std::optional<Hash32>(mmr_fold_up(sb.leaf, i, sb.path))) return std::nullopt;
+    std::vector<Hash32> path = sb.path;
+    for (unsigned k = *from; k < *to; ++k) {
+        const std::optional<Hash32> sib = mmr.stored(k, (i >> k) ^ 1u);
+        if (!sib) return std::nullopt;
+        path.push_back(*sib);
+    }
+    return path;
 }
 
 }  // namespace bw_detail
@@ -944,14 +962,21 @@ inline std::vector<std::vector<std::uint8_t>> serve_buckets_from(const BucketSer
     for (std::uint64_t bin = req.bin_lo; bin <= req.bin_hi; ++bin) {
         // leaf_index = bin - b0; a bin below b0 wraps to an index no MMR proves
         const std::uint64_t i = bin - src.b0;
-        const std::optional<MmrProof> pr = src.mmr->prefix_proof(i, src.leaf_count);
-        if (!pr) break;  // not provable at leaf_count
+        const bool older = i < src.mmr->first_provable();  // a joined node's: proved with the siblings kept with the body
+        const std::optional<MmrProof> pr = older ? std::nullopt : src.mmr->prefix_proof(i, src.leaf_count);
+        if (!older && !pr) break;  // not provable at leaf_count
         const SealedBin* sb = src.bucket ? src.bucket(bin) : nullptr;
-        if (sb == nullptr) break;  // rows not held
-        if (sb->bucket.bin_lo != bin || src.mmr->leaf(i) != std::optional<Hash32>(sb->leaf)) break;  // not the leaf's body
-        if (!bw_detail::refs_complete(*sb, by_id)) break;  // an identity without its reference
+        if (sb == nullptr || sb->bucket.bin_lo != bin) break;  // rows not held
         Served s{sb, {}};
-        for (const auto& step : pr->path) s.path.push_back(step.first);
+        if (older) {
+            std::optional<std::vector<Hash32>> path = bw_detail::older_path(*src.mmr, *sb, i, src.leaf_count);
+            if (!path) break;  // not the leaf's body
+            s.path = std::move(*path);
+        } else {
+            if (src.mmr->leaf(i) != std::optional<Hash32>(sb->leaf)) break;  // not the leaf's body
+            for (const auto& step : pr->path) s.path.push_back(step.first);
+        }
+        if (!bw_detail::refs_complete(*sb, by_id)) break;  // an identity without its reference
         served.push_back(std::move(s));
         if (fit + 1 == served.size() && probe.add(served.back())) fit = served.size();
         if (fit < served.size()) break;  // this bin passes max_bytes (or no frame holds it): no further bin is collected

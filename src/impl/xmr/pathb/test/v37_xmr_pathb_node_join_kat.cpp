@@ -94,9 +94,9 @@
 //   joinedfresh a fresh store whose only servers are joined nodes: its
 //              catch-up from position 0 gets no header, the tip is offered to
 //              the joiner, the attempt is adopted: caught up, templates;
-//   joinedlag  the same with the servers 6 past their own join: attempts
-//              NotServed; once the servers pass one Monero height (12 more,
-//              the same links) an attempt completes; K_NCU ends;
+//   joinedlag  the same with the servers 6 past their own join: the newest
+//              bin the joiner proves is older than their first leaf, and they
+//              serve it; the store follows them on; K_NCU ends;
 //   joinrx     a RandomX failure in a join attempt: NodeInternal, an alarm,
 //              no token, the pair kept; the next attempt joins;
 //   joinnohash the same through the binary's verify (no hash computed);
@@ -132,6 +132,9 @@
 //              old bins: it asks for them by itself, in runs, at a share its
 //              peers have too; past a slow peer, a used-up minute of bytes, a
 //              peer without the older ones; no strike;
+//   oldserve   the pool's first node gone: a joined node serves the bins below
+//              its first leaf as that one did, a newcomer joins with it alone,
+//              and the next one with the newcomer, started again;
 //   oldkept    a whole node that takes the joiner path keeps its bodies below
 //              the adopted chain's first leaf, over a failed write as well.
 // Shards and their gather: pathb_kat_shard.hpp.
@@ -3095,9 +3098,10 @@ void joinedfresh() {
     std::printf("  joinedfresh: %.1f s\n", secs_since(t0));
 }
 
-// joinedlag: joinedfresh with the two joined servers only 6 positions past their own join (L + 6): the fresh store's
-// attempts end NotServed (fetch A). The servers then follow 12 more carriers (past L + 12, one Monero height), relayed
-// to the store as floods on the same links: an attempt completes at the servers' tip and K_NCU ends.
+// joinedlag: joinedfresh with the two joined servers only 6 positions past their own join (L + 6): the bin with the peaks
+// that the joiner starts from is older than the servers' own first leaf. They hold it and serve it: the attempt completes
+// at their tip and K_NCU ends. The servers then follow 12 more carriers (past L + 12, one Monero height), relayed to the
+// store as floods on the same links: it follows, with no other attempt.
 struct LagPhase {
     std::uint64_t offers = 0, attempts = 0, pos = 0;
     int secs = 0;
@@ -3149,6 +3153,7 @@ void joinedlag() {
     std::string why;
     const bool started = relay.start(why);
     const std::string mark = pb::store_keys::caught(0);
+    const bool fresh = h[r].tree().best().pos == 0 && kv.data.count(mark) == 0;
     const std::uint64_t p53 = h[r].config().abandon_timeout_s;
     const auto phase = [&](int secs) {
         LagPhase ph;
@@ -3187,16 +3192,18 @@ void joinedlag() {
     links.run();
     const LagPhase p2 = phase(static_cast<int>(6 * p53));
     show("(L + 18, the same links)", p2);
-    check(started && !p1.at_tip && p1.ncu, "joinedlag: setup (servers at L + 6: the store not at their tip, K_NCU)" +
-                                                   (why.empty() ? "" : "; " + why));
-    check(p1.attempts >= 2 && p1.last.rfind("NotServed", 0) == 0 && p1.last.find("fetch A not served") != std::string::npos,
-          "joinedlag: at L + 6 the attempts end NotServed at fetch A (" + std::to_string(p1.attempts) + " attempts)");
-    check(p2.attempts == p1.attempts + 1 && p2.last.rfind("Completed", 0) == 0 && p2.offers == p1.offers,
-          "joinedlag: past one Monero height one attempt completes; no new pair (offers " + std::to_string(p1.offers) +
-                  " -> " + std::to_string(p2.offers) + ", attempts " + std::to_string(p2.attempts - p1.attempts) + ")");
+    check(started && fresh, "joinedlag: setup (servers at L + 6, a fresh store with K_NCU)" + (why.empty() ? "" : "; " + why));
+    check(p1.at_tip && p1.attempts >= 1 && p1.last.rfind("Completed", 0) == 0,
+          "joinedlag: at L + 6 the servers serve the bin that is older than their own first leaf: the attempt completes (" +
+                  std::to_string(p1.secs) + " s, attempts " + std::to_string(p1.attempts) + ")" +
+                  (p1.last.empty() ? "" : ": " + p1.last));
+    check(p2.attempts == p1.attempts && p2.offers == p1.offers,
+          "joinedlag: past one Monero height it needs no other attempt (offers " + std::to_string(p1.offers) + " -> " +
+                  std::to_string(p2.offers) + ", attempts " + std::to_string(p1.attempts) + " -> " +
+                  std::to_string(p2.attempts) + ")");
     check(p2.at_tip && p2.caught && !p2.ncu && h[r].joined() != nullptr && relay.stats().bans.load() == 0,
-          "joinedlag: once the servers pass one Monero height the join completes on the same links and K_NCU ends (" +
-                  std::to_string(p2.secs) + " s, attempts " + std::to_string(p2.attempts - p1.attempts) + ")");
+          "joinedlag: the store follows them past one Monero height on the same links and K_NCU is ended (" +
+                  std::to_string(p2.secs) + " s)");
     relay.stop();
     std::printf("  joinedlag: %.1f s\n", secs_since(t0));
 }
@@ -4814,6 +4821,12 @@ std::uint64_t old_bins_held(const pb::PathbNode& n) {
     return held;
 }
 
+// What a store serves of the pool's bins 0 .. hi at the carrier `at`.
+std::vector<std::vector<std::uint8_t>> bins_served(const pb::BinStore& st, const pb::Hash32& at, std::uint64_t hi) {
+    return pb::serve_buckets(st, pb::GetBuckets{0, at, kLaneB0, kLaneB0 + hi}, pb::RatchetStateBytes{}, std::uint64_t{1} << 20,
+                             std::uint64_t{1} << 40);
+}
+
 // What a template says.
 std::string template_says(const pb::PathbTemplate& t) {
     std::string s = "template status " + std::to_string(static_cast<int>(t.status)) + ", window " +
@@ -5285,6 +5298,67 @@ void oldwant() {
     std::printf("  oldwant: %.1f s\n", secs_since(t0));
 }
 
+// oldserve: the pool's first node is gone; a joined node with every bin below its first leaf is there. What it serves of
+// them is, at each of its carriers, what the first node would send, byte for byte. A newcomer joins with it alone, holds
+// all the bins older than its own first leaf, and has work. It goes down with the first one gone, starts again, and is the
+// one server of the next newcomer.
+void oldserve() {
+    const auto t0 = std::chrono::steady_clock::now();
+    JoinNet net(900, kDeepDiff);
+    const std::uint64_t L = 4704;
+    KatNode a(net, kJ);
+    grow(a, L);
+    Harness h(net);
+    Joined jd = join_at(h, net, a, kJ);
+    check(jd.ok, "oldserve: joined at L");
+    if (!jd.ok) return;
+    const std::size_t j = jd.jn.j;
+    grow(a, 24);
+    follow(h, j, jd.s, a);
+    {
+        const pb::BinStore& st = h[j].store();
+        const std::uint64_t fl = st.first_leaf(), x0 = h[j].joined()->x0;
+        std::vector<std::uint64_t> at{x0, st.tip_pos()};
+        for (std::uint64_t x = x0 + 97; x < st.tip_pos(); x += 97) at.push_back(x);
+        std::uint64_t same = 0;
+        for (const std::uint64_t x : at) {
+            const pb::Hash32 c = at_pos(a, x);
+            const std::vector<std::vector<std::uint8_t>> from = bins_served(a.store, c, fl);
+            if (from.at(0) != pb::encode_buckets_not_served(0, c) && bins_served(st, c, fl) == from) ++same;
+        }
+        check(fl == 19 && same == at.size(), "oldserve: a joined node serves the bins below its first leaf byte for byte as "
+                                             "the pool's first node (" + std::to_string(same) + " of " +
+                                                     std::to_string(at.size()) + " carriers)");
+    }
+    // joins with `from` alone; the pool's next share, and the work on it
+    std::deque<Joining> came;
+    const auto newcomer = [&](std::size_t from, const std::string& who) -> std::size_t {
+        const Joining& n = came.emplace_back(joining_node(h, net, kJ));
+        h.hello(n.j, from);
+        const pb::JoinStep st = h[n.j].run_join();
+        const bool joined = st.switched && h[n.j].tree().best().id == a.store.best_tip();
+        check(joined, "oldserve: " + who + (st.report ? ": " + rep_desc(*st.report) : std::string()));
+        if (!joined) return SIZE_MAX;
+        grow(a, 1);
+        follow(h, from, jd.s, a);
+        follow(h, n.j, from, a);
+        const pb::PathbTemplate t = h[n.j].make_template(h.now);
+        const std::uint64_t fl = h[n.j].store().first_leaf(), held = old_bins_held(h[n.j]);
+        check(held == fl && fl > 19 && t.status == pb::TemplateStatus::Ok, "oldserve: ... it holds every older bin (" +
+                      std::to_string(held) + " of " + std::to_string(fl) + ") and has work: " + template_says(t));
+        return n.j;
+    };
+    const std::size_t n1 = newcomer(j, "a newcomer joins with the joined node alone");
+    if (n1 == SIZE_MAX) return;
+    MemoryKv saved = *h.kvs.back();
+    pb::StoreFault f = pb::StoreFault::None;
+    const std::size_t again = restarted(h, net, saved, nullptr, f);
+    check(again != SIZE_MAX, "oldserve: the newcomer starts again: " + std::to_string(static_cast<int>(f)));
+    if (again == SIZE_MAX) return;
+    (void)newcomer(again, "the next one joins with that one alone, from its disk");
+    std::printf("  oldserve: %.1f s\n", secs_since(t0));
+}
+
 // oldkept: a node that has the whole pool, from its first bin, finds itself on a chain forked below its journal base and
 // takes the other by the joiner path (the chains of `deep`). The old bodies below the adopted chain's first leaf, which it
 // may be the only one to hold, stay in its store with the siblings that prove them there; its next start holds them. The
@@ -5354,6 +5428,10 @@ void oldkept() {
                       " from the old store, " + std::to_string(st.old_left) + " gone, " + std::to_string(count_prefix(kv, rows)) +
                       " rows of " + std::to_string(fl) + ")");
         check(claimed == fl, "oldkept: each is a claim there, as one from a peer is (" + std::to_string(claimed) + ")");
+        const pb::Hash32 tip = b.store.best_tip();
+        const std::vector<std::vector<std::uint8_t>> from = bins_served(b.store, tip, fl);
+        check(from.at(0) != pb::encode_buckets_not_served(0, tip) && bins_served(h[r].store(), tip, fl) == from,
+              "oldkept: and it serves them on the new chain as a node with that whole chain does");
         const pb::LoadResult lr = pb::pathb_load(kv, net.pool_id, net.rules_g, load_inputs(net, kJ));
         check(lr.state && lr.state->store.first_leaf() == fl && a_leaf_held(lr.state->store) == fl,
               "oldkept: and the next start holds them all");
@@ -5457,6 +5535,7 @@ int main(int argc, char** argv) {
                                 {"oldbins", oldbins, 65},    // an estimate from the joiner KAT's jc5: one long chain, one join
                                 {"oldbinsr", oldbinsr, 95},  // the same chain and join, four starts
                                 {"oldwant", oldwant, 110},   // the same chain and join, five starts
+                                {"oldserve", oldserve, 110},  // the same chain, three joins
                                 {"oldkept", oldkept, 90},    // two chains as in deep, three joins
                         },
                         argc, argv);
