@@ -22,7 +22,10 @@
 // fork, side bins from served buckets, no below-root best; V1-V16, V2b),
 // deadspan and forgedlive (ruling 62: a dead receipt in the span; a substituted
 // tip that changes a receipt's liveness), claimread (a false claim in a bin
-// that the window read and did not keep).
+// that the window read and did not keep), weighing and weighvote (two whole
+// chains against each other: from their first share, above their last common
+// share, else rule (4); a common share below the candidate's tree; the two
+// sides of a vote).
 // Shards and their gather: pathb_kat_shard.hpp.
 // ---------------------------------------------------------------------------
 #include <algorithm>
@@ -1612,6 +1615,8 @@ struct FullChain final : pb::AdoptedChain {
     mutable pb::Hash32 profile_tip{};
     mutable std::shared_ptr<const pb::BoundWork> profile;
     const pb::EpochTable* release = nullptr;  // the node's full table (none: the one its chain was built with)
+    std::optional<std::uint64_t> x1;          // a joined store after a restart: its count begins above this position
+    bool from_start = true;                   // its count says that it begins at position 1 (without x1)
     explicit FullChain(KatNode& k) : n(&k) {}
     bool holds(const pb::Hash32& id) const override { return n->tree.find(id) != nullptr; }
     bool on_chain(const pb::Hash32& id) const override {
@@ -1623,13 +1628,16 @@ struct FullChain final : pb::AdoptedChain {
         if (c == nullptr) return std::nullopt;
         return c->pos;
     }
-    std::optional<std::uint64_t> joined_x1() const override { return std::nullopt; }
+    std::optional<std::uint64_t> joined_x1() const override { return x1; }
     std::uint64_t store_base() const override { return n->store.base_pos(); }
+    std::optional<pb::ChainTip> best() const override { return pb::ChainTip{n->tree.best().cum_work, n->tree.best().id}; }
+    std::optional<pb::U128> work_at(const pb::Hash32& id) const override { return pb::tree_work_at(n->tree, id); }
     // the KAT's profile: walked once per best tip
     std::shared_ptr<const pb::BoundWork> bound_work() const override {
         if (profile && profile_tip == n->store.best_tip()) return profile;
         auto w = std::make_shared<pb::BoundWork>();
-        for (std::uint64_t x = n->store.tip_pos(); x >= 1; --x) {
+        w->from_start = from_start && !x1;
+        for (std::uint64_t x = n->store.tip_pos(); x > x1.value_or(0); --x) {
             const pb::CarrierNode* c = n->tree.find(*n->store.best_at(x));
             w->add(c->h, c->d);
         }
@@ -4480,6 +4488,7 @@ void waitset() {
 // n's best chain at the positions from .. to, as a finished attempt counts it.
 pb::BoundWork counted(const KatNode& n, std::uint64_t from, std::uint64_t to) {
     pb::BoundWork w;
+    w.from_start = from == 1;
     for (std::uint64_t x = from; x <= to; ++x) {
         const pb::CarrierNode* c = n.tree.find(at_pos(n, x));
         w.add(c->h, c->d);
@@ -5005,8 +5014,8 @@ void compare() {
         check(!early && over && c.je.ms <= (kFirst + 1) * kP53 * 1000 && c.took(*F),
               "compare: a server that left for good holds the node to its limit, no longer" + c.str());
     }
-    // the best chain changes: a server released against the old one is compared again. The honest chain has most of its
-    // work below b0 + Fresh, so it counts less than F from there up, and more than F2, which reaches down to b0
+    // three young chains, each counted from its first share: one order. The honest chain has most of its work below b0 + Fresh,
+    // where F has none; it counts more than both, so what completes after F is the honest chain, and F2 is released unread
     {
         const std::uint64_t up = F->P.fresh_max;
         const HOf high = [up](std::uint64_t) { return kLaneB0 + up; };
@@ -5019,22 +5028,45 @@ void compare() {
             return pb::candidate_replaces(counted(a, 1, a.store.tip_pos()), a.store.best_tip(),
                                           counted(b, 1, b.store.tip_pos()), b.store.best_tip());
         };
-        check(!beats(*hh, *f1) && beats(*f2, *f1) && beats(*hh, *f2),
-              "compare (again): setup (F counts more than the honest chain, F2 more than F, the honest one more than F2)");
+        const auto by_height = [](pb::BoundWork a, pb::BoundWork b) {  // the same two by rule (4)
+            a.from_start = b.from_start = false;
+            return pb::candidate_replaces(a, hid(9), b, hid(1));
+        };
+        check(beats(*hh, *f1) && beats(*f2, *f1) && beats(*hh, *f2) && !beats(*f1, *hh) && !beats(*f1, *f2) && !beats(*f2, *hh)
+                      && by_height(counted(*f1, 1, f1->store.tip_pos()), counted(*hh, 1, hh->store.tip_pos())),
+              "compare (one order): setup (the honest chain counts more than F2, F2 more than F; by the heights that both "
+              "count F would stand above the honest one)");
         Comparing c(net);
         KatServer sf(*f1, 491), sh(*hh, 492), s2(*f2, 493);
         c.up(sf);
         c.up(sh);
         c.up(s2);
         const bool over = c.run(kLong);
-        check(over && c.count(491, pb::AttemptEnd::Completed) == 1 && c.count(493, pb::AttemptEnd::Completed) == 1
-                      && c.count(492, pb::AttemptEnd::Completed) == 1 && c.took(*hh),
-              "compare: when the best chain changes, a server released against the old one is asked again" + c.str());
-        // a chain of the node's own that holds the best chain's tip on a side branch: the pair's work would take the best
-        // (its lowest height is above most of the own work), the node's own tree has judged both and prefers its own
+        check(over && c.count(491, pb::AttemptEnd::Completed) == 1 && c.count(492, pb::AttemptEnd::Completed) == 1
+                      && c.count(493, pb::AttemptEnd::Completed) == 0 && s2.body_requests == 0 && c.took(*hh),
+              "compare: the chain with more work from its first share is taken whatever the heights the others begin at" + c.str());
+        // the same at a completed attempt: the node's own chain is F, the honest one comes later
+        {
+            FullChain f_own(*f1);
+            JoinerEnv je(net);
+            pb::Joiner j(je.in, kP53);
+            KatServer later(*hh, 496);
+            j.set_own_chain(&f_own);
+            j.offer(later.best_id(), later);
+            const std::optional<pb::AttemptReport> r = j.run_next();
+            const pb::Weighed w = j.last_switch().weighed;
+            check(r && r->end == pb::AttemptEnd::Completed && j.last_switch().replaced && w.by == pb::WeighedBy::Start && w.takes
+                          && w.theirs == hh->tree.best().cum_work && w.ours == f1->tree.best().cum_work,
+                  "compare: a completed attempt weighs two chains counted from their first share by all their work" +
+                          (r ? ": " + rep_desc(*r) : std::string(": no attempt")));
+        }
+        // a chain of the node's own that holds the best chain's tip on a side branch, its count not from the first share:
+        // the pair's work would take the best (its lowest height is above most of the own work), the node's own tree has
+        // judged both and prefers its own
         KatNode own(*hh);
         for (std::uint64_t x = 1; x <= f1->store.tip_pos(); ++x) (void)place_direct(own, *f1->bodies.get(at_pos(*f1, x)));
         FullChain full(own);
+        full.from_start = false;
         check(full.holds(f1->store.best_tip()) && full.tip() == hh->store.best_tip()
                       && pb::candidate_replaces(counted(*f1, 1, f1->store.tip_pos()), f1->store.best_tip(), *full.bound_work(),
                                                 full.tip()),
@@ -5164,6 +5196,31 @@ void compare() {
         check(r && r->server == 508 && r->end == pb::AttemptEnd::Completed && c.j.last_switch().replaced && c.took(*C),
               "compare: a completed chain that lost to such a branch is attempted again after the hand-over" +
                       (r ? ": " + rep_desc(*r) : std::string(": no attempt")));
+    }
+    // the same where the later chain begins two heights above the best one, all of whose work stands at the lower height: the
+    // branch is counted from the first share on, as the chain it leaves
+    {
+        const std::uint64_t up = F->P.fresh_max;
+        const HOf low = [](std::uint64_t) { return kLaneB0; }, high = [up](std::uint64_t) { return kLaneB0 + up; };
+        const std::unique_ptr<KatNode> G = young_chain(net, 3 * k, 783000, low), C = young_chain(net, 3 * k + 2, 793000, high),
+                                       moved = young_chain(net, 3 * k - 1, 783000, low);
+        ChainShape on;
+        on.nonce0 = 784000;
+        on.hof = low;
+        grow(*moved, 5, on);
+        Comparing c(net);
+        KatServer g(*G, 513), now(*moved, 513), l(*C, 514);
+        g.on_headers = [&](const pb::Hash32& stop, pb::ChainHeaders& out) {
+            if (g.header_requests > 1) out = now.headers(stop, kJ0, kP53);
+        };
+        c.up(g);
+        c.up(l);
+        const bool over = c.run(kLong);
+        check(over && at_pos(*moved, 3 * k - 1) == at_pos(*G, 3 * k - 1) && now.header_requests == 1
+                      && c.count(513, pb::AttemptEnd::Completed) == 1 && c.count(514, pb::AttemptEnd::Completed) == 1
+                      && c.took(*G),
+              "compare: a branch of the best chain keeps its count from the first share against a chain that begins higher" +
+                      c.str());
     }
     // a chain that forks above the best one's x1, its server linked after the best completed: no node holds that best yet,
     // so the two sums decide
@@ -5366,6 +5423,257 @@ void comparevote() {
           "comparevote: with that server alone the comparison ends with no chain, its end at the vote handed on once");
 }
 
+// ---------------------------------------------------------------------------
+// weighing: two whole chains against each other (weigh, Joiner::weigh_completed): from their first share, above their last
+// common share, else rule (4). The feed: 2,400 common shares, twelve a height; then A: 80 heights of two shares, 230 of
+// twelve; B: 80 of twelve, 238 of ten. B has more work above the fork, A more at the heights that both count. The
+// difficulties are the retarget's own (they do not all stay at the least).
+// ---------------------------------------------------------------------------
+// `n` shares of difficulty d at each height lo .. hi.
+pb::BoundWork flat(std::uint64_t lo, std::uint64_t hi, std::uint64_t n, std::uint64_t d, bool from_start) {
+    pb::BoundWork w;
+    w.from_start = from_start;
+    for (std::uint64_t h = lo; h <= hi; ++h) w.add(h, n * d);
+    return w;
+}
+bool sums(const pb::Weighed& w, pb::WeighedBy by, const pb::U128& theirs, const pb::U128& ours) {
+    return w.by == by && w.theirs == theirs && w.ours == ours;
+}
+// Rule (4) by its text, for the sums a report must show: C's and A's work from the greater of the two lowest heights up.
+std::pair<pb::U128, pb::U128> by_heights(const pb::BoundWork& c, const pb::BoundWork& a) {
+    const std::uint64_t h = std::max(c.lowest().value_or(0), a.lowest().value_or(0));
+    return {c.from(h), a.from(h)};
+}
+
+void weighing() {
+    // two beginnings, 60 and 95 heights above the start: the older one has more work in all, the later one from its first
+    // height up. Both counted from their first share: the whole sums. One of them joined: rule (4), as ever
+    {
+        const pb::BoundWork older = flat(60, 159, 12, 50, true), later = flat(95, 159, 12, 60, true);
+        const pb::Weighed w = pb::weigh(older, hid(9), later, hid(1)), back = pb::weigh(later, hid(1), older, hid(9));
+        check(sums(w, pb::WeighedBy::Start, pb::U128{60000, 0}, pb::U128{46800, 0}) && w.takes
+                      && sums(back, pb::WeighedBy::Start, pb::U128{46800, 0}, pb::U128{60000, 0}) && !back.takes,
+              "weighing: two chains counted from their first share: all their work decides, whichever is the candidate");
+        for (const bool older_joined : {true, false}) {
+            pb::BoundWork a = older, b = later;
+            (older_joined ? a : b).from_start = false;
+            const pb::Weighed j = pb::weigh(a, hid(9), b, hid(1));
+            check(sums(j, pb::WeighedBy::Height, pb::U128{39000, 0}, pb::U128{46800, 0}) && !j.takes
+                          && pb::candidate_replaces(b, hid(1), a, hid(9)),
+                  "weighing: one of the two joined: the work at the heights that both count, as before");
+        }
+        const pb::BoundWork e1 = flat(60, 109, 12, 60, true), e2 = flat(95, 154, 12, 50, true);
+        check(pb::weigh(e1, hid(2), e2, hid(3)).takes && !pb::weigh(e1, hid(4), e2, hid(3)).takes
+                      && pb::weigh(e1, hid(2), e2, hid(3)).theirs == pb::weigh(e1, hid(2), e2, hid(3)).ours,
+              "weighing: the same work from the first share: the lower tip id");
+        pb::BoundWork none;
+        none.from_start = true;
+        check(!pb::weigh(none, hid(1), later, hid(9)).takes && pb::weigh(later, hid(9), none, hid(1)).takes
+                      && !pb::weigh(none, hid(1), none, hid(9)).takes,
+              "weighing: a chain that counts nothing replaces none and stays before none");
+        check(std::string(pb::weighed_by_name(pb::WeighedBy::Start)) == "start"
+                      && std::string(pb::weighed_by_name(pb::WeighedBy::Fork)) == "fork"
+                      && std::string(pb::weighed_by_name(pb::WeighedBy::Height)) == "height"
+                      && std::string(pb::weighed_by_name(pb::WeighedBy::None)) == "-",
+              "weighing: the words of the status line");
+    }
+    const std::uint64_t f = 2400, La = f + 80 * 2 + 230 * 12;  // 5,320
+    const std::uint64_t edge = 5736;  // the last L of B whose tree begins at the fork (x0 - 1 = f)
+    JoinNet net(900);
+    // the same work above the last common share, at a joined node (its count from 13 on): the lower tip id, whichever of the
+    // two chains is the node's own
+    {
+        KatNode p(net, kJ0);
+        grow(p, 10);
+        KatNode q(p);
+        ChainShape sp, sq;
+        sp.nonce0 = 861000;
+        sq.nonce0 = 871000;
+        grow(p, 5, sp);
+        grow(q, 5, sq);
+        const bool p_low = p.store.best_tip() < q.store.best_tip();
+        for (const bool at_p : {true, false}) {
+            KatNode &mine = at_p ? p : q, &other = at_p ? q : p;
+            FullChain full(mine);
+            full.x1 = 12;
+            KatServer s(other, at_p ? 605 : 606);
+            JoinerEnv je(net);
+            pb::Joiner j(je.in, kP53);
+            j.set_own_chain(&full);
+            j.offer(s.best_id(), s);
+            const std::optional<pb::AttemptReport> r = j.run_next();
+            const pb::SwitchReport w = j.last_switch();
+            const bool lower = at_p != p_low;  // the other's tip id is the lower one
+            check(r && r->end == pb::AttemptEnd::Completed && w.weighed.by == pb::WeighedBy::Fork
+                          && w.weighed.theirs == w.weighed.ours && w.replaced == lower && w.kept != lower,
+                  std::string("weighing: the same work above the last common share: the lower tip id ") +
+                          (lower ? "is the other's, taken" : "is the node's own, kept") + (r ? ": " + rep_desc(*r) : ""));
+        }
+    }
+    KatNode a(net, kJ0);
+    grow(a, f);
+    KatNode b(a);
+    ChainShape sa, sb;
+    sa.nonce0 = 860000;
+    sa.hof = phases(f, {{80, 2}, {230, 12}});
+    sb.nonce0 = 870000;
+    sb.hof = phases(f, {{80, 12}, {238, 10}});
+    grow(a, La - f, sa);
+    grow(b, 80 * 12 + 238 * 10, sb);
+    const pb::SpanBounds ba = span_of(La, sa.hof).bounds, be = span_of(edge, sb.hof).bounds, bt = span_of(edge + 1, sb.hof).bounds;
+    const pb::U128 all_a = a.tree.best().cum_work, all_b = b.node(at_pos(b, edge)).cum_work;
+    const auto b_joined = by_heights(counted(b, be.x1 + 1, edge), counted(a, 1, La));
+    check(a.store.tip_pos() == La && b.store.tip_pos() > edge && !ba.young && ba.x0 - 1 < f && be.x0 - 1 == f && bt.x0 - 1 == f + 1
+                  && at_pos(a, f) == at_pos(b, f) && at_pos(a, f + 1) != at_pos(b, f + 1)
+                  && ::c2pool::xmr::native::u128_greater(all_b, all_a)
+                  && ::c2pool::xmr::native::u128_greater(b_joined.second, b_joined.first)
+                  && pb::candidate_replaces(counted(a, ba.x1 + 1, La), hid(9), counted(b, be.x1 + 1, edge), hid(1)),
+          "weighing: setup (B has more work above the fork, A more at the heights that both count: by rule (4) alone a full "
+          "node at A stays, and a joined one at B would go to A)");
+    const auto tail = [](const std::optional<pb::AttemptReport>& r, const pb::Weighed& w) {
+        return std::string(" (") + pb::weighed_by_name(w.by) + ", theirs " + std::to_string(w.theirs.lo) + ", ours " +
+               std::to_string(w.ours.lo) + ")" + (r ? ": " + rep_desc(*r) : std::string(": no attempt"));
+    };
+    {
+        FullChain full(a);
+        KatServer s(b, 601), sa_(a, 602);
+        JoinerEnv je(net);
+        pb::Joiner j(je.in, kP53);
+        j.set_own_chain(&full);
+        // one share further the candidate's tree begins above the fork: it cannot say what it counts from there, rule (4)
+        s.top = edge + 1;
+        j.offer(s.best_id(), s);
+        const std::optional<pb::AttemptReport> r0 = j.run_next();
+        const pb::SwitchReport w0 = j.last_switch();
+        const auto ref = by_heights(counted(b, bt.x1 + 1, edge + 1), counted(a, 1, La));
+        check(r0 && r0->end == pb::AttemptEnd::Completed && same(r0->span, bt) && w0.kept && !w0.replaced && j.a() == &full
+                      && sums(w0.weighed, pb::WeighedBy::Height, ref.first, ref.second) && !w0.weighed.takes,
+              "weighing: the fork one share below the candidate's tree: rule (4) as before, the full node stays" +
+                      tail(r0, w0.weighed));
+        // at A's node, B with its fork at the lowest share of B's tree: the work above it, the sum of a tree that holds both
+        s.top = edge;
+        j.offer(s.best_id(), s);
+        const std::optional<pb::AttemptReport> r1 = j.run_next();
+        const pb::SwitchReport w1 = j.last_switch();
+        check(r1 && r1->end == pb::AttemptEnd::Completed && same(r1->span, be) && w1.replaced && !w1.kept
+                      && sums(w1.weighed, pb::WeighedBy::Fork, all_b, all_a) && w1.weighed.takes && j.adopted() != nullptr
+                      && j.adopted()->tip() == at_pos(b, edge),
+              "weighing: a full node at A goes to B, which has more work above the last common share" + tail(r1, w1.weighed));
+        if (j.adopted() == nullptr) return;
+        // the node, joined at B now, is offered A: the same measure from the other side, it does not turn back
+        j.offer(sa_.best_id(), sa_);
+        const std::optional<pb::AttemptReport> r2 = j.run_next();
+        const pb::SwitchReport w2 = j.last_switch();
+        const pb::U128 above_a = pb::bound_work_minus(all_a, a.node(at_pos(a, f)).cum_work),
+                       above_b = pb::bound_work_minus(all_b, a.node(at_pos(a, f)).cum_work);
+        check(r2 && r2->end == pb::AttemptEnd::Completed && w2.kept && !w2.replaced
+                      && sums(w2.weighed, pb::WeighedBy::Fork, above_a, above_b) && !w2.weighed.takes
+                      && j.adopted()->tip() == at_pos(b, edge),
+              "weighing: joined at B and offered A back, the node stays at B" + tail(r2, w2.weighed));
+    }
+    // a joined store at B after a restart: its tree from x0 - 1 with the sums it stored, its count from x1 + 1
+    {
+        KatNode kept(b);
+        const bool rooted = kept.tree.reroot(f, 0).has_value();
+        FullChain full(kept);
+        full.x1 = be.x1;
+        KatServer s(a, 603);
+        JoinerEnv je(net);
+        pb::Joiner j(je.in, kP53);
+        j.set_own_chain(&full);
+        j.offer(s.best_id(), s);
+        const std::optional<pb::AttemptReport> r = j.run_next();
+        const pb::SwitchReport w = j.last_switch();
+        check(rooted && kept.tree.genesis().pos == f && r && r->end == pb::AttemptEnd::Completed && w.kept && !w.replaced
+                      && sums(w.weighed, pb::WeighedBy::Fork, all_a, b.tree.best().cum_work) && j.a() == &full,
+              "weighing: joined at B, restarted and offered A, the node stays at B" + tail(r, w.weighed));
+    }
+    // the best chain of a comparison changes: a server released against the old one is asked again. Rule (4) still stands
+    // between a joined chain and one counted from its first share, so three chains can go round: J (A up to 4,600) counts
+    // more than H, Y more than J, H more than Y. Each server ends once with a chain, and the comparison ends
+    {
+        const std::uint64_t Lj = 4600, climb = 54;
+        const HOf high = [climb](std::uint64_t x) {
+            const std::uint64_t most = pb::kRuledLaneParams.open_bins - 1, two = pb::kRuledLaneParams.fresh_max;
+            const std::uint64_t top = kLaneB0 + most + two * (climb - 1);
+            return x <= climb ? kLaneB0 + most + two * (x - 1) : top + 1 + pb::ceil_div(x - climb, 10);
+        };
+        const std::unique_ptr<KatNode> h = young_chain(net, 1200 + 103 * 4 + 90 * 10, 880000, phases(1200, {{103, 4}, {90, 10}})),
+                                       y = young_chain(net, climb + 226 * 10, 890000, high);
+        const pb::SpanBounds bj = span_of(Lj, sa.hof).bounds;
+        const std::uint64_t Lh = h->store.tip_pos(), Ly = y->store.tip_pos();
+        const pb::BoundWork wj = counted(a, bj.x1 + 1, Lj), wh = counted(*h, 1, Lh), wy = counted(*y, 1, Ly);
+        check(!bj.young && pb::candidate_replaces(wj, hid(9), wh, hid(1)) && pb::candidate_replaces(wy, hid(9), wj, hid(1))
+                      && pb::candidate_replaces(wh, hid(9), wy, hid(1)),
+              "weighing (a ring): setup (J counts more than H, Y more than J, H more than Y)");
+        Comparing c(net);
+        KatServer sj(a, 611), sh(*h, 612), sy(*y, 613);
+        sj.top = Lj;
+        c.up(sj);
+        c.up(sh);
+        c.up(sy);
+        const bool over = c.run(kLong);
+        const std::uint64_t once = pb::ceil_div(Lh, pb::join_header_page(c.je.in));
+        check(over && c.count(611, pb::AttemptEnd::Completed) == 1 && c.count(613, pb::AttemptEnd::Completed) == 1
+                      && c.count(612, pb::AttemptEnd::Completed) == 1 && sh.header_requests > once && c.took(*h),
+              "weighing (a ring): when the best chain changes, a server released against the old one is asked again" + c.str());
+    }
+}
+
+// weighvote: the two chains are the two sides of a passed vote (comparevote's), a share of both held by both trees. Rule (4)
+// stands there: the node, joined on the old side (its count from 1,301 on), parted from the new side at 1,200, before the
+// activation at 1,499. The new side has more work above the fork, the old one more at the heights that both count.
+void weighvote() {
+    JoinNet net(900);
+    const pb::RatchetParams rp{1000, 500, 26000};
+    const pb::Hash32 r1 = seq32(0xA1);
+    pb::EpochTable T = kat_table(net);
+    T.compiled.push_back(pb::CompiledEpoch{1, r1, std::nullopt});
+    T.attempts.push_back(pb::Deployment{1, r1, pb::kKindVote, 0, 26000, 0});
+    const std::uint64_t h_act = pb::window_h_act(rp, 0), f = 1200, x1 = 1300;
+    ChainShape both, old_side, new_side;
+    both.nonce0 = 910000;
+    both.tweak = [](pb::ReceiptBodyV3& r, std::uint64_t) { r.side.ballot = pb::make_ballot(1, false); };
+    old_side = new_side = both;
+    old_side.nonce0 = 920000;
+    old_side.hof = phases(f, {{50, 2}, {19, 12}});
+    new_side.nonce0 = 930000;
+    new_side.hof = phases(f, {{50, 12}, {19, 10}});
+    new_side.tweak = [h_act](pb::ReceiptBodyV3& r, std::uint64_t x) {
+        r.side.ballot = pb::make_ballot(1, false);
+        if (x >= h_act) r.side.rules_epoch = 1;
+    };
+    KatNode o(net, kJ0, rp), c(net, kJ0, rp, T);
+    grow(o, f, both);
+    for (std::uint64_t x = 1; x <= f; ++x) (void)place_direct(c, *o.bodies.get(at_pos(o, x)));
+    grow(o, 50 * 2 + 19 * 12, old_side);
+    grow(c, 50 * 12 + 19 * 10, new_side);
+    FullChain own(o);
+    own.release = &T;
+    own.x1 = x1;
+    const std::optional<pb::VoteSide> v = own.vote();
+    const auto ref = by_heights(counted(c, 1, c.store.tip_pos()), *own.bound_work());
+    check(v && v->older && v->h_act == h_act && o.store.tip_pos() > h_act && c.store.tip_pos() > h_act
+                  && c.ar.rows().size() == 1 && at_pos(o, f) == at_pos(c, f) && at_pos(o, f + 1) != at_pos(c, f + 1)
+                  && own.work_at(at_pos(c, f)).has_value()
+                  && ::c2pool::xmr::native::u128_greater(c.tree.best().cum_work, o.tree.best().cum_work)
+                  && ::c2pool::xmr::native::u128_greater(ref.second, ref.first),
+          "weighvote: setup (the two sides of the vote, one share of both in both trees; all the work says the new side, the "
+          "heights that both count say the old one)");
+    KatServer s(c, 621);
+    JoinerEnv je(net);
+    je.in.rp = rp;
+    je.in.T = T;
+    pb::Joiner j(je.in, kP53);
+    j.set_own_chain(&own);
+    j.offer(s.best_id(), s);
+    const std::optional<pb::AttemptReport> r = j.run_next();
+    const pb::SwitchReport w = j.last_switch();
+    check(r && r->end == pb::AttemptEnd::Completed && !r->common && w.kept && !w.replaced
+                  && sums(w.weighed, pb::WeighedBy::Height, ref.first, ref.second) && j.a() == &own,
+          "weighvote: between the two sides of a vote rule (4) decides, as before" + (r ? ": " + rep_desc(*r) : std::string()));
+}
+
 int main(int argc, char** argv) {
     return run_sections("v37_xmr_joiner_kat",
                         {
@@ -5401,6 +5709,8 @@ int main(int argc, char** argv) {
                                 {"spanverdict", spanverdict, 110},  // an estimate: 6,804 positions grown, four lists, a replay
                                 {"compare", compare, 8},         // an estimate: some sixteen young chains, forty attempts
                                 {"comparevote", comparevote, 40},  // an estimate: 3,033 positions grown, three replays
+                                {"weighing", weighing, 90},      // an estimate: 13,486 positions grown, seven replays
+                                {"weighvote", weighvote, 30},    // an estimate: 3,518 positions placed, one replay
                         },
                         argc, argv);
 }

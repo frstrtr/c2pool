@@ -63,6 +63,20 @@ inline HOf climb_shape(std::uint64_t from, std::uint64_t climb) {
     };
 }
 
+// The heights of a chain that leaves the even one after position f: `n` heights of `per` shares each, phase after phase.
+inline HOf phases(std::uint64_t f, std::vector<std::pair<std::uint64_t, std::uint64_t>> ps) {
+    return [f, ps = std::move(ps)](std::uint64_t x) {
+        if (x <= f) return h_pos(x);
+        std::uint64_t h = h_pos(f), left = x - f;
+        for (const auto& [n, per] : ps) {
+            if (left <= n * per) return h + pb::ceil_div(left, per);
+            h += n;
+            left -= n * per;
+        }
+        return h;
+    };
+}
+
 // rows_for on a chain with the heights hof (a carrier at `pos`, and the receipts and carriers on it, up to Fresh blocks
 // above its record).
 inline std::uint64_t rows_for(const HOf& hof, std::uint64_t pos) {
