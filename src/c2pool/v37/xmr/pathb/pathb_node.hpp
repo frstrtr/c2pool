@@ -5081,10 +5081,11 @@ private:
     }
     // The wait begins once after a start, where the node first has both a chain and a pool node linked (a HELLO, the first
     // carrier above the first position, or the adoption at a node that started without a chain): without one of the two no
-    // job goes out for that reason alone (make_template). Nothing begins it again: no frame, no page, no other chain, and no
-    // adoption at a node that has a chain. So no neighbour can make it longer.
+    // job goes out for that reason alone (make_template). After a failed load what the node places meanwhile is no chain of
+    // its own (has_own_chain): it gives no job on it, and the wait begins at the adoption. Nothing begins it again: no
+    // frame, no page, no other chain, and no adoption at a node that has a chain. So no neighbour can make it longer.
     void begin_wait() {
-        if (!wait_from_ms_ && !at_first_position() && !peers_.empty()) wait_from_ms_ = gate_now_ms_;
+        if (!wait_from_ms_ && has_own_chain() && !peers_.empty()) wait_from_ms_ = gate_now_ms_;
     }
     // That wait has time left and frames are in hand: they hold the gate, and the end of a catch-up too (drain_done).
     bool hand_waits() const { return wait_left() && !nothing_in_hand(); }
