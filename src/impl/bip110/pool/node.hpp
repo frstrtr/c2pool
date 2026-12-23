@@ -13,6 +13,7 @@
 #include <pool/sharechain_node.hpp>
 #include <pool/protocol.hpp>
 #include <pool/share_download.hpp>
+#include <pool/share_gate_wiring.hpp>  // the share gate's record and open requests
 #include <core/message.hpp>
 #include <core/log_text.hpp>
 #include <core/tx_advertiser.hpp>
@@ -430,7 +431,7 @@ public:
                 auto rmsg = bip110::pool::message_sharereq::make_raw(req_id, hashes, parents, stops);
                 to_peer->write(std::move(rmsg));
             },
-            15)  // p2pool p2p.py:80: timeout=15 for share requests
+            ::pool::download::SHARE_REQUEST_TIMEOUT_SEC)
     {
         // Seed addr store with hardcoded bootstrap peers
         m_addrs.load(config->pool()->m_bootstrap_addrs);
@@ -708,7 +709,30 @@ public:
 
     /// Start downloading shares from a peer, beginning at `target_hash`.
     /// Recursively fetches parents until the chain is connected or CHAIN_LENGTH reached.
-    void download_shares(peer_ptr peer, const uint256& target_hash);
+    /// `named_by`: ask this peer (the share gate asks the peer that named a
+    /// best share for it); none: a random one. Every request is one of
+    /// m_share_gate's (pool::ShareAsk) until its answer has been through the
+    /// store.
+    void download_shares(peer_ptr peer, const uint256& target_hash, peer_ptr named_by = nullptr);
+
+    // ── The share gate (core/share_gate.hpp) ─────────────────────────────
+    const ::pool::ShareGateFeed& share_gate() const { return m_share_gate; }
+
+    /// The gate's inputs. The best share is best_share_hash()'s: a verified
+    /// one while a peer is connected. Any thread.
+    core::share_gate::Inputs share_gate_inputs();
+    /// The same for the mint, which holds the tracker lock (`held`)
+    /// exclusively.
+    core::share_gate::Inputs share_gate_inputs(const std::unique_lock<std::shared_mutex>& held);
+
+    /// Request again every share the gate still waits for, except one whose
+    /// request is in flight or whose answer is on its way to the store: a
+    /// named best share from the peer that named it, a missing parent from
+    /// any peer. IO thread, about once a second while the gate holds.
+    void ask_waited_shares();
+    /// The gate's look from inside the running io_context (the clock of the
+    /// start hold). IO thread.
+    void share_gate_running() { m_share_gate.running(); }
 
     /// p2pool-parity retry-on-empty (node.py:127-140 `sleep(1); continue`).
     /// download_shares() only chained the next request on a NON-empty reply, so a
@@ -1060,6 +1084,11 @@ protected:
     // so we track which req_ids belong to which peer for cancel-on-disconnect.
     std::map<uint256, NetService> m_pending_share_reqs;  // req_id → peer addr
 
+    // The share gate: what this node still asks peers for while it has no
+    // best share. Fed by the version handler, the share requests, the store,
+    // think() and the end of a connection.
+    ::pool::ShareGateFeed m_share_gate;
+
     // Track recently-broadcast share hashes + timestamp so we can detect
     // rapid disconnections (peer rejected our share → PoW invalid loop).
     struct BroadcastRecord {
@@ -1157,6 +1186,8 @@ struct HandleSharesData
     std::vector<ShareType> m_items;
     std::vector<chain::RawShare> m_raw_items; // original raw bytes, parallel with m_items
     std::map<uint256, std::vector<coin::MutableTransaction>> m_txs;
+    // The request this batch answers; null for shares nobody asked for.
+    ::pool::ShareAskPtr m_ask;
 
     HandleSharesData() = default;
     HandleSharesData(const HandleSharesData&) = delete;
@@ -1165,7 +1196,8 @@ struct HandleSharesData
     HandleSharesData(HandleSharesData&& o) noexcept
         : m_items(std::move(o.m_items)),
           m_raw_items(std::move(o.m_raw_items)),
-          m_txs(std::move(o.m_txs))
+          m_txs(std::move(o.m_txs)),
+          m_ask(std::move(o.m_ask))
     {
         o.m_items.clear();
     }
@@ -1178,6 +1210,7 @@ struct HandleSharesData
             m_items     = std::move(o.m_items);
             m_raw_items = std::move(o.m_raw_items);
             m_txs       = std::move(o.m_txs);
+            m_ask       = std::move(o.m_ask);
             o.m_items.clear();
         }
         return *this;

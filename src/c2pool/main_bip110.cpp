@@ -74,6 +74,7 @@
 #include <core/author_fee.hpp>              // donation_percent_to_u16 (--give-author)
 #include <core/netaddress.hpp>
 #include <core/stratum_server.hpp>
+#include <pool/share_gate_wiring.hpp>   // pool::run_share_gate
 #include <core/web_server.hpp>              // shared coin-generic dashboard + /node_info
 #include <core/analytics_tag.hpp>           // --analytics-id
 #include <core/web_local_auth.hpp>          // --web-local-auth, --web-local-host
@@ -750,8 +751,9 @@ int run_embedded(bool coin_p2p_discover,
         // The generic stratum_server seam (stratum_server.cpp:1607) calls this to
         // freeze the tip ONCE per job and stores it on the job (:1807) — the SAME
         // value build_connection_coinbase's ref walk uses. Cold start / empty chain
-        // => uint256::ZERO, and the ref walk then takes the genesis branch (correct
-        // pre-bootstrap). Mirrors main_btc.cpp:1812-1816.
+        // => uint256::ZERO, and the ref walk then takes the genesis branch: a new
+        // chain's first share. Whether such a job is built is the share gate's
+        // question (pool::run_share_gate below). Mirrors main_btc.cpp:1812-1816.
         work_source->set_best_share_hash_fn(
             [node_raw]() -> uint256 {
                 if (!node_raw) return uint256::ZERO;
@@ -853,6 +855,17 @@ int run_embedded(bool coin_p2p_discover,
         else
             LOG_WARNING << "[EMB-BIP110] stratum server failed to bind :" << stratum_port;
     }
+
+    // The share gate (core/share_gate.hpp), with --bip110-sharechain only: no
+    // miners while this node has no best share and still asks peers for one.
+    // Set here, before ioc runs, so before the first login is read; then once
+    // a second. It ends with the first verified share, or once no peer gives
+    // what is asked for. With no peer connected it does not hold, except at a
+    // start with an empty store: until a peer answers or the first dials
+    // (start_outbound_connections() above) have ended.
+    if (sharechain_node)
+        ::pool::run_share_gate(ioc, *sharechain_node, work_source,
+                               [&stratum_server] { return stratum_server.get(); });
 
     auto header_block_hash = [](const bip110::coin::BlockHeaderType& hdr) {
         return bip110::coin::block_hash(hdr);

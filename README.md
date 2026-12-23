@@ -1232,13 +1232,14 @@ such switch. What they do when no share-chain peer answers:
 | `c2pool-bch` | Compiled seed list on 9349; target 8 outbound (src: src/impl/bch/config_pool.hpp:252-260, src/impl/bch/node.hpp:1295-1297) | Held until the coin headers catch up (header IBD); with no peer the share gate holds only until the first dials have ended (src: src/impl/bch/pool_entrypoint.hpp:326, src/impl/bch/stratum/work_source.cpp:221-229) | Yes |
 | `c2pool-dgb` | Compiled seed list on 5024; target 4 outbound (src: src/impl/dgb/config_pool.hpp:151-153, src/c2pool/main_dgb.cpp:1014) | **Held on mainnet**: miners are refused while the node has no share-chain peer (src: src/impl/dgb/stratum_work_gate.hpp:67-72, src/c2pool/main_dgb.cpp:2341, 2362) | No (mainnet) |
 | `c2pool-dash` | **None**: no compiled seeds; only `--addnode` / `--connect` and peers saved in `addrs.json` (src: src/c2pool/main_dash.cpp:1772-1774, 1809-1810) | Served once the embedded coin state can build a template; with no peer the share gate holds only until the first dials have ended (src: src/c2pool/main_dash.cpp:5768-5772, src/impl/dash/stratum/work_source.cpp:2657) | Yes |
-| `c2pool-bip110` | No share chain unless `--bip110-sharechain`; with it, `bip110.voidbind.com:9337`, target 4 (src: src/c2pool/main_bip110.cpp:790-791, 652-654, src/impl/bip110/pool/config_pool.hpp:141-143) | Held only while the header chain syncs (src: src/c2pool/main_bip110.cpp:815-816, src/impl/bip110/stratum/work_source.cpp:112-119) | Yes, with `--bip110-sharechain` |
+| `c2pool-bip110` | No share chain unless `--bip110-sharechain`; with it, `bip110.voidbind.com:9337`, target 4 (src: src/c2pool/main_bip110.cpp:790-791, 652-654, src/impl/bip110/pool/config_pool.hpp:141-143) | Held while the header chain syncs; with `--bip110-sharechain` and no peer the share gate holds only until the first dials have ended (src: src/c2pool/main_bip110.cpp:815-816, src/impl/bip110/stratum/work_source.cpp:112-119) | Yes, with `--bip110-sharechain` |
 
-**The share gate.** `c2pool-dash`, `c2pool-btc` and `c2pool-bch` refuse miners
-while the node has no best share and still asks its peers for one: a connected
-peer names a best share this node lacks, or stored shares wait for a missing
-parent. A login gets `p2pool is downloading shares` (error 24), so a rig goes
-to its next pool; sessions already open are closed after 15 s; the log reads
+**The share gate.** `c2pool-dash`, `c2pool-btc`, `c2pool-bch` and
+`c2pool-bip110` (with `--bip110-sharechain`) refuse miners while the node has
+no best share and still asks its peers for one: a connected peer names a best
+share this node lacks, or stored shares wait for a missing parent. A login
+gets `p2pool is downloading shares` (error 24), so a rig goes to its next
+pool; sessions already open are closed after 15 s; the log reads
 `[<coin>-STRATUM] work held, miners refused: p2pool is downloading shares`.
 The hold ends with the first verified share, or once three requests for each
 share asked for have failed, sent at least 15 s apart (30 s of empty answers,
@@ -1306,9 +1307,8 @@ Details per binary:
 - **`c2pool-bip110`.** Without `--bip110-sharechain` it is a header follower
   with Stratum and no share chain: `M3 sharechain DISABLED ... nothing minted,
   no sharechain node` (src: src/c2pool/main_bip110.cpp:790-791). With it and
-  no peer, the best share is `uint256::ZERO`, which the source says "triggers
-  genesis share creation with 100% donation payout" (src:
-  src/impl/bip110/pool/node.cpp:1343-1359). Coin-seed escalation is off on
+  no peer and an empty store, the best share is `uint256::ZERO` and the first
+  share starts a chain (src: src/impl/bip110/pool/node.cpp:1343-1359). Coin-seed escalation is off on
   this binary (src: src/c2pool/main_bip110.cpp:654). When a peer's chain
   wins the work election, miners' jobs are refreshed (src:
   src/impl/bip110/pool/node.cpp:2620-2624).
