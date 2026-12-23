@@ -3921,6 +3921,46 @@ void bodiesleft() {
                   std::to_string(part_ms) + " ms)");
 }
 
+// clockahead: a chain of two body requests at a server whose clock ends inside the reply to the first one. That reply is
+// heard to its last body, and the second request, which goes out ahead of its use, is not sent.
+void clockahead() {
+    WaitRig w;
+    KatNode a(w.net, kJ);
+    grow(a, 2 * kBatch);
+    const std::uint64_t p = w.serve(a);
+    std::deque<std::vector<std::uint8_t>> held;  // the bodies not come yet; they come `gap` s apart
+    bool turn = false;                           // the joiner's turn runs
+    std::uint64_t asked = 0;                     // the body requests of that turn
+    w.edit = [&](std::uint64_t, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
+        if (!turn || req[0] != pb::kOpFcGetCarrier) return;
+        ++asked;
+        for (std::vector<std::uint8_t>& f : out) held.push_back(std::move(f));
+        out.clear();
+    };
+    const bool started = w.start(true, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; });
+    w.links.connect(p);
+    w.links.run();
+    const std::uint64_t gap = w.node().config().abandon_timeout_s - 1, t0 = w.h.now;
+    w.relay->set_drive([&] {
+        if (w.links.step()) return true;
+        if (held.empty()) return false;
+        w.h.now += gap;
+        w.links.inbox.emplace_back(p, std::move(held.front()));
+        held.pop_front();
+        return true;
+    });
+    turn = true;
+    std::optional<pb::JoinStep> st;
+    for (int i = 0; i < 4 && asked == 0; ++i) st = w.relay->join_step();  // to the end of the turn that asks bodies
+    turn = false;
+    check(started && st && st->report && st->report->end == pb::AttemptEnd::NotServed && st->report->clock_spent
+                  && w.h.now - t0 == kBatch * gap,
+          "clockahead: setup (the first body reply is heard to its end, and the server's clock is over by then: " +
+                  std::to_string(w.h.now - t0) + " s)");
+    check(asked == 1, "clockahead: no further request to a server whose clock is over (" + std::to_string(asked) +
+                              " body requests)");
+}
+
 // ---------------------------------------------------------------------------
 // waitnode: a node without a chain behind the relay compares its servers' chains before it takes one. F is a false chain
 // of 2 k carriers, H the honest one of 3 k (k: one body batch).
@@ -4480,6 +4520,7 @@ int main(int argc, char** argv) {
                                 {"bucketclock", bucketclock, 1},  // an estimate: one young chain
                                 {"bucketleft", bucketleft, 1},    // an estimate: two young chains
                                 {"bodiesleft", bodiesleft, 1},    // an estimate: one young chain
+                                {"clockahead", clockahead, 1},    // an estimate: one young chain
                                 {"bucketopen", bucketopen, 45},   // an estimate: one long chain, one join of it
                                 {"waitlisted", waitlisted, 1},    // estimates: young chains, a few attempts each
                                 {"waitbehind", waitbehind, 1},

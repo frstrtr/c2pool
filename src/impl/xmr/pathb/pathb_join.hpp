@@ -1609,7 +1609,7 @@ private:
     void ahead_headers(std::uint64_t need_lo) {
         const std::uint64_t range = lo_pos_ > need_lo ? lo_pos_ - need_lo : 1;
         const std::pair<Hash32, std::uint64_t> next{hdr_.front().own.side.tip, std::min(header_page(), range)};
-        if (named_ == next) return;
+        if (named_ == next || spent(src_[cur_])) return;
         named_ = next;
         link().next_headers(next.first, next.second, timeout_);
     }
@@ -2129,7 +2129,7 @@ private:
                 // the next batch goes out before this one is placed (one outstanding)
                 if (x + batch <= rep_.L) {
                     const std::vector<Hash32> next = batch_ids(x + batch, std::min(rep_.L, x + 2 * batch - 1));
-                    if (!next.empty()) link().next_carriers(next, true, timeout_);
+                    if (!next.empty() && !spent(src_[cur_])) link().next_carriers(next, true, timeout_);
                 }
             }
             if (!body_matches_header(x)) return fail(AttemptEnd::Contradiction, "a body is not its header");
