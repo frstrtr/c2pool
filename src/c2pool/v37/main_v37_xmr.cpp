@@ -1224,9 +1224,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     if (pf.bucket_serve_cap) nc.bucket_serve_cap = *pf.bucket_serve_cap;
     if (pf.abandon_timeout_s) nc.abandon_timeout_s = *pf.abandon_timeout_s;
     if (pf.waiting_cap) nc.waiting_cap = *pf.waiting_cap;
-    nc.body_keep = pf.body_keep;
-    nc.header_keep = pf.header_keep;
-    nc.side_keep = pf.side_keep;
+    pb::configure_keeps(nc, pf.body_keep, pf.header_keep, pf.side_keep);
+    if (const std::string l = pb::keep_flags_line(pf.body_keep, pf.header_keep); !l.empty()) std::printf("%s\n", l.c_str());
     nc.author = pb::author_ref(lnet);
     nc.give_author_bp = static_cast<std::uint16_t>(give_bp);
     nc.owner_fee_bp = static_cast<std::uint16_t>(owner_bp);
@@ -1265,6 +1264,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             depth_floor, depth_asked);
     pb::configure_depths(nc, started, depth_asked);
     pb::LoadResult& lr = started.lr;
+    // the node's own shares that waited at its last ordered stop, read before the store can be moved aside
+    pb::WaitingSharesFile waiting_file(pb::waiting_shares_path(store_dir.string()), nc.identity.chain_id, nc.buffers, nc.p);
+    std::string waiting_why;
+    std::vector<pb::WaitingShare> waited = waiting_file.read(unix_now_s(), waiting_why);
+    if (!waiting_why.empty()) std::printf("store: %s\n", waiting_why.c_str());
     if (lr.fault != pb::StoreFault::None && lr.fault != pb::StoreFault::NoHead && !pb::store_readable(*kv)) {
         // a store LevelDB cannot read: an adoption could not write into it; moved aside, an empty store in its place
         // (the load failure stands: the joiner path)
@@ -1278,6 +1282,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         }
         std::printf("store: %s unreadable (a LevelDB scan failed): moved aside to %s; an empty store in its place\n",
                     store_dir.string().c_str(), moved.c_str());
+        if (const std::string l = waiting_file.move_along(moved, waited); !l.empty()) std::printf("store: %s\n", l.c_str());
     }
 
     // ---- the launch sign: beside the store directory, one per network and pool id ----
@@ -1426,6 +1431,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     }
     relay->attach(*node);
     relay->set_on_best_moved([&wake] { wake.moved(); });
+    // before the relay starts: they are this node's own before a peer can bring one of them
+    if (!waited.empty()) {
+        const pb::PathbRelayNode::TakenBack tb = relay->take_back(std::move(waited));
+        std::printf("store: %zu own share(s) that waited when this node stopped last are judged again; %zu more NOT COUNTED: "
+                    "%s\n", tb.judged, tb.closed, pb::PathbNode::kOwnSealed);
+    }
     {
         pb::PathbCtxSource cs;
         cs.block_blob = pb::served_ctx_blob(
@@ -1627,8 +1638,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 return relay->own_share(o.job, o.nonce, o.pow_hash, o.client);
             },
             [&jobs, &relay](const pb::OwnShare& o) {
-                const std::optional<std::uint64_t> best = relay->with_node([](pb::PathbNode& n) { return n.best_record(); });
-                return pb::own_share_waits(jobs, o, best, pb::kRuledLaneParams.open_bins);
+                const auto [best, can_judge] =
+                        relay->with_node([](pb::PathbNode& n) { return std::make_pair(n.best_record(), n.can_judge_own()); });
+                return pb::own_share_waits(jobs, o, best, pb::kRuledLaneParams.open_bins, can_judge);
             },
             [&](const std::string& l) {
                 std::lock_guard<std::mutex> lk(relay_log_mtx);
@@ -2653,15 +2665,29 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     sops.run_kept = [&] {
         for (const pb::NodeEventResult& r : own_runner.run_kept()) count_own(r);
     };
+    std::vector<o2::StratumListener::Unjudged> submits;  // the queued ones that no hash was made for
+    sops.take_over = [&] { submits = listener.take_over(); };
+    sops.keep = [&](bool last) {
+        const pb::StopShares s = pb::waiting_at_stop(*relay, own_runner, jobs, submits);
+        const pb::WaitingSharesFile::Kept k = waiting_file.write(s.rows);
+        if (last) {
+            if (const std::string l = pb::waiting_kept_line(k, s.no_job, waiting_file.path()); !l.empty())
+                std::printf("%s\n", l.c_str());
+        } else if (const std::size_t claims = listener.claims_queued(); claims != 0) {
+            std::printf("stop: %zu waiting own share(s) on the disk; %zu queued submit(s) that claim a Monero block are hashed "
+                        "now\n", k.kept, claims);
+        }
+        std::fflush(stdout);
+    };
+    sops.run_claims = [&] {
+        (void)listener.drain_claims();
+        submits = listener.take_over();  // what is left, and a claim that this node could not hash
+    };
     sops.stop_listener = [&] { listener.stop(); };
     sops.stop_keyer = [&] { rxio.keyer->stop(); };
     sops.stop_relay = [&] {
         relay->stop();
         own_ends();
-        const std::size_t waiting = relay->own_waiting(), kept = own_runner.kept();
-        if (waiting + kept != 0)
-            std::printf("stop: %zu own share(s) NOT COUNTED: %zu wait for an input, %zu for a RandomX hash, and this node "
-                        "stops\n", waiting + kept, waiting, kept);
     };
     sops.save = [&] {
         rows_saver.last();  // after a running save; before the native node goes, whose index a save reads
@@ -2884,8 +2910,8 @@ static void print_help() {
             "  --pathb-deployments <file>   kind-2 deployment descriptors, 59-byte records (test networks)\n"
             "  --pathb-key-cache-mb <n>     the coinbase key cache (default 64)\n"
             "  --pathb-penalty-fill         fill the template into the penalty zone (default off)\n"
-            "  --pathb-body-keep <n>        carrier bodies and tree nodes kept below the best tip (positions)\n"
-            "  --pathb-header-keep <n>      carrier headers kept below the best tip (positions)\n"
+            "  --pathb-body-keep <n>        carrier bodies and tree nodes kept below the best tip (positions; raise only)\n"
+            "  --pathb-header-keep <n>      carrier headers kept below the best tip (positions; raise only)\n"
             "  --pathb-side-keep <n>        side headers and side views kept below the best tip (positions)\n"
             "  --pathb-abandon-timeout <s>  how long this node waits for a peer's answer: a join request's next frame, a\n"
             "                               carrier or its receipts asked for; then the next peer is asked (default 11)\n"

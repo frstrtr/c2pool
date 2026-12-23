@@ -39,6 +39,10 @@
 //              the journal: over the Monero rows its floor keeps the node joins
 //              the heavier branch; over the rows of its root's window alone the
 //              attempt ends on the block of a header;
+//   shutout    a new node joins the lighter side of a split first: over the
+//              rows it keeps from before that join it takes the heavier side,
+//              over those of its chain alone it cannot; they go by themselves
+//              after 1,152 shares
 //   joinagain  over the Monero rows a joined node keeps, a new node makes the
 //              same join again; with the lowest of them gone it cannot: no row
 //              more is kept than that join reads;
@@ -849,7 +853,7 @@ void joinagain() {
     if (!jd.ok) return;
     const pb::PathbNode& n = h[jd.jn.j];
     const std::uint64_t first = n.store().first_record_pos(), root = n.tree().genesis().pos;
-    const std::uint64_t floor = n.monero_rows_floor().value_or(0);
+    const std::uint64_t floor = n.chain_rows_floor().value_or(0);  // its chain's own (after a first join: shutout)
     check(first == 360 && sa.hof(first - 1) + pb::kFreshMax == sa.hof(first) && floor == sa.hof(first - 1) - 1 &&
                   floor < sa.hof(root) - pb::DIFFICULTY_BLOCKS_COUNT,
           "joinagain: the joined node keeps the rows from the Monero block of the header below its first record (position " +
@@ -871,6 +875,85 @@ void joinagain() {
     check(!short_of_one && without.find("a header's P_r not resolved") != std::string::npos,
           "joinagain: with the lowest of them gone it does not: " + (short_of_one ? std::string("it did") : without));
     std::printf("  joinagain: %.1f s\n", secs_since(t0));
+}
+
+// ---------------------------------------------------------------------------
+// shutout: a new node in a split. The two sides part at 4,700, after a climb. The lighter side a goes on level to 6,000; the
+// heavier one b finds its shares faster, a Monero block for 96 of them: its shares weigh more, and it stands lower and on
+// older blocks. The node joins a first. The headers of b reach under the rows that a's chain asks for: over those alone the
+// second join ends on a missing Monero block and the node stays on the lighter side; over the rows it keeps after a first
+// join (PathbNode::monero_rows_floor) it takes b. The floor of before ends by itself 1,152 shares above the tip it joined.
+void shutout() {
+    constexpr std::uint64_t L = 6000, FROM = 1512, FORK = 4700, TOP = 5880;
+    ChainShape sa, sb;
+    sa.hof = climb_shape(FROM, kJ);
+    sb.hof = [level = sa.hof](std::uint64_t x) { return x <= FORK ? level(x) : level(FORK) + (x - FORK) / 96; };
+    sb.nonce0 = 7600000;
+    const JoinNet net(rows_for(sa.hof, L + kJ));
+    KatNode a(net, kJ);
+    grow(a, FORK, sa);
+    KatNode b(a);
+    grow(a, L - FORK, sa);
+    grow(b, TOP - FORK, sb);
+    KatNode later(a);
+    grow(later, kJ, sa);
+    struct Went {
+        std::uint64_t before = 0, held = 0, own = 0;
+        bool joined = false, joiner = false, followed = false;
+        std::string text = "no attempt";
+    };
+    // `whole`: the rows of the node's floor; else those its chain asks for by itself
+    const auto went = [&](bool whole) {
+        Went o;
+        KeptRows kept(net);
+        Harness h(net);
+        h.nodes.push_back(server_from(h, a, kJ, 0));
+        h.nodes.push_back(server_from(h, b, kJ, 1));
+        h.mon_tip = sa.hof(L) + 1;
+        const Joining jn = joining_node(h, net, kJ, &kept);
+        pb::PathbNode& n = h[jn.j];
+        o.before = n.monero_rows_floor().value_or(0);
+        h.hello(jn.j, 0);
+        const pb::JoinStep one = n.run_join();
+        o.joined = one.switched && n.tree().best().id == a.store.best_tip();
+        o.held = n.monero_rows_floor().value_or(0);
+        o.own = n.chain_rows_floor().value_or(0);
+        const std::uint64_t floor = whole ? o.held : o.own;
+        if (kept.rows.rows.count(mon_block(floor)) != 0) kept.from(floor);
+        (void)h.hello(jn.j, 1);
+        o.joiner = headers_first(h, jn.j, 1, at_pos(a, FORK), b.store.best_tip()).kind ==
+                   pb::PathbNode::HeadersOutcome::Kind::JoinerPath;
+        h.q.clear();
+        const pb::JoinStep two = n.run_join();
+        if (two.report) {
+            o.text = rep_desc(*two.report);
+            o.followed = two.report->end == pb::AttemptEnd::Completed && two.sw.replaced && n.tree().best().id == b.store.best_tip();
+        }
+        return o;
+    };
+    const Went all = went(true), alone = went(false);
+    check(all.joined && all.held == all.before && all.held < all.own && all.joiner && all.followed,
+          "shutout: after its first join the node keeps the rows of before (from b0 - " + std::to_string(kLaneB0 - all.held) +
+                  ", its chain alone from b0 + " + std::to_string(all.own - kLaneB0) + ") and joins the heavier side: " + all.text);
+    check(alone.joined && alone.joiner && !alone.followed && alone.text.find("a header's P_r not resolved") != std::string::npos,
+          "shutout: the control: over the rows its chain asks for by itself it cannot: " + alone.text);
+
+    Harness h(net);
+    Joined jd = join_at(h, net, a, kJ);
+    pb::PathbNode& n = h[jd.jn.j];
+    const std::uint64_t held = n.monero_rows_floor().value_or(0), own = n.chain_rows_floor().value_or(0);
+    h.mon_tip = sa.hof(L + kJ) + 1;
+    const auto feed = [&](std::uint64_t from, std::uint64_t to) {
+        for (std::uint64_t x = from; x <= to; ++x)
+            (void)n.on_carrier(jd.s, *pb::encode_fc_carrier(0, *later.bodies.get(at_pos(later, x)), pb::kRuledLaneParams.r_max));
+        h.q.clear();
+        return n.tree().best().pos == to;
+    };
+    const bool near = jd.ok && feed(L + 1, L + kJ - 1);
+    const bool stands = held < own && n.monero_rows_floor().value_or(0) == held;
+    const bool there = near && feed(L + kJ, L + kJ);
+    check(near && stands && there && n.monero_rows_floor() == n.chain_rows_floor() && n.monero_rows_floor().value_or(0) >= own,
+          "shutout: the floor of before stands for 1,151 shares and ends by itself at the next one");
 }
 
 // ---------------------------------------------------------------------------
@@ -4571,6 +4654,7 @@ int main(int argc, char** argv) {
                                 {"omitownspan", omitownspan, 28},
                                 {"splitrows", splitrows, 50},
                                 {"joinagain", joinagain, 60},
+                                {"shutout", shutout, 150},
                                 {"x1", x1, 82},
                                 {"reask", reask, 25},
                                 {"adoptbelow", adoptbelow, 27},
