@@ -61,6 +61,10 @@
 //                        floor goes up only; an image with more rows than its
 //                        floor explains is refused; an index without such a
 //                        consumer keeps the count.
+//   M. FINAL HEIGHT   -- the oldest row the count alone would hold, whatever a
+//                        floor keeps under it: it does not sink with the tip; a
+//                        switch and an own fork given up reach down to it and
+//                        not below it.
 //
 // The blocks are built here, byte by byte, in monerod's block format: that is
 // what lets the test drive REAL stagenet header values (timestamps, versions,
@@ -853,10 +857,13 @@ struct Fixture {
     std::vector<std::uint64_t> main_ts;
     Hash seed_tip{};
 
-    explicit Fixture(std::uint64_t n_main = 6, std::uint64_t max_reorg = 720, std::size_t alt_max_blocks = 0) {
+    explicit Fixture(std::uint64_t n_main = 6, std::uint64_t max_reorg = 720, std::size_t alt_max_blocks = 0,
+                     std::size_t row_retention = 0, std::optional<std::uint64_t> rows_floor = std::nullopt) {
         opts.net             = XmrNet::Stagenet;
         opts.max_reorg_depth = max_reorg;
         if (alt_max_blocks) opts.alt_max_blocks = alt_max_blocks;
+        if (row_retention) opts.row_retention = row_retention;
+        opts.rows_floor = rows_floor;
         idx = new ChainIndex(opts, src);
         seed_stagenet(*idx);
         idx->set_fetcher(&fetcher);
@@ -1628,6 +1635,104 @@ static void test_rows_floor() {
 }
 
 // =============================================================================
+// M. the final height
+// =============================================================================
+static void test_final_height() {
+    using u = unsigned long long;
+    {   // the row store alone, at the count of eight that test_row_store has
+        RowStore rs;
+        rs.set_retention(8);
+        const auto push_to = [&rs](std::uint64_t last) {
+            for (std::uint64_t h = rs.empty() ? 100 : rs.tip_height() + 1; h <= last; ++h) {
+                ChainRow n;
+                n.height = h;
+                n.id     = fake_id(h);
+                rs.push(n, false, Hash{});
+            }
+        };
+        push_to(105);
+        checkf(rs.final_height() == 100, "final: fewer rows than the count: the oldest, 100 (%llu)", static_cast<u>(rs.final_height()));
+        push_to(120);
+        checkf(rs.final_height() == 113 && rs.oldest_height() == 113, "final: the oldest row of the count, 113 (%llu)",
+               static_cast<u>(rs.final_height()));
+        RowRecord gone;
+        for (int i = 0; i < 5; ++i) rs.pop(gone);
+        checkf(rs.tip_height() == 115 && rs.final_height() == 113, "final: it does not sink with the tip (%llu)",
+               static_cast<u>(rs.final_height()));
+        rs.clear();
+        checkf(rs.final_height() == 0, "final: a store that starts over has none (%llu)", static_cast<u>(rs.final_height()));
+        rs.raise_floor(100);
+        push_to(120);
+        checkf(rs.oldest_height() == 100 && rs.final_height() == 113,
+               "final: rows kept for a consumer are final all the same: rows from %llu, final %llu, expected 100 and 113",
+               static_cast<u>(rs.oldest_height()), static_cast<u>(rs.final_height()));
+        for (int i = 0; i < 5; ++i) rs.pop(gone);
+        checkf(rs.tip_height() == 115 && rs.final_height() == 113, "final: nor does it sink with the tip where such rows are kept (%llu)",
+               static_cast<u>(rs.final_height()));
+        rs.hold_final(116);
+        rs.hold_final(110);
+        checkf(rs.final_height() == 116, "final: what a resume names holds, and only upwards (%llu)", static_cast<u>(rs.final_height()));
+    }
+
+    // an index of the count four whose consumer needs every row: eight blocks, the final height at the fifth of them
+    constexpr std::uint64_t FIRST = G::TEST_FIRST;
+    constexpr std::size_t   ROWS  = 4;
+    constexpr std::uint64_t MAIN  = 8;
+    const auto refused_as_old = [](const ChainIndex& idx) {
+        for (const ReorgRecord& r : idx.journal().records())
+            if (r.refusal == ReorgRefusal::OutOfWindow) return true;
+        return false;
+    };
+    for (const bool below : {false, true}) {   // a heavier branch that leaves the chain at the final height, or one below
+        Fixture f(MAIN, 720, 0, ROWS, FIRST - 1);
+        ChainIndex& idx = *f.idx;
+        const std::uint64_t final_h = FIRST + MAIN - ROWS;
+        const auto oldest = idx.oldest_row();
+        checkf(idx.final_height() == final_h && idx.row_retention() == ROWS && oldest && oldest->height == FIRST - 1,
+               "final: with the rows from %llu held for a consumer the final height is %llu, expected %llu",
+               static_cast<u>(oldest ? oldest->height : 0), static_cast<u>(idx.final_height()), static_cast<u>(final_h));
+        const std::uint64_t at = below ? final_h - 1 : final_h;
+        Hash prev = f.main_ids[static_cast<std::size_t>(at - FIRST)];
+        for (std::uint64_t h = at + 1; h <= FIRST + MAIN; ++h) {   // one block longer than the chain it would replace
+            const std::uint64_t reward = idx.view().state().expected_base_reward();
+            const BlockEntry e = f.sibling(prev, h, static_cast<std::uint8_t>(40 + h - at), reward);
+            (void)idx.offer_block(&f.peer_, e, false);
+            prev = id_of(e);
+        }
+        if (below)
+            checkf(idx.journal().committed() == 0 && refused_as_old(idx) && idx.tip() && idx.tip()->id == f.main_ids.back(),
+                   "final: a branch from below the final height is refused although its row is held (%llu switches)",
+                   static_cast<u>(idx.journal().committed()));
+        else
+            checkf(idx.journal().committed() == 1 && idx.tip() && idx.tip()->id == prev,
+                   "final: the deepest switch, to a branch from the final height, is made (%llu switches)",
+                   static_cast<u>(idx.journal().committed()));
+    }
+    for (const bool below : {false, true}) {   // an own fork over the final height, or over the block below it
+        const std::uint64_t own = below ? ROWS : ROWS - 1;
+        Fixture f(MAIN - own, 720, 0, ROWS, FIRST - 1);
+        ChainIndex& idx = *f.idx;
+        Hash prev = f.main_ids.back();
+        bool own_ok = true;
+        for (std::uint64_t h = FIRST + MAIN - own; h < FIRST + MAIN; ++h) {
+            const BlockEntry e = f.sibling(prev, h, /*salt=*/0, idx.view().state().expected_base_reward());
+            std::string why;
+            own_ok = idx.submit_own_block(e, why) && own_ok;
+            prev = id_of(e);
+        }
+        idx.on_peer_gone(f.peer_);                      // a peer left: the own-fork guard may act
+        (void)idx.check_own_fork(0);                    // the guard starts timing the own fork
+        const bool given_up = idx.check_own_fork(f.opts.own_fork_bound_ms);
+        const std::uint64_t tip = idx.tip() ? idx.tip()->height : 0;
+        checkf(own_ok && given_up == !below && tip == (below ? FIRST + MAIN - 1 : idx.final_height()),
+               "final: an own fork of %llu blocks over height %llu is %s: the tip is %llu",
+               static_cast<u>(own), static_cast<u>(FIRST + MAIN - own - 1),
+               below ? "not given up, its parent is below the final height" : "given up down to the final height",
+               static_cast<u>(tip));
+    }
+}
+
+// =============================================================================
 // I. serving
 // =============================================================================
 static void test_serving() {
@@ -2306,6 +2411,7 @@ int main() {
     test_burial();
     test_snapshot();
     test_rows_floor();
+    test_final_height();
     test_serving();
     test_hints_are_ignored();
 
