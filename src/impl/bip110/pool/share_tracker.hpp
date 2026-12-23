@@ -51,6 +51,9 @@ inline uint64_t mul128_shift(uint64_t a, uint64_t b, unsigned shift) {
 #include <mutex>
 #include <optional>
 #include <set>
+#include <sstream>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace bip110::pool
@@ -322,6 +325,35 @@ public:
     const DensePPLNSWindow& ring() const { return m_ring; }
 };
 
+// ── Found-block relay: the network's bits for the block's parent ────────────
+// The found-block hook (stratum/found_block_relay.hpp) rebuilds a block-solving
+// share's block, relays it to the coin network and records it. It fires only
+// for a share whose header bits are the bits the network requires after its
+// parent block, as the coin header chain computes them (m_expected_block_bits).
+
+/// The deepest parent (blocks below our header-chain tip) a found block is
+/// checked for; for a parent on a side branch, the block where that branch
+/// leaves the best chain.
+inline constexpr uint32_t FOUND_BLOCK_MAX_PARENT_DEPTH = 6;
+
+/// The verdict on a block-solving share's header bits:
+///  - Match: the network's bits for its parent; the hook fires.
+///  - Mismatch: other bits than the network's for its parent; not relayed,
+///    not recorded.
+///  - UnknownParent: the header chain has no answer for the parent (unknown,
+///    deeper than FOUND_BLOCK_MAX_PARENT_DEPTH, or a header chain that is not
+///    ready); not relayed or recorded by this hook.
+///  - NoOracle: no header chain is bound; as UnknownParent.
+enum class FoundBlockBits { Match, Mismatch, UnknownParent, NoOracle };
+
+inline FoundBlockBits found_block_bits(uint32_t header_bits, bool have_oracle,
+                                       std::optional<uint32_t> expected)
+{
+    if (!have_oracle) return FoundBlockBits::NoOracle;
+    if (!expected) return FoundBlockBits::UnknownParent;
+    return *expected == header_bits ? FoundBlockBits::Match : FoundBlockBits::Mismatch;
+}
+
 // --- ShareTracker ---
 
 class ShareTracker
@@ -357,20 +389,114 @@ private:
             std::chrono::system_clock::now().time_since_epoch()).count();
     }
 
+    // Fired for a block-solving share at the network's bits. Private: only
+    // fire_block_found_checked calls it.
+    std::function<void(const uint256&)> m_on_block_found;
+
 public:
     // Callback fired when a share passes verification (for LevelDB persistence)
     std::function<void(const uint256&)> m_on_share_verified;
     // Fired when attempt_verify() refuses a share (its checks threw): the
     // node drops the share's received bytes (NodeImpl::wire_chain_hooks).
     std::function<void(const uint256&)> m_on_share_verify_failed;
-    // Callback fired when a verified share meets the block target (found block)
-    std::function<void(const uint256&)> m_on_block_found;
+    // The found-block hook (rebuild, relay, record). It fires only through
+    // fire_block_found_checked, under the exclusive tracker lock its caller
+    // holds; set or cleared under that lock too.
+    void set_on_block_found(std::function<void(const uint256&)> hook)
+    {
+        m_on_block_found = std::move(hook);
+    }
+    // The bits a block on top of `prev_block` at `block_time` must carry, from
+    // the coin header chain (HeaderChain::expected_bits_after, parent at most
+    // FOUND_BLOCK_MAX_PARENT_DEPTH below its tip); nullopt when unknown. Bound
+    // with the hook (stratum::bind_found_block_relay). Unset: no found block
+    // is relayed.
+    std::function<std::optional<uint32_t>(const uint256& prev_block, int64_t block_time)>
+        m_expected_block_bits;
     // Callback fired when a verified share meets a merged chain target (DOGE block)
     // Args: share_hash, pow_hash (for target comparison by caller)
     std::function<void(const uint256&, const uint256&)> m_on_merged_block_check;
     // Callback fired for every verified share with its difficulty + miner script.
     // Used to track best share difficulty for dashboard display.
     std::function<void(double difficulty, const std::string& miner)> m_on_share_difficulty;
+
+    // The one way m_on_block_found fires. A block-solving share fires the hook
+    // only when its header bits are the network's for its parent block at its
+    // header time; otherwise nothing is rebuilt, relayed or recorded, and one
+    // line names the share and the reason. A share gets here once, when it is
+    // verified. Returns whether the hook fired.
+    bool fire_block_found_checked(const uint256& share_hash, const uint256& prev_block,
+                                  uint32_t header_bits, uint32_t header_time)
+    {
+        if (!m_on_block_found)
+            return false;
+        std::optional<uint32_t> expected;
+        if (m_expected_block_bits)
+            expected = m_expected_block_bits(prev_block, static_cast<int64_t>(header_time));
+        switch (found_block_bits(header_bits, static_cast<bool>(m_expected_block_bits), expected)) {
+        case FoundBlockBits::Match:
+            m_on_block_found(share_hash);
+            return true;
+        case FoundBlockBits::Mismatch:
+            LOG_ERROR << "[BLOCK-FOUND] share " << share_hash.GetHex()
+                      << " meets its header target, but its header bits "
+                      << found_block_hex32(header_bits) << " are not the network's "
+                      << found_block_hex32(*expected) << " after block " << prev_block.GetHex()
+                      << " -- the block is invalid on the network; NOT relayed, NOT recorded";
+            break;
+        case FoundBlockBits::UnknownParent:
+            LOG_WARNING << "[BLOCK-FOUND] share " << share_hash.GetHex()
+                        << " meets its header target, but the expected bits after block "
+                        << prev_block.GetHex() << " are unknown here (not at or near the last "
+                        << FOUND_BLOCK_MAX_PARENT_DEPTH
+                        << " blocks of our best header chain, or the header chain is not ready),"
+                           " so its bits " << found_block_hex32(header_bits)
+                        << " cannot be checked -- NOT relayed or recorded by this hook";
+            break;
+        case FoundBlockBits::NoOracle:
+            LOG_WARNING << "[BLOCK-FOUND] share " << share_hash.GetHex()
+                        << " meets its header target, but no coin header chain is bound here,"
+                           " so its bits " << found_block_hex32(header_bits)
+                        << " cannot be checked -- NOT relayed or recorded by this hook";
+            break;
+        }
+        return false;
+    }
+
+    // Block detection for a share that has just been verified: its PoW hash
+    // against the BLOCK target of its own header (min_header.m_bits), the test
+    // p2pool's tracker.verified.added watcher makes (node.py:289). Sets the
+    // index flag and fires the found-block hook through
+    // fire_block_found_checked; nothing happens with no hook bound. Returns
+    // whether the hook fired.
+    bool check_verified_block_solution(const uint256& share_hash, const uint256& pow_hash)
+    {
+        if (!m_on_block_found || pow_hash.IsNull() || !chain.contains(share_hash))
+            return false;
+        bool is_block = false;
+        uint256 prev_block;
+        uint32_t header_bits = 0;
+        uint32_t header_time = 0;
+        chain.get_share(share_hash).invoke([&](auto* s) {
+            const uint256 block_target = chain::bits_to_target(s->m_min_header.m_bits);
+            is_block = !block_target.IsNull() && pow_hash <= block_target;
+            prev_block = s->m_min_header.m_previous_block;
+            header_bits = s->m_min_header.m_bits;
+            header_time = s->m_min_header.m_timestamp;
+        });
+        if (!is_block)
+            return false;
+        if (auto* idx = chain.get_index(share_hash))
+            idx->is_block_solution = true;
+        return fire_block_found_checked(share_hash, prev_block, header_bits, header_time);
+    }
+
+    static std::string found_block_hex32(uint32_t v)
+    {
+        std::ostringstream os;
+        os << "0x" << std::hex << std::setw(8) << std::setfill('0') << v;
+        return os.str();
+    }
 
     // Scan the verified best chain for block solutions after startup.
     // Uses cached pow_hash from index (stored during original attempt_verify).
@@ -394,7 +520,10 @@ public:
                 uint256 block_target = chain::bits_to_target(s->m_min_header.m_bits);
                 if (!block_target.IsNull() && pow <= block_target) {
                     idx->is_block_solution = true;
-                    if (m_on_block_found) { m_on_block_found(pos); ++found_ltc; }
+                    if (fire_block_found_checked(pos, s->m_min_header.m_previous_block,
+                                                 s->m_min_header.m_bits,
+                                                 s->m_min_header.m_timestamp))
+                        ++found_ltc;
                 }
                 // Check merged targets (V36 shares carry exact data in m_merged_coinbase_info)
                 if (m_on_merged_block_check)
@@ -568,17 +697,7 @@ public:
         // (min_header.m_bits from GBT — far harder than the share target), not
         // from a cross-thread flag. Matches p2pool's tracker.verified.added
         // watcher (node.py:289) — detects blocks from ANY pool participant.
-        if (m_on_block_found && !pow_hash.IsNull()) {
-            bool is_block = false;
-            share_var.invoke([&](auto* s) {
-                uint256 block_target = chain::bits_to_target(s->m_min_header.m_bits);
-                is_block = !block_target.IsNull() && pow_hash <= block_target;
-            });
-            if (is_block) {
-                if (idx) idx->is_block_solution = true;
-                m_on_block_found(share_hash);
-            }
-        }
+        check_verified_block_solution(share_hash, pow_hash);
 
         // Report share difficulty for best-share dashboard tracking
         if (m_on_share_difficulty) {
@@ -678,17 +797,7 @@ public:
 
         // Block detection: an own share can itself meet the COIN block target
         // (min_header.m_bits from GBT — far harder than the share target).
-        if (m_on_block_found && !pow_hash.IsNull()) {
-            bool is_block = false;
-            share_var.invoke([&](auto* s) {
-                uint256 block_target = chain::bits_to_target(s->m_min_header.m_bits);
-                is_block = !block_target.IsNull() && pow_hash <= block_target;
-            });
-            if (is_block) {
-                if (idx) idx->is_block_solution = true;
-                m_on_block_found(share_hash);
-            }
-        }
+        check_verified_block_solution(share_hash, pow_hash);
         return true;
     }
 

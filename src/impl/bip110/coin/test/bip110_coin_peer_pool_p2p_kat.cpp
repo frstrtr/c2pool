@@ -461,7 +461,9 @@ int run_coin_peer_pool_p2p_kat()
         CHECK(pool_relay != std::string::npos && node_relay != std::string::npos
                   && pool_relay < node_relay && node_relay < stratum,
               "[F] primary_relay: every pooled peer, then coin_node's arm");
-        CHECK(near_after(src, stratum, ": primary_relay(block_bytes);", 1200),
+        const auto won = src.find("won_blocks->relay =");
+        CHECK(won != std::string::npos && near_after(src, won, ": primary_relay(block_bytes);", 1200)
+                  && near_after(src, stratum, "submit_won_block(*won_blocks, block_bytes, height);", 1200),
               "[F] the stratum won block takes the primary relay (flag off)");
         CHECK(has(src, "coin_broadcaster_full->set_primary_submit(primary_relay);"),
               "[F] the fan-out keystone's ARM B is the primary relay (flag on)");
