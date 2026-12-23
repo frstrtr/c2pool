@@ -34,6 +34,11 @@ public:
     bool tear_next = false; // the next commit applies half of its operations, then fails
     std::uint64_t commits = 0;
     std::vector<std::size_t> batch_sizes;
+    std::optional<std::uint64_t> free;  // the free bytes of its file system; none: not known
+    std::optional<Room> room() override {
+        if (!free) return std::nullopt;
+        return Room{*free, "the test's store"};
+    }
 
     class Batch final : public pb::PathbKvBatch {
     public:

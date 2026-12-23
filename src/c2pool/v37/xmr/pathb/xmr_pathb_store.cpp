@@ -60,7 +60,7 @@ private:
 
 class LevelDbKv final : public PathbKv {
 public:
-    explicit LevelDbKv(const std::string& dir) : db_(dir, synced_options()) {}
+    explicit LevelDbKv(const std::string& dir) : dir_(dir), db_(dir, synced_options()) {}
     bool open() { return db_.open(); }
     std::unique_ptr<PathbKvBatch> batch() override { return std::make_unique<LevelDbBatch>(&db_); }
     // core's get is false for an absent key and for a read error alike: a miss is
@@ -88,8 +88,15 @@ public:
             return fn(k, std::string(v.begin(), v.end()));
         });
     }
+    std::optional<Room> room() override {
+        std::error_code ec;
+        const std::filesystem::space_info s = std::filesystem::space(dir_, ec);
+        if (ec || s.available == static_cast<std::uintmax_t>(-1)) return std::nullopt;
+        return Room{static_cast<std::uint64_t>(s.available), dir_};
+    }
 
 private:
+    std::string dir_;
     core::LevelDBStore db_;
 };
 

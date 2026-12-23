@@ -908,6 +908,7 @@ static const char* template_status_name(pb::TemplateStatus s) {
         case pb::TemplateStatus::SignRefused: return "the launch sign was not written: the program ends";
         case pb::TemplateStatus::CatchingUp: return "catching up (the chain is behind Monero: one wait for the pool nodes)";
         case pb::TemplateStatus::Poisoned: return "store poisoned";
+        case pb::TemplateStatus::NoRoom: return "too little free room to take over the pool's chain";
         case pb::TemplateStatus::RestsOnClaims: return "rests on claims (joiner path)";
         case pb::TemplateStatus::Hold: return "hold";
         case pb::TemplateStatus::LateWait: return "waiting for a pool with the new rules";
@@ -1909,6 +1910,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         std::optional<pb::Hash32> best_parent;    // the Monero block its newest share was made on
         std::uint64_t share_on = 0;               // that block's height
         std::string cum_work;
+        std::optional<pb::StoreRoom> room;  // the change to another chain waits for room on the disk, or its write failed
         pb::PathbNode::HoldState hold{};
         bool poisoned = false;
         bool sign_refused = false;
@@ -1950,6 +1952,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.cum_work = u128_dec(b.cum_work.lo, b.cum_work.hi);
             v.hold = n.hold_state();
             v.poisoned = n.poisoned();
+            (void)n.lacks_room();
+            v.room = n.store_room();
             v.sign_refused = n.sign_refused();
             if (!sign_owed && n.sign_owed())  // read under the node lock, as the sign is written
                 v.sign_line = pb::launch_sign_owed_line(sign, pf.launch);
@@ -2130,9 +2134,15 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 return none;
             }
             cur_cands = candidates_of(*md);
-            pb::PathbTemplate t = relay->with_node([&](pb::PathbNode& n) { return n.make_template(unix_now_s()); });
+            std::optional<pb::StoreRoom> room;
+            pb::PathbTemplate t = relay->with_node([&](pb::PathbNode& n) {
+                pb::PathbTemplate m = n.make_template(unix_now_s());
+                room = n.store_room();
+                return m;
+            });
             tstatus = t.status;
             tstatus_why.clear();
+            if (t.status == pb::TemplateStatus::NoRoom && room) tstatus_why = pb::store_room_reason(*room);
             fork_fuse = t.status == pb::TemplateStatus::ForkFuse;
             if (t.status == pb::TemplateStatus::Ok) {
                 // the source's values when its parent is the template's; else the seed of the parent's branch
@@ -2171,7 +2181,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                             pb::launch_reason_text(nv.launch).c_str());
             const LaneSuspendState::Edge edge =
                     lane_state.update(nv.hold.hold, fork_fuse, launch_state == LaunchJobs::Over, nv.hold.late,
-                                      nv.hold.outdated);
+                                      nv.hold.outdated, nv.room && !nv.room->failed);
             if (lane_state.late_wait(nv.hold.late, nv.hold.late_from, nv.hold.late_s, unix_now_s()))
                 std::printf("%s\n", LaneSuspendState::late_line(lane_state.late_since).c_str());
             if (edge.suspend_edge || edge.resume_edge)
@@ -2375,6 +2385,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 std::printf("%s\n", cl->c_str());
             if (lane_state.late_since != 0)
                 std::printf("%s\n", LaneSuspendState::late_line(lane_state.late_since).c_str());
+            if (nv.room) std::printf("  %s\n", pb::store_room_line(*nv.room).c_str());
             if (nv.hold.unknown_at || nv.hold.outdated)
                 std::printf("  %s\n",
                             pb::unknown_rules_line(nv.hold.unknown_at, nv.pos, P.carrier_interval_s, nv.hold.outdated).c_str());
@@ -2639,7 +2650,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             w.pathb.pending_ids = nv.pending_ids;
             w.pathb.repended_last_switch = nv.sw.last_repended;
             w.pathb.switches = nv.sw.switches;
-            w.pathb.template_status = lane_state.late_since != 0 ? LaneSuspendState::late_line(lane_state.late_since)
+            w.pathb.template_status = nv.room                      ? pb::store_room_line(*nv.room)
+                                      : lane_state.late_since != 0 ? LaneSuspendState::late_line(lane_state.late_since)
                                                                  : template_status_name(tstatus);
             w.pathb.hold = nv.hold.hold;
             w.pathb.fork_fuse = fork_fuse;

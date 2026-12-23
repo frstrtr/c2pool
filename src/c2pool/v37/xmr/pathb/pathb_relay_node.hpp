@@ -4946,7 +4946,7 @@ private:
             // a node on the old side of a passed vote once its Monero view is level. The count is asked until the first
             // chain completed: the pairs named then are attempted whatever it is later
             const bool tails = (ready_peers().size() >= o_.join_min_peers || node_->comparison().best_L.has_value())
-                               && !node_->join_waits_for_monero();
+                               && !node_->join_waits_for_monero() && !node_->lacks_room();
             if (queued && !tails) st_.join_waits++;
             if (!reask_due_ && !tails) return std::nullopt;
             reask_due_ = false;
@@ -5024,6 +5024,7 @@ private:
             log("relay: of the shares this node held of the time before that chain's own first one, those of " +
                 std::to_string(s->old_kept) + " Monero block(s) stay in use; those of " + std::to_string(s->old_left) +
                 " are not of that chain, or cannot be shown to be, and only stay on its disk");
+        if (s->room) log(store_room_line(*s->room));
         if (s->sw.weighed.by != WeighedBy::None) log(weighed_line(s->sw.weighed));
         // the end of a comparison can come with no attempt in the step: a server that was away spent its clock
         if (s->report || s->sw.compared) {

@@ -461,6 +461,7 @@ const char* tstatus(pb::TemplateStatus s) {
         case pb::TemplateStatus::Ok: return "Ok";
         case pb::TemplateStatus::NoPathbPeer: return "NoPathbPeer";
         case pb::TemplateStatus::CatchingUp: return "CatchingUp";
+        case pb::TemplateStatus::NoRoom: return "NoRoom";
         default: return "other";
     }
 }

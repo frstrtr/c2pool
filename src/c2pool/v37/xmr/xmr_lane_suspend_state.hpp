@@ -71,7 +71,7 @@ constexpr LaunchJobs launch_jobs(LaunchJobs was, bool first, bool counts, bool a
 constexpr bool launch_jobs_gone(LaunchJobs s) { return s != LaunchJobs::Stand; }
 
 struct LaneSuspendState {
-    enum Cause : unsigned { kHold = 1u, kForkFuse = 2u, kLaunchOver = 4u, kLate = 8u, kOutdated = 16u };
+    enum Cause : unsigned { kHold = 1u, kForkFuse = 2u, kLaunchOver = 4u, kLate = 8u, kOutdated = 16u, kNoRoom = 32u };
 
     struct Edge {
         bool     suspend_edge = false;   // the lane went from served to suspended
@@ -82,19 +82,21 @@ struct LaneSuspendState {
     };
 
     unsigned      causes = 0;
-    std::uint64_t n_hold = 0, n_fork_fuse = 0, n_launch_over = 0, n_late = 0, n_outdated = 0, n_resume = 0, n_suspend = 0;
+    std::uint64_t n_hold = 0, n_fork_fuse = 0, n_launch_over = 0, n_late = 0, n_outdated = 0, n_no_room = 0, n_resume = 0, n_suspend = 0;
     std::uint64_t late_since = 0;   // the wait of the late cause began (unix seconds; 0: no wait)
     std::uint64_t late_from = 0;    // ... at this second of the node's clock
 
     bool suspended() const { return causes != 0; }
 
-    Edge update(bool hold, bool fork_fuse, bool launch_over = false, bool late = false, bool outdated = false) {
+    Edge update(bool hold, bool fork_fuse, bool launch_over = false, bool late = false, bool outdated = false,
+                bool no_room = false) {
         unsigned now = 0;
         if (hold)      now |= kHold;
         if (fork_fuse) now |= kForkFuse;
         if (launch_over) now |= kLaunchOver;
         if (late)      now |= kLate;
         if (outdated)  now |= kOutdated;
+        if (no_room)   now |= kNoRoom;
         Edge e;
         e.added   = now & ~causes;
         e.cleared = causes & ~now;
@@ -105,6 +107,7 @@ struct LaneSuspendState {
         if (e.added & kLaunchOver) ++n_launch_over;
         if (e.added & kLate)     ++n_late;
         if (e.added & kOutdated) ++n_outdated;
+        if (e.added & kNoRoom)   ++n_no_room;
         if (e.suspend_edge) ++n_suspend;
         if (e.resume_edge)  ++n_resume;
         causes = now;
@@ -120,14 +123,18 @@ struct LaneSuspendState {
         if (c & kLaunchOver) add("launch-order-over");
         if (c & kLate)     add("late");
         if (c & kOutdated) add("outdated-program");
+        if (c & kNoRoom)   add("no-room");
         return s.empty() ? "-" : s;
     }
 
-    // What the stratum door says while the pool's rules are not this program's (hold, outdated): that ends with the owner's
-    // new program, not by itself. With these words a miner is refused and its connection closed (apply_lane_gate), so one
+    // What the stratum door says while the pool's rules are not this program's (hold, outdated), or while its disk has no room
+    // to take over the pool's chain: that ends with the owner's new program, or with room, not by itself. With these words a miner is refused and its connection closed (apply_lane_gate), so one
     // with another pool in its list goes there. Empty for every other set of causes: a login waits for the next job.
     static std::string door_words(unsigned c) {
-        if ((c & (kHold | kOutdated)) == 0) return {};
+        if ((c & (kHold | kOutdated)) == 0)
+            return (c & kNoRoom) == 0 ? std::string()
+                                      : "This pool node has too little free disk to go on with the pool's chain: it gives no "
+                                        "work until its owner makes room. Go to your next pool";
         return "This pool has new rules, and this node runs an old program: it gives no work until its owner updates it. "
                "Go to your next pool. The shares you found before the change still count";
     }

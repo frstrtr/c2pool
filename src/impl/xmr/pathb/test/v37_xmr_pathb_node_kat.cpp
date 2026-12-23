@@ -29615,6 +29615,7 @@ const char* status_word(pb::TemplateStatus s) {
         case pb::TemplateStatus::NoTemplate: return "no-template";
         case pb::TemplateStatus::WaitingForChain: return "waiting-for-chain";
         case pb::TemplateStatus::SignRefused: return "sign-refused";
+        case pb::TemplateStatus::NoRoom: return "no-room";
     }
     return "?";
 }
@@ -29910,7 +29911,7 @@ void arrivalrule() {
     {  // reasons
         using S = pb::TemplateStatus;
         std::string wrong;
-        for (const S st : {S::Hold, S::Outdated, S::ForkFuse, S::NoPathbPeer, S::CatchingUp, S::Defer, S::LateWait,
+        for (const S st : {S::Hold, S::Outdated, S::ForkFuse, S::NoPathbPeer, S::CatchingUp, S::Defer, S::NoRoom, S::LateWait,
                            S::LateCheck, S::Poisoned, S::RestsOnClaims, S::WaitingForChain, S::SignRefused}) {
             pb::PathbJobSource js(slot_make(nullptr));
             js.set_late_rule([](const pb::Hash32&) { return true; });
@@ -29919,7 +29920,7 @@ void arrivalrule() {
             js.clear(pb::taken_back(st));
             const std::uint64_t after = js.arrival();
             const int want = st == S::Hold || st == S::Outdated || st == S::ForkFuse || st == S::NoPathbPeer || st == S::CatchingUp ||
-                             st == S::Defer || st == S::LateWait || st == S::LateCheck;
+                             st == S::Defer || st == S::NoRoom || st == S::LateWait || st == S::LateCheck;
             const bool first = t1 != 0 && share_word(js, t1, 9, early) == want && share_word(js, t1, 9, after) == want;
             js.clear(pb::TakenBack::Final);  // the data breaks while the job is withdrawn
             const bool then = share_word(js, t1, 9, early) == 0 && share_word(js, t1, 9, after) == 0;
@@ -29930,7 +29931,7 @@ void arrivalrule() {
             if (!first || !then || !there || !js.network_job(t1, 9)) wrong += std::string(" ") + status_word(st);
         }
         check(wrong.empty(),
-              "arrivalrule: held, a program without the new rules, fork-fuse, no peer, catching up, a missing input, a late node's wait and its comparison: a "
+              "arrivalrule: held, a program without the new rules, fork-fuse, no peer, catching up, a missing input, no room, a late node's wait and its comparison: a "
               "share of before counts and a later one by the late rule; broken data, a state on claims, a launch order that "
               "waits, a refused sign: none counts, a "
               "Monero block stays possible; wrong:" + (wrong.empty() ? std::string(" none") : wrong));

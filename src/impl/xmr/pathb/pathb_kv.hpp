@@ -51,6 +51,12 @@ public:
     }
     virtual bool for_each_prefix(const std::string& prefix,
                                  const std::function<bool(const std::string& k, const std::string& v)>& fn) = 0;
+    // The free bytes that this program may use in the file system the store lies in, and the store's path; nullopt: not known.
+    struct Room {
+        std::uint64_t free = 0;
+        std::string path;
+    };
+    virtual std::optional<Room> room() { return std::nullopt; }
 };
 
 }  // namespace c2pool::xmr::pathb

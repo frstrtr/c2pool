@@ -301,6 +301,32 @@ struct BucketsEventResult {
     Hash32 at{};  // the carrier of the request that the frame answers (zero: of none)
 };
 
+// The free room that the change to another chain needs in the store's file system. The old shares that the node keeps are
+// written a second time before the store before them is cleared.
+struct StoreRoom {
+    std::uint64_t needs = 0;  // the bytes of these rows
+    std::uint64_t free = 0;   // the bytes that are free there
+    std::string path;         // the store's; empty: what is free is not known
+    bool failed = false;      // a write of these rows failed: the node stands until its next start
+};
+// The owner's line, for the log and for the status.
+inline std::string store_room_line(const StoreRoom& r) {
+    const std::string needs = "the old shares that this node keeps need " + std::to_string(r.needs) + " bytes more";
+    const std::string has = r.path.empty() ? std::string() : ", and " + std::to_string(r.free) + " bytes are free in " + r.path;
+    if (r.failed)
+        return "store: a write failed when this node took over another chain of the pool: " + needs + has +
+               ". No old share was deleted. Stop the node, make that room if it is not there, and start it again: it gives no "
+               "work until then";
+    return "store: too little free room to take over the pool's chain: " + needs + has +
+           ". Nothing was written and nothing was deleted, and the miners of this node get no work. Make room: it goes on by "
+           "itself, without a restart";
+}
+
+// Why there is no template meanwhile, the same words for as long as it lasts.
+inline std::string store_room_reason(const StoreRoom& r) {
+    return std::to_string(r.needs) + " bytes free in " + r.path + " are needed";
+}
+
 // One step of the joiner (PathbNode::run_join): the attempt's report, the
 // switch it made (adopted / replaced, the lost count) and whether the node
 // now runs on the adopted state.
@@ -317,6 +343,7 @@ struct JoinStep {
     std::uint64_t put_back = 0;    // ... and those the chain given up had placed, pending again there
     std::uint64_t old_kept = 0;    // the adoption: bins of the store before it, older than the adopted chain's first leaf, kept
     std::uint64_t old_left = 0;    // ... and those that chain does not prove: on the disk too, not in use
+    std::optional<StoreRoom> room;  // the old shares found too little free room, or their write failed: said once
     bool comparing = false;      // after the step a node without a chain still compares its servers' chains
     std::uint64_t pause_ms = 0;  // ... and no server can be asked before this time passed (Joiner::pause_ms)
     // The end of a comparison (SwitchReport::compared): the tips linked peers name now and this node does not hold. The
@@ -360,6 +387,7 @@ enum class TemplateStatus : std::uint8_t {
     Defer,        // a Monero input, a weight input or a bucket is missing (fetch)
     NoTemplate,   // no selection fits (keep the previous template; a status alarm)
     WaitingForChain,  // the first position and no launch order that counts: the pool's chain is another node's to begin
+    NoRoom,           // the pool's chain is not taken over: too little free disk for the old shares kept (store_room)
     SignRefused,      // the launch sign was not written (sign_refused): nothing more is built or sent, the program ends
 };
 
@@ -1059,7 +1087,7 @@ public:
         for (const auto& [peer, l] : links_) held.push_back(l);
         attempting_ = true;
         if (reask_pending_ && joined_store()) reask_fetch(out);
-        if (attempt) {
+        if (attempt && !lacks_room()) {
             (void)begin_comparison();
             out.attempt = joiner_->attempt_next();
         }
@@ -1117,7 +1145,21 @@ public:
         }
         out.comparing = comparing();
         if (out.comparing) out.pause_ms = joiner_->pause_ms();
+        if (std::exchange(room_said_due_, false)) out.room = store_room_;
         return out;
+    }
+    // The change to another chain waits for free room (has_room), or its write failed; none: neither.
+    const std::optional<StoreRoom>& store_room() const noexcept { return store_room_; }
+    // It still waits. Read anew at each call: the wait ends with the room, and with the last chain that a peer offers.
+    bool lacks_room() {
+        if (!store_room_ || store_room_->failed) return false;
+        const std::optional<PathbKv::Room> r = kv_->room();
+        if (r && r->free < store_room_->needs && (comparing() || joiner_->queue().size() != 0)) {
+            store_room_->free = r->free;
+            return true;
+        }
+        store_room_.reset();
+        return false;
     }
     // Both halves in one call (the KATs' single-threaded form).
     JoinStep run_join() { return apply_join(attempt_join()); }
@@ -1912,6 +1954,7 @@ public:
         template_lacks_.reset();
         if (poisoned_) return status(t, TemplateStatus::Poisoned);
         if (sign_refused_) return status(t, TemplateStatus::SignRefused);
+        if (lacks_room()) return status(t, TemplateStatus::NoRoom);
         if (rests_on_claims()) return status(t, TemplateStatus::RestsOnClaims);
         // the pool's new rules are not in this program: no job, with peers or without; none for a launch order either, where
         // this node saw the pool's chain past the change: that pool has begun
@@ -3907,6 +3950,7 @@ private:
         join_in_.now_ms = [this] { return transport_ != nullptr ? transport_->now_ms() : 0; };
         join_in_.monero_level = [this] { return !io_.monero_synced || io_.monero_synced(); };
         joiner_.emplace(join_in_, cfg_.abandon_timeout_s);
+        joiner_->set_on_take([this](JoinedState& s) { return has_room(s); });
         refresh_own_chain();
     }
 
@@ -4178,6 +4222,22 @@ private:
         return AtHeader{at, b ? header_digest(header_of(*b)).value_or(Hash32{}) : Hash32{}};
     }
 
+    // Before a completed chain is taken, and before anything is written or deleted for it: the old shares that stay
+    // (read_old_bins) have the free room that their rows take. No: that chain waits (Joiner::set_on_take, lacks_room). Room
+    // that is not known does not hold it back. What else the store writes then is not in the figure.
+    bool has_room(JoinedState& s) {
+        if (kv_ == nullptr) return true;
+        if (lacks_room()) return false;
+        carried_.emplace(read_old_bins(*kv_, cfg_.record_chain, *s.store));
+        const std::optional<PathbKv::Room> r = kv_->room();
+        if (!carried_->read || !r || r->free >= carried_->bytes) return true;
+        store_room_ = StoreRoom{carried_->bytes, r->free, r->path};
+        room_said_due_ = true;
+        s.store->drop_below(carried_->bins);
+        carried_.reset();
+        return false;
+    }
+
     // The adopted state becomes the node's (3.3, 3.3a): its tree, store, AR,
     // header index, bodies, references, caches and claim view; what waits here
     // and counts on the adopted chain too goes on waiting (keep_waiting), the
@@ -4257,6 +4317,7 @@ private:
         jbelow_done_ = 0;
         load_failed_ = false;
         poisoned_ = false;
+        store_room_.reset();
         reask_pending_ = false;
         // an adoption catches up once the drain is done (E-193); until then the adopted store holds no K_CAUGHT
         // (finish_adopted), at a node that was caught up before it too: its batch clears the mark with the store
@@ -4274,7 +4335,9 @@ private:
         ++generation_;
         if (kv_ == nullptr) return true;
         // what the store holds of the pool's past stays: no other node may have it
-        const CarriedBins old = carry_old_bins(*kv_, cfg_.record_chain, *store_, cfg_.bucket_policy.frame_bytes);
+        CarriedBins old = carried_ ? std::move(*carried_) : read_old_bins(*kv_, cfg_.record_chain, *store_);
+        carried_.reset();
+        write_old_bins(*kv_, cfg_.record_chain, *store_, old, cfg_.bucket_policy.frame_bytes);
         const std::optional<Hash32> c_x0 = store_->best_at(js->x0);
         for (const std::uint64_t bin : old.bins) {
             learn_bucket_refs(store_->below(bin)->refs);
@@ -4285,6 +4348,11 @@ private:
         out.old_kept = old.bins.size();
         out.old_left = old.left;
         if (!old.written) {
+            if (old.read) {
+                const PathbKv::Room r = kv_->room().value_or(PathbKv::Room{});
+                store_room_ = StoreRoom{old.bytes, r.free, r.path, true};
+                room_said_due_ = true;
+            }
             poison(store_->best_tip());
             return true;
         }
@@ -5438,6 +5506,9 @@ private:
         std::uint64_t got = 0;    // the bins received since
     };
     std::optional<TemplateBins> template_bins_;
+    std::optional<CarriedBins> carried_;     // read for the adoption that follows at once (has_room)
+    std::optional<StoreRoom> store_room_;    // the change to another chain waits for room, or its write failed
+    bool room_said_due_ = false;             // ... and the step says so
     std::uint64_t bins_most_ = 0;  // the most bytes that a bin received so far takes in a frame
     // The oldest receipt that the last list left out for a block that a peer can give, its bin, that input (list_lacks).
     struct ListLacks {

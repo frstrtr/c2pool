@@ -846,6 +846,10 @@ public:
         const auto it = below_.find(bin);
         return it == below_.end() ? nullptr : &it->second;
     }
+    // These are held no more.
+    void drop_below(const std::set<std::uint64_t>& bins) {
+        for (const std::uint64_t bin : bins) below_.erase(bin);
+    }
     // How many of them are held.
     std::size_t below_count() const noexcept { return below_.size(); }
     // The nodes of the tree under the peaks at the first leaf that the bins held there show, by (height, index).

@@ -5415,12 +5415,12 @@ void oldkept() {
             if (const pb::SealedBin* old = st.below(kLaneB0 + i); old != nullptr && a.store.best_mmr().leaf(i) == old->leaf) ++n;
         return n;
     };
-    const auto over = [&](std::size_t r, KatTransport& tr, bool fail) {
+    const auto over = [&](std::size_t r, KatTransport& tr, const std::function<void()>& before = {}) {
         h[r].set_join_transport(&tr);
         (void)h.hello(r, s);
         if (h[r].tree().best().pos > 0) (void)headers_first(h, r, s, fork, b.store.best_tip());
         h.q.clear();
-        if (fail) h.kvs.back()->fail_next = 1;
+        if (before) before();
         return h[r].run_join();
     };
     pb::StoreFault f = pb::StoreFault::None;
@@ -5435,7 +5435,7 @@ void oldkept() {
         const bool whole = h[r].tree().best().id == a.store.best_tip() && h[r].store().first_leaf() == 0
                            && h[r].store().base_pos() > 3000;
         KatTransport tr(h, r);
-        const pb::JoinStep st = over(r, tr, false);
+        const pb::JoinStep st = over(r, tr);
         const std::uint64_t fl = h[r].store().first_leaf();
         check(whole && st.switched && st.sw.replaced && h[r].tree().best().id == b.store.best_tip() && fl > 0,
               "oldkept: setup (a whole node takes a heavier chain by the joiner path; its first leaf there " + std::to_string(fl) +
@@ -5461,20 +5461,74 @@ void oldkept() {
         const std::size_t r = restarted(h, net, kv, nullptr, f, true);
         if (r == SIZE_MAX) return;
         KatTransport tr(h, r);
-        const pb::JoinStep st = over(r, tr, true);
+        const pb::JoinStep st = over(r, tr, [&kv] { kv.fail_next = 1; });
         const pb::LoadResult lr = pb::pathb_load(kv, net.pool_id, net.rules_g, load_inputs(net, kJ));
         const std::size_t left = count_prefix(kv, bodies), had = count_prefix(store, bodies);
         check(st.switched && kv.fail_next == 0 && left == had && had > 0 && lr.fault == pb::StoreFault::Poisoned,
               "oldkept: a failed write leaves every old body in the store (" + std::to_string(left) + " of " +
                       std::to_string(had) + "), under the mark that a write failed");
+        const std::string said = st.room ? pb::store_room_line(*st.room) : std::string();
+        check(st.room && st.room->failed && h[r].store_room() && said.find(std::to_string(st.room->needs) + " bytes") != std::string::npos,
+              "oldkept: a failed write: the owner is told the room that is needed: \"" + said + "\"");
         const std::size_t n = h.nodes.size();
         h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(net), false, kJ), h.io(n), &kv,
                                                           pb::PathbNode::LoadFailed{}));
         KatTransport tn(h, n);
-        const pb::JoinStep s2 = over(n, tn, false);
+        const pb::JoinStep s1 = over(n, tn, [&kv] { kv.free = 1; });
+        check(!s1.switched && s1.room && !s1.room->failed && count_prefix(kv, bodies) == had && count_prefix(kv, rows) == 0
+                      && h[n].make_template(h.now).status == pb::TemplateStatus::NoRoom,
+              "oldkept: a start without a chain and without room for the old bodies takes no chain and deletes nothing");
+        kv.free.reset();
+        const pb::JoinStep s2 = h[n].run_join();
         const std::uint64_t fl = h[n].store().first_leaf();
         check(s2.switched && fl > 0 && a_leaf_held(h[n].store()) == fl && count_prefix(kv, rows) == fl,
               "oldkept: the next start joins anew and keeps them then (" + std::to_string(s2.old_kept) + ")");
+    }
+    {  // too little free room for the rows of the old bodies
+        h.kvs.push_back(std::make_unique<MemoryKv>(store));
+        MemoryKv& kv = *h.kvs.back();
+        const std::size_t r = restarted(h, net, kv, nullptr, f, true);
+        if (r == SIZE_MAX) {
+            check(false, "oldkept: no room: the start: " + std::to_string(static_cast<int>(f)));
+            return;
+        }
+        const auto size_of = [&kv](const std::string& prefix) {
+            std::uint64_t n = 0;
+            for (auto it = kv.data.lower_bound(prefix); it != kv.data.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
+                n += it->first.size() + it->second.size();
+            return n;
+        };
+        KatTransport tr(h, r);
+        const pb::Hash32 own = h[r].tree().best().id;
+        pb::LaneKv was;
+        std::uint64_t commits = 0;
+        const pb::JoinStep st = over(r, tr, [&] {
+            kv.free = 1;
+            was = kv.data;
+            commits = kv.commits;
+        });
+        const auto stands = [&] { return h[r].tree().best().id == own && kv.data == was && kv.commits == commits; };
+        const std::string said = st.room ? pb::store_room_line(*st.room) : std::string();
+        const std::uint64_t needs = st.room ? st.room->needs : 0;
+        check(!st.switched && stands() && st.room && !st.room->failed && st.room->free == 1 && st.room->path == "the test's store",
+              "oldkept: no room: the node stands, nothing is written and nothing deleted: \"" + said + "\"");
+        check(h[r].make_template(h.now).status == pb::TemplateStatus::NoRoom && h[r].store_room(),
+              "oldkept: no room: no template, and the reason stands for the status");
+        kv.free = needs - 1;
+        const pb::JoinStep s2 = h[r].run_join();
+        check(!s2.switched && !s2.report && !s2.room && stands() && h[r].store_room() && h[r].store_room()->free == needs - 1,
+              "oldkept: no room: one byte short: no peer is asked again, nothing is said again");
+        kv.free = needs;
+        const pb::JoinStep s3 = h[r].run_join();
+        const std::uint64_t fl = h[r].store().first_leaf();
+        check(s3.switched && h[r].tree().best().id == b.store.best_tip() && a_leaf_held(h[r].store()) == fl
+                      && count_prefix(kv, rows) == fl && !h[r].store_room()
+                      && h[r].make_template(h.now).status != pb::TemplateStatus::NoRoom,
+              "oldkept: room made: the next step takes the chain by itself, without a restart, and keeps every old body" +
+                      (s3.report ? ": " + rep_desc(*s3.report) : std::string()));
+        check(needs > 0 && (s3.old_kept == fl ? needs == size_of(rows) : needs < size_of(rows)),
+              "oldkept: the room asked for is that of the rows written (" + std::to_string(needs) + " of " +
+                      std::to_string(size_of(rows)) + " bytes; " + std::to_string(s3.old_kept) + " of " + std::to_string(fl) + " bins)");
     }
     std::printf("  oldkept: %.1f s\n", secs_since(t0));
 }
