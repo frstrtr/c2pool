@@ -259,13 +259,15 @@ struct Chain {
     PeerRef pb = peer("198.51.100.2:38080", 1002);
     bool    ok = false;
 
-    explicit Chain(std::uint64_t bound_ms = kBoundMs) {
+    explicit Chain(std::uint64_t bound_ms = kBoundMs,
+                   std::uint64_t max_reorg = native::ChainIndexOptions{}.max_reorg_depth) {
         const std::vector<std::uint8_t> anchor_blob =
             build_blob(kAnchorHeight, kAnchorTs, nullptr, 0x0badc0de, kBase, 0x11, {});
         anchor_id = id_of_blob(anchor_blob);
         native::ChainIndexOptions o;
         o.net               = native::XmrNet::Stagenet;
         o.own_fork_bound_ms = bound_ms;
+        o.max_reorg_depth   = max_reorg;
         idx = new native::ChainIndex(o, src);
         idx->set_fetcher(&fetcher);
         std::string why;
@@ -689,6 +691,31 @@ void test_f1_common_height() {
         kat::check(!ab && !c.idx->own_fork_tracking() && c.idx->own_forks_abandoned() == 0,
                    "OF-11 a node with no own block on its tip never tracks or abandons");
     }
+    {   // OF-15: a peer marked for a chain that leaves ours too deep (the horizon is 1; it leaves at A, two below the
+        // tip) is as any other once our own block is given up and the tip is one above A
+        Chain c(kBoundMs, /*max_reorg=*/1);
+        if (!c.ok) return;
+        const std::uint64_t h1 = kAnchorHeight + 1;
+        const BlockEntry x1 = c.make(c.anchor_id, h1, {}, 0xa1);
+        const Hash x1_id = id_of_blob(x1.block_blob);
+        (void)c.offer(x1, c.pa);
+        c.advertise(c.pa, x1_id, h1);
+        std::string why;
+        const bool own = c.idx->submit_own_block(c.make(x1_id, h1 + 1, {}, 0xa2), why);
+        native::ChainEntry e;
+        e.start_height = kAnchorHeight;
+        e.total_height = h1 + 5;
+        e.ids = {c.anchor_id, tag_hash(79, 0x7e)};
+        c.idx->on_chain_entry(c.pb, std::move(e));
+        const bool marked = c.idx->unproductive_peer(c.pb);
+        (void)c.idx->check_own_fork(0);
+        c.idx->on_peer_gone(c.pa);
+        const bool ab = c.idx->check_own_fork(kBoundMs + 1);
+        const bool still = c.idx->unproductive_peer(c.pb);
+        kat::checkf(own && ab && c.tip_id() == x1_id && marked && !still,
+                    "OF-15 a peer whose chain left ours too deep is backed off %d (1); our own block given up, the tip "
+                    "one lower: %d (0)", marked ? 1 : 0, still ? 1 : 0);
+    }
 }
 
 // F2: the abandon erases nothing held: the peer's branch above an abandoned own
@@ -985,6 +1012,40 @@ void test_f5_telemetry() {
         kat::checkf(ans.find("split " + std::to_string(kAnchorHeight) + ", 3 ids: 1 held, 2 wanted (1 detached)")
                         != std::string::npos,
                     "OF-14f the chain-answer line: %s", ans.c_str());
+    }
+    {   // OF-14g what the owner reads of a peer's chain that leaves ours below the reorganisation horizon
+        native::ChainIndex::SyncTelemetry x;
+        x.tip_height = 5000;
+        x.deep_refused = 3;
+        x.deep_answers = 2;
+        x.last_answer.peer = "198.51.100.1:38080";
+        x.last_answer.ids = 900;
+        x.last_answer.deep = 900;
+        x.last_answer.fork = 4100;
+        x.last_answer.below = 900;
+        native::rt::SyncDriver::Stats st;
+        st.stalled = true;
+        const std::string status = native::rt::format_native_sync(st, x, 2000);
+        const std::string stall = native::rt::format_native_sync_stall(st, x);
+        const std::string ans = native::rt::format_native_sync_answer(x.last_answer);
+        const std::string words = "that chain leaves ours at height 4100, 900 blocks below our tip: this node does not "
+                                  "go back that far, 900 blocks are not asked for";
+        kat::checkf(status.find(" deep=3/2 ") != std::string::npos, "OF-14g the status line: %s", status.c_str());
+        kat::checkf(stall.find("NO PROGRESS") != std::string::npos && stall.find(words) != std::string::npos,
+                    "OF-14g the no-progress line: %s", stall.c_str());
+        kat::checkf(ans.find(words) != std::string::npos, "OF-14g the chain-answer line: %s", ans.c_str());
+        x.last_answer.seq = 1;   // such an answer holds nothing of ours and is noted, once while it stays the same
+        const native::ChainIndex::ChainAnswer none;
+        native::ChainIndex::ChainAnswer plain;
+        plain.seq = 1;
+        plain.wanted = 5;
+        kat::checkf(native::rt::chain_answer_noted(x.last_answer, none)
+                        && !native::rt::chain_answer_noted(x.last_answer, x.last_answer)
+                        && !native::rt::chain_answer_noted(plain, none),
+                    "OF-14g the chain-answer line is printed for such an answer, once, and for no plain one");
+        x.last_answer.deep = 0;
+        kat::checkf(native::rt::format_native_sync_stall(st, x).find("leaves ours") == std::string::npos,
+                    "OF-14g a chain within the horizon: nothing said of it");
     }
 }
 

@@ -34,6 +34,18 @@ inline std::string sync_hex16(const Hash& h) {
     return s;
 }
 
+// What the owner reads when a peer's chain leaves ours further below the tip than this node goes back; empty: it does
+// not.
+inline std::string format_beyond_horizon(const ChainIndex::ChainAnswer& a) {
+    if (a.deep == 0) return {};
+    char buf[256];
+    std::snprintf(buf, sizeof buf,
+                  "; that chain leaves ours at height %llu, %llu blocks below our tip: this node does not go back that "
+                  "far, %zu blocks are not asked for",
+                  static_cast<unsigned long long>(a.fork), static_cast<unsigned long long>(a.below), a.deep);
+    return buf;
+}
+
 // "native-sync: ..." -- the status line. now_ms is the clock the own-fork
 // guard is driven with (its tracking age).
 inline std::string format_native_sync(const SyncDriver::Stats& d, const ChainIndex::SyncTelemetry& x,
@@ -51,14 +63,15 @@ inline std::string format_native_sync(const SyncDriver::Stats& d, const ChainInd
     std::snprintf(buf, sizeof buf,
                   "native-sync: tip=%llu:%s synced=%d peer=%s peer_h=%llu chain_req=%llu answered=%llu refused=%llu "
                   "timeouts=%llu quiet=%llu want=%zu detached=%zu refetch=%zu refetch_req=%llu refetch_refused=%llu "
-                  "bodies_req=%llu parked=%llu unsolicited=%llu unproven_bytes=%llu stalled=%d(%llus) "
+                  "bodies_req=%llu parked=%llu unsolicited=%llu unproven_bytes=%llu deep=%llu/%llu stalled=%d(%llus) "
                   "own_fork=%s abandoned=%llu on_abandoned=%llu last_answer=%llu/%zu/%zu/%zu/%zu",
                   u(x.tip_height), sync_hex16(x.tip_id).c_str(), x.synced ? 1 : 0,
                   d.target.empty() ? "-" : d.target.c_str(), u(d.best_peer_height ? d.best_peer_height - 1 : 0),
                   u(d.chain_requests), u(x.chain_entries), u(x.chain_entries_refused), u(d.chain_timeouts),
                   u(d.chain_quiet_waits), x.want, x.detached, x.refetch_list, u(d.refetch_requests),
                   u(d.refetch_refused), u(d.bodies_refetch_requests), u(x.parked), u(x.unsolicited),
-                  u(x.unproven_bytes), d.stalled ? 1 : 0, u(d.stall_ms / 1000), own, u(x.abandoned),
+                  u(x.unproven_bytes), u(x.deep_refused), u(x.deep_answers), d.stalled ? 1 : 0, u(d.stall_ms / 1000),
+                  own, u(x.abandoned),
                   u(x.on_abandoned_refused), u(x.last_answer.split), x.last_answer.ids, x.last_answer.held,
                   x.last_answer.wanted, x.last_answer.detached);
     return buf;
@@ -78,7 +91,13 @@ inline std::string format_native_sync_stall(const SyncDriver::Stats& d, const Ch
     else
         std::snprintf(buf, sizeof buf, "[native-sync] progress resumed: tip %llu:%s", u(x.tip_height),
                       sync_hex16(x.tip_id).c_str());
-    return buf;
+    return d.stalled ? buf + format_beyond_horizon(x.last_answer) : std::string(buf);
+}
+
+// Is a chain answer worth a line? It names blocks we hold, a detached block or blocks not asked for, and its content is
+// not that of the answer noted last (a plain catch-up answer names none).
+inline bool chain_answer_noted(const ChainIndex::ChainAnswer& a, const ChainIndex::ChainAnswer& last) {
+    return a.seq != 0 && (a.held > 0 || a.detached > 0 || a.deep > 0) && !a.same_content(last);
 }
 
 // The edge line of a chain answer whose content changed.
@@ -86,7 +105,7 @@ inline std::string format_native_sync_answer(const ChainIndex::ChainAnswer& a) {
     char buf[256];
     std::snprintf(buf, sizeof buf, "[native-sync] chain answer from %s: split %llu, %zu ids: %zu held, %zu wanted (%zu detached)",
                   a.peer.c_str(), static_cast<unsigned long long>(a.split), a.ids, a.held, a.wanted, a.detached);
-    return buf;
+    return buf + format_beyond_horizon(a);
 }
 
 }  // namespace c2pool::xmr::native::rt
