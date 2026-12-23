@@ -52,7 +52,8 @@
 //                     held, else pending
 //   hold_state        E13
 //   tick              the abandon timers
-//   poison            a store write failure (3.3): the latch first in every
+//   poison            a store write failure (3.3), or a placement in memory
+//                     that did not hold together: the latch first in every
 //                     event (NodeInternal; nothing judged, pended, parked or
 //                     flooded), the status alarm, the poison mark the next
 //                     load reports
@@ -1634,6 +1635,7 @@ public:
     // bind_header; a Match binds it, a computed Mismatch refutes it (its servers BANned or
     // struck); a bound carrier with a body set (none needed when it carries nothing) is admitted in the role Closure
     // and placed through this node's placement (the store batch, a switch, the waiting carriers released).
+    // A carrier whose fork has left the view horizon since the walk was asked is left out: it is bound and not placed.
     struct WalkBind {
         std::vector<Hash32> placed;
         std::vector<std::uint64_t> banned;
@@ -1707,6 +1709,11 @@ public:
                         break;
                     }
                     if (r.verdict == AdmitVerdict::AdmitCarrier) {
+                        // The walk was asked at an earlier tip, and a placing of this loop can move the tip too: a fork below
+                        // the view horizon now has no place in the store (BinStore::add_carrier: Deep). The carrier is left
+                        // out, the next id goes on; the frame that asked stays parked and is judged again on its own.
+                        const LaneView pv = store_->view_at(r.announce.parent);
+                        if (!pv.ok() || !store_->fork_in_view(pv.fork_pos())) break;
                         const NodeEventResult sr = settle_carrier(servers[k], *frame, r, false);
                         drained_.push_back(DrainedResult{servers[k], sr.action, sr.admit.row, sr.admit.verdict, sr.omitted,
                                                          sr.repended, sr.lost, sr.admit.strike, id, Hash32{}, 0, sr.no_body});
@@ -4772,7 +4779,10 @@ private:
         if (w.outcome != WriteOutcome::NodeInternal) out.omitted = om.count;
         switch (w.outcome) {
             case WriteOutcome::NodeInternal:
-                // a store write failure of 3.3: the store poisoned, templates stop, the joiner path at the next start
+                // place_admitted: the placement in memory did not hold together (the tree or the store refused the carrier,
+                // a placement of its bodies or the new best tip) and was undone there. Nothing is written yet: the batches of
+                // the cases below are the writes. A state in memory that is not understood is not gone on with (3.3): the
+                // store poisoned, templates stop, the joiner path at the next start
                 poison(r.id);
                 out.action = NodeAction::NodeInternal;
                 return out;

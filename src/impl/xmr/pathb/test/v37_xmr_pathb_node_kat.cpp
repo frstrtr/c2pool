@@ -765,6 +765,9 @@
 //                and on the sealed side carrier the same BAN and the same
 //                placement, windows and mmr_root; R - J_0 - 1 outside both
 //                view horizons;
+//   bindhorizon  a walked branch bound after the tip moved: a carrier whose
+//                fork has left the view horizon is left out, also when the
+//                bind itself moved the tip; the node runs on; never removed;
 //   prunefloor   the prune step drops the placements of the bins that no
 //                judgement reaches any more, also where the root stays, not
 //                during a join attempt: beside a node that keeps them all,
@@ -872,6 +875,10 @@ struct PathbNodeTestAccess {
         n.pending_.erase_if([](const PendingReceipt&) { return true; });
     }
     static const HeaderIndex& headers(const PathbNode& n) { return *n.headers_; }
+    // The header of carrier c held as from `peer`'s reply to this node's own request; h: its height.
+    static IndexAdd hold_header(PathbNode& n, std::uint64_t peer, const CarrierBodyV3& c, std::uint64_t h) {
+        return n.headers_->add(peer, header_of(c), h);
+    }
     static const std::map<Hash32, XmrKeyRef>& refs(const PathbNode& n) { return *n.refs_; }  // the key references held
     static bool seen(const PathbNode& n, std::uint64_t p) { return n.seen_.count(p) != 0; }  // shown by a comparison
     static std::uint64_t max_settle_depth(const PathbNode& n) { return n.max_settle_depth_; }
@@ -1651,6 +1658,7 @@ void n5() {
     h.mine(a, 1, 90);
     h.cut.clear();
     const pb::Hash32 c = h[a].tree().best().id;
+    h.will_stop(b, "the leg makes its store refuse the new best tip");
     h[b].faults().fail_switch = true;
     const pb::NodeEventResult r = h[b].on_carrier(a, *pb::encode_fc_carrier(0, *h[a].bodies().get(c), 16));
     check(r.action == pb::NodeAction::NodeInternal && r.write == pb::WriteOutcome::NodeInternal,
@@ -3207,6 +3215,7 @@ void poison() {
         h.cut.clear();
         h.q.clear();
         const std::size_t alarms0 = h[b].alarms().count();
+        h.will_stop(b, "the leg makes its store refuse the new best tip");
         h[b].faults().fail_switch = true;
         const pb::NodeEventResult r = h[b].on_carrier(a, *pb::encode_fc_carrier(0, *h[a].bodies().get(c), 16));
         check(r.action == pb::NodeAction::NodeInternal && h[b].poisoned() && h[b].alarms().count() > alarms0,
@@ -3250,6 +3259,11 @@ void poison() {
                       && pb::pathb_load(*h.kvs[0], net.pool_id, net.rules_g, in).fault == pb::StoreFault::Poisoned
                       && h[a].make_template(h.now).status == pb::TemplateStatus::Poisoned,
               "poison: a failed extension commit: NodeInternal, one status alarm, the mark, no template");
+        // this node is named only now: the harness's own question is asked first
+        const std::string unnamed = h.stopped_unnamed();
+        h.will_stop(a, "the leg fails the write of a carrier");
+        check(unnamed == "node 0 (its data counts as broken)" && h.stopped_unnamed().empty(),
+              "poison: a harness finds a node that stopped itself and was not named, and lets a named one be (" + unnamed + ")");
     }
     {
         // the empty-store start writes into an empty store: stale keys of the directory deleted in its batch
@@ -3765,6 +3779,7 @@ void base() {
         for (int i = 0; i < 3; ++i) h.mine(a, 2, 620 + i);
         h.cut.clear();
         h.q.clear();
+        h.will_stop(b, "the leg makes its store refuse the new best tip, on a switch by the journal");
         h[b].faults().fail_switch = true;
         pb::NodeEventResult last;
         for (std::uint64_t x = 5; x <= 7; ++x) {
@@ -6384,7 +6399,8 @@ void ebraise() {
 //           byte 0 ^ 1) and c2_cb (own coinbase paying window(L)): BAN row 10 body 0; c2_rcv (r2' pays window(L)): BAN
 //           row 26; c2_rroot (r2's mmr_root byte 0 ^ 1): BAN row 27; c2_ok: placed at both, mmr_root, leaf_count and
 //           window(c2_ok) equal;
-//   P - 1 below R - J_0: outside both nodes' view horizon; a carrier on it is placed at neither, the same word.
+//   P - 1 below R - J_0: outside both nodes' view horizon; a carrier on it is placed at neither, the same word, also when
+//           the node binds it as a walked branch, and both nodes run on.
 // Each the never-restarted node's; the alarms and the lane digests equal after.
 namespace ebe {
 
@@ -6511,14 +6527,18 @@ void ebedges_at(Harness& h, std::size_t b, std::size_t t, const KatNode& twin, s
         if (fpos == R - j0()) {
             const std::vector<std::uint8_t> fr = frame_of(e.c_deep);
             const pb::AdmitResult at = TA::admit_closure(h[t], 7, fr), ab = TA::admit_closure(h[b], 7, fr);
-            if (at.verdict == pb::AdmitVerdict::AdmitCarrier) TA::settle(h[t], 7, fr, at);
-            if (ab.verdict == pb::AdmitVerdict::AdmitCarrier) TA::settle(h[b], 7, fr, ab);
             const pb::Hash32 id = pb::receipt_id(e.c_deep.own);
-            check(same_word(at, ab) && !h[t].store().fork_in_view(fpos - 1) && !h[b].store().fork_in_view(fpos - 1)
+            bool left_out = at.verdict == pb::AdmitVerdict::AdmitCarrier;
+            for (const std::size_t x : {t, b}) {  // the node's own way for such a carrier: its header held, the bind
+                (void)TA::hold_header(h[x], 7, e.c_deep, h_of(*twin.net, e.c_deep.own));
+                left_out = h[x].bind_walked_branch({id}).placed.empty() && TA::headers(h[x]).bound_digest(id).has_value()
+                           && h[x].tree().find(id) == nullptr && !h[x].poisoned() && left_out;
+            }
+            check(left_out && same_word(at, ab) && !h[t].store().fork_in_view(fpos - 1) && !h[b].store().fork_in_view(fpos - 1)
                           && h[t].store().view_at(id).status() != pb::ViewStatus::Ok
                           && h[b].store().view_at(id).status() != pb::ViewStatus::Ok,
                   tag + "P - 1 = " + std::to_string(fpos - 1) + ": outside both nodes' view horizon; a carrier on it is "
-                        "placed at neither, the same word (" + desc(at) + " / " + desc(ab) + ")");
+                        "placed at neither, the same word (" + desc(at) + " / " + desc(ab) + "), both nodes run on");
         }
     }
     check(h[b].alarms().count() == h[t].alarms().count() && h[b].lane_digest() == h[t].lane_digest(),
@@ -6567,6 +6587,131 @@ void ebedges() {
     }
 }
 
+// bindhorizon (the prune chain): a walk asks for a walked branch at one tip, and the node binds and places it at a later
+// one. A carrier whose fork has left the view horizon in between is left out: the node runs on, the frame that asked goes on
+// waiting, the next id of the list is placed. THIS LEG IS RED WITHOUT THE QUESTION AT THE PLACING IN bind_walked_branch, AND
+// IT IS NEVER REMOVED.
+//   (a)      c on R carries r, whose tip is W on R - J_0; the node holds W by its header only, so c waits (TipBodies) and
+//            its walk names W. One share is placed before the bind: W is not placed; c's parent is below the journal's base
+//            now, so c, judged again, waits still (OwnChainDeep).
+//   controls the same with no share in between: W is placed and c after it; and W one position higher under a c one position
+//            higher, with the share: the lowest fork in view is in view, W is placed and c after it.
+//   (b)      the tip moves inside one bind. Its list, written here by hand: W1 beside the tip, W2 on R - J_0, W3 on what is
+//            the lowest fork in view after the move. Shares wait parked on W1; placing W1 releases them and their branch
+//            takes over. W2, in view when the bind was called, is left out; W3 is placed.
+// The numbers and their classes; the leg picks none:
+//   J 1,152, L 8,400  the rig's (kPruneJ, kPruneL)
+//   J_0 1,152         derived (ebe::j0: journal_j0 of the ruled lane parameters, consensus)
+//   R 7,248           derived, L - J: the journal's base at the tip L, so the lowest parent whose frame is judged there (row
+//                     4); R - J_0 = 6,096: the lowest fork in view there. One share moves both by one position
+//   r's height        derived: its tip's own, 509 blocks above b0: at 12 shares a Monero block (the rig's, h_pos) R and R + 1
+//                     stand in block 604, whose lowest open bin is 604 - F + 1 (F 96, consensus)
+//   12 shares         the rig's shares a Monero block, a bound for (b)'s loop only: it ends when the branch has taken over
+//   peer 7, payees, nonces: names that keep the rig's bodies apart
+void bindhorizon() {
+    using ebe::j0;
+    using TA = pb::PathbNodeTestAccess;
+    using Ids = std::vector<pb::Hash32>;
+    PruneChain& pc = prune_chain();
+    const KatNet& net = pc.net;
+    const std::uint64_t J = kPruneJ, L = kPruneL, R = L - J, low = R - j0();
+    constexpr pb::CarrierRole kClosure = pb::CarrierRole::Closure;
+    // a carrier on position x of a twin's best chain, one block above it
+    const auto on_best = [](KatNode& t, std::uint64_t x, std::vector<pb::ReceiptBodyV3> carried, std::size_t payee,
+                            std::uint64_t nonce) {
+        const pb::Hash32 p = *t.store.best_at(x);
+        return carrier_on(t, p, t.node(p).h + 1, std::move(carried), payee, nonce);
+    };
+    const auto hold = [&net](pb::PathbNode& n, const pb::CarrierBodyV3& w) {
+        return TA::hold_header(n, 7, w, h_of(net, w.own)) == pb::IndexAdd::Added;
+    };
+    {
+        KatNode t(pc.sn->n);  // the bodies' builder: it holds every W
+        const pb::CarrierBodyV3 w0 = on_best(t, low, {}, 1, 0xBD0001), w1 = on_best(t, low + 1, {}, 2, 0xBD0002);
+        const pb::Hash32 id0 = pb::receipt_id(w0.own), id1 = pb::receipt_id(w1.own);
+        const bool placed = admit_place(t, w0, kClosure).placed && admit_place(t, w1, kClosure).placed;
+        const pb::CarrierBodyV3 c0 = on_best(t, R, {body_on(t, id0, t.node(id0).h, 3, 0xBD0003)}, 4, 0xBD0004);
+        const pb::CarrierBodyV3 c1 = on_best(t, R + 1, {body_on(t, id1, t.node(id1).h, 3, 0xBD0005)}, 4, 0xBD0006);
+        const std::vector<std::uint8_t> f0 = frame_of(c0), f1 = frame_of(c1);
+        const pb::AdmitResult a0 = pb::admit_carrier(t.env(), f0, pb::CarrierRole::Frame);
+        const pb::AdmitResult a1 = pb::admit_carrier(t.env(), f1, pb::CarrierRole::Frame);
+        const pb::CarrierBodyV3 e1 = carrier_on(t, t.store.best_tip(), h_pos(L + 1), {}, 0, 0xBD0007);
+        const bool grown = admit_place(t, e1, kClosure).placed;
+        const pb::CarrierBodyV3 e2 = carrier_on(t, pb::receipt_id(e1.own), h_pos(L + 2), {}, 1, 0xBD0008);
+        check(placed && grown && a0.verdict == pb::AdmitVerdict::AdmitCarrier && a1.verdict == pb::AdmitVerdict::AdmitCarrier,
+              "bindhorizon: setup: where W is placed, c on R (" + desc(a0) + ") and on R + 1 (" + desc(a1) + ") passes every row");
+        const auto run = [&](const pb::CarrierBodyV3& w, const pb::CarrierBodyV3& c, bool share, bool in_view,
+                             const std::string& tag) {
+            Harness h(net);
+            h.nodes.push_back(node_from(h, pc.sn->n, J, 0));
+            pb::PathbNode& n = h[0];
+            const pb::Hash32 wid = pb::receipt_id(w.own), cid = pb::receipt_id(c.own);
+            const std::vector<std::uint8_t> fc = frame_of(c);
+            const bool held = hold(n, w);
+            pb::PathbNode::CarrierTicket tk = n.begin_carrier(7, fc);
+            const Ids ask = tk.admit.bind;
+            const bool asks = tk.admit.verdict == pb::AdmitVerdict::Defer && tk.admit.missing == pb::Missing::TipBodies
+                              && ask == Ids{wid};
+            const std::string word = desc(tk.admit);
+            const bool moved = !share || n.on_carrier(7, frame_of(e1)).action == pb::NodeAction::Placed;
+            const bool parked = n.complete_carrier(std::move(tk)).action == pb::NodeAction::Parked && n.deferred().size() == 1;
+            check(held && asks && moved && parked && n.store().base_pos() == R + (share ? 1 : 0)
+                          && n.store().fork_in_view(n.tree().find(w.own.side.tip)->pos) == in_view
+                          && TA::headers(n).variants(wid).size() == 1,
+                  tag + "setup: c waits for W (" + word + "), W's fork is " + (in_view ? "" : "not ") + "in view at the bind");
+            const pb::PathbNode::WalkBind wb = n.bind_walked_branch(ask);
+            const bool waits = n.take_parked(::v37::sha256d(fc)).has_value();  // as the relay takes it to judge it again
+            const pb::NodeEventResult again = n.on_carrier(7, fc);
+            const pb::NodeEventResult next = n.on_carrier(7, frame_of(share ? e2 : e1));
+            const bool nobody = wb.banned.empty() && wb.struck.empty() && wb.need_bodies.empty() && !wb.rx_failed;
+            if (in_view)
+                check(nobody && wb.placed == Ids{wid} && waits && again.action == pb::NodeAction::SideBranch
+                              && n.tree().find(wid) != nullptr && n.tree().find(cid) != nullptr,
+                      tag + "W is placed, and c after it (" + desc(again.admit) + ")");
+            else
+                check(nobody && wb.placed.empty() && n.tree().find(wid) == nullptr && waits
+                              && again.action == pb::NodeAction::Parked && again.admit.missing == pb::Missing::OwnChainDeep,
+                      tag + "W is left out, c goes on waiting (" + desc(again.admit) + "), nobody is struck");
+            check(!n.poisoned() && next.action == pb::NodeAction::Placed,
+                  tag + "the node runs on: the next share is placed (" + desc(next.admit) + ")");
+        };
+        run(w0, c0, true, false, "bindhorizon (a): ");
+        run(w0, c0, false, true, "bindhorizon control, no share in between: ");
+        run(w1, c1, true, true, "bindhorizon control, one position higher: ");
+    }
+    // (b)
+    KatNode t(pc.sn->n);
+    const pb::CarrierBodyV3 w1 = carrier_on(t, *t.store.best_at(L - 1), h_pos(L), {}, 1, 0xBD0101);
+    bool ok = admit_place(t, w1, kClosure).placed;
+    std::vector<pb::CarrierBodyV3> xs;
+    pb::Hash32 on = pb::receipt_id(w1.own);
+    while (ok && xs.size() < 12 && (xs.empty() || t.tree.best().id != on)) {
+        xs.push_back(carrier_on(t, on, h_pos(L + 1 + xs.size()), {}, 2, 0xBD0110 + xs.size()));
+        ok = admit_place(t, xs.back(), kClosure).placed;
+        on = pb::receipt_id(xs.back().own);
+    }
+    const std::uint64_t k = xs.size();  // the new tip is k positions above L
+    const pb::CarrierBodyV3 w2 = on_best(t, low, {}, 3, 0xBD0102), w3 = on_best(t, low + k, {}, 4, 0xBD0103);
+    const pb::CarrierBodyV3 e = carrier_on(t, on, h_pos(L + 1 + k), {}, 0, 0xBD0104);
+    const Ids list{pb::receipt_id(w1.own), pb::receipt_id(w2.own), pb::receipt_id(w3.own)};
+    Harness h(net);
+    h.nodes.push_back(node_from(h, pc.sn->n, J, 0));
+    pb::PathbNode& n = h[0];
+    for (const pb::CarrierBodyV3& x : xs) ok = n.on_carrier(7, frame_of(x)).action == pb::NodeAction::Parked && ok;
+    for (const pb::CarrierBodyV3* w : {&w1, &w2, &w3}) ok = hold(n, *w) && ok;
+    check(ok && t.tree.best().id == on && n.deferred().size() == k && n.tree().best().pos == L && n.store().fork_in_view(low),
+          "bindhorizon (b): setup: " + std::to_string(k) + " share(s) wait on W1, W2's fork is in view when the bind is called");
+    const pb::PathbNode::WalkBind wb = n.bind_walked_branch(list);
+    check(n.tree().best().id == on && n.tree().best().pos == L + k && !n.store().fork_in_view(low)
+                  && n.store().fork_in_view(low + k) && n.deferred().size() == 0,
+          "bindhorizon (b): placing W1 moved the tip inside the bind, and W2's fork out of view");
+    check(wb.placed == Ids{list[0], list[2]} && n.tree().find(list[1]) == nullptr && wb.banned.empty() && wb.struck.empty(),
+          "bindhorizon (b): W2 is left out, W3 behind it in the list is placed, nobody is struck");
+    const pb::NodeEventResult next = n.on_carrier(7, frame_of(e));
+    check(!n.poisoned() && next.action == pb::NodeAction::Placed,
+          "bindhorizon (b): the node runs on: the next share is placed (" + desc(next.admit) + ")");
+}
+
 // prunefloor (J 64, L 4,000, R = L - J; the Monero difficulty 100 x the default: the windows read sealed buckets far below
 // their open bins; no bin is sealed at the body floor, so the prune leaves the tree's root at position 0). f(L) = f(L, J) as
 // in ebrestart. Two nodes on one chain, one of them pruned while it runs, the other never:
@@ -6610,7 +6755,7 @@ void prunefloor() {
           "prunefloor floor: the root stays at position 0 and the entry floor moves to f(L) = " + std::to_string(f1));
     check(whole(h[b]) && placed(h[b]) < all && placed(h[t]) == all && bins_as(h[b], h[t]),
           "prunefloor floor: the placed ids go with their bins; the bins from the floor on are the never-pruned node's");
-    // edges: two nodes of their own, because the last carrier of ebedges_at leaves both of them stopped (it has no view)
+    // edges: two nodes of their own: what ebedges_at places stays out of the digests compared below
     {
         Harness g(net);
         g.nodes.push_back(node_from(g, sn.n, J, t));
@@ -14935,6 +15080,7 @@ void bestmonotone() {
     for (const pb::Hash32& id : {s6, s7, s8}) (void)h[a].on_carrier(c, frame(c, id));
     h.mine(a, 1, 550);
     const pb::Hash32 x9 = best_of(a);
+    h.will_stop(b, "the leg makes its store refuse the new best tip");
     h[b].faults().fail_switch = true;
     const pb::NodeEventResult rx = deliver(a, x9, "a refused switch_best");
     ok = ok && h[a].tree().find(x9) != nullptr && h[a].tree().find(x9)->parent == s8 &&
@@ -16410,6 +16556,7 @@ void stopkeep2() {
             return;
         }
         js.clear();
+        s.h.will_stop(s.a.node, "the leg makes its store refuse the new best tip: its own shares then wait");
         s.h[s.a.node].faults().fail_switch = true;
         const pb::NodeEventResult r = ra.own_share(*j, 1410, zero, 5);
         const pb::NodeEventResult later = ra.own_share(*j, 1411, zero, 6);
@@ -21276,6 +21423,7 @@ void launchsign() {
         fs::remove(d.file(pool));
         fs::create_directories(d.file(pool));
         h.q.clear();
+        h.will_stop(l, "the launch sign cannot be written here, and it has the launch order");
         const pb::NodeEventResult r = j ? h[l].on_own_share(*j, 4410, pb::Hash32{}) : pb::NodeEventResult{};
         const pb::Hash32 tip = h[l].tree().best().id;
         check(wrote && r.action == pb::NodeAction::Placed && h[l].sign_refused() && carriers_out(h, l) == 0
@@ -21301,6 +21449,7 @@ void launchsign() {
         // the next start while the write is still refused, then with the place free again
         pb::LaunchSignFile f2 = d.open(pool);
         const std::size_t l2 = load_signed(h, kv, cfg, f2);
+        h.will_stop(l2, "the launch sign cannot be written here, and it has the launch order");
         check(h[l2].sign_refused() && !h[l2].poisoned() && h[l2].tree().best().id == tip
                       && h.kvs.back()->data == kv.data,
               "launchsign: the next start with the write still refused: refused at the load, the store as it was");
@@ -21385,6 +21534,7 @@ void launchsign() {
             pb::LaunchSignFile fe = e.open(pool);
             blocked(e);
             const std::size_t s = load_signed(k, at_batch, cfg, fe, nullptr, trimmed);
+            k.will_stop(s, "the launch sign cannot be written here, and it has the launch order");
             check(k[s].sign_refused() && !k[s].sign_owed(),
                   "launchsign: ... trimmed inside the launch day the depth is not known: the node with the order stops");
         }
@@ -21396,6 +21546,7 @@ void launchsign() {
             g.mon_tip = kPoolH + pb::kLaunchDepthLast + 1;
             const std::size_t o = load_signed(g, at_batch, g.config(table0(net), true), f);
             const std::size_t w = load_signed(g, at_batch, g.config(table0(net)), f2);
+            g.will_stop(o, "the launch sign cannot be written here, and it has the launch order");
             check(g[o].sign_refused() && !g[o].sign_owed() && carriers_served(g, o, first) == 0 && goes_on(g, w),
                   "launchsign: a raw identity, the sign's write refused: the node with the order stops at any depth, the "
                   "node without it goes on");
@@ -21454,6 +21605,7 @@ void launchsign() {
         const std::size_t l = g.nodes.size();
         std::size_t calls = 0;
         g.nodes.push_back(std::make_unique<pb::PathbNode>(g.config(table0(net), true), sign_io(g, l, f, [&] { ++calls; }), &kv));
+        g.will_stop(l, "the leg fails the write of its first carrier");
         kv.fail_next = 1;
         (void)g.mine(l, 1, 4430, false);
         check(wrote && g[l].poisoned() && !g[l].sign_refused() && calls == 0 && d.open(pool).sign() == S::None,
@@ -21863,6 +22015,7 @@ void caughtmark() {
         const std::size_t a = h.add(table0(net), true, 1152, true);
         MemoryKv& kv = *h.kvs.back();
         h.tick_monero();
+        h.will_stop(a, "the leg fails the write of its first carrier");
         kv.fail_next = 1;
         const pb::NodeEventResult own = h.mine(a, 1, 4110, false);
         check(own.action == pb::NodeAction::NodeInternal && h[a].poisoned() && kv.data.count(mark) == 0 && !h[a].caught_up(),
@@ -24022,6 +24175,7 @@ void gatepoison() {
     r.rj().set_drive([&] {
         if (!done && r.joiner_asked) {
             done = true;
+            r.h.will_stop(r.j.node, "the leg fails its next store write, during its attempt");
             r.kvj->fail_next = 1;
             mined = mine_on(r.h, r.w, r.br.a.node, 0, 6490);
             poisoned_in = r.nj().poisoned();
@@ -30436,6 +30590,7 @@ void canjudge() {
     }
     const std::optional<pb::PathbJob> j = h.job(a, 1, 95);
     const bool sound = h[a].can_judge_own();
+    h.will_stop(a, "the leg makes its store refuse the new best tip: such a node cannot judge a share");
     h[a].faults().fail_switch = true;
     const pb::NodeEventResult r = h.mine(a, 1, 94);
     const std::string broken = "this node's data is broken";
@@ -37743,6 +37898,7 @@ int main(int argc, char** argv) {
                                 {"ebraise", ebraise, 70, "prune_chain"},
                                 {"ebraisewire", ebraisewire, 20, "prune_chain"},
                                 {"ebedges", ebedges, 25, "prune_chain"},
+                                {"bindhorizon", bindhorizon, 25, "prune_chain"},  // an estimate from ebedges
                                 {"prunefloor", prunefloor, 25},  // an estimate from ebedges, whose second chain it grows
                                 {"eboldbranch", eboldbranch, 18, "prune_chain"},
                                 {"ebratchet", ebratchet, 12, "prune_chain"},
