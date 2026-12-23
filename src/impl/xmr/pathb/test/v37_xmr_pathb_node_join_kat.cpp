@@ -4214,8 +4214,10 @@ void wait_own(bool old) {
                 line = status_line(n);
                 placed = w.h.mine(w.r, 1, 990001, false).action == pb::NodeAction::Placed;
                 share = n.tree().best().id;
-                const std::vector<pb::NodeEventResult> got = n.on_receipts(
-                        b, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{zero}, pb::kRuledLaneParams));
+                std::vector<pb::NodeEventResult> got;  // under the node lock: this thread is the join worker's, which let it go
+                w.relay->test_hold_node([&] {
+                    got = n.on_receipts(b, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{zero}, pb::kRuledLaneParams));
+                });
                 waits = got.size() == 1 && got[0].action == pb::NodeAction::Pending;
             }
             own_tip = own_tip && n.comparing() && n.tree().best().id == share;
