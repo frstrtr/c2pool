@@ -1785,6 +1785,8 @@ public:
         std::uint64_t late_h = 0;   // ... below this activation position
         std::uint64_t late_s = 0;   // ... since so many seconds
         std::uint64_t late_from = 0;  // ... from this second of the node's clock: another one, another wait
+        // the position where rules take effect that the pool voted in and this program does not know (its full table)
+        std::optional<std::uint64_t> unknown_at;
     };
     HoldState hold_state() const {
         const CarrierNode& b = tree_->best();
@@ -1793,6 +1795,7 @@ public:
         s.epoch_cur = b.rs.epoch_cur;
         s.h_hold = h_hold(cfg_.rp, b.rs, s.x, table());
         s.hold = hold(cfg_.rp, b.rs, b.pos, table());
+        s.unknown_at = unknown_vote_at(cfg_.rp, b.rs, s.x, cfg_.T);
         if (late_) {
             s.late = true;
             s.late_h = late_->h_act;

@@ -582,6 +582,11 @@
 //   late_own_again  an own share that waited for its Monero block and comes
 //                back while the node compares is a receipt, no carrier at the
 //                vote's position; a later carrier of the node takes it along;
+//   rulesnotice  a node whose program does not know the rules that the pool
+//                voted in has the position of the change from the window's
+//                last share on, before the change and after it; a node that
+//                knows them has none; the line for the owner, and when the
+//                log says it: at the first sight, a day later;
 //   servedecision the pass's decisions as tables (due, tick, the gate preview);
 //   mineorder    --mine hits queued before a pass are judged before its
 //                tick, on the last tick's list; the template is set after;
@@ -13168,6 +13173,62 @@ void takeover_vote() {
                   && placed_at(h, d, pb::receipt_id(mine)) && placed_at(h, d, pb::receipt_id(had))
                   && tip_epoch(h, d) == std::optional<std::uint16_t>(1),
           "takeover_vote: D's next carrier states epoch 1 and places the three receipts of the old one");
+}
+
+// rulesnotice: a chain whose window 0 (positions 0 to 4) voted for the rules of epoch 1; they take effect at 24. O has the
+// program without them, K the one that lists the vote. Each is started at 3, at 4, at 23, past the change at 30, and at 153
+// and 154, where the state shows the window for the last time and no more. An empty store with the old program that takes the
+// chain up to 10 from a peer has the position from the state it takes.
+void rulesnotice() {
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0);
+    KatNode chain(net, kPruneJ, kVoteRp);
+    Harness h(net);
+    std::string got;
+    bool all = true;
+    std::size_t at10 = 0;
+    for (const std::uint64_t x : {std::uint64_t{3}, std::uint64_t{4}, std::uint64_t{10}, y - 1, y + 6, kLastShown, kLastShown + 1}) {
+        grow(chain, x - chain.tree.best().pos, old_chain());
+        const std::size_t o = h.nodes.size();
+        h.nodes.push_back(late_node_from(h, chain, table0(net), kPruneJ, o));
+        h.nodes.push_back(late_node_from(h, chain, with, kPruneJ, o + 1));
+        if (x == 10) at10 = o;
+        const std::optional<std::uint64_t> old = h[o].hold_state().unknown_at, knows = h[o + 1].hold_state().unknown_at;
+        all = all && old == (x >= 4 && x <= kLastShown ? std::optional<std::uint64_t>(y) : std::nullopt) && !knows;
+        got += " " + std::to_string(x) + ":" + (old ? std::to_string(*old) : "-") + "/" + (knows ? std::to_string(*knows) : "-");
+    }
+    check(all && y == 24, "rulesnotice: the node without the rules has 24 from 4 to 153, the one with them never (" + got + " )");
+    pb::PathbNodeConfig cfg = h.config(table0(net), false);
+    cfg.rp = kVoteRp;
+    const std::size_t e = h.nodes.size();
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(e)));
+    h.mon_tip = h[at10].tree().best().H;
+    KatTransport tr(h, e);
+    h[e].set_join_transport(&tr);
+    const bool before = !h[e].hold_state().unknown_at;
+    (void)h.hello(e, at10);
+    (void)h[e].offer_empty_store_tip(at10);
+    const pb::JoinStep st = h[e].run_join();
+    h[e].set_join_transport(nullptr);
+    check(before && st.switched && h[e].tree().best().pos == 10 && h[e].hold_state().unknown_at == std::optional<std::uint64_t>(y),
+          "rulesnotice: an empty store with the old program has it as soon as it takes the chain");
+    const std::uint64_t every = pb::kRuledLaneParams.carrier_interval_s, day = pb::kUnknownRulesEveryS;
+    const std::string soon = pb::unknown_rules_line(156840, 35880, every), past = pb::unknown_rules_line(156840, 156840, every);
+    check(soon == "new pool rules were voted in, and this program does not know them. They take effect at position 156840, 120960 "
+                  "positions from now, in about 336 hours. From that position on the nodes with the new rules do not pay the "
+                  "work of this node's miners. Install the new program before then."
+                  && past == "new pool rules took effect at position 156840, and this program does not know them. Since that "
+                             "position the nodes with the new rules do not pay the work of this node's miners. Install the new "
+                             "program.",
+          "rulesnotice: the line before the change (" + soon + ") and from it on (" + past + ")");
+    pb::UnknownRulesClock c;
+    const bool quiet = !c.due(std::nullopt, 50);
+    const bool first = c.due(y, 100), again = c.due(y, 100 + day - 1), gone = c.due(std::nullopt, 100 + day - 1),
+               back = c.due(y, 100 + day - 1), daily = c.due(y, 100 + day), next = c.due(y, 100 + 2 * day - 1),
+               other = c.due(y + 5, 100 + 2 * day - 1);
+    check(quiet && first && !again && !gone && !back && daily && !next && other && day == 86400,
+          "rulesnotice: the log says it at the first sight, then a day later and not before; another vote is another first sight");
 }
 
 // open_link_moved_peer, the header path: O's old chain goes on while J waits. Each ask names O's newest carrier, and the
@@ -35107,6 +35168,7 @@ int main(int argc, char** argv) {
                                 {"late_wait_share", late_wait_share, 1},
                                 {"takeover_waiting", takeover_waiting, 1},
                                 {"takeover_vote", takeover_vote, 1},
+                                {"rulesnotice", rulesnotice, 1},
                                 {"servedecision", servedecision, 0},
                                 {"mineorder", mineorder, 0},
                                 {"minegate", minegate, 0},

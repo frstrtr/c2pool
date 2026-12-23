@@ -1013,6 +1013,41 @@ void passed_position() {
     }
 }
 
+// 14: the activation position of a passed vote that a table does not know (unknown_vote_at).
+void unknown_vote() {
+    const pb::EpochTable none = release({});
+    const pb::EpochTable T1 = release({vote(P, 1, kR1, 0)});
+    const std::uint64_t h0 = pb::window_h_act(P, 0);
+    const auto at = [&](const std::vector<std::uint64_t>& ks, std::uint64_t x, const pb::EpochTable& T) {
+        return pb::unknown_vote_at(P, with_windows(P, x, ks), x, T);
+    };
+    {  // a chain whose window 0 passes: a program without an attempt, by its own count at each position; one that has it
+        Sim sim(P);
+        Node A("A", none), U("U", T1);
+        sim.nodes = {&A};
+        std::uint64_t first = 0, wrong = 0;
+        const bool ran = sim.run_ballots(A, h0 + L, [&](std::uint64_t x) -> std::optional<std::uint16_t> {
+            const std::optional<std::uint64_t> y = pb::unknown_vote_at(P, A.S, x, A.T);
+            if (y && first == 0) first = x;
+            if (y != (x >= L ? std::optional<std::uint64_t>(h0) : std::nullopt) || pb::unknown_vote_at(P, A.S, x, U.T)) ++wrong;
+            return pb::make_ballot(x / L == 0 && x % L < kYesLock ? 1 : 0, false);
+        });
+        check(ran && first == L && wrong == 0,
+              "14 U1: a program without an attempt has the activation position from the first position after the window on, "
+              "before it and past it; one with the attempt has none (first at " + std::to_string(first) + ")");
+    }
+    check(!at({}, 3 * L, none) && !at({}, 40 * L, none), "14 U2: no window passed: none");
+    check(at({2, 3, 4}, 5 * L, none) == std::optional<std::uint64_t>(pb::window_h_act(P, 2)),
+          "14 U3: of several passed windows the earliest counts");
+    check(at({0}, 31 * L - 1, none) == std::optional<std::uint64_t>(h0),
+          "14 U4: as long as the state remembers the window, 30 windows on");
+    // an attempt whose range does not hold the window: another program's vote
+    const pb::EpochTable later = release({vote(P, 1, kR1, 5 * L)});
+    check(at({0}, 4 * L, later) == std::optional<std::uint64_t>(h0) && !at({5}, 6 * L, later),
+          "14 U5: an attempt that starts after the window does not know this vote; one that holds the window does");
+    check(!at({0}, 4 * L, release({fixed2(1, kR1, 0, GRACE)})), "14 U6: a table with a fixed position for the epoch: none");
+}
+
 }  // namespace
 
 int main() {
@@ -1031,5 +1066,6 @@ int main() {
     commitment_and_paid();
     own_attempt_hold();
     passed_position();
+    unknown_vote();
     return finish("v37_xmr_epoch_kat");
 }
