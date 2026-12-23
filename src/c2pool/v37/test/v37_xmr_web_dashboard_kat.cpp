@@ -93,6 +93,7 @@ static xweb::XmrWebState fixture(std::uint64_t foreign) {
     s.pathb.epoch_cur = 0; s.pathb.h_hold = 0;
     s.pathb.window_root_hex = std::string(64, 'e'); s.pathb.mmr_root_hex = std::string(64, 'f'); s.pathb.leaf_count = 7;
     s.pathb.roots_tip_hex = std::string(64, 'a');
+    s.pathb.floor_left_out = 5; s.pathb.floor_left_out_work = "100000";
     s.pathb.pending = 3; s.pathb.deferred = 1; s.pathb.repended_last_switch = 2; s.pathb.template_status = "ok";
     s.window = {{kA, 0.6, 600000000000ULL}, {kB, 0.4, 400000000000ULL}};
     xweb::XmrWebFound b1; b1.height = 2999; b1.id_hex = std::string(64, 'b'); b1.time = 1700000000;
@@ -202,6 +203,10 @@ int main() {
           xp["pathb"].value("window_root", std::string()) == std::string(64, 'e') &&
           xp["pathb"].value("mmr_root", std::string()) == std::string(64, 'f'),
           "/xmr/pathb status: roots_tip, window_root, mmr_root");
+    CHECK(xp.contains("pathb") && xp["pathb"].contains("floor_left_out") &&
+          xp["pathb"]["floor_left_out"].value("payees", 0ULL) == 5ULL &&
+          xp["pathb"]["floor_left_out"].value("work", std::string()) == "100000",
+          "/xmr/pathb status: floor_left_out (payees, work)");
     CHECK(xp.contains("pathb") && xp["pathb"].contains("alarms") && !xp["pathb"]["alarms"].value("hold", true) &&
           !xp["pathb"]["alarms"].value("fork_fuse", true) && !xp["pathb"]["alarms"].value("store_poisoned", true) &&
           xp["pathb"]["alarms"].value("coinbase_internal", 9ULL) == 0ULL, "/xmr/pathb alarms");
