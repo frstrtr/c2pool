@@ -268,6 +268,30 @@ int main() {
         }
     }
 
+    // (12) --web-local-auth token|loopback on every binary with a settings file:
+    //      captured into web.local_auth with Source::Cli, token by default.
+    //      --web-local-host NAME consumes its value and is not mirrored (it is
+    //      command line only).
+    {
+        const ParamRow* row = find_by_canon("web.local_auth");
+        CHECK(row != nullptr && row->default_literal == "token", "web.local_auth default is token");
+        const ParamRow* host = find_by_canon("web.local_host");
+        CHECK(host != nullptr && host->is_compile_readonly(), "web.local_host is no settings-file key");
+        for (Bin b : bins) {
+            const std::string name = bin_name(b);
+            CHECK(row != nullptr && row->applies_to(coin_of_bin(b)), name + " web.local_auth applies");
+            std::vector<std::string> s = {"prog", "--web-local-host", "--x", "--web-local-auth", "loopback"};
+            std::vector<char*> p; for (auto& x : s) p.push_back(const_cast<char*>(x.c_str()));
+            CliTracker tr; ResolvedConfig rc; rc.seed_compiled_defaults(coin_of_bin(b));
+            scan_cli((int)p.size(), p.data(), b, tr, rc);
+            CHECK(tr.has("web.local_auth"), name + " --web-local-auth marks web.local_auth");
+            CHECK(rc.get_string("web.local_auth").value_or("") == "loopback",
+                  name + " --web-local-auth loopback -> web.local_auth=loopback");
+            CHECK(rc.source_of("web.local_auth") == Source::Cli, name + " --web-local-auth source=cli");
+            CHECK(!rc.has("web.local_host"), name + " --web-local-host is not mirrored");
+        }
+    }
+
     // (9) --redistribute's default is split (unattributable work pays the node
     //     owner and the donation half and half) on DASH and LTC;
     //     --redistribute pplns still selects the old mode.

@@ -86,6 +86,7 @@
 #include <core/stratum_server.hpp>
 #include <core/web_server.hpp>       // H-STATS.944: operator dashboard + graph_db persist
 #include <core/analytics_tag.hpp>    // --analytics-id (core::analytics_id_setting)
+#include <core/web_local_auth.hpp>   // --web-local-auth, --web-local-host (core::web_local_auth_setting)
 #include <core/config_endpoint.hpp>  // M1 control-plane READ-ONLY endpoints
 #include <core/filesystem.hpp>      // config_path() for the graph_db location
 #include <core/found_block_lookups.hpp> // header-bits difficulty by block hash
@@ -170,7 +171,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                              // the found-block ledger (canonical, in order).
                              const std::vector<std::string>& import_found_blocks = {},
                              // --explorer / --no-explorer: /api/explorer
-                             // (direct local requests only) and its body
+                             // (local-only) and its body
                              // store (default on; the store needs --http).
                              bool explorer_enabled = true)
 {
@@ -1126,6 +1127,8 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         mi->set_dashboard_always_ready(true);
         web_server->set_dashboard_dir("web-static");
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
+        // --web-local-auth, --web-local-host; the token is <data-dir>/web-admin.token.
+        web_server->set_local_auth(core::web_local_auth_setting(), core::filesystem::config_path());
         // Fees for /local_stats and /fee: the node-owner fee armed above, and
         // the donation of the shares the node mints now (core::author_fee_pct
         // of the last job's share version).
@@ -1521,12 +1524,12 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         }
 
         // /api/explorer for explorer/explorer.py --c2pool (chain "bch"):
-        // direct local requests only, read-only, display only. Off with
+        // local-only, read-only, display only. Off with
         // --no-explorer.
         if (explorer_enabled) {
             explorer::install(*mi, daemon.chain(), daemon.mempool(), explorer_db.get(),
                               explorer::chain_params(is_testnet, is_regtest));
-            LOG_INFO << "[BCH-POOL] /api/explorer on (direct local requests only); bodies kept for the last "
+            LOG_INFO << "[BCH-POOL] /api/explorer on (local-only); bodies kept for the last "
                      << explorer::DEPTH << " blocks"
                      << (explorer_db ? "" : " -- store not open, headers only");
         }

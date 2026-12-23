@@ -182,6 +182,7 @@
 #include <impl/dash/round_segment_wiring.hpp>     // #1830 the DASH round queue, removal watcher, save timer
 #include <c2pool/storage/the_checkpoint.hpp>   // TheCheckpointStore — #159 (G9) DASH parity wiring (inert until merged mining)
 #include <core/analytics_tag.hpp>              // --analytics-id / web.analytics_id
+#include <core/web_local_auth.hpp>             // --web-local-auth / web.local_auth, --web-local-host
 #include <core/web_server.hpp>                 // core::WebServer — the EXISTING c2pool dashboard (same wiring main_ltc.cpp uses)
 #include <impl/dash/enhanced_node.hpp>         // dash::EnhancedDashNode — core::IMiningNode the WebServer ctor takes
 #include <impl/dash/share_messages.hpp>        // dash::unpack_share_messages — signed transitional-blob DISPLAY+VERIFY feed
@@ -748,6 +749,7 @@ void print_banner(const char* argv0)
         << "           [--stratum [HOST:]PORT] [--coin-p2p-connect HOST:PORT]... [--coin-p2p-discover]\n"
         << "           [--web-port PORT] [--web-host ADDR] [--dashboard-dir PATH]\n"
         << "           [--analytics-id ID]\n"
+        << "           [--web-local-auth token|loopback] [--web-local-host NAME]...\n"
         << "           [--stratum-http[=true|false|auto]]\n"
         << "           [--stratum-http-budget N] [--stratum-http-per-ip N]\n"
         << "           [--stratum-start-difficulty N]\n"
@@ -784,7 +786,7 @@ void print_banner(const char* argv0)
         << "             (frozen-job registry byte cap in MiB; default min(256, cgroup\n"
         << "              memory.max / 8), at least 64; for shadow runs)\n"
         << "           [--mempool-entry-probe]\n"
-        << "             (wire the direct-local GET /mempool_entry?txid= probe for the fee-parity\n"
+        << "             (wire the local-only GET /mempool_entry?txid= probe for the fee-parity\n"
         << "              shadow; default off)\n"
         << "           [--embedded-tx-serve-own-set[=false]]\n"
         << "             (ALL embedded serving levers default ON when NO dashd arm is given —\n"
@@ -972,6 +974,13 @@ void print_banner(const char* argv0)
         << "        every HTML page it serves shows a consent bar; only after a visitor\n"
         << "        accepts are GA4 page views sent, with addresses and query strings\n"
         << "        stripped. You are responsible for your own privacy notice.\n"
+        << "        --web-local-auth token|loopback: how local-only routes are\n"
+        << "        authorised. token (default): a loopback request with the token from\n"
+        << "        <data-dir>/web-admin.token (HTTP Basic, any user name). loopback: a\n"
+        << "        loopback request without the token; removed in the next release.\n"
+        << "        Settings key web.local_auth.\n"
+        << "        --web-local-host NAME: also accept NAME as a local Host on\n"
+        << "        local-only routes (repeatable; default localhost, 127.0.0.0/8, [::1]).\n"
         << "        --stratum-http[=true|false|auto] also answers that API (GET/HEAD,\n"
         << "        read-only) on the stratum port, as python p2pool did on its\n"
         << "        worker port (trackers poll host:<stratum>/global_stats); default\n"
@@ -2521,6 +2530,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
 
         web_server->set_dashboard_dir(dashboard_dir);
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
+        // --web-local-auth, --web-local-host; the token is <data-dir>/web-admin.token.
+        web_server->set_local_auth(core::web_local_auth_setting(), core::filesystem::config_path());
         // Explicitly DISABLE the WebServer's own stratum acceptor. Its ctor
         // defaults stratum_port_ to (web_port + 10) (web_server.cpp:8330/8344/
         // 8358) and start() binds it unconditionally when non-zero
@@ -3806,7 +3817,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         LOG_WARNING << "[run] #157 embedded-tx-inject ARMED while the web "
                        "dashboard binds a non-loopback address (" << web_host
                     << ":" << web_port << "). The tx-inject control-plane stays "
-                       "loopback-only; review your reverse-proxy/firewall so "
+                       "local-only; review your reverse-proxy/firewall so "
                        "/api/tx-inject/* and /api/config/apply are never exposed "
                        "off-box.";
     }
@@ -3953,7 +3964,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     return dash::coin::mempool_probe_json(
                         txid, node_coin_state.mempool().probe(txid));
                 });
-            std::cout << "[run] --mempool-entry-probe: GET /mempool_entry wired (direct-local only)\n";
+            std::cout << "[run] --mempool-entry-probe: GET /mempool_entry wired (local-only)\n";
         }
     }
     // ── IS/CL MINING-SAFETY HOLD arming (dashd TestPackageTransactions) ─────
@@ -6739,7 +6750,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         return r;
                     });
 
-                std::cout << "[run] explorer /api/explorer ARMED (loopback-only): "
+                std::cout << "[run] explorer /api/explorer ARMED (local-only): "
                              "getblock bodies + mempool info/raw/entry, retention depth="
                           << DASH_EXPLORER_DEPTH
                           << (embedded_utxo ? "" : " (NOTE: --embedded-utxo absent -> "
@@ -14841,6 +14852,20 @@ int main(int argc, char** argv)
                 return 2;
             }
         }
+        else if (std::strcmp(argv[i], "--web-local-auth") == 0 && i + 1 < argc) {   // core/web_local_auth.hpp
+            if (!core::parse_web_local_auth(argv[++i], core::web_local_auth_setting().mode)) {
+                std::cout << "c2pool-dash: bad value: --web-local-auth " << argv[i]
+                          << " (expected token or loopback)\n";
+                return 2;
+            }
+        }
+        else if (std::strcmp(argv[i], "--web-local-host") == 0 && i + 1 < argc) {
+            if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
+                std::cout << "c2pool-dash: bad value: --web-local-host " << argv[i]
+                          << " (expected a host name or an IP address, no port)\n";
+                return 2;
+            }
+        }
         else if (std::strcmp(argv[i], "--stratum") == 0 && i + 1 < argc) {
             // --stratum [HOST:]PORT -- bind a Stratum TCP listener for miners.
             // Bare PORT keeps the default 0.0.0.0 bind host (parse_listen SSOT).
@@ -14973,6 +14998,9 @@ int main(int argc, char** argv)
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());
+        if (rc.file_set("web.local_auth"))   // --web-local-auth: a bad value is warned about and ignored
+            core::apply_web_local_auth_setting(rc.get_string("web.local_auth").value_or(""),
+                                               core::web_local_auth_setting().mode);
         if (rc.file_set("daemon_rpc.endpoint")) rpc_endpoint = rc.get_string("daemon_rpc.endpoint").value_or(rpc_endpoint);
         if (rc.file_set("daemon_rpc.auth_file")) rpc_conf_path = rc.get_string("daemon_rpc.auth_file").value_or(rpc_conf_path);
         if (rc.file_set("money.redistribute"))       redistribute_mode  = rc.get_string("money.redistribute").value_or(redistribute_mode);

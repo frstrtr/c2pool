@@ -54,6 +54,7 @@
 #include <core/uint256.hpp>
 #include <core/web_server.hpp>
 #include <core/analytics_tag.hpp>         // --analytics-id / web.analytics_id
+#include <core/web_local_auth.hpp>        // --web-local-auth / web.local_auth, --web-local-host
 #include <core/hash.hpp>
 #include <core/address_utils.hpp>
 #include <core/config.hpp>
@@ -770,12 +771,19 @@ void print_help() {
     std::cout << "  --payout-window N         PPLNS payout window in seconds (default: 86400)\n";
     std::cout << "  --storage-save-interval N Periodic sharechain save interval in seconds (default: 300)\n";
     std::cout << "  --dashboard-dir PATH      Dashboard static files directory (default: web-static)\n";
-    std::cout << "  --explorer / --no-explorer  /api/explorer (direct local requests only) and its recent-block store\n";
+    std::cout << "  --explorer / --no-explorer  /api/explorer (local-only) and its recent-block store\n";
     std::cout << "                            (default: on; config: explorer: false)\n";
     std::cout << "  --analytics-id ID         Google Analytics (GA4) measurement ID, G-XXXXXXXXXX; off by default.\n";
     std::cout << "                            Every HTML page then shows a consent bar; only after a visitor\n";
     std::cout << "                            accepts are GA4 page views sent, with addresses and query\n";
-    std::cout << "                            strings stripped. You are responsible for your own privacy notice.\n\n";
+    std::cout << "                            strings stripped. You are responsible for your own privacy notice.\n";
+    std::cout << "  --web-local-auth token|loopback  How local-only routes are authorised. token (default): a\n";
+    std::cout << "                            loopback request with the token from <data-dir>/web-admin.token\n";
+    std::cout << "                            (HTTP Basic, any user name). loopback: a loopback request\n";
+    std::cout << "                            without the token; removed in the next release\n";
+    std::cout << "                            (TOML: web.local_auth)\n";
+    std::cout << "  --web-local-host NAME     Also accept NAME as a local Host on local-only routes (repeatable;\n";
+    std::cout << "                            default localhost, 127.0.0.0/8, [::1])\n\n";
 
     std::cout << "BLOCKCHAIN SUPPORT:\n";
     std::cout << "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n";
@@ -2086,6 +2094,21 @@ int main(int argc, char* argv[]) {
             cli_explicit.insert("analytics_id");
             continue;
         }
+        if (arg == "--web-local-auth" && i + 1 < argc) {   // core/web_local_auth.hpp
+            if (!core::parse_web_local_auth(argv[++i], core::web_local_auth_setting().mode)) {
+                LOG_ERROR << "Bad value: --web-local-auth " << argv[i] << " (expected token or loopback)";
+                return 1;
+            }
+            continue;
+        }
+        if (arg == "--web-local-host" && i + 1 < argc) {
+            if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
+                LOG_ERROR << "Bad value: --web-local-host " << argv[i]
+                          << " (expected a host name or an IP address, no port)";
+                return 1;
+            }
+            continue;
+        }
         // Seed node: -n HOST:PORT or [V6]:PORT (p2pool compat)
         if (arg == "-n" && i + 1 < argc) {
             const std::string seed = argv[++i];
@@ -2534,6 +2557,9 @@ int main(int argc, char* argv[]) {
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              analytics_id);
+        if (rc.file_set("web.local_auth"))   // --web-local-auth: a bad value is warned about and ignored
+            core::apply_web_local_auth_setting(rc.get_string("web.local_auth").value_or(""),
+                                               core::web_local_auth_setting().mode);
         if (rc.file_set("web.explorer")) {
             const auto t = rc.get_tri("web.explorer");
             if (t != cs::TriBool::Unset)
@@ -3306,6 +3332,8 @@ int main(int argc, char* argv[]) {
             web_server.set_dashboard_dir(dashboard_dir);
             if (!analytics_id.empty())
                 web_server.set_analytics_id(analytics_id);
+            // --web-local-auth, --web-local-host; the token is <data-dir>/web-admin.token.
+            web_server.set_local_auth(core::web_local_auth_setting(), core::filesystem::config_path());
             if (explorer_enabled) {
                 web_server.set_explorer_enabled(true);
                 if (!explorer_url.empty())
@@ -6238,7 +6266,7 @@ int main(int argc, char* argv[]) {
                     [&p2p_node](const std::string& ip) { return p2p_node->admin_drop_peer(ip); });
                 admin_mi->set_admin_dial_peer_fn(
                     [&p2p_node](const std::string& h, uint16_t p) { return p2p_node->admin_dial_peer(h, p); });
-                LOG_INFO << "[Admin] Runtime admin API enabled (loopback-only)";
+                LOG_INFO << "[Admin] Runtime admin API enabled (local-only)";
                 // Wire pool hashrate from p2pool's get_pool_attempts_per_second
                 // Pool hashrate callback — caches last good value so stat_log
                 // never records 0 due to transient tracker lock contention
@@ -10918,7 +10946,7 @@ int main(int argc, char* argv[]) {
                                                {"tried", stats.tried},
                                                {"new", stats.new_peers}}}};
                         });
-                    LOG_INFO << "[Admin] Coin-peer admin API enabled (loopback-only)";
+                    LOG_INFO << "[Admin] Coin-peer admin API enabled (local-only)";
                 }
 
                 // Wire the merged payout provider so that aux chain block

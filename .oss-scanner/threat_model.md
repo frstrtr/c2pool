@@ -40,8 +40,9 @@ In priority order:
    files), `src/core/web_server.cpp` (REST and JSON-RPC handlers). Public routes
    are read-only stats plus the JSON-RPC methods. Routes under `/api/admin/`,
    `/api/config`, `/api/explorer/` and `/api/tx-inject` are meant for the local
-   operator only and are gated on a loopback peer address and, for config apply
-   and tx-inject, a control token.
+   operator only and are gated on a loopback peer address, a local `Host` and
+   same-origin headers, the node token (`<data-dir>/web-admin.token`) and, for
+   config apply and tx-inject, a control token.
 4. **Coin-network P2P** (outbound connections to arbitrary coin peers; BIP110
    also listens on 8333). Headers, blocks, transactions, compact blocks,
    addr/addrv2, and Dash's mnlistdiff, qrinfo, qfcommit, clsig, isdlock,

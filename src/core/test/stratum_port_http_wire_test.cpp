@@ -287,9 +287,9 @@ TEST(StratumPortHttpWire, LoopbackPeerIsNotLocalOnTheStratumPort)
 {
     WebNode node;
     ASSERT_TRUE(node.start("0.0.0.0"));
-    // The web port lets a direct local request past the local-only gate (no
-    // auth token configured: 200, or 404 where the feature is not wired); the
-    // stratum port answers it as from a remote client.
+    // The web port lets a direct local request with the node token past the
+    // local-only gate (200, or 404 where the feature is not wired); the
+    // stratum port answers the same request as from a remote client.
     for (const char* target : {"/logs/export?scope=all&format=csv", "/web/log", "/api/admin/pool/bans/list",
                                "/api/explorer/getblockchaininfo"}) {
         const auto web = exchange("127.0.0.1", node.web_port, request("GET", target));
