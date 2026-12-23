@@ -87,6 +87,7 @@
 #include <impl/dash/coin/replay_quorum_bridge.hpp>
 #include <impl/dash/coin/historical_sml.hpp>
 #include <impl/dash/coin/dkg_commitments.hpp>
+#include <impl/dash/coin/vendor/opkey_conversions.hpp>
 #include <impl/dash/coin/vendor/quorum_rotation_info.hpp>
 #include <impl/dash/coin/vendor/simplifiedmns.hpp>
 #include <impl/dash/coin/vendor/smldiff.hpp>
@@ -419,6 +420,7 @@ public:
         s += " boot=" + std::string(!m_boot.active ? "-"
                                      : m_boot.complete ? "complete" : "pending");
         s += " fallback=" + std::to_string(m_br.stats().members_from_fallback);
+        s += " keys=" + std::to_string(vendor::OpkeyConversions::instance().size());
         return s;
     }
 
