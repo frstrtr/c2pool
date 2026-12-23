@@ -819,7 +819,10 @@ struct PathbNodeTestAccess {
     static void drop_body(PathbNode& n, const Hash32& id) { n.bodies_->erase(id); }
     static std::vector<ReceiptBodyV3> carried(PathbNode& n, std::uint64_t x, std::uint64_t h) {
         (void)x;
-        return n.carried_build(n.tree().best().id, h)->bodies;
+        return carried_on(n, n.tree().best().id, h);
+    }
+    static std::vector<ReceiptBodyV3> carried_on(PathbNode& n, const Hash32& tip, std::uint64_t h) {
+        return n.carried_build(tip, h)->bodies;
     }
     // carriedorder's reference: E3's carried list by a full std::sort over carried_key_less (the comparator of
     // carried_order_ok: every tiebreak computed in the comparison) and the walk with its sets.
@@ -14145,17 +14148,42 @@ void weightfirst_branch(const KatNet& net) {
           "branch whose shares it carries, and keep their places" + text(deep));
     check(deep.gap == 0, "weightfirst: a peer that holds the eight older ones they put back sees no gap in that list (" +
                                  std::to_string(deep.gap) + ")");
-    const Took unread = take({5, 17, 10}, {0, 2, 0}, 1, kLeaves, true);
-    check(unread.of == Three{0, 16, 0},
-          "weightfirst: while the node lacks what tells how long a side branch has, nothing is put back" + text(unread));
+    const Took unread = take({5, 17, 10}, {0, 2, 0}, 1, kLeaves, true), more = take({5, 18, 10}, {0, 2, 0}, 1, kLeaves, true),
+               level = take({5, 18, 10}, {2, 2, 0}, 1, kLeaves, true), older = take({5, 18, 10}, {3, 2, 0}, 1, kLeaves, true);
+    check(unread.of == Three{0, 6, 10} && more.of == Three{0, 16, 0} && level.of == Three{0, 16, 0} && older.of == Three{0, 6, 10},
+          "weightfirst: five on a side branch that the node cannot read to its end have a place in the next list: with 32 waiting "
+          "others give way" + text(unread) + ", with 33 none of their own height or an older one" + text(more) + text(level) +
+                  ", but younger ones do" + text(older));
     const Took dead = take({10, 16, 0}, {92, 94, 0}, 0, kEnd);
     check(dead.of == Three{0, 16, 0},
           "weightfirst: ten that have their last list here but weigh nothing on this chain in any list put nobody back" +
                   text(dead));
     scaffold_chain(sc, sc.tree.best().id, 1, 0x94, h_pos);
-    const Took out = take({5, 17, 10}, {0, 2, 0}, 1), out_deep = take({5, 17, 10}, {0, 2, 0}, 1, kDeep);
+    const Took out = take({5, 18, 10}, {0, 2, 0}, 1), out_deep = take({5, 18, 10}, {0, 2, 0}, 1, kDeep);
     check(out.of == Three{0, 6, 10} && out_deep.of == Three{0, 6, 10},
           "weightfirst: those on a side branch that no list can take any more hold nobody back" + text(out) + text(out_deep));
+    // a list on the share below the tip: ten found on the tip itself stand above its place, their Monero block one above the
+    // carrier's; five on the first branch, one block younger, have their last list here, and six lie on the chain below
+    Harness h(net);
+    h.nodes.push_back(node_from(h, sc, 1152, 0));
+    const pb::CarrierNode top = h[0].tree().best();
+    std::mt19937_64 rng(94);
+    std::map<pb::Hash32, std::size_t> group;
+    const auto wait = [&](std::size_t g, std::size_t n, const pb::Hash32& tip, std::uint64_t at, std::uint64_t bin) {
+        for (std::size_t k = 0; k < n; ++k) {
+            const pb::PendingReceipt r = pending_on(net, rng, tip, at, bin);
+            group[r.id] = g;
+            pb::PathbNodeTestAccess::add_pending(h[0], r);
+        }
+    };
+    wait(0, 5, ts, f + 1, top.H + 2);
+    wait(1, 6, low.back(), f, top.H - 1);
+    wait(2, 10, top.id, top.pos, top.H + 1);
+    Took above;
+    for (const pb::ReceiptBodyV3& b : pb::PathbNodeTestAccess::carried_on(h[0], top.parent, top.H)) ++above.of[group[pb::receipt_id(b)]];
+    check(above.of == Three{5, 1, 10},
+          "weightfirst: ten found on a branch longer than the chain, whose weight can still end there, do not give way; five of the "
+          "chain's own do" + text(above));
 }
 
 // List after list, the first carrier one Monero block above the tip's record and each later one fresh_max above the one before
