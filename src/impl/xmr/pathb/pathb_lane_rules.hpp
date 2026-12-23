@@ -27,7 +27,7 @@
 //   0x07 fresh_max            K07     2; the first share: least(net), 95    3 x u64
 //   0x08 r_max                K08     16                                    u64
 //   0x09 coverage             K09     2                                     u8
-//   0x0a n_rule_version       K10     1                                     u8
+//   0x0a n_rule_version       K10     2                                     u8
 //   0x0b w_max_rule_version   K11     2                                     u8
 //   0x0f owner_fee_version    K15     1                                     u8
 //   0x10 donation             K16     give_author_bp 10, author_ref(net)    u16 ref[66]
@@ -280,7 +280,10 @@ inline constexpr std::string_view kLaneRulesMismatchText = "LANE_RULES_MISMATCH"
 
 // Rule and format versions of the epoch-0 list.
 inline constexpr std::uint8_t kRetargetFormulaVersion = 1;   // K03b
-inline constexpr std::uint8_t kNRuleVersion = 1;             // K10
+// K10: 2 = the bin that does not fit the count keeps its newest entries while it is open; the payouts are counted again
+// after the merge-back, a window with more than a block holds is shortened
+// (1 = such a bin leaves whole; the payees are counted before the merge-back alone)
+inline constexpr std::uint8_t kNRuleVersion = 2;
 // K11: 2 = the reach by the chain's own shares, the spend floor by payee on raw work before the count
 // (1 = the reach by the lowest entry of any kind, no payee floor)
 inline constexpr std::uint8_t kWMaxRuleVersion = 2;
@@ -750,13 +753,13 @@ inline constexpr Hash32 hash_from_hex(const char* h) noexcept {
 }
 
 inline constexpr Hash32 kGenesisRulesDigestMainnet =
-        hash_from_hex("330acb65b915e6997c65b1977352fb20671f10f211e69a9efd26ce5738f85012");
+        hash_from_hex("16db23eac5969f52cc8e82698e5172fd096bf8b7a1175e82545947daee30716e");
 inline constexpr Hash32 kGenesisRulesDigestTestnet =
-        hash_from_hex("59732aab74dfb81346f41e6146abae95eaace8ec4c96274197296109bb4e2eda");
+        hash_from_hex("f8881c7eff855408e72908136eabf33b079eb41d60797176c263cf4870a65b56");
 inline constexpr Hash32 kGenesisRulesDigestStagenet =
-        hash_from_hex("f1318c0a81a9b868fcae7b59bc17173bb0866e044a79a7124295ea8bdea17f2e");
+        hash_from_hex("bd6fe5d551f307891b43306a1ddcf5c5bd6ab705af14abbd5d61e4641908cfa4");
 inline constexpr Hash32 kGenesisRulesDigestRegtest =
-        hash_from_hex("b39e349a27d09b4e3b321478214e72d4894784d3dc13e13256259f1315b723aa");
+        hash_from_hex("3aee6fa74287356095d6092d4bc79c6a3908c5d26cb4e887c185eaac0f6f3af7");
 
 inline constexpr Hash32 genesis_rules_digest(LaneNet n) noexcept {
     switch (n) {
