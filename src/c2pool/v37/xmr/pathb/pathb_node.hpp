@@ -637,8 +637,8 @@ public:
         std::uint64_t repend_skipped = 0;
     };
     const SwitchCounts& switch_counts() const noexcept { return switches_; }
-    // The windows evaluated since start (each once, the cache) and how many had the N rule drop bins, cut the newest bin
-    // by position, were shortened because a block does not hold their outputs, or merged an owner or the author back
+    // The windows evaluated since start (each once, the cache) and how many had the N rule drop bins, cut the oldest bin
+    // left by position, were shortened because a block does not hold their outputs, or merged an owner or the author back
     // (logs only).
     struct WindowFlagCounts {
         std::uint64_t evaluated = 0;

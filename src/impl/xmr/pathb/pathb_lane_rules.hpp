@@ -280,8 +280,9 @@ inline constexpr std::string_view kLaneRulesMismatchText = "LANE_RULES_MISMATCH"
 
 // Rule and format versions of the epoch-0 list.
 inline constexpr std::uint8_t kRetargetFormulaVersion = 1;   // K03b
-// K10: 2 = the payouts are counted again after the merge-back, a window with more than a block holds is shortened
-// (1 = the payees are counted before the merge-back alone)
+// K10: 2 = the bin that does not fit the count keeps its newest entries while it is open; the payouts are counted again
+// after the merge-back, a window with more than a block holds is shortened
+// (1 = such a bin leaves whole; the payees are counted before the merge-back alone)
 inline constexpr std::uint8_t kNRuleVersion = 2;
 // K11: 2 = the reach by the chain's own shares, the spend floor by payee on raw work before the count
 // (1 = the reach by the lowest entry of any kind, no payee floor)

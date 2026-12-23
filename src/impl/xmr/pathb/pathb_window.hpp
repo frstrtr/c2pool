@@ -16,28 +16,35 @@
 //     stands: no bound), no decay; when the newest bin with a share of the
 //     chain's own fails W_max it is cut by carrier position while W_kept x
 //     f_spend <= B x d_own(kept), its newest own share always kept (R-12);
-//     then the N rule (drop the oldest bin while payees > N; the newest bin
-//     with a payee alone over N -> cut by carrier position, newest first then
-//     id ascending). Payees counted for N: the identities that hold the floor
-//     and whose total weight after shares (miner + owner + author parts, before
-//     merge-back) is > 0 (R-13). [C38, C13, K09, K11a, rulings 15/19]
+//     then the N rule: the newest own share is counted first and stays, the
+//     bins are taken newest first while payees <= N; the first that does not
+//     fit keeps, when it is open, its entries newest carrier position first,
+//     then id ascending, while payees <= N; when it is sealed it leaves whole;
+//     every older bin leaves. Payees counted for N: the identities that hold
+//     the floor and whose total weight after shares (miner + owner + author
+//     parts, before merge-back) is > 0 (R-13). [C38, C13, K09, K11a, rulings
+//     15/19]
 //     An owner or the author who falls under the floor gives his part back to
 //     miners who may keep nothing else and whom N did not count, so after the
 //     merge-back there can be more outputs than payees counted. Where they are
 //     more than a block holds for certain (outputs_fit) the window is shortened
-//     in one exact sequence until they are not: the oldest whole bin leaves
-//     while a bin older than the newest with a payee that counts is in, then
-//     that bin's last entry in the cut's own order; the newest share of the
-//     chain's own always stays. Up to outputs_fit nothing changes.
+//     in one exact sequence until they are not: while the oldest bin left is
+//     open its last entry in the cut's own order leaves, a sealed one leaves
+//     whole; the newest share of the chain's own always stays. Up to
+//     outputs_fit nothing changes.
 //   the floor by payee, on raw work: an identity whose mined raw work (before
 //     the owner's and the author's parts) and whose total after shares are both
 //     under W x f_spend / B gets nothing in this block and is not counted; the
 //     others share its part. Tested at the selected W, before the count, and
 //     again at the W the count leaves. Nobody holds it: it takes nobody out.
 //   A bin is OPEN (its live entries) or SEALED (its L1 bucket: raw_sum, d_min =
-//     the bin's d_own, rows); both give the same window (ruling 20 Q-K). The bins are read
-//     newest first from a source that may name a bin it does not hold
-//     (MissingBucket / MissingEntries): the window is then not evaluated.
+//     the bin's d_own, rows) at the window's tip: every node reads it alike.
+//     A bin that is in the window whole weighs the same either way (ruling 20
+//     Q-K). The one bin where the N rule or outputs_fit cuts does not: open it
+//     gives its newest entries, sealed nothing, for a bucket holds no carrier
+//     positions. The bins are read newest first from a source that may name a
+//     bin it does not hold (MissingBucket / MissingEntries): the window is then
+//     not evaluated.
 //   shares: w_owner = floor(work x p / 10000), w_author = floor(work x ga /
 //     10000), w_miner = work - w_owner - w_author. [K15, K16]
 //   merge_back: identity X whose TOTAL window weight w_X (miner + owner + author
@@ -60,6 +67,7 @@
 #include <cstdint>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <queue>
 #include <set>
 #include <utility>
@@ -400,6 +408,40 @@ inline bool newer_first(const WinEntry& a, const WinEntry& b) {
 }
 inline void sort_newest_first(std::vector<WinEntry>& e) { std::sort(e.begin(), e.end(), newer_first); }
 
+// The newest share of the chain's own in a list of bins: the tip's own, in any window of a chain. No cut takes it out.
+struct NewestOwn {
+    std::size_t at = 0;             // the place of its bin in the list
+    std::uint64_t bin = 0;          // its origin bin
+    std::optional<WinEntry> share;  // none: no such share, or it stands in a sealed bin (never the tip's)
+};
+inline NewestOwn newest_own(const std::vector<WinBin>& sel) {
+    NewestOwn own;
+    for (std::size_t k = 0; k < sel.size() && !own.share; ++k) {
+        if (sel[k].sealed != nullptr && sel[k].sealed->d_min != 0) break;
+        own.at = k;
+        own.bin = sel[k].bin;
+        for (const WinEntry& e : sel[k].entries)
+            if (e.own && (!own.share || newer_first(e, *own.share))) own.share = e;
+    }
+    return own;
+}
+
+// One cut of the listed bins: those above sel[k] stay, of sel[k] its first `keep` entries (sorted newest first; 0: it
+// leaves whole), and the newest own share, alone where its bin or its place goes.
+inline void cut_at(std::vector<WinBin>& sel, std::size_t k, std::size_t keep, const NewestOwn& own, bool& dropped_bins,
+                   bool& cut_position) {
+    const std::size_t bins = keep > 0 ? k + 1 : k;
+    const bool own_stays = !own.share || own.at < k
+                           || (own.at == k && keep > 0 && !newer_first(sel[k].entries[keep - 1], *own.share));
+    dropped_bins = bins < sel.size();
+    cut_position = keep > 0;
+    sel.resize(bins);
+    if (keep > 0) sel.back().entries.resize(keep);
+    if (own_stays) return;
+    if (own.at != k || keep == 0) sel.push_back(WinBin{own.bin, {}, nullptr});
+    sel.back().entries.push_back(*own.share);
+}
+
 // W_max over a prefix: W x f_spend <= B x d_own; a prefix without a share of the chain's own (0) has no bound.
 inline bool within_w_max(const Work& W, std::uint64_t d_own, std::uint64_t B, std::uint64_t f_spend) {
     return d_own == 0 || !(wide::mul_u64_u64(B, d_own) < wide::mul_u256_u64(W, f_spend));
@@ -578,7 +620,7 @@ enum class WinStatus : std::uint8_t {
     Ok,
     MissingBucket,   // missing_bin: the sealed bin whose bucket is not held (fetch it)
     MissingEntries,  // missing_bin: the open bin whose placements are not held (rebuild)
-    SealedCut,       // a cut by carrier position would fall in a sealed bin (no window)
+    SealedCut,       // a sealed bin that does not fit, and nobody paid without it: a bucket cannot be cut (no window)
 };
 
 struct WinSelect {
@@ -687,7 +729,7 @@ struct WinEval {
     // and where the cut falls
     std::uint64_t oldest_selected = 0;
     // output only (logs; never a digest, verdict, coinbase or wire value): the N rule dropped the oldest bins; the
-    // newest bin was cut by carrier position
+    // oldest bin left was cut by carrier position
     bool n_dropped_bins = false;
     bool n_cut_position = false;
     // the same for the outputs after the merge-back
@@ -699,73 +741,61 @@ inline bool weights_sum_to_W(const Window& w);
 
 namespace detail_win {
 
-// Step 6 of window(): the bins the N rule left (`sel`, over outs_fit outputs) are shortened in one exact sequence,
+// Step 6 of window(): the window the N rule left (`sel`, over outs_fit outputs) is shortened in one exact sequence,
 // which stops at the first window of at most outs_fit outputs and never at one that pays nobody:
-//   the oldest whole bin leaves while a bin older than the newest one with a payee that counts is in; then the last
-//   entry of that bin in the in-bin cut order. The newest share of the chain's own never leaves: when its bin or its
-//   place goes, it stays alone.
+//   while the oldest bin left is open, its last entry in the in-bin cut order leaves; a sealed one leaves whole, a
+//   bucket holds no positions. The newest share of the chain's own never leaves: when its bin or its place goes, it
+//   stays alone.
 // The windows of the sequence lie one in the other, so the first that fits on the way down is the last that fits on the
-// way up from the smallest, and on the way up each row is added once (OutputCount). The outputs can rise when a bin
+// way up from the shortest, and on the way up each row is added once (OutputCount). The outputs can rise when an entry
 // leaves (an owner who had work in it falls under the floor), so the way up goes to the end.
-// false: the entries of that bin would have to be cut and it is sealed (out.missing_bin).
+// false: the shortest window that pays anybody does not fit and ends with a sealed bin (out.missing_bin).
 inline bool shorten_to_fit(std::vector<WinBin>& sel, std::uint64_t outs_fit, std::uint64_t B, std::uint64_t f_spend,
                            const Hash32& author, const std::set<Hash32>& left_out, WinEval& out) {
-    std::size_t top = 0;  // the newest bin with a payee that counts; the bins above it stay
-    PayeeCount pc(author, &left_out);
-    for (; top < sel.size(); ++top) {
-        pc.add_bin(sel[top]);
-        if (pc.count() > 0) break;
-    }
-    if (top == sel.size()) return true;  // nobody counts: every payee is one the floor took out, nothing to shorten
-    const bool sealed = sel[top].sealed != nullptr;
-    if (!sealed) sort_newest_first(sel[top].entries);
-
-    std::size_t own_bin = sel.size(), own_at = 0;  // the newest share of the chain's own: in the newest bin with one
-    for (std::size_t k = 0; k < sel.size() && own_bin == sel.size(); ++k) {
-        if (sel[k].sealed != nullptr && sel[k].sealed->d_min != 0) break;  // it is in a sealed bin (never the tip's)
-        const std::vector<WinEntry>& e = sel[k].entries;
-        for (std::size_t i = 0; i < e.size(); ++i)
-            if (e[i].own && (own_bin != k || newer_first(e[i], e[own_at]))) {
-                own_bin = k;
-                own_at = i;
-            }
-    }
-    if (own_bin < top) own_bin = sel.size();  // it stays with its bin
-
+    const NewestOwn own = newest_own(sel);
     OutputCount n(author, left_out, B, f_spend);
-    for (std::size_t k = 0; k < top; ++k) n.add_bin(sel[k]);
-    if (own_bin < sel.size()) n.add_entry(sel[own_bin].entries[own_at]);
-    const auto fits = [&] {
+    // the longest that fits; where none does, the shortest that pays anybody: the bins above sel[bins] and the first
+    // `entries` of its own
+    std::size_t bins = 0, entries = 0;
+    bool any = false, fits = false;
+    const auto ask = [&](std::size_t k, std::size_t i) {
         const std::size_t c = n.count();
-        return c > 0 && c <= outs_fit;
+        if (c == 0 || (any && c > outs_fit)) return;
+        any = true;
+        fits = c <= outs_fit;
+        bins = k;
+        entries = i;
     };
-    std::size_t bins = 0, entries = 1;  // the longest that fits: whole bins; else the first entries of sel[top]
-    for (std::size_t k = top; k < sel.size(); ++k) {
-        if (sel[k].sealed != nullptr) n.add_bin(sel[k]);
-        const std::vector<WinEntry>& e = sel[k].entries;
-        for (std::size_t i = 0; i < e.size(); ++i) {
-            if (k != own_bin || i != own_at) n.add_entry(e[i]);
-            if (k == top && fits()) entries = i + 1;
-        }
-        if (fits()) bins = k + 1;
+    if (own.share) {
+        n.add_entry(*own.share);
+        ask(0, 0);
     }
-
-    const bool by_position = bins == 0;
-    if (by_position && sealed) {
-        out.missing_bin = sel[top].bin;
+    for (std::size_t k = 0; k < sel.size(); ++k) {
+        if (sel[k].sealed != nullptr) {
+            n.add_bin(sel[k]);
+            ask(k + 1, 0);
+            continue;
+        }
+        std::vector<WinEntry>& e = sel[k].entries;
+        sort_newest_first(e);
+        bool first_own = own.share && own.at == k;  // it is in the sum
+        for (std::size_t i = 0; i < e.size(); ++i) {
+            if (first_own && e[i].own)
+                first_own = false;
+            else
+                n.add_entry(e[i]);
+            if (i + 1 < e.size())
+                ask(k, i + 1);
+            else
+                ask(k + 1, 0);
+        }
+    }
+    if (!any) return true;  // every payee is one the floor took out: nothing to shorten
+    if (!fits && entries == 0 && bins > 0 && sel[bins - 1].sealed != nullptr) {
+        out.missing_bin = sel[bins - 1].bin;
         return false;
     }
-    if (by_position) bins = top + 1;
-    WinBin own;  // the newest own share, where its bin or its place goes
-    if (own_bin < sel.size() && (own_bin >= bins || (by_position && own_bin == top && own_at >= entries))) {
-        own.bin = sel[own_bin].bin;
-        own.entries.push_back(sel[own_bin].entries[own_at]);
-    }
-    out.outs_dropped_bins = bins < sel.size();
-    out.outs_cut_position = by_position;
-    sel.resize(bins);
-    if (by_position) sel.back().entries.resize(entries);
-    if (!own.entries.empty()) sel.push_back(std::move(own));
+    cut_at(sel, bins, entries, own, out.outs_dropped_bins, out.outs_cut_position);
     return true;
 }
 
@@ -798,44 +828,43 @@ inline WinEval window_from(Pull&& pull, DNet D_net, std::uint64_t B, std::uint64
     const std::set<Hash32> left_out =
             detail_win::under_floor(detail_win::holdings_of(rows, author), W_sel, B, f_spend);
 
-    // --- steps 3-4: N rule. Drop the OLDEST bin while the payees (R-13, without
-    // those left out) exceed N: keep the longest newest prefix whose count stays
-    // <= N (the count is monotone); the newest bin with a payee alone over N ->
-    // cut it by carrier position (newest first, then id ascending), keeping the
-    // longest prefix within N; the bins above it hold no payee and stay. ---
+    // --- steps 3-4: N rule. The newest share of the chain's own is counted
+    // first and stays. The bins are taken newest first while the payees (R-13,
+    // without those left out) stay <= N (the count is monotone). The first bin
+    // that does not fit is cut when it is open: its entries stay in the order of
+    // carrier positions, newest first, then id ascending, while payees <= N;
+    // when it is sealed it leaves whole. Every older bin leaves. ---
     bool cut_by_n = false;
     if (N >= 1 && !sel.empty()) {
+        const detail_win::NewestOwn own = detail_win::newest_own(sel);
         detail_win::PayeeCount pc(author, &left_out);
+        if (own.share) pc.add_entry(*own.share);
         std::size_t k = 0;
-        std::size_t newer = 0;  // the payees in the bins newer than sel[k]
+        std::size_t newer = 0;  // the payees without sel[k]
         for (; k < sel.size(); ++k) {
             newer = pc.count();
             pc.add_bin(sel[k]);
             if (pc.count() > N) break;
         }
         cut_by_n = k < sel.size();
-        if (cut_by_n && newer > 0) {
-            out.n_dropped_bins = true;
-            sel.resize(k);  // the oldest bins leave the window
-        } else if (cut_by_n) {
-            if (sel.size() > k + 1) out.n_dropped_bins = true;
-            sel.resize(k + 1);
-            if (sel.back().sealed != nullptr) {
+        if (cut_by_n) {
+            std::size_t keep = 0;
+            if (sel[k].sealed == nullptr) {
+                detail_win::sort_newest_first(sel[k].entries);
+                detail_win::PayeeCount cut(author, &left_out);
+                if (own.share) cut.add_entry(*own.share);
+                for (std::size_t i = 0; i < k; ++i) cut.add_bin(sel[i]);
+                for (const WinEntry& e : sel[k].entries) {
+                    cut.add_entry(e);
+                    if (cut.count() > N) break;  // monotone: once over N, no later prefix fits
+                    ++keep;
+                }
+            } else if (newer == 0) {  // without it the window would pay nobody
                 out.status = WinStatus::SealedCut;
-                out.missing_bin = sel.back().bin;
+                out.missing_bin = sel[k].bin;
                 return out;
             }
-            std::vector<WinEntry>& e = sel.back().entries;
-            detail_win::sort_newest_first(e);
-            detail_win::PayeeCount cut(author, &left_out);
-            std::size_t keep = 0;
-            for (std::size_t i = 0; i < e.size(); ++i) {
-                cut.add_entry(e[i]);
-                if (cut.count() > N) break;  // monotone: once over N, no later prefix fits
-                keep = i + 1;
-            }
-            if (keep < e.size()) out.n_cut_position = true;
-            e.resize(keep);
+            detail_win::cut_at(sel, k, keep, own, out.n_dropped_bins, out.n_cut_position);
         }
     }
 

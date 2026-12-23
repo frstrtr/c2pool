@@ -22,9 +22,9 @@
 //   order / reverse) give one window_root and one split, the in-bin cut included.
 // S3b-1b (pathb_window_chain.hpp; P-37 / P-38, C38, C41):
 //   through the store: carrier-first, carried-first and reversed cross-bin
-//   ingest orders give one window_root (N 3,747 / 6 / 2, the in-bin cut at one
-//   placing position included); a dead placement at the least difficulty is
-//   not credited;
+//   ingest orders give one window_root (N 3,747 / 6 / 2, the cut of an older
+//   open bin and the in-bin cut at one placing position included); a dead
+//   placement at the least difficulty is not credited;
 //   M(A_t) doubles between two tips (300,000 -> 600,000 at A_t; f_spend
 //   12,530,000 -> 3,140,000): the second window reaches bins older than every
 //   window in the journal; a store whose bucket bodies are pruned to the oldest
@@ -44,14 +44,23 @@
 //   least difficulty on position 0, on a side share and on an early position,
 //   one and 3,748 of them, on two nodes, open and sealed; the first 870 million
 //   hashes.
+// The bin that does not fit the count (fill_units, fill_store): open, it keeps
+//   its newest entries, below a carried receipt that stands above the tip's own
+//   height and one share later; sealed, it leaves whole; exactly N payees; two
+//   entries of one position; receipts under the floor take no place; the tip's
+//   own share is counted first; an owner's small part goes back to his miner; a
+//   miner with less than the floor gets nothing in that block; at N 3,747
+//   through the store: an older open bin cut alike by three orders of placing, a
+//   side branch, a restored store and a joined one, and the same bins sealed.
 // More payouts than a block holds (outs_units, outs_running, outs_store):
 //   miners who keep nothing and whose owner's or author's part comes back after
-//   the count: 7,497 outputs change nothing, with 7,498 the oldest bin leaves;
-//   without any cut of the count and after one; the author; a bin that leaves
-//   and brings more outputs; the cut inside the newest bin with a payee, open
-//   and sealed; the newest own share stays; the running sum against the same
-//   sequence summed again at every step on 4,000 made-up windows; at Monero's
-//   own zone through the store, on two nodes, open and sealed.
+//   the count: 7,497 outputs change nothing, of 7,498 the oldest entry leaves,
+//   or the oldest bin when it is sealed; without any cut of the count and after
+//   one; the author; a bin that leaves and brings more outputs; the cut inside
+//   the newest bin, open and sealed; the newest own share stays; the running sum
+//   and the count's cut against the same sequence summed again at every step on
+//   4,000 made-up windows; at Monero's own zone through the store, on two nodes,
+//   open and sealed.
 // ---------------------------------------------------------------------------
 #include <algorithm>
 #include <cstdint>
@@ -152,7 +161,10 @@ void s3b_store_build_orders() {
             const pb::TipWindow w = pb::tip_window(s, idn(0xC5, 5), params(N), 16);
             roots[order].push_back(w.ok() ? w.window_root : pb::Hash32{});
             if (order == 0 && N == 3747) check(w.ok() && w.window->weight.size() == 9, "store: N 3,747 -> 9 payees");
-            if (order == 0 && N == 6) check(w.ok() && w.window->weight.size() == 5, "store: N 6 -> the newest bin, 5 payees");
+            if (order == 0 && N == 6)
+                check(w.ok() && w.window->weight.size() == 6 && w.window->weight.count(idn(0xA5, 5)) == 1 && w.oldest_bin == b0
+                              && !w.n_dropped_bins && w.n_cut_position,
+                      "store: N 6 -> the newest bin, 5 payees, and the newest entry of the older one, placed at position 4");
             if (order == 0 && N == 2) check(w.ok() && w.window->weight.size() == 2, "store: N 2 -> cut at position 5, 2 payees");
         }
     }
@@ -415,7 +427,7 @@ void own_units() {
               "count: a payee left out at the selected sum stays out when the count has dropped a bin");
         // over the floor at the selected sum with 120,000, under it with the 20,000 that the count leaves
         const pb::Window f2 = eval({{3, {e(1, 2000000000, 40), carried(6, 20000, 40, 91)}},
-                                    {2, {e(2, 2000000000, 30), carried(6, 100000, 30, 92)}}}, 2).window;
+                                    {2, {e(2, 2000000000, 30), carried(6, 100000, 29, 92)}}}, 2).window;
         check(f2.weight.size() == 1 && f2.weight.count(rep(1)) && f2.W == pb::Work(2000000000),
               "count: the floor is tested again at the sum the count leaves");
     }
@@ -664,6 +676,228 @@ bool same_window(const pb::WinEval& a, const pb::WinEval& b) {
 }
 constexpr std::uint64_t kAuthor = 9000000, kOwner = 9000100;
 
+// ---------------------------------------------------------------------------
+// The bin that does not fit: open, it keeps its newest entries; sealed, it leaves whole
+// ---------------------------------------------------------------------------
+// bin 12: a receipt of miner 26 that the tip carries, one Monero block above it; bin 11: the shares of miners 1 .. 6, the
+// last the tip's; bin 10: a share of miner 25
+std::vector<pb::WinBin> filled() {
+    std::vector<pb::WinBin> bins{{12, {part(26, 16, 60)}, nullptr}, {11, {}, nullptr}, {10, {part(25, 5, 50, 0, 0, 0, true)}, nullptr}};
+    for (std::uint64_t i = 1; i <= 6; ++i) bins[1].entries.push_back(part(i, 10 + i, 10 + i, 0, 0, 0, true));
+    return bins;
+}
+// The window pays these miners and nobody else.
+bool pays(const pb::WinEval& a, const std::vector<std::uint64_t>& who) {
+    bool all = a.status == pb::WinStatus::Ok && a.window.weight.size() == who.size();
+    for (const std::uint64_t m : who) all = all && a.window.weight.count(id_of(m)) == 1;
+    return all;
+}
+
+void fill_units() {
+    const pb::Hash32 none{};
+    // ---- a receipt above the tip's own height, and one share later ----
+    const pb::WinEval row = fitted(filled(), 5, 0, none);
+    check(pays(row, {26, 6, 5, 4, 3}) && row.window.W == pb::Work(5 * kUnit) && row.oldest_bin == 11 && row.n_dropped_bins
+                  && row.n_cut_position,
+          "fill: N 5, one receipt above a bin of six: it stays and the newest four of the bin with it");
+    std::vector<pb::WinBin> later = filled();
+    later[0].entries.push_back(part(7, 17, 17, 0, 0, 0, true));
+    const pb::WinEval open = fitted(later, 5, 0, none);
+    check(pays(open, {7, 26, 6, 5, 4}) && open.oldest_bin == 11, "fill: one share later the tip stands in the newer bin, three of the older one stay");
+    // ---- the same bins sealed ----
+    {
+        const pb::L1Bucket k11 = pb::seal_from_entries(11, later[1].entries), k10 = pb::seal_from_entries(10, later[2].entries);
+        const pb::WinEval sealed = fitted({later[0], {11, {}, &k11}, {10, {}, &k10}}, 5, 0, none);
+        check(pays(sealed, {7, 26}) && sealed.window.W == pb::Work(2 * kUnit) && sealed.oldest_bin == 12 && sealed.n_dropped_bins
+                      && !sealed.n_cut_position && !(pb::window_root(sealed.window) == pb::window_root(open.window)),
+              "fill: sealed, the bin that does not fit leaves whole: not the window of the same bins open");
+        const pb::WinEval all = fitted({later[0], {11, {}, &k11}, {10, {}, &k10}}, 9, 0, none), all_open = fitted(later, 9, 0, none);
+        check(all.window.weight == all_open.window.weight && pb::window_root(all.window) == pb::window_root(all_open.window),
+              "fill: where everything fits, open and sealed give one window");
+    }
+    // ---- exactly N payees ----
+    {
+        const pb::WinEval nine = fitted(later, 9, 0, none), free = fitted(later, 3747, 0, none), eight = fitted(later, 8, 0, none);
+        check(nine.window.weight.size() == 9 && same_window(nine, free) && !nine.n_dropped_bins && !nine.n_cut_position,
+              "fill: exactly N payees: the window without a cut, byte for byte");
+        check(pays(eight, {7, 26, 1, 2, 3, 4, 5, 6}) && eight.n_dropped_bins && !eight.n_cut_position && eight.oldest_bin == 11,
+              "fill: N payees in the newer bins: of the next one nothing fits, it leaves whole");
+    }
+    // ---- entries of one position ----
+    {
+        const std::vector<pb::WinBin> bins{{12, {part(7, 17, 17, 0, 0, 0, true)}, nullptr},
+                                           {11, {part(33, 16, 33), part(31, 16, 31), part(32, 16, 32)}, nullptr}};
+        check(pays(fitted(bins, 3, 0, none), {7, 31, 32}), "fill: of three entries of one position the two lowest ids stay");
+    }
+    // ---- receipts under the floor take no place in the cut ----
+    {
+        std::vector<pb::WinBin> bins{{12, {part(7, 17, 17, 0, 0, 0, true)}, nullptr},
+                                     {11, {part(6, 16, 16, 0, 0, 0, true), part(40, 15, 40), part(41, 15, 41), part(5, 14, 14, 0, 0, 0, true),
+                                           part(4, 13, 13, 0, 0, 0, true)}, nullptr}};
+        bins[1].entries[1].work = bins[1].entries[2].work = 5;
+        const pb::WinEval w = fitted(bins, 3, 0, none);
+        check(pays(w, {7, 6, 5}) && w.window.left_out == 2, "fill: two receipts under the floor between the shares of the cut bin take no place");
+    }
+    // ---- the tip's own share is counted first ----
+    {
+        std::vector<pb::WinBin> bins = filled();
+        bins[0].entries = {part(27, 16, 61), part(28, 16, 62), part(29, 16, 63)};
+        const pb::WinEval w = fitted(bins, 3, 0, none);
+        check(pays(w, {6, 27, 28}) && w.oldest_bin == 11 && w.window.W == pb::Work(3 * kUnit),
+              "own share, count: three receipts above it fill N 3: the tip's own stays and the last of them leaves");
+        const std::vector<pb::WinBin> tip{{11, {part(6, 16, 99, 0, 0, 0, true), part(20, 16, 10), part(21, 16, 11), part(22, 16, 12),
+                                                part(5, 15, 98, 0, 0, 0, true)}, nullptr}};
+        check(pays(fitted(tip, 3, 0, none), {6, 20, 21}),
+              "own share, count: the last by id at its position, it stays beside the first two receipts it carries");
+    }
+    // ---- who gets less than from the newest receipt alone ----
+    {
+        // 26 gives 1 bp to owner 90, who has his own work in the oldest bin: 100 of 1,000,000 hold the floor of the receipt
+        // alone (21) and not that of the six entries that stay (126)
+        std::vector<pb::WinBin> bins{{12, {part(26, 18, 60, 90, 1)}, nullptr}, {11, {}, nullptr}, {10, {part(90, 5, 50, 0, 0, 0, true)}, nullptr}};
+        for (std::uint64_t i = 1; i <= 8; ++i) bins[1].entries.push_back(part(i, 10 + i, 10 + i, 0, 0, 0, true));
+        const pb::WinEval w = fitted(bins, 7, 0, none), alone = fitted({bins[0]}, 7, 0, none);
+        check(pays(alone, {26, 90}) && alone.window.weight.at(id_of(90)) == pb::Work(100), "owner: beside one receipt his part of 1 bp is paid");
+        check(pays(w, {26, 8, 7, 6, 5, 4}) && w.window.merged_back && w.window.left_out == 0 && w.window.weight.at(id_of(26)) == pb::Work(kUnit)
+                      && w.window.W == pb::Work(6 * kUnit),
+              "owner: beside six entries it is under the floor and goes back to his miner, whole");
+    }
+    {
+        // 26 has 20,000 in the newest bin and a full share in the one that leaves: 25,060 is the floor of what stays
+        std::vector<pb::WinBin> bins = filled();
+        for (pb::WinEntry& x : bins[1].entries) x.work = 300000000;
+        bins[0].entries[0].work = 20000;
+        bins[2].entries = {part(26, 5, 50, 0, 0, 0, true)};
+        bins[2].entries[0].work = 300000000;
+        const pb::WinEval w = fitted(bins, 5, 0, none);
+        check(pays(w, {6, 5, 4, 3}) && w.window.left_out == 1 && w.window.left_out_work == pb::Work(20000)
+                      && w.window.W == pb::Work(1200000000),
+              "small receipt: a miner with less than the floor in the window that stays gets nothing in this block");
+    }
+}
+
+// 18 shares at N 3,747, 400 carried receipts with each from position 3 on, every entry of a payee of its own: positions 1 and
+// 2 at b0, 3 .. 7 at b0 + 101, 8 .. 13 at b0 + 102, 14 .. 18 at b0 + 103. The newest bin holds 2,005 payees and the next
+// 2,406: the cut falls at position 9, in an older bin.
+constexpr std::uint64_t kFillB0 = 1000;
+constexpr std::uint8_t kFillTag = 0x4f;
+pb::Hash32 fill_share(std::uint64_t pos) { return idn(0xE9, pos); }
+pb::Hash32 fill_receipt(std::uint64_t pos, std::uint64_t i) { return idn(0xDD, 1000 * pos + i); }
+pb::Hash32 fill_payee(std::uint64_t pos, std::uint64_t i) { return idn(0xB1, 1000 * pos + i); }  // i 999: the share's own
+std::uint64_t fill_height(std::uint64_t pos) { return kFillB0 + (pos <= 2 ? 0 : pos <= 7 ? 101 : pos <= 13 ? 102 : 103); }
+// order: 0 the carried list first, 1 the carrier first, 2 the carried list turned round
+std::vector<pb::Placement> fill_placed(std::uint64_t pos, int order) {
+    const std::uint64_t h = fill_height(pos);
+    std::vector<pb::Placement> pls;
+    for (std::uint64_t i = 0; pos >= 3 && i < 400; ++i) pls.push_back(rcpt(fill_receipt(pos, i), h, pos, fill_payee(pos, i), kShare));
+    if (order == 2) std::reverse(pls.begin(), pls.end());
+    pls.insert(order == 1 ? pls.begin() : pls.end(), rcpt(fill_share(pos), h, pos, fill_payee(pos, 999), kShare));
+    return pls;
+}
+bool fill_chain(pb::BinStore& s, std::uint64_t from, std::uint64_t to, int order, bool best = true) {
+    bool ok = true;
+    for (std::uint64_t pos = from; pos <= to; ++pos)
+        ok = ok && extend(s, fill_share(pos), fill_share(pos - 1), fill_height(pos), fill_placed(pos, order), best);
+    return ok;
+}
+
+void fill_store() {
+    const KatMoneroRows m = monero_chain(kFillTag, kFillB0 + 230, 1000000000000ull,
+                                         [](std::uint64_t) { return std::optional<pb::RowWeights>(rw(kTailAgc, 300000, 300000)); });
+    const pb::FollowerBranchView view(m);
+    const pb::Hash32 author = idn(0xAA, 1), tip = fill_share(18);
+    const auto window_at = [&](const pb::BinStore& s, const pb::Hash32& t, std::uint64_t h) {
+        return pb::evaluate_window_at(s, t, block_id(kFillTag, h - 1), view, 16, author);
+    };
+    const std::uint64_t h_tip = fill_height(18);
+    const auto fresh = [] { return pb::BinStore(pb::kRuledLaneParams, 64, fill_share(0), kFillB0); };
+
+    pb::BinStore a = fresh();
+    const bool built = fill_chain(a, 1, 18, 0);
+    const pb::TipWindow w = window_at(a, tip, h_tip);
+    std::vector<pb::Hash32> ids;  // position 9's receipts in the cut's order
+    for (std::uint64_t i = 0; i < 400; ++i) ids.push_back(fill_receipt(9, i));
+    std::sort(ids.begin(), ids.end());
+    std::uint64_t newer = 0, kept = 0;
+    for (std::uint64_t i = 0; w.ok() && i < 400; ++i) {
+        for (std::uint64_t pos = 10; pos <= 18; ++pos) newer += w.window->weight.count(fill_payee(pos, i));
+        kept += (w.window->weight.count(fill_payee(9, i)) == 1) == (fill_receipt(9, i) < ids[138]) ? 1 : 0;
+    }
+    check(built && w.ok() && w.window->weight.size() == 3747 && w.window->W == pb::Work(3747 * kShare) && w.oldest_bin == kFillB0 + 102
+                  && w.n_dropped_bins && w.n_cut_position && newer == 9 * 400 && kept == 400,
+          "fill, store: 3,747 of 6,418 payees stay: positions 18 to 10 whole and the first 138 receipts of position 9 ("
+                  + std::to_string(w.ok() ? w.window->weight.size() : 0) + ")");
+    const auto one_window = [&](const pb::TipWindow& x) { return w.ok() && x.ok() && x.window_root == w.window_root && x.mmr_root == w.mmr_root; };
+    // ---- other orders of placing ----
+    pb::BinStore b = fresh(), c = fresh();
+    check(fill_chain(b, 1, 18, 1) && fill_chain(c, 1, 18, 2) && one_window(window_at(b, tip, h_tip)) && one_window(window_at(c, tip, h_tip)),
+          "fill, store: nodes that placed the same receipts in other orders cut the older bin alike");
+    // ---- the chain as a side branch: it leaves the best chain inside the bin that is cut ----
+    {
+        pb::BinStore s = fresh();
+        bool ok = fill_chain(s, 1, 10, 0);
+        for (std::uint64_t pos = 11; pos <= 19; ++pos) {
+            const std::uint64_t h = kFillB0 + 103;
+            ok = ok && extend(s, idn(0xEA, pos), pos == 11 ? fill_share(10) : idn(0xEA, pos - 1), h,
+                              {rcpt(idn(0xEA, pos), h, pos, idn(0xB2, pos), kShare)}, true);
+        }
+        ok = ok && fill_chain(s, 11, 18, 0, false);
+        const pb::TipWindow other = window_at(s, idn(0xEA, 19), kFillB0 + 103);
+        check(ok && one_window(window_at(s, tip, h_tip)), "fill, store: beside a longer branch the window of this tip is the same");
+        check(other.ok() && other.window->weight.size() == 3219 && !other.n_cut_position && !other.n_dropped_bins,
+              "fill, store: the other branch reads its own positions: its 3,219 payees all fit ("
+                      + std::to_string(other.ok() ? other.window->weight.size() : 0) + ")");
+    }
+    // ---- a store restored from its records, and a joined one ----
+    const pb::LaneView v = a.view_at(tip);
+    {
+        pb::BinStore::RestoredStart rs;
+        rs.b0 = kFillB0;
+        rs.root_h = h_tip;
+        for (std::uint64_t pos = 0; pos <= 18; ++pos) {
+            rs.ids.push_back(fill_share(pos));
+            rs.records.push_back(v.record(pos));
+            const pb::LaneDelta* d = a.delta(fill_share(pos));
+            if (d != nullptr) rs.placements.insert(rs.placements.end(), d->placed.begin(), d->placed.end());
+        }
+        for (std::uint64_t k = 0; k < v.leaf_count(); ++k)
+            if (const pb::SealedBin* sb = v.bucket(kFillB0 + k)) rs.sealed.push_back(*sb);
+        const std::optional<pb::BinStore> r = pb::BinStore::restored(pb::kRuledLaneParams, 64, std::move(rs));
+        check(r && one_window(window_at(*r, tip, h_tip)), "fill, store: a node restored from its records cuts the older bin alike");
+    }
+    {
+        // the root is position 2: what it and the ones below placed is known only from the served buckets of b0 .. b0 + 2;
+        // every bin open at the tip was placed from position 3 on, by bodies the node replays itself
+        pb::BinStore::JoinedStart js;
+        js.b0 = kFillB0;
+        for (std::uint64_t pos = 0; pos <= 2; ++pos) {
+            js.pre_ids.push_back(fill_share(pos));
+            js.pre_records.push_back(v.record(pos));
+        }
+        js.root_h = fill_height(2);
+        js.adopt_bound = js.pre_records.back() + pb::kRuledLaneParams.fresh_max;
+        std::optional<pb::BinStore> j = pb::BinStore::joined(pb::kRuledLaneParams, 64, js);
+        bool ok = j.has_value();
+        for (std::uint64_t bin = kFillB0; ok && bin <= js.adopt_bound; ++bin) {
+            const pb::SealedBin* sb = v.bucket(bin);
+            ok = sb != nullptr && j->adopt_served(*sb);
+        }
+        ok = ok && fill_chain(*j, 3, 18, 1);
+        check(ok && one_window(window_at(*j, tip, h_tip)), "fill, store: a joined node cuts the older bin alike");
+    }
+    // ---- a share 100 heights above seals every bin but its own ----
+    {
+        const pb::Hash32 up = fill_share(19);
+        const std::uint64_t h = h_tip + 100;
+        const bool ok = extend(a, up, tip, h, {rcpt(up, h, 19, fill_payee(19, 999), kShare)}, true);
+        const pb::TipWindow z = window_at(a, up, h);
+        check(ok && z.ok() && z.window->weight.size() == 2006 && z.oldest_bin == kFillB0 + 103 && z.n_dropped_bins && !z.n_cut_position
+                      && z.window->W == pb::Work(2006 * kShare),
+              "fill, store: the same bins sealed: the one that does not fit leaves whole, 2,006 are paid ("
+                      + std::to_string(z.ok() ? z.window->weight.size() : 0) + ")");
+    }
+}
+
 // k miners, 100 to a bin, who keep nothing: the author gets nearly all, one of six node owners 1 bp. The six mine one
 // share each (the newest bin) and give all of it to the author, so they are not left out by the floor and yet their
 // parts are under it: they come back to the k miners after the count, which took 7 payees.
@@ -680,7 +914,7 @@ std::vector<pb::WinBin> uncounted(std::uint64_t k) {
 
 void outs_units() {
     const std::uint64_t fit = pb::outputs_fit(300000, 16, kTail), N = pb::n_rule(300000, 16, kTail);
-    // ---- up to 7,497 outputs nothing changes; from 7,498 on the oldest bins leave. No cut of the count ----
+    // ---- up to 7,497 outputs nothing changes; of 7,498 the oldest entry leaves. No cut of the count ----
     {
         const std::vector<pb::WinBin> bins = uncounted(7496);
         const pb::WinEval a = fitted(bins, N, fit, id_of(kAuthor)), b = fitted(bins, N, 0, id_of(kAuthor));
@@ -692,11 +926,24 @@ void outs_units() {
         const pb::WinEval a = fitted(bins, N, fit, id_of(kAuthor)), b = fitted(bins, N, 0, id_of(kAuthor));
         check(b.window.weight.size() == 7498 && !b.n_dropped_bins && !b.n_cut_position,
               "outputs: 7,498 after the merge-back, and the count, 7 payees, cut nothing");
-        check(a.window.weight.size() == 7401 && a.oldest_bin == b.oldest_bin + 1 && a.outs_dropped_bins && !a.outs_cut_position
-                      && a.window.W == pb::Work(7406 * kUnit) && a.window.weight.count(id_of(7400)) == 1
-                      && a.window.weight.count(id_of(7401)) == 0 && a.window.weight.at(id_of(1)) == pb::Work(100),
-              "outputs: with 7,498 the oldest bin leaves, its 97 miners with it, and 7,401 are paid ("
+        check(a.window.weight.size() == 7497 && a.oldest_bin == b.oldest_bin && !a.outs_dropped_bins && a.outs_cut_position
+                      && a.window.W == pb::Work(7502 * kUnit) && a.window.weight.count(id_of(7496)) == 1
+                      && a.window.weight.count(id_of(7497)) == 0 && a.window.weight.at(id_of(1)) == pb::Work(100),
+              "outputs: of 7,498 the oldest entry of the oldest bin, an open one, leaves and 7,497 are paid ("
                       + std::to_string(a.window.weight.size()) + ")");
+        std::vector<pb::L1Bucket> buckets;
+        buckets.reserve(bins.size());
+        std::vector<pb::WinBin> sealed = bins;
+        for (std::size_t k = 1; k < sealed.size(); ++k) {
+            buckets.push_back(pb::seal_from_entries(sealed[k].bin, sealed[k].entries));
+            sealed[k] = pb::WinBin{sealed[k].bin, {}, &buckets.back()};
+        }
+        const pb::WinEval z = fitted(sealed, N, fit, id_of(kAuthor));
+        check(z.window.weight.size() == 7401 && z.oldest_bin == b.oldest_bin + 1 && z.outs_dropped_bins && !z.outs_cut_position
+                      && z.window.W == pb::Work(7406 * kUnit) && z.window.weight.count(id_of(7400)) == 1
+                      && z.window.weight.count(id_of(7401)) == 0,
+              "outputs: the same bins sealed: the oldest leaves whole, its 97 miners with it, and 7,401 are paid ("
+                      + std::to_string(z.window.weight.size()) + ")");
         check(a.oldest_selected == b.oldest_bin && b.oldest_selected == b.oldest_bin,
               "outputs: the window still names the oldest bin it was cut from");
         std::uint64_t sum = 0;
@@ -758,12 +1005,15 @@ void outs_units() {
         check(c.window.weight.size() == 4 && c.window.weight.count(id_of(1)) == 1 && c.window.weight.count(id_of(12)) == 1
                       && c.window.weight.count(id_of(13)) == 0,
               "own share: the last by id at its position, it stays beside the first three receipts it carries");
-        // a receipt that stands a Monero block above the tip's own share: the tip's bin leaves, its own share does not
+        // a receipt that stands a Monero block above the tip's own share: of the tip's bin its own share stays in any case
         const std::vector<pb::WinBin> above{{71, {part(20, 100, 9)}, nullptr}, b};
-        const pb::WinEval d = fitted(above, 100, 3, id_of(kAuthor));
-        check(d.window.weight.size() == 2 && d.window.weight.count(id_of(20)) == 1 && d.window.weight.count(id_of(1)) == 1
-                      && d.oldest_bin == 70 && d.outs_dropped_bins && !d.outs_cut_position,
-              "own share: its bin leaves under a newer receipt's, the share itself stays");
+        const pb::WinEval d = fitted(above, 100, 3, id_of(kAuthor)), h = fitted(above, 100, 2, id_of(kAuthor));
+        check(d.window.weight.size() == 3 && d.window.weight.count(id_of(20)) == 1 && d.window.weight.count(id_of(1)) == 1
+                      && d.window.weight.count(id_of(10)) == 1 && d.oldest_bin == 70 && !d.outs_dropped_bins && d.outs_cut_position,
+              "own share: under a newer receipt's bin its own is cut, and it stays beside the first receipt it carries");
+        check(h.window.weight.size() == 2 && h.window.weight.count(id_of(20)) == 1 && h.window.weight.count(id_of(1)) == 1
+                      && h.oldest_bin == 70 && h.outs_dropped_bins && !h.outs_cut_position,
+              "own share: nothing else of its bin fits, the share itself stays");
         // receipts under the floor above it take no output and stay in; the same bin sealed cannot be cut
         std::vector<pb::WinBin> low{{71, {part(30, 100, 7), part(31, 100, 8)}, nullptr}, b};
         for (pb::WinEntry& x : low[0].entries) x.work = 100;
@@ -789,51 +1039,51 @@ void outs_units() {
         for (pb::WinEntry& x : bins[0].entries) x.work = 10000;
         for (pb::WinEntry& x : bins[1].entries) x.work = 250000000;
         const pb::WinEval a = fitted(bins, 100, 3, pb::Hash32{});
-        check(a.window.weight.size() == 3 && !a.window.empty_finder_only && a.window.W == pb::Work(3) && a.outs_cut_position
-                      && a.outs_dropped_bins && a.window.weight.count(id_of(22)) == 1,
+        check(a.window.weight.size() == 3 && a.window.W == pb::Work(750000000) && a.oldest_bin == 89 && a.outs_cut_position
+                      && a.outs_dropped_bins && a.window.weight.count(id_of(32)) == 1 && a.window.weight.count(id_of(33)) == 0,
+              "receipts alone: three of the four ordinary receipts stay and are paid");
+        // the four sealed do not fit three outputs and leave whole
+        const pb::L1Bucket k1 = pb::seal_from_entries(89, bins[1].entries), k2 = pb::seal_from_entries(88, bins[2].entries);
+        const pb::WinEval z = fitted({bins[0], {89, {}, &k1}, {88, {}, &k2}}, 100, 3, pb::Hash32{});
+        check(z.window.weight.size() == 3 && !z.window.empty_finder_only && z.window.W == pb::Work(3) && z.outs_cut_position
+                      && z.outs_dropped_bins && z.window.weight.count(id_of(22)) == 1,
               "receipts alone: the newest bin whole would pay nobody, three of its receipts pay three owners");
     }
 }
 
 // ---- the running sum is the plain sequence ----
-// The sequence as the rule says it, summed again at every step. `sel`: the bins the count left; nullopt: a cut inside a sealed bin.
-std::optional<std::vector<pb::WinBin>> plain_sequence(std::vector<pb::WinBin> sel, std::uint64_t fit, std::uint64_t f_spend,
-                                                      const pb::Hash32& author, const std::set<pb::Hash32>& left_out) {
+// The one sequence as the rule says it: while the oldest bin left is open its last entry leaves, a sealed one leaves whole.
+// The entries stand in the cut's order. false: nothing is left to leave.
+bool next_shorter(std::vector<pb::WinBin>& bins) {
+    if (bins.empty()) return false;
+    if (bins.back().sealed == nullptr && bins.back().entries.size() > 1)
+        bins.back().entries.pop_back();
+    else
+        bins.pop_back();
+    return true;
+}
+// The bins with the newest share of the chain's own, which never leaves (`own`: that share alone in its bin).
+std::vector<pb::WinBin> with_own(std::vector<pb::WinBin> bins, const std::optional<pb::WinBin>& own) {
+    bool in = !own;
+    for (const pb::WinBin& b : bins)
+        for (const pb::WinEntry& x : b.entries) in = in || x.id == own->entries[0].id;
+    if (!in) bins.push_back(*own);
+    return bins;
+}
+// The first window of the sequence for which `stops` holds, summed again at every step; nullopt: none.
+template <class Stops>
+std::optional<std::vector<pb::WinBin>> plain_sequence(std::vector<pb::WinBin> sel, Stops&& stops) {
     namespace dw = pb::detail_win;
-    const auto counted = [&](const std::vector<pb::WinBin>& bins) {
-        dw::PayeeCount c(author, &left_out);
-        for (const pb::WinBin& b : bins) c.add_bin(b);
-        return c.count();
-    };
-    std::size_t top = 1;
-    while (counted({sel.begin(), sel.begin() + top}) == 0) ++top;  // the newest bin with a payee that counts is sel[top - 1]
-    const bool sealed = sel[top - 1].sealed != nullptr;
-    if (!sealed) dw::sort_newest_first(sel[top - 1].entries);
-    std::optional<pb::WinBin> own;  // the newest own share alone, unless it stands above that bin
+    std::optional<pb::WinBin> own;
     for (std::size_t k = 0; k < sel.size() && !own && (sel[k].sealed == nullptr || sel[k].sealed->d_min == 0); ++k)
         for (const pb::WinEntry& x : sel[k].entries)
             if (x.own && (!own || dw::newer_first(x, own->entries[0]))) own = pb::WinBin{sel[k].bin, {x}, nullptr};
-    const auto with_own = [&](std::vector<pb::WinBin> bins) {
-        bool in = !own;
-        for (const pb::WinBin& b : bins)
-            for (const pb::WinEntry& x : b.entries) in = in || x.id == own->entries[0].id;
-        if (!in) bins.push_back(*own);
-        return bins;
-    };
-    const auto fits = [&](const std::vector<pb::WinBin>& bins) {
-        const std::size_t n = dw::resolve_bins(bins, kTail, f_spend, author, left_out).weight.size();
-        return counted(bins) > 0 && n > 0 && n <= fit;
-    };
-    for (std::size_t n = sel.size(); n >= top; --n) {
-        const std::vector<pb::WinBin> x = with_own({sel.begin(), sel.begin() + n});
-        if (fits(x)) return x;
-    }
-    if (sealed) return std::nullopt;
-    std::vector<pb::WinBin> x(sel.begin(), sel.begin() + top);
-    for (x.back().entries.pop_back(); x.back().entries.size() > 1; x.back().entries.pop_back())
-        if (fits(with_own(x))) break;
-    if (x.back().entries.empty()) x.back().entries.push_back(sel[top - 1].entries[0]);  // a bin of one entry: it stays
-    return with_own(x);
+    for (pb::WinBin& b : sel) dw::sort_newest_first(b.entries);
+    do {
+        const std::vector<pb::WinBin> w = with_own(sel, own);
+        if (stops(w)) return w;
+    } while (next_shorter(sel));
+    return std::nullopt;
 }
 
 // Few addresses in few bins, most of them keeping nothing, so that owners and the author cross the floor both ways. In a
@@ -912,53 +1162,113 @@ MadeUp made_up(Rng& rng) {
 void outs_running() {
     namespace dw = pb::detail_win;
     Rng rng(0x0F17);
-    std::uint64_t over = 0, by_bins = 0, by_position = 0, no_window = 0, steps = 0, nobody = 0;
-    bool same = true, each = true, plain_below = true;
+    std::uint64_t over = 0, by_bins = 0, by_position = 0, older = 0, no_window = 0, steps = 0, nobody = 0;
+    std::uint64_t cuts = 0, cut_older = 0, own_alone = 0, cut_none = 0;
+    bool same = true, each = true, plain_below = true, counted = true;
     for (int r = 0; r < 4000; ++r) {
         const MadeUp m = made_up(rng);
-        const auto eval_at = [&](std::uint64_t fit) {
-            return pb::window_from(pb::ListedBins{m.bins}, kHuge, kTail, m.f_spend, 100000, m.author, fit);
+        const auto eval_at = [&](std::uint64_t N, std::uint64_t fit) {
+            return pb::window_from(pb::ListedBins{m.bins}, kHuge, kTail, m.f_spend, N, m.author, fit);
         };
-        const std::vector<pb::WinBin> sel = pb::select_window_bins(m.bins, kHuge, kTail, m.f_spend);
+        std::vector<pb::WinBin> sel = pb::select_window_bins(m.bins, kHuge, kTail, m.f_spend);
         pb::Work W;
         const std::vector<pb::BucketRow> rows = dw::rows_of_bins(sel, W);
         const std::set<pb::Hash32> left_out = dw::under_floor(dw::holdings_of(rows, m.author), W, kTail, m.f_spend);
-        // the counter, bin by bin: the payees of the same bins summed anew
+        const auto resolved = [&](const std::vector<pb::WinBin>& bins) {
+            return dw::resolve_bins(bins, kTail, m.f_spend, m.author, left_out);
+        };
+        // the outputs of a window; none where everybody in it is left out
+        const auto outs = [&](const std::vector<pb::WinBin>& bins) {
+            const pb::Window w = resolved(bins);
+            for (const auto& [id, x] : w.weight)
+                if (left_out.count(id) == 0) return w.weight.size();
+            return std::size_t{0};
+        };
+        const auto equal = [&](const pb::WinEval& a, const std::vector<pb::WinBin>& bins) {
+            const pb::Window w = resolved(bins);
+            return a.status == pb::WinStatus::Ok && a.window.weight == w.weight && a.window.W == w.W
+                   && pb::window_root(a.window) == pb::window_root(w) && a.oldest_bin == (bins.empty() ? 0 : bins.back().bin);
+        };
+        // the counter, entry by entry and sealed bin by sealed bin: the outputs of the same rows summed anew
         dw::OutputCount n(m.author, left_out, kTail, m.f_spend);
-        dw::PayeeCount c(m.author, &left_out);
-        for (std::size_t k = 0; k < sel.size(); ++k) {
-            n.add_bin(sel[k]);
-            c.add_bin(sel[k]);
+        std::vector<pb::WinBin> grown;
+        const auto ask = [&] {
             const std::size_t got = n.count();
-            if (c.count() == 0) continue;
             ++steps;
             nobody += got == 0 ? 1 : 0;
-            each = each && got == dw::resolve_bins({sel.begin(), sel.begin() + k + 1}, kTail, m.f_spend, m.author, left_out).weight.size();
+            each = each && got == outs(grown);
+        };
+        for (pb::WinBin& b : sel) {
+            if (b.sealed != nullptr) {
+                n.add_bin(b);
+                grown.push_back(b);
+                ask();
+                continue;
+            }
+            dw::sort_newest_first(b.entries);
+            grown.push_back(pb::WinBin{b.bin, {}, nullptr});
+            for (const pb::WinEntry& x : b.entries) {
+                n.add_entry(x);
+                grown.back().entries.push_back(x);
+                ask();
+            }
         }
-        const pb::WinEval a = eval_at(m.fit), b = eval_at(0);
+        // the count's cut, N 1 .. 12: the first window of the sequence with at most N payees that count, or the shortest
+        const std::uint64_t N = 1 + static_cast<std::uint64_t>(r) % 12;
+        const auto payees = [&](const std::vector<pb::WinBin>& bins) {
+            dw::PayeeCount c(m.author, &left_out);
+            for (const pb::WinBin& b : bins) c.add_bin(b);
+            return c.count();
+        };
+        std::vector<pb::WinBin> shortest;
+        const std::optional<std::vector<pb::WinBin>> first = plain_sequence(sel, [&](const std::vector<pb::WinBin>& w) {
+            shortest = w;
+            return payees(w) <= N;
+        });
+        const std::vector<pb::WinBin>& kept = first ? *first : shortest;
+        const pb::WinEval c = eval_at(N, 0);
+        if (c.status == pb::WinStatus::SealedCut) {
+            ++cut_none;
+            counted = counted && payees(kept) == 0;
+        } else {
+            counted = counted && equal(c, kept);
+            cuts += c.n_dropped_bins || c.n_cut_position ? 1 : 0;
+            cut_older += c.n_cut_position && kept.front().bin != kept.back().bin ? 1 : 0;
+            own_alone += c.n_dropped_bins && !c.n_cut_position && !kept.empty() && kept.back().sealed == nullptr
+                                         && kept.back().entries.size() == 1 && kept.back().entries[0].own
+                                 ? 1
+                                 : 0;
+        }
+        // the outputs' bound
+        const pb::WinEval a = eval_at(100000, m.fit), b = eval_at(100000, 0);
         if (b.window.weight.size() <= m.fit) {
             plain_below = plain_below && same_window(a, b);
             continue;
         }
         ++over;
-        const std::optional<std::vector<pb::WinBin>> want = plain_sequence(sel, m.fit, m.f_spend, m.author, left_out);
+        const std::optional<std::vector<pb::WinBin>> want = plain_sequence(sel, [&](const std::vector<pb::WinBin>& w) {
+            const std::size_t k = outs(w);
+            return k > 0 && k <= m.fit;
+        });
         if (!want) {
             ++no_window;
             same = same && a.status == pb::WinStatus::SealedCut;
             continue;
         }
         ++(a.outs_cut_position ? by_position : by_bins);
-        const pb::Window w = dw::resolve_bins(*want, kTail, m.f_spend, m.author, left_out);
-        same = same && a.status == pb::WinStatus::Ok && a.window.weight == w.weight && a.window.W == w.W
-               && pb::window_root(a.window) == pb::window_root(w) && a.oldest_bin == want->back().bin;
+        older += a.outs_cut_position && want->front().bin != want->back().bin ? 1 : 0;
+        same = same && equal(a, *want);
     }
-    check(each && steps > 10000 && nobody > 50,
+    check(each && steps > 30000 && nobody > 300,
           "running sum: the outputs of " + std::to_string(steps) + " growing windows are those summed anew");
     check(plain_below, "running sum: a window with no more outputs than the bound is the one without a bound");
-    check(same && by_bins > 1000 && by_position > 200 && no_window > 10,
+    check(same && by_bins > 500 && by_position > 500 && older > 300 && no_window > 10,
           "running sum: " + std::to_string(over) + " of 4,000 made-up windows are over the bound and end as the plain sequence does ("
                   + std::to_string(by_bins) + " at a whole bin, " + std::to_string(by_position) + " by position, "
-                  + std::to_string(no_window) + " in a sealed bin)");
+                  + std::to_string(older) + " of them below a newer bin, " + std::to_string(no_window) + " in a sealed bin)");
+    check(counted && cuts > 1500 && cut_older > 300 && own_alone > 100 && cut_none > 10,
+          "count: " + std::to_string(cuts) + " made-up windows of N 1 to 12 are cut as the plain sequence is ("
+                  + std::to_string(cut_older) + " by position below a newer bin, " + std::to_string(cut_none) + " in a sealed bin)");
 }
 
 // ---- through the store, at Monero's own zone of 300,000: N 3,747, 7,497 outputs ----
@@ -998,15 +1308,21 @@ void outs_store() {
     const auto window_at_tip = [&](const pb::BinStore& s, const pb::Hash32& t, std::uint64_t h) {
         return pb::evaluate_window_at(s, t, block_id(kOutsTag, h - 1), view, 16, author);
     };
-    // ---- one Monero height a share: the oldest bins leave ----
+    // ---- one Monero height a share: the oldest bins leave, and the oldest entries of the next ----
     {
         const OutsRun a = outs_run(false, 0);
         const pb::TipWindow w = window_at_tip(a.s, a.tip, a.h);
-        check(a.built && w.ok() && !w.n_dropped_bins && !w.n_cut_position && w.outs_dropped_bins && !w.outs_cut_position,
+        check(a.built && w.ok() && !w.n_dropped_bins && !w.n_cut_position && w.outs_dropped_bins && w.outs_cut_position,
               "outputs, store: the count cuts nothing, the outputs do");
-        check(w.ok() && w.window->weight.size() == 7036 && w.oldest_bin == kOutsB0 + 8 && w.window->W == pb::Work(7050 * kShare)
-                      && w.window->weight.count(giver(8, 0)) == 1 && w.window->weight.count(giver(7, 0)) == 0,
-              "outputs, store: 7,505 of them: the bins to b0 + 7 leave, 7,036 stay ("
+        std::vector<pb::Hash32> ids;  // bin b0 + 7's receipts in the cut's order
+        for (std::uint64_t i = 0; i < 469; ++i) ids.push_back(giver_receipt(7, i));
+        std::sort(ids.begin(), ids.end());
+        std::uint64_t kept = 0;
+        for (std::uint64_t i = 0; w.ok() && i < 469; ++i)
+            kept += (w.window->weight.count(giver(7, i)) == 1) == (giver_receipt(7, i) < ids[461]) ? 1 : 0;
+        check(w.ok() && w.window->weight.size() == 7497 && w.oldest_bin == kOutsB0 + 7 && w.window->W == pb::Work(7511 * kShare)
+                      && kept == 469 && w.window->weight.count(giver(8, 468)) == 1,
+              "outputs, store: 7,505 of them: the bins to b0 + 6 leave and 8 receipts of b0 + 7, 7,497 stay ("
                       + std::to_string(w.ok() ? w.window->weight.size() : 0) + ")");
         check(pb::window_reads(w, kOutsB0 + 1) && !pb::window_reads(w, kOutsB0),
               "outputs, store: the window was made from the bins down to b0 + 1, those that left included");
@@ -1022,7 +1338,7 @@ void outs_store() {
         const pb::TipWindow wd = window_at_tip(d.s, up, h);
         check(ok && d.s.view_at(up).bucket(kOutsB0 + 8) != nullptr && wd.ok() && wd.window->weight.size() == 7036
                       && wd.oldest_bin == kOutsB0 + 8 && wd.window->W == pb::Work(7051 * kShare),
-              "outputs, store: the same bins sealed, the same bins leave");
+              "outputs, store: the same bins sealed: b0 + 7 leaves whole, 7,036 stay");
     }
     // ---- every share on one Monero height: the cut inside the tip's own bin ----
     {
@@ -1062,9 +1378,10 @@ void outs_store() {
         wp.outs_fit = 3;
         const pb::TipWindow w = pb::tip_window(s, idn(0xE8, 3), wp, 16);
         const std::size_t n = w.ok() ? w.window->weight.size() : 0;
-        check(ok && w.ok() && w.window->weight.count(idn(0xAF, 3)) == 1 && n == (newer ? 2u : 3u) && w.outs_cut_position == !newer,
+        check(ok && w.ok() && w.window->weight.count(idn(0xAF, 3)) == 1 && n == 3 && w.outs_cut_position
+                      && w.window->weight.count(idn(0xAE, 50)) == (newer ? 1u : 0u) && w.window->weight.count(idn(0xAE, 6)) == 1,
               std::string("own share, store: the tip's own share stays, ")
-                      + (newer ? "its bin leaves under a newer receipt's" : "the last by id at its position") + " (" + std::to_string(n) + " payees)");
+                      + (newer ? "its bin cut under a newer receipt's" : "the last by id at its position") + " (" + std::to_string(n) + " payees)");
     }
 }
 
@@ -1266,6 +1583,8 @@ int main() {
     run_part("s3b_m_doubles_and_retention", s3b_m_doubles_and_retention);
     run_part("own_units", own_units);
     run_part("own_store", own_store);
+    run_part("fill_units", fill_units);
+    run_part("fill_store", fill_store);
     run_part("outs_units", outs_units);
     run_part("outs_running", outs_running);
     run_part("outs_store", outs_store);
