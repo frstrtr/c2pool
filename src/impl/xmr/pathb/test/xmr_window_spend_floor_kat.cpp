@@ -1324,8 +1324,9 @@ void outs_store() {
                       && kept == 469 && w.window->weight.count(giver(8, 468)) == 1,
               "outputs, store: 7,505 of them: the bins to b0 + 6 leave and 8 receipts of b0 + 7, 7,497 stay ("
                       + std::to_string(w.ok() ? w.window->weight.size() : 0) + ")");
-        check(pb::window_reads(w, kOutsB0 + 1) && !pb::window_reads(w, kOutsB0),
-              "outputs, store: the window was made from the bins down to b0 + 1, those that left included");
+        // its work does not reach back over the window's whole length: every bin was read, down to the empty first one
+        check(pb::window_reads(w, kOutsB0) && !pb::window_reads(w, kOutsB0 - 1),
+              "outputs, store: the window was made from the bins down to b0, those that left included");
         const OutsRun b = outs_run(false, 1), c = outs_run(false, 2);
         const pb::TipWindow wb = window_at_tip(b.s, b.tip, b.h), wc = window_at_tip(c.s, c.tip, c.h);
         check(b.built && c.built && wb.ok() && wc.ok() && wb.window_root == w.window_root && wc.window_root == w.window_root,
