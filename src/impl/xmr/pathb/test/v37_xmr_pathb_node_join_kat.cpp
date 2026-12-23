@@ -3873,6 +3873,54 @@ void bucketleft() {
           "bucketleft: a clock that outlasts the window is asked after it (" + std::to_string(later_ms) + " ms)");
 }
 
+// bodiesleft: a body reply has at most one frame an id asked, so it ends by itself: where its server's clock ends before it,
+// it is heard to its last body. A frame that is no further body of it gives it no time.
+void bodiesleft() {
+    WaitRig w;
+    KatNode a(w.net, kJ);
+    grow(a, kBatch);
+    const std::uint64_t p = w.serve(a);
+    std::deque<std::vector<std::uint8_t>> held;  // the reply's frames; they come `gap` s apart
+    std::size_t bodies = kBatch;                 // the bodies in it; copies of its first one stand for the rest
+    w.edit = [&](std::uint64_t, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
+        if (req[0] != pb::kOpFcGetCarrier) return;
+        for (std::size_t i = 0; i < out.size(); ++i) held.push_back(i < bodies ? out[i] : out[0]);
+        out.clear();
+    };
+    const bool started = w.start(true);
+    w.links.connect_all();
+    w.links.run();
+    held.clear();
+    const std::uint64_t T = w.node().config().abandon_timeout_s, gap = T - 1;
+    auto* l = const_cast<pb::PathbJoinLink*>(w.node().join_link(p));
+    check(started && l != nullptr, "bodiesleft: setup (a server past HELLO)");
+    if (l == nullptr) return;
+    w.relay->set_drive([&] {
+        if (w.links.step()) return true;
+        if (held.empty()) return false;
+        w.h.now += gap;
+        w.links.inbox.emplace_back(p, std::move(held.front()));
+        held.pop_front();
+        return true;
+    });
+    std::vector<pb::Hash32> ids;
+    for (std::uint64_t x = 1; x <= kBatch; ++x) ids.push_back(at_pos(a, x));
+    (void)l->take_spent_ms();
+    l->set_left_ms(1000);
+    const pb::CarrierFrames whole = l->carriers(ids, true, T);
+    const std::uint64_t whole_ms = l->take_spent_ms();
+    check(whole.bodies.size() == kBatch && whole_ms == kBatch * gap * 1000,
+          "bodiesleft: a slow server asked in time is heard to its last body (" + std::to_string(whole.bodies.size()) +
+                  " bodies, " + std::to_string(whole_ms) + " ms)");
+    bodies = 2;
+    l->set_left_ms(1000);
+    const pb::CarrierFrames part = l->carriers(ids, true, T);
+    const std::uint64_t part_ms = l->take_spent_ms();
+    check(part.bodies.size() == 2 && part_ms == (2 * gap + T) * 1000,
+          "bodiesleft: copies of a body give the reply no time (" + std::to_string(part.bodies.size()) + " bodies, " +
+                  std::to_string(part_ms) + " ms)");
+}
+
 // ---------------------------------------------------------------------------
 // waitnode: a node without a chain behind the relay compares its servers' chains before it takes one. F is a false chain
 // of 2 k carriers, H the honest one of 3 k (k: one body batch).
@@ -4431,6 +4479,7 @@ int main(int argc, char** argv) {
                                 {"secondhello", secondhello, 1},  // an estimate: one young chain
                                 {"bucketclock", bucketclock, 1},  // an estimate: one young chain
                                 {"bucketleft", bucketleft, 1},    // an estimate: two young chains
+                                {"bodiesleft", bodiesleft, 1},    // an estimate: one young chain
                                 {"bucketopen", bucketopen, 45},   // an estimate: one long chain, one join of it
                                 {"waitlisted", waitlisted, 1},    // estimates: young chains, a few attempts each
                                 {"waitbehind", waitbehind, 1},

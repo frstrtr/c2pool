@@ -26,8 +26,9 @@
 // BucketWindow of that server (one window per server, shared with the node's
 // own FC_GETBUCKETS): sent while at least one frame of the default P-42 is
 // left, else when the window has ended (the wait is not non-service).
-// A server with a clock (set_left_ms): a reply, and the wait for the window, end
-// where the clock does; then nothing more is sent.
+// A server with a clock (set_left_ms): a bucket reply, and the wait for the
+// window, end where the clock does; then nothing more is sent. A header or body
+// reply that is open there ends by itself, at its last frame.
 // JoinTransport: the requests and their replies (sent now, collected later)
 // and the clock (the relay node's; the attempt's waits block the join worker).
 // close(): the server disconnected; every later request has no reply.
@@ -56,14 +57,14 @@ public:
     // Sends a request frame to `peer`; its reply is collected by `ticket`.
     virtual std::uint64_t send(std::uint64_t peer, const std::vector<std::uint8_t>& request) = 0;
     // The frames of the reply to `ticket`, each within timeout_s of the one
-    // before (the first within timeout_s of the send), and all within left_ms of the send, where that is set; empty: no
-    // frame.
+    // before (the first within timeout_s of the send); a bucket reply's all within left_ms of the send, where that is set.
+    // Empty: no frame.
     virtual std::vector<std::vector<std::uint8_t>> collect(std::uint64_t ticket, std::uint64_t timeout_s,
                                                            std::optional<std::uint64_t> left_ms) = 0;
     // A reply nobody will collect.
     virtual void drop(std::uint64_t ticket) = 0;
     // The time the server of the ticket collected last took, in ms: from the send to the last frame of a whole reply, else
-    // to the end of the abandon timeout (of its link, of left_ms). 0: not measured.
+    // to the end of the abandon timeout (of its link; a bucket reply: of left_ms). 0: not measured.
     virtual std::uint64_t took_ms() const { return 0; }
     virtual std::uint64_t now_s() const = 0;              // seconds
     virtual std::uint64_t now_ms() const { return now_s() * 1000; }

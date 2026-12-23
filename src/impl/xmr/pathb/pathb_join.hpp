@@ -206,8 +206,10 @@ public:
     // reply, or to the abandon timeout's end where none came, and the waits for its bucket window. 0: not measured.
     virtual std::uint64_t take_spent_ms() { return 0; }
     // What this link's server has left on its clock, in ms, for the requests that follow (nullopt: it has no clock). It runs
-    // from a request's send while the reply comes: where it ends the request ends, with the frames that came, and no other
-    // is sent. A link that measures no time ignores it.
+    // from a request's send while the reply comes, and where it ends no other request is sent. A header or body reply that
+    // is open there is heard to its end: one frame, or at most one an id asked, each within the abandon timeout of the one
+    // before. A bucket reply has no last frame: it ends there, with the frames that came. A link that measures no time
+    // ignores it.
     virtual void set_left_ms(std::optional<std::uint64_t> left) { (void)left; }
 };
 

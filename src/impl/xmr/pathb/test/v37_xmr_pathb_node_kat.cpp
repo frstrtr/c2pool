@@ -28376,8 +28376,10 @@ struct AdoptRig {
 
 // viislow (RC 11.6 item 1): gateadopt's setup without its parked frame (X shown again before the attempt); A answers
 // every joiner request slowly, each frame P-53 - 1 s after the one before (or after the request). J compares A's chain
-// with C's: read inside its turns after A's first frame. C leaves when A's chain is the best so far; its limit passes, A's
-// chain is taken, and K_NCU ends at the adoption (nothing in hand, no peer names a tip beyond): templates resume.
+// with C's: read inside its turns after A's first frame. A's one page and eight bodies take 9 x (P-53 - 1 s), more than the
+// 6 x P-53 on its clock: that ends inside the body reply, which is heard to its last body all the same. C leaves when A's
+// chain is the best so far; its limit passes, A's chain is taken, and K_NCU ends at the adoption (nothing in hand, no peer
+// names a tip beyond): templates resume.
 void viislow() {
     AdoptRig r(2900, nullptr, nullptr);
     if (!r.ok) {
@@ -28417,18 +28419,25 @@ void viislow() {
     const std::uint64_t t0 = r.h.now;
     const std::optional<pb::JoinStep> sb = r.steps_to_best();
     const std::uint64_t slow_s = r.h.now - t0;
+    const pb::JoinServers::Server* sa = n.joiner().servers().of(r.w.id(AdoptRig::jwire, 0));
+    const std::uint64_t spent = sa != nullptr ? sa->clock.spent_ms : 0;
+    const std::uint64_t limit = sa != nullptr ? sa->clock.limit_ms(p53) : 0;
     r.rj().set_drive([&w = r.w] { return w.step(); });
     r.w.run();
     const bool best = sb && !sb->switched && n.comparison().best_L == std::optional<std::uint64_t>(8);
     const std::optional<pb::JoinStep> st = r.steps_without_c();
     const bool adopted = best && st && st->switched && st->sw.adopted && n.joined() != nullptr;
-    std::printf("  viislow: offered %d; C's first round ended %d; frames %d over %llu s (each P-53 - 1 s apart); in the "
-                "attempt: %s; adopted %d; caught up %d; gate open %d\n",
-                r.offered ? 1 : 0, r.round_over ? 1 : 0, frames, (unsigned long long)slow_s, in.str().c_str(),
+    std::printf("  viislow: offered %d; C's first round ended %d; frames %d over %llu s (each P-53 - 1 s apart), on A's clock "
+                "%llu of %llu ms; in the attempt: %s; adopted %d; caught up %d; gate open %d\n",
+                r.offered ? 1 : 0, r.round_over ? 1 : 0, frames, (unsigned long long)slow_s, (unsigned long long)spent,
+                (unsigned long long)limit, in.str().c_str(),
                 adopted ? 1 : 0, n.caught_up() ? 1 : 0, gate_open(r.h, r.j.node) ? 1 : 0);
     check(r.ok && r.offered && r.round_over && frames >= 2 && adopted,
           "viislow: setup (A's tip offered; C's first round ended; replies P-53 - 1 s apart; A's chain is taken once C "
           "is over)");
+    check(best && limit > 0 && spent > limit,
+          "viislow: A's clock ends inside its body reply, and that is heard to the last body (" + std::to_string(spent) +
+                  " of " + std::to_string(limit) + " ms)");
     check(in.held_alone(static_cast<int>(frames - 1) * static_cast<int>(p53 - 2)),
           "viislow: held by (vii) alone (" + in.str() + ")");
     check(n.caught_up() && gate_open(r.h, r.j.node), "viislow: K_NCU ends at the adoption; templates resume");

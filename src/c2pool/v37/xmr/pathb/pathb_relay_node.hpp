@@ -4446,8 +4446,9 @@ private:
         return id;
     }
     // The reply frames of a ticket: FC_HEADERS one frame; FC_CARRIER at most n frames; each within timeout_s of the
-    // one before (the first of the send); FC_BUCKETS until timeout_s passes with no frame. left_ms, where set, ends a reply
-    // that is not whole, however its frames come: it runs from the send. A closed ticket: none.
+    // one before (the first of the send); FC_BUCKETS until timeout_s passes with no frame. The first two end by their count
+    // of frames. FC_BUCKETS has none: left_ms, where set, ends it too, however its frames come; it runs from the send. A
+    // closed ticket: none.
     // took_ms_: how long its server took, from the send to its last frame; no frame, fewer than asked, or FC_BUCKETS, whose
     // end only the timeout shows: to the end of the timeout or of left_ms, whenever that is seen.
     std::vector<std::vector<std::uint8_t>> ticket_collect(std::uint64_t id, std::uint64_t timeout_s,
@@ -4458,7 +4459,7 @@ private:
         took_ms_ = 0;
         const auto due = [&](const Ticket& t) {
             const std::uint64_t quiet = t.last_ms + timeout_s * 1000;
-            return left_ms ? std::min(quiet, t.sent_ms + *left_ms) : quiet;
+            return left_ms && t.op == kOpFcBuckets ? std::min(quiet, t.sent_ms + *left_ms) : quiet;
         };
         const auto took = [&](const Ticket& t, bool whole) {
             const std::uint64_t to = due(t);

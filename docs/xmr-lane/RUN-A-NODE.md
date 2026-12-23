@@ -333,12 +333,13 @@ pool, about 68 min for a usual one, for each address, one after another. An
 address that nobody answers at costs up to 13 s. When no address of the lists
 answers, the node compares the pool nodes that are linked at that moment. The
 line `comparing: ...` gives the time left at most: that of the peers still to go,
-one after another, as far as they showed their chains. On top come the checks this
-machine makes itself, the addresses not tried yet, and a last look at the newest
-shares of a peer already compared, before another chain replaces its. While the
-node's Monero view is still syncing, a chain that waits for a Monero block has no
-limit. A restart begins the comparison again. An address can be a name: the node
-behind it counts as listed also where it linked in by itself.
+one after another, as far as they showed their chains. On top come the rest of an
+answer that a peer was asked for in time (once for each peer, 3 min 7 s at most),
+the checks this machine makes itself, the addresses not tried yet, and a last look
+at the newest shares of a peer already compared, before another chain replaces its.
+While the node's Monero view is still syncing, a chain that waits for a Monero
+block has no limit. A restart begins the comparison again. An address can be a
+name: the node behind it counts as listed also where it linked in by itself.
 
 After it the node catches up with what the pool did meanwhile
 (`template=catching up ...`), and then the first job comes. A `--pathb-launch`

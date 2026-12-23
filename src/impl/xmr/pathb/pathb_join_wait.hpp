@@ -23,12 +23,14 @@
 //   links: each request from its send to its reply, the wait for a Monero block
 //   it named, the wait for its bucket window, the pause after an unserved end,
 //   and the time it has no link (nothing can be asked of it then). A request that
-//   is still open counts: it ends where the clock does (left_ms). Not counted:
-//   this node's own hashing, the other servers' turns, and what a Monero view
-//   that is not level costs. The limit is the requests its own chain needs, each
-//   with the abandon timeout (P-53), and never less than before that chain was
-//   known: a server that missed a reply first is not over because its chain is
-//   short.
+//   is still open counts. Where the clock ends (left_ms) a bucket reply ends too,
+//   for nothing else ends it; a header or body reply is heard to its last frame,
+//   for its server was asked in time and an honest slow one answers: at most the
+//   abandon timeout a frame, once a server. Not counted: this node's own
+//   hashing, the other servers' turns, and what a Monero view that is not level
+//   costs. The limit is the requests its own chain needs, each with the abandon
+//   timeout (P-53), and never less than before that chain was known: a server
+//   that missed a reply first is not over because its chain is short.
 //
 // Header-only.
 // ---------------------------------------------------------------------------
