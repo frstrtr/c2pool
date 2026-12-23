@@ -2381,7 +2381,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             std::printf("  switches: re-pended=%llu carried=%llu sealed-pending=%llu evicted=%llu watched=%zu lost=%llu "
                         "joiner-switches=%llu joiner-lost=%llu joiner-adopted=%llu own-carriers=%llu own-orphaned=%llu "
                         "carry-bins=%llu/%llu/%llu/%llu carry-bins-max=%llu repend-skipped=%llu repend-waits=%llu "
-                        "no-body=%llu\n",
+                        "no-body=%llu weighed=%s\n",
                         static_cast<unsigned long long>(nv.sw.repended), static_cast<unsigned long long>(nv.sw.carried),
                         static_cast<unsigned long long>(nv.sw.sealed_pending), static_cast<unsigned long long>(nv.sw.evicted),
                         nv.repend_watched, static_cast<unsigned long long>(nv.sw.lost),
@@ -2396,7 +2396,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(nv.sw.carry_bins_max),
                         static_cast<unsigned long long>(nv.sw.repend_skipped),
                         static_cast<unsigned long long>(nv.sw.repend_waits),
-                        static_cast<unsigned long long>(nv.sw.no_body));
+                        static_cast<unsigned long long>(nv.sw.no_body), pb::weighed_by_name(nv.sw.weighed));
             std::printf("  open-state: placements=%llu bytes=%llu evaluated=%llu\n",
                         static_cast<unsigned long long>(nv.open.placements), static_cast<unsigned long long>(nv.open.bytes),
                         static_cast<unsigned long long>(nv.open_evaluated));

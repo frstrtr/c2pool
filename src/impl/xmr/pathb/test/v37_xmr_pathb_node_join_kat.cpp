@@ -50,6 +50,10 @@
 //              node keeps the rows of before too (shutout);
 //   x1         a joined node: a fork at or below x1 (above the journal base)
 //              takes the joiner path by a body and by headers;
+//   twogroups  a pool parted for some nine hours: full and joined nodes on both
+//              sides, one restarted, all end at the tip with more work above
+//              the fork, though the other side counts more at the heights that
+//              both count; none turns back;
 //   reask      E-72: claimed leaves asked again after a switch by the
 //              journal, rebound to a carrier of the new chain;
 //   adoptbelow a bucket below the joined MMR adopted after L enters the
@@ -639,6 +643,7 @@ void deep() {
         lost_expected = pb::open_bin_placements(h[fa].store());
         watched = h[fa].repend_watch_size();
     };
+    const pb::U128 ours = h[fa].tree().best().cum_work, theirs = b.tree.best().cum_work;  // both from position 1
     const pb::JoinStep st = h[fa].run_join();
     check(during && attempting && tst == pb::TemplateStatus::Ok && own_placed && placed_action == pb::NodeAction::Switched
                   && flooded && watched == 1,
@@ -649,6 +654,18 @@ void deep() {
     check(st.report && st.report->end == pb::AttemptEnd::Completed && st.sw.replaced && st.switched,
           "deep: the fork with A's best chain, not the held side top, decides: below A's base, in scope; rule "
           "(4) replaces A" + (st.report ? std::string(": ") + rep_desc(*st.report) : std::string()));
+    check(st.sw.weighed.by == pb::WeighedBy::Fork && st.sw.weighed.theirs == theirs && st.sw.weighed.ours == ours
+                  && h[fa].switch_counts().weighed == pb::WeighedBy::Fork
+                  && pb::weighed_line(st.sw.weighed) == "relay: two chains weighed by their work above the last share they have "
+                                                        "in common (weighed=fork): this node's " + std::to_string(ours.lo) +
+                                                                ", the peer's " + std::to_string(theirs.lo) +
+                                                                ": the peer's is taken",
+          "deep: the fork stands in both trees: the work above it decides, in the measure of a tree that holds both, A's best "
+          "that of the moment the attempt took its L: " + pb::weighed_line(st.sw.weighed));
+    check(pb::weighed_line(pb::Weighed{pb::WeighedBy::Height, pb::U128{7, 1}, pb::U128{0, 0}, false}) ==
+                  "relay: two chains weighed by their work at the Monero heights that both count (weighed=height): this node's "
+                  "0, the peer's 18446744073709551623: this node's stays",
+          "deep: the log line of rule (4), a sum above 64 bits and one of nothing");
     check(lost_expected > 0 && st.sw.lost == lost_expected,
           "deep: the lost count = the replaced own chain's open-bin placements (" + std::to_string(st.sw.lost) + " of "
                   + std::to_string(lost_expected) + ")");
@@ -1012,6 +1029,77 @@ void x1() {
     check(st.report && st.report->end == pb::AttemptEnd::Completed && st.sw.replaced && h[j].tree().best().id == b.store.best_tip(),
           "x1: in scope (the fork at or below x1); rule (4) replaces A" + (st.report ? std::string(": ") + rep_desc(*st.report) : std::string()));
     std::printf("  x1: %.1f s\n", secs_since(t0));
+}
+
+// ---------------------------------------------------------------------------
+// twogroups: the feed of the joiner KAT's `weighing`: 2,400 common shares, twelve a height; then A: 80 heights of two
+// shares, 230 of twelve; B: 80 of twelve, 237 of ten and six on the next. B has more work above the fork, A more at the
+// heights that both count. The fork is the lowest share of the tree that a node joined at B has. A full node and a joined
+// one on each side; the one joined at B is restarted from its store. B's two stay and A's two come over, once each.
+void twogroups() {
+    const auto t0 = std::chrono::steady_clock::now();
+    JoinNet net(900);
+    const std::uint64_t f = 2400, La = f + 80 * 2 + 230 * 12, Lb = 5736;
+    ChainShape sa, sb;
+    sa.nonce0 = 7300000;
+    sa.hof = phases(f, {{80, 2}, {230, 12}});
+    sb.nonce0 = 7400000;
+    sb.hof = phases(f, {{80, 12}, {238, 10}});
+    KatNode a(net, kJ);
+    grow(a, f);
+    KatNode b(a);
+    grow(a, La - f, sa);
+    grow(b, Lb - f, sb);
+    const pb::Hash32 fork = at_pos(a, f), tip_a = a.store.best_tip(), tip_b = b.store.best_tip();
+    const auto above = [&](KatNode& n) { return pb::bound_work_minus(n.tree.best().cum_work, n.node(fork).cum_work); };
+    Harness h(net);
+    h.mon_tip = sb.hof(Lb) + 1;
+    Joined ja = join_at(h, net, a, kJ), jb = join_at(h, net, b, kJ);
+    pb::StoreFault fault = pb::StoreFault::None;
+    const std::size_t rb = jb.ok ? restarted(h, net, *h.kvs.back(), {}, fault) : SIZE_MAX;
+    check(ja.ok && jb.ok && rb != SIZE_MAX && h[jb.jn.j].joined()->x0 - 1 == f && h[rb].tree().genesis().pos == f
+                  && h[rb].tree().best().id == tip_b && ::c2pool::xmr::native::u128_greater(above(b), above(a)),
+          "twogroups: setup (a full node and a joined one at A, the same at B, the joined one at B restarted)");
+    if (!ja.ok || !jb.ok || rb == SIZE_MAX) return;
+    KatTransport t_full_a(h, ja.s), t_rb(h, rb);
+    h[ja.s].set_join_transport(&t_full_a);
+    h[rb].set_join_transport(&t_rb);
+    const auto weighed = [](const pb::JoinStep& st, bool taken, const pb::U128& theirs, const pb::U128& ours) {
+        return st.report && st.report->end == pb::AttemptEnd::Completed && st.sw.weighed.by == pb::WeighedBy::Fork
+               && st.sw.weighed.theirs == theirs && st.sw.weighed.ours == ours && st.sw.replaced == taken && st.sw.kept != taken;
+    };
+    const auto tail = [](const pb::JoinStep& st) {
+        return ": " + pb::weighed_line(st.sw.weighed) + (st.report ? "; " + rep_desc(*st.report) : std::string("; no attempt"));
+    };
+    // B's side hears A: the full node by A's headers, the joined one by A's greeting, whose tip it does not hold
+    (void)h.hello(jb.s, ja.s);
+    const pb::PathbNode::HeadersOutcome kb = headers_first(h, jb.s, ja.s, fork, tip_a);
+    check(kb.kind == pb::PathbNode::HeadersOutcome::Kind::Keep && h[jb.s].joiner().queue().size() == 0,
+          "twogroups: a full node at B keeps its chain on A's headers (kind " + std::to_string(static_cast<int>(kb.kind)) + ")");
+    (void)h.hello(rb, ja.s);
+    const std::size_t asked = h[rb].joiner().queue().size();
+    const pb::JoinStep sb_ = h[rb].run_join();
+    check(asked == 1 && weighed(sb_, false, above(a), above(b)) && h[rb].tree().best().id == tip_b,
+          "twogroups: a node joined at B and restarted, offered A's tip, stays at B" + tail(sb_));
+    // A's side hears B: the joined node first, then the full one
+    (void)h.hello(ja.jn.j, jb.s);
+    const pb::JoinStep s1 = h[ja.jn.j].run_join();
+    check(s1.sw.replaced && s1.sw.weighed.by == pb::WeighedBy::Fork && s1.switched && h[ja.jn.j].tree().best().id == tip_b
+                  && pb::bound_work_minus(s1.sw.weighed.theirs, s1.sw.weighed.ours) == pb::bound_work_minus(above(b), above(a)),
+          "twogroups: a node joined at A goes to B" + tail(s1));
+    (void)h.hello(ja.s, jb.s);
+    const pb::PathbNode::HeadersOutcome ka = headers_first(h, ja.s, jb.s, fork, tip_b);
+    const pb::JoinStep s2 = h[ja.s].run_join();
+    check(ka.kind == pb::PathbNode::HeadersOutcome::Kind::JoinerPath && ka.fork_pos == f
+                  && weighed(s2, true, b.tree.best().cum_work, a.tree.best().cum_work),
+          "twogroups: a full node at A goes to B: the attempt's end says what the headers said" + tail(s2));
+    bool one = true;
+    for (const std::size_t i : {ja.s, ja.jn.j, jb.s, jb.jn.j, rb}) one = one && h[i].tree().best().id == tip_b;
+    check(one && h[ja.s].switch_counts().joiner_switches == 1 && h[ja.jn.j].switch_counts().joiner_switches == 1
+                  && h[jb.s].switch_counts().joiner_switches == 0 && h[jb.jn.j].switch_counts().joiner_switches == 0
+                  && h[rb].switch_counts().joiner_switches == 0,
+          "twogroups: one tip at all of them; A's two switched once each, B's never");
+    std::printf("  twogroups: %.1f s\n", secs_since(t0));
 }
 
 // ---------------------------------------------------------------------------
@@ -1674,6 +1762,8 @@ void bwjoin() {
           "bwjoin: an unpruned joined store restarted counts from x1 + 1 (" + std::to_string(x1 + 1) + "), the profile of its "
           "session (lowest height " + std::to_string(q1 && q1->lowest() ? *q1->lowest() : 0) + ", x0 - 1 at "
                   + std::to_string(h_pos(x0 - 1)) + ")");
+    check(p0 && q1 && !p0->from_start && !q1->from_start,
+          "bwjoin: a joined node's count is not from position 1, in its session and after the restart");
     // follow the chain to 10,000, prune above x1 + 1, restart
     grow(a, 4000);
     follow(h, j, jd.s, a);
@@ -4327,6 +4417,12 @@ void wait_own(bool old) {
                   && w.said("1 receipt(s) that waited here wait on, 1 that the old chain had placed wait again"),
           name + "what was found on position 0 counts on both chains: the receipt waits on, the first carrier waits again, the "
                  "log says so");
+    check(st && st->sw.weighed.by == pb::WeighedBy::Start && st->sw.weighed.theirs == H->tree.best().cum_work
+                  && w.node().switch_counts().weighed == pb::WeighedBy::Start
+                  && w.said("two chains weighed by all their work (weighed=start): this node's " +
+                            std::to_string(st->sw.weighed.ours.lo) + ", the peer's " + std::to_string(st->sw.weighed.theirs.lo) +
+                            ": the peer's is taken"),
+          name + "both chains count from their first share: all their work decides, and the log says so");
 }
 void waitown() {
     wait_own(true);
@@ -4670,6 +4766,7 @@ int main(int argc, char** argv) {
                                 {"j2", j2, 54},
                                 {"below", below, 59},
                                 {"bwjoin", bwjoin, 45},
+                                {"twogroups", twogroups, 110},  // an estimate: 8,656 positions grown, five replays
                                 {"bwkeep", bwkeep, 60},
                                 {"ebjoined", ebjoined, 45},
                                 {"bwyoung", bwyoung, 13},
