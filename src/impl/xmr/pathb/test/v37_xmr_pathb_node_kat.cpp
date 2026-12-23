@@ -575,7 +575,10 @@
 //                and the node's own, one that waits for its Monero block too;
 //                one whose tip the chain given up holds alone goes, an own one
 //                with its word; what the chain given up had placed and the new
-//                one can take waits again and is offered to the peers;
+//                one can take waits again and is offered to the peers; one
+//                whose bin is closed there goes, and so does one that has its
+//                place there already (no word for that one);
+//   takeover_twice  the same at a node that joined, and takes a second chain;
 //   takeover_vote  the same for a node past a vote's position with the old
 //                rules: a receipt for that position itself goes too, though
 //                both chains hold its tip: it states the old epoch;
@@ -13012,17 +13015,30 @@ bool placed_at(Harness& h, std::size_t i, const pb::Hash32& id) {
 const std::string kTookOver = "this node took over another chain of the pool";
 
 // takeover_waiting: D stands at 140, its miner's carrier for 141 waits for its Monero block. Others go on to 160, past D's
-// journal of 16. Four receipts wait for a carrier: a peer's found on 130 and an own one found on 135, which the pool's other
-// chain holds too, and one of each found on 150, which it does not. That chain left at 140 and stands at 200: D's joiner
-// takes it over. The first two wait on, and so does the share without its block; the two found on 150 go, and the miner of
-// the own one alone gets a word. Of what the others had placed past 140 the two receipts found on 140 itself wait again.
-// D's next carrier has the first two and these in its list; the block there, the share is a receipt that counts, and the
-// carrier after it has that one too.
+// journal of 16. Six receipts wait for a carrier: a peer's found on 130 and an own one found on 135, which the pool's other
+// chain holds too; one of each found on 150, which it does not; an own one found on 40, and one found on 138. That other
+// chain left at 140, placed the one found on 138 at 141, and stands at 240, 100 Monero heights above the first carrier: the
+// bin of the one found on 40 is closed there. D's joiner takes it over. The first two wait on, and so does the share without
+// its block; the others go: the miners of the own ones found on 150 and on 40 get a word, the one with its place there
+// counts and gets none. Of what the others had placed past 140 the two receipts found on 140 itself wait again. D's next
+// carrier has the first two and these in its list; the block there, the share is a receipt that counts, and the carrier
+// after it has that one too.
 void takeover_waiting() {
     const JoinNet net(900);
-    const std::uint64_t fork = 140, alone = 160, top = 200;
+    const std::uint64_t fork = 140, alone = 160, slow = 190, top = 240;
+    const auto found = [](KatNode& n, std::uint64_t x, std::size_t payee, std::uint64_t nonce) {
+        return late_receipt(n, at_pos(n, x), n.node(at_pos(n, x)).H, payee, nonce);
+    };
+    ChainShape rest;  // a height each twelve positions up to 190, then as fast as the rules allow
+    rest.hof = [slow](std::uint64_t x) {
+        return x <= slow ? h_pos(x) : std::min(h_pos(slow) + pb::kRuledLaneParams.fresh_max * (x - slow), kLaneB0 + 100);
+    };
     KatNode other(net, kPruneJ, kVoteRp), own(net, kShortJ, kVoteRp);
-    grow(other, top);
+    grow(other, fork);
+    const pb::ReceiptBodyV3 there = found(other, 138, 1, 52014);
+    const bool built = place_direct(other, carrier_on(other, other.tree.best().id, h_pos(fork + 1), {there}, 1, 8400000)).outcome
+                       == pb::WriteOutcome::Extended;
+    grow(other, top - fork - 1, rest);
     grow(own, fork);
     KatNode before(own);
     ChainShape branch;
@@ -13041,10 +13057,8 @@ void takeover_waiting() {
     const pb::NodeEventResult aside = job ? h[d].on_own_share(*job, 52000, pb::Hash32{}) : pb::NodeEventResult{};
     hidden = false;
     const bool went_on = takes_chain(h[d], own, fork + 1, alone);
-    const auto found = [](KatNode& n, std::uint64_t x, std::size_t payee, std::uint64_t nonce) {
-        return late_receipt(n, at_pos(n, x), n.node(at_pos(n, x)).H, payee, nonce);
-    };
     const pb::ReceiptBodyV3 both = found(other, 130, 3, 52010), mine = found(other, 135, 2, 52011);
+    const pb::ReceiptBodyV3 early = found(other, 40, 2, 52015);
     const pb::ReceiptBodyV3 left = found(own, 150, 3, 52012), left_mine = found(own, 150, 2, 52013);
     const auto pends = [](const std::vector<pb::NodeEventResult>& v) {
         return v.size() == 1 && v[0].action == pb::NodeAction::Pending;
@@ -13053,14 +13067,16 @@ void takeover_waiting() {
         return std::vector<pb::NodeEventResult>{own_on(h[d], r, h[d].tree().find(r.side.tip)->H)};
     };
     const bool waits = pends(give_receipt(h[d], both)) && pends(own_one(mine)) && pends(give_receipt(h[d], left))
-                       && pends(own_one(left_mine));
+                       && pends(own_one(left_mine)) && pends(own_one(early)) && pends(own_one(there));
     h.q.clear();
-    check(job && aside.action == pb::NodeAction::Parked && aside.own_parked && went_on && waits
+    check(built && other.tree.best().pos == top && other.tree.best().H == kLaneB0 + 100
+                  && !pb::open_at(other.tree.best().H, own.node(at_pos(own, 40)).H, pb::kRuledLaneParams.open_bins)
+                  && job && aside.action == pb::NodeAction::Parked && aside.own_parked && went_on && waits
                   && h[d].tree().best().id == own.tree.best().id && h[d].store().base_pos() > fork
-                  && h[d].pending().size() == 4 && h[d].pending().own() == 2 && h[d].own_deferred() == 1
+                  && h[d].pending().size() == 6 && h[d].pending().own() == 4 && h[d].own_deferred() == 1
                   && h[d].take_own_ends().empty() && at_pos(own, fork) == at_pos(other, fork)
                   && at_pos(own, fork + 1) != at_pos(other, fork + 1),
-          "takeover_waiting: set-up: D at 160, its journal past the fork at 140; four receipts and a share without its Monero "
+          "takeover_waiting: set-up: D at 160, its journal past the fork at 140; six receipts and a share without its Monero "
           "block wait");
     if (!aside.own_parked) return;
     h.mon_tip = other.tree.best().H;
@@ -13074,7 +13090,7 @@ void takeover_waiting() {
     const pb::PendingReceipt* m = h[d].pending().get(pb::receipt_id(mine));
     check(st.switched && st.sw.replaced && h[d].tree().best().id == other.tree.best().id && st.still_wait == 3
                   && h[d].pending().holds(pb::receipt_id(both)) && m != nullptr && m->own,
-          "takeover_waiting: the joiner takes the chain at 200 over; the receipts found on 130 and 135 wait on ("
+          "takeover_waiting: the joiner takes the chain at 240 over; the receipts found on 130 and 135 wait on ("
                   + std::to_string(st.still_wait) + " of 3 with the share that waits for its block)"
                   + (st.report ? ": " + rep_desc(*st.report) : std::string()));
     check(!h[d].pending().holds(pb::receipt_id(left)) && !h[d].pending().holds(pb::receipt_id(left_mine)),
@@ -13088,10 +13104,18 @@ void takeover_waiting() {
                   + std::to_string(st.put_back) + " of 2) and are given to the relay");
     const std::vector<pb::PathbNode::OwnEnd> ends = h[d].take_own_ends();
     const std::optional<pb::PathbNode::OwnNote> n1 = h[d].own_note(pb::receipt_id(mine)), n2 = h[d].own_note(aside.own_id);
-    check(ends.size() == 1 && ends[0].id == pb::receipt_id(left_mine) && ends[0].why == kTookOver && n1 && n1->counts && n2
-                  && !n2->counts,
-          "takeover_waiting: the own share found on 150 alone gets its word (" + std::to_string(ends.size())
-                  + " of 1); the one that waits on still counts");
+    std::set<pb::Hash32> said;
+    for (const pb::PathbNode::OwnEnd& x : ends)
+        if (x.why == kTookOver) said.insert(x.id);
+    check(ends.size() == 2 && said == std::set<pb::Hash32>{pb::receipt_id(left_mine), pb::receipt_id(early)} && n1 && n1->counts
+                  && n2 && !n2->counts,
+          "takeover_waiting: the own shares found on 150 and on 40 get their word (" + std::to_string(ends.size())
+                  + " of 2); the one that waits on still counts");
+    const std::optional<pb::PathbNode::OwnNote> n3 = h[d].own_note(pb::receipt_id(there));
+    check(!h[d].pending().holds(pb::receipt_id(early)) && !h[d].pending().holds(pb::receipt_id(there))
+                  && placed_at(h, d, pb::receipt_id(there)) && n3 && n3->counts,
+          "takeover_waiting: the one found on 40 goes, its bin is closed there; the one with its place there waits no more, "
+          "counts and gets no word");
     check(h.mine(d, 1, 52020, /*deliver=*/false).action == pb::NodeAction::Placed && placed_at(h, d, pb::receipt_id(both))
                   && placed_at(h, d, pb::receipt_id(mine)) && placed_at(h, d, again141[0]) && placed_at(h, d, again141[1]),
           "takeover_waiting: D's next carrier on the new chain is placed with the four of them in its list");
@@ -13100,6 +13124,57 @@ void takeover_waiting() {
     const bool last = h.mine(d, 3, 52021, /*deliver=*/false).action == pb::NodeAction::Placed;
     check(f && again.action == pb::NodeAction::Pending && again.own_id == aside.own_id && last && placed_at(h, d, aside.own_id),
           "takeover_waiting: the share of before comes back with its block: a receipt that the next carrier places");
+}
+
+// takeover_twice: E, an empty store with a journal of 16, takes a chain at 140 from its first server. Three receipts wait: a
+// peer's found on 60, an own one found on 90 and a peer's found on 120. A second server's chain left that one at 100 and
+// stands at 200: E's joiner takes it over in place of the joined state. The first two wait on, the third goes, and the
+// carrier at 101 that E gives up, found on 100, waits again.
+void takeover_twice() {
+    const JoinNet net(900);
+    const std::uint64_t fork = 100;
+    KatNode one(net, kPruneJ, kVoteRp);
+    grow(one, fork);
+    KatNode two(one);
+    ChainShape branch;
+    branch.nonce0 = 8700000;
+    grow(one, 40);
+    grow(two, 100, branch);
+    Harness h(net);
+    h.nodes.push_back(node_from(h, one, kPruneJ, 0));
+    h.nodes.push_back(node_from(h, two, kPruneJ, 1));
+    pb::PathbNodeConfig cfg = h.config(table0(net), false, kShortJ);
+    cfg.rp = kVoteRp;
+    const std::size_t e = h.nodes.size();
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(e)));
+    h.mon_tip = two.tree.best().H;
+    KatTransport tr(h, e);
+    h[e].set_join_transport(&tr);
+    (void)h.hello(e, 0);
+    (void)h[e].offer_empty_store_tip(0);
+    const pb::JoinStep first = h[e].run_join();
+    const auto found = [&](std::uint64_t x, std::size_t payee, std::uint64_t nonce) {
+        return late_receipt(one, at_pos(one, x), one.node(at_pos(one, x)).H, payee, nonce);
+    };
+    const pb::ReceiptBodyV3 r60 = found(60, 3, 52200), r90 = found(90, 2, 52201), r120 = found(120, 3, 52202);
+    const std::vector<pb::NodeEventResult> g60 = give_receipt(h[e], r60), g120 = give_receipt(h[e], r120);
+    const bool waits = g60.size() == 1 && g60[0].action == pb::NodeAction::Pending && g120.size() == 1
+                       && g120[0].action == pb::NodeAction::Pending
+                       && own_on(h[e], r90, one.node(at_pos(one, 90)).H).action == pb::NodeAction::Pending;
+    h.q.clear();
+    check(first.switched && first.sw.adopted && first.still_wait == 0 && first.put_back == 0 && waits
+                  && h[e].tree().best().id == one.tree.best().id && h[e].store().base_pos() > fork && h[e].joined() != nullptr,
+          "takeover_twice: set-up: E joined the chain at 140, its journal past 100; three receipts wait");
+    (void)h.hello(e, 1);
+    const pb::JoinStep st = h[e].run_join();
+    h[e].set_join_transport(nullptr);
+    h.q.clear();
+    check(st.switched && st.sw.replaced && h[e].tree().best().id == two.tree.best().id && st.still_wait == 2 && st.put_back == 1
+                  && h[e].pending().holds(pb::receipt_id(r60)) && h[e].pending().holds(pb::receipt_id(r90))
+                  && h[e].pending().holds(at_pos(one, fork + 1)) && h[e].pending().size() == 3 && h[e].take_own_ends().empty(),
+          "takeover_twice: the second chain takes the place of the joined one: the receipts found on 60 and 90 wait on ("
+                  + std::to_string(st.still_wait) + " of 2), the carrier found on 100 waits again (" + std::to_string(st.put_back)
+                  + " of 1), the one found on 120 goes" + (st.report ? ": " + rep_desc(*st.report) : std::string()));
 }
 
 // takeover_vote: D was updated late: its chain went past 24 with the old rules and stands at 26. The release's chain is the
@@ -35167,6 +35242,7 @@ int main(int argc, char** argv) {
                                 {"latecheck_share", latecheck_share, 1},
                                 {"late_wait_share", late_wait_share, 1},
                                 {"takeover_waiting", takeover_waiting, 1},
+                                {"takeover_twice", takeover_twice, 1},
                                 {"takeover_vote", takeover_vote, 1},
                                 {"rulesnotice", rulesnotice, 1},
                                 {"servedecision", servedecision, 0},

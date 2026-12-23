@@ -4138,7 +4138,8 @@ void waitbehind() {
 // the comparison goes on beside the jobs, whether that chain's tip is old (Monero 4 heights past it) or fresh (2): while A
 // shows nothing; with A's first page here and its turn open, one batch of headers a page; and while the bodies of A's
 // chain come, whose checked headers count more. The store gets no mark. A share found then stands on the own chain. Only
-// when the comparison has ended does A's chain replace that one, and the share is gone with it.
+// when the comparison has ended does A's chain replace that one, and the share is gone with it. Both chains began at
+// position 0: a peer's receipt found there waits on, the own chain's first carrier waits again, and the log says so.
 void wait_own(bool old) {
     const std::string name = std::string("waitown, ") + (old ? "an old tip: " : "a fresh tip: ");
     WaitRig w;
@@ -4195,7 +4196,8 @@ void wait_own(bool old) {
                   std::to_string(static_cast<int>(w.status())) + ", after " + std::to_string(shut_s) + " s)");
     silent = false;
     w.let_come(a);  // the page of before, too late for its request
-    bool leads = false, more = false, placed = false, own_tip = true;
+    bool leads = false, more = false, placed = false, own_tip = true, waits = false;
+    const pb::ReceiptBodyV3 zero = body_on(*F, F->tree.genesis().id, h_pos(1), 3, 990100);
     pb::Hash32 share{};
     std::string line;
     NjViiReads in_turn, at_bodies;  // while A's second page is on its way; from its first body request to that turn's end
@@ -4212,6 +4214,9 @@ void wait_own(bool old) {
                 line = status_line(n);
                 placed = w.h.mine(w.r, 1, 990001, false).action == pb::NodeAction::Placed;
                 share = n.tree().best().id;
+                const std::vector<pb::NodeEventResult> got = n.on_receipts(
+                        b, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{zero}, pb::kRuledLaneParams));
+                waits = got.size() == 1 && got[0].action == pb::NodeAction::Pending;
             }
             own_tip = own_tip && n.comparing() && n.tree().best().id == share;
         }
@@ -4230,6 +4235,11 @@ void wait_own(bool old) {
     check(st && st->switched && st->sw.compared && st->sw.replaced && st->sw.lost >= 1
                   && w.node().tree().best().id == H->store.best_tip() && w.node().tree().find(share) == nullptr,
           name + "rule (4) decides at the end: the greater chain replaces that one, and the share is gone with it");
+    check(waits && st && st->still_wait == 1 && st->put_back == 1 && w.node().pending().holds(pb::receipt_id(zero))
+                  && w.node().pending().holds(at_pos(*F, 1)) && w.node().pending().size() == 2
+                  && w.said("1 receipt(s) that waited here wait on, 1 that the old chain had placed wait again"),
+          name + "what was found on position 0 counts on both chains: the receipt waits on, the first carrier waits again, the "
+                 "log says so");
 }
 void waitown() {
     wait_own(true);

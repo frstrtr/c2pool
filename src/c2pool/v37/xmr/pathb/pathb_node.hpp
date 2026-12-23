@@ -4593,9 +4593,7 @@ private:
         const OwnChain chain(e, store_->best_tip());
         ClosureWalk walk(e, chain);
         const auto stands = [&](const ReceiptBodyV3& r, const Hash32& id, std::uint64_t h) {
-            if (!v.ok() || !receipt_stands(e, walk, v, r, id, h)) return false;
-            learn_refs(r);  // the adopted state's own references hold those of its chain alone
-            return true;
+            return v.ok() && receipt_stands(e, walk, v, r, id, h);
         };
         std::set<Hash32> gone;
         pending_.erase_if([&](const PendingReceipt& r) {
