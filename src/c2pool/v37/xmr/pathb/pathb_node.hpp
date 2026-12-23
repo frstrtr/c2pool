@@ -352,7 +352,7 @@ enum class TemplateStatus : std::uint8_t {
     Hold,         // E13
     LateWait,     // the pool this node found went past a passed vote with the old rules: no job until another one is found
     LateCheck,    // at that position: a comparison that shows the old rules there goes on
-    Outdated,     // the pool voted in rules this program does not know, and the next position is under them (outdated)
+    Outdated,     // the pool voted in rules this program does not know, and its chain is under them from here on (outdated)
     ForkFuse,     // hf >= 17 (O-01)
     Defer,        // a Monero input, a weight input or a bucket is missing (fetch)
     NoTemplate,   // no selection fits (keep the previous template; a status alarm)
@@ -1832,7 +1832,8 @@ public:
         std::uint64_t late_from = 0;  // ... from this second of the node's clock: another one, another wait
         // the position where rules take effect that the pool voted in and this program does not know (its full table)
         std::optional<std::uint64_t> unknown_at;
-        bool outdated = false;      // ... and the next position is that one or a later one: this node gives no work
+        // the next position is that one or a later one, or a heavier chain under such rules was seen: no work here (outdated)
+        bool outdated = false;
     };
     HoldState hold_state() const {
         const CarrierNode& b = tree_->best();
@@ -1859,13 +1860,16 @@ public:
         const CarrierNode& b = tree_->best();
         return unknown_vote_at(cfg_.rp, b.rs, b.pos + 1, cfg_.T);
     }
-    // The next position of the best chain is under those rules. A carrier of this program there would state the old ones,
-    // and the pool goes on without it: so the last job is the one for the position before, and nobody works for nothing.
-    // Read anew at every call: a best chain whose state shows no such vote ends it. Everything else goes on: this node
-    // judges and relays by the rules it has, keeps its store, and takes a share on a job of before.
+    // This node gives no work: a carrier of this program would state the old rules, and the pool goes on without it, so
+    // nobody works for nothing. For one of two reasons, each read anew at every call:
+    //   - the next position of the best chain is under those rules (the last job is the one for the position before);
+    //   - a chain this node checked is under such rules and counts more than the best one (Joiner::OtherRules): the node was
+    //     off when the pool changed over, its store is empty, or a lighter chain took the place of the one it stopped on.
+    // It ends when the best chain shows no such vote and counts more than each such chain seen. Everything else goes on: this
+    // node judges and relays by the rules it has, keeps its store, and takes a share on a job of before.
     bool outdated() const {
         const std::optional<std::uint64_t> at = unknown_at();
-        return at && tree_->best().pos + 1 >= *at;
+        return (at && tree_->best().pos + 1 >= *at) || joiner_->other_rules_lead();
     }
 
     // ---- the launch order ----
@@ -1902,6 +1906,9 @@ public:
         if (poisoned_) return status(t, TemplateStatus::Poisoned);
         if (sign_refused_) return status(t, TemplateStatus::SignRefused);
         if (rests_on_claims()) return status(t, TemplateStatus::RestsOnClaims);
+        // the pool's new rules are not in this program: no job, with peers or without; none for a launch order either, where
+        // this node saw the pool's chain past the change: that pool has begun
+        if (outdated()) return status(t, TemplateStatus::Outdated);
         if (at_first_position()) {
             // a node that found only a pool with the old rules waits for one with the new rules, with a launch order too:
             // that pool's chain has begun
@@ -1910,8 +1917,6 @@ public:
             t.launch = launch_reason();
             if (t.launch != LaunchReason::Counts) return status(t, TemplateStatus::WaitingForChain);
         } else {
-            // the pool's new rules are not in this program: no job, with peers or without
-            if (outdated()) return status(t, TemplateStatus::Outdated);
             // above the first position the launch order does nothing
             if (not_caught_up_ && peers_.empty()) return status(t, TemplateStatus::NoPathbPeer);
             // not caught up (K_NCU): the template gate (gate_holds)
@@ -2401,7 +2406,7 @@ public:
     // The catch-up toward `peer` has a paused comparison (its next request resumes it).
     bool comparison_paused(std::uint64_t peer) const { return paused_.count(peer) != 0; }
     // A late node's peers that moved on: the newest carrier each sent whose parent this node does not hold. The caller
-    // makes it the stop of the catch-up toward that peer. Empty while the node does not wait.
+    // makes it the stop of the catch-up toward that peer. Empty while the node does not follow them (follows_peers).
     const std::map<std::uint64_t, Hash32>& moved_to() const noexcept { return moved_to_; }
     // The node's own next carrier takes new rules by a vote, and the comparison with `peer` shows the old epoch there:
     // bodies asked of that peer from this position on are not placed here.
@@ -2576,7 +2581,7 @@ public:
                 out.kind = HeadersOutcome::Kind::Paused;
                 // a late node: nothing from the last checked header up to the moved stop: the peer went over to another
                 // chain, and the caller's next request compares anew from the own tip
-                if (late_ && fo.last != req.stop) {
+                if (follows_peers() && fo.last != req.stop) {
                     drop_comparison(peer);
                 } else {
                     pause_fold(peer, req);
@@ -2782,6 +2787,9 @@ public:
             seen_[peer] = SeenChain{fo.epochs, fo.own_h, fo.last != req.stop && !fo.ended};
             late_question();
         }
+        // it is under rules that this program has not: remembered with its work so far, for the question before a job
+        const bool other = wins && takes_other_rules(fo);
+        if (other) joiner_->note_other_rules(Joiner::OtherRules{fo.last, {}, fo.work});
         if (wins && gate_applies()) {
             // headers this node verified win against its best tip: a page or side-header delivery holds the template
             // gate toward their tip (E-194 (v)); a frame that brought no new header is no delivery
@@ -2813,13 +2821,14 @@ public:
                 return out;
             }
             // every body this node can place is held: none is asked; the comparison goes on for the heights the branch
-            // reaches, page by page, and pauses once the node waits (the caller's next request goes on from here)
-            if (stops_at_vote(fo)) {
+            // reaches, page by page, and pauses once the node waits (the caller's next request goes on from here). A branch
+            // under other rules is read to its end, for its work, and followed from there
+            if (other || stops_at_vote(fo)) {
                 if (req.owner != HeaderOwner::CatchUp) {
                     out.kind = HeadersOutcome::Kind::Keep;
                 } else if (late_ || fo.last == req.stop || fo.ended) {
                     out.kind = HeadersOutcome::Kind::Paused;
-                    if (late_) pause_fold(peer, req);  // else the caller's next request compares anew from the own tip
+                    if (late_ || other) pause_fold(peer, req);  // else the caller's next request compares anew from the own tip
                 } else {
                     next_page();
                 }
@@ -3851,6 +3860,10 @@ private:
             paused_.clear();  // the comparisons were made against the tip below it
             moved_to_.clear();
         }
+        if (!moved_to_.empty() && !follows_peers()) {  // the same for a node that gave no work for want of the new rules
+            paused_.clear();
+            moved_to_.clear();
+        }
         const std::uint64_t x = b.pos + 1;
         if (late_ || !vote_acts(cfg_.rp, b.rs, x, table())) return;
         for (const auto& [peer, s] : seen_) {
@@ -3889,18 +3902,36 @@ private:
         late_ = LateWait{h_act, clock_s_, h};
         late_open_ = false;
     }
-    // The checked branch, followed as far as the tree holds it, ends where a vote takes effect: the state of its last
-    // held carrier takes the new rules at the next position, and the branch's header there states the old epoch.
-    bool stops_at_vote(const HeaderFold& f) const {
-        if (!f.keep_above) return false;
+    // Does this node follow the chains its linked peers move to, beyond what it can place: while it waits (late_mark), while
+    // it gives no work for want of the new rules (outdated), and as long as it knows of a chain under such rules, which can
+    // come to count more than its own again.
+    bool follows_peers() const { return late_ || joiner_->other_rules().has_value() || outdated(); }
+    // The last carrier of the checked branch that the tree holds, F or above it; nullptr: F is deep.
+    const CarrierNode* last_held(const HeaderFold& f) const {
+        if (!f.keep_above) return nullptr;
         const CarrierNode* n = tree_->find(f.f);
         for (const Hash32& id : f.above) {
             const CarrierNode* c = tree_->find(id);
             if (c == nullptr) break;
             n = c;
         }
+        return n;
+    }
+    // The checked branch, followed as far as the tree holds it, ends where a vote takes effect: the state of its last
+    // held carrier takes the new rules at the next position, and the branch's header there states the old epoch.
+    bool stops_at_vote(const HeaderFold& f) const {
+        const CarrierNode* n = last_held(f);
         if (n == nullptr || !vote_acts(cfg_.rp, n->rs, n->pos + 1, table())) return false;
         return f.epochs.at(n->pos + 1) == std::optional<std::uint16_t>(n->rs.epoch_cur);
+    }
+    // ... or where rules take effect that this program does not know: the state of that carrier, which this node judged,
+    // shows the vote, and the branch's header at the next position states the next epoch.
+    bool takes_other_rules(const HeaderFold& f) const {
+        const CarrierNode* n = last_held(f);
+        if (n == nullptr) return false;
+        const std::optional<std::uint64_t> at = unknown_vote_at(cfg_.rp, n->rs, n->pos + 1, cfg_.T);
+        return at && *at <= n->pos + 1
+               && f.epochs.at(n->pos + 1) == std::optional<std::uint16_t>(static_cast<std::uint16_t>(n->rs.epoch_cur + 1));
     }
     // The comparison with `peer` is over: its paused state and what it has shown go.
     void drop_comparison(std::uint64_t peer) {
@@ -4486,9 +4517,10 @@ private:
         }
         const Hash32 id = f.id;
         const bool stored = deferred_.park(*tree_, std::move(f));
-        // a late node: the chain a linked peer is on now (a carrier asked as a parent is an older one of the same chain)
-        if (late_ && *r.missing == Missing::ParentUnknown && stored && id != Hash32{} && peers_.count(peer) != 0
-            && parent_asked_.count(id) == 0) {
+        // a node that follows its peers: the chain a linked peer is on now (a carrier asked as a parent is an older one of
+        // the same chain)
+        if (*r.missing == Missing::ParentUnknown && stored && id != Hash32{} && peers_.count(peer) != 0
+            && parent_asked_.count(id) == 0 && follows_peers()) {
             moved_to_[peer] = id;
         }
         // a node that compares: the same, for the catch-up that follows (named_tips)
@@ -5358,7 +5390,7 @@ private:
     std::optional<LateWait> late_;                // the node waits below this activation position (memory only)
     std::optional<LateWait> late_clock_;          // the one clock of the question's open comparisons
     bool late_open_ = false;                      // such a comparison was open at the last question
-    std::map<std::uint64_t, Hash32> moved_to_;    // a late node: its peers' newest carrier with no held parent, by peer
+    std::map<std::uint64_t, Hash32> moved_to_;    // follows_peers: its peers' newest carrier with no held parent, by peer
     std::map<std::uint64_t, Hash32> named_;       // a node that compares: the same (named_tips)
     std::map<Hash32, std::uint64_t> bodies_asked_;  // FetchBodies ids not placed yet: their last ask time (s)
     std::map<Hash32, std::uint64_t> parent_asked_;  // parent asks of ParentUnknown DEFERs: their last ask time (s)
