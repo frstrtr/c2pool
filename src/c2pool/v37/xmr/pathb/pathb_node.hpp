@@ -309,6 +309,11 @@ struct JoinStep {
     bool reask_joiner = false;   // E-72: a re-asked leaf differed: the joiner path
     bool caught_up = false;      // a completed attempt that rule (4) did not take: caught up (the store got K_CAUGHT)
     bool adopt_caught_up = false;  // the adoption, its drain done: caught up (the store got K_CAUGHT)
+    bool comparing = false;      // after the step a node without a chain still compares its servers' chains
+    std::uint64_t pause_ms = 0;  // ... and no server can be asked before this time passed (Joiner::pause_ms)
+    // The end of a comparison (SwitchReport::compared): the tips linked peers name now and this node does not hold. The
+    // caller's catch-up goes on toward them, and its end is the store's (K_CAUGHT).
+    std::vector<std::pair<std::uint64_t, Hash32>> named;
 };
 
 // The join worker's half of a step (PathbNode::attempt_join): the E-72
@@ -960,6 +965,38 @@ public:
     // be deferred. A missing input is no "no": the share waits for it.
     bool can_judge_own() const noexcept { return !stopped() && !rests_on_claims(); }
 
+    // ---- a node without a chain compares before it takes one (Joiner) ----
+    // The caller names the server behind a link that passed HELLO: its address (empty: none known), whether that address
+    // is on the owner's or the bootstrap list, and who dialled. A caller that names nobody (the KATs) compares nothing.
+    void join_server(std::uint64_t peer, const std::string& addr, bool listed, bool dialled) {
+        if (peers_.count(peer) == 0) return;
+        joiner_->server_up(peer, addr, listed, dialled);
+        if (comparing()) offer_servers();
+    }
+    // The server behind `peer` is the one at the listed address `addr`, which its own link does not show (a name, say): the
+    // link is that server's. One that is listed already keeps its address.
+    void join_server_is(std::uint64_t peer, const std::string& addr) {
+        const JoinServers::Server* s = joiner_->servers().of(peer);
+        if (s == nullptr || s->listed || s->member) return;
+        const bool dialled = s->dialled;
+        join_server(peer, addr, true, dialled);
+    }
+    // Each listed address was tried once.
+    void join_listed_tried(bool all) {
+        joiner_->listed_tried(all);
+        if (comparing()) offer_servers();
+    }
+    // A step can begin the comparison (attempt_join does it too): true where this call began it.
+    bool begin_comparison() {
+        const bool begun = joiner_->servers().begun();
+        if (joiner_->begin()) offer_servers();
+        return !begun && joiner_->servers().begun();
+    }
+    // The comparison goes on: nothing of a server's chain is taken, no job is given but on a chain of the node's own that no
+    // server showed more than (gate_holds), no launch order counts.
+    bool comparing() const { return joiner_->waits(); }
+    Joiner::WaitState comparison() const { return joiner_->wait_state(); }
+
     // One step of the joiner, in two halves (C-10). attempt_join runs on the
     // join worker: the E-72 re-ask's FC_GETBUCKETS after a switch by the
     // journal, then the next queued (candidate, server) pair's attempt, with
@@ -970,6 +1007,8 @@ public:
     // state the node's, written into the store in one batch). The links an
     // attempt uses stay alive to its end; a server that disconnected meanwhile
     // answers nothing and its pairs go when the attempt is applied.
+    // While a node without a chain compares, a step is a turn of that comparison, or its end: then the best chain is
+    // adopted (apply_join), against a chain of the node's own by rule (4).
     // attempt: the queued pair's attempt runs (false: the re-ask only; P-40 not met).
     JoinAttempted attempt_join(bool attempt = true) {
         JoinAttempted out;
@@ -980,10 +1019,14 @@ public:
         if (reask_pending_ && joined_store()) reask_fetch(out);
         if (attempt) {
             ++join_seq_;  // the id of the attempt this call may take (open while its pair is running)
+            (void)begin_comparison();
             out.attempt = joiner_->attempt_next();
         }
         attempting_ = false;
         for (const std::shared_ptr<PathbJoinLink>& l : held) l->reset();  // what an attempt received is its own
+        for (const auto& [peer, l] : links_) l->reset();                  // a comparison asks links that came since, too
+        for (const std::shared_ptr<PathbJoinLink>& l : parted_) l->reset();
+        parted_.clear();
         return out;
     }
     JoinStep apply_join(JoinAttempted&& t) {
@@ -999,8 +1042,15 @@ public:
         }
         for (const std::uint64_t peer : left_) joiner_->disconnect(peer);  // re-queued pairs of a gone server
         left_.clear();
+        // a turn of the comparison ended at a passed vote's hold: a node whose own chain rose meanwhile keeps its jobs while
+        // it compares (gate_holds), so it is asked now whether it waits below that vote, as where nothing is compared. Before
+        // the hand-over, which forgets that end; an adoption ends the wait
+        if (has_own_chain())
+            if (const std::optional<Joiner::VoteEnd> v = joiner_->take_vote_end()) late_hold(v->at, v->h);
+        if (joiner_->hand_over()) out.sw = joiner_->last_switch();
         const bool ncu_before = not_caught_up_;
-        if (out.report && (out.sw.adopted || out.sw.replaced)) out.switched = adopt(out.batch_written);
+        if (out.sw.adopted || out.sw.replaced) out.switched = adopt(out.batch_written, out.sw.compared);
+        if (out.sw.compared) out.named = named_tips();
         out.adopt_caught_up = out.switched && ncu_before && !not_caught_up_;
         if (out.switched) {
             if (out.sw.replaced) {
@@ -1011,17 +1061,24 @@ public:
             }
             watch_own_carriers();
         }
+        if (!comparing()) named_.clear();
         // the attempt ended where its candidate states the old epoch at a passed vote's activation position: does a node
-        // below it wait?
-        if (out.report && !out.switched && out.report->end == AttemptEnd::NotServed) late_hold(*out.report);
+        // below it wait? A comparison asks that at its end, where no chain was taken (at once with a chain of its own: above)
+        if (!out.switched && !comparing()) {
+            if (const std::optional<Joiner::VoteEnd> v = joiner_->take_vote_end())
+                late_hold(v->at, v->h);
+            else if (out.report && out.report->end == AttemptEnd::NotServed)
+                late_hold(out.report->vote_at, out.report->vote_h);
+        }
         // a completed attempt whose candidate rule (4) did not take: the node keeps its own chain, and a store not
         // caught up (K_NCU) is caught up (the store gets K_CAUGHT) once its drain is done (E-193; else the
-        // caller's finish_kept)
-        if (out.report && out.report->end == AttemptEnd::Completed && !out.sw.adopted && !out.sw.replaced
-            && not_caught_up_) {
+        // caller's finish_kept); at the end of a comparison with a peer's tip not held here the catch-ups end it instead
+        if (out.sw.kept && out.named.empty() && not_caught_up_) {
             ncu_due_ = NcuDue::Kept;
             out.caught_up = finish_kept();
         }
+        out.comparing = comparing();
+        if (out.comparing) out.pause_ms = joiner_->pause_ms();
         return out;
     }
     // Both halves in one call (the KATs' single-threaded form).
@@ -1050,7 +1107,10 @@ public:
 
     // The caller (the relay node, S4w-bc) runs what follows an accepted HELLO:
     // headers first when the peer's HELLO tip is not held here, the pending re-offer.
-    HelloCheck on_hello(std::uint64_t peer, std::span<const std::uint8_t> frame, const PathbHello& ours) {
+    // `again`: the link's HELLO was accepted before. This one is judged as any, and the tail stays the first one's: a link
+    // names one tip, so its catch-up, its hand-over to the joiner and its pair keep that name.
+    HelloCheck on_hello(std::uint64_t peer, std::span<const std::uint8_t> frame, const PathbHello& ours,
+                        bool again = false) {
         PathbHello theirs;
         const HelloCheck c = pathb_hello_receive(
                 ours, frame,
@@ -1067,7 +1127,7 @@ public:
                     return n->H;
                 },
                 store_->b0(), cfg_.p.open_bins, &theirs);
-        if (c.verdict == HelloVerdict::Accept) {
+        if (c.verdict == HelloVerdict::Accept && !(again && peers_.count(peer) != 0)) {
             const bool fresh = peers_.count(peer) == 0;
             peers_[peer] = theirs.tail;
             if (fresh) hf_round_.insert(peer);  // a new link: its next catch-up request is a round's first
@@ -1174,7 +1234,8 @@ public:
     // E-193's second half: nothing in hand, and the best tip above the first position. A due end of a catch-up at the
     // first position stays due: the caller tries it again after each judged frame, so that the first carrier of the
     // pool's chain a waiting node receives ends it.
-    bool drain_done() const { return !at_first_position() && nothing_in_hand(); }
+    // While the node compares its servers' chains no catch-up ends: a chain of its own that rose meanwhile is not taken yet.
+    bool drain_done() const { return !at_first_position() && !comparing() && nothing_in_hand(); }
     // The caller's inbound frames: true when it holds none it received and has not given to the node (unset: none).
     void set_inbound_idle(std::function<bool()> f) { inbound_idle_ = std::move(f); }
     // The caller's catch-ups: one not ended toward a tip this node does not hold (the template gate's claim case).
@@ -1564,6 +1625,7 @@ public:
         header_req_.erase(peer);
         drop_comparison(peer);
         moved_to_.erase(peer);
+        named_.erase(peer);
         timers_.done(Req{peer, ReqKind::Headers, Hash32{}});
         for (auto it = assemblies_.begin(); it != assemblies_.end();) {
             if (it->first.first == peer) {
@@ -1580,6 +1642,7 @@ public:
         own_deferred_.forget_peer(peer);
         if (const auto it = links_.find(peer); it != links_.end()) {
             it->second->close();  // an attempt or a re-ask using it holds it to its end; its requests have no reply
+            if (attempting_) parted_.push_back(it->second);
             links_.erase(it);
         }
         if (attempting_) left_.insert(peer);  // its pairs dropped again once the attempt is applied
@@ -1735,7 +1798,7 @@ public:
             in.depth = starting_depth();
         else if (const std::optional<std::uint64_t> m = io_.monero_tip ? io_.monero_tip() : std::nullopt)
             in.depth = starting_block_depth(*m, cfg_.identity.height);
-        in.peer_tip = hello_unheld();
+        in.peer_tip = hello_unheld() || comparing();  // a chain was shown to this node, its servers linked or not
         return launch_order(in);
     }
 
@@ -3538,6 +3601,8 @@ private:
         join_in_.seed_of = io_.seed_of;
         join_in_.randomx = [this](const HashingBlob& b, std::uint64_t d, const Hash32& seed) { return verify_memo(b, d, seed); };
         join_in_.fetch_context = io_.fetch_context;
+        join_in_.now_ms = [this] { return transport_ != nullptr ? transport_->now_ms() : 0; };
+        join_in_.monero_level = [this] { return !io_.monero_synced || io_.monero_synced(); };
         joiner_.emplace(join_in_, cfg_.abandon_timeout_s);
         refresh_own_chain();
     }
@@ -3697,9 +3762,9 @@ private:
     // that far behind, and at work it could come to vote_at alone, whether its peers still serve it header pages or not.
     // Else it works on; at the position before vote_at late_question asks. The mark of a node with a chain carries that
     // height, so it ends when the node is level with it. A HELLO's height is a claim and stops no node.
-    void late_hold(const AttemptReport& r) {
-        if (has_own_chain() && r.vote_h <= tree_->best().H + cfg_.p.open_bins) return;
-        late_mark(r.vote_at, has_own_chain() ? r.vote_h : 0);
+    void late_hold(std::uint64_t vote_at, std::uint64_t vote_h) {
+        if (has_own_chain() && vote_h <= tree_->best().H + cfg_.p.open_bins) return;
+        late_mark(vote_at, has_own_chain() ? vote_h : 0);
     }
     // The mark: the node waits below h_act (0: no such position; a best tip at or past it: no wait). It goes when the
     // best tip reaches h_act, when the node is level with h, the checked height it was taken for (0: an empty store, never
@@ -3739,6 +3804,26 @@ private:
         joiner_->offer(candidate, *it->second, work, root_evidence);
         return true;
     }
+    // While the node compares: the HELLO tip of each server it waits for is a candidate, at an empty store too (its
+    // catch-up from position 0 goes on beside it). A server that names no tip above what this node holds has nothing to
+    // compare; one with its verdict is not offered again.
+    void offer_servers() {
+        for (const auto& [peer, t] : peers_) {
+            const JoinServers::Server* s = joiner_->servers().of(peer);
+            if (s != nullptr && s->member && !s->done && !holds_tip(t.best_tip)) (void)offer(t.best_tip, peer, t.best_cum_work);
+        }
+    }
+    // The tip each linked peer names now, where this node does not hold it: the newest carrier it sent while the node
+    // compared (named_), else its HELLO's.
+    std::vector<std::pair<std::uint64_t, Hash32>> named_tips() const {
+        std::vector<std::pair<std::uint64_t, Hash32>> v;
+        for (const auto& [peer, t] : peers_) {
+            const auto n = named_.find(peer);
+            const Hash32& tip = n != named_.end() ? n->second : t.best_tip;
+            if (!holds_tip(tip)) v.emplace_back(peer, tip);
+        }
+        return v;
+    }
 
     // The at header (id and digest) of a carrier this node placed.
     AtHeader at_header(const Hash32& at) const {
@@ -3751,11 +3836,15 @@ private:
     // pending set, parked frames and requests go (the joiner path re-pends
     // nothing); the adoption batch into an EMPTY store (the poison mark cleared
     // with it). False: the batch was not committed (the store poisoned).
-    bool adopt(bool& written) {
+    // `compared`: the best chain of a comparison (Joiner::hand_over). It ends at the tip its server showed when its headers
+    // were read, as old as the comparison. So the node catches up first, toward the tips its peers name now, as a node that
+    // was behind does at its start: the gate's first round is open, no job is given on the old tip, and the store gets
+    // K_CAUGHT when those catch-ups end. Where no peer names a tip beyond, nothing is left to catch up.
+    bool adopt(bool& written, bool compared) {
         written = false;
         JoinedState* js = joiner_->adopted();
         if (js == nullptr || !js->tree || !js->store) return false;
-        const bool ncu = not_caught_up_;
+        const bool ncu = not_caught_up_ || compared;
         joined_ = js;
         prefix_ = &js->prefix_headers;
         tree_ = &*js->tree;
@@ -3820,10 +3909,15 @@ private:
         reask_pending_ = false;
         // an adoption catches up once the drain is done (E-193); until then the adopted store holds no K_CAUGHT
         // (finish_adopted), at a node that was caught up before it too: its batch clears the mark with the store
-        const bool drained = drain_done();
+        const std::vector<std::pair<std::uint64_t, Hash32>> ahead =
+                compared ? named_tips() : std::vector<std::pair<std::uint64_t, Hash32>>{};
+        const bool behind = !ahead.empty();
+        const bool drained = !behind && drain_done();
         not_caught_up_ = ncu && !drained;
-        ncu_due_ = drained ? NcuDue::None : NcuDue::Adopted;
-        first_round_ = first_round_open_ = false;
+        ncu_due_ = drained || behind ? NcuDue::None : NcuDue::Adopted;
+        first_round_ = first_round_open_ = behind;
+        first_round_s_ = 0;
+        for (const auto& [peer, tip] : ahead) hf_round_.insert(peer);  // its next catch-up request is a round's first
         reset_delivery();
         ++generation_;
         if (kv_ == nullptr) return true;
@@ -4264,6 +4358,10 @@ private:
             && parent_asked_.count(id) == 0) {
             moved_to_[peer] = id;
         }
+        // a node that compares: the same, for the catch-up that follows (named_tips)
+        if (*r.missing == Missing::ParentUnknown && stored && id != Hash32{} && peers_.count(peer) != 0
+            && parent_asked_.count(id) == 0 && comparing())
+            named_[peer] = id;
         // FC_GETCARRIER(parent) for a frame parked now (a copy held already asks nothing), whose parent is neither held,
         // nor parked, nor asked within P-53, while headers first is not live
         if (*r.missing == Missing::ParentUnknown && peer != kOwnPeer && stored && !headers_first_live()
@@ -4905,13 +5003,17 @@ private:
     // attempt kept, or an adoption), until K_NCU ends. Before K_NCU ends it opens only where a claim alone opens it: a
     // HELLO catch-up still open toward a tip the node does not hold, nothing delivered and nothing in hand. A join
     // attempt open whose server has delivered in it holds too (E-194 (vii)); a claim opens the gate only after it.
+    // While a node without a chain compares its servers' chains the gate holds whatever else says. Only a chain of its own
+    // that rose meanwhile, and that no server showed more than, has the rules below, as where nothing is compared: K_NCU,
+    // which ends no sooner than the comparison (drain_done), then holds nothing by itself.
     bool gate_holds() const {
+        if (comparing() && !joiner_->own_leads()) return true;
         if (!gate_applies()) return false;
         if (first_round_open_ || delivery_hold()) return true;
         if (!nothing_in_hand()) return true;        // frames in hand
         if (ncu_due_ != NcuDue::None) return true;  // a kept attempt or an adoption, until K_NCU ends
         if (join_hold()) return true;               // a join attempt open, its server delivered in it
-        return !claim_open();                       // until K_NCU ends, but for a claim-only open catch-up
+        return !claim_open() && !comparing();       // until K_NCU ends, but for a claim-only open catch-up
     }
     // E-194 (vii): a join attempt is open (its pair taken and not yet applied) and a frame answering one of its own
     // requests arrived (the caller's mark); it ends with the attempt.
@@ -5022,6 +5124,7 @@ private:
     std::optional<LateWait> late_clock_;          // the one clock of the question's open comparisons
     bool late_open_ = false;                      // such a comparison was open at the last question
     std::map<std::uint64_t, Hash32> moved_to_;    // a late node: its peers' newest carrier with no held parent, by peer
+    std::map<std::uint64_t, Hash32> named_;       // a node that compares: the same (named_tips)
     std::map<Hash32, std::uint64_t> bodies_asked_;  // FetchBodies ids not placed yet: their last ask time (s)
     std::map<Hash32, std::uint64_t> parent_asked_;  // parent asks of ParentUnknown DEFERs: their last ask time (s)
     std::uint64_t parent_asks_ = 0;                 // parent asks sent
@@ -5082,6 +5185,7 @@ private:
     std::map<std::uint64_t, AtHeader> resumed_claimed_;  // and its claimed leaves (K_BCLAIM)
     JoinTransport* transport_ = nullptr;
     std::map<std::uint64_t, std::shared_ptr<PathbJoinLink>> links_;
+    std::vector<std::shared_ptr<PathbJoinLink>> parted_;  // links that ended while an attempt ran: kept to its end
     std::set<std::uint64_t> left_;  // servers that disconnected while an attempt ran
     JoinedState* joined_ = nullptr;
     bool load_failed_ = false;
