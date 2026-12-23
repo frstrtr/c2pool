@@ -1447,6 +1447,22 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return rows_.floor();
     }
+    // THE FINAL HEIGHT (xmr_row_store.hpp): no switch and no own fork given up takes back a block at this height or
+    // below, whatever rows a floor keeps under it. It goes up only.
+    std::uint64_t final_height() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return rows_.final_height();
+    }
+    // After a resume, before any block can connect: up to `h` the blocks were final when the image was written.
+    void hold_final_height(std::uint64_t h) {
+        std::lock_guard<std::mutex> lk(mu_);
+        rows_.hold_final(h);
+    }
+    // The rows the count alone keeps (ChainIndexOptions::row_retention): the blocks from the final height to the tip.
+    std::size_t row_retention() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return rows_.retention();
+    }
     // COLD-BOOT-3: the catch-up pacing was lifted for the rest of this process
     // (why; empty = still pacing, or pacing off). Once lifted it never re-arms.
     bool consumer_pacing_lifted() const { std::lock_guard<std::mutex> lk(mu_); return pacing_lifted_; }
@@ -1518,6 +1534,21 @@ public:
         }
         flush_events_();
         return ok;
+    }
+
+    // The height the tip of an image stands at, from its first IMAGE_HEAD bytes: magic, version, network, the anchor's
+    // height and id, the height of the base, the depth of the tip over it. nullopt: they are not an image's. The digest
+    // at the image's end is not looked at: good for a word about a file that cannot be loaded, not for more.
+    static constexpr std::size_t IMAGE_HEAD = 6 * 8 + 32;
+    static std::optional<std::uint64_t> image_tip_height(const std::vector<std::uint8_t>& head) {
+        Reader r{head.data(), head.size()};
+        if (r.u64() != SNAPSHOT_MAGIC || r.u64() != SNAPSHOT_VERSION) return std::nullopt;
+        (void)r.u64();
+        (void)r.u64();
+        (void)r.hash();
+        const std::uint64_t base = r.u64(), depth = r.u64();
+        if (r.bad) return std::nullopt;
+        return base + depth;
     }
 
 private:
@@ -2384,9 +2415,11 @@ private:
             ++chain_refusals_;
             return false;
         }
-        if (fork_height < rows_.oldest_height()) {
+        // The rows of the count, not the rows held: a floor keeps older ones for its consumer, and they are final
+        // all the same.
+        if (fork_height < rows_.final_height()) {
             journal_.refuse(rec, ReorgRefusal::OutOfWindow,
-                            "the fork point is older than the retained rows");
+                            "the fork point is below the final height, " + std::to_string(rows_.final_height()));
             ++chain_refusals_;
             return false;
         }
@@ -2877,7 +2910,9 @@ private:
         }
         const char* refuse = nullptr;
         ReorgRefusal code  = ReorgRefusal::OutOfWindow;
-        if (!fork_row || fork_height < rows_.oldest_height()) refuse = "the fork parent is not retained";
+        // below the final height: with or without its row, which a floor may keep
+        if (!fork_row) refuse = "the fork parent is not retained";
+        else if (fork_height < rows_.final_height()) refuse = "the fork parent is below the final height";
         else if (fork_height < view_.anchor_height()) { refuse = "the fork parent is below the anchor"; code = ReorgRefusal::BelowAnchor; }
         else if (depth > opts_.max_reorg_depth) { refuse = "the own fork is deeper than the reorg horizon"; code = ReorgRefusal::TooDeep; }
         if (refuse) {

@@ -34,6 +34,14 @@
 // most. The floor goes up only: what left is gone. Without one the count alone
 // decides.
 //
+// THE FINAL HEIGHT. A fork point below the rows of the count is refused, so no
+// block at the oldest of them or below is ever taken back. That height goes up
+// only, also when the tip sinks (a heavier branch may be shorter, an own fork
+// is given up): rows leave at the front and never come back. It does not follow
+// the floor: rows kept for a consumer are there to be read, and a chain whose
+// pool stands still would have no final block at all. What is written once for
+// good (the parts of the output set) rests on it.
+//
 // SEED ANCHORS ARE NOT ROWS. The id at an epoch height (h % 2048 == 0) keys a
 // RandomX cache for the 2048 heights that follow it, so it must stay reachable
 // after its own row has been trimmed -- otherwise a node that has been running
@@ -77,6 +85,7 @@ public:
         pre_window_.clear();
         pre_begin_ = 0;
         pre_end_   = 0;
+        final_     = 0;
     }
 
     void set_retention(std::size_t n) {
@@ -86,6 +95,13 @@ public:
     std::size_t retention() const noexcept { return retention_; }
     // The lowest height the retention may not trim; none: the count alone decides.
     std::optional<std::uint64_t> floor() const noexcept { return floor_; }
+    // No block at this height or below is ever taken back: the oldest row the count alone would hold.
+    std::uint64_t final_height() const noexcept {
+        return rows_.empty() ? final_ : std::max(final_, rows_.front().row.height);
+    }
+    // After a resume: blocks up to `h` were final when the image was written, and are. Rows restored below a floor do
+    // not say so by themselves.
+    void hold_final(std::uint64_t h) noexcept { final_ = std::max(final_, h); }
     // Up only: a lower one changes nothing.
     void raise_floor(std::uint64_t h) {
         floor_ = floor_ ? std::max(*floor_, h) : h;
@@ -299,6 +315,7 @@ private:
     }
 
     void trim_() {
+        if (rows_.size() > retention_) final_ = std::max(final_, rows_.back().row.height + 1 - retention_);
         while (rows_.size() > retention_ && (!floor_ || rows_.front().row.height < *floor_)) {
             if (on_trim_) on_trim_(rows_.front());
             by_id_.erase(key_(rows_.front().row.id));
@@ -315,6 +332,7 @@ private:
     std::uint64_t                 pre_end_   = 0;
     std::size_t                   retention_ = 2048;   // D-9
     std::optional<std::uint64_t>  floor_;              // rows at or above it stay, whatever the count
+    std::uint64_t                 final_     = 0;      // the oldest row of the count, at its highest (final_height)
     std::function<void(const RowRecord&)> on_trim_;    // COLD-BOOT-4
 };
 
