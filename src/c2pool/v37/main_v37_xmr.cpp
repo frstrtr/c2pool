@@ -901,7 +901,7 @@ static const char* template_status_name(pb::TemplateStatus s) {
         case pb::TemplateStatus::NoPathbPeer: return "no Path B peer (this node's chain may be behind: it waits for one)";
         case pb::TemplateStatus::WaitingForChain: return "waiting for the pool's chain";
         case pb::TemplateStatus::SignRefused: return "the launch sign was not written: the program ends";
-        case pb::TemplateStatus::CatchingUp: return "catching up (the first catch-up round, or verified headers being fetched)";
+        case pb::TemplateStatus::CatchingUp: return "catching up (the chain is behind Monero: one wait for the pool nodes)";
         case pb::TemplateStatus::Poisoned: return "store poisoned";
         case pb::TemplateStatus::RestsOnClaims: return "rests on claims (joiner path)";
         case pb::TemplateStatus::Hold: return "hold";
@@ -1840,6 +1840,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     LaunchJobs launch_state = LaunchJobs::Stand;  // what becomes of such jobs (launch_jobs)
     bool have_state = false;
     pb::Hash32 last_best{};
+    std::uint64_t last_opens = 0;  // the openings of the template gate the last pass knew
     pb::ServePassState serve_state;  // the serve pass's state across passes (pathb_serve_pass.hpp)
     native::MinerDataEpoch last_epoch{};
     std::uint64_t last_refresh_s = 0, last_prune_s = 0, last_save_s = 0, last_status_s = 0, last_web_s = 0;
@@ -1917,7 +1918,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.rests_on_claims = n.rests_on_claims();
             const pb::Joiner::WaitState cw = n.comparison();
             v.comparison = pb::ComparisonStatus{cw.stands, cw.tries,  cw.level,     cw.servers,
-                                                cw.open,   cw.best_L, cw.at_most_s, cw.own_leads};
+                                                cw.open,   cw.best_L, cw.at_most_s, cw.own_leads,
+                                                cw.own};
             v.pending = n.pending().size();
             v.deferred = n.deferred().size();
             v.receipts.own = n.pending().own();
@@ -2023,6 +2025,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 
         // 2. the best tip and hold()
         const std::uint64_t moves = wake.seen();  // before the look: a move after it ends this pass's rest
+        const std::uint64_t opens = relay->gate_opens();
         const NodeView nv = node_view(now);
         pb::pool_rows_pass(nn->index(), rows, nv.rows_floor, nv.best_parent);
         if (nv.sign_refused) {  // the store holds a carrier and the launch sign could not say so: the program ends
@@ -2057,7 +2060,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         const native::MinerDataEpoch ep = backend->source().epoch();
         const bool epoch_moved = !(ep == last_epoch);
         pb::ServeDueIn din;
-        din.best_moved = best_moved;
+        din.best_moved = best_moved || opens != last_opens;
+        last_opens = opens;
         din.tip_moved = tip_moved;
         din.prev_moved = epoch_moved && ep.prev_id != last_epoch.prev_id;
         din.have_state = have_state;
@@ -2218,11 +2222,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(serve_state.gate_mismatch),
                         static_cast<unsigned long long>(serve_state.drop_mismatch));
 
-        {  // a store not caught up building templates while a peer's HELLO tip is not held and no verified header wins
+        {  // a store not caught up building templates while a peer's HELLO tip is not held
             const bool uc = relay->with_node([](pb::PathbNode& n) { return n.unverified_claims(); });
             if (uc != last_unverified_claims) {
                 last_unverified_claims = uc;
-                if (uc) std::printf("catch-up: a peer's tip is not held; no verified header wins: templates continue\n");
+                if (uc) std::printf("catch-up: a peer's tip is not held yet: templates continue\n");
             }
         }
         if (const std::optional<std::string> tl =
