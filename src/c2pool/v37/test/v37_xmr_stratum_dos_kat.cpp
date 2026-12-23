@@ -2402,7 +2402,7 @@ int main() {
         const auto nonces = [](const std::vector<o2::StratumListener::Unjudged>& v) {
             std::string s;
             std::set<std::uint32_t> in;
-            for (const auto& u : v) in.insert(u.template_id == 1 ? u.nonce : 0);
+            for (const auto& u : v) in.insert(u.template_id == 1 ? u.nonce >> 24 : 0);   // sent as the nonce's last byte
             for (const std::uint32_t x : in) s += std::to_string(x) + " ";
             return s + "of " + std::to_string(v.size());
         };
