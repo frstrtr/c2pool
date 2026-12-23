@@ -863,8 +863,10 @@ inline std::optional<std::vector<Hash32>> older_path(const BinMmr& mmr, const Se
 // one not-served frame when nothing can be served (or the first bin alone
 // passes max_bytes). The bins are proved and collected up to the first one
 // whose frames pass max_bytes (or that no frame holds), that bin included.
+// `bins`: how many bins the frames hold.
 inline std::vector<std::vector<std::uint8_t>> serve_buckets_from(const BucketServeSource& src, const GetBuckets& req,
-                                                                 std::uint64_t frame_bytes, std::uint64_t max_bytes) {
+                                                                 std::uint64_t frame_bytes, std::uint64_t max_bytes,
+                                                                 std::uint64_t* bins = nullptr) {
     const std::vector<std::vector<std::uint8_t>> none{encode_buckets_not_served(req.chain_id, req.at)};
     if (src.leaf_count == 0 || src.mmr == nullptr || req.bin_lo > req.bin_hi) return none;
     const std::optional<std::vector<Hash32>> peaks = src.mmr->prefix_peaks(src.leaf_count);
@@ -988,6 +990,7 @@ inline std::vector<std::vector<std::uint8_t>> serve_buckets_from(const BucketSer
     for (std::size_t b = 0; b < fit; ++b) (void)reply.add(served[b]);
     reply.flush();
     if (reply.frames.empty()) return none;
+    if (bins != nullptr) *bins = fit;
     return std::move(reply.frames);
 }
 
@@ -1001,7 +1004,8 @@ inline std::vector<std::vector<std::uint8_t>> serve_buckets(const BinStore& stor
                                                             const std::optional<RatchetStateBytes>& s_parent,
                                                             std::uint64_t frame_bytes, std::uint64_t max_bytes,
                                                             const ClaimView* claims = nullptr,
-                                                            const Hash32& at_digest = Hash32{}) {
+                                                            const Hash32& at_digest = Hash32{},
+                                                            std::uint64_t* bins = nullptr) {
     if (claims != nullptr && !claims->at_servable(req.at, at_digest))
         return {encode_buckets_not_served(req.chain_id, req.at)};  // an at the server has not bound
     const LaneView view = store.view_at(req.at);
@@ -1017,7 +1021,7 @@ inline std::vector<std::vector<std::uint8_t>> serve_buckets(const BinStore& stor
         return view.bucket(bin);
     };
     src.s_parent = s_parent.value_or(RatchetStateBytes{});
-    return serve_buckets_from(src, req, frame_bytes, max_bytes);
+    return serve_buckets_from(src, req, frame_bytes, max_bytes, bins);
 }
 
 // ---------------------------------------------------------------------------

@@ -3754,15 +3754,27 @@ private:
     // than came before. The peer that served the last run is asked first; while it is silent another one is asked beside it
     // at the pace of the node's other wants (ctx_retry_ms), and one whose answer came later than another's goes to the end.
     // A run that nobody served whole is halved: a peer may hold its newer bins only; one bin that nobody served is asked at
-    // the other of two carriers, the deep one and the newest (PathbNode::bins_elsewhere). A peer without the bins, or silent for
-    // P-53, is asked again after one window of the bucket requests, and one whose window is used up when that ends; none of
-    // it is a fault. The want ends when the window has its bins or the best tip needs them no more; as long as nobody has
-    // them, it asks each peer once a window at each of the two carriers. The parked frames that wait for the same bins run again as these come.
+    // the other of two carriers, the deep one and the newest (PathbNode::bins_elsewhere). A peer without the bins, or silent
+    // for P-53, is asked again after one window of the bucket requests, and one whose window is used up when that ends; none
+    // of it is a fault. The want ends when the window has its bins or the best tip needs them no more; as long as nobody has
+    // them, it asks each peer once a window at each of the two carriers. The parked frames that wait for the same bins run
+    // again as these come.
     // `from`: the peer whose frame was just read.
     void drive_bin_want(std::optional<std::uint64_t> from = std::nullopt) {
         const std::vector<std::uint64_t> ready = ready_peers();
         const NodeGuard g(*this);
         const std::optional<PathbNode::BinsWanted> need = node_->template_bins();
+        const BinStore& store = node_->store();
+        if (old_want_ && old_want_->store != &store) old_want_.reset();  // another chain, by the joiner path
+        if (need && !old_want_) {
+            old_want_ = OldWant{&store, store.below_count(), now_s()};
+            log("relay: old shares: asked for: those of Monero block " + std::to_string(need->bin) +
+                " and of older ones, which the next pay window reads");
+        } else if (old_want_ && !node_->bins_missing()) {
+            log("relay: old shares: complete: those of " + std::to_string(store.below_count() - old_want_->held) +
+                " Monero block(s) came in " + std::to_string(now_s() - old_want_->since_s) + " second(s)");
+            old_want_.reset();
+        }
         if (!need) {
             bins_whole_ = bins_whole_ || bins_want_.has_value();  // the next template can stand: the serve loop looks at once
             bins_want_.reset();
@@ -4867,6 +4879,15 @@ private:
         }
     }
 
+    // Under the node lock: one line a minute at most about the shares given to peers that ask for them by Monero block; what
+    // is given between two lines stands in the next one.
+    void say_served_locked() {
+        if (old_served_ == 0 || (served_said_s_ && now_s() < *served_said_s_ + kSecondsPerMinute)) return;
+        served_said_s_ = now_s();
+        log("relay: old shares: served: those of " + std::to_string(std::exchange(old_served_, 0)) +
+            " Monero block(s) since the last such line");
+    }
+
     // ---- family C requests ----
     void serve_request(std::uint64_t p, const std::vector<std::uint8_t>& f) {
         ServeResult s;
@@ -4875,7 +4896,11 @@ private:
             switch (f[0]) {
                 case kOpFcGetCarrier: s = node_->serve_getcarrier(p, f, now_s()); break;
                 case kOpFcGetHeaders: s = node_->serve_getheaders(p, f, now_s()); break;
-                case kOpFcGetBuckets: s = node_->serve_getbuckets(p, f, now_s()); break;
+                case kOpFcGetBuckets:
+                    s = node_->serve_getbuckets(p, f, now_s());
+                    old_served_ += s.bins;
+                    say_served_locked();
+                    break;
                 default: return;
             }
         }
@@ -5511,6 +5536,7 @@ private:
                 for (const std::uint64_t p : arrived) node_->headers_arrived(p);
             }
             gate_clock_locked();
+            say_served_locked();
             if (node_->tick(now_s()) > 0) rerun = true;  // a request abandoned (P-53): another peer
             if (bucket_stalled_ && now_s() >= bucket_wake_s_) {  // a peer can be asked for the named carrier again
                 bucket_stalled_ = false;
@@ -6451,6 +6477,14 @@ private:
     std::uint64_t bins_run_ = 1;             // the length of the next run
     std::vector<std::uint64_t> bins_order_;  // the peers in the order they are asked
     bool bins_whole_ = false;                // the want ended and the serve loop was not told yet
+    struct OldWant {                         // for the two lines about it
+        const BinStore* store = nullptr;
+        std::size_t held = 0;       // the old bins held at its beginning
+        std::uint64_t since_s = 0;
+    };
+    std::optional<OldWant> old_want_;
+    std::uint64_t old_served_ = 0;               // sealed bins given to peers since the last line about it
+    std::optional<std::uint64_t> served_said_s_;  // when that was
     bool reask_due_ = false;
 
     std::mutex rmtx_;  // re-offer cursors

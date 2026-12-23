@@ -4932,6 +4932,13 @@ struct StartedJoined {
     std::vector<std::pair<std::uint64_t, std::vector<std::uint8_t>>> bucket_asks;  // the bucket requests sent: peer, frame
     std::uint64_t slow_s = 0;  // peer 1 answers a bucket request so many seconds late
     std::optional<pb::Hash32> only_at;  // a peer serves buckets at this carrier only
+    std::vector<std::string> lines;     // of the relay's log
+    std::vector<std::string> said(const std::string& start) const {
+        std::vector<std::string> v;
+        for (const std::string& l : lines)
+            if (l.compare(0, start.size(), start) == 0) v.push_back(l);
+        return v;
+    }
     std::deque<std::pair<std::uint64_t, std::vector<std::uint8_t>>> late;  // its replies on the way: when they come
     std::unique_ptr<pb::PathbRelayNode> relay;
     std::size_t node = 0;
@@ -5005,7 +5012,8 @@ std::unique_ptr<StartedJoined> started_joined(Harness& h, const JoinNet& net, co
     pb::RelayClock clock;
     clock.mono_ms = [&h] { return h.now * 1000; };
     clock.wall_s = [&h] { return h.now; };
-    o->relay = std::make_unique<pb::PathbRelayNode>(opt, o->links, clock);
+    o->relay = std::make_unique<pb::PathbRelayNode>(opt, o->links, clock,
+                                                    [p = o.get()](const std::string& l) { p->lines.push_back(l); });
     o->links.relay = o->relay.get();
     o->node = h.nodes.size();
     o->links.self = o->node;
@@ -5228,6 +5236,22 @@ void oldwant() {
         const pb::LoadResult lr = pb::pathb_load(kv, net.pool_id, net.rules_g, load_inputs(net, kJ));
         check(count_prefix(kv, rows) == 19 && lr.state && lr.state->store.below_count() == 19,
               "oldwant: the store has their rows then, and the next start holds them");
+        const std::vector<std::string> asked = o->said("relay: old shares: asked for"), came = o->said("relay: old shares: complete");
+        const std::string want = "relay: old shares: asked for: those of Monero block " + std::to_string(kLaneB0 + 18) +
+                                 " and of older ones, which the next pay window reads";
+        check(asked == std::vector<std::string>{want} && came.size() == 1 &&
+                      came[0].find("complete: those of 19 Monero block(s) came in ") != std::string::npos,
+              "oldwant: the log says once what is asked for, and once that it is complete: \"" + (came.empty() ? "" : came[0]) + "\"");
+        // what it gives to a peer that asks: a line at once, and what follows within the minute in one more
+        const std::vector<std::uint8_t> ask = *pb::encode_getbuckets(pb::GetBuckets{0, left, kLaneB0, kLaneB0 + 3});
+        for (int k = 0; k < 3; ++k) o->give(ask);
+        const std::size_t one = o->said("relay: old shares: served").size();
+        for (std::uint64_t k = 0; k <= pb::kSecondsPerMinute; ++k) o->second();
+        const std::vector<std::string> served = o->said("relay: old shares: served");
+        check(one == 1 && served.size() == 2 && served[0].find("those of 4 Monero") != std::string::npos
+                      && served[1].find("those of 8 Monero") != std::string::npos,
+              "oldwant: what it serves is said once a minute at most (" + std::to_string(one) + ", then " +
+                      std::to_string(served.size()) + " lines)" + (served.empty() ? "" : ": \"" + served.back() + "\""));
     }
     {  // from a tip that the pool left
         const std::unique_ptr<StartedJoined> o = started_joined(h, net, bare, {serve(b)});

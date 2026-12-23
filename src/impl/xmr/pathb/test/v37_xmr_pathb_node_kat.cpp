@@ -2023,13 +2023,36 @@ void behindlines() {
     const std::string some = pb::template_rows_reason(t, r);
     t.bins_got = 15;
     const std::string more = pb::template_rows_reason(t, r);
+    const bool old_word = pb::waits_for_old_shares(t);
     t.fetch = pb::Hash32{};
     const std::string head = "the pay window of the next share reads the pool's shares of Monero block 3500123 and of older ones, "
-                             "and this node does not hold them: it asks its peers for them";
+                             "and this node does not hold them: it asks every peer it is linked to for them";
     const std::string tail = ". Its miners get work when the last ones are here; only a node that holds the pool's older shares "
                              "can give them";
     check(none_yet == head + tail && some == head + " (those of 8 blocks or more came so far)" + tail && more == some,
           "behindlines: shares of the pool are missing: \"" + some + "\"");
+    {  // the status word for that wait is its own, and the line of every start says how the old shares stand
+        pb::TemplateLineState last;
+        const std::optional<std::string> l = pb::template_change_line(last, t.status, some, pb::kTemplateOldSharesWord);
+        const bool block = pb::waits_for_old_shares(t);  // no carrier to ask at
+        const pb::BinStore s(pb::kRuledLaneParams, 64, pb::Hash32{}, kLaneB0);
+        const std::string start = pb::old_shares_line(s, 2);
+        check(old_word && !block && l && *l == "template: none -- waiting for old shares of the pool: " + some
+                      && start == "old shares: at this start: those of 0 Monero block(s) are older than this node's first one: 0 read "
+                                  "from its disk, 2 there without a proof, 0 to ask for when a window reads them",
+              "behindlines: that wait has a word of its own, and a start says how many old shares it has: \"" + start + "\"");
+        const pb::StoreRoom r{1200, 34, "/pool/store"};
+        pb::StoreRoom broken = r;
+        broken.failed = true;
+        check(pb::store_room_line(r) == "store: too little free room to take over the pool's chain: the old shares that this node "
+                                        "keeps need 1200 bytes more, and 34 bytes are free in /pool/store. Nothing was written and "
+                                        "nothing was deleted, and the miners of this node get no work. Make room: it goes on by "
+                                        "itself, without a restart"
+                      && pb::store_room_line(broken).find("a write failed") != std::string::npos
+                      && pb::store_room_line(broken).find("start it again") != std::string::npos
+                      && pb::store_room_reason(r) == "1200 bytes free in /pool/store are needed",
+              "behindlines: too little room on the disk: the bytes needed, the bytes free and the store's path");
+    }
     t.status = pb::TemplateStatus::Ok;
     t.window.defer = pb::WindowDefer::MissingBlock;
     check(silent && pb::template_rows_reason(t, r).empty(), "behindlines: no word for a deferral that is not about the rows, none without one");

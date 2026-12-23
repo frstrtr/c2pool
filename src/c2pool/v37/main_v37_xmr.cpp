@@ -1404,6 +1404,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     io = relay->bind_io(std::move(io));
 
     std::unique_ptr<pb::PathbNode> node;
+    const std::uint64_t old_apart = lr.state ? lr.state->below_apart : 0;
     if (lr.fault == pb::StoreFault::NoHead) {
         node = std::make_unique<pb::PathbNode>(nc, io, kv.get());
         std::printf("store: %s empty: position 0 = (pool_id, H + 1 = %llu)\n", store_dir.string().c_str(),
@@ -1429,6 +1430,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         // the joiner path
         std::printf("%s\n", pb::store_failed_lines(store_dir.string(), started, depth_floor).c_str());
     }
+    std::printf("%s\n", pb::old_shares_line(node->store(), old_apart).c_str());
     if (node->sign_refused()) {  // the loaded store holds a chain and the sign could not say so: nothing has started
         std::printf("%s\n", pb::launch_sign_refused_line(sign).c_str());
         backend->stop();
@@ -1890,6 +1892,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     o2::PortReopener port(poll_ms);
     pb::TemplateStatus tstatus = pb::TemplateStatus::NoTemplate;
     std::string tstatus_why;
+    bool tstatus_old = false;  // the template waits for old shares of the pool: a word of its own
+    const auto tstatus_word = [&] { return tstatus_old ? pb::kTemplateOldSharesWord : template_status_name(tstatus); };
     pb::TemplateLineState tline;  // the status and reason the template line last changed to (template_change_line)
     bool last_unverified_claims = false;
     bool template_kept = false, fork_fuse = false;
@@ -2128,6 +2132,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             if (!md) {
                 const native::MinerDataReadiness rd = backend->source().readiness();
                 tstatus = pb::TemplateStatus::Defer;
+                tstatus_old = false;
                 tstatus_why = rd.pool_warm ? ("source not ready: " + (why.empty() ? rd.why : why)) : "pool cold";
                 pb::PathbTemplate none;
                 none.status = pb::TemplateStatus::Defer;
@@ -2141,6 +2146,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 return m;
             });
             tstatus = t.status;
+            tstatus_old = pb::waits_for_old_shares(t);
             tstatus_why.clear();
             if (t.status == pb::TemplateStatus::NoRoom && room) tstatus_why = pb::store_room_reason(*room);
             fork_fuse = t.status == pb::TemplateStatus::ForkFuse;
@@ -2285,7 +2291,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             }
         }
         if (const std::optional<std::string> tl =
-                    pb::template_change_line(tline, tstatus, tstatus_why, template_status_name(tstatus)))
+                    pb::template_change_line(tline, tstatus, tstatus_why, tstatus_word()))
             std::printf("%s\n", tl->c_str());
 
         last_best = nv.best;
@@ -2297,7 +2303,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             if (mine_slot.withdraw_due(jobs)) {  // the template is withdrawn: no job is current for the miner
                 const pb::MinerWithdraw w = pb::withdraw_miner_job(*cpu_miner, on_hit);
                 std::printf("  [cpu-miner] job withdrawn: no template (%s); queued hits: %zu submitted (%zu Monero "
-                            "blocks)\n", template_status_name(tstatus), w.submitted, w.network);
+                            "blocks)\n", tstatus_word(), w.submitted, w.network);
             }
             if (!gate_closed) {
                 if (const std::optional<strat::TemplateJob> mt = mine_slot.next(jobs)) {
@@ -2369,7 +2375,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         cur ? hex_of(cur->window.mmr_root).substr(0, 16).c_str() : "-",
                         static_cast<unsigned long long>(nv.leaf_count), nv.pending, nv.deferred,
                         static_cast<unsigned long long>(nv.sw.last_repended), static_cast<unsigned long long>(nv.sw.last_lost),
-                        static_cast<unsigned long long>(nv.sw.switches), template_status_name(tstatus),
+                        static_cast<unsigned long long>(nv.sw.switches), tstatus_word(),
                         tstatus_why.empty() ? "" : tstatus == pb::TemplateStatus::WaitingForChain ? ": " : " ", tstatus_why.c_str(),
                         static_cast<unsigned long long>(templates));
             std::printf("%s\n", pb::status_time_line(status_t_ms).c_str());
@@ -2652,7 +2658,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             w.pathb.switches = nv.sw.switches;
             w.pathb.template_status = nv.room                      ? pb::store_room_line(*nv.room)
                                       : lane_state.late_since != 0 ? LaneSuspendState::late_line(lane_state.late_since)
-                                                                 : template_status_name(tstatus);
+                                                                 : tstatus_word();
             w.pathb.hold = nv.hold.hold;
             w.pathb.fork_fuse = fork_fuse;
             w.pathb.template_kept = template_kept;

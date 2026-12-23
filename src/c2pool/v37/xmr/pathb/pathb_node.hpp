@@ -291,6 +291,7 @@ enum class FrameToken : std::uint8_t { None, Drop, Strike };
 struct ServeResult {
     FrameToken token = FrameToken::None;
     std::vector<std::vector<std::uint8_t>> frames;
+    std::uint64_t bins = 0;  // the sealed bins that the frames hold
 };
 
 // An FC_BUCKETS frame at this node: NodeInternal (the store poisoned: nothing
@@ -2221,7 +2222,7 @@ public:
         // above the tree's lowest node (position 0, or a joined or pruned tree's root, its parent not held)
         if (const CarrierNode* at = tree_->find(q.at); at != nullptr && at->pos > tree_->genesis().pos)
             if (const CarrierNode* par = tree_->find(at->parent)) s_parent = encode_ratchet_state(par->rs);
-        out.frames = serve_buckets(*store_, q, s_parent, cfg_.bucket_policy.frame_bytes, max_bytes);
+        out.frames = serve_buckets(*store_, q, s_parent, cfg_.bucket_policy.frame_bytes, max_bytes, nullptr, Hash32{}, &out.bins);
         std::uint64_t bytes = 0;
         for (const std::vector<std::uint8_t>& f : out.frames) bytes += f.size();
         budget_.sent(peer, bytes, now_s);
@@ -3054,6 +3055,8 @@ public:
         }
         return BinsWanted{n.at, n.bin};
     }
+    // A template waited for such bins and none stood since.
+    bool bins_missing() const noexcept { return template_bins_.has_value(); }
     // Nobody served the one bin asked at this carrier: the want goes on at the other one of the two that a peer can have it
     // at, the best tip or the deepest one above the journal's base: a peer's oldest carriers go with time, and its newest
     // can be of another branch. Neither of the two moves while the want stands: a share on this tip has the same window, so
