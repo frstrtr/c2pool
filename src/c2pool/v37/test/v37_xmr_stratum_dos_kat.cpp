@@ -139,7 +139,9 @@
 //   SD45 the queue handed over at the ordered stop (take_over): every submit
 //        that nobody has hashed is named once, by its job, nonce and number,
 //        and stays queued; then the ones that claim a Monero block are hashed
-//        (drain_claims); one that the node cannot hash is named again
+//        (drain_claims); one that the node cannot hash is named again, and so
+//        is one with proven work whose job was taken back meanwhile ("Stale
+//        share"); the most that can be queued
 // (The verification times, bounds and waits in SD9-SD45 are test inputs.)
 // Nonzero exit on any failure.
 // ===========================================================================
@@ -2377,8 +2379,9 @@ int main() {
     }
 
     // ── SD45 the queue handed over at the ordered stop ──────────────────────
-    for (const bool keyed : {true, false}) {
-        const std::string leg = keyed ? "SD45 " : "SD45 (no hash can be made) ";
+    for (const int how : {0, 1, 2}) {
+        const bool keyed = how != 1, stale = how == 2, kept = keyed && !stale;
+        const std::string leg = kept ? "SD45 " : stale ? "SD45 (its job is taken back) " : "SD45 (no hash can be made) ";
         Rig R(opts());
         R.tpl.net_target = 1;   // test input: a result of zeros meets it, the hashes computed (top word 2) do not
         R.ver.weighs = true;
@@ -2402,7 +2405,7 @@ int main() {
         const auto nonces = [](const std::vector<o2::StratumListener::Unjudged>& v) {
             std::string s;
             std::set<std::uint32_t> in;
-            for (const auto& u : v) in.insert(u.template_id == 1 ? u.nonce : 0);
+            for (const auto& u : v) in.insert(u.template_id == 1 ? u.nonce >> 24 : 0);   // the nonce's bytes are sent as written
             for (const std::uint32_t x : in) s += std::to_string(x) + " ";
             return s + "of " + std::to_string(v.size());
         };
@@ -2413,11 +2416,12 @@ int main() {
               first + ", claims " + std::to_string(claims));
         R.ver.allow(-1);
         R.ver.keyed = keyed;
+        R.tpl.withdrawn = stale;
         const std::size_t drained = R.L.drain_claims();
         const std::string left = nonces(R.L.take_over());
-        check((leg + "then the one that claims a Monero block is verified, and what has no hash after that is named").c_str(),
+        check((leg + "then the one that claims a Monero block is verified, and what has no verdict after that is named").c_str(),
               drained == 1 && R.L.claims_queued() == 0 && R.ver.hashes.load() == (keyed ? 3 : 2) &&
-                  R.sink.shares.load() == (keyed ? 3 : 2) && left == (keyed ? "21 22 23 of 3" : "11 21 22 23 of 4"),
+                  R.sink.shares.load() == (kept ? 3 : 2) && left == (kept ? "21 22 23 of 3" : "11 21 22 23 of 4"),
               left + ", drained " + std::to_string(drained));
         R.L.stop();
         const std::vector<std::string> log = R.L.drain_log();
@@ -2425,6 +2429,9 @@ int main() {
               count_lines(log, "3 queued submit(s) handed over, not verified") == 1 && count_lines(log, "dropped, not verified") == 0);
         if (fd >= 0) ::close(fd);
     }
+    // 256 connections with 24 each, as many of closed ones, and of each of these 512 one claim more
+    check("SD45 the most submits that the default options can have queued",
+          o2::StratumListener::queue_most(o2::StratumListenerOptions{}) == 2 * 256 * 24 + 2 * 256);
 
     std::printf("== v37_xmr_stratum_dos_kat: %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
     return fails ? 1 : 0;

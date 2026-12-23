@@ -1265,7 +1265,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     pb::configure_depths(nc, started, depth_asked);
     pb::LoadResult& lr = started.lr;
     // the node's own shares that waited at its last ordered stop, read before the store can be moved aside
-    pb::WaitingSharesFile waiting_file(pb::waiting_shares_path(store_dir.string()), nc.identity.chain_id, nc.buffers, nc.p);
+    pb::WaitingSharesFile waiting_file(
+            pb::waiting_shares_path(store_dir.string()), nc.identity.chain_id, nc.buffers, nc.p,
+            pb::waiting_rows_most(nc.p, o2::StratumListener::queue_most(o2::StratumListenerOptions{})));
     std::string waiting_why;
     std::vector<pb::WaitingShare> waited = waiting_file.read(unix_now_s(), waiting_why);
     if (!waiting_why.empty()) std::printf("store: %s\n", waiting_why.c_str());
@@ -1572,6 +1574,19 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                  " f_spend=" + std::to_string(f_spend) + " B=" + std::to_string(base) + " Z=" + std::to_string(zone);
         std::lock_guard<std::mutex> lk(found_mtx);
         found_new.push_back(std::move(f));
+    };
+    // the lines of the blocks found since the last call: each pass, and at the stop (this thread)
+    const auto say_found = [&] {
+        std::deque<FoundLine> fl;
+        {
+            std::lock_guard<std::mutex> lk(found_mtx);
+            fl.swap(found_new);
+        }
+        for (FoundLine& f : fl) {
+            std::printf("%s\n", f.line.c_str());
+            found_web.push_front(std::move(f.web));
+            while (found_web.size() > 64) found_web.pop_back();
+        }
     };
     // A Monero block is published only on a parent the native index holds verified and the own-fork guard did not
     // abandon (a job built before the abandon, or on a parent no longer held, is not published).
@@ -2308,18 +2323,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             }
             for (const std::string& l : lines) std::printf("  %s\n", l.c_str());
         }
-        {
-            std::deque<FoundLine> fl;
-            {
-                std::lock_guard<std::mutex> lk(found_mtx);
-                fl.swap(found_new);
-            }
-            for (FoundLine& f : fl) {
-                std::printf("%s\n", f.line.c_str());
-                found_web.push_front(std::move(f.web));
-                while (found_web.size() > 64) found_web.pop_back();
-            }
-        }
+        say_found();
         if (rules_clock.due(nv.hold.unknown_at, now))
             std::printf("%s\n", pb::unknown_rules_line(*nv.hold.unknown_at, nv.pos, P.carrier_interval_s).c_str());
         std::fflush(stdout);  // the pass's log lines
@@ -2665,23 +2669,20 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     sops.run_kept = [&] {
         for (const pb::NodeEventResult& r : own_runner.run_kept()) count_own(r);
     };
-    std::vector<o2::StratumListener::Unjudged> submits;  // the queued ones that no hash was made for
+    std::vector<o2::StratumListener::Unjudged> submits;  // the queued ones that have no verdict (take_over)
     sops.take_over = [&] { submits = listener.take_over(); };
     sops.keep = [&](bool last) {
         const pb::StopShares s = pb::waiting_at_stop(*relay, own_runner, jobs, submits);
         const pb::WaitingSharesFile::Kept k = waiting_file.write(s.rows);
-        if (last) {
-            if (const std::string l = pb::waiting_kept_line(k, s.no_job, waiting_file.path()); !l.empty())
-                std::printf("%s\n", l.c_str());
-        } else if (const std::size_t claims = listener.claims_queued(); claims != 0) {
-            std::printf("stop: %zu waiting own share(s) on the disk; %zu queued submit(s) that claim a Monero block are hashed "
-                        "now\n", k.kept, claims);
-        }
+        const std::string l = last ? pb::waiting_kept_line(k, s.no_job, waiting_file.path())
+                                   : pb::waiting_first_line(k, listener.claims_queued());
+        if (!l.empty()) std::printf("%s\n", l.c_str());
         std::fflush(stdout);
     };
     sops.run_claims = [&] {
         (void)listener.drain_claims();
-        submits = listener.take_over();  // what is left, and a claim that this node could not hash
+        submits = listener.take_over();  // what is left, and a claim that has no verdict here
+        say_found();
     };
     sops.stop_listener = [&] { listener.stop(); };
     sops.stop_keyer = [&] { rxio.keyer->stop(); };
@@ -2697,6 +2698,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             relay_log.clear();
         }
         for (const std::string& l : listener.drain_log()) std::printf("  [stratum] %s\n", l.c_str());
+        say_found();
     };
     sops.p2p_first = p2p_first;
     sops.reannounce = [&](bool last) {
@@ -2706,6 +2708,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         publisher->reannounce_parked(last);
         std::printf("publish: stop: the parked set (%zu) re-announced once: %llu reached a peer, %zu still parked\n",
                     parked, static_cast<unsigned long long>(publisher->late_reached() - late), publisher->parked());
+        say_found();
     };
     sops.stop_backend = [&] { backend->stop(); };
     const pb::OrderedStop ostop = pb::ordered_stop(sops);

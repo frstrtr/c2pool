@@ -522,7 +522,8 @@
 //   stopkeep2    ... put out by a switch, under way, at a broken store, and
 //                asked for again at the first link
 //   waitfile     the file they wait in: a full disk, a run that has not read it,
-//                a store moved aside, a damaged file
+//                a store moved aside, a damaged file, its bound, a read that
+//                throws
 //   orderedstop  the teardown's ordered stop: the intake stop, the lane
 //                gate read once, the miner's queued hits (open or closed:
 //                every hit to the sink, a Monero block's submit before its
@@ -755,6 +756,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <random>
 #include <set>
@@ -15398,9 +15400,11 @@ struct StopKeep {
         h.tick_monero();
         return j;
     }
-    pb::WaitingSharesFile file() const { return file_at(path); }
-    pb::WaitingSharesFile file_at(const std::string& p) const {
-        return pb::WaitingSharesFile(p, 0, h.config(table0(h.net)).buffers, pb::kRuledLaneParams);
+    // `most`: the rows it takes; as the daemon gives it, with a queue of 12,800 (StratumListener::queue_most).
+    static constexpr std::uint64_t kMostRows = pb::waiting_rows_most(pb::kRuledLaneParams, 12800);
+    pb::WaitingSharesFile file(std::uint64_t most = kMostRows) const { return file_at(path, most); }
+    pb::WaitingSharesFile file_at(const std::string& p, std::uint64_t most = kMostRows) const {
+        return pb::WaitingSharesFile(p, 0, h.config(table0(h.net)).buffers, pb::kRuledLaneParams, most);
     }
     // The next start of A, on a copy of its store.
     KatRelay start() { return kat_relay_loaded(h, w, *h.kvs[0], h.config(table0(h.net), true), nullptr, hide(), std::nullopt); }
@@ -15475,6 +15479,14 @@ void stopkeep() {
                   pb::own_share_waits(js, share, std::nullopt, pb::kOpenBins, /*can_judge=*/false),
           "stopkeep: a submit that came after its job was taken back is stale at a node that can judge; where the node cannot, "
           "a kept share waits on");
+    std::size_t asked = 0;
+    js.set_late_rule([&asked](const pb::Hash32&) { return ++asked != 0; });
+    const pb::StopShares three =
+            pb::waiting_at_stop(ra, runner, js, std::vector<StopKeep::Submit>{{tid, 7, 905, 0}, {tid, 7, 906, 0}, {tid, 7, 907, 0}});
+    check(asked == 1 && three.no_job == 0 && StopKeep::ids(three.rows).count(StopKeep::id_of(issued->job, 905)) == 1 &&
+                  StopKeep::ids(three.rows).count(StopKeep::id_of(issued->job, 907)) == 1,
+          "stopkeep: three submits on one job that was taken back ask the late rule once, not once each (" +
+                  std::to_string(asked) + ")");
     std::string why;
     pb::WaitingSharesFile f1 = s.file();
     const bool none = f1.read(1, why).empty() && why.empty();
@@ -15510,10 +15522,11 @@ void stopkeep() {
     (void)a3.relay->pump();
     std::size_t counted = 0;
     for (const pb::PathbNode::OwnEnd& e : a3.relay->take_own_ends()) counted += e.why.empty() && e.tag == 0 ? 1 : 0;
-    check(n3.pending().size() == 5 && n3.pending().own() == 5 && n3.verify_calls() == hashed + 6 && counted == 5 &&
+    check(n3.pending().size() == 5 && n3.pending().own() == 5 && n3.verify_calls() == hashed + 5 && counted == 5 &&
                   a3.relay->own_waiting() == 0,
-          "stopkeep: at the start each is hashed again, pending and this node's own (" + std::to_string(n3.pending().own()) +
-                  " own pending, " + std::to_string(counted) + " count)");
+          "stopkeep: at the start each is hashed again, the one that a peer gave too not twice, pending and this node's own (" +
+                  std::to_string(n3.pending().own()) + " own pending, " + std::to_string(n3.verify_calls() - hashed) +
+                  " hashed, " + std::to_string(counted) + " count)");
 
     s.w.connect(a3.node, s.b.node);
     s.w.run();
@@ -15664,7 +15677,9 @@ void stopkeep2() {
 
 // waitfile: the file of the shares that wait: a write that fails keeps what the last one wrote and says two numbers; a start
 // that has not read the file replaces nothing; a damaged file is moved aside, not deleted; a store that is moved aside takes
-// the file along and the shares read from it stay here too; no shares and no file: nothing is written.
+// the file along and the shares read from it stay here too; no shares and no file: nothing is written. More shares than the
+// file takes: those of the oldest heights stay out and the line says so; a larger file is not read into memory; a read that
+// throws ends no start; the line after the first write gives its reason at once.
 void waitfile() {
     namespace fs = std::filesystem;
     const KatNet net;
@@ -15736,6 +15751,49 @@ void waitfile() {
     check(empty && !why.empty() && kept_aside && again.kept == 5,
           "waitfile: a damaged file is moved aside whole, one line says so, and the next stop writes its own: " + why);
     fs::remove(aside, ec);
+    // the bound: 18,432 receipts that the chain can place while a height is open and 12,800 queued submits
+    pb::WaitingShare longest = rows[0];
+    longest.frame.assign(pb::kFrameHeaderBytes + 1 + static_cast<std::size_t>(s.h.config(table0(net)).buffers.receipt), 0);
+    std::vector<pb::WaitingShare> aged = rows;
+    for (std::size_t k = 0; k < aged.size(); ++k) aged[k].h = j->h + k;  // test input: the later ones on newer heights
+    pb::WaitingSharesFile small = s.file(3);
+    (void)small.read(7, why);
+    const pb::WaitingSharesFile::Kept some = small.write(aged);
+    const std::set<pb::Hash32> newest = StopKeep::ids(std::vector<pb::WaitingShare>(aged.begin() + 2, aged.end()));
+    check(StopKeep::kMostRows == 31232 && pb::encode_waiting(0, {longest}).size() == s.file(1).bytes_most() && some.kept == 3 &&
+                  some.not_kept == 2 && some.why.find("2 of the oldest block heights are left out") != std::string::npos &&
+                  StopKeep::ids(s.file(3).read(7, why)) == newest,
+          "waitfile: over the file's bound the shares of the oldest heights stay out, and one line says how many: " + some.why);
+    fs::resize_file(s.path, s.file().bytes_most() + 1, ec);
+    std::size_t loads = 0;
+    pb::WaitingSharesFile large = s.file();
+    const bool refused = !ec && large.read(8, why, [&loads](const std::string& p, std::size_t size) {
+                                        ++loads;
+                                        return pb::WaitingSharesFile::load(p, size);
+                                    }).empty();
+    check(refused && loads == 0 && why.find("more than such a file has") != std::string::npos && fs::exists(s.path + ".corrupt-8", ec) &&
+                  large.write(rows).kept == 5,
+          "waitfile: a file larger than this program writes takes no memory: it is moved aside and the start goes on: " + why);
+    fs::remove(s.path + ".corrupt-8", ec);
+    pb::WaitingSharesFile throws = s.file();
+    bool thrown = false;
+    std::size_t got = rows.size();
+    try {
+        got = throws.read(9, why, [](const std::string&, std::size_t) -> std::optional<std::vector<std::uint8_t>> {
+                        throw std::bad_alloc();
+                    }).size();
+    } catch (const std::exception&) {
+        thrown = true;
+    }
+    check(!thrown && got == 0 && why.find(std::bad_alloc().what()) != std::string::npos && fs::exists(s.path + ".corrupt-9", ec) &&
+                  throws.write(rows).kept == 5,
+          "waitfile: a read that throws ends no start: the file is moved aside, one line says why: " + why);
+    fs::remove(s.path + ".corrupt-9", ec);
+    const std::string failed = pb::waiting_first_line(first, 0), claimed = pb::waiting_first_line(first, 4);
+    check(failed.find(first.why) != std::string::npos && failed.find("5 NOT") != std::string::npos &&
+                  claimed.find(first.why) != std::string::npos && claimed.find("; 4 queued submit(s)") != std::string::npos &&
+                  pb::waiting_first_line(good, 0).empty() && !pb::waiting_first_line(good, 4).empty(),
+          "waitfile: the line after the first write gives the reason of a failed one, before any claim is hashed: " + claimed);
 }
 
 // gonelist's start: shares of B's miner, found on a job whose tip both nodes leave behind, pending at A and at B; the Monero
@@ -28661,14 +28719,17 @@ void orderedstop() {
             ops.stop_backend = [&] { order.push_back("backend"); };
             const pb::OrderedStop s = pb::ordered_stop(ops);
             std::vector<std::string> want = {"intake", "gate", "hits", "block", "share(block)", "share"};
-            for (const char* e : {"kept", "take over", "keep", "claims", "listener"}) want.push_back(e);
+            for (const char* e : {"kept", "take over"}) want.push_back(e);
+            if (p2p) want.push_back("reannounce");
+            for (const char* e : {"keep", "claims", "listener"}) want.push_back(e);
             if (p2p) want.push_back("reannounce");
             for (const char* e : {"kept", "keyer", "relay", "keep(last)", "save"}) want.push_back(e);
             if (p2p) want.push_back("reannounce(last)");
             want.push_back("backend");
             std::string got;
             for (const std::string& e : order) got += (got.empty() ? "" : ",") + e;
-            check(order == want, leg + "the order: intake stop, gate, hit run, kept, the queue taken over, the waiting shares " +
+            check(order == want, leg + "the order: intake stop, gate, hit run, kept, the queue taken over, re-announce " +
+                                         "(p2p-first only), the waiting shares " +
                                          "written, only then the claims hashed, listener, re-announce (p2p-first only), kept, " +
                                          "keyer, relay, the waiting shares written again, save, the last re-announce, native " +
                                          "node (" + got + ")");

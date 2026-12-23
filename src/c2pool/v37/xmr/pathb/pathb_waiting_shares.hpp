@@ -31,6 +31,11 @@
 // a share whose Monero parent is not held at the start still ends with its bin.
 //   A kill or a power cut writes nothing: what waited since the last ordered
 // stop is lost with it, as before.
+//   How large it gets. waiting_rows_most rows, each at most a head and the frame
+// of one body within the receipt buffer (P-10). The write holds to it: over it
+// the shares of the oldest heights stay out, as they leave a full pending set
+// first, and the stop's line says how many. The read takes no memory for a
+// larger file, which this program did not write: it is moved aside.
 //
 // Layout: magic | u8 version | u32le chain_id | u32le n |
 //         n x (u64le origin height | u32le length | frame) | sha256d of it all
@@ -56,6 +61,7 @@
 
 #include "impl/xmr/native/node/xmr_synced_file.hpp"
 #include "impl/xmr/pathb/pathb_admit.hpp"
+#include "impl/xmr/pathb/pathb_caps.hpp"  // relay_horizons
 #include "impl/xmr/pathb/pathb_relay_wire.hpp"
 
 namespace c2pool::xmr::pathb {
@@ -153,17 +159,44 @@ inline std::optional<std::vector<WaitingShare>> decode_waiting(std::span<const s
 
 inline std::string waiting_shares_path(const std::string& store_dir) { return store_dir + ".waiting"; }
 
+// The most rows of the file. Derived: the receipts that the pool's chain can place while a block height is open (P-09's
+// default, relay_horizons), and `queued`, the most submits that can wait unhashed at a stop (StratumListener::queue_most).
+// The caller gives the queue of the listener's defaults, never of a flag: a file is read by a later start, whose flags can
+// be others.
+inline constexpr std::uint64_t waiting_rows_most(const LaneParams& p, std::uint64_t queued) noexcept {
+    return relay_horizons(p).pending_cap + queued;
+}
+
 class WaitingSharesFile {
 public:
-    WaitingSharesFile(std::string path, std::uint32_t chain_id, const RelayBuffers& buffers, const LaneParams& p)
-        : path_(std::move(path)), chain_id_(chain_id), buffers_(buffers), p_(p) {}
+    WaitingSharesFile(std::string path, std::uint32_t chain_id, const RelayBuffers& buffers, const LaneParams& p,
+                      std::uint64_t most_rows)
+        : path_(std::move(path)), chain_id_(chain_id), buffers_(buffers), p_(p), most_rows_(most_rows) {}
 
     const std::string& path() const noexcept { return path_; }
+    // The most bytes of the file: the head, most_rows rows of a height, a length and a frame of one body, the digest.
+    std::uint64_t bytes_most() const noexcept {
+        const std::uint64_t row = 8 + 4 + kFrameHeaderBytes + 1 + buffers_.receipt;
+        return waiting_detail::kMagic.size() + 1 + 4 + 4 + most_rows_ * row + waiting_detail::kDigestBytes;
+    }
+
+    // The first `size` bytes of the file; none: they cannot be read.
+    static std::optional<std::vector<std::uint8_t>> load(const std::string& path, std::size_t size) {
+        std::ifstream f(path, std::ios::binary);
+        std::vector<std::uint8_t> bytes(size);
+        if (!f || !f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
+            return std::nullopt;
+        return bytes;
+    }
 
     // The rows of the file, read once at the start, before the store may be moved aside; no file: none. What cannot be read
     // as such a file is moved aside to `<file>.corrupt-<unix_s>` (-2, -3 ... if taken; nothing deleted), and the start goes
     // on without its shares: `why` says it. When it cannot be moved either it stays, and no write of this run replaces it.
-    std::vector<WaitingShare> read(std::uint64_t unix_s, std::string& why) {
+    // One larger than bytes_most() is no such file, and no memory is taken for it; whatever the read throws, the memory it
+    // could not get included, is a file that cannot be read, and no end of the start. `load`: as WaitingSharesFile::load.
+    std::vector<WaitingShare> read(std::uint64_t unix_s, std::string& why) { return read(unix_s, why, &WaitingSharesFile::load); }
+    template <class Load>
+    std::vector<WaitingShare> read(std::uint64_t unix_s, std::string& why, Load&& load) {
         namespace fs = std::filesystem;
         why.clear();
         std::error_code ec;
@@ -174,14 +207,21 @@ public:
         }
         std::optional<std::vector<WaitingShare>> rows;
         std::size_t skipped = 0;
-        {
-            std::ifstream f(path_, std::ios::binary);
+        std::string cause;
+        try {
             const std::uintmax_t size = fs::file_size(path_, ec);
-            if (f && !ec) {
-                std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
-                if (f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
-                    rows = decode_waiting(bytes, chain_id_, buffers_, p_, skipped);
+            if (!ec && size > bytes_most()) {
+                cause = " (" + std::to_string(size) + " bytes, more than such a file has)";
+            } else if (!ec) {
+                if (const std::optional<std::vector<std::uint8_t>> bytes = load(path_, static_cast<std::size_t>(size)))
+                    rows = decode_waiting(*bytes, chain_id_, buffers_, p_, skipped);
             }
+            if (rows)
+                for (const WaitingShare& w : *rows) on_disk_.insert(w.id);
+        } catch (const std::exception& e) {
+            rows.reset();
+            on_disk_.clear();
+            cause = std::string(" (") + e.what() + ")";
         }
         if (!rows) {
             std::string aside = path_ + ".corrupt-" + std::to_string(unix_s);
@@ -190,14 +230,13 @@ public:
             std::error_code moved;
             fs::rename(path_, aside, moved);
             read_ = !moved;
-            why = path_ + " cannot be read: " +
+            why = path_ + " cannot be read" + cause + ": " +
                   (moved ? "it stays there, and this node's next stop keeps no waiting share (" + moved.message() + ")"
                          : "moved aside to " + aside) +
                   "; the shares in it are NOT COUNTED";
             return {};
         }
         read_ = stands_ = true;
-        for (const WaitingShare& w : *rows) on_disk_.insert(w.id);
         if (skipped != 0)
             why = path_ + ": " + std::to_string(skipped) + " share(s) that this program does not read are NOT COUNTED";
         return std::move(*rows);
@@ -220,8 +259,8 @@ public:
     }
 
     // The file replaced by `rows`, whole. `kept`, `not_kept`: which of them stand on the disk after it, the ones that a
-    // write before put there and a failed one left there included. `why`: what failed; the stop goes on. No rows and no
-    // file: nothing is written.
+    // write before put there and a failed one left there included. `why`: what failed, or what the file does not take
+    // (most_rows); the stop goes on. No rows and no file: nothing is written.
     struct Kept {
         std::size_t kept = 0;
         std::size_t not_kept = 0;
@@ -234,18 +273,30 @@ public:
             out.why = path_ + " could not be read at the start: it stays as it is";
         } else if (!rows.empty() || stands_) {
             try {
-                const std::vector<std::uint8_t> bytes = encode_waiting(chain_id_, rows);
+                const std::vector<WaitingShare>* in = &rows;
+                std::vector<WaitingShare> newest;  // with more rows than the file takes: those of the newest heights
+                if (rows.size() > most_rows_) {
+                    newest = rows;
+                    std::stable_sort(newest.begin(), newest.end(),
+                                     [](const WaitingShare& a, const WaitingShare& b) { return a.h > b.h; });
+                    newest.resize(static_cast<std::size_t>(most_rows_));
+                    in = &newest;
+                    out.why = "the file takes " + std::to_string(most_rows_) + " shares: " +
+                              std::to_string(rows.size() - newest.size()) + " of the oldest block heights are left out";
+                }
+                const std::vector<std::uint8_t> bytes = encode_waiting(chain_id_, *in);
                 std::set<Hash32> ids;
-                for (const WaitingShare& w : rows) ids.insert(w.id);
+                for (const WaitingShare& w : *in) ids.insert(w.id);
                 const synced::SyncedFileResult r = synced::write_synced_file(path_, bytes.data(), bytes.size(), sys);
                 if (r.in_place()) {
                     on_disk_ = std::move(ids);
                     stands_ = true;
                 }
                 if (!r.ok())
-                    out.why = "cannot write " + path_ + " (" + step_name(r.failed) + synced::synced_file_errno_text(r.err) + ")";
+                    out.why += (out.why.empty() ? "cannot write " : "; cannot write ") + path_ + " (" + step_name(r.failed) +
+                               synced::synced_file_errno_text(r.err) + ")";
             } catch (const std::exception& e) {
-                out.why = "cannot write " + path_ + ": " + e.what();
+                out.why += (out.why.empty() ? "cannot write " : "; cannot write ") + path_ + ": " + e.what();
             }
         }
         for (const WaitingShare& w : rows) ++(on_disk_.count(w.id) != 0 ? out.kept : out.not_kept);
@@ -274,10 +325,21 @@ private:
     std::uint32_t chain_id_ = 0;
     RelayBuffers buffers_;
     LaneParams p_;
+    std::uint64_t most_rows_ = 0;  // waiting_rows_most
     bool read_ = false;         // this start read the file, or found none, or moved it aside: a write may replace it
     bool stands_ = false;       // a file of this node stands at path_
     std::set<Hash32> on_disk_;  // the shares in it
 };
+
+// The stop's line after the FIRST write, before the `claims` queued submits that claim a Monero block are hashed, which no
+// time bounds: how many shares are on the disk, and why some are not, said now. Empty: all are, and no claim is queued.
+inline std::string waiting_first_line(const WaitingSharesFile::Kept& k, std::size_t claims) {
+    if (claims == 0 && k.why.empty()) return {};
+    std::string s = "stop: " + std::to_string(k.kept) + " waiting own share(s) on the disk";
+    if (!k.why.empty()) s += ", " + std::to_string(k.not_kept) + " NOT (" + k.why + ")";
+    if (claims != 0) s += "; " + std::to_string(claims) + " queued submit(s) that claim a Monero block are hashed now";
+    return s;
+}
 
 // The stop's line, after the last write; empty: nothing waited. `no_job`: queued submits whose job this node holds no more,
 // or that came after their job was taken back for good.

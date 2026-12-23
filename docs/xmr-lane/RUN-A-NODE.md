@@ -943,21 +943,37 @@ judges a share from any other node. The log says both:
   are judged again; <m> more NOT COUNTED: its block height is closed in the
   pool's chain`.
 
-A share counts while its block height is open, 96 Monero blocks, about 3.2 hours:
-so start the node again soon. Its miner gets no second reply. Do not move or
-delete the file. Each clean stop replaces it, and one that a start cannot read is
-moved aside to `<file>.corrupt-<time>`. When the store itself is moved aside, the
+A share is taken in while its block height is open, 96 Monero blocks, about 3.2
+hours: so start the node again soon. It weighs what any late share weighs: in full,
+unless the pool's share in the place it was found for stands on a newer Monero
+block than it does; then nothing. Its miner gets no second reply. Do not move or
+delete the file. Each clean stop replaces it, and one that a start cannot read, or
+that is larger than this program writes, is moved aside to
+`<file>.corrupt-<time>`. When the store itself is moved aside, the
 file goes with it, and its shares are judged all the same. A kill, a crash or a
 power cut writes nothing: what waited is lost, but for what the other nodes have.
-At the stop the shares are on the disk before the ones that claim a Monero block
-are checked, so a service that ends the node after its time limit costs none.
+
+At the stop a Monero block that no peer has taken yet is offered again first
+(`--arm-order p2p-first`). Then the shares are written, and only then the ones that
+claim a Monero block are checked, so a service that ends the node after its time
+limit costs no share. With thousands of such claims it can come to that. What is
+lost then is a Monero block among the claims not checked yet, and the last save of
+the chain index, of the row weights and of the peer list; the saves before it
+stand. When the first write fails, the log gives the reason before that check
+starts.
 
 **A pool of one node.** The first new share after the start takes in up to 16 of
-the shares that waited, the oldest block heights first. When more than 16 wait
-that were found on the pool's newest share, those beyond the 16 weigh nothing once
-Monero has a new block, on average two minutes later. So before a stop look at
-`pending=` on the `status:` line. With another node linked that goes on, nothing
-of this happens: it carries them while yours is off.
+all the shares that waited, the oldest block heights first; the next ones take the
+rest, 16 at a time. That costs an older share no weight. A share that was found on
+the pool's newest share can lose its weight: it weighs nothing when it is not among
+the first 16 and the first new share stands on a newer Monero block than it does.
+When the two stand on the same Monero block it weighs in full, whatever Monero does
+later. So before a stop look at `pending=` on the `status:` line: with up to 16
+that wait in all nobody loses. With another node linked that goes on, that node
+carries the shares that yours had judged. The ones nobody had checked, and those
+that waited for a missing block or for their check, are at your node alone: they
+come back when it starts, and weigh nothing when the pool's next share stood on a
+newer Monero block than they do.
 
 **The files of a snapshot.** They stand beside each other, and a restart needs
 all of them:
@@ -1085,7 +1101,8 @@ behind Monero, when that side's newest share is about as new as its own. A node
 that is new to the pool can meet the lighter side first: for 1,152 shares after it
 joined, about 3.2 hours, it keeps the rows from the pool's start on, which it had
 before, so that it can still take the heavier side. That costs about half a megabyte
-for each day of the pool's age and ends by itself.
+for each day of the pool's age and ends by itself. A restart in that time ends it
+too: the rows are in memory only.
 `--pathb-body-keep` and `--pathb-header-keep` add no row: a node that keeps every
 share of the pool has the same rows as one that does not. They raise what the node
 keeps by itself and never lower it: with less it could not join the other side of a
