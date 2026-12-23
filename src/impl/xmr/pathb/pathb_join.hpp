@@ -962,9 +962,10 @@ public:
     bool closed(std::uint64_t peer, const Hash32& at) const { return closed_.count(Key{peer, at}) != 0; }
 
     // ---- the claimed leaves (E-72) and the re-ask (3.4) ----
-    // 'Those bins': the claimed leaves whose at header (id and digest) is not a
-    // bound carrier of the heavier chain, and those a claim-leaf mismatch
-    // entered; each asked at a carrier of that chain whose leaf_count(tip(at))
+    // 'Those bins': the claimed leaves, from the first leaf on (one below it
+    // is right on every chain the node can switch to), whose at header (id and
+    // digest) is not a bound carrier of the heavier chain, and those a
+    // claim-leaf mismatch entered; each asked at a carrier of that chain whose leaf_count(tip(at))
     // covers the bin (the first such carrier, by position).
     struct Reask {
         std::uint64_t bin = 0;

@@ -163,6 +163,7 @@
 // The KAT's view of a node's private state.
 namespace c2pool::xmr::pathb {
 struct PathbNodeTestAccess {
+    static bool knows(const PathbNode& n, const Hash32& key) { return n.refs_->count(key) != 0; }  // a payee's payout key
     static void add_pending(PathbNode& n, PendingReceipt r) { n.pending_.add(std::move(r)); }
 };
 }  // namespace c2pool::xmr::pathb
@@ -4943,6 +4944,7 @@ struct StartedJoined {
     std::unique_ptr<pb::PathbRelayNode> relay;
     std::size_t node = 0;
     bool work = false;  // a template at the last look
+    bool templates = true;  // a look makes a template
     std::uint64_t looks = 0, idle = 0;  // the looks at the template, one a tick; those without one
     std::uint64_t opened = 0, attempts = 0;
     std::string ends;
@@ -4968,6 +4970,7 @@ struct StartedJoined {
             }
         }
         links.run();
+        if (!templates) return;
         work = n().make_template(h->now).status == pb::TemplateStatus::Ok;
         ++looks;
         idle += work ? 0 : 1;
@@ -5192,7 +5195,8 @@ void oldwant() {
     grow(a, 1);
     follow(h, jd.jn.j, s, a);
     follow(h, s, jd.jn.j, a);
-    MemoryKv bare = *h.kvs.back();
+    const MemoryKv& had = *h.kvs.back();
+    MemoryKv bare = had;
     const pb::Hash32 left = a.store.best_tip();
     const std::string rows = pb::lane_keys::bbelow_prefix(0);
     for (auto it = bare.data.lower_bound(rows); it != bare.data.end() && it->first.compare(0, rows.size(), rows) == 0;)
@@ -5338,6 +5342,42 @@ void oldwant() {
                       " requests, " + std::to_string(secs) + " s)");
         check(o->clean() && o->asks().others == 0, "oldwant: a used-up minute: no strike and no ban");
     }
+    {  // a share waits for two old bins, no template is asked for, and its peer may give one frame a minute
+        MemoryKv two = bare;
+        for (std::uint64_t i = 2; i < fl; ++i) two.data[pb::lane_keys::bbelow(0, kLaneB0 + i)] = had.data.at(pb::lane_keys::bbelow(0, kLaneB0 + i));
+        KatNode next(a);
+        const pb::Hash32 id = grow(next, 1).back();
+        h.bucket_policy = pb::BucketWirePolicy{12000, 1, 12000};
+        const std::unique_ptr<StartedJoined> o = started_joined(h, net, two, {s});
+        h.bucket_policy.reset();
+        if (!o) {
+            check(false, "oldwant: a share that waits: the start");
+            return;
+        }
+        o->templates = false;
+        const std::uint64_t from = h.now;
+        o->give(frame_of(next, id));
+        const std::uint64_t first = o->asks().requests;
+        const bool parked = o->n().tree().best().id == left;
+        const bool in = o->until([&] { return o->n().tree().best().id == id; }, 3 * pb::kSecondsPerMinute);
+        const std::uint64_t secs = h.now - from, asks = o->asks().requests;
+        check(parked && first == 1 && in && asks == 2 && secs >= pb::kSecondsPerMinute - 1 && secs <= pb::kSecondsPerMinute + 2 && o->clean(),
+              "oldwant: a share that waits for old bins asks again by itself when its peer's minute is over (" + std::to_string(first) +
+                      " request at once, " + std::to_string(asks) + " in all, " + (in ? "placed" : "not placed") + " after " +
+                      std::to_string(secs) + " s)");
+        // the same wait, and the peer has these bins at its newest carrier only
+        const std::unique_ptr<StartedJoined> p = started_joined(h, net, two, {s});
+        if (!p) {
+            check(false, "oldwant: a share that waits, a peer with them at its tip only: the start");
+            return;
+        }
+        p->templates = false;
+        p->only_at = left;
+        p->give(frame_of(next, id));
+        const bool came = p->until([&] { return p->n().tree().best().id == id; }, 5);
+        check(came && p->clean(), "oldwant: a share that waits for old bins is helped by a peer that has them at its newest carrier "
+                                  "only (" + p->asks().text() + ")");
+    }
     std::printf("  oldwant: %.1f s\n", secs_since(t0));
 }
 
@@ -5413,7 +5453,10 @@ void oldkept() {
     ChainShape sb;
     sb.nonce0 = 7430000;
     KatNode a(net, kJ);
-    grow(a, 3000);
+    ChainShape many;  // the first 50 bins have shares of twenty payees, all later ones of four
+    many.payees = 20;
+    grow(a, 600, many);
+    grow(a, 2400);
     const pb::Hash32 fork = at_pos(a, 3000);
     KatNode b(a);
     grow(a, 1200);
@@ -5471,6 +5514,10 @@ void oldkept() {
                       " from the old store, " + std::to_string(st.old_left) + " not proved, " + std::to_string(count_prefix(kv, rows)) +
                       " rows of " + std::to_string(fl) + ")");
         check(claimed == fl, "oldkept: each is a claim there, as one from a peer is (" + std::to_string(claimed) + ")");
+        std::uint64_t known = 0;
+        for (std::size_t k = 4; k < 20; ++k) known += pb::PathbNodeTestAccess::knows(h[r], net.ids[k]) ? 1 : 0;
+        check(known == 16, "oldkept: the payout keys of payees that have old shares alone are known at once, without a start (" +
+                                   std::to_string(known) + " of 16)");
         const pb::Hash32 tip = b.store.best_tip();
         const std::vector<std::vector<std::uint8_t>> from = bins_served(b.store, tip, fl);
         check(from.at(0) != pb::encode_buckets_not_served(0, tip) && bins_served(h[r].store(), tip, fl) == from,
@@ -5631,9 +5678,9 @@ int main(int argc, char** argv) {
                                 {"waitfallback", waitfallback, 1},
                                 {"oldbins", oldbins, 65},    // an estimate from the joiner KAT's jc5: one long chain, one join
                                 {"oldbinsr", oldbinsr, 95},  // the same chain and join, four starts
-                                {"oldwant", oldwant, 110},   // the same chain and join, five starts
+                                {"oldwant", oldwant, 155},   // the same chain and join, eight starts
                                 {"oldserve", oldserve, 110},  // the same chain, three joins
-                                {"oldkept", oldkept, 90},    // two chains as in deep, three joins
+                                {"oldkept", oldkept, 156},   // two chains as in deep, six joins
                         },
                         argc, argv);
 }

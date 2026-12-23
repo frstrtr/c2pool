@@ -2745,6 +2745,14 @@ void below_rows() {
         none.fail_next = 1;
         const pb::CarriedBins cc = pb::carry_old_bins(none, 0, c.n->store, kFrame);
         check(!cc.written && none.data == sn.kv.data && none.fail_next == 0, "(14) a failed write is told, and the old store is as it was: " + kept(cc));
+        for (const std::string& part : {pb::lane_keys::blhash_prefix(0), pb::lane_keys::bleaf_prefix(0), below}) {
+            MemoryKv bad = sn.kv;
+            bad.scan_error = part;
+            Reloaded d = adopted(2300);
+            const pb::CarriedBins cd = d.n ? pb::carry_old_bins(bad, 0, d.n->store, kFrame) : pb::CarriedBins{};
+            check(d.n && !cd.read && !cd.written && bad.data == sn.kv.data,
+                  "(14) an old store that cannot be read to its end (" + part + "): nothing is written, and nothing may be cleared");
+        }
     }
     {
         MemoryKv o1 = cut_at(80), o2 = o1, o3 = sn.kv;

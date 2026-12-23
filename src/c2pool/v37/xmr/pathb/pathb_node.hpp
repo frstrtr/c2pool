@@ -336,7 +336,7 @@ struct JoinStep {
     SwitchReport sw;
     bool switched = false;       // the node's state is the adopted one from now on
     bool batch_written = false;  // the adoption batch committed into an empty store
-    std::uint64_t reasked = 0;   // E-72: claimed leaves asked again at a carrier of the heavier chain
+    std::uint64_t reasked = 0;   // E-72: claimed leaves, from the first leaf on, asked again at a carrier of the heavier chain
     bool reask_joiner = false;   // E-72: a re-asked leaf differed: the joiner path
     bool caught_up = false;      // a completed attempt that rule (4) did not take: caught up (the store got K_CAUGHT)
     bool adopt_caught_up = false;  // the adoption, its drain done: caught up (the store got K_CAUGHT)
@@ -1023,8 +1023,8 @@ public:
     }
     // The pair of the attempt taken from the queue and not yet applied; nullopt: none.
     const std::optional<AttemptQueue::Pair>& open_attempt() const noexcept { return joiner_->running(); }
-    // E-72: the claimed leaves wait to be asked again after a switch by the journal (a joined store, in its session or
-    // after a restart).
+    // E-72: the claimed leaves, from the first leaf on, wait to be asked again after a switch by the journal (a joined
+    // store, in its session or after a restart).
     bool reask_pending() const noexcept { return reask_pending_; }
     // 3.3a (2): the state rests on claims: no adopted state after a load failure, or the adopted state still
     // replayed to its L (no template, nothing relayed).
@@ -1071,7 +1071,7 @@ public:
 
     // One step of the joiner, in two halves (C-10). attempt_join runs on the
     // join worker: the E-72 re-ask's FC_GETBUCKETS after a switch by the
-    // journal, then the next queued (candidate, server) pair's attempt, with
+    // journal (no bin below the first leaf), then the next queued (candidate, server) pair's attempt, with
     // the JoinLink waits; it reads A (the scope, A's profile in the step that
     // records L) and changes nothing of the node. apply_join runs on the owner
     // executor: the re-asked leaves rebound or the joiner path, the attempt's
@@ -5466,7 +5466,7 @@ private:
                 }
             }
         }
-        if (joined_store()) reask_pending_ = true;  // E-72: the claimed leaves asked again at the new chain
+        if (joined_store()) reask_pending_ = true;  // E-72: the claimed leaves, from the first leaf on, asked again there
         after_best_change();
         return out;
     }

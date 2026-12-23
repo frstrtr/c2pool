@@ -66,8 +66,14 @@ public:
         r.value = it->second;
         return r;
     }
+    std::string scan_error;  // a scan of this prefix gives its first row and fails
     bool for_each_prefix(const std::string& prefix,
                          const std::function<bool(const std::string&, const std::string&)>& fn) override {
+        if (!scan_error.empty() && prefix == scan_error) {
+            const auto it = data.lower_bound(prefix);
+            if (it != data.end() && it->first.compare(0, prefix.size(), prefix) == 0) (void)fn(it->first, it->second);
+            return false;
+        }
         for (auto it = data.lower_bound(prefix); it != data.end() && it->first.compare(0, prefix.size(), prefix) == 0;
              ++it)
             if (!fn(it->first, it->second)) break;

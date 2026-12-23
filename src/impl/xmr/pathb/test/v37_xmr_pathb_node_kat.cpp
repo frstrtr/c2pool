@@ -3489,6 +3489,45 @@ void receive() {
         check(pb::PathbNodeTestAccess::abandoned(h[a]) == 0 && pb::PathbNodeTestAccess::closed(h[a]) == 0,
               "receive: a disconnect drops the peer's closed and abandoned keys");
     }
+    {  // a reply comes after its time, when the same peer is asked there for other bins: it answers the request before
+        Harness h(net);
+        h.bucket_policy = pb::BucketWirePolicy{1200, 1, 12000};
+        const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+        for (int i = 0; i < 80; ++i) {
+            h.tick_monero(2);
+            h.mine(a, static_cast<std::size_t>(i % 3), 300 + i);
+        }
+        const pb::Hash32 at = h[a].tree().best().id;
+        const std::uint64_t b0 = h[a].store().b0();
+        h.q.clear();
+        const auto reply = [&] {
+            const Msg req = h.q.front();
+            h.q.clear();
+            return h[b].serve_getbuckets(a, req.frame, h.now).frames;
+        };
+        const bool first = h[a].request_buckets(b, at, b0, b0 + 9, h.now);
+        const std::vector<std::vector<std::uint8_t>> late = reply();
+        h.now += pb::kAbandonTimeoutDefault + 1;
+        const std::size_t over = h[a].tick(h.now);
+        const bool shut = !h[a].request_buckets(b, at, b0 + 5, b0 + 9, h.now);
+        h.now += pb::kSecondsPerMinute;
+        const bool again = h[a].request_buckets(b, at, b0 + 5, b0 + 9, h.now);
+        h.q.clear();
+        const pb::BucketsEventResult u = h[a].on_buckets(b, late.at(0), h.now);
+        check(first && over == 1 && shut && again && u.frame.verdict == pb::BucketsFrameVerdict::NotServed && u.frame.strike == 0
+                      && h[a].open_assemblies() == 0,
+              "receive: a reply later than its time and than the minute after it, to a peer asked again: no strike, not served");
+        h.now += pb::kSecondsPerMinute;
+        const bool third = h[a].request_buckets(b, at, b0 + 5, b0 + 9, h.now);
+        bool good = third;
+        std::uint64_t bins = 0;
+        for (const std::vector<std::uint8_t>& f : third ? reply() : std::vector<std::vector<std::uint8_t>>{}) {
+            const pb::BucketsEventResult r = h[a].on_buckets(b, f, h.now);
+            good = good && r.frame.verdict == pb::BucketsFrameVerdict::Accepted;
+            bins += r.frame.bins_completed;
+        }
+        check(good && bins == 5, "receive: and a minute later it is asked again and gives them (" + std::to_string(bins) + " of 5)");
+    }
     {
         // a closed key for an `at` below the retained floor (base_pos - J_0) goes at the next best change
         KatStoreNode sn(net, 64);
