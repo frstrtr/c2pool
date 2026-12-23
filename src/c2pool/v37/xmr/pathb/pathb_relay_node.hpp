@@ -3721,21 +3721,28 @@ private:
         fx.gaps.clear();
     }
     // FC_GETBUCKETS at the named carrier (one assembly per (peer, at)): the object's sender first, then every other
-    // ready peer; none: a later carrier of the same chain (the parked frames run again when the best tip moves).
+    // ready peer, at the best tip too for an old bin; none: a later carrier of the same chain (the parked frames run again
+    // when the best tip moves).
     // Nobody can be asked now: the frames run again as well when a peer's time for that carrier, or its window, is over.
     void bucket_fetch(const Hash32& at, std::uint64_t bin, std::uint64_t prefer) {
-        if (bins_want_ && !bins_want_->asked.empty() && bins_want_->at == at && bin >= bins_want_->lo && bin <= bins_want_->hi)
-            return;  // the template's own want has asked for it; its answer runs these frames again
+        if (bins_want_ && !bins_want_->asked.empty() && bin >= bins_want_->lo && bin <= bins_want_->hi)
+            return;  // the template's own want has asked for it, at whatever carrier; its answer runs these frames again
         std::vector<std::uint64_t> order;
         const std::vector<std::uint64_t> ready = ready_peers();
         if (std::find(ready.begin(), ready.end(), prefer) != ready.end()) order.push_back(prefer);
         for (std::uint64_t q : ready)
             if (q != prefer) order.push_back(q);
-        for (std::uint64_t q : order)
-            if (node_->request_buckets(q, at, bin, bin, now_s())) {
-                st_.bucket_requests++;
-                return;
-            }
+        std::vector<Hash32> where{at};
+        // a bin below a joined store's first leaf is the same one at the best tip, and a peer may have only that carrier
+        if (const Hash32 tip = node_->store().best_tip(); node_->store().below_first_leaf(bin) && tip != at) where.push_back(tip);
+        for (const Hash32& c : where) {
+            for (std::uint64_t q : order)
+                if (node_->request_buckets(q, c, bin, bin, now_s())) {
+                    st_.bucket_requests++;
+                    return;
+                }
+            if (node_->buckets_open(c)) break;
+        }
         bucket_stalled_ = true;
         const std::uint64_t now = now_s();
         bucket_wake_s_ = now + kSecondsPerMinute;
@@ -3746,10 +3753,11 @@ private:
     // first, and twice the last run once that has come, so that no more bins are asked beyond the last one the window reads
     // than came before. The peer that served the last run is asked first; while it is silent another one is asked beside it
     // at the pace of the node's other wants (ctx_retry_ms), and one whose answer came later than another's goes to the end.
-    // A run that nobody served whole is halved: a peer may hold its newer bins only. A peer without the bins, or silent for
+    // A run that nobody served whole is halved: a peer may hold its newer bins only; one bin that nobody served is asked at
+    // the other of two carriers, the deep one and the newest (PathbNode::bins_elsewhere). A peer without the bins, or silent for
     // P-53, is asked again after one window of the bucket requests, and one whose window is used up when that ends; none of
     // it is a fault. The want ends when the window has its bins or the best tip needs them no more; as long as nobody has
-    // them, it asks each peer once a window. The parked frames that wait for the same bins run again as these come.
+    // them, it asks each peer once a window at each of the two carriers. The parked frames that wait for the same bins run again as these come.
     // `from`: the peer whose frame was just read.
     void drive_bin_want(std::optional<std::uint64_t> from = std::nullopt) {
         const std::vector<std::uint64_t> ready = ready_peers();
@@ -3787,6 +3795,7 @@ private:
         if (open && now_ms() < w.asked_ms + o_.ctx_retry_ms) return;
         if (!open && !w.asked.empty()) {  // every ask of this run has ended without its newest bin
             bins_run_ = std::max<std::uint64_t>(1, (w.hi - w.lo + 1) / 2);
+            if (w.lo == w.hi) w.at = node_->bins_elsewhere();
             w.asked.clear();
         }
         if (w.asked.empty()) w.lo = node_->bins_from(w.hi, bins_run_);

@@ -4931,6 +4931,7 @@ struct StartedJoined {
     MultiServerLinks links;
     std::vector<std::pair<std::uint64_t, std::vector<std::uint8_t>>> bucket_asks;  // the bucket requests sent: peer, frame
     std::uint64_t slow_s = 0;  // peer 1 answers a bucket request so many seconds late
+    std::optional<pb::Hash32> only_at;  // a peer serves buckets at this carrier only
     std::deque<std::pair<std::uint64_t, std::vector<std::uint8_t>>> late;  // its replies on the way: when they come
     std::unique_ptr<pb::PathbRelayNode> relay;
     std::size_t node = 0;
@@ -5015,6 +5016,9 @@ std::unique_ptr<StartedJoined> started_joined(Harness& h, const JoinNet& net, co
     o->links.on_reply = [p](std::uint64_t peer, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
         if (req[0] != pb::kOpFcGetBuckets) return;
         p->bucket_asks.emplace_back(peer, req);
+        pb::GetBuckets q;
+        if (p->only_at && pb::decode_getbuckets(req, 0, q) == pb::BucketsWireError::None && q.at != *p->only_at)
+            out = {pb::encode_buckets_not_served(0, q.at)};
         if (peer != 1 || p->slow_s == 0) return;
         for (std::vector<std::uint8_t>& f : out) p->late.emplace_back(p->h->now + p->slow_s, std::move(f));
         out.clear();
@@ -5268,15 +5272,30 @@ void oldwant() {
         const pb::PathbTemplate t = o->n().make_template(h.now);
         std::printf("  oldwant: a peer with the newer ones: %llu request(s) at once, %llu in two minutes; %s\n",
                     (unsigned long long)first, (unsigned long long)then, o->text().c_str());
-        check(got == 9 && first == 9, "oldwant: a peer that has the newer nine gives them, the runs halved to what it has (" +
+        check(got == 9 && first == 10, "oldwant: a peer that has the newer nine gives them, the runs halved to what it has (" +
                                               std::to_string(got) + " held, " + std::to_string(first) + " requests)");
-        check(then == 2 && !o->work && o->clean() && t.bins_got == 9 && t.bins_first == kLaneB0 + 18,
-              "oldwant: while nobody has the others it asks once a minute, and the template says what is missing (" +
+        check(then == 4 && !o->work && o->clean() && t.bins_got == 9 && t.bins_first == kLaneB0 + 18,
+              "oldwant: while nobody has the others it asks at each of the two carriers once a minute, and the template says "
+              "what is missing (" +
                       std::to_string(then) + " in two minutes, " + std::to_string(t.bins_got) + " received)");
         o->links.servers[0] = s;
         const auto [over, secs] = wait(*o, left, kLong);
         check(over && secs <= pb::kSecondsPerMinute + 2 && o->clean(),
               "oldwant: a peer that has them later gives them within a minute (" + std::to_string(secs) + " s)");
+    }
+    {  // a peer that has the bins at its newest carrier only: it began to hold them long after the others
+        const std::unique_ptr<StartedJoined> o = started_joined(h, net, bare, {s});
+        if (!o) {
+            check(false, "oldwant: a peer with them at its tip only: the start");
+            return;
+        }
+        o->only_at = left;
+        const auto [over, secs] = wait(*o, left, kLong);
+        std::printf("  oldwant: a peer with them at its tip only: %s after %llu s; %s\n", over ? "work" : "no work",
+                    (unsigned long long)secs, o->text().c_str());
+        check(over && secs <= 5 && o->asks().bins.size() == 19 && o->asks().requests == 6 && o->clean(),
+              "oldwant: a peer that does not serve them at the deep carrier is asked at the newest one, and gives them (" +
+                      std::to_string(secs) + " s, " + o->text() + ")");
     }
     {  // one frame of 12,000 bytes a minute
         h.bucket_policy = pb::BucketWirePolicy{12000, 1, 12000};

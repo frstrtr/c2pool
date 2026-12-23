@@ -3010,6 +3010,16 @@ public:
         }
         return BinsWanted{n.at, n.bin};
     }
+    // Nobody served the one bin asked at this carrier: the want goes on at the other one of the two that a peer can have it
+    // at, the best tip or the deepest one above the journal's base: a peer's oldest carriers go with time, and its newest
+    // can be of another branch. Neither of the two moves while the want stands: a share on this tip has the same window, so
+    // it waits for the same bins. So a peer without the bins is asked once a window at each.
+    Hash32 bins_elsewhere() {
+        if (!template_bins_) return Hash32{};
+        TemplateBins& n = *template_bins_;
+        n.at = n.at == store_->best_tip() ? store_->bucket_at(n.bin) : store_->best_tip();
+        return n.at;
+    }
     // The run of bins to ask for that ends at the missing bin `hi`: its first one. At most `n` bins, none held, and no more
     // than one frame holds at the size of the largest one received (a reply of several frames can pass the minute's bytes).
     std::uint64_t bins_from(std::uint64_t hi, std::uint64_t n) const {
