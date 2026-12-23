@@ -11335,13 +11335,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                                " an oracle (re)seed -- store inert,"
                                                " callers unchanged.";
                         };
-                        pio.on_folded = [w, mnl, &ioc](uint32_t h, const uint256& bh,
+                        pio.on_folded = [w, mnl, m = maintainer.get(), &ioc](
+                                            uint32_t h, const uint256& bh,
                                             const dash::coin::BlockType& blk,
                                             const rp::FoldResult& fr) {
                             w->on_folded(h, bh, blk, fr);
                             // The replay may be waiting for exactly this list.
                             if (mnl->bridging_active())
                                 boost::asio::post(ioc, [mnl]() { mnl->on_store_advanced(); });
+                            // The block is the tip we serve on: does the
+                            // payment queue in use name the same next payee?
+                            else if (m && h == m->serve_tip_height())
+                                boost::asio::post(ioc, [m]() { m->on_payee_store_advanced(); });
                         };
                         // members_for FALLBACK (design §4.2 item 1): a set the
                         // quorum lane cannot derive (a straddle quorum, or any
@@ -11377,6 +11382,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         dml_lanes->oracle.store(pose_oracle.get(),
                                                 std::memory_order_release);
                         auto* po = pose_oracle.get();
+                        if (maintainer)
+                            maintainer->set_payee_store(
+                                {[po](uint32_t h, const uint256& bh) {
+                                     return po->next_payee(h, bh);
+                                 },
+                                 [po]() {
+                                     std::vector<std::pair<uint256, dash::coin::MNState>> list;
+                                     list.reserve(po->entries().size());
+                                     for (const auto& [protx, st] : po->entries())
+                                         list.emplace_back(protx, rp::to_payee_state(st));
+                                     return list;
+                                 }});
                         mn_ckpt_lane->set_on_anchor_snapshot(
                             [po](const dash::coin::vendor::CSimplifiedMNList& asml,
                                  uint32_t /*anchor_h*/) { po->on_anchor_sml(asml); });
@@ -11543,7 +11560,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         auto p = po->progress();
                         if (!p) return std::nullopt;
                         return dash::coin::MnCheckpointLane::StoreProgress{
-                            p->height, p->buffer, p->stand_still_ms, std::move(p->waiting_for)};
+                            .height = p->height, .buffer = p->buffer,
+                            .stand_still_ms = p->stand_still_ms, .refetch_ms = p->refetch_ms,
+                            .waiting_for = std::move(p->waiting_for)};
                     });
                     // A saved state is taken up before the replay looks at it.
                     if (pose_oracle) pose_oracle->take_up_saved_state();
@@ -13172,6 +13191,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     && maintainer->mn_source_daemonless();
                 const int32_t bcl = node_coin_state.best_cl_height();
                 const int32_t cp  = node_coin_state.credit_pool_height();
+                const auto pc = maintainer
+                    ? maintainer->payee_check_stats()
+                    : dash::coin::CoinStateMaintainer::PayeeCheckStats{};
                 std::ostringstream shape;
                 shape << (d.viable ? "serve" : "decline") << '|' << d.cause
                       << '|' << ht << hm << '|' << src << '|'
@@ -13204,6 +13226,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         << " payee_cursor="
                         << node_coin_state.mnstates().last_applied_height() << "/"
                         << (header_chain ? header_chain->height() : 0)
+                        // The next payee beside the masternode store: heights
+                        // that agreed / lists taken from it / heights refused,
+                        // and heights refused because the payee was not certain.
+                        << " payee_check=" << pc.same << "/" << pc.taken << "/"
+                        << pc.refused
+                        << " payee_uncertain="
+                        << node_coin_state.payee_uncertain_declines()
                         << " mn_entries=" << node_coin_state.mnstates().size()
                         << " sml=" << (node_coin_state.have_sml() ? "ok" : "absent")
                         << " sml_h="

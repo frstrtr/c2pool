@@ -692,6 +692,7 @@ TEST(DashPoseOracleFeeder, TellsHowFarItIsAndWhatItWaitsFor)
     EXPECT_EQ(p->height, 99u) << "the list as of the anchor is not there yet";
     EXPECT_EQ(p->buffer, 256u);
     EXPECT_EQ(p->stand_still_ms, 930'000);
+    EXPECT_EQ(p->refetch_ms, 30'000);
     EXPECT_EQ(p->waiting_for, "the list it starts from");
 
     ch.seed_via_lane();
@@ -718,6 +719,7 @@ TEST(DashPoseOracleFeeder, TellsHowFarItIsAndWhatItWaitsFor)
     p = ch.feeder->progress();
     ASSERT_TRUE(p.has_value());
     EXPECT_EQ(p->stand_still_ms, 7050);
+    EXPECT_EQ(p->refetch_ms, 50);
     EXPECT_EQ(p->buffer, 9u);
 }
 
@@ -813,6 +815,35 @@ TEST(DashPoseOracleFeeder, OracleAnswersOnlyAtTheTemplateTip)
     EXPECT_FALSE(ch.feeder->oracle_bounds(102, ch.chain[102], ch.b).has_value());
 }
 
+TEST(DashPoseOracleFeeder, NamesTheNextPayeeOnlyForTheBlockItStandsOn)
+{
+    SynthChain ch;
+    Shadow sh(ch);
+    EXPECT_FALSE(ch.feeder->next_payee(0, uint256())) << "no list yet";
+    ch.seed_via_lane();
+    ASSERT_TRUE(ch.feeder->seeded());
+    EXPECT_FALSE(ch.feeder->next_payee(100, ch.chain[100]))
+        << "no block has confirmed the payment order of this list yet";
+
+    auto b101 = ch.make(101, {}, sh.eng);
+    sh.fold(b101, 101);
+    ch.feeder->on_block(b101, 101);
+    ASSERT_EQ(ch.eng.height(), 101u);
+    const auto next = ch.feeder->next_payee(101, ch.chain[101]);
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next, sh.eng.project_payee(102));
+    EXPECT_EQ(ch.feeder->entries().size(), sh.eng.size());
+    EXPECT_FALSE(ch.feeder->next_payee(100, ch.chain[100]));
+    EXPECT_FALSE(ch.feeder->next_payee(102, ch.chain[101]));
+    EXPECT_FALSE(ch.feeder->next_payee(101, raw256(0x55))) << "another block at the same height";
+
+    auto b102 = ch.make(102, {}, sh.eng);     // pays exactly the one it named
+    sh.fold(b102, 102);
+    ch.feeder->on_block(b102, 102);
+    ASSERT_EQ(ch.eng.height(), 102u);
+    EXPECT_NE(ch.feeder->next_payee(102, ch.chain[102]), next);
+}
+
 TEST(DashPoseOracleFeeder, PersistsV4AndResumesOnlyWhenTheBlockIsOnOurHeaderChain)
 {
     const std::string path =
@@ -896,7 +927,10 @@ TEST(DashPoseOracleFeeder, RollsBackOnReorgFromTheInMemoryRing)
     EXPECT_EQ(ch.feeder->stats().rollbacks, 1u);
     EXPECT_EQ(ch.eng.height(), 102u);
     EXPECT_EQ(ch.eng.block_hash(), ch.chain[102]);
+    EXPECT_FALSE(ch.feeder->next_payee(102, ch.chain[102]))
+        << "a list taken up again names nobody before the next block confirms it";
     ch.feeder->on_block(alt, 103);
+    EXPECT_TRUE(ch.feeder->next_payee(103, ch.chain[103]));
     EXPECT_EQ(ch.eng.height(), 103u);
     EXPECT_EQ(ch.eng.block_hash(), ch.chain[103]);
 }

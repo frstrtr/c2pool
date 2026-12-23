@@ -406,14 +406,11 @@ public:
         uint32_t    height{0};          // the last block the store has folded
         uint32_t    buffer{0};          // bodies it keeps ahead of that
         int64_t     stand_still_ms{0};  // a longer stop is not a normal wait
+        int64_t     refetch_ms{0};      // when it asks again for a body
         std::string waiting_for;        // for the log
     };
     using StoreProgressFn = std::function<std::optional<StoreProgress>()>;
     void set_store_progress_fn(StoreProgressFn fn) { m_store_progress = std::move(fn); }
-
-    /// Without open places the store's list only confirms the set, so a publish
-    /// waits no longer than this for a store that stands still.
-    static constexpr int64_t kConfirmStandStillMs = 30'000;
 
     /// The store reached a new height: go on with whatever waited for it. Not
     /// from inside the store's own call; post it.
@@ -4617,9 +4614,10 @@ public:
     // ── THE REPLAY STAYS WITH ITS STORE (see set_store_progress_fn) ───────
     enum class StoreAt { Reached, Coming, Gone };
 
-    /// Where the store stands against the list as of `want`. `limit_ms`: how
-    /// long it may stand still (0 = its own limit).
-    StoreAt store_at(uint32_t want, int64_t limit_ms = 0)
+    /// Where the store stands against the list as of `want`. `only_confirms`: the
+    /// list would change nothing that is known to be open, so a store that stands
+    /// still is given one repeated request for its next body, not its own limit.
+    StoreAt store_at(uint32_t want, bool only_confirms = false)
     {
         if (!m_store_progress) return StoreAt::Gone;
         const auto p = m_store_progress();
@@ -4634,7 +4632,7 @@ public:
         m_store_lacks   = p->waiting_for;
         if (p->height >= want) return StoreAt::Reached;
         if (want - p->height > p->buffer) return StoreAt::Gone;
-        const int64_t limit = limit_ms != 0 ? limit_ms : p->stand_still_ms;
+        const int64_t limit = only_confirms ? p->refetch_ms : p->stand_still_ms;
         return now - m_store_moved_at < limit ? StoreAt::Coming : StoreAt::Gone;
     }
 
@@ -4687,7 +4685,7 @@ public:
     {
         const uint32_t as_of = m_next - 1;
         const size_t   open  = m_machine.uncertain_places();
-        const auto     at    = store_at(as_of, open != 0 ? 0 : kConfirmStandStillMs);
+        const auto     at    = store_at(as_of, /*only_confirms=*/open == 0);
         if (at == StoreAt::Coming) return false;
         std::string why = "it does not follow this replay";
         if (at == StoreAt::Reached && m_gap_repair) {
@@ -4706,11 +4704,12 @@ public:
             }
             why = rep.error.empty() ? "refused" : rep.error;
         }
-        if (open != 0)
-            LOG_WARNING << "[MN-CKPT] " << open << " masternode(s) have more than one"
-                           " possible place in the payment queue as of h=" << as_of
-                        << ", and the masternode store has no list (" << why
-                        << "): no template is served while one of them is first";
+        LOG_WARNING << "[MN-CKPT] payment queue as of h=" << as_of << " not checked"
+                       " against the masternode store, which has no list (" << why << "): "
+                    << (open == 0 ? std::string("every place in it is certain")
+                                  : std::to_string(open) + " masternode(s) have more than"
+                                    " one possible place, no template is served while one"
+                                    " of them is first");
         return true;
     }
 

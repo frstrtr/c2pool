@@ -25,6 +25,12 @@
 #include <core/pack.hpp>
 #include <core/uint256.hpp>
 
+#include <boost/log/core.hpp>
+#include <boost/log/expressions.hpp>
+#include <boost/log/sinks/sync_frontend.hpp>
+#include <boost/log/sinks/text_ostream_backend.hpp>
+#include <boost/make_shared.hpp>
+
 #include <unistd.h>
 
 #include <algorithm>
@@ -36,6 +42,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -311,7 +318,7 @@ struct Node
     std::optional<std::pair<uint32_t, List>> published;
     int64_t                    published_at{-1};
 
-    Node(Chain& n, uint32_t seed) : net(n), rnd(seed), tip(n.tip())
+    Node(Chain& n, uint32_t seed, uint32_t store_refetch_ms = 30'000) : net(n), rnd(seed), tip(n.tip())
     {
         br.set_members_fallback([](uint8_t, const uint256&) { return std::optional(Chain::members()); },
                                 [](uint8_t, const uint256&) {});
@@ -319,6 +326,7 @@ struct Node
         cfg.anchor_height = kStart;
         cfg.anchor_hash   = net.hash[kStart];
         cfg.straddle_bootstrap = false;
+        cfg.refetch_ms    = store_refetch_ms;
         rp::PoseOracleIo io;
         io.hash_at = [this](uint32_t h) { return hash_at(h); };
         io.tip_height = [this] { return tip; };
@@ -367,7 +375,8 @@ struct Node
         lane.set_store_progress_fn([this]() -> std::optional<MnCheckpointLane::StoreProgress> {
             auto p = store->progress();
             if (!p) return std::nullopt;
-            return MnCheckpointLane::StoreProgress{p->height, p->buffer, p->stand_still_ms, p->waiting_for};
+            return MnCheckpointLane::StoreProgress{.height = p->height, .buffer = p->buffer,
+                .stand_still_ms = p->stand_still_ms, .refetch_ms = p->refetch_ms, .waiting_for = p->waiting_for};
         });
         tick(5000, [this] { store->on_tick(); });
     }
@@ -699,12 +708,44 @@ template <class Edit> void saved_and_edited(Chain& net, dash::coin::MnBridgeCurs
     net.grow(1);
 }
 
-// The set has no open place, so the store's list would only confirm it: half a
-// minute of a store that stands still is enough.
+namespace {
+/// The warnings about a set that is published without the store's list.
+class NotChecked {
+public:
+    NotChecked()
+    {
+        auto backend = boost::make_shared<boost::log::sinks::text_ostream_backend>();
+        backend->add_stream(m_os);
+        m_sink = boost::make_shared<Sink>(backend);
+        m_sink->set_formatter(boost::log::expressions::stream << boost::log::expressions::smessage);
+        boost::log::core::get()->add_sink(m_sink);
+    }
+    ~NotChecked() { boost::log::core::get()->remove_sink(m_sink); }
+    std::vector<std::string> lines()
+    {
+        m_sink->flush();
+        std::vector<std::string> out;
+        std::istringstream in(m_os->str());
+        for (std::string l; std::getline(in, l);)
+            if (l.find("not checked against the masternode store") != std::string::npos) out.push_back(l);
+        return out;
+    }
+
+private:
+    using Sink = boost::log::sinks::synchronous_sink<boost::log::sinks::text_ostream_backend>;
+    boost::shared_ptr<std::ostringstream> m_os = boost::make_shared<std::ostringstream>();
+    boost::shared_ptr<Sink>               m_sink;
+};
+} // namespace
+
+// The set has no open place, so the store's list would only confirm it. A store
+// that stands still is given one repeated request for its next body, and one line
+// says that the set was published without its list.
 TEST(DashMnReplayStore, ACertainSetIsNotHeldUpByAStoreThatStandsStill)
 {
-    for (const bool open : {false, true}) {
+    for (const bool open : {false, true}) for (const uint32_t refetch_ms : {30'000u, 90'000u}) {
         SCOPED_TRACE(open);
+        SCOPED_TRACE(refetch_ms);
         Chain net(4, true);
         SavedCursor saved;
         saved_and_edited(net, *saved.file, 40, [&](auto& rec) {
@@ -715,15 +756,40 @@ TEST(DashMnReplayStore, ACertainSetIsNotHeldUpByAStoreThatStandsStill)
             rec.revive_unmeasured = 1;
         });
         if (HasFatalFailure()) return;
-        Node n(net, 4);
+        NotChecked log;
+        Node n(net, 4, refetch_ms);
         n.with_store();                       // it never gets its start
         n.start(saved.file.get());
         n.run(2'000'000);
         ASSERT_TRUE(n.published.has_value()) << n.lane.status() << " " << n.lane.waiting_for();
-        EXPECT_GE(n.published_at, open ? 930'000 : 30'000);
-        EXPECT_LE(n.published_at, open ? 936'000 : 36'000);
+        const int64_t limit = (open ? 900'000 : 0) + int64_t(refetch_ms);
+        EXPECT_GE(n.published_at, limit);
+        EXPECT_LE(n.published_at, limit + 6'000);
         EXPECT_EQ(n.open_places(), open ? 1u : 0u);
+        const auto said = log.lines();
+        ASSERT_EQ(said.size(), 1u);
+        EXPECT_NE(said[0].find(open ? "1 masternode(s) have more than one possible place"
+                                    : "every place in it is certain"), std::string::npos) << said[0];
     }
+}
+
+// With the store's list there is nothing to say.
+TEST(DashMnReplayStore, ACertainSetTheStoreConfirmsIsPublishedWithoutAWarning)
+{
+    Chain net(4, true);
+    SavedCursor saved;
+    saved_and_edited(net, *saved.file, 40, [](auto&) {});
+    ASSERT_FALSE(HasFatalFailure());
+    NotChecked log;
+    Node n(net, 4);
+    n.with_store();
+    n.store_gets_its_start(0);
+    n.start(saved.file.get());
+    n.run(600'000);
+    ASSERT_TRUE(n.published.has_value()) << n.lane.status() << " " << n.lane.waiting_for();
+    EXPECT_LT(n.published_at, 30'000);
+    EXPECT_EQ(n.wrong(n.published->second, n.published->first), 0u);
+    EXPECT_TRUE(log.lines().empty());
 }
 
 // A store that lost its files starts at the checkpoint, thousands of blocks
