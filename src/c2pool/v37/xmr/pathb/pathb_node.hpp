@@ -48,7 +48,7 @@
 //                     root
 //   on_own_share      E5: the node's own receipt with its own hash: a carrier
 //                     on the best tip when its job's list is the current one
-//                     (its seq) and the Monero blocks of the receipts in it are
+//                     (its seq) and the Monero inputs of the receipts in it are
 //                     held, else pending
 //   hold_state        E13
 //   tick              the abandon timers
@@ -405,6 +405,12 @@ struct PathbJob {
 // ---------------------------------------------------------------------------
 // The pending set (E8; P-09): admitted receipts not yet placed on the best chain.
 // ---------------------------------------------------------------------------
+// A Monero input that a DEFER names: the cause and the block (PathbNode::monero_input_held).
+struct MoneroInput {
+    Missing cause = Missing::MoneroBlock;
+    Hash32 id{};
+};
+
 struct PendingReceipt {
     Hash32 id{};
     ReceiptBodyV3 body;
@@ -415,6 +421,10 @@ struct PendingReceipt {
     // and it leaves with its bin: at most the hashes this node can make while a bin is open (open_bins Monero blocks).
     // The miners' submit budget is no bound: a proven share takes nothing of it.
     bool own = false;
+    // The Monero input that a carrier of this node waited for because this receipt was in its list (rows 19, 23, 26, 29
+    // of the admission): the last one. While it is not held this node's lists leave the receipt out (carried_build). It
+    // is kept with the receipt and goes with it, so there are never more of these than receipts pending.
+    std::optional<MoneroInput> need{};
 };
 
 class PendingSet {
@@ -457,6 +467,10 @@ public:
             if (!own && std::get<2>(v) == id) kept = false;
         }
         return kept;
+    }
+    // An own carrier waited for `need` because of this receipt.
+    void needs(const Hash32& id, const MoneroInput& need) {
+        if (const auto it = by_id_.find(id); it != by_id_.end()) it->second.need = need;
     }
     void erase(const Hash32& id) {
         const auto it = by_id_.find(id);
@@ -745,10 +759,10 @@ public:
     // eviction or an adoption (the joiner path).
     std::size_t repend_watch_size() const noexcept { return repend_watch_.size(); }
     // The own shares on a job of the best tip with h >= H whose list was no longer the current one (its seq), or had a
-    // receipt whose Monero block is not held any more: each went in as a receipt (own). Of those admitted pending, each
-    // is watched until it leaves the pending set: placed on the best chain live or dead, or its origin bin sealed while
-    // pending; an adoption ends the watch (logs only). evicted: one that left in no such way. Own receipts are outside
-    // the pending cap, so it reads 0; above 0 an own share was dropped.
+    // receipt with a Monero input that is not held any more: each went in as a receipt (own). Of those admitted pending,
+    // each is watched until it leaves the pending set: placed on the best chain live or dead, or its origin bin sealed
+    // while pending; an adoption ends the watch (logs only). evicted: one that left in no such way. Own receipts are
+    // outside the pending cap, so it reads 0; above 0 an own share was dropped.
     struct DemotedCounts {
         std::uint64_t own = 0;
         std::uint64_t live = 0;
@@ -1280,6 +1294,10 @@ public:
         if (std::optional<ParkedFrame> f = deferred_.take(*tree_, digest)) return f;
         return own_deferred_.take(*tree_, digest);
     }
+    // The causes of a DEFER that name a Monero input.
+    static bool monero_input(Missing m) {
+        return m == Missing::MoneroBlock || m == Missing::MissingBlock || m == Missing::MissingWeights || m == Missing::Seed;
+    }
     // The relay's re-run gate (node-local; no verdict reads it): the Monero input a DEFER names is held now:
     // MoneroBlock its P_r resolved, Seed its seed, MissingBlock the block, MissingWeights its weight inputs.
     bool monero_input_held(Missing m, const Hash32& id) const {
@@ -1293,6 +1311,12 @@ public:
     }
     // The follower holds the Monero block (with or without its weights).
     bool monero_block_held(const Hash32& id) const { return io_.monero != nullptr && io_.monero->block(id).has_value(); }
+    // A Monero input that is not held (monero_input_held) can come from a peer that has its block. Not so the weights or
+    // the seed of a block that is held: only the node's own Monero view records those.
+    bool peer_gives(const MoneroInput& n) const {
+        return n.id != Hash32{} &&
+               !((n.cause == Missing::MissingWeights || n.cause == Missing::Seed) && monero_block_held(n.id));
+    }
     // An object's origin height h = height(P_r) + 1 by its own P_r held with or without its weights (the seal sweep of
     // parked objects); nullopt: P_r not held.
     std::optional<std::uint64_t> held_origin(const Hash32& p_r) const {
@@ -1824,10 +1848,17 @@ public:
     // node's own Monero view records those. The relay asks its peers for it; the template itself asks nobody.
     std::optional<Hash32> template_lacks() const {
         if (stopped() || !template_lacks_ || template_lacks_->tip != tree_->best().id) return std::nullopt;
-        const TemplateLacks& l = *template_lacks_;
-        if (monero_input_held(l.cause, l.id) || (l.cause == Missing::MissingWeights && monero_block_held(l.id)))
-            return std::nullopt;
-        return l.id;
+        const MoneroInput& n = template_lacks_->need;
+        if (monero_input_held(n.cause, n.id) || !peer_gives(n)) return std::nullopt;
+        return n.id;
+    }
+    // The Monero block of the oldest receipt (by its bin) that this node's last list left out for a block that a peer can
+    // give, while that receipt is pending and the block is not held. The relay asks for it when the template lacks none.
+    std::optional<Hash32> list_lacks() const {
+        if (stopped() || !list_lacks_ || !pending_.holds(list_lacks_->receipt)) return std::nullopt;
+        const MoneroInput& n = list_lacks_->need;
+        if (monero_input_held(n.cause, n.id) || !peer_gives(n)) return std::nullopt;
+        return n.id;
     }
 
     // ---- the job (E3) ----
@@ -2992,7 +3023,7 @@ private:
     // The deferral of a template that waits for the Monero input `cause` of the block `id` (zero: for no block).
     PathbTemplate lacks(PathbTemplate& t, Missing cause, const Hash32& id) {
         t.fetch = id;
-        if (id != Hash32{}) template_lacks_ = TemplateLacks{t.tip, cause, id};
+        if (id != Hash32{}) template_lacks_ = TemplateLacks{t.tip, MoneroInput{cause, id}};
         return status(t, TemplateStatus::Defer);
     }
 
@@ -3928,30 +3959,40 @@ private:
         return store_->tip_pos();
     }
 
-    // Whether the Monero blocks of receipts are held now, as the relay asks before it runs a parked object again
-    // (monero_input_held). One question a block: whatever comes or goes meanwhile, a list gets one answer for all its
+    // Whether the Monero inputs of receipts are held now, as the relay asks before it runs a parked object again
+    // (monero_input_held). One question an input: whatever comes or goes meanwhile, a list gets one answer for all its
     // receipts.
-    class BlocksHeld {
+    class InputsHeld {
     public:
-        explicit BlocksHeld(const PathbNode& n) : n_(n) {}
-        bool operator()(const Hash32& p_r) {
-            const auto [it, fresh] = held_.try_emplace(p_r, false);
-            if (fresh) it->second = n_.monero_input_held(Missing::MoneroBlock, p_r);
-            return it->second;
+        explicit InputsHeld(const PathbNode& n) : n_(n) {}
+        // The input that keeps r out of a list of this node now: its own Monero block, else the one that a carrier of
+        // this node waited for because of it; none: r can be in the list.
+        std::optional<MoneroInput> lacks(const PendingReceipt& r) {
+            const MoneroInput block{Missing::MoneroBlock, r.body.blob.prev_id};
+            if (!held(block)) return block;
+            if (r.need && !held(*r.need)) return r.need;
+            return std::nullopt;
         }
 
     private:
+        bool held(const MoneroInput& n) {
+            const auto [it, fresh] = held_.try_emplace(std::make_pair(n.cause, n.id), false);
+            if (fresh) it->second = n_.monero_input_held(n.cause, n.id);
+            return it->second;
+        }
         const PathbNode& n_;
-        std::map<Hash32, bool> held_;
+        std::map<std::pair<Missing, Hash32>, bool> held_;
     };
 
     // ---- E3: the carried list ----
     // The pending receipts that a carrier on `tip` may carry and that this node can judge now: the origin bin open on
     // the chain at tip, h(r) <= h(c) + Fresh, not placed on that chain, the tip's branch judged by the S3b-4a walk from
-    // tip (the ruling-40 boundary and the closure leave it out), and the receipt's own Monero block held. A receipt whose
-    // block is not held stays pending, and the first list after the block is back takes it: with it in the list this
-    // node could not place its own carrier (row 19). Which receipts a carrier takes is its maker's choice, never a
-    // reason to refuse it (C36). Of these the first R_MAX in the canonical order.
+    // tip (the ruling-40 boundary and the closure leave it out), the receipt's own Monero block held, and the Monero
+    // input held that a carrier of this node waited for because of it (PendingReceipt::need). A receipt that lacks one
+    // stays pending, and the first list after the input is back takes it: with it in the list this node could not place
+    // its own carrier (rows 19, 23, 26, 29). An input that never comes keeps it out until its bin closes. Which receipts
+    // a carrier takes is its maker's choice, never a reason to refuse it (C36). Of these the first R_MAX in the canonical
+    // order. The oldest one left out for a block that a peer can give is kept for list_lacks.
     // Each eligible receipt is keyed once, (h(r), carried_tiebreak(id, tip)): the relation of carried_key_less.
     // The first m = min(n, R_MAX) are selected in that order by std::partial_sort; the ids are distinct, so the
     // relation is a strict total order and the m selected, in order, are the first m of a full sort.
@@ -3962,13 +4003,14 @@ private:
         out->tip = tip;
         out->h_c = h_c;
         ++carried_stats_.builds;
+        list_lacks_.reset();
         const LaneView bv = store_->view_at(tip);
         if (bv.ok()) {
             const std::uint64_t H_parent = bv.record(bv.pos());
             const AdmitEnv e = env();
             const OwnChain chain(e, tip);
             ClosureWalk walk(e, chain);
-            BlocksHeld held(*this);
+            InputsHeld held(*this);
             struct Keyed {
                 std::uint64_t bin = 0;  // h(r)
                 Hash32 tb{};            // carried_tiebreak(id, tip)
@@ -3981,7 +4023,10 @@ private:
                 const WalkResult w = walk.walk_tip(r->body.side.tip, false);
                 carried_stats_.walked_copied += w.walked.size();
                 if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
-                if (!held(r->body.blob.prev_id)) continue;
+                if (const std::optional<MoneroInput> n = held.lacks(*r)) {
+                    if ((!list_lacks_ || r->h < list_lacks_->h) && peer_gives(*n)) list_lacks_ = ListLacks{r->id, r->h, *n};
+                    continue;
+                }
                 ok.push_back(Keyed{r->h, key_tiebreak(r->id, tip), r});
             }
             const std::size_t m = static_cast<std::size_t>(std::min<std::uint64_t>(ok.size(), cfg_.p.r_max));
@@ -4481,12 +4526,12 @@ private:
     // The receipts this node holds pending that a carrier with room for more (fewer than R_MAX carried) did not carry
     // although the honest carried list at its parent holds them (E3, carried_build's predicate at the carrier's parent):
     // the origin bin open there, h(r) <= h(c) + Fresh, not placed on the parent's chain, the tip's branch passing the
-    // S3b-4a walk from it (on the chain, or placed within J_0), the receipt's own Monero block held here (this node's
-    // list leaves out one whose block is not); never a receipt whose tip is the carrier's parent: it competes for the
+    // S3b-4a walk from it (on the chain, or placed within J_0), the receipt's Monero inputs held here (InputsHeld: this
+    // node's list leaves out one that lacks one); never a receipt whose tip is the carrier's parent: it competes for the
     // carrier's own position, so the carrier could not carry it; never the carrier's own receipt, also when a copy with
     // its id holds another tip (a joined node does not run #12 for a tip below x1, D35)
     // (carried_omissions; S2.3 #14). O((n + s) log s) for n receipts pending and s placements on the parent's side path
-    // (0 on the best chain), the walks, and one question a Monero block for the receipts left out.
+    // (0 on the best chain), the walks, and one question a Monero input for the receipts left out.
     // THE GAP (`gap` asked for): those of them that the carrier's maker can be missing for good, also one whose Monero
     // block is not held here any more (the maker can hold it and carry the receipt), the oldest bins first,
     // at most one FB_RECEIPTS frame of them: of a Monero block below the carrier's own (a newer one may be on its way),
@@ -4536,7 +4581,7 @@ private:
         std::optional<ClosureWalk> walk;
         std::optional<LaneView::SidePlaced> side;  // the parent's side path, read at the first receipt that needs it
         std::vector<Hash32> known;
-        BlocksHeld held(*this);
+        InputsHeld held(*this);
         pending_.each_below(full ? below : std::numeric_limits<std::uint64_t>::max(), [&](const PendingReceipt& p) {
             if (p.body.side.tip == parent) return true;  // competes for the carrier's own position
             if (p.id == own) return true;
@@ -4558,7 +4603,7 @@ private:
             carried_stats_.walked_copied += w.walked.size();
             if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) return true;  // Boundary, Closure, not held
             const bool left_out = listed.count(p.id) == 0;
-            if (!full && left_out && held(p.body.blob.prev_id)) known.push_back(p.id);
+            if (!full && left_out && !held.lacks(p)) known.push_back(p.id);
             if (out.gap.size() < most && p.h < below && left_out &&
                 !(io_.given_again && io_.given_again(peer, p.id, h_c))) {
                 (behind ? rest : out.gap).push_back(p.id);
@@ -4572,7 +4617,7 @@ private:
         return out;
     }
 
-    // An own share into the admission: its job on the best tip with the current carried list, the Monero blocks of that
+    // An own share into the admission: its job on the best tip with the current carried list, the Monero inputs of that
     // list held, and the node does not wait for another pool: a carrier; else a receipt (on the best tip: watched while
     // pending). Parked: how it waits (own_parked, own_receipt). Its first run, and each later one of a share that was kept
     // or waited for an input.
@@ -4596,9 +4641,13 @@ private:
                 }
             if (out.action == NodeAction::Parked) {
                 out.own_parked = out.admit.digest != Hash32{} ? out.admit.digest : ::v37::sha256d(*f);
-                // the Monero block that is not held is one of a receipt in its list, not its own: the next list leaves
-                // that receipt out (carried_build), so this list is an older one from now on. The share does not wait
-                if (out.admit.missing == Missing::MoneroBlock && out.admit.body > 0) {
+                // the Monero input that is not held is one of a receipt in its list, not its own: the receipt keeps the
+                // cause, and the next tick's list leaves it out (carried_build). The share does not wait: a receipt, as
+                // one on an older list. Until that tick a next share on this job goes the same way
+                if (out.admit.body > 0 && out.admit.body <= c.carried.size() && out.admit.missing &&
+                    monero_input(*out.admit.missing)) {
+                    pending_.needs(receipt_id(c.carried[out.admit.body - 1]),
+                                   MoneroInput{*out.admit.missing, out.admit.fetch});
                     (void)take_parked(*out.own_parked);
                     out = NodeEventResult{};
                     f.reset();
@@ -4769,10 +4818,16 @@ private:
     // What the last template waited for: the best tip it was for, the Monero input and its block (template_lacks).
     struct TemplateLacks {
         Hash32 tip{};
-        Missing cause = Missing::MoneroBlock;
-        Hash32 id{};
+        MoneroInput need{};
     };
     std::optional<TemplateLacks> template_lacks_;
+    // The oldest receipt that the last list left out for a block that a peer can give, its bin, that input (list_lacks).
+    struct ListLacks {
+        Hash32 receipt{};
+        std::uint64_t h = 0;
+        MoneroInput need{};
+    };
+    std::optional<ListLacks> list_lacks_;
     PendingSet pending_;
     DeferredCarriers deferred_;
     DeferredCarriers own_deferred_{UINT64_MAX};  // the own shares' carriers that wait: outside the cap P-47
