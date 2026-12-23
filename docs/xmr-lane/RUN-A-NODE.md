@@ -1005,22 +1005,25 @@ block than it does. When the two stand on the same Monero block it weighs in ful
 whatever Monero does later. Those that would lose their weight or their place by
 waiting go first, whoever found them, up to 16 of them: such shares, the ones whose
 block height closes with that new share, and the ones found on a chain that the pool
-left 1,152 shares ago, which no later share can take in. A share that gives way for
-them keeps its weight, and its place too: it gives way only while everything that
-waits still fits into the shares that are sure to come before its block height
-closes and before such a chain is left behind for good. When more wait than that,
-the oldest block heights go first. A share that gives way is placed one share later,
-some 10 seconds at the pool's usual pace, and a Monero block that the pool finds in
-that time does not pay it. It waits longer only when more than 16 shares then stand
-before it or beside it: others put back, new ones that are as old or older, and new
-ones that would lose. Only shares as old or older that come in later, more than
-there is room for, or new shares of nodes that do not hold it can still cost it its
-place. So before a stop look at `pending=` on the `status:` line: with up to 16 that
-wait in all nobody loses. With another node linked that goes on, that node carries
-the shares that yours had judged. The ones nobody had checked, and those that waited
-for a missing block or for their check, are at your node alone: they come back when
-it starts, and weigh nothing when the pool's next share stood on a newer Monero
-block than they do.
+left 1,152 shares ago, or on a later one that carries a share of such a chain: no
+later share can take these in. A share that gives way for them keeps its weight, and
+its place too: it gives way only while everything that waits still fits into the
+shares that are sure to come before its block height closes and before such a chain
+is left behind for good. When more wait than that, or while the node lacks what
+tells how long such a chain has left, the oldest block heights go first. A share
+that gives way is placed one share later, some 10 seconds at the pool's usual pace,
+and a Monero block that the pool finds in that time does not pay it. It waits longer
+only when more than 16 shares then stand before it or beside it: others put back,
+new ones that are as old or older, and new ones that would lose. It can still lose
+its place to shares as old or older that come in later, more than there is room for,
+or when the next new shares come from nodes that do not hold it, or when the waiting
+set fills up meanwhile. A share that comes in after one that gave way has that one
+beside it, and can lose to it in turn. So before a stop look at `pending=` on the
+`status:` line: with up to 16 that wait in all nobody loses. With another node
+linked that goes on, that node carries the shares that yours had judged. The ones
+nobody had checked, and those that waited for a missing block or for their check,
+are at your node alone: they come back when it starts, and weigh nothing when the
+pool's next share stood on a newer Monero block than they do.
 
 **The files of a snapshot.** They stand beside each other, and a restart needs
 all of them:
