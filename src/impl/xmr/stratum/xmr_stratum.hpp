@@ -228,6 +228,9 @@ public:
     // Look up a SavedJob by wire job id; false if it is not kept any more.
     bool find_job(std::uint32_t job_id, SavedJob& out) const;
     std::size_t jobs_kept() const { return m_jobs.size(); }
+    // This session was given the job once, whether it is still kept or not:
+    // the ids are given in order, so the last one says it for all of them.
+    bool gave_job(std::uint32_t job_id) const { return job_id != 0 && job_id <= m_perConnectionJobId; }
 
     const LoginString& login() const { return m_login; }
     void set_login(LoginString v) { m_login = std::move(v); }
@@ -303,8 +306,11 @@ public:
     // authoritative RandomX recompute + target check via the seams; then reply
     // OK or the specific error. Returns false to drop the client.
     // `arrival`: the submit's number (ITemplateSource::arrival; 0: none).
+    // `proof` (when given): what the hash showed, set before the source is asked
+    // whether the share counts.
     bool handle_submit(XmrStratumSession& s, std::uint32_t req_id,
-                       const SubmitFields& fields, std::uint64_t arrival = 0);
+                       const SubmitFields& fields, std::uint64_t arrival = 0,
+                       SubmitProof* proof = nullptr);
 
     // Broadcast a fresh template to all logged-in sessions (p2pool on_block ->
     // on_blobs_ready). The host supplies the live session list; each gets a

@@ -20,13 +20,14 @@
 //   VD2  s = 100 % (lane difficulty / Monero network difficulty at the tip):
 //        the refill is the upper-bound 2 x S_t; a connection at the payout-floor
 //        rate S_t (3 full-difficulty shares per lane window, 192 expected
-//        submits) is never throttled; a connection far above the budget is
-//        closed and banned
+//        submits) is never throttled; a connection whose submits prove nothing,
+//        far above the budget, is closed and banned
 //   VD3  s = 50 %: the refill halves with the window; the floor-rate connection
-//        is still never throttled, a connection far above the budget is closed
+//        is still never throttled, one of submits that prove nothing far above
+//        the budget is closed
 //   VD4  s unknown (no Monero tip): the refill falls back to the honest-safe
 //        floor; the SD7/SD8 behaviour holds (2^shift / T submits/s never
-//        closed, 2 x the floor closed within 60 submits)
+//        closed, 2 x the floor of submits that prove nothing closed within 60)
 //   VD5  default options: a connection submitting at the pool's own rate at
 //        the served job target is never closed: (a) job target = the lane
 //        target, s = 1 %, one connection at 1 / (2 T) submits/s; (b) job
@@ -153,6 +154,8 @@ std::string field_of(const std::string& line, const std::string& name) {
     const std::size_t b = p + k.size(), e = line.find('"', b);
     return e == std::string::npos ? "" : line.substr(b, e - b);
 }
+// A job id that no session was given: a submit on it is answered with no hash and proves nothing.
+const std::string kNoJob = "7fffffff";
 std::string submit_req(std::uint32_t id, const std::string& jid, std::uint32_t nonce) {
     char n[16];
     std::snprintf(n, sizeof n, "%08x", nonce);
@@ -289,14 +292,14 @@ int main() {
         for (std::uint32_t i = 0; i < 200; ++i) {
             u += step;
             R.off_us = static_cast<long long>(u * 1e6);
-            send_line(f2, submit_req(3000 + i, j2, 80000 + i));
+            send_line(f2, submit_req(3000 + i, kNoJob, 80000 + i));
             const std::string l = read_line(f2, 3000);
             ++sent2;
             if (l.empty() || l == "<EOF>") { closed2 = true; break; }
         }
         ::close(f2);
         auto s2 = R.L.stats();
-        check("VD2 a connection at 2 x the budget (0.05/s) is closed for over-budget within 60 submits",
+        check("VD2 a connection whose submits prove nothing, at 2 x the budget (0.05/s), is closed for over-budget within 60 of them",
               !j2.empty() && closed2 && sent2 <= 60 && s2.submits_over_budget == 1 && s2.bans == 1,
               "sent=" + std::to_string(sent2) + " over=" + std::to_string(s2.submits_over_budget));
         R.L.stop();
@@ -342,13 +345,13 @@ int main() {
         for (std::uint32_t i = 0; i < 200; ++i) {
             u += step;
             R.off_us = static_cast<long long>(u * 1e6);
-            send_line(f2, submit_req(3000 + i, j2, 80000 + i));
+            send_line(f2, submit_req(3000 + i, kNoJob, 80000 + i));
             const std::string l = read_line(f2, 3000);
             ++sent2;
             if (l.empty() || l == "<EOF>") { closed2 = true; break; }
         }
         ::close(f2);
-        check("VD3 a connection at 2 x the s = 50 % budget (0.025/s) is closed within 60 submits",
+        check("VD3 a connection whose submits prove nothing, at 2 x the s = 50 % budget (0.025/s), is closed within 60 of them",
               !j2.empty() && closed2 && sent2 <= 60, "sent=" + std::to_string(sent2));
         R.L.stop();
     }
@@ -393,13 +396,13 @@ int main() {
         for (std::uint32_t i = 0; i < 200; ++i) {
             u += step;
             R.off_us = static_cast<long long>(u * 1e6);
-            send_line(f2, submit_req(3000 + i, j2, 80000 + i));
+            send_line(f2, submit_req(3000 + i, kNoJob, 80000 + i));
             const std::string l = read_line(f2, 3000);
             ++sent2;
             if (l.empty() || l == "<EOF>") { closed2 = true; break; }
         }
         ::close(f2);
-        check("VD4 at the floor, 2 x the floor (0.4/s) is closed within 60 submits (SD8)",
+        check("VD4 at the floor, 2 x the floor (0.4/s) of submits that prove nothing is closed within 60 of them (SD8)",
               !j2.empty() && closed2 && sent2 <= 60, "sent=" + std::to_string(sent2));
         R.L.stop();
     }

@@ -26,10 +26,14 @@
 //   share     beside the pass: one own share judged and placed
 //   prune     once a minute, not at every pass
 // The relay's with_node holds the lock for exactly one of these calls. Each is
-// timed with no pending receipt and with as many as a node keeps. Then the
-// template once more while another thread writes the chain image, which holds
-// the index's lock; and the row weights' save, which the loop's thread makes
-// once a minute without the node's lock.
+// timed with no pending receipt and with as many of the other nodes' as a node
+// keeps; with --own also beside so many of the node's own miners', which it
+// keeps all: each cost it a hash and leaves with its bin. Beside those also a
+// PEER's carrier that has room and carries none of them: the node looks at every
+// waiting receipt to say what it left out. Then the template once more while
+// another thread writes the chain image, which holds the index's lock; and the
+// row weights' save, which the loop's thread makes once a minute without the
+// node's lock.
 // Then the job of one miner (make_job), which the listener makes for each of its
 // connections at every template, each under the node's lock: with two payees in
 // the window and with as many as the test net has, with an empty block and with a
@@ -47,9 +51,12 @@
 // and no CI list builds it.
 //
 //   cmake --build <dir> --target v37_xmr_pathb_pass_measure
-//   <dir>/src/c2pool/v37/test/v37_xmr_pathb_pass_measure [rows ...]
+//   <dir>/src/c2pool/v37/test/v37_xmr_pathb_pass_measure [rows ...] [--own receipts ...]
 //
 // The rows given, or 2048 22432 263632, ascending; about 1 kB of memory a row.
+// The own receipts given, ascending, or none: the most a node can have is what
+// it hashes in the time of 96 Monero blocks. Each is held as a whole body, with
+// its places in the node's indexes: give large counts the memory for it.
 // ---------------------------------------------------------------------------
 
 #include <unistd.h>
@@ -306,6 +313,36 @@ struct Pool {
         }
         return n.pending().size();
     }
+    // Shares of the node's own miners on the newest share until `most` wait: each names a list of receipts that is not the
+    // current one, so it goes in as a receipt.
+    std::size_t fill_own(std::uint64_t most) {
+        pb::PathbNode& n = *node;
+        const pb::PathbTemplate t = pathb_kat::listed(n, n.make_template(0));
+        std::optional<pb::PathbJob> j = job(t, 0x80000001u);
+        if (j) j->carried_seq = 0;
+        for (std::uint32_t i = 0; j && n.pending().own() < most && i < 2 * most; ++i)
+            (void)n.on_own_share(*j, i, pb::Hash32{});
+        return n.pending().own();
+    }
+    // A carrier of a peer on the best tip that carries no receipt: judged and placed, what it left out counted.
+    bool peer_carrier(Times& peer) {
+        pb::PathbNode& n = *node;
+        pb::PathbTemplate t = n.make_template(0);
+        if (t.status != pb::TemplateStatus::Ok) return false;
+        const std::shared_ptr<pb::CarriedSet> none = std::make_shared<pb::CarriedSet>();
+        none->tip = t.tip;
+        none->h_c = t.h;
+        none->receipts_root = n.tree().next_receipts_root(t.tip, none->ids);
+        t.carried = none;
+        const std::uint32_t x = ++nonce;
+        const std::optional<pb::PathbJob> j = job(t, x);
+        if (!j) return false;
+        pb::CarrierBodyV3 c;
+        c.own = j->body;
+        c.own.blob.nonce = x;
+        const std::optional<std::vector<std::uint8_t>> f = pb::encode_fc_carrier(0, c, pb::kRuledLaneParams.r_max);
+        return f && peer.of([&] { return n.on_carrier(1, *f).action; }) == pb::NodeAction::Placed;
+    }
 };
 
 // A pool from its first share, a journal long: nothing left of the pool before.
@@ -318,7 +355,7 @@ bool start_pool(Pool& p) {
     return true;
 }
 
-bool measure(Pool& p, std::uint64_t rows) {
+bool measure(Pool& p, std::uint64_t rows, const std::vector<std::uint64_t>& owns) {
     while (p.m.held() < rows)
         if (!p.m.step()) return false;
     if (!start_pool(p)) return false;
@@ -352,6 +389,19 @@ bool measure(Pool& p, std::uint64_t rows) {
                         save.text("row weights' save").c_str() + 2);
         }
         std::printf("\n");
+        std::fflush(nullptr);
+    }
+    for (const std::uint64_t most : owns) {
+        const std::size_t own = p.fill_own(most), waiting = p.node->pending().size();
+        Times view, tmpl, list, flag, share, peer;
+        for (int i = 0; i < PASSES; ++i)
+            if (!p.pass(view, tmpl, list, flag, share)) return false;
+        for (int i = 0; i < PASSES; ++i)
+            if (!p.peer_carrier(peer)) return false;
+        std::printf("%8llu rows, %6zu receipts waiting, %zu of them own | ms, median / longest of %d%s%s%s%s%s%s\n",
+                    static_cast<unsigned long long>(p.m.held()), waiting, own, PASSES, view.text("view").c_str(),
+                    tmpl.text("template").c_str(), list.text("list").c_str(), flag.text("flag").c_str(),
+                    share.text("share").c_str(), peer.text("a peer's carrier with room").c_str());
         std::fflush(nullptr);
     }
     return true;
@@ -402,10 +452,17 @@ bool measure_jobs(Pool& p) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::vector<std::uint64_t> sizes;
-    for (int i = 1; i < argc; ++i) sizes.push_back(std::strtoull(argv[i], nullptr, 10));
+    std::vector<std::uint64_t> sizes, owns;
+    std::vector<std::uint64_t>* to = &sizes;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--own")
+            to = &owns;
+        else
+            to->push_back(std::strtoull(argv[i], nullptr, 10));
+    }
     if (sizes.empty()) sizes = {2048, 22432, 263632};
     std::sort(sizes.begin(), sizes.end());
+    std::sort(owns.begin(), owns.end());
     const std::filesystem::path dir =
             std::filesystem::temp_directory_path() / ("v37_xmr_pass_measure_" + std::to_string(::getpid()));
     std::filesystem::create_directories(dir);
@@ -418,7 +475,7 @@ int main(int argc, char** argv) {
         c.identity.height = POOL_H;
         c.genesis_prev = m.pool_block;
         Pool p{net, m, c, nullptr};
-        for (const std::uint64_t n : sizes) ok = ok && measure(p, n);
+        for (const std::uint64_t n : sizes) ok = ok && measure(p, n, owns);
         ok = ok && measure_jobs(p);
         std::printf("(%llu)\n", static_cast<unsigned long long>(p.sum));
     }

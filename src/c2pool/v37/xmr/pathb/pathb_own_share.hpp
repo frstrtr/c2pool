@@ -46,8 +46,8 @@ inline OwnShare own_share_of(std::uint32_t template_id, std::uint32_t extra_nonc
 }
 
 // A kept own share still waits to be run: it counts by the arrival rule, and its bin is open at the best chain's record
-// `best` (none: not known, it waits). It keeps its job, so it waits on when the job source has dropped that job: the
-// miners' submit budget and the bin's end bound the kept ones.
+// `best` (none: not known, it waits). It keeps its job, so it waits on when the job source has dropped that job. The
+// kept ones are bounded as the pending own ones are (PendingReceipt::own): each cost this node a hash, its bin ends.
 inline bool own_share_waits(const PathbJobSource& jobs, const OwnShare& s, const std::optional<std::uint64_t>& best,
                             std::uint64_t open_bins) {
     if (best && !open_at(*best, s.job.h, open_bins)) return false;

@@ -9,7 +9,8 @@
 //   P2  a parked set of exactly the cap is retained: none evicted,
 //       PathbRelayStats::queue_dropped stays 0.
 //   P3  the cap+1-th parked item evicts the oldest (FIFO): the size holds at
-//       the cap, queue_dropped == 1, the first frame is gone, the rest are kept.
+//       the cap, queue_dropped == 1 (counted as rx_park_drops, not as
+//       verify_queue_drops), the first frame is gone, the rest are kept.
 //   P4  a configured cap (--relay-parked-max path) is honoured: a smaller cap
 //       holds that many and evicts the overflow.
 #include <cstdio>
@@ -54,6 +55,8 @@ int main() {
     sz = node.test_park(1, frame_of(cap));
     check(sz == cap, "parked size stays at the cap after the cap+1-th item");
     check(node.stats().queue_dropped.load() == 1u, "exactly one eviction on overflow");
+    check(node.stats().rx_park_drops.load() == 1u && node.stats().verify_queue_drops.load() == 0u,
+          "the eviction is counted for the parked list, not for the verify queue");
     check(!node.parked_has(frame_of(0)), "the oldest (frame 0) was evicted");
     check(node.parked_has(frame_of(1)), "the second-oldest (frame 1) is retained");
     check(node.parked_has(frame_of(cap)), "the newest (frame cap) is retained");

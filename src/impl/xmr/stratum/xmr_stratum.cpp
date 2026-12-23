@@ -362,7 +362,12 @@ bool XmrStratumServer::handle_login(XmrStratumSession& s, std::uint32_t req_id,
 }
 
 bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
-                                     const SubmitFields& fields, std::uint64_t arrival) {
+                                     const SubmitFields& fields, std::uint64_t arrival,
+                                     SubmitProof* proof) {
+    const auto shows = [proof](SubmitProof p) {
+        if (proof) *proof = p;
+    };
+    shows(SubmitProof::None);
     ParsedSubmit ps;
     const SubmitError perr = StratumDialect::parse_submit(fields, ps);
     if (perr == SubmitError::MalformedField) {
@@ -375,12 +380,16 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
             StratumDialect::build_error(req_id, submit_error_message(perr)));
     }
 
+    // A job of this session that has left its ring: the share is late, not wrong
+    // ("Invalid job id" makes a miner program close its connection). An id that
+    // the session was never given is.
     XmrStratumSession::SavedJob sj;
     if (!s.find_job(ps.job_id, sj)) {
         return m_transport.send_line(
             s.client_id(),
             StratumDialect::build_error(req_id,
-                                        submit_error_message(SubmitError::InvalidJobId)));
+                                        submit_error_message(s.gave_job(ps.job_id) ? SubmitError::Stale
+                                                                                   : SubmitError::InvalidJobId)));
     }
 
     // Rebuild the byte-identical blob for (template_id, extra_nonce). If the
@@ -396,6 +405,7 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
     // Insert the 4-byte header nonce (little-endian) at the template's nonce
     // offset (=39 for v16 headers). Bounds-check defensively.
     if (tj.nonce_offset + NONCE_SIZE > tj.blob.size()) {
+        shows(SubmitProof::NotChecked);
         return m_transport.send_line(
             s.client_id(),
             StratumDialect::build_error(req_id,
@@ -409,6 +419,7 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
     std::array<std::uint8_t, HASH_SIZE> pow_hash{};
     if (!m_verifier.randomx_hash(tj.blob.data(), tj.blob.size(), tj.height,
                                  tj.seed_hash, pow_hash)) {
+        shows(SubmitProof::NotChecked);
         return m_transport.send_line(
             s.client_id(),
             StratumDialect::build_error(req_id,
@@ -421,6 +432,9 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
     if (network_block) {
         m_sink.submit_network_block(sj.template_id, ps.nonce, sj.extra_nonce);
     }
+    // the job's (lane) target, before the question whether the share counts: a proven share is proven on a job taken back too
+    const bool meets_job = m_verifier.meets_target(pow_hash, sj.target);
+    shows(meets_job ? SubmitProof::Met : SubmitProof::Below);
     // the share does not count (its template was withdrawn, by the order of the two): it is stale. Asked here, after the
     // hash and after its network block, if any, went out above: the answer may wait for a lock
     if (!m_templates.share_counts(tj, sj.extra_nonce, arrival)) {
@@ -430,8 +444,8 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
                                         submit_error_message(SubmitError::Stale)));
     }
 
-    // (2) does it clear the job (lane) target? -> accepted share, else low diff
-    if (!m_verifier.meets_target(pow_hash, sj.target)) {
+    // (2) it clears the job (lane) target -> accepted share, else low diff
+    if (!meets_job) {
         return m_transport.send_line(
             s.client_id(),
             StratumDialect::build_error(req_id,

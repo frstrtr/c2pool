@@ -146,6 +146,15 @@ enum class SubmitError {
     MalformedField, // parse-level rejection (bad hex / length)
 };
 
+// What a submit's hash showed, told to the host beside the reply (handle_submit): the host's bounds on work that proves
+// nothing are its own.
+enum class SubmitProof {
+    None,        // no hash was asked for: refused by its fields, its job or its template
+    NotChecked,  // this node could not compute the hash
+    Below,       // the hash misses the job's target
+    Met,         // the hash meets the job's target, whatever the reply says ("Stale share" too)
+};
+
 std::string_view submit_error_message(SubmitError e) noexcept;
 
 } // namespace stratum
