@@ -4044,11 +4044,15 @@ struct TipFetch {
     bool placed = false;    // c and the losing sibling placed at X
     std::uint64_t tip_requests = 0, body_set_requests = 0, body_sets = 0, walk_placed = 0, strikes = 0;
     std::size_t index_left = 0;  // digests left in the relay's re-run index
+    std::vector<std::uint64_t> asks;  // lost != 0: when X asked the losing sibling's body set
+    std::uint64_t turn_asks = 0, bans = 0;
+    std::size_t turns_left = 0, asks_later = 0;  // ids in turn at the end; the asks after 25 s more
 };
 
 // A, L race; the losing node's next carrier c carries its share on its losing sibling; X catches up from the losing
-// node alone (its best chain), so c's carried tip is unknown at X. `bodies`: both siblings carry two receipts.
-TipFetch relay_tip_fetch(bool bodies) {
+// node alone (its best chain), so c's carried tip is unknown at X. `bodies`: both siblings carry two receipts. `lost`:
+// so many of X's asks of the losing sibling's body set go nowhere; X then has 40 s, and 25 s more once c is placed.
+TipFetch relay_tip_fetch(bool bodies, std::size_t lost = 0) {
     const KatNet net;
     Harness h(net);
     FakeWire w;
@@ -4105,9 +4109,20 @@ TipFetch relay_tip_fetch(bool bodies) {
     out.setup = ok;
     if (!ok) return out;
     // X catches up from the losing node alone
+    if (lost != 0)
+        w.edit = [&out, &h, &x, loser, left = lost](FakeWire::Msg& m) mutable {
+            if (m.from != x.links->self || m.f.empty() || m.f[0] != pb::kOpFcGetCarrier) return;
+            pb::GetCarrier q;
+            if (!pb::decode_fc_getcarrier(m.f, 0, pb::kRuledLaneParams, q).ok()) return;
+            if (std::find(q.ids.begin(), q.ids.end(), loser) == q.ids.end()) return;
+            out.asks.push_back(h.now);
+            if (left == 0) return;
+            --left;
+            m.f.clear();
+        };
     w.connect(lo, x.node);
     w.run();
-    for (int i = 0; i < 3 && h[x.node].tree().best().id != c; ++i) {
+    for (int i = 0; i < (lost != 0 ? 40 : 3) && h[x.node].tree().best().id != c; ++i) {
         h.now += 1;
         x.relay->tick();
         w.run();
@@ -4120,6 +4135,17 @@ TipFetch relay_tip_fetch(bool bodies) {
     out.walk_placed = st.walk_placed;
     out.strikes = st.strikes;
     out.index_left = x.relay->parked_index_size();
+    const std::size_t asked = out.asks.size();
+    for (int i = 0; lost != 0 && i < 25; ++i) {
+        h.now += 1;
+        x.relay->tick();
+        w.run();
+    }
+    out.asks_later = out.asks.size() - asked;
+    out.turn_asks = st.relay_turn_asks;
+    out.bans = st.bans;
+    out.turns_left = x.relay->relay_turns();
+    w.edit = nullptr;
     return out;
 }
 
@@ -29401,6 +29427,8 @@ void hp_qbound() {
 //   metercharge  the relay's charge points (one unit per wire frame, unsolicited only); the removers of a peer's record
 //   nodeasks     the node's asks at the relay (the page's room, the parent asks, an asked id's end)
 //   relayasks    the relay's own asks (the missing-bodies fetch driven by test hooks)
+//   relayturns   what follows a relay ask with no answer: the next peer in turn, at most one ask per id per P-53, the
+//                late answer, the turn's end and its cap
 //   meterpace    the production meter against an honest stream at the real pace
 //   askcost      the asked record's cost at 113 peers x its capacity; the worst re-ask pass
 //   The node-ask record's capacity is 2 x the node's deferred cap (2 x P-47 = 2,304 here); the relay record 256.
@@ -29592,6 +29620,70 @@ void askrecords() {
         check(s0 == 0 && rec && s1 == 0 && r.slots() == 1 && r.holds(6, fv_id(912)) && !r.holds(6, fv_id(913)),
               "askrecords: the relay record: an ask to a forgotten peer, taken back at its refused send, leaves no "
               "per-peer slot; a live peer's slot with another id stays");
+    }
+    // The relay record's ends: one clock per id over all peers, started by its last ask; an ended ask withholds nothing
+    // and is still read as an answer; an ask taken back leaves the clock of the one before it
+    {
+        pb::RelayRecord r(4);
+        const pb::Hash32 x = fv_id(920);
+        (void)r.record(1, x, pb::RelayAsk::BodySet, 100);
+        (void)r.record(2, x, pb::RelayAsk::Fetch, 103);
+        r.sweep(111, 11);
+        const bool both = r.holds(1, x) && r.holds(2, x);
+        r.sweep(113, 11);
+        const bool held = r.holds(1, x) && r.holds(2, x);
+        r.sweep(114, 11);
+        const bool ended = !r.holds(1, x) && !r.holds(2, x) && r.size(1) == 1 && r.size(2) == 1;
+        const bool again = r.record(3, x, pb::RelayAsk::Fetch, 114);
+        const bool runs = r.holds(1, x) && r.holds(3, x);
+        r.unrecord(3, x);
+        const bool back = !r.holds(1, x) && r.size(3) == 0 && r.last(x) == std::make_pair(std::uint64_t{103}, std::uint64_t{2});
+        const std::optional<pb::RelayAsk> k = r.take(1, x);
+        check(both && held && ended && again && runs && back && k == pb::RelayAsk::BodySet && r.size(1) == 0 && r.size(2) == 1,
+              "askrecords: the relay record: an id asked of two peers at 100 and 103 runs for both until 114, then for none; "
+              "its entries stay and keep their kind; an ask of a third peer taken back leaves it ended");
+    }
+    // The relay record at its size: the oldest ended ask goes first, a clear only when none has ended
+    {
+        pb::RelayRecord r(4);
+        for (std::uint64_t i = 0; i < 4; ++i) (void)r.record(1, fv_id(930 + i), pb::RelayAsk::Fetch, 100 + i);
+        r.sweep(112, 11);  // 930 and 931 ended
+        (void)r.record(1, fv_id(940), pb::RelayAsk::Fetch, 112);
+        const bool one = r.size(1) == 4 && r.clears() == 0 && !r.last(fv_id(930)) && r.last(fv_id(931));
+        (void)r.record(1, fv_id(941), pb::RelayAsk::Fetch, 112);
+        const bool two = r.size(1) == 4 && r.clears() == 0 && !r.last(fv_id(931)) && r.holds(1, fv_id(932));
+        const bool full = !r.room(1, fv_id(942)) && r.room(1, fv_id(932));
+        (void)r.record(1, fv_id(942), pb::RelayAsk::Fetch, 112);
+        check(one && two && full && r.size(1) == 1 && r.clears() == 1 && r.holds(1, fv_id(942)),
+              "askrecords: the relay record at its size: a NEW id takes the place of the oldest ended ask, twice; with none "
+              "ended it has no room and clears");
+    }
+    // What waits in turn: one id an object, the ids due P-53 after their last ask, the cap
+    {
+        const auto o = [](std::uint64_t i) { return fv_id(950 + i); };
+        const auto x = [](std::uint64_t i) { return fv_id(960 + i); };
+        const auto all = [](const pb::Hash32&) { return true; };
+        pb::RelayTurns t(3);
+        for (std::uint64_t i = 0; i < 4; ++i) t.wait(o(i), x(i), pb::RelayAsk::Fetch, 100, 1);
+        const bool cap = t.size() == 3 && t.over() == 1 && t.objects() == 3;
+        const std::size_t d110 = t.due(110, 11, all).size();
+        const std::vector<pb::RelayTurns::Due> d111 = t.due(111, 11, all);
+        const bool order = d110 == 0 && d111.size() == 3 && d111[0].id == x(1) && d111[2].id == x(3);
+        (void)t.asked(x(1), 2, 111);
+        t.wait(o(2), x(1), pb::RelayAsk::Fetch, 100, 1);  // o2 waits for x1 now: x2 leaves
+        const std::vector<pb::RelayTurns::Due> again = t.due(111, 11, all);
+        const bool moved = t.size() == 2 && again.size() == 1 && again[0].id == x(3);
+        const std::vector<pb::RelayTurns::Due> d122 = t.due(122, 11, [&](const pb::Hash32& a) { return a != o(3); });
+        const bool gone = d122.size() == 1 && d122[0].id == x(1) && d122[0].peer == 2 && t.size() == 1 && t.objects() == 2;
+        t.answered(x(1));
+        const bool judged = t.due(122, 11, all).empty() && t.due(132, 11, all).empty() && t.due(133, 11, all).size() == 1;
+        t.leave(o(1));
+        const bool one = t.size() == 1;
+        t.leave(o(2));
+        check(cap && order && moved && gone && judged && one && t.size() == 0 && t.objects() == 0,
+              "askrecords: the turn: past its cap the id longest in turn leaves; an id is due 11 s after its last ask; an "
+              "object that waits for another id, or is parked no more, takes its id out with it; an answer starts the clock "
+              "again");
     }
     // An id held by 113 peers; 112 leave by a reply (erase), a refused send (unrecord) and a link's down
     // (forget_peer), in turn: its holders' list keeps fewer than 4 x its holders' slots at every step, 3 at most for the
@@ -30094,7 +30186,11 @@ void relayasks() {
         const bool unsent = g.rv().relay_asked_of(pl) == r0;
         g.rv().test_request_carrier(pl, fv_id(6002));
         g.step_s(15);  // the node's clock past abandon_timeout_s
-        const bool waits = g.rv().relay_asked_of(pl) == r0 + 1;
+        const bool stays = g.rv().relay_asked_of(pl) == r0 + 1;
+        const std::uint64_t f15 = tap.frames[g.l.node];
+        g.rv().test_request_carrier(pl, fv_id(6002));
+        g.w.run();
+        const bool ends = tap.frames[g.l.node] == f15 + 1 && g.rv().relay_asked_of(pl) == r0 + 1;
         // a body-set id survives its frame's re-run: L's carrier parked at V (its parent withheld), run again
         bool drop = true;  // L's floods and V's asks to L cleared in flight
         tap.drop = [&](FakeWire::Msg& m) {
@@ -30110,24 +30206,29 @@ void relayasks() {
         g.w.run();
         const int k_rerun = g.rv().test_carrier_reply(pl, frame_at(g.h, g.l.node, c[3]));
         drop = false;
-        // the size: 256 at the default
+        // the size: 256 at the default; the asks that ended leave first, then the record clears
         const std::size_t r1 = g.rv().relay_asked_of(pl);
         for (std::uint64_t i = 0; r1 + i < 256; ++i) g.rv().test_request_carrier(pl, fv_id(7000 + i));
         const bool full = g.rv().relay_asked_of(pl) == 256 && g.rv().relay_clears() == 0;
         g.rv().test_request_carrier(pl, fv_id(7999));
+        const bool ended_first = g.rv().relay_asked_of(pl) == 256 && g.rv().relay_clears() == 0;
+        std::uint64_t more = 0;
+        while (g.rv().relay_clears() == 0 && more <= r1) g.rv().test_request_carrier(pl, fv_id(8200 + more++));
         const bool cleared = g.rv().relay_asked_of(pl) == 1 && g.rv().relay_clears() == 1;
-        std::printf("  relayasks: caught %d; dup %d; kinds %d %d; both %d; unsent %d; waits %d; rerun %d (%zu parked); "
-                    "full %d, cleared %d\n",
-                    caught ? 1 : 0, dup ? 1 : 0, k_set, k_fetch, both ? 1 : 0, unsent ? 1 : 0, waits ? 1 : 0, k_rerun,
-                    ds.size(), full ? 1 : 0, cleared ? 1 : 0);
+        std::printf("  relayasks: caught %d; dup %d; kinds %d %d; both %d; unsent %d; stays %d, ends %d; rerun %d (%zu "
+                    "parked); full %d, ended first %d, cleared %d (after %llu more of %zu)\n",
+                    caught ? 1 : 0, dup ? 1 : 0, k_set, k_fetch, both ? 1 : 0, unsent ? 1 : 0, stays ? 1 : 0, ends ? 1 : 0,
+                    k_rerun, ds.size(), full ? 1 : 0, ended_first ? 1 : 0, cleared ? 1 : 0, (unsigned long long)more, r1);
         check(caught && dup, "relayasks: duplicates suppressed: a second ask of a recorded id is not sent");
         check(k_set == 2 && k_fetch == 1, "relayasks: the kind is kept: a body-set reply classed as a body set, a fetch "
                                           "reply as solicited");
         check(both, "relayasks: an id in both records leaves both at its reply");
         check(unsent, "relayasks: a relay ask whose frame the link did not take leaves no entry");
-        check(waits, "relayasks: a relay id has no time end (recorded past abandon_timeout_s)");
+        check(stays && ends, "relayasks: a relay ask ends at abandon_timeout_s: it withholds no more, and its entry stays");
         check(!ds.empty() && k_rerun == 2, "relayasks: a body-set id is not ended by its frame's re-run");
-        check(full && cleared, "relayasks: the relay record clears at 256 (a NEW id at a full record), not before");
+        check(full && ended_first && cleared,
+              "relayasks: at 256 a NEW id takes the place of an ended ask; the relay record clears when none has ended, not "
+              "before");
     } while (false);
     // A withheld receipt ask leaves its `may` unspent; an unanswered id's re-ask after a clear
     do {
@@ -30173,7 +30274,8 @@ void relayasks() {
         check(caught && f1 - f0 == 1 && f2 - f1 == 4 && f3 == f2 && f4 - f3 == 1,
               "relayasks: a receipt's ask withheld while its id is in flight records no `may`: after a clear it asks "
               "at its next run, while the receipt that asked first does not (its `may` spent)");
-        // An unanswered id is asked again of its peer only after its record clears; the link's down ends it
+        // While its ask runs an unanswered id is asked again of its peer only after its record clears; the link's down
+        // ends it
         const pb::Hash32 y = fv_id(8100);
         g.rv().test_request_carrier(pl, y);
         g.rv().test_request_carrier(pl, y);
@@ -30186,8 +30288,8 @@ void relayasks() {
         g.w.links[g.v.node]->disconnect(pl);
         g.w.run();
         check(f5 - f4 == 1 && f6 - f5 == 5 && g.rv().relay_asked_of(pl) == 0,
-              "relayasks: an unanswered id is not asked again of its peer while recorded; asked again after that peer's "
-              "relay record clears; the link's down ends the record");
+              "relayasks: an unanswered id is not asked again of its peer while its ask runs; asked again after that "
+              "peer's relay record clears; the link's down ends the record");
     } while (false);
     // The same id asked of another peer through that peer's own path; not again while recorded there
     {
@@ -30210,6 +30312,153 @@ void relayasks() {
         const std::uint64_t m2 = tap.frames[g.m.node];
         check(m1 - m0 == 1 && m2 == m1, "relayasks: an id in flight to A is still asked of B through B's own path "
                                         "(one ask), and not again of B while recorded there");
+    }
+}
+
+void relayturns() {
+    using Asks = std::vector<std::pair<std::uint64_t, std::size_t>>;  // (time, the peer) of every ask of one id, lost
+    const auto lose = [](FvRig& g, const pb::Hash32& x, Asks& asks) {
+        g.w.edit = [&g, &asks, x](FakeWire::Msg& m) {
+            if (m.from != g.v.node || m.f.empty() || m.f[0] != pb::kOpFcGetCarrier) return;
+            pb::GetCarrier q;
+            if (pb::decode_fc_getcarrier(m.f, g.h[g.v.node].config().identity.chain_id, pb::kRuledLaneParams, q).ok()
+                && std::find(q.ids.begin(), q.ids.end(), x) != q.ids.end())
+                asks.emplace_back(g.h.now, m.to);
+            m.f.clear();
+        };
+    };
+    // The bodies of L's best carrier and of its parent as FB_RECEIPTS frames (what a parked receipt is made of)
+    const auto receipt_frames = [](FvRig& g) {
+        std::vector<std::vector<std::uint8_t>> out;
+        const pb::CarrierNode* n = &g.h[g.l.node].tree().best();
+        for (int i = 0; i < 2 && n != nullptr; ++i, n = g.h[g.l.node].tree().find(n->parent))
+            if (const pb::CarrierBodyV3* b = g.h[g.l.node].bodies().get(n->id))
+                out.push_back(pb::encode_fb_receipts(g.h[g.l.node].config().identity.chain_id,
+                                                     std::vector<pb::ReceiptBodyV3>{b->own}, pb::kRuledLaneParams)
+                                      .value_or(std::vector<std::uint8_t>{}));
+        return out;
+    };
+    // A real frame, a pool of two: the only peer's answer is lost once; it is asked again after P-53, past the rule that
+    // asks it once for that frame, and the frame is placed; then nothing more is asked
+    {
+        const TipFetch t = relay_tip_fetch(true, 1);
+        const std::uint64_t gap = t.asks.size() == 2 ? t.asks[1] - t.asks[0] : 0;
+        std::printf("  relayturns two nodes: setup %d; asks %zu, %llu s apart; placed %d; later asks %zu, ids in turn %zu\n",
+                    t.setup ? 1 : 0, t.asks.size(), (unsigned long long)gap, t.placed ? 1 : 0, t.asks_later, t.turns_left);
+        check(t.setup && t.asks.size() == 2 && gap == pb::kAbandonTimeoutDefault && t.turn_asks == 1 && t.placed,
+              "relayturns: a pool of two: the walked carrier's bodies asked again of the same peer 11 s after the lost ask; "
+              "the frame placed (" + std::to_string(t.asks.size()) + " asks, " + std::to_string(gap) + " s apart)");
+        check(t.asks_later == 0 && t.turns_left == 0 && t.strikes == 0 && t.bans == 0,
+              "relayturns: once the frame is placed nothing more is asked in 25 s; no strike, no ban");
+    }
+    // Three nodes, both peers silent: a receipt from L waits for x, one from M (3 s later) for the same x
+    {
+        FvRig g(nullptr, true);
+        (void)g.mine(4, 7300);
+        g.w.connect(g.l.node, g.v.node);
+        g.w.connect(g.m.node, g.v.node);
+        const bool caught = g.catch_up(200);
+        const std::vector<std::vector<std::uint8_t>> fr = receipt_frames(g);
+        if (!caught || fr.size() != 2) {
+            check(false, "relayturns: setup (V on L's tip, two of L's bodies)");
+            return;
+        }
+        const std::uint64_t pl = g.at_v(g.l), pm = g.at_v(g.m);
+        const pb::Hash32 x = fv_id(9100);
+        Asks asks;
+        lose(g, x, asks);
+        const std::uint64_t t0 = g.h.now;
+        g.rv().test_receipt_asks(pl, block_id(0x71, 1), fr[0], pb::Missing::Bodies, x);
+        g.w.run();
+        g.step_s(3);
+        g.rv().test_receipt_asks(pm, block_id(0x71, 2), fr[1], pb::Missing::Bodies, x);
+        g.w.run();
+        g.step_s(44);
+        std::string seq;
+        for (const auto& [at, to] : asks) seq += (seq.empty() ? "" : " ") + std::to_string(at - t0) + (to == g.l.node ? "L" : "M");
+        const pb::PathbRelayStats& st = g.rv().stats();
+        std::printf("  relayturns three nodes: asks of x in 47 s (s, peer): %s; strikes %llu, bans %llu, links %zu\n", seq.c_str(),
+                    (unsigned long long)st.strikes.load(), (unsigned long long)st.bans.load(), g.rv().ready_peers().size());
+        check(seq == "0L 3M 14L 25M 36L 47M",
+              "relayturns: M's own frame asks M at once, as before; from then on one ask of x per 11 s, to L and M in turn, "
+              "though both records hold it (" + seq + ")");
+        check(st.strikes.load() == 0 && st.bans.load() == 0 && st.drops.load() == 0 && g.rv().ready_peers().size() == 2,
+              "relayturns: the silent peers are neither struck nor dropped");
+        // An ask nobody waits for is not repeated
+        const pb::Hash32 y = fv_id(9101);
+        Asks alone;
+        lose(g, y, alone);
+        g.rv().test_request_carrier(pl, y);
+        g.w.run();
+        g.step_s(30);
+        check(alone.size() == 1, "relayturns: an ask no parked object waits for is not repeated (" +
+                                         std::to_string(alone.size()) + " in 30 s)");
+    }
+    // A late answer: 15 s after a body-set ask, a fetch and a second fetch, L's answers come
+    {
+        FvRig g;
+        (void)g.mine(6, 7400);
+        g.w.connect(g.l.node, g.v.node);
+        const bool caught = g.catch_up(200);
+        const std::uint64_t pl = g.at_v(g.l);
+        std::vector<pb::Hash32> c;
+        for (const pb::CarrierNode* n = &g.h[g.l.node].tree().best(); n != nullptr && n->pos > 0 && c.size() < 3;
+             n = g.h[g.l.node].tree().find(n->parent))
+            c.push_back(n->id);
+        if (!caught || c.size() != 3) {
+            check(false, "relayturns: setup (three of L's carriers)");
+            return;
+        }
+        Asks asks;
+        lose(g, c[0], asks);
+        g.rv().test_request_body_set(pl, c[0]);
+        g.rv().test_request_carrier(pl, c[1]);
+        g.rv().test_request_carrier(pl, c[2]);
+        g.w.run();
+        g.step_s(15);
+        const int k_set = g.rv().test_carrier_reply(pl, frame_at(g.h, g.l.node, c[0]));
+        const int k_fetch = g.rv().test_carrier_reply(pl, frame_at(g.h, g.l.node, c[1]));
+        const std::uint64_t n0 = g.rv().stats().frame_carrier_charged.load();
+        g.push(g.l.node, frame_at(g.h, g.l.node, c[2]));
+        const std::uint64_t n1 = g.rv().stats().frame_carrier_charged.load();
+        g.push(g.l.node, frame_at(g.h, g.l.node, c[2]));
+        const std::uint64_t n2 = g.rv().stats().frame_carrier_charged.load();
+        check(k_set == 2 && k_fetch == 1 && n1 == n0 && n2 == n1 + 1,
+              "relayturns: an answer 15 s after its ask is read as before: a body set as a body set, a fetch as solicited, no "
+              "unit of the meter; the same frame unasked costs one (" + std::to_string(k_set) + " " + std::to_string(k_fetch) +
+                      ", +" + std::to_string(n1 - n0) + ", +" + std::to_string(n2 - n1) + ")");
+    }
+    // The cap: one id more than the deferred store holds frames, each waited for by a receipt of its own
+    {
+        FvRig g(nullptr, true);
+        (void)g.mine(4, 7500);
+        g.w.connect(g.l.node, g.v.node);
+        g.w.connect(g.m.node, g.v.node);
+        const bool caught = g.catch_up(200);
+        const std::vector<std::vector<std::uint8_t>> fr = receipt_frames(g);
+        if (!caught || fr.size() != 2) {
+            check(false, "relayturns: setup (the cap)");
+            return;
+        }
+        Asks none;
+        lose(g, fv_id(9200), none);
+        const std::uint64_t cap = g.h[g.v.node].deferred_cap(), pl = g.at_v(g.l);
+        for (std::uint64_t i = 0; i <= cap; ++i)
+            g.rv().test_receipt_asks(pl, block_id(0x72, i), fr[0], pb::Missing::Bodies, fv_id(9200 + i));
+        g.w.run();
+        const std::size_t in_turn = g.rv().relay_turns();
+        const std::uint64_t over = g.rv().relay_turns_over(), a0 = g.rv().stats().relay_turn_asks.load();
+        g.step_s(10);
+        const std::uint64_t early = g.rv().stats().relay_turn_asks.load() - a0;
+        g.step_s(11);
+        const std::uint64_t pass = g.rv().stats().relay_turn_asks.load() - a0;
+        std::printf("  relayturns cap: %llu ids: in turn %zu, left %llu; asks in turn in 10 s %llu, in 21 s %llu\n",
+                    (unsigned long long)(cap + 1), in_turn, (unsigned long long)over, (unsigned long long)early,
+                    (unsigned long long)pass);
+        check(in_turn == cap && over == 1 && early == 0 && pass > 0 && pass <= cap,
+              "relayturns: " + std::to_string(cap + 1) + " ids that wait: " + std::to_string(in_turn) +
+                      " in turn, the bound of the parents' asks, one left as before; at most one ask of each in 11 s (" +
+                      std::to_string(pass) + ")");
     }
 }
 
@@ -30762,6 +31011,7 @@ int main(int argc, char** argv) {
                                 {"metercharge", metercharge, 2},
                                 {"nodeasks", nodeasks, 4},
                                 {"relayasks", relayasks, 4},
+                                {"relayturns", relayturns, 4},
                                 // meterpace: weight derived from its measured run time; alone in shard 0 (--plan=4)
                                 {"meterpace", meterpace, 1553},
                                 {"askcost", askcost, 5},

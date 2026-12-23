@@ -918,6 +918,7 @@ OrderRun run_order(const std::array<int, 4>& prio, bool rewrite, bool l_first, b
     pb::PathbNode& X = s.X();
     pb::PathbRelayNode& rx = s.RX();
     const pb::PathbRelayStats& st = rx.stats();
+    rx.set_test_turns(false);  // the replies are held past P-53 here, and the digest pins every frame on the wire
     const std::uint64_t bs0 = st.body_sets.load(), sk0 = st.strikes.load(), bn0 = st.bans.load();
     s.hold_ids = {s.sa1, s.sa2};
     const std::uint64_t p1 = World::at_x(l_first ? s.l.node : s.a.node), p2 = World::at_x(l_first ? s.a.node : s.l.node);
