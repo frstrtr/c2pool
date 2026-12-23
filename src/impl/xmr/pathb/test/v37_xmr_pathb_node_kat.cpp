@@ -38,8 +38,10 @@
 //                jobs; a sixth later, eighteen, a restart, a switch and back;
 //   weightfirst  more shares wait than a list takes: those that would weigh
 //                nothing in the next one go first, and so do those of a side
-//                branch that no later list can take; those whose height closes
-//                stay in; the rest follows with the next carriers; when more
+//                branch that no later list can take, for its own depth or for
+//                a deeper branch that it carries a share of; those whose height
+//                closes stay in; the rest follows with the next carriers, each
+//                before its height closes; when more
 //                wait than their heights and side branches surely leave lists
 //                for, the oldest heights go first; whose they are does not
 //                count; a peer sees no gap in such a list;
@@ -14032,8 +14034,11 @@ struct ListBed {
 //             and all twenty weigh in full at both nodes.
 //   lists     one build over receipts put into a pending set, against the canonical order (carried_ref).
 //   branch    the same on a chain of twelve shares a Monero block with a side branch J_0 - 1, then J_0 below its tip: at J_0
-//             this is the last list that can take a receipt on that branch, one share earlier there is one more
+//             this is the last list that can take a receipt on that branch, one share earlier there is one more. The same for
+//             one on a branch that left the chain twenty shares ago, but carries one of another that carries one of the first
 //             (weightfirst_branch).
+//   followed  all that the lists before a height closes can take waits, and every share after it stands two Monero blocks
+//             higher: list after list until that height has closed (weightfirst_followed).
 void weightfirst_branch(const KatNet& net) {
     using Three = std::array<std::size_t, 3>;  // on the side branch, on the chain's own share that it leaves, on the tip
     const std::uint64_t f = 10, j0 = pb::admit_j0(pb::kRuledLaneParams);
@@ -14049,19 +14054,23 @@ void weightfirst_branch(const KatNet& net) {
     const std::uint64_t up = 58;
     const std::vector<pb::Hash32> far = scaffold_chain(sc, ts, up, 0x97, [](std::uint64_t x) { return kLaneB0 + x / 24; });
     scaffold_chain(sc, part.back(), j0 - 203, 0x93, h_pos);
+    // where the shares of the first group were found: its tip, its position
+    enum Where : std::size_t { kLeaves, kEnd, kDeep };
+    std::vector<std::pair<pb::Hash32, std::uint64_t>> where{{ts, f + 1}, {far.back(), f + 1 + up}};
     struct Took {
         Three of{};           // how many of each the list takes
         std::size_t gap = 0;  // what a node that holds them all sees missing in it
     };
     // the list on the best tip with n[g] receipts waiting, below[g] Monero blocks under the tip's record, for a carrier `rise`
-    // Monero blocks above it; `end`: those of the side branch were found at its end
-    const auto take = [&](const Three& n, const Three& below, std::uint64_t rise, bool end = false) {
+    // Monero blocks above it; `on`: where those of a side branch were found; `lacks`: the node does not hold that share's body
+    const auto take = [&](const Three& n, const Three& below, std::uint64_t rise, Where on = kLeaves, bool lacks = false) {
         Harness h(net);
         h.nodes.push_back(node_from(h, sc, 1152, 0));
         pb::PathbNode& node = h[0];
         const pb::CarrierNode& best = node.tree().best();
-        const std::array<pb::Hash32, 3> tips{end ? far.back() : ts, low.back(), best.id};
-        const std::array<std::uint64_t, 3> at{end ? f + 1 + up : f + 1, f, best.pos};
+        const std::array<pb::Hash32, 3> tips{where[on].first, low.back(), best.id};
+        const std::array<std::uint64_t, 3> at{where[on].second, f, best.pos};
+        if (lacks) pb::PathbNodeTestAccess::drop_body(node, tips[0]);
         std::mt19937_64 rng(92);
         std::map<pb::Hash32, std::pair<std::size_t, std::uint64_t>> of;  // id -> its group, its bin
         for (std::size_t g = 0; g < n.size(); ++g)
@@ -14098,6 +14107,24 @@ void weightfirst_branch(const KatNet& net) {
     check(fits.of == Three{0, 6, 10} && over.of == Three{0, 16, 0},
           "weightfirst: one more list can take those on the side branch: with 32 waiting all have a place by then, and those "
           "that would weigh nothing go first" + text(fits) + "; with 33 the oldest go first" + text(over));
+    // a second branch, whose first share carries one found on the first, and a third one, which leaves the chain twenty shares
+    // below its tip and whose first share carries one found on the second; kDeep: found on the third one's second share
+    const auto leave = [&](std::uint64_t from, std::uint8_t tag, const pb::Hash32& on) {
+        const pb::CarrierBodyV3 c = scaffold_body(sc, sc.store.best_at(from).value_or(pb::Hash32{}), h_pos(from + 1), tag, 778, 3,
+                                                  {scaffold_body(sc, on, h_pos(from), tag, 779, 4).own});
+        return place_direct(sc, c).outcome == pb::WriteOutcome::SideBranch ? pb::receipt_id(c.own) : pb::Hash32{};
+    };
+    const std::uint64_t left = sc.tree.best().pos - 20;
+    const pb::Hash32 second = leave(600, 0x98, ts), third = leave(left, 0x99, second);
+    if (second == pb::Hash32{} || third == pb::Hash32{}) {
+        check(false, "weightfirst: setup (a branch that carries a share of a second one, which carries one of the first)");
+        return;
+    }
+    where.emplace_back(scaffold_chain(sc, third, 1, 0x9a, h_pos).back(), left + 2);
+    const Took fits_deep = take({5, 17, 10}, {0, 2, 0}, 1, kDeep), over_deep = take({5, 18, 10}, {0, 2, 0}, 1, kDeep);
+    check(fits_deep.of == Three{0, 6, 10} && over_deep.of == Three{0, 16, 0},
+          "weightfirst: a branch that left the chain twenty shares ago has the time of the oldest branch whose shares it carries: "
+          "one more list, enough with 32 waiting" + text(fits_deep) + "; with 33 the oldest go first" + text(over_deep));
     scaffold_chain(sc, sc.tree.best().id, 1, 0x94, h_pos);
     const Took go = take({5, 16, 0}, {0, 1, 0}, 0);
     check(sc.tree.best().pos == f + j0 && go.of == Three{5, 11, 0},
@@ -14112,10 +14139,74 @@ void weightfirst_branch(const KatNet& net) {
     check(stay.of == Three{10, 0, 6},
           "weightfirst: ten on a side branch that have their last list here keep their places beside those that would weigh "
           "nothing" + text(stay));
-    const Took dead = take({10, 16, 0}, {92, 94, 0}, 0, true);
+    const Took deep = take({8, 8, 8}, {1, 2, 0}, 1, kDeep);
+    check(deep.of == Three{8, 0, 8},
+          "weightfirst: eight on the branch that left the chain twenty-one shares ago have their last list here too, with the oldest "
+          "branch whose shares it carries, and keep their places" + text(deep));
+    check(deep.gap == 0, "weightfirst: a peer that holds the eight older ones they put back sees no gap in that list (" +
+                                 std::to_string(deep.gap) + ")");
+    const Took unread = take({5, 17, 10}, {0, 2, 0}, 1, kLeaves, true);
+    check(unread.of == Three{0, 16, 0},
+          "weightfirst: while the node lacks what tells how long a side branch has, nothing is put back" + text(unread));
+    const Took dead = take({10, 16, 0}, {92, 94, 0}, 0, kEnd);
     check(dead.of == Three{0, 16, 0},
           "weightfirst: ten that have their last list here but weigh nothing on this chain in any list put nobody back" +
                   text(dead));
+    scaffold_chain(sc, sc.tree.best().id, 1, 0x94, h_pos);
+    const Took out = take({5, 17, 10}, {0, 2, 0}, 1), out_deep = take({5, 17, 10}, {0, 2, 0}, 1, kDeep);
+    check(out.of == Three{0, 6, 10} && out_deep.of == Three{0, 6, 10},
+          "weightfirst: those on a side branch that no list can take any more hold nobody back" + text(out) + text(out_deep));
+}
+
+// List after list, the first carrier one Monero block above the tip's record and each later one fresh_max above the one before
+// it. As many receipts wait as the lists sure to come before their height closes can take, sixteen of them on the newest share.
+void weightfirst_followed(const KatNet& net) {
+    const std::uint64_t bins = pb::kRuledLaneParams.open_bins, step = pb::kRuledLaneParams.fresh_max;
+    const std::size_t r_max = static_cast<std::size_t>(pb::kRuledLaneParams.r_max);
+    const std::size_t room = r_max * static_cast<std::size_t>(1 + pb::ceil_div(bins - 2, step));
+    // how many of these `room` get a place; `late`: so many more are found on each new share, and would weigh nothing in the
+    // list after the next one
+    const auto follow = [&](std::size_t late) {
+        KatNode sc(net, 1152);
+        const std::vector<pb::Hash32> chain =
+                scaffold_chain(sc, sc.tree.genesis().id, 5, 0x91, [](std::uint64_t x) { return kLaneB0 + x; });
+        std::mt19937_64 rng(93);
+        std::map<pb::Hash32, pb::PendingReceipt> wait;
+        const auto found = [&](std::size_t n, const pb::Hash32& tip, std::uint64_t at, std::uint64_t bin) {
+            for (std::size_t k = 0; k < n; ++k) {
+                pb::PendingReceipt r = pending_on(net, rng, tip, at, bin);
+                r.body.side.t_origin = sc.tree.next_difficulty(tip).value_or(0);
+                r.id = pb::receipt_id(r.body);
+                wait.emplace(r.id, r);
+            }
+        };
+        const std::uint64_t H = kLaneB0 + 5, closes = H - 1 + bins;  // the tip's record; the one that closes the older height
+        found(room - r_max, chain[2], 3, H - 1);
+        found(r_max, chain[4], 5, H);
+        std::set<pb::Hash32> first;
+        for (const auto& [id, r] : wait) first.insert(id);
+        std::size_t placed = 0;
+        for (std::uint64_t h = H + 1; sc.tree.best().H < closes; h += step) {
+            const pb::Hash32 tip = sc.tree.best().id;
+            const std::uint64_t x = sc.tree.best().pos + 1;
+            Harness hs(net);
+            hs.nodes.push_back(node_from(hs, sc, 1152, 0));
+            for (const auto& [id, r] : wait) pb::PathbNodeTestAccess::add_pending(hs[0], r);
+            const pb::CarrierBodyV3 c = scaffold_body(sc, tip, h, 0x92, x, 1, pb::PathbNodeTestAccess::carried(hs[0], x, h));
+            if (place_direct(sc, c).outcome != pb::WriteOutcome::Extended) return std::size_t{0};
+            for (const pb::ReceiptBodyV3& b : c.carried) {
+                placed += first.count(pb::receipt_id(b));
+                wait.erase(pb::receipt_id(b));
+            }
+            found(late, pb::receipt_id(c.own), x, h);
+        }
+        return placed;
+    };
+    const std::size_t alone = follow(0), beside = follow(5);
+    check(alone == room && beside == room,
+          "weightfirst: all " + std::to_string(room) + " that wait get their place before their height closes, every next share two "
+          "Monero blocks higher (" + std::to_string(alone) + "), also when five younger ones come in with each (" +
+                  std::to_string(beside) + ")");
 }
 
 void weightfirst() {
@@ -14282,6 +14373,7 @@ void weightfirst() {
           "weightfirst: this node's own go neither before nor after the others' (" + std::to_string(mine.of[1]) + " + " +
                   std::to_string(mine.of[2]) + ")");
     weightfirst_branch(net);
+    weightfirst_followed(net);
 }
 
 // carriedkeys: one carried-list build keys each eligible receipt once: keyed == eligible per build. One bin, 64

@@ -4260,10 +4260,10 @@ private:
     // them out. That is known now, by the parent's record H and this carrier's own Monero height h_c: the next parent's
     // record is the higher of the two. The weight is lost when the receipt was found on the best tip below h_c
     // (weight_ends): one on an older share has its weight settled, whatever comes later. The place is lost when its bin
-    // closes at h_c, and when its tip lies on a side branch that forks J_0 below this tip (branch_lists 0), however young its
-    // bin is; one that weighs nothing on this chain has no more to lose. A receipt whose weight or place ends takes the place
-    // of one that loses neither, the last of the list first; what closes at h_c is of the oldest bins, which the canonical
-    // order puts first anyway, and keeps its place.
+    // closes at h_c, and when its tip lies on a side branch that forks J_0 below this tip, or whose own carried lists enter
+    // one that does (branch_lists 0), however young its bin is; one that weighs nothing on this chain has no more to lose. A
+    // receipt whose weight or place ends takes the place of one that loses neither, the last of the list first; what closes
+    // at h_c is of the oldest bins, which the canonical order puts first anyway, and keeps its place.
     //   What is put back is placed one share later, and a Monero block that the pool finds in that time does not pay it. The
     // next carrier takes it, its bin open there by the parent's record, when what was put back and what comes in meanwhile
     // of the same or older bins, or found on the newest share before yet another Monero block, is at most R_MAX together.
@@ -4274,11 +4274,13 @@ private:
     // time has its last one. Sure is one list for each fresh_max heights that its bin is still open after this carrier:
     // no later carrier stands more than that above its parent (S1.3 #5). So what is left after this list has a place in
     // time, in the canonical order alone; once younger ones that come in are too many for this, nothing of that bin or an
-    // older one is put back, and at each list R_MAX of these go or all of them. What can still take a place is more of
-    // the same or older bins than there is room for, that this node did not hold when it made the list, or carriers of
-    // nodes that lack a receipt put back here. At the ruled values nothing is put back above 16 x (1 + 49) = 800 waiting,
-    // far below the least cap of the set (P-09); in a set that is full, whose next receipt pushes the oldest one out,
-    // nothing at all. Own receipts and others' alike. The list itself is in the canonical order in every case (row 28).
+    // older one is put back, and at each list R_MAX of these go or all of them. While the walk of one that waits needs what
+    // this node does not hold, the branches it would still read, and so its last list, are not known: no list after this
+    // one is sure then, and nothing is put back. What can still take a place is more of the same or older bins than there
+    // is room for, that this node did not hold when it made the list, carriers of nodes that lack a receipt put back here,
+    // or a set that fills up meanwhile. At the ruled values nothing is put back above 16 x (1 + 49) = 800 waiting, far below
+    // the least cap of the set (P-09); in a set that is full, whose next receipt pushes the oldest one out, nothing at all.
+    // Own receipts and others' alike. The list itself is in the canonical order in every case (row 28).
     // Each eligible receipt is keyed once, (h(r), carried_tiebreak(id, tip)): the relation of carried_key_less.
     // The first m = min(n, R_MAX) are selected in that order by std::partial_sort; the ids are distinct, so the
     // relation is a strict total order and the m selected, in order, are the first m of a full sort. The case above adds
@@ -4306,13 +4308,18 @@ private:
                 bool ends = false;      // left out of this list it weighs nothing (weight_ends) or has no place (branch_lists)
             };
             std::vector<Keyed> ok;
-            std::uint64_t side = std::numeric_limits<std::uint64_t>::max();  // the least branch_lists of those that have one
+            // the least branch_lists of those that have one; 0: of one that waits it is not known
+            std::uint64_t side = std::numeric_limits<std::uint64_t>::max();
             for (const PendingReceipt* r : pending_.all()) {
                 if (!open_at(H_parent, r->h, cfg_.p.open_bins) || !carried_upper_ok(r->h, h_c, cfg_.p.fresh_max)) continue;
                 if (bv.placed_open(r->id)) continue;
                 const WalkResult w = walk.walk_tip(r->body.side.tip, false);
                 carried_stats_.walked_copied += w.walked.size();
-                if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
+                if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) {
+                    // Boundary, Closure: out for good on this chain. Else something is not held: its last list is not known
+                    if (w.v != WalkVerdict::Boundary && w.v != WalkVerdict::Closure) side = 0;
+                    continue;
+                }
                 const std::uint64_t lists = branch_lists(bv, w, r->h, e.j0);
                 if (lists != 0) side = std::min(side, lists);
                 if (const std::optional<MoneroInput> n = held.lacks(*r)) {
@@ -4358,14 +4365,15 @@ private:
         return p_own > pos && h >= H && h < h_c;
     }
     // The lists after the one on v's tip that can take a receipt of origin bin h whose tip lies off v's chain (`w`: its walk
-    // from there): one a share, until the walk ends in Boundary (ruling 40, its own test). 0: that one is the last. No bound
-    // on the chain itself, nor for one that weighs nothing there, by the rule that weighs it: it has no more to lose. A
-    // deeper branch that only the carried lists of the tip's branch reach (the closure, ruling 41) is not told by the walk.
+    // from there): one a share, until the walk ends in Boundary (ruling 40) or in Closure (ruling 41). 0: that one is the
+    // last. Both ask the same of each branch they read, that it forks at most J_0 below; so the least fork of them all
+    // (f_least) is the first to end the walk. No bound on the chain itself, nor for one that weighs nothing there, by the
+    // rule that weighs it: it has no more to lose.
     static std::uint64_t branch_lists(const LaneView& v, const WalkResult& w, std::uint64_t h, std::uint64_t j0) {
         const auto record = [&](std::uint64_t x) { return v.record(x); };
         if (w.v == WalkVerdict::OnChain || !live(h, v.pos() + 1, own_pos(w.pos_t), record))
             return std::numeric_limits<std::uint64_t>::max();
-        return deep_tip_deferred(v.pos() + 1, w.f, j0) ? 0 : w.f + j0 - v.pos();
+        return deep_tip_deferred(v.pos() + 1, w.f_least, j0) ? 0 : w.f_least + j0 - v.pos();
     }
 
     // The carried-list tiebreak of one eligible receipt (one per receipt per build).
