@@ -5425,7 +5425,7 @@ void oldkept() {
         for (const auto& [bin, at] : bclaims(kv)) claimed += h[r].store().below_first_leaf(bin) ? 1 : 0;
         check(st.old_kept > 0 && st.old_left == 0 && a_leaf_held(h[r].store()) == fl && count_prefix(kv, rows) == fl,
               "oldkept: every old body below that leaf stays, in memory and on the disk (" + std::to_string(st.old_kept) +
-                      " from the old store, " + std::to_string(st.old_left) + " gone, " + std::to_string(count_prefix(kv, rows)) +
+                      " from the old store, " + std::to_string(st.old_left) + " not proved, " + std::to_string(count_prefix(kv, rows)) +
                       " rows of " + std::to_string(fl) + ")");
         check(claimed == fl, "oldkept: each is a claim there, as one from a peer is (" + std::to_string(claimed) + ")");
         const pb::Hash32 tip = b.store.best_tip();

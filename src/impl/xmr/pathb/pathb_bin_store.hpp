@@ -822,16 +822,19 @@ public:
     // of a proof at the first leaf's count or at any later one) must give the
     // store's own peak there; those above that peak are cut off. Every branch
     // this store can follow forks above its root and has these peaks, so a bin
-    // held here is right on all of them.
-    bool adopt_below(SealedBin sb) {
+    // held here is right on all of them. One that is not taken stays as it was
+    // with the caller.
+    bool adopt_below(SealedBin&& sb) {
         if (sb.bucket.bin_lo < b0_ || sb.bucket.bin_lo - b0_ >= lc0_ || !bucket_consistent(sb.bucket)) return false;
         if (sb.leaf != mmr_leaf_of(sb.bucket)) return false;
         const std::uint64_t i = sb.bucket.bin_lo - b0_;
         const std::optional<unsigned> k = mmr_peak_height(i, lc0_);
         const std::optional<std::vector<Hash32>> pk = mmr_.prefix_peaks(lc0_);
         if (!k || !pk) return false;
-        if (sb.path.size() > *k) sb.path.resize(*k);
-        if (!mmr_leaf_under_peaks(sb.leaf, i, sb.path, lc0_, *pk)) return false;
+        std::vector<Hash32> path = sb.path;
+        if (path.size() > *k) path.resize(*k);
+        if (!mmr_leaf_under_peaks(sb.leaf, i, path, lc0_, *pk)) return false;
+        sb.path = std::move(path);
         const std::uint64_t bin = sb.bucket.bin_lo;
         below_[bin] = std::move(sb);
         return true;
@@ -860,6 +863,23 @@ public:
             }
         }
         return out;
+    }
+    // The siblings of leaf i up to the peak over it at the first leaf, the lowest first, as far as they are known: each one
+    // that the bins held there show (`shown`: below_nodes), else that of `own`, else a node of another store's tree.
+    std::vector<Hash32> siblings_known(const std::map<std::pair<std::size_t, std::uint64_t>, Hash32>& shown, std::uint64_t i,
+                                       const std::vector<Hash32>& own, const BinMmr* tree = nullptr) const {
+        std::vector<Hash32> path;
+        const std::size_t height = mmr_peak_height(i, lc0_).value_or(0);
+        for (std::size_t k = 0; k < height; ++k) {
+            const std::uint64_t j = (i >> k) ^ 1u;
+            std::optional<Hash32> sib;
+            if (const auto it = shown.find(std::pair{k, j}); it != shown.end()) sib = it->second;
+            else if (k < own.size()) sib = own[k];
+            else if (tree != nullptr) sib = tree->stored(k, j);
+            if (!sib) break;
+            path.push_back(*sib);
+        }
+        return path;
     }
     // The row of a bin held below the first leaf.
     void write_below(LaneBatch& out, std::uint64_t bin) const {

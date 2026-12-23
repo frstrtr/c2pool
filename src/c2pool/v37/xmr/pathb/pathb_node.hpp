@@ -316,7 +316,7 @@ struct JoinStep {
     std::uint64_t still_wait = 0;  // the adoption: the receipts that waited here and go on waiting on the adopted chain
     std::uint64_t put_back = 0;    // ... and those the chain given up had placed, pending again there
     std::uint64_t old_kept = 0;    // the adoption: bins of the store before it, older than the adopted chain's first leaf, kept
-    std::uint64_t old_left = 0;    // ... and those that chain does not prove, gone with that store
+    std::uint64_t old_left = 0;    // ... and those that chain does not prove: on the disk too, not in use
     bool comparing = false;      // after the step a node without a chain still compares its servers' chains
     std::uint64_t pause_ms = 0;  // ... and no server can be asked before this time passed (Joiner::pause_ms)
     // The end of a comparison (SwitchReport::compared): the tips linked peers name now and this node does not hold. The
@@ -4279,9 +4279,9 @@ private:
             return true;
         }
         LaneBatch b;
-        const bool cleared = clear_store_batch(*kv_, cfg_.record_chain, b, old.bins);
+        const bool cleared = clear_store_batch(*kv_, cfg_.record_chain, b, old.rows);
         const std::optional<LaneBatch> ab = adoption_batch(cfg_.record_chain, head_, *tree_, *store_, *bodies_, *ar_,
-                                                           js->young ? 0 : js->x0 - 1, &js->prefix_headers, old.bins);
+                                                           js->young ? 0 : js->x0 - 1, &js->prefix_headers, old.rows);
         if (ab) b.ops.insert(b.ops.end(), ab->ops.begin(), ab->ops.end());
         put_sides(b, cfg_.record_chain, *tree_, *store_, *bodies_);  // the adopted tree's side carriers (K_PSIDE)
         // the lower edge of A's bound work (x1 + 1), read at a restart (K_BLO)

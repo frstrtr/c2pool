@@ -5013,8 +5013,8 @@ private:
                              : "this node's own chain counts more than the one up to position " + std::to_string(s->sw.L) + " and stays"));
         if (s->old_kept + s->old_left > 0)
             log("relay: of the shares this node held of the time before that chain's own first one, those of " +
-                std::to_string(s->old_kept) + " Monero block(s) stay on its disk; those of " + std::to_string(s->old_left) +
-                " are not of that chain, or cannot be shown to be");
+                std::to_string(s->old_kept) + " Monero block(s) stay in use; those of " + std::to_string(s->old_left) +
+                " are not of that chain, or cannot be shown to be, and only stay on its disk");
         if (s->sw.weighed.by != WeighedBy::None) log(weighed_line(s->sw.weighed));
         // the end of a comparison can come with no attempt in the step: a server that was away spent its clock
         if (s->report || s->sw.compared) {
