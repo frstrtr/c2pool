@@ -824,18 +824,27 @@ TEST(DashUtxoPartial, ACheckWhoseRowsCannotBeReadStartsOver)
         Rig r;
         r.start_at(500);
         r.make_old(600, SPENT);
-        r.check_all_but(600);
         if (last_pass) {
+            r.check_all_but(600);
             r.lane->set_clock_fn([&r] { return r.now += std::chrono::milliseconds(1); });
             EXPECT_TRUE(r.lane->on_body(r.id(600), r.blocks[600]));
             r.lane->set_clock_fn([&r] { return r.now; });
+        } else {
+            r.lane->on_header_tip(600);
+            r.answer_check();
+            ASSERT_GT(r.lane->check_left(), 100u);
         }
         ASSERT_EQ(r.lane->start_overs(), 0u);
         r.lane->db()->close();                 // the rows at the opening are gone
         ASSERT_TRUE(r.lane->db()->open());
-        if (last_pass) r.lane->on_header_tip(600);
-        else           EXPECT_TRUE(r.lane->on_body(r.id(600), r.blocks[600]));
-        EXPECT_EQ(r.lane->start_overs(), 1u);
+        if (last_pass) {
+            r.lane->on_header_tip(600);
+        } else {
+            const uint256 h = r.asked_by_hash.front();
+            EXPECT_TRUE(r.lane->on_body(h, r.made.at(h)));
+        }
+        EXPECT_EQ(r.lane->start_overs(), 1u) << "at the first row, not at the end of the check";
+        EXPECT_EQ(r.lane->check_left(), 0u);
         EXPECT_FALSE(r.holds(r.leftover));
         r.answer();
         EXPECT_EQ(r.best(), 600u);
@@ -1123,6 +1132,9 @@ TEST(DashUtxoPartial, ASetThatStartsOverDropsItsRowsBesideTheOtherWork)
             for (int i = 0; i < 10 && r.asked.empty(); ++i) r.lane->on_header_tip(502);
             break;
         case BLOCKS:
+            r.give(502);
+            EXPECT_TRUE(r.lane->dropping()) << "one stretch, not the rest in one go";
+            EXPECT_TRUE(r.asked.empty());
             for (int i = 0; i < 10 && r.asked.empty(); ++i) r.give(502);
             break;
         case RESTART:
