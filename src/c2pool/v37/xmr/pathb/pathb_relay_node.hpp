@@ -5005,7 +5005,8 @@ private:
         if (s->switched) repend_offer();
         const std::string lost = "lost " + std::to_string(s->sw.lost - std::min(s->sw.lost, s->put_back)) + "; " +
                                  std::to_string(s->still_wait) + " receipt(s) that waited here wait on, " +
-                                 std::to_string(s->put_back) + " that the old chain had placed wait again";
+                                 std::to_string(s->put_back) + " that the old chain had placed wait again, " +
+                                 std::to_string(s->wait_over) + " that waited here go: they count on the old chain alone";
         if (s->report) {
             const AttemptReport& rep = *s->report;
             log("relay: join attempt at peer " + std::to_string(rep.server) + ": " + attempt_end_name(rep.end) + " (L " +

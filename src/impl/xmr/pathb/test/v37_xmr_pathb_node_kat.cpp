@@ -13460,7 +13460,7 @@ void takeover_waiting() {
     h.q.clear();
     const pb::PendingReceipt* m = h[d].pending().get(pb::receipt_id(mine));
     check(st.switched && st.sw.replaced && h[d].tree().best().id == other.tree.best().id && st.still_wait == 3
-                  && h[d].pending().holds(pb::receipt_id(both)) && m != nullptr && m->own,
+                  && st.wait_over == 4 && h[d].pending().holds(pb::receipt_id(both)) && m != nullptr && m->own,
           "takeover_waiting: the joiner takes the chain at 240 over; the receipts found on 130 and 135 wait on ("
                   + std::to_string(st.still_wait) + " of 3 with the share that waits for its block)"
                   + (st.report ? ": " + rep_desc(*st.report) : std::string()));
@@ -13603,7 +13603,7 @@ void takeover_vote() {
     h[d].set_join_transport(nullptr);
     h.q.clear();
     check(st.switched && h[d].tree().best().id == release.tree.best().id && h[d].hold_state().epoch_cur == 1
-                  && st.still_wait == 2 && h[d].pending().holds(pb::receipt_id(both)) && h[d].pending().holds(pb::receipt_id(mine)),
+                  && st.still_wait == 2 && st.wait_over == 2 && h[d].pending().holds(pb::receipt_id(both)) && h[d].pending().holds(pb::receipt_id(mine)),
           "takeover_vote: the joiner takes the release's chain over; the two receipts found on 20 wait on ("
                   + std::to_string(st.still_wait) + " of 2)" + (st.report ? ": " + rep_desc(*st.report) : std::string()));
     const std::vector<pb::PathbNode::OwnEnd> ends = h[d].take_own_ends();

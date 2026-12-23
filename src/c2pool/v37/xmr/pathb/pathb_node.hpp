@@ -341,6 +341,7 @@ struct JoinStep {
     bool adopt_caught_up = false;  // the adoption, its drain done: caught up (the store got K_CAUGHT)
     std::uint64_t still_wait = 0;  // the adoption: the receipts that waited here and go on waiting on the adopted chain
     std::uint64_t put_back = 0;    // ... and those the chain given up had placed, pending again there
+    std::uint64_t wait_over = 0;   // ... and those that waited here and go: they count on the chain given up alone
     std::uint64_t old_kept = 0;    // the adoption: bins of the store before it, older than the adopted chain's first leaf, kept
     std::uint64_t old_left = 0;    // ... and those that chain does not prove: on the disk too, not in use
     std::optional<StoreRoom> room;  // the old shares found too little free room, or their write failed: said once
@@ -5080,6 +5081,7 @@ private:
             return v.ok() && receipt_stands(e, walk, v, r, id, h);
         };
         std::set<Hash32> gone;
+        const std::size_t waited_here = pending_.size() + own_deferred_.digests().size();
         pending_.erase_if([&](const PendingReceipt& r) {
             if (stands(r.body, r.id, r.h)) return false;
             if (r.own) gone.insert(r.id);
@@ -5098,6 +5100,7 @@ private:
             else
                 gone.insert(f.id);
         }
+        out.wait_over = waited_here - out.still_wait;
         for (const ReceiptBodyV3& r : left) {
             const Hash32 id = receipt_id(r);
             const std::optional<std::uint64_t> h = held_origin(r.blob.prev_id);
