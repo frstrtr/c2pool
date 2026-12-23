@@ -2273,7 +2273,7 @@ private:
         const bool receipt = !frame.empty() && frame[0] == kOpFbReceipts;
         Job j{receipt ? Job::Kind::Receipt : Job::Kind::Carrier, peer, src, frame, 0};
         std::lock_guard<std::mutex> lk(vmtx_);
-        if (receipt) j.turn = ++turns_.last;
+        if (receipt) j.turn = ++job_turns_.last;
         return j;
     }
     void enqueue_job(Job j) {
@@ -5955,9 +5955,9 @@ private:
 
     mutable std::mutex vmtx_;  // verify queues, parked list, the budget, the strikes
     std::condition_variable vcv_;
-    TurnCount turns_;
-    JobLines carrier_q_{turns_}, receipt_q_{turns_};  // the peers' verify queue, each kind up to verify_queue_max
-    JobLines parked_{turns_};    // the peers' jobs that wait for a token or for RandomX, up to parked_max
+    TurnCount job_turns_;
+    JobLines carrier_q_{job_turns_}, receipt_q_{job_turns_};  // the peers' verify queue, each kind up to verify_queue_max
+    JobLines parked_{job_turns_};    // the peers' jobs that wait for a token or for RandomX, up to parked_max
     std::deque<Job> own_q_;      // the node's own work to run again (run_own): no cap, never dropped
     std::deque<Job> own_retry_;  // ... after a RandomX failure, each at its time
     bool own_turn_ = false;      // the verify workers take the peers' jobs and own_q_'s in turn
