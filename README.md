@@ -1228,28 +1228,28 @@ such switch. What they do when no share-chain peer answers:
 
 | Binary | Peers dialed by default | Stratum work with no share-chain peer | Own share chain started? |
 |--------|-------------------------|---------------------------------------|--------------------------|
-| `c2pool-btc` | Compiled seed list on 9333; target 4 outbound (src: src/impl/btc/config_pool.hpp:212-221, src/c2pool/main_btc.cpp:1927-1939, 1950-1953) | Served once the embedded header chain gives a block template; no share-chain gate (src: src/c2pool/main_btc.cpp:3031-3040, src/core/stratum_server.cpp:3339, 3361) | Yes |
+| `c2pool-btc` | Compiled seed list on 9333; target 4 outbound (src: src/impl/btc/config_pool.hpp:212-221, src/c2pool/main_btc.cpp:1927-1939, 1950-1953) | Served once the embedded header chain gives a block template; with no peer the share gate holds only until the first dials have ended (src: src/c2pool/main_btc.cpp:3031-3040, src/core/stratum_server.cpp:3339, 3361) | Yes |
 | `c2pool-bch` | Compiled seed list on 9349; target 8 outbound (src: src/impl/bch/config_pool.hpp:252-260, src/impl/bch/node.hpp:1295-1297) | Held only until the coin headers catch up (header IBD) (src: src/impl/bch/pool_entrypoint.hpp:326, src/impl/bch/stratum/work_source.cpp:221-229) | Yes |
 | `c2pool-dgb` | Compiled seed list on 5024; target 4 outbound (src: src/impl/dgb/config_pool.hpp:151-153, src/c2pool/main_dgb.cpp:1014) | **Held on mainnet**: miners are refused while the node has no share-chain peer (src: src/impl/dgb/stratum_work_gate.hpp:67-72, src/c2pool/main_dgb.cpp:2341, 2362) | No (mainnet) |
 | `c2pool-dash` | **None**: no compiled seeds; only `--addnode` / `--connect` and peers saved in `addrs.json` (src: src/c2pool/main_dash.cpp:1772-1774, 1809-1810) | Served once the embedded coin state can build a template; with no peer the share gate holds only until the first dials have ended (src: src/c2pool/main_dash.cpp:5768-5772, src/impl/dash/stratum/work_source.cpp:2657) | Yes |
 | `c2pool-bip110` | No share chain unless `--bip110-sharechain`; with it, `bip110.voidbind.com:9337`, target 4 (src: src/c2pool/main_bip110.cpp:790-791, 652-654, src/impl/bip110/pool/config_pool.hpp:141-143) | Held only while the header chain syncs (src: src/c2pool/main_bip110.cpp:815-816, src/impl/bip110/stratum/work_source.cpp:112-119) | Yes, with `--bip110-sharechain` |
 
-**The share gate.** `c2pool-dash` refuses miners while the node has no best
-share and still asks its peers for one: a connected peer names a best share
-this node lacks, or stored shares wait for a missing parent. A login gets
-`p2pool is downloading shares` (error 24), so a rig goes to its next pool;
-sessions already open are closed after 15 s; the log reads `[<coin>-STRATUM]
-work held, miners refused: p2pool is downloading shares`. The hold ends with
-the first verified share, or once three requests for each share asked for have
-failed, sent at least 15 s apart (30 s of empty answers, 45 s at a silent
-peer); then the node serves and may start its own chain. It does not hold with
-no peer connected, with peers that name no best share, or after a restart with
-a verified chain in the store. A node that starts with an empty store and
-dials peers gives no work either (`p2pool is not connected to any peers`)
-until one of them has answered or all these dials have ended: 10 s when nobody
-answers, 20 s when a peer accepts and stays silent. While a peer is connected
-only a verified share is a best share. A block solved on a job from before a
-hold is submitted as always (src: src/core/share_gate.hpp,
+**The share gate.** `c2pool-dash` and `c2pool-btc` refuse miners while the
+node has no best share and still asks its peers for one: a connected peer
+names a best share this node lacks, or stored shares wait for a missing
+parent. A login gets `p2pool is downloading shares` (error 24), so a rig goes
+to its next pool; sessions already open are closed after 15 s; the log reads
+`[<coin>-STRATUM] work held, miners refused: p2pool is downloading shares`.
+The hold ends with the first verified share, or once three requests for each
+share asked for have failed, sent at least 15 s apart (30 s of empty answers,
+45 s at a silent peer); then the node serves and may start its own chain. It
+does not hold with no peer connected, with peers that name no best share, or
+after a restart with a verified chain in the store. A node that starts with an
+empty store and dials peers gives no work either (`p2pool is not connected to
+any peers`) until one of them has answered or all these dials have ended: 10 s
+when nobody answers, 20 s when a peer accepts and stays silent. While a peer
+is connected only a verified share is a best share. A block solved on a job
+from before a hold is submitted as always (src: src/core/share_gate.hpp,
 src/pool/share_gate_wiring.hpp).
 
 Details per binary:

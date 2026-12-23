@@ -34,6 +34,7 @@
 
 #include <core/stratum_work_source.hpp>
 #include <core/uint256.hpp>
+#include <pool/job_gate.hpp>   // pool::JobGate: no miners while the node still downloads shares
 
 #include <atomic>
 #include <cstdint>
@@ -400,6 +401,12 @@ public:
     /// is constructed.
     void set_best_share_hash_fn(std::function<uint256()> fn);
 
+    /// The share gate (core/share_gate.hpp). While `reason` is not empty a
+    /// login is refused with it and there is no template, so no job is sent.
+    void set_work_hold(const std::string& reason) { job_gate_.set_hold(reason); }
+    /// Asked when a job on no share is built; false: no job. Unset: it is built.
+    void set_chain_start_fn(std::function<bool()> fn) { job_gate_.set_chain_start_fn(std::move(fn)); }
+
     /// Wire the PPLNS payout-map producer (see PplnsFn). Called once at
     /// startup. May be left unset, in which case build_connection_coinbase
     /// falls back to a single-output coinbase paying the full subsidy to the
@@ -546,6 +553,9 @@ private:
     // Worker registry (per-connection metadata)
     mutable std::mutex          workers_mutex_;
     std::map<std::string, core::stratum::WorkerInfo> workers_;
+
+    // The share gate (set_work_hold, set_chain_start_fn)
+    pool::JobGate               job_gate_{"BTC-STRATUM"};
 
     // Best-share callback (from ShareTracker)
     mutable std::mutex          best_share_mutex_;

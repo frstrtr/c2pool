@@ -1238,13 +1238,13 @@ uint256 NodeImpl::best_share_hash()
         return best;
     }
 
-    // No verified chain yet — return null to prevent creating shares with
-    // MAX_TARGET max_bits.  p2pool does the same: best_share_var.value = None
-    // until the verified chain exists, and generate_transaction refuses to
-    // create work when best_share is None (with peers connected).
+    // No verified chain yet. With a peer connected the answer is null: an
+    // unverified head is not built on. Null alone stops nothing: a job built
+    // on it starts a new chain. On mainnet the work gate
+    // (stratum_work_gate.hpp) gives no work while the best share is null.
     //
-    // On a genesis node (no peers, fresh chain), this returns ZERO which
-    // triggers genesis share creation with 100% donation payout.
+    // With no peer connected the tallest stored head is the best share. An
+    // empty store answers null: the node's first share starts a chain.
     if (!m_peers.empty()) {
         static int wait_log = 0;
         if (wait_log++ % 12 == 0)
