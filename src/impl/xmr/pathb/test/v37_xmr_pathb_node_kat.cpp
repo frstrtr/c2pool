@@ -372,6 +372,13 @@
 //                for the carrier's position): not counted;
 //   omitwalk     a receipt whose tip forks more than J_0 below the
 //                carrier's parent (the honest list leaves it out): none;
+//   omitside     the omission count at a parent off the best chain: receipts
+//                placed on the side path, on the best chain below or above
+//                the fork, on both and on neither; each count equals the one
+//                with every receipt looked up by itself;
+//   omitcost     what one omission question reads: the side path's placements
+//                once, however many receipts are pending; its time printed
+//                (V37_PATHB_OMIT_SIDE=<positions>: the full pending set);
 //   omithonest   an all-honest three-node run (a partition, a switch by
 //                the journal, the heal, three rounds): no omission logged;
 //   relayswitchlog a switch line per switch and a carrier admission counted
@@ -724,6 +731,30 @@ struct PathbNodeTestAccess {
         return true;
     }
     static std::uint64_t omissions(PathbNode& n, const AdmitResult& a) { return n.omissions_of(a); }
+    // The reference of omitside and omitcost: the omission count with every receipt looked up on the carrier's chain by
+    // itself (placed_open(id)).
+    static std::uint64_t omissions_ref(PathbNode& n, const AdmitResult& a) {
+        const CarrierBodyV3& c = *a.carrier;
+        const Hash32& parent = c.own.side.tip;
+        const LaneView pv = n.store_->view_at(parent);
+        if (!pv.ok() || c.carried.size() >= n.cfg_.p.r_max) return 0;
+        const std::uint64_t H = pv.record(pv.pos()), h_c = a.store_placements.back().bin;
+        const Hash32 own = receipt_id(c.own);
+        const AdmitEnv e = n.env();
+        const OwnChain chain(e, parent);
+        ClosureWalk walk(e, chain);
+        std::vector<Hash32> carried, known;
+        for (const ReceiptBodyV3& b : c.carried) carried.push_back(receipt_id(b));
+        for (const PendingReceipt* p : n.pending_.all()) {
+            if (p->body.side.tip == parent || p->id == own) continue;
+            if (!open_at(H, p->h, n.cfg_.p.open_bins) || !carried_upper_ok(p->h, h_c, n.cfg_.p.fresh_max)) continue;
+            if (pv.placed_open(p->id)) continue;
+            const WalkResult w = walk.walk_tip(p->body.side.tip, false);
+            if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;
+            known.push_back(p->id);
+        }
+        return carried_omissions(carried, known);
+    }
     // A frame parked through the node's own park as a DEFER of `cause` at `row` (`fetch`: the id it waits on).
     static void park(PathbNode& n, std::uint64_t peer, const std::vector<std::uint8_t>& frame, Missing cause, RowId row,
                      const Hash32& fetch = Hash32{}, std::uint8_t key_fails = 0) {
@@ -12708,6 +12739,175 @@ void omitwalk() {
                   pb::receipt_id(cl[0]) == pb::receipt_id(r2),
           "omitwalk: r's tip forks more than J_0 below the best tip, r2 on the chain; the honest carried list holds r2 only");
     check(om == 1, "omitwalk: c's omissions are the honest list's (r2): " + std::to_string(om));
+}
+
+// A receipt on `tip` in the bin of the scaffold carriers' own heights, with the work of a receipt there.
+pb::PendingReceipt side_receipt(const KatNode& n, std::mt19937_64& rng, const pb::Hash32& tip) {
+    pb::PendingReceipt p = pending_on(*n.net, rng, tip, n.node(tip).pos, kLaneB0);
+    p.body.side.t_origin = n.tree.next_difficulty(tip).value_or(0);
+    p.id = pb::receipt_id(p.body);
+    return p;
+}
+
+// A scaffold carrier on `parent` that carries `carried`: its id, nullopt when it was not placed as `want`.
+std::optional<pb::Hash32> put_carrying(KatNode& n, const pb::Hash32& parent, std::uint8_t tag, pb::WriteOutcome want,
+                                       const std::vector<pb::ReceiptBodyV3>& carried) {
+    const pb::CarrierBodyV3 c = scaffold_body(n, parent, kLaneB0, tag, n.node(parent).pos + 1, 0, carried);
+    if (place_direct(n, c).outcome != want) return std::nullopt;
+    return pb::receipt_id(c.own);
+}
+
+// One omission question at `node` (holding k's chains) for a carrier on `parent` that carries nothing: the count, the
+// count with every receipt looked up by itself, the placements of the side path read, the time of each count.
+struct OmitAsk {
+    std::uint64_t count = 0;
+    std::uint64_t one_by_one = 0;
+    std::uint64_t read = 0;
+    double ms = 0;
+    double one_by_one_ms = 0;
+};
+OmitAsk ask_omissions(pb::PathbNode& node, const KatNode& k, const pb::Hash32& parent) {
+    const std::uint64_t pos = k.node(parent).pos + 1;
+    const pb::CarrierBodyV3 c = scaffold_body(k, parent, kLaneB0, 0x96, pos, 1);
+    pb::AdmitResult a;
+    a.verdict = pb::AdmitVerdict::AdmitCarrier;
+    a.id = pb::receipt_id(c.own);
+    a.carrier = c;
+    a.store_placements.push_back(pb::admit_detail::placement_of(c.own, a.id, kLaneB0, pos));
+    const auto ms_since = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    OmitAsk o;
+    const std::uint64_t read0 = node.carried_stats().side_read;
+    const auto t0 = std::chrono::steady_clock::now();
+    o.count = pb::PathbNodeTestAccess::omissions(node, a);
+    o.ms = ms_since(t0);
+    o.read = node.carried_stats().side_read - read0;
+    const auto t1 = std::chrono::steady_clock::now();
+    o.one_by_one = pb::PathbNodeTestAccess::omissions_ref(node, a);
+    o.one_by_one_ms = ms_since(t1);
+    return o;
+}
+
+// omitside: the omission count at a parent off the best chain. The best chain runs to 11: low carried at 5, the fork at
+// 6, high carried at 8, both at 9. The side path runs from the fork to 10: one carried at 7, both at 8, two at 9,
+// nothing at 10. Those five and none (on no chain) are pending, their tips below the fork. A question at the best tip,
+// at the fork and at the side path's carriers 7, 8 and 10: each count is the stated one and the reference's.
+void omitside() {
+    const KatNet net;
+    KatNode n(net, 1152);
+    std::mt19937_64 rng(77);
+    using W = pb::WriteOutcome;
+    const std::vector<pb::Hash32> tips =
+            scaffold_chain(n, n.tree.genesis().id, 4, 0x91, [](std::uint64_t) { return kLaneB0; });
+    if (tips.size() != 4) {
+        check(false, "omitside: setup (the first 4 carriers)");
+        return;
+    }
+    const pb::PendingReceipt low = side_receipt(n, rng, tips[0]), high = side_receipt(n, rng, tips[1]),
+                             both = side_receipt(n, rng, tips[2]), one = side_receipt(n, rng, tips[0]),
+                             two = side_receipt(n, rng, tips[1]), none = side_receipt(n, rng, tips[2]);
+    bool ok = true;
+    const auto put = [&](const pb::Hash32& parent, std::uint8_t tag, W want,
+                         const std::vector<pb::ReceiptBodyV3>& carried) {
+        const std::optional<pb::Hash32> id = put_carrying(n, parent, tag, want, carried);
+        ok = ok && id.has_value();
+        return id.value_or(parent);
+    };
+    const pb::Hash32 fork = put(put(tips[3], 0x92, W::Extended, {low.body}), 0x92, W::Extended, {});
+    const pb::Hash32 m8 = put(put(fork, 0x93, W::Extended, {}), 0x93, W::Extended, {high.body});
+    const pb::Hash32 m9 = put(m8, 0x93, W::Extended, {both.body});
+    const pb::Hash32 best = put(put(m9, 0x93, W::Extended, {}), 0x93, W::Extended, {});
+    const pb::Hash32 s7 = put(fork, 0x94, W::SideBranch, {one.body});
+    const pb::Hash32 s8 = put(s7, 0x94, W::SideBranch, {both.body});
+    const pb::Hash32 s10 = put(put(s8, 0x94, W::SideBranch, {two.body}), 0x94, W::SideBranch, {});
+    Harness h(net);
+    h.nodes.push_back(node_from(h, n, 1152, 0));
+    for (const pb::PendingReceipt* p : {&low, &high, &both, &one, &two, &none})
+        pb::PathbNodeTestAccess::add_pending(h[0], *p);
+    check(ok && h[0].tree().best().id == best && n.node(best).pos == 11 && n.node(fork).pos == 6 &&
+                  n.node(s10).pos == 10 && h[0].pending().size() == 6,
+          "omitside: the best chain to 11, a side path from its fork at 6 to 10, six receipts pending");
+    const auto row = [&](const char* what, const pb::Hash32& parent, std::uint64_t count, std::uint64_t read) {
+        const OmitAsk o = ask_omissions(h[0], n, parent);
+        check(o.count == count && o.one_by_one == count && o.read == read,
+              std::string("omitside: ") + what + ": " + std::to_string(o.count) + " left out (" +
+                      std::to_string(count) + "), one by one " + std::to_string(o.one_by_one) + "; " +
+                      std::to_string(o.read) + " placements of a side path read (" + std::to_string(read) + ")");
+    };
+    row("the best tip (one, two, none)", best, 3, 0);
+    row("the fork (high, both, one, two, none)", fork, 5, 0);
+    row("a side path of 1 (high, both, two, none)", s7, 4, 2);
+    row("a side path of 2, both on it (high, two, none)", s8, 3, 4);
+    row("a side path of 4 (high, none)", s10, 2, 7);
+}
+
+// omitcost: what one omission question reads. A side path of 64 carriers from the fork at 1, each carrying R_MAX
+// receipts, below a best tip one position higher. No receipt pending: nothing read. 24, then 48 receipts pending that
+// no chain holds, their tips along the side path: the path's placements read once a question, all of them left out. At
+// the best tip: nothing read. The time of the last question is printed, not judged. V37_PATHB_OMIT_SIDE=<positions>
+// (by hand): a side path of that many positions, at most the longest the journal serves, and the pending set full.
+void omitcost() {
+    const std::uint64_t J = 1152, r_max = pb::kRuledLaneParams.r_max;
+    const std::uint64_t longest = J + pb::admit_j0(pb::kRuledLaneParams) - 1;
+    const char* by_hand = std::getenv("V37_PATHB_OMIT_SIDE");
+    const std::uint64_t len =
+            by_hand != nullptr ? std::clamp<std::uint64_t>(std::strtoull(by_hand, nullptr, 10), 2, longest) : 64;
+    const KatNet net;
+    KatNode n(net, J);
+    std::mt19937_64 rng(77);
+    const auto hb = [](std::uint64_t) { return kLaneB0; };
+    const std::vector<pb::Hash32> base = scaffold_chain(n, n.tree.genesis().id, 1, 0x91, hb);
+    const std::vector<pb::Hash32> main =
+            base.size() == 1 ? scaffold_chain(n, base[0], len + 1, 0x93, hb) : std::vector<pb::Hash32>{};
+    std::vector<pb::Hash32> side;
+    for (std::uint64_t i = 0; main.size() == len + 1 && side.size() == i && i < len; ++i) {
+        std::vector<pb::ReceiptBodyV3> carried;
+        for (std::uint64_t k = 0; k < r_max; ++k) carried.push_back(side_receipt(n, rng, base[0]).body);
+        const std::optional<pb::Hash32> id =
+                put_carrying(n, i == 0 ? base[0] : side.back(), 0x94, pb::WriteOutcome::SideBranch, carried);
+        if (id) side.push_back(*id);
+    }
+    if (side.size() != len) {
+        check(false, "omitcost: setup (a side path of " + std::to_string(len) + " carriers, " +
+                             std::to_string(side.size()) + " placed)");
+        return;
+    }
+    Harness h(net);
+    h.nodes.push_back(node_from(h, n, J, 0));
+    std::size_t made = 0;
+    const auto add = [&](std::size_t k) {
+        for (std::size_t i = 0; i < k; ++i)
+            pb::PathbNodeTestAccess::add_pending(h[0], side_receipt(n, rng, side[made++ % (side.size() - 1)]));
+    };
+    const std::uint64_t placed = len * (r_max + 1);
+    const OmitAsk q0 = ask_omissions(h[0], n, side.back());
+    add(24);
+    const OmitAsk q1 = ask_omissions(h[0], n, side.back());
+    add(24);
+    OmitAsk q2 = ask_omissions(h[0], n, side.back());
+    const OmitAsk qb = ask_omissions(h[0], n, main.back());
+    check(h[0].tree().best().id == main.back() && h[0].pending().size() == 48 && q0.count == 0 && q0.read == 0,
+          "omitcost: nothing pending: " + std::to_string(q0.read) + " placements read (0)");
+    check(q1.count == 24 && q2.count == 48 && q1.one_by_one == 24 && q2.one_by_one == 48 && q1.read == placed &&
+                  q2.read == placed,
+          "omitcost: 24, then 48 receipts pending: " + std::to_string(q1.count) + " and " + std::to_string(q2.count) +
+                  " left out; " + std::to_string(q1.read) + " and " + std::to_string(q2.read) + " placements read (" +
+                  std::to_string(placed) + ", the side path once a question)");
+    check(qb.count == qb.one_by_one && qb.read == 0,
+          "omitcost: at the best tip " + std::to_string(qb.count) + " left out, one by one " +
+                  std::to_string(qb.one_by_one) + "; " + std::to_string(qb.read) +
+                  " placements of a side path read (0)");
+    if (by_hand != nullptr) {
+        add(static_cast<std::size_t>(h[0].pending_cap()) - h[0].pending().size());
+        q2 = ask_omissions(h[0], n, side.back());
+    }
+    std::printf("  omitcost: a side path of %llu positions, %llu placements, %zu receipts pending: %llu left out, %llu "
+                "placements read, %.1f ms (the node lock holds it); every receipt looked up by itself %.1f ms\n",
+                static_cast<unsigned long long>(len), static_cast<unsigned long long>(placed), h[0].pending().size(),
+                static_cast<unsigned long long>(q2.count), static_cast<unsigned long long>(q2.read), q2.ms,
+                q2.one_by_one_ms);
+    check(q2.count == q2.one_by_one && q2.read == placed, "omitcost: the printed question reads the side path once");
 }
 
 // omithonest: an all-honest three-node run. A partition {A, B} | {C}: B's receipt rb is carried on
@@ -30368,6 +30568,8 @@ int main(int argc, char** argv) {
                                 {"omitopen", omitopen, 1},
                                 {"omitcompete", omitcompete, 0},
                                 {"omitwalk", omitwalk, 0},
+                                {"omitside", omitside, 0},
+                                {"omitcost", omitcost, 0},
                                 {"omithonest", omithonest, 0},
                                 {"relayswitchlog", relayswitchlog, 0},
                                 {"relaybindswitch", relaybindswitch, 0},
