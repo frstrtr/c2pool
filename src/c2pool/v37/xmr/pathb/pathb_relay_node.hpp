@@ -4742,6 +4742,7 @@ private:
             s = node_->apply_join(std::move(t));
             applied_locked(*s);
         }
+        const std::string wait_on = "; " + std::to_string(s->still_wait) + " receipt(s) that waited here wait on";
         if (s->report) {
             const AttemptReport& rep = *s->report;
             log("relay: join attempt at peer " + std::to_string(rep.server) + ": " + attempt_end_name(rep.end) + " (L " +
@@ -4749,12 +4750,12 @@ private:
                 ", tokens " + std::to_string(rep.strike) +
                 (rep.side_needs > 0 ? ", side branches " + std::to_string(rep.side_needs) : std::string()) +
                 (rep.what.empty() ? "" : ": " + rep.what) + ")" +
-                (s->switched && !s->sw.compared ? " -> adopted, lost " + std::to_string(s->sw.lost) : ""));
+                (s->switched && !s->sw.compared ? " -> adopted, lost " + std::to_string(s->sw.lost) + wait_on : ""));
         }
         if (s->sw.compared)
             log("relay: the comparison is over: " + std::to_string(s->sw.servers) + " server(s), " +
                 std::to_string(s->sw.uncompared) + " of them without a verdict; " +
-                (s->switched ? "the chain up to position " + std::to_string(s->sw.L) + " is taken, lost " + std::to_string(s->sw.lost)
+                (s->switched ? "the chain up to position " + std::to_string(s->sw.L) + " is taken, lost " + std::to_string(s->sw.lost) + wait_on
                              : "this node's own chain counts more than the one up to position " + std::to_string(s->sw.L) + " and stays"));
         // the end of a comparison can come with no attempt in the step: a server that was away spent its clock
         if (s->report || s->sw.compared) {

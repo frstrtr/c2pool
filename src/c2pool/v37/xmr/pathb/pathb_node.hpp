@@ -309,6 +309,7 @@ struct JoinStep {
     bool reask_joiner = false;   // E-72: a re-asked leaf differed: the joiner path
     bool caught_up = false;      // a completed attempt that rule (4) did not take: caught up (the store got K_CAUGHT)
     bool adopt_caught_up = false;  // the adoption, its drain done: caught up (the store got K_CAUGHT)
+    std::uint64_t still_wait = 0;  // the adoption: the receipts that waited here and go on waiting on the adopted chain
     bool comparing = false;      // after the step a node without a chain still compares its servers' chains
     std::uint64_t pause_ms = 0;  // ... and no server can be asked before this time passed (Joiner::pause_ms)
     // The end of a comparison (SwitchReport::compared): the tips linked peers name now and this node does not hold. The
@@ -762,12 +763,13 @@ public:
     };
     const WindowFlagCounts& window_flags() const noexcept { return win_flags_; }
     // The re-pended receipts still pending (at most the pending cap): each leaves at its placement, its seal, its
-    // eviction or an adoption (the joiner path).
+    // eviction or an adoption (the joiner path) on whose chain it does not count.
     std::size_t repend_watch_size() const noexcept { return repend_watch_.size(); }
     // The own shares on a job of the best tip with h >= H whose list was no longer the current one (its seq), or had a
     // receipt with a Monero input that is not held any more: each went in as a receipt (own). Of those admitted pending,
     // each is watched until it leaves the pending set: placed on the best chain live or dead, or its origin bin sealed
-    // while pending; an adoption ends the watch (logs only). evicted: one that left in no such way. Own receipts are
+    // while pending; an adoption on whose chain it does not count ends the watch (logs only). evicted: one that left in no
+    // such way. Own receipts are
     // outside the pending cap, so it reads 0; above 0 an own share was dropped.
     struct DemotedCounts {
         std::uint64_t own = 0;
@@ -1056,7 +1058,7 @@ public:
         own_vote_end();  // before the hand-over, which forgets that end; an adoption ends the wait
         if (joiner_->hand_over()) out.sw = joiner_->last_switch();
         const bool ncu_before = not_caught_up_;
-        if (out.sw.adopted || out.sw.replaced) out.switched = adopt(out.batch_written, out.sw.compared);
+        if (out.sw.adopted || out.sw.replaced) out.switched = adopt(out, out.sw.compared);
         if (out.sw.compared) out.named = named_tips();
         out.adopt_caught_up = out.switched && ncu_before && !not_caught_up_;
         if (out.switched) {
@@ -3867,15 +3869,17 @@ private:
     }
 
     // The adopted state becomes the node's (3.3, 3.3a): its tree, store, AR,
-    // header index, bodies, references, caches and claim view; the old state's
-    // pending set, parked frames and requests go (the joiner path re-pends
-    // nothing); the adoption batch into an EMPTY store (the poison mark cleared
+    // header index, bodies, references, caches and claim view; what waits here
+    // and counts on the adopted chain too goes on waiting (keep_waiting), the
+    // rest of the pending set, the peers' parked frames and the requests go;
+    // the adoption batch into an EMPTY store (the poison mark cleared
     // with it). False: the batch was not committed (the store poisoned).
     // `compared`: the best chain of a comparison (Joiner::hand_over). It ends at the tip its server showed when its headers
     // were read, as old as the comparison. So the node catches up first, toward the tips its peers name now, as a node that
     // was behind does at its start: the first round is open (it holds a job back only at a tip that is behind, gate_holds),
     // and the store gets K_CAUGHT when those catch-ups end. Where no peer names a tip beyond, nothing is left to catch up.
-    bool adopt(bool& written, bool compared) {
+    bool adopt(JoinStep& out, bool compared) {
+        bool& written = out.batch_written;
         written = false;
         JoinedState* js = joiner_->adopted();
         if (js == nullptr || !js->tree || !js->store) return false;
@@ -3904,11 +3908,7 @@ private:
         own_keys_ = KeyCache{cfg_.key_cache_bytes};
         own_refs_.clear();
         own_prefix_.clear();
-        end_own_at_adoption();
-        own_deferred_ = DeferredCarriers(UINT64_MAX);
-        pending_ = PendingSet(cfg_.pending_cap ? cfg_.pending_cap : relay_horizons(cfg_.p).pending_cap, pending_.evicted());
-        repend_watch_.clear();  // the re-pended receipts left with the pending set
-        demoted_watch_.clear();
+        keep_waiting(out);
         carried_void();         // the current list was built on the replaced state
         amounts_.clear();
         deferred_ = DeferredCarriers(cfg_.waiting_cap ? cfg_.waiting_cap : waiting_cap_default());
@@ -4547,20 +4547,50 @@ private:
         watch_own_carriers();
     }
 
-    // An adoption, its chain in place and the old pending set and own store still here: the own shares that it leaves
-    // without a place get their end: the pending ones and the carriers that waited here, which go with the old state,
-    // and those that counted on the chain given up, each unless the adopted chain holds it (placed_open, the rules' own
-    // duplicate test). It answers for the bins open there only: for a placed one whose bin that chain has closed no word
-    // is said. One that waits in the caller's park keeps its note: it is judged on the adopted chain.
-    void end_own_at_adoption() {
+    // An adoption, its chain in place and what waited on the old one still here. A receipt that the adopted chain can still
+    // take (receipt_stands) stays where it is, this node's own and the others', with its place in the order and its count:
+    // it was judged, and the next list on the new tip has it. So does an own carrier that waits for an input, while its
+    // receipt stands: its second run is a receipt's. The rest go: a receipt whose tip the adopted tree does not hold counts
+    // on the chain given up alone. Under the node's lock, once for each that waits (at most the pending cap, and this
+    // node's own) what a carried list asks of it (carried_build): no RandomX, no window, no request.
+    // Then the own shares that are left without a place get their end: those that went, and those that counted on the
+    // chain given up, each unless the adopted chain holds it (placed_open, the rules' own duplicate test). It answers for
+    // the bins open there only: for a placed one whose bin that chain has closed no word is said. One that waits in the
+    // caller's park keeps its note: it is judged on the adopted chain.
+    void keep_waiting(JoinStep& out) {
         const LaneView v = store_->view_at(store_->best_tip());
+        const AdmitEnv e = env();
+        const OwnChain chain(e, store_->best_tip());
+        ClosureWalk walk(e, chain);
+        const auto stands = [&](const ReceiptBodyV3& r, const Hash32& id, std::uint64_t h) {
+            if (!v.ok() || !receipt_stands(e, walk, v, r, id, h)) return false;
+            learn_refs(r);  // the adopted state's own references hold those of its chain alone
+            return true;
+        };
         std::set<Hash32> gone;
-        for (const PendingReceipt* r : pending_.all())
-            if (r->own) gone.insert(r->id);
-        for (const Hash32& id : own_deferred_.ids()) gone.insert(id);
+        pending_.erase_if([&](const PendingReceipt& r) {
+            if (stands(r.body, r.id, r.h)) return false;
+            if (r.own) gone.insert(r.id);
+            return true;
+        });
+        out.still_wait = pending_.size();
+        const DeferredCarriers waited = std::exchange(own_deferred_, DeferredCarriers(UINT64_MAX));
+        for (const Hash32& d : waited.digests()) {
+            const ParkedFrame& f = *waited.get(d);
+            const std::optional<OwnNote> n = own_note(f.id);
+            CarrierBodyV3 c;
+            if (n && decode_carrier_body_v3(f.frame.data() + kFrameHeaderBytes, f.frame.size() - kFrameHeaderBytes,
+                                            CarrierLimits{cfg_.buffers.receipt, cfg_.p.r_max}, c) == WireError::None
+                && stands(c.own, f.id, n->h) && own_deferred_.park(*tree_, f))
+                ++out.still_wait;
+            else
+                gone.insert(f.id);
+        }
+        std::erase_if(repend_watch_, [&](const auto& w) { return !pending_.holds(w.first); });
+        std::erase_if(demoted_watch_, [&](const Hash32& id) { return !pending_.holds(id); });
         if (v.ok())
             for (const auto& [id, n] : own_ids_)
-                if (n.counts && open_at(v.record(v.pos()), n.h, cfg_.p.open_bins)) gone.insert(id);
+                if (n.counts && !pending_.holds(id) && open_at(v.record(v.pos()), n.h, cfg_.p.open_bins)) gone.insert(id);
         for (const Hash32& id : gone)
             if (!v.ok() || !v.placed_open(id)) own_ended(id, "this node took over another chain of the pool");
     }
