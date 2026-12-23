@@ -36,6 +36,9 @@
 //      S; a late node activates at no later window; a node that steps from
 //      genesis activates and holds as with the kept windows alone; the HELLO
 //      trailer of such a state
+//   14 the activation position of a passed vote that the table does not know,
+//      read from S alone: none, before it and past it, of several windows the
+//      earliest, until the window has left S
 // ---------------------------------------------------------------------------
 #include <array>
 #include <cstdint>
