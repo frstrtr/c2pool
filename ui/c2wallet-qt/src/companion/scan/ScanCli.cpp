@@ -239,11 +239,16 @@ std::string token_file_of(Ctx& c, const QueueView& qv)
     return {};
 }
 
+std::string admin_token_file_of(Ctx& c, const QueueView& qv)
+{
+    return sc::admin_token_file_of(c.env, c.g, qv.present ? qv.q.node : sched::NodeConfig{});
+}
+
 // ── sources ──────────────────────────────────────────────────────────────────
 
 struct SourceCfg {
     bool dashd = false, c2pool = false, allow_single = false;
-    std::string dashd_url, auth_file, node_url;
+    std::string dashd_url, auth_file, node_url, admin_token_file;
 };
 
 bool source_cfg(Ctx& c, const Opt& o, const QueueView& qv, bool allow_none, SourceCfg& s, std::string& why)
@@ -259,6 +264,7 @@ bool source_cfg(Ctx& c, const Opt& o, const QueueView& qv, bool allow_none, Sour
     }
     s.allow_single = o.has("--allow-single-source");
     s.node_url = node_url_of(c, qv);
+    s.admin_token_file = admin_token_file_of(c, qv);
     if (s.dashd) {
         const std::string* u = o.one("--dashd-url");
         const std::string* a = o.one("--dashd-auth-file");
@@ -303,7 +309,7 @@ bool make_sources(Ctx& c, const SourceCfg& s, Sources& out, std::string& why)
             why = "this build has no node transport";
             return false;
         }
-        out.node = make(s.node_url, why);
+        out.node = make(s.node_url, s.admin_token_file, why);
         if (!out.node) return false;
         out.c2pool = std::make_unique<SourceC2pool>(*out.node);
     }
@@ -734,7 +740,7 @@ int run_preflight_cmd(Ctx& c, const Opt& o, const std::string& hex_text, const s
     std::unique_ptr<sched::NodeApi> vnode;
     sched::NodeApi* node = nullptr;
     if (po.validate && c.env.make_api) {
-        vnode = c.env.make_api(node_url_of(c, qv), why);
+        vnode = c.env.make_api(node_url_of(c, qv), admin_token_file_of(c, qv), why);
         node = vnode.get();
     }
     c2w::secure::SecureString token;

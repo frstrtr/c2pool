@@ -2,10 +2,13 @@
 #include "MainWindow.hpp"
 
 #include "ApiReachability.hpp"
+#include "NodeToken.hpp"
 
 #include <QAction>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QFile>
+#include <QFileDialog>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QMenu>
@@ -95,6 +98,43 @@ MainWindow::MainWindow(SettingsStore* settings, QWidget* parent)
     auto* refreshButton = new QPushButton("Refresh", this);
     topBar->addWidget(applyButton);
     topBar->addWidget(refreshButton);
+
+    // The node token of a node this app did not launch: one paste per node,
+    // kept in the secret store. It is never shown again.
+    auto* tokenButton = new QToolButton(this);
+    tokenButton->setText("Node token");
+    tokenButton->setToolTip("The token in <data-dir>/web-admin.token of the node at Base URL.\n"
+                            "Logs and Tx Inject need it; a node launched here gives it itself.");
+    tokenButton->setPopupMode(QToolButton::InstantPopup);
+    auto* tokenMenu = new QMenu(tokenButton);
+    tokenMenu->addAction("Paste\u2026", this, [this]() {
+        QString label = tr("The line in <data-dir>/web-admin.token of the node at %1:")
+                            .arg(api_.baseUrl());
+#ifndef C2POOL_QT_USE_KEYCHAIN
+        label += tr("\nThis build has no OS keychain: the token is kept as plain text "
+                    "in this app's settings file.");
+#endif
+        bool ok = false;
+        const QString text = QInputDialog::getText(this, tr("Node token"), label,
+                                                   QLineEdit::Password, QString(), &ok);
+        if (ok) saveNodeToken(text);
+    });
+    tokenMenu->addAction("Read from a file\u2026", this, [this]() {
+        const QString path = QFileDialog::getOpenFileName(this, tr("Open web-admin.token"));
+        if (path.isEmpty()) return;
+        std::string why;
+        const std::string token =
+            c2pool_qt::readNodeTokenFile(QFile::encodeName(path).toStdString(), why);
+        if (token.empty()) {
+            QMessageBox::warning(this, tr("Node token"),
+                tr("Not saved: %1: %2.").arg(path, QString::fromStdString(why)));
+            return;
+        }
+        saveNodeToken(QString::fromStdString(token));
+    });
+    tokenMenu->addAction("Forget", this, [this]() { forgetNodeToken(); });
+    tokenButton->setMenu(tokenMenu);
+    topBar->addWidget(tokenButton);
 
     // ── Bottom status bar (Bitcoin-Qt style) ──────────────────────────────
     auto* sb = statusBar();
@@ -189,6 +229,7 @@ MainWindow::MainWindow(SettingsStore* settings, QWidget* parent)
                 launchPage_->loadSettings();
                 baseUrlEdit_->setText(settings_->uiBaseUrl());
                 api_.setBaseUrl(baseUrlEdit_->text());
+                loadNodeToken();
                 refreshTimer_.setInterval(settings_->uiRefreshMs());
                 statusLabel_->setText(tr("Settings imported"));
             });
@@ -245,6 +286,13 @@ MainWindow::MainWindow(SettingsStore* settings, QWidget* parent)
         statusLabel_->setText(message);
     });
 
+    // ── Node token ────────────────────────────────────────────────────────
+    api_.setTokenFileFn([this](const QString& baseUrl) {
+        return launchPage_->launchedTokenFile(baseUrl);
+    });
+    connect(&api_, &ApiClient::baseUrlChanged, this,
+            [this](const QString&) { loadNodeToken(); });
+
     // ── Profile combo wiring ──────────────────────────────────────────────
     reloadProfileCombo();
     connect(profileCombo_, &QComboBox::activated, this, [this](int idx) {
@@ -268,6 +316,7 @@ MainWindow::MainWindow(SettingsStore* settings, QWidget* parent)
                     baseUrlEdit_->setText(url);
                     api_.setBaseUrl(url);
                 }
+                loadNodeToken();
                 // A profile switch can change the active coin. The
                 // embedded Explorer / PPLNS bundles read their
                 // CoinDescriptor from CoinBridge at boot only, so
@@ -296,6 +345,7 @@ MainWindow::MainWindow(SettingsStore* settings, QWidget* parent)
     loadSettings();
     launchPage_->loadSettings();
     api_.setBaseUrl(baseUrlEdit_->text());
+    loadNodeToken();
 
     refreshTimer_.setInterval(5000);
     connect(&refreshTimer_, &QTimer::timeout, this, [this]() {
@@ -326,6 +376,66 @@ void MainWindow::saveSettings() const
 {
     settings_->setUiBaseUrl(baseUrlEdit_->text().trimmed());
     settings_->setUiRefreshMs(refreshTimer_.interval());
+}
+
+void MainWindow::loadNodeToken()
+{
+    api_.setNodeToken({});
+    const int change = ++nodeTokenChange_;
+    const QString key = QString::fromStdString(
+        c2pool_qt::nodeTokenSecretKey(api_.baseUrl().toStdString()));
+    if (key.isEmpty())
+        return;
+    settings_->readSecret(key, [this, change](QString token, bool ok) {
+        // Another node or profile, or another token, since this was asked for.
+        if (!ok || change != nodeTokenChange_)
+            return;
+        api_.setNodeToken(token);
+        refreshCurrentPage();
+    });
+}
+
+void MainWindow::saveNodeToken(const QString& text)
+{
+    const std::string url = api_.baseUrl().toStdString();
+    const QString key = QString::fromStdString(c2pool_qt::nodeTokenSecretKey(url));
+    if (key.isEmpty()) {
+        QMessageBox::information(this, tr("Node token"),
+            tr("Not saved: %1.").arg(QString::fromStdString(c2pool_qt::nodeTunnelText(url))));
+        return;
+    }
+    const QString token = QString::fromStdString(c2pool_qt::nodeTokenIn(text.toStdString()));
+    if (token.isEmpty()) {
+        QMessageBox::warning(this, tr("Node token"),
+            tr("Not saved: a node token is one line of 32 to 128 characters without spaces."));
+        return;
+    }
+    ++nodeTokenChange_;
+    api_.setNodeToken(token);
+    settings_->writeSecret(key, token, [this](bool ok) {
+#ifdef C2POOL_QT_USE_KEYCHAIN
+        const QString saved = tr("Node token saved");
+#else
+        const QString saved = tr("Node token saved as plain text in this app's settings file");
+#endif
+        statusLabel_->setText(ok ? saved
+                                 : tr("Node token set for this session: the secret store did not take it"));
+    });
+    refreshCurrentPage();
+}
+
+void MainWindow::forgetNodeToken()
+{
+    ++nodeTokenChange_;
+    api_.setNodeToken({});
+    const QString key = QString::fromStdString(
+        c2pool_qt::nodeTokenSecretKey(api_.baseUrl().toStdString()));
+    if (key.isEmpty())
+        return;
+    settings_->deleteSecret(key, [this](bool ok) {
+        statusLabel_->setText(ok ? tr("Node token forgotten")
+                                 : tr("The secret store did not delete the node token"));
+    });
 }
 
 void MainWindow::reloadProfileCombo()

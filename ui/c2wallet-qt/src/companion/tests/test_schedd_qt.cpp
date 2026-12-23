@@ -7,8 +7,10 @@
 // production host. The fake speaks the master node's reply shapes
 // (tx-inject-status, getblockchaininfo incl. an optional bestchainlock,
 // getrawmempool, getmempoolentry, getblock?height=, getblockhash as a bare
-// JSON string, the token-gated submit and the two-phase config apply).
+// JSON string, the token-gated submit and the two-phase config apply, and the
+// node token on the local-only routes).
 
+#include "../sched/AdminToken.hpp"
 #include "../sched/ChainView.hpp"
 #include "../sched/Clock.hpp"
 #include "../sched/InjectQueue.hpp"
@@ -29,6 +31,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkProxy>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QTcpServer>
@@ -60,13 +64,20 @@ static int g_pass = 0, g_fail = 0;
 
 static const char* kToken = "SCHEDD-QT-KAT-TOKEN-0123456789abcdef0123456789";
 
-static bool leaks_token(const QByteArray& s)
+static const char* kNodeToken = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+static const char* kOtherNodeToken = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+
+static QByteArray basic(const char* token) { return "Basic " + (QByteArray(":") + token).toBase64(); }
+
+static bool leaks(const QByteArray& s, const QByteArray& secret)
 {
-    const QByteArray tok(kToken);
-    for (int i = 0; i + 20 <= tok.size(); ++i)
-        if (s.contains(tok.mid(i, 20))) return true;
+    for (int i = 0; i + 20 <= secret.size(); ++i)
+        if (s.contains(secret.mid(i, 20))) return true;
     return false;
 }
+
+static bool leaks_token(const QByteArray& s) { return leaks(s, kToken); }
+static bool leaks_node_token(const QByteArray& s) { return leaks(s, kNodeToken) || leaks(s, basic(kNodeToken)); }
 
 static int count_of(const QByteArray& hay, const QByteArray& needle)
 {
@@ -201,6 +212,7 @@ struct DashFake {
     std::map<QByteArray, int64_t> time_added;
     std::map<int64_t, std::vector<QByteArray>> blocks; // height -> txids
     QByteArray nonce;
+    bool need_node_token = false;       // the local-only routes refuse without it
     int submits = 0, applies = 0;
     int64_t boot = SystemClock().now_unix() - 100000; // /uptime base (a restart resets it)
 
@@ -240,6 +252,12 @@ struct DashFake {
 
     HttpResp handle(const HttpReq& r)
     {
+        if (need_node_token && is_local_only_route(r.path.toStdString())) {
+            const auto a = r.headers.find("authorization");
+            if (a == r.headers.end() || a->second != basic(kNodeToken))
+                return json_resp(403, QJsonObject{{"error", "tx-inject API is local-only"},
+                                                  {"reason", "send the token in <data-dir>/web-admin.token (HTTP Basic, any user name)"}});
+        }
         if (r.method == "GET" && r.path == "/api/tx-inject-status") {
             QJsonObject pool{{"entries", static_cast<int>(mempool.size())}, {"bytes", 0}, {"max_entries", 1024},
                              {"max_total_bytes", 400000}, {"max_tx_bytes", 100000}};
@@ -353,7 +371,7 @@ static void q_transport()
     CHECK(http.listen(), "Q0: fake node listens on 127.0.0.1");
     http.handler = [](const HttpReq& r) -> HttpResp {
         if (r.path == "/hang") return HttpResp{200, {}, {}, true};
-        if (r.path == "/redirect") return HttpResp{302, "{}", "Location: /target\r\n", false};
+        if (r.path == "/redirect" || r.path == "/control/redirect") return HttpResp{302, "{}", "Location: /target\r\n", false};
         if (r.path == "/target") return HttpResp{200, "{\"reached\":true}", {}, false};
         if (r.path == "/refuse") return json_resp(422, QJsonObject{{"ok", false}, {"cause", "inject-script-invalid"}});
         if (r.path == "/hash") return HttpResp{200, "\"00000000000000aa\"", {}, false};
@@ -377,6 +395,9 @@ static void q_transport()
     HttpReply g = api->get("/api/tx-inject-status");
     CHECK(g.transport_ok && g.status == 200 && g.body.find("echo") != std::string::npos,
           "Q1/Q8: GET reaches the node directly (proxy env ignored)");
+    // Qt asks for no proxy for a URL of this host: the wire alone does not show it.
+    CHECK(api->manager().proxy().type() == QNetworkProxy::NoProxy && !api->manager().proxyFactory(),
+          "Q8: the transport is set to no proxy");
     CHECK(!http.log.empty() && http.log.back().method == "GET" && http.log.back().target == "/api/tx-inject-status",
           "Q1: method and path as given");
     bool forwarded = false;
@@ -393,6 +414,34 @@ static void q_transport()
           "Q2: Content-Type: application/json");
     CHECK(count_of(pr.body, kToken) == 1, "Q2: the token travels once, in the body only");
     CHECK(!leaks_token(pr.target) && !pr.headers.count("authorization"), "Q2: never in the URL or an auth header");
+
+    // Q12: the node token: on a local-only route only, from the file as it is
+    // at the request.
+    QTemporaryDir td;
+    const QString admin = td.filePath("web-admin.token");
+    write_file(admin, QByteArray(kNodeToken) + "\n", 0600);
+    auto api12 = QtNodeApi::create(http.url(), why, 2000);
+    api12->set_admin_token_file(admin.toStdString());
+    HttpReply n = api12->get("/api/utxo/scan?address=X");
+    CHECK(n.status == 200 && http.log.back().headers["authorization"] == basic(kNodeToken) &&
+              !leaks_node_token(http.log.back().target) && n.admin_token_file == admin.toStdString() && n.admin_token_error.empty(),
+          "Q12: GET of a local-only route carries it, not in the URL");
+    n = api12->post_json("/api/tx-inject/validate", body);
+    CHECK(http.log.back().headers["authorization"] == basic(kNodeToken) && http.log.back().body == QByteArray::fromStdString(body),
+          "Q12: a POST too, beside the control token in its body");
+    n = api12->get("/uptime");
+    CHECK(!http.log.back().headers.count("authorization") && n.admin_token_file.empty(), "Q12: not on a public route");
+    const size_t sent = http.log.size();
+    n = api12->get("/control/redirect");
+    CHECK(n.status == 302 && http.log.size() == sent + 1 && http.log.back().headers["authorization"] == basic(kNodeToken),
+          "Q12: a redirect is returned, never followed with it");
+    write_file(admin, QByteArray(kOtherNodeToken) + "\n", 0600);
+    api12->get("/api/tx-inject-status");
+    CHECK(http.log.back().headers["authorization"] == basic(kOtherNodeToken), "Q12: the file is read at every request");
+    ::chmod(admin.toLocal8Bit().constData(), 0644);
+    n = api12->get("/api/tx-inject-status");
+    CHECK(n.status == 200 && !http.log.back().headers.count("authorization") && n.admin_token_error.find("0600") != std::string::npos,
+          "Q12: a file others can read: sent without it, and the reply says why");
 
     HttpReply r422 = api->get("/refuse");
     CHECK(r422.transport_ok && r422.status == 422 && r422.body.find("inject-script-invalid") != std::string::npos,
@@ -540,6 +589,7 @@ static void q_daemon_end_to_end(const QString& dir)
     CHECK(node.start(), "Q11: fake DASH node listens");
     const QString tok = dir + "/control.token";
     write_file(tok, QByteArray(kToken) + "\n", 0600);
+    const QString admin = dir + "/web-admin.token";
     const QString queue = dir + "/data/c2wallet-qt/companion/queue.json";
     const std::string phex = make_tx(1101), chex = make_tx(1102);
     const QString ptx = QString::fromStdString(art::crossgap_txid(phex));
@@ -563,7 +613,7 @@ static void q_daemon_end_to_end(const QString& dir)
     all_output.clear(); // that run carried the token in argv on purpose; it is not counted below
     g_all_args.clear();
 
-    p = run({"--node-url", QString::fromStdString(node.http.url()), "--token-file", tok, "init"});
+    p = run({"--node-url", QString::fromStdString(node.http.url()), "--token-file", tok, "--admin-token-file", admin, "init"});
     CHECK(p.rc == 0 && p.out.contains("(created)") && p.out.contains("readable by this user"),
           "Q11: init creates the queue and checks the token file without printing it");
     struct stat st {};
@@ -585,6 +635,15 @@ static void q_daemon_end_to_end(const QString& dir)
               armed.contains("\"consent_text\": \"hotel queue: operator consent recorded 2026-11-02\"") &&
               !armed.contains("\"consented_at\": null"),
           "Q11: consent recorded with timestamp and text; auto-disarm stays off");
+
+    // The node needs its token, and the file is not there yet.
+    node.need_node_token = true;
+    p = run({"run", "--once"});
+    CHECK(p.rc == 0 && node.submits == 0 && p.out.contains("node token file not usable"),
+          "Q11: without the node token nothing is submitted");
+    p = run({"list"});
+    CHECK(p.out.contains("--admin-token-file"), "Q11: list says what is missing");
+    write_file(admin, QByteArray(kNodeToken) + "\n", 0600);
 
     p = run({"run", "--once"});
     CHECK(p.rc == 0 && node.submits == 1 && node.mempool.count(ptx.toLatin1()) == 1,
@@ -664,6 +723,9 @@ static void q_daemon_end_to_end(const QString& dir)
 
     // The token never left the token file except inside the submit/apply bodies.
     CHECK(!leaks_token(all_output), "Q11: token in no stdout/stderr of any command");
+    CHECK(!leaks_node_token(all_output) && !leaks_node_token(read_all(queue)) &&
+              !leaks_node_token(g_all_args.join(' ').toLatin1()),
+          "Q11: the node token in no output, not in the queue file, in no argv");
     CHECK(!leaks_token(read_all(queue)), "Q11: token not in the queue file");
     CHECK(!leaks_token(g_all_args.join(' ').toLatin1()), "Q11: token in no argv");
     int bodies = 0, ok_bodies = 0;

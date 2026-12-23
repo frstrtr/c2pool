@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ChainView.hpp"
 
+#include "AdminToken.hpp"
 #include "Json.hpp"
 
 namespace c2w::companion::sched {
@@ -17,6 +18,7 @@ bool read_reply(const HttpReply& r, json::J& out, std::string& why, bool& transp
         why = "node unreachable (" + (r.error.empty() ? std::string("no reply") : r.error) + ")";
         return false;
     }
+    if (local_refusal(r, why) != LocalRefusal::None) return false;
     std::string perr;
     const bool parsed = json::parse_bounded(r.body, out, perr);
     if (parsed && out.is_object() && out.contains("error") && out["error"].is_string()) {

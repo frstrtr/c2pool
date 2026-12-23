@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "SubmitOutcome.hpp"
 
+#include "AdminToken.hpp"
 #include "Json.hpp"
 
 namespace c2w::companion::sched {
@@ -207,10 +208,16 @@ Outcome classify_submit(const HttpReply& r, const std::string& our_txid)
                         "blocked: node refused the control token (no --control-plane-token-file on the node, "
                         "or a different token file); retries when the token file changes",
                         403);
+        std::string text;
+        switch (local_refusal(r, text)) {
+        case LocalRefusal::Token:
+            return make(State::BlockedToken, RetryClass::TokenChange, "http-403", "blocked: " + text, 403);
+        case LocalRefusal::NotLocal:
+            return make(State::BlockedNode, RetryClass::Operator, "http-403", "blocked: " + text, 403);
+        case LocalRefusal::None: break;
+        }
         return make(State::BlockedNode, RetryClass::Operator, "http-403",
-                    "blocked: node refused the request as not local (" + (err.empty() ? c : err) +
-                        "); is a proxy in the path?",
-                    403);
+                    "blocked: node refused the request (HTTP 403: " + (err.empty() ? c : err) + ")", 403);
     }
     if (r.status == 503)
         return make(State::BlockedNode, RetryClass::Slow, "http-503",

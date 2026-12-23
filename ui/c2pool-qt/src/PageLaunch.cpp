@@ -4,6 +4,7 @@
 #include "AddressValidator.hpp"
 #include "CoinProfiles.hpp"
 #include "LaunchCommand.hpp"
+#include "NodeToken.hpp"
 #include "SettingsStore.hpp"
 
 #include <QDir>
@@ -11,10 +12,13 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QHostAddress>
 #include <QScrollArea>
 #include <QSettings>
 #include <QSplitter>
 #include <QStringList>
+#include <QTcpServer>
+#include <QUrl>
 #include <QVBoxLayout>
 
 namespace {
@@ -87,7 +91,13 @@ PageLaunch::PageLaunch(SettingsStore* settings, QWidget* parent)
         launchBtn_->setEnabled(false);
         stopBtn_->setEnabled(true);
         restartBtn_->setEnabled(true);
-        emit daemonStateChanged("Daemon: running", "color: #1d7f3b;");
+        if (launchedPortFree_)
+            emit daemonStateChanged("Daemon: running", "color: #1d7f3b;");
+        else
+            emit daemonStateChanged(
+                QString("Daemon: running, but another program uses its web port (%1)")
+                    .arg(QUrl(launchedApiUrl_).port()),
+                "color: #b04020;");
     });
 
     connect(process_,
@@ -1349,6 +1359,18 @@ void PageLaunch::launch()
         emit daemonStateChanged("Daemon: empty command", "color: #b04020;");
         return;
     }
+    // The unified binary gets no --data-dir from this page.
+    const std::string dataDir =
+        c2pool_qt::coinProfile(chain).cli == c2pool_qt::CliFamily::PerCoinRun
+            ? marshalPerCoinParams().dataDir : std::string();
+    launchedApiUrl_ = suggestedApiBaseUrl();
+    launchedTokenFile_ = QString::fromStdString(c2pool_qt::launchedNodeTokenFile(
+        dataDir, QDir::currentPath().toStdString()));
+    {
+        QTcpServer probe;
+        launchedPortFree_ = probe.listen(QHostAddress::LocalHost,
+                                         static_cast<quint16>(httpPortSpin_->value()));
+    }
     process_->setWorkingDirectory(QDir::currentPath());
     process_->start("/bin/bash", {"-lc", cmd});
 }
@@ -1373,6 +1395,19 @@ void PageLaunch::restart()
 bool PageLaunch::isDaemonRunning() const
 {
     return process_->state() != QProcess::NotRunning;
+}
+
+QString PageLaunch::launchedTokenFile(const QString& baseUrl) const
+{
+    c2pool_qt::LaunchedNode node;
+    node.running = isDaemonRunning();
+    node.portWasFree = launchedPortFree_;
+    node.url = launchedApiUrl_.toStdString();
+    node.file = launchedTokenFile_.toStdString();
+    if (const auto port = c2pool_qt::localNodePort(node.url); node.running && port)
+        node.holdsPort = c2pool_qt::listensAlone(process_->processId(), *port);
+    return QString::fromStdString(
+        c2pool_qt::launchedTokenFileFor(node, baseUrl.toStdString()));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

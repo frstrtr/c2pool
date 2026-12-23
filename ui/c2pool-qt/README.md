@@ -53,6 +53,36 @@ The invariant is unit-tested Qt-free in `test/test_reward_safe_launch.cpp`
 (the default DASH command is a bare `--run` and omits the dashd/embedded arms);
 build tests with `-DC2POOL_QT_BUILD_TESTS=ON` and run via `ctest`.
 
+## Node token
+
+Logs (`/web/log`, `/logs/export`) and Tx Inject (`/api/tx-inject-status`,
+`/api/config/apply`, `/api/tx-inject/submit`) read local-only routes of the node
+("Local-only routes" in the top-level README). They need the token the node
+wrote to `<data-dir>/web-admin.token`; the other pages do not.
+
+- **A node launched from the Launch page:** nothing to do. The app reads the
+  file in that node's data directory at every request, as long as that node
+  holds its web port. When another program had the port before the start, the
+  status bar says so and the node's token is not sent.
+- **Any other node on this machine:** once, **Node token > Read from a file…**
+  (`~/.c2pool/web-admin.token`, or the file in the node's `--data-dir`), or
+  **Node token > Paste…**.
+- **A remote node:** forward its port, `ssh -L 8080:127.0.0.1:8080 user@host`,
+  set Base URL to `http://127.0.0.1:8080` and paste the token once. Use
+  another local port (`ssh -L 8081:127.0.0.1:8080 …`) for each remote node: a
+  saved token belongs to its port.
+
+The app reads a token file only if it is a regular file of mode 0600 that you
+own, the node's own rule. A saved token is kept per profile and per port of the
+Base URL in the secret store: the OS keychain, or in a build without one
+(`C2POOL_QT_USE_KEYCHAIN`) plain text in the settings file, mode 0600; settings
+export leaves it out. The app sends the token as the HTTP Basic password, on
+those routes only and only to `http://` with `localhost`, `127.x.x.x` or
+`[::1]`, through no proxy and after no redirect; it never shows it again. When
+the node refuses a request, the page says what to do; a node restarted with
+another `--data-dir` has another token. The control token of Tx Inject is
+another token: it goes in the body of the two POSTs.
+
 ## TODO (qt-steward)
 
 - Deeper per-coin controls for the DGB/BCH run-loops (ZMQ, anchors,

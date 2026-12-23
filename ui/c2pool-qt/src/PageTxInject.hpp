@@ -19,6 +19,10 @@
 //      are disabled until the token probe passes; submit additionally needs the
 //      node's `enabled==true`.
 //
+// The control token is this page's own, in the request body. The node token,
+// which the routes above need too, is ApiClient's (NodeToken.hpp); a route that
+// refuses without it reaches the failure callbacks with what to do.
+//
 // DASH-only: on any other coin the controls hide behind a "DASH feature" label.
 #pragma once
 
@@ -55,6 +59,7 @@ private:
     void updateEnablement();    // enable/disable controls from token + node state
     void setArmFlowBusy(bool busy); // hold controls while a two-phase arm flow runs
     void renderStatus(const QJsonObject& obj);
+    void renderNoStatus(const QString& why);   // the status read failed: nothing of an earlier one stays
     void applyControlTokenToBody(QJsonObject& body) const;
 
     ApiClient*     api_;        // borrowed

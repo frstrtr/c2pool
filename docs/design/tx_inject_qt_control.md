@@ -28,6 +28,10 @@ current state, the design that follows is retained for rationale:
     `submit_inject` with `InjectOrigin::Local` (the operator's own reserved
     budget). It is installed through `thread_safe_wrap`, so it runs on the node
     io_context strand, never the web thread; a wedged strand degrades to a 5xx.
+  - These routes and `GET /api/tx-inject-status` are local-only (README,
+    "Local-only routes"): a request needs the node token in
+    `<data-dir>/web-admin.token` as the HTTP Basic password, beside the
+    `control_token` in the body of the two POSTs.
   - **`control_token` is now REQUIRED on the submit body** (checked via the same
     `check_control_token()`; 403 on miss), so once armed no other local process
     can spend the operator's inject rate-budget. `raw_tx` must be even-length hex.

@@ -243,6 +243,16 @@ static void k3_c2pool_n1_shape()
     CHECK(refusal([](FakeUtxoNode& m) { m.status = 403; m.error_body = R"({"error":"utxo-scan-local-only"})"; },
                   cause::kNodeRefused),
           "403 local-only");
+    {
+        FakeUtxoNode m;
+        m.status = 403;
+        m.error_body = R"j({"error":"utxo-scan-local-only","ok":false,"reason":"send the token in <data-dir>/web-admin.token (HTTP Basic, any user name)"})j";
+        std::string what;
+        SourceC2pool src(m);
+        CHECK(refuses([&] { src.scan({kXdgf}, ScanOptions{}); }, cause::kNodeRefused, &what) &&
+                  what.find("--admin-token-file") != std::string::npos,
+              "403 without the node token: scan-node-refused, naming --admin-token-file");
+    }
     CHECK(refusal([](FakeUtxoNode& m) { m.status = 429; m.error_body = R"({"error":"utxo-scan-rate"})"; }, cause::kNodeRefused),
           "429 rate");
     CHECK(refusal([](FakeUtxoNode& m) { m.truncated = true; }, cause::kTruncated), "a truncated set is never exported");
@@ -1169,6 +1179,17 @@ static void k20_preflight()
     rep = with_node([](const std::string&, const std::string&) { return sched::HttpReply{true, 403, R"({"error":"x"})", ""}; }, opt);
     CHECK(!rep.ok && rep.text().find("UNKNOWN: (d) the node refused the dry run (HTTP 403") != std::string::npos,
           "L1: HTTP 403 is UNKNOWN");
+    rep = with_node([](const std::string&, const std::string&) {
+        return sched::HttpReply{true, 403, R"j({"error":"tx-inject API is local-only","reason":"send the token in <data-dir>/web-admin.token (HTTP Basic, any user name)"})j", ""};
+    }, opt);
+    CHECK(!rep.ok && rep.text().find("--admin-token-file") != std::string::npos &&
+              rep.text().find("control token") == std::string::npos,
+          "HTTP 403 without the node token names --admin-token-file");
+    rep = with_node([](const std::string&, const std::string&) {
+        return sched::HttpReply{true, 403, R"({"ok":false,"cause":"missing or invalid control token"})", ""};
+    }, opt);
+    CHECK(!rep.ok && rep.text().find("node refused the control token") != std::string::npos,
+          "HTTP 403 for the control token names it");
     rep = run_preflight(in, opt, nullptr, nullptr, nullptr, nullptr);
     CHECK(rep.ok && rep.text().find("checks run: a, b)") != std::string::npos, "no source and no node: the PASS line says only a, b ran");
     const nj conflict = {{"conflicts", nj::array({{{"txid", in0.txid}, {"vout", in0.vout}, {"spent_by", sha_hex("pool tx")}}})}};

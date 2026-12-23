@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "QtNodeApi.hpp"
 
+#include "AdminToken.hpp"
 #include "Config.hpp"
 
 #include "../../secure/SecureString.hpp"
@@ -79,6 +80,15 @@ HttpReply QtNodeApi::request(bool post, const std::string& path, const std::stri
     req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
     req.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
 
+    QByteArray auth;
+    if (is_local_only_route(path)) {
+        c2w::secure::SecureString value;
+        out.admin_token_file = admin_token_file_;
+        if (admin_authorization(admin_token_file_, value, out.admin_token_error)) {
+            auth = QByteArray(reinterpret_cast<const char*>(value.bytes()), static_cast<qsizetype>(value.size()));
+            req.setRawHeader(QByteArrayLiteral("Authorization"), auth);
+        }
+    }
     QByteArray payload;
     if (post) {
         req.setHeader(QNetworkRequest::ContentTypeHeader, QByteArrayLiteral("application/json"));
@@ -144,6 +154,9 @@ HttpReply QtNodeApi::request(bool post, const std::string& path, const std::stri
         // Wipe it in place (not through a detaching write).
         c2w::secure::secure_wipe(const_cast<char*>(payload.constData()), static_cast<size_t>(payload.size()));
     }
+    // The header bytes are shared with the request's copy: the same.
+    if (!aborted && !auth.isEmpty())
+        c2w::secure::secure_wipe(const_cast<char*>(auth.constData()), static_cast<size_t>(auth.size()));
     return out;
 }
 

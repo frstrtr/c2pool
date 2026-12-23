@@ -78,14 +78,15 @@ bool parse_cli_overrides(const std::vector<std::string>& args, CliOverrides& out
     out = CliOverrides{};
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
-        if (a == "--token" || a.rfind("--token=", 0) == 0) {
-            why = "usage: there is no --token VALUE (argv is world-readable); put the token in a 0600 file "
-                  "and pass --token-file PATH";
+        for (const std::string o : {"--token", "--admin-token"}) {
+            if (a != o && a.rfind(o + "=", 0) != 0) continue;
+            why = "usage: there is no " + o + " VALUE (argv is world-readable); put the token in a 0600 file "
+                  "and pass " + o + "-file PATH";
             return false;
         }
         std::string name, value;
         bool known = false;
-        for (const char* opt : {"--node-url", "--token-file", "--queue", "--poll-sec"}) {
+        for (const char* opt : {"--node-url", "--token-file", "--admin-token-file", "--queue", "--poll-sec"}) {
             const std::string o = opt;
             if (a == o) {
                 if (i + 1 >= args.size()) {
@@ -111,12 +112,12 @@ bool parse_cli_overrides(const std::vector<std::string>& args, CliOverrides& out
         if (name == "--node-url") {
             if (!validate_node_url(value, why)) return false;
             out.node_url = value;
-        } else if (name == "--token-file") {
+        } else if (name == "--token-file" || name == "--admin-token-file") {
             if (value.empty()) {
-                why = "usage: --token-file needs a path";
+                why = "usage: " + name + " needs a path";
                 return false;
             }
-            out.token_file = value;
+            (name == "--token-file" ? out.token_file : out.admin_token_file) = value;
         } else if (name == "--queue") {
             if (value.empty()) {
                 why = "usage: --queue needs a path";

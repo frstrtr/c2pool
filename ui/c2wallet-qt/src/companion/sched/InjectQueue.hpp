@@ -211,6 +211,7 @@ struct Tracked {
 struct NodeConfig {
     std::string url = "http://127.0.0.1:8080";
     std::string token_file;
+    std::string admin_token_file; // "": the default (default_admin_token_file, SchedCli.hpp)
 };
 
 struct Defaults {

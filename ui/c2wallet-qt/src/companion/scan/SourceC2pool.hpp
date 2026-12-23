@@ -6,8 +6,8 @@
 //
 //   GET /api/utxo/scan?address=A[&address=B...]&exclude_mempool_spent=1
 //
-// over the existing sched::NodeApi seam (loopback only; the node answers this
-// route only to a direct-local peer). Reply (200):
+// over the existing sched::NodeApi seam (loopback only; a local-only route: the
+// transport sends the node token, sched/AdminToken.hpp). Reply (200):
 //   {"ok": true, "tip_height", "tip_hash",
 //    "utxo": {"mode": "full", "state": "serving", "coins"},
 //    "scanned", "elapsed_ms", "tip_moved", "truncated",
