@@ -137,6 +137,9 @@ inline constexpr std::uint32_t kParkRetryMsMax = 2000;
 // The class of a Monero context want: an unsolicited receipt's (P-06), a relayed carrier's (P-07) or a join
 // attempt's (P-07); each class has its own cap (PathbRelayOptions).
 enum class CtxClass : std::uint8_t { Receipt = 0, Carrier = 1, Join = 2 };
+// What of the node's own a Monero context want is for, when nothing else waits for it (drive_own_want): the oldest receipt
+// that its lists leave out, or its template.
+enum class OwnNeed : std::uint8_t { None, List, Template };
 
 struct PathbRelayOptions {
     // links
@@ -882,6 +885,7 @@ public:
         dial_targets();
         drive_liveness();
         if (o_.discovery) disc_tick();
+        drive_own_want();
         drive_ctx();
         node_tick();
         sweep_sealed_receipts();
@@ -1828,6 +1832,7 @@ private:
         std::vector<std::uint8_t> blob;
         std::uint64_t proof_from = 0;
         bool defer_noted = false;
+        OwnNeed own = OwnNeed::None;  // the node's own need alone waits for it (drive_own_want)
     };
     static constexpr std::uint64_t kCtxTtlMs = 10 * 60 * 1000;  // a want is given up after this
     static constexpr std::uint64_t kCtxLocalMs = 10 * 1000;     // an own-source lookup per id at most this often
@@ -3227,9 +3232,7 @@ private:
         return std::nullopt;
     }
     // A DEFER on a Monero input: indexed by (cause, id), run again when that input is held.
-    static bool ctx_cause(Missing m) {
-        return m == Missing::MoneroBlock || m == Missing::MissingBlock || m == Missing::MissingWeights || m == Missing::Seed;
-    }
+    static bool ctx_cause(Missing m) { return PathbNode::monero_input(m); }
     // Under the node lock: a parked digest indexed for its re-run (a Monero input by (cause, id), else by cause). Past
     // the deferred store's cap (J_0) of digests indexed since the last prune, the index is pruned: it holds at most the
     // objects that wait (the frames the store holds, the parked receipts) and J_0 more.
@@ -5625,9 +5628,11 @@ private:
         return c == CtxClass::Receipt ? o_.ctx_want_max : static_cast<std::size_t>(o_.ctx_join_depth);
     }
     // A want of class `cls`: counted in its own class only. A held want is raised to a higher class (and its bound)
-    // within that class's cap; a new want past its class's cap is held as a receipt's (P-06) within that cap.
-    void want_ctx(const Hash32& id, std::uint64_t from, std::uint32_t depth, CtxClass cls) {
-        const bool by_object = cls != CtxClass::Join;  // a frame's or a catch-up's DEFER (not a join attempt's own)
+    // within that class's cap; a new want past its class's cap is held as a receipt's (P-06) within that cap. The want of
+    // the node's own template (`own`) and its climb go past that cap: P-06 blocks at most, one want at a time.
+    void want_ctx(const Hash32& id, std::uint64_t from, std::uint32_t depth, CtxClass cls, OwnNeed own = OwnNeed::None) {
+        // a frame's or a catch-up's DEFER (not a join attempt's own, nor the node's own need)
+        const bool by_object = cls != CtxClass::Join && own == OwnNeed::None;
         std::lock_guard<std::mutex> lk(cmtx_);
         std::array<std::size_t, 3> n{};
         for (const auto& kv : ctx_want_) ++n[static_cast<std::size_t>(kv.second.cls)];
@@ -5635,6 +5640,7 @@ private:
         const auto it = ctx_want_.find(id);
         if (it != ctx_want_.end()) {
             if (it->second.from == 0 && from != 0) it->second.from = from;
+            if (own == OwnNeed::None) it->second.own = OwnNeed::None;  // another waits for it too: it outlives that need
             if (cls > it->second.cls && n[ci] < ctx_cap_of(cls)) {
                 it->second.cls = cls;
                 it->second.bound = ctx_bound_of(cls);
@@ -5644,8 +5650,9 @@ private:
         if (cls != CtxClass::Receipt && n[ci] >= ctx_cap_of(cls)) cls = CtxClass::Receipt;  // past its class's cap
         const std::uint32_t bound = ctx_bound_of(cls);
         if (depth >= bound) return;
-        if (cls == CtxClass::Receipt && n[0] >= ctx_cap_of(CtxClass::Receipt)) return;
+        if (cls == CtxClass::Receipt && own != OwnNeed::Template && n[0] >= ctx_cap_of(CtxClass::Receipt)) return;
         CtxWant w;
+        w.own = own;
         w.from = from;
         w.depth = depth;
         w.bound = bound;
@@ -5784,7 +5791,7 @@ private:
                     parent_pow = ctx_pow_.count(w.proof.parent) != 0;
                 }
                 if (!parent_known && !parent_pow && w.depth + 1 < w.bound)
-                    want_ctx(w.proof.parent, w.proof_from != 0 ? w.proof_from : w.from, w.depth + 1, w.cls);
+                    want_ctx(w.proof.parent, w.proof_from != 0 ? w.proof_from : w.from, w.depth + 1, w.cls, w.own);
                 return false;
             }
             if (v.kind == rly::CtxPow::Accept) {
@@ -5822,6 +5829,49 @@ private:
             id = child;
         }
         return false;
+    }
+    // Maintenance: the Monero block that the node's own work lacks, one at a time: the one its template waits for
+    // (PathbNode::template_lacks: the parent of its best tip, or a block that tip's window reads), else the one of the
+    // oldest pending receipt that its lists leave out (PathbNode::list_lacks). It is wanted as a parked receipt's is
+    // (P-06): the own source first, then the linked peers in turn, one ask at a time, at the pace and within the rounds of
+    // every want (drive_ctx); no peer sends it unasked, for no frame waits for it. The template's goes past the cap of the
+    // receipts' wants, the receipt's stays within it. With the block the next list takes the receipt, and the template is
+    // made again when the node's own Monero chain is as high as the block; below it the block's weights are missing still,
+    // and no peer gives those. The want ends with the need: the block is held, the template is another one's, the receipt
+    // is pending no more. One that gave up, or whose block came and did not stay, is made again P-53 after its end, for as
+    // long as the need lasts. Nothing of this is stored: a restart finds the template's need again.
+    void drive_own_want() {
+        std::optional<Hash32> id;
+        OwnNeed need = OwnNeed::Template;
+        {
+            const NodeGuard g(*this);
+            id = node_->template_lacks();
+            if (!id) {
+                need = OwnNeed::List;
+                id = node_->list_lacks();
+            }
+        }
+        const std::uint64_t now = now_ms();
+        {
+            std::lock_guard<std::mutex> lk(cmtx_);
+            for (auto it = ctx_want_.begin(); it != ctx_want_.end();) {
+                if (it->second.own != OwnNeed::None && own_want_ != id) {
+                    it = ctx_want_.erase(it);
+                    continue;
+                }
+                if (it->second.own != OwnNeed::None) it->second.own = need;
+                ++it;
+            }
+            own_want_ = id;
+            if (!id) return;
+            const bool wanted = ctx_want_.count(*id) != 0;
+            const std::pair<Hash32, OwnNeed> last{*id, need};
+            if (!wanted && last == own_last_ && now < own_seen_ms_ + abandon_s_ * 1000) return;
+            own_last_ = last;
+            own_seen_ms_ = now;
+            if (wanted) return;
+        }
+        want_ctx(*id, 0, 0, CtxClass::Receipt, need);
     }
     // Maintenance: own source first, then the sender, then every other ready peer, each once per round (bounded
     // rounds); a kept proof judged again at the ask pace.
@@ -6079,6 +6129,9 @@ private:
     std::map<Hash32, std::uint64_t> ctx_local_ms_;  // the last own-source look per id (kept for kCtxLocalMs)
     std::deque<Hash32> ctx_gave_up_ids_;            // ids whose want gave up (the wants' bound)
     std::vector<Hash32> ctx_remade_;                // ... wanted again since (the join pairs on them released)
+    std::optional<Hash32> own_want_;                // the block the node's own work lacks (drive_own_want)
+    std::pair<Hash32, OwnNeed> own_last_{};         // ... the last one and its need, and when its want was last held
+    std::uint64_t own_seen_ms_ = 0;
     std::size_t ctx_want_bytes_peak_ = 0;  // the most blob bytes ctx_want_ held at once
     std::deque<Hash32> ctx_done_;
     std::map<Hash32, rly::CtxPowRec> ctx_pow_;
