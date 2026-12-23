@@ -2157,7 +2157,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             const LaunchJobs launch_was = launch_state;
             launch_state = launch_jobs(launch_was, nv.first_position, nv.launch == pb::LaunchReason::Counts,
                                        pb::launch_can_count_again(nv.launch), launch_job_out,
-                                       tstatus == pb::TemplateStatus::Ok, nv.hold.late);
+                                       tstatus == pb::TemplateStatus::Ok, nv.hold.late || nv.hold.outdated);
             // no new job, and no share on an old one counts; a Monero block on it still goes out while the order waits,
             // and is refused once the order is over
             if (launch_jobs_gone(launch_state) && (jobs.has_template() || launch_state != launch_was))
@@ -2334,7 +2334,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         }
         say_found();
         if (rules_clock.due(nv.hold.unknown_at, now, nv.hold.outdated))
-            std::printf("%s\n", pb::unknown_rules_line(*nv.hold.unknown_at, nv.pos, P.carrier_interval_s).c_str());
+            std::printf("%s\n", pb::unknown_rules_line(nv.hold.unknown_at, nv.pos, P.carrier_interval_s, nv.hold.outdated).c_str());
         std::fflush(stdout);  // the pass's log lines
         if (now >= last_save_s + save_every_s) {
             last_save_s = now;
@@ -2372,8 +2372,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 std::printf("%s\n", cl->c_str());
             if (lane_state.late_since != 0)
                 std::printf("%s\n", LaneSuspendState::late_line(lane_state.late_since).c_str());
-            if (nv.hold.unknown_at)
-                std::printf("  %s\n", pb::unknown_rules_line(*nv.hold.unknown_at, nv.pos, P.carrier_interval_s).c_str());
+            if (nv.hold.unknown_at || nv.hold.outdated)
+                std::printf("  %s\n",
+                            pb::unknown_rules_line(nv.hold.unknown_at, nv.pos, P.carrier_interval_s, nv.hold.outdated).c_str());
             if (nv.poisoned || fork_fuse || template_kept || nv.coinbase_internal != 0 || nv.hold.hold)
                 std::printf("  ALARM:%s%s%s%s%s\n", nv.poisoned ? " store-poisoned(no template; the joiner path at the next start)" : "",
                             fork_fuse ? " fork-fuse" : "", template_kept ? " template-kept" : "",

@@ -1046,14 +1046,15 @@ void unknown_vote() {
           "14 U4: as long as the state remembers the window, 30 windows on");
     // an attempt whose range does not hold the window: another program's vote
     const pb::EpochTable later = release({vote(P, 1, kR1, 5 * L)});
-    check(at({0}, 4 * L, later) == std::optional<std::uint64_t>(h0) && !at({5}, 6 * L, later),
+    check(at({0}, 5 * L, later) == std::optional<std::uint64_t>(h0) && !at({5}, 6 * L, later),
           "14 U5: an attempt that starts after the window does not know this vote; one that holds the window does");
     check(!at({0}, 4 * L, release({fixed2(1, kR1, 0, GRACE)})), "14 U6: a table with a fixed position for the epoch: none");
     // a release that proposes the epoch again lists the earlier attempt too (windows 0 to 25; its own from 30 on)
     const pb::EpochTable again = release({vote(P, 1, kR1, 0), vote(P, 1, kR1, 30 * L)});
-    check(!at({0}, 4 * L, again) && !at({0}, 29 * L, again)
-                  && at({24, 27}, 29 * L, again) == std::optional<std::uint64_t>(pb::window_h_act(P, 27)),
-          "14 U7: a window of an earlier attempt that the table lists is no unknown vote; one between the two attempts is");
+    check(at({0}, h0, again) == std::optional<std::uint64_t>(h0) && !at({0}, h0 + 1, again) && !at({0}, 29 * L, again)
+                  && at({24, 27}, 32 * L, again) == std::optional<std::uint64_t>(pb::window_h_act(P, 27)),
+          "14 U7: a window of an earlier attempt that the table lists is an unknown vote up to its position and none past it; "
+          "one between the two attempts is one");
     check(!at({24, 27}, 29 * L, T1),
           "14 U8: a program whose own attempt passed has none, whatever passes after the attempt's last window");
 }

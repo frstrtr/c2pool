@@ -1200,6 +1200,8 @@ struct AttemptReport {
     std::uint64_t vote_h = 0;              // ... and the Monero height the candidate reaches: its newest header's, whose
                                            // P_r the follower holds (header check (3)) and whose RandomX hash meets the
                                            // difficulty it states (check (5)); never a height a peer claims
+    std::optional<BoundWork> other_rules;  // NotServed at `at`: from there on the candidate runs rules that the node's
+                                           // full table has not (under_other_rules); the work its headers show
     AdmitVerdict verdict = AdmitVerdict::Defer;
     std::uint32_t strike = 0;              // tokens of computed rows on the server's own bytes
     std::uint64_t alarms = 0;              // local alarms raised (claims, node-internal)
@@ -2408,6 +2410,12 @@ private:
                 stack.pop_back();
                 continue;
             }
+            // no fault of the server's, and no chain for this node: the report says how much work its headers show
+            if (it.role == CarrierRole::Frame && under_other_rules(it.c)) {
+                rep_.missing = Missing::Hold;  // in a comparison a verdict on its server, as at a passed vote's hold
+                rep_.other_rules = shown_work();
+                return fail(AttemptEnd::NotServed, "the chain runs rules that this program does not know");
+            }
             if (r.verdict != AdmitVerdict::Defer) {
                 rep_.strike += r.strike;
                 return fail(AttemptEnd::Unplaceable, "a span carrier refused");
@@ -2513,6 +2521,32 @@ private:
         if (stated + 1 != p->rs.epoch_cur) return 0;
         const std::optional<VoteSide> v = vote_side(in_.rp, p->rs, p->pos, s.ar, T);
         return v && !v->older ? v->h_act : 0;
+    }
+    // `c`, a carrier of the candidate's own chain, stands under rules that the node's full table has not: the state at its
+    // parent runs such rules, or it shows a passed vote that the table does not know and `c` takes the rules there. Read from
+    // that state, which c_x0 binds or the replay made; a header that states another epoch without it says nothing.
+    bool under_other_rules(const CarrierBodyV3& c) const {
+        const CarrierNode* p = st_->tree->find(c.own.side.tip);
+        if (p == nullptr) return false;
+        if (!base(p->rs, in_.T)) return true;
+        const std::optional<std::uint64_t> at = unknown_vote_at(in_.rp, p->rs, p->pos + 1, in_.T);
+        return at && *at <= p->pos + 1 && c.own.side.rules_epoch == std::uint32_t{p->rs.epoch_cur} + 1;
+    }
+    // The work of the whole list, for a chain whose replay ends below its top: each counted header with the difficulty it
+    // states, but no more than its window's next one (row #8, as in proven). Its hash meets both, and other rules can set it
+    // in another way, so a greater one is no fault here; it counts for nothing.
+    BoundWork shown_work() const {
+        const SpanBounds& b = rep_.span;
+        BoundWork w;
+        w.from_start = b.young;
+        RetargetWindow win(in_.p);
+        for (std::uint64_t x = b.young ? 1 : x_pre_; x <= rep_.L; ++x) {
+            std::uint64_t d = header_at(x)->own.side.t_origin;
+            if (b.young || x >= b.x0) d = std::min(d, win.next_difficulty());
+            if (b.young || x > b.x1) w.add(heights_[x - lo_pos_], d);
+            win.push(RetargetEntry{d, *rec(x)});
+        }
+        return w;
     }
     // Side headers of a walked id from the server; one variant per id and attempt.
     bool fetch_side_headers(const Hash32& id) {
@@ -2808,6 +2842,7 @@ public:
         }
     }
     AttemptReport apply(Attempted&& t) {
+        if (t.report.other_rules) note_other_rules(OtherRules{t.report.tip, *t.report.other_rules, std::nullopt});
         if (!t.turn.empty()) return apply_turn(std::move(t));
         const std::optional<AttemptQueue::Pair> p = t.pair;
         running_.reset();
@@ -2867,8 +2902,10 @@ public:
             switch_.adopted = own == nullptr;
             switch_.replaced = own != nullptr;
             if (own != nullptr) switch_.lost = own->open_placements();
+            const std::optional<ChainTip> was = own != nullptr ? own->best() : std::nullopt;
             left_ = std::exchange(adopted_, std::move(best_->state));
             own_ = nullptr;
+            carry_other(was);
         } else {
             switch_.kept = true;
             if (!own->holds(best_->state->tip()))
@@ -2885,6 +2922,25 @@ public:
         std::uint64_t h = 0;
     };
     std::optional<VoteEnd> take_vote_end() { return std::exchange(vote_end_, std::nullopt); }
+    // ---- a chain under rules that this program has not ----
+    // A checked one: an attempt's (AttemptReport::other_rules), or one a header comparison of the node's own followed. It is
+    // no candidate, for nobody can take it with this program; the heaviest one is remembered and weighed against A each time
+    // it is asked for. Memory only.
+    struct OtherRules {
+        Hash32 tip{};
+        BoundWork work;           // an attempt's: its headers' work, by Monero height
+        std::optional<U128> sum;  // the node's own: its whole sum in the measure of A's tree, which holds its fork
+    };
+    void note_other_rules(OtherRules c) {
+        const std::optional<U128> by = leads_by(c);
+        if (!by) return;
+        const std::optional<U128> had = other_ ? leads_by(*other_) : std::nullopt;
+        if (!had || !::c2pool::xmr::native::u128_greater(*had, *by)) other_ = std::move(c);
+    }
+    const std::optional<OtherRules>& other_rules() const noexcept { return other_; }
+    // It counts more than A, or there is no A: a chain that this program could read would take A's place.
+    bool other_rules_lead() const { return other_ && leads_by(*other_); }
+
     // The comparison for a status line.
     struct WaitState {
         bool stands = false;
@@ -3335,6 +3391,37 @@ private:
         return weigh(*c, rep.tip, *ap, a()->tip());
     }
 
+    // By how much a chain under other rules counts more than A, by the measure that decides between two chains (its sum in
+    // A's tree, else weigh); nullopt: it does not. With no A all its work.
+    std::optional<U128> leads_by(const OtherRules& c) const {
+        const AdoptedChain* own = a();
+        if (own == nullptr) return c.work.from(0);
+        const std::optional<ChainTip> best = own->best();
+        Weighed w;
+        if (c.sum && best) {
+            w.theirs = *c.sum;
+            w.ours = best->cum_work;
+            w.takes = fork_choice_prefers(ChainTip{w.theirs, c.tip}, *best);
+        } else {
+            w = weigh(c.work, c.tip, *own->bound_work(), own->tip());
+        }
+        if (!w.takes) return std::nullopt;
+        return bound_work_minus(w.theirs, w.ours);
+    }
+    // A new A stands in place of the one whose best tip was `was` when the two were weighed (switch_). What a chain with a
+    // sum counted more than the old one, it counts more than the new one, less the work by which that one won. Where nothing
+    // is left it counts no more than A until it is seen again, and stays known.
+    void carry_other(const std::optional<ChainTip>& was) {
+        if (!other_ || !other_->sum) return;
+        const U128 sum = *std::exchange(other_->sum, std::nullopt);
+        const std::optional<ChainTip> now = a()->best();
+        if (!was || !now) return;
+        const U128 par = ::c2pool::xmr::native::u128_add(was->cum_work,
+                                                         bound_work_minus(switch_.weighed.theirs, switch_.weighed.ours));
+        if (::c2pool::xmr::native::u128_greater(sum, par))
+            other_->sum = ::c2pool::xmr::native::u128_add(now->cum_work, bound_work_minus(sum, par));
+    }
+
     void complete(AttemptReport& rep) {
         if (a() == nullptr) {
             adopted_ = std::move(rep.state);
@@ -3346,8 +3433,10 @@ private:
         if (switch_.weighed.takes) {
             switch_.replaced = true;
             switch_.lost = a()->open_placements();  // A's (joined or the full node's own); the caller puts back what it can
+            const std::optional<ChainTip> was = rep.a_profile_read ? rep.a_best : a()->best();
             left_ = std::exchange(adopted_, std::move(rep.state));  // the old A is discarded with its store (drop_left)
             own_ = nullptr;
+            carry_other(was);
             end_comparison();
             return;
         }
@@ -3371,6 +3460,7 @@ private:
     std::map<std::string, List> lists_;   // their header lists, by address
     std::optional<BestChain> best_;       // the best completed chain so far: kept, not A
     std::optional<VoteEnd> vote_end_;
+    std::optional<OtherRules> other_;     // the heaviest checked chain under rules the full table has not
 };
 
 // ---------------------------------------------------------------------------

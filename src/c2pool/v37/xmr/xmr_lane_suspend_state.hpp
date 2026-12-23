@@ -21,8 +21,9 @@
 //   late       the pool this node found went past a passed vote with the old
 //              rules: no template until a pool with the new rules is found;
 //   outdated   the pool's miners voted in rules this program does not know, and
-//              the next position is under them: no template; the node goes on
-//              relaying and judging by the rules it has.
+//              the next position is under them, or a heavier chain under them was
+//              seen: no template; the node goes on relaying and judging by the
+//              rules it has.
 // Every cause is counted on its own rising edge, whether or not the lane was
 // already suspended, and the active cause set is reported with the edge.
 // ===========================================================================
@@ -50,11 +51,12 @@ enum class LaunchJobs : std::uint8_t {
 //   again    an order that does not count now can count again (its reason passes)
 //   job_out  this process gave out a job at the first position
 //   works    the last template step built a template
-//   late     the node waits for a pool with the new rules (the late cause)
+//   late     the node waits for a pool with the new rules (the late cause), or
+//            it saw a pool whose rules this program does not know (outdated)
 // Over stays until the order counts. Above the first position it stays until
 // there is work to give out again; withdrawn jobs need nothing more there. A
 // node that waits for the pool's chain and never gave a job suspends nothing:
-// its miners stay connected. A late node found a pool, so there is no chain to
+// its miners stay connected. Such a node found a pool, so there is no chain to
 // begin: that cause alone suspends the lane and says why, its template step
 // withdraws the jobs.
 constexpr LaunchJobs launch_jobs(LaunchJobs was, bool first, bool counts, bool again, bool job_out, bool works,
