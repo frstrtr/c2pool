@@ -845,6 +845,7 @@ static o2::StratumListenerOptions listener_options_of(const XmrNodeConfig& cfg) 
     if (g_stratum_login_timeout_ms) lo.login_timeout_ms = static_cast<int>(*g_stratum_login_timeout_ms);
     lo.tell_not_counted = g_stratum_tell_not_counted;
     lo.full_line_every_s = cfg.status_every_s;
+    lo.hash_retry_ms = std::max<std::uint32_t>(cfg.poll_ms, pb::kServeRestLeastMs);   // the pace of the serve loop
     return lo;
 }
 
@@ -1542,6 +1543,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         return pb::late_share_counts(nn->index(), p_r, [&relay] {
             return relay->with_node([](pb::PathbNode& n) { return n.can_judge_own(); });
         });
+    });
+    // a share that this node could not hash is tried again while its height is open at the best chain, as a kept own share
+    // is (own_share_waits)
+    jobs.set_open_rule([&relay](std::uint64_t h) {
+        const std::optional<std::uint64_t> best = relay->with_node([](pb::PathbNode& n) { return n.best_record(); });
+        return !best || pb::open_at(*best, h, pb::kRuledLaneParams.open_bins);
     });
     struct FoundLine {
         std::string line;
