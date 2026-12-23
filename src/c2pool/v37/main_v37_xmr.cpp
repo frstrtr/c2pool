@@ -2095,9 +2095,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             } else if (t.status == pb::TemplateStatus::WaitingForChain) {
                 tstatus_why = pb::launch_reason_text(t.launch);
             } else if (t.status == pb::TemplateStatus::Defer) {
-                tstatus_why = pb::template_rows_reason(
-                        t, pb::RowsHeld{nv.share_on, oldest_row().value_or(0), nn->boot_origin().boot_anchor_height,
-                                        cfg.native_snapshot_path});
+                pb::RowsHeld rows_held{nv.share_on, oldest_row().value_or(0), nn->boot_origin().boot_anchor_height,
+                                       cfg.native_snapshot_path};
+                if (const auto main_tip = nn->index().tip()) rows_held.tip = main_tip->height;
+                tstatus_why = pb::template_rows_reason(t, rows_held);
             }
             return t;
         };
