@@ -2013,6 +2013,23 @@ void behindlines() {
         t.window.defer = w;
         silent = silent && pb::template_rows_reason(t, r).empty();
     }
+    // shares of the pool that this node does not hold, asked for at a carrier: the first block missed, and what came since,
+    // told at every doubling
+    t.window.defer = pb::WindowDefer::MissingBucket;
+    t.fetch.fill(7);
+    t.bins_first = 3500123;
+    const std::string none_yet = pb::template_rows_reason(t, r);
+    t.bins_got = 9;
+    const std::string some = pb::template_rows_reason(t, r);
+    t.bins_got = 15;
+    const std::string more = pb::template_rows_reason(t, r);
+    t.fetch = pb::Hash32{};
+    const std::string head = "the pay window of the next share reads the pool's shares of Monero block 3500123 and of older ones, "
+                             "and this node does not hold them: it asks its peers for them";
+    const std::string tail = ". Its miners get work when the last ones are here; only a node that holds the pool's older shares "
+                             "can give them";
+    check(none_yet == head + tail && some == head + " (those of 8 blocks or more came so far)" + tail && more == some,
+          "behindlines: shares of the pool are missing: \"" + some + "\"");
     t.status = pb::TemplateStatus::Ok;
     t.window.defer = pb::WindowDefer::MissingBlock;
     check(silent && pb::template_rows_reason(t, r).empty(), "behindlines: no word for a deferral that is not about the rows, none without one");

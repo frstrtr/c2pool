@@ -30,6 +30,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -114,9 +115,19 @@ struct RowsHeld {
 // for as long as the pool stands; they can be gone when the chain snapshot was used for another pool or by a follow-only
 // node, when the snapshot on the disk is newer than the row weights beside it, or when the node walked from an anchor that
 // is too new. Empty: the template is not deferred, or for another reason.
+// Or no row is missing, but shares of the pool that the next share's window reads: a node that joined later, and whose
+// store does not have them (template_bins). It asks its peers; the text changes with every doubling of what came, not with
+// every bin, for each change of it is a line of the log.
 inline std::string template_rows_reason(const PathbTemplate& t, const RowsHeld& r) {
     if (t.status != TemplateStatus::Defer) return std::string();
     const WindowDefer w = t.window.defer;
+    if (w == WindowDefer::MissingBucket && t.fetch != Hash32{}) {
+        std::string l = "the pay window of the next share reads the pool's shares of Monero block " + std::to_string(t.bins_first) +
+                        " and of older ones, and this node does not hold them: it asks its peers for them";
+        if (t.bins_got > 0) l += " (those of " + std::to_string(std::bit_floor(t.bins_got)) + " blocks or more came so far)";
+        return l + ". Its miners get work when the last ones are here; only a node that holds the pool's older shares can "
+                   "give them";
+    }
     // make_template looks the next share's own parent up before the window, and that parent's weights after it: its block
     // can be one this node does not hold (named) or its row gone, and it can stand without weights while the window is whole
     const bool before = w == WindowDefer::None && !t.window.ok();

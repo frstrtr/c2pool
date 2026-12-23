@@ -972,6 +972,7 @@ public:
         drive_own_want();
         drive_ctx();
         node_tick();
+        drive_bin_want();
         sweep_sealed_receipts();
         sweep_sealed_frames();
         unjudged_due();
@@ -2000,10 +2001,11 @@ private:
         if (!on_best_moved_ || node_ == nullptr) return false;
         const bool shut = node_->gate_shut();
         const bool opened = gate_shut_told_ && !shut;
+        const bool whole = std::exchange(bins_whole_, false);  // the template's window has the bins it waited for
         gate_shut_told_ = shut;
         if (opened) ++gate_opens_;
         const Hash32& id = node_->tree().best().id;
-        if (id == best_told_) return opened;
+        if (id == best_told_) return opened || whole;
         best_told_ = id;
         return true;
     }
@@ -3720,7 +3722,10 @@ private:
     }
     // FC_GETBUCKETS at the named carrier (one assembly per (peer, at)): the object's sender first, then every other
     // ready peer; none: a later carrier of the same chain (the parked frames run again when the best tip moves).
+    // Nobody can be asked now: the frames run again as well when a peer's time for that carrier, or its window, is over.
     void bucket_fetch(const Hash32& at, std::uint64_t bin, std::uint64_t prefer) {
+        if (bins_want_ && !bins_want_->asked.empty() && bins_want_->at == at && bin >= bins_want_->lo && bin <= bins_want_->hi)
+            return;  // the template's own want has asked for it; its answer runs these frames again
         std::vector<std::uint64_t> order;
         const std::vector<std::uint64_t> ready = ready_peers();
         if (std::find(ready.begin(), ready.end(), prefer) != ready.end()) order.push_back(prefer);
@@ -3732,6 +3737,78 @@ private:
                 return;
             }
         bucket_stalled_ = true;
+        const std::uint64_t now = now_s();
+        bucket_wake_s_ = now + kSecondsPerMinute;
+        for (std::uint64_t q : order) bucket_wake_s_ = std::min(bucket_wake_s_, node_->buckets_ready_s(q, at, now));
+    }
+    // The sealed bins that the node's own template waits for (PathbNode::template_bins): shares of the time before its own
+    // first one, which its pay window reads. One want at a time, for a run of bins back from the newest one missing: one bin
+    // first, and twice the last run once that has come, so that no more bins are asked beyond the last one the window reads
+    // than came before. The peer that served the last run is asked first; while it is silent another one is asked beside it
+    // at the pace of the node's other wants (ctx_retry_ms), and one whose answer came later than another's goes to the end.
+    // A run that nobody served whole is halved: a peer may hold its newer bins only. A peer without the bins, or silent for
+    // P-53, is asked again after one window of the bucket requests, and one whose window is used up when that ends; none of
+    // it is a fault. The want ends when the window has its bins or the best tip needs them no more; as long as nobody has
+    // them, it asks each peer once a window. The parked frames that wait for the same bins run again as these come.
+    // `from`: the peer whose frame was just read.
+    void drive_bin_want(std::optional<std::uint64_t> from = std::nullopt) {
+        const std::vector<std::uint64_t> ready = ready_peers();
+        const NodeGuard g(*this);
+        const std::optional<PathbNode::BinsWanted> need = node_->template_bins();
+        if (!need) {
+            bins_whole_ = bins_whole_ || bins_want_.has_value();  // the next template can stand: the serve loop looks at once
+            bins_want_.reset();
+            bins_run_ = 1;
+            return;
+        }
+        std::vector<std::uint64_t> order;
+        for (const std::uint64_t p : bins_order_)
+            if (std::find(ready.begin(), ready.end(), p) != ready.end()) order.push_back(p);
+        for (const std::uint64_t p : ready)
+            if (std::find(order.begin(), order.end(), p) == order.end()) order.push_back(p);
+        if (!bins_want_ || bins_want_->at != need->at || bins_want_->hi != need->bin) {
+            if (bins_want_ && bins_want_->at == need->at && !bins_want_->asked.empty()) {  // the run came
+                bins_run_ = 2 * (bins_want_->hi - bins_want_->lo + 1);
+                const std::vector<std::uint64_t>& asked = bins_want_->asked;
+                const auto rank = [&](std::uint64_t p) {
+                    if (from && p == *from) return 0;
+                    return std::find(asked.begin(), asked.end(), p) == asked.end() ? 1 : 2;
+                };
+                std::stable_sort(order.begin(), order.end(),
+                                 [&](std::uint64_t a, std::uint64_t b) { return rank(a) < rank(b); });
+            }
+            // a parked frame has just asked for the first one there: that ask has its time too
+            const bool asked_there = (!bins_want_ || bins_want_->at != need->at) && node_->buckets_open(need->at);
+            bins_want_ = BinsWant{need->at, need->bin, need->bin, asked_there ? now_ms() : 0, {}};
+        }
+        bins_order_ = order;
+        BinsWant& w = *bins_want_;
+        const bool open = node_->buckets_open(w.at);
+        if (open && now_ms() < w.asked_ms + o_.ctx_retry_ms) return;
+        if (!open && !w.asked.empty()) {  // every ask of this run has ended without its newest bin
+            bins_run_ = std::max<std::uint64_t>(1, (w.hi - w.lo + 1) / 2);
+            w.asked.clear();
+        }
+        if (w.asked.empty()) w.lo = node_->bins_from(w.hi, bins_run_);
+        for (const std::uint64_t p : order)
+            if (node_->request_buckets(p, w.at, w.lo, w.hi, now_s())) {
+                st_.bucket_requests++;
+                w.asked.push_back(p);
+                w.asked_ms = now_ms();
+                return;
+            }
+    }
+    // A peer that does not serve a run of more than one bin may hold the newer of them: it can be asked for less at once.
+    void bins_not_served(std::uint64_t p, const Hash32& at) {
+        const NodeGuard g(*this);
+        if (!bins_want_ || bins_want_->at != at || bins_want_->lo >= bins_want_->hi) return;
+        BinsWant& w = *bins_want_;
+        if (std::find(w.asked.begin(), w.asked.end(), p) == w.asked.end()) return;
+        node_->reopen_buckets(p, at);
+        if (!node_->buckets_open(at)) return;  // no other peer has the run: drive_bin_want halves it
+        bins_run_ = (w.hi - w.lo + 1) / 2;
+        w.lo = node_->bins_from(w.hi, bins_run_);
+        w.asked_ms = 0;
     }
     // The frames parked for these causes, and those marked for a re-walk, run again (each a new job of its sender).
     // A parked receipt whose cause resolved is due; the due receipts run again, the oldest first, at most the free room of
@@ -4764,6 +4841,9 @@ private:
             r = node_->on_buckets(p, f, now_s());
         }
         if (r.action == NodeAction::NodeInternal) return;
+        // the template's want first: the parked frames below wait for the same bins, and ask for none that it asked for
+        if (r.frame.verdict == BucketsFrameVerdict::NotServed) bins_not_served(p, r.at);
+        drive_bin_want(p);
         switch (r.frame.verdict) {
             case BucketsFrameVerdict::Refused:
                 token(p, FrameToken::Strike, std::max<std::uint32_t>(r.frame.strike, 1));
@@ -5421,6 +5501,10 @@ private:
             }
             gate_clock_locked();
             if (node_->tick(now_s()) > 0) rerun = true;  // a request abandoned (P-53): another peer
+            if (bucket_stalled_ && now_s() >= bucket_wake_s_) {  // a peer can be asked for the named carrier again
+                bucket_stalled_ = false;
+                rerun = true;
+            }
             {  // the asked record: the ids whose node record ended go
                 std::lock_guard<std::mutex> lk(kmtx_);
                 asked_.sweep(node_->clock_now_s(), abandon_s_);
@@ -6344,6 +6428,18 @@ private:
     std::uint64_t own_ask_turn_ = 0;               // own_ask_peer_locked: the requests with no record so far
     std::uint64_t swept_record_ = 0;               // the best chain's H(L) at the last seal sweep of the receipt park
     bool bucket_stalled_ = false;
+    std::uint64_t bucket_wake_s_ = 0;  // when it ends by itself (bucket_fetch)
+    // The want for the template's sealed bins (drive_bin_want).
+    struct BinsWant {
+        Hash32 at{};                       // the carrier they are asked at
+        std::uint64_t lo = 0, hi = 0;      // the run asked for: hi is the newest bin missing
+        std::uint64_t asked_ms = 0;        // the last ask of it
+        std::vector<std::uint64_t> asked;  // the peers it was asked of, in their order
+    };
+    std::optional<BinsWant> bins_want_;
+    std::uint64_t bins_run_ = 1;             // the length of the next run
+    std::vector<std::uint64_t> bins_order_;  // the peers in the order they are asked
+    bool bins_whole_ = false;                // the want ended and the serve loop was not told yet
     bool reask_due_ = false;
 
     std::mutex rmtx_;  // re-offer cursors

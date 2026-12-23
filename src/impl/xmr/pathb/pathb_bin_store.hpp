@@ -946,6 +946,21 @@ public:
         const std::uint64_t by_depth = tip_pos() > j_ ? tip_pos() - j_ : 0;
         return std::max(by_depth, floor_);
     }
+    // The carrier of the best chain to ask a sealed bin at: the deepest one above the journal's base whose leaf count (its
+    // parent's chain's) covers the bin. A peer answers only for a carrier of its own best chain, and the deeper one lies,
+    // the more peers have it there, also when the pool has left this node's tip. None above the base: the best tip.
+    Hash32 bucket_at(std::uint64_t bin) const {
+        std::uint64_t lo = base_pos() + 1, hi = tip_pos();
+        if (bin < b0_ || lo > hi || lo - 1 < off_) return best_tip();
+        while (lo < hi) {
+            const std::uint64_t mid = lo + (hi - lo) / 2;
+            if (bin_leaf_count(records_[mid - 1 - off_], b0_, p_.open_bins) > bin - b0_)
+                hi = mid;
+            else
+                lo = mid + 1;
+        }
+        return best_at(lo).value_or(best_tip());
+    }
     // A side branch forking at `fork` is read and written (view horizon).
     bool fork_in_view(std::uint64_t fork) const noexcept {
         const std::uint64_t base = base_pos();

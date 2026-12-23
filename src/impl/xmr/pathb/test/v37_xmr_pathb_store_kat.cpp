@@ -2205,9 +2205,21 @@ void pending_no_adopt() {
           "eb pending: a pending bin on a joined store: DEFER MissingBucket at the best tip");
     tw.pending = false;
     const pb::AdmitResult an = pb::admit_detail::window_defer(full.n->env(), tw, b, pb::RowId::R26, 1);
-    check(an.missing == pb::Missing::MissingBucket && an.fetch == full.n->store.best_tip(),
+    const pb::BinStore& fs = full.n->store;
+    check(an.missing == pb::Missing::MissingBucket && an.fetch == fs.best_at(fs.base_pos() + 1) && an.fetch_bin == kLaneB0 + 7,
           "eb pending: a MissingBucket of a sealed bin's bucket on a full store: DEFER MissingBucket, FC_GETBUCKETS at the "
-          "best tip");
+          "first carrier above the journal's base, which the peers of another branch have too");
+    // the newest sealed bin: no carrier near the base has it; the deepest one that has
+    const auto covers = [&](std::uint64_t x, std::uint64_t i) {
+        return pb::bin_leaf_count(full.n->tree.find(*fs.best_at(x - 1))->H, kLaneB0, pb::kRuledLaneParams.open_bins) > i;
+    };
+    std::uint64_t newest = 0;
+    while (covers(fs.tip_pos(), newest + 1)) ++newest;
+    const pb::CarrierNode* deep = full.n->tree.find(fs.bucket_at(kLaneB0 + newest));
+    check(deep != nullptr && deep->pos > fs.base_pos() + 1 && fs.best_at(deep->pos) == deep->id && covers(deep->pos, newest)
+                  && !covers(deep->pos - 1, newest),
+          "eb pending: the newest sealed bin is asked for at the deepest carrier whose committed leaves have it");
+    check(fs.bucket_at(kLaneB0 + newest + 1) == fs.best_tip(), "eb pending: ... and one that none of them has at the best tip");
 }
 
 // ---------------------------------------------------------------------------
