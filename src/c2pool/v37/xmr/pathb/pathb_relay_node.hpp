@@ -1673,6 +1673,7 @@ private:
         // it first, also when another link gives it again and when it runs again
         Line line{};
         std::int64_t turn = 0;  // a receipt's place in the order in which they first came, its own for life (JobLines)
+        bool dry = false;       // a parked receipt from the full list without a token: due only while its source has one
         bool own() const { return own_id != Hash32{}; }
     };
     // A receipt that waits here, as it stands in the re-offer to a peer: the oldest origin bin first.
@@ -2301,21 +2302,24 @@ private:
         vcv_.notify_one();
         if (!out) return;
         if (out->kind == Job::Kind::Receipt && (out->rerun || out->line.first)) {
-            post([this, kept = std::move(*out)] { back_to_park(kept); });
+            post([this, kept = std::move(*out)] { back_to_park(kept, false); });
             return;
         }
         st_.queue_dropped++;
         st_.verify_queue_drops++;
     }
-    // A receipt pushed out of the full verify queue that waited here before (for an input or a key), or whose link has gone
-    // and cannot send it again, is not dropped: it goes among those that wait for an input, on its line there, and is due:
-    // it runs again with room. One event for each, and there are no more of them than the queue has places.
-    void back_to_park(const Job& j) {
+    // A receipt that a full list pushes out is not dropped when its link has gone and cannot send it again (out of the
+    // verify queue, or out of the list without a token: `dry`), nor, out of the queue, when it waited here before (for an
+    // input or a key). It goes among those that wait for an input, on its line there, and is due: it runs again with room,
+    // a `dry` one once its source has a token. One event for each; a link that has gone adds none.
+    void back_to_park(const Job& j, bool dry) {
         const NodeGuard g(*this);
         const Hash32 key = receipt_key(j.frame);
         park_receipt_locked(key, j.asked, j);
         const auto it = parked_receipts_.find(key);
-        if (it != parked_receipts_.end()) receipt_due_[it->second.first] = key;
+        if (it == parked_receipts_.end()) return;
+        it->second.second.dry = dry;
+        receipt_due_[it->second.first] = key;
     }
     // Under vmtx_: the peers' carriers and their receipts wait apart, each kind up to verify_queue_max: neither pushes the
     // other out.
@@ -2331,19 +2335,25 @@ private:
     }
     bool queued_locked() const { return !carrier_q_.empty() || !receipt_q_.empty() || !own_q_.empty(); }
     void park_job(Job j, std::uint64_t not_before_ms) {
-        std::lock_guard<std::mutex> lk(vmtx_);
-        j.not_before_ms = not_before_ms;
-        if (j.peer == PathbNode::kOwnPeer) {  // outside parked_max
-            own_retry_.push_back(std::move(j));
+        std::optional<Job> out;
+        {
+            std::lock_guard<std::mutex> lk(vmtx_);
+            j.not_before_ms = not_before_ms;
+            if (j.peer == PathbNode::kOwnPeer) {  // outside parked_max
+                own_retry_.push_back(std::move(j));
+                return;
+            }
+            if (o_.parked_max == 0) return;
+            parked_.push_back(line_of(j), std::move(j));
+            if (parked_.size() > o_.parked_max) out = parked_.drop_from_longest();  // no penalty
+        }
+        if (!out) return;
+        if (out->kind == Job::Kind::Receipt && out->line.first) {
+            post([this, kept = std::move(*out)] { back_to_park(kept, true); });
             return;
         }
-        if (o_.parked_max == 0) return;
-        parked_.push_back(line_of(j), std::move(j));
-        if (parked_.size() > o_.parked_max) {
-            (void)parked_.drop_from_longest();  // no penalty
-            st_.queue_dropped++;
-            st_.rx_park_drops++;
-        }
+        st_.queue_dropped++;
+        st_.rx_park_drops++;
     }
     void due_parked_locked() {
         const std::uint64_t t = now_ms();
@@ -3746,14 +3756,27 @@ private:
             unindex_receipt_locked(d);
         }
     }
+    // Under the node lock: the next due receipts, at most `room`. A `dry` one whose source has no token now stays: it would
+    // go round for nothing, through the queue and the list without a token.
     void take_due_receipts_locked(std::size_t room, std::vector<Job>& out) {
-        while (out.size() < room && !receipt_due_.empty()) {
-            const auto [seq, key] = *receipt_due_.begin();
-            receipt_due_.erase(receipt_due_.begin());
+        for (auto due = receipt_due_.begin(); due != receipt_due_.end() && out.size() < room;) {
+            const auto [seq, key] = *due++;  // its entry goes with it
             const auto it = parked_receipts_.find(key);
-            if (it == parked_receipts_.end() || it->second.first != seq) continue;
+            if (it == parked_receipts_.end() || it->second.first != seq) {
+                receipt_due_.erase(seq);
+                continue;
+            }
+            if (it->second.second.dry && !token_there(it->second.second.src)) continue;
             if (std::optional<Job> j = take_parked_receipt_locked(key)) out.push_back(std::move(*j));
         }
+    }
+    // Whether a job of `src` would get its token now (run_job).
+    bool token_there(std::uint64_t src) {
+        std::lock_guard<std::mutex> lk(vmtx_);
+        if (dos_.global_level(now_ns()) < 1.0) return false;
+        if (!dos_.known(src)) return true;  // no record: a full bucket
+        ::c2pool::xmr::TokenBucket b = dos_.state(src).rx;  // a copy: level() refills
+        return b.level(now_ns()) >= 1.0;
     }
     void rerun_parked(Missing cause) { rerun_parked(std::vector<Missing>{cause}); }
 

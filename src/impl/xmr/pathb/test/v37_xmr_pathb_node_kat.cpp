@@ -455,6 +455,8 @@
 //                goes, and they come back in the order they came in;
 //   keyline      the same for the jobs that wait for a RandomX key, also for
 //                one that waited elsewhere first;
+//   tokengone    a receipt of a gone link that has to leave the list of jobs
+//                without a token waits in the park until its source has one;
 //   inputline    a receipt that waited for an input stands before those of
 //                its link that came after it;
 //   rparklines   the park of receipts that wait for an input drops from the
@@ -15842,6 +15844,56 @@ void tokenline() {
     check(r.judged_in_order({x.ids[0], x.ids[1], x.ids[4]}) && r.na().pending().holds(x.ids[0]) &&
                   r.na().pending().holds(x.ids[1]) && ra.parked_size() == 2,
           "tokenline: they come back in the order they came in, before one that came meanwhile");
+}
+
+// tokengone: a strike has taken the token of Z's address; three receipts of Z wait in the list of jobs without a token, four
+// places here, and Z's link goes. Two carriers of B come there: those gone have the most, and the last receipt of Z leaves. Its
+// link cannot send it again: it waits in the park and is due. At a tick without a token it stays there. With a token all three
+// are hashed, in the order they came in.
+void tokengone() {
+    const KatNet net;
+    OnlyLink r(net);
+    const OnlyLink::Fresh x = r.fresh(2900, 3);
+    if (!r.ok || x.f.size() != 3) {
+        check(false, "tokengone: setup");
+        return;
+    }
+    pb::PathbRelayNode& ra = r.relay();
+    r.w.links[0]->disconnect(r.from_z());
+    r.w.links[0]->keys[r.z.node] = ::c2pool::v37n::net::kAddrKeyMin + 9;  // the token goes by the address, not by the link
+    r.w.reconnect(0, 2);
+    r.w.run();
+    const std::uint64_t lb = r.from_b(), lz = r.from_z();
+    pb::CarrierBodyV3 bad = *r.na().bodies().get(r.na().tree().best().id);
+    bad.own.side.t_origin += 1;  // as in relayp15once
+    ra.receive(lz, *pb::encode_fc_carrier(0, bad, 16));
+    r.w.run();
+    const bool spent = ra.strikes_of(lz) == 1;
+    for (const std::vector<std::uint8_t>& f : x.f) ra.receive(lz, f);
+    r.w.run();
+    const bool three = ra.parked_size() == 3;
+    r.w.links[0]->disconnect(lz);
+    ra.test_park(lb, OnlyLink::job(8));  // never due here
+    ra.test_park(lb, OnlyLink::job(9));
+    r.w.run();
+    const auto last_waits = [&]() {
+        return ra.parked_size() == 4 && ra.parked_has(x.f[0]) && ra.parked_has(x.f[1]) && ra.parked_receipts() == 1 &&
+               ra.receipt_parked(x.f[2]) && ra.parked_receipts_due() == 1;
+    };
+    check(spent && three && last_waits() && ra.stats().rx_park_drops.load() == 0,
+          "tokengone: a receipt of a gone link that the full list of jobs without a token pushes out waits in the park (" +
+                  std::to_string(ra.stats().rx_park_drops.load()) + " dropped)");
+    const std::uint64_t waited = ra.stats().rx_deferred.load();
+    ra.tick();
+    r.w.run();
+    check(last_waits() && ra.stats().rx_deferred.load() == waited, "tokengone: while its source has no token it stays there");
+    r.h.now += 200;  // time for a token (relay_budget_default)
+    r.judged.clear();
+    ra.tick();
+    r.w.run();
+    check(r.judged_in_order(x.ids) && r.na().pending().holds(x.ids[0]) && r.na().pending().holds(x.ids[1]) &&
+                  r.na().pending().holds(x.ids[2]) && ra.parked_receipts() == 0 && ra.parked_size() == 2,
+          "tokengone: with a token all of them are hashed, in the order they came in");
 }
 
 // keyline: receipts in the list of jobs that wait for a RandomX key, four places here, on two seeds in turn. Z's fifth goes
@@ -32921,6 +32973,7 @@ int main(int argc, char** argv) {
                                 {"kindlines", kindlines, 0},
                                 {"parklines", parklines, 0},
                                 {"tokenline", tokenline, 0},
+                                {"tokengone", tokengone, 0},
                                 {"keyline", keyline, 0},
                                 {"inputline", inputline, 0},
                                 {"rparklines", rparklines, 0},
