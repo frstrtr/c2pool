@@ -48,11 +48,13 @@
 //   the best completed one is kept in memory and adopted once, when no server
 //   it waits for is left (a caller that names no server: the first completed
 //   attempt is adopted);
-//   a completed candidate replaces the adopted chain when its work
-//   bound by computed S1.3 #9 at the Monero heights from h_f up is greater
-//   (equal: the lower tip id), h_f = the greater of the two bound parts'
-//   lowest heights. The attempt order is a queue of (candidate, server)
-//   pairs in the order of first offer (P-52).
+//   a completed candidate replaces the adopted chain when it has more work
+//   (equal: the lower tip id), as the tree weighs two branches it holds
+//   (weigh_completed): both counted from position 1: the whole sums; a share
+//   of both chains held by both trees: the work above it; else the work
+//   bound by computed S1.3 #9 at the Monero heights from h_f up, h_f = the
+//   greater of the two bound parts' lowest heights. The attempt order is a
+//   queue of (candidate, server) pairs in the order of first offer (P-52).
 //   Two states: the adopted state A and the state of the running attempt,
 //   each with its own tree, store, AR, header index, window and key caches; an
 //   attempt never changes A; an ended attempt leaves nothing.
@@ -107,6 +109,8 @@ static_assert(sizeof(std::uint64_t) * 2 == sizeof(U128::lo) + sizeof(U128::hi),
 
 struct BoundWork {
     std::map<std::uint64_t, U128> at;
+    // Counted from position 1: below its lowest height this chain has no work, and the node knows it.
+    bool from_start = false;
 
     void add(std::uint64_t h, std::uint64_t d) { at[h] = ::c2pool::xmr::native::u128_add(at[h], U128{d, 0}); }
     std::optional<std::uint64_t> lowest() const {
@@ -130,19 +134,46 @@ inline constexpr U128 bound_work_minus(const U128& a, const U128& b) noexcept {
     return U128{a.lo - b.lo, a.hi - b.hi - (a.lo < b.lo ? std::uint64_t{1} : std::uint64_t{0})};
 }
 
-// Rule (4) of ruling 44 as ruling 45 reads it: a completed candidate C
-// replaces the adopted chain A when C's bound work from h_f up is greater
-// than A's from h_f up, h_f = the greater of the two bound parts' lowest
-// heights; equal: the lower tip id. A bound part wholly below h_f has 0.
-inline bool candidate_replaces(const BoundWork& c, const Hash32& c_tip, const BoundWork& a, const Hash32& a_tip) {
+// What decided between a candidate C and the adopted chain A.
+enum class WeighedBy : std::uint8_t {
+    None,    // nothing weighed
+    Start,   // both counted from position 1: the whole sums
+    Fork,    // a share of both chains, held by both trees: the work above it (both sums in the measure of A's tree)
+    Height,  // rule (4): the work from the greater of the two lowest heights up
+};
+inline constexpr const char* weighed_by_name(WeighedBy w) noexcept {
+    switch (w) {
+        case WeighedBy::Start: return "start";
+        case WeighedBy::Fork: return "fork";
+        case WeighedBy::Height: return "height";
+        case WeighedBy::None: break;
+    }
+    return "-";
+}
+struct Weighed {
+    WeighedBy by = WeighedBy::None;
+    U128 theirs{};       // C's sum
+    U128 ours{};         // A's
+    bool takes = false;  // C replaces A
+};
+
+// Two bound parts. Both counted from position 1: the whole sums, as the tree of a node that holds both chains weighs them.
+// Else rule (4) of ruling 44 as ruling 45 reads it: the bound work from h_f up on each side, h_f = the greater of the two
+// bound parts' lowest heights; a bound part wholly below h_f has 0. The greater sum; equal: the lower tip id.
+inline Weighed weigh(const BoundWork& c, const Hash32& c_tip, const BoundWork& a, const Hash32& a_tip) {
+    Weighed w;
     const std::optional<std::uint64_t> lc = c.lowest(), la = a.lowest();
-    if (!lc) return false;
-    if (!la) return true;
-    const std::uint64_t h_f = std::max(*lc, *la);
-    const U128 wc = c.from(h_f), wa = a.from(h_f);
-    if (::c2pool::xmr::native::u128_greater(wc, wa)) return true;
-    if (::c2pool::xmr::native::u128_less(wc, wa)) return false;
-    return c_tip < a_tip;
+    const bool whole = c.from_start && a.from_start;
+    w.by = whole ? WeighedBy::Start : WeighedBy::Height;
+    const std::uint64_t h_f = whole ? 0 : std::max(lc.value_or(0), la.value_or(0));
+    w.theirs = c.from(h_f);
+    w.ours = a.from(h_f);
+    w.takes = lc && (!la || fork_choice_prefers(ChainTip{w.theirs, c_tip}, ChainTip{w.ours, a_tip}));
+    return w;
+}
+// A completed candidate C replaces the adopted chain A, by their bound parts alone.
+inline bool candidate_replaces(const BoundWork& c, const Hash32& c_tip, const BoundWork& a, const Hash32& a_tip) {
+    return weigh(c, c_tip, a, a_tip).takes;
 }
 
 // ---------------------------------------------------------------------------
@@ -398,6 +429,14 @@ struct WorkSeed {
     U128 cum_work{};
 };
 
+// The sum a tree holds at a share (cum_work, from the tree's lowest position up). nullopt: the share is not held, or it is a
+// header below the tree's root, which has none.
+inline std::optional<U128> tree_work_at(const CarrierTree& t, const Hash32& id) {
+    const CarrierNode* n = t.find(id);
+    if (n == nullptr || n->below_root) return std::nullopt;
+    return n->cum_work;
+}
+
 class AdoptedChain {
 public:
     virtual ~AdoptedChain() = default;
@@ -419,6 +458,8 @@ public:
     virtual std::optional<WorkSeed> seed_at(const Hash32&) const { return std::nullopt; }
     // A's best tip (cum_work, id); nullopt: not given.
     virtual std::optional<ChainTip> best() const { return std::nullopt; }
+    // The sum of A's tree at a share it holds, in the measure of best(); nullopt: it has none (tree_work_at).
+    virtual std::optional<U128> work_at(const Hash32&) const { return std::nullopt; }
     // A's side of a vote, from A's own state and record under the node's full table; nullopt: none.
     virtual std::optional<VoteSide> vote() const { return std::nullopt; }
 };
@@ -620,6 +661,15 @@ public:
         return profile_;
     }
 
+    std::optional<ChainTip> best() const override {
+        if (!tree) return std::nullopt;
+        const CarrierNode& b = tree->best();
+        return ChainTip{b.cum_work, b.id};
+    }
+    std::optional<U128> work_at(const Hash32& id) const override {
+        return tree ? tree_work_at(*tree, id) : std::nullopt;
+    }
+
     // The open-bin placements of the best chain (the lost count of a switch by the joiner path).
     std::uint64_t open_placements() const override { return store ? open_bin_placements(*store) : 0; }
     std::optional<VoteSide> vote() const override {
@@ -649,6 +699,7 @@ private:
         while (keep > 0 && store->best_at(lo + keep - 1) != counted_[keep - 1].id) --keep;
         if (keep == counted_.size() && keep == want) return;
         BoundWork& w = profile_for_write();
+        w.from_start = young;
         while (counted_.size() > keep) {
             const Counted c = counted_.back();
             counted_.pop_back();
@@ -1156,6 +1207,14 @@ struct AttemptReport {
     SpanBounds span;
     std::shared_ptr<const BoundWork> a_profile;  // A's bound work, read when the attempt took its L
     bool a_profile_read = false;
+    std::optional<ChainTip> a_best;              // ... and A's best tip then
+    // The newest share of the candidate's list on A's best chain, with its sum in A's tree. None: the list met none, A's
+    // tree has no sum there, or the two chains are the two sides of a vote (rule (4) stands between them).
+    struct Common {
+        Hash32 id{};
+        U128 a_work{};
+    };
+    std::optional<Common> common;
     bool force_young = false;              // ruling 47: the next attempt of this pair runs the young path
     std::uint32_t side_needs = 0;          // side branches forking at a prefix node below the root whose state (S(f),
                                            // or bins sealed on the branch) the attempt took from the server
@@ -1405,6 +1464,7 @@ private:
     // ---- the verdict on headers ----
     BoundWork stated_work(const SpanBounds& b) const {
         BoundWork w;
+        w.from_start = b.young && lo_pos_ <= 1;
         for (std::uint64_t x = std::max(lo_pos_, b.young ? 1 : b.x1 + 1); x < lo_pos_ + hdr_.size(); ++x)
             w.add(heights_[x - lo_pos_], header_at(x)->own.side.t_origin);
         return w;
@@ -1474,6 +1534,7 @@ private:
         if (chain_) a_ = chain_();
         if (a_ == nullptr || rep_.a_profile_read || !l_read_) return;
         rep_.a_profile = a_->bound_work();
+        rep_.a_best = a_->best();
         rep_.a_profile_read = true;
     }
     void read_l() {
@@ -1700,8 +1761,12 @@ private:
             scope_done_ = true;
             const std::uint64_t f = a_->pos_of(id).value_or(x);
             const std::optional<std::uint64_t> ax1 = a_->joined_x1();
-            const bool deep = (ax1 && f <= *ax1) || f < a_->store_base() || other_side(f);
+            const bool voted = other_side(f);
+            const bool deep = (ax1 && f <= *ax1) || f < a_->store_base() || voted;
             if (!deep) return fail(AttemptEnd::OutOfScope, "the fork lies above A's x1 and at or above its base");
+            // read here: a prune between the attempt and its outcome can take the share out of A's tree
+            if (const std::optional<U128> w = voted ? std::nullopt : a_->work_at(id))
+                rep_.common = AttemptReport::Common{id, *w};
             // a root-evidence pair at a full node (no x1), the fork held (at or above A's root) below its base: W
             if (root_evidence_ && !ax1) return w_condition(id, f);
             return true;
@@ -2573,6 +2638,7 @@ struct SwitchReport {
     std::size_t servers = 0;     // ... the servers it waited for
     std::size_t uncompared = 0;  // ... and those of them that got no verdict: their clock was spent, or they could only sleep
     std::uint64_t L = 0;         // ... the best chain's tip position
+    Weighed weighed;             // the completed candidate against A: what decided, and both sums
     std::uint64_t lost = 0;  // the replaced A's open-bin placements, a joined state or a full node's own chain
                              // (counted lost; nothing re-pended; the caller logs it)
 };
@@ -2581,7 +2647,7 @@ struct SwitchReport {
 // first attempt begins a comparison: each server of S (JoinServers) has a headers' turn, then each whose list counts more
 // than the best chain so far has a bodies' turn, both in the order of offer. The best completed chain is kept in memory
 // and is not A: nothing reads it but the comparison, so nothing of it is stored, named or signed. When no server of S
-// holds the node any more, the best chain becomes A (hand_over). Every later candidate meets rule (4), as before. A
+// holds the node any more, the best chain becomes A (hand_over). Every later candidate is weighed alone (complete). A
 // caller that names no server compares nothing: its first completed attempt is adopted.
 class Joiner {
 public:
@@ -2744,16 +2810,19 @@ public:
         return rep;
     }
     // The comparison is over (compared()): the best chain is taken once. Against a chain of the node's own that rose
-    // meanwhile rule (4) decides as at any completed attempt: on the bound work of the state itself, at its L, and on that
-    // chain's of now. The headers counted above L (raise_best) decide nothing here: nobody holds their bodies, and their
-    // #9 is not computed. A chain that holds the best chain's tip stays: it is that chain further on, or prefers another.
-    // A completed chain that stood behind by what the comparison could not settle (List::again) is offered again: rule (4)
-    // meets it as any later candidate, from its server's tip of then.
+    // meanwhile their bound parts decide (weigh): that of the state itself, at its L, and that chain's of now; a share of
+    // both chains is not looked for here, only at a completed attempt (weigh_completed). The headers counted above L
+    // (raise_best) decide nothing here: nobody holds their bodies, and their #9 is not computed. A chain that holds the best
+    // chain's tip stays: it is that chain further on, or prefers another.
+    // A completed chain that stood behind by what the comparison could not settle (List::again) is offered again: it is
+    // weighed as any later candidate, from its server's tip of then.
     bool hand_over() {
         if (!compared()) return false;
         const AdoptedChain* own = a();
         const bool takes = own == nullptr || beats_own();
         switch_ = SwitchReport{};
+        if (own != nullptr && !own->holds(best_->state->tip()))
+            switch_.weighed = weigh(*best_->state->bound_work(), best_->state->tip(), *own->bound_work(), own->tip());
         switch_.compared = true;
         switch_.L = best_->L;
         for (const auto& [addr, s] : servers_.all()) {
@@ -3051,6 +3120,7 @@ private:
             f = best_->fold;
         } else {  // a branch: on the state's work up to where it leaves, so that no position counts twice
             const JoinedState& s = *best_->state;
+            work.from_start = s.young;
             for (std::uint64_t x = best_lo(), top = *s.pos_of(above.from); x <= top; ++x) {
                 const CarrierNode& n = *s.tree->find(*s.store->best_at(x));
                 work.add(n.h, n.d);
@@ -3153,8 +3223,8 @@ private:
         if (JoinServers::Server* s = servers_.of(peer)) s->done = true;
         lists_.erase(servers_.addr_of(peer));
     }
-    // The best chain changes: each list that did not complete is compared with it, with no request. h_f belongs to the
-    // pair of chains (candidate_replaces), so one that counted less than the old best can count more than the new one: its
+    // The best chain changes: each list that did not complete is compared with it, with no request. Where rule (4) decides,
+    // h_f belongs to the pair of chains, so one that counted less than the old best can count more than the new one: its
     // server is asked again, while its clock lasts. A list that is the best chain itself, further on or further back, is
     // released: one further back (read before the best one's) is a part of the best chain, and its bodies would be read a
     // second time for nothing.
@@ -3202,6 +3272,30 @@ private:
         vote_end_.reset();
     }
 
+    // A completed candidate C against A; the first of the three that can be read decides. Both chains counted from position 1:
+    // the whole sums (weigh). A share of both chains that both trees hold: below it the chains are the same, so the
+    // difference of the whole sums is the difference of the work above it, and C's sum in the measure of A's tree is A's
+    // there and C's work above it. Else rule (4) (weigh). C's tree begins at x0 - 1 and is A's after a switch: it still
+    // holds that share, so the replaced chain, offered back, is weighed by the same measure.
+    Weighed weigh_completed(const AttemptReport& rep) const {
+        const std::shared_ptr<const BoundWork> c = rep.state->bound_work();
+        // a chain that came after the attempt's last look at A: its bound work of now, never an empty one
+        const std::shared_ptr<const BoundWork> ap = rep.a_profile_read ? rep.a_profile : a()->bound_work();
+        const bool whole = c->from_start && ap->from_start;
+        if (!whole && rep.common && rep.a_best) {
+            const std::optional<U128> at = rep.state->work_at(rep.common->id), top = rep.state->work_at(rep.tip);
+            if (at && top) {
+                Weighed w;
+                w.by = WeighedBy::Fork;
+                w.theirs = ::c2pool::xmr::native::u128_add(rep.common->a_work, bound_work_minus(*top, *at));
+                w.ours = rep.a_best->cum_work;
+                w.takes = fork_choice_prefers(ChainTip{w.theirs, rep.tip}, *rep.a_best);
+                return w;
+            }
+        }
+        return weigh(*c, rep.tip, *ap, a()->tip());
+    }
+
     void complete(AttemptReport& rep) {
         if (a() == nullptr) {
             adopted_ = std::move(rep.state);
@@ -3209,11 +3303,8 @@ private:
             end_comparison();  // one that ended with no best chain
             return;
         }
-        const std::shared_ptr<const BoundWork> c = rep.state->bound_work();
-        // a chain that came after the attempt's last look at A: its bound work of now, never an empty one
-        const std::shared_ptr<const BoundWork> ap = rep.a_profile_read ? rep.a_profile : a()->bound_work();
-        const Hash32 a_tip = a()->tip();
-        if (candidate_replaces(*c, rep.tip, *ap, a_tip)) {
+        switch_.weighed = weigh_completed(rep);
+        if (switch_.weighed.takes) {
             switch_.replaced = true;
             switch_.lost = a()->open_placements();  // A's (joined or the full node's own): counted lost, never re-pended
             adopted_ = std::move(rep.state);  // the old A is discarded with its store

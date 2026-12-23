@@ -124,6 +124,27 @@ struct RelayClock {
     }
 };
 
+// A sum of work, decimal.
+inline std::string work_dec(const U128& w) {
+    unsigned __int128 v = (static_cast<unsigned __int128>(w.hi) << 64) | w.lo;
+    std::string s;
+    do {
+        s.push_back(static_cast<char>('0' + static_cast<int>(v % 10)));
+        v /= 10;
+    } while (v != 0);
+    std::reverse(s.begin(), s.end());
+    return s;
+}
+// The log line of a peer's whole chain weighed against this node's (SwitchReport::weighed): what decided, and both sums.
+inline std::string weighed_line(const Weighed& w) {
+    const char* const how = w.by == WeighedBy::Start  ? "all their work"
+                            : w.by == WeighedBy::Fork ? "their work above the last share they have in common"
+                                                      : "their work at the Monero heights that both count";
+    return std::string("relay: two chains weighed by ") + how + " (weighed=" + weighed_by_name(w.by) + "): this node's " +
+           work_dec(w.ours) + ", the peer's " + work_dec(w.theirs) + ": " +
+           (w.takes ? "the peer's is taken" : "this node's stays");
+}
+
 // P-40 (policy, ruling 23): the peers whose HELLO tails name the candidates before a join (two independent best-tip
 // claims); flag --join-min-peers.
 inline constexpr std::size_t kJoinMinPeersDefault = 2;
@@ -4756,6 +4777,7 @@ private:
                 std::to_string(s->sw.uncompared) + " of them without a verdict; " +
                 (s->switched ? "the chain up to position " + std::to_string(s->sw.L) + " is taken, lost " + std::to_string(s->sw.lost)
                              : "this node's own chain counts more than the one up to position " + std::to_string(s->sw.L) + " and stays"));
+        if (s->sw.weighed.by != WeighedBy::None) log(weighed_line(s->sw.weighed));
         // the end of a comparison can come with no attempt in the step: a server that was away spent its clock
         if (s->report || s->sw.compared) {
             if (s->caught_up) {

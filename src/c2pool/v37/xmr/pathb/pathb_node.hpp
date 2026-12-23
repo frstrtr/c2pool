@@ -730,7 +730,8 @@ public:
     // state) and the placements they lost; the adoptions with no state before (a fresh start, a load failure). Of the
     // carried ones: H(q) - H_s by bucket 0 / 1 / 2 / 3 and above, and its maximum (q the placing position, H_s the
     // record at the new tip at the switch); the abandoned placements the re-pend step did not re-pend (P_r not held,
-    // or evicted at once by the pending set) (logs only).
+    // or evicted at once by the pending set) (logs only). weighed: what decided the last time a whole chain of a peer was
+    // weighed against this node's.
     struct SwitchCounts {
         std::uint64_t switches = 0;
         std::uint64_t last_repended = 0;
@@ -748,6 +749,7 @@ public:
         std::uint64_t repend_skipped = 0;  // evicted at once by the full pending set
         std::uint64_t repend_waits = 0;    // P_r not held at the switch: to the receipt park
         std::uint64_t no_body = 0;         // undone carriers whose body is not held
+        WeighedBy weighed = WeighedBy::None;
     };
     const SwitchCounts& switch_counts() const noexcept { return switches_; }
     // The windows evaluated since start (each once, the cache) and how many had the N rule drop bins, cut the oldest bin
@@ -1055,6 +1057,7 @@ public:
         left_.clear();
         own_vote_end();  // before the hand-over, which forgets that end; an adoption ends the wait
         if (joiner_->hand_over()) out.sw = joiner_->last_switch();
+        if (out.sw.weighed.by != WeighedBy::None) switches_.weighed = out.sw.weighed.by;
         const bool ncu_before = not_caught_up_;
         if (out.sw.adopted || out.sw.replaced) out.switched = adopt(out.batch_written, out.sw.compared);
         if (out.sw.compared) out.named = named_tips();
@@ -3504,6 +3507,7 @@ private:
             const CarrierNode& b = n_->tree_->best();
             return ChainTip{b.cum_work, b.id};
         }
+        std::optional<U128> work_at(const Hash32& id) const override { return tree_work_at(*n_->tree_, id); }
         std::shared_ptr<const BoundWork> bound_work() const override {
             sync();
             return profile_;
@@ -3515,7 +3519,7 @@ private:
             below_.clear();
             unwritten_.clear();
             lo_edge_ = 0;
-            profile_ = std::make_shared<BoundWork>();
+            profile_ = whole();
         }
         // A loaded store: the bound work stored below its floor (K_BWORK), by height, and the lower edge of the
         // count (K_BLO: x1 + 1 of a joined store; 0: none, from the tree's root).
@@ -3524,6 +3528,7 @@ private:
             below_ = std::move(below);
             lo_edge_ = lo_edge;
             profile_->at = below_;
+            profile_->from_start = lo_edge == 0;  // a prune keeps the work below the floor; a joined store has none there
         }
         // A prune: the positions below `pos` leave the count's bookkeeping (counted first); their work stays in the
         // profile, held as the work below the floor (written with the prune batch).
@@ -3556,6 +3561,12 @@ private:
             std::uint64_t h = 0;
             std::uint64_t d = 0;
         };
+        // A count from position 1 on.
+        static std::shared_ptr<BoundWork> whole() {
+            auto w = std::make_shared<BoundWork>();
+            w->from_start = true;
+            return w;
+        }
         BoundWork& for_write() const {
             if (profile_.use_count() > 1) profile_ = std::make_shared<BoundWork>(*profile_);
             return *profile_;
@@ -3603,7 +3614,7 @@ private:
         std::map<std::uint64_t, U128> below_;  // the work counted below the prune floor, by height
         std::uint64_t lo_edge_ = 0;            // the count's lower edge (K_BLO); 0: none
         std::set<std::uint64_t> unwritten_;    // its heights not yet in the store
-        mutable std::shared_ptr<BoundWork> profile_ = std::make_shared<BoundWork>();
+        mutable std::shared_ptr<BoundWork> profile_ = whole();
     };
 
     void init_join() {
