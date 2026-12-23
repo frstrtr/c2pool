@@ -2686,7 +2686,8 @@ private:
         sb.bucket = it->second.bucket;
         sb.leaf = it->second.leaf;
         sb.refs = it->second.refs;
-        if (!s.store->adopt_below(sb)) return fail(AttemptEnd::NotServed, "fetch A: the bin not adopted");
+        sb.path = it->second.path;
+        if (!s.store->adopt_below(std::move(sb))) return fail(AttemptEnd::NotServed, "fetch A: the bin not adopted");
         s.claimed[bin] = at_x0_;
         return true;
     }

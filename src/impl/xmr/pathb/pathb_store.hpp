@@ -65,6 +65,14 @@
 //                  batch that ends a catch-up, and in an adoption's batch
 //                  when nothing the node received waits to be judged; never
 //                  while the best tip is the first position)
+//   24 K_BBELOW    v37s:bbelow:<chain>:<bin %020u>   (pathb_bin_store.hpp)
+//                  (a joined store: a bin below its first leaf, with the
+//                  siblings that prove it against the store's own peaks.
+//                  Written in the adoption's batch, in the batch of the claim
+//                  that a later fetched bin becomes, and by an adoption for the
+//                  bins of the store it replaces (carry_old_bins). Deleted by
+//                  a load that cannot prove it, and by an adoption whose chain
+//                  does not prove it; no other step deletes one)
 //   The poison mark v37s:poison:<chain> (one byte): a store write failed.
 //   The directory of a store is named by its pool_id and G (store_dir_name).
 //
@@ -123,6 +131,9 @@
 //        floor; absent: none); K_BLO at least 1 and at most tip + 1, present
 //        in a joined store; K_BCLAIM: each key names its own bin;
 //     8. K_CAUGHT: present (caught up) or absent (not caught up);
+//    8a. K_BBELOW (never a load failure): each row that decodes under its key,
+//        with a key for each of its payees, and that the store's own peaks
+//        prove, is held again; any other is deleted;
 //     9. K_PSIDE (a failed scan: Scan; no row is a load failure): each row
 //        decodes under its key (else moved aside); ascending by position, a
 //        row whose parent the tree holds is placed as a side carrier (the
@@ -136,6 +147,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -171,6 +183,18 @@ inline constexpr std::uint8_t K_PSIDE = 21;  // a node-local store layout kind, 
                                              // digest, frame or verdict reads it
 inline constexpr std::uint8_t K_CAUGHT = 22;  // a node-local store layout kind, the next after K_PSIDE; no chain byte,
                                               // digest, frame or verdict reads it
+
+namespace store_detail {
+inline constexpr std::array<std::uint8_t, 13> kRecordKinds{K_BMMR, K_BLEAF,  K_BLHASH, K_PHEAD, K_PCARRIER, K_AR,    K_BWORK,
+                                                           K_BLO,  K_BCLAIM, K_NCU,    K_PSIDE, K_CAUGHT,   K_BBELOW};
+inline constexpr bool kinds_differ() {
+    for (std::size_t i = 0; i < kRecordKinds.size(); ++i)
+        for (std::size_t j = 0; j < i; ++j)
+            if (kRecordKinds[i] == kRecordKinds[j]) return false;
+    return true;
+}
+static_assert(kinds_differ(), "two record kinds have one number");
+}  // namespace store_detail
 
 namespace store_keys {
 inline std::string phead(std::uint32_t c) { return "v37s:phead:" + lane_keys::chain_fmt(c); }
@@ -693,9 +717,11 @@ inline LaneBatch switch_batch(std::uint32_t chain, StoreHead& head, const Carrie
 inline std::optional<LaneBatch> adoption_batch(std::uint32_t chain, StoreHead& head, const CarrierTree& tree,
                                                const BinStore& store, const CarrierBodies& bodies,
                                                const ActivationRecord& ar, std::uint64_t root_pos,
-                                               const std::map<std::uint64_t, CarrierHeader>* prefix = nullptr) {
+                                               const std::map<std::uint64_t, CarrierHeader>* prefix = nullptr,
+                                               const std::set<std::uint64_t>& carried = {}) {
     LaneBatch b;
     store.write_all(b);
+    store.write_all_below(b, carried);  // the bins below its first leaf (K_BBELOW)
     // the open-bin placements by carrier (a position below the journal holds no delta)
     std::map<Hash32, std::map<Hash32, StoredPlacement>> open;
     for (const auto& [bin, xs] : store.placements_by_bin())
@@ -813,7 +839,7 @@ inline std::vector<std::string> store_prefixes(std::uint32_t chain) {
             lane_keys::bmmr(chain),          lane_keys::blhash_prefix(chain),    lane_keys::bleaf_prefix(chain),
             store_keys::bwork_prefix(chain), store_keys::blo(chain),            store_keys::bclaim_prefix(chain),
             store_keys::ncu(chain),          store_keys::poison(chain),          store_keys::pside_prefix(chain),
-            store_keys::caught(chain)};
+            store_keys::caught(chain),       lane_keys::bbelow_prefix(chain)};
 }
 
 // The prune's K_PSIDE part at floors.sides: the rows at positions below `sides_floor`, and the rows of the carriers the
@@ -830,16 +856,113 @@ inline bool side_prune_batch(PathbKv& kv, std::uint32_t chain, std::uint64_t sid
 
 // An adoption (the first completed join, or a replacement by rule (4)) and the
 // first batch of a pool launched here write into an empty store: every key of
-// the store's prefixes deleted first.
-inline bool clear_store_batch(PathbKv& kv, std::uint32_t chain, LaneBatch& b) {
+// the store's prefixes deleted first, but for the K_BBELOW rows of the bins in
+// `carried` (carry_old_bins).
+inline bool clear_store_batch(PathbKv& kv, std::uint32_t chain, LaneBatch& b, const std::set<std::uint64_t>& carried = {}) {
+    const std::string below = lane_keys::bbelow_prefix(chain);
     for (const std::string& prefix : store_prefixes(chain)) {
         if (!kv.for_each_prefix(prefix, [&](const std::string& k, const std::string&) {
-                b.del(k);
+                const std::optional<std::uint64_t> bin = prefix == below ? lane_keys::index_of(k, below) : std::nullopt;
+                if (!bin || carried.count(*bin) == 0) b.del(k);
                 return true;
             }))
             return false;
     }
     return true;
+}
+
+// The old bins that an adoption keeps: what the store it writes into holds of the pool's past, and no other node may. Each
+// body there (K_BLEAF, or K_BBELOW of an earlier join) whose bin lies below the adopted store's first leaf and that this
+// store's peaks prove goes into it, and its K_BBELOW row is written before the store is cleared, in batches of about
+// `batch_bytes`: a whole node's bodies of a long time are more than one batch should hold. Its siblings: a node that the
+// adopted store's own bins show, else the row's own, else one of the old store's tree (over its leaves, K_BLHASH). A body
+// they do not prove is of another chain, or the siblings between are held by neither store: it goes with the old store.
+// A stop before the adoption's batch leaves the old store as it was, beside rows that its next load judges as any.
+// The rows are read whether or not that store could be loaded.
+struct CarriedBins {
+    bool written = true;           // false: a batch failed
+    std::set<std::uint64_t> bins;  // held by the adopted store now, their rows on the disk
+    std::uint64_t left = 0;        // bodies below its first leaf that it cannot prove
+};
+inline CarriedBins carry_old_bins(PathbKv& kv, std::uint32_t chain, BinStore& store, std::uint64_t batch_bytes) {
+    CarriedBins out;
+    const std::uint64_t lc0 = store.first_leaf();
+    const std::optional<std::vector<Hash32>> peaks = store.best_mmr().prefix_peaks(lc0);
+    if (lc0 == 0 || !peaks) return out;  // the adopted store has every bin from the pool's first
+    std::optional<BinMmr> old;
+    {
+        const std::string prefix = lane_keys::blhash_prefix(chain);
+        std::uint64_t first = 0;
+        std::vector<Hash32> leaves;
+        (void)kv.for_each_prefix(prefix, [&](const std::string& k, const std::string& v) {
+            const std::optional<std::uint64_t> i = lane_keys::index_of(k, prefix);
+            const std::optional<Hash32> leaf = decode_blhash(v);
+            if (!i || !leaf || (!leaves.empty() && *i != first + leaves.size())) return false;  // the run ends
+            if (leaves.empty()) first = *i;
+            leaves.push_back(*leaf);
+            return true;
+        });
+        if (first == 0) {
+            old.emplace();
+        } else if (const KvRead h = kv.read(store_keys::phead(chain)); h.status == KvRead::Status::Value) {
+            if (const std::optional<StoreHead> head = decode_phead(h.value); head && head->base_leaf_count == first)
+                old = BinMmr::from_peaks(first, head->base_peaks);
+        }
+        if (old)
+            for (const Hash32& leaf : leaves) old->append(leaf);
+    }
+    const auto shown = store.below_nodes();
+    LaneBatch b;
+    std::uint64_t bytes = 0;
+    const auto flush = [&] {
+        if (!b.ops.empty() && !commit_lane_batch(kv, b)) out.written = false;
+        b = LaneBatch{};
+        bytes = 0;
+        return out.written;
+    };
+    // One body of leaf i; `stands`: its row there has all the siblings that the adopted store asks for.
+    const auto take = [&](SealedBin sb, std::uint64_t i, bool is_below) {
+        const std::uint64_t bin = store.b0() + i;
+        if (store.below(bin) != nullptr) return true;  // the join brought it: the adoption's batch writes it
+        const unsigned height = mmr_peak_height(i, lc0).value_or(0);
+        const bool stands = is_below && sb.path.size() >= height;
+        std::vector<Hash32> path;
+        std::uint64_t j = i;
+        for (std::size_t k = 0; k < height; ++k, j >>= 1) {
+            std::optional<Hash32> sib;
+            if (const auto it = shown.find(std::pair{k, j ^ 1u}); it != shown.end()) sib = it->second;
+            else if (is_below && k < sb.path.size()) sib = sb.path[k];
+            else if (old) sib = old->stored(k, j ^ 1u);
+            if (!sib) break;
+            path.push_back(*sib);
+        }
+        sb.path = std::move(path);
+        if (!refs_cover_rows(sb.bucket.rows, sb.refs) || !store.adopt_below(std::move(sb))) {
+            ++out.left;
+            return true;
+        }
+        out.bins.insert(bin);
+        if (stands) return true;
+        store.write_below(b, bin);
+        bytes += b.ops.back().second->size();
+        return bytes < batch_bytes || flush();
+    };
+    const std::string leaves = lane_keys::bleaf_prefix(chain), below = lane_keys::bbelow_prefix(chain);
+    (void)kv.for_each_prefix(leaves, [&](const std::string& k, const std::string& v) {
+        const std::optional<std::uint64_t> i = lane_keys::index_of(k, leaves);
+        if (!i || *i >= lc0) return true;
+        std::optional<SealedBin> sb = decode_bleaf(v, *i, store.b0());
+        return !sb || take(std::move(*sb), *i, false);
+    });
+    if (out.written)
+        (void)kv.for_each_prefix(below, [&](const std::string& k, const std::string& v) {
+            const std::optional<std::uint64_t> bin = lane_keys::index_of(k, below);
+            if (!bin || !store.below_first_leaf(*bin)) return true;
+            std::optional<SealedBin> sb = decode_bbelow(v, *bin);
+            return !sb || take(std::move(*sb), *bin - store.b0(), true);
+        });
+    if (out.written) (void)flush();
+    return out;
 }
 
 // The batch of the poison mark (a store write failed).
@@ -930,6 +1053,24 @@ inline bool scan(PathbKv& kv, const std::string& prefix, LaneKv& out) {
         out[k] = v;
         return true;
     });
+}
+
+// The bins below a joined store's first leaf (K_BBELOW), and their keys: no peer is asked for a key alone. A row that is
+// not taken is deleted; where that write fails it stays, and the next start judges it again.
+inline void load_below(PathbKv& kv, std::uint32_t chain, LoadedState& st) {
+    const std::string prefix = lane_keys::bbelow_prefix(chain);
+    LaneBatch gone;
+    (void)kv.for_each_prefix(prefix, [&](const std::string& k, const std::string& v) {
+        const std::optional<std::uint64_t> bin = lane_keys::index_of(k, prefix);
+        std::optional<SealedBin> sb = bin ? decode_bbelow(v, *bin) : std::nullopt;
+        if (!sb || !st.store.adopt_below(std::move(*sb))) {
+            gone.del(k);
+            return true;
+        }
+        for (const XmrKeyRef& ref : st.store.below(*bin)->refs) st.refs[key_ref_identity(ref)] = ref;
+        return true;
+    });
+    if (!gone.ops.empty()) (void)commit_lane_batch(kv, gone);
 }
 
 inline Placement placement_from(const ReceiptBodyV3& r, const StoredPlacement& sp, std::uint64_t q, const Hash32& carrier) {
@@ -1464,6 +1605,8 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
         // a torn mark reads as no mark: the chain beside it is whole, the node waits for a peer as a store without it
         st.caught_up = cu.status == KvRead::Status::Value && decode_caught(cu.value);
     }
+    // 8a. K_BBELOW
+    store_detail::load_below(kv, in.chain, st);
     // 9. K_PSIDE (a scan LevelDB cannot read: Scan; no row is a load failure)
     if (!load_side_carriers(kv, in.chain, p, in.rp, st)) return fail(StoreFault::Scan);
     out.state.emplace(std::move(st));

@@ -127,7 +127,9 @@
 //              such a bin and leave the joiner path shut; work all the while;
 //   oldbinsr   the same node started again from its store: with no peer the
 //              work it had before; it goes over to the chain that grew on, from
-//              a tip that the pool left, and to a branch heavier by one share.
+//              a tip that the pool left, and to a branch heavier by one share;
+//   oldkept    a whole node that takes the joiner path keeps its bodies below
+//              the adopted chain's first leaf, over a failed write as well.
 // Shards and their gather: pathb_kat_shard.hpp.
 // ---------------------------------------------------------------------------
 #include <algorithm>
@@ -1112,7 +1114,8 @@ void twogroups() {
 
 // ---------------------------------------------------------------------------
 // reask (E-72, 3.4): a joined node switches by its journal to a branch forking at L - 1 (c_L off its best chain); its
-// claimed leaves (at c_L and c_x0) are asked again at a carrier of the new chain and, equal, rebound to it.
+// claimed leaves (at c_L) are asked again at a carrier of the new chain and, equal, rebound to it. Those of the bins below
+// its first leaf (at c_x0) are not: its own peaks prove these bins, on every branch it can switch to.
 void reask() {
     const auto t0 = std::chrono::steady_clock::now();
     JoinNet net(900);
@@ -1134,6 +1137,8 @@ void reask() {
     const pb::Hash32 cL = at_pos(a, L);
     std::size_t at_cl = 0;
     for (const auto& [bin, at] : js.claimed) at_cl += at.id == cL ? 1 : 0;
+    std::size_t above = 0;  // the claimed leaves in the store's own tree
+    for (const auto& [bin, at] : js.claimed) above += h[j].store().below_first_leaf(bin) ? 0 : 1;
     h.mon_tip = h_pos(L + 2) + 1;
     bool switched = false;
     for (const pb::Hash32& id : bb)
@@ -1150,9 +1155,9 @@ void reask() {
         const pb::CarrierNode* n = h[j].tree().find(at.id);
         if (n != nullptr && n->pos > js.x1 && h[j].store().best_at(n->pos) == at.id) ++rebound;
     }
-    check(st.reasked == claimed && rebound == claimed && !st.reask_joiner && js.claimed.size() == claimed,
-          "reask: every claimed leaf asked again at a carrier of the new chain, equal, rebound to it (asked "
-                  + std::to_string(st.reasked) + ", rebound " + std::to_string(rebound) + " of " + std::to_string(claimed) + ")");
+    check(above > 0 && st.reasked == above && rebound == above && !st.reask_joiner && js.claimed.size() == claimed,
+          "reask: every claimed leaf from the first leaf on asked again at a carrier of the new chain, equal, rebound to it "
+          "(asked " + std::to_string(st.reasked) + ", rebound " + std::to_string(rebound) + " of " + std::to_string(above) + ")");
     std::printf("  reask: %.1f s\n", secs_since(t0));
 }
 
@@ -1174,13 +1179,25 @@ void adoptbelow() {
     const std::uint64_t fl = h[j].store().first_leaf();
     const std::uint64_t bin = kLaneB0 + fl - 2;
     const pb::Hash32 cL = at_pos(a, L);
-    check(fl >= 2 && js.claimed.count(bin) == 0, "adoptbelow: a bin below the joined MMR's start, not claimed");
+    check(fl >= 3 && js.claimed.count(bin) == 0 && js.claimed.count(bin - 1) == 0,
+          "adoptbelow: two bins below the joined MMR's start, not claimed");
     h.q.clear();
+    MemoryKv& kv = *h.kvs.back();
+    const std::uint64_t commits = kv.commits;
+    const auto on_disk = [&kv](std::uint64_t b) {
+        return kv.data.count(pb::lane_keys::bbelow(0, b)) == 1 && kv.data.count(pb::store_keys::bclaim(0, b)) == 1;
+    };
     const bool sent = h[j].request_buckets(jd.s, cL, bin, bin, h.now);
     h.pump();
     const auto it = js.claimed.find(bin);
     check(sent && it != js.claimed.end() && it->second.id == cL,
           "adoptbelow: the bucket adopted after L (FC_BUCKETS at c_L) enters the claimed leaves at c_L");
+    check(on_disk(bin) && kv.commits == commits + 1 && kv.batch_sizes.back() == 2,
+          "adoptbelow: the bin and its claim stand on the disk, by one batch (" + std::to_string(kv.commits - commits) + ")");
+    const bool again = h[j].request_buckets(jd.s, cL, bin - 1, bin, h.now);
+    h.pump();
+    check(again && on_disk(bin - 1) && kv.commits == commits + 2 && kv.batch_sizes.back() == 2,
+          "adoptbelow: a reply with a bin the node holds and one it does not writes the second only");
     // on_hello: a best tip that is a claimed node here (a prefix node below the root, a span carrier at or below x1) is
     // not bound: its leaf count is not compared; a carrier above x1 is
     {
@@ -2405,7 +2422,7 @@ std::map<std::uint64_t, pb::Hash32> bclaims(const MemoryKv& kv) {
 }
 
 // reaskr: reask after a restart: the claimed leaves kept (K_BCLAIM); a switch by the journal at L - 1; every claimed leaf
-// asked again at a carrier of the new chain and rebound to it, as in the session.
+// from the first leaf on asked again at a carrier of the new chain and rebound to it, as in the session.
 void reaskr() {
     JoinNet net(900);
     const std::uint64_t L = 4704;
@@ -2450,10 +2467,12 @@ void reaskr() {
         const pb::CarrierNode* n = h[r].tree().find(at);
         if (n != nullptr && n->pos > x1 && h[r].store().best_at(n->pos) == at) ++rebound;
     }
-    check(claimed > 0 && k0.size() == claimed && switched && due && st.reasked == claimed && rebound == claimed
+    std::size_t above = 0;
+    for (const auto& [bin, at] : k0) above += h[r].store().below_first_leaf(bin) ? 0 : 1;
+    check(above > 0 && k0.size() == claimed && switched && due && st.reasked == above && rebound == above
                   && !st.reask_joiner && !h[r].reask_pending(),
           "reaskr: after a restart (" + std::to_string(k0.size()) + " claimed leaves kept) a switch by the journal: every "
-          "claimed leaf asked again (" + std::to_string(st.reasked) + ") and rebound (" + std::to_string(rebound) + ")");
+          "claimed leaf from the first leaf on (" + std::to_string(above) + ") asked again (" + std::to_string(st.reasked) + ") and rebound (" + std::to_string(rebound) + ")");
 }
 
 // adoptbelowr: adoptbelow after a restart: a bucket below the joined MMR adopted after L enters the claimed leaves
@@ -2489,6 +2508,12 @@ void adoptbelowr() {
     const std::map<std::uint64_t, pb::Hash32> k1 = bclaims(kv);
     check(fl >= 2 && before && sent && k1.count(bin) == 1 && k1.at(bin) == cL,
           "adoptbelowr: after a restart a bucket below the joined MMR adopted at c_L enters the claimed leaves (K_BCLAIM)");
+    {
+        const std::size_t r2 = restarted(h, net, kv, nullptr, f, false);
+        const pb::SealedBin* sb = r2 != SIZE_MAX ? h[r2].store().below(bin) : nullptr;
+        check(sb != nullptr && a.store.best_mmr().leaf(bin - kLaneB0) == sb->leaf,
+              "adoptbelowr: the next start holds the bin from its own disk");
+    }
     {
         const pb::PathbHello ours = h[r].our_hello(1000 + r, 0);
         const auto hello_at = [&](const pb::Hash32& tip, std::uint64_t lc) {
@@ -2744,10 +2769,12 @@ void reaskrelay() {
         const pb::CarrierNode* n = h[r].tree().find(at);
         if (n != nullptr && n->pos > x1 && h[r].store().best_at(n->pos) == at) ++rebound;
     }
-    check(started && hello && switched && none_queued && st && st->reasked == claimed && rebound == claimed
-                  && !st->reask_joiner && relay.stats().bans.load() == 0,
-          "reaskrelay: after a restart a switch by the journal over the relay: the join step re-asks every claimed leaf ("
-                  + std::to_string(st ? st->reasked : 0) + " of " + std::to_string(claimed) + ", rebound "
+    std::size_t above = 0;
+    for (const auto& [bin, at] : bclaims(kv)) above += h[r].store().below_first_leaf(bin) ? 0 : 1;
+    check(started && hello && switched && none_queued && st && above > 0 && st->reasked == above && rebound == above
+                  && bclaims(kv).size() == claimed && !st->reask_joiner && relay.stats().bans.load() == 0,
+          "reaskrelay: after a restart a switch by the journal over the relay: the join step re-asks every claimed leaf from "
+          "the first leaf on (" + std::to_string(st ? st->reasked : 0) + " of " + std::to_string(above) + ", rebound "
                   + std::to_string(rebound) + ")" + (why.empty() ? "" : "; " + why));
     relay.stop();
 }
@@ -5032,6 +5059,16 @@ void oldbinsr() {
         check(t.status == pb::TemplateStatus::Ok && t.window.window_root == tj.window.window_root && jr && js
                       && jr->miner_tx.outs == js->miner_tx.outs,
               "oldbinsr: a joined node started with no peer has the work it had before: " + template_says(t));
+        // a share of its own miner on that tip, waiting as the node stopped: the start judges it as any receipt
+        if (!js) return;
+        pb::ReceiptBodyV3 own = js->body;
+        own.blob.nonce = 8800;
+        h[r].note_own(pb::receipt_id(own), js->h);
+        const std::vector<pb::NodeEventResult> got = h[r].on_receipts(
+                pb::PathbNode::kOwnPeer, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{own}, pb::kRuledLaneParams));
+        check(got.size() == 1 && got[0].action == pb::NodeAction::Pending && h[r].pending().holds(pb::receipt_id(own)),
+              "oldbinsr: a share of its own that waited at the stop is judged at the start, with no peer (action " +
+                      std::to_string(got.empty() ? -1 : static_cast<int>(got[0].action)) + ")");
     }
     {  // the chain it was on grew by three shares
         const std::unique_ptr<StartedJoined> o = started_joined(h, net, saved, serve(a));
@@ -5086,6 +5123,103 @@ void oldbinsr() {
                       std::to_string(o->attempts) + o->ends + ")");
     }
     std::printf("  oldbinsr: %.1f s\n", secs_since(t0));
+}
+
+// oldkept: a node that has the whole pool, from its first bin, finds itself on a chain forked below its journal base and
+// takes the other by the joiner path (the chains of `deep`). The old bodies below the adopted chain's first leaf, which it
+// may be the only one to hold, stay in its store with the siblings that prove them there; its next start holds them. The
+// first write of that adoption fails: the store is as it was, but for the mark that a write failed, and the next join over
+// it finds the same bodies.
+void oldkept() {
+    const auto t0 = std::chrono::steady_clock::now();
+    JoinNet net(900);
+    ChainShape sb;
+    sb.nonce0 = 7430000;
+    KatNode a(net, kJ);
+    grow(a, 3000);
+    const pb::Hash32 fork = at_pos(a, 3000);
+    KatNode b(a);
+    grow(a, 1200);
+    grow(b, 1700, sb);
+    Harness h(net);
+    MemoryKv store;
+    {
+        pb::StoreHead head = kat_head(net);
+        std::optional<pb::LaneBatch> w = pb::adoption_batch(0, head, a.tree, a.store, a.bodies, a.ar, 0);
+        if (w) w->put(pb::store_keys::caught(0), pb::encode_caught());
+        if (!w || !pb::commit_lane_batch(store, *w)) {
+            check(false, "oldkept: the whole node's store");
+            return;
+        }
+    }
+    const std::string bodies = pb::lane_keys::bleaf_prefix(0), rows = pb::lane_keys::bbelow_prefix(0);
+    const std::size_t s = h.nodes.size();
+    h.nodes.push_back(server_from(h, b, kJ, s));
+    h.mon_tip = h_pos(4201) + 1;
+    const auto a_leaf_held = [&](const pb::BinStore& st) {  // a's own bodies below the first leaf that `st` holds
+        std::uint64_t n = 0;
+        for (std::uint64_t i = 0; i < st.first_leaf(); ++i)
+            if (const pb::SealedBin* old = st.below(kLaneB0 + i); old != nullptr && a.store.best_mmr().leaf(i) == old->leaf) ++n;
+        return n;
+    };
+    const auto over = [&](std::size_t r, KatTransport& tr, bool fail) {
+        h[r].set_join_transport(&tr);
+        (void)h.hello(r, s);
+        if (h[r].tree().best().pos > 0) (void)headers_first(h, r, s, fork, b.store.best_tip());
+        h.q.clear();
+        if (fail) h.kvs.back()->fail_next = 1;
+        return h[r].run_join();
+    };
+    pb::StoreFault f = pb::StoreFault::None;
+    {
+        h.kvs.push_back(std::make_unique<MemoryKv>(store));
+        MemoryKv& kv = *h.kvs.back();
+        const std::size_t r = restarted(h, net, kv, nullptr, f, true);
+        if (r == SIZE_MAX) {
+            check(false, "oldkept: the whole node's start: " + std::to_string(static_cast<int>(f)));
+            return;
+        }
+        const bool whole = h[r].tree().best().id == a.store.best_tip() && h[r].store().first_leaf() == 0
+                           && h[r].store().base_pos() > 3000;
+        KatTransport tr(h, r);
+        const pb::JoinStep st = over(r, tr, false);
+        const std::uint64_t fl = h[r].store().first_leaf();
+        check(whole && st.switched && st.sw.replaced && h[r].tree().best().id == b.store.best_tip() && fl > 0,
+              "oldkept: setup (a whole node takes a heavier chain by the joiner path; its first leaf there " + std::to_string(fl) +
+                      ")" + (st.report ? ": " + rep_desc(*st.report) : std::string()));
+        std::uint64_t claimed = 0;
+        for (const auto& [bin, at] : bclaims(kv)) claimed += h[r].store().below_first_leaf(bin) ? 1 : 0;
+        check(st.old_kept > 0 && st.old_left == 0 && a_leaf_held(h[r].store()) == fl && count_prefix(kv, rows) == fl,
+              "oldkept: every old body below that leaf stays, in memory and on the disk (" + std::to_string(st.old_kept) +
+                      " from the old store, " + std::to_string(st.old_left) + " gone, " + std::to_string(count_prefix(kv, rows)) +
+                      " rows of " + std::to_string(fl) + ")");
+        check(claimed == fl, "oldkept: each is a claim there, as one from a peer is (" + std::to_string(claimed) + ")");
+        const pb::LoadResult lr = pb::pathb_load(kv, net.pool_id, net.rules_g, load_inputs(net, kJ));
+        check(lr.state && lr.state->store.first_leaf() == fl && a_leaf_held(lr.state->store) == fl,
+              "oldkept: and the next start holds them all");
+    }
+    {
+        h.kvs.push_back(std::make_unique<MemoryKv>(store));
+        MemoryKv& kv = *h.kvs.back();
+        const std::size_t r = restarted(h, net, kv, nullptr, f, true);
+        if (r == SIZE_MAX) return;
+        KatTransport tr(h, r);
+        const pb::JoinStep st = over(r, tr, true);
+        const pb::LoadResult lr = pb::pathb_load(kv, net.pool_id, net.rules_g, load_inputs(net, kJ));
+        const std::size_t left = count_prefix(kv, bodies), had = count_prefix(store, bodies);
+        check(st.switched && kv.fail_next == 0 && left == had && had > 0 && lr.fault == pb::StoreFault::Poisoned,
+              "oldkept: a failed write leaves every old body in the store (" + std::to_string(left) + " of " +
+                      std::to_string(had) + "), under the mark that a write failed");
+        const std::size_t n = h.nodes.size();
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(net), false, kJ), h.io(n), &kv,
+                                                          pb::PathbNode::LoadFailed{}));
+        KatTransport tn(h, n);
+        const pb::JoinStep s2 = over(n, tn, false);
+        const std::uint64_t fl = h[n].store().first_leaf();
+        check(s2.switched && fl > 0 && a_leaf_held(h[n].store()) == fl && count_prefix(kv, rows) == fl,
+              "oldkept: the next start joins anew and keeps them then (" + std::to_string(s2.old_kept) + ")");
+    }
+    std::printf("  oldkept: %.1f s\n", secs_since(t0));
 }
 
 }  // namespace
@@ -5162,6 +5296,7 @@ int main(int argc, char** argv) {
                                 {"waitfallback", waitfallback, 1},
                                 {"oldbins", oldbins, 65},    // an estimate from the joiner KAT's jc5: one long chain, one join
                                 {"oldbinsr", oldbinsr, 95},  // the same chain and join, four starts
+                                {"oldkept", oldkept, 90},    // two chains as in deep, three joins
                         },
                         argc, argv);
 }

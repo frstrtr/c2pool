@@ -314,6 +314,8 @@ struct JoinStep {
     bool adopt_caught_up = false;  // the adoption, its drain done: caught up (the store got K_CAUGHT)
     std::uint64_t still_wait = 0;  // the adoption: the receipts that waited here and go on waiting on the adopted chain
     std::uint64_t put_back = 0;    // ... and those the chain given up had placed, pending again there
+    std::uint64_t old_kept = 0;    // the adoption: bins of the store before it, older than the adopted chain's first leaf, kept
+    std::uint64_t old_left = 0;    // ... and those that chain does not prove, gone with that store
     bool comparing = false;      // after the step a node without a chain still compares its servers' chains
     std::uint64_t pause_ms = 0;  // ... and no server can be asked before this time passed (Joiner::pause_ms)
     // The end of a comparison (SwitchReport::compared): the tips linked peers name now and this node does not hold. The
@@ -3007,21 +3009,26 @@ public:
             assemblies_.erase(it);
             return out;
         }
+        LaneBatch rows;  // the bins of this frame below the first leaf, each with its claim: one batch
         for (const auto& [bin, sb] : it->second.bins()) {
-            if (joined_store() && bin >= store_->b0() && bin - store_->b0() < store_->first_leaf()) {
-                // below the joined MMR's start: adopted from the served bucket, a claim (3.7a; E-72)
+            if (joined_store() && store_->below_first_leaf(bin)) {
+                // below the joined MMR's start: adopted from the served bucket, a claim (3.7a; E-72), and kept on the disk
+                if (store_->below(bin) != nullptr) continue;  // from an earlier frame, or another peer
                 SealedBin a;
                 a.bucket = sb.bucket;
                 a.leaf = sb.leaf;
                 a.refs = sb.refs;
-                if (store_->adopt_below(a)) {
-                    claim_leaf(bin, at_header(at));
+                a.path = sb.path;
+                if (store_->adopt_below(std::move(a))) {
+                    put_claim(rows, bin, at_header(at));
+                    store_->write_below(rows, bin);
                     learn_bucket_refs(sb.refs);
                 }
                 continue;
             }
             if (store_->restore_bucket(sb.bucket, sb.refs)) learn_bucket_refs(sb.refs);
         }
+        write_rows(rows);
         if (it->second.complete()) {
             timers_.done(Req{peer, ReqKind::Buckets, at});
             assemblies_.erase(it);
@@ -3807,12 +3814,18 @@ private:
     }
     // A leaf adopted as a claim, kept in the store (K_BCLAIM) so that a restart judges with it.
     void claim_leaf(std::uint64_t bin, const AtHeader& at) {
+        LaneBatch b;
+        put_claim(b, bin, at);
+        write_rows(b);
+    }
+    void put_claim(LaneBatch& b, std::uint64_t bin, const AtHeader& at) {
         claimed_map()[bin] = at;
-        if (PathbKv* kv = store_kv()) {
-            LaneBatch b;
-            b.put(store_keys::bclaim(cfg_.record_chain, bin), encode_bclaim(BclaimRecord{bin, at.id, at.digest}));
-            if (!commit_lane_batch(*kv, b)) poison(store_->best_tip());
-        }
+        b.put(store_keys::bclaim(cfg_.record_chain, bin), encode_bclaim(BclaimRecord{bin, at.id, at.digest}));
+    }
+    // A batch of rows into the node's store, if it has one; one that fails poisons it, as any.
+    void write_rows(const LaneBatch& b) {
+        PathbKv* kv = store_kv();
+        if (kv != nullptr && !b.ops.empty() && !commit_lane_batch(*kv, b)) poison(store_->best_tip());
     }
     // The window at a tip at hf 16 reads a claimed leaf (JoinedState::window_reads_claimed, from the node's state).
     bool window_reads_claimed_now(const Hash32& tip) {
@@ -4139,10 +4152,25 @@ private:
         reset_delivery();
         ++generation_;
         if (kv_ == nullptr) return true;
+        // what the store holds of the pool's past stays: no other node may have it
+        const CarriedBins old = carry_old_bins(*kv_, cfg_.record_chain, *store_, cfg_.bucket_policy.frame_bytes);
+        const std::optional<Hash32> c_x0 = store_->best_at(js->x0);
+        for (const std::uint64_t bin : old.bins) {
+            learn_bucket_refs(store_->below(bin)->refs);
+            // proved against that chain's claimed peaks, as a bin the join fetched: a claim at the same carrier, so that a
+            // share whose window reads it is judged as it would be with the bin from a peer
+            if (c_x0) js->claimed.emplace(bin, at_header(*c_x0));
+        }
+        out.old_kept = old.bins.size();
+        out.old_left = old.left;
+        if (!old.written) {
+            poison(store_->best_tip());
+            return true;
+        }
         LaneBatch b;
-        const bool cleared = clear_store_batch(*kv_, cfg_.record_chain, b);
+        const bool cleared = clear_store_batch(*kv_, cfg_.record_chain, b, old.bins);
         const std::optional<LaneBatch> ab = adoption_batch(cfg_.record_chain, head_, *tree_, *store_, *bodies_, *ar_,
-                                                           js->young ? 0 : js->x0 - 1, &js->prefix_headers);
+                                                           js->young ? 0 : js->x0 - 1, &js->prefix_headers, old.bins);
         if (ab) b.ops.insert(b.ops.end(), ab->ops.begin(), ab->ops.end());
         put_sides(b, cfg_.record_chain, *tree_, *store_, *bodies_);  // the adopted tree's side carriers (K_PSIDE)
         // the lower edge of A's bound work (x1 + 1), read at a restart (K_BLO)
@@ -4167,9 +4195,15 @@ private:
     // claimed one is kept, its claim now at that carrier; a different leaf:
     // the replay from the position before the bin's seal lies at or below x1,
     // so the joiner path (own_switch_path; reask_replay).
+    // No bin below the first leaf is asked again: every branch that a switch by
+    // the journal can take has the store's own peaks there, and a bin held
+    // there is proved against them (BinStore::adopt_below). One that is not
+    // held is asked for when a window reads it.
     void reask_fetch(JoinAttempted& t) {
         reask_pending_ = false;
-        const std::map<std::uint64_t, AtHeader>& claimed = claimed_map();
+        std::map<std::uint64_t, AtHeader> claimed;
+        for (const auto& [bin, at] : claimed_map())
+            if (!store_->below_first_leaf(bin)) claimed.emplace(bin, at);
         const std::optional<std::uint64_t> x1 = joined_x1_now();
         if (!x1 || claimed.empty()) return;  // a young chain: no claim
         std::vector<AtHeader> bound;

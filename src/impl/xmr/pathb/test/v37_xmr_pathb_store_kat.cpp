@@ -39,6 +39,9 @@
 //   (7) the directory: K_PHEAD naming another pool_id or G is a load failure;
 //       another pool or G has its own directory name; an adoption clears
 //       every key of the old store;
+//  (14) K_BBELOW: the bins below a joined store's first leaf: the row, the load
+//       (a bad row is left out and deleted, never a load failure), a store
+//       without them, and what an adoption keeps of the store it replaces;
 //   (8) the LevelDB archive: the same store written through it, reopened,
 //       loads to the live state;
 //  (8b) a store LevelDB cannot read: its load and an adoption's clear batch
@@ -120,6 +123,20 @@ struct Reloaded {
     std::optional<KatNode> n;
     pb::LoadResult r;
 };
+
+// The siblings of leaf i at the tree's own leaf count, the lowest first.
+std::vector<pb::Hash32> siblings_of(const pb::BinMmr& m, std::uint64_t i) {
+    std::vector<pb::Hash32> out;
+    const std::optional<pb::MmrProof> pr = m.prefix_proof(i, m.leaf_count());
+    if (pr)
+        for (const auto& sib : pr->path) out.push_back(sib.first);
+    return out;
+}
+std::size_t rows_under(const MemoryKv& kv, const std::string& prefix) {
+    std::size_t n = 0;
+    for (auto it = kv.data.lower_bound(prefix); it != kv.data.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it) ++n;
+    return n;
+}
 
 // The store loaded under rp and T.
 Reloaded reload_under(const KatNet& net, MemoryKv& kv, std::uint64_t J, const pb::RatchetParams& rp, const pb::EpochTable& T) {
@@ -2476,9 +2493,10 @@ void cheap_share() {
         while (w.defer == pb::WindowDefer::MissingBucket && taken < 1000) {
             const pb::SealedBin* full = sn.n.store.view_at(tip).bucket(w.missing_bin);
             if (full == nullptr) break;
-            const std::optional<pb::SealedBin> got =
-                    pb::decode_bleaf(pb::encode_bleaf(*full), w.missing_bin - kLaneB0, kLaneB0);
-            if (!got || !j.n->store.adopt_below(*got)) break;
+            std::optional<pb::SealedBin> got = pb::decode_bleaf(pb::encode_bleaf(*full), w.missing_bin - kLaneB0, kLaneB0);
+            if (!got) break;
+            got->path = siblings_of(sn.n.store.best_mmr(), w.missing_bin - kLaneB0);
+            if (!j.n->store.adopt_below(*got)) break;
             ++taken;
             w = j.n->window(tip);
         }
@@ -2572,6 +2590,171 @@ void shortened() {
     if (ok) same(false, 5, 36, 8, "sealed");
 }
 
+// ---------------------------------------------------------------------------
+// (14) K_BBELOW: the bins below a joined store's first leaf. One whole chain of 3,700 shares; joined stores of it whose
+// first leaf is 96 (peaks over 64 + 32 leaves), 121 and 130 (128 + 2). Payee 19 has shares in the first 50 bins only, so
+// a joined store learns that key from these rows alone.
+void below_rows() {
+    const KatNet net;
+    KatStoreNode sn(net, 64);
+    KatNode& n = sn.n;
+    for (std::uint64_t x = 1; x <= 3700; ++x) {
+        const pb::Hash32 best = n.tree.best().id;
+        if (sn.place(scaffold_carrier(n, best, h_pos(x), 0x87, x, x <= 600 ? 19 : x % 7, {})).outcome != pb::WriteOutcome::Extended) {
+            check(false, "(14) the chain: share " + std::to_string(x));
+            return;
+        }
+    }
+    const pb::Hash32 tip = n.tree.best().id;
+    const auto row_of = [&](std::uint64_t i) {
+        pb::SealedBin sb = *n.store.view_at(tip).bucket(kLaneB0 + i);
+        sb.path = siblings_of(n.store.best_mmr(), i);
+        return sb;
+    };
+    const auto key = [](std::uint64_t i) { return pb::lane_keys::bbelow(0, kLaneB0 + i); };
+    const std::string below = pb::lane_keys::bbelow_prefix(0);
+    const std::uint64_t kFrame = 1u << 20;  // more than all these rows together
+    {  // the row
+        const pb::SealedBin sb = row_of(3);
+        const std::string enc = pb::encode_bbelow(sb);
+        const std::optional<pb::SealedBin> d = pb::decode_bbelow(enc, kLaneB0 + 3);
+        check(d && pb::encode_bbelow(*d) == enc && d->leaf == sb.leaf && d->path == sb.path && sb.path.size() >= 6,
+              "(14) a row encodes, decodes to the same bin and siblings, and encodes to the same bytes");
+        check(!pb::decode_bbelow(enc, kLaneB0 + 4), "(14) a row under another bin's key is refused");
+        check(!pb::decode_bbelow(enc.substr(0, enc.size() - 1), kLaneB0 + 3) && !pb::decode_bbelow(enc + "x", kLaneB0 + 3),
+              "(14) a row cut short, and one with a byte after it, are refused");
+        pb::SealedBin few = sb;
+        few.refs.pop_back();
+        check(!pb::decode_bbelow(pb::encode_bbelow(few), kLaneB0 + 3) && pb::decode_bleaf(pb::encode_bleaf(few), 3, kLaneB0),
+              "(14) a row without the key of one of its payees is refused: no hash shows that a key is missing");
+        std::string big = enc;
+        for (std::size_t k = 0; k < 4; ++k) big[big.size() - 32 * sb.path.size() - 4 + k] = '\xff';
+        check(!pb::decode_bbelow(big, kLaneB0 + 3), "(14) a row that names 2^32 - 1 siblings is refused before any is read");
+    }
+    {  // the load
+        MemoryKv kv = joined_shape(sn.kv, n, 2300, 3700);
+        const Reloaded bare = reload(net, kv, 64);
+        check(bare.n && bare.n->store.first_leaf() == 96 && bare.n->store.below_count() == 0 && bare.r.state->refs.count(net.ids[19]) == 0,
+              "(14) a joined store written before there were such rows loads as it did, its first leaf 96: " + why(bare.r));
+        for (std::uint64_t i = 0; i < 96; ++i) kv.data[key(i)] = pb::encode_bbelow(row_of(i));
+        {
+            const Reloaded r = reload(net, kv, 64);
+            const pb::SealedBin* b0 = r.n ? r.n->store.below(kLaneB0) : nullptr;
+            const pb::SealedBin* b70 = r.n ? r.n->store.below(kLaneB0 + 70) : nullptr;
+            check(r.n && r.n->store.below_count() == 96 && rows_under(kv, below) == 96 && b0 && b0->path.size() == 6 && b70 &&
+                          b70->path.size() == 5,
+                  "(14) all 96 rows are held again, their siblings cut at the peaks of the first leaf: " + why(r.r));
+            check(r.n && r.r.state->refs.count(net.ids[19]) == 1, "(14) the load learns the payout keys of these rows");
+        }
+        const MemoryKv good = kv;
+        pb::SealedBin wrong = row_of(3), keyless = row_of(7);
+        wrong.path[0][0] ^= 1;
+        keyless.refs.pop_back();
+        kv.data[key(3)] = pb::encode_bbelow(wrong);
+        kv.data[key(4)] = pb::encode_bbelow(row_of(5));
+        kv.data[key(6)] = kv.data[key(6)].substr(0, 200);
+        kv.data[key(7)] = pb::encode_bbelow(keyless);
+        kv.data[key(96)] = pb::encode_bbelow(row_of(96));  // the first leaf itself: the store's tree has it
+        const MemoryKv bad = kv;
+        kv.fail_next = 1;
+        const auto five_out = [&](const Reloaded& r) {
+            bool out = r.n.has_value() && r.n->store.below_count() == 92;
+            for (const std::uint64_t i : {3, 4, 6, 7, 96}) out = out && r.n->store.below(kLaneB0 + i) == nullptr;
+            return out;
+        };
+        const Reloaded r1 = reload(net, kv, 64);
+        check(five_out(r1) && kv.data == bad.data && kv.fail_next == 0,
+              "(14) rows with a wrong sibling, another bin's body, a cut end, a key short and a bin of the tree are left out, "
+              "the others held, the store loads; a failed write leaves them for the next start: " + why(r1.r));
+        const Reloaded r2 = reload(net, kv, 64);
+        check(five_out(r2) && rows_under(kv, below) == 92 && kv.data.count(key(3)) == 0 && kv.data.count(key(5)) == 1,
+              "(14) the next start deletes these five rows and no other");
+        MemoryKv whole = sn.kv;
+        whole.data[key(3)] = good.data.at(key(3));
+        Reloaded w = reload(net, whole, 64);
+        check(w.n && w.n->store.first_leaf() == 0 && w.n->store.below_count() == 0 && whole.data == sn.kv.data &&
+                      lane_digest(*w.n) == lane_digest(n),
+              "(14) a whole store beside rows that a stopped adoption left loads as it was and drops them: " + why(w.r));
+    }
+    // an adoption over an older store: the adopted store at `root`, without a bin below its first leaf
+    const auto adopted = [&](std::uint64_t root) {
+        MemoryKv kv = joined_shape(sn.kv, n, root, 3700);
+        return reload(net, kv, 64);
+    };
+    const auto cut_at = [&](std::uint64_t leaves) {  // the whole store of a node that knew only so many leaves
+        MemoryKv kv = sn.kv;
+        for (std::uint64_t i = leaves; i < n.store.best_mmr().leaf_count(); ++i) {
+            kv.data.erase(pb::lane_keys::blhash(0, i));
+            kv.data.erase(pb::lane_keys::bleaf(0, i));
+        }
+        return kv;
+    };
+    const auto kept = [](const pb::CarriedBins& c) {
+        return std::to_string(c.bins.size()) + " kept, " + std::to_string(c.left) + " left" + (c.written ? "" : ", a write failed");
+    };
+    {
+        MemoryKv old = sn.kv, slow = sn.kv, none = sn.kv;
+        Reloaded a = adopted(2300), b = adopted(2300), c = adopted(2300);
+        if (!a.n || !b.n || !c.n) {
+            check(false, "(14) an adoption: setup");
+            return;
+        }
+        const std::uint64_t before = old.commits;
+        const pb::CarriedBins ca = pb::carry_old_bins(old, 0, a.n->store, kFrame);
+        const std::uint64_t one = old.commits - before;
+        const pb::CarriedBins cb = pb::carry_old_bins(slow, 0, b.n->store, 1);
+        check(ca.written && ca.bins.size() == 96 && ca.left == 0 && a.n->store.below_count() == 96 && rows_under(old, below) == 96
+                      && one == 1 && slow.commits - before == 96 && slow.data == old.data,
+              "(14) a whole store's 96 bodies below the adopted first leaf get their rows, in batches of the size given: " + kept(ca));
+        pb::LaneBatch clear;
+        check(pb::clear_store_batch(old, 0, clear, ca.bins) && pb::commit_lane_batch(old, clear) && old.data.size() == 96
+                      && rows_under(old, below) == 96,
+              "(14) the adoption's clear batch leaves these rows and nothing else");
+        none.fail_next = 1;
+        const pb::CarriedBins cc = pb::carry_old_bins(none, 0, c.n->store, kFrame);
+        check(!cc.written && none.data == sn.kv.data, "(14) a failed write is told, and the old store is as it was: " + kept(cc));
+    }
+    {
+        MemoryKv o1 = cut_at(80), o2 = o1, o3 = sn.kv;
+        Reloaded a = adopted(2300), b = adopted(2300), c = adopted(2300);
+        const bool brought = b.n && b.n->store.adopt_below(row_of(90));
+        o3.data[pb::lane_keys::blhash(0, 5)] = pb::encode_blhash(seq32(0x99));
+        if (!a.n || !brought || !c.n) {
+            check(false, "(14) an older store: setup");
+            return;
+        }
+        const pb::CarriedBins ca = pb::carry_old_bins(o1, 0, a.n->store, kFrame);
+        check(ca.bins.size() == 64 && ca.left == 16 && rows_under(o1, below) == 64,
+              "(14) an old store of 80 leaves proves the 64 under its whole peak; the siblings of the others came later: " + kept(ca));
+        const pb::CarriedBins cb = pb::carry_old_bins(o2, 0, b.n->store, kFrame);
+        check(cb.bins.size() == 80 && cb.left == 0 && b.n->store.below_count() == 81,
+              "(14) one bin that the join brought from there shows the missing siblings: " + kept(cb));
+        const pb::CarriedBins cc = pb::carry_old_bins(o3, 0, c.n->store, kFrame);
+        check(cc.bins.size() == 33 && cc.left == 63 && c.n->store.below(kLaneB0 + 5) != nullptr && c.n->store.below(kLaneB0 + 4) == nullptr,
+              "(14) a leaf of another chain in the old tree: no body whose siblings rest on it is taken: " + kept(cc));
+    }
+    {  // the old store is a joined one, with its rows
+        MemoryKv old = joined_shape(sn.kv, n, 2300, 3700);
+        Reloaded j = reload(net, old, 64), a = adopted(2600), b = adopted(2700);
+        bool set = j.n && a.n && b.n && a.n->store.first_leaf() == 121 && b.n->store.first_leaf() == 130;
+        pb::LaneBatch rows;
+        for (std::uint64_t i = 0; set && i < 96; ++i) set = j.n->store.adopt_below(row_of(i));
+        if (set) j.n->store.write_all_below(rows);
+        if (!set || !pb::commit_lane_batch(old, rows) || rows_under(old, below) != 96) {
+            check(false, "(14) an adoption over a joined store: setup");
+            return;
+        }
+        MemoryKv o2 = old;
+        const pb::CarriedBins ca = pb::carry_old_bins(old, 0, a.n->store, kFrame);
+        check(ca.bins.size() == 121 && ca.left == 0 && rows_under(old, below) == 121 && old.batch_sizes.back() == 25,
+              "(14) over a joined store: its 96 rows stand as they are, the 25 bins since get theirs: " + kept(ca));
+        const pb::CarriedBins cb = pb::carry_old_bins(o2, 0, b.n->store, kFrame);
+        const std::optional<pb::SealedBin> r3 = pb::decode_bbelow(o2.data[key(3)], kLaneB0 + 3);
+        check(cb.bins.size() == 130 && cb.left == 0 && rows_under(o2, below) == 130 && r3 && r3->path.size() == 7,
+              "(14) a first leaf under a higher peak: the rows get the siblings that the old store's tree has above theirs: " + kept(cb));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2616,5 +2799,6 @@ int main(int argc, char** argv) {
     run("ebratchet", eb::ratchet);
     run("cheapshare", cheap_share);
     run("shortened", shortened);
+    run("belowrows", below_rows);
     return finish("v37_xmr_pathb_store_kat");
 }

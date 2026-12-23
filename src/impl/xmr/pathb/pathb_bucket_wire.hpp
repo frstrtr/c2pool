@@ -561,11 +561,13 @@ struct FrameOutcome {
 };
 
 // A sealed bin received and verified: the bucket with its rows, its MMR leaf,
-// and the references of its identities (ascending by identity).
+// the references of its identities (ascending by identity), and the siblings
+// that proved the leaf at the reply's leaf count, the lowest first.
 struct ServedBin {
     L1Bucket bucket;
     Hash32 leaf{};
     std::vector<XmrKeyRef> refs;
+    std::vector<Hash32> path;
 };
 
 struct SResolution {
@@ -659,10 +661,12 @@ public:
         // pages -> bins; a bin complete from this server is checked before anything is kept
         std::map<std::uint64_t, std::vector<BucketRow>> rows = src.rows;
         std::map<std::uint64_t, L1Bucket> payloads = src.payloads;
+        std::map<std::uint64_t, const std::vector<Hash32>*> paths;  // each entry's proof held (above)
         std::vector<std::uint64_t> completed;
         for (std::size_t i = 0; i < v.entries.size(); ++i) {
             const BucketEntryView& e = v.entries[i];
             const std::uint64_t bin = e.payload.bin_lo;
+            paths[bin] = &e.path;
             payloads[bin] = e.payload;
             std::vector<BucketRow>& acc = rows[bin];
             acc.insert(acc.end(), page_rows[i].begin(), page_rows[i].end());
@@ -679,6 +683,7 @@ public:
                 return o;
             }
             sb.leaf = mmr_leaf_of(sb.bucket);
+            sb.path = *paths.at(bin);
             for (const Hash32& id : row_identities(sb.bucket.rows)) {
                 const auto in_frame = frame_refs.find(id);
                 sb.refs.push_back(in_frame != frame_refs.end() ? in_frame->second : src.refs.at(id));
