@@ -33,6 +33,9 @@
 //                cheap rows, RandomX not again;
 //   restart      a node reloaded from its store has the live lane digest and
 //                builds the same coinbase bytes;
+//   fiveshares   five shares of one miner on one job: a carrier and four
+//                receipts, each at full weight, the pay of five shares on five
+//                jobs; a sixth later, eighteen, a restart, a switch and back;
 //   n5           a store refusing switch_best after the marks: NodeInternal,
 //                the tree's best at c's parent, the store poisoned, no
 //                template (REVIEW-1976 N-5 after the merged undo);
@@ -108,6 +111,7 @@
 //                chain released iteratively; BadServed BAN releases; a request
 //                accumulates at most its max;
 //   hellobound   the HELLO leaf count compared on a placed best tip only;
+//   refusedorder a refused HELLO judged before or after its link's end: one book, one count;
 //   base         the header path forked exactly at the journal base switches
 //                by the journal; a refused switch_best on a reorg: NodeInternal;
 //   boundary     the carried list leaves out a pending receipt whose tip
@@ -371,6 +375,13 @@
 //                for the carrier's position): not counted;
 //   omitwalk     a receipt whose tip forks more than J_0 below the
 //                carrier's parent (the honest list leaves it out): none;
+//   omitside     the omission count at a parent off the best chain: receipts
+//                placed on the side path, on the best chain below or above
+//                the fork, on both and on neither; each count equals the one
+//                with every receipt looked up by itself;
+//   omitcost     what one omission question reads: the side path's placements
+//                once, however many receipts are pending; its time printed
+//                (V37_PATHB_OMIT_SIDE=<positions>: the full pending set);
 //   omithonest   an all-honest three-node run (a partition, a switch by
 //                the journal, the heal, three rounds): no omission logged;
 //   relayswitchlog a switch line per switch and a carrier admission counted
@@ -723,6 +734,30 @@ struct PathbNodeTestAccess {
         return true;
     }
     static std::uint64_t omissions(PathbNode& n, const AdmitResult& a) { return n.omissions_of(a); }
+    // The reference of omitside and omitcost: the omission count with every receipt looked up on the carrier's chain by
+    // itself (placed_open(id)).
+    static std::uint64_t omissions_ref(PathbNode& n, const AdmitResult& a) {
+        const CarrierBodyV3& c = *a.carrier;
+        const Hash32& parent = c.own.side.tip;
+        const LaneView pv = n.store_->view_at(parent);
+        if (!pv.ok() || c.carried.size() >= n.cfg_.p.r_max) return 0;
+        const std::uint64_t H = pv.record(pv.pos()), h_c = a.store_placements.back().bin;
+        const Hash32 own = receipt_id(c.own);
+        const AdmitEnv e = n.env();
+        const OwnChain chain(e, parent);
+        ClosureWalk walk(e, chain);
+        std::vector<Hash32> carried, known;
+        for (const ReceiptBodyV3& b : c.carried) carried.push_back(receipt_id(b));
+        for (const PendingReceipt* p : n.pending_.all()) {
+            if (p->body.side.tip == parent || p->id == own) continue;
+            if (!open_at(H, p->h, n.cfg_.p.open_bins) || !carried_upper_ok(p->h, h_c, n.cfg_.p.fresh_max)) continue;
+            if (pv.placed_open(p->id)) continue;
+            const WalkResult w = walk.walk_tip(p->body.side.tip, false);
+            if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;
+            known.push_back(p->id);
+        }
+        return carried_omissions(carried, known);
+    }
     // A frame parked through the node's own park as a DEFER of `cause` at `row` (`fetch`: the id it waits on).
     static void park(PathbNode& n, std::uint64_t peer, const std::vector<std::uint8_t>& frame, Missing cause, RowId row,
                      const Hash32& fetch = Hash32{}, std::uint8_t key_fails = 0) {
@@ -2051,6 +2086,18 @@ void startup() {
     a.owner_fee_bp = 0xFFFFFFFFu;
     a.give_author_bp = 2;
     check(step(a) == pb::StartupStep::FeeSum, "startup (1): a sum past 2^32 is not wrapped");
+    {  // the relay's port and the miners' port
+        constexpr std::uint16_t port = 9991, next = 9992;
+        const std::string here = "127.0.0.1", other = "127.0.0.2", every = "0.0.0.0";
+        const std::string one = pb::one_port_refusal(here, port, here, port);
+        check(one.find("127.0.0.1:9991") != std::string::npos && !pb::one_port_refusal(every, port, here, port).empty()
+                      && !pb::one_port_refusal(here, port, every, port).empty(),
+              "startup: one port given for the relay and the miners, on one address or on every address: refused");
+        check(pb::one_port_refusal(here, port, here, next).empty() && pb::one_port_refusal(every, port, here, next).empty()
+                      && pb::one_port_refusal(other, port, here, port).empty()
+                      && pb::one_port_refusal(every, 0, every, 0).empty(),
+              "startup: two ports, two addresses with one port number, or any free port for both: not refused");
+    }
     a = base();
     a.journal_depth = 1151;
     a.buffers.frame = 1;  // also refused, later
@@ -2405,7 +2452,7 @@ void startwait() {
     using A = pb::StartAnswer;
     constexpr std::uint64_t deep = pb::kLaunchDepthFirst;
     const pb::Hash32 block = mon_block(kPoolH);
-    const std::string port = "the miners' port opens once this node has work to give";
+    const std::string port = "the miners' port opens once this node is level with its Monero peers and has work to give";
     const pb::StartAsk pending{A::Pending, 0, 1}, yes{A::Confirmed, kPoolH, 2}, none{A::NoAnswer, 0, 4},
             other{A::OtherHeight, kPoolH + 3, 1};
     {  // the walk reaches the starting block, then its depth
@@ -2518,6 +2565,18 @@ void startwait() {
         check(passes.result.ok() && walked.ends == 1 && stops.stopped && stopped.ends == 1 && known.result.ok()
                       && answered.ends == 0,
               "startwait: the walk or a stop ends the wait before the peers have answered: the ask ends with it, once");
+        WaitRig deepens(true);  // the walk ends before the wait does: the depth is next
+        deepens.s.tip = kPoolH - 1;
+        deepens.answers = {pending};
+        std::vector<std::size_t> ends_at;
+        deepens.step = [&](std::size_t k) {
+            ends_at.push_back(deepens.ends);
+            deepens.s.tip = k < 2 ? kPoolH + k : kPoolH + deep;
+        };
+        const pb::StartOutcome deepened = deepens.go();
+        check(deepened.result.ok() && ends_at == std::vector<std::size_t>{0, 1, 1} && deepens.ends == 1
+                      && deepens.begins == 1 && deepens.polls == 1,
+              "startwait: the walk ends and the wait for the depth begins: an ask still open ends there");
     }
     {  // a raw identity has no id to ask for
         WaitRig w(false);
@@ -2588,25 +2647,33 @@ void startwait() {
               "after a wait for the depth");
     }
     {  // the miners' port in the serve loop
+        struct Jobs {  // a job source that holds a template, with the seed of its parent or without it
+            bool seed;
+            bool has_template() const { return true; }
+            bool has_template_seed() const { return seed; }
+        };
+        const Jobs seedless{false}, job{true};
         pb::StartOutcome behind, plain;
         behind.without_row = true;
         pb::MinersPort late(behind), now(plain);
-        check(!now.later() && !now.due(true),
+        check(!now.later() && !now.due(job, true),
               "startwait: a miners' port that opens at once leaves nothing for later");
-        const bool shut = late.later() && !late.due(false) && !late.due(false) && late.later();
-        const bool opens = late.due(true) && !late.later();
-        const bool once = !late.due(true) && !late.due(false);
+        const bool shut = late.later() && !late.due(seedless, true) && !late.due(job, false) && late.later();
+        const bool opens = late.due(job, true) && !late.later();
+        const bool once = !late.due(job, true) && !late.due(seedless, false);
         check(shut && opens && once,
-              "startwait: a miners' port that opens later opens at the first pass that holds a template, and once only");
+              "startwait: a miners' port that opens later opens at the first pass with a job to give and a level Monero "
+              "view, and once only");
         const std::string view = pb::miners_port_later_line("127.0.0.1", 9991, false);
         const std::string chain = pb::miners_port_later_line("127.0.0.1", 9991, true);
         for (const std::string& l : {view, chain})
             check(has(l, "127.0.0.1:9991 is not open yet") && has(l, "did not hold the pool's starting block")
-                          && has(l, "the port opens with the first template"),
+                          && has(l, "the port opens once this node is level with them and has a job to give"),
                   "startwait: ... its line says why it is closed and when it opens");
-        check(has(view, "not level with its Monero peers") && !has(view, "the pool's chain")
-                      && !has(chain, "not level") && has(chain, "waits for the pool's chain"),
-              "startwait: ... and which of the two is missing, the Monero view or the pool's chain");
+        check(has(view, "not level with its Monero peers") && !has(view, "no job to give") && !has(chain, "not level")
+                      && has(chain, "waits for the pool's chain, for its launch order to count, or for what template= in "
+                                    "the status names"),
+              "startwait: ... and which of the two is missing, the level Monero view or the job");
     }
 }
 
@@ -3876,6 +3943,103 @@ bool mine_on(Harness& h, FakeWire& w, std::size_t node, std::size_t payee, std::
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// refusedorder: A dialed an address and its HELLO is not accepted. The HELLO is judged before the link's end, or after it
+// (hello_gone); the dial's end is booked as a failed dial. Both orders leave the same book and count the same. Another
+// pool or chain, or a frame that cannot be read: marked bad. Other lane rules or an older frame version: an address that
+// was good is kept, also when seven dials to it had failed before, is not handed out and is tried again after the later
+// of the two waits; a stranger is a failed dial. The leaf count: no mark, a failed dial. A's own nonce: this node.
+void refusedorder() {
+    using c2pool::v37n::xmr::relay::PeerBook;
+    using c2pool::v37n::xmr::relay::PeerRecord;
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true, false, [](pb::PathbRelayOptions& o) { o.discovery = true; });
+    KatRelay b = kat_relay(h, w, table0(net), true);
+    w.connect(0, 1);
+    w.run();
+    bool ok = true;
+    for (int i = 0; i < 4; ++i) {
+        if (i % 2 == 0) h.tick_monero();
+        ok = ok && mine_on(h, w, a.node, 1, 700 + static_cast<std::uint32_t>(i));
+    }
+    pb::PathbRelayNode& ra = *a.relay;
+    PeerBook& book = const_cast<PeerBook&>(ra.book());
+    const pb::PathbRelayStats& st = ra.stats();
+    const pb::PathbHello theirs = h[b.node].our_hello(0x5151, 0);
+    ok = ok && theirs.tail.best_tip == h[a.node].tree().best().id;
+    check(ok, "refusedorder: setup (B's best tip is A's)");
+    if (!ok) return;
+    enum class R { Pool, Chain, Unread, Rules, Version, Leaves, Self };
+    const auto frame = [&](R r) {
+        pb::PathbHello t = theirs;
+        if (r == R::Pool) t.pool_id[0] ^= 1;
+        if (r == R::Chain) t.chain_id += 1;
+        if (r == R::Rules) {
+            pb::PathbLaneRules x = pb::epoch0_lane_rules(pb::LaneNet::Regtest);
+            x.open_bins += 1;
+            t.tail.rules = pb::rules_block(x);
+        }
+        if (r == R::Leaves) t.tail.mmr_leaf_count += 3;
+        if (r == R::Self) t.node_nonce = ra.node_nonce();
+        std::vector<std::uint8_t> f = pb::encode_pathb_hello(t).value_or(std::vector<std::uint8_t>(2));
+        if (r == R::Unread) f.pop_back();
+        if (r == R::Version) f[1] = 0x01;
+        return f;
+    };
+    const PeerBook::Limits lim{};
+    const std::string host = "198.51.100.9";
+    std::uint16_t port = 1000;
+    // what one refused dial leaves after `silent` failed ones: bad, this node, held, good, handed out, due one second
+    // before the wait and at the wait (5 s doubled `silent` times); then the counts of refusals, of self, of bad
+    const auto dial = [&](R r, bool good, std::uint32_t silent, bool gone) {
+        ++port;
+        if (good) book.mark_good(host, port, h.now);
+        else (void)book.learn(host, port, h.now, h.now);
+        for (std::uint32_t i = 0; i < silent; ++i) book.mark_failed(host, port, h.now);
+        const std::uint64_t rej = st.hello_rejected, self = st.self_conn, bad = st.disc_bad;
+        ra.test_dialed_hello(5000u + port, frame(r), host, port, gone);
+        const std::uint64_t wait = lim.backoff_base_s << silent;
+        const auto mine = [&](const PeerRecord& x) { return x.host == host && x.port == port; };
+        const auto due = [&](std::uint64_t t) {
+            for (const PeerRecord& x : book.dial_candidates(1024, t, {}))
+                if (mine(x)) return true;
+            return false;
+        };
+        std::string s;
+        for (const bool v : {book.is_bad(host, port), book.is_self(host, port), book.contains(host, port),
+                             book.is_good(host, port), !book.sample_good(1024, mine).empty(), due(h.now + wait - 1),
+                             due(h.now + wait)})
+            s += v ? '1' : '0';
+        return s + " +" + std::to_string(st.hello_rejected - rej) + std::to_string(st.self_conn - self) +
+               std::to_string(st.disc_bad - bad);
+    };
+    struct Case {
+        R r;
+        const char* name;
+        const char* good;      // the book of an address that was good
+        const char* silent;    // ... and to which seven dials had failed since
+        const char* stranger;  // ... of one never good
+    };
+    for (const Case& c : {Case{R::Pool, "another pool", "1000000 +101", "1000000 +101", "1000000 +101"},
+                          Case{R::Chain, "another chain", "1000000 +101", "1000000 +101", "1000000 +101"},
+                          Case{R::Unread, "a frame that cannot be read", "1000000 +101", "1000000 +101", "1000000 +101"},
+                          Case{R::Rules, "other lane rules", "0011001 +100", "0011001 +100", "0010001 +100"},
+                          Case{R::Version, "an older frame version", "0011001 +100", "0011001 +100", "0010001 +100"},
+                          Case{R::Leaves, "another leaf count", "0011101 +000", "0000000 +000", "0010001 +000"},
+                          Case{R::Self, "this node's nonce", "0100000 +010", "0100000 +010", "0100000 +010"}})
+        for (int k = 0; k < 3; ++k) {
+            const std::uint32_t silent = k == 1 ? lim.max_fails - 1 : 0;
+            const std::string first = dial(c.r, k < 2, silent, false), after = dial(c.r, k < 2, silent, true);
+            const std::string want = k == 0 ? c.good : k == 1 ? c.silent : c.stranger;
+            check(first == want && after == want,
+                  "refusedorder: " + std::string(c.name) +
+                          (k == 0 ? ", good before" : k == 1 ? ", good before, then silent seven times" : ", a stranger") +
+                          ": judged first " + first + ", after the link's end " + after + " (" + want + ")");
+        }
+}
+
 struct TipFetch {
     bool setup = false;
     bool carried = false;   // the losing node's carrier c carries a receipt whose tip is its losing sibling
@@ -3883,11 +4047,15 @@ struct TipFetch {
     bool placed = false;    // c and the losing sibling placed at X
     std::uint64_t tip_requests = 0, body_set_requests = 0, body_sets = 0, walk_placed = 0, strikes = 0;
     std::size_t index_left = 0;  // digests left in the relay's re-run index
+    std::vector<std::uint64_t> asks;  // lost != 0: when X asked the losing sibling's body set
+    std::uint64_t turn_asks = 0, bans = 0;
+    std::size_t turns_left = 0, asks_later = 0;  // ids in turn at the end; the asks after 25 s more
 };
 
 // A, L race; the losing node's next carrier c carries its share on its losing sibling; X catches up from the losing
-// node alone (its best chain), so c's carried tip is unknown at X. `bodies`: both siblings carry two receipts.
-TipFetch relay_tip_fetch(bool bodies) {
+// node alone (its best chain), so c's carried tip is unknown at X. `bodies`: both siblings carry two receipts. `lost`:
+// so many of X's asks of the losing sibling's body set go nowhere; X then has 40 s, and 25 s more once c is placed.
+TipFetch relay_tip_fetch(bool bodies, std::size_t lost = 0) {
     const KatNet net;
     Harness h(net);
     FakeWire w;
@@ -3944,9 +4112,20 @@ TipFetch relay_tip_fetch(bool bodies) {
     out.setup = ok;
     if (!ok) return out;
     // X catches up from the losing node alone
+    if (lost != 0)
+        w.edit = [&out, &h, &x, loser, left = lost](FakeWire::Msg& m) mutable {
+            if (m.from != x.links->self || m.f.empty() || m.f[0] != pb::kOpFcGetCarrier) return;
+            pb::GetCarrier q;
+            if (!pb::decode_fc_getcarrier(m.f, 0, pb::kRuledLaneParams, q).ok()) return;
+            if (std::find(q.ids.begin(), q.ids.end(), loser) == q.ids.end()) return;
+            out.asks.push_back(h.now);
+            if (left == 0) return;
+            --left;
+            m.f.clear();
+        };
     w.connect(lo, x.node);
     w.run();
-    for (int i = 0; i < 3 && h[x.node].tree().best().id != c; ++i) {
+    for (int i = 0; i < (lost != 0 ? 40 : 3) && h[x.node].tree().best().id != c; ++i) {
         h.now += 1;
         x.relay->tick();
         w.run();
@@ -3959,6 +4138,17 @@ TipFetch relay_tip_fetch(bool bodies) {
     out.walk_placed = st.walk_placed;
     out.strikes = st.strikes;
     out.index_left = x.relay->parked_index_size();
+    const std::size_t asked = out.asks.size();
+    for (int i = 0; lost != 0 && i < 25; ++i) {
+        h.now += 1;
+        x.relay->tick();
+        w.run();
+    }
+    out.asks_later = out.asks.size() - asked;
+    out.turn_asks = st.relay_turn_asks;
+    out.bans = st.bans;
+    out.turns_left = x.relay->relay_turns();
+    w.edit = nullptr;
     return out;
 }
 
@@ -4264,6 +4454,224 @@ std::size_t reload_node(Harness& h, MemoryKv& kv, std::uint64_t J, pb::StoreFaul
     const std::size_t i = h.nodes.size();
     h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(h.net), true, J), h.io(i), std::move(*lr.state), nullptr));
     return i;
+}
+
+// ---------------------------------------------------------------------------
+// fiveshares: five shares of one miner on one job: one template, one extra nonce, five nonces. A's miner finds them, B only
+// receives them.
+//   become   the first is the pool's next carrier; the other four are receipts on the same parent and of the same bin,
+//            pending at both nodes; the next carrier takes them, whoever finds it;
+//   pay      at both nodes the miner's weight, the window's sum and a job's amounts are those of a pool where the same five
+//            shares were found on five jobs, one after the other; five times the weight of a miner with one share;
+//   sixth    one more on that job, two carriers later: a receipt, and it counts; a nonce handed in twice counts once;
+//   many     eighteen on one job: a carrier takes sixteen, the next one the seventeenth, and all eighteen count;
+//   restart  before the four are carried: they are not on the disk, B gives them back, they count; after: all five are there;
+//   switch   the best tip goes to a branch without them and back: pending and carried there, placed once each here.
+struct LiveOf {
+    std::size_t n = 0;
+    std::uint64_t work = 0;
+    friend bool operator==(const LiveOf&, const LiveOf&) = default;
+};
+// The receipts of payee `who` in origin bin `bin` that count on node n's best chain, and their work.
+LiveOf live_of(const pb::PathbNode& n, const pb::Hash32& who, std::uint64_t bin) {
+    LiveOf out;
+    const pb::LaneView v = n.store().view_at(n.tree().best().id);
+    if (!v.ok()) return out;
+    for (const pb::Placement* x : v.live_entries(bin, v.pos()))
+        if (x->payee == who) {
+            ++out.n;
+            out.work += x->work;
+        }
+    return out;
+}
+// What the next Monero block of node i pays: the window's weights and sum, the reward, a job's output amounts.
+struct PayOf {
+    bool ok = false;
+    std::map<pb::Hash32, pb::Work> weight;
+    pb::Work sum{};
+    std::uint64_t reward = 0;
+    std::vector<std::uint64_t> amounts;
+    bool same(const PayOf& o) const {
+        return ok && o.ok && weight == o.weight && sum == o.sum && reward == o.reward && amounts == o.amounts;
+    }
+};
+PayOf pay_of(Harness& h, std::size_t i) {
+    PayOf out;
+    const pb::PathbTemplate t = listed(h[i], h[i].make_template(h.now));
+    if (t.status != pb::TemplateStatus::Ok || !t.window.ok()) return out;
+    const std::optional<pb::PathbJob> j = h[i].make_job(t, h.session(9, 4242));
+    if (!j) return out;
+    out.ok = true;
+    out.weight = t.window.window->weight;
+    out.sum = t.window.sum;
+    out.reward = t.reward;
+    for (const pb::MinerOut& o : j->miner_tx.outs) out.amounts.push_back(o.amount);
+    return out;
+}
+void fiveshares() {
+    const KatNet net;
+    constexpr std::size_t P = 5, Q = 6, R = 8;  // the miner of the five; the finders of later carriers
+    constexpr std::uint32_t kFirst = 7000;      // the first of the five nonces
+    const pb::Hash32 miner = pb::key_ref_identity(net.refs[P]), once = pb::key_ref_identity(net.refs[Q]);
+    // four carriers of another miner, then the job
+    const auto begin = [&](Harness& h, std::size_t i) {
+        for (int k = 0; k < 4; ++k) {
+            h.tick_monero();
+            h.mine(i, 1, 40 + k);
+        }
+    };
+    const auto job = [&](Harness& h, std::size_t i) { return h.job(i, P, kFirst); };
+    // `n` shares on j, handed in at node i one after the other: is the first a carrier, how many others are receipts
+    struct Found {
+        bool carrier = false;
+        std::size_t receipts = 0;
+        std::set<pb::Hash32> ids;
+    };
+    const auto find = [&](Harness& h, std::size_t i, const pb::PathbJob& j, std::uint32_t n) {
+        Found out;
+        for (std::uint32_t k = 0; k < n; ++k) {
+            const pb::NodeEventResult r = h[i].on_own_share(j, kFirst + k, pb::Hash32{});
+            if (k == 0) out.carrier = r.action == pb::NodeAction::Placed;
+            else out.receipts += r.action == pb::NodeAction::Pending ? 1 : 0;
+            out.ids.insert(share_id(j, kFirst + k));
+        }
+        h.pump();
+        return out;
+    };
+    const auto carried = [](const pb::PathbNode& n) {
+        const pb::CarrierBodyV3* b = n.bodies().get(n.tree().best().id);
+        return b != nullptr ? b->carried.size() : std::size_t{0};
+    };
+
+    // the same five shares on five jobs, one after the other
+    Harness g(net);
+    const std::size_t c = g.add(table0(net), true);
+    begin(g, c);
+    const std::optional<pb::PathbJob> g1 = job(g, c);
+    for (std::uint32_t k = 0; k < 5; ++k) g.mine(c, P, kFirst + k);
+    g.mine(c, Q, 7100);
+    const PayOf five_jobs = pay_of(g, c);
+
+    {  // become, pay, sixth
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+        begin(h, a);
+        const std::optional<pb::PathbJob> j = job(h, a);
+        if (!j || !g1) {
+            check(false, "fiveshares: setup (a job on the fifth position)");
+            return;
+        }
+        const Found f = find(h, a, *j, 5);
+        bool there = h[a].tree().best().id == share_id(*j, kFirst) && h[b].tree().best().id == h[a].tree().best().id;
+        for (std::uint32_t k = 1; k < 5; ++k)
+            for (const std::size_t i : {a, b}) {
+                const pb::PendingReceipt* r = h[i].pending().get(share_id(*j, kFirst + k));
+                there = there && r != nullptr && r->h == j->h && r->body.side.tip == j->tip;
+            }
+        check(f.carrier && f.receipts == 4 && f.ids.size() == 5 && there && h[a].pending().size() == 4 && h[b].pending().size() == 4,
+              "fiveshares: five shares on one job: the first is the next carrier, the other four are receipts on the same "
+              "parent and of the same bin, pending at the finder's node and at the one that only received them (" +
+                      std::to_string(f.receipts) + ")");
+        h.mine(b, Q, 7100);
+        const LiveOf want{5, 5 * j->d};
+        check(carried(h[b]) == 4 && live_of(h[a], miner, j->h) == want && live_of(h[b], miner, j->h) == want
+                      && h[a].pending().size() == 0 && h[b].pending().size() == 0,
+              "fiveshares: another miner's carrier at the other node takes the four; all five count at both nodes (" +
+                      std::to_string(live_of(h[a], miner, j->h).n) + ")");
+        const PayOf pa = pay_of(h, a), pb_ = pay_of(h, b);
+        pb::Work times{};
+        const auto one = pa.weight.find(once), all = pa.weight.find(miner);
+        for (int k = 0; k < 5 && one != pa.weight.end(); ++k) times += one->second;
+        check(pa.same(five_jobs) && pb_.same(five_jobs) && g1->d == j->d,
+              "fiveshares: the pay is that of the five shares found on five jobs: weights, sum, reward and amounts, at both "
+              "nodes");
+        check(one != pa.weight.end() && all != pa.weight.end() && all->second == times,
+              "fiveshares: the five weigh five times the one share of another miner");
+        // the job has been replaced twice since
+        const pb::NodeEventResult late = h[a].on_own_share(*j, kFirst + 5, pb::Hash32{});
+        const pb::NodeEventResult again = h[a].on_own_share(*j, kFirst + 1, pb::Hash32{});
+        h.pump();
+        h.mine(a, R, 7101);
+        const LiveOf six{6, 6 * j->d};
+        check(late.action == pb::NodeAction::Pending && again.action == pb::NodeAction::Verdict
+                      && again.admit.verdict == pb::AdmitVerdict::Duplicate && live_of(h[a], miner, j->h) == six
+                      && live_of(h[b], miner, j->h) == six,
+              "fiveshares: a sixth on that job two carriers later is a receipt and counts; a nonce handed in again counts once (" +
+                      std::to_string(live_of(h[a], miner, j->h).n) + ")");
+    }
+    {  // many
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true);
+        begin(h, a);
+        const std::optional<pb::PathbJob> j = job(h, a);
+        const Found f = j ? find(h, a, *j, 18) : Found{};
+        h.mine(a, Q, 7100);
+        const std::size_t first = carried(h[a]);
+        h.mine(a, R, 7101);
+        const std::size_t second = carried(h[a]);
+        check(j && f.carrier && f.receipts == 17 && first == pb::kRuledLaneParams.r_max && second == 1
+                      && live_of(h[a], miner, j->h) == LiveOf{18, 18 * j->d},
+              "fiveshares: eighteen on one job: the next carrier takes sixteen (" + std::to_string(first) + "), the one after it "
+              "the seventeenth (" + std::to_string(second) + "), and all eighteen count");
+    }
+    {  // restart
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true, 1152, true), b = h.add(table0(net), true);
+        begin(h, a);
+        const std::optional<pb::PathbJob> j = job(h, a);
+        const Found f = j ? find(h, a, *j, 5) : Found{};
+        const std::size_t z = load_node(h, *h.kvs[0], h.config(table0(net), true));
+        h[z].note_caught_up();
+        const bool alone = f.receipts == 4 && h[z].pending().size() == 0 && h[z].tree().best().id == h[a].tree().best().id;
+        std::vector<pb::ReceiptBodyV3> held;
+        for (const pb::PendingReceipt* r : h[b].pending().all()) held.push_back(r->body);
+        const std::optional<std::vector<std::uint8_t>> again = pb::encode_fb_receipts(0, held, pb::kRuledLaneParams);
+        if (again) (void)h[z].on_receipts(b, *again);
+        const std::size_t back = h[z].pending().size();
+        h.q.clear();
+        h.mine(z, Q, 7100, false);
+        h.q.clear();
+        check(j && alone && back == 4 && carried(h[z]) == 4 && live_of(h[z], miner, j->h) == LiveOf{5, 5 * j->d},
+              "fiveshares: a restart before the four are carried: the node has the first alone, its peer gives the four back (" +
+                      std::to_string(back) + "), and all five count");
+        const std::size_t y = load_node(h, *h.kvs.back(), h.config(table0(net), true));
+        h[y].note_caught_up();
+        check(j && live_of(h[y], miner, j->h) == LiveOf{5, 5 * j->d} && pay_of(h, y).same(five_jobs),
+              "fiveshares: a restart after they were carried: all five count and the pay is the same");
+    }
+    {  // switch
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true), o = h.add(table0(net), true), w = h.add(table0(net), true);
+        begin(h, a);
+        h.cut = {{a, w}, {w, a}, {o, w}, {w, o}};
+        const std::optional<pb::PathbJob> j = job(h, a);
+        const Found f = j ? find(h, a, *j, 5) : Found{};
+        h.mine(a, Q, 7100);
+        const bool set = j && f.receipts == 4 && carried(h[a]) == 4 && h[o].tree().best().id == h[a].tree().best().id;
+        for (std::uint32_t k = 0; k < 3; ++k) h.mine(w, R, 7300 + k);  // a branch of three beside the two
+        // node `from`'s best chain from position x on, given to a
+        const auto give = [&](std::size_t from, std::uint64_t x) {
+            for (; x <= h[from].tree().best().pos; ++x)
+                (void)h[a].on_carrier(from, *pb::encode_fc_carrier(0, *h[from].bodies().get(*h[from].store().best_at(x)), 16));
+            h.q.clear();
+        };
+        give(w, 5);
+        bool all = set && h[a].tree().best().id == h[w].tree().best().id;
+        for (const pb::Hash32& id : f.ids) all = all && h[a].pending().holds(id);
+        h.mine(a, R, 7400, false);  // a's own carrier there
+        h.q.clear();
+        const LiveOf there = j ? live_of(h[a], miner, j->h) : LiveOf{};
+        for (std::uint32_t k = 0; k < 3; ++k) h.mine(o, 7, 7500 + k, false);
+        h.q.clear();
+        give(o, 7);
+        bool none = h[a].tree().best().id == h[o].tree().best().id;
+        for (const pb::Hash32& id : f.ids) none = none && !h[a].pending().holds(id);
+        check(j && all && there == LiveOf{5, 5 * j->d},
+              "fiveshares: the best tip goes to a branch without them: all five are pending again, and the next carrier there "
+              "takes them: they count (" + std::to_string(there.n) + ")");
+        check(j && none && live_of(h[a], miner, j->h) == LiveOf{5, 5 * j->d} && pay_of(h, a).same(pay_of(h, o)),
+              "fiveshares: and back: each is placed once and counts, the pay is that of the node that never left");
+    }
 }
 
 std::size_t count_keys(const MemoryKv& kv, const std::string& prefix) {
@@ -12578,6 +12986,175 @@ void omitwalk() {
                   pb::receipt_id(cl[0]) == pb::receipt_id(r2),
           "omitwalk: r's tip forks more than J_0 below the best tip, r2 on the chain; the honest carried list holds r2 only");
     check(om == 1, "omitwalk: c's omissions are the honest list's (r2): " + std::to_string(om));
+}
+
+// A receipt on `tip` in the bin of the scaffold carriers' own heights, with the work of a receipt there.
+pb::PendingReceipt side_receipt(const KatNode& n, std::mt19937_64& rng, const pb::Hash32& tip) {
+    pb::PendingReceipt p = pending_on(*n.net, rng, tip, n.node(tip).pos, kLaneB0);
+    p.body.side.t_origin = n.tree.next_difficulty(tip).value_or(0);
+    p.id = pb::receipt_id(p.body);
+    return p;
+}
+
+// A scaffold carrier on `parent` that carries `carried`: its id, nullopt when it was not placed as `want`.
+std::optional<pb::Hash32> put_carrying(KatNode& n, const pb::Hash32& parent, std::uint8_t tag, pb::WriteOutcome want,
+                                       const std::vector<pb::ReceiptBodyV3>& carried) {
+    const pb::CarrierBodyV3 c = scaffold_body(n, parent, kLaneB0, tag, n.node(parent).pos + 1, 0, carried);
+    if (place_direct(n, c).outcome != want) return std::nullopt;
+    return pb::receipt_id(c.own);
+}
+
+// One omission question at `node` (holding k's chains) for a carrier on `parent` that carries nothing: the count, the
+// count with every receipt looked up by itself, the placements of the side path read, the time of each count.
+struct OmitAsk {
+    std::uint64_t count = 0;
+    std::uint64_t one_by_one = 0;
+    std::uint64_t read = 0;
+    double ms = 0;
+    double one_by_one_ms = 0;
+};
+OmitAsk ask_omissions(pb::PathbNode& node, const KatNode& k, const pb::Hash32& parent) {
+    const std::uint64_t pos = k.node(parent).pos + 1;
+    const pb::CarrierBodyV3 c = scaffold_body(k, parent, kLaneB0, 0x96, pos, 1);
+    pb::AdmitResult a;
+    a.verdict = pb::AdmitVerdict::AdmitCarrier;
+    a.id = pb::receipt_id(c.own);
+    a.carrier = c;
+    a.store_placements.push_back(pb::admit_detail::placement_of(c.own, a.id, kLaneB0, pos));
+    const auto ms_since = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    OmitAsk o;
+    const std::uint64_t read0 = node.carried_stats().side_read;
+    const auto t0 = std::chrono::steady_clock::now();
+    o.count = pb::PathbNodeTestAccess::omissions(node, a);
+    o.ms = ms_since(t0);
+    o.read = node.carried_stats().side_read - read0;
+    const auto t1 = std::chrono::steady_clock::now();
+    o.one_by_one = pb::PathbNodeTestAccess::omissions_ref(node, a);
+    o.one_by_one_ms = ms_since(t1);
+    return o;
+}
+
+// omitside: the omission count at a parent off the best chain. The best chain runs to 11: low carried at 5, the fork at
+// 6, high carried at 8, both at 9. The side path runs from the fork to 10: one carried at 7, both at 8, two at 9,
+// nothing at 10. Those five and none (on no chain) are pending, their tips below the fork. A question at the best tip,
+// at the fork and at the side path's carriers 7, 8 and 10: each count is the stated one and the reference's.
+void omitside() {
+    const KatNet net;
+    KatNode n(net, 1152);
+    std::mt19937_64 rng(77);
+    using W = pb::WriteOutcome;
+    const std::vector<pb::Hash32> tips =
+            scaffold_chain(n, n.tree.genesis().id, 4, 0x91, [](std::uint64_t) { return kLaneB0; });
+    if (tips.size() != 4) {
+        check(false, "omitside: setup (the first 4 carriers)");
+        return;
+    }
+    const pb::PendingReceipt low = side_receipt(n, rng, tips[0]), high = side_receipt(n, rng, tips[1]),
+                             both = side_receipt(n, rng, tips[2]), one = side_receipt(n, rng, tips[0]),
+                             two = side_receipt(n, rng, tips[1]), none = side_receipt(n, rng, tips[2]);
+    bool ok = true;
+    const auto put = [&](const pb::Hash32& parent, std::uint8_t tag, W want,
+                         const std::vector<pb::ReceiptBodyV3>& carried) {
+        const std::optional<pb::Hash32> id = put_carrying(n, parent, tag, want, carried);
+        ok = ok && id.has_value();
+        return id.value_or(parent);
+    };
+    const pb::Hash32 fork = put(put(tips[3], 0x92, W::Extended, {low.body}), 0x92, W::Extended, {});
+    const pb::Hash32 m8 = put(put(fork, 0x93, W::Extended, {}), 0x93, W::Extended, {high.body});
+    const pb::Hash32 m9 = put(m8, 0x93, W::Extended, {both.body});
+    const pb::Hash32 best = put(put(m9, 0x93, W::Extended, {}), 0x93, W::Extended, {});
+    const pb::Hash32 s7 = put(fork, 0x94, W::SideBranch, {one.body});
+    const pb::Hash32 s8 = put(s7, 0x94, W::SideBranch, {both.body});
+    const pb::Hash32 s10 = put(put(s8, 0x94, W::SideBranch, {two.body}), 0x94, W::SideBranch, {});
+    Harness h(net);
+    h.nodes.push_back(node_from(h, n, 1152, 0));
+    for (const pb::PendingReceipt* p : {&low, &high, &both, &one, &two, &none})
+        pb::PathbNodeTestAccess::add_pending(h[0], *p);
+    check(ok && h[0].tree().best().id == best && n.node(best).pos == 11 && n.node(fork).pos == 6 &&
+                  n.node(s10).pos == 10 && h[0].pending().size() == 6,
+          "omitside: the best chain to 11, a side path from its fork at 6 to 10, six receipts pending");
+    const auto row = [&](const char* what, const pb::Hash32& parent, std::uint64_t count, std::uint64_t read) {
+        const OmitAsk o = ask_omissions(h[0], n, parent);
+        check(o.count == count && o.one_by_one == count && o.read == read,
+              std::string("omitside: ") + what + ": " + std::to_string(o.count) + " left out (" +
+                      std::to_string(count) + "), one by one " + std::to_string(o.one_by_one) + "; " +
+                      std::to_string(o.read) + " placements of a side path read (" + std::to_string(read) + ")");
+    };
+    row("the best tip (one, two, none)", best, 3, 0);
+    row("the fork (high, both, one, two, none)", fork, 5, 0);
+    row("a side path of 1 (high, both, two, none)", s7, 4, 2);
+    row("a side path of 2, both on it (high, two, none)", s8, 3, 4);
+    row("a side path of 4 (high, none)", s10, 2, 7);
+}
+
+// omitcost: what one omission question reads. A side path of 64 carriers from the fork at 1, each carrying R_MAX
+// receipts, below a best tip one position higher. No receipt pending: nothing read. 24, then 48 receipts pending that
+// no chain holds, their tips along the side path: the path's placements read once a question, all of them left out. At
+// the best tip: nothing read. The time of the last question is printed, not judged. V37_PATHB_OMIT_SIDE=<positions>
+// (by hand): a side path of that many positions, at most the longest the journal serves, and the pending set full.
+void omitcost() {
+    const std::uint64_t J = 1152, r_max = pb::kRuledLaneParams.r_max;
+    const std::uint64_t longest = J + pb::admit_j0(pb::kRuledLaneParams) - 1;
+    const char* by_hand = std::getenv("V37_PATHB_OMIT_SIDE");
+    const std::uint64_t len =
+            by_hand != nullptr ? std::clamp<std::uint64_t>(std::strtoull(by_hand, nullptr, 10), 2, longest) : 64;
+    const KatNet net;
+    KatNode n(net, J);
+    std::mt19937_64 rng(77);
+    const auto hb = [](std::uint64_t) { return kLaneB0; };
+    const std::vector<pb::Hash32> base = scaffold_chain(n, n.tree.genesis().id, 1, 0x91, hb);
+    const std::vector<pb::Hash32> main =
+            base.size() == 1 ? scaffold_chain(n, base[0], len + 1, 0x93, hb) : std::vector<pb::Hash32>{};
+    std::vector<pb::Hash32> side;
+    for (std::uint64_t i = 0; main.size() == len + 1 && side.size() == i && i < len; ++i) {
+        std::vector<pb::ReceiptBodyV3> carried;
+        for (std::uint64_t k = 0; k < r_max; ++k) carried.push_back(side_receipt(n, rng, base[0]).body);
+        const std::optional<pb::Hash32> id =
+                put_carrying(n, i == 0 ? base[0] : side.back(), 0x94, pb::WriteOutcome::SideBranch, carried);
+        if (id) side.push_back(*id);
+    }
+    if (side.size() != len) {
+        check(false, "omitcost: setup (a side path of " + std::to_string(len) + " carriers, " +
+                             std::to_string(side.size()) + " placed)");
+        return;
+    }
+    Harness h(net);
+    h.nodes.push_back(node_from(h, n, J, 0));
+    std::size_t made = 0;
+    const auto add = [&](std::size_t k) {
+        for (std::size_t i = 0; i < k; ++i)
+            pb::PathbNodeTestAccess::add_pending(h[0], side_receipt(n, rng, side[made++ % (side.size() - 1)]));
+    };
+    const std::uint64_t placed = len * (r_max + 1);
+    const OmitAsk q0 = ask_omissions(h[0], n, side.back());
+    add(24);
+    const OmitAsk q1 = ask_omissions(h[0], n, side.back());
+    add(24);
+    OmitAsk q2 = ask_omissions(h[0], n, side.back());
+    const OmitAsk qb = ask_omissions(h[0], n, main.back());
+    check(h[0].tree().best().id == main.back() && h[0].pending().size() == 48 && q0.count == 0 && q0.read == 0,
+          "omitcost: nothing pending: " + std::to_string(q0.read) + " placements read (0)");
+    check(q1.count == 24 && q2.count == 48 && q1.one_by_one == 24 && q2.one_by_one == 48 && q1.read == placed &&
+                  q2.read == placed,
+          "omitcost: 24, then 48 receipts pending: " + std::to_string(q1.count) + " and " + std::to_string(q2.count) +
+                  " left out; " + std::to_string(q1.read) + " and " + std::to_string(q2.read) + " placements read (" +
+                  std::to_string(placed) + ", the side path once a question)");
+    check(qb.count == qb.one_by_one && qb.read == 0,
+          "omitcost: at the best tip " + std::to_string(qb.count) + " left out, one by one " +
+                  std::to_string(qb.one_by_one) + "; " + std::to_string(qb.read) +
+                  " placements of a side path read (0)");
+    if (by_hand != nullptr) {
+        add(static_cast<std::size_t>(h[0].pending_cap()) - h[0].pending().size());
+        q2 = ask_omissions(h[0], n, side.back());
+    }
+    std::printf("  omitcost: a side path of %llu positions, %llu placements, %zu receipts pending: %llu left out, %llu "
+                "placements read, %.1f ms (the node lock holds it); every receipt looked up by itself %.1f ms\n",
+                static_cast<unsigned long long>(len), static_cast<unsigned long long>(placed), h[0].pending().size(),
+                static_cast<unsigned long long>(q2.count), static_cast<unsigned long long>(q2.read), q2.ms,
+                q2.one_by_one_ms);
+    check(q2.count == q2.one_by_one && q2.read == placed, "omitcost: the printed question reads the side path once");
 }
 
 // omithonest: an all-honest three-node run. A partition {A, B} | {C}: B's receipt rb is carried on
@@ -24913,8 +25490,9 @@ void jobring() {
 //   chain     the pool's chain arrives while the lane is suspended: it stays so until a template is built there; while
 //             the jobs are withdrawn: the lane stays open;
 //   idle      a node that waits and never gave a job suspends nothing;
-//   port      the miners' port of a start without the starting block's row: closed at every pass that holds no template,
-//             open with the first one, for the pool's first node and for a node that joins; it stays open.
+//   port      the miners' port of a start without the starting block's row: closed at every pass that has no job to give,
+//             open with the first one, for the pool's first node and for a node that joins; closed on a template with no
+//             seed, and on one that comes before the Monero view is level; it stays open.
 void launchjob() {
     const KatNet net;
     using Lane = ::c2pool::v37n::xmr::LaneSuspendState;
@@ -25174,7 +25752,7 @@ void launchjob() {
         start.without_row = true;
         const auto opens = [](PassRig& r, pb::MinersPort& p) {  // one pass, and the miners' port at its end
             r.pass(in_attempt(r.js.has_template()));
-            return p.due(r.js.has_template());
+            return p.due(r.js, r.h.mon_synced);
         };
         Harness g(net);
         g.kvs.push_back(std::make_unique<MemoryKv>());  // a store: the node is not caught up after a received carrier
@@ -25209,6 +25787,28 @@ void launchjob() {
         const bool again = opens(joins, joiner);
         check(!again && !joiner.later() && !joins.js.has_template() && open(joins),
               "launchjob: ... a later pass with no template leaves it open, and no miner is sent away");
+        // seed: a template whose Monero parent's seed is not held, on that node's chain
+        PassRig late(g, 0);
+        pb::MinersPort seedless(start);
+        late.no_seed.insert(g[0].make_template(g.now).p_r);
+        const bool blind = opens(late, seedless);
+        const bool held = late.js.has_template() && !late.js.has_template_seed() && late.mine_job() == 0;
+        late.no_seed.clear();
+        late.pass(in_check());
+        const bool given = seedless.due(late.js, g.mon_synced);
+        check(!blind && held && given && late.mine_job() != 0,
+              "launchjob: the miners' port on a template with no seed: closed, a login would get no job; open once the "
+              "seed is given to it");
+        // level: a template that did not wait for the node's own Monero view
+        PassRig early_work(g, 0);
+        pb::MinersPort walking(start);
+        g.mon_synced = false;
+        const bool unlevel = opens(early_work, walking);
+        const bool work = early_work.mine_job() != 0;
+        g.mon_synced = true;
+        const bool levels = opens(early_work, walking);
+        check(!unlevel && work && levels && !walking.later(),
+              "launchjob: the miners' port with a job before the Monero view is level: closed; open once it is level");
     }
 }
 
@@ -29048,6 +29648,8 @@ void hp_qbound() {
 //   metercharge  the relay's charge points (one unit per wire frame, unsolicited only); the removers of a peer's record
 //   nodeasks     the node's asks at the relay (the page's room, the parent asks, an asked id's end)
 //   relayasks    the relay's own asks (the missing-bodies fetch driven by test hooks)
+//   relayturns   what follows a relay ask with no answer: the next peer in turn, at most one ask per id per P-53, the
+//                late answer, the turn's end and its cap
 //   meterpace    the production meter against an honest stream at the real pace
 //   askcost      the asked record's cost at 113 peers x its capacity; the worst re-ask pass
 //   The node-ask record's capacity is 2 x the node's deferred cap (2 x P-47 = 2,304 here); the relay record 256.
@@ -29239,6 +29841,70 @@ void askrecords() {
         check(s0 == 0 && rec && s1 == 0 && r.slots() == 1 && r.holds(6, fv_id(912)) && !r.holds(6, fv_id(913)),
               "askrecords: the relay record: an ask to a forgotten peer, taken back at its refused send, leaves no "
               "per-peer slot; a live peer's slot with another id stays");
+    }
+    // The relay record's ends: one clock per id over all peers, started by its last ask; an ended ask withholds nothing
+    // and is still read as an answer; an ask taken back leaves the clock of the one before it
+    {
+        pb::RelayRecord r(4);
+        const pb::Hash32 x = fv_id(920);
+        (void)r.record(1, x, pb::RelayAsk::BodySet, 100);
+        (void)r.record(2, x, pb::RelayAsk::Fetch, 103);
+        r.sweep(111, 11);
+        const bool both = r.holds(1, x) && r.holds(2, x);
+        r.sweep(113, 11);
+        const bool held = r.holds(1, x) && r.holds(2, x);
+        r.sweep(114, 11);
+        const bool ended = !r.holds(1, x) && !r.holds(2, x) && r.size(1) == 1 && r.size(2) == 1;
+        const bool again = r.record(3, x, pb::RelayAsk::Fetch, 114);
+        const bool runs = r.holds(1, x) && r.holds(3, x);
+        r.unrecord(3, x);
+        const bool back = !r.holds(1, x) && r.size(3) == 0 && r.last(x) == std::make_pair(std::uint64_t{103}, std::uint64_t{2});
+        const std::optional<pb::RelayAsk> k = r.take(1, x);
+        check(both && held && ended && again && runs && back && k == pb::RelayAsk::BodySet && r.size(1) == 0 && r.size(2) == 1,
+              "askrecords: the relay record: an id asked of two peers at 100 and 103 runs for both until 114, then for none; "
+              "its entries stay and keep their kind; an ask of a third peer taken back leaves it ended");
+    }
+    // The relay record at its size: the oldest ended ask goes first, a clear only when none has ended
+    {
+        pb::RelayRecord r(4);
+        for (std::uint64_t i = 0; i < 4; ++i) (void)r.record(1, fv_id(930 + i), pb::RelayAsk::Fetch, 100 + i);
+        r.sweep(112, 11);  // 930 and 931 ended
+        (void)r.record(1, fv_id(940), pb::RelayAsk::Fetch, 112);
+        const bool one = r.size(1) == 4 && r.clears() == 0 && !r.last(fv_id(930)) && r.last(fv_id(931));
+        (void)r.record(1, fv_id(941), pb::RelayAsk::Fetch, 112);
+        const bool two = r.size(1) == 4 && r.clears() == 0 && !r.last(fv_id(931)) && r.holds(1, fv_id(932));
+        const bool full = !r.room(1, fv_id(942)) && r.room(1, fv_id(932));
+        (void)r.record(1, fv_id(942), pb::RelayAsk::Fetch, 112);
+        check(one && two && full && r.size(1) == 1 && r.clears() == 1 && r.holds(1, fv_id(942)),
+              "askrecords: the relay record at its size: a NEW id takes the place of the oldest ended ask, twice; with none "
+              "ended it has no room and clears");
+    }
+    // What waits in turn: one id an object, the ids due P-53 after their last ask, the cap
+    {
+        const auto o = [](std::uint64_t i) { return fv_id(950 + i); };
+        const auto x = [](std::uint64_t i) { return fv_id(960 + i); };
+        const auto all = [](const pb::Hash32&) { return true; };
+        pb::RelayTurns t(3);
+        for (std::uint64_t i = 0; i < 4; ++i) t.wait(o(i), x(i), pb::RelayAsk::Fetch, 100, 1);
+        const bool cap = t.size() == 3 && t.over() == 1 && t.objects() == 3;
+        const std::size_t d110 = t.due(110, 11, all).size();
+        const std::vector<pb::RelayTurns::Due> d111 = t.due(111, 11, all);
+        const bool order = d110 == 0 && d111.size() == 3 && d111[0].id == x(1) && d111[2].id == x(3);
+        (void)t.asked(x(1), 2, 111);
+        t.wait(o(2), x(1), pb::RelayAsk::Fetch, 100, 1);  // o2 waits for x1 now: x2 leaves
+        const std::vector<pb::RelayTurns::Due> again = t.due(111, 11, all);
+        const bool moved = t.size() == 2 && again.size() == 1 && again[0].id == x(3);
+        const std::vector<pb::RelayTurns::Due> d122 = t.due(122, 11, [&](const pb::Hash32& a) { return a != o(3); });
+        const bool gone = d122.size() == 1 && d122[0].id == x(1) && d122[0].peer == 2 && t.size() == 1 && t.objects() == 2;
+        t.answered(x(1));
+        const bool judged = t.due(122, 11, all).empty() && t.due(132, 11, all).empty() && t.due(133, 11, all).size() == 1;
+        t.leave(o(1));
+        const bool one = t.size() == 1;
+        t.leave(o(2));
+        check(cap && order && moved && gone && judged && one && t.size() == 0 && t.objects() == 0,
+              "askrecords: the turn: past its cap the id longest in turn leaves; an id is due 11 s after its last ask; an "
+              "object that waits for another id, or is parked no more, takes its id out with it; an answer starts the clock "
+              "again");
     }
     // An id held by 113 peers; 112 leave by a reply (erase), a refused send (unrecord) and a link's down
     // (forget_peer), in turn: its holders' list keeps fewer than 4 x its holders' slots at every step, 3 at most for the
@@ -29741,7 +30407,11 @@ void relayasks() {
         const bool unsent = g.rv().relay_asked_of(pl) == r0;
         g.rv().test_request_carrier(pl, fv_id(6002));
         g.step_s(15);  // the node's clock past abandon_timeout_s
-        const bool waits = g.rv().relay_asked_of(pl) == r0 + 1;
+        const bool stays = g.rv().relay_asked_of(pl) == r0 + 1;
+        const std::uint64_t f15 = tap.frames[g.l.node];
+        g.rv().test_request_carrier(pl, fv_id(6002));
+        g.w.run();
+        const bool ends = tap.frames[g.l.node] == f15 + 1 && g.rv().relay_asked_of(pl) == r0 + 1;
         // a body-set id survives its frame's re-run: L's carrier parked at V (its parent withheld), run again
         bool drop = true;  // L's floods and V's asks to L cleared in flight
         tap.drop = [&](FakeWire::Msg& m) {
@@ -29757,24 +30427,29 @@ void relayasks() {
         g.w.run();
         const int k_rerun = g.rv().test_carrier_reply(pl, frame_at(g.h, g.l.node, c[3]));
         drop = false;
-        // the size: 256 at the default
+        // the size: 256 at the default; the asks that ended leave first, then the record clears
         const std::size_t r1 = g.rv().relay_asked_of(pl);
         for (std::uint64_t i = 0; r1 + i < 256; ++i) g.rv().test_request_carrier(pl, fv_id(7000 + i));
         const bool full = g.rv().relay_asked_of(pl) == 256 && g.rv().relay_clears() == 0;
         g.rv().test_request_carrier(pl, fv_id(7999));
+        const bool ended_first = g.rv().relay_asked_of(pl) == 256 && g.rv().relay_clears() == 0;
+        std::uint64_t more = 0;
+        while (g.rv().relay_clears() == 0 && more <= r1) g.rv().test_request_carrier(pl, fv_id(8200 + more++));
         const bool cleared = g.rv().relay_asked_of(pl) == 1 && g.rv().relay_clears() == 1;
-        std::printf("  relayasks: caught %d; dup %d; kinds %d %d; both %d; unsent %d; waits %d; rerun %d (%zu parked); "
-                    "full %d, cleared %d\n",
-                    caught ? 1 : 0, dup ? 1 : 0, k_set, k_fetch, both ? 1 : 0, unsent ? 1 : 0, waits ? 1 : 0, k_rerun,
-                    ds.size(), full ? 1 : 0, cleared ? 1 : 0);
+        std::printf("  relayasks: caught %d; dup %d; kinds %d %d; both %d; unsent %d; stays %d, ends %d; rerun %d (%zu "
+                    "parked); full %d, ended first %d, cleared %d (after %llu more of %zu)\n",
+                    caught ? 1 : 0, dup ? 1 : 0, k_set, k_fetch, both ? 1 : 0, unsent ? 1 : 0, stays ? 1 : 0, ends ? 1 : 0,
+                    k_rerun, ds.size(), full ? 1 : 0, ended_first ? 1 : 0, cleared ? 1 : 0, (unsigned long long)more, r1);
         check(caught && dup, "relayasks: duplicates suppressed: a second ask of a recorded id is not sent");
         check(k_set == 2 && k_fetch == 1, "relayasks: the kind is kept: a body-set reply classed as a body set, a fetch "
                                           "reply as solicited");
         check(both, "relayasks: an id in both records leaves both at its reply");
         check(unsent, "relayasks: a relay ask whose frame the link did not take leaves no entry");
-        check(waits, "relayasks: a relay id has no time end (recorded past abandon_timeout_s)");
+        check(stays && ends, "relayasks: a relay ask ends at abandon_timeout_s: it withholds no more, and its entry stays");
         check(!ds.empty() && k_rerun == 2, "relayasks: a body-set id is not ended by its frame's re-run");
-        check(full && cleared, "relayasks: the relay record clears at 256 (a NEW id at a full record), not before");
+        check(full && ended_first && cleared,
+              "relayasks: at 256 a NEW id takes the place of an ended ask; the relay record clears when none has ended, not "
+              "before");
     } while (false);
     // A withheld receipt ask leaves its `may` unspent; an unanswered id's re-ask after a clear
     do {
@@ -29820,7 +30495,8 @@ void relayasks() {
         check(caught && f1 - f0 == 1 && f2 - f1 == 4 && f3 == f2 && f4 - f3 == 1,
               "relayasks: a receipt's ask withheld while its id is in flight records no `may`: after a clear it asks "
               "at its next run, while the receipt that asked first does not (its `may` spent)");
-        // An unanswered id is asked again of its peer only after its record clears; the link's down ends it
+        // While its ask runs an unanswered id is asked again of its peer only after its record clears; the link's down
+        // ends it
         const pb::Hash32 y = fv_id(8100);
         g.rv().test_request_carrier(pl, y);
         g.rv().test_request_carrier(pl, y);
@@ -29833,8 +30509,8 @@ void relayasks() {
         g.w.links[g.v.node]->disconnect(pl);
         g.w.run();
         check(f5 - f4 == 1 && f6 - f5 == 5 && g.rv().relay_asked_of(pl) == 0,
-              "relayasks: an unanswered id is not asked again of its peer while recorded; asked again after that peer's "
-              "relay record clears; the link's down ends the record");
+              "relayasks: an unanswered id is not asked again of its peer while its ask runs; asked again after that "
+              "peer's relay record clears; the link's down ends the record");
     } while (false);
     // The same id asked of another peer through that peer's own path; not again while recorded there
     {
@@ -29857,6 +30533,153 @@ void relayasks() {
         const std::uint64_t m2 = tap.frames[g.m.node];
         check(m1 - m0 == 1 && m2 == m1, "relayasks: an id in flight to A is still asked of B through B's own path "
                                         "(one ask), and not again of B while recorded there");
+    }
+}
+
+void relayturns() {
+    using Asks = std::vector<std::pair<std::uint64_t, std::size_t>>;  // (time, the peer) of every ask of one id, lost
+    const auto lose = [](FvRig& g, const pb::Hash32& x, Asks& asks) {
+        g.w.edit = [&g, &asks, x](FakeWire::Msg& m) {
+            if (m.from != g.v.node || m.f.empty() || m.f[0] != pb::kOpFcGetCarrier) return;
+            pb::GetCarrier q;
+            if (pb::decode_fc_getcarrier(m.f, g.h[g.v.node].config().identity.chain_id, pb::kRuledLaneParams, q).ok()
+                && std::find(q.ids.begin(), q.ids.end(), x) != q.ids.end())
+                asks.emplace_back(g.h.now, m.to);
+            m.f.clear();
+        };
+    };
+    // The bodies of L's best carrier and of its parent as FB_RECEIPTS frames (what a parked receipt is made of)
+    const auto receipt_frames = [](FvRig& g) {
+        std::vector<std::vector<std::uint8_t>> out;
+        const pb::CarrierNode* n = &g.h[g.l.node].tree().best();
+        for (int i = 0; i < 2 && n != nullptr; ++i, n = g.h[g.l.node].tree().find(n->parent))
+            if (const pb::CarrierBodyV3* b = g.h[g.l.node].bodies().get(n->id))
+                out.push_back(pb::encode_fb_receipts(g.h[g.l.node].config().identity.chain_id,
+                                                     std::vector<pb::ReceiptBodyV3>{b->own}, pb::kRuledLaneParams)
+                                      .value_or(std::vector<std::uint8_t>{}));
+        return out;
+    };
+    // A real frame, a pool of two: the only peer's answer is lost once; it is asked again after P-53, past the rule that
+    // asks it once for that frame, and the frame is placed; then nothing more is asked
+    {
+        const TipFetch t = relay_tip_fetch(true, 1);
+        const std::uint64_t gap = t.asks.size() == 2 ? t.asks[1] - t.asks[0] : 0;
+        std::printf("  relayturns two nodes: setup %d; asks %zu, %llu s apart; placed %d; later asks %zu, ids in turn %zu\n",
+                    t.setup ? 1 : 0, t.asks.size(), (unsigned long long)gap, t.placed ? 1 : 0, t.asks_later, t.turns_left);
+        check(t.setup && t.asks.size() == 2 && gap == pb::kAbandonTimeoutDefault && t.turn_asks == 1 && t.placed,
+              "relayturns: a pool of two: the walked carrier's bodies asked again of the same peer 11 s after the lost ask; "
+              "the frame placed (" + std::to_string(t.asks.size()) + " asks, " + std::to_string(gap) + " s apart)");
+        check(t.asks_later == 0 && t.turns_left == 0 && t.strikes == 0 && t.bans == 0,
+              "relayturns: once the frame is placed nothing more is asked in 25 s; no strike, no ban");
+    }
+    // Three nodes, both peers silent: a receipt from L waits for x, one from M (3 s later) for the same x
+    {
+        FvRig g(nullptr, true);
+        (void)g.mine(4, 7300);
+        g.w.connect(g.l.node, g.v.node);
+        g.w.connect(g.m.node, g.v.node);
+        const bool caught = g.catch_up(200);
+        const std::vector<std::vector<std::uint8_t>> fr = receipt_frames(g);
+        if (!caught || fr.size() != 2) {
+            check(false, "relayturns: setup (V on L's tip, two of L's bodies)");
+            return;
+        }
+        const std::uint64_t pl = g.at_v(g.l), pm = g.at_v(g.m);
+        const pb::Hash32 x = fv_id(9100);
+        Asks asks;
+        lose(g, x, asks);
+        const std::uint64_t t0 = g.h.now;
+        g.rv().test_receipt_asks(pl, block_id(0x71, 1), fr[0], pb::Missing::Bodies, x);
+        g.w.run();
+        g.step_s(3);
+        g.rv().test_receipt_asks(pm, block_id(0x71, 2), fr[1], pb::Missing::Bodies, x);
+        g.w.run();
+        g.step_s(44);
+        std::string seq;
+        for (const auto& [at, to] : asks) seq += (seq.empty() ? "" : " ") + std::to_string(at - t0) + (to == g.l.node ? "L" : "M");
+        const pb::PathbRelayStats& st = g.rv().stats();
+        std::printf("  relayturns three nodes: asks of x in 47 s (s, peer): %s; strikes %llu, bans %llu, links %zu\n", seq.c_str(),
+                    (unsigned long long)st.strikes.load(), (unsigned long long)st.bans.load(), g.rv().ready_peers().size());
+        check(seq == "0L 3M 14L 25M 36L 47M",
+              "relayturns: M's own frame asks M at once, as before; from then on one ask of x per 11 s, to L and M in turn, "
+              "though both records hold it (" + seq + ")");
+        check(st.strikes.load() == 0 && st.bans.load() == 0 && st.drops.load() == 0 && g.rv().ready_peers().size() == 2,
+              "relayturns: the silent peers are neither struck nor dropped");
+        // An ask nobody waits for is not repeated
+        const pb::Hash32 y = fv_id(9101);
+        Asks alone;
+        lose(g, y, alone);
+        g.rv().test_request_carrier(pl, y);
+        g.w.run();
+        g.step_s(30);
+        check(alone.size() == 1, "relayturns: an ask no parked object waits for is not repeated (" +
+                                         std::to_string(alone.size()) + " in 30 s)");
+    }
+    // A late answer: 15 s after a body-set ask, a fetch and a second fetch, L's answers come
+    {
+        FvRig g;
+        (void)g.mine(6, 7400);
+        g.w.connect(g.l.node, g.v.node);
+        const bool caught = g.catch_up(200);
+        const std::uint64_t pl = g.at_v(g.l);
+        std::vector<pb::Hash32> c;
+        for (const pb::CarrierNode* n = &g.h[g.l.node].tree().best(); n != nullptr && n->pos > 0 && c.size() < 3;
+             n = g.h[g.l.node].tree().find(n->parent))
+            c.push_back(n->id);
+        if (!caught || c.size() != 3) {
+            check(false, "relayturns: setup (three of L's carriers)");
+            return;
+        }
+        Asks asks;
+        lose(g, c[0], asks);
+        g.rv().test_request_body_set(pl, c[0]);
+        g.rv().test_request_carrier(pl, c[1]);
+        g.rv().test_request_carrier(pl, c[2]);
+        g.w.run();
+        g.step_s(15);
+        const int k_set = g.rv().test_carrier_reply(pl, frame_at(g.h, g.l.node, c[0]));
+        const int k_fetch = g.rv().test_carrier_reply(pl, frame_at(g.h, g.l.node, c[1]));
+        const std::uint64_t n0 = g.rv().stats().frame_carrier_charged.load();
+        g.push(g.l.node, frame_at(g.h, g.l.node, c[2]));
+        const std::uint64_t n1 = g.rv().stats().frame_carrier_charged.load();
+        g.push(g.l.node, frame_at(g.h, g.l.node, c[2]));
+        const std::uint64_t n2 = g.rv().stats().frame_carrier_charged.load();
+        check(k_set == 2 && k_fetch == 1 && n1 == n0 && n2 == n1 + 1,
+              "relayturns: an answer 15 s after its ask is read as before: a body set as a body set, a fetch as solicited, no "
+              "unit of the meter; the same frame unasked costs one (" + std::to_string(k_set) + " " + std::to_string(k_fetch) +
+                      ", +" + std::to_string(n1 - n0) + ", +" + std::to_string(n2 - n1) + ")");
+    }
+    // The cap: one id more than the deferred store holds frames, each waited for by a receipt of its own
+    {
+        FvRig g(nullptr, true);
+        (void)g.mine(4, 7500);
+        g.w.connect(g.l.node, g.v.node);
+        g.w.connect(g.m.node, g.v.node);
+        const bool caught = g.catch_up(200);
+        const std::vector<std::vector<std::uint8_t>> fr = receipt_frames(g);
+        if (!caught || fr.size() != 2) {
+            check(false, "relayturns: setup (the cap)");
+            return;
+        }
+        Asks none;
+        lose(g, fv_id(9200), none);
+        const std::uint64_t cap = g.h[g.v.node].deferred_cap(), pl = g.at_v(g.l);
+        for (std::uint64_t i = 0; i <= cap; ++i)
+            g.rv().test_receipt_asks(pl, block_id(0x72, i), fr[0], pb::Missing::Bodies, fv_id(9200 + i));
+        g.w.run();
+        const std::size_t in_turn = g.rv().relay_turns();
+        const std::uint64_t over = g.rv().relay_turns_over(), a0 = g.rv().stats().relay_turn_asks.load();
+        g.step_s(10);
+        const std::uint64_t early = g.rv().stats().relay_turn_asks.load() - a0;
+        g.step_s(11);
+        const std::uint64_t pass = g.rv().stats().relay_turn_asks.load() - a0;
+        std::printf("  relayturns cap: %llu ids: in turn %zu, left %llu; asks in turn in 10 s %llu, in 21 s %llu\n",
+                    (unsigned long long)(cap + 1), in_turn, (unsigned long long)over, (unsigned long long)early,
+                    (unsigned long long)pass);
+        check(in_turn == cap && over == 1 && early == 0 && pass > 0 && pass <= cap,
+              "relayturns: " + std::to_string(cap + 1) + " ids that wait: " + std::to_string(in_turn) +
+                      " in turn, the bound of the parents' asks, one left as before; at most one ask of each in 11 s (" +
+                      std::to_string(pass) + ")");
     }
 }
 
@@ -30087,6 +30910,7 @@ int main(int argc, char** argv) {
                                 {"own", own_share, 0},
                                 {"m23", m23, 0},
                                 {"restart", restart, 1},
+                                {"fiveshares", fiveshares, 0},
                                 {"n5", n5, 0},
                                 {"hold", hold_kind2, 0},
                                 {"c48", c48, 0},
@@ -30107,6 +30931,7 @@ int main(int argc, char** argv) {
                                 {"tokens", tokens, 0},
                                 {"receive", receive, 3},
                                 {"hellobound", hellobound, 0},
+                                {"refusedorder", refusedorder, 0},
                                 {"base", base, 0},
                                 {"boundary", boundary, 1},
                                 {"timers", timers, 0},
@@ -30214,6 +31039,8 @@ int main(int argc, char** argv) {
                                 {"omitopen", omitopen, 1},
                                 {"omitcompete", omitcompete, 0},
                                 {"omitwalk", omitwalk, 0},
+                                {"omitside", omitside, 0},
+                                {"omitcost", omitcost, 0},
                                 {"omithonest", omithonest, 0},
                                 {"relayswitchlog", relayswitchlog, 0},
                                 {"relaybindswitch", relaybindswitch, 0},
@@ -30406,6 +31233,7 @@ int main(int argc, char** argv) {
                                 {"metercharge", metercharge, 2},
                                 {"nodeasks", nodeasks, 4},
                                 {"relayasks", relayasks, 4},
+                                {"relayturns", relayturns, 4},
                                 // meterpace: weight derived from its measured run time; alone in shard 0 (--plan=4)
                                 {"meterpace", meterpace, 1553},
                                 {"askcost", askcost, 5},

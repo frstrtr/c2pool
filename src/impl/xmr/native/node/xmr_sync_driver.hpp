@@ -134,6 +134,13 @@ struct SyncDriverConfig {
     // each ask doubles the wait from backoff_min_ms up to backoff_max_ms, and
     // the back-off resets as soon as the predicate clears (the peer served a
     // v16 block that connected).
+    // The predicate also names a peer whose chain leaves ours beyond the
+    // reorganisation horizon: a claim we cannot follow either. There the
+    // back-off only lets the other peers be asked in between. While every peer
+    // is flagged and waits there is nobody to ask in between: then those
+    // flagged for their depth alone are asked in turn, one every
+    // chain_request_timeout_ms, since any of them may be back on a chain we can
+    // take.
     std::uint64_t unproductive_backoff_min_ms = 5'000;
     std::uint64_t unproductive_backoff_max_ms = 300'000;
 
@@ -186,14 +193,17 @@ public:
     using RefetchFn = std::function<std::vector<Hash>()>;
     // FORK-FUSE-3: true for a peer whose blocks we cannot use (it sent an
     // above-version block and has not since served a v16 block that
-    // connected). {} = no peer is ever flagged (the pre-FORK-FUSE-3 driver).
+    // connected), or whose chain leaves ours too deep for us to follow.
+    // {} = no peer is ever flagged (the pre-FORK-FUSE-3 driver).
+    // `above_version`: which of them for the first reason; {} = all of them.
     using PeerFlagFn = std::function<bool(const PeerRef&)>;
 
     SyncDriver(IChainFetcher& fetcher, IChainServing& serving, IChainView& view,
                Hash genesis_id, BootedFn booted, RefetchFn refetch,
                RefetchFn bodies = {},
                SyncDriverConfig cfg = {},
-               PeerFlagFn unproductive = {})
+               PeerFlagFn unproductive = {},
+               PeerFlagFn above_version = {})
         : fetcher_(fetcher),
           serving_(serving),
           view_(view),
@@ -202,6 +212,7 @@ public:
           refetch_(std::move(refetch)),
           bodies_(std::move(bodies)),
           unproductive_(std::move(unproductive)),
+          above_version_(std::move(above_version)),
           cfg_(cfg) {}
 
     // One pass. MUST be called on the verify thread: it reads the index and
@@ -420,6 +431,18 @@ public:
                 ci = i;
         }
         if (skipped) ++stats_.unproductive_backoff_skips;
+        if (ci == peers.size() && all_flagged && above_version_) {
+            // Every peer waits: nobody is to be asked in between. Of those
+            // flagged for their depth alone, the one whose wait ends first (by
+            // turns, so a heavier claim keeps no other from being asked).
+            for (std::size_t i = 0; i < peers.size(); ++i) {
+                if (above_version_(peers[i].first)) continue;
+                if (peers[i].second.current_height <= st.header_frontier + 1) continue;
+                if (ci == peers.size()
+                    || backoff_.at(peers[i].first.addr).next_ms < backoff_.at(peers[ci].first.addr).next_ms)
+                    ci = i;
+            }
+        }
         if (ci == peers.size() || peers[ci].second.current_height <= st.header_frontier + 1) {
             in_flight_ = false;
             return;
@@ -515,6 +538,7 @@ private:
     RefetchFn      refetch_;
     RefetchFn      bodies_;      // #1680: bodiless fluffy parks; {} disables the fallback
     PeerFlagFn     unproductive_;   // FORK-FUSE-3: {} flags no peer
+    PeerFlagFn     above_version_;  // which of the flagged are so by an above-version block
     SyncDriverConfig cfg_;
 
     // FORK-FUSE-3: per flagged peer (by address), the current wait and when

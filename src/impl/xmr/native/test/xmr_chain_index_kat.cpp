@@ -21,7 +21,9 @@
 //                        reconstruction a fork point needs.
 //   C. POW GATE       -- the seam and its adapter, driven by a model verifier:
 //                        Accept / BelowTarget / SeedMissing / VerifierDown, one
-//                        re-key per epoch, and a branch-local seed at an edge.
+//                        re-key per epoch, and a branch-local seed at an edge;
+//                        the block's own key alone before its hash, the next
+//                        epoch's after an accepted block on the best tip.
 //   D. FORK CHOICE    -- the decision table: strictly-greater switches, equal
 //                        keeps first-seen, equal with our own block switches
 //                        (D-14 PREFER-OWN), less never switches.
@@ -48,7 +50,12 @@
 //                        snapshot below the tip exact).
 //   K. NEAR-TIP       -- a bodiless push resolved when its parent connects is
 //                        listed for a bodies fetch and is not peeled by a failed
-//                        switch; a held parent keeps its children's edges.
+//                        switch; a held parent keeps its children's edges; a
+//                        block that waits for its bodies is hashed once; a held
+//                        block is judged again while its proof of work is
+//                        unchecked, beyond the horizon and when its parent
+//                        comes again; a parent asked for again that the horizon
+//                        turns away is asked for no more.
 //   L. ROWS FLOOR     -- the rows a consumer still needs stay over the count,
 //                        in the store, in the index and across a snapshot; the
 //                        floor goes up only; an image with more rows than its
@@ -191,6 +198,7 @@ public:
 
     bool prefetch_epoch(const Hash& current, const std::optional<Hash>& next) {
         if (down_) return false;
+        if (refuse_new_next && next && !seed_resident(*next)) return false;
         ++rekeys;
         cur_ = current;
         nxt_ = next;
@@ -215,6 +223,7 @@ public:
     }
 
     std::vector<std::vector<std::uint8_t>> below;   // hashing blobs whose proof of work is below target
+    bool refuse_new_next = false;                   // the build of a next key that is not held fails
 
     void fail_next(bool v) { fail_next_ = v; }
     void set_down(bool v)  { down_ = v; }
@@ -240,6 +249,7 @@ public:
     bool seed_resident(const Hash&) const override { return resident; }
     PowVerdict verify(const std::uint8_t*, std::size_t, const Hash&, const U128&,
                       Hash&) override {
+        ++verifies;
         return verdict;
     }
     RandomXMode mode() const override { return RandomXMode::LightInterpreter; }
@@ -248,6 +258,7 @@ public:
     bool          resident       = true;
     bool          prefetch_fails = false;
     std::uint64_t prefetches     = 0;
+    std::uint64_t verifies       = 0;
 };
 
 // =============================================================================
@@ -581,6 +592,76 @@ static void test_pow_gate() {
     checkf(std::string(to_string(VerificationLevel::L4PrunedAuthenticated))
                == "L4-pruned-authenticated",
            "pow: the pinned level is not L4");
+}
+
+// Which key the gate builds, and when. A height inside the lag window (the next epoch's key block is on the chain), two
+// seeds: S0 of the running epoch, S1 of the next. (1) nextafteraccept: a block below its target has its own key built,
+// not the next one; an accepted block has the next one built after it, once. (2) nextbestonly: an accepted block that
+// does not stand on the best tip has no next key built; the next one on the tip has. (3) nextfails: the next key's
+// build fails: the block stays accepted, and the build is asked again. (4) nextkeykept: both keys held, a branch with a
+// seed of its own: its key is built and the next epoch's stays.
+static void test_gate_keys() {
+    const Hash S0 = fake_id(0), S1 = fake_id(SEEDHASH_EPOCH_BLOCKS), own = fake_id(990), branch = fake_id(77);
+    const PowGate::SeedLookup lookup = [&](std::uint64_t h, const Hash& parent) -> std::optional<Hash> {
+        if (h == 0) return parent == branch ? own : S0;
+        return h == SEEDHASH_EPOCH_BLOCKS ? std::optional<Hash>(S1) : std::nullopt;
+    };
+    const std::uint64_t h = SEEDHASH_EPOCH_BLOCKS + 10;
+    const std::vector<std::uint8_t> blob(76, 0x11);
+    const U128 d = u128_of(1000, 0);
+    const Hash on = fake_id(5);
+    {
+        ModelVerifier mv;
+        LightVerifierPowSource<ModelVerifier> src(mv);
+        PowGate gate(src, lookup);
+        mv.fail_next(true);
+        const PowGate::Result bad = gate.check(h, on, blob, d);
+        checkf(bad.verdict == PowVerdict::BelowTarget && mv.rekeys == 1 && mv.seed_resident(S0)
+                   && !mv.seed_resident(S1),
+               "nextafteraccept: a block below its target: %s, %llu keys built (1, its own), the next epoch's %d (0)",
+               to_string(bad.verdict), static_cast<unsigned long long>(mv.rekeys), mv.seed_resident(S1) ? 1 : 0);
+        mv.fail_next(false);
+        const PowGate::Result good = gate.check(h, on, blob, d);
+        const PowGate::Result more = gate.check(h, on, blob, d);
+        checkf(good.verdict == PowVerdict::Accept && good.rekeyed && !more.rekeyed && mv.rekeys == 2
+                   && gate.rekeys() == 2 && mv.seed_resident(S0) && mv.seed_resident(S1),
+               "nextafteraccept: an accepted block, then another: %llu keys built (2), the next epoch's %d (1)",
+               static_cast<unsigned long long>(mv.rekeys), mv.seed_resident(S1) ? 1 : 0);
+
+        const PowGate::Result br = gate.check(h, branch, blob, d, /*extends_best=*/false);
+        checkf(br.verdict == PowVerdict::Accept && mv.rekeys == 3 && mv.seed_resident(own) && mv.seed_resident(S1),
+               "nextkeykept: a branch with a seed of its own: %llu keys built (3), the next epoch's still held %d (1)",
+               static_cast<unsigned long long>(mv.rekeys), mv.seed_resident(S1) ? 1 : 0);
+    }
+    {
+        ModelVerifier mv;
+        LightVerifierPowSource<ModelVerifier> src(mv);
+        PowGate gate(src, lookup);
+        const PowGate::Result alt = gate.check(h, on, blob, d, /*extends_best=*/false);
+        const std::uint64_t after_alt = mv.rekeys;
+        const PowGate::Result tip = gate.check(h, on, blob, d, /*extends_best=*/true);
+        checkf(alt.verdict == PowVerdict::Accept && tip.verdict == PowVerdict::Accept && after_alt == 1
+                   && mv.rekeys == 2 && mv.seed_resident(S1),
+               "nextbestonly: keys built after an accepted alternative %llu (1), after a block on the tip %llu (2)",
+               static_cast<unsigned long long>(after_alt), static_cast<unsigned long long>(mv.rekeys));
+    }
+    {
+        ModelVerifier mv;
+        LightVerifierPowSource<ModelVerifier> src(mv);
+        PowGate gate(src, lookup);
+        mv.refuse_new_next = true;
+        const PowGate::Result r1 = gate.check(h, on, blob, d);
+        const bool held1 = mv.seed_resident(S1);
+        const std::uint64_t counted1 = gate.rekeys();
+        mv.refuse_new_next = false;
+        const PowGate::Result r2 = gate.check(h, on, blob, d);
+        checkf(r1.verdict == PowVerdict::Accept && !held1 && counted1 == 1,
+               "nextfails: the next key's build failed: the block is %s (Accept), %llu re-keys counted (1)",
+               to_string(r1.verdict), static_cast<unsigned long long>(counted1));
+        checkf(r2.verdict == PowVerdict::Accept && mv.seed_resident(S1) && gate.rekeys() == 2,
+               "nextfails: the next block asked for it again: held %d (1), %llu re-keys counted (2)",
+               mv.seed_resident(S1) ? 1 : 0, static_cast<unsigned long long>(gate.rekeys()));
+    }
 }
 
 // =============================================================================
@@ -938,7 +1019,8 @@ static void test_reorg_refusals() {
                "refusal: a pre-anchor block was %s", to_string(r.outcome));
         checkf(idx.tip()->height == G::TEST_FIRST + 2, "refusal: the tip moved");
     }
-    // Beyond the bounded horizon.
+    // Beyond the bounded horizon: a branch that came without a peer (the relay proved its blocks) is judged and reaches
+    // the switch, which refuses it, journals it and alarms.
     {
         Fixture f(6, /*max_reorg=*/2);
         ChainIndex& idx = *f.idx;
@@ -947,7 +1029,7 @@ static void test_reorg_refusals() {
             const std::uint64_t h = G::TEST_FIRST + 2 + i;
             const std::uint64_t reward = idx.view().state().expected_base_reward();
             BlockEntry e = f.sibling(prev, h, static_cast<std::uint8_t>(20 + i), reward);
-            idx.offer_block(&f.peer_, e, false);
+            idx.offer_block(nullptr, e, false);
             prev = id_of(e);
         }
         checkf(idx.tip() && idx.tip()->id == f.main_ids.back(),
@@ -2035,8 +2117,168 @@ static void test_l9_bodies_missing_class() {
            to_string(r.outcome), static_cast<unsigned long long>(c.first), static_cast<unsigned long long>(c.second));
 }
 
+// N1. A BLOCK THAT WAITS FOR ITS BODIES IS HASHED ONCE. A, bodiless, stands on the tip T: NeedsBodies, one hash. A
+// second peer pushes it: no hash, still waiting. A branch of three from T's parent then takes the tip (its second block
+// has only the work of T and A), and T arrives again: T and A, both proven, are not hashed again.
+static void test_n1_bodiless_hashed_once() {
+    Fixture f(6);
+    ChainIndex& idx = *f.idx;
+    const PeerRef p5 = peer(5), p6 = peer(6);
+    const std::uint64_t h      = G::TEST_FIRST + 6;
+    const Hash          tip    = f.main_ids.back();
+    const std::uint64_t reward = idx.view().state().expected_base_reward();
+    const G::GoldenHeader& hb  = header_at(h);
+    const BlockEntry A = make_bodiless_block(hb.major_version, hb.minor_version, hb.timestamp, tip, 91, h, reward,
+                                             /*salt=*/9, /*ntx=*/1);
+    const std::uint64_t h0 = f.mv.hashes;
+    const OfferResult r1 = idx.offer_block(&p5, A, false);
+    const std::uint64_t h1 = f.mv.hashes;
+    const OfferResult r2 = idx.offer_block(&p6, A, false);
+    checkf(r1.outcome == OfferOutcome::NeedsBodies && h1 == h0 + 1 && r2.outcome == OfferOutcome::NeedsBodies
+               && r2.pow == PowVerdict::Accept && f.mv.hashes == h1 && has_id(idx.bodies_wanted(), id_of(A)),
+           "n1: a bodiless block twice: %s and %s, %llu hashes (1), still asked for %d", to_string(r1.outcome),
+           to_string(r2.outcome), static_cast<unsigned long long>(f.mv.hashes - h0),
+           has_id(idx.bodies_wanted(), id_of(A)) ? 1 : 0);
+    const BlockEntry R1 = f.sibling(f.main_ids[4], h - 1, /*salt=*/92, reward);
+    const BlockEntry R2 = f.sibling(id_of(R1), h, /*salt=*/93, reward);
+    const BlockEntry R3 = f.sibling(id_of(R2), h + 1, /*salt=*/94, reward);
+    idx.offer_block(&p5, R1, false);
+    idx.offer_block(&p5, R2, false);
+    const OfferResult rr = idx.offer_block(&p5, R3, false);
+    const std::optional<BlockEntry> T = idx.get_block_entry(tip, false);
+    const std::uint64_t h2 = f.mv.hashes;
+    const OfferResult rt = T ? idx.offer_block(&p6, *T, false) : OfferResult{};
+    checkf(rr.outcome == OfferOutcome::Reorged && T && rt.outcome == OfferOutcome::StoredAsAlt && f.mv.hashes == h2
+               && idx.have_block(id_of(A)) && idx.holds_verified(tip),
+           "n1: the tip that lost arrives again: %s after %s, %llu hashes (0), its bodiless child held %d",
+           to_string(rt.outcome), to_string(rr.outcome), static_cast<unsigned long long>(f.mv.hashes - h2),
+           idx.have_block(id_of(A)) ? 1 : 0);
+}
+
+// N2. deepheld: A HELD BLOCK WHOSE PROOF OF WORK WAS NOT CHECKABLE IS JUDGED WHEN IT ARRIVES AGAIN, HOWEVER DEEP. With
+// a horizon of 1, X stands on the seeded tip and is held unchecked; the best chain grows by three, so X's parent lies
+// beyond the horizon. X again, now checkable: judged and passed. A sibling that is not held is not judged.
+static void test_n2_deep_held_judged() {
+    ScriptedPowSource pow;
+    ChainIndexOptions o;
+    o.net             = XmrNet::Stagenet;
+    o.max_reorg_depth = 1;
+    ChainIndex idx(o, pow);
+    seed_stagenet(idx);
+    fakes::FakeFetcher fetcher;
+    idx.set_fetcher(&fetcher);
+    const PeerRef p4 = peer(4);
+    const Hash base = stagenet_seed_row().id;
+    const auto block = [&](const Hash& prev, std::uint64_t height, std::uint32_t nonce) {
+        const G::GoldenHeader& hdr = header_at(height);
+        return make_block(hdr.major_version, hdr.minor_version, hdr.timestamp, prev, nonce, height,
+                          idx.view().state().expected_base_reward());
+    };
+    const BlockEntry X = block(base, G::TEST_FIRST, 7), Y = block(base, G::TEST_FIRST, 8);
+    pow.verdict  = PowVerdict::SeedMissing;
+    pow.resident = true;
+    want(idx, p4, base, G::TEST_FIRST - 1, {id_of(X)});
+    const OfferResult r1 = idx.offer_block(&p4, X, false);
+    const bool unchecked = !idx.holds_verified(id_of(X));
+    pow.verdict = PowVerdict::Accept;
+    Hash prev = base;
+    for (std::uint64_t i = 0; i < 3; ++i) {
+        const BlockEntry e = block(prev, G::TEST_FIRST + i, static_cast<std::uint32_t>(20 + i));
+        idx.offer_block(&p4, e, false);
+        prev = id_of(e);
+    }
+    const std::uint64_t v0 = pow.verifies;
+    const OfferResult r2 = idx.offer_block(&p4, X, false);
+    const std::uint64_t v1 = pow.verifies;
+    const OfferResult r3 = idx.offer_block(&p4, Y, false);
+    checkf(r1.outcome == OfferOutcome::StoredAsAlt && unchecked && idx.tip()->height == G::TEST_FIRST + 2
+               && r2.outcome == OfferOutcome::StoredAsAlt && v1 == v0 + 1 && idx.holds_verified(id_of(X)),
+           "deepheld: a held, unchecked block 3 below the tip, horizon 1: %s, then %s (%s), %llu hashes (1)",
+           to_string(r1.outcome), to_string(r2.outcome), r2.why.c_str(), static_cast<unsigned long long>(v1 - v0));
+    checkf(r3.outcome == OfferOutcome::Rejected && !r3.peer_fault && !idx.have_block(id_of(Y))
+               && idx.deep_refused() == 1,
+           "deepheld: its sibling, not held: %s, %llu not judged (1)", to_string(r3.outcome),
+           static_cast<unsigned long long>(idx.deep_refused()));
+}
+
+// N2b. childheld: A HELD CHILD KEEPS ITS VERDICT ONLY IF ITS WORK PASSED. On the seeded tip the best chain has two
+// blocks; R stands on the first, proven; X on R was asked for and is held, its proof of work not checkable. R arrives
+// again: no hash for R, one for X. It passes: X's branch, the heavier one, takes the tip. It fails: X goes and its
+// sender is struck.
+static void test_n2b_held_child_judged() {
+    for (const PowVerdict v : {PowVerdict::Accept, PowVerdict::BelowTarget}) {
+        ScriptedPowSource pow;
+        ChainIndexOptions o;
+        o.net = XmrNet::Stagenet;
+        ChainIndex idx(o, pow);
+        seed_stagenet(idx);
+        fakes::FakeFetcher fetcher;
+        idx.set_fetcher(&fetcher);
+        const PeerRef p4 = peer(4), p5 = peer(5);
+        const auto block = [&](const Hash& prev, std::uint64_t height, std::uint32_t nonce) {
+            const G::GoldenHeader& hdr = header_at(height);
+            return make_block(hdr.major_version, hdr.minor_version, hdr.timestamp, prev, nonce, height,
+                              idx.view().state().expected_base_reward());
+        };
+        const std::uint64_t h = G::TEST_FIRST;
+        const BlockEntry E0 = block(stagenet_seed_row().id, h, 31), E1 = block(id_of(E0), h + 1, 32);
+        const BlockEntry R = block(id_of(E0), h + 1, 33), X = block(id_of(R), h + 2, 34);
+        idx.offer_block(&p5, E0, false);
+        idx.offer_block(&p5, E1, false);
+        const OfferResult r1 = idx.offer_block(&p5, R, false);
+        pow.verdict = PowVerdict::SeedMissing;
+        want(idx, p4, id_of(R), h + 1, {id_of(X)});
+        const OfferResult rx = idx.offer_block(&p4, X, false);
+        const bool held = idx.have_block(id_of(X)) && !idx.holds_verified(id_of(X)) && idx.tip()->id == id_of(E1);
+        pow.verdict = v;
+        const std::uint64_t v0 = pow.verifies;
+        idx.offer_block(&p5, R, false);
+        const std::uint64_t n = pow.verifies - v0;
+        const bool passed = v == PowVerdict::Accept;
+        const std::size_t struck = strikes_of(fetcher, p4);
+        checkf(r1.outcome == OfferOutcome::StoredAsAlt && rx.outcome == OfferOutcome::StoredAsAlt && held && n == 1
+                   && (passed ? idx.tip()->id == id_of(X) && struck == 0 : !idx.have_block(id_of(X)) && struck == 1),
+               "childheld: a held child of a proven block, unchecked, its parent again: %llu hashes (1); %s: held %d, on "
+               "the best chain %d, its sender struck %zu", static_cast<unsigned long long>(n), to_string(v),
+               idx.have_block(id_of(X)) ? 1 : 0, idx.tip()->id == id_of(X) ? 1 : 0, struck);
+    }
+}
+
+// N3. deepwantends, the refetch list: A PARENT ASKED FOR AGAIN THAT THE HORIZON TURNS AWAY IS ASKED FOR NO MORE. With a
+// horizon of 2, C, asked for, is parked and names its parent P, which stands two below the tip; the best chain grows by
+// one; P is pushed without its transactions. It is not judged, and it is on no list any more.
+static void test_n3_deep_parent_leaves_the_refetch_list() {
+    Fixture f(6, /*max_reorg=*/2);
+    ChainIndex& idx = *f.idx;
+    const PeerRef p4 = peer(4);
+    const std::uint64_t h      = G::TEST_FIRST + 4;
+    const std::uint64_t reward = idx.view().state().expected_base_reward();
+    const G::GoldenHeader& hp  = header_at(h);
+    const BlockEntry P = make_bodiless_block(hp.major_version, hp.minor_version, hp.timestamp, f.main_ids[3], 95, h,
+                                             reward, /*salt=*/95, /*ntx=*/1);
+    const BlockEntry C = f.sibling(id_of(P), h + 1, /*salt=*/96, reward);
+    want(idx, p4, f.main_ids[3], h - 1, {id_of(P), id_of(C)});
+    const OfferResult rc = idx.offer_block(&p4, C, false);
+    const std::size_t listed = idx.sync_telemetry().refetch_list;
+    const OfferResult rn = idx.offer_block(nullptr, f.sibling(f.main_ids.back(), h + 2, /*salt=*/97, reward), false);
+    const std::uint64_t h1 = f.mv.hashes;
+    const OfferResult rp = idx.offer_block(&p4, P, false);
+    checkf(rc.outcome == OfferOutcome::ParkedOrphan && listed == 1 && rn.outcome == OfferOutcome::Connected
+               && rp.outcome == OfferOutcome::Rejected && !rp.peer_fault && f.mv.hashes == h1,
+           "deepwantends: a parked block's parent, asked for again (%zu listed (1)), arrives 3 below the tip: %s (%s)",
+           listed, to_string(rp.outcome), rp.why.c_str());
+    checkf(idx.sync_telemetry().refetch_list == 0 && idx.refetch_wanted().empty()
+               && !has_id(idx.bodies_wanted(), id_of(P)),
+           "deepwantends: the parent: %zu on the refetch list (0), %zu asked for (0)",
+           idx.sync_telemetry().refetch_list, idx.refetch_wanted().size());
+}
+
 // =============================================================================
 int main() {
+    test_n1_bodiless_hashed_once();
+    test_n2_deep_held_judged();
+    test_n2b_held_child_judged();
+    test_n3_deep_parent_leaves_the_refetch_list();
     test_l1_unasked_orphan_refused();
     test_l4_wanted_beyond_window();
     test_l5_refetched_parent_parks();
@@ -2051,6 +2293,7 @@ int main() {
     test_wire_validation();
     test_row_store();
     test_pow_gate();
+    test_gate_keys();
     test_fork_choice_table();
     test_stagenet_replay();
     test_reorg_switch();

@@ -170,8 +170,10 @@ public:
     }
 
     // A switch that never started. Recorded with the same shape so that the
-    // operator reads one table, not two.
-    std::uint64_t refuse(const ReorgRecord& r, ReorgRefusal code, const std::string& why) {
+    // operator reads one table, not two. `judged` false: the branch was turned
+    // away by its depth alone, its work was never checked, so no alarm is
+    // counted whatever the code.
+    std::uint64_t refuse(const ReorgRecord& r, ReorgRefusal code, const std::string& why, bool judged = true) {
         ReorgRecord rec = r;
         rec.seq     = ++seq_;
         rec.phase   = ReorgPhase::Refused;
@@ -180,7 +182,7 @@ public:
         records_.push_back(std::move(rec));
         trim_();
         ++refused_;
-        if (reorg_refusal_is_alarm(code)) ++alarms_;
+        if (judged && reorg_refusal_is_alarm(code)) ++alarms_;
         return seq_;
     }
 

@@ -796,12 +796,14 @@ public:
     // open_state() evaluations since start.
     std::uint64_t open_state_calls() const noexcept { return open_state_calls_; }
     // The carried lists built since start (E3: one per carried_build call), the receipts keyed for them (one tiebreak
-    // per eligible receipt per build), and the walked ids copied out of the walks of carried_build and omissions_of
-    // (0: those two walks read the verdict only).
+    // per eligible receipt per build), the walked ids copied out of the walks of carried_build and omissions_of
+    // (0: those two walks read the verdict only), and the placements of side paths omissions_of read (each path once
+    // per call, however many receipts are pending).
     struct CarriedStats {
         std::uint64_t builds = 0;
         std::uint64_t keyed = 0;
         std::uint64_t walked_copied = 0;
+        std::uint64_t side_read = 0;
     };
     const CarriedStats& carried_stats() const noexcept { return carried_stats_; }
 
@@ -4381,7 +4383,8 @@ private:
     // S3b-4a walk from it (on the chain, or placed within J_0); never a receipt whose tip is the carrier's parent: it
     // competes for the carrier's own position, so the carrier could not carry it; never the carrier's own receipt, also
     // when a copy with its id holds another tip (a joined node does not run #12 for a tip below x1, D35)
-    // (carried_omissions; S2.3 #14).
+    // (carried_omissions; S2.3 #14). O((n + s) log s) for n receipts pending and s placements on the parent's side path
+    // (0 on the best chain), and the walks.
     std::uint64_t omissions_of(const AdmitResult& a) {
         const CarrierBodyV3& c = *a.carrier;
         if (c.carried.size() >= cfg_.p.r_max) return 0;
@@ -4397,13 +4400,18 @@ private:
         const AdmitEnv e = env();
         std::optional<OwnChain> chain;  // the walk from the parent, built at the first receipt that needs it
         std::optional<ClosureWalk> walk;
+        std::optional<LaneView::SidePlaced> side;  // the parent's side path, read at the first receipt that needs it
         std::vector<Hash32> known;
         for (const PendingReceipt* p : pending_.all()) {
             if (p->body.side.tip == parent) continue;  // competes for the carrier's own position
             if (p->id == own) continue;
             if (!open_at(H, p->h, cfg_.p.open_bins)) continue;
             if (!carried_upper_ok(p->h, h_c, cfg_.p.fresh_max)) continue;
-            if (pv.placed_open(p->id)) continue;
+            if (!side) {
+                side.emplace(pv.side_placed());
+                carried_stats_.side_read += side->size();
+            }
+            if (pv.placed_open(p->id, *side)) continue;
             if (!walk) {
                 chain.emplace(e, parent);
                 walk.emplace(e, *chain);

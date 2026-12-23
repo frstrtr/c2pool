@@ -789,8 +789,8 @@ static bool relay_options_of(const XmrNodeConfig& cfg, pb::PathbRelayOptions& ro
     return true;
 }
 
-// Can `host`:`port` be listened on now? Bound once and let go at once: "" or the reason. A host given by name and port 0
-// (any free one) are left to the listener itself.
+// Can `host`:`port` be listened on now? Bound once and let go at once: "" or a line for the log. A host given by name and
+// port 0 (any free one) are left to the listener itself.
 static std::string port_trial(const std::string& who, const std::string& host, std::uint16_t port) {
     sockaddr_in a{};
     a.sin_family = AF_INET;
@@ -800,11 +800,12 @@ static std::string port_trial(const std::string& who, const std::string& host, s
     if (fd < 0) return {};
     const int on = 1;
     (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);  // as both listeners set it
-    std::string why;
+    std::string line;
     if (::bind(fd, reinterpret_cast<const sockaddr*>(&a), sizeof a) != 0)
-        why = who + ": cannot listen on " + host + ":" + std::to_string(port) + ": " + std::strerror(errno);
+        line = "start: " + who + ": cannot listen on " + host + ":" + std::to_string(port) + " now: " + std::strerror(errno) +
+               ". The start goes on; if it is still so when this port is to open, the node stops then";
     ::close(fd);
-    return why;
+    return line;
 }
 
 // The stratum listener's options from the stratum flags.
@@ -983,19 +984,28 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             return 2;
         }
     }
-    {   // the relay flags and the two ports, before anything is started or written: the start may wait for hours before it
-        // comes to them
-        pb::PathbRelayOptions relay_try;
+    // the relay flags and the two ports, before anything is started or written: the start may wait for hours before it comes
+    // to them. A wrong flag and one port for both are refused. A port that cannot be opened now is a line, said again while
+    // the start waits: the node that holds it may just be stopping, or the address comes later. The bind itself decides
+    pb::PathbRelayOptions relay_try;
+    {
         std::string why;
-        if (relay_options_of(cfg, relay_try, why)) {
-            if (relay_try.listen) why = port_trial("relay", relay_try.listen_host, relay_try.listen_port);
-            if (why.empty()) why = port_trial("stratum", cfg.stratum_bind_host, cfg.stratum_bind_port);
-        }
+        if (relay_options_of(cfg, relay_try, why) && relay_try.listen)
+            why = pb::one_port_refusal(relay_try.listen_host, relay_try.listen_port, cfg.stratum_bind_host,
+                                       cfg.stratum_bind_port);
         if (!why.empty()) {
             std::printf("REFUSED: %s\n", why.c_str());
             return 2;
         }
     }
+    const auto say_ports = [&] {
+        if (relay_try.listen)
+            if (const std::string l = port_trial("relay", relay_try.listen_host, relay_try.listen_port); !l.empty())
+                std::printf("%s\n", l.c_str());
+        if (const std::string l = port_trial("stratum", cfg.stratum_bind_host, cfg.stratum_bind_port); !l.empty())
+            std::printf("%s\n", l.c_str());
+    };
+    say_ports();
 
     std::printf("c2pool-v37-xmr %s: Path B pool node, network=%s arm-order=%s\n", C2POOL_VERSION,
                 to_string(cfg.network), to_string(cfg.arm_order));
@@ -1157,6 +1167,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 if (!first && (cfg.status_every_s == 0 || now < last_wait_line_s + cfg.status_every_s)) return;
                 last_wait_line_s = now;
                 std::printf("%s\n", pb::start_line(r).c_str());
+                say_ports();
                 std::fflush(stdout);
             },
             [](const std::string& l) {
@@ -2162,7 +2173,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         };
         const pb::ServePassOut pass = pb::serve_pass(ops, serve_state, din);
         const bool gate_closed = pass.gate_closed;
-        if (miners_port.due(jobs.has_template())) {
+        if (miners_port.later() && miners_port.due(jobs, nn->index().sync_state().synced)) {
             if (const std::string e = open_miners_port(); !e.empty()) {
                 std::printf("REFUSED: %s\n", e.c_str());
                 port_refused = true;
@@ -2812,7 +2823,8 @@ static void print_help() {
             "  --pathb-body-keep <n>        carrier bodies and tree nodes kept below the best tip (positions)\n"
             "  --pathb-header-keep <n>      carrier headers kept below the best tip (positions)\n"
             "  --pathb-side-keep <n>        side headers and side views kept below the best tip (positions)\n"
-            "  --pathb-abandon-timeout <s>  a join request's next-frame timeout (default 11)\n"
+            "  --pathb-abandon-timeout <s>  how long this node waits for a peer's answer: a join request's next frame, a\n"
+            "                               carrier or its receipts asked for; then the next peer is asked (default 11)\n"
             "  --pathb-waiting-cap <n>      deferred carriers (default 1152)\n"
             "  --pathb-bucket-serve-cap <bytes>  FC_BUCKETS bytes served per request (default: the asker's rate left)\n"
             "  --pathb-claim-alarm-rate <r> claim-leaf alarms per peer per second (default and floor 1.7; raise only)\n"

@@ -261,8 +261,9 @@ struct PathbRelayStats {
     std::atomic<std::uint64_t> owner_queue_hwm{0}, owner_waits{0};  // the owner's event queue: high-water mark; reader waits
     std::atomic<std::uint64_t> stale_events{0}, reoffer_paused{0}, p15_drops{0}, p15_counted{0}, rx_failures{0};
     // the frame meter: unsolicited carrier frames charged; frames over a bucket (dropped and counted); the relay's own
-    // asks not sent again while recorded
+    // asks not sent again while they run; the asks of the next peer in turn after one ended unanswered
     std::atomic<std::uint64_t> frame_carrier_charged{0}, frame_dropped{0}, relay_asks_withheld{0};
+    std::atomic<std::uint64_t> relay_turn_asks{0};
     // RandomX on a seed not keyed (no alarm): the jobs held by seed, run again when it is keyed, evicted at the cap
     std::atomic<std::uint64_t> rx_not_keyed{0}, seed_held_released{0}, seed_held_evicted{0}, seed_key_failed{0};
     // held jobs dropped at their second tip event with their seed's keying failed and the seed not keyed (no strike, no
@@ -665,6 +666,7 @@ public:
                 }
             }
             if (link.out_host.empty()) link.remote_ip = links_.remote_ip(p);
+            else if (o_.discovery) link.good = book_.answered(link.out_host, link.out_port);
             post_from(p, [this, p, f, link] { handle_hello(p, f, link); }, [this, p, f, link] { hello_gone(p, f, link); });
             return;
         }
@@ -1075,7 +1077,8 @@ public:
         std::lock_guard<std::mutex> lk(kmtx_);
         return asked_.size(peer);
     }
-    // The relay's own asks kept for `peer`; the clears of that record; the node's asks recorded past the bound.
+    // The relay's own asks kept for `peer`, ended or not; the clears of that record; the node's asks recorded past the
+    // bound; the ids in turn, and those that left at the turn's cap.
     std::size_t relay_asked_of(std::uint64_t peer) const {
         std::lock_guard<std::mutex> lk(kmtx_);
         return relay_asked_.size(peer);
@@ -1083,6 +1086,14 @@ public:
     std::uint64_t relay_clears() const {
         std::lock_guard<std::mutex> lk(kmtx_);
         return relay_asked_.clears();
+    }
+    std::size_t relay_turns() const {
+        std::lock_guard<std::mutex> lk(kmtx_);
+        return turns_.size();
+    }
+    std::uint64_t relay_turns_over() const {
+        std::lock_guard<std::mutex> lk(kmtx_);
+        return turns_.over();
     }
     std::uint64_t asked_over() const {
         std::lock_guard<std::mutex> lk(kmtx_);
@@ -1100,6 +1111,30 @@ public:
     std::size_t frame_keys() const { return meter_.keys(); }
     std::uint32_t frame_live(std::uint64_t key) const { return meter_.live_links(key); }
     void set_test_up_mid(std::function<void(std::uint64_t)> f) { test_up_mid_ = std::move(f); }
+    // KATs: the HELLO `f` of link `p`, which this node dialed to host:port, arrives; it is judged while the link is open
+    // and the link's end is booked after it, or, `gone`, the other way round.
+    void test_dialed_hello(std::uint64_t p, const std::vector<std::uint8_t>& f, const std::string& host,
+                           std::uint16_t port, bool gone) {
+        {
+            std::lock_guard<std::mutex> lk(pmtx_);
+            PeerSt& s = peers_[p];
+            s.out_host = host;
+            s.out_port = port;
+        }
+        const auto end = [&] {
+            {
+                std::lock_guard<std::mutex> lk(pmtx_);
+                peers_.erase(p);
+            }
+            book_.mark_failed(host, port, clock_.wall_s());
+        };
+        receive(p, f);
+        if (gone) end();
+        pump();
+        if (!gone) end();
+    }
+    // KATs: false: an ended relay ask is not asked of the next peer (a leg that pins every frame on the wire).
+    void set_test_turns(bool on) { test_turns_ = on; }
     // KATs: a node ask of `ids` to `peer` (through node_send); the relay's own asks; the class of a carrier frame of
     // `peer` (0 none, 1 solicited, 2 body set); the asked record's room for `peer`; a parked receipt's asks (`key`,
     // parked on `m` and `fetch` as the relay parks a receipt job, then its asks: the same path a run of it takes).
@@ -1484,6 +1519,7 @@ private:
         std::string out_host;
         std::uint16_t out_port = 0;
         std::string remote_ip;
+        std::optional<rly::PeerBook::Answered> good;  // the dialed address as the book has it then, if it was good
     };
     static constexpr std::uint32_t kLegacyProbes = 3;
     struct Target {
@@ -2723,10 +2759,16 @@ private:
                 break;
             default: break;
         }
-        if (r.action != NodeAction::Parked || !r.admit.missing) return;
-        const Missing m = *r.admit.missing;
         const std::optional<Hash32> d =
                 digest ? std::optional<Hash32>(r.admit.digest != Hash32{} ? r.admit.digest : *digest) : std::nullopt;
+        const std::optional<Hash32> object = receipt ? receipt : d;  // what is parked, or was
+        if (r.action != NodeAction::Parked || !r.admit.missing) {
+            relay_wait_locked(object, std::nullopt, RelayAsk::Fetch, peer);
+            return;
+        }
+        const Missing m = *r.admit.missing;
+        std::optional<Hash32> body;  // the carrier or the body set it waits for, and that ask's kind
+        RelayAsk body_kind = RelayAsk::BodySet;
         if (d && rerun_cause(m)) index_parked_locked(m, r.admit.fetch, *d);
         std::set<std::tuple<std::uint64_t, Missing, Hash32>>* asked = nullptr;
         bool kept = true;
@@ -2752,9 +2794,12 @@ private:
                 if (may(r.admit.fetch)) request_tip_headers(to, r.admit.fetch_from, r.admit.fetch, d, receipt ? receipt : d);
                 break;
             case Missing::ClosureBodies:  // the relay record first: an id in flight to that peer is not asked again
+                body = r.admit.fetch;
                 if (!relay_withheld(to, r.admit.fetch) && may(r.admit.fetch)) request_body_set(to, r.admit.fetch, d);
                 break;
             case Missing::Bodies:
+                body = r.admit.fetch;
+                body_kind = RelayAsk::Fetch;
                 if (!relay_withheld(to, r.admit.fetch) && may(r.admit.fetch)) request_carrier(to, r.admit.fetch);
                 break;
             case Missing::TipBodies: {
@@ -2777,6 +2822,7 @@ private:
                 fx.bans_why.resize(fx.bans.size());
                 fx.strikes.insert(fx.strikes.end(), wb.struck.begin(), wb.struck.end());
                 if (!wb.need_bodies.empty()) {  // the relay record before the node's C-6 record and `may`
+                    body = wb.need_bodies.front();  // the lowest: the ones above it wait for it
                     std::vector<Hash32> todo;
                     for (const Hash32& id : wb.need_bodies)
                         if (!relay_withheld(to, id)) todo.push_back(id);
@@ -2802,7 +2848,67 @@ private:
                 break;
             default: break;  // ParentUnknown: the node's own FC_GETCARRIER; MissingRef: a served bucket's references
         }
+        relay_wait_locked(object, kept ? body : std::nullopt, body_kind, to);
         take_rx_failed_locked(fx);
+    }
+    // Under the node lock: from now on a parked object (`object`: a frame's digest or a receipt's key) waits for
+    // `body`, a carrier or a body set the relay asked for; none: for nothing of the kind. An id with no ask on record (its
+    // sender has no link, or an object of the node itself found no peer to ask) starts its clock now.
+    void relay_wait_locked(const std::optional<Hash32>& object, const std::optional<Hash32>& body, RelayAsk kind,
+                           std::uint64_t peer) {
+        if (!object) return;
+        std::lock_guard<std::mutex> lk(kmtx_);
+        if (!body || *body == Hash32{}) {
+            turns_.leave(*object);
+            return;
+        }
+        const auto [t, last] = relay_asked_.last(*body).value_or(std::make_pair(ask_now_s(), peer));
+        turns_.wait(*object, *body, kind, t, last);
+    }
+    // Under the node lock: the time of the relay's asks, the clock the tick gives the node (a node that has not ticked
+    // yet has none).
+    std::uint64_t ask_now_s() const { return std::max(node_->clock_now_s(), now_s()); }
+    // Under the node lock, at the tick. A relay ask ends P-53 after the last ask of its id, to any peer: it withholds
+    // no more, and an answer that still comes is read as before. An id that a parked object still waits for is then
+    // asked of the next connected peer in turn, the same one again when it is the only one. This one ask goes past the
+    // two rules that ask a peer once for a parked object (the frame's record in the deferred store, a receipt's
+    // `asked`); every other ask keeps them. At most one ask per id per P-53, at most as many ids as the deferred store
+    // holds frames (P-47): the bound of reask_parents. No strike, no drop: a silent peer is only passed over.
+    void relay_turns_locked() {
+        if (node_->poisoned() || node_->sign_refused()) return;
+        const std::uint64_t now = ask_now_s();
+        std::vector<RelayTurns::Due> due;
+        {
+            std::lock_guard<std::mutex> lk(kmtx_);
+            relay_asked_.sweep(now, abandon_s_);
+            turns_.set_cap(static_cast<std::size_t>(node_->deferred_cap()));
+            due = turns_.due(now, abandon_s_, [this](const Hash32& o) { return object_waits_locked(o); });
+        }
+        if (due.empty() || !test_turns_) return;
+        const std::vector<std::uint64_t> peers = ready_peers();
+        for (const RelayTurns::Due& u : due) {
+            if (node_->tree().find(u.id) != nullptr) {  // placed meanwhile
+                std::lock_guard<std::mutex> lk(kmtx_);
+                turns_.drop(u.id);
+                continue;
+            }
+            const std::optional<std::uint64_t> to = next_in_turn(peers, u);
+            if (!to || !relay_ask(*to, u.id, u.kind)) continue;  // no peer with room, or its link refused: later
+            st_.relay_turn_asks++;
+        }
+    }
+    // The connected peer after the one asked last, in the order of the links, whose record has room; none while the
+    // node's own ask of the id runs.
+    std::optional<std::uint64_t> next_in_turn(const std::vector<std::uint64_t>& peers, const RelayTurns::Due& u) const {
+        std::lock_guard<std::mutex> lk(kmtx_);
+        if (asked_.holders(u.id) != 0) return std::nullopt;
+        auto at = std::upper_bound(peers.begin(), peers.end(), u.peer);
+        for (std::size_t i = 0; i < peers.size(); ++i) {
+            if (at == peers.end()) at = peers.begin();
+            const std::uint64_t p = *at++;
+            if (relay_asked_.room(p, u.id)) return p;
+        }
+        return std::nullopt;
     }
     // A DEFER on a Monero input: indexed by (cause, id), run again when that input is held.
     static bool ctx_cause(Missing m) {
@@ -2981,14 +3087,16 @@ private:
         }
     }
     // FC_GETCARRIER (want_bodies 1) of a walked carrier to the sender: its reply is that peer's body set.
-    // The relay record (the relay's own asks, per peer): `id` is in flight to `peer` (counted: not asked again).
+    // The relay record (the relay's own asks, per peer): `id` is in flight to `peer`, asked and not ended (counted: not
+    // asked again).
     bool relay_withheld(std::uint64_t peer, const Hash32& id) {
         std::lock_guard<std::mutex> lk(kmtx_);
         if (!relay_asked_.holds(peer, id)) return false;
         st_.relay_asks_withheld++;
         return true;
     }
-    // One relay ask of `id` to `peer`, recorded before the send and removed if the link does not take the frame.
+    // Under the node lock: one relay ask of `id` to `peer`, recorded before the send and taken back if the link does
+    // not take the frame (a turn goes on past that peer, its clock as before).
     bool relay_ask(std::uint64_t peer, const Hash32& id, RelayAsk kind) {
         GetCarrier q;
         q.chain_id = chain_id_;
@@ -2997,14 +3105,18 @@ private:
         const std::optional<std::vector<std::uint8_t>> f = encode_fc_getcarrier(q, p_);
         if (!f) return false;
         bool added = false;
+        std::optional<std::uint64_t> was;
         {
+            const std::uint64_t now = ask_now_s();
             std::lock_guard<std::mutex> lk(kmtx_);
-            added = relay_asked_.record(peer, id, kind);
+            added = relay_asked_.record(peer, id, kind, now);
+            was = turns_.asked(id, peer, now);
         }
         if (send_link(peer, *f)) return true;
-        if (added) {
+        {
             std::lock_guard<std::mutex> lk(kmtx_);
-            relay_asked_.unrecord(peer, id);
+            if (added) relay_asked_.unrecord(peer, id);
+            if (was) (void)turns_.asked(id, peer, *was);
         }
         return false;
     }
@@ -3375,6 +3487,7 @@ private:
         std::lock_guard<std::mutex> lk(kmtx_);
         const std::optional<RelayAsk> rk = relay_asked_.take(peer, id);  // the relay record first
         const bool node_ask = asked_.erase(peer, id);                     // an id in both records leaves both
+        if (rk || node_ask) turns_.answered(id);
         if (rk) return *rk == RelayAsk::BodySet ? CarrierReply::BodySet : CarrierReply::Solicited;
         if (node_ask) return CarrierReply::Solicited;
         return CarrierReply::None;
@@ -3462,6 +3575,13 @@ private:
     // closes (mmr_leaf_count) or names this node: the link closed, no strike.
     void hello_refused(std::uint64_t p, const std::vector<std::uint8_t>& f, const HelloCheck& c, const PathbHelloDecode& d,
                        const HelloLink& link) {
+        hello_turned_away(p, f, c, d.error == HelloError::None ? d.hello.listen_port : 0, link, "", " -> drop");
+        defer_drop(p, src_of(p), false);
+    }
+    // What such a HELLO leaves, whether it is judged while its link is open or after the link went down: one count, one
+    // line, and the book. `listen`: the listen port it states (0: not read).
+    void hello_turned_away(std::uint64_t p, const std::vector<std::uint8_t>& f, const HelloCheck& c,
+                           std::uint16_t listen, const HelloLink& link, const char* when, const char* then) {
         const bool self = c.verdict == HelloVerdict::SelfConnection;
         if (c.verdict == HelloVerdict::Close) {
             st_.hello_closed++;
@@ -3472,16 +3592,16 @@ private:
                 st_.hello_tag_mismatch++;
             if (c.reason == HelloReason::LaneRules) st_.hello_rules_mismatch++;
         }
-        log("relay: peer " + std::to_string(p) + " HELLO REFUSED: " + c.text + " -> drop");
+        log("relay: peer " + std::to_string(p) + " HELLO REFUSED" + when + ": " + c.text + then);
         if (self) {
             st_.self_conn++;
             on_self_hello(p, link);
         }
-        if (o_.discovery) disc_refused(c.text, self, d.error == HelloError::None ? d.hello.listen_port : 0, link);
-        defer_drop(p, src_of(p), false);
+        if (o_.discovery) disc_refused(c, listen, link);
     }
-    // A HELLO whose link went down before it ran: only a self-connection verdict is applied (the dial target behind
-    // the link, the book); nothing of the gone link is kept.
+    // A HELLO whose link went down before it ran: a refusal and a self-connection are applied as if it had run first
+    // (they read the frame and this node's own HELLO only); an accepted one leaves nothing, and neither does one the
+    // leaf count would close (it needs this node's tree, and leaves no mark in the other order either).
     void hello_gone(std::uint64_t p, const std::vector<std::uint8_t>& f, const HelloLink& link) {
         PathbHello ours;
         {
@@ -3491,11 +3611,8 @@ private:
         PathbHello theirs;
         const HelloCheck c = pathb_hello_receive(
                 ours, f, [](const Hash32&) -> std::optional<std::uint64_t> { return std::nullopt; }, 0, 0, &theirs);
-        if (c.verdict != HelloVerdict::SelfConnection) return;
-        st_.self_conn++;
-        log("relay: peer " + std::to_string(p) + " HELLO REFUSED (link gone): " + c.text);
-        on_self_hello(p, link);
-        if (o_.discovery) disc_refused(c.text, true, theirs.listen_port, link);
+        if (c.verdict == HelloVerdict::Accept) return;
+        hello_turned_away(p, f, c, theirs.listen_port, link, " (link gone)", "");
     }
     // After an accepted HELLO: headers first when the peer's HELLO tip is not held, then the pending re-offer (the ids
     // taken under the node lock; the frames paged by reoffer_pump). The node's own receipts stand at the end of the line,
@@ -4649,6 +4766,7 @@ private:
             meter_.sweep(static_cast<std::uint64_t>(now_ns()));  // the kept keys full again
             // the lowest frame of a parked chain: its parent, once per P-53, within each peer's asked-carrier record
             node_->reask_parents([this](std::uint64_t p) { return ask_room(p); });
+            relay_turns_locked();  // the relay's asks past P-53 end; what still waits is asked of the next peer
             {  // the wants re-made for an id a join pair waits on (it gave up before): the pairs are tried again
                 std::vector<Hash32> again;
                 {
@@ -4831,8 +4949,12 @@ private:
         }
         if (send_link(p, f)) st_.getaddr_tx++;
     }
-    // A HELLO refused on a link this node dialed: that address is never good and never learned again.
-    void disc_refused(const std::string& why, bool self, std::uint16_t their_listen, const HelloLink& link) {
+    // A HELLO refused on a link this node dialed. Another network, chain or pool, or a frame that cannot be read: that
+    // address is never good and never learned again. Other lane rules, or an older frame version or codec: an update of
+    // either node ends it, so the book keeps an address that was good and asks it again (mark_refused). The leaf count:
+    // no mark. The dial's own end is booked as a failed dial in every case.
+    void disc_refused(const HelloCheck& c, std::uint16_t their_listen, const HelloLink& link) {
+        const bool self = c.verdict == HelloVerdict::SelfConnection;
         const std::string& h = link.out_host;
         const std::uint16_t port = link.out_port;
         if (h.empty()) {
@@ -4846,9 +4968,15 @@ private:
             log("relay-disc: " + rly::peer_key(h, port) + " is THIS node (HELLO node nonce equal) -> marked self");
             return;
         }
+        if (c.verdict == HelloVerdict::Close) return;
+        if (c.reason == HelloReason::LaneRules || c.reason == HelloReason::K22) {
+            if (link.good) book_.mark_refused(*link.good, clock_.wall_s());
+            log("relay-disc: " + rly::peer_key(h, port) + " refused at HELLO -> asked again later (" + c.text + ")");
+            return;
+        }
         st_.disc_bad++;
         book_.mark_bad(h, port);
-        log("relay-disc: " + rly::peer_key(h, port) + " refused at HELLO -> never good, not learned again (" + why + ")");
+        log("relay-disc: " + rly::peer_key(h, port) + " refused at HELLO -> never good, not learned again (" + c.text + ")");
     }
     // A HELLO carrying this node's nonce: the dial target behind the link is retired for good.
     void on_self_hello(std::uint64_t p, const HelloLink& link) {
@@ -5566,8 +5694,10 @@ private:
     std::map<std::uint64_t, std::deque<PathbNode::Arrival>> hdr_at_;  // ... their arrivals in link order (kmtx_)
     AskedRecord asked_{2 * waiting_cap_default()};  // the node's own asks, per peer (kmtx_); attach: 2 x the deferred cap
     RelayRecord relay_asked_{kAskedMax};  // the relay's own asks, per peer, each with its kind (kmtx_)
+    RelayTurns turns_{waiting_cap_default()};  // ... and what parked objects wait for after them (kmtx_)
     FrameMeter meter_;                    // the frame meter (its own lock)
     std::function<void(std::uint64_t)> test_up_mid_;  // KATs only (manual mode): see on_peer_up
+    bool test_turns_ = true;                          // KATs only: see set_test_turns
     std::uint64_t next_ticket_ = 0;
     JoinPort port_;
 
