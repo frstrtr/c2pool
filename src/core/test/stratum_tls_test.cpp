@@ -1722,6 +1722,9 @@ TEST(StratumTlsRate, AHandshakeBoundRefusalSpendsNoToken)
     ASSERT_TRUE(wait_until([&] { return node.stratum->get_tls_handshakes_in_progress() == 0; }));
     TlsClient c1(a.cert);   // token 2
     ASSERT_TRUE(c1.connect(node.tls_port)) << c1.error();
+    // connect() returns at the client's end of the handshake; the slot is
+    // free at the server's, a little later.
+    ASSERT_TRUE(wait_until([&] { return node.stratum->get_tls_handshakes_in_progress() == 0; }));
     TlsClient c2(a.cert);   // token 3 (gone if the refusal had spent one)
     ASSERT_TRUE(c2.connect(node.tls_port)) << c2.error();
     TlsClient c3(a.cert);
