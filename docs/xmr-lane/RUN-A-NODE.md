@@ -423,7 +423,9 @@ When the relay link is up, the `relay:` status line shows `ready=1` and
 
 Every node of one pool uses the same pool identity. The relay compares the
 pool id in its HELLO and refuses a peer from another pool
-(`TAG_MISMATCH field=pool_id`). The pool's rules are part of the identity.
+(`TAG_MISMATCH field=pool_id`). It compares the pool's rules too and refuses a
+peer whose program has other rules (`LANE_RULES_MISMATCH`, with the name of
+the rule).
 
 The share difficulty is the pool's `d` (the `template` line). Miners get
 jobs at `d`; `--stratum-min-diff-shift <s>` serves stratum shares at
@@ -575,6 +577,17 @@ store, the flag gives no work any more; you can leave it or take it out. One
 difference stays until the launch day is over: a node with the flag stops when
 it cannot write the launch sign (below), a node without it goes on.
 
+**The pool's first share stands on the newest Monero block,** 60 to 62 blocks
+above the starting block, and can itself be a Monero block. Every node refuses
+a first share that stands more than 95 blocks above it and, on every network but
+regtest, one that stands less than 60 above it. There is no strike. A program
+from before this rule makes one two blocks above it, so every node of a new pool
+needs a program with the rule. The two programs do not link; each logs
+`HELLO REFUSED: LANE_RULES_MISMATCH refused field=fresh_max -> drop`. Update
+the older one. A peer named with `--relay-peer` is dialled again after 1 to 16
+seconds, and the line comes each time, until the older program is updated or the
+address is taken out.
+
 If the order stops counting before the first carrier is made, the node takes
 its jobs back, and one `launch:` log line names the reason:
 
@@ -657,8 +670,9 @@ holds no chain, so the first one has nothing to catch up with. It logs
 node takes the chain from it. After that the first node needs no peer.
 
 A raw genesis (`--pool-genesis`, `--pool-genesis-height`) is for test
-networks only. There the launch order has no first and no last block; its
-other conditions hold.
+networks only. There the launch order has no last block. On testnet and stagenet
+it waits, as above, while the starting block is less than 60 blocks deep; on
+regtest it counts at any depth. Its other conditions hold.
 
 ## 7. Point a miner at it
 
@@ -829,6 +843,7 @@ The lines to watch:
 | `roots: tip=<16 hex>` | the line after `time: t=`: the tip of the current template; `window_root` and `mmr_root` on `status: up=` are that tip's (`-`: no template). The web view's `roots_tip` is the same tip. |
 | `behind Monero: the newest share this node holds is on Monero block ...` | that share stands more than two blocks below the Monero tip. After a restart this is usual for a while: the node has not taken the newer shares yet. If it stays, the pool stood still or is slow, or this node has no pool peer or says `template=defer`. A pool climbs back by itself, two blocks a share at most. Until it is level no Monero block can be found; the recorded shares are paid by the blocks found after that. No line: level with Monero, or the node says `Waiting since ...` instead ([Restart and resume](#9-restart-and-resume)). |
 | `template=defer (...) the newest share this node holds is on Monero block ...` | this node does not have the Monero rows under that share, or their weights, and gives no work. The line says what is missing and what to do ([Restart and resume](#9-restart-and-resume)). |
+| `window: payees=... floor-left-out=<n> floor-left-out-work=<w>` | the split of the block this node works on: the addresses it pays, and how many it leaves out because their whole part is too small to spend, with their work together in hashes. The others share that part. Such an address is paid again as soon as its part is large enough. The log names none of them. The web view has the same two numbers under `floor_left_out`. |
 | `template <n>: tip=... x=... h=... d=... R=... n_tx=...` | a new template: the carrier tip it builds on, the Monero height `h`, the pool's `d`, the reward `R`, the transactions |
 | `found h=... id=... landed=...` | a Monero block found on this node's job |
 | `relay: peers in= out= ready= ... hello ok= rej= ...` | relay links to other pool nodes. `ready` should equal your peer count. |
@@ -841,6 +856,10 @@ The lines to watch:
 | `wire RPC to monerod: TOTAL=0` | monerod RPC calls made. It stays 0 in this setup. |
 | `run-node: <binary> <flags>` | printed once by `run-node.sh`: the exact command it started (package installs) |
 | `memguard[<pid>]: watching, stop threshold ...` | memguard is running. `sending SIGINT (clean stop)` means the machine ran low on memory and memguard stopped the node. |
+
+`floor-left-out-work` on the `window:` line is the work those addresses would
+have been paid for: what fees leave of their shares, with the parts that came
+back to them. It can be less than the work of their shares.
 
 A healthy node, some minutes after boot, shows `template=ok`, a `template`
 line at the Monero tip plus one, `ready` equal to its relay peers and

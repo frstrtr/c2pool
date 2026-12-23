@@ -27,7 +27,9 @@
 //   (v)   D_net u128: D_net = 2^64 takes every bin;
 //   (vi)  two sealed bins whose raw work passes 2^256 in sum: the older one is
 //         past W_max and left out, the window ends before it; a sum of 2^256 - 1
-//         is taken, one more is not.
+//         is taken, one more is not; the same under a newest bin of carried
+//         receipts alone, which sets no W_max bound, and no window when the bin
+//         past it holds the newest share of the chain's own.
 // ---------------------------------------------------------------------------
 #include <cstdint>
 #include <limits>
@@ -364,11 +366,13 @@ static pb::Work limbs(std::uint64_t l3, std::uint64_t l2, std::uint64_t l1, std:
     w.v = {l0, l1, l2, l3};
     return w;
 }
-static pb::L1Bucket one_row(std::uint64_t bin, std::uint64_t miner, const pb::Work& work) {
+// d_own: the lowest share of the chain's own in the bin; 0: carried receipts alone.
+static pb::L1Bucket one_row(std::uint64_t bin, std::uint64_t miner, const pb::Work& work,
+                            std::uint64_t d_own = pb::kRuledLaneParams.d_min) {
     pb::BucketRow r;
     r.miner = id_of(miner);
     r.w_miner = work;
-    return pb::seal_bucket(bin, {r}, work, 1, pb::kRuledLaneParams.d_min);
+    return pb::seal_bucket(bin, {r}, work, 1, d_own);
 }
 static void window_sum_fits() {
     const std::uint64_t all = ~std::uint64_t{0};
@@ -424,6 +428,24 @@ static void window_sum_fits() {
     check(past.status == pb::WinStatus::Ok && past.oldest_bin == 11 && past.window.W == pb::Work(600000)
                   && past.window.weight.size() == 1,
           "(vi) one more, 2^256: the older bin is left out");
+    // no share of the chain's own above it: no W_max bound, and the sum is seen all the same
+    const pb::L1Bucket carried = one_row(11, 2, pb::Work(600000), 0);
+    const auto under_carried = [&](std::uint64_t d_own) {
+        const pb::L1Bucket older = one_row(10, 1, limbs(all, all, all, all - 99999), d_own);
+        std::vector<pb::WinBin> bins(2);
+        const pb::L1Bucket* const b[2] = {&carried, &older};
+        for (std::size_t i = 0; i < 2; ++i) {
+            bins[i].bin = b[i]->bin_lo;
+            bins[i].sealed = b[i];
+        }
+        return pb::window_from(pb::ListedBins{bins}, kHugeDnet, kB, pb::f_spend(kB, 300000, 16), 3747, pb::Hash32{});
+    };
+    const pb::WinEval both = under_carried(0), own = under_carried(pb::kRuledLaneParams.d_min);
+    check(pb::bucket_consistent(carried) && both.status == pb::WinStatus::Ok && both.oldest_bin == 11
+                  && both.window.W == pb::Work(600000) && both.window.weight.size() == 1,
+          "(vi) carried receipts alone in both bins, 2^256 and more in sum: the older bin is left out");
+    check(own.status == pb::WinStatus::SealedCut && own.missing_bin == 10 && own.window.weight.empty(),
+          "(vi) ... the older bin holds the newest share of the chain's own: a sealed bin is not cut, no window");
 }
 
 int main() {

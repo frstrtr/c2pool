@@ -141,7 +141,7 @@ rules:
 
   - id: C03
     title: open origin bin, F = 96
-    statement: 'A receipt is admissible in carrier c iff its origin bin is open at the parent of c on c''s own chain: H(pos(c) - 1) < h(r) + F, F = 96 Monero heights, H(x) = the maximum template height over carriers at positions <= x; liveness judged at min(q - 1, own position), delta = 1 (own position = tip position + 1, q = the placing carrier position); no hop bound; tip freshness 0 <= h(r) - h(tip) <= 2 for every receipt, refused at admission otherwise; a receipt carried in carrier c also needs h(r) <= h(c) + fresh_max, fresh_max = 2, STRIKE otherwise; no late tail.'
+    statement: 'A receipt is admissible in carrier c iff its origin bin is open at the parent of c on c''s own chain: H(pos(c) - 1) < h(r) + F, F = 96 Monero heights, H(x) = the maximum template height over carriers at positions <= x; liveness judged at min(q - 1, own position), delta = 1 (own position = tip position + 1, q = the placing carrier position); no hop bound; tip freshness 0 <= h(r) - h(tip) <= 2 for every receipt whose tip is a carrier, refused at admission otherwise; a receipt whose tip is position 0, the pool''s first carrier among them: 60 <= h(r) - h(tip) <= F - 1 = 95 (regtest: 0 <= h(r) - h(tip) <= 95), refused at admission otherwise; a receipt carried in carrier c also needs h(r) <= h(c) + fresh_max, fresh_max = 2, STRIKE otherwise; no late tail.'
     source: 'ref: the:C03'
     ruling: 'ref: the:C03'
     scope: [src/c2pool/v37/xmr/relay/, src/impl/xmr/receipt/, src/sharechain/v37/, src/c2pool/v37/w2_receipt.hpp]
@@ -172,6 +172,27 @@ rules:
         scope: xmr_lane_code
         min: 2
         max: 2
+      - name: first-share-range
+        type: required
+        pattern: 'return pos_tip == 0 \? FreshRange\{first_least, p\.open_bins - 1\} : FreshRange\{0, p\.fresh_max\};'
+        paths: [src/impl/xmr/pathb/pathb_params.hpp]
+        code_only: true
+      - name: first-share-least
+        type: required
+        pattern: 'kGenesisMinDepth = CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW;[^}]*return network == LaneNet::Regtest \? 0 : kGenesisMinDepth;'
+        paths: [src/impl/xmr/pathb/pathb_lane_rules.hpp]
+        code_only: true
+      - name: first-share-least-monero
+        type: required
+        pattern: 'CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW\s*=\s*::xmr::coin::MINED_MONEY_UNLOCK_WINDOW;'
+        paths: [src/impl/xmr/pathb/pathb_params.hpp]
+        code_only: true
+      - name: first-share-least-60
+        type: constant
+        pattern: '\bMINED_MONEY_UNLOCK_WINDOW\s*=\s*([0-9]+)'
+        paths: [src/impl/xmr/coin/coin_xmr.hpp]
+        min: 60
+        max: 60
       - name: engine-n-ctx-bins
         type: constant
         pattern: '\bN_CTX_BINS\s*=\s*([0-9]+)'
@@ -398,7 +419,7 @@ rules:
 
   - id: C13
     title: K = 1 and the N rule
-    statement: 'v1: one carrier chain, K = 1 payment group; the window holds at most N(B) = max(1, floor((Z - 2 x OVH(hf)) / (2 x OUT(hf)))) distinct payees (hf >= 17: at most FCMP_PLUS_PLUS_MAX_MINER_OUTPUTS), counting an identity whose weight after shares is > 0, Z = the Monero effective median at the window read point (C41), OVH(16) = 89, OVH(17) = 61, OUT(hf) = 34 (hf 16) or 84 (hf 17) + the varint length of the base reward; whole oldest bins leave the window while payees exceed N(B), then the last bin is cut by carrier position: its entries in the order q descending (q = the position of the carrier that placed the entry), then id ascending, kept while payees <= N(B) (the one exception to "in any order" of C25); when the newest bin alone fails W_max (C38) the same order keeps its entries while W_kept x f_spend <= B(A_t) x d_min(kept); R goes to the receipt payee alone only when the window holds no entry (C37); M(A_t) for f_spend = min(Z, the long-term effective median) (C38); every window payee gets an output in every block; coinbase weight <= Z / 2 plus the varint excess of outputs of at least 2^42 piconero; no prev_id group draw; K > 1 only by ratchet vote (C23).'
+    statement: 'v1: one carrier chain, K = 1 payment group; the window holds at most N(B) = max(1, floor((Z - 2 x OVH(hf)) / (2 x OUT(hf)))) distinct payees (hf >= 17: at most FCMP_PLUS_PLUS_MAX_MINER_OUTPUTS), counting an identity whose weight after shares is > 0 and that is not left out by the spend floor by payee, on raw work (C38), a part of an owner or author that is left out counted as the miner''s it returns to, Z = the Monero effective median at the window read point (C41), OVH(16) = 89, OVH(17) = 61, OUT(hf) = 34 (hf 16) or 84 (hf 17) + the varint length of the base reward; whole oldest bins leave the window while payees exceed N(B), then the newest bin with a payee that counts is cut by carrier position (the bins above it, whose payees are all left out, stay): its entries in the order q descending (q = the position of the carrier that placed the entry), then id ascending, kept while payees <= N(B) (the one exception to "in any order" of C25); when the newest bin with a share of the chain''s own fails W_max (C38) the same order keeps its entries while W_kept x f_spend <= B(A_t) x d_own(kept), W_kept with the bins above it, and its newest own share is always kept; R goes to the receipt payee alone only when the window holds no entry (C37); M(A_t) for f_spend = min(Z, the long-term effective median) (C38); every window payee that holds the spend floor on raw work at the selected W and again at the W the N rule leaves (C38) gets an output in every block; coinbase weight <= Z / 2 plus the varint excess of outputs of at least 2^42 piconero; no prev_id group draw; K > 1 only by ratchet vote (C23).'
     source: 'ref: the:C13'
     ruling: 'ref: the:C13'
     scope: [src/impl/xmr/settle/, src/c2pool/v37/xmr/]
@@ -748,7 +769,7 @@ rules:
 
   - id: C27
     title: pool identity binds every lane rule
-    statement: 'Every lane rule is committed in the relay HELLO; the pool identity carries no rules digest; the Monero constants enter as one monero_rules_digest; node policy values are not lane rules and are not committed; a node with different lane parameters is refused with LANE_RULES_MISMATCH naming the field; the Path B FB_HELLO = head 0x40 | frame version 0x02 | magic ''C2XR'' | u8 network | u32 chain_id | pool_id[32] | u64 node_nonce | u16 listen_port (53 B), then the tail (330 B at epoch 0), then the node key slot 32 B (zeros until slice S6), then the trailer 68 B: 483 B at epoch 0; the Path B HELLO tail = u8 codec (K22 = 2) | u16 rules_len | rules TLV of u8 id | u8 len | value entries, id = the K number, ids strictly ascending; the HELLO tag = network, chain_id and the pool identity (C23), a differing chain_id or pool identity is TAG_MISMATCH; the pool identity is not in the rules TLV; the rules TLV (the geometry K01-K08 and K23 included) is compared only when both peers report the same epoch_cur.'
+    statement: 'Every lane rule is committed in the relay HELLO; the pool identity carries no rules digest; the Monero constants enter as one monero_rules_digest; node policy values are not lane rules and are not committed; a node with different lane parameters is refused with LANE_RULES_MISMATCH naming the field; the Path B FB_HELLO = head 0x40 | frame version 0x02 | magic ''C2XR'' | u8 network | u32 chain_id | pool_id[32] | u64 node_nonce | u16 listen_port (53 B), then the tail (346 B at epoch 0), then the node key slot 32 B (zeros until slice S6), then the trailer 68 B: 499 B at epoch 0; the Path B HELLO tail = u8 codec (K22 = 2) | u16 rules_len | rules TLV of u8 id | u8 len | value entries, id = the K number, ids strictly ascending; the HELLO tag = network, chain_id and the pool identity (C23), a differing chain_id or pool identity is TAG_MISMATCH; the pool identity is not in the rules TLV; the rules TLV (the geometry K01-K08 and K23 included) is compared only when both peers report the same epoch_cur.'
     source: 'ref: the:C27'
     ruling: 'ref: the:C27'
     scope: [src/c2pool/v37/xmr/]
@@ -1015,8 +1036,8 @@ rules:
     deviation: [D20, D47]
 
   - id: C38
-    title: window by work, W_max, merge-back
-    statement: 'window(tip, v) takes whole origin bins newest-first while raw work < COVERAGE x D_net (COVERAGE = 2) and (W + w_b) x f_spend <= B(A_t) x min(d_min_so_far, d_min(b)), d_min over the raw work of every live receipt entry (carrier or carried); then the N rule (C13); then merge-back: an owner or author identity whose aggregated window weight w (its own raw entries included) has w x B(A_t) < W x f_spend returns its owner and author shares to the miners of the contributing receipts, W unchanged; weight = work(T_origin), no decay; f_spend = kInputWeight x get_dynamic_base_fee(B, max(M, zone(hf))) quantised up to 10^4, M = min(Z, the long-term effective median); inputs per C41; no payee output below f_spend.'
+    title: window by work, W_max over the chain's own shares, spend floor by payee, merge-back
+    statement: 'window(tip, v) takes whole origin bins newest-first while raw work < COVERAGE x D_net (COVERAGE = 2) and (W + w_b) x f_spend <= B(A_t) x min(d_own_so_far, d_own(b)), d_own(b) the lowest raw work of the chain''s own shares in bin b (a live entry whose id is its placing carrier''s; a carried receipt never sets it; a sealed bin holds it as d_min in its hashed leaf), 0 and no bound where none stands in the bin; then the spend floor by payee, on raw work: an identity X is left out of the block when both the raw work of its own entries, before the owner and author shares, and its aggregated weight after shares are below it, w x B(A_t) < W x f_spend; it gets no output and is not counted, the others share its part; tested at the selected W before the N rule and again at the W the N rule leaves, and it leaves nobody out where nobody holds it; then the N rule (C13); then merge-back: an owner or author identity whose aggregated window weight w (its own raw entries included) has w x B(A_t) < W x f_spend returns its owner and author shares to the miners of the contributing receipts, and what returns to a miner that is left out goes out with him; W of the split = the sum of the weights that remain; weight = work(T_origin), no decay; f_spend = kInputWeight x get_dynamic_base_fee(B, max(M, zone(hf))) quantised up to 10^4, M = min(Z, the long-term effective median); inputs per C41; no payee output below f_spend on raw work: the owner and author shares can take a miner''s output below it.'
     source: 'ref: the:C38'
     ruling: 'ref: the:C38'
     scope: [src/impl/xmr/settle/, src/c2pool/v37/xmr/, src/sharechain/v37/]
@@ -1101,7 +1122,7 @@ rules:
 
   - id: C42
     title: catch-up template
-    statement: 'Mandatory builder rule in every build: with t the best tip and M the Monero main height, if M + 1 - h(t) > fresh_max the template is built on the main-chain block at height h(t) + fresh_max - 1 (template height h(t) + fresh_max); if M + 1 < h(t), on prev_id(t); no consensus check reads it.'
+    statement: 'Mandatory builder rule in every build: with t the best tip and M the Monero main height, if M + 1 - h(t) > fresh_max the template is built on the main-chain block at height h(t) + fresh_max - 1 (template height h(t) + fresh_max); if M + 1 < h(t), on prev_id(t); on position 0 F - 1 takes the place of fresh_max (the pool''s first carrier stands on the Monero main tip while that is at most F - 1 heights above), and there is no template there while M + 1 - h(t) is below the least of C03 (60; regtest has none); no consensus check reads it.'
     source: 'ref: the:C42'
     ruling: 'ref: the:C42'
     scope: [src/impl/xmr/native/template/, src/impl/xmr/template/, src/c2pool/v37/xmr/]
@@ -1353,7 +1374,7 @@ lane_constants:
     ref: 'the:K06'
   - id: K07
     name: tip freshness
-    value: '0 <= h(r) - h(tip) <= 2'
+    value: '0 <= h(r) - h(tip) <= 2; on position 0: 60 <= h(r) - h(tip) <= 95 (regtest: 0 to 95)'
     kind: target
     state: ruled
     ref: 'the:K07'
@@ -1376,8 +1397,8 @@ lane_constants:
     state: ruled
     ref: 'the:K10'
   - id: K11
-    name: window bound and merge-back
-    value: '(W + w_b) x f_spend <= B(A_t) x min(d_min_so_far, d_min(b)), d_min over receipt entries; merge-back when w x B(A_t) < W x f_spend; sealed-bin rows (miner, owner, w_miner, w_owner, w_author)'
+    name: window bound, spend floor by payee and merge-back
+    value: '(W + w_b) x f_spend <= B(A_t) x min(d_own_so_far, d_own(b)), d_own over the chain''s own shares, 0 = no bound; a payee is left out when his mined raw work and his weight after shares both have w x B(A_t) < W x f_spend; merge-back when w x B(A_t) < W x f_spend; sealed-bin rows (miner, owner, w_miner, w_owner, w_author)'
     kind: chain
     state: ruled
     ref: 'the:K11'
@@ -1461,7 +1482,7 @@ lane_constants:
     ref: 'the:C-DOM'
   - id: C-RD
     name: rules_digest and the genesis digest G
-    value: 'rules_digest(e) = sha256d("c2pool-v37-xmr-lane-rules-v1" || u8 codec || LE16 rules_len || TLV), 28-byte domain, no terminator; codec = K22 = 2; TLV entries u8 id | u8 len | value, id = the K number, ascending; K01-K08, L, GRACE, TIMEOUT u64; versions and small counts u8; basis points u16; K16 u16 + author_ref[66]; K20 32 B; epoch 0: TLV 263 B, preimage 294 B; G = rules_digest(0) per network: mainnet 31ac3ccf21f4aa825bb1ef657fe418b9f58861c1698bbfe357649176fac54e55, testnet bf2df9c500f3cee6344b862917ab0234ec5e65e0fbccf10ad568bfc6080ae213, stagenet 45744e8c486eac5068f5e8179c8e96b7ecdb264ab43610447318b46ff3ffda49, regtest computed at start from the rig K30 values (default set = mainnet values: f91737946910674cbe8dac71618f5c02ab5c6c7d4a431163c9b4d2222ce67e0e)'
+    value: 'rules_digest(e) = sha256d("c2pool-v37-xmr-lane-rules-v1" || u8 codec || LE16 rules_len || TLV), 28-byte domain, no terminator; codec = K22 = 2; TLV entries u8 id | u8 len | value, id = the K number, ascending; K01-K08, L, GRACE, TIMEOUT u64; K07 u64 x 3: fresh_max, then the least and the most on position 0; versions and small counts u8; basis points u16; K16 u16 + author_ref[66]; K20 32 B; epoch 0: TLV 279 B, preimage 310 B; G = rules_digest(0) per network: mainnet 330acb65b915e6997c65b1977352fb20671f10f211e69a9efd26ce5738f85012, testnet 59732aab74dfb81346f41e6146abae95eaace8ec4c96274197296109bb4e2eda, stagenet f1318c0a81a9b868fcae7b59bc17173bb0866e044a79a7124295ea8bdea17f2e, regtest computed at start from the rig K30 values (default set = mainnet values: b39e349a27d09b4e3b321478214e72d4894784d3dc13e13256259f1315b723aa)'
     kind: chain
     state: ruled
     ref: 'the:C-RD'

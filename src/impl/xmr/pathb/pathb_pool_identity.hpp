@@ -38,8 +38,8 @@
 
 #include "sharechain/v37/v37_hash.hpp"  // ::v37::sha256d
 
-#include "pathb_lane_rules.hpp"  // LaneNet
-#include "pathb_params.hpp"      // Hash32, CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW
+#include "pathb_lane_rules.hpp"  // LaneNet, kGenesisMinDepth
+#include "pathb_params.hpp"      // Hash32
 
 namespace c2pool::xmr::pathb {
 
@@ -50,7 +50,6 @@ inline constexpr std::string_view kRawGenesisTag = "V37PG";
 inline constexpr std::size_t kHeadlineMaxBytes = 120;
 inline constexpr std::uint8_t kHeadlineByteLo = 0x20;
 inline constexpr std::uint8_t kHeadlineByteHi = 0x7E;
-inline constexpr std::uint64_t kGenesisMinDepth = CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW;
 
 inline constexpr std::string_view kPoolGenesisFromFlag = "--pool-genesis-from";
 inline constexpr std::string_view kPoolGenesisFlag = "--pool-genesis";

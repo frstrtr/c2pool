@@ -605,6 +605,22 @@
 //                "not yet", and what it does to the order; a sign that cannot
 //                be written stops the node (not its store) while an order can
 //                count there, and is tried again by every other node;
+//   first_share_rows  the heights a share on position 0 may stand at, on each
+//                network, for a carrier, a receipt and a carried receipt; a
+//                share on position 1 has the old range;
+//   first_share_node  the pool's first share stands on the newest Monero
+//                block; when a raw pool's order counts; what the launch node's
+//                miners found on the same job, and before, is carried; an old
+//                program's first share is refused without a strike;
+//   first_share_store  a store saved at positions 1, 2 and 31 of such a chain
+//                loads, and the node goes on;
+//   first_share_join  a node joins such a chain, and none whose first share
+//                stands too low;
+//   first_share_bins  the empty bins under the first share seal, and a window
+//                is read across them;
+//   first_share_difficulty  the difficulty is that of a pool begun at the tip;
+//   first_share_side  a second share on position 0 at another height is a side
+//                branch, and the work decides;
 //   caughtmark   the store's mark that it caught up: written with the node's
 //                own first carrier, at a catch-up's end and for a node that
 //                waited at the first position at the first carrier it
@@ -2767,7 +2783,8 @@ void startlook() {
 // ---------------------------------------------------------------------------
 // launchorder: does the launch order count (launch_order): the decision alone, no node. Each condition failing alone
 // gives its own reason; the first failing one in order is the reason; both ends of the launch day count and one block
-// outside does not; a raw identity has no first and no last depth, and every other condition holds for it.
+// outside does not; a raw identity has no last depth, its first one is what the pool's first share needs (none on regtest),
+// and every other condition holds for it.
 void launchorder() {
     pb::LaunchInputs base;
     base.given = true;
@@ -2807,12 +2824,23 @@ void launchorder() {
         return with([&f](pb::LaunchInputs& in) {
             in.derived = false;
             in.depth.reset();
+            in.first_least = pb::first_share_least(pb::LaneNet::Regtest);
             f(in);
         });
     };
     check(raw([](pb::LaunchInputs&) {}) == R::Counts && raw([](pb::LaunchInputs& in) { in.depth = 0; }) == R::Counts
                   && raw([](pb::LaunchInputs& in) { in.depth = pb::kLaunchDepthLast + 1; }) == R::Counts,
-          "launchorder: a raw identity counts at any depth");
+          "launchorder: a raw identity counts at any depth on regtest");
+    bool first = true;
+    for (const pb::LaneNet net : {pb::LaneNet::Testnet, pb::LaneNet::Stagenet})
+        for (const auto& [depth, want] : {std::pair{std::uint64_t{0}, R::TooEarly}, std::pair{std::uint64_t{59}, R::TooEarly},
+                                          std::pair{std::uint64_t{60}, R::Counts}, std::pair{std::uint64_t{63}, R::Counts},
+                                          std::pair{std::uint64_t{5000}, R::Counts}})
+            first = first && raw([net, depth = depth](pb::LaunchInputs& in) {
+                                 in.first_least = pb::first_share_least(net);
+                                 in.depth = depth;
+                             }) == want;
+    check(first, "launchorder: a raw identity on testnet and stagenet waits below 60 blocks and has no last depth");
     check(raw([](pb::LaunchInputs& in) { in.given = false; }) == R::NotGiven
                   && raw([](pb::LaunchInputs& in) { in.first_position = false; }) == R::NotFirstPosition
                   && raw([](pb::LaunchInputs& in) { in.sign = pb::LaunchSign::Held; }) == R::SignHeld
@@ -2871,7 +2899,7 @@ void launchorder() {
 // gives a G of its own (rules_digest of the rig list) and K30 of its own, the start-up checks pass, and a kind-2
 // file naming epoch 1 (not compiled) passes the table checks at fixed = start + GRACE; refused off regtest.
 void regtestk30() {
-    const pb::Hash32 golden = pb::hash_from_hex("f91737946910674cbe8dac71618f5c02ab5c6c7d4a431163c9b4d2222ce67e0e");
+    const pb::Hash32 golden = pb::hash_from_hex("b39e349a27d09b4e3b321478214e72d4894784d3dc13e13256259f1315b723aa");
     const pb::PathbLaneRules def = pb::epoch0_lane_rules(pb::LaneNet::Regtest);
     const std::optional<pb::Hash32> g0 = pb::genesis_digest_for(pb::LaneNet::Regtest, def);
     const pb::RatchetParams k30{4, 8, 40};
@@ -17705,6 +17733,8 @@ void statusroots() {
           "statusroots: window_root and mmr_root of A's template equal B's at the roots tip; the view tip's window_root "
           "differs");
     check(cleared == "  roots: tip=-", "statusroots: the template withdrawn (clear()): \"  roots: tip=-\"");
+    check(pb::status_left_out_text(5, "100000") == " floor-left-out=5 floor-left-out-work=100000",
+          "statusroots: the end of the window line: the payees the spend floor left out and their work");
 }
 
 struct Branches {
@@ -17760,7 +17790,7 @@ void keep_rows_from(pb::PathbNodeIo& io, std::uint64_t oldest) {
 //             order does not count; the starting block as the oldest row counts; no row and none older: not held;
 //   age       the newest Monero block by the node's clock: recent or ahead of it the order counts, older it waits and counts
 //             again with the next block; a raw identity at any age; above the first position the age stops nothing;
-//   raw       a raw identity: at any depth;
+//   raw       a raw identity on regtest: at any depth;
 //   loaded    a store loaded at the first position waits without the order;
 //   meet      two chains begun at the first position meet: the lighter one's receipts are pending again, one of them with
 //             its tip on the branch that was left, and the next carrier takes both (past J_0: boundary);
@@ -18467,6 +18497,335 @@ void launchsign() {
         check(wrote && g[l].poisoned() && !g[l].sign_refused() && calls == 0 && d.open(pool).sign() == S::None,
               "launchsign: a batch the store refuses: the store's failure as before, no sign is written");
     }
+}
+
+// The first_share legs: a child of position 0 stands F - 1 = 95 heights above it at most, and 60 at the least except on
+// regtest.
+constexpr std::uint64_t kFirstMost = pb::kRuledLaneParams.open_bins - 1;
+pb::PathbNodeConfig first_cfg(const Harness& h, pb::LaneNet network, pb::GenesisForm form, bool launch) {
+    pb::PathbNodeConfig c = h.config(table0(h.net), launch);
+    c.identity.network = network;
+    c.identity.form = form;
+    return c;
+}
+std::size_t first_node(Harness& h, const pb::PathbNodeConfig& c, MemoryKv* kv = nullptr) {
+    const std::size_t i = h.nodes.size();
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(c, h.io(i), kv));
+    return i;
+}
+// A chain whose first share stands `first` heights above position 0, twelve shares a height after it.
+ChainShape first_chain(std::uint64_t first, std::uint64_t nonce0) {
+    ChainShape s;
+    s.nonce0 = nonce0;
+    s.hof = [first](std::uint64_t x) { return kLaneB0 + first + (x - 1) / 12; };
+    return s;
+}
+
+// first_share_rows: rows 6 and 20 on position 0, asked as each network's node asks them; 0 tokens in every case.
+void first_share_rows() {
+    using V = pb::AdmitVerdict;
+    const KatNet net;
+    struct Net {
+        pb::LaneNet net;
+        std::uint64_t least;
+    };
+    for (const Net& l : {Net{pb::LaneNet::Regtest, 0}, Net{pb::LaneNet::Mainnet, 60}, Net{pb::LaneNet::Testnet, 60},
+                         Net{pb::LaneNet::Stagenet, 60}}) {
+        KatNode n(net, 64);
+        n.first_least = pb::first_share_least(l.net);
+        const pb::Hash32 start = n.tree.genesis().id;
+        const std::string name = "first_share_rows: " + std::string(pb::lane_net_name(l.net)) + ": ";
+        std::string wrong;
+        std::uint32_t strikes = 0;
+        for (const std::uint64_t d : std::vector<std::uint64_t>{0, 1, 59, 60, 94, 95, 96}) {
+            const bool in = d >= l.least && d <= 95;
+            const pb::AdmitResult c = pb::admit_carrier(n.env(), frame_of(carrier_on(n, start, kLaneB0 + d, {}, 1, 61000 + d)),
+                                                        pb::CarrierRole::Frame);
+            const pb::AdmitResult r =
+                    pb::admit_receipt(n.env(), bytes_of(body_on(n, start, kLaneB0 + d, 2, 61100 + d)), pb::Role::Pending);
+            const bool ok = in ? c.verdict == V::AdmitCarrier && r.verdict == V::AdmitPending
+                               : c.verdict == V::Refuse && c.row == pb::RowId::R6 && r.verdict == V::Refuse
+                                         && r.row == pb::RowId::R20;
+            if (!ok) wrong += " " + std::to_string(d);
+            strikes += c.strike + r.strike;
+        }
+        check(wrong.empty() && strikes == 0,
+              name + "a carrier and a receipt on position 0 stand " + std::to_string(l.least) +
+                      " to 95 heights above it; else refused, no strike; wrong:" + (wrong.empty() ? std::string(" none") : wrong));
+        // the same receipts carried at position 2, over a first share 60 above the start
+        const pb::CarrierBodyV3 first = carrier_on(n, start, kLaneB0 + 60, {}, 1, 61200);
+        const bool placed = place_direct(n, first).outcome == pb::WriteOutcome::Extended;
+        const pb::Hash32 one = pb::receipt_id(first.own);
+        std::string bad;
+        for (const std::uint64_t d : std::vector<std::uint64_t>{0, 59, 60, 62, 96}) {
+            const pb::ReceiptBodyV3 r = body_on(n, start, kLaneB0 + d, 2, 61300 + d);
+            const pb::AdmitResult c = pb::admit_carrier(n.env(), frame_of(carrier_on(n, one, kLaneB0 + 60, {r}, 1, 61400 + d)),
+                                                        pb::CarrierRole::Frame);
+            const bool ok = d >= l.least && d <= 95 ? c.verdict == V::AdmitCarrier
+                                                    : c.verdict == V::Refuse && c.row == pb::RowId::R20 && c.strike == 0;
+            if (!ok) bad += " " + std::to_string(d);
+        }
+        check(placed && bad.empty(), name + "a carried receipt on position 0 by the same range, 0 tokens; wrong:" +
+                                             (bad.empty() ? std::string(" none") : bad));
+        // position 1 is a share: its child climbs two heights at most
+        const auto on_one = [&](std::uint64_t up) {
+            return pb::admit_carrier(n.env(), frame_of(carrier_on(n, one, kLaneB0 + 60 + up, {}, 1, 61500 + up)),
+                                     pb::CarrierRole::Frame);
+        };
+        const pb::AdmitResult two = on_one(2), three = on_one(3);
+        const pb::AdmitResult late =
+                pb::admit_receipt(n.env(), bytes_of(body_on(n, one, kLaneB0 + 63, 2, 61600)), pb::Role::Pending);
+        check(two.verdict == V::AdmitCarrier && three.verdict == V::Refuse && three.row == pb::RowId::R6
+                      && late.verdict == V::Refuse && late.row == pb::RowId::R20,
+              name + "on position 1 a carrier 2 heights up is admitted, a carrier and a receipt 3 heights up are refused");
+    }
+}
+
+// first_share_node: what a node builds on position 0 and when, and what becomes of its miners' other shares on it.
+void first_share_node() {
+    using S = pb::TemplateStatus;
+    using R = pb::LaunchReason;
+    const KatNet net;
+    {  // the builder
+        Harness h(net);
+        const std::size_t reg = first_node(h, first_cfg(h, pb::LaneNet::Regtest, pb::GenesisForm::Raw, true));
+        const std::size_t derived = first_node(h, first_cfg(h, pb::LaneNet::Mainnet, pb::GenesisForm::Derived, true));
+        const std::size_t test = first_node(h, first_cfg(h, pb::LaneNet::Testnet, pb::GenesisForm::Raw, true));
+        const std::size_t stage = first_node(h, first_cfg(h, pb::LaneNet::Stagenet, pb::GenesisForm::Raw, true));
+        const auto at = [&](std::size_t i, std::uint64_t depth) {
+            h.mon_tip = kPoolH + depth;
+            return h[i].make_template(h.now);
+        };
+        const auto stands = [](const pb::PathbTemplate& t, std::uint64_t above) {
+            return t.status == S::Ok && t.x == 1 && t.h == kLaneB0 + above && t.p_r == mon_block(kLaneB0 + above - 1);
+        };
+        const auto early = [](const pb::PathbTemplate& t) {
+            return t.status == S::WaitingForChain && t.launch == R::TooEarly;
+        };
+        check(stands(at(reg, 0), 0) && stands(at(reg, 1), 1) && stands(at(reg, 40), 40),
+              "first_share_node: regtest: the first share stands on the newest Monero block at any depth of the start");
+        check(stands(at(derived, 60), 60) && stands(at(derived, 62), 62),
+              "first_share_node: a derived identity on its launch day: the first share stands on the newest Monero block");
+        bool raw = true;
+        for (const std::size_t i : {test, stage})
+            raw = raw && early(at(i, 0)) && early(at(i, 59)) && stands(at(i, 60), 60) && stands(at(i, kFirstMost), kFirstMost)
+                  && stands(at(i, 300), kFirstMost);
+        check(raw && pb::launch_can_count_again(R::TooEarly)
+                      && pb::launch_reason_text(R::TooEarly).find("less than 60 blocks deep") != std::string::npos,
+              "first_share_node: a raw identity on testnet and stagenet: the order waits below 60 blocks, then the first share "
+              "stands on the newest block, 95 heights above the start at most");
+        // the Monero tip falls from 60 to 59 between the order's look and the template's
+        std::uint64_t looks = 0;
+        pb::PathbNodeIo falls = h.io(h.nodes.size());
+        falls.monero_tip = [&looks]() -> std::optional<std::uint64_t> { return kPoolH + (looks++ == 0 ? 60 : 59); };
+        const std::size_t i = h.nodes.size();
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(first_cfg(h, pb::LaneNet::Stagenet, pb::GenesisForm::Raw, true),
+                                                          std::move(falls), nullptr));
+        looks = 0;
+        const pb::PathbTemplate t = h[i].make_template(h.now);
+        check(t.launch == R::Counts && t.status == S::Defer && looks == 2,
+              "first_share_node: no template for a first share that would stand 59 heights above the start");
+    }
+    // L begins the pool 61 blocks above the start; its miners found shares on position 0 at 60 and at 61; F follows
+    Harness h(net);
+    const std::size_t l = first_node(h, first_cfg(h, pb::LaneNet::Stagenet, pb::GenesisForm::Raw, true));
+    const std::size_t f = first_node(h, first_cfg(h, pb::LaneNet::Stagenet, pb::GenesisForm::Raw, false));
+    h.mon_tip = kPoolH + 60;
+    const std::optional<pb::PathbJob> low = h.job(l, 2, 61700);
+    h.mon_tip = kPoolH + 61;
+    const std::optional<pb::PathbJob> job = h.job(l, 1, 61710);
+    if (!low || !job) return check(false, "first_share_node: L gives jobs on position 0");
+    const auto found = [&](const pb::PathbJob& j, std::uint32_t nonce) {
+        const pb::NodeAction a = h[l].on_own_share(j, nonce, pb::Hash32{}).action;
+        h.pump();
+        return a;
+    };
+    const auto id_of = [](const pb::PathbJob& j, std::uint32_t nonce) {
+        pb::ReceiptBodyV3 r = j.body;
+        r.blob.nonce = nonce;
+        return pb::receipt_id(r);
+    };
+    const bool first = found(*job, 61710) == pb::NodeAction::Placed;
+    const bool others = found(*job, 61711) == pb::NodeAction::Pending && found(*low, 61700) == pb::NodeAction::Pending;
+    check(first && others && h[f].tree().best().id == h[l].tree().best().id && h[f].tree().best().h == kLaneB0 + 61
+                  && h[f].pending().size() == 2,
+          "first_share_node: the first share is placed and taken by the other node; what L's miners found on that job and on "
+          "the one before is pending at both");
+    h.mon_tip = kPoolH + 71;  // ten Monero blocks later
+    const pb::PathbTemplate next = h[l].make_template(h.now);
+    check(next.status == S::Ok && next.x == 2 && next.h == kLaneB0 + 63 && next.p_r == mon_block(kLaneB0 + 62),
+          "first_share_node: the second share climbs two heights at most, as every later one");
+    const pb::NodeEventResult two = h.mine(l, 1, 61720);
+    const auto carried = [&](const pb::PathbJob& j, std::uint32_t nonce, std::uint64_t bin, bool live) {
+        const pb::LaneView v = h[f].store().view_at(h[f].tree().best().id);
+        const pb::Hash32 id = id_of(j, nonce);
+        if (!v.ok()) return false;
+        for (const pb::Placement* p : v.entries(bin, v.pos()))
+            if (p->id == id) return p->q == 2 && p->live == live;
+        return false;
+    };
+    check(two.action == pb::NodeAction::Placed && h[f].tree().best().pos == 2 && h[f].pending().size() == 0
+                  && carried(*job, 61711, kLaneB0 + 61, true) && carried(*low, 61700, kLaneB0 + 60, false),
+          "first_share_node: the second share carries both, F takes it: the one at the first share's height counts, the one "
+          "below it is carried at weight 0");
+    // a program of before the rule: its first share stands two heights above the start
+    KatNode old(net, 64);
+    const pb::CarrierBodyV3 share = carrier_on(old, old.tree.genesis().id, kLaneB0 + 2, {}, 3, 61730);
+    const std::size_t e = first_node(h, first_cfg(h, pb::LaneNet::Stagenet, pb::GenesisForm::Raw, false));
+    const pb::NodeEventResult r = h[e].on_carrier(9, *pb::encode_fc_carrier(0, share, 16));
+    check(r.action == pb::NodeAction::Verdict && r.admit.verdict == pb::AdmitVerdict::Refuse
+                  && r.admit.row == pb::RowId::R6 && r.admit.strike == 0 && h[e].at_first_position(),
+          "first_share_node: an old program's first share, two heights above the start: refused, no strike, no ban");
+}
+
+// first_share_store: L's store after 1, 2 and 31 shares, the first one 60 heights above the start.
+void first_share_store() {
+    const KatNet net;
+    Harness h(net);
+    const pb::PathbNodeConfig cfg = first_cfg(h, pb::LaneNet::Stagenet, pb::GenesisForm::Raw, true);
+    h.kvs.push_back(std::make_unique<MemoryKv>());
+    MemoryKv& kv = *h.kvs.back();
+    const std::size_t l = first_node(h, cfg, &kv);
+    h.mon_tip = kPoolH + 60;
+    std::uint32_t nonce = 61800;
+    for (const std::uint64_t upto : std::vector<std::uint64_t>{1, 2, 31}) {
+        bool mined = true;
+        while (mined && h[l].tree().best().pos < upto) {
+            if (h[l].tree().best().pos % 6 == 5) h.tick_monero();
+            mined = h.mine(l, nonce % 4, nonce, /*deliver=*/false).action == pb::NodeAction::Placed;
+            ++nonce;
+        }
+        h.q.clear();
+        if (!mined) return check(false, "first_share_store: L mines to position " + std::to_string(upto));
+        const std::size_t r = load_node(h, kv, cfg);  // checks the load itself
+        const bool same = h[r].tree().best().id == h[l].tree().best().id && h[r].tree().best().pos == upto
+                          && h[r].store().head().root == h[l].store().head().root;
+        const pb::Hash32 first = h[r].store().best_at(1).value_or(pb::Hash32{});
+        const pb::CarrierNode* one = h[r].tree().find(first);
+        const std::uint64_t one_h = one != nullptr ? one->h : 0;  // read before the next share: the tree's list may move
+        const bool goes_on = h.mine(r, 1, 61900 + static_cast<std::uint32_t>(upto), /*deliver=*/false).action
+                             == pb::NodeAction::Placed;
+        h.q.clear();
+        check(same && one_h == kLaneB0 + 60 && goes_on,
+              "first_share_store: a store saved at position " + std::to_string(upto) +
+                      " over the step of 60 heights loads to the same chain, and the node goes on");
+    }
+}
+
+// first_share_join: J, an empty store, meets a chain of 40 shares whose first one stands 60 heights above the start and
+// takes it; another node meets one whose first share stands 2 above it and takes nothing.
+void first_share_join() {
+    const KatNet net;
+    KatNode high(net, 1152), low(net, 1152);
+    grow(high, 40, first_chain(60, 62000));
+    grow(low, 40, first_chain(2, 62100));
+    Harness h(net);
+    const auto server = [&](const KatNode& n) {
+        const std::size_t i = h.nodes.size();
+        pb::LoadedState st{kat_head(net), n.tree, n.store, n.ar, n.bodies, 0, 0, {}};
+        for (const auto& [id, ref] : net.book.refs) st.refs[id] = ref;
+        st.refs[net.author_id] = net.author;
+        st.caught_up = true;
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(first_cfg(h, pb::LaneNet::Stagenet, pb::GenesisForm::Raw, false), h.io(i),
+                                                          std::move(st), nullptr));
+        return i;
+    };
+    const std::size_t a = server(high), b = server(low);
+    h.mon_tip = high.tree.best().H;
+    std::deque<KatTransport> links;
+    const auto joins = [&](std::size_t from, bool& switched) {
+        const std::size_t j = first_node(h, first_cfg(h, pb::LaneNet::Stagenet, pb::GenesisForm::Raw, false));
+        links.emplace_back(h, j);
+        h[j].set_join_transport(&links.back());
+        (void)h.hello(j, from);
+        (void)h[j].offer_empty_store_tip(from);
+        switched = h[j].run_join().switched;
+        h[j].set_join_transport(nullptr);
+        return j;
+    };
+    bool took = false, took_low = false;
+    const std::size_t j = joins(a, took), k = joins(b, took_low);
+    const pb::NodeEventResult next = h.mine(j, 1, 62200, /*deliver=*/false);
+    check(took && next.action == pb::NodeAction::Placed && h[j].tree().best().pos == 41
+                  && h[j].store().best_at(40) == std::optional<pb::Hash32>(high.tree.best().id),
+          "first_share_join: a new node joins a young chain over the step of 60 heights and goes on with it");
+    check(!took_low && h[k].at_first_position(),
+          "first_share_join: a chain whose first share stands 2 heights above the start is not taken by a joiner either");
+}
+
+// first_share_bins: a first share 60 heights up leaves bins 0 to 59 empty. The chain climbs until 65 bins are sealed, each
+// share judged by the pipeline: every window on the way is read across them.
+void first_share_bins() {
+    const KatNet net;
+    KatNode n(net, 1152);
+    n.first_least = 60;
+    ChainShape s;
+    s.nonce0 = 62300;
+    s.admit = true;
+    s.hof = [](std::uint64_t x) { return kLaneB0 + 60 + 2 * (x - 1); };
+    grow(n, 51, s);  // 160 heights above the start
+    const pb::Hash32 tip = n.tree.best().id;
+    const pb::LaneView v = n.store.view_at(tip);
+    std::size_t empty = 0;
+    for (std::uint64_t b = kLaneB0; b < kLaneB0 + 60; ++b) empty += v.ok() && v.entries(b, v.pos()).empty() ? 1 : 0;
+    check(n.tree.best().pos == 51 && v.ok() && v.leaf_count() == 65 && empty == 60 && n.window(tip).ok(),
+          "first_share_bins: the 60 empty bins under the first share are sealed, and the window at the tip is read across them");
+}
+
+// first_share_difficulty: three trees of carriers alone, 48 shares a Monero height: the pool begun 60 blocks above its
+// start, one whose start is the tip itself, and one that climbs from its start by two heights a share.
+void first_share_difficulty() {
+    const KatNet net;
+    const pb::LaneParams P = pb::kRuledLaneParams;
+    const auto tree = [&](std::uint64_t start) {
+        return pb::CarrierTree(P, net.pool_id, start, table0(net), {}, pb::kRuledRatchetParams, net.rules_g);
+    };
+    pb::CarrierTree deep = tree(kLaneB0), tip = tree(kLaneB0 + 60), climb = tree(kLaneB0);
+    const auto put = [&](pb::CarrierTree& t, std::uint64_t x, std::uint64_t h) {
+        pb::CarrierAnnounce c;
+        c.id = block_id(0x5c, 9300000 + x);
+        c.parent = t.best().id;
+        c.h = h;
+        c.receipts_root = t.next_receipts_root(c.parent, {}).value_or(pb::Hash32{});
+        return t.place(c, {}).verdict == pb::PlaceVerdict::Placed && t.mark_verified(c.id) && t.mark_bodies(c.id)
+               && t.best().id == c.id;
+    };
+    bool grown = true;
+    std::uint64_t differs = 0;
+    std::map<std::uint64_t, std::uint64_t> d;
+    for (std::uint64_t x = 1; x <= 700 && grown; ++x) {
+        const std::uint64_t h = kLaneB0 + 60 + (x - 1) / 48;
+        const std::uint64_t a = deep.next_difficulty(deep.best().id).value_or(0);
+        if (a != tip.next_difficulty(tip.best().id).value_or(1)) ++differs;
+        d[x] = a;
+        if (x == 697) d[0] = climb.next_difficulty(climb.best().id).value_or(0);
+        grown = put(deep, x, h) && put(tip, x, h) && put(climb, x, std::min(kLaneB0 + 2 * x, h));
+    }
+    check(grown && differs == 0 && d[2] == P.d_min && d[108] == P.d_min && d[109] >= P.d_min && d[697] > 4 * P.d_min,
+          "first_share_difficulty: positions 1 to 700 have the difficulty of a pool begun at the tip (at 697: " +
+                  std::to_string(d[697]) + ")");
+    check(d[0] == P.d_min, "first_share_difficulty: the climb by two heights a share is still at the least difficulty at 697 (" +
+                                   std::to_string(d[0]) + ")");
+}
+
+// first_share_side: F holds two shares of a chain whose first one stands 60 heights up; then come three of another chain
+// from position 0, its first one 70 up.
+void first_share_side() {
+    const KatNet net;
+    KatNode one(net, 64), two(net, 64);
+    grow(one, 2, first_chain(60, 62400));
+    grow(two, 3, first_chain(70, 62500));
+    Harness h(net);
+    const std::size_t f = first_node(h, first_cfg(h, pb::LaneNet::Stagenet, pb::GenesisForm::Raw, false));
+    const auto gives = [&](const KatNode& n, std::uint64_t x) {
+        return h[f].on_carrier(9, *pb::encode_fc_carrier(0, *n.bodies.get(at_pos(n, x)), 16)).action;
+    };
+    const bool held = gives(one, 1) == pb::NodeAction::Placed && gives(one, 2) == pb::NodeAction::Placed;
+    const pb::NodeAction side = gives(two, 1);
+    (void)gives(two, 2);
+    (void)gives(two, 3);
+    check(held && side == pb::NodeAction::SideBranch && h[f].tree().best().id == two.tree.best().id,
+          "first_share_side: a second share on position 0 at another height is a side branch; the chain with more work wins");
 }
 
 // caughtmark: the store's mark that it caught up (K_CAUGHT), with a restart after each place that writes it.
@@ -23869,8 +24228,12 @@ void seedheldcap() {
     w.q.clear();
     const pb::Hash32 c_new = h[l.node].tree().best().id;
     const std::vector<std::uint8_t> fy = frame_at(h, l.node, c_new);
-    const std::vector<std::uint8_t> fx0 = frame_at(h, l.node, h[l.node].store().best_at(150).value_or(pb::Hash32{}));
-    const std::vector<std::uint8_t> fx1 = frame_at(h, l.node, h[l.node].store().best_at(151).value_or(pb::Hash32{}));
+    // eleven and ten below c_new, on branch 2's seed: the chain's length follows from where its first share stands
+    const std::uint64_t top = h[l.node].tree().best().pos;
+    const auto below = [&](std::uint64_t k) {
+        return frame_at(h, l.node, top > k ? h[l.node].store().best_at(top - k).value_or(pb::Hash32{}) : pb::Hash32{});
+    };
+    const std::vector<std::uint8_t> fx0 = below(11), fx1 = below(10);
     const std::size_t cap = pb::PathbRelayOptions{}.parked_max;
     const std::uint64_t pl = 1, px = 88;  // Y = L's link; X: another source
     rv.test_hold(pl, fy, seed);
@@ -26922,7 +27285,7 @@ void jobring() {
 //   waits     the view not synced, less than 60 deep: withdrawn, no suspend; then 63 deep: the lane suspends, and stays
 //             so for a reason that can pass until the order counts;
 //   before    a share handed over before the pass that suspends or withdraws: placed; the next pass goes on above the
-//             first position, no suspend;
+//             first position, no suspend; a share that is a Monero block goes out too;
 //   chain     the pool's chain arrives while the lane is suspended: it stays so until a template is built there; while
 //             the jobs are withdrawn: the lane stays open;
 //   idle      a node that waits and never gave a job suspends nothing;
@@ -27105,6 +27468,22 @@ void launchjob() {
                       && h[l].tree().best().pos == 1,
               "launchjob: a share handed over before the pass that suspends is placed, and the node goes on above the first "
               "position");
+        h.q.clear();
+    }
+    {  // before, a share that is a Monero block
+        const std::size_t l = launcher();
+        PassRig rig(h, l);
+        deep(62);
+        rig.pass(in_attempt(false));
+        const std::uint32_t tid = rig.mine_job();
+        deep(63);
+        rig.on_hit(RigHit{tid, 4522, true, true});
+        const bool placed = rig.results.size() == 1 && rig.results.back().action == pb::NodeAction::Placed;
+        rig.pass(in_attempt(true));
+        check(tid != 0 && placed && rig.net_submitted == 1 && rig.net_stale == 0 && open(rig) && rig.lane.n_suspend == 0
+                      && h[l].tree().best().pos == 1 && h[l].tree().best().h == kLaneB0 + 62,
+              "launchjob: a Monero block found on a first job once the start is 63 deep, before the pass that suspends: it "
+              "goes out, and its share begins the pool, 62 above the start");
         h.q.clear();
     }
     {  // before, an order that waits: a node with a store
@@ -32653,6 +33032,13 @@ int main(int argc, char** argv) {
                                 {"statusdoor", statusdoor, 0},
                                 {"launchwait", launchwait, 0},
                                 {"launchsign", launchsign, 0},
+                                {"first_share_rows", first_share_rows, 0},
+                                {"first_share_node", first_share_node, 0},
+                                {"first_share_store", first_share_store, 0},
+                                {"first_share_join", first_share_join, 0},
+                                {"first_share_bins", first_share_bins, 0},
+                                {"first_share_difficulty", first_share_difficulty, 0},
+                                {"first_share_side", first_share_side, 0},
                                 {"launchjob", launchjob, 0},
                                 {"caughtmark", caughtmark, 0},
                                 {"catchkeep", catchkeep, 0},
