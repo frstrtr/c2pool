@@ -238,8 +238,8 @@ inline std::string unknown_rules_line(std::uint64_t at, std::uint64_t pos, std::
                 u(at));
     return status_detail::fmt(
             "new pool rules were voted in, and this program does not know them. They take effect at position %llu, %llu positions "
-            "from now, in about %llu hours. From that position on the nodes with the new rules do not pay the work of this "
-            "node's miners. Install the new program before then.",
+            "after this node's newest share, about %llu hours of the pool's work. From that position on the nodes with the new "
+            "rules do not pay the work of this node's miners. Install the new program before then.",
             u(at), u(at - pos), u((at - pos) * interval_s / 3600));
 }
 // When the log says it: at the first sight of the vote, then once a day. The position is remembered while the vote is out

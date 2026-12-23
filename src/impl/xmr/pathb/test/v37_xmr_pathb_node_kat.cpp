@@ -13304,8 +13304,9 @@ void rulesnotice() {
     const std::uint64_t every = pb::kRuledLaneParams.carrier_interval_s, day = pb::kUnknownRulesEveryS;
     const std::string soon = pb::unknown_rules_line(156840, 35880, every), past = pb::unknown_rules_line(156840, 156840, every);
     check(soon == "new pool rules were voted in, and this program does not know them. They take effect at position 156840, 120960 "
-                  "positions from now, in about 336 hours. From that position on the nodes with the new rules do not pay the "
-                  "work of this node's miners. Install the new program before then."
+                  "positions after this node's newest share, about 336 hours of the pool's work. From that position on "
+                  "the nodes with the new rules do not pay the work of this node's miners. Install the new program before "
+                  "then."
                   && past == "new pool rules took effect at position 156840, and this program does not know them. Since that "
                              "position the nodes with the new rules do not pay the work of this node's miners. Install the new "
                              "program.",
