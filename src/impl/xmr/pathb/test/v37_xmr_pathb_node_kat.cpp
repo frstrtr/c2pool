@@ -469,6 +469,9 @@
 //                after the block is back takes it; a share on a job whose list
 //                has it goes in as a receipt; one answer a list; what a peer's
 //                carrier left out is logged by the same rule;
+//   gonetip      the parent of the best tip is not held any more: the node asks
+//                its linked peers for it in turn, at the pace of every context,
+//                until it is held or needed no more, after a restart too;
 //   adoptwords   a node takes over another chain: each own share that it
 //                leaves without a place gets its end named; one that both
 //                chains hold and one that still waits get none;
@@ -15893,6 +15896,297 @@ std::function<void(pb::PathbNodeIo&)> hide_blocks(std::set<pb::Hash32>& hidden, 
         io.monero = &view;
     };
 }
+// ---------------------------------------------------------------------------
+// gonetip's rig: A, linked to B and C. A places a share that is a Monero block too, then one more on that block; then A's
+// Monero view holds the block no more (HiddenRows), and its Monero chain does not go through it. B holds it and serves it, C
+// answers that it does not have it. A judges what comes by an index that holds every other row; RandomX is a model.
+// `alone`: A's last share reaches nobody.
+struct GoneTip {
+    struct Ask {
+        std::uint64_t at = 0;
+        std::size_t to = 0;
+        std::vector<pb::Hash32> ids;
+    };
+    KatNet net;
+    Harness h;
+    FakeWire w;
+    std::set<pb::Hash32> gone;  // the Monero blocks A does not hold
+    HiddenRows rows;
+    pb::FollowerBranchView view;
+    pb::Hash32 block{};
+    std::uint64_t height = 0;
+    std::vector<std::uint8_t> blob;
+    bool on_main = false;   // A's Monero chain goes through the block
+    bool mute = false;      // the asks are lost on the way
+    bool cut = false;       // every frame is
+    bool keeps = true;      // A's Monero view keeps a block that a peer sent
+    std::size_t sent = 0;   // the blocks that came to that view
+    std::vector<Ask> asks;  // the asks for Monero blocks, in order
+    KatRelay a, b, c;
+    pb::Hash32 tip{};
+    bool ok = false;
+
+    explicit GoneTip(bool alone = false, const std::function<void(pb::PathbRelayOptions&)>& tweak = nullptr)
+        : h(net), rows(net.rows, gone), view(rows) {
+        a = kat_relay(h, w, table0(net), true, false, tweak, nullptr, io(), /*persist=*/true);
+        b = kat_relay(h, w, table0(net), false);
+        c = kat_relay(h, w, table0(net), false);
+        a.relay->set_ctx_source(judged());
+        pb::PathbCtxSource serves;
+        serves.block_blob = [this](const pb::Hash32& id, std::vector<std::uint8_t>& out) {
+            if (id != block) return false;
+            out = blob;
+            return true;
+        };
+        b.relay->set_ctx_source(std::move(serves));
+        w.edit = [this](FakeWire::Msg& m) {
+            if (!m.f.empty() && m.f[0] == pb::rly::FB_GETCTX) {
+                std::uint32_t chain = 0;
+                std::vector<pb::Hash32> ids;
+                if (pb::rly::decode_getctx(m.f, chain, ids)) asks.push_back(Ask{h.now, m.to, ids});
+                if (mute) m.f.clear();
+            }
+            if (cut) m.f.clear();
+        };
+        w.connect(a.node, b.node);
+        w.connect(a.node, c.node);
+        w.run();
+        const bool first = mine_on(h, w, a.node, 1, 900);
+        const std::optional<pb::PathbJob> j = h.job(a.node, 1, 901);
+        if (!first || !j || a.relay->own_share(*j, 901, pb::Hash32{}).action != pb::NodeAction::Placed) return;
+        w.run();
+        pb::HashingBlob head = j->body.blob;  // the share's own Monero block
+        head.nonce = 901;
+        std::vector<std::uint8_t> bytes;
+        pb::encode_hashing_blob(head, bytes);
+        const ::xmr::coin::Hash256 id = ::c2pool::xmr::assembly::block_id_of(bytes);
+        std::memcpy(block.data(), id.data(), block.size());
+        blob = pb::job_block_blob(*j, bytes, pb::hashing_nonce_offset(head), std::vector<pb::TemplateTx>{});
+        height = j->h;
+        pb::BranchBlock row;
+        row.id = block;
+        row.prev_id = head.prev_id;
+        row.height = height;
+        row.timestamp = head.timestamp;
+        row.cumulative_difficulty = ::c2pool::xmr::native::u128_add(net.rows.rows.at(head.prev_id).cumulative_difficulty,
+                                                                    pb::U128{kMonDiff, 0});
+        net.rows.rows[block] = row;
+        net.rows.w[block] = rw(kTailAgc, 300000, 300000);
+        on_main = true;
+        h.mon_tip = height;
+        cut = alone;
+        ok = mine_on(h, w, a.node, 1, 902);
+        cut = false;
+        on_main = false;
+        tip = h[a.node].tree().best().id;
+        pb::rly::BlockCtx x;
+        ok = ok && h[a.node].bodies().get(tip)->own.blob.prev_id == block && pb::rly::verify_block_ctx(block, blob, x) &&
+             x.height == height && (h[b.node].tree().best().id == tip) != alone;
+        gone.insert(block);
+    }
+    // A's node reads its Monero blocks through `gone`.
+    std::function<void(pb::PathbNodeIo&)> io() {
+        return [this](pb::PathbNodeIo& o) {
+            hide_blocks(gone, view)(o);
+            o.monero_block_at = [this](std::uint64_t x) -> std::optional<pb::Hash32> {
+                return on_main && x == height ? block : mon_block(x);
+            };
+        };
+    }
+    // A's source: every row but the hidden ones is in its index; a block that a peer sent goes to its Monero view.
+    pb::PathbCtxSource judged() {
+        pb::PathbCtxSource s;
+        s.chain.verified = [this](const pb::Hash32& id) { return rows.block(id).has_value(); };
+        s.chain.target = [this](const pb::Hash32& anchor, const std::vector<pb::rly::CtxStep>& above, std::uint64_t,
+                                pb::rly::CtxTarget& out, std::string& why) {
+            const std::optional<pb::BranchBlock> at = rows.block(anchor);
+            if (!at) {
+                why = "not held";
+                return false;
+            }
+            out.diff_lo = 1;
+            out.height = at->height + 1 + above.size();
+            out.blob_cap = std::uint64_t{1} << 20;
+            return true;
+        };
+        s.rx = [](const std::vector<std::uint8_t>&, const pb::Hash32&, pb::Hash32& pow) {
+            pow = pb::Hash32{};
+            return true;
+        };
+        s.accept = [this](const pb::rly::BlockCtx& x, const std::vector<std::uint8_t>&) {
+            ++sent;
+            if (keeps) gone.erase(x.id);
+        };
+        return s;
+    }
+    // The node's template waits for the block and names it.
+    bool waits(std::size_t node) {
+        const pb::PathbTemplate t = h[node].make_template(h.now);
+        return t.status == pb::TemplateStatus::Defer && t.fetch == block && h[node].template_lacks() == block;
+    }
+    bool gives(std::size_t node) {
+        return h[node].make_template(h.now).status == pb::TemplateStatus::Ok && !h[node].template_lacks();
+    }
+    void seconds(pb::PathbRelayNode& r, std::uint64_t n) {
+        for (std::uint64_t k = 0; k < n; ++k) {
+            h.now += 1;
+            r.tick();
+            w.run();
+        }
+    }
+    bool wanted(const pb::PathbRelayNode& r) { return r.ctx_want_bound(block).has_value(); }
+};
+
+// gonetip: the parent of the best tip is not held any more, so the node gives no work: it asks its linked peers for it.
+//   turn      the asks are lost: one block an ask, the peers one after the other, at the pace of every want, as a parked
+//             receipt's (P-06);
+//   served    B sends it: the template is made again, the next carrier is placed at both, and nothing more is asked;
+//   climb     the block under it is not held either: that one is asked for next, and both wants end with the need;
+//   self      the node's own Monero view has it back: the want ends;
+//   leaves    the block comes and does not stay: asked for again P-53 later, not sooner;
+//   moved     the best tip is another one: the template needs the block no more; the share that lost its place waits for
+//             it as any receipt does, and that want stays;
+//   full      strangers' receipts have taken every want: the template's own is made all the same;
+//   restart   the node starts again without the block: the window of its best tip names it, and it is asked for.
+void gonetip() {
+    {  // turn, served
+        GoneTip g;
+        g.h.mon_tip = g.height - 1;  // A's Monero chain is one block lower now: the next share stands where the tip does
+        if (!g.ok || !g.waits(g.a.node) || !g.gives(g.b.node)) {
+            check(false, "gonetip: setup (A's template waits for the parent of its best tip; B, which holds it, gives work)");
+            return;
+        }
+        pb::PathbRelayNode& ra = *g.a.relay;
+        g.mute = true;
+        g.seconds(ra, 10);
+        bool turn = g.asks.size() >= 4;
+        for (std::size_t k = 0; k < g.asks.size(); ++k)
+            turn = turn && g.asks[k].ids == std::vector<pb::Hash32>{g.block} &&
+                   (k == 0 || (g.asks[k].to != g.asks[k - 1].to &&
+                               (g.asks[k].at - g.asks[k - 1].at) * 1000 >= ra.options().ctx_retry_ms));
+        check(turn && ra.ctx_want_bound(g.block) == ra.options().ctx_max_depth && g.waits(g.a.node),
+              "gonetip: the block a template lacks is asked of the linked peers in turn, one block an ask, at the pace of "
+              "every want (" + std::to_string(g.asks.size()) + " asks in 10 s)");
+        g.mute = false;
+        for (int k = 0; k < 8 && !g.gone.empty(); ++k) g.seconds(ra, 1);
+        const std::size_t asked = g.asks.size();
+        const bool served = g.gone.empty() && g.sent == 1 && g.gives(g.a.node);
+        g.seconds(ra, 5);
+        const bool quiet = g.asks.size() == asked && !g.wanted(ra);
+        const bool mined = mine_on(g.h, g.w, g.a.node, 1, 910);
+        check(served && quiet && mined && g.h[g.b.node].tree().best().id == g.h[g.a.node].tree().best().id &&
+                      ra.strikes_of(2) == 0 && ra.strikes_of(3) == 0 && ra.stats().bans.load() == 0,
+              "gonetip: a peer sends it: the node gives work again, its next carrier is placed here and there, and it asks no "
+              "more");
+    }
+    {  // climb
+        GoneTip g;
+        g.h.mon_tip = g.height - 1;
+        pb::PathbRelayNode& ra = *g.a.relay;
+        const pb::Hash32 under = g.ok ? g.net.rows.rows.at(g.block).prev_id : pb::Hash32{};
+        g.gone.insert(under);
+        const bool waits = g.ok && g.waits(g.a.node);
+        g.seconds(ra, 2);
+        const bool both = g.asks.size() == 2 && g.asks[0].ids == std::vector<pb::Hash32>{g.block} &&
+                          g.asks[1].ids == std::vector<pb::Hash32>{under} && ra.ctx_wants() == 2;
+        g.gone.clear();
+        g.seconds(ra, 1);
+        check(waits && both && ra.ctx_wants() == 0 && g.gives(g.a.node),
+              "gonetip: the block under it is not held either and is asked for next; with both held again both wants end (" +
+                      std::to_string(ra.ctx_wants()) + " left)");
+    }
+    {  // self
+        GoneTip g;
+        g.h.mon_tip = g.height - 1;
+        pb::PathbRelayNode& ra = *g.a.relay;
+        const bool waits = g.ok && g.waits(g.a.node);
+        g.mute = true;
+        g.seconds(ra, 1);
+        const bool one = g.asks.size() == 1 && g.wanted(ra);
+        g.gone.clear();
+        g.seconds(ra, 10);
+        check(waits && one && g.asks.size() == 1 && !g.wanted(ra),
+              "gonetip: the node's own Monero view has the block back: the want ends (" + std::to_string(g.asks.size()) +
+                      " ask)");
+    }
+    {  // leaves
+        GoneTip g;
+        g.h.mon_tip = g.height - 1;
+        g.keeps = false;
+        const bool waits = g.ok && g.waits(g.a.node);
+        const std::uint64_t p53 = g.h[g.a.node].config().abandon_timeout_s;
+        g.seconds(*g.a.relay, 2 * p53 + 1);
+        check(waits && g.asks.size() == 3 && g.sent == 3,
+              "gonetip: a block that comes and does not stay is asked for again a P-53 later, not sooner (" +
+                      std::to_string(g.asks.size()) + " asks in " + std::to_string(2 * p53 + 1) + " s)");
+    }
+    {  // moved
+        GoneTip g(/*alone=*/true);
+        g.h.mon_tip = g.height - 1;
+        pb::PathbRelayNode& ra = *g.a.relay;
+        const bool waits = g.ok && g.waits(g.a.node);
+        g.mute = true;
+        g.seconds(ra, 1);
+        const bool one = g.wanted(ra);
+        g.h.mon_tip = g.height;
+        g.cut = true;
+        const bool two = mine_on(g.h, g.w, g.b.node, 3, 920) && mine_on(g.h, g.w, g.b.node, 3, 921);
+        g.cut = false;
+        const pb::Hash32 best = g.h[g.b.node].tree().best().id;
+        if (!waits || !two) {
+            check(false, "gonetip: setup (B's branch of two beside A's last share)");
+            return;
+        }
+        const pb::Hash32 first = g.h[g.b.node].tree().best().parent;
+        for (const pb::Hash32& id : {first, best})
+            g.w.q.push_back(FakeWire::Msg{g.b.node, g.a.node, *pb::encode_fc_carrier(0, *g.h[g.b.node].bodies().get(id), 16)});
+        g.w.run();
+        const bool moved = g.h[g.a.node].tree().best().id == best && !g.h[g.a.node].template_lacks() &&
+                           g.gone.count(g.block) != 0 && ra.parked_receipts() == 1;
+        g.seconds(ra, 1);
+        check(one && moved && g.wanted(ra) && g.gives(g.a.node),
+              "gonetip: with another best tip the template lacks nothing; the share that lost its place waits for the block, "
+              "and that want stays");
+    }
+    {  // full
+        GoneTip g(false, [](pb::PathbRelayOptions& o) { o.ctx_want_max = 1; });
+        g.h.mon_tip = g.height - 1;
+        pb::PathbRelayNode& ra = *g.a.relay;
+        const bool waits = g.ok && g.waits(g.a.node);
+        g.mute = true;
+        ra.want_context(seq32(0x77), 0);
+        ra.want_context(seq32(0x78), 0);
+        const std::size_t strangers = ra.ctx_wants();
+        g.seconds(ra, 1);
+        check(waits && strangers == 1 && ra.ctx_wants() == 2 && g.wanted(ra),
+              "gonetip: the wants of strangers' receipts are full: the template's own is made beside them");
+    }
+    {  // restart
+        GoneTip g;
+        if (!g.ok) {
+            check(false, "gonetip: setup (the restart)");
+            return;
+        }
+        g.w.links[g.a.node]->disconnect(g.w.id(g.a.node, g.b.node));
+        g.w.links[g.a.node]->disconnect(g.w.id(g.a.node, g.c.node));
+        g.w.run();
+        KatRelay s = kat_relay_loaded(g.h, g.w, *g.h.kvs[0], g.h.config(table0(g.net)), nullptr, g.io(), std::nullopt);
+        s.relay->set_ctx_source(g.judged());
+        g.w.connect(s.node, g.b.node);
+        g.w.connect(s.node, g.c.node);
+        g.w.run();
+        const bool waits = g.h[s.node].tree().best().id == g.tip && g.waits(s.node) &&
+                           g.h[s.node].make_template(g.h.now).window.defer == pb::WindowDefer::MissingBlock;
+        const bool none = g.asks.empty();
+        g.seconds(*s.relay, 3);
+        const bool served = g.gone.empty() && g.sent == 1 && g.gives(s.node);
+        const bool mined = mine_on(g.h, g.w, s.node, 1, 930);
+        check(waits && none && served && mined && g.h[g.b.node].tree().best().id == g.h[s.node].tree().best().id,
+              "gonetip: started again without the block, the node asks for the one its best tip's window names, gets it and "
+              "goes on");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // catchwalk: a join after a parent walk. A's chain of 8 carriers; X, the P_r of positions 4..6, no node serves J. J
 // connects (its catch-up DEFERs on X); a new tip of A flooded to J is walked down: J places positions 1..3 and DEFERs
@@ -33082,6 +33376,7 @@ int main(int argc, char** argv) {
                                 {"ownrxrun", ownrxrun, 0},
                                 {"ownwait", ownwait, 1},
                                 {"gonelist", gonelist, 0},
+                                {"gonetip", gonetip, 0},
                                 {"ownputback", ownputback, 0},
                                 {"putbackpark", putbackpark, 0},
                                 {"adoptwords", adoptwords, 2},
