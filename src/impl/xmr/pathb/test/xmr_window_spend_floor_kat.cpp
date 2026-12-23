@@ -43,7 +43,7 @@
 //   bin read, selected and kept; a level window byte for byte; a share of the
 //   least difficulty on position 0, on a side share and on an early position,
 //   one and 3,748 of them, on two nodes, open and sealed; the first 870 million
-//   hashes.
+//   hashes; a pool from its first share on until the window is full (young_pool).
 // The bin that does not fit the count (fill_units, fill_store): open, it keeps
 //   its newest entries, below a carried receipt that stands above the tip's own
 //   height and one share later; sealed, it leaves whole; exactly N payees; two
@@ -1386,6 +1386,86 @@ void outs_store() {
     }
 }
 
+// A pool from its first share on, at one hash rate. The first share stands on the newest Monero block, as high above
+// position 0 as a share may (K07); every later one stands where the work before it puts it (36,000 hashes a second, 120
+// s a Monero height), and each has the difficulty the lane asks of it (RetargetWindow). A window is whole heights, the
+// newest back, and pays every share in them. The first height is in it until the window is full: until all the work
+// passes B / f_spend times the first share's 18,180, or, beside a small D_net, until the newer work reaches 2 x D_net.
+// Then it leaves whole and stays out. It leaves the first way sealed and the second way open.
+constexpr std::uint64_t kYoungB0 = 8000;
+constexpr std::uint64_t kYoungHeight = 4320000;      // the pool's work in one Monero height
+constexpr std::uint64_t kYoungSmallNet = 100000000;  // a D_net: 2 x it is below the first share's bound
+void young_pool() {
+    const pb::LaneParams P = pb::kRuledLaneParams;
+    const std::uint64_t first = kYoungB0 + pb::fresh_range(0, P, 0).most;
+    const std::uint64_t full = kTail * pb::kDMin / kFs;  // the most work a window holds beside a share of 18,180
+    struct Row { std::uint64_t h, sum; };          // a share's height, the chain's work up to it
+    struct Older { std::uint64_t work, shares; };  // what the chain holds below a height
+    std::vector<Row> c;                            // c[i]: position i + 1
+    std::map<std::uint64_t, Older> older;
+    pb::BinStore s(P, 64, idn(0xCA, 0), kYoungB0);
+    pb::RetargetWindow rt(P);
+    bool built = true, climbs = true;
+    std::uint64_t sum = 0;
+    while (sum < full + 8 * kYoungHeight) {  // eight Monero heights past the full window
+        const std::uint64_t pos = c.size() + 1, h = first + sum / kYoungHeight;
+        const std::uint64_t d = rt.extend(h);
+        older.emplace(h, Older{sum, pos - 1});
+        climbs = climbs && (pos == 1 || h - c.back().h <= P.fresh_max);
+        built = built && (pos > 1 || d == pb::kDMin)
+                && extend(s, idn(0xCA, pos), idn(0xCA, pos - 1), h, {rcpt(idn(0xCA, pos), h, pos, idn(0xAE, pos), d)}, true);
+        sum += d;
+        c.push_back(Row{h, sum});
+    }
+    const Older one = older.at(first + 1);  // the first height alone
+    check(built && climbs && one.shares > 1 && older.size() == c.back().h - first + 1 && c.size() <= 3747,
+          "young pool: the first share 95 heights above position 0 at 18,180, every other at the lane's own difficulty and at "
+          "most two heights above the one before, a share on every height, no more payees than N");
+    const pb::TipWindow start = pb::tip_window(s, idn(0xCA, 0), params(3747), 16);
+    check(start.ok() && start.window->empty_finder_only,
+          "young pool: on position 0 the window holds nobody: the first share, if it is a Monero block, pays its miner alone");
+    for (const bool small : {false, true}) {
+        const std::string tag = small ? "young pool, 2 x D_net ends the window: " : "young pool, the first share's bound ends the window: ";
+        pb::WindowParams wp = params(3747);
+        if (small) wp.d_net = kYoungSmallNet;
+        // the oldest height in the window of a tip, by the chain's work alone
+        const auto oldest = [&](std::uint64_t pos) -> std::uint64_t {
+            const Row& t = c[pos - 1];
+            if (!small) return t.sum <= full ? first : first + 1;
+            std::uint64_t h = t.h;
+            while (h > first && t.sum - older.at(h).work < 2 * kYoungSmallNet) --h;
+            return h;
+        };
+        std::uint64_t last = 0;  // the newest tip whose window holds the first height
+        for (std::uint64_t pos = 1; pos <= c.size(); ++pos)
+            if (oldest(pos) == first) last = pos;
+        bool paid = last > 2, gone = last < c.size();
+        for (std::uint64_t pos = 1; pos <= c.size(); ++pos) {
+            if (pos > 2 && pos % 128 != 0 && pos != last && pos != last + 1) continue;
+            const std::uint64_t back = oldest(pos);
+            const Older out = older.at(back);
+            const pb::TipWindow w = pb::tip_window(s, idn(0xCA, pos), wp, 16);
+            const bool all = w.ok() && w.oldest_bin == back && w.window->weight.size() == pos - out.shares
+                             && w.window->W == pb::Work(c[pos - 1].sum - out.work);
+            const std::size_t in = w.ok() ? w.window->weight.count(idn(0xAE, 1)) : 0;
+            if (pos <= last)
+                paid = paid && all && in == 1 && w.window->weight.at(idn(0xAE, 1)) == pb::Work(pb::kDMin);
+            else
+                gone = gone && all && in == 0;
+        }
+        check(paid, tag + "until it is full it holds every share since the first, and the first by its whole work");
+        check(gone, tag + "then the first height leaves whole and stays out, and every newer share is paid");
+        const pb::TipWindow w = pb::tip_window(s, idn(0xCA, last), wp, 16);
+        std::vector<pb::SplitOutput> outs;
+        if (w.ok()) outs = pb::split(kTail, *w.window);
+        check(outs.size() == last && smallest(outs) >= kFs,
+              tag + "the last block that pays the first share pays every share, each no less than it costs to spend");
+        const pb::SealedBin* sb = s.view_at(idn(0xCA, last)).bucket(first);
+        check(small ? sb == nullptr : (sb != nullptr && sb->bucket.d_min == pb::kDMin && sb->bucket.rows.size() == one.shares),
+              tag + (small ? "the first height is still open there" : "the first height is long sealed there, all its shares in the bucket"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1589,6 +1669,7 @@ int main() {
     run_part("outs_units", outs_units);
     run_part("outs_running", outs_running);
     run_part("outs_store", outs_store);
+    run_part("young_pool", young_pool);
 
     return finish("xmr_window_spend_floor_kat");
 }
