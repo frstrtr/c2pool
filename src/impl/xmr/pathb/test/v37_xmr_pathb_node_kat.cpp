@@ -464,6 +464,11 @@
 //                whose bin closes: its end named; own and peers' objects run
 //                again in turn; each ready peer is asked once, one after the
 //                other;
+//   gonelist     a pending receipt whose Monero block is not held any more:
+//                this node's carriers are placed without it, and the first one
+//                after the block is back takes it; a share on a job whose list
+//                has it goes in as a receipt; one answer a list; what a peer's
+//                carrier left out is logged by the same rule;
 //   adoptwords   a node takes over another chain: each own share that it
 //                leaves without a place gets its end named; one that both
 //                chains hold and one that still waits get none;
@@ -14366,12 +14371,16 @@ void ownrxrun() {
 }
 
 // Two relays: A (its node with the pending cap `cap`; 0: the default) and B; the Monero blocks in `hidden` are held by
-// neither at that moment (the resolve of a P_r answers Missing).
+// neither at that moment (the resolve of a P_r answers Missing), or by B alone (`b_holds`). A block in `flick` is held at
+// A's first question for it, not at the next one, and so on in turn; `flicks` counts them.
 // `b_journal`: B's journal depth, with one HELLO tail enough for a join attempt of B (0: the defaults).
 struct OwnWait {
     Harness h;
     FakeWire w;
     std::set<pb::Hash32> hidden;
+    bool b_holds = false;
+    std::set<pb::Hash32> flick;
+    std::size_t flicks = 0;
     std::vector<pb::Hash32> hashed;  // the receipts A hashed, in order
     KatRelay a, b;
     bool ok = true;
@@ -14389,7 +14398,10 @@ struct OwnWait {
     std::function<void(pb::PathbNodeIo&)> hide(bool note_hashes) {
         return [this, note_hashes](pb::PathbNodeIo& io) {
             const auto inner = io.resolve_pr;
-            io.resolve_pr = [inner, this](const pb::Hash32& p) { return hidden.count(p) != 0 ? pb::PrInfo{} : inner(p); };
+            io.resolve_pr = [inner, this, note_hashes](const pb::Hash32& p) {
+                if (note_hashes && flick.count(p) != 0 && ++flicks % 2 == 0) return pb::PrInfo{};
+                return hidden.count(p) != 0 && (note_hashes || !b_holds) ? pb::PrInfo{} : inner(p);
+            };
             if (!note_hashes) return;
             const auto verify = io.verify;
             io.verify = [verify, this](const pb::HashingBlob& blob, std::uint64_t d, const pb::Hash32& seed) {
@@ -14688,6 +14700,186 @@ void ownwait() {
         check(waits && asks == std::vector<std::size_t>{1, 2, 2} && ra.own_waiting() == 1,
               "ownwait: an own share that waits on asks each ready peer once, one per run (asked " + std::to_string(asks[0]) +
                       ", " + std::to_string(asks[1]) + ", " + std::to_string(asks[2]) + ")");
+    }
+}
+
+// gonelist's start: shares of B's miner, found on a job whose tip both nodes leave behind, pending at A and at B; the Monero
+// block they were found on, which each leg then lets go.
+struct GoneList {
+    OwnWait r;
+    std::vector<pb::Hash32> ids;
+    pb::Hash32 block{};
+    bool ok = false;
+    GoneList(const KatNet& net, std::uint32_t nonce, std::uint32_t n) : r(net, 0) {
+        r.h.tick_monero();
+        const std::optional<pb::PathbJob> j = r.h.job(r.b.node, 2, nonce);
+        ok = r.ok && j && mine(r.a.node, nonce + 50);
+        if (!ok) return;
+        block = j->body.blob.prev_id;
+        for (std::uint32_t k = 0; k < n; ++k) {
+            ok = ok && r.b.relay->own_share(*j, nonce + k, pb::Hash32{}).action == pb::NodeAction::Pending;
+            ids.push_back(OwnWait::id_of(*j, nonce + k));
+        }
+        r.w.run();
+        for (const pb::Hash32& id : ids) ok = ok && pending(id);
+        ok = ok && r.na().bodies().get(best())->own.blob.prev_id != block;
+    }
+    pb::Hash32 best() { return r.na().tree().best().id; }
+    // One carrier of `node` on the next Monero block: placed there and at the other node.
+    bool mine(std::size_t node, std::uint32_t nonce) {
+        r.h.tick_monero();
+        return mine_on(r.h, r.w, node, 1, nonce) && r.nb().tree().best().id == best();
+    }
+    bool pending(const pb::Hash32& id) { return r.na().pending().holds(id) && r.nb().pending().holds(id); }
+    bool placed(const pb::Hash32& id) {
+        return r.na().store().view_at(best()).placed_open(id) && r.nb().store().view_at(best()).placed_open(id);
+    }
+    bool quiet() {  // nobody struck, nobody banned
+        return r.a.relay->strikes_of(2) == 0 && r.b.relay->strikes_of(1) == 0 && r.a.relay->stats().bans.load() == 0 &&
+               r.b.relay->stats().bans.load() == 0;
+    }
+};
+
+// gonelist: a receipt is pending, and the Monero block it was found on is not held any more. The node goes on with its own
+// carriers without that receipt, and takes it along when the block is back.
+//   peer      A does not hold the block, B does: A's next carrier is placed at both without the receipt; B logs one
+//             receipt left out and nothing more;
+//   all       neither holds it: carriers of both are placed without it, it stays pending, nobody logs it as left out;
+//   back      the block is held again: the next carrier takes the receipt;
+//   once      the block goes while a list is built: one question for its two receipts, and both are in the list, or neither;
+//   older     a share on a job whose list has the receipt: in as a receipt at once, pending at both, the best tip where it
+//             was; the next carriers take it, and the receipt when its block is back;
+//   again     the share's own block is not held either: it waits; held again, it goes in as a receipt and counts;
+//   count     a receipt that only A has: B's carrier without it is not logged while A does not hold its block, and B gets
+//             it all the same; it is logged once A holds the block.
+void gonelist() {
+    const KatNet net;
+    const pb::Hash32 zero{};
+    {  // peer, all, back
+        GoneList g(net, 1700, 1);
+        if (!g.ok) {
+            check(false, "gonelist: setup (a receipt of B's miner pending at both, its Monero block below the best tip's)");
+            return;
+        }
+        pb::PathbRelayNode &ra = *g.r.a.relay, &rb = *g.r.b.relay;
+        const pb::Hash32 id = g.ids[0];
+        g.r.b_holds = true;
+        g.r.hidden.insert(g.block);
+        const bool one = g.mine(g.r.a.node, 1760);
+        check(one && g.pending(id) && !g.placed(id) && rb.omitted_total() == 1 && g.quiet(),
+              "gonelist: A, without the Monero block of a pending receipt, places its next carrier without it, here and at B; "
+              "B, which holds the block, logs it as left out (" + std::to_string(rb.omitted_total()) + ") and strikes nobody");
+        g.r.b_holds = false;
+        bool ok = one;
+        for (std::uint32_t k = 0; k < 4; ++k) ok = ok && g.mine(k % 2 == 0 ? g.r.b.node : g.r.a.node, 1770 + k);
+        check(ok && g.pending(id) && !g.placed(id) && rb.omitted_total() == 1 && ra.omitted_total() == 0 && g.quiet(),
+              "gonelist: with the block held by neither, four carriers of both are placed without the receipt; it stays "
+              "pending, and nobody logs it as left out (" + std::to_string(ra.omitted_total()) + " and " +
+                      std::to_string(rb.omitted_total()) + ")");
+        g.r.held();
+        ok = ok && g.mine(g.r.a.node, 1780);
+        check(ok && g.placed(id) && !g.r.na().pending().holds(id) && !g.r.nb().pending().holds(id) && g.quiet(),
+              "gonelist: the first carrier after the block is back takes the receipt");
+    }
+    {  // once
+        GoneList g(net, 1800, 2);
+        if (!g.ok) {
+            check(false, "gonelist: setup (two receipts on one Monero block)");
+            return;
+        }
+        const auto listed_now = [&g] {
+            std::size_t n = 0;
+            for (const pb::ReceiptBodyV3& b : pb::PathbNodeTestAccess::carried(g.r.na(), 0, g.r.h.mon_tip + 1))
+                n += pb::receipt_id(b) == g.ids[0] || pb::receipt_id(b) == g.ids[1] ? 1 : 0;
+            return n;
+        };
+        g.r.flick.insert(g.block);
+        const std::size_t n1 = listed_now(), q1 = g.r.flicks;
+        const std::size_t n2 = listed_now(), q2 = g.r.flicks;
+        check(n1 == 2 && q1 == 1 && n2 == 0 && q2 == 2,
+              "gonelist: a block that goes and comes while lists are built is asked for once a list: its two receipts are in "
+              "the first (" + std::to_string(n1) + ") and out of the second (" + std::to_string(n2) + "), " +
+                      std::to_string(q2) + " questions");
+    }
+    {  // older
+        GoneList g(net, 1900, 1);
+        g.r.h.tick_monero();
+        const std::optional<pb::PathbJob> k = g.ok ? g.r.h.job(g.r.a.node, 2, 1960) : std::nullopt;
+        if (!k || k->carried.size() != 1 || pb::receipt_id(k->carried[0]) != g.ids[0]) {
+            check(false, "gonelist: setup (a job of A whose list has the receipt)");
+            return;
+        }
+        pb::PathbRelayNode& ra = *g.r.a.relay;
+        const pb::Hash32 own = OwnWait::id_of(*k, 1960), tip = g.best();
+        const std::uint64_t calls = g.r.na().verify_calls(), demoted = g.r.na().demoted_counts().own;
+        g.r.hidden.insert(g.block);
+        const pb::NodeEventResult res = ra.own_share(*k, 1960, zero, 41);
+        g.r.w.run();
+        check(res.action == pb::NodeAction::Pending && res.own_id == own && res.own_refused.empty() && ra.own_waiting() == 0 &&
+                      g.r.na().own_deferred() == 0 && g.pending(own) && g.best() == tip &&
+                      res.own_seed_matched && g.r.na().verify_calls() == calls &&
+                      g.r.na().demoted_counts().own == demoted + 1,
+              "gonelist: a share on a job whose list has a receipt of a Monero block that is gone does not wait for that "
+              "block: it is a receipt, by its miner's own hash, pending here and at the peer");
+        bool ok = g.mine(g.r.a.node, 1970) && g.mine(g.r.a.node, 1971);
+        check(ok && g.placed(own) && g.pending(g.ids[0]), "gonelist: the next carriers take that share along");
+        g.r.held();
+        ok = ok && g.mine(g.r.a.node, 1972);
+        check(ok && g.placed(g.ids[0]) && g.quiet(), "gonelist: and the receipt of its list once the block is back");
+    }
+    {  // again
+        GoneList g(net, 2000, 1);
+        g.r.h.tick_monero();
+        const std::optional<pb::PathbJob> k = g.ok ? g.r.h.job(g.r.a.node, 2, 2060) : std::nullopt;
+        if (!k || k->carried.size() != 1) {
+            check(false, "gonelist: setup (a job of A whose list has the receipt, its own block gone too)");
+            return;
+        }
+        pb::PathbRelayNode& ra = *g.r.a.relay;
+        const pb::Hash32 own = OwnWait::id_of(*k, 2060), tip = g.best();
+        g.r.hidden = {g.block, k->body.blob.prev_id};
+        const pb::NodeEventResult res = ra.own_share(*k, 2060, zero, 42);
+        g.r.w.run();
+        const bool waits = res.action == pb::NodeAction::Parked && res.own_parked && ra.own_waiting() == 1 &&
+                           g.r.na().own_deferred() == 1 && ra.take_own_ends().empty();
+        g.r.hidden = {g.block};
+        ra.on_monero_tip();
+        g.r.w.run();
+        const std::vector<pb::PathbNode::OwnEnd> ends = ra.take_own_ends();
+        check(waits && ra.own_waiting() == 0 && g.r.na().own_deferred() == 0 && g.pending(own) && g.best() == tip &&
+                      ends.size() == 1 && ends[0].id == own && ends[0].tag == 42 && ends[0].why.empty(),
+              "gonelist: a share that waits for its own Monero block goes in as a receipt once that one is held, though a "
+              "block of its list is still gone, and counts");
+    }
+    {  // count
+        OwnWait r(net, 0);
+        r.h.tick_monero();
+        const std::optional<pb::PathbJob> j = r.h.job(r.a.node, 2, 2100);
+        r.h.tick_monero();
+        bool ok = r.ok && j && mine_on(r.h, r.w, r.b.node, 3, 2101);
+        r.w.edit = [from = r.a.node](FakeWire::Msg& m) {  // nothing of A arrives: B never has the receipt
+            if (m.from == from) m.f.clear();
+        };
+        pb::PathbRelayNode& ra = *r.a.relay;
+        ok = ok && ra.own_share(*j, 2100, zero, 43).action == pb::NodeAction::Pending;
+        r.w.run();
+        if (!ok) {
+            check(false, "gonelist: setup (a receipt that only A has)");
+            return;
+        }
+        const pb::Hash32 id = OwnWait::id_of(*j, 2100);
+        r.hidden.insert(j->body.blob.prev_id);
+        r.h.tick_monero();
+        ok = mine_on(r.h, r.w, r.b.node, 3, 2102) && r.na().tree().best().id == r.nb().tree().best().id;
+        const std::uint64_t gone = ra.omitted_total(), given = ra.stats().gap_offers.load();
+        r.hidden.clear();
+        r.h.tick_monero();
+        ok = ok && mine_on(r.h, r.w, r.b.node, 3, 2103);
+        check(ok && gone == 0 && given == 1 && ra.omitted_total() == 1 && r.na().pending().holds(id) &&
+                      !r.nb().pending().holds(id),
+              "gonelist: B's carrier without a receipt that A alone has is not logged while A does not hold its Monero block (" +
+                      std::to_string(gone) + "), B is given it all the same (" + std::to_string(given) +
+                      "), and it is logged once A holds the block (" + std::to_string(ra.omitted_total()) + ")");
     }
 }
 
@@ -32887,6 +33079,7 @@ int main(int argc, char** argv) {
                                 {"relayrxbind2", relayrxbind2, 0},
                                 {"ownrxrun", ownrxrun, 0},
                                 {"ownwait", ownwait, 1},
+                                {"gonelist", gonelist, 0},
                                 {"ownputback", ownputback, 0},
                                 {"putbackpark", putbackpark, 0},
                                 {"adoptwords", adoptwords, 2},
