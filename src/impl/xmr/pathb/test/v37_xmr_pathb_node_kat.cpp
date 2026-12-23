@@ -39,10 +39,10 @@
 //   weightfirst  more shares wait than a list takes: those that would weigh
 //                nothing in the next one go first, and so do those of a side
 //                branch that no later list can take; those whose height closes
-//                and those at the pay window's back edge stay in; the rest
-//                follows with the next carrier; with more
-//                than two lists of them the oldest heights go first; whose
-//                they are does not count; a peer sees no gap in such a list;
+//                stay in; the rest follows with the next carriers; when more
+//                wait than their heights and side branches surely leave lists
+//                for, the oldest heights go first; whose they are does not
+//                count; a peer sees no gap in such a list;
 //   n5           a store refusing switch_best after the marks: NodeInternal,
 //                the tree's best at c's parent, the store poisoned, no
 //                template (REVIEW-1976 N-5 after the merged undo);
@@ -13977,8 +13977,9 @@ void carriedorder() {
                 OrderLeg L{std::string(phase == 0 ? "J_0" : "J_0 + 1") + ", " + std::to_string(sz) + " seed " +
                                    std::to_string(seed),
                            phase == 0 ? cat(main_part, side_part) : main_part, phase == 0 ? std::vector<pb::PendingReceipt>{} : side_part};
-                // with these more than two lists wait: with fewer the side tips at J_0 go first (weightfirst)
-                L.other = cat(L.other, make(r_max, [&](std::size_t) { return slo - 1; }, on));
+                // more than any height leaves lists for: with fewer the side tips at J_0 go first (weightfirst)
+                L.other = cat(L.other, make(r_max * (1 + pb::ceil_div(F + fresh, fresh)),
+                                            [&](std::size_t) { return slo - 1; }, on));
                 L.other = cat(L.other, make(2, [&](std::size_t) { return shi + 1; }, on));
                 const std::string r = order_leg(ns, L, xs, kLaneB0);
                 ++legs;
@@ -14031,7 +14032,8 @@ struct ListBed {
 //             and all twenty weigh in full at both nodes.
 //   lists     one build over receipts put into a pending set, against the canonical order (carried_ref).
 //   branch    the same on a chain of twelve shares a Monero block with a side branch J_0 - 1, then J_0 below its tip: at J_0
-//             this is the last list that can take a receipt on that branch (weightfirst_branch).
+//             this is the last list that can take a receipt on that branch, one share earlier there is one more
+//             (weightfirst_branch).
 void weightfirst_branch(const KatNet& net) {
     using Three = std::array<std::size_t, 3>;  // on the side branch, on the chain's own share that it leaves, on the tip
     const std::uint64_t f = 10, j0 = pb::admit_j0(pb::kRuledLaneParams);
@@ -14041,20 +14043,25 @@ void weightfirst_branch(const KatNet& net) {
     const pb::CarrierBodyV3 tc = scaffold_body(sc, low.back(), h_pos(f + 1), 0x92, 777, 3);
     const bool side = place_direct(sc, tc).outcome == pb::WriteOutcome::SideBranch;
     const pb::Hash32 ts = pb::receipt_id(tc.own);
-    scaffold_chain(sc, two.back(), j0 - 3, 0x93, h_pos);
+    const std::vector<pb::Hash32> part = scaffold_chain(sc, two.back(), 200, 0x93, h_pos);
+    // the side branch goes on at half the chain's pace of Monero heights: at its end, position 69, it stands on the lane's
+    // third one, the chain on its sixth: a share found there on the fifth weighs nothing on the chain
+    const std::uint64_t up = 58;
+    const std::vector<pb::Hash32> far = scaffold_chain(sc, ts, up, 0x97, [](std::uint64_t x) { return kLaneB0 + x / 24; });
+    scaffold_chain(sc, part.back(), j0 - 203, 0x93, h_pos);
     struct Took {
         Three of{};           // how many of each the list takes
         std::size_t gap = 0;  // what a node that holds them all sees missing in it
     };
     // the list on the best tip with n[g] receipts waiting, below[g] Monero blocks under the tip's record, for a carrier `rise`
-    // Monero blocks above it
-    const auto take = [&](const Three& n, const Three& below, std::uint64_t rise) {
+    // Monero blocks above it; `end`: those of the side branch were found at its end
+    const auto take = [&](const Three& n, const Three& below, std::uint64_t rise, bool end = false) {
         Harness h(net);
         h.nodes.push_back(node_from(h, sc, 1152, 0));
         pb::PathbNode& node = h[0];
         const pb::CarrierNode& best = node.tree().best();
-        const std::array<pb::Hash32, 3> tips{ts, low.back(), best.id};
-        const std::array<std::uint64_t, 3> at{f + 1, f, best.pos};
+        const std::array<pb::Hash32, 3> tips{end ? far.back() : ts, low.back(), best.id};
+        const std::array<std::uint64_t, 3> at{end ? f + 1 + up : f + 1, f, best.pos};
         std::mt19937_64 rng(92);
         std::map<pb::Hash32, std::pair<std::size_t, std::uint64_t>> of;  // id -> its group, its bin
         for (std::size_t g = 0; g < n.size(); ++g)
@@ -14087,6 +14094,10 @@ void weightfirst_branch(const KatNet& net) {
     check(side && sc.tree.best().pos == f + j0 - 1 && early.of == Three{0, 16, 0} && early.gap == 0,
           "weightfirst: five on a side branch that the next list can still take wait for it, behind sixteen older ones" +
                   text(early));
+    const Took fits = take({5, 17, 10}, {0, 2, 0}, 1), over = take({5, 18, 10}, {0, 2, 0}, 1);
+    check(fits.of == Three{0, 6, 10} && over.of == Three{0, 16, 0},
+          "weightfirst: one more list can take those on the side branch: with 32 waiting all have a place by then, and those "
+          "that would weigh nothing go first" + text(fits) + "; with 33 the oldest go first" + text(over));
     scaffold_chain(sc, sc.tree.best().id, 1, 0x94, h_pos);
     const Took go = take({5, 16, 0}, {0, 1, 0}, 0);
     check(sc.tree.best().pos == f + j0 && go.of == Three{5, 11, 0},
@@ -14094,11 +14105,17 @@ void weightfirst_branch(const KatNet& net) {
                   text(go));
     check(go.gap == 0, "weightfirst: a peer that holds the five older ones they put back sees no gap in that list (" +
                                std::to_string(go.gap) + ")");
-    const pb::TipWindow w = sc.window(sc.tree.best().id);
+    const Took crowd = take({5, 40, 0}, {0, 1, 0}, 0);
+    check(crowd.of == Three{5, 11, 0},
+          "weightfirst: they do so with 45 waiting too: the forty others have lists enough after it" + text(crowd));
     const Took stay = take({10, 5, 10}, {2, 1, 0}, 1);
-    check(w.ok() && w.oldest_bin + 2 < sc.tree.best().H && stay.of == Three{10, 0, 6},
-          "weightfirst: ten on a side branch that have their last list here, none of them at the pay window's edge, keep their "
-          "places beside those that would weigh nothing" + text(stay));
+    check(stay.of == Three{10, 0, 6},
+          "weightfirst: ten on a side branch that have their last list here keep their places beside those that would weigh "
+          "nothing" + text(stay));
+    const Took dead = take({10, 16, 0}, {92, 94, 0}, 0, true);
+    check(dead.of == Three{0, 16, 0},
+          "weightfirst: ten that have their last list here but weigh nothing on this chain in any list put nobody back" +
+                  text(dead));
 }
 
 void weightfirst() {
@@ -14232,16 +14249,33 @@ void weightfirst() {
           "weightfirst: ten whose height closes with this carrier, all still in the pay window, keep their places; what gives "
           "way is a younger one, which goes with the next");
     const Picked last = pick({{10, false, kEdge}, {5, false, -1}, {10, true, 0}}, 1);
-    check(last.of == Of{10, 0, 6} && last.ordered,
-          "weightfirst: ten in the oldest Monero block that the pay window takes, which the next share can push out, keep their "
-          "places too");
-    const Picked two = pick({{16, false, -1}, {16, true, 0}}, 1), more = pick({{17, false, -1}, {16, true, 0}}, 1);
-    check(two.of == Of{0, 16} && more.of == Of{16, 0} && more.oldest,
-          "weightfirst: up to two lists of them wait: the sixteen put back fill the next one; one more, and the oldest go first");
-    const Picked full = pick({{8, false, -2}, {9, false, -1}, {23, true, 0}}, 1, 40);
-    check(full.waiting == 40 && full.of == Of{8, 8, 0} && full.oldest,
+    check(last.of == Of{6, 0, 10} && last.ordered,
+          "weightfirst: ten in the oldest Monero block that the pay window takes lose neither weight nor place: they give way "
+          "too, after the younger ones");
+    const Picked two = pick({{16, false, -1}, {16, true, 0}}, 1), more = pick({{17, false, -1}, {16, true, 0}}, 1),
+                 many = pick({{390, false, -1}, {10, true, 0}}, 1);
+    check(two.of == Of{0, 16} && more.of == Of{0, 16} && many.of == Of{6, 10} && more.ordered && many.ordered,
+          "weightfirst: with 32, 33 and 400 waiting those that would weigh nothing go first: the others have lists enough "
+          "before their height closes (" + std::to_string(two.of[1]) + ", " + std::to_string(more.of[1]) + ", " +
+                  std::to_string(many.of[1]) + ")");
+    // one Monero block below the tip's record, a carrier one above it: a list for each fresh_max heights left, and this one
+    const std::uint64_t left = pb::kRuledLaneParams.open_bins - 2;
+    const std::size_t room = r_max * static_cast<std::size_t>(1 + pb::ceil_div(left, pb::kRuledLaneParams.fresh_max));
+    const Picked brim = pick({{room - 10, false, -1}, {10, true, 0}}, 1),
+                 spill = pick({{room - 9, false, -1}, {10, true, 0}}, 1);
+    check(brim.waiting == room && brim.of == Of{6, 10} && spill.of == Of{16, 0} && spill.oldest,
+          "weightfirst: up to " + std::to_string(room) + " waiting, all that the lists sure to come before that height closes "
+          "can take; with one more the oldest go first");
+    const Picked rush = pick({{10, false, closing + 2}, {20, true, 0}}, 1, 0, 100),
+                 soon = pick({{10, false, closing + 2}, {30, true, 0}}, 1, 0, 100);
+    check(rush.of == Of{0, 16} && soon.of == Of{10, 6} && soon.oldest,
+          "weightfirst: ten whose height is sure of one more list wait for it while all fit there, and keep their places before "
+          "thirty of the newest");
+    const std::vector<Group> forty{{8, false, -2}, {9, false, -1}, {23, true, 0}};
+    const Picked full = pick(forty, 1, 40), spare = pick(forty, 1, 41);
+    check(full.waiting == 40 && full.of == Of{8, 8, 0} && full.oldest && spare.of == Of{0, 0, 16},
           "weightfirst: a full pending set, whose next receipt pushes the oldest one out: the oldest go first (" +
-                  std::to_string(full.waiting) + " waiting)");
+                  std::to_string(full.waiting) + " waiting); not so with one place left in it");
     const Picked mine = pick({{5, false, -1}, {10, true, 0, true}, {10, true, 0, false}}, 1),
                  theirs = pick({{5, false, -1}, {10, true, 0, false}, {10, true, 0, true}}, 1);
     check(mine.of[0] == 0 && mine.list.size() == r_max && same_bodies(mine.list, theirs.list),
