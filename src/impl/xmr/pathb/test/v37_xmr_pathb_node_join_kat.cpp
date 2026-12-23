@@ -277,7 +277,8 @@ void loadfail() {
     const pb::HelloCheck hc = h.hello(j, s);
     check(hc.verdict == pb::HelloVerdict::Accept && h[j].joiner().queue().size() == 1,
           "loadfail: the server's HELLO accepted; its tail is a candidate (one pair queued)");
-    bool idle = false;  // a frame received and not judged while the attempt adopts
+    bool idle = false;  // a frame received and not judged while the attempt adopts, at a tip too old by then
+    h.mon_tip = h_pos(L) + pb::kRuledLaneParams.fresh_max;
     h[j].set_inbound_idle([&idle] { return idle; });
     const pb::JoinStep st = h[j].run_join();
     check(st.report && st.report->end == pb::AttemptEnd::Completed && st.sw.adopted && st.switched && st.batch_written,
@@ -1628,6 +1629,7 @@ void bwkeep() {
     // at the tip 10,000: --pathb-body-keep 6,000 roots the tree at 4,001, 10 at the own body horizon above it
     const std::function<void(pb::PathbNodeConfig&)> k1 = keep(6000), k2 = keep(10);
     std::vector<std::size_t> js;
+    std::vector<std::unique_ptr<KatTransport>> trs;  // the nodes keep a pointer to theirs
     std::vector<MemoryKv*> kvs;
     for (const auto& k : {k1, k2}) {
         Joining jn = joining_node_cfg(h, net, kJ, k);
@@ -1638,6 +1640,7 @@ void bwkeep() {
             return;
         }
         js.push_back(jn.j);
+        trs.push_back(std::move(jn.tr));
         kvs.push_back(h.kvs.back().get());
     }
     const std::uint64_t x1a = h[js[0]].joined()->x1, x1b = h[js[1]].joined()->x1;
@@ -3359,7 +3362,7 @@ void sideoffer() {
 }
 
 // ---------------------------------------------------------------------------
-// E-194 (vii) in a relay section. A read of the fresh store's template gate: open, or held; held by (vii) alone when no
+// E-194 (vii) in a relay section. A read of the fresh store's template gate: open, or held; by its comparison alone when no
 // other clause of the gate holds at that read (nothing in hand, the first round ended, no header-path delivery, no kept
 // attempt or adoption due).
 struct NjViiReads {
@@ -3514,7 +3517,7 @@ void viiwaitg1() {
           "viiwait g1: setup (fetch A sent; its collect ended P-53 after its last frame; the next request in the same "
           "attempt)");
     check(in.held_alone(static_cast<int>(p53)) && post.held_alone(1) && late >= 1,
-          "viiwait g1: held by (vii) alone across the bucket end-of-stream (" + in.str() + "; then " + post.str() + ")");
+          "viiwait g1: held by the comparison alone across the bucket end-of-stream (" + in.str() + "; then " + post.str() + ")");
 }
 
 // viialarm (RC 11.6 item 5): joinedfresh's setup; the attempt's server answers fetch A with its S_parent changed (one
@@ -3583,7 +3586,7 @@ void viialarm() {
                 t.between.str().c_str(), t.ncu ? 1 : 0);
     check(t.setup && t.pairs == 2, "viialarm: setup (two servers; fetch A's S_parent changed: Alarm, a bucket reply "
                                    "against a claimed at header)");
-    check(t.in.held_alone(1), "viialarm: held by (vii) alone (" + t.in.str() + ")");
+    check(t.in.held_alone(1), "viialarm: held by the comparison alone (" + t.in.str() + ")");
     check(t.excluded && t.pairs_after == 1 && t.between.open == 0 && t.between.held >= 10 && t.ncu,
           "viialarm: after the end the gate holds for the server still to be compared (" + t.between.str() +
                   "); its pair queued; K_NCU set");
@@ -3593,7 +3596,7 @@ void viialarm() {
                 one.pairs, one.edited ? 1 : 0, one.end.c_str(), one.excluded ? 1 : 0, one.pairs_after, one.in.str().c_str(),
                 one.ncu ? 1 : 0, one.open_after ? 1 : 0);
     check(one.setup && one.pairs == 1, "viialarm: setup (one server; Alarm)");
-    check(one.in.held_alone(1), "viialarm: held by (vii) alone, one server (" + one.in.str() + ")");
+    check(one.in.held_alone(1), "viialarm: held by the comparison alone, one server (" + one.in.str() + ")");
     check(one.excluded && one.pairs_after == 0 && one.ncu && !one.open_after,
           "viialarm: one server: excluded, no pair left; at the first position the store is not caught up; the gate held");
 }
@@ -3667,11 +3670,15 @@ struct WaitRig {
     // From the reply in the hands of `edit` on, the server behind `peer` is late; then its frames come.
     void hold_back(std::uint64_t peer) { late.try_emplace(peer); }
     void let_come(std::uint64_t peer) {
+        due(peer);
+        links.run();
+    }
+    // The same, not delivered yet.
+    void due(std::uint64_t peer) {
         if (const auto l = late.find(peer); l != late.end()) {
             for (std::vector<std::uint8_t>& f : l->second) links.inbox.emplace_back(peer, std::move(f));
             late.erase(l);
         }
-        links.run();
     }
     // The server behind `peer` places the carriers of `a` it does not hold.
     void follow(std::uint64_t peer, const KatNode& a) {
@@ -3986,7 +3993,8 @@ bool joiner_page(const std::vector<std::uint8_t>& req) {
 // The status block's line for a comparison, as the program builds it.
 std::string status_line(const pb::PathbNode& n) {
     const pb::Joiner::WaitState w = n.comparison();
-    return pb::status_comparison_line({w.stands, w.tries, w.level, w.servers, w.open, w.best_L, w.at_most_s, w.own_leads})
+    return pb::status_comparison_line({w.stands, w.tries, w.level, w.servers, w.open, w.best_L, w.at_most_s, w.own_leads,
+                                       w.own})
             .value_or("none");
 }
 
@@ -4040,8 +4048,11 @@ void waitlisted() {
 }
 
 // The pool moves on while the node compares: the best chain ends 3 k up, its server is at 4 k by then. After the hand-over
-// no job stands on the old tip; the node catches up first, then the store gets its mark.
-void waitbehind() {
+// the first round toward that tip is open. Where the chain taken is old by then, no job stands on it: the node catches up
+// first. Where it is fresh, jobs at once and to the end: a frame in hand from the adoption on (parked, never run again) and
+// the catch-up's page with its bodies to come hold none, no more than the round. Then the store gets its mark.
+void wait_behind(bool old) {
+    const std::string name = std::string("waitbehind, ") + (old ? "an old tip: " : "a fresh tip: ");
     WaitRig w;
     const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
     const std::uint64_t hh = w.serve(*H), m = w.serve(*F);
@@ -4049,6 +4060,7 @@ void waitbehind() {
         if (p == m && joiner_page(req)) w.hold_back(m);  // this server answers no page of the joiner, and nothing after one
     };
     const bool started = w.start(true);
+    w.h.mon_tip = h_pos(3 * kBatch) + 1 + (old ? pb::kRuledLaneParams.fresh_max - 1 : 0);
     w.links.connect_all();
     w.links.run();
     std::optional<pb::JoinStep> st;
@@ -4070,37 +4082,75 @@ void waitbehind() {
     const std::string mark = pb::store_keys::caught(0);
     const std::uint64_t at = w.node().tree().best().pos;
     const pb::TemplateStatus s0 = w.status();
-    check(started && best && st && st->switched && st->sw.uncompared == 1 && at == 3 * kBatch,
-          "waitbehind: setup (a server silent to its limit; the best chain taken at its tip of before)");
-    check(s0 == pb::TemplateStatus::CatchingUp && !w.node().caught_up() && w.kv->data.count(mark) == 0,
-          "waitbehind: no job on the tip that is as old as the comparison, no mark in the adoption batch (status " +
-                  std::to_string(static_cast<int>(s0)) + ")");
+    const bool behind = pb::catchup_template(w.node().tree().best().h, w.h.mon_tip, pb::kRuledLaneParams).parent
+                        == pb::TemplateParent::MainChainAt;
+    check(started && best && st && st->switched && st->sw.uncompared == 1 && at == 3 * kBatch && behind == old
+                  && w.node().first_round_open(),
+          name + "setup (a server silent to its limit; the best chain taken at its tip of before, the first round open)");
+    check(s0 == (old ? pb::TemplateStatus::CatchingUp : pb::TemplateStatus::Ok) && !w.node().caught_up()
+                  && w.kv->data.count(mark) == 0,
+          name + (old ? "no job on the tip that is as old as the comparison" : "a job at once after the adoption") +
+                  "; no mark in the adoption batch (status " + std::to_string(static_cast<int>(s0)) + ")");
+    if (!old)
+        w.relay->test_park(m, *pb::encode_fc_carrier(0, *F->bodies.get(F->store.best_tip()), pb::kRuledLaneParams.r_max));
+    int reads = 0, shut = 0, coming = 0;  // until the mark, before each frame of the wire; `coming`: bodies still to come
+    bool in_hand = true, page = false;    // a frame in hand at every read; a page of headers of the best chain's server came
+    const auto deliver = [&] {
+        w.relay->pump();
+        do {
+            const pb::PathbNode& n = w.node();
+            if (!n.caught_up()) {
+                ++reads;
+                if (n.gate_held()) ++shut;
+                if (page && !n.holds_tip(H->store.best_tip())) ++coming;
+                in_hand = in_hand && !n.nothing_in_hand();
+            }
+            if (!w.links.inbox.empty()) {
+                const auto& [p, f] = w.links.inbox.front();
+                page = page || (p == hh && f.size() > 100 && f[0] == pb::kOpFcHeaders);
+            }
+        } while (w.links.step());
+    };
     w.edit = nullptr;
-    w.let_come(m);  // it answers after all: the joiner's pages, too late for their requests, then the catch-up's
-    for (int i = 0; i < 60 && !w.node().caught_up(); ++i) w.second();
+    w.due(m);  // it answers after all: the joiner's pages, too late for their requests, then the catch-up's
+    deliver();
+    for (int i = 0; i < 60 && !w.node().caught_up(); ++i) {
+        w.h.now += 1;
+        w.relay->tick();
+        deliver();
+    }
+    if (!old)
+        check(coming >= 1 && in_hand && shut == 0,
+              name + "a frame in hand and a page with its bodies to come hold no job after the adoption (reads " +
+                      std::to_string(reads) + ", shut " + std::to_string(shut) + ", bodies to come at " +
+                      std::to_string(coming) + ")");
     check(w.node().tree().best().id == H->store.best_tip() && w.node().caught_up() && w.kv->data.count(mark) != 0,
-          "waitbehind: the node catches up to the tip its peers name now, then the store gets its mark (" +
+          name + "the node catches up to the tip its peers name now, then the store gets its mark (" +
                   std::to_string(w.node().tree().best().pos) + ")");
 }
+void waitbehind() {
+    wait_behind(true);
+    wait_behind(false);
+}
 
-// An empty store: A serves nothing from position 0, so its tip goes to the joiner, and it answers no page there. B comes
-// later with a chain that the catch-up places: a chain of the node's own, above the first position. While A holds the
-// comparison and shows nothing, the jobs go on as where nothing is compared (the claim of A's HELLO alone holds none), and
-// the store gets no mark. A answers, one batch of headers a page: with the first one here and its turn open that delivery
-// alone holds the jobs (E-194 (vii)); its headers count more, no job while its bodies come, and its chain replaces the own
-// one.
-void waitown() {
+// An empty store: A serves nothing from position 0, so its tip goes to the joiner, and it answers no page there. No job.
+// B comes later with a chain that the catch-up places: a chain of the node's own, above the first position. From then on
+// the comparison goes on beside the jobs, whether that chain's tip is old (Monero 4 heights past it) or fresh (2): while A
+// shows nothing; with A's first page here and its turn open, one batch of headers a page; and while the bodies of A's
+// chain come, whose checked headers count more. The store gets no mark. A share found then stands on the own chain. Only
+// when the comparison has ended does A's chain replace that one, and the share is gone with it.
+void wait_own(bool old) {
+    const std::string name = std::string("waitown, ") + (old ? "an old tip: " : "a fresh tip: ");
     WaitRig w;
     w.h.headers_frame.reset();  // a frame of 16 headers at their greatest size: a page of one batch is not a short one
     const std::unique_ptr<KatNode> F = chain_of(w.net, 2 * kBatch, 860000), H = chain_of(w.net, 3 * kBatch, 870000);
     const std::uint64_t a = w.serve(*H), b = w.serve(*F);
     bool silent = true;
-    std::optional<bool> at_bodies;  // the gate at A's first body request
-    int pages = 0;                  // A's header pages asked since it answers
-    bool page_due = false, leads = false;
-    NjViiReads in_turn;  // the gate while A's second page is on its way
+    int pages = 0;           // A's header pages asked since it answers
+    bool page_due = false;   // its second page is on its way
+    bool body_due = false, bodies = false;  // its first bodies are; they were asked
     w.edit = [&, a](std::uint64_t p, const std::vector<std::uint8_t>& req, std::vector<std::vector<std::uint8_t>>& out) {
-        if (p == a && req[0] == pb::kOpFcGetCarrier && !silent && !at_bodies) at_bodies = w.node().gate_held();
+        if (p == a && req[0] == pb::kOpFcGetCarrier && !silent && !bodies) body_due = bodies = true;
         if (p != a || req[0] != pb::kOpFcGetHeaders) return;
         if (joiner_page(req)) {
             if (silent) {
@@ -4121,39 +4171,69 @@ void waitown() {
         }
     };
     const bool started = w.start(false, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; });
-    w.h.mon_tip = h_pos(3 * kBatch) + 1;
+    w.h.mon_tip = h_pos(3 * kBatch) + 1 - (old ? 0 : pb::kRuledLaneParams.fresh_max);
     w.links.connect(a);
     w.links.run();
     std::optional<pb::JoinStep> st = w.step();
     const bool begins = st && st->comparing;
+    check(begins && w.node().at_first_position() && w.node().gate_held() && w.status() == pb::TemplateStatus::WaitingForChain,
+          name + "without a chain the node gives no job while it compares (status " +
+                  std::to_string(static_cast<int>(w.status())) + ")");
     w.links.connect(b);
     w.links.run();
     for (int i = 0; i < 8 && w.node().tree().best().pos == 0; ++i) w.second();
-    for (int i = 0; i < 30 && w.node().gate_held(); ++i) w.second();
-    check(started && begins && w.node().tree().best().id == F->store.best_tip() && w.node().comparing(),
-          "waitown: setup (the comparison waits for A; B's chain is the node's own by the catch-up)");
-    check(!w.node().gate_held() && w.status() != pb::TemplateStatus::CatchingUp && !w.node().caught_up()
-                  && w.kv->data.count(pb::store_keys::caught(0)) == 0
-                  && status_line(w.node()).find("works on a chain it verified itself") != std::string::npos,
-          "waitown: jobs on the chain it verified itself while A shows nothing, and no mark in the store (status " +
-                  std::to_string(static_cast<int>(w.status())) + ")");
+    std::uint64_t shut_s = 0;
+    for (; shut_s < 30 && w.node().gate_held(); ++shut_s) w.second();
+    const bool behind = pb::catchup_template(w.node().tree().best().h, w.h.mon_tip, pb::kRuledLaneParams).parent
+                        == pb::TemplateParent::MainChainAt;
+    check(started && w.node().tree().best().id == F->store.best_tip() && w.node().comparing() && behind == old,
+          name + "setup (the comparison waits for A; B's chain is the node's own by the catch-up)");
+    check(!w.node().gate_held() && shut_s <= w.node().config().abandon_timeout_s && w.status() == pb::TemplateStatus::Ok
+                  && !w.node().caught_up() && w.kv->data.count(pb::store_keys::caught(0)) == 0
+                  && status_line(w.node()).find("no server showed more so far") != std::string::npos,
+          name + "jobs on the chain it verified itself while A shows nothing, and no mark in the store (status " +
+                  std::to_string(static_cast<int>(w.status())) + ", after " + std::to_string(shut_s) + " s)");
     silent = false;
     w.let_come(a);  // the page of before, too late for its request
+    bool leads = false, more = false, placed = false, own_tip = true;
+    pb::Hash32 share{};
+    std::string line;
+    NjViiReads in_turn, at_bodies;  // while A's second page is on its way; from its first body request to that turn's end
     w.relay->set_drive([&] {
+        pb::PathbNode& n = w.node();
         if (std::exchange(page_due, false)) {
-            leads = w.node().joiner().own_leads();
+            leads = n.joiner().own_leads();
             in_turn.read(w.h, w.r);
+        }
+        if (bodies) {
+            at_bodies.read(w.h, w.r);
+            if (std::exchange(body_due, false)) {
+                more = n.comparing() && n.comparison().bodies == 1 && !n.joiner().own_leads();
+                line = status_line(n);
+                placed = w.h.mine(w.r, 1, 990001, false).action == pb::NodeAction::Placed;
+                share = n.tree().best().id;
+            }
+            own_tip = own_tip && n.comparing() && n.tree().best().id == share;
         }
         return w.links.step();
     });
     for (int i = 0; i < 6 && !(st && st->switched); ++i) st = w.step();
     w.relay->set_drive([&w] { return w.links.step(); });
-    check(leads && in_turn.held_alone(1),
-          "waitown: held by (vii) alone while the own chain leads and A's turn is open, its first page here (" +
-                  in_turn.str() + ")");
-    check(at_bodies == std::optional<bool>(true), "waitown: no job once A's headers count more, while its bodies come");
-    check(st && st->switched && st->sw.compared && st->sw.replaced && w.node().tree().best().id == H->store.best_tip(),
-          "waitown: rule (4) decides against that chain at the end: the greater one replaces it");
+    std::printf("  waitown, %s tip: shut %llu s; in A's turn %s; while its bodies come %s; the share placed %d; lost %llu\n",
+                old ? "an old" : "a fresh", (unsigned long long)shut_s, in_turn.str().c_str(), at_bodies.str().c_str(),
+                placed ? 1 : 0, (unsigned long long)(st ? st->sw.lost : 0));
+    check(leads && in_turn.all_open(1),
+          name + "jobs go on while A's turn is open, its first page here (" + in_turn.str() + ")");
+    check(more && at_bodies.all_open(1) && line.find("a server showed more") != std::string::npos,
+          name + "jobs go on once A's headers count more, while its bodies come (" + at_bodies.str() + ")");
+    check(placed && own_tip, name + "a share found then stands on the own chain as long as the comparison goes on");
+    check(st && st->switched && st->sw.compared && st->sw.replaced && st->sw.lost >= 1
+                  && w.node().tree().best().id == H->store.best_tip() && w.node().tree().find(share) == nullptr,
+          name + "rule (4) decides at the end: the greater chain replaces that one, and the share is gone with it");
+}
+void waitown() {
+    wait_own(true);
+    wait_own(false);
 }
 
 // A launch order on an empty store: the best chain is kept while a silent server holds the comparison, then every server
@@ -4206,20 +4286,22 @@ void waitlaunch() {
     const pb::LoadResult l = pb::pathb_load(*w.kv, w.net.pool_id, w.net.rules_g, load_inputs(w.net, kJ));
     check(l.fault == pb::StoreFault::None && l.state && l.state->tree.best().pos == 0,
           "waitlaunch: the store of that moment loads as an empty one");
-    // a copy of H's tip in the relay's hands until past the limit
-    const std::uint64_t judged_s = w.h.now + 2 * left;
-    w.relay->test_park(77, *pb::encode_fc_carrier(0, *H->bodies.get(H->store.best_tip()), pb::kRuledLaneParams.r_max),
-                       judged_s * 1000);
+    // a copy of H's tip in the relay's hands until past the limit, Monero Fresh + 1 heights past that tip
+    w.h.mon_tip = h_pos(3 * kBatch) + pb::kRuledLaneParams.fresh_max;
+    w.relay->test_park(77, *pb::encode_fc_carrier(0, *H->bodies.get(H->store.best_tip()), pb::kRuledLaneParams.r_max));
     for (int i = 0; i < 80 && !(st && st->switched); ++i) {
         w.second();
         st = w.step();
     }
-    check(st && st->switched && !st->report && st->sw.uncompared == 1 && w.h.now < judged_s
+    const std::uint64_t judged_s = w.h.now + 8;
+    check(st && st->switched && !st->report && st->sw.uncompared == 1 && w.relay->parked_size() == 1
                   && w.node().tree().best().id == H->store.best_tip(),
           "waitlaunch: the server that left holds the node to its limit, then the kept chain is taken");
     const bool marked = w.node().caught_up() || w.kv->data.count(pb::store_keys::caught(0)) != 0;
+    w.relay->test_repark(judged_s * 1000);
     for (int i = 0; i < 80 && !w.node().caught_up(); ++i) w.second();
-    check(!marked && w.node().caught_up() && w.h.now >= judged_s && w.kv->data.count(pb::store_keys::caught(0)) != 0,
+    check(!marked && w.node().caught_up() && w.h.now >= judged_s && w.h.now <= judged_s + 2
+                  && w.kv->data.count(pb::store_keys::caught(0)) != 0,
           "waitlaunch: the store gets its mark when that frame is judged");
 }
 
