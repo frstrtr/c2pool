@@ -4140,8 +4140,8 @@ private:
         for (const std::uint64_t p : ps) reoffer_pump(p);
     }
     // E11: the receipts a switch by the journal re-pended (either switch path: a placement or the drain of the
-    // carriers it released), or an adoption, relayed as FB_RECEIPTS v3 to every ready peer, paged as the re-offer: put into each
-    // peer's re-offer queue, which reoffer_pump sends within the link's bound (P-67), skipping bodies no longer
+    // carriers it released), or an adoption, relayed as FB_RECEIPTS v3 to every ready peer, paged as the re-offer: put
+    // into each peer's re-offer queue, which reoffer_pump sends within the link's bound (P-67), skipping bodies no longer
     // pending. Run after each admission outcome's effects (run_effects; an own share extends the best tip and
     // never switches) and after an adoption (join_step); never under the node lock (the ids then wait for the next call).
     void repend_offer() {

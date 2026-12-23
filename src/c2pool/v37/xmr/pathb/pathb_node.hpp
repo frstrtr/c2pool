@@ -4556,8 +4556,8 @@ private:
     // Before an adoption, the chain given up still the node's: the receipts it placed above the fork whose tip the taken
     // chain `js` holds, the oldest position first. The others stand on the chain given up alone. The walk goes from its tip
     // down and ends at the fork, or where no bin that a carrier there can fill is open on the taken chain (h(r) <= h(c) +
-    // Fresh): under the node's lock at most the positions of open_bins + fresh_max Monero heights, 1 + R_MAX receipts each,
-    // one look-up a receipt, as many as a switch by the journal undoes. No hash.
+    // Fresh): under the node's lock at most the carriers of open_bins + fresh_max Monero heights, 1 + R_MAX receipts each
+    // and one look-up a receipt. No hash.
     std::vector<ReceiptBodyV3> left_placed(const JoinedState& js) const {
         std::vector<ReceiptBodyV3> out;
         const LaneView v = js.store->view_at(js.store->best_tip());
@@ -4582,7 +4582,7 @@ private:
     // node's own) what a carried list asks of it (carried_build): no RandomX, no window, no request.
     // `left`, the receipts the chain given up had placed (left_placed): each that stands is pending again, as after a
     // switch by the journal, its body verified before, and is relayed (take_repended). One whose Monero block is not held
-    // is out: its bin is not known. At most the pending cap of the others' stay.
+    // is out: its bin is not known. Of the others' at most the pending cap stay, as ever.
     // Then the own shares that are left without a place get their end: those that went, and those that counted on the
     // chain given up, each unless the adopted chain holds it (placed_open, the rules' own duplicate test). It answers for
     // the bins open there only: for a placed one whose bin that chain has closed no word is said. One that waits in the
