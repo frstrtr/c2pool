@@ -1026,6 +1026,13 @@ void serving_vectors() {
     const bool a5 = bud.admit(2, 1059);
     const bool a6 = bud.admit(1, 1060);
     check(!a4 && a5 && a6 && bud.inflight(1) == 1, "P-42: 10 x P-39 bytes in a minute -> DROPPED until the minute rolls");
+    bud.sent(1, 1000, 1061);
+    bud.sent(2, 500, 1061);
+    const std::uint64_t whole = bud.remaining(3, 1061);
+    bud.forget(1);
+    check(bud.inflight(1) == 0 && bud.remaining(1, 1061) == whole && bud.inflight(2) == 1
+                  && bud.remaining(2, 1061) == whole - 500,
+          "P-41 / P-42: forget() leaves nothing counted for that peer, and the other one's count as it is");
 }
 
 

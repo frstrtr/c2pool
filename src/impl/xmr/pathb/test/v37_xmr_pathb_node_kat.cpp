@@ -253,7 +253,8 @@
 //                those of objects no longer waiting first; 20,000 junk receipts;
 //   buckets      a full node's FC_GETBUCKETS: one assembly per (peer, at), a
 //                prefix assembled across frames P-53 - 1 s apart, a gap of
-//                P-53 + 1 s ends it and the late frame DROPs, 0 tokens;
+//                P-53 + 1 s ends it and the late frame DROPs, 0 tokens; the
+//                bytes counted for a link go with it;
 //   relaytok     the relay node (pathb_relay_node.hpp) over links delivered
 //                by hand: HELLO both ways and the catch-up headers first from
 //                position 0; per opcode 0x51 / 0x52 / 0x54 and 0x53 / 0x55
@@ -945,6 +946,10 @@ struct PathbNodeTestAccess {
     }
     static bool amount_held(const PathbNode& n, const Hash32& tip, const Hash32& p_r) {
         return n.amounts_.count(std::make_pair(tip, p_r)) != 0;
+    }
+    // P-42: the bytes of buckets that node n still serves the peer in the minute of now_s.
+    static std::uint64_t buckets_left(PathbNode& n, std::uint64_t peer, std::uint64_t now_s) {
+        return n.budget_.remaining(peer, now_s);
     }
     // A body asked by a header page (FetchBodies) at time t.
     static void body_asked(PathbNode& n, const Hash32& id, std::uint64_t t) { n.bodies_asked_[id] = t; }
@@ -3806,6 +3811,7 @@ void buckets() {
         h.q.pop_front();
         fd = h[d].serve_getbuckets(a, req.frame, t2).frames;
     }
+    const std::uint64_t served = t2;
     bool all = fd.size() >= 3;
     std::size_t expired2 = 0;
     for (const auto& f : fd) {
@@ -3815,6 +3821,12 @@ void buckets() {
     }
     check(all && expired2 == 0 && h[a].open_assemblies() == 0,
           "buckets: " + std::to_string(fd.size()) + " frames P-53 - 1 s apart: no expiry, assembled whole");
+    const std::uint64_t left = pb::PathbNodeTestAccess::buckets_left(h[d], a, served);
+    h[d].disconnect(a);
+    const std::uint64_t after = pb::PathbNodeTestAccess::buckets_left(h[d], a, served);
+    check(left < after && after == h.bucket_policy->bytes_per_minute,
+          "buckets: the link ends: C counts nothing for it any more (" + std::to_string(left) + " bytes left before, "
+                  + std::to_string(after) + " after)");
 }
 
 // ---------------------------------------------------------------------------

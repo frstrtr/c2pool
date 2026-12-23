@@ -1704,6 +1704,7 @@ public:
             }
         }
         window_.forget(peer);
+        budget_.forget(peer);
         hold_.close(peer);  // one hold per connection
         hold_conns_.erase(peer);
         joiner_->disconnect(peer);  // the peer's P-52 pairs
