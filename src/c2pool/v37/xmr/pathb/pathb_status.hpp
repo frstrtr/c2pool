@@ -52,6 +52,8 @@ struct KeptStatusValues {
     bool txpool_tip_known = false;
     bool txpool_warm = false;
     std::string txpool_warm_why;  // "complement" / "timeout" / ""
+    bool txpool_rings_off = false;  // the node's output set resolves no ring: no relayed transaction with rings is taken
+    std::size_t txpool_damaged_parts = 0;  // of its parts, those that are damaged: none with a ring member in them is taken
     std::uint64_t txpool_warm_after_ms = 0;
     std::uint64_t complement_requests_out = 0;
     std::uint64_t complement_answers_in = 0;
@@ -107,17 +109,19 @@ inline std::string good_citizen_line(const KeptStatusValues& v) {
 
 inline std::string txpool_line(const KeptStatusValues& v) {
     using status_detail::u;
+    const std::string damaged = v.txpool_damaged_parts == 0 ? std::string()
+                                                            : " damaged_parts=" + std::to_string(v.txpool_damaged_parts);
     return status_detail::fmt(
             "  txpool: gate=%d tip_known=%d warm=%d(%s %llums) complement req=%llu ans=%llu "
             "admitted_rounds=%llu txs=%llu | count=%llu accepted=%llu dup=%llu rejected=%llu "
             "not_synced=%llu member_locked=%llu unresolved=%llu ki_spent=%llu already_mined=%llu "
-            "tip_seated=%llu",
+            "tip_seated=%llu%s%s",
             v.txpool_gate_open ? 1 : 0, v.txpool_tip_known ? 1 : 0, v.txpool_warm ? 1 : 0,
             v.txpool_warm_why.empty() ? "-" : v.txpool_warm_why.c_str(), u(v.txpool_warm_after_ms),
             u(v.complement_requests_out), u(v.complement_answers_in), u(v.complement_rounds), u(v.complement_txs),
             u(v.pool_count), u(v.pool_accepted), u(v.pool_duplicates), u(v.pool_rejected), u(v.pool_rejected_not_synced),
             u(v.pool_rejected_member_locked), u(v.pool_unresolved_ring), u(v.pool_rejected_key_image_spent),
-            u(v.pool_rejected_already_mined), u(v.pool_tip_seated));
+            u(v.pool_rejected_already_mined), u(v.pool_tip_seated), v.txpool_rings_off ? " rings=OFF" : "", damaged.c_str());
 }
 
 inline std::string wire_rpc_line(const KeptStatusValues& v) {
