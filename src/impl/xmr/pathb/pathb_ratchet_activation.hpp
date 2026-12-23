@@ -251,16 +251,23 @@ inline constexpr bool window_in_range(const RatchetParams& p, const Deployment& 
     return d.start <= k * p.window && (k + 1) * p.window <= d.timeout;
 }
 
-// The earliest window, kept or remembered, with level >= 1 inside D's range (kind 1).
-inline std::optional<std::uint64_t> lock_window(const RatchetParams& p, const RatchetState& s, std::uint64_t x,
-                                                const Deployment& d) noexcept {
+// The earliest window, kept or remembered, with level >= 1 that `counts`.
+template <class Counts>
+inline std::optional<std::uint64_t> first_passed_window(const RatchetParams& p, const RatchetState& s, std::uint64_t x,
+                                                        const Counts& counts) noexcept {
     const RememberedWindows rw = remembered_windows(p, s, x);
     for (std::size_t i = 0; i < rw.n; ++i)
-        if (rw.w[i].level >= kLevelNext && window_in_range(p, d, rw.w[i].k)) return rw.w[i].k;
+        if (rw.w[i].level >= kLevelNext && counts(rw.w[i].k)) return rw.w[i].k;
     const KeptWindows kw = kept_windows(p, s, x);
     for (std::size_t i = 0; i < kw.n; ++i)
-        if (kw.w[i].level >= kLevelNext && window_in_range(p, d, kw.w[i].k)) return kw.w[i].k;
+        if (kw.w[i].level >= kLevelNext && counts(kw.w[i].k)) return kw.w[i].k;
     return std::nullopt;
+}
+
+// ... inside D's range (kind 1).
+inline std::optional<std::uint64_t> lock_window(const RatchetParams& p, const RatchetState& s, std::uint64_t x,
+                                                const Deployment& d) noexcept {
+    return first_passed_window(p, s, x, [&](std::uint64_t k) { return window_in_range(p, d, k); });
 }
 
 // ---------------------------------------------------------------------------
@@ -308,16 +315,20 @@ inline std::optional<std::uint64_t> passed_h_act(const RatchetParams& p, const R
 }
 
 // The activation position of a vote for epoch_cur + 1 that the chain of S passed and no attempt of `T` takes: a program
-// that has `T` alone goes on with the old rules there. Read from S alone, before that position and after it, as long as S
-// remembers the earliest window of level >= 1 (the kept and the remembered ones): every program counts the ballots for the
-// next epoch, with an attempt or without. nullopt: no such window, or `T` knows the vote (or a fixed position instead).
+// that has `T` alone does not know the rules there. Read from S alone, before that position and after it, as long as S
+// remembers the earliest such window of level >= 1 (the kept and the remembered ones): every program counts the ballots for
+// the next epoch, with an attempt or without. nullopt: no such window, or `T` knows the vote (or a fixed position instead).
+// A window in the range of an earlier attempt that `T` lists beside its own is no such window: a release that proposes the
+// epoch again carries that attempt, so it was made after that vote and may go on with a chain that did not take it.
 inline std::optional<std::uint64_t> unknown_vote_at(const RatchetParams& p, const RatchetState& s, std::uint64_t x,
                                                     const EpochTable& T) noexcept {
     const Deployment* d = next_attempt(s, T);
     if (d != nullptr && (d->kind != kKindVote || lock_window(p, s, x, *d))) return std::nullopt;
-    Deployment any;
-    any.timeout = std::numeric_limits<std::uint64_t>::max();
-    const std::optional<std::uint64_t> k = lock_window(p, s, x, any);
+    const std::optional<std::uint64_t> k = first_passed_window(p, s, x, [&](std::uint64_t w) {
+        return std::none_of(T.attempts.begin(), T.attempts.end(), [&](const Deployment& a) {
+            return std::uint32_t{a.epoch_no} == std::uint32_t{s.epoch_cur} + 1 && a.kind == kKindVote && window_in_range(p, a, w);
+        });
+    });
     if (!k) return std::nullopt;
     return window_h_act(p, *k);
 }

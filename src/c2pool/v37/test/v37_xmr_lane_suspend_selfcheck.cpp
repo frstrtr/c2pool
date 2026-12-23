@@ -41,7 +41,13 @@
 //        is answered "Stale share" and reaches no sink, a Monero block on the
 //        job goes out, a login parks; the next template serves both.
 //   LS15 the late node's cause and its line; while it stands the launch order
-//        says nothing (launch_jobs).
+//        says nothing (launch_jobs);
+//   LS16 the cause of a program without the pool's new rules, and which causes
+//        have words for the door: those that end with the owner's new program;
+//   LS17 the door with words: the edge says them to a session before its
+//        connection closes, a login is refused with them and closed, one parked
+//        for another cause gets them when that cause joins; without them, and
+//        when the lane is open again, all is as before.
 // Stub template source + stub verifier (no RandomX). Port 5771 (loopback;
 // falls back to an ephemeral port if taken).
 // Nonzero exit on any failure.
@@ -478,7 +484,7 @@ int main() {
         check("LS15 the owner's line: since when, what it waits for, and what to do",
               line == "Waiting since 2027-03-01 14:05 UTC, miners get no jobs: new pool rules were due, and the pool this node "
                       "found went on with the old ones. Work starts by itself when a pool with the new rules is found. If the "
-                      "pool stays with the old rules, install the next program, or the old one again.",
+                      "pool stays with the old rules, install the next program.",
               line);
         using c2pool::v37n::xmr::LaunchJobs;
         using c2pool::v37n::xmr::launch_jobs;
@@ -506,6 +512,82 @@ int main() {
               std::to_string(over) + "/" + std::to_string(next));
         check("LS15 the time of the wait: a wait that ended and began again between two passes has its own", anew,
               "since=" + std::to_string(w.late_since));
+    }
+    // ── LS16, LS17: a program without the pool's new rules ─────────────────
+    {
+        using S = c2pool::v37n::xmr::LaneSuspendState;
+        S st;
+        auto e1 = st.update(false, false, false, false, true);  // the change is there -> suspend
+        auto e2 = st.update(false, false, false, false, true);  // still: no edge
+        auto e3 = st.update(false, false);                      // a chain without the vote -> RESUME
+        check("LS16 a program without the pool's new rules closes the lane by a cause of its own, once, and the lane resumes when "
+              "it falls",
+              e1.suspend_edge && e1.added == S::kOutdated && e1.causes == S::kOutdated && e2.added == 0 && !e2.suspend_edge &&
+              e3.resume_edge && e3.cleared == S::kOutdated && st.n_outdated == 1 && st.n_late == 0 &&
+              S::names(e1.causes) == "outdated-program",
+              "n outdated/late/resume=" + std::to_string(st.n_outdated) + "/" + std::to_string(st.n_late) + "/" +
+              std::to_string(st.n_resume) + " names=" + S::names(e1.causes));
+        const std::string words = S::door_words(S::kOutdated);
+        std::string wrong;
+        for (unsigned c = 0; c < 32; ++c)
+            if (S::door_words(c) != ((c & (S::kHold | S::kOutdated)) != 0 ? words : std::string())) wrong += " " + S::names(c);
+        check("LS16 the door has words for a hold and for a program without the new rules, and for no other cause",
+              wrong.empty() && words == "This pool has new rules, and this node runs an old program: it gives no work until its "
+                                        "owner updates it. Go to your next pool. The shares you found before the change still "
+                                        "count",
+              "wrong:" + (wrong.empty() ? std::string(" none") : wrong) + " words=" + words);
+    }
+    {
+        using S = c2pool::v37n::xmr::LaneSuspendState;
+        using Listener = c2pool::v37n::xmr::o2::StratumListener;
+        StubTemplates t17; StubVerifier v17; CountingSink s17;
+        c2pool::v37n::xmr::o2::StratumListenerOptions o17 = lo; o17.bind_port = 0;
+        Listener L17(t17, v17, s17, o17);
+        if (std::string e = L17.bind(); !e.empty()) { check("LS17 bind", false, e); return 1; }
+        L17.notify_new_template(); L17.start();
+        S st;
+        const auto pass = [&](bool fuse, bool outdated) {  // as the serve loop's
+            (void)st.update(false, fuse, false, false, outdated);
+            (void)c2pool::v37n::xmr::apply_lane_gate(L17, st.suspended(), S::door_words(st.causes), [] { return true; });
+        };
+        const auto line = [](std::string s) { return s.substr(0, s.find('\n')); };
+        const std::string words = S::door_words(S::kOutdated), told = line(Listener::word_line(words)),
+                          refused = line(strat::StratumDialect::build_error(1, words));
+        const int a = connect_to(L17.bound_port());
+        send_line(a, kLogin);
+        const std::string first = read_line(a, kEventLimitMs);
+        pass(false, true);
+        const std::string word = read_line(a, kEventLimitMs), end = read_line(a, kEventLimitMs);
+        check("LS17 the suspend edge says the words to the session, then closes its connection",
+              first.find("\"job\"") != std::string::npos && word == told && end == "<EOF>", "read=" + word + " then " + end);
+        ::close(a);
+        const int b = connect_to(L17.bound_port());
+        send_line(b, kLogin);
+        const std::string no = read_line(b, kEventLimitMs), gone = read_line(b, kEventLimitMs);
+        const auto timed_out = L17.stats().login_timeouts;  // closed by the refusal itself, not by the time for a login
+        check("LS17 a login while the words stand is refused with them and closed at once, not parked",
+              no == refused && gone == "<EOF>" && timed_out == 0,
+              "read=" + no + " then " + gone + " login timeouts=" + std::to_string(timed_out));
+        ::close(b);
+        pass(false, false);
+        const int c = connect_to(L17.bound_port());
+        send_line(c, kLogin);
+        const std::string again = read_line(c, kEventLimitMs);
+        check("LS17 the lane open again: a login gets a job", again.find("\"job\"") != std::string::npos, again.substr(0, 60));
+        pass(true, false);
+        const std::string silent = read_line(c, kEventLimitMs);
+        ::close(c);
+        const int d = connect_to(L17.bound_port());
+        send_line(d, kLogin);
+        const std::string parked = read_line(d, 800);
+        check("LS17 another cause has no words: the session closes without one and a login parks", silent == "<EOF>" && parked.empty(),
+              "read=" + silent.substr(0, 60) + " parked=" + parked.substr(0, 60));
+        pass(true, true);
+        const std::string late = read_line(d, kEventLimitMs), over = read_line(d, kEventLimitMs);
+        check("LS17 the cause joins while the lane is closed: the parked login gets the words and its connection closes",
+              late == refused && over == "<EOF>", "read=" + late + " then " + over);
+        ::close(d);
+        L17.stop();
     }
     std::printf("== %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
     return fails ? 1 : 0;

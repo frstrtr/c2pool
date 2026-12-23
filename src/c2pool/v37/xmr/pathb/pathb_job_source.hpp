@@ -121,6 +121,7 @@ enum class TakenBack : std::uint8_t {
 inline TakenBack taken_back(TemplateStatus s, bool first_position = false) noexcept {
     switch (s) {
         case TemplateStatus::Hold:         // rules this build does not have: a job of before is right at its own tip
+        case TemplateStatus::Outdated:     // the same: every job given out is for a position before the change
         case TemplateStatus::ForkFuse:     // the same for Monero's rules
         case TemplateStatus::NoPathbPeer:
         case TemplateStatus::CatchingUp:
