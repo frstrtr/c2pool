@@ -28562,8 +28562,10 @@ void viikept() {
 //   climb    7 heights past, three carriers of A in hand, judged at 5, 6 and 7 s (7, 5, 3, 1 behind): shut until the
 //            last one, so no job below A's position, then the line there;
 //   late     the same three at 13, 14 and 15 s: open at 11 s with J below A. This is what the end of the wait costs;
-//   hashing  a frame stays in hand; each check of a body takes 6 s, two carriers of A run at 2 and 10 s (7, 5, 3
-//            behind): these 12 s of the node's own hashing use none of the 11 s up: shut for P-53 beside them.
+//   hashing  a frame stays in hand; each check of a body at J takes 6 s, two carriers of A run at 2 and 10 s (7, 5, 3
+//            behind): these 12 s of the node's own hashing use none of the 11 s up: shut for P-53 beside them. J sends
+//            each carrier on to A, and A checks it too: that takes no time here, for it would be the neighbour's, which
+//            does use the 11 s up.
 // gatekept's rig (C's claim open, B's tip handed to the joiner), the frame in hand at an old tip:
 //   adopted  its time over: open by the claim. B's chain is heavier: J adopts it, its tip old too: no mark in that
 //            batch, shut for P-53 anew, then the line;
@@ -28576,6 +28578,7 @@ struct StarveOut {
     std::size_t lines = 0;
     std::uint64_t line_pos = 0, a_pos = 0;
     bool caught = false, mark = false, at_a = false;
+    std::uint64_t hash_s = 0;  // the seconds that J's checks took
     std::string str() const {
         return "held " + std::to_string(held) + ", open " + std::to_string(open) + " (below A " + std::to_string(below) +
                "), in hand at every read " + std::to_string(in_hand ? 1 : 0) + "; lines " + std::to_string(lines) + " at " +
@@ -28653,8 +28656,10 @@ StarveOut starved_climb(std::uint32_t nonce, const std::vector<std::uint64_t>& d
     for (std::size_t i = 0; i < due_s.size(); ++i)
         o.ok = starve_carrier(r, i, nonce + 40 + static_cast<std::uint32_t>(i), (t0 + due_s[i]) * 1000) && o.ok;
     r.h.verify_cost_s = hash_s;
+    r.h.verify_cost_node = r.j.node;
     for (int k = 0; k < 30; ++k) starve_second(r, o);
     r.h.verify_cost_s = 0;
+    o.hash_s = r.h.now - t0 - 30;
     starve_end(r, o);
     return o;
 }
@@ -28681,7 +28686,8 @@ void gatestarved() {
     check(l.ok && l.held == p53 && l.below >= 2 && l.lines == 1 && l.line_pos < l.a_pos && l.at_a,
           "gatestarved late: carriers that wait longer than P-53: open then, below A's position (" + l.str() + ")");
     const StarveOut s = starved_climb(7680, {2, 10}, 6, true);
-    std::printf("  gatestarved hashing: %s\n", s.str().c_str());
+    std::printf("  gatestarved hashing: %s; J's checks took %llu s\n", s.str().c_str(), (unsigned long long)s.hash_s);
+    check(s.hash_s >= pb::kAbandonTimeoutDefault, "gatestarved hashing: setup (J's own checks take P-53 or more)");
     check(s.ok && s.in_hand && s.held == p53 && s.below == 0 && s.lines == 1 && s.line_pos == s.a_pos && s.at_a,
           "gatestarved hashing: the node's own hashing uses none of the time up (" + s.str() + ")");
     {
