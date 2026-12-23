@@ -50,6 +50,24 @@ struct JoinNet : KatNet {
 
 using HOf = std::function<std::uint64_t(std::uint64_t)>;
 
+// The heights of a pool that climbed back from a pause and is level since: two blocks in twenty-four shares up to the
+// position `from`, then two blocks a share for `climb` shares (the most a share climbs), then twelve shares to a block.
+inline HOf climb_shape(std::uint64_t from, std::uint64_t climb) {
+    return [from, climb](std::uint64_t x) {
+        const std::uint64_t fresh = pb::kRuledLaneParams.fresh_max;
+        std::uint64_t h = kLaneB0 + fresh * (std::min(x, from) / 24);
+        if (x > from) h += fresh * std::min(x - from, climb);
+        if (x > from + climb) h += (x - from - climb) / 12;
+        return h;
+    };
+}
+
+// rows_for on a chain with the heights hof (a carrier at `pos`, and the receipts and carriers on it, up to Fresh blocks
+// above its record).
+inline std::uint64_t rows_for(const HOf& hof, std::uint64_t pos) {
+    return hof(pos) + pb::kRuledLaneParams.fresh_max - 1 - kAnchorH;
+}
+
 // The shape of an honest chain: carrier at position x at Monero height hof(x);
 // every `carry_every`-th carrier carries one receipt of another payee on the
 // same tip (its parent); payees cycle over `payees`.

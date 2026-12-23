@@ -102,6 +102,7 @@ struct AltBlock {
     bool resolved = false;
 
     bool pow_verified = false;
+    Hash pow_hash{};             // the hash the gate accepted (zero: not known here), for the block's row
     bool own_mined    = false;
 
     // Has this block passed the proof-of-work gate (or been explicitly exempted

@@ -234,6 +234,11 @@ public:
 
     bool has_p2p() const { return m_p2p != nullptr; }
 
+    /// The embedded P2P peer still owes the answer to the ping after the last
+    /// won block (core/coin/won_block_drain.hpp).
+    bool won_block_waiting() const { return m_p2p && m_p2p->won_block_waiting(); }
+    std::string won_block_wait_text() const { return m_p2p ? m_p2p->won_block_wait_text() : std::string(); }
+
     /// Expose the embedded P2P driver for DISPLAY-ONLY reads (dashboard
     /// header-sync provider: peer subver/startingheight/uptime). Mirrors the
     /// BCH node.hpp p2p() accessor. May be null when no P2P sink is armed.

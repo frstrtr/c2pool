@@ -68,6 +68,8 @@
 #include <impl/btc/coin/template_other_txs.hpp>    // make_template_other_txs_fn bridge (#840)
 #include <impl/btc/coin/reconstruct_won_block.hpp> // make_reconstruct_closure — faithful won-block body (#839)
 #include <impl/btc/coin/won_block_dispatch.hpp>    // make_on_block_found — dual-path won-block dispatch (#744)
+#include <core/coin/won_block_drain.hpp>          // won-block posts still queued at the stop
+#include <impl/btc/coin/won_block_hash.hpp>        // the won block's name in those lines
 #include <impl/btc/found_block_oracle.hpp>         // found-block relay: network bits for the parent
 #include <impl/btc/coin/won_block_relay_check.hpp> // last check on a rebuilt block before relay
 #include <impl/btc/coin/block_confirm.hpp>       // #995/#1155 found-block confirm/orphan resolver
@@ -90,6 +92,7 @@
 #include <impl/btc/coin/explorer_api.hpp>         // read-only /api/explorer feeds + raw-block retention
 
 #include <core/author_fee.hpp>                   // SSOT author-fee default + donation_percent_to_u16
+#include <core/shutdown_watch.hpp>               // ends a stop that hangs, never cuts a store close
 #include <core/coin/utxo.hpp>
 #include <core/coin/utxo_view_cache.hpp>
 #include <core/coin/utxo_view_db.hpp>
@@ -135,6 +138,19 @@
 #include <core/thread_stack_floor.hpp>  // core::ensure_thread_stack_floor (8 MiB thread stacks)
 
 namespace io = boost::asio;
+
+// The shutdown's watchdog (core/shutdown_watch.hpp), started when the run
+// loop ends. It never ends the process while the stores close.
+static core::ShutdownWatch g_shutdown_watch;
+// The stop's steps, each with its own bound, one after the other.
+static constexpr auto COMPUTE_DEADLINE = std::chrono::seconds(10);    // the think/verify pools
+static constexpr auto WON_BLOCK_DRAIN_LIMIT = std::chrono::seconds(5); // core::BlockRelays::kDrainLimit
+// Past the sum a step that hangs ends the process (status 1). A service
+// manager's stop timeout has to be longer; the shortest we know of is 30 s.
+static constexpr std::chrono::milliseconds STOPPING_LIMIT = COMPUTE_DEADLINE + WON_BLOCK_DRAIN_LIMIT;
+static_assert(STOPPING_LIMIT < std::chrono::seconds(30));
+// Destructors and statics after the last store has closed: status 0 past it.
+static constexpr auto TEARDOWN_LIMIT = std::chrono::seconds(20);
 
 static void print_usage()
 {
@@ -848,6 +864,13 @@ int main(int argc, char* argv[])
              << " best_block=" << utxo_cache.get_best_block().GetHex().substr(0, 16);
     constexpr uint32_t BTC_KEEP_DEPTH = core::coin::LTC_MIN_BLOCKS_TO_KEEP;
 
+    // Declared before ioc, so it runs after ~io_context: the sharechain node,
+    // and its store with it, can live until then (its pending accepts and
+    // dials hold it). Every way out of main passes here; before the stop
+    // starts the mark does nothing.
+    struct StoresClosedMark {
+        ~StoresClosedMark() { g_shutdown_watch.stores_closed(); }
+    } stores_closed_mark;
     io::io_context ioc;
 
     // ── NMC PE host-wire slice 4 + PA/PB: aux backends from merged_configs ──
@@ -2011,6 +2034,10 @@ int main(int argc, char* argv[])
     // unique_ptr ownership left the core guard a silent no-op.
     auto p2p_node = std::make_shared<btc::Node>(&ioc, &config);
     p2p_node->set_lifetime(p2p_node);
+    // The found-block hook posts its relays to ioc; the stop runs ioc again
+    // until none of them is left and every coin peer a won block went to has
+    // answered the ping after it (drain_won_block_posts below).
+    core::coin::WonBlockPosts won_block_posts;
     assert(p2p_node->lifetime_armed() && "BTC sharechain node dial/accept lifetime failed to arm");
     p2p_node->set_target_outbound_peers(
         btc::sharechain_outbound_target(net_plan, sharechain_addnodes.size()));
@@ -3064,24 +3091,32 @@ int main(int argc, char* argv[])
 
         p2p_node_raw->tracker().set_on_block_found(btc::coin::make_on_block_found(
             /*reconstruct=*/std::move(reconstruct),
-            /*relay_p2p=*/[&ioc, coin = &coin_node, pool = &coin_pool](
+            /*relay_p2p=*/[&ioc, coin = &coin_node, pool = &coin_pool, posts = won_block_posts](
                               const std::vector<unsigned char>& block_bytes)
                               -> bool {
                 // NodeP2P is single-thread-confined to ioc — post the relay write.
                 // Standalone pool: the same post also relays the block to every
                 // pooled coin peer with a completed handshake.
-                io::post(ioc, [coin, pool, b = block_bytes]() {
-                    coin->submit_block_p2p_raw(b);
-                    if (*pool) (*pool)->broadcast_block(b);
+                io::post(ioc, [coin, pool, b = block_bytes,
+                               held = posts.hold(btc::coin::won_block_hash_hex(block_bytes))]() {
+                    held->ran();
+                    const size_t own = coin->submit_block_p2p_raw(b) ? 1 : 0;
+                    const size_t pooled = *pool ? (*pool)->broadcast_block(b) : 0;
+                    // An ERROR names the block when a P2P leg exists and no
+                    // coin peer took it (e.g. none connected at the stop).
+                    if (coin->has_p2p() || *pool)
+                        held->reached(own + pooled);
                 });
                 // arm available => not a lost subsidy
                 return coin->has_p2p() || (*pool && (*pool)->live_count() > 0);
             },
-            /*submit_rpc=*/[&ioc, coin = &coin_node](const std::string& block_hex)
+            /*submit_rpc=*/[&ioc, coin = &coin_node, posts = won_block_posts](const std::string& block_hex)
                                -> bool {
                 // NodeRPC shares ioc's stream — post the submitblock write.
-                io::post(ioc, [coin, hex = block_hex]() {
-                    coin->submit_block_hex_str(hex);
+                io::post(ioc, [coin, hex = block_hex,
+                               held = posts.hold(btc::coin::won_block_hash_hex(block_hex))]() {
+                    held->ran();
+                    coin->submit_block_hex_str(hex);   // returns with the daemon's answer
                 });
                 return coin->has_rpc();
             },
@@ -4240,6 +4275,39 @@ int main(int argc, char* argv[])
                         << "ms (target 100ms)";
         }
     }
+
+    // ── The stop's first steps, before anything below is reset ───────────
+    // The node is kept alive by its pending accepts and dials until
+    // ~io_context, at the very end of main, so reset() further down does not
+    // stop it. Stop its think and verify pools here, within a deadline, while
+    // everything they call into still exists; then run ioc again for the
+    // won-block relays the last cycle posted, and until the coin peers they
+    // went to have processed the block (their requests for its parts are
+    // answered meanwhile).
+    g_shutdown_watch.start({STOPPING_LIMIT, TEARDOWN_LIMIT});
+    if (p2p_node && !p2p_node->stop_for_teardown(COMPUTE_DEADLINE)) {
+        // Closing the stores under a running cycle is what this order
+        // prevents: exit with them at their last flush.
+        LOG_ERROR << "Shutdown: sharechain compute still running past its deadline; exiting with "
+                  << won_block_posts.pending() << " won-block relay(s) still queued";
+        std::_Exit(1);
+    }
+    const auto won_blocks_settled = [&]() {
+        return !coin_node.won_block_waiting() && (!coin_pool || coin_pool->won_blocks_settled());
+    };
+    if (!core::coin::drain_won_block_posts(ioc, won_block_posts, won_blocks_settled, WON_BLOCK_DRAIN_LIMIT)) {
+        LOG_ERROR << "Shutdown: the won-block relays did not end within "
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(WON_BLOCK_DRAIN_LIMIT).count()
+                  << " ms; " << won_block_posts.pending() << " still queued";
+        if (coin_node.won_block_waiting())
+            LOG_ERROR << "Shutdown: " << coin_node.won_block_wait_text();
+        if (coin_pool)
+            for (const auto& line : coin_pool->won_block_wait_texts())
+                LOG_ERROR << "Shutdown: " << line;
+    }
+    g_shutdown_watch.stores_closing();
+    if (p2p_node)
+        p2p_node->shutdown();   // the LevelDB buffers, while the node is quiet
 
     // LTC-parity site 3/3 (the TRUE third, missing until now): save the stat
     // log on clean shutdown. load-on-start (:1722) + periodic-100s (:1735) only

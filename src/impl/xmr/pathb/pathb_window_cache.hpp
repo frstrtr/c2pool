@@ -17,7 +17,7 @@
 // Policy P-35 (ruling 23): budget default 64 MB, flag --pathb-window-cache-mb;
 // a miss recomputes, the final verdict does not depend on the budget.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

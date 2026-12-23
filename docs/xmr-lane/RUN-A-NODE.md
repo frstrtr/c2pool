@@ -400,7 +400,7 @@ What the flags do:
 | `--data-dir <dir>` | the Path B store (`pathb_db`) |
 | `--randomx` | verify RandomX proof of work (the pool node needs it) |
 | `--pool-genesis-from <H>:<hash64>:"<headline>"` | the pool identity, derived (every network) |
-| `--pool-genesis <hex64>:<H>` | a raw pool genesis with its height, for test networks only (regtest, testnet, stagenet). It names no Monero block, so a new node can join such a pool only while the block at `<H>` is among the last 2,048 Monero blocks. |
+| `--pool-genesis <hex64>:<H>` | a raw pool genesis with its height, for test networks only (regtest, testnet, stagenet). It names no Monero block, so a new node can join such a pool only when its own Monero walk begins at or below `<H>`: it then holds the block there. |
 | `--pathb-launch` | the launch order: this node may begin the pool's chain, on the launch day only (see [The pool's first node](#63-the-pools-first-node)). Every other node waits for the chain. With a raw genesis there is no launch day: on test networks with a raw identity a second chain can still begin on any day. |
 | `--journal-depth <n>` | how many positions the node can rewind by itself (default and floor 1152; raise only). After a raise the node starts at the largest depth its own store carries. If that is less than you asked for, the log says how much higher the best position must be before one restart reaches it. A larger depth keeps more of the chain, on the disk and in memory: about twice the depth you asked for plus 3,500 positions (a pool makes about one position every 10 seconds). Before you go back to an older version, stop the node, copy its store (`pathb_db`) and set the depth back to the default, also when the log said nothing about it. |
 | `--relay-listen <host:port>` | accept relay connections from other pool nodes |
@@ -410,6 +410,7 @@ What the flags do:
 | `--relay-discovery <on\|off>` | ask the peers for more peers, keep a list of them and dial them (default on) |
 | `--payout-address <addr>` | the payee of the in-process miner's jobs |
 | `--stratum-bind-host <ip>`, `--stratum-port <p>` | where miners connect (default `127.0.0.1:3333`) |
+| `--stratum-tell-not-counted` | tell a miner in one line when a share that was answered OK did not count (default off, see [Shares that do not count](#72-shares-that-do-not-count)) |
 | `--give-author-pct <p>` | the author's weight share in this node's jobs, in percent |
 | `--node-owner-fee-pct <p>`, `--node-owner-address <addr>` | the node owner's weight share in this node's jobs, and its standard address |
 | `--mine [threads]` | the in-process RandomX CPU miner on this node's jobs |
@@ -493,10 +494,15 @@ nohup ~/c2pool/build/src/c2pool/c2pool-v37-xmr --network stagenet \
   --native-snapshot-path ~/xmr-stagenet/data/native.snap \
   --data-dir ~/xmr-stagenet/data --randomx \
   --pool-genesis-from "$POOL_IDENTITY" --pathb-launch \
-  --relay-listen "$RELAY_LISTEN" --relay-peer "$RELAY_PEER" \
+  --relay-listen "$RELAY_LISTEN" \
   --stratum-bind-host "$STRATUM_BIND" --stratum-port "$STRATUM_PORT" \
   --payout-address "$ADDR" --status-every 30 > ~/xmr-stagenet/node.log 2>&1 &
 ```
+
+The command has no `--relay-peer`: no node is in the pool yet, and `RELAY_PEER`
+has no value. The other owners' nodes dial this one: give them the public address
+and the port of `RELAY_LISTEN`. When another owner's node already waits for this
+pool, you can add `--relay-peer` with its address too.
 
 The warm-up leaves a store directory and a launch sign of its own pool id behind;
 no other pool reads them.
@@ -520,7 +526,8 @@ With the package, do the same in `node.env`: the warm-up identity in the
 `--pool-genesis-from` line, the `--relay-listen` and `--relay-peer` lines commented
 out, `127.0.0.1` in the `--stratum-bind-host` line, and two lines more for
 `--no-relay-bootstrap` and `--relay-discovery off`. Before the real start put the
-lines back, and take the `#` away from the `--pathb-launch` line.
+lines back, take the `#` away from the `--pathb-launch` line, and leave the
+`--relay-peer` lines out unless another owner's node already waits for this pool.
 
 `--follow-only` does not do this, even with the same `--native-snapshot-path`.
 It keeps the block weights in a directory of its own, and a node that starts on
@@ -539,9 +546,9 @@ miners' port. It logs one `start: waiting ...` line per status interval, and
   this node is at ..., H=... (... blocks to go), its Monero peers are at ...`:
   the node still walks up to `<H>`. Compare the two heights to see whether it will
   be in time. A start that waited like this opens the miners' port only once it
-  has work to give: the pool's first node when its launch order counts, any other
-  node when it has the pool's chain. Miners find the port closed until then and
-  come by themselves later (see [A second pool](#71-a-second-pool-for-the-time-this-node-is-down)).
+  is level with its Monero peers and has work to give: the pool's first node when
+  its launch order counts, any other node when it has the pool's chain. Miners
+  find the port closed until then and come by themselves later (see [A second pool](#71-a-second-pool-for-the-time-this-node-is-down)).
 
 **A typing error in the pool identity** looks like this:
 
@@ -552,7 +559,7 @@ miners' port. It logs one `start: waiting ...` line per status interval, and
 | the hash, the node still walks up to `<H>` | the line `start: asked ... Monero peers for the starting block ...: none served it. The walk goes on`, and the refusal only when the walk reaches `<H>`. Check the hash when you see this line. |
 | `<H>` above the network's tip | when a Monero peer serves the block of that hash, the refusal of the first row; when nobody serves it, the waiting line says `This node is level with its peers, so their chain has no block there yet`, and the start waits on |
 | the headline | nothing on the Monero side. The node starts and every pool node refuses it: `TAG_MISMATCH field=pool_id` |
-| `<H>`, the node has a store of this pool | `REFUSED: genesis: the pool identity given says H=..., but this node's own store of this pool began at H=...`. When it goes on with `It is at its first position and holds no share`, the store may be the one that is wrong: the line says what to do. |
+| `<H>`, the node has a store of this pool | `REFUSED: genesis: the pool identity given says H=..., but this node's own store of this pool began at H=...`. When it goes on with `It is at its first position and holds no share`, the store may be the one that is wrong: the line names the directory to move away. |
 
 **The launch day is three blocks long.** The launch order counts while the
 starting block is 60, 61 or 62 blocks deep. The node's own Monero chain must
@@ -695,23 +702,29 @@ connections to the first one in a row, with `retry-pause` seconds between them.
 It keeps trying the first one and comes back when that login works again.
 
 The miner does **not** move while this node is up but has no work to give (the
-log says `template: none`). The node keeps its miners connected then, answers
-shares on the withdrawn job with `Stale share`, and sends a new job as soon as
-it has a template.
+log says `template: none`). The node keeps its miners connected then and sends
+a new job as soon as it has a template. Work on the job it took back still
+counts while the reason passes by itself (no peer, catching up, a missing
+input, a wait for a pool with the new rules), a Monero block on that job can
+still win, and the node can check the share. Such a block can still win while
+the node knows of one newer Monero block at most; with two it cannot. Any other
+share on that job is answered `Stale share`.
 
 If that lasts, put the second node first in the miner's list, or stop this
 node: its miners then move on. A stopped node does not catch up with the
 network, so start it again later.
 
 A node whose Monero rows do not hold the pool's starting block when it starts
-keeps the miners' port closed until it has work to give. That is a first start
-that has to walk up to the starting block, and every start once the pool is older
-than the rows the node keeps (see [Restart](#9-restart-and-resume)). Such a node
-is often behind the Monero network at first, and a new one has to take the pool's
-chain from its peers. The log says `stratum: ... is not open yet: ...` at the
-start and in every status block, with what is missing: the Monero view, or the
-pool's chain. It says `stratum: listening on ...` when the first template is
-there and the port opens. The port then stays open.
+keeps the miners' port closed until it is level with its Monero peers and has a
+job to give. That is a first start that has to walk up to the starting block, and
+every start once the pool is older than the rows the node keeps (see
+[Restart](#9-restart-and-resume)). Such a node is often behind the Monero network
+at first, and a new one has to take the pool's chain from its peers. The log says
+`stratum: ... is not open yet: ...` at the start and in every status block, with
+what is missing: the node is not level with its Monero peers yet, or it has no job
+yet. A job waits for the pool's chain, for the launch order of the pool's first
+node, or for what `template=` on the `status:` line names. The log says
+`stratum: listening on ...` when the port opens. The port then stays open.
 
 A miner that finds the port closed needs no help. With this node as its only
 pool it keeps trying, every `retry-pause` seconds. With a second entry it goes
@@ -719,6 +732,36 @@ there after `retries` failed tries, keeps trying this node, and comes back once
 the port is open and its login works. A restart of a node with its own store
 opens the port within moments when its Monero view and its chain are level with
 the network.
+
+### 7.2 Shares that do not count
+
+A share is checked before it is answered. `OK` says that its hash meets the
+difficulty of the job, no more. The pool's rules judge it before that answer
+goes out, or later when it waits for a missing block; then a carrier has to
+place it. If it does not count in the end, the log says so, one line each:
+
+`client 7 share NOT COUNTED: <reason> (<which share>)`
+
+| Reason | What it means |
+|---|---|
+| `its job was withdrawn`, `its job is not kept any more` | the share came too late for its job |
+| `too old for its place in the pool's chain`, `its block height is closed in the pool's chain` | the pool's chain went on without it |
+| `below the pool's share difficulty`, `refused by the pool's rules (row R..)` | the rules do not accept it |
+| `this node's data is broken`, `this node is still taking over the pool's chain`, `this node took over another chain of the pool`, `the chain switched and its body is not held`, `this node stops`, `this node could not judge it` | this node cannot count it. With broken data, restart the node. |
+
+With `--stratum-tell-not-counted` the miner gets the same reason in its own
+log, `Share not counted: <reason>.`, once per connection and reason until a
+share counts again. No reply changes and no connection is closed. It is off
+because it was read in the code of XMRig 6.27.0 only: other miner programs and
+proxies may answer such a line in another way.
+
+A miner whose connection breaks does not lose the shares that had reached
+this node by then: they are still checked, only the reply is missing. This
+holds while the node runs and still keeps their job, within the limits that
+every connection has for its submits, and up to a total of waiting shares of
+all closed connections: by default 6,144, that is 256 connections times
+`--stratum-submit-burst` (24). The log says how many went over that. What is
+not checked when the node stops is lost; the log gives the number.
 
 ## 8. Read the status block
 
@@ -732,6 +775,8 @@ The lines to watch:
 | `status: up=... monero=<h> best pos=<n> id=... cum_work=... pending=... template=ok` | `monero` is the Monero tip, `best pos` the position of the best carrier, `pending` the receipts waiting for a carrier |
 | `time: t=<unix ms>` | the line after `status: up=`: the node's wall clock when it printed the status block, in Unix milliseconds |
 | `roots: tip=<16 hex>` | the line after `time: t=`: the tip of the current template; `window_root` and `mmr_root` on `status: up=` are that tip's (`-`: no template). The web view's `roots_tip` is the same tip. |
+| `behind Monero: the newest share this node holds is on Monero block ...` | that share stands more than two blocks below the Monero tip. After a restart this is usual for a while: the node has not taken the newer shares yet. If it stays, the pool stood still or is slow, or this node has no pool peer or says `template=defer`. A pool climbs back by itself, two blocks a share at most. Until it is level no Monero block can be found; the recorded shares are paid by the blocks found after that. No line: level with Monero, or the node says `Waiting since ...` instead ([Restart and resume](#9-restart-and-resume)). |
+| `template=defer (...) the newest share this node holds is on Monero block ...` | this node does not have the Monero rows under that share, or their weights, and gives no work. The line says what is missing and what to do ([Restart and resume](#9-restart-and-resume)). |
 | `template <n>: tip=... x=... h=... d=... R=... n_tx=...` | a new template: the carrier tip it builds on, the Monero height `h`, the pool's `d`, the reward `R`, the transactions |
 | `found h=... id=... landed=...` | a Monero block found on this node's job |
 | `relay: peers in= out= ready= ... hello ok= rej= ...` | relay links to other pool nodes. `ready` should equal your peer count. |
@@ -775,9 +820,9 @@ then resumes from the saved index when the index and its overlay match.
 Otherwise it re-walks from the anchor. The Path B store in `--data-dir`
 keeps the carrier chain. Do not delete `--data-dir` between restarts.
 
-**The same command works at any pool age.** The node keeps the last 2,048 Monero
-blocks as rows, about 2.8 days. While the pool's starting block is among them,
-the node checks it there. When it is older, a node that has a store of this pool
+**The same command works at any pool age.** The node keeps at least the last 2,048
+Monero blocks as rows, about 2.8 days. While the pool's starting block is among
+the rows it holds, the node checks it there. When it is older, a node that has a store of this pool
 goes on from that store and says so in one `start:` line. A node without one asks
 its Monero peers for the block by its hash and checks the answer itself:
 `start: the starting block at H=... is below this node's rows; asked ... Monero
@@ -785,12 +830,84 @@ peers: confirmed`. That takes up to a minute (the limits of gate 4,
 `--anchor-confirm-peers`, `--anchor-confirm-peer-ms` and
 `--anchor-confirm-timeout-ms`). If no peer serves the block, the start is refused
 with the reason: check the identity, and start again if it is right. In both
-cases the miners' port opens once the node has work to give. A new node first has
-to join the pool from its peers.
+cases the miners' port opens once the node is level with its Monero peers and has
+work to give. A new node first has to join the pool from its peers.
+
+**A pool that stood still goes on.** Every share is judged with the Monero rows
+under the one before it, so the node keeps those for as long as the pool needs
+them, also when its newest share is weeks old: one row for each Monero block since
+then, about half a megabyte of memory a day. A node that was off all that time
+takes them from its chain snapshot, so keep `--native-snapshot-path`.
+
+Under its newest share it keeps them as deep as the pool's shares it holds: about
+1,200 rows, up to 13,300 (some 9 megabytes) after a pool has climbed back from a
+long pause. So it can also join the heavier side of a split while the pool is far
+behind Monero, when that side's newest share is about as new as its own.
+`--pathb-body-keep` and `--pathb-header-keep` add no row: a node that keeps every
+share of the pool has the same rows as one that does not. While another node joins
+from this one, the rows under its oldest shares stay until that join ends, about a
+day at most.
+
+One chain snapshot file belongs to one pool. Another pool on the same file, or
+`--follow-only`, lets the old rows go. No share is lost by it, but the node gives
+no work until it has them again: when the `template=defer` line says that rows or
+their weights are missing, stop the node, move the snapshot file aside and start
+it again. It walks from its anchor and keeps them.
+
+The anchor must lie at least 60 blocks below the Monero block of the pool's newest
+share. A new release has a newer anchor, and a chain snapshot made with another
+anchor is not read. If the pool stood still when the release came out, its anchor
+can be too new. Each release therefore carries the anchor before it too, with that
+anchor's output-set file. What a node does then depends on what it has:
+
+| This node | What it does with the new anchor | When it goes on |
+|---|---|---|
+| has this pool's store: it was in the pool before | gives no work; its `template=defer` line says that its walk begins too late | when you stop it, move its chain snapshot aside and start it with the older anchor and its file: `--native-anchor <file> --native-output-set <file>`. It walks from there, gives no work meanwhile, and then goes on. **Every** node with a store needs this. Left as it is it gives no work for thousands of the pool's shares. |
+| is new to this pool | waits, and asks its peers for the pool's chain | about a day and a half after the pool is level with Monero again: a node that joins reads some 3,340 shares back and the 735 Monero blocks under the oldest of them, and all of these must lie above its anchor. A node whose peers stay connected asks them only once, so if it has not joined two days after the pool is level, start it again. With the older anchor it joins as soon as its walk is done. |
+
+Once the pool is level again and has gone on for two days, start the nodes with the
+new anchor as usual.
+
+A start that prints `store: the pool's rules changed at position <H> and this
+store's chain kept the old ones (epoch <e>): the node goes on with its chain,
+the miners keep their work` is a node updated late. The chain in its store
+went past the position where the new release changes the pool's rules, and did
+not change them. The node loads that chain with the older rules and goes on
+with it. If it meets a heavier chain that took the new rules, it moves to that
+chain by itself. If the second load fails as well, the start prints
+`store: ... load failed (fault ...)`: the node gives miners no jobs and joins a
+peer's chain, and the store stays on disk as it is until then.
+
+A node that prints `Waiting since <time> UTC, miners get no jobs: new pool rules
+were due, and the pool this node found went on with the old ones` is late for
+the pool's change of rules, and the pool it found did not take that change. It
+keeps its chain, follows the pool's headers and gives its miners no jobs, so
+that no share is made on a chain nobody else mines. A pool with the new rules
+ends the wait by itself, without a restart. If the pool stays with the old
+rules, install the next program or the old one again. The line stands in every
+status print until the wait ends. Nothing of it is stored: a restarted node
+looks again. An empty node waits at once, with `--pathb-launch` too: that pool's
+chain has begun. So does a node whose own chain lies more than 96 Monero
+heights behind that pool's, because it was off for long. A node level with the
+pool gives jobs up to the position of the change.
+At that position a node may also give no jobs
+(`template=comparing with a pool that kept the old rules`) while it counts how
+far the other chain goes, up to a limit of 22 seconds by default (two more
+replies of the other node, each with `--pathb-abandon-timeout`, 11 seconds by
+default; more replies where the node's own chain once had more shares in those
+heights than two of them hold). If that chain goes no further than 96 Monero
+heights, or the limit runs out first, the node goes on with the new rules, at
+the latest one refresh of its job loop after the limit.
+
+In both cases the node still takes a share on a job it gave before and keeps it
+for a later carrier of its chain. If it goes over to the chain of a pool with the
+new rules instead, the log says for each such share `this node took over another
+chain of the pool` ([Shares that do not count](#72-shares-that-do-not-count)).
 
 The follower keeps its Monero rows across a restart in the node's data
 directory: `row_weights`, `row_weights_kept` (the rows within 720 blocks of the tip,
-off the main chain too) and `row_weights_kept_blobs` (the blocks of the
+off the main chain too, and off it those the pool still needs, because its newest
+share can stand on a Monero block that lost its race) and `row_weights_kept_blobs` (the blocks of the
 kept rows off the main chain). A restarted node serves those blocks to the
 pool's other nodes. `--alt-max-blocks <n>` sets how many alternative Monero
 blocks it keeps (default 720, at least 1). A `row_weights_kept_blobs` that
@@ -824,8 +941,10 @@ accepts it (`landed=own-index`).
 ```
 
 **The regtest K30 set.** `--pathb-regtest-k30 <L,GRACE,TIMEOUT>` sets the
-regtest rig's K30 values; the pool identity's G follows from it. Any other
-network refuses it: `REFUSED: --pathb-regtest-k30 is regtest only`.
+regtest rig's K30 values; the pool identity's G follows from it. A set whose
+kept windows (floor((GRACE - 1) / L) + 1) exceed 4 or whose vote windows
+(floor(TIMEOUT / L)) exceed 26 is refused at start. Any other network refuses
+it: `REFUSED: --pathb-regtest-k30 is regtest only`.
 
 ## 11. Mainnet
 

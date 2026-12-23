@@ -4,7 +4,9 @@
 // v37_xmr_relay_discovery_kat -- RELAY-DISCOVERY (FB_GETADDR 0x4c / FB_ADDR 0x4d)
 // on the Path B relay node
 //   D1 PeerBook: learn / good / failed-backoff / bad (never re-learned) /
-//      cap (a good entry is never displaced by a candidate) / expiry / order
+//      cap (a good entry is never displaced by a candidate) / expiry / order;
+//      refused for what an update ends: a good address stays, is asked again
+//      up to once an hour and is not handed out; a stranger goes as a silent one
 //   D2 five nodes, each knowing ONLY node 0: every node ends linked to >= 3
 //      others, learned through FB_ADDR; each of the 6 pairs among n1..n4
 //      holds exactly one link
@@ -125,10 +127,116 @@ static void d1_book(Checker& C) {
     C(rec.size() == 1 && rec[0].good && rec[0].last_seen == T + 1, "D1 load: invalid rows skipped, last_seen clamped, good kept");
 }
 
+// The book when an address answers with other rules (mark_refused), at the default limits. One round is one dial: the
+// address as the HELLO finds it, then the refusal and the end of the dial, or, `end_first`, the other way round.
+static void d1_refused(Checker& C) {
+    std::printf("-- D1 PeerBook: refused for what an update ends\n");
+    const u64 T = 1'000'000;
+    const std::string A = "198.51.100.1";
+    const PeerBook::Limits lim{};
+    const auto any = [](const PeerRecord&) { return true; };
+    const auto due = [](const PeerBook& b, const std::string& h, u64 now) {
+        for (const auto& r : b.dial_candidates(1024, now, {})) if (r.host == h) return true;
+        return false;
+    };
+    const auto refuse = [&](PeerBook& b, u64 t, bool end_first) {
+        const auto was = b.answered(A, 1);
+        if (end_first) b.mark_failed(A, 1, t);
+        if (was) b.mark_refused(*was, t);
+        if (!end_first) b.mark_failed(A, 1, t);
+    };
+    // the wait after `t` until A is dialed again (2 h: not before that)
+    const auto wait = [&](const PeerBook& b, u64 t) {
+        u64 n = t;
+        while (n < t + 7200 && !due(b, A, n)) ++n;
+        return n - t;
+    };
+    // refusedlate: good at T, then other rules for a day
+    PeerBook b;
+    b.mark_good(A, 1, T);
+    std::vector<u64> dials;
+    for (u64 t = T; t <= T + 86400; ++t)
+        if (due(b, A, t)) {
+            dials.push_back(t - T);
+            refuse(b, t, false);
+        }
+    std::size_t hour = 0, last_hour = 0;
+    for (const u64 d : dials) { hour += d <= 3600 ? 1 : 0; last_hour += d > 86400 - 3600 ? 1 : 0; }
+    C(hour == 10 && last_hour == 1, "D1 refusedlate: a good address with other rules is dialed 10 times in the first hour (" +
+                                        std::to_string(hour) + "), then once an hour (" + std::to_string(last_hour) +
+                                        " in the last), " + std::to_string(dials.size()) + " in the day");
+    C(b.is_good(A, 1) && !b.is_bad(A, 1) && b.sample_good(8, any).empty(),
+      "D1 refusedlate: it stays good in the book and is not handed out while it refuses");
+    PeerBook s;   // the book saved and loaded: a restart of this node
+    s.load(b.records(), T + 86400);
+    C(s.is_good(A, 1) && due(s, A, T + 86400), "D1 refusedlate: saved and loaded, it is dialed at once");
+    b.mark_good(A, 1, T + 86401);
+    C(b.sample_good(8, any).size() == 1, "D1 refusedlate: after the update it is handed out again");
+    refuse(b, T + 86402, false);
+    C(wait(b, T + 86402) == 5, "D1 refusedlate: ... and a later refusal waits 5 s again");
+    // the same dial in the other order: its end is booked first
+    PeerBook o1, o2;
+    for (PeerBook* o : {&o1, &o2}) o->mark_good(A, 1, T);
+    bool alike = true;
+    u64 t9 = T;
+    for (int k = 0; k < 9; ++k) {
+        refuse(o1, t9, false);
+        refuse(o2, t9, true);
+        const u64 w1 = wait(o1, t9), w2 = wait(o2, t9);
+        alike = alike && w1 == w2 && o1.records() == o2.records() && o1.is_good(A, 1);
+        t9 += w1;
+    }
+    C(alike && t9 - T == 2555, "D1 refusedlate: nine dials, the refusal before or after their end: the same book and the same "
+                               "next try (the tenth after " + std::to_string(t9 - T) + " s: 2555)");
+    // an address that was silent before it refused (down for its update): one to seven failures are booked already
+    std::string waits;
+    bool kept = true;
+    for (std::uint32_t before = 1; before < lim.max_fails; ++before) {
+        PeerBook p1, p2;
+        for (PeerBook* p : {&p1, &p2}) {
+            p->mark_good(A, 1, T);
+            for (std::uint32_t i = 0; i < before; ++i) p->mark_failed(A, 1, T);
+        }
+        refuse(p1, T, false);
+        refuse(p2, T, true);
+        const u64 w1 = wait(p1, T), w2 = wait(p2, T);
+        kept = kept && p1.is_good(A, 1) && p1.records() == p2.records() && w1 == w2 && w1 == lim.backoff_base_s << before &&
+               p1.sample_good(8, any).empty() && p2.sample_good(8, any).empty();
+        waits += " " + std::to_string(w1) + "/" + std::to_string(w2);
+    }
+    C(kept, "D1 refusedlate: silent before it refused, up to seven times: kept in both orders, the later of the two next tries (" +
+                waits + " )");
+    // it goes silent afterwards: out after max_fails, at the pace of its last refusal (the ninth: 1,280 s)
+    std::vector<u64> silent;
+    for (u64 t = T + 3600; t <= T + 20 * 3600 && o1.contains(A, 1); ++t)
+        if (due(o1, A, t)) { silent.push_back(t); o1.mark_failed(A, 1, t); }
+    const u64 span = silent.empty() ? 0 : silent.back() - silent.front();
+    C(silent.size() == 8 && span == 7 * 1280 && !o1.contains(A, 1),
+      "D1 refusedlate: silent after it refused: out after 8 dials (" + std::to_string(silent.size()) + ") in " +
+          std::to_string(span) + " s (8960)");
+    // the order of the dials, and 30 days
+    PeerBook q;
+    q.mark_good(A, 1, T + 10);
+    refuse(q, T + 10, false);
+    q.learn("198.51.100.2", 2, T, T);
+    const auto dc = q.dial_candidates(8, T + 3600, {});
+    C(dc.size() == 2 && dc[0].host == "198.51.100.2" && dc[1].host == A, "D1 refusedlate: an address that refused is dialed after all others");
+    C(q.expire(T + 11 + 30 * 86400) == 2 && q.size() == 0, "D1 refusedlate: unseen for 30 days it goes as any good address");
+    // refusedstranger: never good: as a silent address
+    PeerBook g;
+    g.learn(A, 1, T, T);
+    std::size_t n = 0;
+    for (u64 t = T; t <= T + 3600 && g.contains(A, 1); ++t)
+        if (due(g, A, t)) { ++n; refuse(g, t, n % 2 == 0); }
+    C(n == 8 && !g.contains(A, 1) && g.learn(A, 1, T + 3600, T + 3600),
+      "D1 refusedstranger: an address never good is out after 8 refused dials (" + std::to_string(n) + ") and may be learned again");
+}
+
 int main() {
     Checker C;
     std::printf("== v37_xmr_relay_discovery_kat ==\n");
     d1_book(C);
+    d1_refused(C);
 
     Rig rig;
     std::printf("-- D2 five nodes, each knowing only node 0\n");

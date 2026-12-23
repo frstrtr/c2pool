@@ -30,7 +30,9 @@
 //   S4  first A runs every job of the S1 exchange (every FB_RECEIPTS frame
 //       handled, its verify queue empty, nothing parked, no ticket open, on
 //       two samples in a row; one verify thread). A peer that reads nothing
-//       (a raw socket) HELLOs A, which re-offers its full pending set: at A's
+//       (a raw socket) HELLOs A, which holds its own full set outside the
+//       cap and some of B's beside it now: it re-offers P-09 of them, what
+//       one peer keeps of another node's and its frame meter lets in: at A's
 //       send queue bound the whole re-offer is queued and the link kept; the
 //       peer then reads every frame. At a bound below the re-offer's bytes
 //       (an eighth of them: paged; and the re-offer x 16,777,216 /
@@ -487,9 +489,9 @@ int main() {
         auto only_b = [&] { return wait_until([&] { return A->r().ready_peers().size() == 1 && A->links.n_peers() == 1; }, 30000ms); };
         const std::size_t reoffer = body * K;
         const std::uint64_t per = pb::fc_ids_max(pb::kRuledLaneParams);
-        auto want_frames = [&] {
+        auto want_frames = [&] {  // the pending receipts, and the frames of a re-offer: at most P-09 of them
             const std::uint64_t pend = A->r().with_node([](pb::PathbNode& n) { return n.pending().size(); });
-            return std::make_pair(pend, (pend + per - 1) / per);
+            return std::make_pair(pend, (std::min<std::uint64_t>(pend, K) + per - 1) / per);
         };
         {
             const bool clean = only_b();

@@ -44,6 +44,9 @@ if (BUILD_TESTING AND GTest_FOUND)
         ingest_ownership_test.cpp   # inbound share objects and wire bytes follow the sharechain
         share_contents_end_test.cpp # load_share refuses bytes after the share (p2pool LateEnd)
         io_tracker_reads_test.cpp
+        stop_for_teardown_test.cpp  # the stop joins the think before main tears down
+        won_block_drain_test.cpp    # a won-block relay queued at the stop still runs
+        won_block_delivery_test.cpp # the stop waits for the peer's answer to the ping after a won block
         known_txs_cap_test.cpp
         think_slot_test.cpp
         known_txs_retention_test.cpp

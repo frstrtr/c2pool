@@ -40,6 +40,11 @@
 // --journal-depth asked is loaded once more at the largest depth it carries;
 // any other load failure takes the joiner path), and the lines the start and
 // the status block print about it.
+// The Monero rows of a pool: how far down the native node keeps them. The
+// first floor from the identity as typed, before that node reads its snapshot
+// or walks (first_rows_floor); then the node's own at every pass of the serve
+// loop (pool_rows_pass). A node's own policy: no frame, digest or verdict
+// reads it.
 // The Path B policy flags not named by their own modules.
 //
 // Header-only.
@@ -161,6 +166,20 @@ inline std::optional<std::string> fee_sum_refusal(std::uint32_t owner_fee_bp, st
     const std::uint64_t fee_sum = std::uint64_t{owner_fee_bp} + give_author_bp;
     if (fee_sum <= 10000u) return std::nullopt;
     return "--node-owner-fee-pct + --give-author-pct = " + std::to_string(fee_sum) + " bp, above 10000 bp";
+}
+
+// One port given for the relay and for the miners: "" or the refusal, before anything starts: the second of the two could
+// never be opened. Two addresses may share a port number; 0.0.0.0 takes it on every address, and port 0 is any free one.
+// Hosts given by name are compared as they are written. Both listeners open IPv4 addresses only; what this does not see,
+// the bind decides later.
+inline std::string one_port_refusal(const std::string& relay_host, std::uint16_t relay_port, const std::string& miners_host,
+                                    std::uint16_t miners_port) {
+    if (relay_port == 0 || relay_port != miners_port) return {};
+    const auto every = [](const std::string& h) { return h == "0.0.0.0"; };
+    if (relay_host != miners_host && !every(relay_host) && !every(miners_host)) return {};
+    const std::string p = ":" + std::to_string(relay_port);
+    return "--relay-listen " + relay_host + p + " and the miners' port " + miners_host + p +
+           " (--stratum-bind-host, --stratum-port) are one port: the relay and the miners each need their own";
 }
 
 // A start whose own store vouches for a starting block that its Monero rows do not hold.
@@ -295,7 +314,8 @@ inline std::optional<StoreHead> own_store_head(const std::filesystem::path& dir,
 // The start's wait
 // ---------------------------------------------------------------------------
 inline std::string start_port_words(const StartupResult& r) {
-    return r.port_later ? "; the miners' port opens once this node has work to give" : "";
+    return r.port_later ? "; the miners' port opens once this node is level with its Monero peers and has work to give"
+                        : "";
 }
 
 // The line of a start that waits for its starting block's depth.
@@ -415,7 +435,7 @@ struct StartIo {
     // at each pass that waits (first: the first one of this wait); no result: at each pass without the weights
     std::function<void(const StartupResult*, bool first)> line;
     std::function<void(const std::string&)> say;  // a line of its own, said once
-    // the wait has ended and nobody reads the answer of an ask that is still open (unset: nothing to end)
+    // nobody reads the answer of an ask that is still open: the row is held now, or the wait has ended (unset: nothing to end)
     std::function<void()> end_ask = {};
 };
 
@@ -443,6 +463,7 @@ inline StartOutcome start_when_ready(const StartIo& io) {
     bool confirmed = false;
     const auto end = [&] {
         if (asking && io.end_ask) io.end_ask();
+        asking = false;
     };
     for (;;) {
         io.drain();
@@ -459,6 +480,7 @@ inline StartOutcome start_when_ready(const StartIo& io) {
             told = s.wait;
             const bool below = s.wait == StartWait::Peers;
             const bool walk = s.wait == StartWait::Walk && s.identity.form == GenesisForm::Derived;
+            if (s.row == StartRow::Held) end();  // the walk is over: the row itself has answered, the depth is what is left
             if (!confirmed && (below || (walk && (asking || !asked)))) {
                 const StartAsk a = io.ask(s.identity.spec, !asking);
                 asked = true;
@@ -495,21 +517,62 @@ inline void follower_pump(const Chain& chain, const Rows& rows) {
     if (chain.drain) (void)chain.drain();
 }
 
+// ---------------------------------------------------------------------------
+// The Monero rows of the pool
+// ---------------------------------------------------------------------------
+// The first floor of a pool node's Monero rows (ChainIndexOptions::rows_floor), from the identity as given: the native
+// node reads its snapshot and walks before the pool's store is opened, and a row it lets go there does not come back. No
+// record of a pool lies below its position 0, H + 1, so no window of any of its tips reads below rows_floor of that
+// record. The node's first report raises it (pool_rows_pass).
+//   An identity that does not parse gives 0: every row stays until the checks refuse the start, so that a typing error
+// costs no row.
+inline std::uint64_t first_rows_floor(const LaneParams& p, LaneNet net, std::uint32_t chain_id,
+                                      const std::optional<std::string>& genesis_from, const RawStartInputs& raw) {
+    std::optional<std::uint64_t> height;
+    if (genesis_from) {
+        GenesisSpec g;
+        if (parse_genesis_from(*genesis_from, g).empty()) height = g.height;
+    } else if (const RawIdentity ri = raw_identity_from(net, chain_id, raw); ri.refusal.empty()) {
+        height = ri.identity.height;
+    }
+    if (!height) return 0;
+    const std::uint64_t record = *height < UINT64_MAX ? *height + 1 : *height;
+    return rows_floor(p, record, record);
+}
+
+// One pass of the pool's rows, in the serve loop beside follower_pump: the node's floor of this pass
+// (PathbNode::monero_rows_floor) to the index that keeps the main chain's rows, then the floor the index has in force,
+// with the Monero parent of the pool's newest share (PathbNode::best_monero_parent), to the follower rows, which keep the
+// ones off the main chain. No floor of this pass: what is in force stays.
+template <class Index, class Rows>
+inline void pool_rows_pass(Index& index, Rows& rows, const std::optional<std::uint64_t>& floor,
+                           const std::optional<Hash32>& parent) {
+    if (!floor) return;
+    index.set_rows_floor(*floor);
+    rows.keep_for_pool(index.rows_floor(), parent);
+}
+
 // When the miners' port of a start opens. A start whose Monero rows did not hold the starting block at the first look goes
 // on all the same: at the end of its walk to it, on the node's own store, or on the Monero peers' answer. It has no work to
 // give then as a rule: its Monero view is behind the network, and a node with no chain of the pool has to take that chain
 // from its peers first, or to wait for its launch order to count. A miner that logs in meanwhile gets no job and does not
-// leave a node that is up. So that port opens at the first pass of the serve loop that holds a template: whatever the
-// template came from, it is work. Until then the port is closed and the miners work at their next pool. Once open it stays
-// open, with a template or without one. A start whose row was held at the first look opens it at once.
+// leave a node that is up. So that port opens at the end of the first pass of the serve loop that has both:
+//   - a job to give: the job source holds a template and the RandomX seed of its Monero parent, whatever the template came
+//     from. Without the seed a login gets no job;
+//   - a Monero view that is level with its peers. The node's own template source has no template before that. A monerod's
+//     template can come earlier, on an old Monero block: a share on it could find no Monero block.
+// Until then the port is closed and the miners work at their next pool. Once open it stays open, with a job or without one.
+// A start whose row was held at the first look opens it at once.
 class MinersPort {
 public:
     explicit MinersPort(const StartOutcome& start) noexcept : later_(start.without_row) {}
     // The port is still to be opened by the serve loop.
     bool later() const noexcept { return later_; }
-    // Open it at the end of this pass? True once. `has_template`: the job source holds a template now.
-    bool due(bool has_template) noexcept {
-        if (!later_ || !has_template) return false;
+    // Open it at the end of this pass? True once. `jobs`: the job source (PathbJobSource); `synced`: the Monero view is
+    // level with its peers.
+    template <class Jobs>
+    bool due(const Jobs& jobs, bool synced) {
+        if (!later_ || !synced || !jobs.has_template_seed()) return false;
         later_ = false;
         return true;
     }
@@ -519,15 +582,15 @@ private:
 };
 
 // The line of a port that opens later: at the start in place of the listener's, and in each status block until it opens. It
-// names what is missing: the Monero view, or (`synced`) the pool's chain.
+// names what is missing: the level Monero view, or (`synced`) the job.
 inline std::string miners_port_later_line(const std::string& host, std::uint32_t port, bool synced) {
     return "stratum: " + host + ":" + std::to_string(port) +
-           " is not open yet: this node's Monero rows did not hold the pool's starting block when it started, and it has no "
-           "work to give yet: " +
-           (synced ? "it is level with its Monero peers and waits for the pool's chain, or for its launch order to count "
-                     "(template= in the status says more)"
-                   : "it is not level with its Monero peers") +
-           "; the port opens with the first template, the miners work at their next pool until then";
+           " is not open yet: this node's Monero rows did not hold the pool's starting block when it started, and " +
+           (synced ? "it has no job to give yet: it is level with its Monero peers and waits for the pool's chain, for its "
+                     "launch order to count, or for what template= in the status names"
+                   : "it is not level with its Monero peers yet") +
+           "; the port opens once this node is level with them and has a job to give, the miners work at their next pool "
+           "until then";
 }
 
 // ---------------------------------------------------------------------------

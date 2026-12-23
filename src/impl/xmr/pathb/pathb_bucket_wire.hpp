@@ -11,7 +11,7 @@
 //
 //   FC_GETBUCKETS  FH(0x54) | at[32] | u64 bin_lo | u64 bin_hi           bin_lo <= bin_hi
 //   FC_BUCKETS     FH(0x55) | at[32] | u64 leaf_count | u8 n_peaks | n_peaks x peak[32]
-//                  | S_parent(at)[134] | u32 n_refs | n_refs x key_ref[66]
+//                  | S_parent(at)[160] | u32 n_refs | n_refs x key_ref[66]
 //                  | u16 n | n x entry
 //     entry        LeafPayload v1[96] | u32 rows_total | u32 row_first | u16 n_rows
 //                  | n_rows x row[160] | u8 path_len | path_len x sibling[32]
@@ -33,9 +33,10 @@
 //                   rows_total); the entries of one server continue in (bin,
 //                   row_first) order from (bin_lo, 0) without a gap, inside
 //                   [bin_lo, bin_hi]; a server may stop after any entry.
-//   S_parent(at)  the 134-byte ratchet state at at's parent, checked against
+//   S_parent(at)  the 160-byte ratchet state at at's parent, checked against
 //                   the receipts_root in at's header once at's carried ids are
-//                   held.
+//                   held; one that folds and is no state rs_step makes there
+//                   (ratchet_state_takeable) is answered as one that does not fold.
 //   not served    n = 0, leaf_count = 0, no peaks, S zero, no references.
 //
 // Serving rule: `at` on the server's best chain at or below its tip (an `at`
@@ -56,7 +57,7 @@
 //   leaf_count == leaf_count(tip(at))
 //   the peaks bag to at's header mmr_root under leaf_count
 //   S_parent equal in every frame of one server; folded with at's
-//     receipts_root when at's carried ids are held (else pending)
+//     receipts_root and takeable when at's carried ids are held (else pending)
 //   references strictly ascending by identity, each decompressing (I-7)
 //   per entry, before its rows are allocated:
 //     the server's next (bin, row_first); bin <= bin_hi;
@@ -78,7 +79,7 @@
 // per request: the requesting peer's remaining P-42 bytes in the current
 // minute (BucketServeBudget::remaining), a lower fixed cap by flag.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 
@@ -115,7 +116,7 @@ inline constexpr std::uint8_t kOpFcBuckets = 0x55;
 inline constexpr std::uint8_t kFcFrameVersion = 1;     // FH frame version (ruling 38)
 
 inline constexpr std::size_t kRatchetStateBytes = rs_layout::kSize;
-static_assert(kRatchetStateBytes == 134);
+static_assert(kRatchetStateBytes == 160);
 
 inline constexpr std::size_t kGetBucketsFrameBytes = kFrameHeaderBytes + kHashBytes + kU64Bytes + kU64Bytes;
 static_assert(kGetBucketsFrameBytes == 54);
@@ -128,7 +129,7 @@ inline constexpr std::size_t kBucketsEntryCountBytes = kU16Bytes;
 inline constexpr std::size_t kEntryFixedBytes = kLeafPayloadBytes + kU32Bytes + kU32Bytes + kU16Bytes + kU8Bytes;
 static_assert(kEntryFixedBytes == 107);
 inline constexpr std::size_t kNotServedFrameBytes = kBucketsHeadBytes + kBucketsMidBytes + kBucketsEntryCountBytes;
-static_assert(kNotServedFrameBytes == 187);
+static_assert(kNotServedFrameBytes == 213);
 
 inline constexpr std::size_t kMaxEntriesPerFrame = UINT16_MAX;
 inline constexpr std::size_t kMaxRowsPerEntry = UINT16_MAX;
@@ -508,6 +509,7 @@ inline bool rows_total_ok(const L1Bucket& payload, std::uint32_t rows_total) {
 // What the receiver holds about `at` when a frame is judged: at's header.
 struct BucketsAnchor {
     bool header_held = false;                         // at held as a header (else DEFER)
+    StateAt s_at{};                                   // where S_parent(at) stands: after the position of at's parent
     std::uint64_t tip_record = 0;                     // H(tip(at)), the record of at's parent
     Hash32 mmr_root{};                                // at's side_data mmr_root
     Hash32 receipts_root{};                           // at's side_data receipts_root
@@ -531,7 +533,7 @@ enum class BucketsFault : std::uint8_t {
     LeafCount,     // leaf_count != leaf_count(tip(at))
     Peaks,         // the peaks do not bag to the root under leaf_count
     SChanged,      // S_parent differs from an earlier frame of the same server
-    SParent,       // S_parent does not fold with at's receipts_root
+    SParent,       // S_parent does not fold with at's receipts_root, or is not takeable
     RefOrder,      // references not strictly ascending by identity
     RefPoint,      // a reference key does not decompress
     BinRange,      // an entry beyond bin_hi
@@ -565,8 +567,8 @@ struct ServedBin {
 
 struct SResolution {
     bool pending = true;                      // at's carried ids not held
-    std::optional<RatchetState> adopted;      // the S of a server whose S folds
-    std::vector<std::uint64_t> struck;        // servers whose S does not fold (one token each)
+    std::optional<RatchetState> adopted;      // the S of a server whose S folds and is takeable
+    std::vector<std::uint64_t> struck;        // servers whose S does not fold or is not takeable (one token each)
 };
 
 // One FC_GETBUCKETS request and the frames answering it, from any number of servers.
@@ -598,7 +600,7 @@ public:
         const Hash32& root = a.mmr_root;
         if (!peaks_match_root(v.peaks, v.leaf_count, root)) return refuse(src, BucketsFault::Peaks);
         if (src.s && *src.s != v.s_parent) return refuse(src, BucketsFault::SChanged);
-        if (a.carried_ids && !s_folds(a, v.s_parent)) return refuse(src, BucketsFault::SParent);
+        if (a.carried_ids && !s_taken(a, v.s_parent)) return refuse(src, BucketsFault::SParent);
 
         // references: strictly ascending by identity, decompressing
         std::vector<Hash32> ref_ids;
@@ -725,8 +727,8 @@ public:
     std::uint64_t rows_allocated() const noexcept { return rows_allocated_; }
 
     // S_parent(at) of the servers whose frames were accepted, once at's carried
-    // ids are held: a server whose S does not fold with at's receipts_root is
-    // struck once.
+    // ids are held: a server whose S does not fold with at's receipts_root, or
+    // folds and is not takeable (ratchet_state_takeable), is struck once.
     SResolution resolve_s(const BucketsAnchor& a) {
         SResolution out;
         if (!a.carried_ids) return out;
@@ -734,7 +736,7 @@ public:
         for (auto& [id, s] : servers_) {
             if (!s.s || s.s_judged) continue;
             s.s_judged = true;
-            if (s_folds(a, *s.s)) {
+            if (s_taken(a, *s.s)) {
                 if (!out.adopted) out.adopted = decode_ratchet_state(*s.s);
             } else {
                 out.struck.push_back(id);
@@ -766,8 +768,11 @@ private:
         bool s_judged = false;
     };
 
-    static bool s_folds(const BucketsAnchor& a, const RatchetStateBytes& s) {
-        return check_carried_fold(a.receipts_root, *a.carried_ids, decode_ratchet_state(s)) == FoldVerdict::Match;
+    // S folds with at's receipts_root, and it is a state a node takes there.
+    static bool s_taken(const BucketsAnchor& a, const RatchetStateBytes& s) {
+        const RatchetState st = decode_ratchet_state(s);
+        return check_carried_fold(a.receipts_root, *a.carried_ids, st) == FoldVerdict::Match
+               && ratchet_state_takeable(st, a.s_at);
     }
 
     static FrameOutcome drop(BucketsFault f) { return FrameOutcome{BucketsFrameVerdict::Drop, f}; }

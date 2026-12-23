@@ -397,6 +397,34 @@ if (BUILD_TESTING)
     add_test(NAME v37_xmr_coldboot_follow_kat COMMAND v37_xmr_coldboot_follow_kat)
     set_tests_properties(v37_xmr_coldboot_follow_kat PROPERTIES TIMEOUT 900)
 
+    # v37_xmr_pathb_behind_kat: a pool that falls behind Monero goes on -- its
+    # shares come too slowly, or none comes for two days -- over the real chain
+    # index at the shipped row count, the follower rows and whole PathbNodes;
+    # a restart from the chain image and one without it. The links of
+    # v37_xmr_coldboot_follow_kat. Listed in BOTH build.yml --target lists.
+    add_executable(v37_xmr_pathb_behind_kat v37_xmr_pathb_behind_kat.cpp)
+    target_compile_features(v37_xmr_pathb_behind_kat PRIVATE cxx_std_20)
+    target_include_directories(v37_xmr_pathb_behind_kat PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/src/impl/xmr/coin/vendor
+        ${CMAKE_SOURCE_DIR}/src/impl/xmr/coin/compat)
+    target_link_libraries(v37_xmr_pathb_behind_kat PRIVATE xmr_pathb xmr_node xmr_native_txpool xmr_coin Threads::Threads)
+    add_test(NAME v37_xmr_pathb_behind_kat COMMAND v37_xmr_pathb_behind_kat)
+    set_tests_properties(v37_xmr_pathb_behind_kat PROPERTIES TIMEOUT 900)
+
+    # v37_xmr_pathb_pass_measure: a program to run by hand, no test -- how long
+    # each part of a serve pass holds the node's lock at 2,048, 22,432 and
+    # 263,632 Monero rows. Its numbers are the machine's, so it is not
+    # registered, it is not part of ALL and no CI list builds it. The links of
+    # v37_xmr_pathb_behind_kat.
+    # ci-allowlist-exempt: v37_xmr_pathb_pass_measure  -- a measurement run by hand, no verdict
+    add_executable(v37_xmr_pathb_pass_measure EXCLUDE_FROM_ALL v37_xmr_pathb_pass_measure.cpp)
+    target_compile_features(v37_xmr_pathb_pass_measure PRIVATE cxx_std_20)
+    target_include_directories(v37_xmr_pathb_pass_measure PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/src/impl/xmr/coin/vendor
+        ${CMAKE_SOURCE_DIR}/src/impl/xmr/coin/compat)
+    target_link_libraries(v37_xmr_pathb_pass_measure PRIVATE xmr_pathb xmr_node xmr_native_txpool xmr_coin Threads::Threads)
 
     # v37_xmr_relay_native_feed_kat (D6b): under --arm-order p2p-first the receipt
     # relay's chain view (headers, tip, reorgs) is fed from the NATIVE chain

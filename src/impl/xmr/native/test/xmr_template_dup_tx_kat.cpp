@@ -46,6 +46,10 @@
 //                   the peer's chain, the peer's block at h+1 came first and our
 //                   own sibling at h+1 won D-14; past the bound only the sibling
 //                   is abandoned and the node is on the peer's branch.
+//   G  ONE BLOCK  -- one_block_can_win(): can a block on this parent still be on
+//                   the best chain, by the work of every chain the index knows:
+//                   its own, a held branch, the peers' words. One more block at
+//                   the parent's next height is a race; two are out of reach.
 //
 // All five are RED on 00bb77c0 (with the test surfaces stubbed in) and GREEN
 // with the fix. Registered in BOTH `--target` lists in
@@ -255,13 +259,15 @@ struct Chain {
     PeerRef pb = peer("198.51.100.2:38080", 1002);
     bool    ok = false;
 
-    explicit Chain(std::uint64_t bound_ms = kBoundMs) {
+    explicit Chain(std::uint64_t bound_ms = kBoundMs,
+                   std::uint64_t max_reorg = native::ChainIndexOptions{}.max_reorg_depth) {
         const std::vector<std::uint8_t> anchor_blob =
             build_blob(kAnchorHeight, kAnchorTs, nullptr, 0x0badc0de, kBase, 0x11, {});
         anchor_id = id_of_blob(anchor_blob);
         native::ChainIndexOptions o;
         o.net               = native::XmrNet::Stagenet;
         o.own_fork_bound_ms = bound_ms;
+        o.max_reorg_depth   = max_reorg;
         idx = new native::ChainIndex(o, src);
         idx->set_fetcher(&fetcher);
         std::string why;
@@ -685,6 +691,31 @@ void test_f1_common_height() {
         kat::check(!ab && !c.idx->own_fork_tracking() && c.idx->own_forks_abandoned() == 0,
                    "OF-11 a node with no own block on its tip never tracks or abandons");
     }
+    {   // OF-15: a peer marked for a chain that leaves ours too deep (the horizon is 1; it leaves at A, two below the
+        // tip) is as any other once our own block is given up and the tip is one above A
+        Chain c(kBoundMs, /*max_reorg=*/1);
+        if (!c.ok) return;
+        const std::uint64_t h1 = kAnchorHeight + 1;
+        const BlockEntry x1 = c.make(c.anchor_id, h1, {}, 0xa1);
+        const Hash x1_id = id_of_blob(x1.block_blob);
+        (void)c.offer(x1, c.pa);
+        c.advertise(c.pa, x1_id, h1);
+        std::string why;
+        const bool own = c.idx->submit_own_block(c.make(x1_id, h1 + 1, {}, 0xa2), why);
+        native::ChainEntry e;
+        e.start_height = kAnchorHeight;
+        e.total_height = h1 + 5;
+        e.ids = {c.anchor_id, tag_hash(79, 0x7e)};
+        c.idx->on_chain_entry(c.pb, std::move(e));
+        const bool marked = c.idx->unproductive_peer(c.pb);
+        (void)c.idx->check_own_fork(0);
+        c.idx->on_peer_gone(c.pa);
+        const bool ab = c.idx->check_own_fork(kBoundMs + 1);
+        const bool still = c.idx->unproductive_peer(c.pb);
+        kat::checkf(own && ab && c.tip_id() == x1_id && marked && !still,
+                    "OF-15 a peer whose chain left ours too deep is backed off %d (1); our own block given up, the tip "
+                    "one lower: %d (0)", marked ? 1 : 0, still ? 1 : 0);
+    }
 }
 
 // F2: the abandon erases nothing held: the peer's branch above an abandoned own
@@ -982,6 +1013,40 @@ void test_f5_telemetry() {
                         != std::string::npos,
                     "OF-14f the chain-answer line: %s", ans.c_str());
     }
+    {   // OF-14g what the owner reads of a peer's chain that leaves ours below the reorganisation horizon
+        native::ChainIndex::SyncTelemetry x;
+        x.tip_height = 5000;
+        x.deep_refused = 3;
+        x.deep_answers = 2;
+        x.last_answer.peer = "198.51.100.1:38080";
+        x.last_answer.ids = 900;
+        x.last_answer.deep = 900;
+        x.last_answer.fork = 4100;
+        x.last_answer.below = 900;
+        native::rt::SyncDriver::Stats st;
+        st.stalled = true;
+        const std::string status = native::rt::format_native_sync(st, x, 2000);
+        const std::string stall = native::rt::format_native_sync_stall(st, x);
+        const std::string ans = native::rt::format_native_sync_answer(x.last_answer);
+        const std::string words = "that chain leaves ours at height 4100, 900 blocks below our tip: this node does not "
+                                  "go back that far, 900 blocks are not asked for";
+        kat::checkf(status.find(" deep=3/2 ") != std::string::npos, "OF-14g the status line: %s", status.c_str());
+        kat::checkf(stall.find("NO PROGRESS") != std::string::npos && stall.find(words) != std::string::npos,
+                    "OF-14g the no-progress line: %s", stall.c_str());
+        kat::checkf(ans.find(words) != std::string::npos, "OF-14g the chain-answer line: %s", ans.c_str());
+        x.last_answer.seq = 1;   // such an answer holds nothing of ours and is noted, once while it stays the same
+        const native::ChainIndex::ChainAnswer none;
+        native::ChainIndex::ChainAnswer plain;
+        plain.seq = 1;
+        plain.wanted = 5;
+        kat::checkf(native::rt::chain_answer_noted(x.last_answer, none)
+                        && !native::rt::chain_answer_noted(x.last_answer, x.last_answer)
+                        && !native::rt::chain_answer_noted(plain, none),
+                    "OF-14g the chain-answer line is printed for such an answer, once, and for no plain one");
+        x.last_answer.deep = 0;
+        kat::checkf(native::rt::format_native_sync_stall(st, x).find("leaves ours") == std::string::npos,
+                    "OF-14g a chain within the horizon: nothing said of it");
+    }
 }
 
 // F3b: an own block the guard abandoned that a peer's chain brings back to the
@@ -1062,6 +1127,122 @@ void test_f2b_switch_reaches() {
                 hex8(c.tip_id()).c_str(), (unsigned long long)c.tip_height());
 }
 
+// ===========================================================================
+// G. can one block on this parent still win
+// ===========================================================================
+void test_g_one_block() {
+    std::printf("== G. one block on a parent against the chains the index knows (one_block_can_win) ==\n");
+    const std::uint64_t h = kAnchorHeight + 1;   // the parent's height
+    // The chain p - n1 - n2 and the work of each, from an index that connects them.
+    BlockEntry p, n1, n2;
+    Hash p_id{}, n1_id{};
+    U128 w1{}, w2{};
+    {
+        Chain d;
+        if (!d.ok) return;
+        p     = d.make(d.anchor_id, h, {}, 0xe1);
+        p_id  = id_of_blob(p.block_blob);
+        n1    = d.make(p_id, h + 1, {}, 0xe2);
+        n1_id = id_of_blob(n1.block_blob);
+        n2    = d.make(n1_id, h + 2, {}, 0xe3);
+        (void)d.offer(p, d.pa);
+        const bool tip = d.tip_id() == p_id && d.idx->one_block_can_win(p_id);
+        (void)d.offer(n1, d.pa);
+        const bool race = d.tip_id() == n1_id && d.idx->one_block_can_win(p_id) && d.idx->one_block_can_win(n1_id);
+        (void)d.offer(n2, d.pa);
+        const bool past = d.tip_id() == id_of_blob(n2.block_blob) && !d.idx->one_block_can_win(p_id) &&
+                          d.idx->one_block_can_win(n1_id);
+        kat::check(tip && race, "OB-1 a block on the tip can win, and one on the block below it: a race at equal work");
+        kat::check(past, "OB-2 with two verified blocks above the parent it cannot; the parent's next one still races");
+        const auto r1 = d.idx->held_row(n1_id), r2 = d.idx->held_row(d.tip_id());
+        if (!r1 || !r2) { kat::check(false, "G setup: the work of the two blocks"); return; }
+        w1 = r1->cumulative_difficulty;
+        w2 = r2->cumulative_difficulty;
+    }
+    // An index whose tip is the parent, its synced flag by the peers' words only.
+    const auto at_parent = [&](Chain& c) {
+        (void)c.offer(p, c.pa);
+        c.idx->force_synced(false);
+        return c.ok && c.tip_id() == p_id;
+    };
+    const auto tell = [](Chain& c, const PeerRef& from, std::uint64_t top_height, const U128& work) {
+        PeerSyncData d;
+        d.current_height        = top_height + 1;
+        d.top_id                = tag_hash(top_height, 0x66);
+        d.top_version           = 16;
+        d.cumulative_difficulty = work;
+        d.support_flags         = 1;
+        c.idx->on_peer_sync_data(from, d);
+    };
+    const auto synced = [](const Chain& c) { return c.idx->sync_state().synced; };
+    const U128 one{1, 0};
+    {
+        Chain c;
+        const bool ready = at_parent(c);
+        const bool alone = !synced(c) && c.idx->one_block_can_win(p_id);
+        kat::check(ready && alone, "OB-3 no peer has told a height yet: not synced, but no higher chain is known: it can win");
+        tell(c, c.pa, h + 1, w1);
+        const bool race = !synced(c) && c.idx->one_block_can_win(p_id);
+        kat::check(race, "OB-4 a peer names one block above the parent: not synced, and a race that it can still win");
+        tell(c, c.pa, h + 2, w2);
+        kat::check(!synced(c) && !c.idx->one_block_can_win(p_id), "OB-5 the peer names two blocks above the parent: out of reach");
+        tell(c, c.pa, h + 1, native::u128_add(w1, one));
+        const bool heavier = !c.idx->one_block_can_win(p_id);
+        tell(c, c.pa, h + 2, w1);
+        const bool longer = c.idx->one_block_can_win(p_id);
+        tell(c, c.pa, h + 1, U128{});
+        const bool untold1 = c.idx->one_block_can_win(p_id);
+        tell(c, c.pa, h + 2, U128{});
+        const bool untold2 = !c.idx->one_block_can_win(p_id);
+        kat::check(heavier && longer && untold1 && untold2,
+                   "OB-6 by work, not by height: one heavier block is out of reach, two of no more work are not; with no work "
+                   "told the height stands for it");
+    }
+    {
+        Chain c;
+        const PeerRef pc = peer("198.51.100.3:38080", 1003);
+        const bool ready = at_parent(c);
+        tell(c, c.pa, h, w1);          // level with us
+        tell(c, c.pb, h + 1, w1);
+        tell(c, pc, h + 2, w2);
+        const bool minority = c.idx->one_block_can_win(p_id);
+        tell(c, c.pb, h + 2, w2);
+        const bool majority = !c.idx->one_block_can_win(p_id);
+        kat::check(ready && minority && majority, "OB-7 the peers' words count by the synced flag's vote: one of three does not decide");
+        for (const PeerRef& gone : {c.pa, c.pb, pc}) c.idx->on_peer_gone(gone);
+        kat::check(!synced(c) && !c.idx->one_block_can_win(p_id),
+                   "OB-10 the peers that told two blocks above in their sync data are gone: their word stays, out of reach");
+    }
+    {
+        Chain c;
+        const bool ready = at_parent(c);
+        tell(c, c.pa, h + 1, w1);      // in sync data, and gone
+        c.idx->on_peer_gone(c.pa);
+        const bool told1 = c.idx->one_block_can_win(p_id);
+        c.idx->on_objects(c.pa, {}, {}, h + 2);   // with a block message: a height is the tip's + 1
+        const bool told2 = c.idx->one_block_can_win(p_id);
+        c.idx->on_objects(c.pa, {}, {}, h + 3);
+        const bool told3 = !c.idx->one_block_can_win(p_id);
+        kat::check(ready && told1 && told2 && told3,
+                   "OB-8 with no peer connected the highest height ever told stands for them: one above is a race, two are not");
+    }
+    {
+        // A branch of proven work whose first block lacks a transaction body: held beside the tip, not adopted.
+        Chain c;
+        const Tx t0 = golden_tx(0);
+        const bool ready = at_parent(c);
+        BlockEntry x1 = c.make(p_id, h + 1, {&t0}, 0xe4);
+        const Hash x1_id = id_of_blob(x1.block_blob);
+        const BlockEntry x2 = c.make(x1_id, h + 2, {}, 0xe5);
+        x1.txs.clear();
+        const auto r1 = c.offer(x1, c.pa);
+        const bool race = r1.outcome == OfferOutcome::NeedsBodies && c.idx->one_block_can_win(p_id);
+        (void)c.offer(x2, c.pa);
+        kat::check(ready && race && c.tip_id() == p_id && !c.idx->one_block_can_win(p_id),
+                   "OB-9 a held branch of more work counts, although its bodies are missing and the tip stays");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1083,5 +1264,6 @@ int main(int argc, char** argv) {
     run("f4a", test_f4a_resync);
     run("f4b", test_f4b_quiet_ask);
     run("f5", test_f5_telemetry);
+    run("g", test_g_one_block);
     return kat::report("xmr_template_dup_tx_kat");
 }

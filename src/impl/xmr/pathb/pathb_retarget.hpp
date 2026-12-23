@@ -29,7 +29,7 @@
 //   with the window of the predecessor's newest N_rt carriers; a lane without
 //   one starts with an empty window (d_min).
 //
-// Header-only. Not included by any running component.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

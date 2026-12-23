@@ -47,6 +47,7 @@ struct FakeTemplateSource : ITemplateSource {
     bool fail_rebuild = false;
     bool withdrawn = false;               // rebuild_blob reports the template withdrawn
     std::uint32_t last_extra_nonce = 0;
+    std::uint32_t held_from = UINT32_MAX; // the jobs held: those of this extra_nonce and above (UINT32_MAX: none)
 
     FakeTemplateSource() {
         base_blob.assign(HASHING_BLOB_TYPICAL_SIZE, 0x11);
@@ -72,6 +73,9 @@ struct FakeTemplateSource : ITemplateSource {
     bool rebuild_blob(std::uint32_t tid, std::uint32_t extra_nonce, TemplateJob& out) override {
         if (fail_rebuild || tid != template_id) return false;
         fill(out, extra_nonce); out.withdrawn = withdrawn; return true;
+    }
+    bool holds_job(std::uint32_t, std::uint32_t extra_nonce) override {
+        return held_from != UINT32_MAX && extra_nonce >= held_from;
     }
     std::uint32_t max_extra_nonces() const override { return 1u << 20; }
 };
@@ -395,10 +399,12 @@ static void test_extra_nonce_uniqueness() {
 }
 
 // ---------------------------------------------------------------------------
-// KAT: job-ring eviction. Each session keeps only the last JOBS_RING(=4) jobs
-// (p2pool StratumClient::m_jobs). Issue 5 jobs; the 1st must age out and every
-// later one stay resolvable — both at the SavedJob layer and end-to-end (a
-// submit naming the evicted job id is rejected "Invalid job id").
+// KAT: how long a session keeps a job's wire id. With a template source that
+// says of no job that it holds it, only the last JOBS_RING(=4) (p2pool
+// StratumClient::m_jobs). Issue 5 jobs; the 1st must age out and every later one
+// stay resolvable — both at the SavedJob layer and end-to-end (a submit naming
+// the evicted job id is rejected "Invalid job id"). With one that holds older
+// jobs (c): as long as it does, and the last 4 in any case.
 // ---------------------------------------------------------------------------
 static void test_job_ring_eviction() {
     // (a) direct SavedJob layer
@@ -431,6 +437,34 @@ static void test_job_ring_eviction() {
         srv.handle_submit(s, 2, f);
         CHECK(contains(tx.last(), "Invalid job id"), "ring evicted submit rejected");
         CHECK(sk.accepted == 0, "ring evicted submit not accepted");
+    }
+    // (c) the source holds the jobs: a share and a network block on one older than the last 4 are taken; the jobs it
+    //     holds no more go at the next job, the last 4 stay in any case
+    {
+        FakeTemplateSource ts; FakeVerifier vf; FakeSink sk; FakeTransport tx;   // every hash meets every target
+        ts.held_from = 0;
+        XmrStratumServer srv(ts, vf, sk, tx);
+        XmrStratumSession s(1);
+        srv.handle_login(s, 1, "48addr");                  // job 1, extra_nonce 0
+        for (int i = 0; i < 5; ++i) srv.broadcast_job(s);  // jobs 2..6
+        SubmitFields f; f.rpc_id = "0"; f.job_id = "00000001";
+        f.nonce = "01000000"; f.result.assign(64, '0');
+        tx.clear();
+        srv.handle_submit(s, 2, f);
+        CHECK(contains(tx.last(), "OK") && sk.accepted == 1 && sk.network_submits == 1 && sk.last.extra_nonce == 0,
+              "ring held job: a share and a block on it taken");
+        CHECK(s.jobs_kept() == 6, "ring held jobs all kept");
+        ts.held_from = 2;                                  // jobs 1 and 2 gone at the source
+        srv.broadcast_job(s);                              // job 7
+        tx.clear();
+        srv.handle_submit(s, 3, f);
+        XmrStratumSession::SavedJob out;
+        CHECK(contains(tx.last(), "Invalid job id") && sk.accepted == 1, "ring job gone at the source: submit rejected");
+        CHECK(s.jobs_kept() == 5 && !s.find_job(2, out) && s.find_job(3, out) && out.extra_nonce == 2 &&
+                  s.find_job(7, out) && !s.find_job(8, out), "ring the held ones stay");
+        ts.held_from = UINT32_MAX;
+        srv.broadcast_job(s);                              // job 8
+        CHECK(s.jobs_kept() == 4 && !s.find_job(4, out) && s.find_job(5, out), "ring the last 4 stay in any case");
     }
 }
 

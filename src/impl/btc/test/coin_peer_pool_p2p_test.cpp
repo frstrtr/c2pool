@@ -287,13 +287,15 @@ TEST(BtcCoinPeerPoolP2P, MainBtcWiresThePool)
     ASSERT_NE(connect, std::string::npos);
     EXPECT_LT(pool_relay, connect);
     // Share-chain won block (m_on_block_found's P2P relay arm).
-    const auto relay = src.find("/*relay_p2p=*/[&ioc, coin = &coin_node, pool = &coin_pool]");
+    // The posted handler holds a count for the stop's drain (won_block_posts).
+    const auto relay = src.find(
+        "/*relay_p2p=*/[&ioc, coin = &coin_node, pool = &coin_pool, posts = won_block_posts]");
     ASSERT_NE(relay, std::string::npos);
     const auto relay_pool = src.find("(*pool)->broadcast_block(b)", relay);
     const auto relay_coin = src.find("coin->submit_block_p2p_raw(b)", relay);
     ASSERT_NE(relay_pool, std::string::npos);
     ASSERT_NE(relay_coin, std::string::npos);
-    EXPECT_LT(relay_pool - relay, 600u);
+    EXPECT_LT(relay_pool - relay, 900u);
     // The empty-headers rule feeds the same caught-up flag the driver reads.
     const auto empty = src.find("ph.on_empty_headers = [hdr_caught_up]");
     ASSERT_NE(empty, std::string::npos);

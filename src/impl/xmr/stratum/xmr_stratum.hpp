@@ -40,6 +40,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -71,8 +72,8 @@ struct TemplateJob {
     std::array<std::uint8_t, HASH_SIZE> seed_hash{};
     std::optional<std::array<std::uint8_t, HASH_SIZE>> next_seed_hash;
     std::uint8_t monero_major_version = 0;           // for the CARROT fence
-    bool withdrawn = false;                          // rebuild_blob: the template is withdrawn (a share is stale;
-                                                     // a network block on it is still submitted)
+    bool withdrawn = false;                          // rebuild_blob: its template is withdrawn (a network block on it is still
+                                                     // submitted; whether a share on it counts: share_counts)
 };
 
 class ITemplateSource {
@@ -89,6 +90,28 @@ public:
     // overload taking template_id in on_share_found (L1071).
     virtual bool rebuild_blob(std::uint32_t template_id, std::uint32_t extra_nonce,
                               TemplateJob& out) = 0;
+
+    // Is the job given for (template_id, extra_nonce) still held, so that rebuild_blob answers for it? A session keeps a
+    // job's wire id past its newest JOBS_RING for as long as this says so: how long a job lives is the source's word
+    // alone. A source that says nothing of it: the newest JOBS_RING, no more.
+    virtual bool holds_job(std::uint32_t template_id, std::uint32_t extra_nonce) {
+        (void)template_id;
+        (void)extra_nonce;
+        return false;
+    }
+
+    // THE ORDER of a submit and of the withdrawal of its template: one counter of the source, moved on by every call
+    // here and by every withdrawal; no clock. The host takes a number when it has read a submit's whole line and hands
+    // it on with the submit. A source that keeps no order answers 0.
+    virtual std::uint64_t arrival() { return 0; }
+    // Does a share on `job` (as rebuild_blob gave it) that came as number `arrival` (0: no number) count now? Asked once
+    // per submit, after its hash and after its network block, if any, has been handed on: a source may wait for a lock
+    // here, and no network block waits for it.
+    virtual bool share_counts(const TemplateJob& job, std::uint32_t extra_nonce, std::uint64_t arrival) {
+        (void)extra_nonce;
+        (void)arrival;
+        return !job.withdrawn;
+    }
 
     // How many distinct extra_nonce values this template can serve (p2pool
     // BlobsData::m_numClientsExpected). Bounds a single broadcast batch.
@@ -143,6 +166,8 @@ struct AcceptedShare {
     bool is_network_block = false;       // cleared the Monero mainchain target
     std::string worker;                  // from the login string
     std::string address;                 // raw base58; descriptor boundary downstream
+    std::uint64_t arrival = 0;           // the submit's number (ITemplateSource::arrival); 0: none
+    std::uint64_t client = 0;            // the connection it came on (XmrStratumSession::client_id); 0: none
 };
 
 class IShareSink {
@@ -176,7 +201,7 @@ public:
 // ===========================================================================
 class XmrStratumSession {
 public:
-    enum : std::size_t { JOBS_RING = 4 };   // p2pool JOBS_SIZE
+    enum : std::size_t { JOBS_RING = 4 };   // p2pool JOBS_SIZE: the newest jobs, kept in any case
 
     struct SavedJob {                        // p2pool StratumClient::SavedJob
         std::uint32_t job_id = 0;
@@ -192,13 +217,17 @@ public:
     std::uint32_t rpc_id() const { return m_rpcId; }
     void set_rpc_id(std::uint32_t v) { m_rpcId = v; }
 
-    // Allocate the next per-connection job id and record its SavedJob. Returns
-    // the new job id. Ring-indexed by job_id % JOBS_RING (p2pool L316/L918).
+    // Allocate the next per-connection job id and record its SavedJob (p2pool
+    // L316/L918). Returns the new job id. Past the newest JOBS_RING the oldest
+    // go, as long as `held` does not say that the source holds them still
+    // (ITemplateSource::holds_job; unset: they go).
+    using Held = std::function<bool(const SavedJob&)>;
     std::uint32_t remember_job(std::uint32_t extra_nonce, std::uint32_t template_id,
-                               std::uint64_t target);
+                               std::uint64_t target, const Held& held = {});
 
-    // Look up a SavedJob by wire job id; false if it aged out of the ring.
+    // Look up a SavedJob by wire job id; false if it is not kept any more.
     bool find_job(std::uint32_t job_id, SavedJob& out) const;
+    std::size_t jobs_kept() const { return m_jobs.size(); }
 
     const LoginString& login() const { return m_login; }
     void set_login(LoginString v) { m_login = std::move(v); }
@@ -207,7 +236,7 @@ private:
     std::uint64_t m_clientId;
     std::uint32_t m_rpcId = 0;             // 0 == not logged in
     std::uint32_t m_perConnectionJobId = 0;
-    std::array<SavedJob, JOBS_RING> m_jobs{};
+    std::deque<SavedJob> m_jobs;           // the newest last; their ids follow one another
     LoginString m_login;
 };
 
@@ -273,8 +302,9 @@ public:
     // synchronous field/job checks + optional network-block fast path; (2) the
     // authoritative RandomX recompute + target check via the seams; then reply
     // OK or the specific error. Returns false to drop the client.
+    // `arrival`: the submit's number (ITemplateSource::arrival; 0: none).
     bool handle_submit(XmrStratumSession& s, std::uint32_t req_id,
-                       const SubmitFields& fields);
+                       const SubmitFields& fields, std::uint64_t arrival = 0);
 
     // Broadcast a fresh template to all logged-in sessions (p2pool on_block ->
     // on_blobs_ready). The host supplies the live session list; each gets a

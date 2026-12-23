@@ -10,11 +10,13 @@
 //        attempt or a check
 //   3a   an attempt: make_template (no carried list); a status other than Ok
 //        and NoTemplate (or no source snapshot) clears the job source here,
-//        before the drain
+//        before the drain; LateCheck, a reason that passes, only pauses it
+//        (the issued jobs stay good for own shares)
 //   3a'  the lane state updated once from this pass's HOLD / FORK-FUSE
-//   drain  the --mine hits queued so far: dropped when the gate this pass
-//        computes is closed (lane_gate_preview, the held template read after
-//        3a), else submitted
+//   drain  the --mine hits queued so far, told the gate this pass computes
+//        (lane_gate_preview, the held template read after 3a). The serve loop
+//        hands every hit on whatever the gate says: they were found on jobs of
+//        before, and the job source says what counts
 //   3b   serve_tick_subject: one node-lock hold on the subject's tip:
 //        the best tip: the list tick (carried_step, one build); else the list
 //        voided, no build. After the hold (no job-source call under the node
@@ -37,11 +39,13 @@
 //                                           attempt: also the source's epoch)
 //   make_template(JobNetwork&) -> PathbTemplate   3a; its network values
 //   clear()                                 the job source withdrawn
+//   pause()                                 optional: the job source paused
+//                                           at LateCheck (unset: clear())
 //   lane_update(), lane_suspended() -> bool the lane state
 //   listener_suspended() -> bool            the listener's gate before step 4
 //   view_best() -> Hash32                   the pass's node view's best tip
 //   has_template() -> bool, current() -> std::optional<PathbTemplate>
-//   drain(bool closed)                      the --mine hits queued
+//   drain(bool closed)                      the --mine hits queued; the gate
 //   tick(tip, h) -> PathbNode::CarriedStep  one node-lock hold
 //   set_template(t, net) -> id, reissue(set) -> id, notify()
 //   late_seed(template) -> bool             optional: the held template's
@@ -95,6 +99,7 @@ struct ServePassOps {
     std::function<void(ServeDue)> reset_clock;
     std::function<PathbTemplate(JobNetwork&)> make_template;
     std::function<void()> clear;
+    std::function<void()> pause;  // optional
     std::function<void()> lane_update;
     std::function<bool()> lane_suspended;
     std::function<bool()> listener_suspended;
@@ -128,7 +133,12 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
                    : made->status == TemplateStatus::NoTemplate ? PassTemplate::NoTemplate
                                                                 : PassTemplate::Cleared;
         st.last = out.tmpl;
-        if (out.tmpl == PassTemplate::Cleared) ops.clear();
+        if (out.tmpl == PassTemplate::Cleared) {
+            if (made->status == TemplateStatus::LateCheck && ops.pause)  // a reason that passes: the jobs stay good
+                ops.pause();
+            else
+                ops.clear();
+        }
     }
 
     // 3a': the lane state, once per pass
@@ -202,8 +212,8 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
 //   1 intake    the listener's intake stop: the listening socket closed first, then for every miner's connection one
 //               last read and its close; the queued submits stay queued, still verified by the listener, with no reply
 //   2 hits      the lane gate read ONCE, from the listener (lane_suspended(): the gate the last pass applied); the CPU
-//               miner halted, its queued hits handed back and each run through withdraw_miner_job: to the hit
-//               function (main's on_hit) with the gate open, dropped with it closed
+//               miner halted, its queued hits handed back and each run through withdraw_miner_job to the hit function
+//               (main's on_hit), the gate open or closed
 //   3 kept      one run_kept() pass over the kept own shares
 //   4 listener  the listener stopped and joined: from here on nobody finds a Monero block, so none can be parked
 //   5 announce  --arm-order p2p-first only: the parked Monero blocks re-announced once (P2pBlockPublisher::

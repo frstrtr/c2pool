@@ -102,6 +102,12 @@ inline constexpr std::size_t MAX_CHAIN_ENTRY_IDS = 25000;   // BLOCKS_IDS_SYNCHR
 struct ChainIndexOptions {
     XmrNet        net             = XmrNet::Mainnet;
     std::size_t   row_retention   = 2048;                  // D-9, one RandomX epoch
+    // The rows floor: the lowest height whose row the consumer still needs, however far below the tip. With it
+    // row_retention is the least the row store keeps, not the most; the consensus state's own rows and the mined oracle
+    // stay at row_retention. Set: a consumer reports floors (set_rows_floor), and this one holds until the first report.
+    // nullopt: nobody reports one, set_rows_floor does nothing and the count alone decides (every node without a pool:
+    // a floor nobody raises would keep every row there ever was).
+    std::optional<std::uint64_t> rows_floor;
     std::uint64_t max_reorg_depth = 720;                   // bounded; never genesis (k_alt, P-07)
     // the alt store's blocks: one full context climb (max_reorg_depth = k_alt alternative blocks) servable
     std::size_t   alt_max_blocks  = static_cast<std::size_t>(max_reorg_depth);
@@ -263,6 +269,7 @@ public:
                 opts.level) {
         rows_.set_retention(opts_.row_retention);
         rows_.set_trim_observer([this](const RowRecord& r) { keep_trimmed_locked_(r); });   // COLD-BOOT-4
+        if (opts_.rows_floor) rows_.raise_floor(*opts_.rows_floor);
         uf_watch_ = UnknownForkWatch(opts_.unknown_fork_stall_ms);
         alt_.set_caps(opts_.alt_max_blocks);
         alt_.set_verified_bytes_cap(opts_.alt_verified_max_bytes);
@@ -406,6 +413,7 @@ public:
                 }
             }
             peers_[peer_key_(p)] = d;
+            told_max_ = std::max(told_max_, d.current_height);
             update_synced_locked_();
         }
         flush_events_();
@@ -452,12 +460,24 @@ public:
             a.seq   = chain_entries_accepted_;
             for (std::size_t i = 1; i < e.ids.size(); ++i) {
                 if (rows_.contains(e.ids[i]) || alt_.contains(e.ids[i])) { ++a.held; continue; }
+                // The first block we lack stands below the reorganisation horizon, and every id after it stands on it:
+                // no switch can take this chain, so nothing of it is asked for.
+                if (a.wanted == 0 && beyond_horizon_locked_(base + i - 1)) {
+                    a.deep = e.ids.size() - i;
+                    a.fork = base + i - 1;
+                    a.below = rows_.tip_height() - a.fork;
+                    ++deep_answers_;
+                    note_beyond_horizon_locked_(a.fork, e.ids.back(), base + e.ids.size() - 1);
+                    break;
+                }
                 if (wanted_.size() >= MAX_SPAN_IDS) continue;
                 wanted_.push_back(e.ids[i]);
                 wanted_heights_.push_back(base + i);
                 ++a.wanted;
                 if (detached_body_locked_(e.ids[i])) ++a.detached;
             }
+            if (a.deep > 0) deep_peer_locked_(a.peer).answer = a.fork;
+            else if (const auto d = deep_peers_.find(a.peer); d != deep_peers_.end()) d->second.answer.reset();
             last_answer_ = a;
         }
         flush_events_();
@@ -699,6 +719,16 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return source_dropped_;
     }
+    // Blocks of Monero peers not judged because their parent lies more than max_reorg_depth below the tip, and chain
+    // answers of which nothing was asked for the same reason.
+    std::uint64_t deep_refused() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return deep_refused_;
+    }
+    std::uint64_t deep_answers() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return deep_answers_;
+    }
 
     // The alt store: its bytes now, the most it held, and its caps (blocks, bytes).
     std::uint64_t alt_bytes() const {
@@ -803,6 +833,46 @@ public:
             return false;
         }
         return true;
+    }
+    // CAN ONE BLOCK ON `parent_id` STILL BE ON THE BEST CHAIN, by all this index knows. false: it knows of a chain with
+    // more work than the parent's chain has with one block more (at equal work per block: two blocks above the parent).
+    // Another block at the parent's next height is a race, verified here or only told: true. A chain whose work was not
+    // told is compared by its height. The chains it knows: the best one here; the blocks of proven work held beside it;
+    // what the connected peers last said of theirs, by the vote the synced flag takes (cohort_height_locked_: the upper
+    // median of the peers that are not behind us); with no peer connected, the highest height ever told, with a block or
+    // in sync data. A parent that is not held verified: false.
+    bool one_block_can_win(const Hash& parent_id) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!holds_verified_locked_(parent_id)) return false;
+        const RowRecord*    main = rows_.by_id(parent_id);
+        const AltBlock*     alt  = main ? nullptr : alt_.find(parent_id);
+        const std::uint64_t h    = main ? main->row.height : alt->height;
+        U128                d{};
+        std::string         why;
+        const bool priced = branch_difficulty_locked_(
+            parent_id, h, hf_rules_version(hf_version_for_height(opts_.net, h + 1)), d, why);
+        const U128 reach = u128_add(main ? main->row.cumulative_difficulty : alt->cumulative_difficulty, d);
+        const auto beyond = [&](std::uint64_t height, const U128& work) {
+            return priced && !work.empty() ? u128_greater(work, reach) : height > h + 1;
+        };
+        const RowRecord* tip = rows_.tip();
+        if (tip == nullptr || beyond(tip->row.height, tip->row.cumulative_difficulty)) return false;
+        bool held = false;
+        alt_.for_each([&](const AltBlock& b) {
+            held = held || (b.resolved && (b.pow_verified || b.adoptable) && beyond(b.height, b.cumulative_difficulty));
+        });
+        if (held) return false;
+        const std::uint64_t told = std::max(cohort_max_, told_max_);
+        if (peers_.empty()) return told == 0 || !beyond(told - 1, U128{});
+        const std::uint64_t level = std::max(view_.verified_frontier(), view_.anchor_height()) + 1;
+        std::size_t said = 0, over = 0;
+        for (const auto& kv : peers_) {
+            const PeerSyncData& p = kv.second;
+            if (p.current_height < level) continue;
+            ++said;
+            if (beyond(p.current_height - 1, p.cumulative_difficulty)) ++over;
+        }
+        return said == 0 || over < said - said / 2;   // the upper median of `said` is not beyond
     }
     // How many tx ids / key images the mined oracle currently covers.
     std::size_t mined_tx_count() const { std::lock_guard<std::mutex> lk(mu_); return mined_tx_.size(); }
@@ -1044,6 +1114,18 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return uf_peers_flagged_.count(peer_key_(p)) != 0;
     }
+    // The sync driver's back-off predicate: a peer whose heavier claim is of no use to this node, by an above-version
+    // block (unknown_fork_peer_flagged) or by a chain that leaves ours beyond the reorganisation horizon. Such a peer
+    // is asked for its chain on the back-off only, so the others are asked in between.
+    bool          unproductive_peer(const PeerRef& p) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        const std::string key = peer_key_(p);
+        if (uf_peers_flagged_.count(key) != 0) return true;
+        const auto it = deep_peers_.find(key);
+        if (it == deep_peers_.end()) return false;
+        const auto deep = [this](const std::optional<std::uint64_t>& h) { return h && beyond_horizon_locked_(*h); };
+        return deep(it->second.answer) || deep(it->second.block);
+    }
     std::size_t   unknown_fork_peers_flagged() const { std::lock_guard<std::mutex> lk(mu_); return uf_peers_flagged_.size(); }
     bool          unknown_fork_id_known(const Hash& id) const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1148,10 +1230,13 @@ public:
         std::size_t   held   = 0;      // of which a row or an alternative block
         std::size_t   wanted = 0;      // of which wanted
         std::size_t   detached = 0;    // of which wanted with a body only in the entry cache
+        std::size_t   deep   = 0;      // of which not asked for: the chain leaves ours below the reorganisation horizon
+        std::uint64_t fork   = 0;      // deep: the height of the last block the two chains share here
+        std::uint64_t below  = 0;      // deep: how far that block was below our tip (not part of the content)
         std::uint64_t seq    = 0;      // answers accepted (chain_entries_accepted)
         bool same_content(const ChainAnswer& o) const {
             return peer == o.peer && split == o.split && ids == o.ids && held == o.held && wanted == o.wanted
-                && detached == o.detached;
+                && detached == o.detached && deep == o.deep && fork == o.fork;
         }
     };
     struct SyncTelemetry {
@@ -1161,6 +1246,7 @@ public:
         std::uint64_t chain_entries = 0, chain_entries_refused = 0;
         std::size_t   want = 0, detached = 0, refetch_list = 0;
         std::uint64_t parked = 0, unsolicited = 0, unproven_bytes = 0;
+        std::uint64_t deep_refused = 0, deep_answers = 0;
         bool          own_fork_tracking = false;
         std::uint64_t own_fork_base_h = 0, own_fork_since_ms = 0;
         std::optional<std::uint64_t> peers_common;
@@ -1184,6 +1270,8 @@ public:
         x.parked             = orphans_;
         x.unsolicited        = unsolicited_dropped_;
         x.unproven_bytes     = alt_.unverified_bytes();
+        x.deep_refused       = deep_refused_;
+        x.deep_answers       = deep_answers_;
         x.own_fork_tracking  = own_fork_tracking_;
         x.own_fork_base_h    = own_fork_base_h_;
         x.own_fork_since_ms  = own_fork_since_ms_;
@@ -1346,6 +1434,19 @@ public:
                                 " reports without progress while the download waited at the ceiling " +
                                 std::to_string(h + opts_.consumer_window) + ")");
     }
+    // THE ROWS FLOOR (ChainIndexOptions::rows_floor): the consumer needs the
+    // rows from `h` up. It goes up only: a report below an earlier one changes
+    // nothing, since the rows under the earlier one may be gone. A risen floor
+    // lets go at once what lies below it and over the count. Nothing on an index
+    // that declares no such consumer.
+    void set_rows_floor(std::uint64_t h) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (opts_.rows_floor) rows_.raise_floor(h);
+    }
+    std::optional<std::uint64_t> rows_floor() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return rows_.floor();
+    }
     // COLD-BOOT-3: the catch-up pacing was lifted for the rest of this process
     // (why; empty = still pacing, or pacing off). Once lifted it never re-arms.
     bool consumer_pacing_lifted() const { std::lock_guard<std::mutex> lk(mu_); return pacing_lifted_; }
@@ -1452,6 +1553,8 @@ private:
             && (r.outcome == OfferOutcome::Connected || r.outcome == OfferOutcome::Reorged
                 || r.outcome == OfferOutcome::StoredAsAlt))
             uf_peers_flagged_.erase(peer_key_(*peer));
+        if (peer && (r.outcome == OfferOutcome::Connected || r.outcome == OfferOutcome::Reorged))
+            if (const auto d = deep_peers_.find(peer_key_(*peer)); d != deep_peers_.end()) d->second.block.reset();
         return r;
     }
 
@@ -1654,6 +1757,32 @@ private:
         const bool parent_resolved = main_parent ? true : alt_parent->resolved;
         r.height = parent_height + 1;
 
+        // A held block that passed the gate keeps its verdict when it arrives again: its id commits to the bytes that
+        // were hashed, and its branch gives it the same difficulty. No key, no hash.
+        const AltBlock* held_block = alt_.find(r.id);
+        const bool      proven     = held_block && held_block->resolved && held_block->pow_verified;
+
+        // THE REORGANISATION HORIZON. A block of a Monero peer that we do not hold and whose parent lies more than
+        // max_reorg_depth below the tip is on a branch no switch can take (the switch refuses it as TooDeep): it is
+        // turned away before its key and its hash. No strike: an honest peer may be on that chain. A block that comes
+        // without a peer (our own, or one the relay proved for a receipt's or a carrier's context) is judged at any
+        // depth.
+        if (peer && !held_block && beyond_horizon_locked_(parent_height)) {
+            ++deep_refused_;
+            if (asked_for) {
+                // The peer that named it hid the depth, not the one that serves it: marked when the id is of its list,
+                // nobody is for a parent asked for again.
+                if (contains_hash_(wanted_, r.id)) deep_peer_locked_(wanted_src_).block = parent_height;
+                note_beyond_horizon_locked_(parent_height, r.id, r.height);
+                drop_want_locked_(r.id);
+            }
+            r.outcome = OfferOutcome::Rejected;
+            r.why     = "its parent is " + std::to_string(rows_.tip_height() - parent_height)
+                      + " blocks below the tip, beyond the reorganisation horizon "
+                      + std::to_string(opts_.max_reorg_depth) + "; not judged";
+            return r;
+        }
+
         // The difficulty this block had to beat, on ITS branch.
         U128 difficulty{};
         if (!branch_difficulty_locked_(prev, parent_height, rules, difficulty, why)) {
@@ -1708,8 +1837,13 @@ private:
         }
 
         // Proof of work, at that difficulty, with the seed from its own branch.
-        const PowGate::Result pw =
-            gate_.check(r.height, prev, ev.input.identity.hashing_blob, difficulty);
+        PowGate::Result pw;
+        if (proven) {
+            pw.verdict  = PowVerdict::Accept;
+            pw.pow_hash = held_block->pow_hash;
+        } else {
+            pw = gate_.check(r.height, prev, ev.input.identity.hashing_blob, difficulty, is_best_tip_locked_(prev));
+        }
         r.pow = pw.verdict;
         if (pw.verdict == PowVerdict::BelowTarget) {
             r.outcome    = OfferOutcome::Rejected;
@@ -1802,6 +1936,7 @@ private:
                 b.resolved       = true;
                 b.own_mined      = own_mined;
                 b.pow_verified   = pow_ok;  // its proof of work passed the gate (proven work, as a resolved park)
+                b.pow_hash       = pw.pow_hash;
                 b.adoptable      = false;   // no bodies, so nothing is judgeable yet
                 b.entry          = std::move(entry);
                 b.has_entry      = true;
@@ -1832,6 +1967,7 @@ private:
         b.resolved       = parent_resolved;
         if (parent_resolved) b.cumulative_difficulty = u128_add(parent_cumdiff, difficulty);
         b.pow_verified   = pow_ok;
+        b.pow_hash       = pw.pow_hash;
         b.adoptable      = pow_ok || pw.verdict == PowVerdict::Skipped;
         b.own_mined      = own_mined;
         b.entry          = std::move(entry);
@@ -2054,6 +2190,7 @@ private:
                 const Hash child_id = c.id;
                 if (!alt_.contains(child_id) && from_dropped(c.source)) continue;  // dropped with its source
                 if (c.resolved && c.adoptable) { stack.push_back(child_id); continue; }
+                const bool proven = c.resolved && c.pow_verified;   // it waits for its bodies alone: as on arrival
                 c.height = height + 1;
                 std::string why;
                 U128 d{};
@@ -2073,8 +2210,14 @@ private:
                 // through the gate. Now that the difficulty is known it goes
                 // through -- so a branch fed to us bottom-up out of junk dies
                 // here, rather than at the moment it would have been adopted.
-                const PowGate::Result pw =
-                    gate_.check(c.height, c.prev_id, ev.input.identity.hashing_blob, d);
+                PowGate::Result pw;
+                if (proven) {
+                    pw.verdict  = PowVerdict::Accept;
+                    pw.pow_hash = c.pow_hash;
+                } else {
+                    pw = gate_.check(c.height, c.prev_id, ev.input.identity.hashing_blob, d,
+                                     is_best_tip_locked_(c.prev_id));
+                }
                 if (pw.verdict == PowVerdict::BelowTarget) {
                     const PeerRef src = c.source;
                     penalize_locked_(&src, PeerFault::BadPow,
@@ -2086,6 +2229,7 @@ private:
                     continue;
                 }
                 c.pow_verified = pow_verdict_is_verified(pw.verdict);
+                c.pow_hash     = pw.pow_hash;
                 c.adoptable    = c.pow_verified || pw.verdict == PowVerdict::Skipped;
                 // Resolved and adoptable is not connectable: a fluffy push parked
                 // before its parent landed holds the blob and NOT the
@@ -2485,6 +2629,7 @@ private:
         b.cumulative_difficulty = rr.row.cumulative_difficulty;
         b.resolved              = true;
         b.pow_verified          = rr.row.pow_verified;
+        b.pow_hash              = rr.pow_hash;
         b.adoptable             = true;   // it was on the best chain a moment ago
         b.own_mined             = rr.own_mined;
         b.entry                 = ce.entry;
@@ -3114,6 +3259,61 @@ private:
         while (refetch_.size() > 256) refetch_.erase(refetch_.begin());
     }
 
+    // `id` is no longer asked for: it leaves the refetch list, and the want list with every id after it (one chain
+    // answer, so they stand on it).
+    void drop_want_locked_(const Hash& id) {
+        erase_hash_(refetch_, id);
+        const auto it = std::find(wanted_.begin(), wanted_.end(), id);
+        const auto n  = static_cast<std::size_t>(it - wanted_.begin());
+        wanted_.resize(n);
+        wanted_heights_.resize(n);
+    }
+
+    // A peer (peer_key_) whose chain leaves ours beyond the horizon, and the height where. By its chain answer: until
+    // an answer of it does not. By a block its answer named that the horizon turned away, whoever served it: until a
+    // block of that peer connects, for its answers did not show it. Read only while that height is still beyond it.
+    struct DeepPeer {
+        std::optional<std::uint64_t> answer;
+        std::optional<std::uint64_t> block;
+    };
+    DeepPeer& deep_peer_locked_(const std::string& key) {
+        if (deep_peers_.size() >= UF_FLAGGED_CAP && deep_peers_.count(key) == 0) deep_peers_.erase(deep_peers_.begin());
+        return deep_peers_[key];
+    }
+
+    bool is_best_tip_locked_(const Hash& id) const {
+        const RowRecord* tip = rows_.tip();
+        return tip && tip->row.id == id;
+    }
+
+    // Does a branch on a block at `height` leave the best chain deeper than a switch goes? The switch's own bound
+    // (max_reorg_depth, "more than").
+    bool beyond_horizon_locked_(std::uint64_t height) const {
+        return !rows_.empty() && height + opts_.max_reorg_depth < rows_.tip_height();
+    }
+
+    // A chain we asked for leaves ours beyond the horizon: a record for the operator. Its work was not checked, so it
+    // is no alarm, and it takes no room from the switches: while the journal's newest record is one of these, no other
+    // is added (the counters and the answer line go on).
+    void note_beyond_horizon_locked_(std::uint64_t fork_height, const Hash& top, std::uint64_t top_height) {
+        const auto& kept = journal_.records();
+        if (!kept.empty() && kept.back().seq == deep_noted_) return;
+        const RowRecord* tip = rows_.tip();
+        ReorgRecord rec;
+        rec.old_tip    = tip->row.id;
+        rec.old_height = tip->row.height;
+        rec.old_cumulative_difficulty = tip->row.cumulative_difficulty;
+        rec.new_tip     = top;
+        rec.new_height  = top_height;
+        rec.fork_height = fork_height;
+        rec.depth       = rec.old_height - fork_height;
+        deep_noted_ = journal_.refuse(
+            rec, ReorgRefusal::TooDeep,
+            "a peer's chain leaves ours " + std::to_string(rec.depth) + " blocks below the tip, beyond the bounded "
+            "horizon " + std::to_string(opts_.max_reorg_depth) + "; not judged, not asked for again", /*judged=*/false);
+        ++chain_refusals_;
+    }
+
     static void erase_hash_(std::vector<Hash>& v, const Hash& h) {
         v.erase(std::remove(v.begin(), v.end(), h), v.end());
     }
@@ -3440,6 +3640,7 @@ private:
     static constexpr std::uint64_t SNAPSHOT_MAGIC   = 0x3143584449433243ull;  // "C2CIDXC1"
     static constexpr std::uint64_t SNAPSHOT_VERSION = 1;
     static constexpr std::uint64_t SNAPSHOT_TAIL_MAGIC = 0x344C494154424332ull;  // "2CBTAIL4": COLD-BOOT-4 trailer
+    static constexpr std::uint64_t SNAPSHOT_FLOOR_MAGIC = 0x524F4F4C46424332ull;  // "2CBFLOOR": the rows floor trailer
 
     static void put_row_(std::vector<std::uint8_t>& o, const RowRecord& r) {
         put_u64_(o, r.row.height);
@@ -3630,11 +3831,19 @@ private:
 
         // COLD-BOOT-4: the booking tail, as an optional trailer (absent when
         // empty, so such a snapshot is byte-identical to the pre-COLD-BOOT-4
-        // format; an older build reading one stops before it).
-        if (!booking_tail_.empty()) {
+        // format; an older build reading one stops before it). The rows floor
+        // follows it as a second trailer, on an index that has one: the rows
+        // below the base may then be more than the count, and the reader holds
+        // their number against this floor. The tail is written with it even when
+        // it is empty: an older build reads the tail and stops behind it.
+        if (!booking_tail_.empty() || rows_.floor()) {
             put_u64_(body, SNAPSHOT_TAIL_MAGIC);
             put_u64_(body, booking_tail_.size());
             for (const auto& kv : booking_tail_) { put_u64_(body, kv.first); put_hash_(body, kv.second); }
+        }
+        if (rows_.floor()) {
+            put_u64_(body, SNAPSHOT_FLOOR_MAGIC);
+            put_u64_(body, *rows_.floor());
         }
 
         anchor_hash::Sha256 h;
@@ -3712,7 +3921,8 @@ private:
 
         std::vector<RowRecord> below;
         const std::uint64_t nbelow = r.u64();
-        if (nbelow > opts_.row_retention) { why = "snapshot row window is oversized"; return false; }
+        // Bounded by the image's own bytes here; their number is judged once the
+        // floor at the image's end is read.
         for (std::uint64_t i = 0; i < nbelow && !r.bad; ++i) below.push_back(get_row_(r));
 
         struct Above { bool pow; bool own; Hash pow_hash; BlockEntry entry; };
@@ -3747,7 +3957,18 @@ private:
                 tail.push_back({th, r.hash()});
             }
         }
+        // The rows floor of the index that wrote the image; what else may follow is not read.
+        std::optional<std::uint64_t> file_floor;
+        if (!r.bad && r.n - r.off >= 16 && r.u64() == SNAPSHOT_FLOOR_MAGIC) file_floor = r.u64();
         if (r.bad) { why = "snapshot is truncated"; return false; }
+        // An index keeps the count, or every row from its floor up: more rows
+        // below the base than either explains is not an image an index wrote.
+        const std::uint64_t floor_keeps =
+            file_floor && *file_floor < base_h ? base_h - *file_floor : 0;
+        if (nbelow > std::max<std::uint64_t>(opts_.row_retention, floor_keeps)) {
+            why = "snapshot row window is oversized";
+            return false;
+        }
 
         // --- validate fully, before anything changes ------------------------------------
         // Every test the install below applies, run on the image and a scratch consensus
@@ -3784,6 +4005,7 @@ private:
         bound_booking_tail_locked_();
         struct LoadingFlag { bool& f; explicit LoadingFlag(bool& x) : f(x) { f = true; } ~LoadingFlag() { f = false; } } loading(tail_loading_);
         view_.seed_direct(base.row, dwin, st, lt, ts, seeds);
+        rows_.hold_from(all.front().row.height);
         if (!rows_.install(all)) {
             why = "internal invariant failure: snapshot rows are not contiguous after the pre-check passed";
             return false;
@@ -3893,6 +4115,9 @@ private:
     std::vector<Hash> wanted_;
     std::uint64_t unsolicited_dropped_ = 0;   // unproven blocks refused: not requested
     std::uint64_t source_dropped_      = 0;   // unproven blocks dropped with a source whose block failed its PoW
+    std::uint64_t deep_refused_        = 0;   // peers' blocks not judged: their parent is beyond the horizon
+    std::uint64_t deep_answers_        = 0;   // chain answers of which nothing was asked, for the same reason
+    std::uint64_t deep_noted_          = 0;   // the journal's last record of such a chain (its seq; 0: none)
     std::vector<std::uint64_t> wanted_heights_;   // parallel to wanted_
     std::vector<Hash> refetch_;
     std::vector<Hash> booking_wanted_;            // COLD-BOOT: bodies the booking asked back (bounded)
@@ -3922,6 +4147,7 @@ private:
     std::uint64_t bytes_in_   = 0;
     std::uint64_t missed_ids_ = 0;
     std::uint64_t cohort_max_ = 0;
+    std::uint64_t told_max_   = 0;   // the highest height told in sync data (one_block_can_win only: not the synced flag's)
     std::uint64_t chain_entries_accepted_ = 0;
     std::uint64_t chain_entries_refused_  = 0;
     std::uint64_t chain_refusals_         = 0;
@@ -3933,6 +4159,7 @@ private:
     mutable std::uint64_t                uf_refetch_held_ = 0;   // want-list ids held back
     std::string                          wanted_src_;            // FORK-FUSE-3: who announced wanted_
     std::map<std::string, std::uint64_t> uf_peers_flagged_;      // FORK-FUSE-3: peer -> above-version blocks since its last connecting v16 block
+    std::map<std::string, DeepPeer>      deep_peers_;            // by peer, at most UF_FLAGGED_CAP
     bool          synced_             = false;
     bool          forced_synced_      = false;
     bool          synced_forced_ever_ = false;

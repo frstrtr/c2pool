@@ -263,21 +263,19 @@ SubmitError StratumDialect::parse_submit(const SubmitFields& in, ParsedSubmit& o
 // ===========================================================================
 std::uint32_t XmrStratumSession::remember_job(std::uint32_t extra_nonce,
                                               std::uint32_t template_id,
-                                              std::uint64_t target) {
+                                              std::uint64_t target,
+                                              const Held& held) {
     const std::uint32_t job_id = ++m_perConnectionJobId;
-    SavedJob& sj = m_jobs[job_id % JOBS_RING];
-    sj.job_id = job_id;
-    sj.extra_nonce = extra_nonce;
-    sj.template_id = template_id;
-    sj.target = target;
+    m_jobs.push_back(SavedJob{job_id, extra_nonce, template_id, target});
+    while (m_jobs.size() > JOBS_RING && !(held && held(m_jobs.front()))) m_jobs.pop_front();
     return job_id;
 }
 
 bool XmrStratumSession::find_job(std::uint32_t job_id, SavedJob& out) const {
-    if (job_id == 0) return false;
-    const SavedJob& sj = m_jobs[job_id % JOBS_RING];
-    if (sj.job_id != job_id) return false;   // aged out of the 4-deep ring
-    out = sj;
+    if (job_id == 0 || m_jobs.empty() || job_id < m_jobs.front().job_id) return false;   // not given, or gone
+    const std::size_t at = job_id - m_jobs.front().job_id;
+    if (at >= m_jobs.size()) return false;   // not given yet
+    out = m_jobs[at];
     return true;
 }
 
@@ -316,7 +314,10 @@ bool XmrStratumServer::make_job(XmrStratumSession& s, std::uint32_t extra_nonce,
     }
     target = std::min(target, MAX_TARGET);
 
-    const std::uint32_t job_id = s.remember_job(extra_nonce, tj.template_id, target);
+    const std::uint32_t job_id =
+        s.remember_job(extra_nonce, tj.template_id, target, [this](const XmrStratumSession::SavedJob& j) {
+            return m_templates.holds_job(j.template_id, j.extra_nonce);
+        });
 
     out.blob = std::move(tj.blob);
     out.job_id = job_id;
@@ -361,7 +362,7 @@ bool XmrStratumServer::handle_login(XmrStratumSession& s, std::uint32_t req_id,
 }
 
 bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
-                                     const SubmitFields& fields) {
+                                     const SubmitFields& fields, std::uint64_t arrival) {
     ParsedSubmit ps;
     const SubmitError perr = StratumDialect::parse_submit(fields, ps);
     if (perr == SubmitError::MalformedField) {
@@ -420,8 +421,9 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
     if (network_block) {
         m_sink.submit_network_block(sj.template_id, ps.nonce, sj.extra_nonce);
     }
-    // a withdrawn template: the share is stale (its network block, if any, went out above)
-    if (tj.withdrawn) {
+    // the share does not count (its template was withdrawn, by the order of the two): it is stale. Asked here, after the
+    // hash and after its network block, if any, went out above: the answer may wait for a lock
+    if (!m_templates.share_counts(tj, sj.extra_nonce, arrival)) {
         return m_transport.send_line(
             s.client_id(),
             StratumDialect::build_error(req_id,
@@ -446,6 +448,8 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
     acc.is_network_block = network_block;
     acc.worker = s.login().worker;
     acc.address = s.login().address;
+    acc.arrival = arrival;
+    acc.client = s.client_id();
     m_sink.on_accepted_share(acc);
 
     return m_transport.send_line(s.client_id(), StratumDialect::build_status_ok(req_id));

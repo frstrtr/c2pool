@@ -53,6 +53,37 @@
 //        saw (SR10k). Real Path B job source with a stub make function; the
 //        legs set the order through the session binder, a template source that
 //        forwards to the job source, and the template hook.
+//   SR11 the arrival rule over the listener, the stratum and the job source: a
+//        submit in its verification and one queued when the job is withdrawn
+//        are answered OK and reach the sink as shares that count; one read
+//        after the withdrawal is answered "Stale share", and OK while the late
+//        rule says that it counts.
+//   SR12 the suspend edge over the job source. Held: a submit in its
+//        verification, a queued one and one its socket still holds: the first
+//        two count, the third by the late rule, and the Monero block of each
+//        goes out. The launch order over: none counts, no Monero block; the one
+//        in its verification is answered "Stale share" as well, the two not
+//        verified yet are refused unhashed.
+//   SR13 a job that later templates without a job do not push out: a share on
+//        it is answered OK after four of them and counts; with its RandomX key
+//        no longer held it is answered "Couldn't check PoW" and the session
+//        lives on, unbanned.
+//   SR14 a Monero block found on a withdrawn job goes to the sink before the
+//        late rule is asked whether its share counts: a rule that waits holds
+//        no block up.
+//   SR15 the life of a job by time: five templates pushed one after another,
+//        and a share and a Monero block on the job before them are taken; once
+//        three times --poll-ms have passed the next job takes that one, a share
+//        on it is answered "Invalid job id", and one on a younger job is OK. A
+//        job the source dropped before the session was given its next one:
+//        "Stale share".
+//   SF1  five shares of one miner on one job over one connection, five
+//        nonces, the template replaced after the second: each is answered OK
+//        and reaches the sink on that job; so does a sixth when three
+//        templates have come since; when four have, the job is gone and a
+//        share on it is refused (this source keeps a job by the number of the
+//        newer ones alone; the life by time is SR15's). Real Path B job
+//        source, a verifier whose every hash meets the share's difficulty.
 // Stub verifier (no RandomX), no monerod. Ephemeral loopback port.
 // Nonzero exit on any failure.
 // ===========================================================================
@@ -63,8 +94,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <functional>
 #include <memory>
@@ -131,6 +164,9 @@ struct ArmedSource final : strat::ITemplateSource {
     bool rebuild_blob(std::uint32_t template_id, std::uint32_t extra_nonce, strat::TemplateJob& out) override {
         return js_.rebuild_blob(template_id, extra_nonce, out);
     }
+    bool holds_job(std::uint32_t template_id, std::uint32_t extra_nonce) override {
+        return js_.holds_job(template_id, extra_nonce);
+    }
     std::uint32_t max_extra_nonces() const override { return js_.max_extra_nonces(); }
 
 private:
@@ -145,6 +181,76 @@ struct NullSink final : strat::IShareSink {
     void on_accepted_share(const strat::AcceptedShare&) override {}
     void submit_network_block(std::uint32_t, std::uint32_t, std::uint32_t) override {}
 };
+// Every hash meets every target; the hashes up to the n-th may end, every later one waits. -1: none waits.
+struct HeldVerifier final : strat::IPowVerifier {
+    std::atomic<int> hashes{0};
+    std::atomic<bool> keyed{true};   // false: the job's seed has no key here, so no hash is computed
+    void allow(int n) {
+        { std::lock_guard<std::mutex> lk(m_); let_ = n; }
+        cv_.notify_all();
+    }
+    bool randomx_hash(const std::uint8_t*, std::size_t, std::uint64_t, const std::array<std::uint8_t, strat::HASH_SIZE>&,
+                      std::array<std::uint8_t, strat::HASH_SIZE>& out, bool) override {
+        if (!keyed.load()) return false;
+        const int at = ++hashes;
+        std::unique_lock<std::mutex> lk(m_);
+        cv_.wait(lk, [&] { return let_ < 0 || at <= let_; });
+        out.fill(0);
+        return true;
+    }
+    bool meets_target(const std::array<std::uint8_t, strat::HASH_SIZE>&, std::uint64_t) const override { return true; }
+
+private:
+    std::mutex m_;
+    std::condition_variable cv_;
+    int let_ = -1;   // guarded by m_
+};
+// Main's share sink over a Path B job source: a share counts when the source still names its job for it, a Monero block
+// is one the source still holds the job of.
+struct JobSink final : strat::IShareSink {
+    explicit JobSink(const pb::PathbJobSource& js) : js_(js) {}
+    std::atomic<int> counted{0}, stale{0}, blocks{0}, blocks_gone{0};
+    void on_accepted_share(const strat::AcceptedShare& s) override {
+        if (js_.issued(s.template_id, s.extra_nonce, s.arrival).has_value()) ++counted;
+        else ++stale;
+    }
+    void submit_network_block(std::uint32_t template_id, std::uint32_t, std::uint32_t extra_nonce) override {
+        if (js_.network_job(template_id, extra_nonce).has_value()) ++blocks;
+        else ++blocks_gone;
+    }
+
+private:
+    const pb::PathbJobSource& js_;
+};
+// A stub build of a job, a template of Monero height h and its network values (difficulty 0: no Monero block).
+std::optional<pb::PathbJob> stub_make(const pb::PathbTemplate& t, const pb::PathbSession&) {
+    pb::PathbJob j;
+    j.body.blob.major = 16;
+    j.body.blob.minor = 16;
+    j.body.blob.timestamp = 1700000000ull + t.h;
+    std::copy(t.p_r.begin(), t.p_r.end(), j.body.blob.prev_id.begin());
+    j.body.blob.tree_root.fill(0x5a);
+    j.body.blob.tx_count = 1;
+    j.h = t.h;
+    j.d = t.d;
+    return j;
+}
+pb::PathbTemplate stub_template(std::uint64_t h) {
+    pb::PathbTemplate t;
+    t.status = pb::TemplateStatus::Ok;
+    t.h = h;
+    t.hf = 16;
+    t.d = 16;
+    t.p_r.fill(static_cast<std::uint8_t>(h));
+    return t;
+}
+pb::JobNetwork stub_network(const pb::PathbTemplate& t, std::uint64_t difficulty) {
+    pb::JobNetwork n;
+    n.known = difficulty != 0;
+    n.difficulty_lo = difficulty;
+    n.seed = t.p_r;  // a job needs a seed; these tests read none
+    return n;
+}
 
 int connect_to(std::uint16_t port) {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -196,6 +302,30 @@ long ms_since(Clock::time_point t) {
     return static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count());
 }
 std::string first_line(const std::string& s) { return s.substr(0, std::min<std::size_t>(s.find('\n'), 90)); }
+template <class Pred>
+bool comes_true(Pred p) {
+    for (int i = 0; i < 300; ++i) {   // test input: up to 300 waits of 10 ms
+        if (p()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return p();
+}
+std::string job_id_of(const std::string& line) {
+    const std::string k = "\"job_id\":\"";
+    const std::size_t p = line.find(k);
+    if (p == std::string::npos) return "";
+    const std::size_t b = p + k.size(), e = line.find('"', b);
+    return e == std::string::npos ? "" : line.substr(b, e - b);
+}
+std::string submit_line(std::uint32_t id, const std::string& jid, std::uint32_t nonce) {
+    char n[16];
+    std::snprintf(n, sizeof n, "%08x", static_cast<unsigned>(nonce));
+    return R"({"id":)" + std::to_string(id) + R"(,"jsonrpc":"2.0","method":"submit","params":{"id":"1","job_id":")" + jid +
+           R"(","nonce":")" + n + R"(","result":")" + std::string(64, '0') + R"("}})";
+}
+bool ok_to(const std::string& l, std::uint32_t id) {
+    return l.find("\"id\":" + std::to_string(id) + ",") != std::string::npos && !has_error(l);
+}
 
 } // namespace
 
@@ -788,6 +918,369 @@ int main() {
 
         for (int fd : {fa, fb, fc, fdd, fe, ff, fg, fhq, fhp, fiq, fim, fj, fk}) ::close(fd);
         L10.stop();
+    }
+    // ── SR11: the arrival rule through the listener, the stratum and the job source ──
+    {
+        pb::PathbJobSource js11(stub_make);
+        std::atomic<bool> may{false};
+        js11.set_late_rule([&may](const pb::Hash32&) { return may.load(); });
+        const pb::PathbTemplate t11 = stub_template(41);
+        (void)js11.set_template(t11, stub_network(t11, 0));
+        HeldVerifier v11;
+        JobSink s11(js11);
+        c2pool::v37n::xmr::o2::StratumListenerOptions o11;
+        o11.bind_host = "127.0.0.1"; o11.bind_port = 0;
+        c2pool::v37n::xmr::o2::StratumListener L11(js11, v11, s11, o11);
+        L11.set_session_binder([&js11](std::uint32_t en, const std::string&, const std::optional<std::uint32_t>&) {
+            js11.bind(en, pb::PathbSession{});
+        });
+        if (std::string e = L11.bind(); !e.empty()) { check("SR11 bind", false, e); return 1; }
+        L11.start();
+        const int c = connect_to(L11.bound_port());
+        send_line(c, kLogin);
+        const std::string jid = job_id_of(read_line(c, 3000));
+        v11.allow(0);
+        send_line(c, submit_line(2, jid, 1) + "\n" + submit_line(3, jid, 2));   // one in its verification, one queued
+        const bool held = comes_true([&] { return v11.hashes.load() == 1; });
+        js11.clear();
+        v11.allow(-1);
+        const std::string r2 = read_line(c, 3000), r3 = read_line(c, 3000);
+        const int before = s11.counted.load();
+        check("SR11 a submit in its verification and one queued when the job is withdrawn are answered OK, and both count at "
+              "the sink",
+              !jid.empty() && held && ok_to(r2, 2) && ok_to(r3, 3) && before == 2 && s11.stale.load() == 0,
+              "r2='" + r2.substr(0, 60) + "' r3='" + r3.substr(0, 60) + "' counted " + std::to_string(before));
+        send_line(c, submit_line(4, jid, 3));
+        const std::string r4 = read_line(c, 3000);
+        may = true;
+        send_line(c, submit_line(5, jid, 4));
+        const std::string r5 = read_line(c, 3000);
+        check("SR11 one read after the withdrawal is answered \"Stale share\"; while the late rule says yes it is answered OK "
+              "and counts",
+              r4.find("Stale share") != std::string::npos && ok_to(r5, 5) && s11.counted.load() == 3 && s11.stale.load() == 0,
+              "r4='" + r4.substr(0, 80) + "' r5='" + r5.substr(0, 60) + "' counted " + std::to_string(s11.counted.load()));
+        ::close(c);
+        L11.stop();
+    }
+    // ── SR12: the suspend edge over the job source ──────────────────────────
+    {
+        struct Leg {
+            const char* name;
+            pb::TakenBack why;
+            bool late;                                      // the late rule's answer
+            int counted, blocks, hashes, stale_at_sink, blocks_gone;
+            std::uint64_t refused;
+        };
+        for (const Leg& g : {Leg{"held, the late rule says yes", pb::TakenBack::Passing, true, 3, 3, 3, 0, 0, 0},
+                             Leg{"held, the late rule says no", pb::TakenBack::Passing, false, 2, 3, 3, 0, 0, 1},
+                             Leg{"the launch order over", pb::TakenBack::Over, true, 0, 0, 1, 0, 1, 3}}) {
+            pb::PathbJobSource js12(stub_make);
+            js12.set_late_rule([&g](const pb::Hash32&) { return g.late; });
+            const pb::PathbTemplate t12 = stub_template(42);
+            (void)js12.set_template(t12, stub_network(t12, 1000));   // a known difficulty: every hash is a Monero block too
+            HeldVerifier v12;
+            JobSink s12(js12);
+            c2pool::v37n::xmr::o2::StratumListenerOptions o12;
+            o12.bind_host = "127.0.0.1"; o12.bind_port = 0;
+            c2pool::v37n::xmr::o2::StratumListener L12(js12, v12, s12, o12);
+            L12.set_session_binder([&js12](std::uint32_t en, const std::string&, const std::optional<std::uint32_t>&) {
+                js12.bind(en, pb::PathbSession{});
+            });
+            if (std::string e = L12.bind(); !e.empty()) { check("SR12 bind", false, e); return 1; }
+            L12.start();
+            const int c = connect_to(L12.bound_port());
+            send_line(c, kLogin);
+            const std::string jid = job_id_of(read_line(c, 3000));
+            v12.allow(0);
+            send_line(c, submit_line(2, jid, 1) + "\n" + submit_line(3, jid, 2));
+            const bool held = comes_true([&] { return v12.hashes.load() == 1; });
+            send_line(c, submit_line(4, jid, 3));   // in the socket until the edge reads it
+            js12.clear(g.why);                      // the serve loop's order: the job source, then the gate
+            L12.set_lane_suspended(true);
+            v12.allow(-1);
+            const bool done = comes_true([&] {
+                return s12.counted.load() + s12.stale.load() + static_cast<int>(L12.stats().rejected_submits) == 3;
+            });
+            const auto st = L12.stats();
+            check((std::string("SR12 the suspend edge, ") + g.name + ": what counts, what goes out as a Monero block and what "
+                   "is refused").c_str(),
+                  !jid.empty() && held && done && s12.counted.load() == g.counted && s12.blocks.load() == g.blocks &&
+                      v12.hashes.load() == g.hashes && s12.stale.load() == g.stale_at_sink &&
+                      s12.blocks_gone.load() == g.blocks_gone && st.rejected_submits == g.refused && st.suspend_disconnects == 1,
+                  "counted " + std::to_string(s12.counted.load()) + ", blocks " + std::to_string(s12.blocks.load()) +
+                      ", hashed " + std::to_string(v12.hashes.load()) + ", stale at the sink " +
+                      std::to_string(s12.stale.load()) + ", refused " + std::to_string(st.rejected_submits));
+            ::close(c);
+            L12.stop();
+        }
+    }
+    // ── SR13: a good job and later templates without a job ──────────────────
+    {
+        pb::PathbJobSource js13(stub_make);
+        const pb::PathbTemplate t13 = stub_template(43);
+        (void)js13.set_template(t13, stub_network(t13, 0));
+        HeldVerifier v13;
+        JobSink s13(js13);
+        c2pool::v37n::xmr::o2::StratumListenerOptions o13;
+        o13.bind_host = "127.0.0.1"; o13.bind_port = 0;
+        c2pool::v37n::xmr::o2::StratumListener L13(js13, v13, s13, o13);
+        L13.set_session_binder([&js13](std::uint32_t en, const std::string&, const std::optional<std::uint32_t>&) {
+            js13.bind(en, pb::PathbSession{});
+        });
+        if (std::string e = L13.bind(); !e.empty()) { check("SR13 bind", false, e); return 1; }
+        L13.start();
+        const int c = connect_to(L13.bound_port());
+        send_line(c, kLogin);
+        const std::string jid = job_id_of(read_line(c, 3000));
+        for (std::size_t k = 0; k < pb::PathbJobSource::kKeptTemplates; ++k) {
+            (void)js13.set_template(t13, pb::JobNetwork{});   // no seed: it gives no job
+            L13.notify_new_template();
+        }
+        send_line(c, submit_line(2, jid, 1));
+        const std::string r2 = read_line(c, 3000);
+        check("SR13 after four templates that gave no job a share on the job before them is answered OK and counts",
+              !jid.empty() && ok_to(r2, 2) && s13.counted.load() == 1 && s13.stale.load() == 0,
+              "r2='" + r2.substr(0, 80) + "' counted " + std::to_string(s13.counted.load()));
+        v13.keyed = false;
+        send_line(c, submit_line(3, jid, 2));
+        const std::string r3 = read_line(c, 3000);
+        v13.keyed = true;
+        send_line(c, submit_line(4, jid, 3));
+        const std::string r4 = read_line(c, 3000);
+        const auto st = L13.stats();
+        check("SR13 a share on a job whose RandomX key is not held is answered \"Couldn't check PoW\"; the session lives, no "
+              "ban, and its next share counts",
+              r3.find("\"id\":3,") != std::string::npos && r3.find("Couldn't check PoW") != std::string::npos && ok_to(r4, 4) &&
+                  s13.counted.load() == 2 && st.closed == 0 && st.bans == 0,
+              "r3='" + r3.substr(0, 90) + "' r4='" + r4.substr(0, 60) + "'");
+        ::close(c);
+        L13.stop();
+    }
+    // ── SR14: a Monero block waits for no late rule ─────────────────────────
+    {
+        pb::PathbJobSource js14(stub_make);
+        HeldVerifier v14;
+        JobSink s14(js14);
+        std::atomic<int> asked{0}, block_first{0};
+        js14.set_late_rule([&](const pb::Hash32&) {
+            ++asked;
+            if (comes_true([&] { return s14.blocks.load() == 1; })) ++block_first;   // it waits for the block, not for ever
+            return true;
+        });
+        const pb::PathbTemplate t14 = stub_template(42);
+        (void)js14.set_template(t14, stub_network(t14, 1000));   // as in SR12: every hash is a Monero block too
+        c2pool::v37n::xmr::o2::StratumListenerOptions o14;
+        o14.bind_host = "127.0.0.1"; o14.bind_port = 0;
+        c2pool::v37n::xmr::o2::StratumListener L14(js14, v14, s14, o14);
+        L14.set_session_binder([&js14](std::uint32_t en, const std::string&, const std::optional<std::uint32_t>&) {
+            js14.bind(en, pb::PathbSession{});
+        });
+        if (std::string e = L14.bind(); !e.empty()) { check("SR14 bind", false, e); return 1; }
+        L14.start();
+        const int c = connect_to(L14.bound_port());
+        send_line(c, kLogin);
+        const std::string jid = job_id_of(read_line(c, 3000));
+        js14.clear();
+        send_line(c, submit_line(2, jid, 1));   // read after the withdrawal
+        const bool counted = comes_true([&] { return s14.counted.load() == 1; });
+        const std::string r2 = read_line(c, 3000);
+        check("SR14 a Monero block found on a withdrawn job is at the sink before the late rule answers for its share, and the "
+              "share counts by that answer",
+              !jid.empty() && counted && asked.load() == 2 && block_first.load() == 2 && ok_to(r2, 2) && s14.stale.load() == 0,
+              "asked " + std::to_string(asked.load()) + ", the block first " + std::to_string(block_first.load()) + ", r2='" +
+                  r2.substr(0, 60) + "'");
+        ::close(c);
+        L14.stop();
+    }
+    // ── SR15: the life of a job by time ─────────────────────────────────────
+    {
+        std::atomic<std::uint64_t> now15{0};
+        const std::uint64_t life = pb::PathbJobSource::job_life_ms(1000);
+        pb::PathbJobSource js15(stub_make);
+        js15.set_job_life(life, pb::PathbJobSource::job_ids_most(1000, 10), [&now15] { return now15.load(); });
+        const pb::PathbTemplate t15 = stub_template(45);
+        const auto next = [&] { (void)js15.set_template(t15, stub_network(t15, 1000)); };   // as in SR12
+        next();
+        HeldVerifier v15;
+        JobSink s15(js15);
+        c2pool::v37n::xmr::o2::StratumListenerOptions o15;
+        o15.bind_host = "127.0.0.1"; o15.bind_port = 0;
+        c2pool::v37n::xmr::o2::StratumListener L15(js15, v15, s15, o15);
+        L15.set_session_binder([&js15](std::uint32_t en, const std::string&, const std::optional<std::uint32_t>&) {
+            js15.bind(en, pb::PathbSession{});
+        });
+        if (std::string e = L15.bind(); !e.empty()) { check("SR15 bind", false, e); return 1; }
+        L15.start();
+        const int c = connect_to(L15.bound_port());
+        send_line(c, kLogin);
+        const std::string old = job_id_of(read_line(c, 3000));
+        const auto pushed = [&] {   // the next template, its job read from the connection
+            next();
+            L15.notify_new_template();
+            return job_id_of(read_line(c, 3000));
+        };
+        std::string first, last;
+        bool given = !old.empty();
+        for (int i = 0; i < 5; ++i) {
+            ++now15;                                         // the first newer job at 1
+            last = pushed();
+            if (i == 0) first = last;
+            given = given && !last.empty();
+        }
+        send_line(c, submit_line(2, old, 1));
+        const std::string r2 = read_line(c, 3000);
+        check("SR15 five templates one after another: a share and a Monero block on the job before them are taken",
+              given && ok_to(r2, 2) && s15.counted.load() == 1 && s15.blocks.load() == 1 && s15.stale.load() == 0 &&
+                  s15.blocks_gone.load() == 0,
+              "r2='" + r2.substr(0, 80) + "' counted " + std::to_string(s15.counted.load()) + ", blocks " +
+                  std::to_string(s15.blocks.load()));
+        now15 = 1 + life;
+        const std::string j7 = pushed();
+        send_line(c, submit_line(3, old, 2));
+        const std::string r3 = read_line(c, 3000);
+        send_line(c, submit_line(4, first, 3));
+        const std::string r4 = read_line(c, 3000);
+        check("SR15 its time over, the next job takes it: a share on it is answered \"Invalid job id\", one on the job after it OK",
+              !j7.empty() && r3.find("\"id\":3,") != std::string::npos && r3.find("Invalid job id") != std::string::npos &&
+                  ok_to(r4, 4) && s15.counted.load() == 2 && s15.blocks.load() == 2,
+              "r3='" + r3.substr(0, 90) + "' r4='" + r4.substr(0, 60) + "'");
+        now15 = 1 + 2 * life;                                // the time of the fifth is over: the job after it came at 1 + life
+        for (std::uint32_t k = 0; k < pb::PathbJobSource::kKeptTemplates; ++k) {   // jobs the session is not given
+            next();
+            js15.bind(100 + k, pb::PathbSession{});
+            strat::TemplateJob tj;
+            (void)js15.get_job(100 + k, tj);
+        }
+        send_line(c, submit_line(5, last, 4));
+        const std::string r5 = read_line(c, 3000);
+        const auto st = L15.stats();
+        check("SR15 a job the source dropped before the session got its next one: \"Stale share\"; the session lives, no ban",
+              r5.find("\"id\":5,") != std::string::npos && r5.find("Stale share") != std::string::npos && st.closed == 0 &&
+                  st.bans == 0 && s15.stale.load() == 0 && s15.counted.load() == 2,
+              "r5='" + r5.substr(0, 90) + "'");
+        ::close(c);
+        L15.stop();
+    }
+    // ── SF1: five shares of one miner on one job ──
+    {
+        pb::PathbJobSource jsF([](const pb::PathbTemplate& t, const pb::PathbSession&) -> std::optional<pb::PathbJob> {
+            pb::PathbJob j;   // as SR10's stub
+            j.body.blob.major = 16;
+            j.body.blob.minor = 16;
+            j.body.blob.timestamp = 1700000000ull + t.h;
+            std::copy(t.p_r.begin(), t.p_r.end(), j.body.blob.prev_id.begin());
+            j.body.blob.tree_root.fill(0x5a);
+            j.body.blob.tx_count = 1;
+            j.h = t.h;
+            j.d = t.d;
+            return j;
+        });
+        struct MeetsAll final : strat::IPowVerifier {
+            bool randomx_hash(const std::uint8_t*, std::size_t, std::uint64_t,
+                              const std::array<std::uint8_t, strat::HASH_SIZE>&,
+                              std::array<std::uint8_t, strat::HASH_SIZE>& out, bool) override {
+                out.fill(0);
+                return true;
+            }
+            bool meets_target(const std::array<std::uint8_t, strat::HASH_SIZE>&, std::uint64_t) const override { return true; }
+        } vF;
+        // what reaches the sink: each share, and whether its job is still given out for own shares then
+        struct Taken final : strat::IShareSink {
+            explicit Taken(const pb::PathbJobSource& s) : source(s) {}
+            const pb::PathbJobSource& source;
+            mutable std::mutex mu;
+            std::vector<strat::AcceptedShare> got;
+            std::size_t issued = 0;
+            void on_accepted_share(const strat::AcceptedShare& a) override {
+                std::lock_guard<std::mutex> g(mu);
+                got.push_back(a);
+                issued += source.issued(a.template_id, a.extra_nonce).has_value() ? 1 : 0;
+            }
+            void submit_network_block(std::uint32_t, std::uint32_t, std::uint32_t) override {}
+            // `n` shares, all counted, all on the first one's template and extra nonce, each with a nonce of its own
+            bool one_job(std::size_t n) const {
+                std::lock_guard<std::mutex> g(mu);
+                bool ok = got.size() == n && issued == n;
+                for (std::size_t i = 0; ok && i < got.size(); ++i) {
+                    ok = got[i].template_id == got[0].template_id && got[i].extra_nonce == got[0].extra_nonce;
+                    for (std::size_t k = 0; ok && k < i; ++k) ok = got[k].nonce != got[i].nonce;
+                }
+                return ok;
+            }
+        } sF(jsF);
+        auto next_template = [&jsF, h = std::uint64_t{4000}]() mutable {
+            pb::PathbTemplate t;
+            t.status = pb::TemplateStatus::Ok;
+            t.h = ++h;
+            t.hf = 16;
+            t.d = 16;
+            t.p_r.fill(0x31);
+            pb::JobNetwork net;
+            net.seed = t.p_r;   // a job needs a seed; no difficulty: no Monero block here
+            jsF.set_template(t, net);
+        };
+        next_template();
+        c2pool::v37n::xmr::o2::StratumListenerOptions oF;   // the budgets as shipped
+        oF.bind_host = lo.bind_host; oF.bind_port = 0;
+        c2pool::v37n::xmr::o2::StratumListener LF(jsF, vF, sF, oF);
+        LF.set_session_binder([&jsF](std::uint32_t en, const std::string&, const std::optional<std::uint32_t>&) {
+            jsF.bind(en, pb::PathbSession{});
+        });
+        if (std::string e = LF.bind(); !e.empty()) { check("SF1 bind", false, e); return 1; }
+        LF.start();
+        const int fdF = connect_to(LF.bound_port());
+        send_line(fdF, kLogin);
+        const std::string loginF = read_line(fdF, 3000), key = "\"job_id\":\"";
+        const std::size_t at = loginF.find(key);
+        const std::string jobF = at == std::string::npos
+                                         ? std::string()
+                                         : loginF.substr(at + key.size(), loginF.find('"', at + key.size()) - at - key.size());
+        // the next line that holds `what`; job pushes come between the answers
+        const auto line_with = [fdF](const std::string& what) {
+            const auto until = Clock::now() + std::chrono::seconds(10);
+            while (Clock::now() < until) {
+                const std::string l = read_line(fdF, 3000);
+                if (l == "<EOF>" || l.find(what) != std::string::npos) return l;
+            }
+            return std::string();
+        };
+        const auto submit = [&](int id, int nonce) {
+            char hexed[16];
+            std::snprintf(hexed, sizeof hexed, "%08x", static_cast<unsigned>(nonce));
+            const std::string l = R"({"id":)" + std::to_string(id) +
+                                  R"(,"jsonrpc":"2.0","method":"submit","params":{"id":"1","job_id":")" + jobF +
+                                  R"(","nonce":")" + hexed + R"(","result":")" + std::string(64, '0') + R"("}})" + "\n";
+            (void)!::send(fdF, l.data(), l.size(), MSG_NOSIGNAL);   // a closed connection is an answer that does not come
+            return line_with("\"id\":" + std::to_string(id) + ",");
+        };
+        const auto replaced = [&] {   // a new template, and its job at the miner
+            next_template();
+            LF.notify_new_template();
+            return line_with("\"method\":\"job\"") != "<EOF>";
+        };
+        const auto answered_ok = [](const std::string& l) { return l.find("\"status\":\"OK\"") != std::string::npos; };
+        bool all_ok = !jobF.empty();
+        std::string wrong;
+        for (int k = 0; k < 5; ++k) {
+            if (k == 2) all_ok = replaced() && all_ok;   // the first of them has moved the pool's tip
+            const std::string r = submit(10 + k, 1 + k);
+            if (!answered_ok(r)) { all_ok = false; wrong += " " + std::to_string(k + 1) + ":'" + first_line(r) + "'"; }
+        }
+        const auto stF = LF.stats();
+        check("SF1 five shares on one job, five nonces, the template replaced after the second: each answered OK, none a "
+              "duplicate or stale, all five at the sink on that job",
+              all_ok && sF.one_job(5) && stF.submits_duplicate == 0 && stF.rejected_submits == 0,
+              wrong.empty() ? std::string("no wrong answer") : "wrong:" + wrong);
+        const bool more = replaced() && replaced();
+        const std::string r6 = submit(20, 6);
+        check("SF1 a sixth on it when three templates have come since: answered OK and counted",
+              more && answered_ok(r6) && sF.one_job(6), "'" + first_line(r6) + "'");
+        const bool fourth = replaced();
+        const std::string r7 = submit(21, 7);
+        check("SF1 one more when four have: the job is gone, the share is refused and does not reach the sink",
+              fourth && has_error(r7) && sF.one_job(6), "'" + first_line(r7) + "'");
+        ::close(fdF);
+        LF.stop();
     }
     std::printf("  timing: cold-boot first job %ld ms, resume a2 %ld ms / b %ld ms, gap-end %ld ms\n", dA, dA2, dB, dC);
     std::printf("== %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
