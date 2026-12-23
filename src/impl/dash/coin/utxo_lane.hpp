@@ -304,10 +304,13 @@ public:
     /// The check of a set without a sync record (see ACCRUAL MODE).
     /// Any thread: blocks it still has to read (0: no check runs).
     uint32_t check_left() const { return m_check_left; }
+    /// Any thread: the set starts over, and rows of the old one are left.
+    bool dropping() const { return m_cache && m_cache->wiping(); }
     /// Any thread, accrual mode.
     const char* partial_state() const
     {
-        return m_withheld ? "withheld" : m_filling ? "catching-up" : m_check_left ? "checking" : "serving";
+        return m_withheld ? "withheld" : dropping() ? "starting-over"
+             : m_filling ? "catching-up" : m_check_left ? "checking" : "serving";
     }
     uint64_t check_dropped() const { return m_check.dropped; }
     /// The check gives up above this many transactions to remember (Check::txs).
@@ -336,7 +339,7 @@ public:
         if (m_mode != Mode::Full) {
             const MempoolChangedOnReturn mempool_changed{*this};
             m_header_tip = tip_height;
-            if (m_withheld) return;
+            if (m_withheld || !old_rows_gone()) return;
             const uint64_t before = m_rewinds;
             if (!rewind_to_best_chain()) return;
             if (m_bs.active && m_bs.end_height > tip_height) {
@@ -604,7 +607,7 @@ private:
 
     void on_block_accrual(const BlockType& block, uint32_t height, const uint256& block_hash)
     {
-        if (m_withheld) {
+        if (m_withheld || !old_rows_gone()) {
             if (m_pool) m_pool->remove_for_block(block);
             return;
         }
@@ -663,7 +666,7 @@ private:
     /// The header tip is the first block a set that starts over can go by.
     void reopen_at_tip()
     {
-        if (m_header_tip == 0) return;
+        if (m_header_tip == 0 || dropping()) return;
         begin_window(m_header_tip > KEEP ? m_header_tip - KEEP : 1);
         fill_up_to(m_header_tip);
     }
@@ -703,8 +706,9 @@ private:
                         << "; it is checked at the next start";
     }
 
-    /// Drop every row. The set begins again at the header tip, or with the next
-    /// block, whichever comes first. False = withheld.
+    /// The set ends here, and its rows go, STRETCH at a time beside the normal
+    /// work. Then it begins again at the header tip, or with the next block,
+    /// whichever comes first. False = withheld.
     bool start_over(const std::string& why)
     {
         LOG_WARNING << "[EMB-DASH] UTXO: the partial set (best h=" << best_height()
@@ -715,7 +719,7 @@ private:
         m_headerless_since.reset();
         m_check = Check{};
         m_check_left = 0;
-        if (!m_cache->reanchor()) {
+        if (!m_cache->begin_reanchor()) {
             withhold("utxo-reset-failed", "the rows of the partial set could not be dropped");
             return false;
         }
@@ -723,6 +727,30 @@ private:
         m_mem_best = 0;
         m_reopen = true;
         ++m_start_overs;
+        return drop_old_rows();
+    }
+
+    static constexpr std::chrono::milliseconds STRETCH{50}, PAUSE{50};   // of long work beside the normal
+
+    /// One stretch of dropping the rows of a set that has ended. False = withheld.
+    bool drop_old_rows()
+    {
+        const auto begin = now_();
+        if (!m_cache->wipe([&] { return now_() - begin >= STRETCH; })) {
+            withhold("utxo-reset-failed", "the rows of the partial set could not be dropped");
+            return false;
+        }
+        schedule_stall_tick();
+        return true;
+    }
+
+    /// No block is taken before the rows of the old set are gone.
+    bool old_rows_gone()
+    {
+        if (!dropping()) return true;
+        if (!drop_old_rows() || dropping()) return false;
+        LOG_INFO << "[EMB-DASH] UTXO: the rows of the old partial set are gone";
+        reopen_at_tip();
         return true;
     }
 
@@ -905,11 +933,9 @@ private:
         return true;
     }
 
-    static constexpr std::chrono::milliseconds SIFT_TIME{50}, SIFT_PAUSE{50};
-
     /// Every block is read. A row that none of them made comes from a block that
     /// is not on the chain. It names a height that did not come to zero; if there
-    /// is one, the rows are read once more, SIFT_TIME at a time beside the normal
+    /// is one, the rows are read once more, STRETCH at a time beside the normal
     /// work. All parts read the snapshot of the opening, the one the counts are of.
     /// A coin that a new block made meanwhile has a new row in the set, which names
     /// that block's height.
@@ -922,7 +948,7 @@ private:
             const auto begin = now_();
             const bool read = each_row({}, m_check.next_row, [&](std::string_view key, const Outpoint& op,
                                                                  const Coin& row) {
-                if (seen++ != 0 && now_() - begin >= SIFT_TIME) {
+                if (seen++ != 0 && now_() - begin >= STRETCH) {
                     m_check.next_row = std::string(key);
                     more = true;
                     return false;
@@ -1398,19 +1424,23 @@ private:
                      << m_dead_sends.size() << " still dead";
     }
 
-    bool waits_for_blocks() const { return m_bs.active || (m_check.active && !m_withheld); }
+    /// Long work in stretches is under way.
+    bool in_stretches() const { return m_check.sifting || dropping(); }
+    bool waits() const { return m_bs.active || ((m_check.active || dropping()) && !m_withheld); }
 
     void schedule_stall_tick()
     {
-        if (!m_stall_timer || !waits_for_blocks()) return;
-        m_stall_timer->expires_after(m_check.sifting ? SIFT_PAUSE : m_stall_interval);
+        if (!m_stall_timer || !waits()) return;
+        m_stall_timer->expires_after(in_stretches() ? PAUSE : m_stall_interval);
         m_stall_timer->async_wait([this](const boost::system::error_code& ec) {
-            if (ec || !waits_for_blocks()) return;
+            if (ec || !waits()) return;
             service_bootstrap();
             if (m_mode != Mode::Full) {
                 const MempoolChangedOnReturn mempool_changed{*this};
-                service_headerless();
-                ask_for_check();
+                if (old_rows_gone()) {
+                    service_headerless();
+                    ask_for_check();
+                }
             }
             schedule_stall_tick();
         });

@@ -1069,6 +1069,58 @@ TEST(DashUtxoPartial, AnOlderRecordWithoutANameIsNotTrusted)
     EXPECT_TRUE(r.holds(r.coin()));
 }
 
+// Coins, raw blocks and undo records go one after the other. The clock moves on
+// with every look at it, so each stretch is one of them.
+TEST(DashUtxoPartial, ASetThatStartsOverDropsItsRowsBesideTheOtherWork)
+{
+    enum How { TIMER, TIPS, BLOCKS, RESTART };
+    for (const How how : {TIMER, TIPS, BLOCKS, RESTART}) {
+        SCOPED_TRACE(int(how));
+        Rig r;
+        r.start_at(501);
+        r.lane->arm_stall_timer(r.ioc, std::chrono::hours(1));
+        const Outpoint unspent = r.first_coin(400);
+        ASSERT_TRUE(r.holds(unspent));
+        ASSERT_TRUE(r.lane->db()->remove_block_undo(501));
+        r.put(501, r.id(500), {coinbase(5, 5501)}, 5501);   // the best block leaves the chain
+        r.put(502, r.id(501), {coinbase(5, 5502)}, 5502);
+        r.asked.clear();
+        r.lane->set_clock_fn([&r] { return r.now += std::chrono::seconds(1); });
+        r.lane->on_header_tip(502);
+        EXPECT_EQ(r.lane->start_overs(), 1u);
+        EXPECT_EQ(dash::coin::utxo_status_json(*r.lane)["state"], "starting-over");
+        EXPECT_TRUE(r.asked.empty()) << "no block is taken yet";
+        EXPECT_FALSE(r.holds(unspent)) << "but no coin is found any more";
+        EXPECT_FALSE(r.lane->mining_utxo_ready());
+        EXPECT_FALSE(r.lane->utxo_current_at(r.id(502)));
+        switch (how) {
+        case TIMER:
+            while (r.asked.empty() && r.ioc.run_one_for(std::chrono::seconds(5))) {}
+            break;
+        case TIPS:
+            for (int i = 0; i < 10 && r.asked.empty(); ++i) r.lane->on_header_tip(502);
+            break;
+        case BLOCKS:
+            for (int i = 0; i < 10 && r.asked.empty(); ++i) r.give(502);
+            break;
+        case RESTART:
+            r.open();
+            r.lane->on_header_tip(502);
+            r.give(502);
+            break;
+        }
+        ASSERT_FALSE(r.asked.empty());
+        EXPECT_EQ(r.asked.front(), 502 - KEEP);
+        r.lane->set_clock_fn([&r] { return r.now; });
+        r.answer();
+        EXPECT_EQ(r.best(), 502u);
+        EXPECT_TRUE(r.marked());
+        EXPECT_TRUE(r.holds(unspent));
+        EXPECT_FALSE(r.holds(Outpoint(dash_txid(r.use), 0))) << "made in the block that left the chain";
+        EXPECT_EQ(r.lane->start_overs(), how == RESTART ? 0u : 1u);
+    }
+}
+
 TEST(DashUtxoPartial, ASetWithoutReadableCoinsStartsOver)
 {
     Rig r;

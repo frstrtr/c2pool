@@ -26,6 +26,7 @@
 #include <core/log.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -111,6 +112,16 @@ public:
         // Load best block state
         load_best_block();
         load_sync_state();
+        m_wiping = m_store.exists(make_wipe_key());
+        if (m_wiping) {
+            LOG_WARNING << "[UTXO-DB] the wipe of the view was cut short; finishing it";
+            m_wipe_kind = 0;
+            m_wipe_from.clear();
+            if (!wipe()) {
+                m_store.close();
+                return false;
+            }
+        }
         LOG_INFO << "[UTXO-DB] opened at " << m_store.is_open()
                  << " best_height=" << m_best_height
                  << " best_block=" << m_best_block.GetHex().substr(0, 16)
@@ -126,6 +137,8 @@ public:
 
     /// Retrieve a coin by outpoint. Returns false if not found.
     bool get_coin(const Outpoint& op, Coin& coin) {
+        if (m_wiping)
+            return false;
         auto key = make_coin_key(op);
         std::vector<uint8_t> data;
         if (!m_store.get(key, data))
@@ -135,6 +148,8 @@ public:
 
     /// Check if a coin exists.
     bool have_coin(const Outpoint& op) {
+        if (m_wiping)
+            return false;
         auto key = make_coin_key(op);
         return m_store.exists(key);
     }
@@ -152,6 +167,8 @@ public:
     /// Write the sync state now (its best_height is the DB's best). Every
     /// later write_batch rewrites it with the new best in the same batch.
     bool put_sync_state(SyncState s) {
+        if (m_wiping && !wipe())
+            return false;
         s.best_height = m_best_height;
         auto batch = m_store.create_batch();
         batch.put(make_sync_key(), s.serialize());
@@ -202,6 +219,8 @@ public:
                      const uint256& best_block,
                      uint32_t best_height,
                      int64_t coin_delta = 0) {
+        if (m_wiping && !wipe())
+            return false;
         auto batch = m_store.create_batch();
 
         for (const auto& [op, change] : changes) {
@@ -258,6 +277,8 @@ public:
                       << " has no outpoints; not written";
             return false;
         }
+        if (m_wiping && !wipe())
+            return false;
         auto batch = m_store.create_batch();
         batch.put(make_undo_key(height), data);
         batch.remove(make_legacy_undo_key(height));
@@ -334,7 +355,7 @@ public:
 
     /// Store raw serialized block at given height (for lite explorer API).
     bool put_raw_block(uint32_t height, const std::vector<uint8_t>& data) {
-        return m_store.put(make_block_key(height), data);
+        return (!m_wiping || wipe()) && m_store.put(make_block_key(height), data);
     }
 
     /// Retrieve raw serialized block at given height.
@@ -418,34 +439,28 @@ public:
     /// one block (e.g. after a restart): the stale view cannot legally extend
     /// by one, so it is dropped and re-anchored rather than latching dead.
     ///
-    /// Fail-closed: on a scan or commit failure the on-disk view and the cached
-    /// best_* fields are left UNCHANGED and false is returned; the caller must
-    /// then NOT connect the current block (hold the old view).
-    bool reset() {
-        // Snapshot every key under the data prefixes first (not removing
-        // mid-iteration) so the scan reads a stable view, then batch-remove
-        // them + zero the best-state marker in one atomic commit.
-        std::vector<std::string> keys;
-        auto collect = [&keys](const std::string& key,
-                               const std::vector<uint8_t>&) {
-            keys.push_back(key);
-            return true;
-        };
-        for (char prefix : {'C', 'U', 'R', 'F'}) {
-            if (!m_store.for_each_prefix(std::string(1, prefix), collect))
-                return false;  // scan failure -> fail-closed, view untouched.
-        }
+    /// A view can hold tens of millions of coins, so the rows go in parts. The
+    /// first commit ends the view: best block zero, no sync state, and the mark of
+    /// a wipe ('W'). The rows follow, WIPE_KEYS at a time, and the mark last.
+    ///
+    /// False: the caller must NOT connect the current block. If the first commit
+    /// failed, nothing has changed. Otherwise wiping() is true and no coin is
+    /// found any more; the next write or the next open() finishes the wipe before
+    /// anything else.
+    bool reset() { return begin_reset() && wipe(); }
+
+    /// The first commit of reset(). wipe() does the rest.
+    bool begin_reset() {
         auto batch = m_store.create_batch();
-        for (const auto& k : keys)
-            batch.remove(k);
         // Reset best-block state to genesis-of-accrual (null hash, height 0).
-        {
-            std::vector<uint8_t> state_data(36, 0);
-            batch.put(make_state_key(), state_data);
-        }
+        batch.put(make_state_key(), std::vector<uint8_t>(36, 0));
         batch.remove(make_sync_key());
-        if (!batch.commit())
-            return false;  // commit failure -> fail-closed, cached fields intact.
+        batch.put(make_wipe_key(), std::vector<uint8_t>{1});
+        if (!batch.commit_sync())
+            return false;
+        m_wiping = true;
+        m_wipe_kind = 0;
+        m_wipe_from.clear();
         m_best_block = uint256();
         m_best_height = 0;
         m_oldest_block_height = 0;
@@ -453,12 +468,52 @@ public:
         return true;
     }
 
+    /// Remove the rows of a view that has ended. `stop` (optional) is asked after
+    /// each part: true leaves the rest to the next call. False: a scan or a commit
+    /// failed.
+    bool wipe(const std::function<bool()>& stop = {}) {
+        constexpr std::string_view KINDS = "CURF";
+        while (m_wiping && m_wipe_kind < KINDS.size()) {
+            auto batch = m_store.create_batch();
+            std::string next;
+            size_t n = 0;
+            const bool read = m_store.for_each_prefix_at(nullptr, std::string(1, KINDS[m_wipe_kind]),
+                [&](std::string_view key, std::string_view) {
+                    if (n == WIPE_KEYS) {
+                        next = std::string(key);
+                        return false;
+                    }
+                    batch.remove(std::string(key));
+                    ++n;
+                    return true;
+                }, m_wipe_from);
+            if (!read || (n != 0 && !batch.commit()))
+                return false;
+            m_wipe_from = next;
+            if (next.empty())
+                ++m_wipe_kind;
+            if (stop && stop())
+                return true;
+        }
+        if (m_wiping && !m_store.remove(make_wipe_key()))
+            return false;
+        m_wiping = false;
+        return true;
+    }
+
+    /// The view has ended, and rows of it are left.
+    bool wiping() const { return m_wiping; }
+
 private:
     LevelDBStore m_store;
     uint256  m_best_block;
     uint32_t m_best_height{0};
     uint32_t m_oldest_block_height{0};  // for raw block pruning
     SyncState m_sync;
+    std::atomic<bool> m_wiping{false};
+    size_t      m_wipe_kind{0};           // where the next part begins (see wipe)
+    std::string m_wipe_from;
+    static constexpr size_t WIPE_KEYS = 10'000;
 
     // ── Key construction ────────────────────────────────────────────────
 
@@ -477,6 +532,10 @@ public:
     }
     static std::string make_sync_key() {
         return std::string(1, 'S');
+    }
+    /// The mark of a wipe that is not finished (see reset).
+    static std::string make_wipe_key() {
+        return std::string(1, 'W');
     }
 
 private:

@@ -6,6 +6,7 @@
 ///
 ///   utxo: { mode: "full" | "accrual" | "off", best_height, best_block,
 ///           state: "verifying-base" | "catching-up" | "serving" | "withheld",
+///                  accrual only: "checking" | "starting-over",
 ///           coins, connected, strict_refusals, bad_bodies, rewinds,
 ///           catch_up: { next, target }, withheld_reason, full_refused,
 ///           import_seconds,
