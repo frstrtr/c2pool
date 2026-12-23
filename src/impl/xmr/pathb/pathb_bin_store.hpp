@@ -405,6 +405,8 @@ struct Writer {
     void u32(std::uint32_t x) {
         for (int i = 0; i < 4; ++i) s.push_back(static_cast<char>((x >> (8 * i)) & 0xffu));
     }
+    // The length of a list, which its own rule keeps far below 2^32.
+    void count(std::size_t n) { u32(static_cast<std::uint32_t>(n)); }
     void u64(std::uint64_t x) {
         for (int i = 0; i < 8; ++i) s.push_back(static_cast<char>((x >> (8 * i)) & 0xffu));
     }
@@ -490,7 +492,7 @@ inline std::string encode_bmmr(const BmmrHead& h) {
     w.u64(h.b0);
     w.u64(h.leaf_count);
     w.bytes(h.root);
-    w.u32(static_cast<std::uint32_t>(h.peaks.size()));
+    w.count(h.peaks.size());
     for (const Hash32& p : h.peaks) w.bytes(p);
     w.u64(h.tip_pos);
     w.bytes(h.tip_id);
@@ -543,9 +545,9 @@ namespace lane_rec {
 // A sealed bin's body: the fields of K_BLEAF after its head.
 inline void put_bin(Writer& w, const SealedBin& sb) {
     w.bytes(leaf_payload_bytes(sb.bucket));
-    w.u32(static_cast<std::uint32_t>(sb.bucket.rows.size()));
+    w.count(sb.bucket.rows.size());
     for (const BucketRow& r : sb.bucket.rows) w.bytes(bucket_row_bytes(r));
-    w.u32(static_cast<std::uint32_t>(sb.refs.size()));
+    w.count(sb.refs.size());
     for (const XmrKeyRef& ref : sb.refs) {
         w.u8(kPayeeKindXmrStd);
         w.u8(static_cast<std::uint8_t>(2 * kHashBytes));
@@ -617,7 +619,7 @@ inline std::string encode_bbelow(const SealedBin& sb) {
     lane_rec::Writer w;
     w.hdr(K_BBELOW);
     lane_rec::put_bin(w, sb);
-    w.u32(static_cast<std::uint32_t>(sb.path.size()));
+    w.count(sb.path.size());
     for (const Hash32& h : sb.path) w.bytes(h);
     return w.s;
 }
