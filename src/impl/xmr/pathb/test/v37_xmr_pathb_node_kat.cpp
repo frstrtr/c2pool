@@ -6622,6 +6622,8 @@ void bindhorizon() {
         const pb::Hash32 p = *t.store.best_at(x);
         return carrier_on(t, p, t.node(p).h + 1, std::move(carried), payee, nonce);
     };
+    // the frame as a peer sends it: a node reads its header, which frame_of leaves empty
+    const auto sent = [](const pb::CarrierBodyV3& c) { return *pb::encode_fc_carrier(0, c, pb::kRuledLaneParams.r_max); };
     const auto hold = [&net](pb::PathbNode& n, const pb::CarrierBodyV3& w) {
         return TA::hold_header(n, 7, w, h_of(net, w.own)) == pb::IndexAdd::Added;
     };
@@ -6646,14 +6648,14 @@ void bindhorizon() {
             h.nodes.push_back(node_from(h, pc.sn->n, J, 0));
             pb::PathbNode& n = h[0];
             const pb::Hash32 wid = pb::receipt_id(w.own), cid = pb::receipt_id(c.own);
-            const std::vector<std::uint8_t> fc = frame_of(c);
+            const std::vector<std::uint8_t> fc = sent(c);
             const bool held = hold(n, w);
             pb::PathbNode::CarrierTicket tk = n.begin_carrier(7, fc);
             const Ids ask = tk.admit.bind;
             const bool asks = tk.admit.verdict == pb::AdmitVerdict::Defer && tk.admit.missing == pb::Missing::TipBodies
                               && ask == Ids{wid};
             const std::string word = desc(tk.admit);
-            const bool moved = !share || n.on_carrier(7, frame_of(e1)).action == pb::NodeAction::Placed;
+            const bool moved = !share || n.on_carrier(7, sent(e1)).action == pb::NodeAction::Placed;
             const bool parked = n.complete_carrier(std::move(tk)).action == pb::NodeAction::Parked && n.deferred().size() == 1;
             check(held && asks && moved && parked && n.store().base_pos() == R + (share ? 1 : 0)
                           && n.store().fork_in_view(n.tree().find(w.own.side.tip)->pos) == in_view
@@ -6662,7 +6664,7 @@ void bindhorizon() {
             const pb::PathbNode::WalkBind wb = n.bind_walked_branch(ask);
             const bool waits = n.take_parked(::v37::sha256d(fc)).has_value();  // as the relay takes it to judge it again
             const pb::NodeEventResult again = n.on_carrier(7, fc);
-            const pb::NodeEventResult next = n.on_carrier(7, frame_of(share ? e2 : e1));
+            const pb::NodeEventResult next = n.on_carrier(7, sent(share ? e2 : e1));
             const bool nobody = wb.banned.empty() && wb.struck.empty() && wb.need_bodies.empty() && !wb.rx_failed;
             if (in_view)
                 check(nobody && wb.placed == Ids{wid} && waits && again.action == pb::NodeAction::SideBranch
@@ -6697,7 +6699,7 @@ void bindhorizon() {
     Harness h(net);
     h.nodes.push_back(node_from(h, pc.sn->n, J, 0));
     pb::PathbNode& n = h[0];
-    for (const pb::CarrierBodyV3& x : xs) ok = n.on_carrier(7, frame_of(x)).action == pb::NodeAction::Parked && ok;
+    for (const pb::CarrierBodyV3& x : xs) ok = n.on_carrier(7, sent(x)).action == pb::NodeAction::Parked && ok;
     for (const pb::CarrierBodyV3* w : {&w1, &w2, &w3}) ok = hold(n, *w) && ok;
     check(ok && t.tree.best().id == on && n.deferred().size() == k && n.tree().best().pos == L && n.store().fork_in_view(low),
           "bindhorizon (b): setup: " + std::to_string(k) + " share(s) wait on W1, W2's fork is in view when the bind is called");
@@ -6707,7 +6709,7 @@ void bindhorizon() {
           "bindhorizon (b): placing W1 moved the tip inside the bind, and W2's fork out of view");
     check(wb.placed == Ids{list[0], list[2]} && n.tree().find(list[1]) == nullptr && wb.banned.empty() && wb.struck.empty(),
           "bindhorizon (b): W2 is left out, W3 behind it in the list is placed, nobody is struck");
-    const pb::NodeEventResult next = n.on_carrier(7, frame_of(e));
+    const pb::NodeEventResult next = n.on_carrier(7, sent(e));
     check(!n.poisoned() && next.action == pb::NodeAction::Placed,
           "bindhorizon (b): the node runs on: the next share is placed (" + desc(next.admit) + ")");
 }
