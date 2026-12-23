@@ -955,6 +955,7 @@ public:
     std::uint64_t best_changes() const noexcept { return generation_; }
     StoreFaults& faults() noexcept { return faults_; }
     WindowCache& windows() noexcept { return *windows_; }
+    const KeyCache& keys() const noexcept { return *keys_; }
 
     // ---- the joiner (E15; 3.3a) ----
     // The transport of the join attempts' requests (the relay node's, on the join worker).

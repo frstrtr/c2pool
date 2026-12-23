@@ -21,6 +21,8 @@
 //                            mmr_root= on status: up=
 //   behind Monero:           while the newest share held here stands too far
 //                            below the Monero tip for the next one to reach it
+//   memory:                  what the heap uses and holds, and the bytes of the two
+//                            caches
 //   receipts:                what waits for a carrier here, and what the peers'
 //                            door dropped, by its places
 //   comparing:               while a node without a chain compares the chains
@@ -40,6 +42,10 @@
 #include <optional>
 #include <string>
 #include <vector>
+
+#if defined(__GLIBC__)
+#include <malloc.h>  // mallinfo2
+#endif
 
 namespace c2pool::xmr::pathb {
 
@@ -147,6 +153,35 @@ inline std::string find_path_line(const KeptStatusValues& v) {
 // serve_pathb's status block: the line after `status: up=`.
 inline std::string status_time_line(std::uint64_t unix_ms) {
     return status_detail::fmt("  time: t=%llu", status_detail::u(unix_ms));
+}
+
+// The C library's own count of this process's memory, in bytes. in_use and held are sums over the heap's arenas (held: what
+// the arenas took from the system); big: the blocks it mapped one by one, which stand in neither of the two. Memory that is
+// not from the C library (RandomX with large pages, files mapped into memory) stands in none of them.
+struct HeapFigures {
+    std::uint64_t in_use = 0;
+    std::uint64_t held = 0;
+    std::uint64_t big = 0;
+};
+// None where the C library has no mallinfo2 (glibc before 2.33, or another library): the older mallinfo counts in int, which
+// is wrong above 2 GB. The call takes each arena's lock and walks its free blocks: once a status block, not under a lock.
+inline std::optional<HeapFigures> heap_figures() {
+    std::optional<HeapFigures> f;
+#if defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 33)
+    const struct mallinfo2 m = ::mallinfo2();
+    f = HeapFigures{m.uordblks, m.arena, m.hblkhd};
+#endif
+#endif
+    return f;
+}
+
+// serve_pathb's status block: the line after `open-state:`. windows, keys: the bytes the window cache and the coinbase key
+// cache charge.
+inline std::string memory_line(const std::optional<HeapFigures>& heap, std::uint64_t windows, std::uint64_t keys) {
+    const auto n = [&heap](std::uint64_t HeapFigures::*v) { return heap ? std::to_string((*heap).*v) : std::string("-"); };
+    return "  memory: in-use=" + n(&HeapFigures::in_use) + " held=" + n(&HeapFigures::held) + " big=" + n(&HeapFigures::big)
+           + " windows=" + std::to_string(windows) + " keys=" + std::to_string(keys);
 }
 
 // serve_pathb's status block, while the newest share held here is behind Monero. share_on: the height of the Monero block

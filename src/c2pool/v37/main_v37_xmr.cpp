@@ -1935,6 +1935,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         std::uint64_t open_evaluated = 0;
         pb::PathbNode::Liveness liveness{};
         pb::PathbNode::WindowFlagCounts wflags{};
+        std::uint64_t window_bytes = 0, key_bytes = 0;  // the two caches
     };
     const auto node_view = [&](std::uint64_t now_s) {
         return relay->with_node([&](pb::PathbNode& n) {
@@ -1992,6 +1993,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.open_evaluated = n.open_state_calls();
             v.liveness = ss.liveness;
             v.wflags = n.window_flags();
+            v.window_bytes = n.windows().bytes();
+            v.key_bytes = n.keys().bytes();
             return v;
         });
     };
@@ -2403,6 +2406,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             std::printf("  open-state: placements=%llu bytes=%llu evaluated=%llu\n",
                         static_cast<unsigned long long>(nv.open.placements), static_cast<unsigned long long>(nv.open.bytes),
                         static_cast<unsigned long long>(nv.open_evaluated));
+            // the heap is read here, once a status block and past the node lock (node_view runs at every pass, under it)
+            std::printf("%s\n", pb::memory_line(pb::heap_figures(), nv.window_bytes, nv.key_bytes).c_str());
             std::printf("  windows: evaluated=%llu n-dropped-bins=%llu n-cut-position=%llu merged-back=%llu shortened-to-fit=%llu\n",
                         static_cast<unsigned long long>(nv.wflags.evaluated),
                         static_cast<unsigned long long>(nv.wflags.n_dropped_bins),

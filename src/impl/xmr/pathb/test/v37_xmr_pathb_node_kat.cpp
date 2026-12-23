@@ -350,6 +350,9 @@
 //                one stays, watched;
 //   openstate    the open state at the best tip: its placements and
 //                their receipt bodies' wire bytes, against a sum by hand;
+//   statusmemory the memory line: its five figures in order, `-` for the first
+//                three where the C library does not tell; a block mapped by
+//                itself counts in big= alone;
 //   opendead     a legally dead placement in an open bin counts in the
 //                open state (6 of 6 placements, 2,382 B);
 //   statusperiod the status line's open state and liveness, computed once
@@ -20258,6 +20261,46 @@ void statustime() {
           "bracket, and rise");
 }
 
+// statusmemory: the status block's memory line (serve_pathb prints it after `open-state:`): each figure at its name, whole
+// above 4 GB; `-` for the heap's three where the C library does not tell them, the caches' two all the same. On glibc a
+// block above the largest size that stays on the heap is mapped by itself: big= rises by it, in-use= and held= do not. The
+// block is not written to. A sanitizer's own heap is not the C library's: no figure is asked for there.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define PATHB_KAT_OWN_HEAP 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define PATHB_KAT_OWN_HEAP 1
+#endif
+#endif
+void statusmemory() {
+    const std::string full = pb::memory_line(pb::HeapFigures{5000000001ULL, 6000000002ULL, 7000000003ULL}, 4, 5);
+    const std::string none = pb::memory_line(std::nullopt, 4, 5);
+    check(full == "  memory: in-use=5000000001 held=6000000002 big=7000000003 windows=4 keys=5",
+          "statusmemory: the five figures at their names (" + full + ")");
+    check(none == "  memory: in-use=- held=- big=- windows=4 keys=5",
+          "statusmemory: without the C library's figures `-` for the heap's three (" + none + ")");
+    const std::optional<pb::HeapFigures> before = pb::heap_figures();
+#if defined(PATHB_KAT_OWN_HEAP)
+    std::printf("  statusmemory: a sanitizer's heap, not read; told %d\n", before ? 1 : 0);
+#else
+    // twice glibc's largest threshold for a block mapped by itself (4 MB x sizeof(long), its malloc's
+    // DEFAULT_MMAP_THRESHOLD_MAX)
+    constexpr std::size_t kBlock = std::size_t{2} * 4 * 1024 * 1024 * sizeof(long);
+    char* volatile block = new char[kBlock];
+    const std::optional<pb::HeapFigures> after = pb::heap_figures();
+    delete[] block;
+    if (!before || !after) {
+        std::printf("  statusmemory: this C library does not tell\n");
+        return;
+    }
+    std::printf("  statusmemory: %s\n  statusmemory: %s\n", pb::memory_line(before, 0, 0).c_str(),
+                pb::memory_line(after, 0, 0).c_str());
+    check(after->big >= before->big + kBlock && after->held < before->held + kBlock && after->in_use < before->in_use + kBlock
+                  && after->in_use > 0 && after->in_use <= after->held,
+          "statusmemory: a block mapped by itself counts in big= alone, and what is in use is not more than what is held");
+#endif
+}
+
 // statusdoor: the status block's receipts line: what waits for a carrier, since how many Monero blocks, and what went over
 // the cap or was dropped at the peers' door, a different number in each field; no receipt waits: the age is "-".
 void statusdoor() {
@@ -37520,6 +37563,7 @@ int main(int argc, char** argv) {
                                 {"statustime", statustime, 0},
                                 {"statusroots", statusroots, 0},
                                 {"statusdoor", statusdoor, 0},
+                                {"statusmemory", statusmemory, 0},
                                 {"launchwait", launchwait, 0},
                                 {"launchsign", launchsign, 0},
                                 {"first_share_rows", first_share_rows, 0},
