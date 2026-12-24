@@ -70,6 +70,7 @@
 #include <impl/ltc/share_check.hpp>
 #include <impl/ltc/utxo_write_watch.hpp>  // watchdog limits while the io thread writes the UTXO set
 #include <impl/ltc/ref_hash_chain_position.hpp>  // ref_hash_fn chain-position fields
+#include <impl/ltc/deferred_mint_ltc.hpp>  // shares from the miners' solves
 #include <impl/ltc/stale_report.hpp>  // #2250: own orphan/DOA report (share stale_info)
 #include <impl/ltc/node_share_stats.hpp>  // /local_stats node_shares + pplns_window
 #include <impl/ltc/dashboard_found_block.hpp>  // one /recent_blocks row shape: finder + peers
@@ -3066,6 +3067,9 @@ int main(int argc, char* argv[]) {
             std::function<bool(std::chrono::milliseconds)> shutdown_join_lane;     // the DOGE full lane's pool
             std::function<bool(std::chrono::milliseconds)> shutdown_join_compute;  // the sharechain compute thread
             std::function<void()> shutdown_flush;        // the full set's height, the sharechain's flush
+            // The solves that wait for the tracker's lock (made with the
+            // sharechain's mint hook below; null in the other modes).
+            std::shared_ptr<ltc::mint::ShareMints> share_mints;
             // The RPC-mode coin peer and the merged chains' broadcasters (made
             // below): no connection still waits for the pong after a won block;
             // and one line per connection that does.
@@ -3094,6 +3098,10 @@ int main(int argc, char* argv[]) {
                 if (ltc_mweb_ext_poller)
                     ltc_mweb_ext_poller->stop();
                 web_server.stop();
+                // No solve comes in any more. Those that still wait end here,
+                // counted: ioc runs again below, and the tracker goes later.
+                if (share_mints)
+                    share_mints->stop();
                 // A block taken just before: its relay to the coin peers ends
                 // while they are up (bounded); an RPC submit result after it
                 // is not logged.
@@ -8604,253 +8612,38 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
 
-            // Wire the share creation hook so mining_submit() creates a real
-            // V36 share in the tracker and broadcasts it to peers.
-            web_server.get_mining_interface()->set_create_share_fn(
-                [&p2p_node, dev_donation, may_start_chain, mi_for_share_bits, stale_ledger, &embedded_node](const core::MiningInterface::ShareCreationParams& p) -> uint256 {
-                // Counters for periodic status reporting
-                static std::atomic<uint64_t> s_call_count{0};
-                static std::atomic<uint64_t> s_guard_blocked{0};
-                static std::atomic<uint64_t> s_pow_failed{0};
-                static std::atomic<uint64_t> s_created{0};
-                static std::atomic<int64_t>  s_last_report{0};
-
-                uint64_t calls = ++s_call_count;
-                // #2250: dead on arrival when the LTC block changed since the
-                // job (p2pool work.py on_time, PERSIST rule). Read before the
-                // tracker lock is taken (the template has its own mutex).
-                const bool solve_doa = ltc::mint::solve_is_doa(
-                    p.prev_block_hash, mi_for_share_bits->get_current_gbt_prevhash());
-                {
-                    auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
-                    if (now_ns - s_last_report.load() > 60'000'000'000LL) { // every 60s
-                        s_last_report.store(now_ns);
-                        LOG_INFO << "[ShareCreate] calls=" << calls
-                                 << " guard_blocked=" << s_guard_blocked.load()
-                                 << " pow_failed=" << s_pow_failed.load()
-                                 << " created=" << s_created.load();
-                    }
-                }
-
-                try {
-                    // Two bugs being fixed simultaneously:
-                    //   1. tracker_shared_lock() was BLOCKING — when the
-                    //      compute thread held the exclusive lock for a long
-                    //      think+clean cycle, this would freeze the io_context
-                    //      and trip the watchdog (same class as 2026-04-25).
-                    //   2. create_local_share() below calls tracker.add() which
-                    //      mutates m_shares + m_reverse + heads/tails — a WRITE
-                    //      under what was a SHARED lock.  Real data race
-                    //      against the compute thread which also writes during
-                    //      think (drop-tails, prune, attempt_verify).
-                    // Both fixed by taking unique_lock(try_to_lock).  On busy
-                    // we drop the share creation request — the miner will
-                    // submit again, and dropping one request is strictly
-                    // better than 30 s freeze + SIGABRT + losing all state.
-                    std::unique_lock<std::shared_mutex> tracker_lock(
-                        p2p_node->tracker_mutex(), std::try_to_lock);
-                    if (!tracker_lock.owns_lock()) {
-                        ++s_guard_blocked;
-                        static std::atomic<int64_t> s_last_drop{0};
-                        auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
-                        if (now_ns - s_last_drop.load() > 10'000'000'000LL) {
-                            s_last_drop.store(now_ns);
-                            LOG_WARNING << "[Pool] create_share dropped: tracker busy"
-                                        << " (compute thread holds exclusive lock — miner will retry)";
-                        }
-                        return uint256();
-                    }
-                    // A job that builds on no share makes one only while the
-                    // share gate serves and there is no best share. A block
-                    // solved by it is submitted by the caller either way.
-                    if (p.prev_share_hash.IsNull()
-                        && !core::share_gate::solve_makes_share(
-                               true, p2p_node->share_gate_inputs(may_start_chain, tracker_lock))) {
-                        ++s_guard_blocked;
-                        static std::atomic<int64_t> s_last_warn{0};
-                        auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-                        if (now - s_last_warn.load() > 30'000'000'000LL) {
-                            s_last_warn.store(now);
-                            LOG_WARNING << "[Pool] Skipping share: null prev_share_hash"
-                                        << " (chain=" << p2p_node->tracker().chain.size()
-                                        << " verified=" << p2p_node->tracker().verified.size() << ")";
-                        }
-                        return uint256();
-                    }
-                    if (p.prev_share_hash.IsNull()) {
-                        const auto& tracker = p2p_node->tracker();
-                        const auto stored = tracker.chain.size() - tracker.verified.size();
-                        if (stored > 0)
-                            LOG_WARNING << "[Pool] Starting a share chain of this node: " << stored
-                                        << " stored share(s) could not be verified, no peer gave their parents."
-                                        << " They are verified as usual if the parents arrive.";
-                    }
-
-                    // Log chain depth for diagnostics (no guard — p2pool creates
-                    // shares immediately with whatever depth it has)
-                    {
-                        auto& tracker = p2p_node->tracker();
-                        // The first 5 mints only: the depth walk runs for them.
-                        static int depth_log = 0;
-                        if (depth_log < 5 && tracker.chain.contains(p.prev_share_hash)) {
-                            ++depth_log;
-                            auto depth = tracker.chain.get_height(p.prev_share_hash);
-                            LOG_INFO << "[Pool] Creating share at chain depth " << depth
-                                     << " prev=" << p.prev_share_hash.GetHex().substr(0, 16);
-                        }
-                    }
-
-                    // Build SmallBlockHeaderType from Stratum params.
-                    // min_header.m_bits = GBT BLOCK difficulty (the nBits the miner put
-                    // in the 80-byte header). This is different from share.m_bits (share
-                    // chain target). p2pool stores block_bits in min_header.
-                    ltc::coin::SmallBlockHeaderType min_header;
-                    min_header.m_version        = p.block_version;
-                    min_header.m_previous_block  = p.prev_block_hash;
-                    min_header.m_timestamp       = p.timestamp;
-                    min_header.m_bits            = p.block_bits ? p.block_bits : p.bits;
-                    min_header.m_nonce           = p.nonce;
-
-                    // Coinbase scriptSig (BIP34 height + pool identifier)
-                    BaseScript coinbase;
-                    coinbase.m_data = p.coinbase_scriptSig;
-
-                    // Always use the frozen share chain tip from job creation time.
-                    // The ref_hash in the coinbase was computed with this prev_share,
-                    // so create_local_share must use the same value (even if null).
-                    uint256 prev_share = p.prev_share_hash;
-
-                    // Convert merged_addresses map → vector<MergedAddressEntry>
-                    std::vector<ltc::MergedAddressEntry> merged_addrs;
-                    for (const auto& [chain_id, script] : p.merged_addresses) {
-                        ltc::MergedAddressEntry entry;
-                        entry.m_chain_id = chain_id;
-                        entry.m_script.m_data = script;
-                        merged_addrs.push_back(std::move(entry));
-                    }
-
-                    // Determine stale_info
-                    ltc::StaleInfo stale = ltc::StaleInfo::none;
-                    if (p.stale_info == 253)      stale = ltc::StaleInfo::orphan;
-                    else if (p.stale_info == 254)  stale = ltc::StaleInfo::doa;
-
-                    // tracker_lock (exclusive unique_lock, try_to_lock) acquired at top of try block.
-
-                    // Pass frozen fields from template time so ref_hash matches coinbase.
-                    uint256 share_hash = ltc::create_local_share(
-                        p2p_node->tracker(),
-                        p2p_node->coin_params(),
-                        min_header,
-                        coinbase,
-                        p.subsidy,
-                        prev_share,
-                        p.merkle_branches,
-                        p.payout_script,
-                        // The job's donation (a split job), else --give-author's:
-                        // the one its ref_hash committed to.
-                        core::job_share_donation(p.share_donation, dev_donation),
-                        merged_addrs,
-                        stale,
-                        p.segwit_active,
-                        p.witness_commitment_hex,
-                        p.message_data,
-                        p.full_coinbase_bytes,
-                        p.witness_root,
-                        p.has_frozen_fields ? p.frozen_max_bits : 0,
-                        p.has_frozen_fields ? p.frozen_bits : 0,
-                        p.frozen_absheight,
-                        p.frozen_abswork,
-                        p.frozen_far_share_hash,
-                        p.frozen_timestamp,
-                        p.frozen_merged_payout_hash,
-                        p.has_frozen_fields,
-                        p.frozen_merkle_branches,
-                        p.frozen_witness_root,
-                        p.frozen_merged_coinbase_info,
-                        p.share_version,
-                        p.desired_version);
-
-                    // Only broadcast if self-validation passed (non-null hash)
-                    if (share_hash.IsNull()) {
-                        ++s_pow_failed;
-                        return uint256();  // share failed PoW or validation; don't broadcast
-                    }
-                    // #2250: remember the mint (p2pool work.py my_share_hashes,
-                    // my_doa_share_hashes) with the byte it announces.
-                    stale_ledger->record_mint(share_hash, solve_doa, stale);
-                    // Into LevelDB like a received share (a restart then
-                    // reloads our own shares too).
-                    if (!p2p_node->persist_local_share(share_hash))
-                        LOG_DEBUG_POOL << "[Pool] local share " << share_hash.GetHex().substr(0, 16)
-                                       << " not stored (no LevelDB)";
-                    ++s_created;
-
-                    // Compute the GOT SHARE! prev-age WHILE we still hold the
-                    // exclusive tracker_lock: chain.get(prev_share) dereferences a
-                    // node the compute-thread clean_tracker() could otherwise prune
-                    // mid-read (kr1z1s SIGSEGV class). Log is emitted after unlock.
-                    std::string age_str;
-                    if (!prev_share.IsNull() && p2p_node->tracker().chain.contains(prev_share)) {
-                        try {
-                            uint32_t prev_ts = 0;
-                            p2p_node->tracker().chain.get(prev_share).share.invoke([&](auto* s) {
-                                prev_ts = s->m_timestamp;
-                            });
-                            if (prev_ts > 0) {
-                                double age = static_cast<double>(p.timestamp) - static_cast<double>(prev_ts);
-                                std::ostringstream os;
-                                os << std::fixed << std::setprecision(2) << age << "s";
-                                age_str = os.str();
-                            }
-                        } catch (...) {}
-                    }
-
-                    // #878/#881: DROP the exclusive tracker_lock BEFORE calling
-                    // broadcast_share / notify_local_share. Both re-acquire the
-                    // tracker mutex via std::try_to_lock (shared and unique
-                    // respectively); while THIS thread still holds it exclusively
-                    // that try_to_lock ALWAYS fails, so broadcast_share silently
-                    // deferred every local share and notify_local_share skipped
-                    // its inline attempt_verify — both were permanently dead code.
-                    // Mirrors the release-order fix in main_btc.cpp. All chain
-                    // reads/mutations above are complete at this point.
-                    tracker_lock.unlock();
-
-                    // G2 fill-budget settle: the one debit, when a share is
-                    // FOUND (DOA/orphan too). Before notify_local_share() so
-                    // the refresh it triggers already sees the advanced ramp.
-                    // Embedded only; RPC mode has no budget (deferred).
-                    if (embedded_node)
-                        embedded_node->settle_found_share(p.merkle_branches);
-
-                    // Broadcast to all connected peers
-                    try {
-                        p2p_node->post_broadcast_share(share_hash);
-                    } catch (const std::exception& e) {
-                        LOG_ERROR << "post_broadcast_share failed: " << e.what();
-                    }
-
-                    // CRITICAL: Update best share immediately so refresh_work()
-                    // sends new mining.notify to miners. Without this, the miner
-                    // keeps working on the old chain tip and creates duplicate
-                    // shares at the same height (self-orphaning).
-                    // p2pool does this via set_best_share() → work_event.
-                    // notify_local_share() verifies the minted share inline
-                    // (tracker try-lock) and kicks a think() cycle on the io
-                    // thread, which elects it.
-                    p2p_node->notify_local_share(share_hash);
-
-                    // p2pool format: GOT SHARE! addr.worker hash prev age
-                    LOG_INFO << "GOT SHARE! " << p.miner_address
-                             << " " << share_hash.GetHex().substr(0, 8)
-                             << " prev " << prev_share.GetHex().substr(0, 8)
-                             << (age_str.empty() ? "" : " age " + age_str);
-                    return share_hash;
-                } catch (const std::exception& e) {
-                    LOG_ERROR << "create_share_fn failed (before broadcast): " << e.what();
-                }
-                return uint256();
+            // A solve that meets the share target becomes a share in the
+            // tracker and goes to the peers. The try for the tracker's lock,
+            // the queue behind it and the counters: deferred_mint_ltc.hpp.
+            ltc::mint::MintDeps mint_deps;
+            mint_deps.may_start_chain = may_start_chain;
+            mint_deps.dev_donation = dev_donation;
+            mint_deps.ledger = stale_ledger;
+            mint_deps.settle_found_share = [&embedded_node](const std::vector<uint256>& branch) {
+                if (embedded_node)
+                    embedded_node->settle_found_share(branch);
+            };
+            share_mints = std::make_shared<ltc::mint::ShareMints>(
+                ioc,
+                [&p2p_node, mint_deps](const ltc::mint::DeferredSolve& s, const core::MintAttempt& a) {
+                    return ltc::mint::mint_solve_once(*p2p_node, mint_deps, s, a);
+                },
+                [&p2p_node]() { p2p_node->kick_think(); });
+            share_mints->bind_owner_thread();   // this thread runs ioc
+            p2p_node->set_deferred_mint_drain([w = std::weak_ptr<ltc::mint::ShareMints>(share_mints)]() {
+                if (auto m = w.lock())
+                    m->drain();
             });
+            web_server.get_mining_interface()->set_create_share_fn(
+                [share_mints, mi_for_share_bits](const core::MiningInterface::ShareCreationParams& p) -> uint256 {
+                    // #2250: dead on arrival when the LTC block changed since the
+                    // job (p2pool work.py on_time, PERSIST rule). Read once, as
+                    // the solve comes in, before any try for the tracker lock
+                    // (the template has its own mutex).
+                    const bool solve_doa = ltc::mint::solve_is_doa(
+                        p.prev_block_hash, mi_for_share_bits->get_current_gbt_prevhash());
+                    return share_mints->on_solve(ltc::mint::DeferredSolve{p, solve_doa});
+                });
 
           } else if (custodial_mode) {
             // ─── CUSTODIAL MODE: all coinbase to --address ─────────────────
@@ -11578,6 +11371,8 @@ int main(int argc, char* argv[]) {
                     hb_monitor->store(now_ms());
                     monitor_timer->expires_after(std::chrono::seconds(30));
                     monitor_timer->async_wait(monitor_tick);
+                    if (share_mints)
+                        share_mints->log_counts();
                     try {
                         auto best = p2p_node->best_share_hash();
                         if (!best.IsNull()) {

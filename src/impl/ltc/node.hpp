@@ -1362,7 +1362,8 @@ public:
     /// try-lock) and kicks a think() cycle on the io thread (kick_think), which
     /// elects it and refreshes the miners' work.
     /// p2pool equivalent: set_best_share() → work_event.happened().
-    void notify_local_share(const uint256& share_hash);
+    /// `think` false: the caller kicks one cycle for several shares.
+    void notify_local_share(const uint256& share_hash, bool think = true);
 
     /// Start a think() cycle from any thread. run_think() runs on the io
     /// thread: inline when already there (stratum), posted otherwise (the HTTP
@@ -1380,6 +1381,13 @@ public:
     /// Drain share batches queued while think() held the tracker mutex.
     /// Called on the IO thread after think() releases the lock.
     void drain_pending_adds();
+
+    /// Run in the IO phase of every think and clean, once the lock is free and
+    /// the miners have their new work, before the peers' queued batches: the
+    /// solves that waited for the lock (deferred_mint_ltc.hpp). Null: none.
+    /// IO thread.
+    void set_deferred_mint_drain(std::function<void()> fn) { m_deferred_mint_drain = std::move(fn); }
+    void run_deferred_mint_drain();
 
     /// p2pool-style heartbeat: chain height, local/pool hashrate, orphan/DOA stats.
     /// Runs on a separate 30s timer — diagnostic only, not consensus-critical.
@@ -1503,6 +1511,7 @@ protected:
     std::atomic<uint64_t> m_broadcast_acquired{0};
     std::atomic<uint64_t> m_broadcast_reached_send{0};
     std::atomic<uint64_t> m_think_kicks_posted{0};   // kick_think() posts (see the accessor)
+    std::function<void()> m_deferred_mint_drain;     // set_deferred_mint_drain(); IO thread
     // broadcast_bestblock: the peer walk, io thread only (or inline without an
     // io_context), how many times it ran and on which thread it last ran (read
     // by tests after the walk's thread has finished).

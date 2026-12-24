@@ -535,8 +535,18 @@ TEST(RedistributeSplit, MainLtcHandsTheJobsDonationToTheRefHashAndTheShare)
     EXPECT_EQ(occurrences(src, "params.donation = core::job_share_donation(share_donation, dev_donation);"), 1u);
     EXPECT_EQ(assignments(src, "target_in.donation_percent"), 1u);
     EXPECT_EQ(occurrences(src, "target_in.donation_percent = core::job_share_donation_pct(share_donation, dev_donation);"), 1u);
-    EXPECT_EQ(occurrences(src, "core::job_share_donation(p.share_donation, dev_donation),"), 1u)
-        << "the create_share lambda mints with the job's donation";
+    // The mint itself: impl/ltc/deferred_mint_ltc.hpp.
+    std::ifstream mint_in(std::string(C2POOL_IMPL_DIR) + "/ltc/deferred_mint_ltc.hpp");
+    ASSERT_TRUE(mint_in.good());
+    std::stringstream mint_ss;
+    mint_ss << mint_in.rdbuf();
+    const std::string mint = code_without_comments_or_spaces(mint_ss.str());
+    EXPECT_EQ(occurrences(mint, "core::job_share_donation(p.share_donation, deps.dev_donation),"), 1u)
+        << "the share is made with the job's donation";
+    EXPECT_EQ(occurrences(mint, "job_share_donation("), 1u);
+    EXPECT_EQ(occurrences(mint, "job_share_donation(std::nullopt"), 0u);
+    EXPECT_EQ(occurrences(src, "job_share_donation(p.share_donation"), 0u) << "no other mint in main_ltc.cpp";
+    EXPECT_EQ(occurrences(src, "mint_deps.dev_donation = dev_donation;"), 1u);
     EXPECT_EQ(occurrences(src, "job_share_donation(std::nullopt"), 0u);
     EXPECT_EQ(occurrences(src, "job_share_donation_pct(std::nullopt"), 0u);
     EXPECT_EQ(occurrences(src, "65535.0 * dev_donation"), 0u) << "the --give-author formula is core::job_share_donation's";
