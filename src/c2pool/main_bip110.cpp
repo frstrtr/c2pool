@@ -48,6 +48,7 @@
 #include <impl/bip110/coin/utxo_reorg.hpp>         // GAP4 reorg-blindness fix
 #include <impl/bip110/coin/utxo_follow.hpp>        // UtxoFollower: the UTXO view on the active chain (keep, catch up, re-anchor)
 #include <impl/bip110/stratum/work_source.hpp>
+#include <impl/bip110/stratum/found_block_relay.hpp>   // won blocks: relay + record, the found-block hook
 #include <impl/bip110/stratum/sharechain_wiring.hpp>   // mint_submitted_share, job_ref_hash (the sharechain seams)
 #ifdef C2POOL_BIP110_TEST_SEAMS
 #error "test seam must not be compiled into c2pool-bip110"
@@ -424,39 +425,39 @@ int run_embedded(bool coin_p2p_discover,
     // coin P2P (submit_block_with_fallback: P2P relay + optional submitblock RPC
     // backup). The work source serves coinbase-only jobs, validates shares with
     // an independent BLAKE2b recompute, and dispatches block-target hits here.
-    // ── #995-shape found-block PRODUCER slot (dashboard telemetry) ──────────
-    // Fired from stratum_submit_fn right after a won block is dispatched, this
-    // records the block into the MiningInterface for the /recent_blocks card +
-    // the confirm/orphan verdict lane (set_block_verify_fn below). Declared here
-    // so the stratum submit path can fire it; BOUND later inside the web-server
-    // wiring where the MiningInterface (mi) is live. Empty until bound and when
-    // the dashboard is off → a no-op. TELEMETRY ONLY: strictly downstream of the
-    // block submit, never gates broadcast/mint/target/payout, zero consensus.
-    auto found_block_report =
-        std::make_shared<std::function<
-            void(const std::vector<unsigned char>&, uint32_t)>>();
-
-    auto stratum_submit_fn =
-        [primary_relay, &coin_broadcaster_full, found_block_report](
-            const std::vector<unsigned char>& block_bytes, uint32_t height) -> bool {
-            LOG_INFO << "[EMB-BIP110] submitting won block height=" << height
-                     << " bytes=" << block_bytes.size();
-            // FLAG-ON: route through the found-block keystone — ARM A fans the
-            // block to every live NODE_BLAKE2B fan-out peer, ARM B is the
-            // primary relay (the coin peer pool, then coin_node's
-            // submit_block_with_fallback: primary relay + optional RPC).
-            // FLAG-OFF: coin_broadcaster_full is null -> the primary relay alone.
-            const bool reached = coin_broadcaster_full
+    // ── Won blocks (stratum/found_block_relay.hpp) ──────────────────────────
+    // One pair of sinks for the two sources of a won block: this node's own
+    // miner (stratum_submit_fn below) and a share of any pool node (the
+    // tracker's found-block hook, bound with the sharechain node). The marks
+    // keep a block that both report to one relay and one record.
+    auto won_blocks = std::make_shared<bip110::stratum::WonBlockSinks>();
+    // FLAG-ON: route through the found-block keystone — ARM A fans the
+    // block to every live NODE_BLAKE2B fan-out peer, ARM B is the
+    // primary relay (the coin peer pool, then coin_node's
+    // submit_block_with_fallback: primary relay + optional RPC).
+    // FLAG-OFF: coin_broadcaster_full is null -> the primary relay alone.
+    won_blocks->relay =
+        [primary_relay, &coin_broadcaster_full](const std::vector<unsigned char>& block_bytes) -> bool {
+            return coin_broadcaster_full
                 ? coin_broadcaster_full->on_block_found(block_bytes).reached_network()
                 : primary_relay(block_bytes);
-            // TELEMETRY (dashboard only, downstream of submit): record the won
-            // block so the found-blocks card + confirm/orphan lane observe it.
-            // The block met block target (independent BLAKE2b recompute upstream)
-            // → it is a real found block; the verdict poller resolves whether it
-            // actually buried on-chain. Never gates the submit above.
-            if (found_block_report && *found_block_report)
-                (*found_block_report)(block_bytes, height);
-            return reached;
+        };
+    // won_blocks->record is the #995-shape found-block PRODUCER slot (dashboard
+    // telemetry): the block's row on the /recent_blocks card + the
+    // confirm/orphan verdict lane (set_block_verify_fn below). BOUND later
+    // inside the web-server wiring where the MiningInterface (mi) is live.
+    // Empty until bound and when the dashboard is off → a no-op. TELEMETRY
+    // ONLY: strictly downstream of the block submit, never gates
+    // broadcast/mint/target/payout, zero consensus.
+
+    auto stratum_submit_fn =
+        [won_blocks](const std::vector<unsigned char>& block_bytes, uint32_t height) -> bool {
+            LOG_INFO << "[EMB-BIP110] submitting won block height=" << height
+                     << " bytes=" << block_bytes.size();
+            // Relay, then the row: the block met block target (independent
+            // BLAKE2b recompute upstream) → it is a real found block; the
+            // verdict poller resolves whether it actually buried on-chain.
+            return bip110::stratum::submit_won_block(*won_blocks, block_bytes, height);
         };
     auto work_source = std::make_shared<bip110::stratum::Bip110WorkSource>(
         header_chain, /*is_testnet=*/false, std::move(stratum_submit_fn));
@@ -640,8 +641,8 @@ int run_embedded(bool coin_p2p_discover,
         // The removal watcher is registered here: after the node's own (its
         // constructor), on this thread, before the IO context runs and so
         // before the first think.
-        // TODO(#1830 slice 2): record blocks found by a peer's share, and keep
-        // this lane's found-block rows across restarts.
+        // TODO(#1830 slice 2): the round segment of a block found by a peer's
+        // share, and keep this lane's found-block rows across restarts.
         {
             // One store per sharechain net: a mark of one chain never meets
             // the shares of another.
@@ -824,6 +825,12 @@ int run_embedded(bool coin_p2p_discover,
 
         LOG_INFO << "[EMB-BIP110] M3 PR-C ref-commitment wired (best_share + ref_hash;"
                     " coinbase carries the v36 ref_hash, mint has_frozen=TRUE)";
+
+        // The found-block hook: a share of any pool node that solves a block is
+        // rebuilt into the block, checked against the header chain, relayed
+        // through won_blocks and recorded. Bound before the first peer is
+        // dialed; taken off after the io loop ends.
+        bip110::stratum::bind_found_block_relay(*sharechain_node, header_chain, ioc, won_blocks);
 
         // FINDING C — arm the standalone periodic verified-flush timer so a
         // low-share-rate / idle node persists recent verified shares on a fixed
@@ -2704,9 +2711,11 @@ int run_embedded(bool coin_p2p_discover,
             // (SHA256d below the fork, BLAKE2b v2 at/after), computed the SAME way
             // header_chain stores block_hash, so the verdict fn resolves this exact
             // row. Reading the leading header off the won block bytes yields the
-            // identity. this_node: the stratum work source built + dispatched it.
-            *found_block_report =
-                [mi](const std::vector<unsigned char>& block_bytes, uint32_t height) {
+            // identity. this_node: the stratum work source built + dispatched it,
+            // now; sharechain_peer: a share of another node solved it, at its
+            // header's time.
+            won_blocks->record =
+                [mi](const std::vector<unsigned char>& block_bytes, uint32_t height, bool found_here) {
                     bip110::coin::BlockHeaderType hdr;
                     try {
                         PackStream ps(block_bytes);
@@ -2720,7 +2729,8 @@ int run_embedded(bool coin_p2p_discover,
                     if (id == uint256::ZERO) return;  // unsupported layout: no key
                     mi->record_found_block(
                         static_cast<uint64_t>(height), id,
-                        static_cast<uint64_t>(std::time(nullptr)),
+                        found_here ? static_cast<uint64_t>(std::time(nullptr))
+                                   : static_cast<uint64_t>(bip110::coin::block_time(hdr)),
                         /*chain=*/"BIP110", /*miner=*/"",
                         /*share_hash=*/id.GetHex(),
                         mi->get_network_difficulty(), /*share_difficulty=*/0.0,
@@ -2731,7 +2741,8 @@ int run_embedded(bool coin_p2p_discover,
                         // block's luck was measured against one node's
                         // miners, not the pool.
                         /*pool_hashrate=*/0.0, /*subsidy=*/0,
-                        core::MiningInterface::BlockAuthorship::this_node);
+                        found_here ? core::MiningInterface::BlockAuthorship::this_node
+                                   : core::MiningInterface::BlockAuthorship::sharechain_peer);
                     mi->schedule_block_verification(id.GetHex());
                     LOG_INFO << "[EMB-BIP110] recorded found block h=" << height
                              << " id=" << id.GetHex().substr(0, 16)
@@ -2984,6 +2995,10 @@ int run_embedded(bool coin_p2p_discover,
 
     LOG_INFO << "[EMB-BIP110] entering io loop";
     ioc.run();
+    // No handler runs any more. A think() may still end on the compute thread:
+    // the found-block hook comes off before anything it uses is destroyed.
+    if (sharechain_node)
+        bip110::stratum::unbind_found_block_relay(*sharechain_node);
     (void)keepalive; (void)tip_ka; (void)resolve_keepalive;
     return 0;
 }

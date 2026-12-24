@@ -222,7 +222,7 @@ public:
 
     int64_t time_seen{0};
     int32_t naughty{0};
-    bool    is_block_solution{false};  // pow_hash <= block_target (set during init_verify)
+    bool    is_block_solution{false};  // solved a block at the network's bits (ShareTracker::check_verified_block_solution)
     uint256 pow_hash;                  // BLAKE2b block-identity hash, cached at reception
 
     ShareIndex() : base_index(), work(0), min_work(0) {}
