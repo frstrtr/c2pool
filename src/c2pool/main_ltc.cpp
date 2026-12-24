@@ -100,6 +100,8 @@
 
 // Block explorer JSON serializer
 #include <impl/ltc/coin/block_json.hpp>
+#include <impl/ltc/coin/won_block_hash.hpp> // the won block's name in the stop's lines
+#include <core/coin/won_block_drain.hpp>       // the stop waits for the coin peers' answers
 
 // UTXO bootstrap pipeline (ordered block download for cold-start sync)
 #include <core/coin/block_bootstrapper.hpp>
@@ -3041,13 +3043,17 @@ int main(int argc, char* argv[]) {
             constexpr auto CHECKS_DEADLINE = std::chrono::seconds(3);
             // One fetch of the MWEB extension poller: its stop() waits for it.
             static constexpr auto MWEB_EXT_FETCH_TIMEOUT = std::chrono::milliseconds(3000);
+            // The block relays' threads, then ioc run again until each coin
+            // peer a won block went to has answered the ping after it
+            // (core/coin/won_block_drain.hpp): one bound for both.
+            constexpr auto WON_BLOCK_RELAYS_LIMIT = std::chrono::seconds(4);
             // Steps 1 and 2 of the shutdown, each at its own bound, one after
             // the other. Past the sum a step without one hangs, and the watch
             // ends the process. A service manager's stop timeout has to be
             // longer; the shortest we know of is 30 s.
             constexpr std::chrono::milliseconds STOPPING_LIMIT =
                 MWEB_EXT_FETCH_TIMEOUT   // the poller
-                + POOLS_DEADLINE         // the block relays
+                + WON_BLOCK_RELAYS_LIMIT // the block relays and their coin peers
                 + CHECKS_DEADLINE        // the MWEB check, the script workers
                 + POOLS_DEADLINE         // the header pools
                 + POOLS_DEADLINE         // the DOGE full set's lane
@@ -3060,6 +3066,11 @@ int main(int argc, char* argv[]) {
             std::function<bool(std::chrono::milliseconds)> shutdown_join_lane;     // the DOGE full lane's pool
             std::function<bool(std::chrono::milliseconds)> shutdown_join_compute;  // the sharechain compute thread
             std::function<void()> shutdown_flush;        // the full set's height, the sharechain's flush
+            // The RPC-mode coin peer and the merged chains' broadcasters (made
+            // below): no connection still waits for the pong after a won block;
+            // and one line per connection that does.
+            std::function<bool()> shutdown_won_settled;
+            std::function<std::vector<std::string>()> shutdown_won_wait_texts;
             // #1830 round segments of found blocks (display only;
             // impl/ltc/round_segment_wiring.hpp). Set with the found-block
             // store below; null when that store does not open.
@@ -3086,7 +3097,35 @@ int main(int argc, char* argv[]) {
                 // A block taken just before: its relay to the coin peers ends
                 // while they are up (bounded); an RPC submit result after it
                 // is not logged.
-                const bool block_relays_done = web_server.get_mining_interface()->drain_block_relays(POOLS_DEADLINE);
+                const auto relays_until = std::chrono::steady_clock::now() + WON_BLOCK_RELAYS_LIMIT;
+                const bool block_relays_done = web_server.get_mining_interface()->drain_block_relays(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(WON_BLOCK_RELAYS_LIMIT));
+                // The relays sent on their own threads (joined above) or on the
+                // caller's; none is queued on ioc. ioc.run() has returned: run
+                // it again until every coin peer a won block went to has
+                // answered the ping after it (its requests for the block are
+                // answered meanwhile), in what is left of the same bound, while
+                // the coin peers are still up.
+                {
+                    const auto left = std::max(std::chrono::milliseconds(0),
+                        std::chrono::duration_cast<std::chrono::milliseconds>(relays_until - std::chrono::steady_clock::now()));
+                    const auto won_blocks_settled = [&]() {
+                        return (!embedded_broadcaster || embedded_broadcaster->won_blocks_settled())
+                            && (!shutdown_won_settled || shutdown_won_settled());
+                    };
+                    const core::coin::WonBlockPosts none_posted;
+                    if (!core::coin::drain_won_block_posts(ioc, none_posted, won_blocks_settled, left)) {
+                        LOG_ERROR << "Shutdown: a coin peer has not answered the ping after a won block within "
+                                  << std::chrono::duration_cast<std::chrono::milliseconds>(WON_BLOCK_RELAYS_LIMIT).count()
+                                  << " ms";
+                        if (embedded_broadcaster)
+                            for (const auto& line : embedded_broadcaster->won_block_wait_texts())
+                                LOG_ERROR << "Shutdown: " << line;
+                        if (shutdown_won_wait_texts)
+                            for (const auto& line : shutdown_won_wait_texts())
+                                LOG_ERROR << "Shutdown: " << line;
+                    }
+                }
                 // The mining interface's background threads run this scope's
                 // callbacks (the PPLNS walk: a detached thread read a freed
                 // MiningInterface at teardown, r16 live harness).
@@ -6497,8 +6536,14 @@ int main(int argc, char* argv[]) {
                     LOG_INFO << "[EMB-LTC] Block relay triggered: " << full_block_hex.size() / 2 << " bytes";
                     try {
                         auto block_bytes = ParseHex(full_block_hex);
-                        embedded_broadcaster->submit_block_raw(block_bytes);
-                        LOG_INFO << "[EMB-LTC] Block relayed to P2P peers successfully";
+                        // At once, on this thread; the coin driver's lock orders
+                        // the send with its connection's changes on ioc.
+                        const size_t peers = embedded_broadcaster->submit_block_raw(block_bytes);
+                        if (peers == 0)
+                            LOG_ERROR << "[EMB-LTC] won block " << ltc::coin::won_block_hash_hex(block_bytes)
+                                      << " reached no coin peer";
+                        else
+                            LOG_INFO << "[EMB-LTC] Block relayed to " << peers << " P2P peer(s)";
                     } catch (const std::exception& e) {
                         LOG_WARNING << "[EMB-LTC] P2P block relay FAILED: " << e.what();
                     }
@@ -6508,7 +6553,9 @@ int main(int argc, char* argv[]) {
                 web_server.set_on_block_relay([&coin_p2p](const std::string& full_block_hex) {
                     try {
                         auto block_bytes = ParseHex(full_block_hex);
-                        coin_p2p->submit_block_raw(block_bytes);
+                        if (!coin_p2p->submit_block_raw(block_bytes))
+                            LOG_ERROR << "won block " << ltc::coin::won_block_hash_hex(block_bytes)
+                                      << " reached no coin peer (P2P relay)";
                     } catch (const std::exception& e) {
                         LOG_WARNING << "P2P block relay failed: " << e.what();
                     }
@@ -8938,6 +8985,25 @@ int main(int argc, char* argv[]) {
                 doge_full->stopping = true;
                 return checks_done;
             };
+            // Read by the stop's won-block drain, before the broadcasters stop.
+            shutdown_won_settled = [&coin_p2p, &merged_broadcasters]() {
+                if (coin_p2p && coin_p2p->won_block_waiting())
+                    return false;
+                for (const auto& [chain_id, b] : merged_broadcasters)
+                    if (b && !b->won_blocks_settled())
+                        return false;
+                return true;
+            };
+            shutdown_won_wait_texts = [&coin_p2p, &merged_broadcasters]() {
+                std::vector<std::string> out;
+                if (coin_p2p && coin_p2p->won_block_waiting())
+                    out.push_back(coin_p2p->won_block_wait_text());
+                for (const auto& [chain_id, b] : merged_broadcasters)
+                    if (b)
+                        for (auto& line : b->won_block_wait_texts())
+                            out.push_back(std::move(line));
+                return out;
+            };
             shutdown_join_lane = [&doge_full_pool](std::chrono::milliseconds d) {
                 return !doge_full_pool || core::stop_and_join_within(doge_full_pool, d);
             };
@@ -11175,9 +11241,9 @@ int main(int argc, char* argv[]) {
                                 auto block_bytes = ParseHex(block_hex);
                                 const size_t peers = it->second->submit_block_raw(block_bytes);
                                 if (peers == 0)
-                                    LOG_WARNING << "[MM:" << it->second->symbol()
-                                                << "] found block relayed to NO peers ("
-                                                << block_bytes.size() << " bytes)";
+                                    LOG_ERROR << "[MM:" << it->second->symbol() << "] won block "
+                                              << ltc::coin::won_block_hash_hex(block_bytes)
+                                              << " reached no coin peer (" << block_bytes.size() << " bytes)";
                                 else
                                     LOG_INFO << "[MM:" << it->second->symbol() << "] found block relayed to "
                                              << peers << " peers (" << block_bytes.size() << " bytes)";
