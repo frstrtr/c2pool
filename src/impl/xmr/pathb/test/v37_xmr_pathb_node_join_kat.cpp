@@ -5484,10 +5484,10 @@ void oldkept() {
     ChainShape sb;
     sb.nonce0 = 7430000;
     KatNode a(net, kJ);
-    ChainShape many;  // the first 50 bins have shares of twenty payees, all later ones of four
+    ChainShape many;  // the first 15 bins have shares of twenty payees, all later ones of four: none that the join fetches
     many.payees = 20;
-    grow(a, 600, many);
-    grow(a, 2400);
+    grow(a, 180, many);
+    grow(a, 2820);
     const pb::Hash32 fork = at_pos(a, 3000);
     KatNode b(a);
     grow(a, 1200);
