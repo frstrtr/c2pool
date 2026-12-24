@@ -79,6 +79,7 @@
 #include <impl/ltc/coin/p2p_node.hpp>
 #include <impl/ltc/coin/transaction.hpp>
 #include <impl/ltc/coin/won_block_hash.hpp>
+#include <impl/bitcoin_family/test/relayed_block_answers.hpp>
 #include <c2pool/merged/coin_broadcaster.hpp>
 #include <core/coin/won_block_drain.hpp>
 #include <core/hash.hpp>
@@ -526,6 +527,66 @@ TEST(LtcWonBlockDelivery, BGetblocktxnIsAnsweredBeforeTheDrainEnds)
     ASSERT_GE(second_pong_at.load(), 0);
     EXPECT_GE(end, second_pong_at.load()) << "not before the pong to the ping after the answer";
     EXPECT_EQ(leg.d->won_block_state(), WonState::Delivered);
+}
+
+// (B2) Each relay of a block opens one answer to getblocktxn and one to getdata
+// (relayed_block_answers.hpp). `services`: the peer's; they set `type`, the type
+// of the getdata that is answered.
+void each_relay_opens_one_answer_to_each_request(uint64_t services, uint32_t type)
+{
+    LegSpec spec;
+    spec.hogex = false;
+    spec.services = services;
+    WonBlockLeg leg(spec);
+    ASSERT_TRUE(leg.ready);
+    leg.ioc.restart();
+    IoRunner run(leg.ioc);
+    const BlockType blocks[] = {a_block(31, false), a_block(32, false)};
+    bitcoin_family::test::RelayedBlockPeer p;
+    p.relay = [&](int b) { on_io(leg.ioc, [&] { leg.d->submit_block_raw(bytes_of(blocks[b])); }); };
+    p.relay_full = [&](int b) { on_io(leg.ioc, [&] { leg.d->submit_block_full(bytes_of(blocks[b])); }); };
+    p.getblocktxn = [&](int b, std::vector<uint32_t> indexes) {
+        ltc::coin::BlockTransactionsRequest req;
+        req.blockhash = hash_of(blocks[b]);
+        req.indexes = std::move(indexes);
+        leg.peer.send(p2p::message_getblocktxn::make_raw(req));
+    };
+    p.getdata = [&](int b, int times) {
+        leg.peer.send(p2p::message_getdata::make_raw(std::vector<p2p::inventory_type>(
+            static_cast<size_t>(times),
+            p2p::inventory_type(static_cast<p2p::inventory_type::inv_type>(type), hash_of(blocks[b])))));
+    };
+    uint64_t ping = 0, fence = 0;
+    p.pong = [&] { leg.peer.send(p2p::message_pong::make_raw(ping)); };
+    p.sent = [&] {
+        leg.peer.send(p2p::message_ping::make_raw(++fence));
+        bitcoin_family::test::Commands out;
+        Frame f;
+        while (leg.peer.read_frame(f, 30s)) {
+            if (f.cmd == "pong")
+                return out;
+            if (f.cmd == "ping")
+                ping = parse<p2p::message_ping>(f).m_nonce;
+            out.push_back(f.cmd);
+        }
+        out.push_back("no answer to the ping");
+        return out;
+    };
+    p.waiting = [&] {
+        bool waits = false;
+        on_io(leg.ioc, [&] { waits = leg.d->won_block_waiting(); });
+        return waits;
+    };
+    for (const auto& c : bitcoin_family::test::relayed_block_answers(p))
+        EXPECT_TRUE(c.ok) << c.what;
+}
+TEST(LtcWonBlockDelivery, BEachRelayOpensOneAnswerToEachRequest)
+{
+    each_relay_opens_one_answer_to_each_request(LegSpec().services, MSG_MWEB_BLOCK);
+}
+TEST(LtcWonBlockDelivery, BEachRelayOpensOneAnswerToEachRequestOfAWitnessPeer)
+{
+    each_relay_opens_one_answer_to_each_request(NODE_NETWORK | NODE_WITNESS, MSG_WITNESS_BLOCK);
 }
 
 // (C) DOGE: no compact blocks, the block in the form it was sent (MSG_BLOCK).

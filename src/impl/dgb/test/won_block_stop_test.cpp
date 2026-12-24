@@ -57,6 +57,7 @@
 #include <impl/dgb/coin/p2p_node.hpp>
 #include <impl/dgb/coin/stratum_won_block.hpp>
 #include <impl/dgb/coin/won_block_hash.hpp>
+#include <impl/bitcoin_family/test/relayed_block_answers.hpp>
 
 #ifndef DGB_MAIN_SRC
 #error "DGB_MAIN_SRC must be defined by CMake to the path of src/c2pool/main_dgb.cpp"
@@ -795,6 +796,56 @@ TEST(DgbWonBlockDelivery, ASecondWonBlockOnTheConnectionIsServedToo)
     EXPECT_EQ(blocks2.load(), 1) << "the second won block was not served";
     EXPECT_TRUE(same2.load()) << "the served body is not the second block's bytes";
     EXPECT_EQ(leg.pp->driver().won_block_state(), WonState::Delivered);
+}
+
+// Each relay of a block opens one answer to getblocktxn and one to getdata
+// (relayed_block_answers.hpp).
+TEST(DgbWonBlockDelivery, EachRelayOpensOneAnswerToEachRequest)
+{
+    QuietLog quiet;
+    WonBlockLeg leg;
+    ASSERT_TRUE(leg.ready);
+    leg.ioc.restart();
+    IoRunner run(leg.ioc);
+    BlockType blocks[2];
+    const std::vector<unsigned char> bytes[] = {witness_block_bytes(31, &blocks[0]),
+                                                witness_block_bytes(32, &blocks[1])};
+    bitcoin_family::test::RelayedBlockPeer p;
+    p.relay = [&](int b) { on_io(leg.ioc, [&] { leg.drv->submit_block_raw(bytes[b]); }); };
+    p.relay_full = [&](int b) { on_io(leg.ioc, [&] { leg.drv->submit_block_full(bytes[b]); }); };
+    p.getblocktxn = [&](int b, std::vector<uint32_t> indexes) {
+        dgb::coin::BlockTransactionsRequest req;
+        req.blockhash = hash_of(blocks[b]);
+        req.indexes = std::move(indexes);
+        leg.peer.send(p2p::message_getblocktxn::make_raw(req));
+    };
+    p.getdata = [&](int b, int times) {
+        leg.peer.send(p2p::message_getdata::make_raw(std::vector<p2p::inventory_type>(
+            static_cast<size_t>(times), p2p::inventory_type(p2p::inventory_type::witness_block, hash_of(blocks[b])))));
+    };
+    uint64_t ping = 0, fence = 0;
+    p.pong = [&] { leg.peer.send(p2p::message_pong::make_raw(ping)); };
+    p.sent = [&] {
+        leg.peer.send(p2p::message_ping::make_raw(++fence));
+        bitcoin_family::test::Commands out;
+        Frame f;
+        while (leg.peer.read_frame(f, 30s)) {
+            if (f.cmd == "pong")
+                return out;
+            if (f.cmd == "ping")
+                ping = nonce_of(f);
+            out.push_back(f.cmd);
+        }
+        out.push_back("no answer to the ping");
+        return out;
+    };
+    p.waiting = [&] {
+        bool waits = false;
+        on_io(leg.ioc, [&] { waits = leg.drv->won_block_waiting(); });
+        return waits;
+    };
+    for (const auto& c : bitcoin_family::test::relayed_block_answers(p))
+        EXPECT_TRUE(c.ok) << c.what;
 }
 
 // (3) main_dgb's stop: the order itself, not only that the steps exist.

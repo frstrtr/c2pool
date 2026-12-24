@@ -866,8 +866,7 @@ int run_coin_peer_pool_p2p_kat()
                   "[S] both went out as compact blocks");
             CHECK(r.ask(getblocktxn(own, {1, 2})) == parts(own, {1, 2}),
                   "[S] getblocktxn for the first block: its transactions");
-            CHECK(r.ask(getdata(own, kWitnessBlock)) == body(own) && r.ask(getdata(own, kBlock)) == body(own),
-                  "[S] getdata for the first block: its bytes");
+            CHECK(r.ask(getdata(own, kBlock)) == body(own), "[S] getdata for the first block: its bytes");
             CHECK(r.ask(getblocktxn(other, {0})) == parts(other, {0})
                       && r.ask(getdata(other, kWitnessBlock)) == body(other),
                   "[S] both requests for the second block: answered too");
@@ -921,8 +920,10 @@ int run_coin_peer_pool_p2p_kat()
             for (auto* connection : {&a, &b}) connection->add(block_hash(other), Bytes(two));
             const auto* mine = a.find(block_hash(own));
             const auto* theirs = a.find(block_hash(other));
-            CHECK(mine && theirs && *mine == one && *theirs == two && mine == b.find(block_hash(own))
-                      && theirs == b.find(block_hash(other)),
+            const auto* mine_b = b.find(block_hash(own));
+            const auto* theirs_b = b.find(block_hash(other));
+            CHECK(mine && theirs && mine_b && theirs_b && *mine->bytes == one && *theirs->bytes == two
+                      && mine->bytes == mine_b->bytes && theirs->bytes == theirs_b->bytes,
                   "[S] two connections hold one copy of a block");
         }
     }

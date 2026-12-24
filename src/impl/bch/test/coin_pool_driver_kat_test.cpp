@@ -42,6 +42,7 @@
 #include "../coin/p2p_node.hpp"
 
 #include <core/socket.hpp>   // core::Packet (the wire framing)
+#include <impl/bitcoin_family/test/relayed_block_answers.hpp>
 
 namespace {
 
@@ -186,6 +187,18 @@ struct TestPeer {
         return out;
     }
 
+    // The frames up to the n-th `cmd`, each within 5 s; then what else comes
+    // within 200 ms.
+    std::vector<Frame> read_until(const std::string& cmd, size_t n = 1)
+    {
+        std::vector<Frame> out;
+        for (Frame f; n > 0 && read_frame(f, 5s); out.push_back(f))
+            n -= f.cmd == cmd;
+        for (auto& f : drain(200ms))
+            out.push_back(std::move(f));
+        return out;
+    }
+
     void send(std::unique_ptr<RawMessage> msg)
     {
         auto packet = core::Packet::from_message(kMagic, msg);
@@ -271,6 +284,12 @@ std::shared_ptr<Driver> make_driver(boost::asio::io_context& ioc, DriverConfig& 
     return d;
 }
 
+// The driver has read the peer's sendcmpct.
+bool compact_blocks_negotiated(boost::asio::io_context& ioc, Driver& d)
+{
+    return wait_for([&] { bool c = false; on_io(ioc, [&] { c = d.supports_compact_blocks(); }); return c; }, 5s);
+}
+
 void HandshakeIsNotATcpConnect()
 {
     boost::asio::io_context ioc;
@@ -334,7 +353,7 @@ void PooledDriverFetchesWhatTheFilterWants()
     peer.drain(300ms);   // verack and anything else the handshake sends
 
     peer.send(p2p::message_headers::make_raw(std::vector<BlockType>{a, x}, std::vector<uint8_t>{}));
-    auto frames = peer.drain(600ms);
+    auto frames = peer.read_until("getdata");
     const auto asked = block_requests(frames);
     CHECK(asked.size() == 1 && asked[0] == hash_of(x));
     CHECK(count_cmd(frames, "getheaders") == 0);   // the pool asks for headers
@@ -345,7 +364,8 @@ void PooledDriverFetchesWhatTheFilterWants()
     }
 
     peer.send(p2p::message_headers::make_raw(std::vector<BlockType>{}, std::vector<uint8_t>{}));
-    frames = peer.drain(400ms);
+    CHECK(wait_for([&] { std::lock_guard<std::mutex> l(mu); return counts.size() >= 2; }, 5s));
+    frames = peer.drain(200ms);
     CHECK(count_cmd(frames, "getheaders") == 0);
     {
         std::lock_guard<std::mutex> l(mu);
@@ -358,7 +378,7 @@ void PooledDriverFetchesWhatTheFilterWants()
         {p2p::inventory_type::block, hash_of(x)},
         {p2p::inventory_type::tx, tx_wanted},
         {p2p::inventory_type::tx, tx_other}}));
-    frames = peer.drain(600ms);
+    frames = peer.read_until("getdata");
     const auto inv_blocks = block_requests(frames);
     const auto inv_txs = tx_requests(frames);
     CHECK(inv_blocks.size() == 1 && inv_blocks[0] == hash_of(x));
@@ -411,12 +431,12 @@ void RelayReportsWhetherItWasSent()
     bool sent = false;
     on_io(ioc, [&] { sent = d->submit_block_raw(bytes); });
     CHECK(sent);
-    const auto frames = peer.drain(600ms);
+    const auto frames = peer.read_until("block");
     CHECK(count_cmd(frames, "block") == 1);
 
     // Compact blocks negotiated: one parse per block.
     peer.send(p2p::message_sendcmpct::make_raw(false, uint64_t{1}));
-    peer.drain(300ms);
+    CHECK(compact_blocks_negotiated(ioc, *d));
     BlockType blk2 = blk;
     blk2.m_nonce += 1;
     auto packed2 = pack(blk2);
@@ -431,7 +451,7 @@ void RelayReportsWhetherItWasSent()
     CHECK(Driver::relay_block_parses().load() == parses0 + 1);
     on_io(ioc, [&] { d->submit_block_raw(bytes2); });
     CHECK(Driver::relay_block_parses().load() == parses0 + 2);
-    const auto cframes = peer.drain(600ms);
+    const auto cframes = peer.read_until("cmpctblock", 3);
     CHECK(count_cmd(cframes, "cmpctblock") == 3);
     on_io(ioc, [&] { d->stop(); d->disconnect(); });
 }
@@ -495,7 +515,8 @@ struct WonBlockLeg {
             if (!wait_for([&] { return hs.load() == 1; }, 3s))
                 return;
             peer.send(p2p::message_sendcmpct::make_raw(false, uint64_t{1}));
-            peer.drain(300ms);
+            if (!compact_blocks_negotiated(ioc, *d))
+                return;
             bool sent = false;
             on_io(ioc, [&] { sent = d->submit_block_raw(bytes); });
             if (!sent)
@@ -534,7 +555,7 @@ void AGetblocktxnIsAnsweredBeforeTheDrainEnds()
     std::atomic<long long> second_pong_at{-1};
     std::atomic<bool> got_blocktxn{false};
     std::thread script([&] {
-        const auto first = leg.peer.drain(300ms);   // cmpctblock, ping
+        const auto first = leg.peer.read_until("ping");   // cmpctblock, ping
         if (count_cmd(first, "cmpctblock") != 1)
             return;
         bch::coin::BlockTransactionsRequest req;
@@ -543,7 +564,7 @@ void AGetblocktxnIsAnsweredBeforeTheDrainEnds()
         leg.peer.send(p2p::message_getblocktxn::make_raw(req));
         leg.peer.send(p2p::message_pong::make_raw(last_ping_nonce(first)));
         std::this_thread::sleep_for(300ms);   // the peer is busy
-        const auto second = leg.peer.drain(300ms);   // blocktxn, ping
+        const auto second = leg.peer.read_until("ping");   // blocktxn, ping
         got_blocktxn = count_cmd(second, "blocktxn") == 1;
         if (count_cmd(second, "ping") == 0)
             return;
@@ -572,7 +593,7 @@ void AGetdataForTheWonBlockIsAnsweredOnce()
     const uint256 h = hash_of(leg.blk);
     std::atomic<long> other_blocks{-1}, other_pings{-1}, blocks{-1};
     std::thread script([&] {
-        const auto first = leg.peer.drain(300ms);   // cmpctblock, ping
+        const auto first = leg.peer.read_until("ping");   // cmpctblock, ping
         const std::vector<p2p::inventory_type> other{
             p2p::inventory_type(p2p::inventory_type::block, uint256S("5151"))};
         leg.peer.send(p2p::message_getdata::make_raw(other));
@@ -584,7 +605,7 @@ void AGetdataForTheWonBlockIsAnsweredOnce()
         leg.peer.send(p2p::message_getdata::make_raw(want));
         leg.peer.send(p2p::message_getdata::make_raw(want));
         leg.peer.send(p2p::message_pong::make_raw(last_ping_nonce(first)));
-        const auto second = leg.peer.drain(600ms);
+        const auto second = leg.peer.read_until("ping");
         blocks = static_cast<long>(count_cmd(second, "block"));
         if (count_cmd(second, "ping") > 0)
             leg.peer.send(p2p::message_pong::make_raw(last_ping_nonce(second)));
@@ -596,6 +617,59 @@ void AGetdataForTheWonBlockIsAnsweredOnce()
     CHECK(other_pings.load() == 0);
     CHECK(blocks.load() == 1);
     CHECK(leg.d->won_block_state() == WonState::Delivered);
+}
+
+// Each relay of a block opens one answer to getblocktxn and one to getdata
+// (relayed_block_answers.hpp).
+void EachRelayOpensOneAnswerToEachRequest()
+{
+    WonBlockLeg leg;
+    CHECK(leg.ready);
+    if (!leg.ready)
+        return;
+    leg.ioc.restart();
+    IoRunner run(leg.ioc);
+    BlockType blocks[2];
+    const std::vector<unsigned char> bytes[] = {one_tx_block_bytes(31, &blocks[0]), one_tx_block_bytes(32, &blocks[1])};
+    bitcoin_family::test::RelayedBlockPeer p;
+    p.relay = [&](int b) { on_io(leg.ioc, [&] { leg.d->submit_block_raw(bytes[b]); }); };
+    p.relay_full = [&](int b) { on_io(leg.ioc, [&] { leg.d->submit_block_full(bytes[b]); }); };
+    p.getblocktxn = [&](int b, std::vector<uint32_t> indexes) {
+        bch::coin::BlockTransactionsRequest req;
+        req.blockhash = hash_of(blocks[b]);
+        req.indexes = std::move(indexes);
+        leg.peer.send(p2p::message_getblocktxn::make_raw(req));
+    };
+    p.getdata = [&](int b, int times) {
+        leg.peer.send(p2p::message_getdata::make_raw(std::vector<p2p::inventory_type>(
+            static_cast<size_t>(times), p2p::inventory_type(p2p::inventory_type::block, hash_of(blocks[b])))));
+    };
+    uint64_t ping = 0, fence = 0;
+    p.pong = [&] { leg.peer.send(p2p::message_pong::make_raw(ping)); };
+    p.sent = [&] {
+        leg.peer.send(p2p::message_ping::make_raw(++fence));
+        bitcoin_family::test::Commands out;
+        Frame f;
+        while (leg.peer.read_frame(f, 30s)) {
+            if (f.cmd == "pong")
+                return out;
+            if (f.cmd == "ping")
+                ping = parse<p2p::message_ping>(f).m_nonce;
+            out.push_back(f.cmd);
+        }
+        out.push_back("no answer to the ping");
+        return out;
+    };
+    p.waiting = [&] {
+        bool waits = false;
+        on_io(leg.ioc, [&] { waits = leg.d->won_block_waiting(); });
+        return waits;
+    };
+    for (const auto& c : bitcoin_family::test::relayed_block_answers(p))
+        if (!c.ok) {
+            std::cerr << "FAIL: " << c.what << "\n";
+            ++failures;
+        }
 }
 
 void APeerThatNeverAnswersEndsTheDrainAtTheLimit()
@@ -651,6 +725,7 @@ int run_coin_pool_driver_checks()
     RelayReportsWhetherItWasSent();
     AGetblocktxnIsAnsweredBeforeTheDrainEnds();
     AGetdataForTheWonBlockIsAnsweredOnce();
+    EachRelayOpensOneAnswerToEachRequest();
     APeerThatNeverAnswersEndsTheDrainAtTheLimit();
     ADisconnectIsNotADelivery();
     if (failures == 0)

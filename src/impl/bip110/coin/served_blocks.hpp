@@ -40,22 +40,40 @@ public:
 
     static constexpr std::size_t kKept = 11;
 
-    /// A block just relayed to the peer: it is the newest one, also when it
-    /// was relayed before.
+    /// A relayed block. The peer gets it once more for each of getblocktxn and
+    /// getdata; the flags say which of the two was answered.
+    struct Block
+    {
+        uint256                      hash;
+        std::shared_ptr<const Bytes> bytes;
+        bool                         txs_served{false};    // getblocktxn
+        bool                         body_served{false};   // getdata
+    };
+
+    /// A block just relayed to the peer: it is the newest one, with both
+    /// answers open, also when it was relayed before.
     void add(const uint256& hash, const Bytes& bytes)
     {
-        std::erase_if(m_blocks, [&hash](const auto& b) { return b.first == hash; });
-        m_blocks.emplace_back(hash, one_copy(bytes));
+        std::erase_if(m_blocks, [&hash](const auto& b) { return b.hash == hash; });
+        m_blocks.push_back(Block{hash, one_copy(bytes)});
         if (m_blocks.size() > kKept)
             m_blocks.pop_front();
     }
 
-    /// The serialized block; null when it is not kept. Valid until add().
-    const Bytes* find(const uint256& hash) const
+    /// A new connection to the peer: both answers of every block are open.
+    void reopen()
+    {
+        for (auto& b : m_blocks)
+            b.txs_served = b.body_served = false;
+    }
+
+    /// The block; null when it is not kept. Valid until add().
+    Block* find(const uint256& hash) { return const_cast<Block*>(std::as_const(*this).find(hash)); }
+    const Block* find(const uint256& hash) const
     {
         const auto it = std::find_if(m_blocks.begin(), m_blocks.end(),
-                                     [&hash](const auto& b) { return b.first == hash; });
-        return it == m_blocks.end() ? nullptr : it->second.get();
+                                     [&hash](const auto& b) { return b.hash == hash; });
+        return it == m_blocks.end() ? nullptr : &*it;
     }
 
 private:
@@ -74,7 +92,7 @@ private:
         return held;
     }
 
-    std::deque<std::pair<uint256, std::shared_ptr<const Bytes>>> m_blocks;   // the newest last
+    std::deque<Block> m_blocks;   // the newest last
 };
 
 } // namespace bip110::coin::p2p

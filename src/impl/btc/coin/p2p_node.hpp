@@ -107,10 +107,12 @@ private:
     // Last compact block we SENT — cached to serve getblocktxn requests
     BlockType m_sent_cmpct_block;
     uint256   m_sent_cmpct_hash;
+    bool      m_sent_cmpct_txs_served{false};   // a getblocktxn for it was answered (once a relay)
     // Last full block we RELAYED — cached raw bytes + hash to serve a
     // follow-up getdata(MSG_BLOCK / MSG_WITNESS_BLOCK) from our single peer.
     std::vector<unsigned char> m_served_block_bytes;
     uint256                    m_served_block_hash;
+    bool                       m_served_block_served{false};   // a getdata for it was answered (once a relay)
     // The last won block sent here, until the peer answers the ping after it
     // (core/coin/won_block_drain.hpp).
     core::coin::WonBlockDelivery m_won_delivery;
@@ -549,6 +551,9 @@ public:
             hp >> hdr;
             auto packed_hdr = pack(hdr);
             m_served_block_hash = Hash(packed_hdr.get_span());
+            m_served_block_served = false;
+            if (m_served_block_hash == m_sent_cmpct_hash)
+                m_sent_cmpct_txs_served = false;
         } catch (const std::exception& e) {
             LOG_WARNING << "[" << m_chain_label
                         << "] cache_served_block: header hash failed: " << e.what();
@@ -1104,6 +1109,11 @@ private:
                             << req.blockhash.GetHex() << " — ignoring";
             return;
         }
+        if (m_sent_cmpct_txs_served) {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn for " << req.blockhash.GetHex()
+                            << ": answered already since the block was relayed";
+            return;
+        }
 
         BlockTransactionsResponse resp;
         resp.blockhash = req.blockhash;
@@ -1118,6 +1128,7 @@ private:
             resp.txs.push_back(m_sent_cmpct_block.m_txs[idx]);
         }
 
+        m_sent_cmpct_txs_served = true;
         auto rmsg = message_blocktxn::make_raw(resp);
         m_peer->write(rmsg);
         LOG_INFO << "[" << m_chain_label << "] Served " << resp.txs.size()
@@ -1261,6 +1272,12 @@ private:
                                 << req.m_hash.GetHex() << " — ignoring";
                 continue;
             }
+            if (m_served_block_served) {
+                LOG_DEBUG_COIND << "[" << m_chain_label << "] getdata(block) for " << req.m_hash.GetHex()
+                                << ": answered already since the block was relayed";
+                continue;
+            }
+            m_served_block_served = true;
             PackStream ps(m_served_block_bytes);
             auto rmsg = std::make_unique<RawMessage>("block", std::move(ps));
             m_peer->write(rmsg);
