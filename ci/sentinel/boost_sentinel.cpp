@@ -41,9 +41,10 @@ static_assert(BOOST_VERSION == 109000, "wrong Boost tree resolved: expected 1.90
 
 int main()
 {
-    // asio: timed cancellation machinery
+    // asio: timed cancellation machinery. The timer itself is an hour away, so
+    // however long this process stands still, only the cancellation ends the wait.
     boost::asio::io_context io;
-    boost::asio::steady_timer timer(io, std::chrono::milliseconds(100));
+    boost::asio::steady_timer timer(io, std::chrono::hours(1));
     bool aborted = false;
     timer.async_wait(boost::asio::cancel_after(
         std::chrono::milliseconds(10),
