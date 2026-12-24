@@ -20757,7 +20757,11 @@ void statusmemory() {
     // DEFAULT_MMAP_THRESHOLD_MAX), and all that the heap has free
     const std::size_t kBlock = std::size_t{2} * 4 * 1024 * 1024 * sizeof(long) +
                                (before && before->held > before->in_use ? before->held - before->in_use : 0);
-    char* volatile block = new char[kBlock];
+    char* volatile block = new (std::nothrow) char[kBlock];
+    if (block == nullptr) {
+        std::printf("  statusmemory: the system has no room for a block of %zu bytes, not read\n", kBlock);
+        return;
+    }
     const std::optional<pb::HeapFigures> after = pb::heap_figures();
     delete[] block;
     if (!before || !after) {
@@ -29565,7 +29569,8 @@ void medianlate() {
 
 // joinmedian: J, a load-failed node, joins A's young chain of six shares on two Monero blocks (relaytok's chain). J reads its
 // Monero parents without a median at the header row, and its seeds come with it. The attempt judges the six times by those
-// medians, in a state of its own, and counts them where the node does: J's own count shows them.
+// medians, in a state of its own, and counts them where the node does: J's own count shows them, those of the headers and
+// those of the bodies together.
 void joinmedian() {
     const KatNet net;
     Harness h(net);
