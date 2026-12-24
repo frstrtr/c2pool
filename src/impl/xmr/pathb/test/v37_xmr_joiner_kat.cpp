@@ -2887,6 +2887,23 @@ void header() {
         check(r && r->end == pb::AttemptEnd::NotServed && r->strike == 1 && !r->other_rules && f.pages == 1,
               "header: another form under rules that the table has: not served, a token" + (r ? ": " + rep_desc(*r) : ""));
     }
+    // the same under the rules of epoch 1, where the table has those too
+    {
+        FakeHeaderServer f(net, 415, page, page, 100, 0, page, [&](pb::CarrierHeader& c, std::uint64_t k) {
+            c.other_form = k + 2 == page;
+            c.own.side.rules_epoch = c.other_form ? 1 : 0;
+        });
+        JoinerEnv je(net);
+        const pb::Hash32 r1 = seq32(0xA1);
+        je.in.T.compiled.push_back(pb::CompiledEpoch{1, r1, std::nullopt});
+        je.in.T.attempts.push_back(pb::Deployment{1, r1, pb::kKindVote, 0, 26000, 0});
+        pb::Joiner j(je.in, kP53);
+        j.offer(f.best_id(), f);
+        const std::optional<pb::AttemptReport> r = j.run_next();
+        check(r && r->end == pb::AttemptEnd::NotServed && r->strike == 1 && !r->other_rules && f.pages == 1,
+              "header: another form under the rules of epoch 1 that the table has: not served, a token" +
+                      (r ? ": " + rep_desc(*r) : ""));
+    }
     // the young path's header phase (the pair's young mark): (5) on arrival, page by page; a server whose top page has
     // real PoW and every lower header none ends the attempt at its second reply, excluded, 0 tokens
     {
