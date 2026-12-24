@@ -23,6 +23,8 @@
 ;                        or the file does not exist, setup.exe is still built
 ;                        without it (compiler warning) and setup only checks
 ;                        whether the runtime is already installed.
+;   /DREQUIRE_VCREDIST   stop with an error instead of building without it
+;                        (release.yml passes this).
 ;
 ; The package directory should contain:
 ;   <exe>, start.bat, lib\*, web-static\*, explorer\*, config\*
@@ -42,6 +44,8 @@
 ; 'Parameter "Source" is empty' and no setup.exe is produced at all.
 #if VCREDIST_PATH != "" && FileExists(VCREDIST_PATH)
   #define BundleVcRedist
+#elif defined(REQUIRE_VCREDIST)
+  #error c2pool-setup: VCREDIST_PATH is empty or not a file, and REQUIRE_VCREDIST is set
 #else
   #pragma warning "c2pool-setup: VC++ runtime NOT bundled (VCREDIST_PATH is empty or not a file: '" + VCREDIST_PATH + "'). The installer will only check for an installed runtime and tell the user where to get it."
 #endif
