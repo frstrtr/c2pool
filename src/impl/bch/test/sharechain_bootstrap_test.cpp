@@ -79,7 +79,7 @@ int main()
     {
         auto addrs = build_sharechain_bootstrap(
             SharechainBootstrapMode::PublicDefault, AddNodes{});
-        CHECK(addrs.size() == PoolConfig::DEFAULT_BOOTSTRAP_HOSTS.size());  // 7
+        CHECK(addrs.size() == PoolConfig::DEFAULT_BOOTSTRAP_HOSTS.size());
         CHECK(!addrs.empty());
         bool saw_toom = false;
         for (const auto& a : addrs) {
@@ -87,6 +87,13 @@ int main()
             if (a.to_string() == "ml.toom.im:9349") saw_toom = true;
         }
         CHECK(saw_toom);                                 // host literal preserved
+        // The live share-chain nodes come first; no bare IPv4 address in the list.
+        CHECK(addrs.at(0).to_string() == "bch.voidbind.com:9349");
+        CHECK(addrs.at(1).to_string() == "p2p-spb.xyz:9349");
+        CHECK(addrs.at(2).to_string() == "ekb.p2p-spb.xyz:9349");
+        CHECK(addrs.at(3).to_string() == "usa.p2p-spb.xyz:9349");
+        for (const auto& host : PoolConfig::DEFAULT_BOOTSTRAP_HOSTS)
+            CHECK(host.find_first_not_of("0123456789.:") != std::string::npos);
     }
 
     // ---- 4) ExplicitAddnode pins EXACTLY the given peer(s) ----------------
