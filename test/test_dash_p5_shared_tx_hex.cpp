@@ -1174,16 +1174,31 @@ TEST(DashP5SharedTxHex, ExecutorStoresWhileServingKeepBodiesWithBranches)
     asio::thread_pool pool(1);
     ws.set_refresh_executor([&pool](std::function<void()> job) { asio::post(pool, std::move(job)); });
 
-    std::set<uint64_t> seqs;
-    size_t served = 0;
-    for (int i = 0; i < 600; ++i) {
+    // How fast the pool thread runs is the machine's business: the count begins
+    // with its first store, and the rounds go on until it has stored three
+    // times. Only a store that never comes ends the test, after two minutes.
+    const auto next = [&](int i) {
         src.set(i % 2 ? tmpl_C() : tmpl_A());
         ws.bump_work_generation();
-        const auto cbr = serve_once(ws, static_cast<unsigned char>(0x11 + (i % 4)));
+        return serve_once(ws, static_cast<unsigned char>(0x11 + (i % 4)));
+    };
+    auto until = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+    const auto waiting = [&until] {
+        std::this_thread::sleep_for(1ms);
+        return std::chrono::steady_clock::now() < until;
+    };
+    while (!ws.peek_template()) {
+        ASSERT_TRUE(waiting()) << "nothing was ever stored";
+        (void)next(0);
+    }
+
+    std::set<uint64_t> seqs;
+    for (int i = 0; i < 600 || seqs.size() < 3; ++i) {
+        if (i == 600) until = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+        const auto cbr = next(i);
         if (auto t = ws.peek_template()) seqs.insert(t->m_tx_hex_shared.seq());
         if (i % 50 == 0) std::this_thread::sleep_for(1ms);   // let the pool store
-        if (!cbr.snapshot.has_header) continue;               // nothing stored yet
-        ++served;
+        ASSERT_TRUE(cbr.snapshot.has_header) << "serve " << i << " after the first store";
         ASSERT_TRUE(cbr.snapshot.tx_data);
         const bool is_a = *cbr.snapshot.tx_data == tmpl_A().m_tx_data_hex;
         const bool is_c = *cbr.snapshot.tx_data == tmpl_C().m_tx_data_hex;
@@ -1192,10 +1207,10 @@ TEST(DashP5SharedTxHex, ExecutorStoresWhileServingKeepBodiesWithBranches)
             << "serve " << i << ": branches of one template, bodies of another";
         ASSERT_EQ(cbr.snapshot.subsidy,
                   is_a ? tmpl_A().m_coinbase_value : tmpl_C().m_coinbase_value);
+        ASSERT_TRUE(i < 600 || waiting())
+            << "the pool must have stored while serving: " << seqs.size() << " vector(s) seen";
     }
     pool.join();
-    EXPECT_GT(served, 500u);
-    EXPECT_GE(seqs.size(), 3u) << "the pool must have stored while serving";
 }
 
 // Over a real stratum server: four sessions, six notifies each, four
