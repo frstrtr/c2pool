@@ -78,6 +78,20 @@ struct HeaderInputs {
     bool floor = false;                     // z and z_lt are Monero's floor (lower bounds), not P_r's exact values
 };
 
+// What the walk down P_r's branch answers: the RandomX seed, and the median of the times of the 60 Monero blocks ending
+// at P_r where the walk read all of them. Both come from one walk over the rows: a walk that had to stop keeps the times it
+// has, and goes on from the row it stopped at. Made with both parts named, and never read as a bare id: a caller that
+// wants the seed alone writes so.
+struct SeedAnswer {
+    SeedAnswer(const Hash32& seed, std::optional<std::uint64_t> median) : id(seed), median60(median) {}
+    Hash32 id;
+    std::optional<std::uint64_t> median60;
+};
+inline std::optional<Hash32> seed_id(const std::optional<SeedAnswer>& a) {
+    if (!a) return std::nullopt;
+    return a->id;
+}
+
 // The floor reading (operator ruling): Monero floors the effective median at min_block_weight(hf) of the child's
 // version and the long-term median at ZONE_V5; for hf 5..16 both equal the lane's zone(hf).
 inline constexpr bool floor_matches_zone(std::uint8_t lo, std::uint8_t hi) noexcept {

@@ -48,15 +48,18 @@ inline pb::PathbTemplate listed(pb::PathbNode& n, pb::PathbTemplate t) {
 
 // The seed the harness's seed_of answers for every parent (Harness::io); a KAT's job network takes it.
 inline pb::Hash32 kat_seed() { return seq32(0x99); }
-// The harness's seed_of as a function (every node built on Harness::io answers kat_seed for every parent).
-inline std::optional<pb::Hash32> kat_seed_of(const pb::Hash32&) { return kat_seed(); }
+// The harness's seed_of as a function (every node built on Harness::io answers kat_seed for every parent). It reads no
+// rows, so it has no median: a rig whose rows give one wires the walk or a function of its own.
+inline std::optional<pb::SeedAnswer> kat_seed_of(const pb::Hash32&) {
+    return pb::SeedAnswer(kat_seed(), std::nullopt);
+}
 
-using SeedOf = std::function<std::optional<pb::Hash32>(const pb::Hash32&)>;  // a node's seed_of
+using SeedOf = std::function<std::optional<pb::SeedAnswer>(const pb::Hash32&)>;  // a node's seed_of
 
 // A job made outside a job source, given the seed its node's seed_of answers for the job's parent: the value a job
 // source writes into the job at issue, which the node checks its own share against. No job or no seed_of: unchanged.
 inline std::optional<pb::PathbJob> job_seeded(std::optional<pb::PathbJob> j, const SeedOf& seed_of) {
-    if (j && seed_of) j->seed = seed_of(j->body.blob.prev_id);
+    if (j && seed_of) j->seed = pb::seed_id(seed_of(j->body.blob.prev_id));
     return j;
 }
 
@@ -163,7 +166,7 @@ struct Harness {
         pb::PathbNodeIo o;
         o.monero = mon;
         o.resolve_pr = [this, mon](const pb::Hash32& p_r) { return resolve(*mon, p_r); };
-        o.seed_of = [](const pb::Hash32&) -> std::optional<pb::Hash32> { return kat_seed(); };
+        o.seed_of = kat_seed_of;
         o.verify = [this, self](const pb::HashingBlob& b, std::uint64_t d, const pb::Hash32& seed) {
             ++rx_calls;
             if (!verify_cost_node || *verify_cost_node == self) now += verify_cost_s;

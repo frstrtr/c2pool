@@ -186,9 +186,9 @@ struct KatNode {
                                               z == pr_z.end() ? 300000 : z->second.second};
                     return out;
                 },
-                [this](const pb::Hash32& p_r) -> std::optional<pb::Hash32> {
+                [this](const pb::Hash32& p_r) -> std::optional<pb::SeedAnswer> {
                     if (no_seed.count(p_r) != 0) return std::nullopt;
-                    return seq32(0x99);
+                    return pb::SeedAnswer(seq32(0x99), std::nullopt);
                 },
                 [this](const pb::HashingBlob& blob, std::uint64_t, const pb::Hash32&) {
                     ++rx_calls;

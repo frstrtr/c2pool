@@ -179,7 +179,8 @@ struct PathbNodeConfig {
 struct PathbNodeIo {
     const FollowerBranchView* monero = nullptr;
     std::function<PrInfo(const Hash32& p_r)> resolve_pr;
-    std::function<std::optional<Hash32>(const Hash32& p_r)> seed_of;
+    // the seed of P_r's branch, and the median of the 60 times ending at P_r where the walk to the seed read them all
+    std::function<std::optional<SeedAnswer>(const Hash32& p_r)> seed_of;
     // RandomX of a hashing blob at d with the seed (the verify workers): false = the hash computed does not meet d;
     // a hash not computed throws (RandomxFailure: verify_rx_at_d)
     std::function<bool(const HashingBlob&, std::uint64_t d, const Hash32& seed)> verify;
@@ -2731,14 +2732,14 @@ public:
                 pow_row = 7;
                 return false;
             }
-            const std::optional<Hash32> seed = io_.seed_of ? io_.seed_of(h.own.blob.prev_id) : std::nullopt;
+            const std::optional<SeedAnswer> seed = io_.seed_of ? io_.seed_of(h.own.blob.prev_id) : std::nullopt;
             if (!seed) {
                 if (!seed_missing) seed_missing = i;
                 pow_why = "S1.3 #11 no seed for P_r " + hex32(h.own.blob.prev_id).substr(0, 16);
                 pow_row = 11;
                 return false;
             }
-            if (!verify_memo(h.own.blob, d, *seed)) {
+            if (!verify_memo(h.own.blob, d, seed->id)) {
                 pow_why = "S1.3 #11 PoW below d " + std::to_string(d);
                 pow_row = 11;
                 return false;

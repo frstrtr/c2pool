@@ -167,7 +167,9 @@ struct JoinerEnv {
             out.in = pb::HeaderInputs{16, st.selected() ? m : std::nullopt, 300000, 300000};
             return out;
         };
-        in.seed_of = [](const pb::Hash32&) -> std::optional<pb::Hash32> { return seq32(0x99); };
+        in.seed_of = [](const pb::Hash32&) -> std::optional<pb::SeedAnswer> {
+            return pb::SeedAnswer(seq32(0x99), std::nullopt);
+        };
         in.randomx = [this](const pb::HashingBlob& blob, std::uint64_t, const pb::Hash32&) {
             return bad_pow.count(pb::receipt_id(blob)) == 0;
         };

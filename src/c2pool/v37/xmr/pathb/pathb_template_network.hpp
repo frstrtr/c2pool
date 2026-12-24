@@ -79,7 +79,7 @@ TemplateNetwork template_network(const PathbTemplate& t, const ::c2pool::xmr::no
     //   2,048 (policy: the index's row_retention): the least main rows the index keeps; it bounds how far down a seed walk
     //     reads a main row before it reads the seed table (not the epoch length 2,048, a different number of the
     //     same value).
-    const std::optional<Hash32> s = seed_of(t.p_r);
+    const std::optional<Hash32> s = seed_id(seed_of(t.p_r));
     if (!s) {
         r.no_seed = true;
         return r;
@@ -208,7 +208,7 @@ template <class SeedOf, class MainSeedAt>
 bool template_late_seed(PathbJobSource& jobs, const PathbTemplate& held, SeedOf&& seed_of, MainSeedAt&& main_seed_at,
                         TemplateSeedCounts& counts, TemplateStatus status, std::string& reason) {
     if (!jobs.has_template() || jobs.has_template_seed()) return false;
-    const std::optional<Hash32> s = seed_of(held.p_r);
+    const std::optional<Hash32> s = seed_id(seed_of(held.p_r));
     if (!s) return false;
     const std::optional<Hash32> m = main_seed_at(held.h);
     if (!jobs.give_seed(*s)) return false;

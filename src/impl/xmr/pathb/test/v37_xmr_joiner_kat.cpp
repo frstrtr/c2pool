@@ -4178,7 +4178,7 @@ void wpre() {
         bool seed_held = mode != 2;
         if (mode == 1) je.bad_pow.insert(h5);
         const auto so = je.in.seed_of;
-        je.in.seed_of = [&seed_held, so, pr5](const pb::Hash32& p_r) -> std::optional<pb::Hash32> {
+        je.in.seed_of = [&seed_held, so, pr5](const pb::Hash32& p_r) -> std::optional<pb::SeedAnswer> {
             if (p_r == pr5 && !seed_held) return std::nullopt;
             return so(p_r);
         };

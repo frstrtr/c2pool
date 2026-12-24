@@ -407,7 +407,7 @@ struct Rig {
             return rn->rx ? rn->rx(b, d, seed) : true;
         };
         io.monero_tip = [this]() -> std::optional<std::uint64_t> { return mon_tip.load(); };
-        io.seed_of = [rn, s = io.seed_of](const pb::Hash32& p) -> std::optional<pb::Hash32> {
+        io.seed_of = [rn, s = io.seed_of](const pb::Hash32& p) -> std::optional<pb::SeedAnswer> {
             if (rn->seed_off) return std::nullopt;
             return s(p);
         };

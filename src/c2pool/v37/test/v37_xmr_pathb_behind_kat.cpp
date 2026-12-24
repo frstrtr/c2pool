@@ -60,6 +60,13 @@
 //                   have ended there. The same without the chain image, after a
 //                   walk from the boot row. A lost block below the pool's floor
 //                   leaves with the save.
+//   N  THE MEDIAN   the walk to the seed of a share's Monero parent gives the
+//                   median of the 60 times ending there: over held rows, over the
+//                   seeded rows under the boot row, the same number as the branch
+//                   view's, here and at every seed the legs above ask for. An
+//                   index that keeps its rows by count alone gives the seed
+//                   without a median near its oldest row; one that keeps the
+//                   pool's rows gives it for the pool's own parent.
 //
 // Network-free, RandomX-free. Nonzero exit on any failure.
 // ===========================================================================
@@ -178,6 +185,9 @@ public:
     }
 };
 
+// The medians read with a seed that are not the branch view's, over the whole test; the ones compared.
+std::uint64_t g_medians_other = 0, g_medians_same = 0;
+
 // ---- one node's Monero side, as the daemon builds it ----------------------------
 // `floor`: the first rows floor, or none: an index that keeps the count and hears no report.
 struct Monero {
@@ -233,9 +243,12 @@ struct Monero {
             if (idx.offer_block(nullptr, c.blocks[h - ROOT], false).outcome != nat::OfferOutcome::Connected) return false;
         return tip() == to;
     }
-    std::optional<pb::Hash32> seed_of(const pb::Hash32& p_r) {
-        std::optional<pb::Hash32> out;
+    std::optional<pb::SeedAnswer> seed_of(const pb::Hash32& p_r) {
+        std::optional<pb::SeedAnswer> out;
         hold([&](const pb::ISeedRows& r) { out = seeds.seed_of(r, p_r); });
+        std::optional<std::uint64_t> m;
+        if (out && out->median60 && pb::timestamp_median_for_child(view, p_r, m).selected())
+            ++(m == out->median60 ? g_medians_same : g_medians_other);
         return out;
     }
     pb::PathbNodeIo io() {
@@ -644,6 +657,50 @@ void orphan(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem:
     }
 }
 
+// ---- N: the median with the seed ---------------------------------------------------
+// Monero's blocks are 120 s apart here, so the median at a height is the middle of the 30th and the 31st block down from it.
+void median(const Chain& c, const std::filesystem::path& dir) {
+    constexpr std::uint64_t WIN = nat::BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW;
+    const auto due = [](std::uint64_t h) { return std::optional<std::uint64_t>(ts_at(h) - 60 * (WIN - 1)); };
+    Monero pool(dir / "median_pool", first_floor()), count(dir / "median_count", std::nullopt);
+    pool.boot();
+    count.boot();
+    // the rows held at the boot row, 10 above it and one window above it: 1, 11 and 60 of the 60, the others seeded ones
+    bool ok = pool.walk(c, ROOT + WIN - 1);
+    std::size_t right = 0;
+    for (const std::uint64_t k : {std::uint64_t{0}, std::uint64_t{10}, WIN - 1}) {
+        std::optional<std::uint64_t> m;
+        const bool read = pb::timestamp_median_for_child(pool.view, c.ids[k], m).selected();
+        const std::optional<pb::SeedAnswer> a = pool.seed_of(c.ids[k]);
+        right += read && a && m == due(ROOT + k) && a->median60 == m ? 1 : 0;
+    }
+    check(ok && right == 3,
+          "median: parents at the boot row, 10 and 59 above it: with the seed the branch view's median, over held and seeded "
+          "rows (" + std::to_string(right) + " of 3)");
+
+    ok = pool.walk(c, ROOT + GAP) && count.walk(c, ROOT + GAP);
+    // the lowest parent a share of this pool can have, its starting block; and a parent 10 above the oldest row that an index
+    // without the pool's floor holds: its seed's height is far below, its 60 times are not all there
+    const std::uint64_t low = count.oldest() + 10;
+    const Hash low_seed = c.ids[nat::rx_seedheight(low + 1) - ROOT];
+    const std::optional<pb::SeedAnswer> own = pool.seed_of(c.ids[POOL_H - ROOT]);
+    check(ok && own && own->median60 == due(POOL_H),
+          "median: with the pool's rows kept, the pool's own starting block 2,000 deep has its median");
+    std::optional<std::uint64_t> m;
+    const std::optional<pb::SeedAnswer> gone = count.seed_of(c.ids[low - ROOT]);
+    check(ok && count.oldest() > ROOT && gone && gone->id == low_seed && !gone->median60 &&
+                  !pb::timestamp_median_for_child(count.view, c.ids[low - ROOT], m).selected(),
+          "median: with the count alone, a parent 10 above the oldest row: the seed is known, the median is not");
+    // the first parent with all its 60 rows, and the last one without
+    const std::uint64_t whole = count.oldest() + WIN - 1;
+    const std::optional<pb::SeedAnswer> all = count.seed_of(c.ids[whole - ROOT]), short1 = count.seed_of(c.ids[whole - 1 - ROOT]);
+    check(ok && all && all->median60 == due(whole) && short1 && !short1->median60,
+          "median: a parent 59 above the oldest row has all 60 times, one 58 above has 59 and no median");
+    check(g_medians_other == 0 && g_medians_same > 0,
+          "median: every median read with a seed in this test is the branch view's (" + std::to_string(g_medians_same) + " same, " +
+                  std::to_string(g_medians_other) + " other)");
+}
+
 }  // namespace
 
 int main() {
@@ -660,6 +717,7 @@ int main() {
     pause(c, net, dir);
     rise(c, net, dir);
     orphan(c, net, dir);
+    median(c, dir);
     std::filesystem::remove_all(dir);
     return pathb_kat::finish("v37_xmr_pathb_behind_kat");
 }

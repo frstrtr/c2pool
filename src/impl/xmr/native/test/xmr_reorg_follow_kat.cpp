@@ -94,6 +94,11 @@
 //                   that comes without a peer is. A held block that passed the
 //                   gate is not hashed again. On the default row count the
 //                   deepest judged parent needs no key beyond the two held.
+//   S  THE MEDIAN WITH THE SEED -- the walk that finds a Monero parent's seed
+//                   gives the median of the 60 times ending at it, the one the
+//                   branch view computes from the same rows: on the main chain,
+//                   on a branch, over kept rows; none below height 59. The memo
+//                   keeps it when a row under that parent has left the index.
 //   D  BOUNDS    -- the relaxation buys no new powers. Deeper than
 //                   max_reorg_depth is refused and journaled (a branch that
 //                   came without a peer, so that it was judged); equal work
@@ -1079,13 +1084,24 @@ static void test_alt_rows_restart() {
         c2pool::xmr::pathb::SeedMemo memo;
         const c2pool::xmr::pathb::SeedRowsHold hold = c2pool::xmr::pathb::index_seed_rows(*g8.idx, rows);
         const auto seed80 = [&] {
-            std::optional<Hash> s;
+            std::optional<c2pool::xmr::pathb::SeedAnswer> s;
             hold([&](const c2pool::xmr::pathb::ISeedRows& r) { s = memo.seed_of(r, m80); });
             return s;
         };
-        const std::optional<Hash> s = seed80();
-        checkf(ok && !g8.idx->held_row(m80).has_value() && s == std::optional<Hash>(g0) && memo.seeds() == 0,
+        const std::optional<c2pool::xmr::pathb::SeedAnswer> s = seed80();
+        checkf(ok && !g8.idx->held_row(m80).has_value() && s && s->id == g0 && memo.seeds() == 0,
                "seedwalk: from a kept row at 80 through the kept rows to the main row at 8: the seed at 0 (%s)", why.c_str());
+        // 72 rows are left on the way, more than the 60 the median takes: 21 .. 80, 120 s apart, its middle between 50 and 51
+        const std::uint64_t own80 = GENESIS_TS + 120 * 80 - 60 * (BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW - 1);
+        const c2pool::xmr::pathb::FollowerBranchView view80(rows);
+        std::optional<std::uint64_t> read80;
+        const bool read_ok = c2pool::xmr::pathb::timestamp_median_for_child(view80, m80, read80).selected();
+        checkf(read_ok && read80 == std::optional<std::uint64_t>(own80) && s && s->median60 == read80,
+               "seedwalk: from a kept row at 80: the median of the kept rows' times 21 .. 80 comes with the seed, as the "
+               "branch view reads it");
+        const auto answered = [&](const std::optional<c2pool::xmr::pathb::SeedAnswer>& a) {
+            return a && a->id == g0 && a->median60 == std::optional<std::uint64_t>(own80);
+        };
         std::atomic<bool> done{false};
         std::uint64_t connected = 0;
         std::thread t([&] {
@@ -1101,11 +1117,11 @@ static void test_alt_rows_restart() {
         std::uint64_t calls = 0, found = 0;
         while (!done.load()) {
             ++calls;
-            found += seed80() == std::optional<Hash>(g0) ? 1 : 0;
+            found += answered(seed80()) ? 1 : 0;
         }
         t.join();
-        checkf(connected == 32 && calls > 0 && found == calls && seed80() == std::optional<Hash>(g0),
-               "seedwalk: beside a thread connecting 9 .. 40 (%llu): %llu walks, each the seed at 0",
+        checkf(connected == 32 && calls > 0 && found == calls && answered(seed80()),
+               "seedwalk: beside a thread connecting 9 .. 40 (%llu): %llu walks, each the seed at 0 and the same median",
                static_cast<unsigned long long>(connected), static_cast<unsigned long long>(calls));
         // the factory's seed_of over the index's rows from two threads, beside the keying thread (start, two requests,
         // wait_idle, stop; its adoption callback on its own thread)
@@ -1146,7 +1162,9 @@ static void test_alt_rows_restart() {
             for (int i = 0; i < 200; ++i)
                 for (const Hash& pr : prs) {
                     ++asked;
-                    if (io.seed_of(pr) != std::optional<Hash>(g0)) ++wrong;
+                    const std::optional<c2pool::xmr::pathb::SeedAnswer> a = io.seed_of(pr);
+                    // the eight main blocks are below height 59: a seed without a median
+                    if (pr == m80 ? !answered(a) : !(a && a->id == g0 && !a->median60)) ++wrong;
                 }
         };
         std::thread ta(worker), tb(worker);
@@ -2402,6 +2420,77 @@ static void test_fence_on_default_rows() {
            to_string(p721.outcome), static_cast<unsigned long long>(f.mv.rekeys));
 }
 
+// S. THE MEDIAN WITH THE SEED: the memo over the index's rows answers, with the seed of a Monero parent P_r, the median of
+// the 60 times ending at P_r: the number the branch view computes from the same rows.
+// The numbers: 70 main blocks, so that a P_r below height 59 (no rule), at 59 (its 60th block is the genesis row) and above are
+// all there. The blocks are 120 s apart: the median at height p is the middle of p - 30 and p - 29, GENESIS_TS + 120 p - 60 * 59.
+// The branch of two stands on 66 with its times 3600 s back, which puts its first block at the time of height 37, just above the
+// median its parent asks for (36.5): so its own times move the median of a P_r on it. Its work stays under the main chain's at 70.
+static void test_median_with_seed() {
+    namespace pbn = c2pool::xmr::pathb;
+    constexpr std::uint64_t kWin = BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW, kTop = 70, kFork = 66;
+    Rig g(kTop);
+    ChainIndex& idx = *g.idx;
+    pbn::PathbFollowerRows rows("/nonexistent/row_weights");  // told of no row: it keeps none, only the index's are read
+    rows.bind(&idx);
+    const pbn::FollowerBranchView view(rows);
+    pbn::SeedMemo memo;
+    const pbn::SeedRowsHold hold = pbn::index_seed_rows(idx, rows);
+    const auto ask = [&](const Hash& p) {
+        std::optional<pbn::SeedAnswer> a;
+        hold([&](const pbn::ISeedRows& r) { a = memo.seed_of(r, p); });
+        return a;
+    };
+    const auto reads = [&](const Hash& p, std::optional<std::uint64_t> m) {  // the branch view answers, and answers m
+        std::optional<std::uint64_t> out;
+        return pbn::timestamp_median_for_child(view, p, out).selected() && out == m;
+    };
+    // the median of the given times (a branch's) and of the main chain's under them, 60 in all
+    const auto own = [&](std::vector<std::uint64_t> t, std::uint64_t from) {
+        for (std::uint64_t h = from; t.size() < kWin; --h) t.push_back(GENESIS_TS + 120 * h);
+        return std::optional<std::uint64_t>(median_of(std::move(t)));
+    };
+    const Hash g0 = genesis_row().id;
+    std::size_t same = 0, with = 0;
+    for (std::uint64_t h = 50; h <= kTop; ++h) {
+        const Hash& p = g.main_ids[h - 1];
+        const std::optional<std::uint64_t> due = h + 1 < kWin ? std::nullopt : own({}, h);
+        const std::optional<pbn::SeedAnswer> a = ask(p);
+        same += a && a->id == g0 && a->median60 == due && reads(p, due) ? 1 : 0;
+        with += a && a->median60 ? 1 : 0;
+    }
+    checkf(same == kTop - 49 && with == kTop + 2 - kWin,
+           "medianwalk: main parents 50 .. 70: the median with the seed is the branch view's, none below 59 (%zu the same, "
+           "%zu with one)", same, with);
+
+    const std::vector<BlockEntry> side = build_branch(idx, g.main_ids[kFork - 1], kFork, 2, /*salt_base=*/61, /*ts_shift=*/-3600);
+    const OfferResult o1 = idx.offer_block(&g.them, side[0], /*own_mined=*/false);
+    const OfferResult o2 = idx.offer_block(&g.them, side[1], /*own_mined=*/false);
+    const Hash b1 = id_of(side[0]), b2 = id_of(side[1]);
+    const std::uint64_t t1 = GENESIS_TS + 120 * (kFork + 1) - 3600, t2 = t1 + 120;
+    const std::optional<std::uint64_t> m1 = own({t1}, kFork), m2 = own({t2, t1}, kFork);
+    const std::optional<pbn::SeedAnswer> a1 = ask(b1), a2 = ask(b2);
+    checkf(o1.outcome == OfferOutcome::StoredAsAlt && o2.outcome == OfferOutcome::StoredAsAlt
+                   && g.tip_id() == g.main_ids[kTop - 1] && m1 != m2 && m2 != own({}, kFork + 2) && reads(b1, m1) && reads(b2, m2),
+           "medianwalk: set-up: a lighter branch of two on 66 is held (%s, %s), its medians its own", to_string(o1.outcome),
+           to_string(o2.outcome));
+    checkf(a1 && a2 && a1->id == g0 && a2->id == g0 && a1->median60 == m1 && a2->median60 == m2,
+           "medianwalk: on a branch of two on 66: the median takes the branch's own times, then the main chain's from 66 down");
+
+    // the branch's first block, the lighter one, leaves the alternative store: the branch view cannot read P_r's 60 times
+    // any more, the memo answers what it read
+    const pbn::SeedMemo::Stats s0 = memo.stats();
+    idx.set_alt_verified_max_bytes(idx.alt_class_bytes().first - 1);  // one byte less than the two
+    std::optional<std::uint64_t> none;
+    const bool gone = !idx.held_row(b1) && idx.held_row(b2) && !pbn::timestamp_median_for_child(view, b2, none).selected();
+    const std::optional<pbn::SeedAnswer> after = ask(b2), main68 = ask(g.main_ids[kFork + 1]);
+    checkf(gone && after && after->id == g0 && after->median60 == m2 && memo.stats().hits == s0.hits + 2
+                   && memo.stats().walks == s0.walks,
+           "medianwalk: the row under P_r left the index: the branch view has no median, the memo answers the same one");
+    checkf(main68 && main68->median60 == own({}, kFork + 2),
+           "medianwalk: the memo keeps each P_r's own median: the main block at the same height has the main chain's");
+}
+
 int main() {
     test_young_window();
     test_follow_after_race_loss();
@@ -2428,6 +2517,7 @@ int main() {
     test_deep_want_ends();
     test_next_key_for_the_best_tip();
     test_fence_on_default_rows();
+    test_median_with_seed();
 
     std::printf("xmr_native_reorg_follow_kat: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;

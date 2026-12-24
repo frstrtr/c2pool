@@ -11,8 +11,13 @@
 //                    kept_rows_cap() links, under one hold of the rows. At the seed height: the row's own id. On a
 //                    main-chain row above it: the held main row at the seed height, else the index's seed table.
 //                    Any other end: no seed (DEFER Seed), with the stopping id.
-//   SeedMemo         a seed per P_r the index holds, kept while it holds it; per P_r without a seed, the walk's
-//                    stopping id: one lookup per call until that id is held or kept, then the walk resumes from it.
+//                    The same walk gives the times of the 60 blocks ending at P_r: each row's as the walk leaves it, and
+//                    from the main-chain row that ends the walk on down the main chain by height. A walk that stopped
+//                    keeps the times it has, and goes on under a later hold from the row it stopped at. Their median goes
+//                    with the seed; fewer than 60 blocks, or a row that nobody holds among them: the seed without a median.
+//   SeedMemo         a seed and its median per P_r the index holds, kept while it holds it; per P_r without a seed, the
+//                    walk's stopping id: one lookup per call until that id is held or kept, then the walk resumes from
+//                    it.
 //                    Called inside the rows hold (main: the index mutex); the row event drops the entries no longer
 //                    held or no longer asked. A P_r neither held nor kept gets no entry.
 //   INodeRxEngine    the node's RandomX engine (main: NodeRxVerifier, xmr_node_rx_verify.hpp)
@@ -43,16 +48,21 @@
 #include "impl/xmr/coin/xmr_check_hash.hpp"
 #include "impl/xmr/coin/xmr_seedheight.hpp"
 #include "impl/xmr/native/chain/xmr_chain_index.hpp"
+#include "impl/xmr/native/consensus/xmr_timestamp.hpp"  // BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW, median_of
 #include "c2pool/v37/xmr/pathb/pathb_follower_rows.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_node.hpp"
 
 namespace c2pool::xmr::pathb {
 
+// A row of the walk, every part named by its maker (no default: a row without its time would give a wrong median).
 struct SeedRow {
-    Hash32 id{};
-    Hash32 prev_id{};
-    std::uint64_t height = 0;
-    bool main = false;
+    SeedRow(const Hash32& i, const Hash32& prev, std::uint64_t h, bool m, std::uint64_t t)
+        : id(i), prev_id(prev), height(h), main(m), timestamp(t) {}
+    Hash32 id;
+    Hash32 prev_id;
+    std::uint64_t height;
+    bool main;
+    std::uint64_t timestamp;
 };
 
 // The rows the walk reads, inside one hold.
@@ -62,6 +72,7 @@ public:
     virtual std::optional<SeedRow> held(const Hash32& id) const = 0;                          // main or alternative
     virtual std::optional<SeedRow> kept(const Hash32& id, std::uint64_t tip_h) const = 0;     // a kept row
     virtual std::optional<Hash32> main_id_at(std::uint64_t h) const = 0;                       // a held main row
+    virtual std::optional<std::uint64_t> main_time_at(std::uint64_t h) const = 0;              // a held or seeded main row
     virtual std::optional<Hash32> seed_id_for(std::uint64_t h_child) const = 0;                // the seed table
     virtual std::uint64_t tip_height() const = 0;
 };
@@ -74,6 +85,7 @@ struct SeedWalk {
     std::uint64_t steps = 0;     // parent links followed
     std::uint64_t h_child = 0;   // height(P_r) + 1 (0: P_r not read)
     bool start_held = false;     // the walk's first row is a held row
+    std::vector<std::uint64_t> times;  // of the 60 blocks ending at P_r, newest first, as far as the walk read them
 };
 
 inline std::optional<Hash32> main_seed_at(const ISeedRows& r, std::uint64_t seed_h, std::uint64_t h_child) {
@@ -81,13 +93,23 @@ inline std::optional<Hash32> main_seed_at(const ISeedRows& r, std::uint64_t seed
     return r.seed_id_for(h_child);
 }
 
-// h_child: height(P_r) + 1 when known (a resumed walk), else 0 (read from the first row).
+// h_child: height(P_r) + 1 when known (a resumed walk), else 0 (read from the first row). times: those of the rows the
+// walk has left before `from` (a resumed walk's entry), else none. At a stop the row it stopped at has given no time: the
+// resumed walk begins at that row.
 inline SeedWalk seed_walk(const ISeedRows& r, const Hash32& from, std::uint64_t h_child, std::uint64_t steps,
-                          std::uint64_t bound) {
+                          std::uint64_t bound, std::vector<std::uint64_t> times) {
+    using ::c2pool::xmr::native::BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW;
     SeedWalk w;
     w.steps = steps;
     w.h_child = h_child;
+    w.times = std::move(times);
     const std::uint64_t tip_h = r.tip_height();
+    // The row at `height`, w.steps links below P_r, is the next one of the window: every row above it gave its time, and
+    // its height is the one that follows. A row that does not follow ends the window: none below it is taken either.
+    const auto next = [&w](std::uint64_t height) {
+        return w.times.size() < BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW && w.times.size() == w.steps
+               && height + 1 + w.steps == w.h_child;
+    };
     Hash32 cur = from;
     for (bool first = true;; first = false) {
         std::optional<SeedRow> row = r.held(cur);
@@ -100,21 +122,41 @@ inline SeedWalk seed_walk(const ISeedRows& r, const Hash32& from, std::uint64_t 
         if (w.h_child == 0) w.h_child = row->height + 1;
         const std::uint64_t seed_h = ::xmr::coin::rx_seedheight(w.h_child);
         if (row->height == seed_h) {
+            if (next(row->height)) w.times.push_back(row->timestamp);
             w.seed = row->id;
             return w;
         }
         if (row->main && row->height > seed_h) {
             w.seed = main_seed_at(r, seed_h, w.h_child);
-            if (!w.seed) w.stop = cur;
+            if (!w.seed) {
+                w.stop = cur;
+                return w;
+            }
+            // the rest of the window: the main chain by height from this row (included) down to the 60th block, to height 0
+            // or to the first height without a row
+            if (next(row->height))
+                for (std::uint64_t h = row->height;; --h) {
+                    const std::optional<std::uint64_t> t = r.main_time_at(h);
+                    if (!t) break;
+                    w.times.push_back(*t);
+                    if (h == 0 || w.times.size() == BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW) break;
+                }
             return w;
         }
         if (row->height < seed_h || w.steps >= bound) {
             w.stop = cur;
             return w;
         }
+        if (next(row->height)) w.times.push_back(row->timestamp);
         ++w.steps;
         cur = row->prev_id;
     }
+}
+
+// The number a share's time is judged against: Monero's own median of 60 times; none with fewer.
+inline std::optional<std::uint64_t> median_of_walk(const SeedWalk& w) {
+    if (w.times.size() != ::c2pool::xmr::native::BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW) return std::nullopt;
+    return ::c2pool::xmr::native::median_of(w.times);
 }
 
 class SeedMemo {
@@ -127,7 +169,7 @@ public:
     };
     explicit SeedMemo(std::uint64_t bound = kept_rows_cap()) : bound_(bound) {}
 
-    std::optional<Hash32> seed_of(const ISeedRows& r, const Hash32& p_r) {
+    std::optional<SeedAnswer> seed_of(const ISeedRows& r, const Hash32& p_r) {
         if (const auto s = seeds_.find(p_r); s != seeds_.end()) {
             if (r.held(p_r)) {
                 ++st_.hits;
@@ -145,22 +187,23 @@ public:
                 return std::nullopt;
             }
             ++st_.resumes;
-            w = seed_walk(r, stop, d->second.h_child, d->second.steps, bound_);
+            w = seed_walk(r, stop, d->second.h_child, d->second.steps, bound_, d->second.times);
             w.start_held = r.held(p_r).has_value();
         } else {
             ++st_.walks;
-            w = seed_walk(r, p_r, 0, 0, bound_);
+            w = seed_walk(r, p_r, 0, 0, bound_, {});
         }
         if (w.seed) {
             defers_.erase(p_r);
-            if (w.start_held) seeds_[p_r] = *w.seed;
-            return w.seed;
+            const SeedAnswer a(*w.seed, median_of_walk(w));
+            if (w.start_held) seeds_.insert_or_assign(p_r, a);
+            return a;
         }
         if (w.h_child == 0) {  // P_r neither held nor kept
             defers_.erase(p_r);
             return std::nullopt;
         }
-        defers_[p_r] = Defer{w.stop, w.steps, w.h_child, epoch_};
+        defers_[p_r] = Defer{w.stop, w.steps, w.h_child, std::move(w.times), epoch_};
         return std::nullopt;
     }
 
@@ -186,11 +229,12 @@ private:
         Hash32 stop{};
         std::uint64_t steps = 0;
         std::uint64_t h_child = 0;
+        std::vector<std::uint64_t> times;  // of the rows left before the stop, at most 60
         std::uint64_t touched = 0;
     };
     std::uint64_t bound_;
     std::uint64_t epoch_ = 0;
-    std::map<Hash32, Hash32> seeds_;
+    std::map<Hash32, SeedAnswer> seeds_;
     std::map<Hash32, Defer> defers_;
     Stats st_;
 };
@@ -484,7 +528,7 @@ struct NodeRxWiring {
 };
 
 struct NodeRxIo {
-    std::function<std::optional<Hash32>(const Hash32& p_r)> seed_of;
+    std::function<std::optional<SeedAnswer>(const Hash32& p_r)> seed_of;
     std::function<bool(const HashingBlob&, std::uint64_t d, const Hash32& seed)> verify;
     std::function<bool(const std::vector<std::uint8_t>& blob, const Hash32& seed, Hash32& pow)> ctx_hash;
     // the pins for the index tip (off the node lock): set on the engine, the ones not keyed requested
@@ -508,7 +552,7 @@ inline NodeRxIo make_node_rx_io(NodeRxWiring w) {
     o.engine = e;
     const SeedRowsHold rows = w.rows;
     o.seed_of = [rows, m](const Hash32& p_r) {
-        std::optional<Hash32> out;
+        std::optional<SeedAnswer> out;
         rows([&](const ISeedRows& r) { out = m->seed_of(r, p_r); });
         return out;
     };
@@ -554,14 +598,15 @@ public:
     std::optional<SeedRow> held(const Hash32& id) const override {
         const auto h = r_.held_row(id);
         if (!h) return std::nullopt;
-        return SeedRow{h->id, h->prev_id, h->height, h->main};
+        return SeedRow{h->id, h->prev_id, h->height, h->main, h->timestamp};
     }
     std::optional<SeedRow> kept(const Hash32& id, std::uint64_t tip_h) const override {
         const std::optional<BranchBlock> b = fr_.kept_row(id, tip_h);
         if (!b) return std::nullopt;
-        return SeedRow{b->id, b->prev_id, b->height, false};
+        return SeedRow{b->id, b->prev_id, b->height, false, b->timestamp};
     }
     std::optional<Hash32> main_id_at(std::uint64_t h) const override { return r_.main_row_at(h); }
+    std::optional<std::uint64_t> main_time_at(std::uint64_t h) const override { return r_.main_time_at(h); }
     std::optional<Hash32> seed_id_for(std::uint64_t h_child) const override { return r_.seed_hash_for_height(h_child); }
     std::uint64_t tip_height() const override { return r_.tip_height(); }
 

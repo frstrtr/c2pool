@@ -214,7 +214,7 @@ struct AdmitEnv {
     RelayBuffers buffers{};             // P-10, P-11
     Hash32 genesis_prev{};              // P_0 = the pool identity's Monero block H
     std::function<PrInfo(const Hash32& p_r)> resolve_pr;
-    std::function<std::optional<Hash32>(const Hash32& p_r)> seed_of;
+    std::function<std::optional<SeedAnswer>(const Hash32& p_r)> seed_of;  // the seed, and the median read with it
     std::function<bool(const HashingBlob&, std::uint64_t d, const Hash32& seed)> randomx;
     AlarmSink& alarm;
     const ClaimView* claims = nullptr;  // the claim extension point: nullptr = the full node
@@ -1268,10 +1268,10 @@ inline std::optional<AdmitResult> coinbase_row(const AdmitEnv& env, const Body& 
 // S1.3 #11 / S2.3 #15: RandomX at d with the seed of P_r's branch.
 inline std::optional<AdmitResult> randomx_row(const AdmitEnv& env, const Body& b, RowId row, std::size_t idx,
                                               bool& called) {
-    const std::optional<Hash32> seed = env.seed_of ? env.seed_of(b.r->blob.prev_id) : std::nullopt;
+    const std::optional<SeedAnswer> seed = env.seed_of ? env.seed_of(b.r->blob.prev_id) : std::nullopt;
     if (!seed) return defer(Missing::Seed, row, idx, b.r->blob.prev_id);
     called = true;
-    if (!env.randomx || !env.randomx(b.r->blob, b.r->side.t_origin, *seed)) return verdict(AdmitVerdict::Ban, row, idx);
+    if (!env.randomx || !env.randomx(b.r->blob, b.r->side.t_origin, seed->id)) return verdict(AdmitVerdict::Ban, row, idx);
     return std::nullopt;
 }
 

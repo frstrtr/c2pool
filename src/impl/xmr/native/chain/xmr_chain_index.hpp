@@ -636,8 +636,9 @@ public:
     }
     // The held rows read under ONE hold of the index mutex: with_held_rows(fn) calls fn(reader) once. The reader's
     // held_row, seed_hash_for_height and tip_height are the bodies of held_row, seed_hash_for_height and tip without
-    // their locks; main_row_at is a main-chain row by height. fn calls no public member of the index and keeps no copy
-    // of the reader; nothing is raised or flushed.
+    // their locks; main_row_at is a main-chain row by height; main_time_at is the time of the main-chain block at a
+    // height: a row's, or a seeded pre-window row's. fn calls no public member of the index and keeps no copy of the
+    // reader; nothing is raised or flushed.
     class HeldRowsReader {
     public:
         HeldRowsReader(const HeldRowsReader&) = delete;
@@ -656,6 +657,11 @@ public:
             const RowRecord* r = ix_.rows_.by_height(h);
             if (r == nullptr) return std::nullopt;
             return r->row.id;
+        }
+        std::optional<std::uint64_t> main_time_at(std::uint64_t h) const {
+            if (const RowRecord* r = ix_.rows_.by_height(h)) return r->row.timestamp;
+            if (const std::optional<DifficultyRow> s = ix_.rows_.pre_window_row(h)) return s->timestamp;
+            return std::nullopt;
         }
         std::uint64_t tip_height() const {
             const RowRecord* t = ix_.rows_.tip();

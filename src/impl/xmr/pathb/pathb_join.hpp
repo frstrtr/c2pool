@@ -362,7 +362,7 @@ struct JoinInputs {
     std::uint64_t first_least = kGenesisMinDepth;  // first_share_least of the pool's network
     std::size_t key_cache_bytes = kKeyCacheBytesDefault;  // P-36: the key cache of a joined state
     std::function<PrInfo(const Hash32& p_r)> resolve_pr;
-    std::function<std::optional<Hash32>(const Hash32& p_r)> seed_of;
+    std::function<std::optional<SeedAnswer>(const Hash32& p_r)> seed_of;  // the seed, and the median read with it
     std::function<bool(const HashingBlob&, std::uint64_t d, const Hash32& seed)> randomx;
     // FB_GETCTX of a Monero block from any peer into the follower within the
     // timeout (data any peer may serve); true: now held.
@@ -1261,8 +1261,8 @@ inline std::optional<Hash32> digest_of(const CarrierHeader& h) { return header_d
 
 // A header's own PoW at its claimed t_origin (the header path of a side variant).
 inline bool header_path_ok(const JoinInputs& in, const CarrierHeader& h) {
-    const std::optional<Hash32> seed = in.seed_of ? in.seed_of(h.own.blob.prev_id) : std::nullopt;
-    return seed && in.randomx && in.randomx(h.own.blob, h.own.side.t_origin, *seed);
+    const std::optional<SeedAnswer> seed = in.seed_of ? in.seed_of(h.own.blob.prev_id) : std::nullopt;
+    return seed && in.randomx && in.randomx(h.own.blob, h.own.side.t_origin, seed->id);
 }
 
 }  // namespace join_detail
@@ -1908,7 +1908,7 @@ private:
                 why = "#7 header fault " + std::to_string(static_cast<int>(hf));
                 return false;
             }
-            const std::optional<Hash32> sd = in_.seed_of ? in_.seed_of(h.own.blob.prev_id) : std::nullopt;
+            const std::optional<SeedAnswer> sd = in_.seed_of ? in_.seed_of(h.own.blob.prev_id) : std::nullopt;
             if (!sd) {
                 undecided = Missing::Seed;
                 undecided_pr = h.own.blob.prev_id;
