@@ -135,8 +135,12 @@ struct FakePeer : dgb::coin::PoolPeer {
     }
     void request_block(const uint256&) override {}
     void request_tx(const uint256&) override {}
+    // The ping after a won block: set while this peer owes its pong.
+    bool won_block_waiting() const override { return !won_wait.empty(); }
+    std::string won_block_wait_text() const override { return won_wait; }
 
     Fakes* fakes;
+    std::string won_wait;
     std::string key;
     dgb::coin::PoolPeerHooks hooks;
     bool hs = true;
@@ -287,6 +291,37 @@ TEST(DgbCoinPool, AWonBlockGoesToEveryHandshakedPeer)
     EXPECT_TRUE(r.fakes.live.empty());
     EXPECT_EQ(r.pool->live_count(), 0u);
     r.pool->submit_block_p2p_raw(std::vector<unsigned char>(200, 0x43));
+}
+
+// The stop's check over the pool (main_dgb's drain): not settled while a
+// pooled peer owes the pong to the ping after a won block, with that peer's
+// line; settled once none does, and once the pool is stopped.
+TEST(DgbCoinPool, TheStopWaitsForAPeerThatOwesThePing)
+{
+    Rig r;
+    auto w = r.wiring(/*target=*/3);
+    w.pins = {NetService("127.0.0.1", 12024)};
+    r.offered = {ep("203.0.113.5"), ep("198.51.100.7"), ep("192.0.2.9")};
+    r.start(std::move(w));
+    r.pool->pool()->tick();
+    FakePeer* p = r.peer("203.0.113.5:12024");
+    ASSERT_NE(p, nullptr);
+    EXPECT_TRUE(r.pool->won_blocks_settled());
+    EXPECT_TRUE(r.pool->won_block_wait_texts().empty());
+
+    p->won_wait = "won block 01: 203.0.113.5:12024 has not answered the ping after it";
+    EXPECT_FALSE(r.pool->won_blocks_settled());
+    EXPECT_EQ(r.pool->won_block_wait_texts(), std::vector<std::string>{p->won_wait});
+
+    p->won_wait.clear();
+    EXPECT_TRUE(r.pool->won_blocks_settled());
+    EXPECT_TRUE(r.pool->won_block_wait_texts().empty());
+
+    p->won_wait = "won block 02: 203.0.113.5:12024 has not answered the ping after it";
+    EXPECT_FALSE(r.pool->won_blocks_settled());
+    r.pool->stop();   // the peers go with the pool
+    EXPECT_TRUE(r.pool->won_blocks_settled()) << "stopped: no pool, nothing to wait for";
+    EXPECT_TRUE(r.pool->won_block_wait_texts().empty());
 }
 
 // Each pooled peer's header score is its own: a liar's 80 points and an
@@ -534,7 +569,8 @@ TEST(DgbCoinPool, WithAPinTheCoinHandshakeIsThePins)
 }
 
 // A won block goes to a pin in full (a compact block it cannot rebuild waits
-// on a getdata the driver does not answer), to a public peer compact.
+// on a getdata the driver answers once per connection only), to a public
+// peer compact.
 TEST(DgbCoinPool, APinGetsWonBlocksInFull)
 {
     using dgb::coin::p2p::won_block_as_compact;
