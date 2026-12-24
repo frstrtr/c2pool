@@ -652,7 +652,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # thread (abort past 30 s outside marked UTXO writes or past 300 s in all;
     # a stall line per check while it waits), writes held open by a test
     # thread, and main_ltc.cpp's wiring of the mark at each write to the LTC
-    # UTXO store, in the io pulse and in the external watchdog. Reads
+    # UTXO store and to the small DOGE set on the io thread, in the io pulse
+    # and in the external watchdog. Reads
     # main_ltc.cpp through C2POOL_IMPL_DIR. Same folding rule.
     #
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).

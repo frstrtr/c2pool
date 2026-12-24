@@ -10491,7 +10491,7 @@ int main(int argc, char* argv[]) {
                                      explorer_enabled, explorer_depth_doge,
                                      mm_ptr = mm_manager.get(),
                                      doge_lane, doge_full_lane, fpool = doge_full_pool.get(), full = doge_full,
-                                     doge_cur_peer, &web_server, &ioc](
+                                     doge_cur_peer, utxo_write_mark, now_ms, &web_server, &ioc](
                                         const std::string& peer,
                                         const ltc::coin::BlockType& block) {
                                         auto packed_hdr = pack(static_cast<const ltc::coin::BlockHeaderType&>(block));
@@ -10630,7 +10630,14 @@ int main(int argc, char* argv[]) {
                                         bool connected_now = false;
                                         if (doge_lane) {
                                             *doge_cur_peer = peer;
-                                            const auto fed = doge_lane->on_block(block, block_hash, height);
+                                            // The small set's writes on the io thread (connect,
+                                            // flush, drain, walk back, the hook's raw blocks):
+                                            // marked for the watchdog (utxo_write_watch.hpp).
+                                            const auto fed = [&] {
+                                                ltc::UtxoWriteScope doge_block_write(*utxo_write_mark, now_ms,
+                                                                                     ltc::UtxoWriteSite::DogeBlock, height);
+                                                return doge_lane->on_block(block, block_hash, height);
+                                            }();
                                             doge_cur_peer->clear();
                                             connected_now = fed.fed == doge::coin::UtxoLane::Fed::Connected;
                                             if (fed.fed == doge::coin::UtxoLane::Fed::Pipeline) {
@@ -10665,6 +10672,8 @@ int main(int argc, char* argv[]) {
                                                 reinterpret_cast<const uint8_t*>(span.data()),
                                                 reinterpret_cast<const uint8_t*>(span.data())
                                                     + span.size());
+                                            ltc::UtxoWriteScope doge_raw_write(*utxo_write_mark, now_ms,
+                                                                               ltc::UtxoWriteSite::DogeRawBlock, height);
                                             utxo_db->put_raw_block(height, raw);
                                             utxo_db->prune_raw_blocks(height, explorer_depth_doge);
                                         }
@@ -10712,7 +10721,7 @@ int main(int argc, char* argv[]) {
                                      pool = doge_pool.get(),
                                      mm_ptr = mm_manager.get(),
                                      doge_lane, doge_full_lane, fpool = doge_full_pool.get(), full = doge_full,
-                                     doge_hdr_from, tip_rr = std::make_shared<size_t>(0)](
+                                     doge_hdr_from, utxo_write_mark, now_ms, tip_rr = std::make_shared<size_t>(0)](
                                         const uint256& old_tip, uint32_t old_height,
                                         const uint256& new_tip, uint32_t new_height) {
                                         // Fired inside add_headers: the batch's sender announced it.
@@ -10720,6 +10729,7 @@ int main(int argc, char* argv[]) {
                                         boost::asio::post(ioc,
                                             [bcaster_ptr, &web_server, chain, pool, mm_ptr, doge_lane,
                                              doge_full_lane, fpool, full, announcer, tip_rr,
+                                             utxo_write_mark, now_ms,
                                              old_tip, old_height, new_tip, new_height]() {
                                       try {
                                         // Admission's finality: the block after the new tip.
@@ -10741,6 +10751,10 @@ int main(int argc, char* argv[]) {
                                         auto* utxo = pool ? pool->utxo() : nullptr;
                                         // Reorg and the UTXO side: doge::coin::UtxoLane.
                                         if (doge_lane && !full->live.load()) {
+                                            // A reorg's walk back (disconnects, flush, wipe):
+                                            // marked for the watchdog (utxo_write_watch.hpp).
+                                            ltc::UtxoWriteScope doge_tip_write(*utxo_write_mark, now_ms,
+                                                                               ltc::UtxoWriteSite::DogeTip, new_height);
                                             doge_lane->on_tip_changed(old_tip, old_height, new_tip, new_height);
                                         } else if (!doge_full_lane) {
                                             LOG_WARNING << "[EMB-DOGE] Chain tip changed: "
@@ -10797,8 +10811,14 @@ int main(int argc, char* argv[]) {
                                 // whose UTXO side never ran (crash in between) fires no
                                 // tip change.
                                 if (doge_lane && !doge_full->live.load()) {
-                                    boost::asio::post(ioc, [doge_lane]() {
+                                    boost::asio::post(ioc, [doge_lane, chain = doge_chain.get(), utxo_write_mark,
+                                                            now_ms]() {
                                         try {
+                                            // The same walk back once at start: marked for the
+                                            // watchdog (utxo_write_watch.hpp).
+                                            ltc::UtxoWriteScope doge_startup_write(*utxo_write_mark, now_ms,
+                                                                                   ltc::UtxoWriteSite::DogeStartup,
+                                                                                   chain->height());
                                             doge_lane->startup();
                                         } catch (const std::exception& e) {
                                             LOG_WARNING << "[EMB-DOGE] UTXO startup check error: " << e.what();
