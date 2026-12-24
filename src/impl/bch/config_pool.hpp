@@ -248,15 +248,18 @@ public:
     // gate in rpc.cpp consequently always passes for BCH -- intentional.
     static inline const std::set<std::string> SOFTFORKS_REQUIRED = {};
 
-    // Default bootstrap peers -- bitcoincash.py BOOTSTRAP_ADDRS.
+    // Default bootstrap peers: bch.voidbind.com and the SPB cluster (each
+    // answered on 9349 with DEFAULT_PREFIX_HEX, 2026-12-24), then the names of
+    // bitcoincash.py BOOTSTRAP_ADDRS. Names only: an address can pass to
+    // another host.
     static inline const std::vector<std::string> DEFAULT_BOOTSTRAP_HOSTS = {
+        "bch.voidbind.com",
+        "p2p-spb.xyz",
+        "ekb.p2p-spb.xyz",
+        "usa.p2p-spb.xyz",
         "ml.toom.im",
         "bch.p2pool.leblancnet.us",
         "siberia.mine.nu",
-        "5.8.79.155",
-        "18.209.181.17",
-        "95.79.35.133",
-        "193.29.58.47",
     };
 
     // -----------------------------------------------------------------------

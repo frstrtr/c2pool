@@ -210,6 +210,7 @@ public:
     // 77.0.0 fork + jtoomim-master-derived peers + jtoomim BTC bitcoin.py
     // BOOTSTRAP_ADDRS defaults.
     static inline const std::vector<std::string> DEFAULT_BOOTSTRAP_HOSTS = {
+        "btc.voidbind.com",
         // SPB cluster (4 nodes RU + USA, version 77.0.0)
         "p2p-spb.xyz",
         "ekb.p2p-spb.xyz",

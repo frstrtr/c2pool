@@ -16,8 +16,8 @@ std::ofstream& PoolConfig::get_default(std::ofstream& file)
     out["worker"] = m_worker;
 
     YAML::Node addrs_node;
-    for (const auto& host : DEFAULT_BOOTSTRAP_HOSTS)
-        addrs_node.push_back(host + ":" + std::to_string(P2P_PORT));
+    for (const auto& addr : build_sharechain_bootstrap(SharechainBootstrapMode::PublicDefault, {}))
+        addrs_node.push_back(addr.to_string());
     out["bootstrap_addrs"] = addrs_node;
 
     file << out;
@@ -41,8 +41,7 @@ void PoolConfig::load()
     }
     else
     {
-        for (const auto& host : DEFAULT_BOOTSTRAP_HOSTS)
-            m_bootstrap_addrs.emplace_back(host + ":" + std::to_string(P2P_PORT));
+        m_bootstrap_addrs = build_sharechain_bootstrap(SharechainBootstrapMode::PublicDefault, {});
     }
 }
 
