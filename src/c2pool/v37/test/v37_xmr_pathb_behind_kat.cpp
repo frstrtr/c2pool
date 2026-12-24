@@ -684,13 +684,15 @@ void median(const Chain& c, const std::filesystem::path& dir) {
     const std::uint64_t low = count.oldest() + 10;
     const Hash low_seed = c.ids[nat::rx_seedheight(low + 1) - ROOT];
     const std::optional<pb::SeedAnswer> own = pool.seed_of(c.ids[POOL_H - ROOT]);
-    check(ok && own && own->median60 == due(POOL_H),
-          "median: with the pool's rows kept, the pool's own starting block 2,000 deep has its median");
+    check(ok && own && own->median60 == due(POOL_H) && pool.seeds.stats().no_median == 0,
+          "median: with the pool's rows kept, the pool's own starting block 2,000 deep has its median; no seed came without one");
     std::optional<std::uint64_t> m;
     const std::optional<pb::SeedAnswer> gone = count.seed_of(c.ids[low - ROOT]);
     check(ok && count.oldest() > ROOT && gone && gone->id == low_seed && !gone->median60 &&
                   !pb::timestamp_median_for_child(count.view, c.ids[low - ROOT], m).selected(),
           "median: with the count alone, a parent 10 above the oldest row: the seed is known, the median is not");
+    check(count.seeds.stats().no_median == 1 && count.seed_of(c.ids[low - ROOT]) && count.seeds.stats().no_median == 2,
+          "median: each seed given without a median is counted, from the walk and from the memo");
     // the first parent with all its 60 rows, and the last one without
     const std::uint64_t whole = count.oldest() + WIN - 1;
     const std::optional<pb::SeedAnswer> all = count.seed_of(c.ids[whole - ROOT]), short1 = count.seed_of(c.ids[whole - 1 - ROOT]);

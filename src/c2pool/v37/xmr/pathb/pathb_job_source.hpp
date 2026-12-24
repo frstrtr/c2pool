@@ -23,7 +23,8 @@
 //                 no job and no peek while the template's network values
 //                 hold no seed (its Monero parent's seed not held)
 //   give_seed     the seed of a held template that has none, found later:
-//                 written under the template's own id (no new id)
+//                 written under the template's own id (no new id); the
+//                 template's time is not below the median that came with it
 //   rebuild_blob  the issued job's hashing blob, and whether its template is
 //                 withdrawn; under this source's own lock only
 //   network_job   an issued job for a Monero block (the exact gate, the
@@ -163,6 +164,14 @@ struct JobNetwork {
     std::optional<Hash32> seed;          // none: the parent's seed is not held (get_job: no job)
     std::optional<Hash32> next_seed;
 };
+
+// The seed a template works with can come after its builder asked, and with it the median by which a share on the
+// template's Monero parent is judged where that parent's rows give none. The template's time is then raised to that
+// median, as the builder does with a seed it knows (PathbNode::make_template); where the builder had it, nothing moves.
+// Only before the template's first job: a job is built with the time, and nothing else of a template is made from it.
+inline void time_with_seed(PathbTemplate& t, const SeedAnswer& s) {
+    t.timestamp = std::max(t.timestamp, s.median60.value_or(0));
+}
 
 struct IssuedJob {
     std::uint32_t template_id = 0;
@@ -326,11 +335,13 @@ public:
         return tpl_.has_value() && net_.seed.has_value();
     }
     // The seed of the held template when it has none (its parent's seed found after the set): written under the
-    // template's own id; no new id is taken. False: no template held, or it holds a seed already.
-    bool give_seed(const Hash32& seed) {
+    // template's own id; no new id is taken. The template's time goes with it (time_with_seed): without a seed get_job
+    // gave no job of it. False: no template held, or it holds a seed already.
+    bool give_seed(const SeedAnswer& s) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!tpl_ || net_.seed) return false;
-        net_.seed = seed;
+        net_.seed = s.id;
+        time_with_seed(*tpl_, s);
         return true;
     }
     std::uint32_t template_id() const {

@@ -197,7 +197,8 @@ struct KatNode {
                 alarm,
                 claims,
                 nullptr,  // T is the full table here
-                first_least};
+                first_least,
+                nullptr};  // late_medians: not counted
     }
 
     // P_t of a placed tip.

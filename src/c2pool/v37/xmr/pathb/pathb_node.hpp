@@ -782,6 +782,9 @@ public:
     // The same on a node where no launch order can count: it goes on, and the write is tried again (sign_chain).
     bool sign_owed() const noexcept { return sign_owed_; }
     std::uint64_t verify_calls() const noexcept { return verify_calls_; }
+    // The shares and headers whose time was judged after the PoW, with the median that came with the seed: their header row
+    // had none.
+    std::uint64_t late_medians() const noexcept { return late_medians_; }
     // The switches by the journal: their count, the re-pend and lost counts of the last one, and the totals; of the
     // re-pended receipts, those later carried on the best chain, those whose bin sealed while they were pending and
     // those the pending set evicted (P-09) while watched; the joiner-path switches (rule (4) replaced the running
@@ -2010,7 +2013,14 @@ public:
         if (pr.status != PrInfo::Status::Held || pr.height + 1 != t.h) return lacks(t, Missing::MoneroBlock, *p_r);
         t.hf = pr.in.hf;
         if (amount_fork_fused(t.hf)) return status(t, TemplateStatus::ForkFuse);
-        t.timestamp = std::max(now_ts, pr.in.median60.value_or(0));
+        // the least time a share on P_r may have: the median of P_r's 60 times, and where its rows do not give it the one
+        // that comes with the seed, by which the share is judged then
+        std::optional<std::uint64_t> median = pr.in.median60;
+        if (!median) {
+            const std::optional<SeedAnswer> s = io_.seed_of ? io_.seed_of(*p_r) : std::nullopt;
+            if (s) median = s->median60;
+        }
+        t.timestamp = std::max(now_ts, median.value_or(0));
         const std::optional<std::uint64_t> d = tree_->next_difficulty(tip.id);
         if (!d) return status(t, TemplateStatus::NoTemplate);
         t.d = *d;
@@ -2742,6 +2752,13 @@ public:
             if (!verify_memo(h.own.blob, d, seed->id)) {
                 pow_why = "S1.3 #11 PoW below d " + std::to_string(d);
                 pow_row = 11;
+                return false;
+            }
+            // #7's time rule, where #7 had no median: with the one that came with the seed
+            if (const HeaderFault late = time_rule_after_hash(h.own.blob, pr.in, *seed, &late_medians_);
+                late != HeaderFault::None) {
+                pow_why = "S1.3 #7 header fault " + std::to_string(static_cast<int>(late));
+                pow_row = 7;
                 return false;
             }
             return true;
@@ -3510,7 +3527,8 @@ private:
                         alarm_,
                         claims_,
                         &cfg_.T,
-                        first_least()};
+                        first_least(),
+                        &late_medians_};
     }
     // The least height a share on position 0 stands above it, on the pool's network.
     std::uint64_t first_least() const noexcept { return first_share_least(cfg_.identity.network); }
@@ -3959,6 +3977,7 @@ private:
         join_in_.resolve_pr = io_.resolve_pr;
         join_in_.seed_of = io_.seed_of;
         join_in_.randomx = [this](const HashingBlob& b, std::uint64_t d, const Hash32& seed) { return verify_memo(b, d, seed); };
+        join_in_.late_medians = &late_medians_;
         join_in_.fetch_context = io_.fetch_context;
         join_in_.now_ms = [this] { return transport_ != nullptr ? transport_->now_ms() : 0; };
         join_in_.monero_level = [this] { return !io_.monero_synced || io_.monero_synced(); };
@@ -5806,6 +5825,7 @@ private:
     StoreFaults faults_;
     std::uint64_t generation_ = 0;
     std::uint64_t verify_calls_ = 0;
+    std::uint64_t late_medians_ = 0;  // late_medians()
     std::map<std::uint64_t, HelloTail> peers_;
     std::map<std::uint64_t, HeaderRequest> header_req_;
     std::map<std::uint64_t, HeaderFold> paused_;  // the catch-up's paused comparison, by peer

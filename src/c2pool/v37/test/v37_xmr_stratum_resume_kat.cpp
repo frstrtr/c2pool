@@ -738,6 +738,7 @@ int main() {
         };
         auto quiet = [](const std::string& r) { return r.empty(); };   // no line and no EOF in the window
         auto set_noseed = [&js10, &t10, &net_none]() { js10.set_template(t10, net_none); };
+        const pb::SeedAnswer seed10(t10.p_r, std::nullopt);   // as net10's; no leg here reads a time
         auto set_fail = [&fail10]() { fail10 = true; };
         auto new_id = [&js10]() { return js10.reissue(std::make_shared<pb::CarriedSet>()); };
         auto set_seeded_and_signal = [&js10, &t10, &net10, &L10]() {
@@ -751,7 +752,7 @@ int main() {
         const int fa = login_at(login10(aA));
         const std::string ra = read_all(fa, 800);
         const std::size_t ma = log_mark();
-        const bool gave_a = js10.give_seed(t10.p_r);
+        const bool gave_a = js10.give_seed(seed10);
         L10.notify_new_template();
         const std::string ga = read_line(fa, 3000);
         check("SR10a the session's own read finds no job after the probe found one (no seed): parked, no error; the give's "
@@ -764,7 +765,7 @@ int main() {
         arm_once(aB, set_noseed);
         const int fb = login_at(login10(aB));
         const std::string rb = read_all(fb, 800);
-        const bool gave_b = js10.give_seed(t10.p_r);
+        const bool gave_b = js10.give_seed(seed10);
         const std::string rb2 = read_all(fb, 800);
         L10.notify_new_template();
         const std::string gb = read_line(fb, 3000);
@@ -812,7 +813,7 @@ int main() {
         const int fe = login_at(login10(aE));
         const bool e10_parked = wait_park(pe0);
         fail10 = true;
-        const bool gave_e = js10.give_seed(t10.p_r);
+        const bool gave_e = js10.give_seed(seed10);
         L10.notify_new_template();
         const std::string re = read_all(fe, 800);
         fail10 = false;
@@ -829,7 +830,7 @@ int main() {
         const int ff = login_at(login10(aF));
         const std::string rf1 = read_all(ff, 800);
         fail10 = true;
-        const bool gave_f = js10.give_seed(t10.p_r);
+        const bool gave_f = js10.give_seed(seed10);
         L10.notify_new_template();
         const std::string rf2 = read_all(ff, 800);
         fail10 = false;

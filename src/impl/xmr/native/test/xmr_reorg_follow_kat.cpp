@@ -2459,7 +2459,8 @@ static void test_median_with_seed() {
         same += a && a->id == g0 && a->median60 == due && reads(p, due) ? 1 : 0;
         with += a && a->median60 ? 1 : 0;
     }
-    checkf(same == kTop - 49 && with == kTop + 2 - kWin,
+    // a parent that no median is due for is not counted as a seed without one
+    checkf(same == kTop - 49 && with == kTop + 2 - kWin && memo.stats().no_median == 0,
            "medianwalk: main parents 50 .. 70: the median with the seed is the branch view's, none below 59 (%zu the same, "
            "%zu with one)", same, with);
 

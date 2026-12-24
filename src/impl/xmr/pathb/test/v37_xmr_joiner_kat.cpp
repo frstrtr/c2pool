@@ -3949,6 +3949,9 @@ void forgedlive() {
 //   forged (b 40; the header at f + 3 with t_origin d + 1): OutOfScope, no token, the server not excluded;
 //   fields (b 40; the P_r of the header at f + 2 read at hf 17, its header at 16: a header-field fault): OutOfScope, no
 //            token, the server not excluded;
+//   median (b 40; the header row has no median of that P_r's 60 times, the seed comes with one): one second above the
+//            headers' own time: OutOfScope, no token, the server not excluded, and W asked the seed once for the header, so
+//            its PoW and its time go by one answer; equal to it: Completed (with a bad PoW too: wpre, low time);
 //   no reads (A without its work reads; b 40): NotServed, no token;
 //   queue: a marked offer marks a queued pair not yet attempted; a pair re-queued after its attempt is not marked; a
 //          decided pair is not queued again; a mark is never cleared.
@@ -4106,6 +4109,48 @@ void wcond() {
     }
     {
         auto b = own(40, 8100000);
+        const pb::ReceiptBodyV3 x2 = b->bodies.get(at_pos(*b, f + 2))->own;
+        const pb::Hash32 pr2 = x2.blob.prev_id;
+        std::uint64_t on_pr2 = 0;  // the headers of b's chain on that P_r: one page holds them all, each hashed as it comes
+        for (std::uint64_t x = 1; x <= b->tree.best().pos; ++x)
+            on_pr2 += b->bodies.get(at_pos(*b, x))->own.blob.prev_id == pr2 ? 1 : 0;
+        std::uint64_t judged = 0, asked = 0;
+        const auto run = [&](std::uint64_t peer, std::uint64_t median) {
+            judged = asked = 0;
+            return w_attempt(net, a, *b, peer, true, {}, nullptr, [&, median](JoinerEnv& je) {
+                const auto rp = je.in.resolve_pr;
+                je.in.resolve_pr = [rp, pr2](const pb::Hash32& p_r) {
+                    pb::PrInfo out = rp(p_r);
+                    if (p_r == pr2) out.in.median60.reset();
+                    return out;
+                };
+                const auto so = je.in.seed_of;
+                je.in.seed_of = [so, pr2, median, &asked](const pb::Hash32& p_r) {
+                    std::optional<pb::SeedAnswer> out = so(p_r);
+                    if (out && p_r == pr2) {
+                        out->median60 = median;
+                        ++asked;
+                    }
+                    return out;
+                };
+                je.in.late_medians = &judged;
+            });
+        };
+        const WOut o = run(409, x2.blob.timestamp + 1);
+        std::printf("  wcond median: %s; excluded %d; judged %llu; the seed asked %llu (%llu headers on it)\n", o.desc().c_str(),
+                    o.excluded ? 1 : 0, (unsigned long long)judged, (unsigned long long)asked, (unsigned long long)on_pr2);
+        check(o.r && o.r->end == pb::AttemptEnd::OutOfScope && o.r->strike == 0 && !o.excluded && !o.replaced && judged == 1 &&
+                      o.r->what.find("#7") != std::string::npos,
+              "wcond median: a header's time below the median that came with its seed: OutOfScope, no token, not excluded");
+        check(asked == on_pr2 + 1, "wcond median: W takes a header's seed and the median from one answer: one question for it");
+        const WOut e = run(410, x2.blob.timestamp);
+        std::printf("  wcond median equal: %s; replaced %d; judged %llu\n", e.desc().c_str(), e.replaced ? 1 : 0,
+                    (unsigned long long)judged);
+        check(e.r && e.r->end == pb::AttemptEnd::Completed && e.replaced && e.r->strike == 0 && judged > 1,
+              "wcond median equal: the headers' and the bodies' time is the median that came with the seed: Completed");
+    }
+    {
+        auto b = own(40, 8100000);
         const WOut o = w_attempt(net, a, *b, 407, false);
         std::printf("  wcond no reads: %s\n", o.desc().c_str());
         check(o.r && o.r->end == pb::AttemptEnd::NotServed && o.r->strike == 0 && !o.excluded && !o.replaced,
@@ -4151,7 +4196,10 @@ void wcond() {
 //   bad PoW  : b's header at f + 5 (in the prefix, its page after x0 is known) fails its PoW at d: OutOfScope (W), no
 //              token, the server not excluded;
 //   no seed  : the seed of that header's P_r not held: NotServed on it (the pair re-queued, waiting on it, its mark
-//              kept); the seed held: the pair attempted again, Completed, A replaced.
+//              kept); the seed held: the pair attempted again, Completed, A replaced;
+//   low time : the first header above f on that P_r fails its PoW at d, and its time is one second below the median that
+//              came with its seed (the header row has none): OutOfScope by the PoW, the time not judged. It stands in the
+//              prefix: a header of the span is hashed as its page comes, before W.
 void wpre() {
     JoinNet net(900);
     KatNode base(net, 20);
@@ -4165,7 +4213,10 @@ void wpre() {
     const std::uint64_t f = 1000;
     const pb::Hash32 h5 = at_pos(b, f + 5);
     const pb::Hash32 pr5 = b.bodies.get(h5)->own.blob.prev_id;
-    for (int mode = 0; mode < 3; ++mode) {
+    std::uint64_t first5 = f + 1;  // the first header above f on that P_r
+    while (b.bodies.get(at_pos(b, first5))->own.blob.prev_id != pr5) ++first5;
+    const std::uint64_t time5 = b.bodies.get(at_pos(b, first5))->own.blob.timestamp;
+    for (int mode = 0; mode < 4; ++mode) {
         WChain wa(a);
         KatServer s(b, 510 + static_cast<std::uint64_t>(mode));
         JoinerEnv je(net);
@@ -4182,11 +4233,28 @@ void wpre() {
             if (p_r == pr5 && !seed_held) return std::nullopt;
             return so(p_r);
         };
+        std::uint64_t judged = 0;
+        if (mode == 3) {
+            je.bad_pow.insert(at_pos(b, first5));
+            const auto rp = je.in.resolve_pr;
+            je.in.resolve_pr = [rp, pr5](const pb::Hash32& p_r) {
+                pb::PrInfo out = rp(p_r);
+                if (p_r == pr5) out.in.median60.reset();
+                return out;
+            };
+            je.in.seed_of = [so, pr5, time5](const pb::Hash32& p_r) {
+                std::optional<pb::SeedAnswer> out = so(p_r);
+                if (out && p_r == pr5) out->median60 = time5 + 1;
+                return out;
+            };
+            je.in.late_medians = &judged;
+        }
         pb::Joiner j(je.in, kP53);
         j.set_own_chain(&wa);
         j.offer(s.best_id(), s, {}, /*root_evidence=*/true);
         const std::optional<pb::AttemptReport> r = j.run_next();
-        const std::string tag = std::string("wpre ") + (mode == 0 ? "honest" : mode == 1 ? "bad PoW" : "no seed");
+        const std::string tag =
+                std::string("wpre ") + (mode == 0 ? "honest" : mode == 1 ? "bad PoW" : mode == 2 ? "no seed" : "low time");
         if (mode == 0) {
             int once = 0, pre = 0;
             for (std::uint64_t x = f + 1; r && x < r->span.x0; ++x) {
@@ -4205,6 +4273,12 @@ void wpre() {
             check(r && r->end == pb::AttemptEnd::OutOfScope && r->strike == 0 && !j.queue().excluded(s.peer()) &&
                           r->what.find("#11") != std::string::npos,
                   tag + ": a prefix header's PoW at d fails: OutOfScope (W), no token, not excluded");
+        } else if (mode == 3) {
+            std::printf("  %s: %s; judged %llu\n", tag.c_str(), r ? rep_desc(*r).c_str() : "none", (unsigned long long)judged);
+            check(r && r->end == pb::AttemptEnd::OutOfScope && r->strike == 0 && !j.queue().excluded(s.peer()) &&
+                          r->what.find("#11") != std::string::npos && judged == 0,
+                  "wpre low time: a prefix header with a time below the median that came with its seed and a PoW that fails: the "
+                  "PoW is named, the time not judged");
         } else {
             const bool waits = r && r->end == pb::AttemptEnd::NotServed && r->unresolved_pr == pr5 &&
                                r->unresolved_cause == pb::Missing::Seed && j.queue().size() == 1 &&

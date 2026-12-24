@@ -166,13 +166,15 @@ public:
         std::uint64_t resumes = 0;  // walks resumed from a stopping id
         std::uint64_t hits = 0;     // seeds answered from the memo
         std::uint64_t waits = 0;    // calls answered by the stopping id's one lookup
+        std::uint64_t no_median = 0;  // seeds answered without a median for a P_r whose child has the time rule (height >= 60)
     };
     explicit SeedMemo(std::uint64_t bound = kept_rows_cap()) : bound_(bound) {}
 
     std::optional<SeedAnswer> seed_of(const ISeedRows& r, const Hash32& p_r) {
         if (const auto s = seeds_.find(p_r); s != seeds_.end()) {
-            if (r.held(p_r)) {
+            if (const std::optional<SeedRow> row = r.held(p_r)) {
                 ++st_.hits;
+                count_(s->second, row->height + 1);
                 return s->second;
             }
             seeds_.erase(s);
@@ -197,6 +199,7 @@ public:
             defers_.erase(p_r);
             const SeedAnswer a(*w.seed, median_of_walk(w));
             if (w.start_held) seeds_.insert_or_assign(p_r, a);
+            count_(a, w.h_child);
             return a;
         }
         if (w.h_child == 0) {  // P_r neither held nor kept
@@ -225,6 +228,10 @@ public:
     const Stats& stats() const noexcept { return st_; }
 
 private:
+    void count_(const SeedAnswer& a, std::uint64_t h_child) {
+        if (!a.median60 && h_child >= ::c2pool::xmr::native::BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW) ++st_.no_median;
+    }
+
     struct Defer {
         Hash32 stop{};
         std::uint64_t steps = 0;
@@ -527,8 +534,17 @@ struct NodeRxWiring {
     std::function<bool(const Hash32& pow, std::uint64_t d, const HashingBlob& b, const Hash32& seed)> judge;
 };
 
+// The status line of the time rule where a header row had no median: how often a time was judged after the PoW, with the
+// median that came with the seed (PathbNode::late_medians), and how often a seed came without one for a parent at height 59
+// or above (seeds_without_median), where the rule is not applied. No verdict and no wait depends on either count.
+inline std::string medians_line(std::uint64_t judged_after_pow, std::uint64_t seeds_without) {
+    return "  medians: judged-after-pow=" + std::to_string(judged_after_pow) + " seeds-without-median=" + std::to_string(seeds_without);
+}
+
 struct NodeRxIo {
     std::function<std::optional<SeedAnswer>(const Hash32& p_r)> seed_of;
+    // the seeds answered without a median for a parent at height 59 or above (SeedMemo::Stats::no_median)
+    std::function<std::uint64_t()> seeds_without_median;
     std::function<bool(const HashingBlob&, std::uint64_t d, const Hash32& seed)> verify;
     std::function<bool(const std::vector<std::uint8_t>& blob, const Hash32& seed, Hash32& pow)> ctx_hash;
     // the pins for the index tip (off the node lock): set on the engine, the ones not keyed requested
@@ -555,6 +571,11 @@ inline NodeRxIo make_node_rx_io(NodeRxWiring w) {
         std::optional<SeedAnswer> out;
         rows([&](const ISeedRows& r) { out = m->seed_of(r, p_r); });
         return out;
+    };
+    o.seeds_without_median = [rows, m]() {
+        std::uint64_t n = 0;
+        rows([&](const ISeedRows&) { n = m->stats().no_median; });
+        return n;
     };
     const auto hash = [e, k](const std::vector<std::uint8_t>& bytes, const Hash32& seed, Hash32& pow, std::string& why) {
         return node_hash(*e, k, bytes, seed, pow, why);

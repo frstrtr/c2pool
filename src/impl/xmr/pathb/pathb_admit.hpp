@@ -220,6 +220,7 @@ struct AdmitEnv {
     const ClaimView* claims = nullptr;  // the claim extension point: nullptr = the full node
     const EpochTable* full = nullptr;   // the node's full table, where T may be the older one (nullptr: T)
     std::uint64_t first_least = kGenesisMinDepth;  // first_share_least of the pool's network
+    std::uint64_t* late_medians = nullptr;  // counts the bodies whose time was judged after the PoW (nullptr: not counted)
 };
 
 // ---------------------------------------------------------------------------
@@ -1265,13 +1266,16 @@ inline std::optional<AdmitResult> coinbase_row(const AdmitEnv& env, const Body& 
     return node_internal(env, row, b.id, idx);
 }
 
-// S1.3 #11 / S2.3 #15: RandomX at d with the seed of P_r's branch.
+// S1.3 #11 / S2.3 #15: RandomX at d with the seed of P_r's branch; then, where the header row of this body had no median
+// of P_r's 60 times, that row's time rule with the median that came with the seed: the header row's own words (#9 / #7).
 inline std::optional<AdmitResult> randomx_row(const AdmitEnv& env, const Body& b, RowId row, std::size_t idx,
                                               bool& called) {
     const std::optional<SeedAnswer> seed = env.seed_of ? env.seed_of(b.r->blob.prev_id) : std::nullopt;
     if (!seed) return defer(Missing::Seed, row, idx, b.r->blob.prev_id);
     called = true;
     if (!env.randomx || !env.randomx(b.r->blob, b.r->side.t_origin, seed->id)) return verdict(AdmitVerdict::Ban, row, idx);
+    if (time_rule_after_hash(b.r->blob, b.in, *seed, env.late_medians) != HeaderFault::None)
+        return verdict(AdmitVerdict::Strike, row == RowId::R12 ? RowId::R8 : RowId::R23, idx);
     return std::nullopt;
 }
 
