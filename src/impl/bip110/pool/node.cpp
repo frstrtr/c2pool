@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <random>
 #include <utility>
@@ -2087,9 +2088,9 @@ void NodeImpl::shutdown()
     if (m_flush_timer)
         m_flush_timer->cancel();
     // Final flush must take the exclusive lock (m_verified_flush_buf is guarded
-    // by m_tracker_mutex; flush reads chain indices). shutdown() runs from the
-    // signal handler on the IO thread while the compute thread is idle, so a
-    // blocking lock here is safe and guarantees the tail is persisted.
+    // by m_tracker_mutex; flush reads chain indices). shutdown() runs after
+    // stop_for_teardown() has joined the compute thread, so a blocking lock
+    // here is safe and guarantees the tail is persisted.
     {
         std::unique_lock<std::shared_mutex> lock(m_tracker_mutex);
         flush_verified_to_leveldb();
@@ -2100,6 +2101,50 @@ void NodeImpl::shutdown()
         }
     }
     LOG_INFO << "[Pool] NodeImpl shutdown complete";
+}
+
+bool NodeImpl::stop_for_teardown(std::chrono::milliseconds deadline)
+{
+    if (m_torn_down)
+        return *m_torn_down;
+    m_think_pool.stop();
+    m_verify_pool.stop();
+    auto joined = std::make_shared<std::promise<void>>();
+    auto done = joined->get_future();
+    std::thread joiner([this, joined]() {
+        m_think_pool.join();
+        m_verify_pool.join();
+        joined->set_value();
+    });
+    if (done.wait_for(deadline) != std::future_status::ready) {
+        joiner.detach();  // the caller exits without destroying the node
+        LOG_ERROR << "[Pool] compute thread still running after "
+                  << deadline.count() << " ms";
+        m_torn_down = false;
+        return false;
+    }
+    joiner.join();
+    // The stop's order is checked on this line: it comes before any store
+    // closes and before the node can be freed.
+    LOG_INFO << "[Pool] compute pools joined";
+    // The loop has ended: neither timer may fire if a later step runs it.
+    if (m_flush_timer)
+        m_flush_timer->cancel();
+    disarm_think_watchdog();
+    // Nothing left can call these: clear the ones that point into main. The
+    // found-block hook is the relay's own (stratum::unbind_found_block_relay,
+    // under the tracker lock, main's next step).
+    m_tracker.m_on_merged_block_check = nullptr;
+    m_tracker.m_on_share_difficulty = nullptr;
+    m_on_best_share_changed = nullptr;
+    m_on_bestblock = nullptr;
+    m_local_hashrate_fn = nullptr;
+    m_local_rate_stats_fn = nullptr;
+    m_local_miner_scripts_fn = nullptr;
+    m_current_pplns_fn = nullptr;
+    m_block_rel_height_fn = nullptr;
+    m_torn_down = true;
+    return true;
 }
 
 void NodeImpl::start_outbound_connections()

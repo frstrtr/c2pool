@@ -8,8 +8,8 @@
 //                          (Bip110WorkSource::set_ref_hash_fn);
 //   report_block_share   — a won block's round segment (#1830, display only;
 //                          Bip110WorkSource::set_block_share_fn), with
-//                          make_round_queue, watch_round_removals and
-//                          arm_round_flush.
+//                          make_round_queue, watch_round_removals,
+//                          arm_round_flush and close_round_stores.
 // The bodies are main_bip110.cpp's former lambdas, moved verbatim; the one
 // capture (node_raw) is now the first parameter. A KAT drives this code, the
 // same code the node runs.
@@ -442,6 +442,25 @@ inline RoundQueuePtr make_round_queue(boost::asio::io_context& ioc, bip110::pool
     if (!node || !recorder) return nullptr;
     return RoundQueue::create(ioc, node, std::move(recorder), RoundBestShare{}, RoundShareScript{},
                               "BIP110-ROUND", timing);
+}
+
+/// The stop's close of the round stores (#1830, display only): the records
+/// still pending get their segments (drain_now()), then the round
+/// accumulator is saved (flush()). main_bip110 calls it on both ends of its
+/// stop: after the sharechain's flush, and before std::_Exit(1) when the
+/// compute pools missed their deadline. Neither step needs the compute
+/// thread to have ended: drain_now() reads the tracker by try-lock only (20
+/// tries 50 ms apart; a tracker still busy then gives each pending record an
+/// empty segment) and the accumulator has its own mutex. A template for the
+/// KAT's queue over a test node.
+template <typename Queue>
+inline void close_round_stores(Queue* queue, c2pool::storage::RoundSplitRecorder* split) noexcept
+{
+    if (queue)
+        queue->drain_now();
+    if (split) {
+        try { split->flush(); } catch (...) {}
+    }
 }
 
 /// The most shares the tracker holds below its head (node.cpp prune rule).

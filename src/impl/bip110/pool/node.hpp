@@ -197,6 +197,7 @@ protected:
     // A clean_tracker() skipped because a think cycle held m_think_running:
     // that cycle's epilogue runs one clean when it releases (think_gate.hpp).
     std::atomic<bool> m_clean_owed{false};
+    std::optional<bool> m_torn_down;   // stop_for_teardown()'s result (owner thread only)
     mutable std::shared_mutex m_tracker_mutex;
 
     // ── Lock-free stats snapshot ─────────────────────────────────────────
@@ -818,6 +819,19 @@ public:
 
     /// Graceful shutdown: flush pending verified/removal buffers to LevelDB.
     void shutdown();
+
+    /// Teardown before main destroys what the node calls into (the won-block
+    /// relay, the work refresh, the dashboard). Call once the run loop has
+    /// ended, before main resets anything. The think and verify pools are
+    /// stopped (queued work dropped) and joined within `deadline`; then the
+    /// flush timer and the think watchdog are cancelled and the callbacks into
+    /// main's objects are cleared (the found-block hook comes off with its
+    /// relay: stratum::unbind_found_block_relay). False when a running cycle
+    /// outlived the deadline: nothing is cleared, and the caller must exit
+    /// without destroying what the cycle uses. A second call returns the first
+    /// call's result. The flush (shutdown()) is the caller's next step, once
+    /// the stores may close.
+    bool stop_for_teardown(std::chrono::milliseconds deadline);
 
     /// Start dialing outbound peers from AddrStore / bootstrap list.
     /// Maintains target outbound peer count active outbound connections.

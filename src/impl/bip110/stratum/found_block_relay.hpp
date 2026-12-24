@@ -53,6 +53,7 @@
 #include "../coin/header_chain.hpp"
 #include "../pool/node.hpp"                 // tracker, generate_share_transaction, P2POOL_WITNESS_NONCE
 
+#include <core/coin/won_block_drain.hpp>   // WonBlockPosts: the stop waits for a posted relay
 #include <core/log.hpp>
 #include <core/pack.hpp>
 #include <core/uint256.hpp>
@@ -136,6 +137,8 @@ struct WonBlockSinks
     /// dashboard.
     std::function<void(const std::vector<unsigned char>& block, uint32_t height, bool found_here)> record;
     WonBlockMarks marks;
+    /// One hold per posted task still queued: the stop's drain waits for them.
+    core::coin::WonBlockPosts posts;
 };
 
 /// The identity hash of a serialized block, off its header; null when no
@@ -178,10 +181,15 @@ struct WonBlock
 
 /// The one place the found-block hook hands a block to the io context. The task
 /// relays the block unless it was relayed, then records it unless it was
-/// recorded. Any thread; no lock is held while the task runs.
+/// recorded. Any thread; no lock is held while the task runs. Every task takes
+/// a hold first: the stop's drain runs it even when it was posted just before
+/// the compute thread was joined, and a task dropped unrun names its block in
+/// the log. Only a relay that ran is judged by the peers it reached.
 inline void post_won_block(boost::asio::io_context& ioc, std::shared_ptr<WonBlockSinks> sinks, WonBlock won)
 {
-    boost::asio::post(ioc, [sinks = std::move(sinks), won = std::move(won)] {
+    auto held = sinks->posts.hold(won.hash.GetHex());
+    boost::asio::post(ioc, [sinks = std::move(sinks), won = std::move(won), held = std::move(held)] {
+        held->ran();
         if (won.complete && !sinks->marks.relayed(won.hash)) {
             bool reached = false;
             try {
@@ -189,6 +197,7 @@ inline void post_won_block(boost::asio::io_context& ioc, std::shared_ptr<WonBloc
             } catch (const std::exception& e) {
                 LOG_ERROR << "[BIP110-WON-BLOCK] relay of block " << won.hash.GetHex() << " threw: " << e.what();
             }
+            held->reached(reached ? 1 : 0);
             if (reached) {
                 sinks->marks.mark_relayed(won.hash, won.height);
                 LOG_INFO << "[BIP110-WON-BLOCK] relayed block " << won.hash.GetHex()

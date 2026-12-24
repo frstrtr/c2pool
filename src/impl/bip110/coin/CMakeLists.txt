@@ -258,8 +258,10 @@ add_test(NAME bip110_coin_reachability_kat COMMAND bip110_coin_reachability_kat)
 # main_bip110.cpp wiring, read from BIP110_MAIN_SRC), and
 # bip110_utxo_rollback_kat.cpp (a rollback of the UTXO view that fails half-way,
 # over a real UTXOViewDB), bip110_header_chain_checks_kat.cpp (the header
-# chain connect rules below the fork), and bip110_tx_admission_kat.cpp (what a relayed
-# transaction must meet to enter the mempool and a template). The v2 block identity is
+# chain connect rules below the fork), bip110_tx_admission_kat.cpp (what a relayed
+# transaction must meet to enter the mempool and a template), and
+# bip110_won_block_delivery_kat.cpp (the ping after a won block, answered by a
+# scripted loopback peer, and the stop's check over the pool and the fan-out). The v2 block identity is
 # BLAKE2b, so the lane-local primitive is compiled in (as for the retention KAT).
 add_executable(bip110_explorer_getblock_kat
     test/bip110_explorer_getblock_kat.cpp
@@ -272,6 +274,7 @@ add_executable(bip110_explorer_getblock_kat
     test/bip110_header_chain_checks_kat.cpp
     test/bip110_utxo_resync_kat.cpp
     test/bip110_tx_admission_kat.cpp
+    test/bip110_won_block_delivery_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
 )
 target_compile_definitions(bip110_explorer_getblock_kat PRIVATE __C2POOL_COIN_BIP110__=1
