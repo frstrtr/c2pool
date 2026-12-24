@@ -20732,8 +20732,9 @@ void statustime() {
 
 // statusmemory: the status block's memory line (serve_pathb prints it after `open-state:`): each figure at its name, whole
 // above 4 GB; `-` for the heap's three where the C library does not tell them, the caches' two all the same. On glibc a
-// block above the largest size that stays on the heap is mapped by itself: big= rises by it, in-use= and held= do not. The
-// block is not written to. A sanitizer's own heap is not the C library's: no figure is asked for there.
+// block above the largest size that the heap grows by is mapped by itself, unless the heap has as much free: the block is
+// larger than all that the heap has free, whatever the legs before left there. big= rises by it, in-use= and held= do not.
+// It is not written to. A sanitizer's own heap is not the C library's: no figure is asked for there.
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define PATHB_KAT_OWN_HEAP 1
 #elif defined(__has_feature)
@@ -20753,8 +20754,9 @@ void statusmemory() {
     std::printf("  statusmemory: a sanitizer's heap, not read; told %d\n", before ? 1 : 0);
 #else
     // twice glibc's largest threshold for a block mapped by itself (4 MB x sizeof(long), its malloc's
-    // DEFAULT_MMAP_THRESHOLD_MAX)
-    constexpr std::size_t kBlock = std::size_t{2} * 4 * 1024 * 1024 * sizeof(long);
+    // DEFAULT_MMAP_THRESHOLD_MAX), and all that the heap has free
+    const std::size_t kBlock = std::size_t{2} * 4 * 1024 * 1024 * sizeof(long) +
+                               (before && before->held > before->in_use ? before->held - before->in_use : 0);
     char* volatile block = new char[kBlock];
     const std::optional<pb::HeapFigures> after = pb::heap_figures();
     delete[] block;
