@@ -31,8 +31,8 @@
 // A single-family list is returned by order_dial_endpoints() UNCHANGED and
 // dial_endpoints() tries it in that order, as the range async_connect did,
 // each attempt bounded by the connect deadline; no family memo is written.
-// Nothing on the wire changes on any host: this is transport only, and the
-// #910 wire memo (A records only) is untouched.
+// The dial itself is transport only. wire_memo_address() picks the resolver
+// answer the #910 wire memo keeps.
 //
 // Deliberately NOT parallel happy-eyeballs racing: one socket, one attempt in
 // flight, so the node's connection accounting sees exactly one outbound dial
@@ -90,6 +90,19 @@ inline bool is_mixed_family(const std::vector<boost::asio::ip::tcp::endpoint>& e
         if (dial_family_of(ep.address()) != dial_family_of(eps.front().address()))
             return true;
     return false;
+}
+
+/// The answer to memoise for the wire (core::record_resolved_host): the first A
+/// record, or the first AAAA record when the name has no A record.
+inline std::optional<boost::asio::ip::address>
+wire_memo_address(const std::vector<boost::asio::ip::tcp::endpoint>& eps)
+{
+    for (const auto& ep : eps)
+        if (ep.address().is_v4())
+            return ep.address();
+    if (eps.empty())
+        return std::nullopt;
+    return eps.front().address();
 }
 
 /// RFC 8305 s.4 ordering. Single-family input is returned unchanged.
