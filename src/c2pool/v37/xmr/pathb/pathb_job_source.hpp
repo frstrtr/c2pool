@@ -168,6 +168,7 @@ struct JobNetwork {
 // The seed a template works with can come after its builder asked, and with it the median by which a share on the
 // template's Monero parent is judged where that parent's rows give none. The template's time is then raised to that
 // median, as the builder does with a seed it knows (PathbNode::make_template); where the builder had it, nothing moves.
+// A seed that the node's own source gives for its tip has no median with it: the time stays the builder's.
 // Only before the template's first job: a job is built with the time, and nothing else of a template is made from it.
 inline void time_with_seed(PathbTemplate& t, const SeedAnswer& s) {
     t.timestamp = std::max(t.timestamp, s.median60.value_or(0));
