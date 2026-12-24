@@ -235,7 +235,7 @@ Pre-built binaries are available on the [Releases page](https://github.com/frstr
 |----------|---------|-------|
 | Linux x86_64 | `.tar.gz` | Extract and run `./c2pool-<coin>` (or `./start.sh`); requires glibc 2.38 and libstdc++ from GCC 13 or later (Ubuntu 24.04+, Debian 13+). The packages do not start on older distributions (Ubuntu 22.04, Debian 11/12); build from source there (see doc/build-unix.md; tested on Ubuntu 24.04). |
 | macOS (universal) | `.dmg` or `.zip` | One universal binary for Apple Silicon and Intel Macs; requires macOS 26.0 or later; no Homebrew needed |
-| Windows x86_64 | `.zip` or `setup.exe` | Installer bundles VC++ Runtime + firewall rules |
+| Windows x86_64 | `.zip` or `setup.exe` | Windows 10 or later. From v0.2.12.22 on, both bring the Microsoft Visual C++ runtime files the programs need; `setup.exe` also installs the runtime itself and adds firewall rules. The packages up to v0.2.12.21 do not bring them: install the [Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) first. |
 
 macOS packages are built on an Apple Silicon build host. The arm64 slice is a
 native build; the x86_64 slice is cross-compiled there and started under
@@ -288,7 +288,8 @@ inside the `.tar.gz` or `.zip` (top-level directory included), or from the
 root of the `.dmg` volume. The Windows installer (`setup.exe`) is listed in
 `SHA256SUMS` only: the release build packs it from the same files as the
 portable `.zip` of the same coin, so look a file it installed up under that
-`.zip`'s lines (the VC++ runtime it bundles is not in the `.zip`).
+`.zip`'s lines. The one file that is not there is `vc_redist.x64.exe`,
+Microsoft's installer of the VC++ runtime, which `setup.exe` runs and removes.
 The file carries its own detached signature, `SHA256SUMS-CONTENTS.asc`.
 Check it first, with the key imported above:
 

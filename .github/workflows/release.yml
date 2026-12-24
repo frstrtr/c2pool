@@ -1137,19 +1137,6 @@ jobs:
         # memory under the wall. Conservative 8; tune up only if headroom allows.
         run: cmake --build build_ci --target c2pool-${{ matrix.coin }} --config Release -j 8
 
-      - name: Smoke test (--help)
-        if: steps.presence.outputs.exists == '1'
-        run: |
-          # SONAME-agnostic glob: upstream bumps libsecp256k1-N.dll (6->7 etc). Do NOT re-pin a number.
-          Copy-Item "${env:GITHUB_WORKSPACE}/secp256k1/bin/libsecp256k1-*.dll" build_ci/src/c2pool/Release/
-          if ("${{ matrix.coin }}" -eq "dash") { Copy-Item "${env:DASHBLS_ROOT}/bin/c2pool_dashbls.dll" build_ci/src/c2pool/Release/ }
-          $ErrorActionPreference = 'SilentlyContinue'
-          # --help writes usage to stderr; buffer first so Select-Object truncation
-          # cannot break the pipe and surface a NativeCommandError (false red).
-          $out = & build_ci/src/c2pool/Release/c2pool-${{ matrix.coin }}.exe --help 2>&1
-          $out | Select-Object -First 5 | Write-Host
-          exit 0
-
       # The BLS-crypto KATs run through the very DLL that ships (real testnet
       # quorum signature, tamper rejection, aggregate VerifySecure round-trip,
       # scheme-faithful key compare) -- the same KATs build.yml's
@@ -1205,12 +1192,45 @@ jobs:
             Copy-Item "${env:DASHBLS_ROOT}/bin/c2pool_dashbls.dll" "${PKG}/"
             Copy-Item "${env:DASHBLS_ROOT}/bin/c2pool_dashbls.dll" "${PKG}/lib/"
           }
+          # The Visual C++ runtime: the exe and the DLLs link it dynamically
+          # (ci/conan/windows-msvc.profile, compiler.runtime=dynamic) and Windows
+          # does not bring it. The files go next to the exe and into lib/, from the
+          # Visual Studio that built the exe; its own installer goes into setup.exe
+          # (VCREDIST, used below). Visual Studio is in Program Files or, as Build
+          # Tools, in Program Files (x86).
+          $VC = "C:\Program Files*\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*"
+          $crt = Get-Item "$VC\x64\Microsoft.VC143.CRT\msvcp140.dll" -ErrorAction SilentlyContinue |
+            Sort-Object { [version]$_.VersionInfo.FileVersionRaw } | Select-Object -Last 1
+          $redist = Get-Item "$VC\vc_redist.x64.exe" -ErrorAction SilentlyContinue |
+            Sort-Object { [version]$_.VersionInfo.FileVersionRaw } | Select-Object -Last 1
+          if (-not $crt -or -not $redist) { Write-Error "PKG-ASSERT FAIL: no Visual C++ runtime under $VC"; exit 1 }
+          Write-Host ("Visual C++ runtime {0} from {1}; installer {2}" -f $crt.VersionInfo.FileVersionRaw, $crt.DirectoryName, $redist.FullName)
+          foreach ($f in 'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll') {
+            Copy-Item "$($crt.DirectoryName)\$f" "${PKG}/" -ErrorAction Stop
+            Copy-Item "$($crt.DirectoryName)\$f" "${PKG}/lib/" -ErrorAction Stop
+          }
+          "VCREDIST=$($redist.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
           Copy-Item start.bat "${PKG}/"
           Copy-Item -Recurse web-static/* "${PKG}/web-static/"
           Copy-Item explorer/explorer.py "${PKG}/explorer/"
           Copy-Item "config/${COIN}/c2pool_mainnet.yaml" "${PKG}/config/c2pool_mainnet.yaml.example"
           Copy-Item "config/${COIN}/c2pool_testnet.yaml" "${PKG}/config/c2pool_testnet.yaml"
           Compress-Archive -Path "${PKG}" -DestinationPath "${PKG}.zip"
+
+      # On the finished zip: every library the programs ask for is in it or part of
+      # Windows, and the exe starts and names this version. The build hosts have the
+      # Visual C++ runtime installed, so the start alone would not notice its absence.
+      - name: Check the packaged zip (libraries, start, version)
+        if: steps.presence.outputs.exists == '1'
+        run: |
+          $py = $null
+          foreach ($cand in @('py','python3','python')) {
+            if (Get-Command $cand -ErrorAction SilentlyContinue) { $py = $cand; break }
+          }
+          if (-not $py) { throw "no Python interpreter on PATH" }
+          $VERSION = "${{ steps.ver.outputs.version }}"
+          & $py -I scripts/ci/windows_package_check.py "c2pool-${{ matrix.coin }}-${VERSION}-windows-x86_64.zip" "${{ matrix.coin }}" "$VERSION" "${env:GITHUB_SHA}"
+          exit $LASTEXITCODE
 
       # On the packaged files: the exe imports the BLS verify entry points from
       # c2pool_dashbls.dll by name, the DLL next to it carries the ciphersuite,
@@ -1280,15 +1300,25 @@ jobs:
             exit /b 0
           )
           set "PKG=c2pool-${{ matrix.coin }}-${{ steps.ver.outputs.version }}-windows-x86_64"
-          for /f "delims=" %%i in ('powershell -NoProfile -Command "(Get-ChildItem -Path 'C:\Program Files\Microsoft Visual Studio\2022' -Recurse -Filter vc_redist.x64.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName"') do set "VCREDIST=%%i"
           "%ISCC%" installer\windows\c2pool-setup.iss ^
             /DPACKAGE_DIR="%CD%\%PKG%" ^
-            /DVCREDIST_PATH="%VCREDIST%" ^
+            /DVCREDIST_PATH="%VCREDIST%" /DREQUIRE_VCREDIST ^
             /DMyAppName=c2pool-${{ matrix.coin }} ^
             /DMyAppVersion=${{ steps.ver.outputs.version }} ^
             /DMyAppExeName=c2pool-${{ matrix.coin }}.exe ^
             /DOutputBase=%PKG%-setup
           copy "installer\windows\Output\%PKG%-setup.exe" .
+
+      # c2pool-setup.iss stops with an error when the runtime's installer is missing
+      # (REQUIRE_VCREDIST), so a setup.exe that exists brings it. The step above
+      # cannot fail the job (continue-on-error); this one does. The .zip is
+      # uploaded by then.
+      - name: Check that setup.exe was built (with the Visual C++ runtime)
+        if: steps.presence.outputs.exists == '1'
+        run: |
+          $f = "c2pool-${{ matrix.coin }}-${{ steps.ver.outputs.version }}-windows-x86_64-setup.exe"
+          if (-not (Test-Path $f)) { Write-Host "::error::$f was not built, see the step above"; exit 1 }
+          Write-Host ("{0}: {1:N0} bytes" -f $f, (Get-Item $f).Length)
 
       - name: Upload setup.exe installer
         if: steps.presence.outputs.exists == '1'
