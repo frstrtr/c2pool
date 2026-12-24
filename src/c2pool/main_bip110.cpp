@@ -65,6 +65,7 @@
 #include <core/view_block_hashes.hpp>   // core::found_block_hashes_in (block_hashes of a view)
 #include <core/coin/utxo_view_db.hpp>              // M3 own-UTXO view (T2 pricing)
 #include <core/coin/utxo_view_cache.hpp>
+#include <core/coin/won_block_drain.hpp>           // the stop: coin peers answer the ping after a won block
 #include <core/pack.hpp>
 #include <core/hash.hpp>
 
@@ -81,6 +82,7 @@
 #include <core/web_local_auth.hpp>          // --web-local-auth, --web-local-host
 #include <core/filesystem.hpp>             // config_path() for graph_db stats persistence
 #include <core/log.hpp>
+#include <core/shutdown_watch.hpp>          // the stop's bounds
 #include <core/param_catalog.hpp>           // M0b catalog: C_BIP110 / BIN_BIP110
 #include <core/settings_file.hpp>           // M0b resolved-config (give_author / fee L0)
 #include <impl/bip110/catalog_defaults.hpp> // M0b L0 compiled defaults (author 0.5%)
@@ -269,6 +271,24 @@ struct MiniConfig {
 // header_height/blake2b_height/on_blake2b_chain fields the old endpoint carried
 // now ride /api/node_topology (node_topology_fn) + /broadcaster_status.
 
+// The shutdown's watchdog (core/shutdown_watch.hpp), started when the run
+// loop ends. It never ends the process while the stores close.
+static core::ShutdownWatch g_shutdown_watch;
+// The stop's steps, each with its own bound, one after the other.
+static constexpr auto COMPUTE_DEADLINE = std::chrono::seconds(10);    // the think/verify pools
+static constexpr auto WON_BLOCK_DRAIN_LIMIT = std::chrono::seconds(5); // the coin peers' pongs
+// The steps around the two bounds: the hook's unbind (it waits for the
+// tracker's lock), the drain's last slice, and on a missed deadline the round
+// stores' close before the exit (drain_now() waits 1 s at most).
+static constexpr auto STOP_STEPS_MARGIN = std::chrono::seconds(2);
+// Past the sum a step that hangs ends the process (status 1). A service
+// manager's stop timeout has to be longer; the shortest we know of is 30 s.
+static constexpr std::chrono::milliseconds STOPPING_LIMIT =
+    COMPUTE_DEADLINE + WON_BLOCK_DRAIN_LIMIT + STOP_STEPS_MARGIN;
+static_assert(STOPPING_LIMIT < std::chrono::seconds(30));
+// Destructors and statics after the last store has closed: status 0 past it.
+static constexpr auto TEARDOWN_LIMIT = std::chrono::seconds(20);
+
 int run_embedded(bool coin_p2p_discover,
                  const std::vector<NetService>& explicit_peers,
                  bool fork_checkpoint,
@@ -320,6 +340,13 @@ int run_embedded(bool coin_p2p_discover,
              << " genesis=" << chain_params.genesis_hash.GetHex().substr(0, 16)
              << " blake2b_height=" << chain_params.blake2b_height;
 
+    // Declared before ioc, so it runs after ~io_context: the sharechain node,
+    // and its store with it, can live until then (its pending accepts and
+    // dials hold it). Every way out of run_embedded passes here; before the
+    // stop starts the mark does nothing.
+    struct StoresClosedMark {
+        ~StoresClosedMark() { g_shutdown_watch.stores_closed(); }
+    } stores_closed_mark;
     io::io_context ioc;
 
     MiniConfig config;
@@ -2969,36 +2996,82 @@ int run_embedded(bool coin_p2p_discover,
     }
 
     io::signal_set signals(ioc, SIGINT, SIGTERM);
-    // FINDING C — graceful-shutdown flush. NodeImpl::shutdown() flushes the
-    // pending verified/removal buffers to LevelDB (and cancels the periodic flush
-    // timer). It existed but was NEVER called — the handler only did ioc.stop(),
-    // so a clean SIGTERM lost every verified share minted since the last flush.
-    // Flag-OFF: sharechain_node is null, so this is a no-op (M2 unchanged). The
-    // capture keeps a shared_ptr copy so the node outlives the flush call.
-    signals.async_wait([&ioc, sharechain_node, round_split, round_queue](const boost::system::error_code&, int) {
+    // The signal only ends the run loop. The stop's steps run after it, in
+    // order, on this thread (below).
+    signals.async_wait([&ioc](const boost::system::error_code&, int) {
         LOG_INFO << "[EMB-BIP110] shutdown signal — stopping";
-        if (sharechain_node)
-            sharechain_node->shutdown();
-        // #1830: the round records still pending get their segments now. This
-        // handler runs on the IO context's one thread, so no won block
-        // reports and no other drain runs meanwhile, and shutdown() above has
-        // returned the tracker's lock. drain_now() waits 1 s at most for that
-        // lock (20 tries, 50 ms apart).
-        if (round_queue)
-            round_queue->drain_now();
-        // #1830: the round accumulator (its own mutex, no tracker lock).
-        if (round_split) {
-            try { round_split->flush(); } catch (...) {}
-        }
         ioc.stop();
     });
 
     LOG_INFO << "[EMB-BIP110] entering io loop";
     ioc.run();
-    // No handler runs any more. A think() may still end on the compute thread:
-    // the found-block hook comes off before anything it uses is destroyed.
+
+    // ── The stop, before anything below is destroyed ─────────────────────
+    // 1. The think and verify pools stop and are joined within a deadline,
+    //    while everything they call into still exists.
+    // 2. The found-block hook comes off (the tracker's lock is free here).
+    // 3. ioc runs again until every won block the hook posted has been
+    //    relayed, and every coin peer a won block went to has answered the
+    //    ping after it (its requests for the block's parts are answered
+    //    meanwhile). Stratum stays open on purpose: a block a miner finds
+    //    during the drain is relayed inline and waited for like the others
+    //    (main_btc closes stratum in its signal handler instead).
+    // 4. The stores close: the sharechain's LevelDB buffers, then the round
+    //    records and the round accumulator. None of these needs ioc running
+    //    (drain_now() and flush() are synchronous). The sharechain's flush
+    //    may not run before step 1: it takes the tracker's lock the compute
+    //    thread uses. The round stores read the tracker by try-lock only, so
+    //    they close on a missed deadline too, before the exit.
+    g_shutdown_watch.start({STOPPING_LIMIT, TEARDOWN_LIMIT});
+    if (sharechain_node && !sharechain_node->stop_for_teardown(COMPUTE_DEADLINE)) {
+        // The sharechain's flush under a running cycle is what this order
+        // prevents: its verified marks stay at their last flush (at most
+        // FLUSH_TIMER_SECONDS ago), and the next start verifies those shares
+        // again. The round stores close all the same.
+        LOG_ERROR << "Shutdown: sharechain compute still running past its deadline; exiting with "
+                  << won_blocks->posts.pending() << " won-block relay(s) still queued; the shares verified"
+                  << " since the sharechain's last flush are verified again at the next start";
+        bip110::stratum::close_round_stores(round_queue.get(), round_split.get());
+        std::_Exit(1);
+    }
+    // No think() runs any more: the found-block hook comes off at once.
     if (sharechain_node)
         bip110::stratum::unbind_found_block_relay(*sharechain_node);
+    // Every holder of coin peers a won block goes to: the pool, the fan-out,
+    // and coin_node's own link (never dialed here; checked all the same).
+    const auto won_blocks_settled = [&]() {
+        auto* primary = coin_node.p2p();
+        return (!primary || !primary->won_block_waiting())
+            && (!coin_pool || coin_pool->won_blocks_settled())
+            && (!coin_broadcaster || coin_broadcaster->won_blocks_settled());
+    };
+    if (!core::coin::drain_won_block_posts(ioc, won_blocks->posts, won_blocks_settled, WON_BLOCK_DRAIN_LIMIT)) {
+        // A relay still queued names its block as it is dropped (~Hold).
+        LOG_ERROR << "Shutdown: " << won_blocks->posts.pending()
+                  << " won-block relay(s) still queued, or the coin peers did not answer the ping after a won block, within "
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(WON_BLOCK_DRAIN_LIMIT).count()
+                  << " ms";
+        if (auto* primary = coin_node.p2p(); primary && primary->won_block_waiting())
+            LOG_ERROR << "Shutdown: " << primary->won_block_wait_text();
+        if (coin_pool)
+            for (const auto& line : coin_pool->won_block_wait_texts())
+                LOG_ERROR << "Shutdown: " << line;
+        if (coin_broadcaster)
+            for (const auto& line : coin_broadcaster->won_block_wait_texts())
+                LOG_ERROR << "Shutdown: " << line;
+    }
+    g_shutdown_watch.stores_closing();
+    if (sharechain_node)
+        sharechain_node->shutdown();   // the LevelDB buffers, while the node is quiet
+    // #1830: the round records still pending get their segments, then the
+    // round accumulator is saved (bip110::stratum::close_round_stores).
+    // Nothing reports any more and no other drain runs: ioc has stopped
+    // again and the compute thread is joined.
+    bip110::stratum::close_round_stores(round_queue.get(), round_split.get());
+    // The sharechain's and the round stores close for good as the locals
+    // below are destroyed; the StoresClosedMark above ioc marks the end of
+    // that. header_chain's store is declared before the mark and closes
+    // after it, in the teardown phase.
     (void)keepalive; (void)tip_ka; (void)resolve_keepalive;
     return 0;
 }

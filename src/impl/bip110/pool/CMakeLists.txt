@@ -551,6 +551,8 @@ add_executable(bip110_peer_info_snapshot_kat
     test/bip110_think_slot_kat.cpp          # think slot: released only by its cycle
     test/bip110_send_shares_lock_kat.cpp    # send_shares under the caller's lock
     test/bip110_share_gate_kat.cpp          # no miners while shares are downloading (shared KAT)
+    test/bip110_stop_for_teardown_kat.cpp   # the stop: compute joined before the store closes
+    test/bip110_won_block_hold_kat.cpp      # the stop's drain runs a relay the found-block hook posted
     node.cpp
     protocol_actual.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
