@@ -318,6 +318,7 @@ public:
         m_peer_wtxidrelay = false;
         m_getaddr_sent = false;   // fresh Connection -> re-arm the one-shot getaddr
         m_self_addr_sent = false; // fresh Connection -> re-announce our self-addr
+        m_served_blocks.reopen(); // fresh Connection -> both answers of each kept block
         m_connected_at = std::chrono::steady_clock::now();  // stamp THIS connection
         m_idle_gate.reset();   // fresh Connection -> fresh progress high-water mark
         LOG_INFO << "" << "[" << m_chain_label << "] Connected to " << m_target_addr.to_string();
@@ -1480,15 +1481,20 @@ private:
         auto& req = msg->m_request;
 
         // Only serve a block relayed to this peer
-        const auto* block_bytes = m_served_blocks.find(req.blockhash);
-        if (!block_bytes) {
+        auto* kept = m_served_blocks.find(req.blockhash);
+        if (!kept) {
             LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn for unknown block "
                             << req.blockhash.GetHex() << " — ignoring";
             return;
         }
+        if (kept->txs_served) {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn for " << req.blockhash.GetHex()
+                            << ": answered already since the block was relayed";
+            return;
+        }
         BlockType block;
         try {
-            PackStream ps(*block_bytes);
+            PackStream ps(*kept->bytes);
             ps >> block;
         } catch (const std::exception& e) {
             LOG_WARNING << "[" << m_chain_label << "] getblocktxn for " << req.blockhash.GetHex()
@@ -1509,6 +1515,7 @@ private:
             resp.txs.push_back(block.m_txs[idx]);
         }
 
+        kept->txs_served = true;
         auto rmsg = message_blocktxn::make_raw(resp);
         m_peer->write(rmsg);
         LOG_INFO << "[" << m_chain_label << "] Served " << resp.txs.size()
@@ -1643,18 +1650,24 @@ private:
         size_t served = 0;
         for (const auto& req : msg->m_requests) {
             if (req.base_type() != inventory_type::block) continue;
-            const auto* block_bytes = m_served_blocks.find(req.m_hash);
-            if (!block_bytes) {
+            auto* kept = m_served_blocks.find(req.m_hash);
+            if (!kept) {
                 LOG_DEBUG_COIND << "[" << m_chain_label << "] getdata(block) for unknown "
                                 << req.m_hash.GetHex() << " — ignoring";
                 continue;
             }
-            PackStream ps(*block_bytes);
+            if (kept->body_served) {
+                LOG_DEBUG_COIND << "[" << m_chain_label << "] getdata(block) for " << req.m_hash.GetHex()
+                                << ": answered already since the block was relayed";
+                continue;
+            }
+            kept->body_served = true;
+            PackStream ps(*kept->bytes);
             auto rmsg = std::make_unique<RawMessage>("block", std::move(ps));
             m_peer->write(rmsg);
             ++served;
             LOG_INFO << "[" << m_chain_label << "] Served full block via getdata "
-                     << req.m_hash.GetHex() << " (" << block_bytes->size()
+                     << req.m_hash.GetHex() << " (" << kept->bytes->size()
                      << " bytes)";
             won_block_answered(req.m_hash);
         }

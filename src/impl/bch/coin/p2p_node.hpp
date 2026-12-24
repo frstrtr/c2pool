@@ -167,6 +167,7 @@ private:
     // Last compact block we SENT — cached to serve getblocktxn requests
     BlockType m_sent_cmpct_block;
     uint256   m_sent_cmpct_hash;
+    bool      m_sent_cmpct_txs_served{false};   // a getblocktxn for it was answered (once a relay)
     // The last won block sent here: its bytes (a getdata for its body is
     // served) and its delivery, until the peer answers the ping after it
     // (core/coin/won_block_drain.hpp).
@@ -943,6 +944,8 @@ private:
             return;
         m_won_block_bytes = std::move(bytes);
         m_won_block_served = false;
+        if (block == m_sent_cmpct_hash)
+            m_sent_cmpct_txs_served = false;
         const uint64_t nonce = core::random::random_nonce();
         m_won_delivery.sent(block, nonce);
         auto msg = message_ping::make_raw(nonce);
@@ -1506,6 +1509,11 @@ private:
                             << req.blockhash.GetHex() << " — ignoring";
             return;
         }
+        if (m_sent_cmpct_txs_served) {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn for " << req.blockhash.GetHex()
+                            << ": answered already since the block was relayed";
+            return;
+        }
 
         BlockTransactionsResponse resp;
         resp.blockhash = req.blockhash;
@@ -1520,6 +1528,7 @@ private:
             resp.txs.push_back(m_sent_cmpct_block.m_txs[idx]);
         }
 
+        m_sent_cmpct_txs_served = true;
         auto rmsg = message_blocktxn::make_raw(resp);
         m_peer->write(rmsg);
         LOG_INFO << "[" << m_chain_label << "] Served " << resp.txs.size()

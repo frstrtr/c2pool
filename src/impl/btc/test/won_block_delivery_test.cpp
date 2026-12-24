@@ -13,6 +13,8 @@
 //      names the block and the peer.
 //   3. A peer that disconnects: an ERROR "not delivered" names the block.
 //   4. A peer without compact blocks gets the full block and the ping.
+//   5. Each relay of a block opens one answer to getblocktxn and one to
+//      getdata (relayed_block_answers.hpp).
 
 #include <gtest/gtest.h>
 
@@ -26,6 +28,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -44,6 +47,7 @@
 #include <core/socket.hpp>   // core::Packet (the wire framing)
 #include <impl/btc/coin/coin_peer_pool_p2p.hpp>
 #include <impl/btc/coin/p2p_node.hpp>
+#include <impl/bitcoin_family/test/relayed_block_answers.hpp>
 #include <core/coin/won_block_drain.hpp>
 
 #include "btc_regtest_cmpct_fixtures.hpp"
@@ -430,4 +434,85 @@ TEST(WonBlockDelivery, AFullBlockIsFollowedByThePingToo)
     EXPECT_TRUE(got_block);
     ioc.restart();
     ioc.run_for(200ms);
+}
+
+TEST(WonBlockDelivery, EachRelayOpensOneAnswerToEachRequest)
+{
+    boost::asio::io_context ioc;
+    DeliveryP2PConfig cfg;
+    ScriptedPeer sp(cfg.m_coin.m_p2p.prefix);
+    BlockType blocks[2];
+    std::vector<unsigned char> bytes[2];
+    for (int b = 0; b < 2; ++b) {
+        PackStream in(fixture_block());
+        in >> blocks[b];
+        blocks[b].m_nonce += static_cast<uint32_t>(b);
+        auto packed = pack(blocks[b]);
+        const auto* data = reinterpret_cast<const unsigned char*>(packed.data());
+        bytes[b].assign(data, data + packed.size());
+    }
+    const auto hash = [&](int b) { return Hash(pack(static_cast<const BlockHeaderType&>(blocks[b])).get_span()); };
+
+    using Peer = NodeP2PPoolPeer<DeliveryP2PConfig>;
+    Peer::Driver* driver = nullptr;   // owned by `peer`
+    Peer peer(&ioc, &cfg, NetService("127.0.0.1", sp.port()), PoolPeerHooks{}, "",
+              [&driver](Peer::Driver& d) { driver = &d; });
+    std::vector<bitcoin_family::test::RelayedBlockCheck> checks;
+    std::atomic<bool> connected{false};
+    sp.run([&](ScriptedPeer& s) {
+        s.handshake(/*cmpct=*/true);
+        // The driver is used on ioc's thread only, the test's.
+        const auto on_io = [&](std::function<void()> f) {
+            std::promise<void> ran;
+            boost::asio::post(ioc, [&] { f(); ran.set_value(); });
+            ran.get_future().wait();
+        };
+        for (const auto until = Clock::now() + 15s; !connected; std::this_thread::sleep_for(5ms))
+            if (Clock::now() > until)
+                return;
+        bitcoin_family::test::RelayedBlockPeer p;
+        p.relay = [&](int b) { on_io([&] { driver->submit_block_raw(bytes[b]); }); };
+        p.relay_full = [&](int b) { on_io([&] { driver->submit_block_full(bytes[b]); }); };
+        p.getblocktxn = [&](int b, std::vector<uint32_t> indexes) {
+            BlockTransactionsRequest req;
+            req.blockhash = hash(b);
+            req.indexes = std::move(indexes);
+            s.send(p2p::message_getblocktxn::make_raw(req));
+        };
+        p.getdata = [&](int b, int times) {
+            // MSG_BLOCK and MSG_WITNESS_BLOCK ask for the same bytes.
+            std::vector<p2p::inventory_type> want;
+            for (int i = 0; i < times; ++i)
+                want.emplace_back(i % 2 ? p2p::inventory_type::block : p2p::inventory_type::witness_block, hash(b));
+            s.send(p2p::message_getdata::make_raw(want));
+        };
+        uint64_t ping = 0, fence = 0;
+        p.pong = [&] { s.send(p2p::message_pong::make_raw(ping)); };
+        p.sent = [&] {
+            s.send(p2p::message_ping::make_raw(++fence));
+            bitcoin_family::test::Commands out;
+            for (auto m = s.recv(30000); m.ok; m = s.recv(30000)) {
+                if (m.command == "pong")
+                    return out;
+                if (m.command == "ping")
+                    ping = ScriptedPeer::nonce_of(m);
+                out.push_back(m.command);
+            }
+            out.push_back("no answer to the ping");
+            return out;
+        };
+        p.waiting = [&] {
+            bool waits = false;
+            on_io([&] { waits = peer.won_block_waiting(); });
+            return waits;
+        };
+        checks = bitcoin_family::test::relayed_block_answers(p);
+    });
+    ASSERT_TRUE(connect_and_handshake(ioc, peer));
+    connected = true;
+    while (!sp.done)
+        ioc.run_for(10ms);
+    EXPECT_FALSE(checks.empty());
+    for (const auto& c : checks)
+        EXPECT_TRUE(c.ok) << c.what;
 }

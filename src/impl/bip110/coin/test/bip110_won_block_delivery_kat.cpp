@@ -22,9 +22,9 @@
 //        peer.
 //   [W2] a getblocktxn for the block is answered (blocktxn), then a new ping;
 //        the first ping's pong does not end the wait.
-//   [W3] a getdata for another block gets nothing; a MSG_BLOCK getdata and
-//        then a MSG_WITNESS_BLOCK one for the block each get the bytes sent,
-//        then a new ping.
+//   [W3] a getdata for another block gets nothing; a MSG_BLOCK getdata for
+//        the block gets the bytes sent, then a new ping; a MSG_WITNESS_BLOCK
+//        one after it nothing; the block sent again, the bytes and a new ping.
 //   [W4] a pong with another nonce changes nothing; the last ping's pong:
 //        Delivered, no line.
 //   [W5] a full block (a peer without compact blocks): block, then ping.
@@ -52,6 +52,9 @@
 //   [W14] a 12th block while all 11 earlier ones wait: the oldest is
 //        dropped from the wait with a warning naming it and the peer; the
 //        other 11 wait.
+//   [W15] each relay of a block opens one answer to getblocktxn and one to
+//        getdata (relayed_block_answers.hpp), for each block kept; a new
+//        connection to the peer opens both for every one of them.
 //
 // Rides bip110_explorer_getblock_kat (in the CI sanitizer job's target
 // list); its main() calls run_won_block_delivery_kat().
@@ -61,6 +64,7 @@
 #include <impl/bip110/coin/header_chain.hpp>
 #include <impl/bip110/coin/node_interface.hpp>
 #include <impl/bip110/coin/p2p_node.hpp>
+#include <impl/bitcoin_family/test/relayed_block_answers.hpp>
 
 #include <core/coin/won_block_drain.hpp>
 #include <core/log.hpp>
@@ -270,6 +274,17 @@ struct Wire {
         return out;
     }
 
+    /// The messages up to the next ping, for at most 5 s.
+    Msgs take_to_ping()
+    {
+        Msgs out;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while ((out.empty() || out.back().first != "ping") && std::chrono::steady_clock::now() < end)
+            for (auto& msg : take(1))
+                out.push_back(std::move(msg));
+        return out;
+    }
+
     /// A message from the peer, straight to the driver.
     void to_driver(std::unique_ptr<RawMessage> m) { driver->handle(std::move(m), addr); }
 
@@ -445,11 +460,15 @@ int run_won_block_delivery_kat()
                    && n3 != n2 && n3 != n1,
                "[W3] a MSG_BLOCK getdata for the block: the bytes sent, then a new ping");
         w.to_driver(p2p::message_getdata::make_raw({inventory_type(inventory_type::witness_block, bh)}));
-        m = w.take();
+        WCHECK(w.take().empty(), "[W3] a MSG_WITNESS_BLOCK getdata after it: nothing sent");
+        w.driver->submit_block_raw(bytes);
+        (void)w.take_to_ping();
+        w.to_driver(p2p::message_getdata::make_raw({inventory_type(inventory_type::witness_block, bh)}));
+        m = w.take_to_ping();
         const uint64_t n4 = m.size() == 2 ? nonce_of(m[1].second) : 0;
         WCHECK(commands(m) == (std::vector<std::string>{"block", "ping"}) && m[0].second == bytes
                    && n4 != n3 && n4 != n2 && n4 != n1,
-               "[W3] a MSG_WITNESS_BLOCK getdata for the block: the bytes sent, then a new ping");
+               "[W3] the block sent again, a MSG_WITNESS_BLOCK getdata: the bytes sent, then a new ping");
 
         w.to_driver(p2p::message_pong::make_raw(n4 + 1));
         w.to_driver(p2p::message_pong::make_raw(n3));
@@ -684,6 +703,73 @@ int run_won_block_delivery_kat()
             rest_wait = rest_wait && w.driver->won_block_state(sent[i]) == WonState::Waiting;
         WCHECK(rest_wait && !has(text, "won block " + sent[1].GetHex() + " dropped"),
                "[W14] the oldest has no wait; the other 11 wait");
+    }
+
+    // ── [W15] one answer to each request for each relay ───────────────────────
+    {
+        Wire w;
+        auto peer = pooled_peer(w);
+        WCHECK(w.accept_and_handshake(true), "[W15] handshaked");
+        const std::vector<unsigned char>* const sent_bytes[] = {&bytes, &later_bytes};
+        const uint256 hashes[] = {bh, lh};
+        bitcoin_family::test::RelayedBlockPeer p;
+        p.relay = [&](int b) { w.driver->submit_block_raw(*sent_bytes[b]); };
+        p.relay_full = [&](int b) { w.driver->submit_block_full(*sent_bytes[b]); };
+        p.getblocktxn = [&](int b, std::vector<uint32_t> indexes) {
+            BlockTransactionsRequest r;
+            r.blockhash = hashes[b];
+            r.indexes = std::move(indexes);
+            w.send(p2p::message_getblocktxn::make_raw(r));
+        };
+        p.getdata = [&](int b, int times) {
+            // MSG_BLOCK and MSG_WITNESS_BLOCK ask for the same bytes.
+            std::vector<inventory_type> want;
+            for (int i = 0; i < times; ++i)
+                want.emplace_back(i % 2 ? inventory_type::block : inventory_type::witness_block, hashes[b]);
+            w.send(p2p::message_getdata::make_raw(want));
+        };
+        uint64_t ping = 0, fence = 0;
+        p.pong = [&] { w.send(p2p::message_pong::make_raw(ping)); };
+        p.sent = [&] {
+            w.send(p2p::message_ping::make_raw(++fence));
+            bitcoin_family::test::Commands out;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (std::chrono::steady_clock::now() < until)
+                for (const auto& msg : w.take(1)) {
+                    if (msg.first == "pong")
+                        return out;
+                    if (msg.first == "ping")
+                        ping = nonce_of(msg.second);
+                    out.push_back(msg.first);
+                }
+            out.push_back("no answer to the ping");
+            return out;
+        };
+        p.waiting = [&] { return peer->won_block_waiting(); };
+        p.keeps_several = true;
+        for (const auto& c : bitcoin_family::test::relayed_block_answers(p))
+            WCHECK(c.ok, ("[W15] " + c.what).c_str());
+
+        // The peer closes the connection and the driver dials again.
+        w.theirs.close();
+        for (int i = 0; i < 250 && w.driver->is_handshake_complete(); ++i)
+            (void)w.take(1);
+        w.accepted = false;
+        w.buf.clear();
+        w.driver->connect(w.addr);
+        WCHECK(w.accept_and_handshake(true), "[W15] a new connection, handshaked");
+        (void)p.sent();
+        const auto ask_for_both = [&p] {
+            for (int b : {1, 0}) {
+                p.getblocktxn(b, {0});
+                p.getdata(b, 1);
+            }
+            return p.sent();
+        };
+        WCHECK(ask_for_both() == (bitcoin_family::test::Commands{"blocktxn", "ping", "block", "ping",
+                                                                 "blocktxn", "ping", "block", "ping"}),
+               "[W15] on the new connection both requests for each kept block are answered");
+        WCHECK(ask_for_both().empty(), "[W15] on the new connection each of them once");
     }
 
     std::printf("%s\n", g_wfail == 0 ? "bip110_won_block_delivery_kat PASS" : "bip110_won_block_delivery_kat FAIL");
