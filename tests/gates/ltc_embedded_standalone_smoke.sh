@@ -38,12 +38,32 @@ fi
 DATA_DIR="$(mktemp -d /tmp/c2pool-ltc-smoke.XXXXXX)"
 LOG="$DATA_DIR/node.log"
 NODE_PID=""
+# The verdict (PASS, SKIP or a red line) is decided before cleanup runs.
+# Cleanup gives the node STOP_GRACE seconds after SIGTERM, then SIGKILL,
+# so a node that is slow to stop cannot hold the step open after the
+# verdict, and it keeps the verdict's exit status: a SKIP ends 0, every
+# red line ends 1. A signal to this shell itself (runner cancel or
+# shutdown) still ends with that signal's status and stays red.
+STOP_GRACE="${STOP_GRACE:-10}"
 cleanup() {
+  local rc=$?
   if [ -n "$NODE_PID" ]; then
     kill "$NODE_PID" 2>/dev/null || true
+    local waited=0
+    while kill -0 "$NODE_PID" 2>/dev/null && [ "$waited" -lt "$STOP_GRACE" ]; do
+      sleep 1
+      waited=$(( waited + 1 ))
+    done
+    if kill -0 "$NODE_PID" 2>/dev/null; then
+      echo "::warning title=ltc-smoke slow stop::c2pool-ltc still running ${STOP_GRACE}s after SIGTERM; SIGKILL (exit status $rc kept)"
+      kill -KILL "$NODE_PID" 2>/dev/null || true
+    else
+      echo "[ltc-smoke] c2pool-ltc stopped within ${waited}s of SIGTERM"
+    fi
     wait "$NODE_PID" 2>/dev/null || true
   fi
   rm -rf "$DATA_DIR" 2>/dev/null || true
+  exit "$rc"
 }
 trap cleanup EXIT
 
