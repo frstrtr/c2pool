@@ -462,6 +462,9 @@
 //                is gone at once, its header requests with the posted part,
 //                the other links' stay; its peer's tip is not offered to the
 //                joiner any more;
+//   tickclock    a stamp another thread sets while the tick reads its clock
+//                (an address ask, a context want) is never later than the
+//                reading: nothing asked again, no want given up;
 //   relayoldfirst a HELLO re-offer goes oldest bin first; over its cap the
 //                last stay out, others' before the node's own; a peer
 //                whose queue of receipts is full keeps those that came
@@ -9662,6 +9665,84 @@ void downsend() {
                   "downsend (e): the tip of a peer whose link is open is offered to the joiner (offers " +
                           std::to_string(offers) + ")");
     }
+}
+
+// ---------------------------------------------------------------------------
+// tickclock: the tick compares its clock with stamps that other threads set: the last address ask of a link, the start of a
+// context want. At every clock read of the tick here another thread sets such a stamp, 1 ms later than the value that read
+// gives. The stamp may be set only before a reading that covers it or after the comparison: then no address ask goes out
+// again and no want is given up. One relay by hand, as relaystale's, without threads; its clock starts at the harness's
+// second and moves 1 ms at each read of the tick. A read waits for the other thread 1 s at most (this file's shortest wait;
+// where the tick holds the stamp's lock the other thread comes after it). The green checks do not rest on that time.
+// Wants: at most the cap of the receipts' wants.
+void tickclock() {
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay b = kat_relay(h, w, table0(net), false);
+    FakeLinks rl;
+    rl.wire = &w;
+    rl.self = w.links.size();
+    w.links.push_back(&rl);
+    pb::PathbRelayOptions o;
+    o.threads = false;
+    o.keepalive_ms = 0;
+    o.discovery = true;
+    std::atomic<std::uint64_t> ms{h.now * 1000};
+    const std::thread::id tick = std::this_thread::get_id();
+    std::function<void()> stamp;  // what another thread does at a read of the tick (none: the clock stands)
+    std::vector<std::thread> others;
+    pb::RelayClock clock;
+    clock.mono_ms = [&]() -> std::uint64_t {
+        const std::uint64_t v = ms.load();
+        if (std::this_thread::get_id() != tick || !stamp) return v;
+        ms = v + 1;
+        const auto done = std::make_shared<std::atomic<bool>>(false);
+        others.emplace_back([f = stamp, done] {
+            f();
+            *done = true;
+        });
+        (void)wait_for([&] { return done->load(); }, 1000);
+        return v;
+    };
+    clock.wall_s = [&h] { return h.now; };
+    pb::PathbRelayNode r(o, rl, clock);
+    const std::size_t idx = h.nodes.size();
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(table0(net), true), r.bind_io(h.io(idx))));
+    r.attach(*h.nodes.back());
+    std::string why;
+    if (!r.start(why)) throw std::runtime_error(why);
+    rl.live.insert(1);
+    rl.event(1, true);
+    rl.frame(1, pb::encode_pathb_hello(h[b.node].our_hello(0x7b7b7b7bull, 0)).value_or(std::vector<std::uint8_t>{}));
+    r.pump();
+    const bool up = r.hello_ok(1);
+    // One tick during which another thread runs `f` at each of its clock reads; every such thread has ended at its return.
+    const auto tick_with = [&](std::function<void()> f) {
+        stamp = std::move(f);
+        r.tick();
+        stamp = nullptr;
+        for (std::thread& t : others) t.join();
+        others.clear();
+    };
+    std::atomic<std::uint64_t> asks{0}, wants{0};
+    const std::uint64_t tx0 = r.stats().getaddr_tx.load();
+    tick_with([&] {
+        ++asks;
+        r.ask_addrs_now();
+    });
+    const std::uint64_t tx = r.stats().getaddr_tx.load() - tx0;
+    check(up && asks > 0 && tx == asks,
+          "tickclock: an address ask stamped while the tick reads its clock is not asked again by it (" + std::to_string(tx) +
+                  " sent, " + std::to_string(asks.load()) + " by the other thread)");
+    tick_with([&] {
+        if (const std::uint64_t k = wants++; k < o.ctx_want_max) r.want_context(seq32(static_cast<std::uint8_t>(k)), 0);
+    });
+    const std::size_t made = static_cast<std::size_t>(std::min<std::uint64_t>(wants, o.ctx_want_max));
+    const std::uint64_t gave_up = r.stats().ctx_gave_up.load();
+    check(made > 0 && r.ctx_wants() == made && gave_up == 0,
+          "tickclock: a context want stamped while the tick reads its clock is not given up (" + std::to_string(r.ctx_wants()) +
+                  " held of " + std::to_string(made) + ", " + std::to_string(gave_up) + " given up)");
 }
 
 
@@ -40211,6 +40292,7 @@ int main(int argc, char** argv) {
                                 {"revdueorder", revdueorder, 0},
                                 {"relayqfull", relayqfull, 0},
                                 {"downsend", downsend, 0},
+                                {"tickclock", tickclock, 4},
                                 {"relayreoffercap", relayreoffercap, 0},
                                 {"relayoldfirst", relayoldfirst, 0},
                                 {"relayrxbind2", relayrxbind2, 0},
