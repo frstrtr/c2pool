@@ -1916,7 +1916,7 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
     core::commit_broadcast_marks(m_shared_share_hashes, actually_sent);
 }
 
-void NodeImpl::notify_local_share(const uint256& share_hash)
+void NodeImpl::notify_local_share(const uint256& share_hash, bool think)
 {
     // p2pool: set_best_share() → think() synchronously on the reactor thread.
     // Use think() for ALL best_share decisions, as p2pool does.
@@ -1950,7 +1950,8 @@ void NodeImpl::notify_local_share(const uint256& share_hash)
     // Trigger async think() — will pick up the local share through scoring.
     // The think goes through kick_think() (the caller may be the HTTP
     // JSON-RPC thread, mining.submit).
-    kick_think();
+    if (think)
+        kick_think();
 }
 
 void NodeImpl::kick_think()
@@ -3556,6 +3557,9 @@ void NodeImpl::run_think()
             }
 
             // Drain share batches queued while think() held the mutex
+            // The miners' solves that waited for the lock come first. The slot
+            // is still held: the think they ask for is the one owed below.
+            run_deferred_mint_drain();
             LOG_INFO << "[ASYNC-THINK] IO-phase: draining " << m_pending_adds.size()
                      << " pending batches, peers=" << m_peers.size();
             drain_pending_adds();
@@ -3586,6 +3590,19 @@ void NodeImpl::run_think()
       });
     });
     dispatch.posted = true;
+}
+
+void NodeImpl::run_deferred_mint_drain()
+{
+    if (!m_deferred_mint_drain)
+        return;
+    try {
+        m_deferred_mint_drain();
+    } catch (const std::exception& e) {
+        LOG_ERROR << "[ShareCreate] drain failed: " << e.what();
+    } catch (...) {
+        LOG_ERROR << "[ShareCreate] drain failed: unknown error";
+    }
 }
 
 // ── Drain pending share batches ─────────────────────────────────────────
@@ -4163,6 +4180,7 @@ void NodeImpl::clean_tracker()
             } else if (tails_dropped && m_on_tails_dropped) {
                 m_on_tails_dropped();
             }
+            run_deferred_mint_drain();   // before the peers' batches, as after a think
             drain_pending_adds();
         } catch (const std::exception& e) {
             LOG_ERROR << "[CLEAN] IO phase failed: " << e.what();

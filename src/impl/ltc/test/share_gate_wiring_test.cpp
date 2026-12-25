@@ -699,9 +699,9 @@ TEST_F(LtcShareGateWiring, AnEmptyNodeStartsAChainOnlyWhenItMay)
 
 namespace {
 
-std::string main_ltc_source()   // without comments and white space
+std::string source_of(const std::string& path)   // without comments and white space
 {
-    std::ifstream in(std::string(C2POOL_IMPL_DIR) + "/../c2pool/main_ltc.cpp");
+    std::ifstream in(std::string(C2POOL_IMPL_DIR) + path);
     std::string line, out;
     while (std::getline(in, line)) {
         if (const auto c = line.find("//"); c != std::string::npos && (c == 0 || line[c - 1] != ':'))
@@ -712,6 +712,8 @@ std::string main_ltc_source()   // without comments and white space
     }
     return out;
 }
+
+std::string main_ltc_source() { return source_of("/../c2pool/main_ltc.cpp"); }
 
 } // namespace
 
@@ -744,13 +746,17 @@ TEST(LtcShareGateMain, TheGateIsSetBeforeTheIoContextRunsAndTheJobAndTheMintAskI
     ASSERT_NE(step, std::string::npos);
     EXPECT_LT(held, step);
 
-    // The mint: the gate, under the mint's own lock, before the share is made.
-    const auto mint = src.find("set_create_share_fn(");
+    // The mint (deferred_mint_ltc.hpp): the gate, under the mint's own lock,
+    // before the share is made. main_ltc.cpp makes no share beside it.
+    EXPECT_EQ(src.find("ltc::create_local_share("), std::string::npos);
+    EXPECT_NE(src.find("mint_deps.may_start_chain=may_start_chain;"), std::string::npos);
+    const std::string body = source_of("/ltc/deferred_mint_ltc.hpp");
+    const auto mint = body.find("mint_solve_once(NodeT&node,");
     ASSERT_NE(mint, std::string::npos);
-    const auto asked = src.find("if(p.prev_share_hash.IsNull()&&!core::share_gate::solve_makes_share("
-                                "true,p2p_node->share_gate_inputs(may_start_chain,tracker_lock)))", mint);
-    const auto made = src.find("ltc::create_local_share(", mint);
-    const auto told = src.find("Startingasharechainofthisnode:", mint);
+    const auto asked = body.find("if(p.prev_share_hash.IsNull()&&!core::share_gate::solve_makes_share("
+                                 "true,node.share_gate_inputs(deps.may_start_chain,tracker_lock)))", mint);
+    const auto made = body.find("ltc::create_local_share(", mint);
+    const auto told = body.find("Startingasharechainofthisnode:", mint);
     ASSERT_NE(asked, std::string::npos);
     ASSERT_NE(told, std::string::npos);
     ASSERT_NE(made, std::string::npos);

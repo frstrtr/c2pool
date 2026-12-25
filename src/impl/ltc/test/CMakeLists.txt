@@ -700,6 +700,9 @@ if (BUILD_TESTING AND GTest_FOUND)
         compact_block_merkle_test.cpp
         compact_block_mweb_relay_test.cpp
         dashboard_found_block_test.cpp
+        # deferred_mint_ltc_test.cpp: a solve that finds the tracker's lock taken
+        # waits and becomes the same share; every solve is counted in one place.
+        deferred_mint_ltc_test.cpp
         desired_request_pacer_test.cpp
         desired_version_tally_test.cpp
         doge_auxpow_witness_test.cpp

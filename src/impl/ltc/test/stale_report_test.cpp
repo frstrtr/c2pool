@@ -32,8 +32,8 @@
 //   - main_ltc.cpp wires the ledger in (source pin): ref_hash_fn commits
 //     job_stale_info's byte and returns it with the frozen fields;
 //     create_share_fn reads the DOA verdict before the tracker try-lock and
-//     records every minted share with it; a timer settles the ledger once a
-//     minute;
+//     the mint (deferred_mint_ltc.hpp) records every share with it; a timer
+//     settles the ledger once a minute;
 //   - the core hops (source pin): job entry, submit snapshot, mining_submit.
 // The stratum side (the byte frozen with the job, handed back at submit) is
 // pinned over TCP in MergedAuxStratumSession.SubmitCarriesTheStaleInfoItsJobCommittedTo.
@@ -651,11 +651,20 @@ TEST(LtcStaleReport, MainLtcCommitsTheJobsByteAndRecordsEveryMint)
     const std::string pick = "params.stale_info=static_cast<uint8_t>(ltc::mint::job_stale_info(*stale_ledger,guard->chain,frozen_prev_share));";
     const std::string ret = "result.stale_info=params.stale_info;";
     const std::string doa = "constboolsolve_doa=ltc::mint::solve_is_doa(p.prev_block_hash,mi_for_share_bits->get_current_gbt_prevhash());";
-    const std::string rec = "stale_ledger->record_mint(share_hash,solve_doa,stale);";
+    // The mint itself: impl/ltc/deferred_mint_ltc.hpp, over the solve's own
+    // copy of the verdict.
+    std::ifstream mint_in(std::string(C2POOL_IMPL_DIR) + "/ltc/deferred_mint_ltc.hpp");
+    ASSERT_TRUE(mint_in.good()) << "deferred_mint_ltc.hpp not found";
+    std::stringstream mint_ss;
+    mint_ss << mint_in.rdbuf();
+    const std::string mint = strip_comments_and_space(mint_ss.str());
+    const std::string rec = "deps.ledger->record_mint(share_hash,s.doa,stale);";
     EXPECT_EQ(count_of(src, pick), 1u) << "ref_hash_fn commits job_stale_info's byte, against the job's previous share";
     EXPECT_EQ(count_of(src, ret), 1u) << "ref_hash_fn returns the byte with the frozen fields";
     EXPECT_EQ(count_of(src, doa), 1u) << "create_share_fn: DOA iff the LTC block changed since the job";
-    EXPECT_EQ(count_of(src, rec), 1u) << "create_share_fn records the mint";
+    EXPECT_EQ(count_of(mint, rec), 1u) << "the mint is recorded";
+    EXPECT_EQ(count_of(src, "record_mint("), 0u);
+    EXPECT_EQ(count_of(src, "mint_deps.ledger=stale_ledger;"), 1u) << "in the ledger the job's byte is picked from";
     EXPECT_EQ(count_of(src, "params.stale_info="), 1u) << "no other site sets the job's byte";
     EXPECT_EQ(count_of(src, "result.stale_info="), 1u);
     // Order: the pick precedes the ref_hash computation; the record follows
@@ -664,23 +673,25 @@ TEST(LtcStaleReport, MainLtcCommitsTheJobsByteAndRecordsEveryMint)
     ASSERT_NE(at_pick, std::string::npos);
     ASSERT_NE(at_ref, std::string::npos);
     EXPECT_LT(at_pick, at_ref);
-    const auto at_rec = src.find(rec);
-    const auto at_fail = src.rfind("++s_pow_failed;returnuint256();", at_rec);
-    const auto at_bcast = src.find("p2p_node->post_broadcast_share(share_hash);", at_rec);
+    const auto at_rec = mint.find(rec);
+    const auto at_fail = mint.rfind("if(share_hash.IsNull())returndropped(MintDropReason::other);", at_rec);
+    const auto at_bcast = mint.find("node.post_broadcast_share(share_hash);", at_rec);
     ASSERT_NE(at_rec, std::string::npos);
     EXPECT_NE(at_fail, std::string::npos) << "the record follows the failed-mint return";
     EXPECT_NE(at_bcast, std::string::npos) << "the record precedes the broadcast";
     // The /global_stats provider counts the announced stales with the lifted walk.
     EXPECT_EQ(count_of(src, "constintstale_ct=ltc::mint::count_announced_stales(chain,best,lb_actual);"), 1u);
-    // create_share_fn reads the template (its own mutex) BEFORE it tries the
-    // tracker lock, never while holding it.
+    // create_share_fn reads the template (its own mutex) BEFORE the first try
+    // for the tracker lock, never while holding it, and hands the verdict over
+    // with the solve.
     const auto at_fn = src.find("set_create_share_fn(");
     ASSERT_NE(at_fn, std::string::npos);
     const auto at_doa = src.find(doa, at_fn);
-    const auto at_try = src.find("std::unique_lock<std::shared_mutex>tracker_lock(p2p_node->tracker_mutex(),std::try_to_lock);", at_fn);
+    const auto at_solve = src.find("returnshare_mints->on_solve(ltc::mint::DeferredSolve{p,solve_doa});", at_fn);
     ASSERT_NE(at_doa, std::string::npos);
-    ASSERT_NE(at_try, std::string::npos);
-    EXPECT_LT(at_doa, at_try) << "solve_doa is read before the tracker try-lock";
+    ASSERT_NE(at_solve, std::string::npos);
+    EXPECT_LT(at_doa, at_solve) << "solve_doa is read before the tracker try-lock";
+    EXPECT_EQ(count_of(mint, "get_current_gbt_prevhash"), 0u) << "a later try reads no template";
     // The ledger also settles once a minute without jobs (best read before
     // the tracker guard is taken: best_share_hash takes its own try-lock).
     const std::string periodic = "constuint256best=p2p_node->best_share_hash();autoguard=p2p_node->read_tracker();if(guard)stale_ledger->settle(guard->chain,best);";
