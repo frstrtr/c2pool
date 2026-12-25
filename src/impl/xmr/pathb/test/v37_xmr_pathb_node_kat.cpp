@@ -880,6 +880,7 @@ struct PathbNodeTestAccess {
         return n.headers_->add(peer, header_of(c), h);
     }
     static const std::map<Hash32, XmrKeyRef>& refs(const PathbNode& n) { return *n.refs_; }  // the key references held
+    static void drop_ref(PathbNode& n, const Hash32& id) { n.refs_->erase(id); }
     static bool seen(const PathbNode& n, std::uint64_t p) { return n.seen_.count(p) != 0; }  // shown by a comparison
     static std::uint64_t max_settle_depth(const PathbNode& n) { return n.max_settle_depth_; }
     static std::size_t closed(const PathbNode& n) { return n.closed_.size(); }
@@ -20357,7 +20358,8 @@ void sealall() {
 }
 
 // placedcopy: a byte-identical copy of a carrier B placed, whose parent lies below B's journal base (depth 16), arrives:
-// DEFER R4 (OwnChainDeep), counted, no token; it is not parked (the deferred store unchanged).
+// DUPLICATE at R13, counted, no DEFER at R4, no token, not parked. A copy of a placed carrier that a DEFER does name (one
+// that the node did not judge itself) is left out of the deferred store too.
 void placedcopy() {
     const KatNet net;
     Harness h(net);
@@ -20379,24 +20381,30 @@ void placedcopy() {
         return;
     }
     pb::PathbRelayNode& rb = *b.relay;
-    const auto r4 = [&rb] {
-        return rb.verdict_counts()[static_cast<std::size_t>(pb::RowId::R4)][static_cast<std::size_t>(pb::AdmitVerdict::Defer)];
+    const auto vc = [&rb](pb::RowId row, pb::AdmitVerdict x) {
+        return rb.verdict_counts()[static_cast<std::size_t>(row)][static_cast<std::size_t>(x)];
     };
-    const std::uint64_t r4_0 = r4();
+    const std::uint64_t r4_0 = vc(pb::RowId::R4, pb::AdmitVerdict::Defer);
+    const std::uint64_t r13_0 = vc(pb::RowId::R13, pb::AdmitVerdict::Duplicate);
     const std::size_t held0 = h[b.node].deferred().size();
+    const std::vector<std::uint8_t> copy = *pb::encode_fc_carrier(0, *h[a.node].bodies().get(*c3), 16);
     h.now += 1;
-    rb.receive(w.id(b.node, a.node), *pb::encode_fc_carrier(0, *h[a.node].bodies().get(*c3), 16));
+    rb.receive(w.id(b.node, a.node), copy);
     w.run();
-    std::printf("  placedcopy: R4 DEFERs %llu; parked %zu then %zu; strikes %llu, bans %llu\n", (unsigned long long)(r4() - r4_0),
-                held0, h[b.node].deferred().size(), (unsigned long long)rb.stats().strikes.load(),
-                (unsigned long long)rb.stats().bans.load());
-    check(r4() == r4_0 + 1 && held0 == 0 && h[b.node].deferred().size() == 0 && rb.stats().strikes.load() == 0
+    const std::uint64_t r4_n = vc(pb::RowId::R4, pb::AdmitVerdict::Defer) - r4_0;
+    const std::uint64_t r13_n = vc(pb::RowId::R13, pb::AdmitVerdict::Duplicate) - r13_0;
+    std::printf("  placedcopy: R13 DUPLICATEs %llu, R4 DEFERs %llu; parked %zu then %zu; strikes %llu, bans %llu\n",
+                (unsigned long long)r13_n, (unsigned long long)r4_n, held0, h[b.node].deferred().size(),
+                (unsigned long long)rb.stats().strikes.load(), (unsigned long long)rb.stats().bans.load());
+    check(r13_n == 1 && r4_n == 0 && held0 == 0 && h[b.node].deferred().size() == 0 && rb.stats().strikes.load() == 0
                   && rb.stats().bans.load() == 0,
-          "placedcopy: a copy of a placed carrier below the journal base: DEFER R4 counted, not parked, no token");
+          "placedcopy: a copy of a placed carrier below the journal base: DUPLICATE R13 counted, not parked, no token");
+    pb::PathbNodeTestAccess::park(h[b.node], w.id(b.node, a.node), copy, pb::Missing::OwnChainDeep, pb::RowId::R4);
+    check(h[b.node].deferred().size() == 0, "placedcopy: a copy of a placed carrier under a DEFER is not parked");
 }
 
 // placedvariant: B follows A. c, A's carrier on T with P_r S0, carries nothing; r is A's receipt on T with P_r S1. With S0
-// held at B without its weights, a byte-identical copy of c DEFERs at R5 and is not parked. With S1 held without its
+// held at B without its weights, a byte-identical copy of c is a DUPLICATE at R13 (no DEFER at R5). With S1 held without its
 // weights, a copy of c with c's own body and the carried list {r} (other bytes, the same id) DEFERs at R19
 // (MoneroBlock) and is parked; once S1's weights are held it runs again and is judged: STRIKE at R11 (the fold), one
 // token, nothing left parked.
@@ -20436,10 +20444,12 @@ void placedvariant() {
     // the byte-identical copy
     noweights.insert(S0);
     const std::uint64_t d5 = vc(pb::RowId::R5, pb::AdmitVerdict::Defer);
+    const std::uint64_t d13 = vc(pb::RowId::R13, pb::AdmitVerdict::Duplicate);
     h.now += 1;
     rb.receive(pa, *pb::encode_fc_carrier(0, *h[a.node].bodies().get(c), 16));
     w.run();
-    const bool deferred5 = vc(pb::RowId::R5, pb::AdmitVerdict::Defer) == d5 + 1;
+    const bool same13 = vc(pb::RowId::R13, pb::AdmitVerdict::Duplicate) == d13 + 1
+                        && vc(pb::RowId::R5, pb::AdmitVerdict::Defer) == d5;
     const std::size_t parked_same = h[b.node].deferred().size();
     noweights.erase(S0);
     // the copy with another carried list
@@ -20460,14 +20470,195 @@ void placedvariant() {
     w.run();
     const bool struck = vc(pb::RowId::R11, pb::AdmitVerdict::Strike) == s11 + 1 && rb.strikes_of(pa) == st0 + 1;
     const std::size_t left = h[b.node].deferred().size();
-    std::printf("  placedvariant: the byte-identical copy: R5 DEFER %d, parked %zu; the variant: R19 DEFER %d, parked %zu, "
+    std::printf("  placedvariant: the byte-identical copy: R13 DUPLICATE %d, parked %zu; the variant: R19 DEFER %d, parked %zu, "
                 "then STRIKE at R11 %d, parked %zu; bans %llu\n",
-                deferred5 ? 1 : 0, parked_same, deferred19 ? 1 : 0, parked, struck ? 1 : 0, left,
+                same13 ? 1 : 0, parked_same, deferred19 ? 1 : 0, parked, struck ? 1 : 0, left,
                 (unsigned long long)rb.stats().bans.load());
-    check(deferred5 && parked_same == 0, "placedvariant: a byte-identical copy of c that DEFERs (R5) is not parked");
+    check(same13 && parked_same == 0,
+          "placedvariant: a byte-identical copy of c is a DUPLICATE (R13) while c's Monero block has no weights; not parked");
     check(deferred19 && parked == 1, "placedvariant: a copy of c with another carried list DEFERs at R19 and is parked");
     check(struck && left == 0 && rb.stats().bans.load() == 0,
           "placedvariant: once S1's weights are held it runs again: STRIKE at R11, nothing parked; no ban");
+}
+
+// ---------------------------------------------------------------------------
+// repeatheld: a carrier that the node holds and judged itself comes again. A mines three shares; one more on the same tip
+// is left behind (late, a pending receipt); then c, whose carried list is that receipt: c has two bodies. The jobs' nonces
+// are those of `own`. The count of judged bodies is the key cache's hits plus computations: a body adds one at its coinbase
+// row, whether its keys were in the cache or not. The count of hash calls stands still at a repeat either way (the memo
+// answers it), so it is read only where the memo is empty (c).
+//   (a) c again at B: DUPLICATE at R13 with c's id; no body judged; nothing sent, parked or pended; B's chain as before; the
+//       key references of c's bodies are learned again;
+//   (b) c's own body with another carried list: the empty one, and one of the same length (the receipt with the next
+//       nonce): judged, STRIKE at R11;
+//   (c) B started again from its store, its memo empty: c again: DUPLICATE, no hash call, no body judged;
+//   (d) D has c's header alone: c is judged and placed;
+//   (e) B's best chain moves between the two halves of c's admission: c is looked up again: held: DUPLICATE; its body gone
+//       by then: judged again. The body gone before the first half: judged.
+void repeatheld() {
+    using TA = pb::PathbNodeTestAccess;
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true, 1152, true), d = h.add(table0(net), true);
+    for (int i = 0; i < 3; ++i) {
+        h.tick_monero();
+        h.mine(a, 1, 50 + static_cast<std::uint32_t>(i));
+    }
+    const std::optional<pb::PathbJob> late = h.job(a, 6, 700);
+    bool ok = late && h.mine(a, 1, 701).action == pb::NodeAction::Placed;
+    ok = ok && h[a].on_own_share(*late, 700, pb::Hash32{}).action == pb::NodeAction::Pending;
+    h.pump();
+    h.cut = {{a, d}, {b, d}};
+    ok = ok && h.mine(a, 1, 702).action == pb::NodeAction::Placed;
+    h.cut.clear();
+    const pb::Hash32 c = h[a].tree().best().id;
+    const pb::CarrierBodyV3* const cb = h[b].bodies().get(c);
+    ok = ok && h[b].tree().best().id == c && cb != nullptr && cb->carried.size() == 1 && h[d].tree().find(c) == nullptr
+         && h[d].tree().best().id == cb->own.side.tip;
+    if (!ok) {
+        check(false, "repeatheld: setup (B at A's share c, which carries one receipt; D at c's parent)");
+        return;
+    }
+    const pb::CarrierBodyV3 body = *cb;
+    const std::vector<std::uint8_t> fc = *pb::encode_fc_carrier(0, body, 16);
+    const auto judged = [&h](std::size_t i) { return h[i].keys().hits() + h[i].keys().computations(); };
+    const auto dup = [](const pb::NodeEventResult& r) {
+        return r.action == pb::NodeAction::Verdict && r.admit.verdict == pb::AdmitVerdict::Duplicate
+               && r.admit.row == pb::RowId::R13;
+    };
+    // (a)
+    const std::uint64_t ja = judged(b), gen = h[b].best_changes();
+    const std::size_t pend = h[b].pending().size();
+    h.q.clear();
+    const pb::NodeEventResult ra = h[b].on_carrier(a, fc);
+    check(dup(ra) && ra.admit.id == c, "repeatheld: (a) c again at B: DUPLICATE at R13 with c's id (" + desc(ra.admit) + ")");
+    check(judged(b) == ja, "repeatheld: (a) c again at B: none of its bodies is judged (" + std::to_string(judged(b) - ja) + ")");
+    check(h.q.empty() && h[b].deferred().size() == 0 && h[b].pending().size() == pend && ra.admit.strike == 0
+                  && h[b].tree().best().id == c && h[b].best_changes() == gen,
+          "repeatheld: (a) c again at B: nothing sent, parked or pended, no token, B's chain as before");
+    const pb::Hash32 payee = body.carried[0].side.payee;
+    TA::drop_ref(h[b], payee);
+    const bool gone = TA::refs(h[b]).count(payee) == 0;
+    (void)h[b].on_carrier(a, fc);
+    check(gone && TA::refs(h[b]).count(payee) == 1, "repeatheld: (a) c again at B: its bodies' key references are learned");
+    // (b)
+    const auto struck = [](const pb::NodeEventResult& r) {
+        return r.action == pb::NodeAction::Verdict && r.admit.verdict == pb::AdmitVerdict::Strike
+               && r.admit.row == pb::RowId::R11 && r.admit.strike == 1;
+    };
+    pb::CarrierBodyV3 none = body, other = body;
+    none.carried.clear();
+    other.carried[0].blob.nonce += 1;
+    const std::vector<std::uint8_t> fo = *pb::encode_fc_carrier(0, other, 16);
+    const pb::NodeEventResult r0 = h[b].on_carrier(a, *pb::encode_fc_carrier(0, none, 16));
+    check(struck(r0), "repeatheld: (b) c's own body with an empty carried list: STRIKE at R11 (" + desc(r0.admit) + ")");
+    const pb::NodeEventResult r1 = h[b].on_carrier(a, fo);
+    check(fo.size() == fc.size() && struck(r1),
+          "repeatheld: (b) c's own body with another list of the same length: STRIKE at R11 (" + desc(r1.admit) + ")");
+    // (c)
+    const std::size_t z = load_node(h, *h.kvs[0], h.config(table0(net), true));
+    const std::uint64_t calls = TA::verify_calls(h[z]), jz = judged(z);
+    const pb::NodeEventResult rz = h[z].on_carrier(a, fc);
+    check(h[z].tree().best().id == c && dup(rz),
+          "repeatheld: (c) B started again from its store: c again: DUPLICATE at R13 (" + desc(rz.admit) + ")");
+    check(TA::verify_calls(h[z]) == calls && judged(z) == jz,
+          "repeatheld: (c) B started again from its store: no hash call (" + std::to_string(TA::verify_calls(h[z]) - calls)
+                  + "), no body judged (" + std::to_string(judged(z) - jz) + ")");
+    // (d)
+    const pb::IndexAdd head = TA::hold_header(h[d], a, body, h_of(net, body.own));
+    const pb::NodeEventResult rd = h[d].on_carrier(a, fc);
+    check(head == pb::IndexAdd::Added && rd.action == pb::NodeAction::Placed && h[d].tree().best().id == c,
+          "repeatheld: (d) c at D, which has its header alone: judged and placed (" + desc(rd.admit) + ")");
+    // (e)
+    pb::PathbNode::CarrierTicket t1 = h[b].begin_carrier(a, fc), t2 = h[b].begin_carrier(a, fc);
+    h.tick_monero();
+    h.mine(a, 1, 703);
+    const bool moved = t1.generation != h[b].best_changes() && h[b].tree().best().pos == 6;
+    const std::uint64_t je = judged(b);
+    const pb::NodeEventResult e1 = h[b].complete_carrier(std::move(t1));
+    check(moved && dup(e1) && judged(b) == je,
+          "repeatheld: (e) B's best chain moved between the halves, c held: DUPLICATE at R13 (" + desc(e1.admit) + ")");
+    const auto again = [](const pb::NodeEventResult& r) {  // judged to the end; the tree had it
+        return r.admit.verdict == pb::AdmitVerdict::AdmitCarrier && r.write == pb::WriteOutcome::Duplicate;
+    };
+    TA::drop_body(h[b], c);
+    const pb::NodeEventResult e2 = h[b].complete_carrier(std::move(t2));
+    const std::uint64_t jm = judged(b);
+    check(again(e2) && jm > je, "repeatheld: (e) c's body gone between the halves: c is judged again (" + desc(e2.admit) + ")");
+    const pb::NodeEventResult e3 = h[b].on_carrier(a, fc);
+    check(again(e3) && judged(b) > jm, "repeatheld: (e) c in the tree without its body: c is judged (" + desc(e3.admit) + ")");
+}
+
+// repeatrelay: the same answer through the relay (the jobs' nonces are those of `placedvariant`; peer 999 stands for another
+// way a frame can come in, as elsewhere in this file).
+//   (a) B follows A; A's best share c comes to B again, unasked: counted as one R13 DUPLICATE and as no admission; the
+//       sender's token is back, its frame unit stays spent, no strike; nothing goes out; it is not counted as a good object;
+//   (b) E connects to A, four shares behind; each body it asks for is placed another way right before its reply comes in:
+//       four R13 DUPLICATEs; the catch-up that asked for them ends and E is caught up.
+void repeatrelay() {
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    KatRelay b = kat_relay(h, w, table0(net), false);
+    KatRelay e = kat_relay(h, w, table0(net), false);
+    w.connect(a.node, b.node);
+    w.run();
+    const std::uint64_t shares = 4;
+    bool ok = true;
+    for (std::uint64_t i = 0; i < shares && ok; ++i) {
+        if (i % 3 == 0) h.tick_monero();
+        ok = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), 49000 + static_cast<std::uint32_t>(i));
+    }
+    const pb::Hash32 c = h[a.node].tree().best().id;
+    if (!ok || h[b.node].tree().best().id != c || h[b.node].tree().best().pos != shares) {
+        check(false, "repeatrelay: setup (B on A's chain at c)");
+        return;
+    }
+    const auto r13 = [](const KatRelay& r, pb::AdmitVerdict v) {
+        return r.relay->verdict_counts()[static_cast<std::size_t>(pb::RowId::R13)][static_cast<std::size_t>(v)];
+    };
+    // (a)
+    pb::PathbRelayNode& rb = *b.relay;
+    const std::uint64_t pa = w.id(b.node, a.node);
+    const std::uint64_t dup0 = r13(b, pb::AdmitVerdict::Duplicate), adm0 = r13(b, pb::AdmitVerdict::AdmitCarrier);
+    const std::uint64_t good0 = rb.stats().p15_counted.load();
+    const bool known = rb.test_src_known(pa);
+    const std::uint64_t sent0 = w.steps;
+    const double tok0 = rb.test_src_tokens(pa), lev0 = rb.frame_level(pa).value_or(0);
+    rb.receive(pa, *pb::encode_fc_carrier(0, *h[a.node].bodies().get(c), 16));
+    w.run();
+    const std::uint64_t dups = r13(b, pb::AdmitVerdict::Duplicate) - dup0, adms = r13(b, pb::AdmitVerdict::AdmitCarrier) - adm0;
+    check(dups == 1 && adms == 0, "repeatrelay: (a) c again on the link: counted as one DUPLICATE at R13 (" +
+                                          std::to_string(dups) + "), as no admission (" + std::to_string(adms) + ")");
+    const double tok1 = rb.test_src_tokens(pa), lev1 = rb.frame_level(pa).value_or(0);
+    check(known && tok1 >= tok0 && lev1 < lev0 && rb.strikes_of(pa) == 0 && rb.stats().bans.load() == 0,
+          "repeatrelay: (a) c again on the link: the sender's token is back, its frame unit spent, no strike");
+    check(w.steps == sent0 && h[b.node].deferred().size() == 0 && rb.stats().p15_counted.load() == good0,
+          "repeatrelay: (a) c again on the link: nothing sent or parked, no good object counted");
+    // (b)
+    const std::uint64_t pe = w.id(e.node, a.node);
+    std::uint64_t first = 0;
+    bool open = false;
+    w.edit = [&](FakeWire::Msg& m) {
+        if (m.from != a.node || m.to != e.node || m.f.empty() || m.f[0] != pb::kOpFcCarrier) return;
+        open = open || e.relay->catchup_view(pe).has_value();
+        first += h[e.node].on_carrier(999, m.f).action == pb::NodeAction::Placed ? 1 : 0;
+    };
+    w.connect(a.node, e.node);
+    w.run();
+    w.edit = nullptr;
+    for (int i = 0; i < 10 && (e.relay->catchup_view(pe).has_value() || !h[e.node].caught_up()); ++i) {
+        h.now += 1;
+        e.relay->tick();
+        w.run();
+    }
+    const std::uint64_t dup_e = r13(e, pb::AdmitVerdict::Duplicate), adm_e = r13(e, pb::AdmitVerdict::AdmitCarrier);
+    check(open && first == shares && dup_e == shares && adm_e == 0,
+          "repeatrelay: (b) the replies with bodies placed meanwhile (" + std::to_string(first) + "): " + std::to_string(dup_e) +
+                  " DUPLICATE at R13, " + std::to_string(adm_e) + " admitted");
+    check(h[e.node].tree().best().id == c && !e.relay->catchup_view(pe).has_value() && h[e.node].caught_up(),
+          "repeatrelay: (b) the catch-up that asked for them has ended, E is caught up at c");
 }
 
 // ---------------------------------------------------------------------------
@@ -38553,6 +38744,8 @@ int main(int argc, char** argv) {
                                 {"sealall", sealall, 1},
                                 {"placedcopy", placedcopy, 0},
                                 {"placedvariant", placedvariant, 0},
+                                {"repeatheld", repeatheld, 0},
+                                {"repeatrelay", repeatrelay, 0},
                                 {"revnotcarrier", revnotcarrier, 0},
                                 {"statustime", statustime, 0},
                                 {"statusroots", statusroots, 0},
