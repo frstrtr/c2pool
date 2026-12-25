@@ -457,6 +457,11 @@
 //                held; a peer's carrier carries both;
 //   relayqfull   a link dropped for a full queue at a relay send: a re-offer
 //                drop while the peer's re-offer pages, else a live one;
+//   downsend     a link's down event inside a header ask, and on a thread
+//                that is none of the relay's: the caller comes back, the link
+//                is gone at once, its header requests with the posted part,
+//                the other links' stay; its peer's tip is not offered to the
+//                joiner any more;
 //   relayoldfirst a HELLO re-offer goes oldest bin first; over its cap the
 //                last stay out, others' before the node's own; a peer
 //                whose queue of receipts is full keeps those that came
@@ -4075,6 +4080,7 @@ struct FakeLinks final : pb::RelayLinks {
     bool full_next = false;   // the next send finds the link's queue full: the link dropped, counted
     std::uint64_t full_drops = 0;
     std::uint64_t queue_full_drops() const override { return full_drops; }
+    std::function<void(std::uint64_t, const std::vector<std::uint8_t>&)> in_send;  // runs first in every send, on its thread
 };
 
 struct FakeWire {
@@ -4138,6 +4144,7 @@ struct FakeWire {
 
 bool FakeLinks::send_to(std::uint64_t p, const std::vector<std::uint8_t>& f) {
     if (live.count(p) == 0) return false;
+    if (in_send) in_send(p, f);
     if (refuse_next) {
         refuse_next = false;
         return false;
@@ -9447,6 +9454,209 @@ void relayqfull() {
     check(ok && done && a.links->full_drops == 2 && r2 == 1 && l2 == 1,
           "relayqfull: a drop for a full queue with no re-offer paging: a live-traffic drop (" + std::to_string(l2) +
                   "; re-offer drops " + std::to_string(r2) + ")");
+}
+
+// ---------------------------------------------------------------------------
+// downsend: a link's down event runs on the thread that ended the link: inside this node's own send, when the transport
+// drops the link there, or on a thread that is none of the relay's. The caller comes back; the link is gone at once; its
+// header requests (waiting, deferred, in flight) go once the event's posted part has run.
+//   (a) the catch-up's ask at A's HELLO ends the link; over a new link B reaches A's tip;
+//   (b) the ask that follows a reply ends the link while B holds all three kinds of header requests of it;
+//   (c) a walk over the deferrals of two links: the first ask ends its link, the second link's ask still goes out; until the
+//       posted part has run no tip request is made of the ended link;
+//   (d) another thread ends a link while this one holds the node lock and the header requests' lock;
+//       in (c) and (d) the other link, to C, has all three kinds when the posted part runs (its ask is in flight, one more
+//       waits for its slot, one is deferred): they stay, and the waiting one goes out after C's reply; a join request is open
+//       to C too, sent after that ask: its place in the order of C's replies stays, and its reply goes to the joiner;
+//   (e) B, not caught up, has a catch-up toward A open and deferred past its context's time: A's tip is offered to the joiner
+//       while the link is open, and not once it has ended, the posted part still to run.
+// Manual mode, the harness's held clock. A's chain: 6 shares, as relaytok's. The ids that no node holds are any three.
+// The calls of (a) to (d) run on a thread of their own (comes_back): the leg waits 30 s, the longest wait of this file, and a
+// run that is not back by then ends the leg red; its rig stays with that thread. (d)'s inner wait is the file's 10 s, below
+// that limit. No green check rests on how soon a thread runs. (e): B on an empty store, which is not caught up; its header
+// ask is not taken, so the catch-up stays open; the clock goes 650 s on, past kCtxTtlMs, as hp_ctxslot's 130 steps of 5 s.
+struct DownRig {
+    KatNet net;
+    Harness h;
+    FakeWire w;
+    KatRelay a, b, c;
+    bool mined = true;
+    std::uint64_t full_at = 0;  // B's next FC_GETHEADERS to this link finds its queue full (0: none)
+    bool other_back = false, other_gone = false;  // (d): the other thread was back, the link gone, both locks still held
+    explicit DownRig(bool store = false) : h(net) {  // `store`: B on an empty store of its own
+        a = kat_relay(h, w, table0(net), true);
+        b = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, nullptr, store);
+        c = kat_relay(h, w, table0(net), false);
+        for (std::uint32_t i = 0; i < 6; ++i) {
+            if (i % 3 == 0) h.tick_monero();
+            mined = mined && mine_on(h, w, a.node, i % 5, 100 + i);
+        }
+        b.links->in_send = [this](std::uint64_t p, const std::vector<std::uint8_t>& f) {
+            if (full_at == 0 || p != full_at || f.empty() || f[0] != pb::kOpFcGetHeaders) return;
+            full_at = 0;
+            b.links->full_next = true;
+        };
+    }
+    DownRig(const DownRig&) = delete;
+    DownRig& operator=(const DownRig&) = delete;
+    pb::PathbRelayNode& rb() { return *b.relay; }
+    std::uint64_t at_b(const KatRelay& x) const { return w.id(b.node, x.node); }  // B's link to x
+    pb::Hash32 best(const KatRelay& x) { return h[x.node].tree().best().id; }
+    // A tip request of B to `p`, from its genesis (its chain is shorter than J_0), and a deferral of one.
+    void ask(std::uint64_t p, std::uint8_t stop) { rb().test_tip_headers(p, pb::Hash32{}, seq32(stop)); }
+    void defer(std::uint64_t p, std::uint8_t stop) {
+        rb().test_defer_headers(p, pb::PathbNode::HeaderOwner::Tip, h[b.node].tree().genesis().id, seq32(stop), seq32(0x70));
+    }
+};
+// Runs `f` on a thread of its own. False: it was not back within the leg's limit; the thread is left behind and keeps the rig.
+bool comes_back(const std::shared_ptr<DownRig>& r, std::function<void(DownRig&)> f) {
+    const auto back = std::make_shared<std::atomic<bool>>(false);
+    std::thread t([r, back, f = std::move(f)] {
+        f(*r);
+        *back = true;
+    });
+    if (!wait_for([&] { return back->load(); }, 30000)) {
+        t.detach();
+        return false;
+    }
+    t.join();
+    return true;
+}
+void downsend() {
+    {
+        const auto r = std::make_shared<DownRig>();
+        const std::uint64_t pa = r->at_b(r->a);
+        const bool back = comes_back(r, [pa](DownRig& x) {
+            x.full_at = pa;
+            x.w.connect(x.a.node, x.b.node);
+            x.w.run();
+        });
+        check(back, "downsend (a): the catch-up's ask that ends its own link comes back");
+        if (back) {
+            const bool gone = r->b.links->full_drops == 1 && !r->rb().hello_ok(pa);
+            const std::size_t cu = r->rb().catchup_peers(), rec = r->rb().header_records(pa);
+            r->w.reconnect(r->a.node, r->b.node);
+            r->w.run();
+            check(r->mined && gone && cu == 0 && rec == 0 && r->best(r->b) == r->best(r->a),
+                  "downsend (a): the link is gone, no catch-up and no header request of it stays (" + std::to_string(cu) + ", " +
+                          std::to_string(rec) + "); over a new link B reaches A's tip (" +
+                          std::to_string(r->h[r->b.node].tree().best().pos) + " of 6)");
+        }
+    }
+    {
+        const auto r = std::make_shared<DownRig>();
+        r->w.connect(r->a.node, r->b.node);
+        r->w.run();
+        const std::uint64_t pa = r->at_b(r->a);
+        for (std::uint8_t k = 0; k < 3; ++k) r->ask(pa, 0x60 + k);  // the first in flight, two waiting
+        r->defer(pa, 0x60);
+        const std::size_t held = r->rb().header_records(pa);
+        const std::size_t waiting = r->rb().header_waiting(pa);
+        const bool back = comes_back(r, [pa](DownRig& x) {
+            x.full_at = pa;  // the ask after A's reply to the first
+            x.w.run();
+        });
+        check(back, "downsend (b): the ask after a reply that ends its own link comes back");
+        if (back) {
+            const std::size_t rec = r->rb().header_records(pa);
+            check(r->mined && held == 3 && waiting == 2 && r->b.links->full_drops == 1 && !r->rb().hello_ok(pa) && rec == 0,
+                  "downsend (b): the ended link's header requests waiting, deferred and in flight are gone (" +
+                          std::to_string(rec) + " kinds left of " + std::to_string(held) + ")");
+        }
+    }
+    for (const bool other : {false, true}) {  // (c), (d): B linked to A and to C
+        const auto r = std::make_shared<DownRig>();
+        r->w.connect(r->a.node, r->b.node);
+        r->w.connect(r->b.node, r->c.node);
+        r->w.run();
+        const std::uint64_t pa = r->at_b(r->a), pc = r->at_b(r->c);
+        const pb::PathbRelayStats& st = r->rb().stats();
+        r->defer(pa, 0x60);
+        if (!other) r->defer(pc, 0x60);
+        const std::uint64_t asked = st.tip_header_requests.load();
+        const bool back = comes_back(r, [pa, pc, other](DownRig& x) {
+            if (!other) {
+                x.full_at = pa;
+                x.rb().test_rerun(pb::Missing::MoneroBlock);  // the walk: every deferral asked again
+                return;
+            }
+            std::atomic<bool> done{false};
+            std::thread t;
+            x.b.links->in_send = [&](std::uint64_t, const std::vector<std::uint8_t>&) {  // inside B's ask to C
+                if (t.joinable()) return;
+                t = std::thread([&] {
+                    x.b.links->disconnect(pa);
+                    done = true;
+                });
+                x.other_back = wait_for([&] { return done.load(); }, 10000);
+                x.other_gone = !x.rb().hello_ok(pa);
+            };
+            x.ask(pc, 0x61);
+            if (t.joinable()) t.join();
+            x.b.links->in_send = nullptr;
+        });
+        const std::string leg = other ? "downsend (d): " : "downsend (c): ";
+        check(back, leg + (other ? "the ask to C with A's link ended by another thread meanwhile comes back"
+                                 : "the walk whose first ask ends its own link comes back"));
+        if (!back) continue;
+        const bool gone = !r->rb().hello_ok(pa) && r->rb().hello_ok(pc);
+        const std::uint64_t asks = st.tip_header_requests.load() - asked;
+        const std::size_t kept = r->rb().header_records(pa);
+        r->ask(pa, 0x62);  // before the posted part: the link counts as gone
+        const std::uint64_t none = st.tip_header_requests.load() - asked - asks;
+        r->ask(pc, 0x62);  // waits: C's ask above is in flight
+        r->defer(pc, 0x62);
+        pb::JoinTransport& port = r->rb().test_join_transport();
+        const std::uint64_t ticket =
+                port.send(pc, pb::encode_fc_getheaders(pb::GetHeaders{0, pb::Hash32{}, seq32(0x62), 2}));
+        const std::size_t c0 = r->rb().header_records(pc);
+        r->rb().pump();  // the posted part alone: no reply is delivered
+        const std::size_t ra = r->rb().header_records(pa), c1 = r->rb().header_records(pc);
+        const std::uint64_t sent = st.tip_header_requests.load();
+        r->w.run();
+        const std::uint64_t later = st.tip_header_requests.load() - sent;
+        const std::size_t joined = port.collect(ticket, pb::kAbandonTimeoutDefault, std::nullopt).size();
+        if (other)
+            check(r->other_back && r->other_gone,
+                  leg + "the thread that ended A's link is back, and the link gone, while the node lock and the header "
+                        "requests' lock are held (back " + std::to_string(r->other_back ? 1 : 0) + ", gone " +
+                          std::to_string(r->other_gone ? 1 : 0) + ")");
+        check(r->mined && gone && asks == (other ? 1u : 2u) && kept == 1 && none == 0 && ra == 0,
+              leg + "A's link is gone at once and is asked nothing more, C's ask went out (asks " + std::to_string(asks) +
+                      ", then " + std::to_string(none) + "); A's header request goes with the posted part (" +
+                      std::to_string(kept) + " -> " + std::to_string(ra) + ")");
+        check(c0 == 3 && c1 == 3 && later == 1,
+              leg + "the posted part leaves C's header requests (" + std::to_string(c0) + " -> " + std::to_string(c1) +
+                      " kinds), and the waiting one goes out after C's reply (" + std::to_string(later) + ")");
+        check(joined == 1,
+              leg + "a join request open to C when the posted part runs gets C's reply (" + std::to_string(joined) +
+                      " frame)");
+    }
+    for (const bool ended : {true, false}) {  // (e)
+        const auto r = std::make_shared<DownRig>(true);
+        FakeLinks* const bl = r->b.links.get();
+        bl->in_send = [bl](std::uint64_t, const std::vector<std::uint8_t>& f) {
+            bl->refuse_next = !f.empty() && f[0] == pb::kOpFcGetHeaders;
+        };
+        r->w.connect(r->a.node, r->b.node);
+        r->w.run();
+        const std::uint64_t pa = r->at_b(r->a);
+        r->rb().test_defer_headers(pa, pb::PathbNode::HeaderOwner::CatchUp, r->h[r->b.node].tree().genesis().id, r->best(r->a),
+                                   seq32(0x70));
+        if (ended) bl->disconnect(pa);
+        const bool held = r->rb().catchup_peers() == 1 && r->rb().header_records(pa) == 1 && r->rb().hello_ok(pa) != ended;
+        r->h.now += 130 * 5;
+        r->rb().tick();
+        const std::uint64_t offers = r->rb().stats().catchup_join_offers.load();
+        if (ended)
+            check(r->mined && held && offers == 0,
+                  "downsend (e): the tip of a peer whose link has ended is not offered to the joiner (offers " +
+                          std::to_string(offers) + ")");
+        else
+            check(r->mined && held && offers == 1,
+                  "downsend (e): the tip of a peer whose link is open is offered to the joiner (offers " +
+                          std::to_string(offers) + ")");
+    }
 }
 
 
@@ -39700,6 +39910,7 @@ int main(int argc, char** argv) {
                                 {"revjunkbig", revjunkbig, 13},
                                 {"revdueorder", revdueorder, 0},
                                 {"relayqfull", relayqfull, 0},
+                                {"downsend", downsend, 0},
                                 {"relayreoffercap", relayreoffercap, 0},
                                 {"relayoldfirst", relayoldfirst, 0},
                                 {"relayrxbind2", relayrxbind2, 0},

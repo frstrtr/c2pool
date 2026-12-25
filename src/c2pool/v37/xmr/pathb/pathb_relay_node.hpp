@@ -1502,6 +1502,12 @@ public:
         return static_cast<std::size_t>(
                 std::count_if(it->second.begin(), it->second.end(), [&](const HdrOnCtx& e) { return e.owner == owner; }));
     }
+    // KAT hook: the header records held for `peer`, one for each kind it has: its waiting requests, its deferrals, its tip
+    // request in flight.
+    std::size_t header_records(std::uint64_t peer) const {
+        std::lock_guard<std::mutex> lk(cumtx_);
+        return header_wants_.count(peer) + headers_on_ctx_.count(peer) + hdr_sent_.count(peer);
+    }
     // KAT hooks: the catch-up entry of `peer` (its page in flight and its last ask); the join attempts' transport.
     struct CatchupView {
         Hash32 fetch_tip{};
@@ -2300,6 +2306,10 @@ private:
         for (JobLines* q : {&carrier_q_, &receipt_q_, &parked_}) q->link_gone(p);
     }
     // `had`: this down event removed the peer's record (the meter counted the link down there).
+    // The event runs on whatever thread ended the link, also inside a send. So what stands before the post waits for no node
+    // work and takes no lock under which a send stands. The node lock and cumtx_ (the header asks are sent under both) are
+    // taken in the posted part alone. Until it has run, the link's waiting and deferred header requests are skipped, for its
+    // peer record is gone; its catch-up or its comparison may still ask: the transport, which has ended the link, refuses.
     void on_peer_down(std::uint64_t p, std::uint64_t src, bool had) {
         if (had) release_src_(src);
         {
@@ -2316,12 +2326,6 @@ private:
             reoffer_t0_.erase(p);
         }
         {
-            std::lock_guard<std::mutex> lk(cumtx_);
-            header_wants_.erase(p);
-            headers_on_ctx_.erase(p);
-            hdr_sent_.erase(p);
-        }
-        {
             std::lock_guard<std::mutex> lk(tmtx_);
             for (Target& t : targets_)
                 if (t.pid == p) release_target_locked(t);
@@ -2329,11 +2333,21 @@ private:
         post([this, p] {
             const NodeGuard g(*this);
             node_->disconnect(p);
+            {   // the places of its header asks in the order of replies: no reply comes. Every header ask is sent under the
+                // node lock, and from here on none is made of this link
+                std::lock_guard<std::mutex> lk(kmtx_);
+                hdr_fifo_.erase(p);
+                hdr_arrived_.erase(p);
+                hdr_at_.erase(p);
+            }
             park_peer_gone_locked(p);
             // a departure: the peer's catch-up and hand-over leave the count together with its HELLO, and the catch-up's end
             // is evaluated (E-193)
             {
                 std::lock_guard<std::mutex> lk(cumtx_);
+                header_wants_.erase(p);  // its header requests: waiting, deferred, in flight
+                headers_on_ctx_.erase(p);
+                hdr_sent_.erase(p);
                 catchup_.erase(p);
                 last_ask_ms_.erase(p);
                 handed_over_.erase(p);
@@ -4403,7 +4417,8 @@ private:
     }
     // Every relay send. A send at which the transport drops the link for a full queue (its count moved during the
     // send) is counted: a re-offer drop when the peer's re-offer was paging as the send began (the drop's link-down
-    // ends it), else a live-traffic drop.
+    // ends it), else a live-traffic drop. The link's down event can run inside the send: never call it under a lock that
+    // on_peer_down takes before its post.
     bool send_link(std::uint64_t p, const std::vector<std::uint8_t>& f) {
         bool paging = false;
         {
@@ -5603,8 +5618,8 @@ private:
                 HdrOnCtx* const hd = catchup_ctx_locked(it->first);  // the catch-up's own deferral only
                 const bool deferred = hd != nullptr;
                 // a store not caught up whose catch-up step stays deferred on a P_r its context did not bring within
-                // kCtxTtlMs: the peer's tip becomes a join candidate (the joiner path; paced on that P_r)
-                if (deferred && !node_->caught_up() && !hd->offered && hd->since_ms != 0
+                // kCtxTtlMs: while its link is open, the peer's tip becomes a join candidate (the joiner path; paced on that P_r)
+                if (deferred && !node_->caught_up() && !hd->offered && hd->since_ms != 0 && hello_ok(it->first)
                     && now_ms() >= hd->since_ms + kCtxTtlMs && !node_->monero_input_held(hd->cause, hd->fetch)) {
                     hd->offered = true;
                     // at a pruned full node a root-evidence pair
