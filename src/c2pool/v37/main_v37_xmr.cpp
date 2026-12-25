@@ -1436,6 +1436,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         if (relay_log.size() >= 4096) relay_log.pop_front();
         relay_log.push_back(l);
     });
+    // printed as they come: the serve loop, which prints the list above, waits for a long hold of the node lock itself
+    relay->set_on_long_hold([](const std::string& l) {
+        std::printf("  %s\n", l.c_str());
+        std::fflush(stdout);
+    });
     io = relay->bind_io(std::move(io));
 
     std::unique_ptr<pb::PathbNode> node;
@@ -2630,6 +2635,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                             static_cast<unsigned long long>(rs.join_releases.load()),
                             static_cast<unsigned long long>(rs.parked_frames_sealed.load()),
                             static_cast<unsigned long long>(rs.ctx_held.load()));
+                std::printf("  %s\n", relay->holds_line().c_str());
             }
             {
                 const std::map<std::uint64_t, std::uint64_t> om = relay->omission_counts();
