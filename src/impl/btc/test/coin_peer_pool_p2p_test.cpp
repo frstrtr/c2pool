@@ -297,7 +297,7 @@ TEST(BtcCoinPeerPoolP2P, MainBtcWiresThePool)
     ASSERT_NE(relay_coin, std::string::npos);
     EXPECT_LT(relay_pool - relay, 900u);
     // The empty-headers rule feeds the same caught-up flag the driver reads.
-    const auto empty = src.find("ph.on_empty_headers = [hdr_caught_up]");
+    const auto empty = src.find("ph.on_empty_headers = [hdr_caught_up, job_push]");
     ASSERT_NE(empty, std::string::npos);
     EXPECT_NE(src.find("*hdr_caught_up = true;", empty), std::string::npos);
     EXPECT_LT(src.find("*hdr_caught_up = true;", empty) - empty, 400u);
@@ -328,7 +328,7 @@ TEST(BtcCoinPeerPoolP2P, MainBtcWiresThePool)
     // bump, bound once the mempool and the work source exist, unbound at
     // shutdown. The header tip is the chain's tip block.
     EXPECT_NE(src.find("ph.after_late_connect = [pool_late_connect]"), std::string::npos);
-    const auto late = src.find("*pool_late_connect = [&mempool, &utxo_cache, work_source]()");
+    const auto late = src.find("*pool_late_connect = [&mempool, &utxo_cache, work_source, job_push, header_block_hash](");
     ASSERT_NE(late, std::string::npos);
     const auto reval = src.find("mempool.revalidate_inputs(&utxo_cache);", late);
     const auto fees = src.find("mempool.recompute_unknown_fees(&utxo_cache);", late);

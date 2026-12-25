@@ -928,7 +928,7 @@ TEST(AuxPre36ParentKey, NmcResplitBoundWithoutTheDashboard)
     const std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     ASSERT_FALSE(src.empty());
     const auto wire = src.find("btc::wire_nmc_merged_payouts(");
-    const auto headless = src.find("p2p_node_raw->set_on_best_share_changed(btc::with_nmc_resplit({}, mm_manager.get()));");
+    const auto headless = src.find("p2p_node_raw->set_on_best_share_changed(btc::with_nmc_resplit(\n            core::push_jobs_then(ioc, job_push, {}), mm_manager.get()));");
     const auto http = src.find("if (http_port != 0) {");
     ASSERT_NE(wire, std::string::npos);
     ASSERT_NE(headless, std::string::npos) << "the re-split is bound without the dashboard";
