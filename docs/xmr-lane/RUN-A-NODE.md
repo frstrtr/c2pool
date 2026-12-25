@@ -312,6 +312,13 @@ pool's payout state only while it is linked to at least two of the pool's nodes
 If the pool has only one other node, set `--join-min-peers 1`; otherwise the
 new node keeps waiting. It then relies on that one node to name the pool's best
 position.
+A node that already works on a chain of its own compares it with its peers'
+chains itself, and one linked pool node is enough for it to go over to a heavier
+one. Where the pool's chain became the heavier one only after more than 120,960
+positions past the fork, the node stays on its own chain until its own chain
+stands 1,153 positions past the fork, and then goes over by itself soon after.
+Lines that begin with `split:` in the log and in the status say how far such a
+comparison is.
 
 **A new node compares before it works.** A node that holds no chain of the pool
 does not take the first one it is given. It first asks each address of your

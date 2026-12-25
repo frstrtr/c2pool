@@ -1163,9 +1163,12 @@ public:
             out.sw = joiner_->last_switch();
             // the link's one pair without a proof was not weighed, or took the chain over: the link may offer another one
             const AttemptReport& r = *out.report;
-            if (r.end == AttemptEnd::Known || (r.end == AttemptEnd::OutOfScope && !r.by_work) || out.sw.adopted || out.sw.replaced)
+            if (r.end == AttemptEnd::Known || (r.end == AttemptEnd::OutOfScope && !r.by_work) || out.sw.adopted || out.sw.replaced) {
                 if (const auto l = looks_.find(r.server); l != looks_.end() && l->second.unproven == r.candidate)
                     l->second.unproven.reset();
+            } else if (r.by_work || out.sw.kept) {  // it was weighed: the own chain counts more
+                if (const auto l = looks_.find(r.server); l != looks_.end()) l->second.counted(false);
+            }
         }
         for (const std::uint64_t peer : left_) joiner_->disconnect(peer);  // re-queued pairs of a gone server
         left_.clear();
@@ -2638,7 +2641,7 @@ public:
         for (auto& [peer, l] : looks_) {
             if (l.tip == Hash32{}) continue;
             if (holds_tip(l.tip)) {
-                l.tip = Hash32{};
+                l.together();
                 continue;
             }
             if (clock_s_ < l.since_s + cfg_.abandon_timeout_s || clock_s_ < l.rest_s || (l.near && *l.near >= rewind_base())
@@ -2675,6 +2678,7 @@ public:
                 l.from = x;
                 l.fork = fork;
             }
+            l.split = !l.lighter;
             return Look{peer, l.tip, l.from};
         }
         return std::nullopt;
@@ -2695,6 +2699,36 @@ public:
         l.ended_s = clock_s_;
         l.rest_s = clock_s_ + std::max<std::uint64_t>(1, l.asked - std::min(l.asked, l.brought)) * cfg_.abandon_timeout_s;
         l.asked = l.brought = 0;
+    }
+    // A split as the looks know it, for the owner's line: a linked peer sends shares that have no place here, and no look has
+    // shown that the own chain counts more. Of several links: one whose chain counts more, then one whose fork is known.
+    struct Split {
+        std::uint64_t peer = 0;
+        std::optional<std::uint64_t> past;  // the own positions above the fork (none: not known yet)
+        bool deep = false;                  // the journal does not reach that fork
+        bool heavier = false;               // that chain counts more
+    };
+    std::optional<Split> split() const {
+        std::optional<Split> out;
+        const auto rank = [](const Split& s) { return (s.heavier ? 2 : 0) + (s.past ? 1 : 0); };
+        for (const auto& [peer, l] : looks_) {
+            if (!l.split || l.tip == Hash32{} || holds_tip(l.tip)) continue;
+            Split s;
+            s.peer = peer;
+            s.heavier = l.heavier;
+            if (l.left_at) {
+                const std::uint64_t tip = tree_->best().pos;
+                s.past = tip - std::min(tip, *l.left_at);
+                s.deep = deep_switch(*l.left_at);
+            }
+            if (!out || rank(s) > rank(*out)) out = s;
+        }
+        return out;
+    }
+    // The last comparison with this link's chain showed that the own one counts more.
+    bool counts_more_than(std::uint64_t peer) const {
+        const auto l = looks_.find(peer);
+        return l != looks_.end() && l->second.lighter;
     }
     // A look whose link answered each request with no header, down to the lowest share held here: its tip becomes a pair
     // without a proof by headers, as after a greeting. One in a link's life, unless its attempt weighed nothing or took the
@@ -3221,6 +3255,10 @@ public:
                 l.most = fo.work;
                 ++l.brought;
             }
+            if (fo.fixed) {
+                l.left_at = f_pos;
+                if (wins) l.counted(true);
+            }
             if (fo.fixed && !out.other_side && !deep_switch(f_pos)) {  // the journal reaches that fork: nothing to do here
                 l.near = f_pos;
                 out.kind = HeadersOutcome::Kind::Paused;
@@ -3338,6 +3376,7 @@ public:
         if (fo.last == req.stop || fo.ended) {
             if (req.owner == HeaderOwner::CatchUp) seen_.erase(peer);
             out.kind = HeadersOutcome::Kind::Keep;
+            if (req.look && !fo.ended) looks_[peer].counted(false);  // read to its end
             keep_place();
             return out;
         }
@@ -3713,16 +3752,33 @@ private:
         std::optional<std::uint64_t> ended_s; // the end of the link's last look
         std::uint64_t rest_s = 0;             // no look before this time
         std::optional<Hash32> unproven;       // its one pair without a proof by headers: queued, or weighed and lost
+        // for the owner's line (split) alone
+        bool split = false;                   // a look was opened, and none has shown since that the own chain counts more
+        bool heavier = false;                 // the last comparison: the link's chain counts more
+        bool lighter = false;                 // ... or the own one
+        std::optional<std::uint64_t> left_at; // where the link's chain left the own one, once a look has seen it
 
-        // The own chain is another one from some position on: where the link's chain leaves it is found anew.
-        void moved() {
+        // A comparison's end: `more`: the link's chain counts more than the own one.
+        void counted(bool more) {
+            split = heavier = more;
+            lighter = !more;
+        }
+        // Its newest share has a place here: no sign, and nothing is said of a split any more.
+        void together() {
+            tip = Hash32{};
+            split = heavier = lighter = false;
+            left_at.reset();
+        }
+        // The own chain is another one above the position `at`: where the link's chain leaves it is found anew.
+        void moved(std::uint64_t at) {
             walked = Hash32{};
             near.reset();
+            if (left_at && *left_at > at) left_at.reset();
         }
         // A chain was taken over: what was seen against the one before it goes. The pair, the turn and the rest stay.
         void taken_over() {
-            moved();
-            tip = Hash32{};
+            moved(0);
+            together();
             from = Hash32{};
             fork.reset();
             place.reset();
@@ -5277,7 +5333,7 @@ private:
                     switches_.repend_skipped += sr.skipped;
                     switches_.repend_waits += sr.waits;
                     switches_.no_body += sr.no_body;
-                    for (auto& [p, l] : looks_) l.moved();
+                    for (auto& [p, l] : looks_) l.moved(sr.fork);
                 }
                 out.action = sr.joiner ? NodeAction::JoinerPath
                                        : (sr.internal ? NodeAction::NodeInternal : NodeAction::Switched);
@@ -5326,7 +5382,7 @@ private:
                        != WireError::None)
             return;
         const Hash32 id = receipt_id(c.own);
-        if (holds_tip(id) && sign) at->second.tip = Hash32{};
+        if (holds_tip(id) && sign) at->second.together();
         if (holds_tip(id) || !waits) return;
         LookLink& l = looks_[t.peer];
         // the node's clock has no time before its first tick: then that of the share's arrival, by the relay's same clock
@@ -5873,6 +5929,7 @@ private:
     struct SwitchResult {
         bool joiner = false;
         bool internal = false;  // a store write failed: poisoned
+        std::uint64_t fork = 0;  // the last position that the chain before it and the new one have in common
         std::uint64_t repended = 0;
         std::uint64_t lost = 0;
         std::uint64_t skipped = 0;  // not re-pended: evicted at once by the full pending set (logs only)
@@ -5887,6 +5944,7 @@ private:
         const std::optional<Hash32> fork_id = tree_->fork_point(old_tip, new_tip);
         if (!fork_id) return out;
         const std::uint64_t fork = tree_->find(*fork_id)->pos;
+        out.fork = fork;
         // one depth measure: the journal base; a joined node at or below its x1 (own_switch_path)
         if (deep_switch(fork)) {
             out.joiner = true;

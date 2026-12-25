@@ -2675,6 +2675,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             std::printf("  %s\n", nn->native_sync_line().c_str());
             for (const std::string& l : pb::kept_status_lines(kept_status_values(cfg, *backend, transport.get())))
                 std::printf("%s\n", l.c_str());
+            for (const std::string& l : relay->link_lines()) std::printf("%s\n", l.c_str());
             // when it changed; read past the pass, so a template made in it is in the counts
             if (const std::optional<std::string> wl = pb::work_line(work_said, jobs.marks(), relay->key_sets()))
                 std::printf("%s\n", wl->c_str());

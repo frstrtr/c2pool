@@ -1666,6 +1666,12 @@ public:
         return CatchupView{it->second.look, it->second.fetch_tip, it->second.fetch_ms, it->second.asked_ms,
                            it->second.step};
     }
+    // The owner's lines on the node's links, for the status block, as the last tick left them: a split from a linked peer's
+    // chain, and at a node without a chain fewer links than it needs to begin (none: nothing to say).
+    std::vector<std::string> link_lines() const {
+        std::lock_guard<std::mutex> lk(cumtx_);
+        return link_lines_;
+    }
     JoinTransport& test_join_transport() { return port_; }
     // P-50: the claim-leaf alarm buckets held.
     std::size_t claim_entries() const {
@@ -4995,6 +5001,45 @@ private:
         if (const std::optional<PathbNode::HeaderSlot> s = node_->header_slot(p)) return s->retired;
         return now_ms() >= c.asked_ms + abandon_s_ * 1000;
     }
+    // Under the node lock and cumtx_, at the tick: the owner's lines (link_lines). A split goes to the log as well, once at
+    // each change of its state: the fork seen, the fork below the journal, which chain counts more, a pair that waits for
+    // links; and once when it is over.
+    void say_links_locked() {
+        link_lines_.clear();
+        const std::size_t links = ready_peers().size(), need = o_.join_min_peers;
+        // no chain: its store began empty, or did not load (the node owes no catch-up then, and counts as caught up)
+        if (links < need && (!node_->caught_up() || node_->rests_on_claims()) && node_->tree().best().pos == 0)
+            link_lines_.push_back("linked to " + std::to_string(links) + (links == 1 ? " pool node" : " pool nodes") +
+                                  ", begins at " + std::to_string(need) + " (--join-min-peers)");
+        const std::optional<PathbNode::Split> s = node_->split();
+        const PathbNode::SwitchCounts& c = node_->switch_counts();
+        const std::uint64_t taken = c.joiner_switches + c.joiner_adopted;
+        std::string state;
+        if (s) {
+            const AttemptQueue& q = node_->joiner().queue();
+            const bool waits = links < need && q.ready() != 0 && q.ready(true) == 0;
+            std::string line = "split: this node's chain left the chain of peer " + std::to_string(s->peer);
+            line += s->past ? " " + std::to_string(*s->past) + " positions ago; " +
+                                      (s->heavier ? "that chain is heavier" : "which of the two is heavier is not known yet")
+                            : std::string("; how many positions ago is not known yet");
+            if (s->deep) line += "; the shares above the fork will not come back when this node goes over";
+            if (waits)
+                line += need == 2 ? std::string("; waits for a second pool node (--join-min-peers)")
+                                  : "; waits for " + std::to_string(need) + " linked pool nodes (--join-min-peers)";
+            for (const bool b : {s->past.has_value(), s->heavier, s->deep, waits}) state += b ? '1' : '0';
+            if (state != split_said_) log(line);
+            link_lines_.push_back(std::move(line));
+            split_peer_ = s->peer;
+        } else if (!split_said_.empty()) {
+            log(std::string("the split is over: ") +
+                (taken != split_taken_                       ? "this node went over to the other chain"
+                 : !hello_ok(split_peer_)                    ? "the link to that peer ended"
+                 : node_->counts_more_than(split_peer_)      ? "this node's chain counts more"
+                                                             : "the two chains are one again"));
+        }
+        split_said_ = state;
+        split_taken_ = taken;
+    }
     // Under the node lock and cumtx_: FC_GETHEADERS to the peer's tip (one in flight per peer), from the best tip,
     // then, after empty replies, a locator step down the best chain: pos - 1, pos - 2, pos - 4, ..., then the lowest
     // position held (position 0 on an unpruned store): at most floor(log2 pos) + 2 requests per round.
@@ -6162,6 +6207,7 @@ private:
             }
             if (done_any || caught_due_.load()) caught_up_locked();
             if (kept_due_.load()) kept_locked();
+            say_links_locked();
             node_->wake_join_pairs();
             join = (node_->joiner().queue().ready() > 0 || reask_due_ || node_->comparing())
                    && now_ms() >= join_not_before_ms_;
@@ -7027,6 +7073,11 @@ private:
     std::map<Missing, std::uint64_t> ctx_keys_begun_;
     std::map<std::pair<Missing, Hash32>, std::uint64_t> pair_since_;
     std::uint64_t pair_waits_begun_ = 0;
+    // for the owner's lines on the links (say_links_locked), under cumtx_
+    std::vector<std::string> link_lines_;
+    std::string split_said_;           // the state of the split that the log was told last (empty: none)
+    std::uint64_t split_peer_ = 0;     // ... its peer
+    std::uint64_t split_taken_ = 0;    // ... the chains that the joiner had taken over by then
     std::uint64_t swept_frames_record_ = 0;
     std::uint64_t index_adds_ = 0;  // digests indexed since the last prune of the park index  // the best chain's H(L) at the last seal sweep of the parked frames
     std::map<Hash32, std::pair<std::uint64_t, Job>> parked_receipts_;  // DEFERred receipts by key: (seq, job and asks)
