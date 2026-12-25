@@ -17,6 +17,9 @@
 //              records deleted; resting on claims nothing is relayed;
 //   young      a young chain joined in full (an adoption, no joiner-path
 //              switch counted); its store (root 0, the genesis AR) reloads;
+//   heldadopt  a share found held at the first half of its admission, a chain
+//              taken over by a join between the halves: not on that chain, it
+//              is judged and placed; on it, it is held (DUPLICATE);
 //   scope      a joined node offered an unheld tip forking above its x1 and
 //              at or above its base: OutOfScope at the first reply (R46B-3);
 //   scopepow   a top page failing its PoW at a joined node, its fork above x1:
@@ -119,7 +122,9 @@
 //   x1r        a joined node (P-01 4,000: its journal base below x1)
 //              restarted: the journal base the session's; a heavier branch
 //              forking in (base, x1] takes the joiner path by its headers,
-//              before and after the restart (no BAN of its server);
+//              before and after the restart (no BAN of its server); its share
+//              at x1 sent again is judged, the one at x1 + 1 is held
+//              (DUPLICATE), before and after the restart too;
 //   x1l        the same node offered a heavier tip forking in (x1, L): the
 //              attempt ends OutOfScope before and after the restart;
 //   x8claim    a header of that branch whose t_origin is not the window's d
@@ -402,6 +407,56 @@ void young() {
     check(hd.root_pos == 0 && hd.base_pos == 0 && hd.base_leaf_count == 0 && h[j].ar().rows().empty()
                   && rl.fault == pb::StoreFault::None && rl.state && rl.state->tree.best().id == at_pos(a, 600),
           "young: the young adoption's store (root 0, base 0, no base leaves, the genesis AR) reloads with no re-join");
+}
+
+// A carrier frame's answer where the node holds the carrier and judged it itself.
+bool held_word(const pb::AdmitResult& r) {
+    return r.verdict == pb::AdmitVerdict::Duplicate && r.row == pb::RowId::R13;
+}
+
+// ---------------------------------------------------------------------------
+// heldadopt: a chain taken over between the two halves of an admission. J starts after a load failure and gets the first
+// shares of two chains from a peer that is not the server (as in loadfail): a1 of the server's chain (young's 600 shares)
+// and b1 of another one (x1r's nonces). Copies of both come: at the first half both are held. J joins the server's chain
+// then: it has a1 and not b1. The second halves: b1 is judged and placed (a side branch), a1 is held (DUPLICATE).
+void heldadopt() {
+    JoinNet net(900);
+    ChainShape sb;
+    sb.nonce0 = 7150000;
+    KatNode a(net, kJ), b(net, kJ);
+    grow(a, 600);
+    grow(b, 1, sb);
+    Harness h(net);
+    const std::size_t s = h.nodes.size();
+    h.nodes.push_back(server_from(h, a, kJ, s));
+    Joining jn = joining_node(h, net, kJ);
+    const std::size_t j = jn.j;
+    const std::uint64_t other = 77;
+    const pb::Hash32 a1 = at_pos(a, 1), b1 = at_pos(b, 1);
+    const std::vector<std::uint8_t> fa = *pb::encode_fc_carrier(0, *a.bodies.get(a1), pb::kRuledLaneParams.r_max);
+    const std::vector<std::uint8_t> fb = *pb::encode_fc_carrier(0, *b.bodies.get(b1), pb::kRuledLaneParams.r_max);
+    const bool a_first = a1 < b1;  // equal work: the lower id is the best tip, the other one a side branch
+    const pb::NodeAction p1 = h[j].on_carrier(other, a_first ? fa : fb).action;
+    const pb::NodeAction p2 = h[j].on_carrier(other, a_first ? fb : fa).action;
+    pb::PathbNode::CarrierTicket ta = h[j].begin_carrier(other, fa), tb = h[j].begin_carrier(other, fb);
+    const pb::AdmitResult wa = ta.admit, wb = tb.admit;
+    h.q.clear();
+    h.hello(j, s);
+    const pb::JoinStep st = h[j].run_join();
+    const bool joined = st.switched && h[j].joined() != nullptr && h[j].tree().best().id == at_pos(a, 600);
+    check(p1 == pb::NodeAction::Placed && p2 == pb::NodeAction::SideBranch && joined && h[j].tree().find(a1) != nullptr
+                  && h[j].tree().find(b1) == nullptr && ta.generation != h[j].best_changes(),
+          "heldadopt: setup (J placed a1 and b1; it joined the server's chain, with a1 and without b1)");
+    if (!joined) return;
+    check(held_word(wa) && held_word(wb), "heldadopt: the first half: both shares are held: DUPLICATE at R13 (" + desc(wa) +
+                                                  ", " + desc(wb) + ")");
+    const pb::NodeEventResult rb = h[j].complete_carrier(std::move(tb));
+    check(rb.action == pb::NodeAction::SideBranch && h[j].tree().find(b1) != nullptr,
+          "heldadopt: the second half of the share that the new chain has not: judged and placed (" + desc(rb.admit) + ")");
+    const pb::NodeEventResult ra = h[j].complete_carrier(std::move(ta));
+    check(ra.action == pb::NodeAction::Verdict && held_word(ra.admit),
+          "heldadopt: the second half of the share that the new chain has: held: DUPLICATE at R13 (" + desc(ra.admit) + ")");
+    h.q.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -1969,6 +2024,8 @@ void ebjoined() {
 // x1r: a joined node with P-01 4,000 (its journal base below its x1) and a heavier branch forking at 2,400, in
 // (base, x1]: headers first take the joiner path in its session and after a restart of its store (the journal base
 // the session's, x1 from K_BLO); the server is not banned (the window reads the root's claimed d as in the session).
+// The shares of its chain at x1 and at x1 + 1 come again, in the session and after the restart: the node did not judge
+// the first one itself and does so now (admitted, or a DEFER where a claim leaves a row open); the second one is held.
 void x1r() {
     const auto t0 = std::chrono::steady_clock::now();
     JoinNet net(900);
@@ -1987,6 +2044,15 @@ void x1r() {
     const std::size_t j = jd.jn.j;
     MemoryKv& kv = *h.kvs.back();
     const std::uint64_t x1 = h[j].joined()->x1, base = h[j].store().base_pos();
+    const auto again = [&](std::size_t n, std::uint64_t x) {
+        const pb::CarrierBodyV3& c = *a.bodies.get(at_pos(a, x));
+        return h[n].on_carrier(jd.s, *pb::encode_fc_carrier(0, c, pb::kRuledLaneParams.r_max)).admit;
+    };
+    const auto judged = [](const pb::AdmitResult& w) {
+        return w.verdict == pb::AdmitVerdict::AdmitCarrier || w.verdict == pb::AdmitVerdict::Defer;
+    };
+    const bool bodies = h[j].bodies().get(at_pos(a, x1)) != nullptr;
+    const pb::AdmitResult s0 = again(j, x1), s1 = again(j, x1 + 1);
     const std::size_t sb_ = h.nodes.size();
     h.nodes.push_back(server_from(h, b, kJ, sb_));
     (void)h.hello(j, sb_);
@@ -2000,6 +2066,14 @@ void x1r() {
     const std::size_t r = h.nodes.size();
     h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(net), false, J), h.io(r), std::move(*rl.state), &kv));
     const std::uint64_t base_r = h[r].store().base_pos();
+    const bool bodies_r = h[r].bodies().get(at_pos(a, x1)) != nullptr;
+    const pb::AdmitResult r0 = again(r, x1), r1 = again(r, x1 + 1);
+    check(bodies && judged(s0) && held_word(s1),
+          "x1r: in its session the share at x1 sent again is judged (" + desc(s0) + "), the one at x1 + 1 is held: DUPLICATE (" +
+                  desc(s1) + ")");
+    check(bodies_r && judged(r0) && held_word(r1),
+          "x1r: after the restart the share at x1 sent again is judged (" + desc(r0) +
+                  "), the one at x1 + 1 is held: DUPLICATE (" + desc(r1) + ")");
     (void)h.hello(r, sb_);
     const pb::PathbNode::HeadersOutcome o2 = headers_first(h, r, sb_, at_pos(a, f), b.store.best_tip());
     h.q.clear();
@@ -5660,6 +5734,7 @@ int main(int argc, char** argv) {
                         {
                                 {"loadfail", loadfail, 39},
                                 {"young", young, 4},
+                                {"heldadopt", heldadopt, 4},  // an estimate: young's chain and join
                                 {"scope", scope, 27},
                                 {"scopepow", scopepow, 27},
                                 {"tokens", tokens, 2},

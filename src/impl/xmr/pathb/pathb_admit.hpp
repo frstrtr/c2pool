@@ -14,6 +14,8 @@
 //          read within the receipt buffer (P-10), else the frame DROP; then
 //          S2.3 #1b (ID-1) and #2 (pool_id, p + give_author_bp <= 10000) for
 //          every body before any fetch                           STRIKE
+//     role Frame: a carrier the node holds, byte for byte, and judged itself
+//          (AdmitEnv::held)                                      DUPLICATE
 //     #3   parent = tip held                                     DEFER ParentUnknown
 //          role Frame: parent's fork with the store's best chain
 //          (store.best_tip()) below base_pos                     DEFER OwnChainDeep
@@ -187,6 +189,10 @@ struct AdmitResult {
 inline bool admitted(const AdmitResult& r) noexcept {
     return r.verdict == AdmitVerdict::AdmitCarrier || r.verdict == AdmitVerdict::AdmitPending;
 }
+// The answer to a carrier that AdmitEnv::held names (its bodies with it).
+inline bool held_answer(const AdmitResult& r) noexcept {
+    return r.verdict == AdmitVerdict::Duplicate && r.row == RowId::R13 && r.carrier.has_value();
+}
 
 // P_r of a receipt as the follower and the served context resolve it.
 struct PrInfo {
@@ -221,6 +227,9 @@ struct AdmitEnv {
     const EpochTable* full = nullptr;   // the node's full table, where T may be the older one (nullptr: T)
     std::uint64_t first_least = kGenesisMinDepth;  // first_share_least of the pool's network
     std::uint64_t* late_medians = nullptr;  // counts the bodies whose time was judged after the PoW (nullptr: not counted)
+    // The node holds the carrier `own_id` with the bytes of `frame` and judged it itself: a frame of it is answered
+    // DUPLICATE, no further row runs (not set: every frame is judged).
+    std::function<bool(const Hash32& own_id, std::span<const std::uint8_t> frame)> held{};
 };
 
 // ---------------------------------------------------------------------------
@@ -1420,6 +1429,12 @@ inline AdmitResult admit_carrier(const AdmitEnv& env, std::span<const std::uint8
         if (!pool_id_ok(r.side, env.pool_id)) return verdict(AdmitVerdict::Strike, k == 0 ? RowId::R3 : RowId::R16, k);
     }
     const Hash32 own_id = receipt_id(c.own);
+    if (role == CarrierRole::Frame && env.held && env.held(own_id, frame)) {
+        AdmitResult r = verdict(AdmitVerdict::Duplicate, RowId::R13);
+        r.id = own_id;
+        r.carrier = std::move(c);
+        return r;
+    }
     // the own body's S1.3 #3-#9 (rows 4-10)
     OwnRows own;
     if (auto r = own_rows(env, c.own, lens[0], own_id, role, own)) return *r;
