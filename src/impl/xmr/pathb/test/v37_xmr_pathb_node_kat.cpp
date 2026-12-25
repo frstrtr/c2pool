@@ -345,6 +345,9 @@
 //   pagetwo      frames that arrive in a page's first hash: a carrier is
 //                hashed next, the page of another link waits, a page that
 //                answers nothing is dropped, no parent is asked;
+//   pagepause    a header page hashed and judged while a join attempt waits
+//                for another server's page, without threads and with them: in
+//                that hash the node lock is free, and it stays a lock;
 //   relayrxtype  a std::logic_error inside an admission leaves the call (not
 //                a RandomX failure);
 //   relaystalem  manual mode: a queued event of a gone peer skipped;
@@ -23854,7 +23857,7 @@ struct PageRig {
                 if (no_seed && *no_seed == p_r) return std::nullopt;
                 return inner(p_r);
             };
-        });
+        }, true);  // an empty store of its own: not caught up, so the template gate applies
         for (std::size_t i = 0; i < kHeaders; ++i) {
             h.tick_monero();
             ok = mine_on(h, w, a.node, i, 100 + static_cast<std::uint32_t>(i)) && ok;
@@ -24063,6 +24066,158 @@ void pagetwo() {
           "pagetwo: the page of the other link waits its turn and is not asked again; B reaches A's tip");
     check(!r.nb().header_slot(from_d), "pagetwo: a reply that comes behind a page nobody asked, on its link, is judged too");
     check(r.nb().nothing_in_hand(), "pagetwo: the pages that waited were judged each in its turn: none is left in hand");
+}
+
+// pagepause: J's join attempt waits for a page of B, the node lock let go, and meanwhile C's page of one header is hashed
+// and judged. In that hash another thread takes the node lock and gives it back. The release round a hash is for the join
+// worker's own hold alone: here the lock is let go already, so it lets nothing go and takes nothing back. Without threads the
+// thread whose attempt waits makes the hash too (its wait runs the owner's events); with threads the owner's thread makes
+// it. A hash in which nobody gets the lock ends the KAT: the lock would be dead from there on.
+// J holds A's chain and is not caught up; the wire is served by hand: B answers J's catch-up with empty pages, so its tip
+// goes to the joiner, and never the joiner's own request; C serves what it holds.
+struct PauseRig {
+    static constexpr std::size_t bwire = 1, cwire = 2, jwire = 3;
+    const bool threads;
+    KatNet net;
+    Harness h;
+    FakeWire w;
+    std::atomic<bool> armed{false};  // J's next hash is that of C's page
+    std::atomic<int> hashes{0};
+    std::atomic<bool> held{false}, open{false};  // in that hash: this thread holds the lock; another one finds the attempt open
+    std::atomic<std::thread::id> hasher{}, waiter{};  // who makes the hash, and whose attempt waits
+    Branches br;
+    KatRelay c, j;
+    bool asked = false;  // the joiner asked B for a page
+    bool ok = true;
+    explicit PauseRig(bool t) : threads(t), h(net) {
+        br = branches(h, w, net, 4, 1, 2, 6500);
+        c = kat_relay(h, w, table0(net), true);
+        h.tick_monero(pb::kRuledLaneParams.fresh_max + 1);
+        ok = br.ok && mine_only(h, c.node, 4, 6590);
+        const std::size_t jw = h.add(table0(net), false, 1152, true);
+        for (std::uint64_t x = 1; x <= 6; ++x)
+            if (const std::optional<pb::Hash32> id = h[br.a.node].store().best_at(x))
+                (void)h[jw].on_carrier(77, *pb::encode_fc_carrier(0, *h[br.a.node].bodies().get(*id), 16));
+        h.q.clear();
+        ok = ok && h[jw].tree().best().id == h[br.a.node].tree().best().id && !h[jw].caught_up();
+        h.in_hash = [this] { in_hash(); };
+        j = kat_relay_loaded(h, w, *h.kvs.back(), h.config(table0(net)), [t](pb::PathbRelayOptions& o) {
+            o.threads = t;
+            o.discovery = false;
+            o.join_min_peers = 1;
+        });
+        j.links->live = {at_j(bwire), at_j(cwire)};
+        j.links->in_send = [this](std::uint64_t, const std::vector<std::uint8_t>& f) {
+            if (joiner_page(f)) waiter = std::this_thread::get_id();
+        };
+    }
+    PauseRig(const PauseRig&) = delete;
+    PauseRig& operator=(const PauseRig&) = delete;
+    pb::PathbRelayNode& rj() { return *j.relay; }
+    std::uint64_t at_j(std::size_t wire) const { return w.id(jwire, wire); }
+    static bool joiner_page(const std::vector<std::uint8_t>& f) {
+        pb::GetHeaders q;
+        return !f.empty() && f[0] == pb::kOpFcGetHeaders && pb::decode_fc_getheaders(f, 0, q).ok() && q.from == pb::Hash32{};
+    }
+    void up(std::size_t wire, std::size_t node) {  // the link of `node` to J, and its HELLO
+        j.links->event(at_j(wire), true);
+        j.links->frame(at_j(wire), pb::encode_pathb_hello(h[node].our_hello(0x7d7d7d00ull + wire, 0))
+                                           .value_or(std::vector<std::uint8_t>{}));
+    }
+    void in_hash() {
+        if (!armed.exchange(false)) return;
+        hasher = std::this_thread::get_id();
+        held = rj().holds_node();
+        std::atomic<bool> back{false};
+        std::thread other([&] {
+            open = rj().with_node([](pb::PathbNode& n) { return n.attempting(); });
+            back = true;
+        });
+        if (!wait_for([&] { return back.load(); }, 3000)) {
+            std::printf("  FAIL: pagepause: nobody gets the node lock while a page is hashed in the wait of an attempt (%s "
+                        "threads)\n", threads ? "with" : "without");
+            std::fflush(nullptr);
+            std::_Exit(1);
+        }
+        other.join();
+        ++hashes;
+    }
+    bool serve() {  // what J sent; false: nothing asked for
+        std::deque<FakeWire::Msg> out;
+        {
+            const std::lock_guard<std::mutex> lk(w.qm);
+            out.swap(w.q);
+        }
+        bool any = false;
+        for (const FakeWire::Msg& m : out) {
+            if (m.from != jwire || m.f.empty() || m.f[0] != pb::kOpFcGetHeaders) continue;
+            any = true;
+            if (m.to == bwire && joiner_page(m.f))
+                asked = true;
+            else if (m.to == bwire)
+                j.links->frame(at_j(bwire), *pb::encode_fc_headers(pb::HeadersReply{0, 0, {}}, 1u << 22));
+            else if (m.to == cwire)
+                for (const std::vector<std::uint8_t>& f : h[c.node].serve_getheaders(j.node, m.f, h.now).frames)
+                    j.links->frame(at_j(cwire), f);
+        }
+        return any;
+    }
+    bool until(const std::function<bool()>& cond) {  // the wire served until `cond`
+        if (threads)
+            return wait_for([&] {
+                (void)serve();
+                return cond();
+            }, 5000);
+        for (int i = 0; i < 100 && !cond(); ++i) {
+            rj().pump();
+            (void)serve();
+        }
+        return cond();
+    }
+    template <typename F> bool node(F&& f) { return rj().with_node(std::forward<F>(f)); }
+};
+void page_in_pause(bool threads) {
+    PauseRig r(threads);
+    const std::string head = threads ? "pagepause, with threads: " : "pagepause: ";
+    r.up(PauseRig::bwire, r.br.b.node);
+    bool judged = false, met = false;
+    const auto meanwhile = [&] {  // the attempt waits for B: C's page, and then B's link ends
+        met = true;
+        r.armed = true;
+        r.up(PauseRig::cwire, r.c.node);
+        judged = r.until([&] {
+            return r.hashes == 1 && r.node([&](pb::PathbNode& n) {
+                return n.nothing_in_hand() && !n.header_slot(r.at_j(PauseRig::cwire)) && n.attempting();
+            });
+        });
+        r.j.links->event(r.at_j(PauseRig::bwire), false);
+    };
+    if (threads) {
+        if (r.until([&] { return r.asked; })) meanwhile();
+    } else {
+        (void)r.until([&] { return r.node([](pb::PathbNode& n) { return n.joiner().queue().size() == 1; }); });
+        r.rj().set_drive([&] {
+            if (r.asked && !met) meanwhile();
+            const bool any = r.serve();
+            return r.rj().pump() != 0 || any;
+        });
+        (void)r.rj().join_step();
+    }
+    const bool ended = r.until([&] { return r.node([](pb::PathbNode& n) { return !n.attempting(); }); });
+    r.rj().stop();
+    const bool one = r.hasher.load() == r.waiter.load();
+    std::printf("  %sC's page hashed in the attempt's wait %d, by the thread that waits %d; the node lock held there %d, taken "
+                "by another thread with the attempt open %d; judged in the wait %d; the attempt ended %d\n",
+                head.c_str(), r.hashes.load(), one ? 1 : 0, r.held ? 1 : 0, r.open ? 1 : 0, judged ? 1 : 0, ended ? 1 : 0);
+    check(r.ok && met && judged && ended && r.waiter.load() != std::thread::id{} && one == !threads,
+          head + "setup (C's page of one header hashed and judged while the attempt waits for B; then B's link ends, and the "
+                 "attempt with it)");
+    check(r.hashes == 1 && !r.held && r.open,
+          head + "in the hash of a page nobody holds the node lock: another thread takes it and gives it back");
+}
+void pagepause() {
+    page_in_pause(false);
+    page_in_pause(true);
 }
 
 // gatenowin (E-194 (v)): after the first round a page or side-header delivery holds the gate only toward a tip whose
@@ -25661,8 +25816,9 @@ void gatens() {
 
 // gatewindow (E-193): the departure rig, B's catch-up handed to the joiner (its pair queued), one HELLO tail enough for
 // an attempt; a third peer C (its own carrier on position 1) whose last catch-up reply (a header: Keep) is held back.
-// The attempt with B runs; when it has asked B for a page, C's held reply reaches J's queue, then B's link drops: C's
-// reply is judged before B's departure task. Read at the departure task (inside the attempt) and after the attempt.
+// The attempt with B runs; when it has asked B for a page, C's held reply reaches J's queue, and B's link drops in the hash
+// that is made for it: the reply is judged in that same event, before B's departure task. Read at the departure task (inside
+// the attempt) and after the attempt.
 void gatewindow() {
     DepRig r(6300, true, 0);
     r.silent = false;
@@ -25685,12 +25841,16 @@ void gatewindow() {
     r.w.run();
     const std::size_t pairs = r.nj().joiner().queue().size();
     const bool c_held_back = !held.empty() && !r.nj().holds_tip(tip_c);
-    bool left = false, line_in = false, attempting = false;
+    bool fed = false, left = false, line_in = false, attempting = false;
     r.rj().set_drive([&] {
-        if (!left && r.joiner_asked) {
-            left = true;
+        if (!fed && r.joiner_asked) {
+            fed = true;
+            r.h.in_hash = [&] {
+                if (left) return;
+                left = true;
+                r.w.links[DepRig::jwire]->disconnect(r.pb_);                   // B's departure task goes behind this event
+            };
             r.w.links[DepRig::jwire]->frame(r.w.id(DepRig::jwire, 3), held);  // C's reply queued at J
-            r.w.links[DepRig::jwire]->disconnect(r.pb_);                       // then B's departure task
             r.rj().pump();
             line_in = r.n_lines() > 0;
             attempting = r.nj().attempting();
@@ -25699,6 +25859,7 @@ void gatewindow() {
         return r.w.step();
     });
     const std::optional<pb::JoinStep> st = r.rj().join_step();
+    r.h.in_hash = nullptr;
     r.rj().set_drive([&w = r.w] { return w.step(); });
     r.w.run();
     std::printf("  gatewindow: pairs %zu; C's reply held back %d; B left during the attempt %d (attempting %d), C's "
@@ -30327,17 +30488,26 @@ void foldwaitgone() {
     V.rows.rows = &net.rows;
     V.eng.set(false, {mon_block(2998272), mon_block(kSeedEdge)});
     KatRelay l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
-    KatRelay v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+    KatRelay v;
+    // branch 2's seed is not keyed: the hash that is made before V judges L's page says so, once. The link to L goes down in
+    // the judgement itself, at its first look for a seed: after the owner event's link test, before the not-keyed branch
+    // records its wait. (A link that goes down in the hash ends the page unjudged: pageends.)
+    bool missed = false;
+    std::uint64_t downed = 0;
+    v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, [&, base = rx_io(V, net)](pb::PathbNodeIo& io) {
+        base(io);
+        io.seed_of = [&, inner = io.seed_of](const pb::Hash32& p_r) {
+            if (std::exchange(missed, false)) {
+                downed = w.id(v.node, l.node);
+                v.links->disconnect(downed);
+            }
+            return inner(p_r);
+        };
+    });
     pb::PathbRelayNode& rv = *v.relay;
     rx_wire(V, rv);
     const std::uint32_t n = mine_br2(h, l.node, 7000);
-    // the first hash on branch 2's seed (not keyed) takes V's link to L down before it answers: after the owner event's
-    // link test, before the not-keyed branch records its wait
-    std::uint64_t downed = 0;
-    V.eng.on_hash_miss_once = [&] {
-        downed = w.id(v.node, l.node);
-        v.links->disconnect(downed);
-    };
+    V.eng.on_hash_miss_once = [&] { missed = true; };
     // the harness clock in 1 s steps (each relay ticked and pumped, the wire run) until `done`, within P-53
     const int p53 = static_cast<int>(h[v.node].config().abandon_timeout_s);
     const auto tick_until = [&](const std::function<bool()>& done) {
@@ -41039,6 +41209,7 @@ int main(int argc, char** argv) {
                                 {"pagewait", pagewait, 0},
                                 {"pageends", pageends, 0},
                                 {"pagetwo", pagetwo, 0},
+                                {"pagepause", pagepause, 0},
                                 {"relayrxtype", relayrxtype, 0},
                                 {"relaystalem", relaystalem, 0},
                                 {"relayrxbind", relayrxbind, 0},

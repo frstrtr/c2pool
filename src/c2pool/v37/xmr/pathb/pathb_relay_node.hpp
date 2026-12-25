@@ -2288,11 +2288,13 @@ private:
         best_told_ = id;
         return true;
     }
-    // Lets the node lock go while the join worker waits or hashes; takes it again after.
+    // Lets the node lock go while the join worker waits or hashes; takes it again after. Only where this thread holds it:
+    // without threads the worker's wait runs the owner's events itself (the caller's drive), and one of them that hashes
+    // still finds the worker's mark, with the lock let go already.
     struct JoinRelease {
         PathbRelayNode& r;
         bool held;
-        explicit JoinRelease(PathbRelayNode& rr) : r(rr), held(t_join_relay == &rr) {
+        explicit JoinRelease(PathbRelayNode& rr) : r(rr), held(t_join_relay == &rr && t_node_held == &rr) {
             if (held) {
                 t_node_held = nullptr;
                 r.lock_.unlock();
