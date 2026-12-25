@@ -35,6 +35,10 @@
 //   S  --node-owner-fee-pct + --give-author-pct above 10000 bp (100 + 0.01,
 //      50.01 + 50, 100 + the 0.1 default) is REFUSED at start: exit 2, the
 //      refusal line, no file created.
+//   P  the pool mode with the monerod template source, by default and typed, is
+//      REFUSED at start: exit 2, one line that says what to type, no file
+//      created. Native with daemon-first goes on to the pool mode's own
+//      refusals.
 //   R  RELAY-BOOTSTRAP: the built-in relay bootstrap list is exactly the two
 //      public mainnet pool nodes and empty on stagenet/testnet/regtest;
 //      --no-relay-bootstrap empties it; a default already given as
@@ -700,8 +704,10 @@ void fuse_rows() {
           tag + ": no fuse-knob refusal line: " + first_line(r.out));
     check(r.files == 0, tag + ": created " + std::to_string(r.files) + " file(s)");
     // the regtest rig's K30 set off regtest: refused before anything starts
+    // (the native source: the pool mode's own refusal answers, not P's)
     const std::vector<std::string> k30 = {"--network", "stagenet", "--rpc-host", "127.0.0.1", "--rpc-port", "1",
-                                          "--zmq-port", "1", "--pathb-regtest-k30", "4,8,40"};
+                                          "--zmq-port", "1", "--xmr-template-source", "native",
+                                          "--pathb-regtest-k30", "4,8,40"};
     const Run rk = run(k30, 5000);
     const std::string tk = "F: [" + join(k30) + "]";
     check(!rk.timed_out && rk.rc == 2 && rk.out.find("REFUSED: --pathb-regtest-k30 is regtest only") != std::string::npos,
@@ -711,6 +717,7 @@ void fuse_rows() {
 
 // ---------------------------------------------------------------------------
 // S -- owner fee + give-author above 10000 bp is refused at start.
+// (The native source: the pool mode's own refusal answers, not P's.)
 // ---------------------------------------------------------------------------
 void share_sum_rows() {
     const std::vector<std::vector<std::string>> rows = {
@@ -719,7 +726,7 @@ void share_sum_rows() {
         {"--node-owner-fee-pct", "100"},
     };
     for (const auto& tail : rows) {
-        std::vector<std::string> v = {"--node-owner-address", "addr"};
+        std::vector<std::string> v = {"--xmr-template-source", "native", "--node-owner-address", "addr"};
         v.insert(v.end(), tail.begin(), tail.end());
         const std::vector<std::string> args = safe(v);
         const Run r = run(args, 5000);
@@ -730,6 +737,37 @@ void share_sum_rows() {
               tag + ": no share-sum refusal line: " + first_line(r.out));
         check(r.files == 0, tag + ": created " + std::to_string(r.files) + " file(s)");
     }
+}
+
+// ---------------------------------------------------------------------------
+// P -- the pool mode with the monerod template source is refused before
+// anything starts. The native row reaches run_pathb, which refuses an owner fee
+// without an address before it makes a file; 50.01 is an owner fee of the S rows,
+// under 100 with the default give-author.
+// ---------------------------------------------------------------------------
+void template_source_rows() {
+    const std::string want =
+        "REFUSED: the pool does not run on an outside monerod's templates yet "
+        "(--xmr-template-source monerod, the default): "
+        "start it with --xmr-template-source native --arm-order p2p-first";
+    struct Row { const char* what; std::vector<std::string> tail; };
+    const std::vector<Row> rows = {
+        {"the monerod template source, by default", {}},
+        {"the monerod template source, typed", {"--xmr-template-source", "monerod"}},
+    };
+    for (const Row& row : rows) {
+        const Run r = run(safe(row.tail), 5000);
+        check(!r.timed_out && r.rc == 2 && line_count(r.out) == 1 && first_line(r.out) == want && r.files == 0,
+              std::string("P: ") + row.what + ": not refused with its one line, exit 2 and no file: rc " +
+                  std::to_string(r.rc) + ", " + std::to_string(r.files) + " file(s): " + first_line(r.out));
+    }
+    const Run n = run(safe({"--xmr-template-source", "native", "--arm-order", "daemon-first",
+                            "--node-owner-fee-pct", "50.01"}), 5000);
+    check(!n.timed_out && n.rc == 2 &&
+              n.out.find("REFUSED: --node-owner-fee-pct above 0 needs --node-owner-address") != std::string::npos,
+          "P: native with daemon-first does not come to the pool mode's own refusals: rc " + std::to_string(n.rc) +
+              ": " + first_line(n.out));
+    check(n.files == 0, "P: native with daemon-first created " + std::to_string(n.files) + " file(s)");
 }
 
 // ---------------------------------------------------------------------------
@@ -783,8 +821,8 @@ int main(int argc, char** argv) {
     version_rows();
     bad_rows();
     bootstrap_rows();
-    if (knows_version) { table_rows(); rig_rows(); fuse_rows(); share_sum_rows(); }
-    else std::printf("T/K/X/C/F/S rows SKIPPED: this binary does not list --version, so a flag row could start it live\n");
+    if (knows_version) { table_rows(); rig_rows(); fuse_rows(); share_sum_rows(); template_source_rows(); }
+    else std::printf("T/K/X/C/F/S/P rows SKIPPED: this binary does not list --version, so a flag row could start it live\n");
 
     std::printf("v37_xmr_cli_strict_kat: %d passed, %d failed\n", g_pass, g_fail);
     if (g_fail != 0) { std::printf("RESULT: FAIL\n"); return 1; }

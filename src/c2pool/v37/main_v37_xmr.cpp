@@ -405,13 +405,33 @@ static void say_missing_rows(const native::rt::NativeNode& nn, const pb::PathbFo
     if (!missing.empty()) std::printf("%s: row weights: %s\n", who, missing.c_str());
 }
 
+// Whether own shares of this node wait for this start, asked before its Monero node runs: the file beside the store of the
+// pool that the identity names as typed. An identity that does not parse names none; the checks refuse it later.
+static bool own_shares_at_start(const std::filesystem::path& netdir, pb::LaneNet net, std::uint32_t chain_id,
+                                const PathbFlags& pf, const pb::Hash32& G) {
+    pb::Hash32 pool_id{};
+    if (pf.genesis_from) {
+        pb::GenesisSpec g;
+        if (!pb::parse_genesis_from(*pf.genesis_from, g).empty()) return false;
+        pool_id = pb::identity_derived(net, chain_id, g).pool_id;
+    } else {
+        const pb::RawIdentity ri =
+                pb::raw_identity_from(net, chain_id, pb::RawStartInputs{pf.pool_genesis, pf.pool_genesis_height});
+        if (!ri.refusal.empty()) return false;
+        pool_id = ri.identity.pool_id;
+    }
+    const std::filesystem::path store_dir = netdir / "pathb_db" / pb::store_dir_name(pool_id, G);
+    return o2::own_shares_wait(pb::waiting_shares_path(store_dir.string()), pb::encode_waiting(chain_id, {}).size());
+}
+
 // ---------------------------------------------------------------------------
-// The embedded native Monero node. Returns null on refusal, the reason printed.
+// The embedded native Monero node. Returns null on refusal, the reason printed,
+// and on a stop during its wait (g_stop).
 // ---------------------------------------------------------------------------
 static std::unique_ptr<o2::NativeTemplateBackend> start_native_backend(
         const XmrNodeConfig& cfg, native::ChainIndex::RowSink row_sink,
         std::function<void(const native::ChainIndex&)> before_snapshot, bool serve_monerod,
-        std::optional<std::uint64_t> rows_floor) {
+        std::optional<std::uint64_t> rows_floor, bool own_shares) {
     if (cfg.native_connect.empty() && !cfg.native_solo && !cfg.native_use_seeds) {
         std::printf("REFUSED: the native Monero node needs an address source -- at least one "
                     "--native-connect <ip:port> levin peer, or --native-seeds to bootstrap "
@@ -448,15 +468,23 @@ static std::unique_ptr<o2::NativeTemplateBackend> start_native_backend(
                     static_cast<unsigned long long>(ncfg.snapshot_every_s));
 
     auto backend = std::make_unique<o2::NativeTemplateBackend>(std::move(ncfg));
-    std::string why;
-    if (!backend->start_and_wait(why, [](const std::string& w) {
-            std::printf("  native: not ready yet -- %s\n", w.c_str());
+    o2::StartAsks asks;
+    asks.own_shares = own_shares;
+    asks.started = [] {  // a stop from here on is an ordered one: what is loaded is saved
+        std::signal(SIGINT, on_sigint);
+        std::signal(SIGTERM, on_sigint);
+    };
+    asks.stopped = [] { return g_stop.load(); };
+    asks.say =
+        [](const std::string& l) {
+            std::printf("  native: %s\n", l.c_str());
             std::fflush(stdout);
-        })) {
-        std::printf("REFUSED: %s\n", why.c_str());
+        };
+    std::string why;
+    const o2::StartEnd end = backend->start_and_wait(why, asks);
+    if (end != o2::StartEnd::Up) {
+        std::printf("%s%s\n", end == o2::StartEnd::Stopped ? "c2pool-v37-xmr: " : "REFUSED: ", why.c_str());
         for (const std::string& l : backend->start_log()) std::fprintf(stderr, "  node: %s\n", l.c_str());
-        if (auto* n = backend->node())
-            for (const std::string& l : n->take_log()) std::fprintf(stderr, "  node: %s\n", l.c_str());
         return nullptr;
     }
     if (!why.empty())
@@ -552,8 +580,8 @@ static int run_follow_only(XmrNodeConfig& cfg, const PathbFlags& pf) {
             cfg,
             [&rows](const native::ConsensusState& st, const native::ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); },
             pb::rows_before_snapshot(rows, [](const std::string& w) { std::printf("follow-only: row weights %s\n", w.c_str()); }),
-            false, std::nullopt);
-    if (!backend) return 2;
+            false, std::nullopt, false);
+    if (!backend) return g_stop.load() ? 0 : 2;
     native::rt::NativeNode* nn = backend->node();
     rows.bind(&nn->index());
     say_missing_rows(*nn, rows, "follow-only");
@@ -1057,8 +1085,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             cfg,
             [&rows](const native::ConsensusState& st, const native::ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); },
             pb::rows_before_snapshot(rows, [](const std::string& w) { std::printf("follower: row weights %s\n", w.c_str()); }),
-            !p2p_first && cfg.template_source == TemplateSourceMode::Monerod, first_floor);
-    if (!backend) return 2;
+            !p2p_first && cfg.template_source == TemplateSourceMode::Monerod, first_floor,
+            own_shares_at_start(netdir, lnet, static_cast<std::uint32_t>(cfg.lane_chain), pf, G));
+    if (!backend) return g_stop.load() ? 0 : 2;
     native::rt::NativeNode* nn = backend->node();
     rows.bind(&nn->index());
     const pb::RowsSaver::Save save_rows = pb::rows_save_beside(rows, [nn] { return nn->keeps_a_snapshot(); });
@@ -1069,11 +1098,21 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     // the follower's weights at its tip (hf and Z_lt of the relay buffers)
     std::optional<pb::RowWeights> tipw;
     std::optional<node::ChainMainBlock> tip;
-    for (std::uint32_t waited = 0; waited <= cfg.native_ready_timeout_s * 2; ++waited) {
+    o2::LoadIo weights_io;
+    weights_io.look = [&] {
+        o2::LoadLook l;
         tip = nn->index().tip();
         if (tip) tipw = rows.weights(tip->id);
-        if (tipw || g_stop.load()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        l.ready = tipw.has_value();
+        return l;
+    };
+    weights_io.stopped = [] { return g_stop.load(); };
+    weights_io.now_ms = pb::RelayClock::system().mono_ms;
+    weights_io.rest = [] { std::this_thread::sleep_for(std::chrono::milliseconds(o2::kLoadRestMs)); };
+    if (o2::wait_for_weights(weights_io, cfg.native_ready_timeout_s) == o2::LoadEnd::Stopped) {
+        backend->stop();
+        std::printf("c2pool-v37-xmr: stopped\n");
+        return 0;
     }
     if (!tip || !tipw) {
         std::printf("REFUSED: the follower holds no RowWeights at its tip\n");
@@ -3028,7 +3067,8 @@ static void print_help() {
             " the Monero node:\n"
             "  --arm-order <daemon-first|p2p-first>   daemon-first (default): monerod submit_block publishes;\n"
             "                               p2p-first: a found block goes out over levin\n"
-            "  --xmr-template-source <monerod|native>  the template's transactions (daemon-first: either)\n"
+            "  --xmr-template-source <monerod|native>  the template's transactions (default: monerod); the pool needs\n"
+            "                               native: it does not run on an outside monerod's templates yet\n"
             "  --rpc-host <h>  --rpc-port <p>  --zmq-port <p>   monerod\n"
             "  --no-daemon-rpc              no monerod endpoint for the native node\n"
             "  --native-parity-monerod      p2p-first: monerod as the compare-only parity judge\n"
@@ -3038,7 +3078,10 @@ static void print_help() {
             "  --anchor-confirm-peers <n>  --anchor-confirm-peer-ms <ms>  --anchor-confirm-timeout-ms <ms>\n"
             "  --native-snapshot-path <file>  --native-snapshot-every <s>  --native-catchup-window <n>\n"
             "  --native-force-synced  --native-allow-unverified-pow  --native-template-fallback <on|off>\n"
-            "  --native-ready-timeout <s>  --native-backlog-refresh <s>, --backlog-refresh <s>\n"
+            "  --native-ready-timeout <s>   a start that loads the Monero chain goes on as long as it comes nearer to\n"
+            "                               the newest block, and ends when it came no nearer for so long; with own\n"
+            "                               shares from before the last stop it ends so long after it began\n"
+            "  --native-backlog-refresh <s>, --backlog-refresh <s>\n"
             "  --native-dos-solicited-credits <n>  --no-good-citizen\n"
             "  --native-txpool-warm-timeout-ms <ms>  after a restart, no template until the tx pool is warm or\n"
             "                               this many ms passed (default 30000; 0 = no warm gate)\n"
@@ -3319,7 +3362,8 @@ int main(int argc, char** argv) {
     }
 
     // The mode: --follow-only's effects, then the mode refusals (fence, mainnet,
-    // follow-only, solo, arm order), before anything is constructed.
+    // follow-only, solo, arm order, the pool's template source), before anything
+    // is constructed.
     pmode::apply_follow_only(cfg);
     if (const std::string r = pmode::mode_refusal(cfg); !r.empty()) {
         std::printf("REFUSED: %s\n", r.c_str());

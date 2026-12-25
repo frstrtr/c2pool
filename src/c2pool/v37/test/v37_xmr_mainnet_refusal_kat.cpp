@@ -17,6 +17,10 @@
 //   knob      the test-only --test-unknown-fork-stall-s above 0 is refused on
 //             mainnet in either mode, before every other mode refusal; 0 and
 //             off mainnet pass
+//   source    off mainnet, the pool mode with the monerod template source, by
+//             default and typed: refused in words that say what to type; native
+//             with daemon-first and with p2p-first passes; --follow-only is not
+//             asked; p2p-first without native keeps the arm order's own words
 //   bypass    each refused case stays refused with any other flag of the
 //             binary added (the full flag table and further names), and with
 //             every Path B switch field set except follow_only
@@ -292,6 +296,48 @@ void knob() {
     check(pm::test_knob_mainnet_refusal(r).empty(), "knob: off mainnet the knob passes");
 }
 
+// the pool mode and its template source (pool_template_refusal, the last of the mode refusals)
+void source() {
+    const std::string want =
+            "the pool does not run on an outside monerod's templates yet "
+            "(--xmr-template-source monerod, the default): "
+            "start it with --xmr-template-source native --arm-order p2p-first";
+    for (xn::MoneroNetwork n : {xn::MoneroNetwork::Stagenet, xn::MoneroNetwork::Testnet, xn::MoneroNetwork::Regtest}) {
+        const std::string on = std::string(" on ") + xn::to_string(n);
+        xn::XmrNodeConfig d;  // nothing typed: the monerod source and daemon-first
+        d.network = n;
+        check(pm::mode_refusal(d) == want, "source: the monerod source by default is refused" + on, pm::mode_refusal(d));
+        xn::XmrNodeConfig t = d;
+        t.template_source = xn::TemplateSourceMode::Monerod;
+        give(t, "--xmr-template-source", "monerod");
+        check(pm::mode_refusal(t) == want, "source: the monerod source typed is refused" + on, pm::mode_refusal(t));
+        xn::XmrNodeConfig m = d;
+        m.template_source = xn::TemplateSourceMode::Native;
+        give(m, "--xmr-template-source", "native");
+        check(pm::mode_refusal(m).empty(), "source: native with daemon-first passes" + on, pm::mode_refusal(m));
+        xn::XmrNodeConfig p = m;
+        p.arm_order = xn::ArmOrderMode::P2PFirst;
+        give(p, "--arm-order", "p2p-first");
+        p.native_use_seeds = true;
+        give(p, "--native-seeds");
+        check(pm::mode_refusal(p).empty(), "source: native with p2p-first passes" + on, pm::mode_refusal(p));
+        xn::XmrNodeConfig f = d;
+        f.follow_only = true;
+        give(f, "--follow-only");
+        check(xn::pool_template_refusal(f).empty(), "source: --follow-only is not asked for its source" + on,
+              xn::pool_template_refusal(f));
+        f.native_use_seeds = true;
+        give(f, "--native-seeds");
+        pm::apply_follow_only(f);
+        check(pm::mode_refusal(f).empty(), "source: --follow-only passes" + on, pm::mode_refusal(f));
+    }
+    xn::XmrNodeConfig a;
+    a.network = xn::MoneroNetwork::Regtest;
+    a.arm_order = xn::ArmOrderMode::P2PFirst;
+    check(pm::mode_refusal(a) == xn::arm_order_refusal(a) && !xn::arm_order_refusal(a).empty(),
+          "source: p2p-first without native: the arm order's own words", pm::mode_refusal(a));
+}
+
 }  // namespace
 
 int main() {
@@ -301,6 +347,7 @@ int main() {
     order();
     bypass();
     knob();
+    source();
     std::printf("v37_xmr_mainnet_refusal_kat: %d passed, %d failed\n", g_pass, g_fail);
     std::printf("RESULT: %s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;
