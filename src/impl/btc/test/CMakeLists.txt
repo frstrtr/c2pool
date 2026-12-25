@@ -103,6 +103,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         job_guards_test.cpp
         job_snapshot_header_test.cpp
         job_merkle_check_test.cpp
+        job_push_btc_test.cpp   # the job a new block, its body and its late connect push; the wiring
         template_finality_test.cpp
         web_stratum_once_test.cpp
         won_share_dualpath_test.cpp

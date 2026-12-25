@@ -104,6 +104,7 @@
 #include <core/netaddress.hpp>
 #include <core/pack.hpp>
 #include <core/hash.hpp>
+#include <core/job_push.hpp>              // new work for every miner on a new best share or block
 #include <core/stratum_server.hpp>
 #include <pool/share_gate_wiring.hpp>   // pool::run_share_gate, the mint's side of the share gate
 #include <core/address_utils.hpp>       // core::address_to_script (node-owner fee destination)
@@ -1337,6 +1338,13 @@ int main(int argc, char* argv[])
     // pushes sync from genesis.
     auto hdr_caught_up = std::make_shared<bool>(false);
 
+    // New work for every miner when another best share is elected or the BTC
+    // tip changes (core/job_push.hpp). Bound to the stratum server below.
+    auto job_push = std::make_shared<core::JobPush>([&header_chain, hdr_caught_up]() {
+        const auto tip = header_chain.tip();
+        return tip && *hdr_caught_up ? tip->block_hash : uint256();
+    });
+
     // Forward bitcoind's headers batches into HeaderChain AND chain the
     // getheaders locator forward to drive sync to peer's tip. LTC dispatches
     // this off-thread (scrypt CPU cost); BTC's PoW is SHA256d so inline is
@@ -1543,7 +1551,7 @@ int main(int argc, char* argv[])
     // The pool's after_late_connect: the UTXO-based mempool maintenance and
     // the work refresh after a held block body's UTXO connect. Bound below,
     // once the mempool and the work source exist; unbound before shutdown.
-    auto pool_late_connect = std::make_shared<std::function<void()>>();
+    auto pool_late_connect = std::make_shared<std::function<void(const btc::coin::BlockType&)>>();
     if (coin_p2p_discover) {
         // BTC network default ports: 8333 mainnet / 18333 testnet3 /
         // 48333 testnet4 / 18444 regtest. Distinct from the stratum/P2P pool port.
@@ -1626,11 +1634,12 @@ int main(int argc, char* argv[])
                 return e->height;
             };
             ph.caught_up = [hdr_caught_up]() { return *hdr_caught_up; };
-            ph.on_empty_headers = [hdr_caught_up]() {
+            ph.on_empty_headers = [hdr_caught_up, job_push]() {
                 if (!*hdr_caught_up)
                     LOG_INFO << "[BTC] Header sync caught up (a coin peer has no headers"
                                 " after our tip). Waiting on announcements.";
                 *hdr_caught_up = true;
+                job_push->on_headers();
             };
             ph.on_headers = [&coin_node](const std::vector<btc::coin::BlockHeaderType>& h) {
                 coin_node.new_headers.happened(h);
@@ -1665,8 +1674,8 @@ int main(int argc, char* argv[])
             // when the body is not held for its parent.
             *utxo_connect_by_pool = true;
             ph.on_body_in_order = utxo_connect_block;
-            ph.after_late_connect = [pool_late_connect](const btc::coin::BlockType&) {
-                if (*pool_late_connect) (*pool_late_connect)();
+            ph.after_late_connect = [pool_late_connect](const btc::coin::BlockType& b) {
+                if (*pool_late_connect) (*pool_late_connect)(b);
             };
             ph.tip = [&header_chain]() {
                 auto tip = header_chain.tip();
@@ -2282,6 +2291,9 @@ int main(int argc, char* argv[])
     // and the work source holds a V36 job whose share fields are not V36.
 
     auto* p2p_node_raw = p2p_node.get();  // captured by reference into lambdas
+    // The node's best-share hook without --merged and without --http; each of
+    // the two sets it again with its own part behind the push.
+    p2p_node_raw->set_on_best_share_changed(core::push_jobs_then(ioc, job_push, {}));
 
     // Pillar 1 (forward-version-voting): AutoRatchet drives btc's autonomous
     // V35->V36 share-version transition for its OWN modern sharechain.
@@ -2756,7 +2768,8 @@ int main(int argc, char* argv[])
         // A best-share change re-splits NMC with or without the dashboard
         // (--http): the node's hook is bound here, and the HTTP block below
         // replaces it with the same re-split chained to the dashboard refresh.
-        p2p_node_raw->set_on_best_share_changed(btc::with_nmc_resplit({}, mm_manager.get()));
+        p2p_node_raw->set_on_best_share_changed(btc::with_nmc_resplit(
+            core::push_jobs_then(ioc, job_push, {}), mm_manager.get()));
         LOG_INFO << "[BTC-MM] payout provider + work-change hook wired ("
                  << mm_manager->chain_count() << " aux chain(s))";
     }
@@ -3150,18 +3163,16 @@ int main(int argc, char* argv[])
 
     // Bump work-generation counter on every chain tip change. The stratum
     // server uses this to detect stale work between job-push timer firings
-    // without snapshotting full template state.
-    coin_node.new_headers.subscribe(
-        [work_source](const std::vector<btc::coin::BlockHeaderType>&)
-        { work_source->bump_work_generation(); });
-    coin_node.full_block.subscribe(
-        [work_source](const btc::coin::BlockType&)
-        { work_source->bump_work_generation(); });
+    // without snapshotting full template state. Behind the bump, the push: for
+    // a new tip, and for its block body once the subscribers above are through.
+    core::push_jobs_on_new_block(coin_node, work_source, job_push, header_block_hash);
     // Standalone pool: a held block body's full_block pass (above: mempool
     // remove_for_block + revalidate_inputs + recompute_unknown_fees, the work
     // bump) ran on arrival, before its UTXO connect; after that connect, the
-    // UTXO-based passes and the work bump run again on the connected view.
-    *pool_late_connect = [&mempool, &utxo_cache, work_source]() {
+    // UTXO-based passes and the work bump run again on the connected view, and
+    // the push if the block is still the tip.
+    *pool_late_connect = [&mempool, &utxo_cache, work_source, job_push, header_block_hash](
+                             const btc::coin::BlockType& block) {
         const int evicted  = mempool.revalidate_inputs(&utxo_cache);
         const int resolved = mempool.recompute_unknown_fees(&utxo_cache);
         if (evicted > 0 || resolved > 0) {
@@ -3169,6 +3180,7 @@ int main(int argc, char* argv[])
                      << evicted << " resolved_fees=" << resolved;
         }
         work_source->bump_work_generation();
+        job_push->on_late_connect(header_block_hash(block));
     };
 
     std::unique_ptr<core::StratumServer> stratum_server;
@@ -3193,6 +3205,9 @@ int main(int argc, char* argv[])
     // if a signal arrived during early init. That's fine — the `if` guard in
     // the lambda handles it.
     stratum_server_for_shutdown = std::move(stratum_server);
+    if (auto* srv = stratum_server_for_shutdown.get())
+        job_push->bind([srv]() { srv->notify_all(/*force_clean=*/true); });
+    core::JobPushGuard job_push_guard{job_push};
 
     // The share gate (core/share_gate.hpp): no miners while this node has no
     // best share and still asks peers for one. Set here, before ioc runs, so
@@ -3662,7 +3677,8 @@ int main(int argc, char* argv[])
         // IO thread with no tracker lock held; p2p_node is torn down before
         // web_server, and the hook is unbound before mm_manager is.
         p2p_node_raw->set_on_best_share_changed(btc::with_nmc_resplit(
-            [mi]() { mi->refresh_tip_sensitive_caches(); }, mm_manager.get()));
+            core::push_jobs_then(ioc, job_push, [mi]() { mi->refresh_tip_sensitive_caches(); }),
+            mm_manager.get()));
 
         auto last_tip = std::make_shared<std::optional<core::SharechainTip>>();
         auto last_tip_mutex = std::make_shared<std::mutex>();
@@ -4285,6 +4301,7 @@ int main(int argc, char* argv[])
     // went to have processed the block (their requests for its parts are
     // answered meanwhile).
     g_shutdown_watch.start({STOPPING_LIMIT, TEARDOWN_LIMIT});
+    job_push->unbind();   // the stratum server is stopped; ioc runs again below
     if (p2p_node && !p2p_node->stop_for_teardown(COMPUTE_DEADLINE)) {
         // Closing the stores under a running cycle is what this order
         // prevents: exit with them at their last flush.
