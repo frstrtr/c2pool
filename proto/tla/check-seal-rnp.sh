@@ -49,12 +49,20 @@ run() {
     rm -rf "$d"
 }
 
+# verdict <log>: TLC's own words for a FAIL line: its first error, or that it
+# found none, or "no verdict" when the run was stopped before either.
+verdict() {
+    s=$(grep -m 1 -E '^Error: |No error has been found' "$1" | cut -c1-160)
+    echo " tlc='${s:-no verdict}'"
+}
+
 # expect <cfg> <grep pattern>
 expect() {
     log="$OUT/$1.log"
     ds=$(grep -o '[0-9,]* distinct states found' "$log" | tail -1 | cut -d' ' -f1)
-    if grep -qE "$2" "$log"; then v=PASS; else v=FAIL; FAIL=1; fi
-    echo "$v $1 expect='$2' distinct=${ds:-?} log=$log"
+    said=
+    if grep -qE "$2" "$log"; then v=PASS; else v=FAIL; FAIL=1; said=$(verdict "$log"); fi
+    echo "$v $1 expect='$2' distinct=${ds:-?}$said log=$log"
 }
 
 OK='No error has been found'
@@ -65,8 +73,9 @@ green() {
     log="$OUT/$1.log"
     ds=$(sed -n 's/.* \([0-9][0-9]*\) distinct states found, 0 states left on queue.*/\1/p' "$log" | tail -1)
     dp=$(sed -n 's/.*depth of the complete state graph search is \([0-9][0-9]*\).*/\1/p' "$log" | tail -1)
-    if grep -q "$OK" "$log" && [ "${ds:-0}" -ge "$2" ] && [ "${dp:-0}" -ge "$3" ]; then v=PASS; else v=FAIL; FAIL=1; fi
-    echo "$v $1 expect='$OK' distinct=${ds:-?}>=$2 depth=${dp:-?}>=$3 log=$log"
+    said=
+    if grep -q "$OK" "$log" && [ "${ds:-0}" -ge "$2" ] && [ "${dp:-0}" -ge "$3" ]; then v=PASS; else v=FAIL; FAIL=1; said=$(verdict "$log"); fi
+    echo "$v $1 expect='$OK' distinct=${ds:-?}>=$2 depth=${dp:-?}>=$3$said log=$log"
 }
 
 run V1_rnp_own_n2r4;      green V1_rnp_own_n2r4      184907 17
