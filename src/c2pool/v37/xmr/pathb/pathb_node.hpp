@@ -2673,6 +2673,7 @@ public:
             l.from = Hash32{};
             l.fork.reset();
             if (const CarrierNode* held = tree_->find(x)) {
+                if (left == 0) continue;  // no step left in this pass: the link's walk keeps its place for the next one
                 const std::optional<std::uint64_t> fork = fork_below(l, *held, left);
                 if (!fork || *fork >= rewind_base()) continue;  // the rest with the next pass, or within the journal
                 l.from = x;
@@ -2701,22 +2702,26 @@ public:
         l.asked = l.brought = 0;
     }
     // A split as the looks know it, for the owner's line: a linked peer sends shares that have no place here, and no look has
-    // shown that the own chain counts more. Of several links: one whose chain counts more, then one whose fork is known.
+    // shown that the own chain counts more. Of several links: one whose chain counts more, then one whose fork is known, and
+    // last one that compares no more.
     struct Split {
         std::uint64_t peer = 0;
         std::optional<std::uint64_t> past;  // the own positions above the fork (none: not known yet)
         bool deep = false;                  // the journal does not reach that fork
         bool heavier = false;               // that chain counts more
+        bool spent = false;                 // no header of it comes to a look, and the link's one pair without a proof is over
     };
     std::optional<Split> split() const {
         std::optional<Split> out;
-        const auto rank = [](const Split& s) { return (s.heavier ? 2 : 0) + (s.past ? 1 : 0); };
+        const auto rank = [](const Split& s) { return s.spent ? -1 : (s.heavier ? 2 : 0) + (s.past ? 1 : 0); };
         for (const auto& [peer, l] : looks_) {
-            if (!l.split || l.tip == Hash32{} || holds_tip(l.tip)) continue;
+            if (l.tip == Hash32{} || holds_tip(l.tip)) continue;
             Split s;
+            s.spent = l.bare && l.unproven && !l.heavier && !pair_lives(*l.unproven, peer);
+            if (!l.split && !s.spent) continue;
             s.peer = peer;
             s.heavier = l.heavier;
-            if (l.left_at) {
+            if (l.left_at && !s.spent) {
                 const std::uint64_t tip = tree_->best().pos;
                 s.past = tip - std::min(tip, *l.left_at);
                 s.deep = deep_switch(*l.left_at);
@@ -2736,7 +2741,9 @@ public:
     bool offer_look_tip(std::uint64_t peer, const Hash32& tip) {
         const auto it = looks_.find(peer);
         const std::deque<AttemptQueue::Pair>& q = joiner_->queue().pairs();
-        if (it == looks_.end() || it->second.unproven || !may_look() || holds_tip(tip)
+        if (it == looks_.end()) return false;
+        it->second.bare = true;
+        if (it->second.unproven || !may_look() || holds_tip(tip)
             || std::any_of(q.begin(), q.end(), [](const AttemptQueue::Pair& x) { return !x.attempted; }))
             return false;
         (void)offer(tip, peer, U128{}, pruned_full_node());
@@ -3251,6 +3258,7 @@ public:
         }
         if (req.look) {  // what it shows is not asked before a job: a look holds none back
             LookLink& l = looks_[peer];
+            l.bare = false;
             if (fo.fixed && !fo.ended && ::c2pool::xmr::native::u128_greater(fo.work, l.most)) {
                 l.most = fo.work;
                 ++l.brought;
@@ -3303,11 +3311,18 @@ public:
             // one depth measure: the journal base at the fork point (never fork_depth against J); a joined node at or
             // below its x1; a branch on the other side of a vote the own chain holds, whatever its fork
             if (out.other_side || deep_switch(f_pos)) {
+                // which side of that vote it took is not read yet: a look reads on to there, and the pair of any other
+                // comparison, or of a look whose target lies below, goes without a proof
+                const bool unread = vote_unread(fo, f_pos);
+                if (unread && req.look && fo.last != req.stop && !fo.ended && !cut) {
+                    next_page();
+                    return out;
+                }
                 out.kind = HeadersOutcome::Kind::JoinerPath;
                 seen_.erase(peer);
                 const Hash32 cand = req.stop != Hash32{} ? req.stop : fo.last;  // the branch's tip with this server
                 // proved by headers from a share held here, against a chain of the node's own; not across a passed vote
-                const bool proved = has_own_chain() && !comparing() && !rests_on_claims() && !out.other_side;
+                const bool proved = has_own_chain() && !comparing() && !rests_on_claims() && !out.other_side && !unread;
                 out.offered = offer(cand, peer, U128{}, false, proved ? std::optional<Hash32>(fo.last) : std::nullopt)
                               && pair_lives(cand, peer);  // a live pair after the offer
                 keep_place();
@@ -3756,6 +3771,7 @@ private:
         bool split = false;                   // a look was opened, and none has shown since that the own chain counts more
         bool heavier = false;                 // the last comparison: the link's chain counts more
         bool lighter = false;                 // ... or the own one
+        bool bare = false;                    // the last look got no header, down to the lowest share held here
         std::optional<std::uint64_t> left_at; // where the link's chain left the own one, once a look has seen it
 
         // A comparison's end: `more`: the link's chain counts more than the own one.
@@ -3766,7 +3782,7 @@ private:
         // Its newest share has a place here: no sign, and nothing is said of a split any more.
         void together() {
             tip = Hash32{};
-            split = heavier = lighter = false;
+            split = heavier = lighter = bare = false;
             left_at.reset();
         }
         // The own chain is another one above the position `at`: where the link's chain leaves it is found anew.
@@ -4578,6 +4594,11 @@ private:
         if (!v || fork >= v->h_act) return false;
         const std::optional<std::uint16_t> e = f.epochs.at(v->h_act);
         return e && *e != v->epoch;
+    }
+    // ... and it forks below that position, but no checked header stands there or above yet: its side is not known.
+    bool vote_unread(const HeaderFold& f, std::uint64_t fork) const {
+        const std::optional<VoteSide> v = own_vote();
+        return v && fork < v->h_act && f.epochs.last < v->h_act;
     }
 
     // ---- a late node of a passed vote ----

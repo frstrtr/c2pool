@@ -1415,8 +1415,12 @@ public:
     void set_root_evidence(bool r) noexcept { root_evidence_ = r; }
     // At a node with fewer links than an attempt needs: the attempt goes on only where the chain it reads holds this share,
     // the last one that the node's own comparison by headers proved. The server's chain of now may be another one, and then
-    // one server's word is all there is for it.
-    void set_proved(const std::optional<Hash32>& id) { proved_ = id; }
+    // one server's word is all there is for it. The same holds across a passed vote of the own chain, one that passed since
+    // that comparison too.
+    void set_proved(const std::optional<Hash32>& id) {
+        proved_ = id;
+        by_proof_ = id.has_value();
+    }
     // The caller's A of the moment. An attempt waits for replies while the node goes on, and a node that had no chain
     // when the attempt began can hold one before the reply is here: A is asked again where L is recorded and before each
     // test that reads it.
@@ -1821,6 +1825,8 @@ private:
         if (short_headers(r, max, rep_.L)) return fail(AttemptEnd::NotServed, "a short FC_HEADERS reply");
         if (r.first_pos == 0) return fail(AttemptEnd::NotServed, "a header at position 0");
         if (!take_headers(r, std::nullopt)) return false;
+        // a server on A's own chain: the end of step 2a, before a header of that page is hashed
+        if (a_ != nullptr && a_->holds(rep_.tip)) return fail(AttemptEnd::OutOfScope, "L held by A");
         // the next page named before the top page is checked (VER m-15; one outstanding)
         if (const std::optional<std::uint64_t> need = next_need()) ahead_headers(*need);
         // (5) on the top page: x0 is not known, so every held header is a candidate (a no-PoW server is caught here,
@@ -1856,7 +1862,7 @@ private:
             const bool voted = other_side(*a_, f);
             const bool deep = (ax1 && f <= *ax1) || f < a_->store_base() || voted;
             if (!deep) return fail(AttemptEnd::OutOfScope, "the fork lies above A's x1 and at or above its base");
-            if (!holds_proved()) return false;
+            if (!holds_proved(voted)) return false;
             // read here: a prune between the attempt and its outcome can take the share out of A's tree
             if (const std::optional<U128> w = voted ? std::nullopt : a_->work_at(id))
                 rep_.common = AttemptReport::Common{id, *w};
@@ -1983,13 +1989,16 @@ private:
     }
     bool in_scope() {
         if (!scope_scan()) return false;
-        return holds_proved();  // ruling 47: the links reach x0(L') - N_rt without meeting A's chain; the fork lies below
+        // the links reach x0(L') - N_rt without meeting A's chain; the fork lies below
+        return holds_proved(other_side(*a_, 0));
     }
-    // The headers read so far, down to the fork or to the floor, hold the share of the pair's proof (set_proved).
-    bool holds_proved() {
-        if (!proved_) return true;
+    // The headers read so far, down to the fork or to the floor, hold the share of the pair's proof (set_proved); `voted`: and
+    // that chain is on the other side of a vote, where no proof stands for a second server.
+    bool holds_proved(bool voted) {
+        if (!by_proof_ || (!proved_ && !voted)) return true;
         rep_.unproved = true;
-        return fail(AttemptEnd::NotServed, "the server's chain no longer has the share that the comparison by headers proved");
+        return fail(AttemptEnd::NotServed, voted ? "the two chains took different sides of a passed vote"
+                                                 : "not among the headers read: the share that the comparison by headers proved");
     }
 
     // ---- span ----
@@ -2758,6 +2767,7 @@ private:
     std::uint64_t pow_lo_ = 0;    // the lowest position (5)-checked so far (0 = none)
     bool force_young_ = false;    // the young path forced by the pair's mark (the ruling-47 fallback)
     bool root_evidence_ = false;  // a root-evidence pair (W at a full node's fork below its base)
+    bool by_proof_ = false;       // one server is enough for this attempt, by the pair's proof (set_proved)
     std::optional<Hash32> proved_;  // the share the chain read must hold (set_proved); met: none
     std::optional<std::pair<Hash32, std::uint64_t>> named_;  // the page named to the link and not yet taken
     bool scope_done_ = false;     // the fork with A's best chain met (in scope: deep)

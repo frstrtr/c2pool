@@ -314,11 +314,16 @@ new node keeps waiting. It then relies on that one node to name the pool's best
 position.
 A node that already works on a chain of its own compares it with its peers'
 chains itself, and one linked pool node is enough for it to go over to a heavier
-one. Where the pool's chain became the heavier one only after more than 120,960
-positions past the fork, the node stays on its own chain until its own chain
-stands 1,153 positions past the fork, and then goes over by itself soon after.
-Lines that begin with `split:` in the log and in the status say how far such a
-comparison is.
+one while both still hold the shares down to the place where the two chains
+parted. Where they do not, it waits for a second pool node, and the `split:`
+line says so. Such a link is compared once: if this node's chain counted more
+then, only a new link, to the same pool node or to another one, compares again.
+Across a passed vote on new rules a second pool node is needed as well. Where
+the pool's chain became the heavier one only after more than 120,960 positions
+past the fork, the node stays on its own chain until its own chain stands 1,153
+positions past the fork, and then goes over by itself soon after. Lines that
+begin with `split:` in the log and in the status say how many positions ago the
+two chains parted, and which one counts more.
 
 **A new node compares before it works.** A node that holds no chain of the pool
 does not take the first one it is given. It first asks each address of your
@@ -967,6 +972,8 @@ The lines to watch:
 | `roots: tip=<16 hex>` | the line after `time: t=`: the tip of the current template; `window_root` and `mmr_root` on `status: up=` are that tip's (`-`: no template). The web view's `roots_tip` is the same tip. |
 | `behind Monero: the newest share this node holds is on Monero block ...` | that share stands more than two blocks below the Monero tip. After a restart this is usual for a while: the node has not taken the newer shares yet. If it stays, the pool stood still or is slow, or this node has no pool peer or says `template=defer`. A pool climbs back by itself, two blocks a share at most. Until it is level no Monero block can be found; the recorded shares are paid by the blocks found after that. No line: level with Monero, or the node says `Waiting since ...` instead ([Restart and resume](#9-restart-and-resume)). |
 | `comparing: this node has not taken a chain of the pool yet ...` | a node new to the pool, or one whose store did not load, compares the chains of its peers before it takes one ([Before you start](#5-before-you-start)). The line says how many are left and for how long at most, or that the node works on a chain it verified itself meanwhile. The log line `relay: the comparison is over: ...` ends it. |
+| `split: this node's chain left the chain of peer <p> <n> positions ago; ...` | a linked pool node works on another chain than this one. The line says how many positions ago the two parted, which one counts more and what this node waits for; it goes over to a heavier chain by itself ([Before you start](#5-before-you-start)). Where it ends with `this link does not compare them again, a new link does`, a link to another pool node or a restart of this node has them compared again. |
+| `linked to <n> pool nodes, begins at <m> (--join-min-peers)` | this node holds no chain of the pool yet. It takes one once it is linked to `<m>` pool nodes. |
 | `new pool rules were voted in, and this program does not know them. They take effect at position <n> ...` | the pool's miners decided on new rules by a vote, and your program is older than they are. The line stands in every status block and comes into the log once a day. Install the new program before the pool reaches that position; `best pos` says where it is now. At that position this node stops giving work and closes its miners' connections ([Restart and resume](#9-restart-and-resume)). No line: your program knows the rules, or there was no vote, or this node's own chain ends before the vote: then the next line comes once it has checked the chain of a pool node with the new rules. |
 | `new pool rules are in force from position <n> on, and this program does not know them. ...` | the change is there and your program is still the old one: no work, no miner connected, `template=none: the pool has new rules, ...` on the `status:` line. Without `from position <n> on`: this node's own chain ends before the vote, or it has none, and it saw the change in the chain of another pool node. Install the new program now ([Restart and resume](#9-restart-and-resume)). |
 | `relay: join attempt at peer ... -> adopted, lost <n>; <k> receipt(s) that waited here wait on, <m> that the old chain had placed wait again` | this node took over another chain of the pool. `<k>` and `<m>` are shares, this node's own and the others', that count on the new chain too and wait there for a carrier. `<n>` counts the shares of the old chain whose block height is still open, less `<m>`: also those that both chains hold and nobody lost. |

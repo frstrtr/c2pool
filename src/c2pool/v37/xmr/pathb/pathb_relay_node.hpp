@@ -5007,8 +5007,10 @@ private:
     void say_links_locked() {
         link_lines_.clear();
         const std::size_t links = ready_peers().size(), need = o_.join_min_peers;
-        // no chain: its store began empty, or did not load (the node owes no catch-up then, and counts as caught up)
-        if (links < need && (!node_->caught_up() || node_->rests_on_claims()) && node_->tree().best().pos == 0)
+        // no chain: its store began empty, or did not load (the node owes no catch-up then, and counts as caught up). A node
+        // whose launch order can count begins by that, with or without a link
+        if (links < need && (!node_->caught_up() || node_->rests_on_claims()) && node_->tree().best().pos == 0
+            && !launch_can_count_again(node_->launch_reason()))
             link_lines_.push_back("linked to " + std::to_string(links) + (links == 1 ? " pool node" : " pool nodes") +
                                   ", begins at " + std::to_string(need) + " (--join-min-peers)");
         const std::optional<PathbNode::Split> s = node_->split();
@@ -5017,25 +5019,32 @@ private:
         std::string state;
         if (s) {
             const AttemptQueue& q = node_->joiner().queue();
-            const bool waits = links < need && q.ready() != 0 && q.ready(true) == 0;
+            const bool waits = !s->spent && links < need && q.ready() != 0 && q.ready(true) == 0;
             std::string line = "split: this node's chain left the chain of peer " + std::to_string(s->peer);
-            line += s->past ? " " + std::to_string(*s->past) + " positions ago; " +
-                                      (s->heavier ? "that chain is heavier" : "which of the two is heavier is not known yet")
-                            : std::string("; how many positions ago is not known yet");
-            if (s->deep) line += "; the shares above the fork will not come back when this node goes over";
+            if (s->spent)
+                line += std::string(node_->counts_more_than(s->peer) ? "; this node's chain counted more when they were compared"
+                                                                     : "")
+                        + "; this link does not compare them again, a new link does";
+            else
+                line += s->past ? " " + std::to_string(*s->past) + " positions ago; " +
+                                          (s->heavier ? "that chain is heavier" : "which of the two is heavier is not known yet")
+                                : std::string("; how many positions ago is not known yet");
+            if (s->deep) line += "; the shares above the fork will not come back if this node goes over";
             if (waits)
                 line += need == 2 ? std::string("; waits for a second pool node (--join-min-peers)")
                                   : "; waits for " + std::to_string(need) + " linked pool nodes (--join-min-peers)";
-            for (const bool b : {s->past.has_value(), s->heavier, s->deep, waits}) state += b ? '1' : '0';
+            for (const bool b : {s->past.has_value(), s->heavier, s->deep, waits, s->spent}) state += b ? '1' : '0';
             if (state != split_said_) log(line);
             link_lines_.push_back(std::move(line));
             split_peer_ = s->peer;
         } else if (!split_said_.empty()) {
-            log(std::string("the split is over: ") +
-                (taken != split_taken_                       ? "this node went over to the other chain"
-                 : !hello_ok(split_peer_)                    ? "the link to that peer ended"
-                 : node_->counts_more_than(split_peer_)      ? "this node's chain counts more"
-                                                             : "the two chains are one again"));
+            if (taken == split_taken_ && hello_ok(split_peer_) && node_->counts_more_than(split_peer_))
+                log("split: this node's chain counts more than that of peer " + std::to_string(split_peer_) + "; nothing to do");
+            else
+                log(std::string("the split is over: ") +
+                    (taken != split_taken_       ? "this node went over to the other chain"
+                     : !hello_ok(split_peer_)    ? "the link to that peer ended"
+                                                 : "the two chains are one again"));
         }
         split_said_ = state;
         split_taken_ = taken;
