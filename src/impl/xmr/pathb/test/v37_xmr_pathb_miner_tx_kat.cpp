@@ -18,7 +18,11 @@
 //       or no tx.
 //   (3) KeyCache: keys once per (tip, P_r), amounts per R; a Monero race gives
 //       two key sets; the finder-only key per payee; a digest difference
-//       recomputes; the budget changes no outcome.
+//       recomputes; the budget changes no outcome. WindowKeys: one window's keys
+//       derived once for many caches, the same tx; a payee without a reference
+//       is filled by that payee's own, or by the references held when the keys
+//       are given to the node; who derived them is counted, and the longest
+//       time.
 //   (4) the coinbase check outcomes: Match, Mismatch, Fused, Defer, IdentityGuard,
 //       NodeInternal; the tail: IdentityGuard BAN, NodeInternal (and any value
 //       outside the list) local alarm + DEFER, no token, RandomX not called.
@@ -480,6 +484,120 @@ void key_cache() {
         check(cache.computations() == c, "LRU: the newest entry is kept");
         pb::canonical_coinbase_check(rs[0], at_of(&empty, tip, 16), tip, p_r, kKatHeight, 16, cache, refs, author);
         check(cache.computations() == c + 1, "LRU: the oldest entry was evicted");
+    }
+
+    // WindowKeys over the window of three payees above: the caches it fills are asked with a lookup that holds no
+    // reference, so that a tx comes of the keys given alone.
+    {
+        std::vector<pb::Hash32> ids;  // vout order
+        for (const auto& kv : w.weight) ids.push_back(kv.first);
+        const pb::Hash32 digest = pb::KeyCache::payee_digest(ids);
+        pb::ReceiptBodyV3 r = receipt(0x50, 600000000000ull, p_r);
+        commit_miner_tx(r, w, tip, p_r, kKatHeight, book, author);
+        const pb::Hash32 pool = r.side.pool_id;
+        const auto payees = [&](std::size_t hole) {
+            std::vector<pb::WindowKeys::Payee> v(ids.size());
+            for (std::size_t i = 0; i < ids.size(); ++i) {
+                v[i].id = ids[i];
+                if (i != hole) v[i].ref = book.refs.at(ids[i]);
+            }
+            return v;
+        };
+        const pb::RefLookup none = [](const pb::Hash32&) { return std::optional<pb::XmrKeyRef>(); };
+        pb::KeyCache full;
+        const pb::CanonicalTx want =
+                pb::canonical_miner_tx(r, at_of(&w, tip, 16), tip, p_r, kKatHeight, 16, full, refs, author);
+        const auto same = [&](pb::KeyCache& c) {  // the tx made of the keys that `c` was given
+            const pb::CanonicalTx t = pb::canonical_miner_tx(r, at_of(&w, tip, 16), tip, p_r, kKatHeight, 16, c, none, author);
+            return want.tx && t.tx && t.tx->prefix == want.tx->prefix && t.tx->tx_hash == want.tx->tx_hash
+                   && c.computations() == 0;
+        };
+        const pb::XmrKeyRef first = book.refs.at(ids[0]), second = book.refs.at(ids[1]);
+
+        pb::WindowKeys all(pool, tip, p_r, kKatHeight, digest, payees(ids.size()));
+        pb::KeyCache early, a, b;
+        const bool not_yet = !all.derived() && !all.into(early) && early.entries() == 0;
+        all.derive();
+        check(not_yet && all.derived() && all.holes() == 0 && all.give(ids[0], first, a) && all.give(ids[2], first, b) && same(a)
+                      && same(b),
+              "window keys: every reference held: each cache gets the keys of the canonical tx, whoever asks; none before they "
+              "are derived");
+
+        pb::WindowKeys holed(pool, tip, p_r, kKatHeight, digest, payees(1));
+        pb::KeyCache before, other, own, after, node;
+        const bool none_before = !holed.give(ids[0], first, before) && holed.holes() == 1 && before.entries() == 0;
+        const bool none_other = !holed.give(ids[1], first, other) && holed.holes() == 1;  // not that identity's reference
+        const bool filled = holed.give(ids[1], second, own) && holed.holes() == 0 && holed.give(ids[0], first, after) && holed.into(node);
+        check(none_before && none_other && filled && same(own) && same(after) && same(node),
+              "window keys: one reference not held: no keys for another payee, none for a reference of another identity; that "
+              "payee's own completes them for every later one");
+
+        const std::shared_ptr<const pb::OutputKeys> kept = node.held(pool, tip, p_r, kKatHeight, digest);
+        pb::KeyCache next;
+        pb::WindowKeys again(pool, tip, p_r, kKatHeight, digest, kept);
+        check(kept && again.derived() && again.holes() == 0 && again.into(next) && same(next)
+                      && next.held(pool, tip, p_r, kKatHeight, digest) == kept
+                      && !node.held(pool, tip, p_r_race, kKatHeight, digest) && !node.held(pool, tip, p_r, kKatHeight + 1, digest)
+                      && !node.held(pool, tip, p_r, kKatHeight, pb::KeyCache::payee_digest(std::span<const pb::Hash32>(ids).first(1))),
+              "window keys: the keys that a cache holds for the same request are taken as they are; another parent, height or "
+              "payee list: none");
+
+        // Two of the three references not held, then learned: the lookup that comes with the cache is asked for the two
+        // alone, in vout order, and for nobody once the set is whole; the call that made it whole says so, no later one.
+        const auto counts = std::make_shared<pb::KeySetCounts>();
+        std::uint64_t clock = 0;
+        counts->set_clock([&clock] { return clock += 7; });  // each reading 7 ms after the one before
+        std::vector<pb::WindowKeys::Payee> one_held = payees(1);
+        one_held[2].ref.reset();
+        pb::WindowKeys late(pool, tip, p_r, kKatHeight, digest, one_held, counts);
+        std::vector<pb::Hash32> asked;
+        const pb::RefLookup nobody = [&](const pb::Hash32& id) {
+            asked.push_back(id);
+            return std::optional<pb::XmrKeyRef>();
+        };
+        const pb::RefLookup crossed = [&](const pb::Hash32& id) {  // each of the two with the other's reference
+            asked.push_back(id);
+            return std::optional<pb::XmrKeyRef>(book.refs.at(id == ids[1] ? ids[2] : ids[1]));
+        };
+        const pb::RefLookup learned = [&](const pb::Hash32& id) {
+            asked.push_back(id);
+            return std::optional<pb::XmrKeyRef>(book.refs.at(id));
+        };
+        const std::vector<pb::Hash32> both{ids[1], ids[2]};
+        pb::KeyCache empty_yet, whole, once_more;
+        const bool not_derived = !late.into(empty_yet, learned) && asked.empty();
+        late.derive();
+        const bool unknown = !late.into(empty_yet, nobody) && asked == both;
+        const bool unfit = !late.into(empty_yet, crossed) && late.holes() == 2 && empty_yet.entries() == 0;
+        asked.clear();
+        const bool completed = !late.in_node() && late.into(whole, learned) && late.in_node() && asked == both
+                               && late.holes() == 0 && same(whole);
+        asked.clear();
+        const bool quiet = !late.into(once_more, learned) && late.in_node() && asked.empty() && same(once_more);
+        check(not_derived && unknown && unfit && completed && quiet,
+              "window keys: two references learned after the derivation complete the set as it is given to a cache; none under "
+              "another identity; a whole set asks for nobody, and is told once");
+
+        std::vector<pb::WindowKeys::Payee> mixed = payees(ids.size());
+        mixed[1].ref = book.refs.at(ids[2]);
+        pb::WindowKeys strange(pool, tip, p_r, kKatHeight, digest, mixed, counts);
+        const pb::KeySets by_pass = counts->now();
+        pb::KeyCache refused, mended;
+        const bool hole = !strange.give(ids[0], first, refused) && strange.holes() == 1 && refused.entries() == 0;
+        check(hole && strange.give(ids[1], second, mended) && same(mended),
+              "window keys: a reference that came under another identity counts as not held; that payee's own completes them");
+        const pb::KeySets by_job = counts->now();
+        check(by_pass.by_pass == 1 && by_pass.by_job == 0 && by_job.by_pass == 1 && by_job.by_job == 1,
+              "window keys: a set derived before its first job and one derived by it are counted apart, each once");
+        check(by_pass.longest_ms == 7 && by_job.longest_ms == 7 && clock == 28,
+              "window keys: a derivation is timed by the clock that the counts were given, read as it begins and as it ends");
+
+        pb::KeySetCounts times;
+        times.add(false, 2);
+        times.add(true, 1);
+        const pb::KeySets t = times.now();
+        check(t.by_pass == 1 && t.by_job == 1 && t.longest_ms == 2,
+              "window keys: the longest derivation stays, whoever made it (" + std::to_string(t.longest_ms) + " ms)");
     }
 }
 

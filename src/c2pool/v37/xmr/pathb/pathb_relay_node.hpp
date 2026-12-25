@@ -488,6 +488,7 @@ public:
     // The node this relay serves, built with bind_io's I/O. Before start().
     void attach(PathbNode& n) {
         node_ = &n;
+        n.set_key_clock(clock_.mono_ms);
         {
             std::lock_guard<std::mutex> lk(kmtx_);
             // 2 x the node's deferred cap (2 x P-47 by default)
@@ -512,12 +513,16 @@ public:
     }
     // Before start(): called after every hold of the node lock that moved the best tip, whatever moved it: a carrier
     // placed, a switch, an adoption, an own share; and after one that found the template gate open where the hold before
-    // it left it shut (PathbNode::gate_shut), though no tip moved: a job can be given from then on. Once a hold, on the
+    // it left it shut (PathbNode::gate_shut), though no tip moved: a job can be given from then on; and after one that
+    // raised the node's work mark (PathbNode::work_mark): the held template gives no job any more. Once a hold, on the
     // thread that held it, the node lock let go before; that thread can hold locks of its own, so the hook may take none
     // but its own. The serve loop's wake (pathb_serve_wake.hpp).
     void set_on_best_moved(std::function<void()> f) {
         const NodeGuard g(*this);
-        if (node_ != nullptr) best_told_ = node_->tree().best().id;
+        if (node_ != nullptr) {
+            best_told_ = node_->tree().best().id;
+            mark_told_ = node_->work_mark();
+        }
         on_best_moved_ = std::move(f);
     }
     // How often the gate opened since then: the serve loop asks for a template at each.
@@ -658,6 +663,14 @@ public:
         const NodeGuard g(*this);
         return fn(*node_);
     }
+    // The two that take no node lock, on any thread: a job, which is made from the template alone (PathbNode::make_job),
+    // and the node's work mark, which says whether that template still stands. The job source's two functions.
+    std::optional<PathbJob> make_job(const PathbTemplate& t, const PathbSession& s) {
+        return PathbNode::make_job(t, s);
+    }
+    std::uint64_t work_mark() const noexcept { return node_ != nullptr ? node_->work_mark() : 0; }
+    // The counts of the templates' keys, for the status block: they take none either.
+    KeySets key_sets() const noexcept { return node_ != nullptr ? node_->key_sets() : KeySets{}; }
     // ---- the node's own shares (a miner's, the CPU miner's; the caller's thread) ----
     // One share judged under the node lock (PathbNode::on_own_share). One that waits for an input is no end: it takes a
     // peer's object's way: a receipt into the receipt park, a carrier into the deferred store, indexed under its cause,
@@ -1994,9 +2007,9 @@ private:
     void gate_clock_locked() {
         if (node_ != nullptr) node_->gate_clock(now_ms(), lock_.busy_ms());
     }
-    // Under the node lock, as a hold of it ends: the best tip is not the one told last, or the template gate opened
-    // (set_on_best_moved). Every hold ends here, so no way of moving it is left out; what a join's hold moved before one
-    // of its pauses (JoinRelease) is told by the next hold that ends.
+    // Under the node lock, as a hold of it ends: the best tip or the work mark is not the one told last, or the template
+    // gate opened (set_on_best_moved). Every hold ends here, so no way of moving it is left out; what a join's hold moved
+    // before one of its pauses (JoinRelease) is told by the next hold that ends.
     bool best_moved_locked() noexcept {
         if (!on_best_moved_ || node_ == nullptr) return false;
         const bool shut = node_->gate_shut();
@@ -2004,8 +2017,10 @@ private:
         const bool whole = std::exchange(bins_whole_, false);  // the template's window has the bins it waited for
         gate_shut_told_ = shut;
         if (opened) ++gate_opens_;
+        const std::uint64_t mark = node_->work_mark();
+        const bool raised = std::exchange(mark_told_, mark) != mark;
         const Hash32& id = node_->tree().best().id;
-        if (id == best_told_) return opened || whole;
+        if (id == best_told_) return opened || whole || raised;
         best_told_ = id;
         return true;
     }
@@ -6449,6 +6464,7 @@ private:
     std::function<void()> on_best_moved_;  // set_on_best_moved, before start()
     // owned by the node lock
     Hash32 best_told_{};  // the best tip on_best_moved_ was called for last
+    std::uint64_t mark_told_ = 0;               // ... and the work mark then
     bool gate_shut_told_ = false;               // the template gate as the last hold left it
     std::atomic<std::uint64_t> gate_opens_{0};  // gate_opens (read without the lock)
     std::map<Missing, std::set<Hash32>> parked_by_cause_;
