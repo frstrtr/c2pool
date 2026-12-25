@@ -5,7 +5,7 @@ on:
     branches: [master, btc-embedded, dash-spv-embedded, windows-build, service-update]
     tags: ['v*']
   pull_request:
-    branches: [master, btc-embedded, dash-spv-embedded, dgb/**]
+    branches: [master, btc-embedded, dash-spv-embedded, dgb/**, release/**]
   # Merge queue: GitHub builds master + the queued PRs on a temporary
   # gh-readonly-queue/master/* ref before it merges them. Only the Linux x86_64
   # leg and the cheap required checks run there; every other job is skipped on

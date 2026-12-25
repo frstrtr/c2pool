@@ -172,10 +172,17 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/conan2
-          key: conan2-ubuntu24-gcc13-${{ matrix.coin }}-${{ hashFiles('conanfile.txt', 'ci/conan/linux-gcc13.profile', 'conan.lock') }}
-          restore-keys: |
-            conan2-ubuntu24-gcc13-${{ matrix.coin }}-
-            conan2-ubuntu24-gcc13-
+          # Written and read by this workflow only, and by the exact key only.
+          key: release-conan2-linux-gcc13-${{ matrix.coin }}-${{ hashFiles('conanfile.txt', 'ci/conan/linux-gcc13.profile', 'conan.lock') }}
+
+      # Conan Center and nothing else, not even a disabled remote.
+      - name: Check the Conan remotes
+        if: steps.presence.outputs.exists == '1'
+        run: |
+          want='conancenter: https://center2.conan.io [Verify SSL: True, Enabled: True]'
+          got="$(conan remote list)"
+          printf '%s\n' "$got"
+          [ "$got" = "$want" ] || { echo "::error::conan remote list must show exactly one line: $want"; exit 1; }
 
       - name: Conan install
         if: steps.presence.outputs.exists == '1'
@@ -405,6 +412,9 @@ jobs:
           head -1 "${PKG}/config/c2pool_mainnet.yaml.example" | grep -qi "${COIN}" || { echo "PKG-ASSERT FAIL: ${PKG} config header does not identify ${COIN}"; exit 1; }
           cp -r web-static/* "${PKG}/web-static/"
           cp explorer/explorer.py "${PKG}/explorer/"
+          cp LICENSE NOTICE "${PKG}/"
+          mkdir -p "${PKG}/third_party"
+          cp -r third_party/licenses "${PKG}/third_party/"
           # Shipped RUNPATH: the build links $ORIGIN/lib first
           # (cmake/LinuxPackageRunpath.cmake) and keeps the runner's Conan/build
           # dirs after it, which the ldd loop above needs to find
@@ -827,6 +837,9 @@ jobs:
           # thin and fail to load on the other arch, so that is an error.
           cp -R "${ARM_SRC}" "${PKG}"
           mkdir -p "${PKG}/lib"
+          cp LICENSE NOTICE "${PKG}/"
+          mkdir -p "${PKG}/third_party"
+          cp -R third_party/licenses "${PKG}/third_party/"
           rm -f "${PKG}/c2pool-${COIN}"
           lipo -create "${ARM_SRC}/c2pool-${COIN}" "${X86_SRC}/c2pool-${COIN}" -output "${PKG}/c2pool-${COIN}"
           chmod +x "${PKG}/c2pool-${COIN}"
@@ -1065,7 +1078,17 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/conan2
-          key: conan2-windows-msvc194-${{ hashFiles('conanfile.txt', 'ci/conan/windows-msvc.profile', 'conan.lock') }}
+          # Written and read by this workflow only, and by the exact key only.
+          key: release-conan2-windows-msvc194-${{ hashFiles('conanfile.txt', 'ci/conan/windows-msvc.profile', 'conan.lock') }}
+
+      # Conan Center and nothing else, not even a disabled remote.
+      - name: Check the Conan remotes
+        if: steps.presence.outputs.exists == '1'
+        run: |
+          $want = 'conancenter: https://center2.conan.io [Verify SSL: True, Enabled: True]'
+          $got = @(conan remote list)
+          $got | Write-Host
+          if ($LASTEXITCODE -ne 0 -or $got.Count -ne 1 -or $got[0] -cne $want) { Write-Host "::error::conan remote list must show exactly one line: $want"; exit 1 }
 
       - name: Conan install
         if: steps.presence.outputs.exists == '1'
@@ -1215,7 +1238,14 @@ jobs:
           Copy-Item explorer/explorer.py "${PKG}/explorer/"
           Copy-Item "config/${COIN}/c2pool_mainnet.yaml" "${PKG}/config/c2pool_mainnet.yaml.example"
           Copy-Item "config/${COIN}/c2pool_testnet.yaml" "${PKG}/config/c2pool_testnet.yaml"
+          Copy-Item LICENSE,NOTICE "${PKG}/" -ErrorAction Stop
+          New-Item -ItemType Directory -Path "${PKG}/third_party" -Force -ErrorAction Stop
+          Copy-Item -Recurse third_party/licenses "${PKG}/third_party/" -ErrorAction Stop
           Compress-Archive -Path "${PKG}" -DestinationPath "${PKG}.zip"
+          # setup.exe installs lib\* into the program folder (c2pool-setup.iss), so
+          # the same texts go into lib/ too, once the zip is made.
+          Copy-Item "${PKG}/LICENSE","${PKG}/NOTICE" "${PKG}/lib/" -ErrorAction Stop
+          Copy-Item -Recurse "${PKG}/third_party" "${PKG}/lib/" -ErrorAction Stop
 
       # On the finished zip: every library the programs ask for is in it or part of
       # Windows, and the exe starts and names this version. The build hosts have the
@@ -1319,6 +1349,25 @@ jobs:
           $f = "c2pool-${{ matrix.coin }}-${{ steps.ver.outputs.version }}-windows-x86_64-setup.exe"
           if (-not (Test-Path $f)) { Write-Host "::error::$f was not built, see the step above"; exit 1 }
           Write-Host ("{0}: {1:N0} bytes" -f $f, (Get-Item $f).Length)
+
+      # The installer changes the machine it runs on (program folder, firewall
+      # rules, Visual C++ runtime), so it is run on GitHub's own machines only.
+      - name: Install setup.exe, list the licence texts, start the program (GitHub-hosted only)
+        if: steps.presence.outputs.exists == '1' && runner.environment == 'github-hosted'
+        timeout-minutes: 10
+        run: |
+          $f = Join-Path (Get-Location) "c2pool-${{ matrix.coin }}-${{ steps.ver.outputs.version }}-windows-x86_64-setup.exe"
+          $dir = Join-Path $env:RUNNER_TEMP "installed"
+          $p = Start-Process -FilePath $f -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Host "::error::setup.exe ended with exit code $($p.ExitCode)"; exit 1 }
+          $texts = @('LICENSE','NOTICE') + @(Get-ChildItem third_party/licenses -File | ForEach-Object { "third_party/licenses/$($_.Name)" })
+          foreach ($t in $texts) {
+            if (-not (Test-Path "$dir/$t")) { Write-Host "::error::setup.exe did not install $t"; exit 1 }
+            Write-Host "installed: $t"
+          }
+          & "$dir/c2pool-${{ matrix.coin }}.exe" --version
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::the installed program ended with exit code $LASTEXITCODE"; exit 1 }
+          Write-Host "installed program: exit 0"
 
       - name: Upload setup.exe installer
         if: steps.presence.outputs.exists == '1'
