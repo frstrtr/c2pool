@@ -1051,6 +1051,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     // the pool's Monero rows, from the identity as typed until the node reports (the serve loop's pool_rows_pass)
     const std::uint64_t first_floor = pb::first_rows_floor(P, lnet, static_cast<std::uint32_t>(cfg.lane_chain), pf.genesis_from,
                                                            pb::RawStartInputs{pf.pool_genesis, pf.pool_genesis_height});
+    pb::ServeWake wake;  // ends the serve loop's rest; declared above all who tell it (the follower's node, the relay, the
+                         // miner), so it outlives them
     auto backend = start_native_backend(
             cfg,
             [&rows](const native::ConsensusState& st, const native::ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); },
@@ -1390,7 +1392,6 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::mutex relay_log_mtx;
     std::deque<std::string> relay_log;
     pb::CarrierLinks links;
-    pb::ServeWake wake;  // ends the serve loop's rest when the best tip moves; told by the relay, so it outlives it
     auto relay = std::make_unique<pb::PathbRelayNode>(ro, links, pb::RelayClock::system(), [&](const std::string& l) {
         std::lock_guard<std::mutex> lk(relay_log_mtx);
         if (relay_log.size() >= 4096) relay_log.pop_front();
@@ -1433,6 +1434,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     }
     relay->attach(*node);
     relay->set_on_best_moved([&wake] { wake.moved(); });
+    pb::tell_new_blocks(nn->index(), wake);  // after the node's own sinks, which it put there as it started
     // before the relay starts: they are this node's own before a peer can bring one of them
     if (!waited.empty()) {
         const pb::PathbRelayNode::TakenBack tb = relay->take_back(std::move(waited));
@@ -2033,14 +2035,16 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         if (chain.set_booking_frontier)
             if (const auto f = rows.frontier()) chain.set_booking_frontier(*f);
         bool tip_moved = false;
-        if (chain.drain) {
+        // the moves told are read before the drain: a block, a best tip or a hit told after it ends this pass's rest
+        const std::uint64_t moves = pb::seen_then_drain(wake, [&] {
+            if (!chain.drain) return;
             for (const node::MainchainEvent& e : chain.drain()) {
                 tip_moved = true;
                 if (e.kind == node::MainchainEventKind::Reorg) ++tip_reorgs;
                 else if (e.kind == node::MainchainEventKind::Orphan) ++tip_orphans;
                 else ++tip_extends;
             }
-        }
+        });
         // a Monero tip change or a new RowWeights record: one event (node_rx_event): the keyer's new interval; the pinned
         // main seeds of the new tip keyed ahead (off the node lock); the seed memo's row event (under the node lock);
         // the frames parked on a Monero input run again (the relay node's on_monero_tip, outside the node lock)
@@ -2078,7 +2082,6 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         }
 
         // 2. the best tip and hold()
-        const std::uint64_t moves = wake.seen();  // before the look: a move after it ends this pass's rest
         const std::uint64_t opens = relay->gate_opens();
         const NodeView nv = node_view(now);
         pb::pool_rows_pass(nn->index(), rows, nv.rows_floor, nv.best_parent);
@@ -2695,7 +2698,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             g_web->publish(std::move(w));
         }
 
-        // 7. the cadence: --poll-ms, faster while the follower catches up; a new best tip ends the rest
+        // 7. the cadence: --poll-ms, faster while the follower catches up; a new tip, the pool's or Monero's, ends the rest
         const bool catching_up = chain.catchup_held && chain.catchup_held();
         (void)wake.rest(pb::serve_rest(poll_ms, catching_up), moves);
     }
