@@ -5472,8 +5472,10 @@ private:
             if (!queued && !reask_due_ && !compares) return std::nullopt;
             // P-40: a queued pair is attempted once HELLO tails of at least join_min_peers peers name the candidates, and at
             // a node on the old side of a passed vote once its Monero view is level. The count is asked until the first
-            // chain completed: the pairs named then are attempted whatever it is later
-            const bool tails = (ready_peers().size() >= o_.join_min_peers || node_->comparison().best_L.has_value())
+            // chain completed: the pairs named then are attempted whatever it is later. It guards a chain that the node knows
+            // by its servers' word; one that its own comparison by headers proved needs one server
+            const bool few = !enough_links() && !node_->comparison().best_L.has_value();
+            const bool tails = (!few || node_->joiner().queue().ready(true) != 0)
                                && !node_->join_waits_for_monero() && !node_->lacks_room();
             if (queued && !tails) st_.join_waits++;
             if (!reask_due_ && !tails) return std::nullopt;
@@ -5486,7 +5488,7 @@ private:
             }
             note_pair_waits_locked();
             join_unfetched_ = false;
-            t = node_->attempt_join(tails);
+            t = node_->attempt_join(tails, few);
             unfetched = join_unfetched_;
             if (compares && t.attempt) st_.join_attempts++;
             after = link_strikes_locked();

@@ -1132,7 +1132,8 @@ public:
     // While a node without a chain compares, a step is a turn of that comparison, or its end: then the best chain is
     // adopted (apply_join), weighed against a chain of the node's own if one rose meanwhile (Joiner::hand_over).
     // attempt: the queued pair's attempt runs (false: the re-ask only; P-40 not met).
-    JoinAttempted attempt_join(bool attempt = true) {
+    // proven: P-40 is not met but for a pair that this node's own comparison by headers proved: such a one alone.
+    JoinAttempted attempt_join(bool attempt = true, bool proven = false) {
         JoinAttempted out;
         if (stopped()) return out;
         std::vector<std::shared_ptr<PathbJoinLink>> held;  // kept alive to the end of this call
@@ -1141,7 +1142,7 @@ public:
         if (reask_pending_ && joined_store()) reask_fetch(out);
         if (attempt && !lacks_room()) {
             (void)begin_comparison();
-            out.attempt = joiner_->attempt_next();
+            out.attempt = joiner_->attempt_next(proven);
         }
         attempting_ = false;
         for (const std::shared_ptr<PathbJoinLink>& l : held) l->reset();  // what an attempt received is its own
@@ -2710,11 +2711,12 @@ public:
         return true;
     }
     // A join attempt of this link runs or can begin now, or its server is excluded: no look before that is over. A pair that
-    // waits, for an input, for a new tip of its server or for more links, holds back no look.
+    // waits, for an input, for a new tip of its server or for more links, holds back no look: with too few links that is
+    // every one but a proved one.
     bool joins_now(std::uint64_t peer, bool enough) const {
         const std::optional<AttemptQueue::Pair>& r = open_attempt();
         const AttemptQueue& q = joiner_->queue();
-        return (r && r->server == peer) || q.excluded(peer) || (enough && q.ready_of(peer));
+        return (r && r->server == peer) || q.excluded(peer) || q.ready_of(peer, !enough);
     }
 
     // The node's own next carrier takes new rules by a vote, and the comparison with `peer` shows the old epoch there:
@@ -3266,7 +3268,10 @@ public:
                 out.kind = HeadersOutcome::Kind::JoinerPath;
                 seen_.erase(peer);
                 const Hash32 cand = req.stop != Hash32{} ? req.stop : fo.last;  // the branch's tip with this server
-                out.offered = offer(cand, peer, U128{}) && pair_lives(cand, peer);  // a live pair after the offer
+                // proved by headers from a share held here, against a chain of the node's own; not across a passed vote
+                const bool proved = has_own_chain() && !comparing() && !rests_on_claims() && !out.other_side;
+                out.offered = offer(cand, peer, U128{}, false, proved ? std::optional<Hash32>(fo.last) : std::nullopt)
+                              && pair_lives(cand, peer);  // a live pair after the offer
                 keep_place();
                 return out;
             }
@@ -4627,13 +4632,14 @@ private:
 
     // A (candidate, server) pair for the joiner (P-52; the server's link).
     // True: the pair was offered (the server's link held).
-    bool offer(const Hash32& candidate, std::uint64_t peer, const U128& claimed, bool root_evidence = false) {
+    bool offer(const Hash32& candidate, std::uint64_t peer, const U128& claimed, bool root_evidence = false,
+               const std::optional<Hash32>& proved = std::nullopt) {
         const auto it = links_.find(peer);
         if (it == links_.end()) return false;
         U128 work = claimed;
         if (const auto pt = peers_.find(peer); pt != peers_.end() && pt->second.best_tip == candidate && work.lo == 0 && work.hi == 0)
             work = pt->second.best_cum_work;  // the server's claimed work for its HELLO tip
-        joiner_->offer(candidate, *it->second, work, root_evidence);
+        joiner_->offer(candidate, *it->second, work, root_evidence, proved);
         return true;
     }
     // While the node compares: the HELLO tip of each server it waits for is a candidate, at an empty store too (its

@@ -4141,7 +4141,8 @@ void look_turns() {
 // the greeting is a pair as well, whose attempt finds its tip held by then: the link keeps its one pair without a proof. Then
 // link 3 stands 1,152 shares below the tip of the other chain, where that one has less work, and sends a newer share every
 // 11 s: no header comes, its pair is weighed once and lost. Twice the rest of a first look, 15 requests of 11 s. Then link 4
-// stands at that chain's tip.
+// stands at that chain's tip, and it is the node's one link: its pair has no proof, so it waits. A second link, to a node on
+// the own chain: the pair is tried.
 void look_under(bool joined) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::string tag = joined ? "look_under joined" : "look_under full";
@@ -4165,7 +4166,7 @@ void look_under(bool joined) {
     h.mon_tip = sb.hof(top) + 1;
     const std::size_t s = h.nodes.size();
     for (const KatNode* k : {&a, &a6, &b0, &b}) h.nodes.push_back(server_from(h, *k, kJ, h.nodes.size()));
-    LookRig n(h, {s, s, s + 1, s + 1});
+    LookRig n(h, {s, s, s + 1, s + 1, s + 1});
     const bool started = joined ? n.joined(a) : n.full(a);
     if (started) (void)n.node().prune(h.now);
     n.parents = true;
@@ -4182,7 +4183,7 @@ void look_under(bool joined) {
     n.parents = false;
     n.asks.clear();
     n.lines.clear();
-    n.links.servers = {s, s, s + 2, s + 3};
+    n.links.servers = {s, s, s + 2, s + 3, s + 1};
     std::uint64_t held = 0, jobs = 0, turns = 0;
     for (; turns < 2 * 15 * kLookWait; ++turns) {
         if (turns % kLookWait == 0) n.share(3, b, top - kJ + 1 + turns / kLookWait);
@@ -4200,9 +4201,18 @@ void look_under(bool joined) {
     std::printf("  %s: %s\n", tag.c_str(), lost.c_str());
     check(n.asked(3) > 15 && n.read(3) == 0 && offers() == 1 && n.attempts == greeted + 1 && held == turns && jobs == turns,
           tag + ": a chain that shows no header is weighed once on its link, and lost: " + lost);
+    n.links.disconnect(3);
     n.share(4, b, top);
     int t = 0;
-    for (; t < 120 && !n.on(b); ++t) n.turn();
+    for (; t < 60; ++t) n.turn();
+    const std::uint64_t waits = n.relay->stats().join_waits.load();
+    check(n.on(a6) && offers() == 2 && n.attempts == greeted + 1 && waits > 0 && n.node().joiner().queue().size() == 1,
+          tag + ": with one link a pair without a proof waits for a second one (pairs " + str(offers()) + ", attempts " +
+                  str(n.attempts - greeted) + ", join steps that waited " + str(waits) + ", best " +
+                  str(n.node().tree().best().pos) + ")");
+    n.connect(5);
+    n.links.run();
+    for (t = 0; t < 120 && !n.on(b); ++t) n.turn();
     const std::string way = "best " + str(n.node().tree().best().pos) + ", asked " + str(top) + ", after " +
                             str(static_cast<std::uint64_t>(t)) + " s; pairs " + str(offers()) + ", attempts " +
                             str(n.attempts - greeted) + ", last " + n.last;
@@ -4213,6 +4223,98 @@ void look_under(bool joined) {
 }
 void look_under_full() { look_under(false); }
 void look_under_joined() { look_under(true); }
+
+// look_onelink: a node with one linked pool node, where an attempt needs two. The node (4,200, fork at 3,000), the pool's
+// chain (4,700) and a third one that leaves the pool's at 4,000 and has 4,600 shares: more work than the node's as well.
+void look_onelink() {
+    const auto t0 = std::chrono::steady_clock::now();
+    JoinNet net(900);
+    ChainShape sb, sx;
+    sb.nonce0 = 7000000;
+    sx.nonce0 = 8000000;
+    KatNode a(net, kJ);
+    grow(a, 3000);
+    KatNode f(a), b(a);
+    grow(a, 1200);
+    grow(b, 1000, sb);
+    KatNode x(b);
+    grow(b, 700, sb);
+    grow(x, 600, sx);
+    Harness h(net);
+    h.program_headers_frame();
+    h.mon_tip = h_pos(4700) + 1;
+    const std::size_t s = h.nodes.size();
+    for (const KatNode* k : {&f, &b, &x}) h.nodes.push_back(server_from(h, *k, kJ, h.nodes.size()));
+    const auto state = [&](LookRig& n) {
+        return "best " + str(n.node().tree().best().pos) + ", attempts " + str(n.attempts) + ", last " + n.last + ", pairs " +
+               str(n.node().joiner().queue().size()) + ", of them proved and ready " +
+               str(n.node().joiner().queue().ready(true));
+    };
+    {  // the living link. Its first look gets no header, so a pair without a proof stands first in the queue
+        LookRig n(h, {s});
+        const bool started = n.whole(a);
+        n.connect(1);
+        n.links.run();
+        n.goal = b.store.best_tip();
+        n.links.servers = {s + 1};
+        n.above = {1};
+        pb::Hash32 tried{};
+        n.during[1] = [&] { tried = n.node().open_attempt()->candidate; };
+        n.share(1, b, 4690);
+        std::uint64_t t = 0;
+        for (; t < 2 * kLookWait; ++t) n.turn();
+        check(started && n.on(a) && n.attempts == 0 && n.node().joiner().queue().size() == 1 && n.ok_job(),
+              "look_onelink: with one link a pair without a proof waits: " + state(n));
+        n.above.clear();
+        n.share(1, b, 4700);
+        for (t = 0; t < 2 * 15 * kLookWait && !n.on(b); ++t) n.turn();
+        check(n.on(b) && n.attempts == 1 && tried == b.store.best_tip() && n.ok_job() && n.clean(),
+              "look_onelink: the chain that the node's own comparison proved is tried with that one link, the pair before it "
+              "is not: " + state(n));
+    }
+    {  // a node that starts with its chain: the comparison of the greeting
+        LookRig n(h, {s + 1});
+        const bool started = n.whole(a);
+        n.goal = b.store.best_tip();
+        n.connect(1);
+        n.links.run();
+        for (int t = 0; t < 120 && !n.on(b); ++t) n.turn();
+        check(started && n.on(b) && n.attempts == 1, "look_onelink: the same after a start, by the greeting: " + state(n));
+    }
+    {  // a node with no chain, whose server has not position 0 any more, knows its chain by its word alone
+        LookRig n(h, {s + 1});
+        n.above = {1};
+        h.kvs.push_back(std::make_unique<MemoryKv>());
+        const bool started = n.start(std::make_unique<pb::PathbNode>(n.conf(kat_table(net), false), n.relay->bind_io(n.io()),
+                                                                     h.kvs.back().get(), pb::PathbNode::LoadFailed{}));
+        n.goal = b.store.best_tip();
+        n.connect(1);
+        n.links.run();
+        for (std::uint64_t t = 0; t < 2 * kLookWait; ++t) n.turn();
+        check(started && n.node().tree().best().pos == 0 && n.attempts == 0 && n.node().joiner().queue().size() == 1,
+              "look_onelink: a node without a chain waits for a second link as before: " + state(n));
+    }
+    {  // the server stands on the third chain when the attempt asks for its best one
+        LookRig n(h, {s + 1});
+        const bool started = n.whole(a);
+        n.goal = b.store.best_tip();
+        n.connect(1);
+        n.links.run();
+        const std::size_t proved = n.node().joiner().queue().ready(true);
+        n.links.servers = {s + 2};
+        for (std::uint64_t t = 0; t < 2 * kLookWait; ++t) n.turn();
+        check(started && proved == 1 && n.on(a) && n.attempts == 1 && n.node().joiner().queue().size() == 1
+                      && n.node().joiner().queue().ready(true) == 0
+                      && n.last.find("no longer has the share") != std::string::npos,
+              "look_onelink: a server that stands on another chain by then is not followed on its word: " + state(n));
+        n.links.servers.push_back(s + 2);
+        n.connect(2);
+        n.links.run();
+        for (int t = 0; t < 120 && !n.on(x); ++t) n.turn();
+        check(n.on(x) && n.ok_job() && n.clean(), "look_onelink: with a second link it is tried as any: " + state(n));
+    }
+    std::printf("  look_onelink: %llu RandomX checks, %.1f s\n", (unsigned long long)h.rx_calls, secs_since(t0));
+}
 
 // joinedlag: joinedfresh with the two joined servers only 6 positions past their own join (L + 6): the bin with the peaks
 // that the joiner starts from is older than the servers' own first leaf. This pool's windows end above that leaf, so a
@@ -6825,6 +6927,7 @@ int main(int argc, char** argv) {
                                 {"look_ruled", look_ruled, 110},               // 6,406 grown, 2,302 judged beside, three joins
                                 {"look_under_full", look_under_full, 110},     // 13,340 grown, a prune, two attempts
                                 {"look_under_joined", look_under_joined, 130}, // the same chains, one join more
+                                {"look_onelink", look_onelink, 65},            // 6,500 grown, three joins
                                 {"joinedlag", joinedlag, 90},
                                 {"joinedlagold", joinedlagold, 90},  // as joinedlag
                                 {"joinrx", joinrx, 27},
