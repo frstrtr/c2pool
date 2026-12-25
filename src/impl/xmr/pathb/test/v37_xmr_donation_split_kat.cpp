@@ -5,8 +5,9 @@
 // version. See COPYING in the repository root.
 // ---------------------------------------------------------------------------
 // v37_xmr_donation_split_kat (C26, K16; pathb_lane_rules.hpp, pathb_window.hpp):
-//   give_author_bp 10 credits floor(work x 10 / 10000) to the author identity;
-//   0 credits nothing; the login disclosure of give_author_pct and
+//   the default give_author_bp 50 credits floor(work x 50 / 10000) to the author
+//   identity; 0 credits nothing; every entry of a window by the value it states,
+//   0 and 0.5 % side by side; the login disclosure of give_author_pct and
 //   node_owner_fee_pct; no marker output; merge-back below the floor; the K16
 //   author identity per network = sha256d(0x01 || author_ref) with the four
 //   goldens, the reference equal to master's donation keys byte for byte; an
@@ -36,11 +37,11 @@ pb::Hash32 id_of(std::uint8_t a) {
 }  // namespace
 
 int main() {
-    // floor(work x 10 / 10000) to the author
+    // floor(work x 50 / 10000) to the author
     for (std::uint64_t work : {1ull, 999ull, 1000ull, 18180ull, 123456789ull}) {
         const pb::Shares s = pb::shares_of(work, 0, pb::kDonationBp);
-        check(s.w_author == work * 10 / 10000 && s.w_miner + s.w_author == work,
-              "give_author_bp 10: author floor(work x 10 / 10000) at work " + std::to_string(work));
+        check(s.w_author == work * 50 / 10000 && s.w_miner + s.w_author == work,
+              "the default give_author_bp 50: author floor(work x 50 / 10000) at work " + std::to_string(work));
     }
     check(pb::shares_of(5000, 0, 0).w_author == 0, "give_author_bp 0 credits nothing");
     const pb::Shares edge = pb::shares_of(77777, 9990, 10);
@@ -62,7 +63,7 @@ int main() {
         bin.entries.push_back(e);
     }
     const pb::Window w = pb::window({bin}, 1ull << 40, 600000000000ull, 1, 1000, author);
-    check(w.weight.count(author) == 1 && w.weight.at(author) == pb::Work(4 * 10000), "the window credits the author identity 4 x 10,000");
+    check(w.weight.count(author) == 1 && w.weight.at(author) == pb::Work(4 * 50000), "the window credits the author identity 4 x 50,000");
     const std::vector<pb::SplitOutput> out = pb::split(600000000000ull, w);
     bool no_zero = !out.empty();
     for (const pb::SplitOutput& o : out) no_zero = no_zero && o.amount > 0;
@@ -75,11 +76,21 @@ int main() {
     pb::WinBin both = bin;
     both.entries[0].miner = author;
     const pb::Window wb = pb::window({both}, 1ull << 40, 600000000000ull, 1, 1000, author);
-    check(wb.weight.at(author) == pb::Work(10000000 - 10000 + 4 * 10000), "an author that is also a miner gets miner + author weight");
+    check(wb.weight.at(author) == pb::Work(10000000 - 50000 + 4 * 50000), "an author that is also a miner gets miner + author weight");
+    // the value in an entry is its node's own choice: 0, 10 bp and the default stand side by side, each counted as stated
+    pb::WinBin own = bin;
+    own.entries[0].give_author_bp = 0;
+    own.entries[1].give_author_bp = 10;
+    const pb::Window wo = pb::window({own}, 1ull << 40, 600000000000ull, 1, 1000, author);
+    check(wo.weight.at(id_of(0x20)) == pb::Work(10000000) && wo.weight.at(id_of(0x21)) == pb::Work(10000000 - 10000),
+          "an entry that states 0 gives the author nothing, one that states 0.1 % gives 0.1 %");
+    check(wo.weight.at(id_of(0x22)) == pb::Work(10000000 - 50000) && wo.weight.at(id_of(0x23)) == pb::Work(10000000 - 50000)
+                  && wo.weight.at(author) == pb::Work(10000 + 2 * 50000) && wo.W == w.W,
+          "the entries beside them that state the default give 0.5 %; the sum of the weights is the work");
 
     // the login disclosure
-    check(pb::login_fee_disclosure(pb::kDonationBp, 0) == "\"give_author_pct\":0.1000,\"node_owner_fee_pct\":0.0000",
-          "login reply discloses give_author_pct 0.1000 and node_owner_fee_pct");
+    check(pb::login_fee_disclosure(pb::kDonationBp, 0) == "\"give_author_pct\":0.5000,\"node_owner_fee_pct\":0.0000",
+          "login reply discloses give_author_pct 0.5000 and node_owner_fee_pct");
     check(pb::login_fee_disclosure(0, 250) == "\"give_author_pct\":0.0000,\"node_owner_fee_pct\":2.5000", "0 bp and 250 bp disclosed");
 
     // K16: identities per network (independent goldens) and master's keys byte for byte
@@ -117,12 +128,12 @@ int main() {
               std::string("author_ref equals master's donation keys byte for byte: ") + std::string(pb::lane_net_name(n)));
         // K16 on the TLV: give_author_bp | 0x10 | 0x40 | spend | view (put_key_ref; the TLV golden holds these bytes)
         const std::vector<std::uint8_t> k16 = pb::lane_rule_value(pb::epoch0_lane_rules(n), 0x10);
-        check(k16.size() == 68 && k16[0] == 10 && k16[1] == 0 && k16[2] == 0x10 && k16[3] == 0x40
+        check(k16.size() == 68 && k16[0] == 50 && k16[1] == 0 && k16[2] == 0x10 && k16[3] == 0x40
                       && hex(k16.data() + 4, 32) == spend && hex(k16.data() + 36, 32) == view,
-              std::string("K16 TLV value = u16 10 | 0x10 | 0x40 | spend | view: ") + std::string(pb::lane_net_name(n)));
+              std::string("K16 TLV value = u16 50 | 0x10 | 0x40 | spend | view: ") + std::string(pb::lane_net_name(n)));
     }
     check(pb::epoch0_lane_rules(pb::LaneNet::Testnet).author == pb::author_ref(pb::LaneNet::Testnet)
-              && pb::epoch0_lane_rules(pb::LaneNet::Mainnet).give_author_bp == 10,
-          "K16 in the lane rules: give_author_bp 10 + author_ref(net)");
+              && pb::epoch0_lane_rules(pb::LaneNet::Mainnet).give_author_bp == 50,
+          "K16 in the lane rules: give_author_bp 50 + author_ref(net)");
     return finish("v37_xmr_donation_split_kat");
 }

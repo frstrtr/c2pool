@@ -44,7 +44,13 @@
 #             regtest monerod RPC / ZMQ ports sees 0 connections
 #   solo      E: no template without --pathb-launch; with it found blocks
 #             landed=own-index paying the tip's window split; nothing
-#             booked; a restart reloads the store
+#             booked; a restart reloads the store. An empty directory named
+#             for E's pool under another digest of the rules: the next
+#             start names it, with the reason, before the line of the
+#             pool's identity (the start's checks end between the two).
+#             Z, a node like E with a directory of its own and
+#             --give-author-pct 0: its found blocks on a tip with shares
+#             pay the miner alone (E's pay the author too)
 #   altctx    (not in the default set; with chain only) A (mine, launch), B (mine), F
 #             (no miner, peers A, B); the pool mines on a branch X of M1;
 #             generateblocks from X's fork point orphans X; A and B stopped.
@@ -1387,8 +1393,8 @@ class Rig:
         self.res.check("fo", not pdb, "after both runs: no pathb_db directory under nodeD: %s" % pdb)
 
     # ---- part solo ----
-    def solo_argv(self, launch, mine):
-        d = os.path.join(self.work, "nodeE")
+    def solo_argv(self, launch, mine, name="E", more=()):
+        d = os.path.join(self.work, "node" + name)
         os.makedirs(d, exist_ok=True)
         argv = [self.a.daemon_run, "--network", "regtest", "--native-solo", "--arm-order", "p2p-first",
                 "--xmr-template-source", "native", "--randomx", "--pool-genesis-height", "0", "--payout-address",
@@ -1400,7 +1406,7 @@ class Rig:
         if mine:
             argv += ["--mine", str(self.a.mine_threads["E"]), "--mine-fast", "--mine-no-huge-pages",
                      "--mine-no-affinity"]
-        return argv, d
+        return argv + list(more), d
 
     def part_solo(self):
         a = self.a
@@ -1416,10 +1422,24 @@ class Rig:
         self.res.check("solo", not tmpl and not found and bool(none),
                        "without --pathb-launch: %d template lines, %d found lines, '%s'" %
                        (len(tmpl), len(found), none[0] if none else "no 'waiting for the pool's chain' line"))
+        # E's own store is named <pool>-<digest of the rules>; beside it an empty one with a digest of zeros
+        db = os.path.join(d, "regtest", "pathb_db")
+        own = [n for n in (os.listdir(db) if os.path.isdir(db) else []) if os.path.isdir(os.path.join(db, n))]
+        other = None
+        if own:
+            other = own[0].split("-")[0] + "-" + "0" * 64
+            os.makedirs(os.path.join(db, other), exist_ok=True)
         argv, d = self.solo_argv(True, True)
         p = self.start("E", argv, cwd=d)
         self.nodes["E"] = p
         wait_for(lambda: "stratum: listening on" in p.text() or not p.alive(), 180, "E stratum (launch)")
+        t = p.text()
+        named = [m.start() for m in re.finditer(r"^store: Path B store at .*%s: it was made for this pool under other pool "
+                                                r"rules than this program's, " % other, t, re.M)] if other else []
+        ident = re.search(r"^genesis: H=", t, re.M)
+        self.res.check("solo", len(named) == 1 and ident is not None and named[0] < ident.start(),
+                       "a store of E's pool under other rules (%s) is named %d time(s) by the start, before the identity "
+                       "line" % (other, len(named)))
         self.web.watch("E", self.p["web_E"])
 
         def found2():
@@ -1466,6 +1486,29 @@ class Rig:
         self.web.unwatch("E")
         q.stop()
         self.no_booking("solo", ["E"])
+        self.solo_owner_zero()
+
+    def solo_owner_zero(self):
+        # the owner's 0, from the option to the blocks: the window credits the author from each receipt by the share it
+        # states, so one receipt that states more than 0 brings the author's output into the next blocks
+        argv, d = self.solo_argv(True, True, "Z", ["--give-author-pct", "0"])
+        p = self.start("Z", argv, cwd=d)
+
+        def on_shares():    # the found blocks on a tip above the first position: its window holds shares
+            t = p.text()
+            tips = {tip for tip, x in re.findall(r"^template \d+: tip=([0-9a-f]+) x=(\d+) ", t, re.M) if int(x) >= 2}
+            fs = [m for m in (FOUND_RE.match(l) for l in t.splitlines()) if m]
+            return [m for m in fs if any(m.group(3).startswith(tip) for tip in tips)]
+        try:
+            wait_for(on_shares, self.a.solo_s, "Z: a found block on a tip with shares in its window", 2)
+        except Fail as e:
+            self.res.check("solo", False, str(e))
+        p.stop()
+        ok = on_shares()
+        self.res.check("solo", ok and all(int(m.group(5)) == 1 for m in ok),
+                       "--give-author-pct 0: %d found block(s) on a tip with shares, n_outputs %s: the miner alone" %
+                       (len(ok), sorted({int(m.group(5)) for m in ok})))
+        self.no_booking("solo", ["Z"])
 
     # ---- part hold (AC-07) ----
     def part_hold(self):
@@ -1489,7 +1532,7 @@ class Rig:
         p = self.start("K", argv, cwd=d)
         self.nodes["K"] = p
         wait_for(lambda: "stratum: listening on" in p.text() or not p.alive(), 180, "K stratum")
-        golden = "3aee6fa74287356095d6092d4bc79c6a3908c5d26cb4e887c185eaac0f6f3af7"
+        golden = "1ef21bc73a0177d448cb2f0a6cf24d86a42c822d81545c777b3b35e4b880b40b"
         stores = [n for n in os.listdir(os.path.join(d, "regtest", "pathb_db"))] \
             if os.path.isdir(os.path.join(d, "regtest", "pathb_db")) else []
         self.res.check("hold", bool(stores) and all(not n.endswith(golden) for n in stores),

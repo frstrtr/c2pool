@@ -37,8 +37,10 @@
 //       alone, as a start looks at it, and its starting block's height
 //       against the one given;
 //   (7) the directory: K_PHEAD naming another pool_id or G is a load failure;
-//       another pool or G has its own directory name; an adoption clears
-//       every key of the old store;
+//       another pool or G has its own directory name; the start's line names
+//       a store of this pool under other rules (0.1 % for the author) and
+//       says why it is not read; an adoption clears every key of the old
+//       store;
 //  (14) K_BBELOW: the bins below a joined store's first leaf: the row, the load
 //       (a bad row is left out and deleted, never a load failure), a store
 //       without them, and what an adoption keeps of the store it replaces;
@@ -766,6 +768,37 @@ void directory() {
                   && pb::store_dir_name(net.pool_id, net.rules_g) != pb::store_dir_name(net.pool_id, seq32(0x02))
                   && pb::store_dir_name(net.pool_id, net.rules_g).size() == 129,
           "(7) the directory is named by pool_id and G (64 + 1 + 64 characters)");
+    // a store that a program with 0.1 % for the author in its list wrote (40 carriers, as above): it loads under its own
+    // digest of the rules and under this program's it does not; this program's start opens a directory of another name and
+    // says of the old one, in one line, why it is not read
+    {
+        pb::PathbLaneRules list = pb::epoch0_lane_rules(pb::LaneNet::Regtest);
+        const pb::Hash32 now_g = pb::rules_digest(list);
+        list.give_author_bp = 10;
+        KatNet was;
+        was.rules_g = pb::rules_digest(list);
+        KatStoreNode sw(was, 64);
+        store_chain(sw, 40, 0xA1, 1, 51);
+        KatNode pw(was, 64);
+        check(was.rules_g != now_g && pb::pathb_load(sw.kv, was.pool_id, was.rules_g, inputs(pw, 64)).fault == pb::StoreFault::None
+                      && pb::pathb_load(sw.kv, was.pool_id, now_g, inputs(pw, 64)).fault == pb::StoreFault::Identity
+                      && !pb::read_store_head(sw.kv, was.pool_id, now_g),
+              "(7) a store written under the rules with 0.1 % for the author loads under their digest and not under this "
+              "program's");
+        const std::string ours = pb::store_dir_name(was.pool_id, now_g);
+        const auto line = [&](const std::string& name) { return pb::other_store_line("DIR", name, ours); };
+        const std::string plain = "store: Path B store at DIR: not read, never deleted";
+        const std::string old = pb::store_dir_name(was.pool_id, was.rules_g);
+        const std::string says = line(old);
+        check(old != ours
+                      && says == "store: Path B store at DIR: it was made for this pool under other pool rules than this "
+                                 "program's, so this node does not go on from it: not read, never deleted"
+                      && line(old + ".corrupt-1") == says,
+              "(7) the line of a store of this pool under other rules says why it is not read: " + says);
+        check(line(pb::store_dir_name(seq32(0x01), now_g)) == plain && line(pb::store_dir_name(seq32(0x01), was.rules_g)) == plain
+                      && line(ours + ".corrupt-1") == plain && line("x") == plain,
+              "(7) another pool's store, and one of this pool and these rules that was moved aside: the line names no rules");
+    }
     pb::LaneBatch clear;
     check(pb::clear_store_batch(sn.kv, 0, clear) && pb::commit_lane_batch(sn.kv, clear), "(7) an adoption's clear batch");
     std::size_t left = 0;

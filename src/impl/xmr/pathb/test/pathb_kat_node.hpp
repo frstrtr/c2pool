@@ -94,6 +94,9 @@ struct Harness {
     void program_headers_frame() { headers_frame = pb::transport_ceiling(16, 300000); }
     std::uint64_t serve_cap = UINT64_MAX;               // P-48's lower fixed cap
     std::uint64_t pending_cap = 0;                      // P-09 (0: the default)
+    // the author's share that the jobs of the nodes state (bp): the rig's own value, set by hand, not the program's
+    // default. The recorded jobs, coinbases, blobs and stores of the legs hold it.
+    std::uint16_t give_author_bp = 10;
     bool mon_synced = true;                             // the Monero view synced (the launch order's input)
     std::map<std::size_t, pb::LaunchSign> launch_signs;  // what a node's directory says of a chain it held (default: None)
     std::vector<SeedOf> seed_ofs;                       // each node's seed_of, kept beside the node (keep_seed_of)
@@ -140,6 +143,7 @@ struct Harness {
         c.pending_cap = pending_cap;
         c.bucket_policy = bucket_policy ? *bucket_policy : pb::bucket_wire_policy_default(16, 300000).value();
         c.author = net.author;
+        c.give_author_bp = give_author_bp;
         c.launch = launch;
         return c;
     }

@@ -143,10 +143,10 @@ static std::atomic<bool> g_relay_partition_req{false};   // SIGUSR1 -> relay par
 static void on_sigusr1(int) { g_relay_partition_req.store(true); }
 static void on_sigint(int) { g_stop.store(true); }
 
-// The fees of this node's jobs: the give-author share (default 0.1 %) and the
+// The fees of this node's jobs: the give-author share (default 0.5 %) and the
 // node-owner fee with its address.
-static double g_give_author_pct = 0.1;                                   // --give-author-pct P
-static pb::policy::ExactPct g_give_author_exact{1, 10, true};            // 0.1
+static double g_give_author_pct = 0.5;                                   // --give-author-pct P
+static pb::policy::ExactPct g_give_author_exact{1, 2, true};             // 0.5
 static double g_owner_fee_pct = 0.0;                                     // --node-owner-fee-pct P
 static pb::policy::ExactPct g_owner_fee_exact{0, 1, true};
 static std::string g_owner_address;                                      // --node-owner-address ADDR
@@ -889,7 +889,7 @@ static void name_other_stores(const XmrNodeConfig& cfg, const std::filesystem::p
     for (const auto& de : std::filesystem::directory_iterator(db, ec)) {
         if (ec) break;
         if (!de.is_directory(ec) || de.path().filename().string() == ours) continue;
-        std::printf("store: Path B store at %s: not read, never deleted\n", de.path().string().c_str());
+        std::printf("%s\n", pb::other_store_line(de.path().string(), de.path().filename().string(), ours).c_str());
     }
 }
 
@@ -1114,8 +1114,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     in.store_head = [&](const pb::PoolIdentity& id) {
         if (!head_read) {
             head_read = true;
-            own_head = pb::own_store_head(netdir / "pathb_db" / pb::store_dir_name(id.pool_id, G), pb::open_pathb_store,
-                                          id.pool_id, G);
+            const std::string ours = pb::store_dir_name(id.pool_id, G);
+            // the stores beside it are named here, once: these checks can end the start, or let it wait, with the word that
+            // this node has no store of this pool, and the log has said before what is there
+            name_other_stores(cfg, netdir, ours);
+            own_head = pb::own_store_head(netdir / "pathb_db" / ours, pb::open_pathb_store, id.pool_id, G);
         }
         return own_head;
     };
@@ -1242,7 +1245,6 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     // ---- the store (W-E14) ----
     const std::string store_name = pb::store_dir_name(sr.identity.pool_id, G);
     const std::filesystem::path store_dir = netdir / "pathb_db" / store_name;
-    name_other_stores(cfg, netdir, store_name);
     std::filesystem::create_directories(store_dir, ec);
     std::unique_ptr<pb::PathbKv> kv = pb::open_pathb_store(store_dir.string());
     if (!kv) {
@@ -2968,7 +2970,7 @@ static void print_help() {
             "  --pathb-bucket-inflight <n>  FC_GETBUCKETS in flight per peer (default 1)\n"
             "  --pathb-bucket-rate <bytes>  FC_BUCKETS bytes per peer per minute\n"
             "  --pathb-regtest-k30 <L,GRACE,TIMEOUT>  the regtest rig's K30 set (regtest only; G from it)\n"
-            "  --give-author-pct <p>        the author's weight share in this node's jobs (defaults to 0.1; 0 opts out)\n"
+            "  --give-author-pct <p>        the author's weight share in this node's jobs (defaults to 0.5; 0 opts out)\n"
             "  --node-owner-fee-pct <p>     the node owner's weight share in this node's jobs (default 0)\n"
             "  --node-owner-address <addr>  the node owner's standard address\n"
             "  --data-dir <path>            the data directory (default: the config path)\n"
