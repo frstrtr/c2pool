@@ -42,8 +42,8 @@
 //                       source.
 //   serve_rest          the rest between this pass and the next: --poll-ms, or
 //                       less while the Monero follower catches up. A move of the
-//                       best tip ends it (pathb_serve_wake.hpp), never before
-//                       its least.
+//                       best tip, a new Monero block and what else is told
+//                       (pathb_serve_wake.hpp) end it, never before its least.
 //
 // Header-only.
 // ---------------------------------------------------------------------------

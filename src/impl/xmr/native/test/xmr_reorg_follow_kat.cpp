@@ -99,6 +99,13 @@
 //                   branch view computes from the same rows: on the main chain,
 //                   on a branch, over kept rows; none below height 59. The memo
 //                   keeps it when a row under that parent has left the index.
+//   T  A NEW BLOCK IS TOLD -- the sink that ends the serve loop's rest: a
+//                   block that extends the tip, a batch and a switch once, for
+//                   the last block, whichever thread connects it; after the
+//                   chain's events and the sinks put there before. Not: a
+//                   block beside the chain, one taken back, a tip that goes
+//                   back, a block of a follower that is not synced; of a
+//                   catch-up only its last.
 //   D  BOUNDS    -- the relaxation buys no new powers. Deeper than
 //                   max_reorg_depth is refused and journaled (a branch that
 //                   came without a peer, so that it was judged); equal work
@@ -137,9 +144,11 @@
 #include "impl/xmr/native/chain/xmr_pow_gate.hpp"
 #include "impl/xmr/native/chain/xmr_row_store.hpp"
 #include "impl/xmr/native/consensus/xmr_reward.hpp"
+#include "impl/xmr/native/contracts/fakes/fake_chain.hpp"
 #include "impl/xmr/native/contracts/fakes/fake_fetcher.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_follower_rows.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_node_rx.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_serve_wake.hpp"
 
 using namespace c2pool::xmr::native;
 
@@ -2492,6 +2501,139 @@ static void test_median_with_seed() {
            "medianwalk: the memo keeps each P_r's own median: the main block at the same height has the main chain's");
 }
 
+// =============================================================================
+// T. a new block is told (pathb_serve_wake.hpp, tell_new_blocks)
+// =============================================================================
+// The rig is section B's: Rig(8), eight blocks of its own from genesis, and a rival branch of two from height 7. Every
+// block has the same work, so the branch wins with its second block. One peer: `synced` is our tip + 1 at or above the
+// height the peer tells, which is one past its tip. The batch and the catch-up have three blocks each, the fewest with more
+// than one before the last. The heights in the calls follow from these.
+static void test_new_block_told() {
+    namespace pbn = c2pool::xmr::pathb;
+    using ull = unsigned long long;
+    pbn::ServeWake wake;  // above the rig, so the index goes before it, as in the daemon
+    std::uint64_t counted = 0;
+    const auto told = [&] {  // since it was asked last
+        const std::uint64_t n = wake.seen() - counted;
+        counted += n;
+        return n;
+    };
+    std::uint64_t told_before_own = 0;  // told when the sink put there before the wake's ran last
+    std::size_t events_before_own = 0;  // and the chain events out by then
+
+    Rig f(8);
+    ChainIndex& idx = *f.idx;
+    idx.subscribe_txs([&](const BlockTxEvent&) {
+        told_before_own = wake.seen();
+        events_before_own = f.log.events.size();
+    });
+    pbn::tell_new_blocks(idx, wake);
+    const auto peer_at = [&](std::uint64_t tip, const Hash& id) {
+        PeerSyncData d;
+        d.current_height = tip + 1;
+        d.top_id = id;
+        d.top_version = REG_MAJOR;
+        idx.on_peer_sync_data(f.them, d);
+    };
+    peer_at(8, f.main_ids[7]);
+    checkf(idx.sync_state().synced && told() == 0, "told: set-up: synced with a peer at our tip, and nothing told yet");
+
+    const std::vector<BlockEntry> rival = build_branch(idx, f.main_ids[6], 7, 2, /*salt_base=*/11);
+    const OfferResult beside = idx.offer_block(&f.them, rival[0], /*own_mined=*/false);
+    const std::uint64_t n_beside = told();
+    checkf(beside.outcome == OfferOutcome::StoredAsAlt && n_beside == 0,
+           "told: a block beside the chain is not told (%s, told %llu)", to_string(beside.outcome), static_cast<ull>(n_beside));
+    const OfferResult over = idx.offer_block(&f.them, rival[1], /*own_mined=*/false);
+    const std::uint64_t n_over = told();
+    checkf(over.outcome == OfferOutcome::Reorged && n_over == 1,
+           "told: a switch to a branch of two is told once, for its last block (%s, told %llu)", to_string(over.outcome),
+           static_cast<ull>(n_over));
+    checkf(told_before_own == 0 && events_before_own > 0,
+           "told: after the chain's events and after the sinks put there before (told by then %llu, events out %zu)",
+           static_cast<ull>(told_before_own), events_before_own);
+
+    const std::vector<BlockEntry> batch = build_branch(idx, f.tip_id(), 9, 3, /*salt_base=*/21);
+    idx.on_objects(f.them, std::vector<BlockEntry>(batch), {}, 13);
+    const std::uint64_t n_batch = told();
+    checkf(f.tip_height() == 12 && n_batch == 1,
+           "told: three blocks in one answer are told once, for the last of them (tip %llu, told %llu)", static_cast<ull>(f.tip_height()),
+           static_cast<ull>(n_batch));
+
+    // the threads that connect a block beside the verify thread's
+    const std::vector<BlockEntry> two = build_branch(idx, f.tip_id(), 12, 2, /*salt_base=*/31);
+    OfferOutcome ctx = OfferOutcome::Rejected;
+    std::thread([&] { ctx = idx.offer_block(nullptr, two[0], /*own_mined=*/false).outcome; }).join();
+    const std::uint64_t n_ctx = told();
+    checkf(ctx == OfferOutcome::Connected && n_ctx == 1,
+           "told: a block that came with a pool peer's share, on that peer's thread, is told (%s, told %llu)", to_string(ctx),
+           static_cast<ull>(n_ctx));
+    bool own_ok = false;
+    std::string why;
+    std::thread([&] { own_ok = idx.submit_own_block(two[1], why); }).join();
+    const std::uint64_t n_own = told();
+    checkf(own_ok && n_own == 1, "told: a block of our own, on the thread that hands it in, is told (told %llu) %s",
+           static_cast<ull>(n_own), why.c_str());
+
+    // the peer stays on the block under our own one for the index's own bound: our fork is given up
+    peer_at(13, id_of(two[0]));
+    (void)idx.check_own_fork(0);
+    const bool given_up = idx.check_own_fork(f.opts.own_fork_bound_ms);
+    const std::uint64_t n_back = told();
+    checkf(given_up && f.tip_height() == 13 && n_back == 0,
+           "told: a tip that goes back, with no new block, is not told (given up %d, tip %llu, told %llu)", given_up ? 1 : 0,
+           static_cast<ull>(f.tip_height()), static_cast<ull>(n_back));
+
+    // three blocks behind the peer, and one after the other
+    const std::vector<BlockEntry> late = build_branch(idx, f.tip_id(), 13, 3, /*salt_base=*/41);
+    peer_at(16, id_of(late[2]));
+    const bool behind = !idx.sync_state().synced;
+    std::vector<std::uint64_t> n_late;
+    for (const BlockEntry& e : late) {
+        idx.on_new_block(f.them, BlockEntry(e), 17, /*fluffy=*/false);
+        n_late.push_back(told());
+    }
+    checkf(behind && n_late[0] == 0 && n_late[1] == 0,
+           "told: no block of a follower that catches up is told (behind %d; told %llu, %llu)", behind ? 1 : 0,
+           static_cast<ull>(n_late[0]), static_cast<ull>(n_late[1]));
+    checkf(idx.sync_state().synced && f.tip_height() == 16 && n_late[2] == 1,
+           "told: the block that ends the catch-up is told (tip %llu, told %llu)", static_cast<ull>(f.tip_height()),
+           static_cast<ull>(n_late[2]));
+
+    // the conditions one by one, on the contracts' fake: an index gives some of these events only when two threads hand it
+    // blocks at once. Its tip is a block at height 8; the older one is at 7
+    pbn::ServeWake w;
+    fakes::FakeChain c;
+    node::ChainMainBlock row;
+    row.height = 8;
+    row.id = tag_id(8);
+    c.rows.push_back(row);
+    c.state.synced = true;
+    pbn::tell_new_blocks(c, w);
+    const auto raise = [&](BlockTxEvent::Kind kind, std::uint64_t height) {
+        BlockTxEvent e;
+        e.kind = kind;
+        e.height = height;
+        e.block_id = tag_id(height);
+        const std::uint64_t before = w.seen();
+        c.emit_tx(e);
+        return w.seen() - before;
+    };
+    const std::uint64_t tip = raise(BlockTxEvent::Kind::Connected, 8), taken = raise(BlockTxEvent::Kind::Disconnected, 8),
+                        older = raise(BlockTxEvent::Kind::Connected, 7);
+    c.state.synced = false;
+    const std::uint64_t unsynced = raise(BlockTxEvent::Kind::Connected, 8);
+    c.state.synced = true;
+    c.rows.clear();
+    const std::uint64_t bare = raise(BlockTxEvent::Kind::Connected, 8);
+    checkf(tip == 1, "told: a connected block that is the tip of a synced follower is told (%llu)", static_cast<ull>(tip));
+    checkf(taken == 0, "told: a block taken back is not told, though it is the tip again by then (%llu)",
+           static_cast<ull>(taken));
+    checkf(older == 0 && bare == 0,
+           "told: a block that is not the tip by then is not told, nor one where there is no tip (%llu, %llu)", static_cast<ull>(older),
+           static_cast<ull>(bare));
+    checkf(unsynced == 0, "told: the tip of a follower that is not synced is not told (%llu)", static_cast<ull>(unsynced));
+}
+
 int main() {
     test_young_window();
     test_follow_after_race_loss();
@@ -2519,6 +2661,7 @@ int main() {
     test_next_key_for_the_best_tip();
     test_fence_on_default_rows();
     test_median_with_seed();
+    test_new_block_told();
 
     std::printf("xmr_native_reorg_follow_kat: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
