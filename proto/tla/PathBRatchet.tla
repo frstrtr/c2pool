@@ -152,14 +152,15 @@ Step1(s, act, rd) ==
                  !.rc = IF Ctl = "NoRulesCur" THEN s.rc ELSE rd,
                  !.y1 = s.y2, !.y2 = 0,
                  !.J  = [i \in 1..WR + NW |-> Max(s.J[i] - 1, 0)]]
-\* the tally of rs_step (pathb_ratchet_state.hpp): only a ballot naming ec + 1 is a yes; a ballot naming any other
-\* epoch is a no, counted in all only; y2 is never added to
+\* CONTROL: the earlier tally, not the one of the code: a ballot naming ec + 1 or any later epoch is a yes, and one
+\* naming ec + 2 or later is counted in y2 too
 AddP(s, w, b) == [s EXCEPT !.all = s.all + w,
-                           !.y1  = s.y1 + (IF b = s.ec + 1 THEN w ELSE 0)]
+                           !.y1  = s.y1 + (IF b >= s.ec + 1 THEN w ELSE 0),
+                           !.y2  = s.y2 + (IF b >= s.ec + 2 THEN w ELSE 0)]
 Step2(s, P) == LET s1 == AddP(s, P[1].w, P[1].b) IN IF Len(P) = 2 THEN AddP(s1, P[2].w, P[2].b) ELSE s1
-\* window_level (pathb_ratchet_state.hpp): 1 when all > 0 and 4 y1 >= 3 all, else 0; no window stepped by rs_step
-\* reaches 2
-Lvl(s) == IF s.all > 0 /\ 4 * s.y1 >= 3 * s.all THEN 1 ELSE 0
+\* CONTROL: the level under the earlier tally: 2 when 4 y2 >= 3 all, else 1 when 4 y1 >= 3 all, else 0
+Lvl(s) == IF s.all > 0 /\ 4 * s.y2 >= 3 * s.all THEN 2
+          ELSE IF s.all > 0 /\ 4 * s.y1 >= 3 * s.all THEN 1 ELSE 0
 \* at a window end the kept levels shift and the newest takes the window's level; the remembered levels shift too
 \* and the newest of them takes the kept level that leaves
 Step3(s, y) == IF (y + 1) % L = 0
