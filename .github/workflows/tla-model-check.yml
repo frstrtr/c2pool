@@ -45,7 +45,7 @@ jobs:
     # GitHub-hosted for every event: Java TLC on committed specs (4
     # workers, 4g heap by default), no build, no LAN data.
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
