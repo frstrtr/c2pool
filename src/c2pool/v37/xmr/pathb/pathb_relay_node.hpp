@@ -1250,7 +1250,7 @@ public:
                 std::lock_guard<std::mutex> lk(pmtx_);
                 peers_.erase(p);
             }
-            book_.mark_failed(host, port, clock_.wall_s());
+            book_.mark_failed(host, port, clock_.wall_s(), hello_link_stands() && !seed(host, port));
         };
         receive(p, f);
         if (gone) end();
@@ -1325,6 +1325,19 @@ public:
         std::lock_guard<std::mutex> lk(pmtx_);
         const auto it = peers_.find(p);
         return it != peers_.end() && it->second.hello_ok;
+    }
+    // A link other than `except` (0: any) that has said HELLO stands, dialed or accepted. While none does this node's own
+    // network may be away, and a failed dial does not count against its address (PeerBook::mark_failed). Asked before tmtx_
+    // is taken, not under it.
+    bool hello_link_stands(std::uint64_t except = 0) const {
+        std::lock_guard<std::mutex> lk(pmtx_);
+        return std::any_of(peers_.begin(), peers_.end(),
+                           [except](const auto& kv) { return kv.first != except && kv.second.hello_ok; });
+    }
+    // An address of the bootstrap list (no lock: the options do not change). A failed dial never counts against it, beside a
+    // link either: a link to a node near by can stand while the rest of the network is away.
+    bool seed(const std::string& h, std::uint16_t pt) const {
+        return std::any_of(o_.seeds.begin(), o_.seeds.end(), [&](const auto& s) { return s.first == h && s.second == pt; });
     }
     std::vector<std::uint64_t> ready_peers() const {
         std::lock_guard<std::mutex> lk(pmtx_);
@@ -1686,11 +1699,13 @@ private:
         const std::uint32_t sh = std::min<std::uint32_t>(t.prehello_fails - 1, 6);
         return std::min(cap, 1 << sh);
     }
-    // A dial target whose link is gone: redialed after the pre-HELLO backoff (tmtx_ held).
-    void release_target_locked(Target& t) {
+    // A dial target whose link is gone: redialed after the pre-HELLO backoff (tmtx_ held). `standing`: what
+    // hello_link_stands() said before the lock.
+    void release_target_locked(Target& t, bool standing) {
         t.pid = 0;
         t.gone_ms = 0;
-        if (o_.discovery && !t.hello_seen) book_.mark_failed(t.host, t.port, clock_.wall_s());
+        if (o_.discovery && !t.hello_seen)
+            book_.mark_failed(t.host, t.port, clock_.wall_s(), standing && !seed(t.host, t.port));
         t.next_try_ms = now_ms() + static_cast<std::uint64_t>(prehello_delay_s(t)) * 1000;
         t.hello_seen = false;
         t.hello_timed_out = false;
@@ -2287,6 +2302,7 @@ private:
     // `had`: this down event removed the peer's record (the meter counted the link down there).
     void on_peer_down(std::uint64_t p, std::uint64_t src, bool had) {
         if (had) release_src_(src);
+        const bool standing = hello_link_stands();
         {
             std::lock_guard<std::mutex> lk(vmtx_);
             strikes_by_peer_.erase(p);
@@ -2309,7 +2325,7 @@ private:
         {
             std::lock_guard<std::mutex> lk(tmtx_);
             for (Target& t : targets_)
-                if (t.pid == p) release_target_locked(t);
+                if (t.pid == p) release_target_locked(t, standing);
         }
         post([this, p] {
             const NodeGuard g(*this);
@@ -5432,6 +5448,7 @@ private:
         const std::map<std::string, std::uint64_t> aliased =
                 o_.discovery ? linked_node_keys() : std::map<std::string, std::uint64_t>{};
         std::vector<std::pair<std::string, std::uint64_t>> named;
+        const bool standing = hello_link_stands();
         {
             std::lock_guard<std::mutex> lk(tmtx_);
             // a comparison began: a bootstrap address not tried yet is dialled now (one link, as a learned one); the book
@@ -5455,7 +5472,7 @@ private:
                     // its down event releases it; one not run within hello_timeout_ms releases it here
                     if (t.gone_ms == 0) t.gone_ms = now;
                     if (now - t.gone_ms < o_.hello_timeout_ms) continue;
-                    release_target_locked(t);
+                    release_target_locked(t, standing);
                 }
                 if (t.self) continue;
                 if (t.pid == 0 && now >= t.next_try_ms) {
@@ -5476,6 +5493,7 @@ private:
             note_tried_locked(k);
         }
         for (std::size_t i : due) {
+            if (!running_) break;  // stop() waits for this pass: no further dial
             std::string host;
             std::uint16_t port = 0;
             {
@@ -5493,6 +5511,7 @@ private:
             dial_host_.clear();
             dial_port_ = 0;
             const bool hello_now = pid != 0 && hello_ok(pid);
+            const bool other = hello_link_stands(pid);  // a link other than this dial's own
             std::lock_guard<std::mutex> lk(tmtx_);
             if (pid == 0 || !links_.has_peer(pid)) note_tried_locked(rly::peer_key(host, port));
             if (i >= targets_.size()) continue;
@@ -5508,12 +5527,13 @@ private:
                 } else {
                     t.next_try_ms = now_ms() + static_cast<std::uint64_t>(prehello_delay_s(t)) * 1000;
                     t.hello_seen = false;
-                    if (o_.discovery && !hello_now) book_.mark_failed(host, port, clock_.wall_s());
+                    if (o_.discovery && !hello_now)
+                        book_.mark_failed(host, port, clock_.wall_s(), other && !seed(host, port));
                 }
                 if (t.learned) t.used = true;
             } else {
                 st_.dial_fail++;
-                if (o_.discovery) book_.mark_failed(t.host, t.port, clock_.wall_s());
+                if (o_.discovery) book_.mark_failed(t.host, t.port, clock_.wall_s(), other && !seed(t.host, t.port));
                 if (t.learned) t.used = true;
                 t.next_try_ms = now_ms() + static_cast<std::uint64_t>(t.backoff_s) * 1000;
                 t.backoff_s = std::min(60, t.backoff_s * 2);
@@ -5972,7 +5992,13 @@ private:
             }
         }
         if (dialing_ && !partitioned_ && out < o_.max_outbound) {
-            const auto c = book_.dial_candidates(o_.max_outbound - out, now, skip);
+            std::set<std::string> boot;  // the bootstrap list: these take turns with the good ones
+            for (const auto& [h, pt] : o_.seeds) boot.insert(rly::peer_key(h, pt));
+            const auto c = book_.dial_candidates(o_.max_outbound - out, now, skip, boot);
+            // a bootstrap address that left the book, by its age or by the cap, is learned again, for the next pass. One the
+            // book holds stays as it is, with its pause.
+            for (const auto& [h, pt] : o_.seeds)
+                if (!book_.contains(h, pt)) book_.learn(h, pt, now, now);
             std::lock_guard<std::mutex> lk(tmtx_);
             for (const rly::PeerRecord& r : c) {
                 Target t;

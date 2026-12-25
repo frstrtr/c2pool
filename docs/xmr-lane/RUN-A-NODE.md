@@ -463,7 +463,7 @@ What the flags do:
 | `--relay-listen <host:port>` | accept relay connections from other pool nodes |
 | `--relay-peer <host:port>` | dial a pool node. Repeat it for more peers. |
 | `--join-min-peers <n>` | pool nodes this node must be linked to before it takes over the pool's payout state (default 2) |
-| `--no-relay-bootstrap` | do not dial the network's bootstrap peers (see [BOOTSTRAP-NODES.md](BOOTSTRAP-NODES.md)) |
+| `--no-relay-bootstrap` | do not dial the network's bootstrap peers (see [BOOTSTRAP-NODES.md](BOOTSTRAP-NODES.md)). Then name a `--relay-peer` outside your own network. Without the list a node forgets the pool nodes that it cannot reach for some ten minutes while a link to a node near by stands, and a plain restart does not bring them back. |
 | `--relay-discovery <on\|off>` | ask the peers for more peers, keep a list of them and dial them (default on) |
 | `--payout-address <addr>` | the payee of the in-process miner's jobs |
 | `--stratum-bind-host <ip>`, `--stratum-port <p>` | where miners connect (default `127.0.0.1:3333`) |
@@ -967,7 +967,7 @@ The lines to watch:
 | `window: payees=... floor-left-out=<n> floor-left-out-work=<w>` | the split of the block this node works on: the addresses it pays, and how many it leaves out because their whole part is too small to spend, with their work together in hashes. The others share that part. Such an address is paid again as soon as its part is large enough. The log names none of them. The web view has the same two numbers under `floor_left_out`. `shortened-to-fit=1`: the block would have had more payouts than fit in it, so the oldest shares are not paid by this one. |
 | `template <n>: tip=... x=... h=... d=... R=... n_tx=...` | a new template: the carrier tip it builds on, the Monero height `h`, the pool's `d`, the reward `R`, the transactions |
 | `found h=... id=... landed=...` | a Monero block found on this node's job |
-| `relay: peers in= out= ready= ... hello ok= rej= ...` | relay links to other pool nodes. `ready` should equal your peer count. |
+| `relay: peers in= out= ready= ... hello ok= rej= ...` | relay links to other pool nodes. `ready` should equal your peer count. When your own network was away, the node links again by itself, as a rule within six minutes of its return: it needs no restart. |
 | `stratum: conns= ... own receipts=` | miner connections and the shares this node booked |
 | `miners' door: not checked busy= ... bans= ... refused banned= no-place=` | since the start: shares that went unchecked, connections that were banned or refused ([what a miner is told](#73-what-a-miner-is-told-and-when-it-is-turned-away)). `busy` grows: the miners send more than this node can check. `no-place` grows: all places are taken. `wait for this node's hash=<n>` at its end: see the next row |
 | `ALARM: this node could not compute a share's RandomX hash ...` | the machine has no memory for the hash (some 256 MB for its cache), or the hash engine failed. The shares wait and are tried again; `this node computes RandomX hashes again` says that none waits any more. When it lasts, free memory or restart the node: a clean stop keeps the shares |

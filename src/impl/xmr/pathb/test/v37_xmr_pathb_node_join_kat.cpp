@@ -138,6 +138,24 @@
 //   oldserve   the pool's first node gone: a joined node serves the bins below
 //              its first leaf as that one did, a newcomer joins with it alone,
 //              and the next one with the newcomer, started again;
+//   netaway    a node whose own network goes away for a night keeps the
+//              addresses of its book and dials them, and is linked again by
+//              itself when the network is back;
+//   netstart   the same, started again in the outage, from its saved book alone;
+//   bootagain  beside a link that stands all the time a dead address of the saved
+//              book leaves it; a bootstrap address, silent as long, stays, and is
+//              linked again when it answers;
+//   bootaged   a bootstrap address that left the book by its age is learned again
+//              at the next pass, beside a link, beside none, and while another
+//              address is due;
+//   bootpair   two nodes linked to each other, the network outside away: both
+//              are linked to the bootstrap addresses again when it is back;
+//   placefail  the places where a failed dial is booked, which links beside it
+//              make it count, and that none counts against a bootstrap address;
+//   stopdial   a node stopped while it dials: no other address of that pass is
+//              dialled;
+//   refusedaway  an address that answers with other lane rules while no other
+//              link stands, its HELLO judged before the link's end or after it;
 //   oldkept    a whole node that takes the joiner path keeps its bodies below
 //              the adopted chain's first leaf, over a failed write as well.
 // Shards and their gather: pathb_kat_shard.hpp.
@@ -3865,13 +3883,26 @@ struct WaitLinks final : MultiServerLinks {
     std::map<std::uint64_t, std::string> from;  // accepted: the peer's host
     std::map<std::uint64_t, std::uint16_t> port;  // the port a peer's HELLO announces
     std::set<std::uint64_t> mute;  // peers whose HELLO is held back
+    std::set<std::uint64_t> brief;  // peers whose link ends before the dial returns
     std::vector<std::string> dials;
+    std::function<void()> in_dial;  // runs inside each dial (unset: nothing)
+    // the peers that are a second node under test: its links, and the peer this node is there
+    std::map<std::uint64_t, std::pair<WaitLinks*, std::uint64_t>> wire;
     std::uint64_t dial(const std::string& host, std::uint16_t p) override {
         dials.push_back(host + ":" + std::to_string(p));
+        if (in_dial) in_dial();
         const auto it = at.find(dials.back());
         if (it == at.end() || up.count(it->second) != 0) return 0;
         connect(it->second);
+        if (brief.count(it->second) != 0) disconnect(it->second);
         return it->second;
+    }
+    bool send_to(std::uint64_t p, const std::vector<std::uint8_t>& f) override {
+        const auto w = wire.find(p);
+        if (w == wire.end()) return MultiServerLinks::send_to(p, f);
+        if (up.count(p) == 0) return false;
+        if (!f.empty()) w->second.first->inbox.emplace_back(w->second.second, f);
+        return true;
     }
     std::string remote_ip(std::uint64_t p) const override {
         const auto it = from.find(p);
@@ -3880,6 +3911,8 @@ struct WaitLinks final : MultiServerLinks {
     void connect(std::uint64_t p) {
         up.insert(p);
         event(p, true);
+        if (const auto w = wire.find(p); w != wire.end() && w->second.first->up.count(w->second.second) == 0)
+            w->second.first->connect(w->second.second);  // the other end of the same link
     }
     // The HELLO of the server behind `p`, as it says it now; said after it was held back.
     std::vector<std::uint8_t> hello_of(std::uint64_t p) const {
@@ -4727,6 +4760,435 @@ void waitfallback() {
     }
     check(rx <= blobs.size(), "waitfallback: the same headers over two links are hashed once (" + std::to_string(rx) + " of " +
                                       std::to_string(blobs.size()) + ")");
+}
+
+// ---------------------------------------------------------------------------
+// netaway, netstart, bootagain, bootaged, bootpair, placefail, stopdial, refusedaway: a node whose own network was away dials
+// the pool's nodes again by itself. They run on the rig's clock, one pass a second. The numbers are the limits of the book (8
+// failures, pauses of 5 s doubled). A pass hands an address that is due out and the next one dials it, so a dial comes a
+// second after its pause.
+// kLongest: the longest pause before a drop, the one after max_fails - 1 failures (320 s). kEight: the passes in which an
+// address due at once is dialled max_fails times: the pauses between them (635 s), a pass for each dial and one before the
+// first. kNight: max_fails times the cap of a pause (28,800 s). kOther: a second port on a host.
+// ---------------------------------------------------------------------------
+constexpr pb::rly::PeerBook::Limits kBook{};
+constexpr std::uint64_t kLongest = kBook.backoff_base_s << (kBook.max_fails - 2);
+constexpr std::uint64_t kEight = kBook.backoff_base_s * ((1u << (kBook.max_fails - 1)) - 1) + kBook.max_fails + 1;
+constexpr std::uint64_t kNight = kBook.max_fails * kBook.backoff_cap_s;
+constexpr std::uint16_t kOther = kPort + 1;
+
+// `n` passes; the seconds at which `host` was dialled in them.
+std::vector<std::uint64_t> dial_times(WaitRig& w, const char* host, std::uint64_t n) {
+    std::vector<std::uint64_t> at;
+    for (std::uint64_t i = 0; i < n; ++i) {
+        const std::size_t before = w.links.dials.size();
+        w.second();
+        for (std::size_t k = before; k < w.links.dials.size(); ++k)
+            if (w.links.dials[k] == at_port(host)) at.push_back(w.h.now);
+    }
+    return at;
+}
+// The longest time between two of them.
+std::uint64_t longest_wait(const std::vector<std::uint64_t>& at) {
+    std::uint64_t longest = 0;
+    for (std::size_t i = 1; i < at.size(); ++i) longest = std::max(longest, at[i] - at[i - 1]);
+    return longest;
+}
+// What the book holds of host:port: one record, or none.
+std::vector<pb::rly::PeerRecord> in_book(const WaitRig& w, const char* host, std::uint16_t port = kPort) {
+    std::vector<pb::rly::PeerRecord> v = w.relay->book().records();
+    std::erase_if(v, [&](const pb::rly::PeerRecord& r) { return r.host != host || r.port != port; });
+    return v;
+}
+
+// netaway: the node is linked to both addresses of its bootstrap list when its network goes away for a night: the links end
+// and no dial gets through. Both addresses stay in the book as they were and are dialled after every pause. The network
+// comes back right after a failed dial, the worst moment: both are linked within the longest pause and two passes.
+void netaway() {
+    WaitRig w;
+    const std::unique_ptr<KatNode> F = chain_of(w.net, kBatch, 860000);
+    const std::uint64_t f = w.serve(*F), hh = w.serve(*F);
+    const std::map<std::string, std::uint64_t> there{{at_port(kHostF), f}, {at_port(kHostH), hh}};
+    w.links.at = there;
+    const bool started = w.start(true, [](pb::PathbRelayOptions& o) {
+        o.discovery = true;
+        o.seeds = {{kHostF, kPort}, {kHostH, kPort}};
+    });
+    (void)dial_times(w, kHostF, 2);
+    check(started && w.relay->ready_peers().size() == 2, "netaway: setup (both bootstrap addresses are linked)");
+    w.links.at.clear();
+    w.links.disconnect(f);
+    w.links.disconnect(hh);
+    w.links.run();
+    const std::vector<pb::rly::PeerRecord> was = w.relay->book().records();
+    const std::vector<std::uint64_t> at = dial_times(w, kHostF, kNight);
+    const std::uint64_t longest = longest_wait(at);
+    check(was.size() == 2 && w.relay->book().records() == was,
+          "netaway: after a night alone the book holds both addresses, their records as they were (" +
+                  std::to_string(w.relay->book().size()) + " of " + std::to_string(was.size()) + ")");
+    check(at.size() > kBook.max_fails && longest == kLongest + 1,
+          "netaway: the address is dialled all night, " + std::to_string(at.size()) + " times, no wait longer than " +
+                  std::to_string(longest) + " s (" + std::to_string(kLongest) + " and the pass)");
+    for (std::uint64_t i = 0; i < 2 * kLongest && dial_times(w, kHostF, 1).empty(); ++i) {
+    }
+    w.links.at = there;
+    std::uint64_t waited = 0;
+    while (waited < 2 * kLongest && w.relay->ready_peers().size() < 2) {
+        w.second();
+        ++waited;
+    }
+    check(w.relay->ready_peers().size() == 2 && waited <= kLongest + 2,
+          "netaway: the network is back right after a failed dial: both are linked " + std::to_string(waited) + " s later");
+}
+
+// netstart: the node is started again while its network is away. It has the book it saved at its stop and no bootstrap list,
+// so the book alone brings it back. No failure of F's address counted before the outage, and max_fails - 1 of H's: one more
+// that counts would drop it. The outage goes on for kEight passes before the stop and as long after the start. Both were
+// seen at the second the rig's clock begins with (1000).
+void netstart() {
+    const std::vector<pb::rly::PeerRecord> was{{kHostF, kPort, 1000, 1000, true, 0},
+                                               {kHostH, kPort, 1000, 1000, true, kBook.max_fails - 1}};
+    std::vector<pb::rly::PeerRecord> saved = was;
+    std::uint64_t now = 0;
+    for (const bool again : {false, true}) {
+        WaitRig w;
+        if (again) w.h.now = now;
+        const std::unique_ptr<KatNode> F = chain_of(w.net, kBatch, 860000);
+        const std::uint64_t f = w.serve(*F), hh = w.serve(*F);
+        const bool started = w.start(true, [&saved](pb::PathbRelayOptions& o) {
+            o.discovery = true;
+            o.book_load = saved;
+            o.book_save = [&saved](const std::vector<pb::rly::PeerRecord>& v) { saved = v; };
+        });
+        const std::size_t n = dial_times(w, kHostF, kEight).size();
+        if (!again) {
+            w.relay->stop();
+            now = w.h.now;
+            check(started && n == kBook.max_fails && saved == was,
+                  "netstart: the book saved in the outage holds both addresses with their counts (" +
+                          std::to_string(saved.size()) + ", after " + std::to_string(n) + " dials in vain)");
+            continue;
+        }
+        w.links.at = {{at_port(kHostF), f}, {at_port(kHostH), hh}};
+        (void)dial_times(w, kHostF, kLongest + 2);
+        check(started && n == kBook.max_fails && w.relay->ready_peers().size() == 2,
+              "netstart: started again from that book it dials on (" + std::to_string(n) +
+                      " times in vain), and is linked to both when the network is back");
+    }
+}
+
+// bootagain: a neighbour's link stands all the time: an accepted one, one whose HELLO names its port (the book takes its
+// address, F's), or the one dialled to F's address. Beside it two addresses are silent: the bootstrap address X, and one of
+// the saved book that is not on the list, X's host at another port. The first dial to each comes before that link's HELLO and
+// does not count. The next max_fails to the second one do, and it leaves the book; for an hour more, the cap of a pause, it
+// stays out. X stays as it was and is dialled on. Then X answers, right after a failed dial, the worst moment: it is linked
+// within the longest pause and two passes.
+void bootagain() {
+    const char* const what[] = {"an accepted link", "an accepted link that names its port", "a dialled link"};
+    const std::string dead = std::string(kHostX) + ":" + std::to_string(kOther);
+    for (const int how : {0, 1, 2}) {
+        WaitRig w;
+        const std::unique_ptr<KatNode> F = chain_of(w.net, kBatch, 860000);
+        const std::uint64_t f = w.serve(*F), x = w.serve(*F);
+        if (how == 1) w.links.port = {{f, kPort}};
+        if (how == 2) w.links.at = {{at_port(kHostF), f}};
+        w.links.from = {{f, kHostF}};
+        const bool started = w.start(true, [how](pb::PathbRelayOptions& o) {
+            o.discovery = true;
+            o.seeds = {{kHostX, kPort}};
+            o.book_load.push_back({kHostX, kOther, 1000, 1000, true, 0});
+            if (how == 2) o.book_load.push_back({kHostF, kPort, 1000, 1000, true, 0});
+        });
+        const auto dials = [&w](const std::string& to) { return std::count(w.links.dials.begin(), w.links.dials.end(), to); };
+        (void)dial_times(w, kHostX, 2);
+        if (how != 2) {
+            w.links.connect(f);
+            w.links.run();
+        }
+        const bool linked = w.relay->ready_peers() == std::vector<std::uint64_t>{f} && dials(dead) == 1;
+        const std::vector<pb::rly::PeerRecord> was = in_book(w, kHostX);
+        const std::vector<std::uint64_t> at = dial_times(w, kHostX, kEight + kBook.backoff_cap_s);
+        const auto n = dials(dead) - 1;
+        check(started && linked && n == kBook.max_fails && in_book(w, kHostX, kOther).empty(),
+              std::string("bootagain: beside ") + what[how] + ": the dead address of the saved book is out after " +
+                      std::to_string(n) + " dials that count, and stays out");
+        check(was.size() == 1 && in_book(w, kHostX) == was && at.size() > kBook.max_fails && longest_wait(at) == kLongest + 1,
+              std::string("bootagain: beside ") + what[how] + ": the bootstrap address, silent as long, stays as it was and is " +
+                      "dialled on, " + std::to_string(at.size()) + " times, no wait longer than " +
+                      std::to_string(longest_wait(at)) + " s (" + std::to_string(kLongest) + " and the pass)");
+        for (std::uint64_t i = 0; i < 2 * kLongest && dial_times(w, kHostX, 1).empty(); ++i) {
+        }
+        w.links.at[at_port(kHostX)] = x;
+        std::uint64_t waited = 0;
+        while (waited < 2 * kLongest && !w.relay->hello_ok(x)) {
+            w.second();
+            ++waited;
+        }
+        check(w.relay->ready_peers() == std::vector<std::uint64_t>{f, x} && waited <= kLongest + 2
+                      && dials(at_port(kHostF)) == (how == 2 ? 1 : 0),
+              std::string("bootagain: beside ") + what[how] + ": the bootstrap address answers right after a failed dial: " +
+                      "linked " + std::to_string(waited) + " s later, the link beside it stood all the time");
+    }
+}
+
+// bootaged: the bootstrap address X leaves the book by its age. It is learned again at the next pass, handed out in the one
+// after it and dialled in the third. The age is set to the longest pause: X, silent from the start, is out at the next look
+// for old addresses (one a minute). Beside it stands a link from H's host, which names no port. Or that one and a link
+// from F's host that names its port and ends as X leaves, so that F's address, dead, is due in the pass that learns X. Or
+// none: the link from H's host ends as X leaves.
+void bootaged() {
+    const char* const what[] = {"beside a link", "beside a link, another address due", "beside no link"};
+    for (const int how : {0, 1, 2}) {
+        WaitRig w;
+        const std::unique_ptr<KatNode> F = chain_of(w.net, kBatch, 860000);
+        const std::uint64_t hh = w.serve(*F), f = w.serve(*F), x = w.serve(*F);
+        w.links.from = {{hh, kHostH}, {f, kHostF}};
+        w.links.port = {{f, kPort}};
+        const bool started = w.start(true, [](pb::PathbRelayOptions& o) {
+            o.discovery = true;
+            o.seeds = {{kHostX, kPort}};
+            o.book_limits.candidate_ttl_s = kLongest;
+        });
+        (void)dial_times(w, kHostX, 2);
+        w.links.connect(hh);
+        if (how == 1) w.links.connect(f);
+        w.links.run();
+        const bool linked = w.relay->ready_peers().size() == (how == 1 ? 2u : 1u);
+        for (std::uint64_t i = 0; i < 2 * kLongest && !in_book(w, kHostX).empty(); ++i) w.second();
+        const bool out = in_book(w, kHostX).empty();
+        if (how == 1) w.links.disconnect(f);
+        if (how == 2) w.links.disconnect(hh);
+        w.links.at = {{at_port(kHostX), x}};
+        w.links.run();
+        std::uint64_t passes = 0;
+        while (passes < kLongest && !w.relay->hello_ok(x)) {
+            w.second();
+            ++passes;
+        }
+        check(started && linked && out && w.relay->hello_ok(x) && passes == 3,
+              std::string("bootaged: ") + what[how] + ": a bootstrap address that left the book by its age is learned again " +
+                      "and linked, after " + std::to_string(passes) + " passes");
+    }
+}
+
+// bootpair: two nodes, both under test, both with the bootstrap list F and H. A has B as its fixed peer (at X's address), and
+// their link is a real one: what one relay sends the other receives, addresses too. The network outside them is away for
+// three times kEight passes: an address that leaves both books at once, or leaves one and comes back once from the other, has
+// left by then, and one that a book learned again is not the record it was. When the outside is back both nodes are linked to
+// both addresses within the longest pause and two passes, no node was started again, and the two are linked by the one link
+// that A dialled at the start.
+void bootpair() {
+    WaitRig a, b;
+    const std::unique_ptr<KatNode> Fa = chain_of(a.net, kBatch, 860000), Fb = chain_of(b.net, kBatch, 860000);
+    const std::uint64_t f = a.serve(*Fa), hh = a.serve(*Fa), other = hh + 1;  // `other`: the other node, at each of them
+    const bool same = b.serve(*Fb) == f && b.serve(*Fb) == hh;
+    a.links.wire[other] = {&b.links, other};
+    b.links.wire[other] = {&a.links, other};
+    a.links.at = {{at_port(kHostX), other}};
+    b.links.from = {{other, "10.0.4.9"}};
+    const auto start = [](WaitRig& w, bool dials) {
+        return w.start(true, [dials](pb::PathbRelayOptions& o) {
+            o.discovery = true;
+            o.seeds = {{kHostF, kPort}, {kHostH, kPort}};
+            if (dials) o.peers = {{kHostX, kPort}};
+        });
+    };
+    const bool started = start(a, true) && start(b, false);
+    // a pass of each node, then the frames of both links until none is left
+    const auto passes = [&](std::uint64_t n) {
+        for (std::uint64_t i = 0; i < n; ++i) {
+            for (WaitRig* w : {&a, &b}) {
+                w->h.now += 1;
+                w->relay->tick();
+            }
+            do {
+                a.links.run();
+                b.links.run();
+            } while (!a.links.inbox.empty() || !b.links.inbox.empty());
+        }
+    };
+    const std::map<std::string, std::uint64_t> there{{at_port(kHostF), f}, {at_port(kHostH), hh}};
+    const auto outside = [&](bool back) {
+        for (WaitRig* w : {&a, &b})
+            for (const auto& [to, p] : there) {
+                if (back) {
+                    w->links.at[to] = p;
+                } else {
+                    w->links.at.erase(to);
+                    w->links.disconnect(p);
+                }
+            }
+    };
+    const auto all = [&] {
+        const std::vector<std::uint64_t> want{f, hh, other};
+        return a.relay->ready_peers() == want && b.relay->ready_peers() == want;
+    };
+    const auto held = [&] {
+        std::vector<pb::rly::PeerRecord> v;
+        for (const WaitRig* w : {&a, &b})
+            for (const char* host : {kHostF, kHostH})
+                for (const pb::rly::PeerRecord& r : in_book(*w, host)) v.push_back(r);
+        return v;
+    };
+    outside(true);
+    passes(2);
+    check(same && started && all(), "bootpair: setup (each node is linked to both bootstrap addresses and to the other node)");
+    outside(false);
+    const std::vector<pb::rly::PeerRecord> was = held();
+    passes(3 * kEight);
+    const std::vector<pb::rly::PeerRecord> now = held();
+    const bool alone = a.relay->ready_peers() == std::vector<std::uint64_t>{other}
+                       && b.relay->ready_peers() == std::vector<std::uint64_t>{other};
+    check(alone && was.size() == 4 && now == was,
+          "bootpair: the outside away, the two linked to each other: both books keep both addresses as they were (" +
+                  std::to_string(now.size()) + " of 4" + (now == was ? "" : ", not as they were") + ")");
+    outside(true);
+    std::uint64_t waited = 0;
+    for (; waited < 2 * kLongest && !all(); ++waited) passes(1);
+    check(all() && waited <= kLongest + 2
+                  && std::count(a.links.dials.begin(), a.links.dials.end(), at_port(kHostX)) == 1,
+          "bootpair: the outside is back: both nodes are linked to both addresses " + std::to_string(waited) +
+                  " s later, and their own link never ended");
+}
+
+// placefail: the places where a failed dial is booked, and which links beside it make it count. Four dead addresses of the
+// saved book, one for each place: the dial fails; the link ends before the dial returns; the link says no HELLO, and the node
+// ends it; the link is gone from the transport, and its down event does not come. Beside them no link, an accepted one that
+// has said no HELLO (up again at once when the node ends it), or one that has; and that one again, with the four on the
+// bootstrap list too. All four are dialled in the second pass. The last two are booked in the first pass more than
+// hello_timeout_ms (10 s) later, the 13th; by then the first two are dialled again, after the pause of 5 s.
+void placefail() {
+    const char* const dead[] = {"10.0.4.11", "10.0.4.12", "10.0.4.13", "10.0.4.14"};
+    const char* const what[] = {"a dial that fails", "a link that ends before the dial returns", "a link that says no HELLO",
+                                "a link that is gone, its down event late"};
+    const std::uint64_t n = 2 + pb::PathbRelayOptions{}.hello_timeout_ms / 1000 + 1;
+    std::vector<std::uint32_t> fails[4];  // by place: no link, one without a HELLO, one with it, that one and on the list
+    bool setup = true;
+    for (const int beside : {0, 1, 2, 3}) {
+        WaitRig w;
+        const std::unique_ptr<KatNode> F = chain_of(w.net, kBatch, 860000);
+        const std::uint64_t brief = w.serve(*F), mute = w.serve(*F), late = w.serve(*F), in = w.serve(*F);
+        w.links.at = {{at_port(dead[1]), brief}, {at_port(dead[2]), mute}, {at_port(dead[3]), late}};
+        w.links.from = {{in, kHostH}};
+        w.links.brief = {brief};
+        w.links.mute = {mute, late};
+        if (beside == 1) w.links.mute.insert(in);
+        const bool started = w.start(true, [&dead, beside](pb::PathbRelayOptions& o) {
+            o.discovery = true;
+            for (const char* d : dead) {
+                o.book_load.push_back({d, kPort, 1000, 1000, false, 0});
+                if (beside == 3) o.seeds.emplace_back(d, kPort);
+            }
+        });
+        for (std::uint64_t i = 0; i < n; ++i) {
+            if (beside != 0 && w.links.up.count(in) == 0) {
+                w.links.connect(in);
+                w.links.run();
+            }
+            w.second();
+            w.links.up.erase(late);
+        }
+        setup = setup && started && w.relay->hello_ok(in) == (beside >= 2);
+        for (int k = 0; k < 4; ++k) {
+            const std::vector<pb::rly::PeerRecord> r = in_book(w, dead[k]);
+            fails[k].push_back(r.empty() ? kBook.max_fails : r.front().fails);
+            const auto dials = std::count(w.links.dials.begin(), w.links.dials.end(), at_port(dead[k]));
+            setup = setup && dials == (k < 2 ? 2 : 1);
+        }
+    }
+    check(setup, "placefail: setup (the links beside; two dials to each of the first two addresses, one to the others)");
+    for (int k = 0; k < 4; ++k) {
+        const std::uint32_t all = k < 2 ? 2 : 1;
+        std::string got;
+        for (const std::uint32_t c : fails[k]) got += std::to_string(c) + ", ";
+        check(fails[k] == std::vector<std::uint32_t>{0, 0, all, 0},
+              "placefail: " + std::string(what[k]) + ": it counts beside a link that has said HELLO, not without one, and never " +
+                      "against a bootstrap address (" + got + "want 0, 0, " + std::to_string(all) + ", 0)");
+    }
+}
+
+// stopdial: three dead addresses are due in one pass, and the node is stopped while it dials the first. It dials no other: a
+// stop waits for that pass, and each dial can take connect_timeout_ms.
+void stopdial() {
+    WaitRig w;
+    const bool started = w.start(true, [](pb::PathbRelayOptions& o) {
+        o.discovery = true;
+        o.seeds = {{kHostF, kPort}, {kHostH, kPort}, {kHostX, kPort}};
+    });
+    w.second();  // hands them out
+    const bool due = w.links.dials.empty() && w.relay->stats().disc_dialed.load() == 3;
+    w.links.in_dial = [&w] { w.relay->stop(); };
+    w.second();
+    check(started && due && w.links.dials.size() == 1,
+          "stopdial: stopped in the first of three dials due, the node dials no other (" +
+                  std::to_string(w.links.dials.size()) + " dialled)");
+}
+
+// listturn: one place for a dial, and a saved book with two addresses that were never linked: F's without a failure, and X's
+// of the bootstrap list with one that counted. The one of the list is dialled first.
+void listturn() {
+    WaitRig w;
+    const bool started = w.start(true, [](pb::PathbRelayOptions& o) {
+        o.discovery = true;
+        o.max_outbound = 1;
+        o.seeds = {{kHostX, kPort}};
+        o.book_load.push_back({kHostF, kPort, 1000, 1000, false, 0});
+        o.book_load.push_back({kHostX, kPort, 1000, 1000, false, 1});
+    });
+    for (int i = 0; i < 3; ++i) w.second();  // handed out; dialled, the next one handed out; dialled
+    std::string got;
+    for (const std::string& d : w.links.dials) got += (got.empty() ? "" : ", ") + d;
+    check(started && w.links.dials == std::vector<std::string>{at_port(kHostX), at_port(kHostF)},
+          "listturn: with one place an address of the bootstrap list is dialled before another that was never linked (" + got +
+                  ")");
+}
+
+// refusedaway: the node has no other link, and F's node answers with other lane rules: at the first dial, or after max_fails
+// dials that nobody answered. Its HELLO is judged before the link's end, or after it. Either way the book keeps the address as
+// it was, good and with no failure counted. The pause, read from the book, is that of a first refusal (5 s), and after the
+// silence the longest before a drop. Then F's node says the pool's rules, and the node is linked.
+void refusedaway() {
+    const std::vector<pb::rly::PeerRecord> was{{kHostF, kPort, 1000, 1000, true, 0}};
+    for (const std::uint32_t silent : {std::uint32_t{0}, kBook.max_fails}) {
+        const std::uint64_t want = silent == 0 ? kBook.backoff_base_s : kLongest;
+        std::string got;
+        bool ok = true;
+        for (const bool end_first : {false, true}) {
+            WaitRig w;
+            const std::unique_ptr<KatNode> F = chain_of(w.net, kBatch, 860000);
+            const std::uint64_t f = w.serve(*F);
+            w.links.mute = {f};
+            const bool started = w.start(true, [&was](pb::PathbRelayOptions& o) {
+                o.discovery = true;
+                o.book_load = was;
+            });
+            pb::PathbHello hello = w.h.nodes[w.links.servers[f - 1]]->our_hello(5000, 0);
+            pb::PathbLaneRules rules = pb::epoch0_lane_rules(pb::LaneNet::Regtest);
+            rules.open_bins += 1;
+            hello.tail.rules = pb::rules_block(rules);
+            const std::vector<std::uint8_t> other = *pb::encode_pathb_hello(hello);
+            const std::size_t vain = silent == 0 ? 0 : dial_times(w, kHostF, kEight).size();
+            w.links.at = {{at_port(kHostF), f}};
+            for (std::uint64_t i = 0; i < kLongest + 2 && w.links.up.count(f) == 0; ++i) w.second();
+            const bool up = w.links.up.count(f) != 0;
+            if (up) {
+                w.links.frame(f, other);
+                if (end_first) w.links.disconnect(f);
+                w.links.run();
+            }
+            const pb::rly::PeerBook& book = w.relay->book();
+            const bool kept = up && w.links.up.count(f) == 0 && book.records() == was;
+            std::uint64_t pause = 0;
+            while (pause < 2 * kLongest && book.dial_candidates(1, w.h.now + pause, {}).empty()) ++pause;
+            w.links.mute.clear();
+            (void)dial_times(w, kHostF, kLongest + 2);
+            ok = ok && started && vain == silent && kept && pause == want && w.relay->hello_ok(f);
+            got += (end_first ? ", " : "") + std::to_string(pause);
+        }
+        check(ok, std::string("refusedaway: ") + (silent == 0 ? "refused at the first dial" : "silent first, then refused") +
+                          ": the address stays, its pause is the same in both orders (" + got + ": " + std::to_string(want) +
+                          " s), and with the pool's rules it is linked");
+    }
 }
 
 // bucketopen: two listed servers of one pool whose chain rests on claims. E's bucket reply goes on without an end, each frame
@@ -5725,6 +6187,15 @@ int main(int argc, char** argv) {
                                 {"waitset", waitset, 1},
                                 {"waitname", waitname, 1},
                                 {"waitfallback", waitfallback, 1},
+                                {"netaway", netaway, 5},  // estimates: young chains; the passes of a night, of two hours
+                                {"netstart", netstart, 1},
+                                {"bootagain", bootagain, 3},
+                                {"bootaged", bootaged, 1},
+                                {"bootpair", bootpair, 1},
+                                {"placefail", placefail, 1},
+                                {"stopdial", stopdial, 1},
+                                {"listturn", listturn, 1},
+                                {"refusedaway", refusedaway, 1},
                                 {"oldbins", oldbins, 65},    // an estimate from the joiner KAT's jc5: one long chain, one join
                                 {"oldbinsr", oldbinsr, 95},  // the same chain and join, four starts
                                 {"oldwant", oldwant, 155},   // the same chain and join, eight starts
