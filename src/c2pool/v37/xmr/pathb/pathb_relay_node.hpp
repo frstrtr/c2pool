@@ -2448,8 +2448,8 @@ private:
     //                 full ends the link: then as a drop
     //   a drop        the transport's list and the link's queue (up to kDisconnectFlushMs for what is queued), the link's
     //                 descriptor; then its down event on this thread: pmtx_ (in it the frame meter's), nkmtx_, vmtx_, kmtx_,
-    //                 rmtx_, cumtx_, tmtx_ (in it the peer book's) and emtx_ for the event that the owner runs later
-    // cumtx_ is held inside some holds of the node lock, for short work: a drop can wait there, so the PINGs go first.
+    //                 rmtx_, tmtx_ (in it the peer book's) and emtx_ for the rest, which the owner runs later (on_peer_down)
+    // A drop can last as long as the flush of its queue, so the PINGs go first.
     // The drops of one pass begin within kUpkeepMs, and a stop ends them.
     // What these PINGs do not change: a neighbour also ends a link when a write of its own makes no progress for the
     // transport's limit (carrier_net.hpp, m_send_timeout_ms). While a reader here waits, nothing empties its socket, so
