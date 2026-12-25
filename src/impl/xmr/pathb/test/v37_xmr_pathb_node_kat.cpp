@@ -36764,7 +36764,7 @@ void waitline() {
               "waitline: two frames on one parent are one block, waited for since the first of them, and its want lives" +
                       said(v1));
         const pb::Hash32 d = *first.begin();
-        const pb::Hash32 S2 = mon_block(kPoolH + 3), light = mon_block(kPoolH + 4), dark = mon_block(kPoolH + 5),
+        const pb::Hash32 S2 = mon_block(kPoolH + 3), light = mon_block(kPoolH + 6), dark = mon_block(kPoolH + 5),
                          nobody = seq32(0x77);
         noweights.insert(S2);
         noseed.insert(dark);
