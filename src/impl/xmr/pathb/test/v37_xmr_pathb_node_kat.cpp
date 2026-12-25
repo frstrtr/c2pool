@@ -287,6 +287,13 @@
 //                own share, a catch-up, a carrier, a switch, an adoption), with
 //                the node lock let go; a loop on a thread of its own looks at a
 //                new tip long before its rest is over.
+//   blockwake    a new Monero block ends that rest: one that comes while a pass
+//                drains the follower's events ends the rest of that pass; a loop
+//                on a thread of its own takes it long before its rest is over,
+//                and one of a follower that is not synced waits; blocks without
+//                a pause end one rest each time and never its least, and none is
+//                left undrained; the loop has ended while blocks still come, and
+//                the follower goes before the wake.
 //   relayp15     P-15: the default capacity P-09; a first-seen receipt counts
 //                one, a duplicate none; above the budget a frame is DROPPED,
 //                no strike, no ban, the link kept; refilled at (1 + R_MAX) / T;
@@ -827,6 +834,7 @@
 #include "c2pool/v37/xmr/pathb/pathb_node_rx.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_startup.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_status.hpp"
+#include "impl/xmr/native/contracts/fakes/fake_chain.hpp"
 #include "pathb_kat_join.hpp"
 #include "pathb_kat_node.hpp"
 #include "pathb_kat_shard.hpp"
@@ -4829,6 +4837,155 @@ void tipwake() {
     check(first && next && second,
           "tipwake: a loop that rests 30 s has looked at the tip (" + std::to_string(first ? 1 : 0) +
                   ") and at a peer's next carrier at once (" + std::to_string(second ? 1 : 0) + ")");
+}
+
+// ---------------------------------------------------------------------------
+// blockwake (pathb_serve_wake.hpp: tell_new_blocks, seen_then_drain): a new Monero block ends the serve loop's rest. The
+// follower is the contracts' fake with a queue of its own: a block is its tip, then an event in the queue, then told, in the
+// order in which the real index does it (its own events: xmr_reorg_follow_kat.cpp, section T). The rests are tipwake's: 3 s
+// for one that a move must end, 1 ms for one that nothing may, half a minute for the loop's; so are the 10 s that a wait on
+// another thread gives up after.
+struct WakeFollower {
+    ::c2pool::xmr::native::fakes::FakeChain chain;
+    std::mutex m;
+    std::uint64_t height = 0, queued = 0;
+    WakeFollower(pb::ServeWake& wake, bool synced) {
+        chain.state.synced = synced;
+        pb::tell_new_blocks(chain, wake);
+    }
+    void block() {
+        ::c2pool::xmr::node::ChainMainBlock b;
+        b.height = ++height;
+        b.id = seq32(static_cast<std::uint8_t>(height));
+        chain.rows.assign(1, b);
+        {
+            std::lock_guard<std::mutex> lk(m);
+            ++queued;
+        }
+        ::c2pool::xmr::native::BlockTxEvent e;
+        e.height = b.height;
+        e.block_id = b.id;
+        chain.emit_tx(e);
+    }
+    std::uint64_t drain() {
+        std::lock_guard<std::mutex> lk(m);
+        return std::exchange(queued, 0);
+    }
+};
+
+void blockwake() {
+    using std::to_string;
+    pb::ServeWake w;  // above the follower, so the follower goes first, as in the daemon
+    WakeFollower f(w, true);
+    const pb::ServeRest must_end{0, 3000}, may_not{0, 1};
+
+    // where a block can come, by the moments of a pass
+    std::uint64_t before = 0, with = 0, after = 1, next = 0;
+    f.block();
+    std::uint64_t looked = pb::seen_then_drain(w, [&] { before = f.drain(); });
+    const bool old = w.rest(may_not, looked);
+    check(before == 1 && !old, "blockwake: a block told before a pass begins is drained by it (" + to_string(before) +
+                                       ") and does not end its rest (" + to_string(old ? 1 : 0) + ")");
+    looked = pb::seen_then_drain(w, [&] {
+        after = f.drain();
+        f.block();
+    });
+    const bool missed = w.rest(must_end, looked);
+    looked = pb::seen_then_drain(w, [&] { next = f.drain(); });
+    check(after == 0 && missed && next == 1,
+          "blockwake: a block told right after a pass drained ends the rest of that pass (" + to_string(missed ? 1 : 0) +
+                  "), and the next pass drains it (" + to_string(next) + ")");
+    looked = pb::seen_then_drain(w, [&] {
+        f.block();
+        with = f.drain();
+    });
+    const bool one_more = w.rest(must_end, looked);
+    looked = pb::seen_then_drain(w, [&] { next = f.drain(); });
+    const bool two_more = w.rest(may_not, looked);
+    check(with == 1 && one_more && next == 0 && !two_more,
+          "blockwake: a block told as a pass begins, and drained by it, brings one pass more (" + to_string(one_more ? 1 : 0) +
+                  ") and no second one (" + to_string(two_more ? 1 : 0) + ")");
+
+    // a loop on a thread of its own, as the daemon's
+    const std::uint64_t h0 = f.height;  // what came before it is drained
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> passes{0}, drained{0};
+    std::thread loop([&] {
+        while (!stop.load()) {
+            const std::uint64_t moves = pb::seen_then_drain(w, [&] {
+                ++passes;  // before what it drains is seen
+                drained += f.drain();
+            });
+            (void)w.rest(pb::serve_rest(30000, false), moves);
+        }
+    });
+    const auto least_over = [] { std::this_thread::sleep_for(std::chrono::milliseconds(4 * pb::kServeRestLeastMs)); };
+    const bool first = wait_for([&] { return passes.load() == 1; }, 10000);
+    least_over();  // the loop waits
+    f.block();
+    const bool taken = wait_for([&] { return drained.load() == 1; }, 10000);
+    check(first && taken,
+          "blockwake: a loop that rests 30 s takes a new Monero block at once (" + to_string(taken ? 1 : 0) + ")");
+    least_over();
+    const std::uint64_t p0 = passes.load();
+    f.chain.state.synced = false;
+    f.block();
+    least_over();
+    const std::uint64_t p1 = passes.load(), held = drained.load();
+    f.chain.state.synced = true;
+    f.block();
+    const bool both = wait_for([&] { return drained.load() == 3; }, 10000);
+    check(p1 == p0 && held == 1 && both,
+          "blockwake: a block of a follower that is not synced ends no rest (" + to_string(p1 - p0) +
+                  " passes); the next one, synced, brings both (" + to_string(drained.load()) + ")");
+
+    // blocks without a pause: four passes have three rests between them
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::uint64_t p2 = passes.load();
+    const auto since = [&t0] { return std::chrono::steady_clock::now() - t0; };
+    while (passes.load() < p2 + 4 && since() < std::chrono::milliseconds(10000)) f.block();
+    const bool paced = passes.load() >= p2 + 4 && since() >= std::chrono::milliseconds(3 * pb::kServeRestLeastMs);
+    const bool all = wait_for([&] { return drained.load() == f.height - h0; }, 10000);
+    stop = true;
+    w.moved();
+    loop.join();
+    check(paced, "blockwake: blocks without a pause end one rest after the other, none before its least (" +
+                         to_string(paced ? 1 : 0) + ")");
+    check(all, "blockwake: of blocks without a pause the last is drained too (" + to_string(drained.load()) + " of " +
+                       to_string(f.height - h0) + ")");
+
+    // the end: the loop is over while blocks still come on the follower's thread, and what they tell reaches a wake that
+    // nobody rests on. The order here is the daemon's: that thread is joined, the follower goes, and then the wake
+    std::uint64_t told = 0, came = 0;
+    bool still = false;
+    {
+        pb::ServeWake last;
+        auto g = std::make_unique<WakeFollower>(last, true);
+        std::atomic<bool> over{false}, ends{false};
+        std::atomic<std::uint64_t> looks{0};
+        std::thread serve([&] {
+            while (!over.load()) {
+                const std::uint64_t moves = pb::seen_then_drain(last, [&] { (void)g->drain(); });
+                ++looks;
+                (void)last.rest(pb::serve_rest(30000, false), moves);
+            }
+        });
+        std::thread follower([&] {
+            while (!ends.load()) g->block();
+        });
+        (void)wait_for([&] { return looks.load() >= 1; }, 10000);
+        over = true;  // no word to the wake: the next block ends the rest
+        serve.join();
+        const std::uint64_t at = last.seen();
+        still = wait_for([&] { return last.seen() > at; }, 10000);
+        ends = true;
+        follower.join();
+        came = g->height;
+        g.reset();
+        told = last.seen();
+    }
+    check(still && told == came, "blockwake: a loop that ended while blocks came leaves nothing behind: they are told until the "
+                                 "follower's thread ends (" + to_string(told) + " of " + to_string(came) + ")");
 }
 
 // ---------------------------------------------------------------------------
@@ -38303,6 +38460,7 @@ int main(int argc, char** argv) {
                                 {"relayfetch", relayfetch, 0},
                                 {"relaysmoke", relaysmoke, 0},
                                 {"tipwake", tipwake, 0},
+                                {"blockwake", blockwake, 0},
                                 {"relayq", relayq, 0},
                                 {"relayindex", relayindex, 0},
                                 {"relayp15", relayp15, 0},
