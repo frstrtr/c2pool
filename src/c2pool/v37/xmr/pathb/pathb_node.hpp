@@ -1160,6 +1160,11 @@ public:
         if (t.attempt) {
             out.report = joiner_->apply(std::move(*t.attempt));
             out.sw = joiner_->last_switch();
+            // the link's one pair without a proof was not weighed, or took the chain over: the link may offer another one
+            const AttemptReport& r = *out.report;
+            if (r.end == AttemptEnd::Known || (r.end == AttemptEnd::OutOfScope && !r.by_work) || out.sw.adopted || out.sw.replaced)
+                if (const auto l = looks_.find(r.server); l != looks_.end() && l->second.unproven == r.candidate)
+                    l->second.unproven.reset();
         }
         for (const std::uint64_t peer : left_) joiner_->disconnect(peer);  // re-queued pairs of a gone server
         left_.clear();
@@ -1241,7 +1246,8 @@ public:
     // The caller (the relay node, S4w-bc) runs what follows an accepted HELLO:
     // headers first when the peer's HELLO tip is not held here, the pending re-offer.
     // `again`: the link's HELLO was accepted before. This one is judged as any, and the tail stays the first one's: a link
-    // names one tip, so its catch-up, its hand-over to the joiner and its pair keep that name.
+    // names one tip by its greeting, so its catch-up, its hand-over to the joiner and its pair keep that name. A look
+    // (next_look) goes to a tip of its own, a share that the link sent later.
     HelloCheck on_hello(std::uint64_t peer, std::span<const std::uint8_t> frame, const PathbHello& ours,
                         bool again = false) {
         PathbHello theirs;
@@ -1285,8 +1291,10 @@ public:
             const bool restarted_joined = joined_ == nullptr && !load_failed_ && tree_->genesis().pos > 0
                                           && own_chain_.joined_x1().has_value();
             if (theirs.tail.best_tip != cfg_.identity.pool_id
-                && (after_failure || ((joined_ != nullptr || restarted_joined) && unheld)))
+                && (after_failure || ((joined_ != nullptr || restarted_joined) && unheld))) {
                 offer(theirs.tail.best_tip, peer, theirs.tail.best_cum_work);
+                if (pair_lives(theirs.tail.best_tip, peer)) looks_[peer].unproven = theirs.tail.best_tip;
+            }
         }
         return c;
     }
@@ -1311,7 +1319,9 @@ public:
         if (holds_tip(t.best_tip)) return false;
         const std::size_t before = joiner_->queue().size();
         offer(t.best_tip, peer, t.best_cum_work, root_evidence);
-        return joiner_->queue().size() > before;
+        if (joiner_->queue().size() <= before) return false;
+        looks_[peer].unproven = t.best_tip;
+        return true;
     }
     // A full node that pruned: its tree's root above position 0, no joined x1 (a restarted joined store has one).
     bool pruned_full_node() const {
@@ -1802,6 +1812,7 @@ public:
         deferred_.forget_peer(peer);
         header_req_.erase(peer);
         drop_comparison(peer);
+        looks_.erase(peer);
         moved_to_.erase(peer);
         named_.erase(peer);
         timers_.done(Req{peer, ReqKind::Headers, Hash32{}});
@@ -1890,6 +1901,7 @@ public:
         if (t.generation != generation_ && (admitted(t.admit) || held_answer(t.admit)))
             t.admit = admit_frame_from(env(), t.peer, t.frame, CarrierRole::Frame);
         NodeEventResult out = settle_carrier(t.peer, t.frame, t.admit, t.relayed, t.solicited, t.src, t.key_fails);
+        if (t.arrival.stamped && !t.solicited) note_sent(t, out.action == NodeAction::Parked);
         if (names_object(out.admit.verdict)) {  // the body the verdict names (logs only)
             CarrierBodyV3 c;
             if (out.admit.id != Hash32{})
@@ -2540,13 +2552,15 @@ public:
     // request to the peer until its reply arrives, which then DROPs). Its continuations go to the same peer. `from`
     // is held: the fork.
     // A catch-up request to a peer whose comparison is paused resumes it: from its last checked header, to its
-    // `stop`, with its max (the arguments are not read).
+    // `stop`, with its max (the arguments are not read). `look`: the request of a look, which goes on from the place that
+    // the last look of the link kept, to its own `stop`.
     bool request_headers(std::uint64_t peer, const Hash32& from, const Hash32& stop, std::uint16_t max,
-                         std::uint64_t now_s, HeaderOwner owner = HeaderOwner::CatchUp) {
+                         std::uint64_t now_s, HeaderOwner owner = HeaderOwner::CatchUp, bool look = false) {
         if (stopped() || header_req_.count(peer) != 0) return false;
         HeaderRequest r;
         r.owner = owner;
         r.sent_s = now_s;
+        r.look = look;
         if (const auto pz = owner == HeaderOwner::CatchUp ? paused_.find(peer) : paused_.end(); pz != paused_.end()) {
             r.fold = std::move(pz->second);
             paused_.erase(pz);
@@ -2556,6 +2570,13 @@ public:
             r.from = r.fold->last;
             r.stop = r.fold->stop;
             r.max = r.fold->max;
+        } else if (look && looks_[peer].place) {
+            r.fold = std::exchange(looks_[peer].place, std::nullopt);
+            r.fold->stop = stop;
+            r.fork = r.fold->seed;
+            r.from = r.fold->last;
+            r.stop = stop;
+            r.max = max;
         } else {
             const CarrierNode* seed = tree_->find(from);
             if (seed == nullptr) return false;
@@ -2563,10 +2584,12 @@ public:
             r.from = from;
             r.stop = stop;
             r.max = max;
-            r.first = owner == HeaderOwner::CatchUp && hf_round_.erase(peer) != 0;
-            r.fold = new_fold(*seed, stop, max);
+            // a look opens no round: the parents' asks go on beside it
+            r.first = owner == HeaderOwner::CatchUp && !look && hf_round_.erase(peer) != 0;
+            r.fold = new_fold(*seed, stop, max, look && looks_[peer].from == from ? looks_[peer].fork : std::nullopt);
         }
         if (owner == HeaderOwner::CatchUp && one_header_.count(peer) != 0) r.max = 1;
+        if (look) ++looks_[peer].asked;
         const GetHeaders q{cfg_.identity.chain_id, r.from, r.stop, r.max};
         header_req_[peer] = std::move(r);
         timers_.sent(Req{peer, ReqKind::Headers, Hash32{}}, now_s);
@@ -2586,6 +2609,114 @@ public:
     // A late node's peers that moved on: the newest carrier each sent whose parent this node does not hold. The caller
     // makes it the stop of the catch-up toward that peer. Empty while the node does not follow them (follows_peers).
     const std::map<std::uint64_t, Hash32>& moved_to() const noexcept { return moved_to_; }
+
+    // ---- a look: the comparison of a greeting, opened again on a living link ----
+    // A share of a linked peer that has no place here waits for its parents. Where the chain it stands on left the own one
+    // within the journal, those parents come by the asks of every share. Where it left further down, or where nothing here
+    // shows where, only a comparison by headers can tell which chain counts more, and a greeting opens one once in a link's
+    // life. A look opens it again: toward the newest such share, from the newest share of its chain that is held here. It
+    // asks for headers alone, in small pages, and moves nothing by itself: a chain that counts more and left below the
+    // journal goes to the joiner, as at a greeting. The caller drives it (its catch-ups) and says when it is over (end_look).
+    struct Look {
+        std::uint64_t peer = 0;
+        Hash32 tip{};   // its target
+        Hash32 from{};  // the held share it starts at (none: the own tip, then further and further down)
+    };
+    // Who looks: a node that has caught up, with a chain of its own that it judged itself, and that compares or follows no
+    // other one.
+    bool may_look() const {
+        return !stopped() && has_own_chain() && caught_up() && !comparing() && !rests_on_claims() && !follows_peers();
+    }
+    // The look that opens now. A link's sign stands when it has had such a share for the abandon timeout without a break.
+    // Among the links that may be asked, the one whose last look ended longest ago comes first (none yet: since its sign).
+    // At most one pass in the abandon timeout; a pass reads each waiting share once, and at most a journal's depth of held
+    // ones. `enough`: the node has the links that a join attempt needs. `busy`: the caller has a catch-up open on that link.
+    std::optional<Look> next_look(bool enough, const std::function<bool(std::uint64_t peer)>& busy) {
+        if (looks_.empty() || clock_s_ < look_pass_s_ || !may_look()) return std::nullopt;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> due;  // (since when it waits for its turn, the link)
+        for (auto& [peer, l] : looks_) {
+            if (l.tip == Hash32{}) continue;
+            if (holds_tip(l.tip)) {
+                l.tip = Hash32{};
+                continue;
+            }
+            if (clock_s_ < l.since_s + cfg_.abandon_timeout_s || clock_s_ < l.rest_s || (l.near && *l.near >= rewind_base())
+                || header_req_.count(peer) != 0 || joins_now(peer, enough) || busy(peer))
+                continue;
+            due.emplace_back(l.ended_s.value_or(l.since_s), peer);
+        }
+        if (due.empty()) return std::nullopt;
+        look_pass_s_ = clock_s_ + cfg_.abandon_timeout_s;
+        std::sort(due.begin(), due.end());
+        std::map<Hash32, Hash32> waiting;  // a waiting share -> the parent it states
+        for (const Hash32& d : deferred_.digests()) {
+            const ParkedFrame* f = deferred_.get(d);
+            const auto [at, fresh] = waiting.emplace(f->id, f->parent);
+            if (!fresh && at->second != f->parent) at->second = Hash32{};  // two copies state two parents: none is taken
+        }
+        std::uint64_t left = admit_j0(cfg_.p);
+        for (const auto& [since, peer] : due) {
+            LookLink& l = looks_.at(peer);
+            Hash32 x = l.parent;
+            std::vector<Hash32> path;
+            // the parent of a waiting share is only what that share states: each one is passed once, and a chain that comes
+            // back to a share it has passed leads nowhere (as one whose lowest share waits for a parent not seen)
+            for (auto w = waiting.find(x); w != waiting.end(); w = waiting.find(x)) {
+                path.push_back(x);
+                x = std::exchange(w->second, Hash32{});
+            }
+            for (const Hash32& id : path) waiting[id] = x;  // read once: the next link goes from there to the end at once
+            l.from = Hash32{};
+            l.fork.reset();
+            if (const CarrierNode* held = tree_->find(x)) {
+                const std::optional<std::uint64_t> fork = fork_below(l, *held, left);
+                if (!fork || *fork >= rewind_base()) continue;  // the rest with the next pass, or within the journal
+                l.from = x;
+                l.fork = fork;
+            }
+            return Look{peer, l.tip, l.from};
+        }
+        return std::nullopt;
+    }
+    // A look is over, whatever ended it. Its place stays for the next one of the link; the link rests for the abandon
+    // timeout times its requests that showed no more work above the fork than the link had shown before, once at least.
+    void end_look(std::uint64_t peer) {
+        const auto it = looks_.find(peer);
+        if (it == looks_.end()) return;
+        LookLink& l = it->second;
+        if (const auto pz = paused_.find(peer); pz != paused_.end()) {
+            l.place = std::move(pz->second);
+            paused_.erase(pz);
+        }
+        one_header_.erase(peer);
+        if (const auto r = header_req_.find(peer); r != header_req_.end() && r->second.look && r->second.fold)
+            r->second.fold->ended = true;  // still in flight: no next page
+        l.ended_s = clock_s_;
+        l.rest_s = clock_s_ + std::max<std::uint64_t>(1, l.asked - std::min(l.asked, l.brought)) * cfg_.abandon_timeout_s;
+        l.asked = l.brought = 0;
+    }
+    // A look whose link answered each request with no header, down to the lowest share held here: its tip becomes a pair
+    // without a proof by headers, as after a greeting. One in a link's life, unless its attempt weighed nothing or took the
+    // chain over (apply_join), and none while another pair waits for its first attempt. True: the pair is queued.
+    bool offer_look_tip(std::uint64_t peer, const Hash32& tip) {
+        const auto it = looks_.find(peer);
+        const std::deque<AttemptQueue::Pair>& q = joiner_->queue().pairs();
+        if (it == looks_.end() || it->second.unproven || !may_look() || holds_tip(tip)
+            || std::any_of(q.begin(), q.end(), [](const AttemptQueue::Pair& x) { return !x.attempted; }))
+            return false;
+        (void)offer(tip, peer, U128{}, pruned_full_node());
+        if (!pair_lives(tip, peer)) return false;
+        it->second.unproven = tip;
+        return true;
+    }
+    // A join attempt of this link runs or can begin now, or its server is excluded: no look before that is over. A pair that
+    // waits, for an input, for a new tip of its server or for more links, holds back no look.
+    bool joins_now(std::uint64_t peer, bool enough) const {
+        const std::optional<AttemptQueue::Pair>& r = open_attempt();
+        const AttemptQueue& q = joiner_->queue();
+        return (r && r->server == peer) || q.excluded(peer) || (enough && q.ready_of(peer));
+    }
+
     // The node's own next carrier takes new rules by a vote, and the comparison with `peer` shows the old epoch there:
     // bodies asked of that peer from this position on are not placed here.
     bool shows_other_side(std::uint64_t peer) const {
@@ -2723,6 +2854,7 @@ public:
             const CarrierHeader& h = rep.headers[k++];
             const HeaderRows rows = header_rows(h, d);
             if (!rows.pass()) return false;
+            if (stands_here(req, a.id, req.fold->seed_pos + req.fold->n + k)) return true;
             const auto m = memo_.find(MemoKey{a.id, d, rows.seed->id});
             if (m == memo_.end())
                 out.push_back(PageHash{h.own.blob, d, rows.seed->id, nullptr});
@@ -2828,6 +2960,11 @@ public:
             // a continuation answered with no header decides nothing: the catch-up's comparison pauses
             if (fo.n > 0 && req.owner == HeaderOwner::CatchUp && !fo.ended) {
                 out.kind = HeadersOutcome::Kind::Paused;
+                // a look: over. Its place stays where its target is the last header read; else the peer left that chain
+                if (req.look) {
+                    if (fo.last == req.stop) looks_[peer].place = std::move(fo);
+                    return out;
+                }
                 // a late node: nothing from the last checked header up to the moved stop: the peer went over to another
                 // chain, and the caller's next request compares anew from the own tip
                 if (follows_peers() && fo.last != req.stop) {
@@ -2908,7 +3045,7 @@ public:
                 pow_row = 11;
                 return false;
             }
-            if (!verify_memo(h.own.blob, d, seed->id, unmade)) {
+            if (!stands_here(req, a.id, pos0 + 1 + i) && !verify_memo(h.own.blob, d, seed->id, unmade)) {
                 pow_why = "S1.3 #11 PoW below d " + std::to_string(d);
                 pow_row = 11;
                 return false;
@@ -2923,9 +3060,14 @@ public:
             return true;
         };
         CarrierTree::SideFold st = *fo.st;
+        std::optional<CarrierTree::SideFold> at_stop;  // a look: the state below the header of its target
+        const auto row_ok = [&](const CarrierAnnounce& a, std::uint64_t d) {
+            if (req.look && a.id == req.stop) at_stop = st;
+            return pow_ok(a, d);
+        };
         std::vector<SideHeader> side;
         try {
-            side = tree_->step_side_headers(st, ann, pow_ok);
+            side = tree_->step_side_headers(st, ann, row_ok);
         } catch (const RandomxFailure&) {
             // node-internal (a local alarm, DEFER): the catch-up's comparison pauses, resumed from its last checked
             // header on the P-53 clock
@@ -3020,9 +3162,17 @@ public:
         one_header_.erase(peer);
         // the page passed: the comparison carries it (its work, its record, F, the ids above F)
         fo.st = std::move(st);
+        // the place that a look keeps: below its target, for that share can lose its place in the peer's chain
+        std::optional<HeaderFold> place;
         for (std::size_t i = 0; i < side.size(); ++i) {
             const std::uint64_t pos = pos0 + 1 + i;
             const Hash32& id = side[i].id;
+            if (at_stop && id == req.stop && fo.n + i > 0) {
+                place = fo;
+                place->st = std::move(at_stop);
+                place->n = fo.n + i;
+                place->last = i == 0 ? fo.last : side[i - 1].id;
+            }
             fo.work = ::c2pool::xmr::native::u128_add(fo.work, U128{side[i].work, 0});
             fo.own_h = std::max(fo.own_h, ann[i].h);
             bool held = false;
@@ -3063,7 +3213,24 @@ public:
             fo.keep_above = false;
             fo.above.clear();
         }
-        if (req.owner == HeaderOwner::CatchUp) {  // what this comparison has shown, for the question before a job
+        if (req.look) {  // what it shows is not asked before a job: a look holds none back
+            LookLink& l = looks_[peer];
+            if (fo.fixed && !fo.ended && ::c2pool::xmr::native::u128_greater(fo.work, l.most)) {
+                l.most = fo.work;
+                ++l.brought;
+            }
+            if (fo.fixed && !out.other_side && !deep_switch(f_pos)) {  // the journal reaches that fork: nothing to do here
+                l.near = f_pos;
+                out.kind = HeadersOutcome::Kind::Paused;
+                return out;
+            }
+            fo.keep_above = false;  // no body is asked
+            fo.above.clear();
+        }
+        const auto keep_place = [&] {
+            if (req.look) looks_[peer].place = fo.last == req.stop ? std::move(place) : std::optional<HeaderFold>(std::move(fo));
+        };
+        if (req.owner == HeaderOwner::CatchUp && !req.look) {  // what this comparison has shown, for the question before a job
             seen_[peer] = SeenChain{fo.epochs, fo.own_h, fo.last != req.stop && !fo.ended && !cut};
             late_question();
         }
@@ -3081,6 +3248,7 @@ public:
         // the comparison)
         const auto next_page = [&] {
             out.kind = HeadersOutcome::Kind::Continue;
+            if (req.look) ++looks_[peer].asked;
             req.from = fo.last;
             req.max = fo.max;
             req.sent_s = now_s;
@@ -3099,6 +3267,7 @@ public:
                 seen_.erase(peer);
                 const Hash32 cand = req.stop != Hash32{} ? req.stop : fo.last;  // the branch's tip with this server
                 out.offered = offer(cand, peer, U128{}) && pair_lives(cand, peer);  // a live pair after the offer
+                keep_place();
                 return out;
             }
             // every body this node can place is held: none is asked; the comparison goes on for the heights the branch
@@ -3164,6 +3333,7 @@ public:
         if (fo.last == req.stop || fo.ended) {
             if (req.owner == HeaderOwner::CatchUp) seen_.erase(peer);
             out.kind = HeadersOutcome::Kind::Keep;
+            keep_place();
             return out;
         }
         // a page that decides nothing and ends before `stop`
@@ -3489,6 +3659,8 @@ private:
         std::vector<Hash32> above;                // the checked ids above F
         EpochRun epochs;                          // the epochs the checked headers state
         bool ended = false;                       // the caller's catch-up ended: no next page
+        // a look: where its seed's chain left the own one, below the reach of an own switch, so it does not move (next_look)
+        std::optional<std::uint64_t> deep;
     };
     // What the catch-up's comparison with a peer has shown of a chain: its checked headers' epochs and greatest Monero
     // height, and whether pages are left. In memory only.
@@ -3515,7 +3687,42 @@ private:
         bool arrived = false;      // a frame of its reply arrived: its P-53 clock stopped
         bool retired = false;      // no frame within P-53: its reply DROPs when it arrives
         bool first = false;        // a catch-up round's first request (the first after a link's first HELLO)
+        bool look = false;         // the request of a look
         std::optional<HeaderFold> fold;  // the comparison this request carries
+    };
+    // What is kept of a link for its looks, as long as the link lives.
+    struct LookLink {
+        Hash32 tip{};                         // the newest share it sent unasked, where that has no place here (none: no sign)
+        Hash32 parent{};                      // ... the parent that this share states
+        std::uint64_t at_ms = 0;              // ... when it came
+        std::uint64_t since_s = 0;            // ... since when the link has had such a share without a break
+        Hash32 walked{};                      // the last walk from a held share down to the own best chain began here
+        Hash32 at{};                          // ... and came down to this one
+        Hash32 from{};                        // the held share that the look starts at (none: the own tip)
+        std::optional<std::uint64_t> fork;    // ... and the position where its chain left the own one
+        std::optional<std::uint64_t> near;    // a look found the fork there, within the journal: the next one once it is below
+        std::optional<HeaderFold> place;      // the comparison so far, for the next look
+        U128 most{};                          // the greatest sum of work that the link has shown above a fork
+        std::uint64_t asked = 0;              // the open look's requests
+        std::uint64_t brought = 0;            // ... and those of them that raised `most`
+        std::optional<std::uint64_t> ended_s; // the end of the link's last look
+        std::uint64_t rest_s = 0;             // no look before this time
+        std::optional<Hash32> unproven;       // its one pair without a proof by headers: queued, or weighed and lost
+
+        // The own chain is another one from some position on: where the link's chain leaves it is found anew.
+        void moved() {
+            walked = Hash32{};
+            near.reset();
+        }
+        // A chain was taken over: what was seen against the one before it goes. The pair, the turn and the rest stay.
+        void taken_over() {
+            moved();
+            tip = Hash32{};
+            from = Hash32{};
+            fork.reset();
+            place.reset();
+            most = U128{};
+        }
     };
     struct OwnPow {
         Hash32 id{};
@@ -4415,6 +4622,7 @@ private:
         paused_.erase(peer);
         seen_.erase(peer);
         one_header_.erase(peer);
+        if (const auto l = looks_.find(peer); l != looks_.end()) l->second.place.reset();
     }
 
     // A (candidate, server) pair for the joiner (P-52; the server's link).
@@ -4535,6 +4743,7 @@ private:
         late_clock_.reset();
         late_open_ = false;
         moved_to_.clear();
+        for (auto& [p, l] : looks_) l.taken_over();
         assemblies_.clear();
         abandoned_.clear();
         closed_.clear();
@@ -5062,6 +5271,7 @@ private:
                     switches_.repend_skipped += sr.skipped;
                     switches_.repend_waits += sr.waits;
                     switches_.no_body += sr.no_body;
+                    for (auto& [p, l] : looks_) l.moved();
                 }
                 out.action = sr.joiner ? NodeAction::JoinerPath
                                        : (sr.internal ? NodeAction::NodeInternal : NodeAction::Switched);
@@ -5077,6 +5287,7 @@ private:
             for (const ReceiptBodyV3& b : r.carrier->carried)
                 if (b.side.payee != r.carrier->own.side.payee) ++amount_counts_.foreign_carried;
         headers_->placed(r.id);
+        if (const auto l = looks_.find(peer); l != looks_.end()) l->second.near.reset();  // the link's chain has a share here
         deferred_.purge(r.id);
         own_deferred_.purge(r.id);
         parent_asked_.erase(r.id);
@@ -5090,6 +5301,53 @@ private:
         // the carriers that waited on this one (placed by the outermost event, drain_released)
         for (ParkedFrame& f : deferred_.release(r.id, w.place.released)) release_q_.push_back(std::move(f));
         return out;
+    }
+
+    // ---- the looks' share of the node's state (next_look) ----
+    // A share that a linked peer sent now and unasked: the newest one is the link's word on where its chain stands. One that
+    // waits here, whatever for, whether the store of waiting shares keeps it or not, becomes the link's sign. One that has a
+    // place here, now or from before, ends the sign: the share kept until then is not where that chain goes on, and one that
+    // never gets a place does not hold the sign up. This record alone is written here: no greeting's tip is changed by it,
+    // and nothing that says whether the node is behind reads it.
+    void note_sent(const CarrierTicket& t, bool waits) {
+        const auto at = looks_.find(t.peer);
+        const bool sign = at != looks_.end() && at->second.tip != Hash32{};
+        CarrierBodyV3 c;
+        if ((!waits && !sign) || peers_.count(t.peer) == 0 || t.frame.size() <= kFrameHeaderBytes
+            || (sign && t.arrival.ms < at->second.at_ms)
+            || decode_carrier_body_v3(t.frame.data() + kFrameHeaderBytes, t.frame.size() - kFrameHeaderBytes,
+                                      CarrierLimits{cfg_.buffers.receipt, cfg_.p.r_max}, c)
+                       != WireError::None)
+            return;
+        const Hash32 id = receipt_id(c.own);
+        if (holds_tip(id) && sign) at->second.tip = Hash32{};
+        if (holds_tip(id) || !waits) return;
+        LookLink& l = looks_[t.peer];
+        // the node's clock has no time before its first tick: then that of the share's arrival, by the relay's same clock
+        if (l.tip == Hash32{} || holds_tip(l.tip)) l.since_s = std::max(clock_s_, t.arrival.ms / 1000);
+        l.tip = id;
+        l.parent = c.own.side.tip;
+        l.at_ms = t.arrival.ms;
+    }
+    // The position where the chain of the held share `from` left the own best chain, read down its parents: `left` of them
+    // at most, the rest with the next call (nullopt). A share walked before leads to where that walk came to. A held share's
+    // parent is held one position below it, so this way down has an end.
+    std::optional<std::uint64_t> fork_below(LookLink& l, const CarrierNode& from, std::uint64_t& left) const {
+        const Hash32 top = std::exchange(l.walked, from.id), at = l.at;
+        for (const CarrierNode* n = &from; n != nullptr; n = tree_->find(n->parent)) {
+            if (const CarrierNode* m = n->id == top ? tree_->find(at) : nullptr) n = m;
+            l.at = n->id;
+            const std::optional<Hash32> best = store_->best_at(n->pos);
+            if (best && *best == n->id) return n->pos;
+            if (left == 0) break;
+            --left;
+        }
+        return std::nullopt;
+    }
+    // A header of a look that is the own best chain's at its place: its hash is not made again.
+    bool stands_here(const HeaderRequest& req, const Hash32& id, std::uint64_t pos) const {
+        const std::optional<Hash32> best = req.look ? store_->best_at(pos) : std::nullopt;
+        return best && *best == id;
     }
 
     void park(std::uint64_t peer, const std::vector<std::uint8_t>& frame, const AdmitResult& r, bool solicited = false,
@@ -5838,12 +6096,15 @@ private:
     }
     // A comparison seeded at the held `seed`: its state after the seed; F at the seed. A seed off the best chain fixes F
     // at once (read as its newest common ancestor with the best chain); its checked ids are kept while F is not deep.
-    HeaderFold new_fold(const CarrierNode& seed, const Hash32& stop, std::uint16_t max) const {
+    // `deep`: where the seed's chain left the own one, as a look's walk found it below the reach of an own switch.
+    HeaderFold new_fold(const CarrierNode& seed, const Hash32& stop, std::uint16_t max,
+                        const std::optional<std::uint64_t>& deep = std::nullopt) const {
         HeaderFold f;
         f.seed = seed.id;
         f.seed_pos = seed.pos;
         f.stop = stop;
         f.max = max;
+        f.deep = deep;
         f.st = tree_->side_fold_at(seed.id);
         f.last = seed.id;
         f.work = seed.cum_work;
@@ -5866,6 +6127,7 @@ private:
     // F re-derived against the current best chain: from F up, the kept ids while each is held on the best chain at its
     // position; F off the best chain: its newest common ancestor with the best tip.
     std::uint64_t fold_fork_pos(const HeaderFold& f) const {
+        if (f.deep) return *f.deep;
         Hash32 F = f.f;
         std::uint64_t pos = f.f_pos;
         const std::optional<Hash32> on_best = store_->best_at(pos);
@@ -6057,6 +6319,8 @@ private:
     std::set<std::uint64_t> one_header_;          // peers whose next header is under rules this program has not: asked alone
     std::map<std::uint64_t, Hash32> moved_to_;    // follows_peers: its peers' newest carrier with no held parent, by peer
     std::map<std::uint64_t, Hash32> named_;       // a node that compares: the same (named_tips)
+    std::map<std::uint64_t, LookLink> looks_;     // what is kept for the looks, by linked peer (next_look)
+    std::uint64_t look_pass_s_ = 0;               // no pass for a look before this time
     std::map<Hash32, std::uint64_t> bodies_asked_;  // FetchBodies ids not placed yet: their last ask time (s)
     std::map<Hash32, std::uint64_t> parent_asked_;  // parent asks of ParentUnknown DEFERs: their last ask time (s)
     std::uint64_t parent_asks_ = 0;                 // parent asks sent

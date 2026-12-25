@@ -1092,6 +1092,11 @@ public:
         return static_cast<std::size_t>(
                 std::count_if(q_.begin(), q_.end(), [](const Pair& p) { return !p.waits_on && !p.waits_offer && !p.sleeps; }));
     }
+    // A pair of `server` may be attempted now.
+    bool ready_of(std::uint64_t server) const {
+        return std::any_of(q_.begin(), q_.end(), [&](const Pair& p) {
+            return p.server == server && !p.waits_on && !p.waits_offer && !p.sleeps; });
+    }
     // The pairs asleep since another tip than `tip` wake (nullopt: all of them).
     void wake(const std::optional<Hash32>& tip) {
         for (Pair& p : q_)
@@ -1241,6 +1246,7 @@ struct AttemptReport {
     Missing unresolved_cause = Missing::MoneroBlock;  // its cause: MoneroBlock (a P_r), MissingWeights (a held block's)
     bool side_unserved = false;            // NotServed on a side-headers reply with no header: the pair waits for a
                                            // new candidate of its server
+    bool by_work = false;                  // OutOfScope by E-78's condition: the branch was weighed and does not win
     bool clock_spent = false;              // NotServed: a server's clock is spent (ServerClock), nothing more was asked
     std::vector<std::uint64_t> at_fault;   // more than one server was asked: those whose own bytes failed; of an end that
                                            // excludes, the last one (none: `server`)
@@ -1939,6 +1945,7 @@ private:
                     return fail(AttemptEnd::NotServed, "E-78's condition: an input not held");
                 }
                 if (why.empty() || k != i + 1) why = ann[i].parent != (i == 0 ? f_id : ann[i - 1].id) ? "the link" : "#6 h below the record";
+                rep_.by_work = true;
                 return fail(AttemptEnd::OutOfScope, "E-78's condition: header " + std::to_string(f + 1 + i) + ": " + why);
             }
             work = ::c2pool::xmr::native::u128_add(work, U128{side[i].work, 0});
@@ -1949,8 +1956,10 @@ private:
             return fail(AttemptEnd::NotServed, "E-78's condition: no best tip of A");
         }
         const Hash32 last = ann.empty() ? f_id : ann.back().id;
-        if (!side_work_wins(b->cum_work, b->id, work, last))
+        if (!side_work_wins(b->cum_work, b->id, work, last)) {
+            rep_.by_work = true;
             return fail(AttemptEnd::OutOfScope, "E-78's condition: the branch's work from the fork does not win");
+        }
         return true;
     }
     bool in_scope() {

@@ -1001,7 +1001,7 @@ public:
                     if (!meter_take(p)) return;
                 }
                 Job j{Job::Kind::Carrier, p, src_of(p), f, 0, k == CarrierReply::Solicited};
-                if (j.solicited) j.arrival = arrival_now();  // a reply to the node's own request: its arrival (E-194)
+                j.arrival = arrival_now();  // the template gate's clock for a reply (E-194); an unasked one: sent now
                 enqueue_job(std::move(j));
                 return;
             }
@@ -1653,6 +1653,7 @@ public:
     }
     // KAT hooks: the catch-up entry of `peer` (its page in flight and its last ask); the join attempts' transport.
     struct CatchupView {
+        bool look = false;
         Hash32 fetch_tip{};
         std::uint64_t fetch_ms = 0;
         std::uint64_t asked_ms = 0;
@@ -1662,7 +1663,8 @@ public:
         std::lock_guard<std::mutex> lk(cumtx_);
         const auto it = catchup_.find(peer);
         if (it == catchup_.end()) return std::nullopt;
-        return CatchupView{it->second.fetch_tip, it->second.fetch_ms, it->second.asked_ms, it->second.step};
+        return CatchupView{it->second.look, it->second.fetch_tip, it->second.fetch_ms, it->second.asked_ms,
+                           it->second.step};
     }
     JoinTransport& test_join_transport() { return port_; }
     // P-50: the claim-leaf alarm buckets held.
@@ -2052,7 +2054,7 @@ private:
         // a parked receipt's asks: (peer, cause, object), each made once while the receipt is parked or runs again
         std::set<std::tuple<std::uint64_t, Missing, Hash32>> asked;
         std::uint64_t origin_h = 0;  // a parked receipt's origin height h(r) (0: its P_r not held yet)
-        PathbNode::Arrival arrival{};  // a reply to the node's own FC_GETCARRIER: its arrival (E-194)
+        PathbNode::Arrival arrival{};  // of a frame that came over a link; one run again has none
         std::uint8_t key_fails = 0;    // tip events that found it held with its seed's keying failed, the seed not keyed
         // an own share that waited for an input (the node itself as its sender): its receipt id, and its caller's tag. It
         // is outside the caps of the parks and the queues. No id: any other job
@@ -2164,6 +2166,9 @@ private:
         Hash32 fetch_tip{};              // the last FetchBodies page's tip, while its bodies are in flight
         Hash32 fetch_best{};             // the best tip at the page's last progress
         std::uint64_t fetch_ms = 0;      // ... and its time
+        bool look = false;               // a look (PathbNode::next_look), no greeting's catch-up
+        Hash32 from{};                   // ... the held share its first request starts at (none: the best tip)
+        std::uint16_t max = 0;           // the headers of each of its requests (0: header_max_)
     };
     // A header request waiting for its peer's slot (one in flight per peer), served oldest first when the slot frees.
     // The parked objects (frame digests, receipt keys) waiting on a tip-header entry, in the order they came.
@@ -3951,7 +3956,11 @@ private:
                     q.pop_front();
                     continue;
                 }
-                if (!node_->request_headers(it->first, w.from, w.stop, header_max_, now_s(), w.owner)) break;
+                const auto cu = w.owner == PathbNode::HeaderOwner::CatchUp ? catchup_.find(it->first) : catchup_.end();
+                if (!node_->request_headers(it->first, w.from, w.stop,
+                                            cu != catchup_.end() ? headers_of(cu->second) : header_max_, now_s(), w.owner,
+                                            cu != catchup_.end() && cu->second.look))
+                    break;
                 if (w.owner == PathbNode::HeaderOwner::Tip) {
                     st_.tip_header_requests++;
                     hdr_sent_[it->first] = HdrSent{w.from, w.stop, w.objs};
@@ -4823,6 +4832,7 @@ private:
     void catchup_start(std::uint64_t p, const HelloTail& tail) {
         std::lock_guard<std::mutex> lk(cumtx_);
         handed_over_.erase(p);  // a new HELLO: its catch-up starts again
+        if (const auto l = catchup_.find(p); l != catchup_.end() && l->second.look) end_look_locked(p);
         if (node_->holds_tip(tail.best_tip)) {
             caught_up_locked();  // nothing to catch up from this peer (the done test at the start)
             return;
@@ -4923,19 +4933,83 @@ private:
     }
     // A reply frame's arrival at its link (E-194): the relay clock and the node's own processing now.
     PathbNode::Arrival arrival_now() { return PathbNode::Arrival{now_ms(), own_ms(), true}; }
+    // The most headers that a request of this catch-up asks for. A look asks for as many as a frame holds receipts: such a
+    // page is judged in a short hold, and its body asks are as long.
+    std::uint16_t headers_of(const Catchup& c) const { return c.max != 0 ? c.max : header_max_; }
+    std::uint16_t look_max() const {
+        return static_cast<std::uint16_t>(std::min<std::uint64_t>(max_receipts_per_frame(p_.r_max), header_max_));
+    }
+    // The node is linked to as many pool nodes as a join attempt needs.
+    bool enough_links() const { return ready_peers().size() >= o_.join_min_peers; }
+
+    // ---- a look (PathbNode::next_look): the catch-up of a greeting, opened again on a living link ----
+    // Under the node lock and cumtx_, at the tick: one at most.
+    void open_look_locked() {
+        const std::optional<PathbNode::Look> l = node_->next_look(
+                enough_links(), [this](std::uint64_t p) { return catchup_.count(p) != 0 || !hello_ok(p); });
+        if (!l) return;
+        Catchup& c = catchup_[l->peer];
+        c.tip = l->tip;
+        c.look = true;
+        c.from = l->from;
+        c.max = look_max();
+        c.asked_ms = now_ms();  // where no request goes out: the look ends by this clock
+        catchup_ask_locked(l->peer, c);
+    }
+    // Under the node lock and cumtx_: it is over, whatever ended it. A caught-up node's state is not asked: no catch-up of a
+    // greeting ended.
+    void end_look_locked(std::uint64_t p) {
+        node_->end_look(p);
+        drop_catchup_asks_locked(p);
+        catchup_.erase(p);
+    }
+    // Under the node lock and cumtx_: what a page of the look at `p` leaves. It goes on after a page that decides nothing, a
+    // page put off until its input is held, and an answer without a header from above the lowest share held: the next one
+    // starts further down. Everything else ends it. True: a pair for the joiner was queued, and `line` says it.
+    bool look_page_locked(std::uint64_t p, const PathbNode::HeadersOutcome& o, std::string& line) {
+        using K = PathbNode::HeadersOutcome::Kind;
+        Catchup& c = catchup_.at(p);
+        const bool nothing = o.kind == K::Keep && o.ids.empty();
+        if (o.kind == K::Continue) c.asked_ms = now_ms();
+        if (o.kind == K::Continue || (o.kind == K::Defer && o.fetch != Hash32{})) return false;
+        if (nothing && !c.from_root) {
+            ++c.step;
+            catchup_ask_locked(p, c);
+            return false;
+        }
+        const Hash32 tip = c.tip;
+        end_look_locked(p);
+        if (!nothing || !node_->offer_look_tip(p, tip)) return false;
+        const bool pruned = node_->pruned_full_node();
+        if (pruned) st_.root_evidence_offers++;
+        line = "relay: catch-up from peer " + std::to_string(p) + ": no header from the lowest held position " +
+               std::to_string(node_->tree().genesis().pos) + ": its tip offered to the joiner" +
+               (pruned ? " (root evidence)" : "");
+        return true;
+    }
+    // ... at the tick: over by the clock of its request, once that is retired or where none is in flight, or where its page
+    // is put off by that of a context; or the node is no longer one that looks.
+    bool look_over_locked(std::uint64_t p, const Catchup& c, const HdrOnCtx* put_off) const {
+        if (!node_->may_look()) return true;
+        if (put_off != nullptr) return now_ms() >= put_off->since_ms + kCtxTtlMs;
+        if (const std::optional<PathbNode::HeaderSlot> s = node_->header_slot(p)) return s->retired;
+        return now_ms() >= c.asked_ms + abandon_s_ * 1000;
+    }
     // Under the node lock and cumtx_: FC_GETHEADERS to the peer's tip (one in flight per peer), from the best tip,
     // then, after empty replies, a locator step down the best chain: pos - 1, pos - 2, pos - 4, ..., then the lowest
     // position held (position 0 on an unpruned store): at most floor(log2 pos) + 2 requests per round.
     void catchup_ask_locked(std::uint64_t p, Catchup& c) {
         const CarrierNode& b = node_->tree().best();
         const CarrierNode& root = node_->tree().genesis();
-        Hash32 from = b.id;
+        Hash32 from = c.from != Hash32{} ? c.from : b.id;
         if (c.step > 0) {
             const std::uint64_t back = c.step - 1 < 63 ? std::uint64_t{1} << (c.step - 1) : UINT64_MAX;
             const std::uint64_t pos = b.pos > root.pos && b.pos - root.pos > back ? b.pos - back : root.pos;
             from = pos == root.pos ? root.id : node_->store().best_at(pos).value_or(root.id);
         }
-        if (!node_->request_headers(p, from, c.tip, header_max_, now_s(), PathbNode::HeaderOwner::CatchUp)) return;
+        if (!node_->request_headers(p, from, c.tip, headers_of(c), now_s(), PathbNode::HeaderOwner::CatchUp, c.look)) {
+            return;
+        }
         hdr_sent_.erase(p);
         const auto q = header_wants_.find(p);  // the catch-up keeps only its latest request
         if (q != header_wants_.end()) {
@@ -5083,7 +5157,9 @@ private:
                 }
                 // only the catch-up's own outcomes act on the catch-up (a tip request's outcome leaves it as it is)
                 const auto it = o.owner == PathbNode::HeaderOwner::CatchUp ? catchup_.find(p) : catchup_.end();
-                if (it != catchup_.end()) {
+                if (it != catchup_.end() && it->second.look) {
+                    join = look_page_locked(p, o, re_line);
+                } else if (it != catchup_.end()) {
                     switch (o.kind) {
                         case K::Keep:
                             // an empty reply to a request from above the lowest position held: the server's chain does
@@ -5569,7 +5645,11 @@ private:
     void applied_locked(const JoinStep& r) {
         note_pair_waits_locked();
         std::lock_guard<std::mutex> lk(cumtx_);
-        if (r.switched) drop_all_catchup_asks_locked();
+        if (r.switched) {
+            drop_all_catchup_asks_locked();
+            for (auto it = catchup_.begin(); it != catchup_.end();)  // a look was a comparison against the chain that went
+                if (const std::uint64_t p = (it++)->first; catchup_.at(p).look) end_look_locked(p);
+        }
         for (const auto& [p, tip] : r.named) {
             handed_over_.erase(p);
             Catchup& c = catchup_[p];
@@ -6018,17 +6098,24 @@ private:
                 const auto a = last_ask_ms_.find(p);
                 c->second.asked_ms = a != last_ask_ms_.end() ? a->second : 0;
             }
+            open_look_locked();
             for (auto it = catchup_.begin(); it != catchup_.end();) {
                 const CarrierNode& b = node_->tree().best();
                 const bool done = node_->holds_tip(it->second.tip) || node_->rests_on_claims();
                 if (done) {
                     done_any = done_any || !node_->rests_on_claims();
                     node_->end_comparison(it->first);  // no next page of its comparison
+                    if (it->second.look) node_->end_look(it->first);
                     drop_catchup_asks_locked(it->first);  // nor a deferred or waiting request of it
                     it = catchup_.erase(it);
                     continue;
                 }
                 HdrOnCtx* const hd = catchup_ctx_locked(it->first);  // the catch-up's own deferral only
+                if (it->second.look) {
+                    const std::uint64_t p = (it++)->first;
+                    if (look_over_locked(p, catchup_.at(p), hd)) end_look_locked(p);
+                    continue;
+                }
                 const bool deferred = hd != nullptr;
                 // a store not caught up whose catch-up step stays deferred on a P_r its context did not bring within
                 // kCtxTtlMs: while its link is open, the peer's tip becomes a join candidate (the joiner path; paced on that P_r)
