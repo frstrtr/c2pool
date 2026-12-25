@@ -55,6 +55,7 @@ jobs:
           java-version: '17'
 
       - name: Fetch TLC (pinned, sha256-verified)
+        id: fetch_tlc
         run: |
           curl -fsSL --retry 3 -o tla2tools.jar "$TLA_TOOLS_URL"
           echo "$TLA_TOOLS_SHA256  tla2tools.jar" | sha256sum -c -
@@ -64,7 +65,10 @@ jobs:
           TLC_LONG: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '1' || '0' }}
         run: sh proto/tla/check-ratchet.sh "$PWD/tla2tools.jar" "$RUNNER_TEMP/tlc-ratchet"
 
+      # Also after a red ratchet step, so that one red model does not hide the
+      # other; not without the jar.
       - name: PathBSealRNP.tla
+        if: ${{ !cancelled() && steps.fetch_tlc.outcome == 'success' }}
         run: sh proto/tla/check-seal-rnp.sh "$PWD/tla2tools.jar" "$RUNNER_TEMP/tlc-seal"
 
       # Steady-state disk hygiene on the self-hosted runners (same as
