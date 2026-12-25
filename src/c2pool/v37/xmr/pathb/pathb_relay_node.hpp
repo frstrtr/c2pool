@@ -337,11 +337,35 @@ struct PathbRelayStats {
     std::atomic<std::uint64_t> ctx_over_cap{0};  // context blocks over P-13, dropped before hashing
     std::atomic<std::uint64_t> parked_index_pruned{0};  // prunes of the park index (frames that left the deferred store)
     std::atomic<std::uint64_t> ctx_gave_up{0}, ctx_served{0}, ctx_unknown_tx{0}, ctx_forged{0}, ctx_deferred{0}, ctx_unchecked{0};
+    // a context want not made because there was no place for it (the times: an own need and a join's fetch ask again); join
+    // attempts that ended NotServed after a block did not come, with no block named (the pair waits for none)
+    std::atomic<std::uint64_t> ctx_refused{0}, join_fetch_unnamed{0};
     std::atomic<std::uint64_t> getaddr_tx{0}, getaddr_rx{0}, getaddr_throttled{0}, addr_tx{0}, addr_rx{0}, addr_unsolicited{0};
     std::atomic<std::uint64_t> addr_learned{0}, addr_ignored{0}, disc_dialed{0}, disc_dial_ok{0}, disc_dup_dropped{0};
     std::atomic<std::uint64_t> disc_bad{0}, disc_self{0}, disc_saves{0}, disc_expired{0};
     std::atomic<std::uint64_t> self_conn{0}, self_skipped{0}, dup_deferred{0};
     std::atomic<std::uint64_t> dials{0}, dial_fail{0}, over_cap{0};
+};
+
+// For the status line alone: how long the node held a template without a RandomX seed, of which no job is given. Added up
+// over the passes of the serve loop, each with its own time; it reads no clock.
+struct NoSeedTime {
+    std::uint64_t all_ms = 0;   // since start
+    std::uint64_t this_ms = 0;  // without a break up to the last pass (0: the template has its seed, or none is held)
+
+    // A pass at t_ms, with the job source: the time since the pass before goes by what that one found.
+    template <class Jobs>
+    void at(std::uint64_t t_ms, const Jobs& jobs) {
+        const std::uint64_t gone = without_ ? t_ms - std::min(t_ms, at_ms_) : 0;
+        without_ = jobs.has_template() && !jobs.has_template_seed();
+        all_ms += gone;
+        this_ms = without_ ? this_ms + gone : 0;
+        at_ms_ = t_ms;
+    }
+
+private:
+    bool without_ = false;
+    std::uint64_t at_ms_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -560,7 +584,11 @@ public:
             return it != given_.end() && it->second.enough(h, gap_frames_most(p_));
         };
         out.flood = [this](const std::vector<std::uint8_t>& f, std::optional<std::uint64_t> except) { node_flood(f, except); };
-        out.fetch_context = [this](const Hash32& id, std::uint64_t timeout_s) { return fetch_context(id, timeout_s); };
+        out.fetch_context = [this](const Hash32& id, std::uint64_t timeout_s) {
+            const bool came = fetch_context(id, timeout_s);
+            join_unfetched_ = !came;
+            return came;
+        };
         auto rx = std::move(out.verify);
         out.verify = [this, rx = std::move(rx)](const HashingBlob& b, std::uint64_t d, const Hash32& seed) {
             if (!rx) return false;
@@ -1716,6 +1744,100 @@ public:
         std::lock_guard<std::mutex> lk(cmtx_);
         return ctx_want_bytes_peak_;
     }
+    // ---- what waits for a Monero input now, and how long ----
+    // For the status line alone: nothing reads it to decide.
+    struct Waiting {
+        std::size_t ids = 0;       // the blocks waited for, each once
+        std::uint64_t age_ms = 0;  // the longest wait among them
+        Hash32 oldest{};           // the block of that wait
+        // ... and how it stands: "wanted" (a want for it lives and the block has not come), "came" (it came and cannot be
+        // judged yet, for one below it is missing or a key is not made: nobody is asked for it), "held" (the block is here;
+        // for what it lacks nobody is asked), "gave-up" (its want ended and the block is not taken in), "unasked" (none of
+        // these); "-": nothing waits
+        const char* word = "-";
+        std::uint64_t begun = 0;   // the waits since start; one that ended and began again is a new one
+    };
+    struct Waits {
+        Waiting block;    // parked objects: the Monero block they were mined on
+        Waiting window;   // ... another block that their check reads
+        Waiting weights;  // ... the weights of a block
+        Waiting seed;     // ... the RandomX seed of a block
+        Waiting page;     // header replies that stopped at a block (begun: the replies)
+        Waiting pair;     // chains to compare that wait for a block
+        std::size_t own = 0;        // own shares that wait for any input
+        std::uint64_t refused = 0;  // PathbRelayStats::ctx_refused
+        std::uint64_t unnamed = 0;  // PathbRelayStats::join_fetch_unnamed
+        std::array<Waiting*, 6> kinds() { return {&block, &window, &weights, &seed, &page, &pair}; }
+    };
+    Waits waits() {
+        Waits w;
+        w.own = own_waiting();
+        w.refused = st_.ctx_refused;
+        w.unnamed = st_.join_fetch_unnamed;
+        const NodeGuard g(*this);
+        const std::uint64_t now = now_ms();
+        const auto seen = [now](Waiting& s, const Hash32& id, std::uint64_t since) {
+            const std::uint64_t age = now - std::min(now, since);
+            if (s.ids++ != 0 && age <= s.age_ms) return;
+            s.age_ms = age;
+            s.oldest = id;
+        };
+        const auto kind = [&w](Missing m) -> Waiting& {
+            switch (m) {
+                case Missing::MoneroBlock: return w.block;
+                case Missing::MissingBlock: return w.window;
+                case Missing::MissingWeights: return w.weights;
+                default: return w.seed;  // Missing::Seed (ctx_cause)
+            }
+        };
+        for (const auto& [m, n] : ctx_keys_begun_) kind(m).begun = n;
+        for (const auto& [key, ds] : parked_ctx_)  // a key whose objects are all gone waits for nothing
+            if (std::any_of(ds.begin(), ds.end(), [this](const Hash32& d) { return object_waits_locked(d); }))
+                seen(kind(key.first), key.second, ds.since_ms);
+        {
+            std::map<Hash32, std::uint64_t> first;  // each block once, from the first reply that stopped at it
+            std::lock_guard<std::mutex> lk(cumtx_);
+            for (const auto& [p, v] : headers_on_ctx_)
+                for (const HdrOnCtx& e : v) {
+                    if (objects_gone_locked(e)) continue;
+                    const auto [it, made] = first.emplace(e.fetch, e.since_ms);
+                    if (!made) it->second = std::min(it->second, e.since_ms);
+                }
+            for (const auto& [id, since] : first) seen(w.page, id, since);
+        }
+        w.page.begun = st_.headers_ctx_deferred;
+        for (const auto& key : node_->join_waits()) {
+            const auto at = pair_since_.find(key);
+            seen(w.pair, key.second, at != pair_since_.end() ? at->second : now);
+        }
+        w.pair.begun = pair_waits_begun_;
+        const std::array<Waiting*, 6> ks = w.kinds();
+        std::array<bool, 6> held{};  // asked of the Monero view before cmtx_ is taken
+        for (std::size_t i = 0; i < ks.size(); ++i) held[i] = ks[i]->ids != 0 && node_->monero_block_held(ks[i]->oldest);
+        std::lock_guard<std::mutex> lk(cmtx_);
+        for (std::size_t i = 0; i < ks.size(); ++i) {
+            if (ks[i]->ids == 0) continue;
+            const Hash32& id = ks[i]->oldest;
+            const bool ended = std::find(ctx_gave_up_ids_.begin(), ctx_gave_up_ids_.end(), id) != ctx_gave_up_ids_.end();
+            const auto want = ctx_want_.find(id);
+            if (want != ctx_want_.end()) ks[i]->word = want->second.have_proof ? "came" : "wanted";
+            else ks[i]->word = held[i] ? "held" : ended ? "gave-up" : "unasked";
+        }
+        return w;
+    }
+    // The line: "<kind>=<blocks>/<longest wait>s/<that block, 12 hex digits>/<its word>/<waits since start>" for each kind,
+    // then the counts, and the seconds without a seed: all since start, and the wait that goes on now.
+    static std::string waits_line(const Waits& w, const NoSeedTime& t) {
+        const auto kind = [](const char* name, const Waiting& s) {
+            return std::string(" ") + name + "=" + std::to_string(s.ids) + "/" + std::to_string(s.age_ms / 1000) + "s/" +
+                   (s.ids != 0 ? hex_short(s.oldest) : std::string("-")) + "/" + s.word + "/" + std::to_string(s.begun);
+        };
+        return "  waits:" + kind("block", w.block) + kind("window", w.window) + kind("weights", w.weights) +
+               kind("seed", w.seed) + kind("page", w.page) + kind("pair", w.pair) + " own-waiting=" + std::to_string(w.own) +
+               " want-no-place=" + std::to_string(w.refused) + " join-unnamed=" + std::to_string(w.unnamed) +
+               " seedless=" + std::to_string(t.all_ms / 1000) + "s seedless-now=" + std::to_string(t.this_ms / 1000) +
+               "s";
+    }
     std::string describe() const {
         char b[768];
         std::snprintf(b, sizeof b,
@@ -2075,6 +2197,12 @@ private:
         std::uint64_t since_ms = 0;   // the first DEFER on this P_r
         bool offered = false;         // the peer's tip offered to the joiner for it (a store not caught up)
         TipObjects objs;              // a tip request's: the parked objects waiting on it
+    };
+    // The parked objects that wait for one Monero input (cause, id), and since when: the time is for the status line alone.
+    // A key that runs again is gone; one parked on that input after it is a new key, and its age begins anew, as it does for
+    // an object parked on an input whose objects are all gone (that line's `begun` counts both waits).
+    struct CtxParked : std::set<Hash32> {
+        std::uint64_t since_ms = 0;
     };
     struct CtxWant {
         std::uint64_t from = 0;
@@ -3640,10 +3768,16 @@ private:
     // the deferred store's cap (J_0) of digests indexed since the last prune, the index is pruned: it holds at most the
     // objects that wait (the frames the store holds, the parked receipts) and J_0 more.
     void index_parked_locked(Missing m, const Hash32& fetch, const Hash32& d) {
-        if (ctx_cause(m) && fetch != Hash32{})
-            parked_ctx_[std::make_pair(m, fetch)].insert(d);
-        else
+        if (ctx_cause(m) && fetch != Hash32{}) {
+            CtxParked& k = parked_ctx_[std::make_pair(m, fetch)];
+            if (std::none_of(k.begin(), k.end(), [this](const Hash32& o) { return object_waits_locked(o); })) {
+                k.since_ms = now_ms();
+                ++ctx_keys_begun_[m];
+            }
+            k.insert(d);
+        } else {
             parked_by_cause_[m].insert(d);
+        }
         if (++index_adds_ >= node_->deferred_cap()) prune_parked_index_locked();
     }
     // Under the node lock: a digest whose object no longer waits (its frame left the deferred store: an eviction past
@@ -5155,6 +5289,7 @@ private:
     }
     std::optional<JoinStep> run_one_join() {
         JoinAttempted t;
+        bool unfetched = false;  // the attempt's last fetch of a block did not bring it
         std::map<std::uint64_t, std::uint32_t> before, after;
         std::string begins;
         {
@@ -5178,7 +5313,10 @@ private:
                 dial_listed_ = true;
                 begins = comparison_begins_locked();
             }
+            note_pair_waits_locked();
+            join_unfetched_ = false;
             t = node_->attempt_join(tails);
+            unfetched = join_unfetched_;
             if (compares && t.attempt) st_.join_attempts++;
             after = link_strikes_locked();
         }
@@ -5276,6 +5414,7 @@ private:
         }
         if (s->report) {
             const AttemptReport& rep = *s->report;
+            if (unfetched && rep.end == AttemptEnd::NotServed && !rep.unresolved_pr) st_.join_fetch_unnamed++;
             if (rep.side_needs > 0) {
                 st_.join_side_attempts++;
                 if (rep.end == AttemptEnd::Completed) st_.join_side_completed++;
@@ -5320,10 +5459,20 @@ private:
                (w.tries ? " so far, listed addresses not tried yet," : ",") + " " + std::to_string(w.incoming_only) +
                " of them known only by an incoming link";
     }
+    // Under the node lock: the time each input that a pair waits for has been waited for (the status line). Looked at
+    // before an attempt and after its outcome, so that a pair let go and waiting again is a new wait.
+    void note_pair_waits_locked() {
+        const std::vector<std::pair<Missing, Hash32>> v = node_->join_waits();
+        for (auto it = pair_since_.begin(); it != pair_since_.end();)
+            it = std::find(v.begin(), v.end(), it->first) == v.end() ? pair_since_.erase(it) : std::next(it);
+        for (const std::pair<Missing, Hash32>& k : v)
+            if (pair_since_.emplace(k, now_ms()).second) ++pair_waits_begun_;
+    }
     // Under the node lock, in the hold that applied a join step: an adoption drops the catch-ups' deferrals and waiting
     // requests; the end of a comparison starts a catch-up toward each tip the peers name now, as a HELLO does. In the same
     // hold, so that nothing finds the store without a catch-up open and calls it caught up.
     void applied_locked(const JoinStep& r) {
+        note_pair_waits_locked();
         std::lock_guard<std::mutex> lk(cumtx_);
         if (r.switched) drop_all_catchup_asks_locked();
         for (const auto& [p, tip] : r.named) {
@@ -6314,7 +6463,10 @@ private:
         if (cls != CtxClass::Receipt && n[ci] >= ctx_cap_of(cls)) cls = CtxClass::Receipt;  // past its class's cap
         const std::uint32_t bound = ctx_bound_of(cls);
         if (depth >= bound) return;
-        if (cls == CtxClass::Receipt && own != OwnNeed::Template && n[0] >= ctx_cap_of(CtxClass::Receipt)) return;
+        if (cls == CtxClass::Receipt && own != OwnNeed::Template && n[0] >= ctx_cap_of(CtxClass::Receipt)) {
+            st_.ctx_refused++;
+            return;
+        }
         CtxWant w;
         w.own = own;
         w.from = from;
@@ -6685,7 +6837,12 @@ private:
     bool gate_shut_told_ = false;               // the template gate as the last hold left it
     std::atomic<std::uint64_t> gate_opens_{0};  // gate_opens (read without the lock)
     std::map<Missing, std::set<Hash32>> parked_by_cause_;
-    std::map<std::pair<Missing, Hash32>, std::set<Hash32>> parked_ctx_;  // Monero-input DEFERs by (cause, id)
+    std::map<std::pair<Missing, Hash32>, CtxParked> parked_ctx_;  // Monero-input DEFERs by (cause, id)
+    // for the status line (waits): the keys of parked_ctx_ made since start, by cause; the inputs that pairs of the join
+    // queue wait for, with the time each wait began, and those waits since start
+    std::map<Missing, std::uint64_t> ctx_keys_begun_;
+    std::map<std::pair<Missing, Hash32>, std::uint64_t> pair_since_;
+    std::uint64_t pair_waits_begun_ = 0;
     std::uint64_t swept_frames_record_ = 0;
     std::uint64_t index_adds_ = 0;  // digests indexed since the last prune of the park index  // the best chain's H(L) at the last seal sweep of the parked frames
     std::map<Hash32, std::pair<std::uint64_t, Job>> parked_receipts_;  // DEFERred receipts by key: (seq, job and asks)
@@ -6793,6 +6950,7 @@ private:
     std::condition_variable kcv_;
     std::map<std::uint64_t, Ticket> tickets_;
     std::uint64_t took_ms_ = 0;    // the time of the last ticket's server (ticket_collect; the join worker's)
+    bool join_unfetched_ = false;  // the attempt's last fetch of a block did not bring it (bind_io; the join worker's)
     std::map<std::uint64_t, std::deque<HdrWait>> hdr_fifo_;
     std::map<std::uint64_t, std::uint64_t> hdr_arrived_;  // replies to node requests arrived, not handled yet (kmtx_)
     std::map<std::uint64_t, std::deque<PathbNode::Arrival>> hdr_at_;  // ... their arrivals in link order (kmtx_)

@@ -72,7 +72,8 @@
 #   one `  roots: tip=` line, the tip of the last `template <n>: tip=` line
 #   before it (`-` when window_root and mmr_root are `-`); every polled
 #   /xmr/pathb answer carries roots_tip (64 hex, empty when window_root is
-#   empty), the tip of a `template <n>: tip=` line of its node
+#   empty), the tip of a `template <n>: tip=` line of its node; the first
+#   `  waits:` line has all its fields in their order
 # Inputs: --daemon (the c2pool-v37-xmr under test); XMR_REGTEST_MONEROD,
 # XMR_REGTEST_WALLET_RPC (default: beside monerod), XMR_PATHB_SMOKE_OLD_BINARY
 # (the old binary; the part "old" needs it). A missing monerod, wallet-rpc
@@ -132,6 +133,10 @@ TEMPLATE_RE = re.compile(r"^\[follow-only\] template h=(\d+) (.*)$")
 WIRE_RE = re.compile(r"wire RPC to monerod: TOTAL=(\d+)")
 TIME_RE = re.compile(r"^  time: t=(\d+)$")
 ROOTS_RE = re.compile(r"^  roots: tip=([0-9a-f]{16}|-)$")
+WAITS_RE = re.compile(r"^  waits:" +
+                      "".join(r" %s=\d+/\d+s/([0-9a-f]{12}|-)/(wanted|came|held|gave-up|unasked|-)/\d+" % k
+                              for k in ("block", "window", "weights", "seed", "page", "pair")) +
+                      r" own-waiting=\d+ want-no-place=\d+ join-unnamed=\d+ seedless=\d+s seedless-now=\d+s$")
 TPL_TIP_RE = re.compile(r"^template \d+: tip=([0-9a-f]{16}) ")
 TPL_PR_RE = re.compile(r"^template \d+: tip=.* P_r=([0-9a-f]{16}) ", re.M)
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1683,6 +1688,9 @@ class Rig:
                        "a `template <n>: tip=` line of its node (answers %d, without roots_tip %d, malformed %d, not a "
                        "template tip %d, on another tip than best_tip.id %d)%s" %
                        (wn, wabsent, wbad, len(wunknown), wother, (": " + "; ".join(wunknown[:4])) if wunknown else ""))
+        waits = next((l for p in runs for l in p.text().splitlines() if l.startswith("  waits:")), "")
+        self.res.check("lines", WAITS_RE.match(waits),
+                       "the status block's `  waits:` line has all its fields in their order: %s" % (waits.strip() or "no line"))
 
     # ---- the run ----
     def run(self):

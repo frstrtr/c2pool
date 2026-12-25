@@ -1931,6 +1931,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     pb::Hash32 last_best{};
     std::uint64_t last_opens = 0;  // the openings of the template gate the last pass knew
     pb::ServePassState serve_state;  // the serve pass's state across passes (pathb_serve_pass.hpp)
+    pb::NoSeedTime no_seed;          // how long a template was held without a seed (the status line)
     native::MinerDataEpoch last_epoch{};
     std::uint64_t last_refresh_s = 0, last_prune_s = 0, last_save_s = 0, last_status_s = 0, last_web_s = 0;
     std::uint64_t last_kept_ms = 0;
@@ -2318,6 +2319,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         };
         const pb::ServePassOut pass = pb::serve_pass(ops, serve_state, din);
         if (din.mark_moved && pass.due == pb::ServeDue::Attempt) ++work_said.asked;
+        no_seed.at(now_ms, jobs);
         const bool gate_closed = pass.gate_closed;
         if (miners_port.later() && miners_port.due(jobs, nn->index().sync_state().synced)) {
             if (const std::string e = open_miners_port(); !e.empty()) {
@@ -2636,6 +2638,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                             static_cast<unsigned long long>(rs.parked_frames_sealed.load()),
                             static_cast<unsigned long long>(rs.ctx_held.load()));
                 std::printf("  %s\n", relay->holds_line().c_str());
+                std::printf("%s\n", pb::PathbRelayNode::waits_line(relay->waits(), no_seed).c_str());
             }
             {
                 const std::map<std::uint64_t, std::uint64_t> om = relay->omission_counts();
