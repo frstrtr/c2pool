@@ -448,7 +448,7 @@ What the flags do:
 | Flag | Meaning |
 |---|---|
 | `--network stagenet` | the Monero network (mainnet: [follow-only](#11-mainnet)) |
-| `--xmr-template-source native` | the embedded node builds the template, not monerod |
+| `--xmr-template-source native` | the embedded node builds the template, not monerod. The pool needs this flag: it does not run on an outside monerod's templates yet, and a start without the flag ends at once with a line that says what to type. |
 | `--arm-order p2p-first` | the embedded node is the tip and sends found blocks over levin. No monerod RPC. |
 | `--native-connect <ip:port>` | a levin peer to use. Repeat it for more peers. |
 | `--native-seeds` | use the network's seed nodes instead of, or as well as, `--native-connect` |
