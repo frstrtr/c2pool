@@ -106,6 +106,11 @@
 //                   block beside the chain, one taken back, a tip that goes
 //                   back, a block of a follower that is not synced; of a
 //                   catch-up only its last.
+//   U  A SIDE ROW BEFORE A SAVE -- a block beside the chain that leaves the
+//                   index after its row was recorded and before any save: the
+//                   rows still give it, so the seed walk and the window of the
+//                   block above it are complete; the next save drops what is
+//                   further below the tip than the rows are kept.
 //   D  BOUNDS    -- the relaxation buys no new powers. Deeper than
 //                   max_reorg_depth is refused and journaled (a branch that
 //                   came without a peer, so that it was judged); equal work
@@ -2634,6 +2639,87 @@ static void test_new_block_told() {
     checkf(unsynced == 0, "told: the tip of a follower that is not synced is not told (%llu)", static_cast<ull>(unsynced));
 }
 
+// =============================================================================
+// U. A SIDE ROW BEFORE A SAVE: a branch of two beside the chain is recorded, its first block leaves the index, and no save
+// ran in between. The rows give that block as a kept one, so the seed walk and the window of the block above it are whole.
+// The numbers: the window of a Monero parent reads the weights of the block CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW below it.
+// The rig makes its blocks 1 .. 8 before it can have a sink, so 9 is the lowest row told, and the parent asked for, the
+// branch's second block, stands at 9 + 60. The fork two blocks below it, the main chain's end two blocks above it and the
+// branch's times, 3600 s back, are section S's: the branch has a part in its own median, and less work than the main chain.
+// The rows are kept from the parent's height to the tip in the save's part, which leaves the branch's first block below.
+// =============================================================================
+static void test_side_row_before_a_save() {
+    namespace fs = std::filesystem;
+    namespace pbn = c2pool::xmr::pathb;
+    const fs::path dir = fs::temp_directory_path() / ("xmr_reorg_follow_kat_side_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    Rig g(8);
+    ChainIndex& idx = *g.idx;
+    const std::uint64_t first = g.main_ids.size() + 1, upper = first + pbn::CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW,
+                        fork = upper - 2, top = upper + 2;
+    pbn::PathbFollowerRows rows((dir / "row_weights").string());
+    rows.bind(&idx);
+    idx.subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+    bool grown = true;
+    for (std::uint64_t h = first; h <= top; ++h) {
+        const OfferResult r =
+            idx.offer_block(nullptr, Rig::block_for(g.main_ids.back(), h, agc_at(idx, h - 1), 0, 0), /*own_mined=*/true);
+        grown = grown && r.outcome == OfferOutcome::Connected;
+        g.main_ids.push_back(r.id);
+    }
+    const std::vector<BlockEntry> side = build_branch(idx, g.main_ids[fork - 1], fork, 2, /*salt_base=*/61, /*ts_shift=*/-3600);
+    const Hash b1 = id_of(side[0]), b2 = id_of(side[1]);
+    const OfferResult o1 = idx.offer_block(&g.them, side[0], /*own_mined=*/false);
+    const OfferResult o2 = idx.offer_block(&g.them, side[1], /*own_mined=*/false);
+    const bool told = rows.weights(b1).has_value() && rows.weights(b2).has_value();
+    idx.set_alt_verified_max_bytes(idx.alt_class_bytes().first - 1);  // one byte less than the two: the lighter one goes
+    checkf(grown && g.tip_height() == top && o1.outcome == OfferOutcome::StoredAsAlt && o2.outcome == OfferOutcome::StoredAsAlt
+                   && told && !idx.held_row(b1) && idx.held_row(b2),
+           "siderow: set-up: a branch of two beside the chain is held and recorded (%s, %s; %d), then its first block leaves the "
+           "index", to_string(o1.outcome), to_string(o2.outcome), told ? 1 : 0);
+
+    const std::optional<pbn::BranchBlock> row = rows.block(b1);
+    checkf(row && row->height == fork + 1 && row->prev_id == g.main_ids[fork - 1],
+           "siderow: a recorded block that has left the index before any save is given as a kept row (%d)", row ? 1 : 0);
+
+    const std::uint64_t t1 = GENESIS_TS + 120 * (fork + 1) - 3600;
+    std::vector<std::uint64_t> times{t1 + 120, t1};  // the branch's own, then the main chain's from the fork down
+    for (std::uint64_t h = fork; times.size() < BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW; --h) times.push_back(GENESIS_TS + 120 * h);
+    const std::uint64_t due = median_of(std::move(times));
+    pbn::SeedMemo memo;  // a new one: it has read nothing while the branch was held
+    std::optional<pbn::SeedAnswer> seed;
+    pbn::index_seed_rows(idx, rows)([&](const pbn::ISeedRows& r) { seed = memo.seed_of(r, b2); });
+    checkf(seed && seed->id == genesis_row().id && seed->median60 == due,
+           "siderow: the seed walk of the block above it goes through it, to the seed and the median of the branch (%d)", seed ? 1 : 0);
+
+    const pbn::FollowerBranchView view(rows);
+    pbn::WindowInputs in;
+    std::optional<std::uint64_t> median;
+    const bool window = view.window_inputs(b2, REG_MAJOR, in).selected();
+    const bool timed = pbn::timestamp_median_for_child(view, b2, median).selected();
+    checkf(window && in.a_t == g.main_ids[first - 1] && in.tip_height == upper + 1 && timed && median == due,
+           "siderow: the window of the block above it is read through it, down to the weights at %llu (window %d, times %d)",
+           static_cast<unsigned long long>(first), window ? 1 : 0, timed ? 1 : 0);
+
+    // the save's part: what is kept from its record on goes by the same bound as what a save keeps
+    const auto kept = [&](std::uint64_t from, std::uint64_t to) {  // main-chain rows, each asked for at its own height
+        std::size_t n = 0;
+        for (std::uint64_t h = from; h <= to; ++h) n += rows.kept_row(g.main_ids[h - 1], h) ? 1 : 0;
+        return n;
+    };
+    const std::size_t before = kept(first, top);
+    rows.set_alt_keep(top - upper);
+    std::string why;
+    const bool saved = rows.save(why);
+    const std::size_t low = kept(first, upper - 1), high = kept(upper, top);
+    checkf(saved && before == top - first + 1 && low == 0 && high == top - upper + 1 && !rows.kept_row(b1, fork + 1)
+                   && !rows.weights(b1) && rows.kept_row(b2, upper),
+           "siderow: a save drops the rows further below the tip than it keeps and leaves the others (before %zu; then %zu below, "
+           "%zu above; %s)", before, low, high, why.c_str());
+    fs::remove_all(dir);
+}
+
 int main() {
     test_young_window();
     test_follow_after_race_loss();
@@ -2662,6 +2748,7 @@ int main() {
     test_fence_on_default_rows();
     test_median_with_seed();
     test_new_block_told();
+    test_side_row_before_a_save();
 
     std::printf("xmr_native_reorg_follow_kat: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
