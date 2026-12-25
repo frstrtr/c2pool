@@ -20,7 +20,7 @@
 // be unreachable code. A gate on dead code passes every test while gating
 // nothing; this is the failure mode this trace exists to rule out.
 //
-// The production caller does the right thing: main_btc create_share_fn drops
+// The production caller does the right thing: mint_solve_once drops
 // the exclusive lock (lk.unlock()) BEFORE calling broadcast_share, so the send
 // loop is reachable. These cases hold that down from both sides: called under
 // an exclusive lock on the calling thread nothing downstream runs; called
@@ -110,7 +110,7 @@ TEST(BtcBroadcastLockDiscipline, ExclusiveLockOnCallingThreadBlocksTheEntireBroa
 
 TEST(BtcBroadcastLockDiscipline, WithoutTheCallersLockTheBroadcastReachesTheSendLoop)
 {
-    // The main_btc create_share_fn shape: the submit path drops its exclusive
+    // The mint_solve_once shape: the submit path drops its exclusive
     // lock (lk.unlock()) before calling broadcast_share, so by the time we get
     // here no exclusive lock is held on this thread.
     uint256 tip;

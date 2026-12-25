@@ -197,6 +197,7 @@ protected:
     // epilogue posts one run_think() for it (think_gate.hpp).
     std::atomic<bool> m_rethink_pending{false};
     std::atomic<uint64_t> m_think_kicks_posted{0};   // kick_think() posts (see the accessor)
+    std::function<void()> m_deferred_mint_drain;     // set_deferred_mint_drain(); IO thread
     // A clean_tracker() skipped because a think cycle held m_think_running:
     // that cycle's epilogue runs one clean when it releases (think_gate.hpp).
     std::atomic<bool> m_clean_owed{false};
@@ -637,7 +638,7 @@ public:
     // defers forever and the whole send path -- F3 tx-completeness gate,
     // per-peer send, mark-only-what-was-sent bookkeeping -- is unreachable
     // dead code. These counters let broadcast_lock_discipline_test pin that
-    // the production caller (main_btc create_share_fn drops the exclusive
+    // the production caller (btc::mint::mint_solve_once drops the exclusive
     // lock with lk.unlock() BEFORE calling broadcast_share) actually REACHES
     // the send loop, and that an exclusive-lock caller would not.
     uint64_t broadcast_deferred_count() const { return m_broadcast_deferred.load(); }
@@ -914,7 +915,8 @@ public:
     /// try-lock) and kicks a think() cycle on the io thread (kick_think), which
     /// elects it and refreshes the miners' work.
     /// p2pool equivalent: set_best_share() → work_event.happened().
-    void notify_local_share(const uint256& share_hash);
+    /// `think` false: the caller kicks one cycle for several shares.
+    void notify_local_share(const uint256& share_hash, bool think = true);
 
     /// Start a think() cycle from any thread. run_think() runs on the io
     /// thread: inline when already there, posted otherwise (a submit path on
@@ -932,6 +934,13 @@ public:
     /// Drain share batches queued while think() held the tracker mutex.
     /// Called on the IO thread after think() releases the lock.
     void drain_pending_adds();
+
+    /// Run in the IO phase of every think and clean, once the lock is free and
+    /// the miners have their new work, before the peers' queued batches: the
+    /// solves that waited for the lock (core/share_mints.hpp). Null: none.
+    /// IO thread.
+    void set_deferred_mint_drain(std::function<void()> fn) { m_deferred_mint_drain = std::move(fn); }
+    void run_deferred_mint_drain();
 
     /// p2pool-style heartbeat: chain height, local/pool hashrate, orphan/DOA stats.
     /// Runs on a separate 30s timer — diagnostic only, not consensus-critical.

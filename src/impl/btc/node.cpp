@@ -1308,7 +1308,7 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
                                " mutex EXCLUSIVELY across this call, which can"
                                " never grant a shared lock. NO SHARE IS BEING"
                                " BROADCAST. Drop that lock before calling"
-                               " broadcast_share (main_btc create_share_fn does).";
+                               " broadcast_share (mint_solve_once does).";
             }
         }
         return;
@@ -1364,7 +1364,7 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
     });
 }
 
-void NodeImpl::notify_local_share(const uint256& share_hash)
+void NodeImpl::notify_local_share(const uint256& share_hash, bool think)
 {
     // p2pool: set_best_share() → think() synchronously on the reactor thread.
     // Use think() for ALL best_share decisions, as p2pool does.
@@ -1391,7 +1391,8 @@ void NodeImpl::notify_local_share(const uint256& share_hash)
     // Trigger async think() — will pick up the local share through scoring.
     // The think goes through kick_think() (the caller may be the stratum
     // submit path's thread).
-    kick_think();
+    if (think)
+        kick_think();
 }
 
 void NodeImpl::kick_think()
@@ -3001,6 +3002,9 @@ void NodeImpl::run_think()
                             "10s re-advert (ROOT-2)";
             }
 
+            // The miners' solves that waited for the lock come first. The slot
+            // is still held: the think they ask for is the one owed below.
+            run_deferred_mint_drain();
             // Drain share batches queued while think() held the mutex
             LOG_INFO << "[ASYNC-THINK] IO-phase: draining " << m_pending_adds.size()
                      << " pending batches, peers=" << m_peers.size();
@@ -3032,6 +3036,19 @@ void NodeImpl::run_think()
       });
     });
     dispatch.posted = true;
+}
+
+void NodeImpl::run_deferred_mint_drain()
+{
+    if (!m_deferred_mint_drain)
+        return;
+    try {
+        m_deferred_mint_drain();
+    } catch (const std::exception& e) {
+        LOG_ERROR << "[BTC-CREATE-SHARE] drain failed: " << e.what();
+    } catch (...) {
+        LOG_ERROR << "[BTC-CREATE-SHARE] drain failed: unknown error";
+    }
 }
 
 // ── Drain pending share batches ─────────────────────────────────────────
@@ -3528,6 +3545,7 @@ void NodeImpl::clean_tracker()
             // sample would otherwise never see.
             if ((clean_best_changed || clean_dropped_tails) && m_on_share_chain_sample)
                 m_on_share_chain_sample();
+            run_deferred_mint_drain();   // before the peers' batches, as after a think
             drain_pending_adds();
             // Parked version-message checks: run again now (every clean tick,
             // so the wait is bounded even when no share arrives).

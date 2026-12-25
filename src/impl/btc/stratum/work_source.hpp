@@ -218,8 +218,9 @@ public:
     ///      to announce to peers + notify_local_share(hash) to bump
     ///      local best so miners get fresh work tied to our new tip
     ///
-    /// Returns the share hash on success, uint256::ZERO on failure
-    /// (tracker busy, PoW recheck failed, prev_share unknown, etc.).
+    /// Returns the share hash on success, uint256::ZERO when no share is made
+    /// now (the solve waits for a busy tracker, PoW recheck failed, prev_share
+    /// unknown, etc.).
     /// mining_submit reports either share-accepted with the hash or
     /// share-deferred to the miner.
     ///

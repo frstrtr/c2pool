@@ -52,6 +52,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         known_txs_retention_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp   # #925 (b): addrme only from a bound listener
+        deferred_mint_btc_test.cpp   # a share made after the tracker's lock was taken; its wiring
         merged_backend_test.cpp
         merged_commitment_test.cpp
         merged_donation_kat_test.cpp
@@ -126,7 +127,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # dashboard_found_block_test.cpp: main_btc.cpp's won-block reporter records
     # the row impl/btc/dashboard_found_block.hpp reads off the block.
     target_compile_definitions(btc_share_test PRIVATE
-        BTC_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../../../c2pool/main_btc.cpp")
+        BTC_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../../../c2pool/main_btc.cpp"
+        BTC_MINT_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../deferred_mint_btc.hpp")   # the mint main_btc.cpp wires
     # explorer_api_test.cpp: the methods explorer.py's c2pool client sends, and
     # the shared /api/explorer route that dispatches them.
     target_compile_definitions(btc_share_test PRIVATE
