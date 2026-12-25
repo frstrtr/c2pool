@@ -335,6 +335,16 @@
 //   relayrxnohash the same through the relay, on a catch-up header and on a
 //                relayed carrier: no token, no ban, the reason logged, asked
 //                again or run again; a hash not meeting d: BAN;
+//   pageahead    the hashes of a header page made with the node lock free: the
+//                tick runs inside each; the page judged once, asked once;
+//   pagewait     a node not caught up: no caught-up line and no job while a
+//                page in hand is hashed;
+//   pageends     what ends a page's hashes: one below d, a seed not keyed or
+//                not held, the link gone, the request retired, the node
+//                stopping;
+//   pagetwo      frames that arrive in a page's first hash: a carrier is
+//                hashed next, the page of another link waits, a page that
+//                answers nothing is dropped, no parent is asked;
 //   relayrxtype  a std::logic_error inside an admission leaves the call (not
 //                a RandomX failure);
 //   relaystalem  manual mode: a queued event of a gone peer skipped;
@@ -12117,6 +12127,34 @@ void catchpage() {
     check(h[j.node].tree().best().id == tip, "catchpage: J reaches the tip");
     check(asks <= 3 * (n / 1152 + 3), "catchpage: one page in flight per server (catch-up asks " + std::to_string(asks) + ")");
     check(bodies_asked <= n + 1152, "catchpage: the bodies asked within the deferred store's free room (bodies asked " + std::to_string(bodies_asked) + ")");
+    // One full page (P-01 = 1,152 headers) of A at an empty node without a relay, in the steps of the relay's owner: the
+    // look, each hash and its keeping, the judgement. The times are printed, not judged.
+    const auto ms_since = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    const std::size_t z = h.add(table0(net), false);
+    h.q.clear();
+    const bool asked = h[z].request_headers(a.node, h[z].tree().genesis().id, tip, 1152, h.now);
+    const std::vector<std::uint8_t> page = h[a.node].serve_getheaders(77, h.q.back().frame, h.now).frames.at(0);
+    auto t0 = std::chrono::steady_clock::now();
+    std::deque<pb::PathbNode::PageHash> todo = h[z].page_hashes(a.node, page);
+    const double look_ms = ms_since(t0);
+    const std::size_t named = todo.size();
+    double keep_ms = 0;
+    while (!todo.empty()) {
+        const bool ok = h[z].make_page_hash(todo.front());
+        t0 = std::chrono::steady_clock::now();
+        h[z].keep_page_hash(a.node, todo, ok);
+        keep_ms = std::max(keep_ms, ms_since(t0));
+    }
+    const std::uint64_t made = pb::PathbNodeTestAccess::verify_calls(h[z]);
+    t0 = std::chrono::steady_clock::now();
+    const pb::PathbNode::HeadersOutcome o = h[z].on_headers(a.node, page, h.now);
+    std::printf("  catchpage: a page of %zu headers without its hashes: the look %.1f ms, the judgement %.1f ms; one hash kept "
+                "in at most %.3f ms\n", named, look_ms, ms_since(t0), keep_ms);
+    check(asked && named == 1152 && made == 1152 && pb::PathbNodeTestAccess::verify_calls(h[z]) == made
+                  && o.kind == pb::PathbNode::HeadersOutcome::Kind::FetchBodies,
+          "catchpage: a full page hashed ahead: its judgement makes no hash (kind " + std::to_string(static_cast<int>(o.kind)) + ")");
 }
 
 // ---------------------------------------------------------------------------
@@ -23783,6 +23821,248 @@ void gatepassidle() {
           "gatepassidle: nothing in hand, A's chain on its way: the gate holds before the pass and not after it (status " +
                   std::to_string(static_cast<int>(before)) + ", " + std::to_string(static_cast<int>(after)) + ")");
     check(h[j.node].tree().best().id == tip, "gatepassidle: J reaches A's tip");
+}
+
+// ---------------------------------------------------------------------------
+// The hashes of a header page are made before it is judged. The rig of the four legs: A mined five carriers (Monero one
+// height on for each, so each header has a P_r of its own); B, an empty store, catches up from A: one FC_HEADERS page of
+// five. `made`: the ids that B hashed, in their order; `at(k)` runs inside B's k-th hash, before its answer; `locked`:
+// hashes made while B's node lock was held; `no_seed`: B holds no seed for that P_r.
+struct PageRig {
+    static constexpr std::size_t kHeaders = 5;
+    KatNet net;
+    Harness h;
+    FakeWire w;
+    std::map<std::size_t, std::vector<std::string>> lines;
+    std::vector<pb::Hash32> made;
+    std::size_t locked = 0;
+    std::function<void(std::size_t)> at;
+    std::optional<pb::Hash32> no_seed;
+    KatRelay a, b;
+    bool ok = true;
+    PageRig() : h(net) {
+        g_relay_lines = &lines;
+        a = kat_relay(h, w, table0(net), true);
+        b = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, [this](pb::PathbNodeIo& io) {
+            io.verify = [this, inner = io.verify](const pb::HashingBlob& x, std::uint64_t d, const pb::Hash32& seed) {
+                made.push_back(pb::receipt_id(x));
+                if (b.relay->holds_node()) ++locked;
+                if (at) at(made.size());
+                return inner(x, d, seed);
+            };
+            io.seed_of = [this, inner = io.seed_of](const pb::Hash32& p_r) -> std::optional<pb::SeedAnswer> {
+                if (no_seed && *no_seed == p_r) return std::nullopt;
+                return inner(p_r);
+            };
+        });
+        for (std::size_t i = 0; i < kHeaders; ++i) {
+            h.tick_monero();
+            ok = mine_on(h, w, a.node, i, 100 + static_cast<std::uint32_t>(i)) && ok;
+        }
+    }
+    ~PageRig() { g_relay_lines = nullptr; }
+    PageRig(const PageRig&) = delete;
+    PageRig& operator=(const PageRig&) = delete;
+    pb::PathbNode& nb() { return h[b.node]; }
+    pb::Hash32 id_at(std::uint64_t x) { return *h[a.node].store().best_at(x); }
+    std::vector<std::uint8_t> carrier(std::uint64_t x) { return *pb::encode_fc_carrier(0, *h[a.node].bodies().get(id_at(x)), 16); }
+    bool on_a_tip() { return nb().tree().best().id == h[a.node].tree().best().id; }
+    void second_try() {  // the catch-up asks again (as relayrxhdr)
+        for (int i = 0; i < 4 && !on_a_tip(); ++i) {
+            h.now += nb().config().abandon_timeout_s + 1;
+            b.relay->tick();
+            w.run();
+        }
+    }
+};
+
+// pageahead: inside each of the page's hashes the clock goes one P-53 and a second on and B's tick runs: it takes the node
+// lock, which is free. B's reply has arrived, so nothing is asked again; the page is judged once, with no hash more than
+// its headers. Monero went on past B's tip: B's gate waits for what is delivered, and the time that B's own hashes took
+// (5 x 12 s, more than P-53) does not end that. In the first hash somebody else holds the node lock for as long again: that
+// time counts once, so one P-53 and a second in which A sends nothing end the delivery.
+void pageahead() {
+    PageRig r;
+    pb::PathbRelayNode& rb = *r.b.relay;
+    old_tip(r.h);
+    const auto on = [&] { r.h.now += r.nb().config().abandon_timeout_s + 1; };
+    std::size_t ticks = 0;
+    r.at = [&](std::size_t k) {
+        if (rb.holds_node()) return;  // the tick would wait for the hash it runs in
+        if (k == 1) rb.test_hold_node(on);
+        on();
+        rb.tick();
+        ++ticks;
+    };
+    r.w.connect(r.a.node, r.b.node);
+    for (pb::PathbRelayNode* x : r.w.relays) x->pump();
+    while (r.made.size() < PageRig::kHeaders && r.w.step()) {
+    }
+    const bool delivers = r.nb().delivering();
+    on();
+    (void)r.nb().tick(r.h.now);
+    const bool ends = !r.nb().delivering();
+    r.w.run();
+    const std::uint64_t asks = rb.stats().catchup_requests.load(), retired = rb.stats().headers_retired_dropped.load();
+    std::printf("  pageahead: %zu hashes, %zu under the node lock, the tick inside %zu; asks %llu, retired %llu; at A's tip %d\n",
+                r.made.size(), r.locked, ticks, (unsigned long long)asks, (unsigned long long)retired, r.on_a_tip() ? 1 : 0);
+    check(r.ok && r.locked == 0 && ticks == PageRig::kHeaders,
+          "pageahead: every hash of the page is made while the node lock is free, and the tick runs there (" +
+                  std::to_string(r.locked) + " under the lock)");
+    check(r.made.size() == PageRig::kHeaders && asks == 1 && retired == 0 && rb.stats().drops == 0 && r.on_a_tip(),
+          "pageahead: the page is asked once and judged once, a hash a header; B reaches A's tip");
+    check(delivers, "pageahead: the time of the node's own hashes does not end the delivery the gate waits for");
+    check(ends, "pageahead: a hold of the node lock inside a hash counts once: a silence of P-53 ends the delivery");
+}
+
+// pagewait: in the page's second hash the five carriers come from elsewhere and are placed, Monero goes on past their tip
+// (Fresh + 1 heights) and B's tick runs: B's catch-up is done, and its page is still in hand. So no caught-up line and no
+// job yet; both come with the page's judgement. The headers whose bodies were hashed meanwhile are not hashed again: six
+// hashes, the page's two and the bodies 2 to 5 (body 1 is known by the first; the second is at work in both).
+// `gone`: after the tick A's link ends in the same hash: its page is not judged, and B is caught up all the same.
+void page_in_hand(bool gone) {
+    PageRig r;
+    const std::size_t b = r.b.node;
+    pb::PathbRelayNode& rb = *r.b.relay;
+    bool placed = false, waits = false;
+    r.at = [&](std::size_t k) {
+        if (k != 2 || rb.holds_node()) return;
+        for (std::uint64_t x = 1; x <= PageRig::kHeaders; ++x) (void)r.nb().on_carrier(77, r.carrier(x));
+        old_tip(r.h);
+        rb.tick();
+        placed = r.on_a_tip() && tip_old(r.h, b);
+        waits = !r.nb().caught_up() && caught_of(r.lines, b).empty() && !gate_open(r.h, b);
+        if (gone) r.w.links[b]->disconnect(r.w.id(b, r.a.node));
+    };
+    r.w.connect(r.a.node, b);
+    r.w.run();
+    const std::string head = gone ? "pagewait, A's link ends: " : "pagewait: ";
+    check(r.ok && placed, head + "setup (A's five carriers placed and B's tick run inside a hash of the page)");
+    check(waits, head + "a page is in hand until it is judged: no caught-up line and no job in its hashes");
+    check(r.nb().caught_up() && caught_of(r.lines, b).size() == 1 && (gone || gate_open(r.h, b)),
+          head + (gone ? "the page is in hand no more, and B is caught up"
+                       : "with the page judged B is caught up and the gate is open"));
+    check(r.made.size() == PageRig::kHeaders + 1, head + "a header whose body was hashed meanwhile is not hashed again (" +
+                                                          std::to_string(r.made.size()) + " hashes)");
+}
+void pagewait() {
+    page_in_hand(false);
+    page_in_hand(true);
+}
+
+// pageends: what ends the hashes of a page, at its header `at`, and that no header of the page is indexed then (the hashes
+// made stay in the memo), nor is the page in hand any more. `hashes`: those made; `all`: with the page asked again (0: it
+// is not). One below d: the server is banned, as many hashes as the judgement needs. A seed not keyed: met once, no token.
+// A seed not held: none from that header on. The link gone: one hash more, for the link's end waits for its turn at the
+// owner. The request retired (here by the node's own tick, a P-53 and a second on, without the relay's word that the reply
+// is there; a chain taken over retires it the same way). The relay stopping, also inside the last hash (nothing is counted
+// back then).
+void pageends() {
+    enum class End { Low, NotKeyed, NoSeed, Gone, Retired, Stop };
+    struct Case {
+        const char* name;
+        End end;
+        std::size_t at, hashes, all;
+    };
+    for (const Case& c : {Case{"the last hash below d", End::Low, 5, 5, 0}, Case{"the third hash below d", End::Low, 3, 3, 0},
+                          Case{"the third seed not keyed", End::NotKeyed, 3, 3, 6},
+                          Case{"the third seed not held", End::NoSeed, 3, 2, 0},
+                          Case{"the link gone in the third", End::Gone, 3, 4, 0},
+                          Case{"the request retired in the third", End::Retired, 3, 3, 5},
+                          Case{"the node stopping in the third", End::Stop, 3, 3, 0},
+                          Case{"the node stopping in the last", End::Stop, 5, 5, 0}}) {
+        PageRig r;
+        pb::PathbRelayNode& rb = *r.b.relay;
+        if (c.end == End::Low) r.h.bad_pow.insert(r.id_at(c.at));
+        if (c.end == End::NoSeed) r.no_seed = r.h[r.a.node].bodies().get(r.id_at(c.at))->own.blob.prev_id;
+        r.at = [&](std::size_t k) {
+            if (k != c.at) return;
+            if (c.end == End::NotKeyed) throw pb::RandomxNotKeyed("no key", kat_seed());
+            if (rb.holds_node()) return;
+            if (c.end == End::Gone) r.w.links[r.b.node]->disconnect(r.w.id(r.b.node, r.a.node));
+            if (c.end == End::Retired) {
+                r.h.now += r.nb().config().abandon_timeout_s + 1;
+                (void)r.nb().tick(r.h.now);
+            }
+            if (c.end == End::Stop) rb.stop();
+        };
+        r.w.connect(r.a.node, r.b.node);
+        r.w.run();
+        const pb::PathbRelayStats& st = rb.stats();
+        const std::size_t made = r.made.size(), indexed = pb::PathbNodeTestAccess::headers(r.nb()).size();
+        const bool nothing = indexed == 0 && r.nb().at_first_position();
+        const bool told = st.bans == (c.end == End::Low ? 1u : 0u) && st.strikes == 0 && st.rx_failures == 0
+                          && st.rx_not_keyed == (c.end == End::NotKeyed ? 1u : 0u)
+                          && st.headers_retired_dropped == (c.end == End::Retired ? 1u : 0u)
+                          && (c.end != End::Gone || st.stale_events >= 1);
+        if (c.all != 0) r.second_try();
+        std::printf("  pageends: %s: %zu hashes, indexed %zu; then %zu hashes, at A's tip %d\n", c.name, made, indexed,
+                    r.made.size(), r.on_a_tip() ? 1 : 0);
+        const std::string head = std::string("pageends: ") + c.name + ": ";
+        check(r.ok && made == c.hashes && nothing,
+              head + "no hash after it is needed, no header of the page is kept (" + std::to_string(made) + " hashes)");
+        check(told, head + "the page's end is counted as what it is, once");
+        check(c.all == 0 ? !r.on_a_tip() : r.on_a_tip() && r.made.size() == c.all, head + "asked again where the catch-up goes on");
+        check(c.end == End::Stop || r.nb().nothing_in_hand(), head + "at the end no page is in hand");
+    }
+}
+
+// pagetwo: C mined one carrier of its own; B asks A and C, and nothing of D, which is empty. In the first hash of A's page
+// there arrive: a page of D that B did not ask for (A's headers from the second on), C's page (one header), D's reply to a
+// request that B makes in this hash, A's page once more (it answers no request), A's third carrier (its parent not held)
+// and C's carrier; then, in every hash, the clock goes one P-53 and a second on and B's tick runs. C's carrier is hashed
+// second, before the rest of A's page; C's page waits, is not asked again, and needs no hash after that; A's second page is
+// dropped before the page's next hash; D's reply waits behind the page that came before it and is judged; no body is asked
+// while the first page of a catch-up is not judged. At the end no page is in hand; two answered nothing.
+void pagetwo() {
+    PageRig r;
+    pb::PathbRelayNode& rb = *r.b.relay;
+    KatRelay c = kat_relay(r.h, r.w, table0(r.net), true);
+    KatRelay d = kat_relay(r.h, r.w, table0(r.net), false);
+    const bool mined = mine_on(r.h, r.w, c.node, 1, 100 + static_cast<std::uint32_t>(PageRig::kHeaders));
+    const pb::Hash32 c1 = r.h[c.node].tree().best().id;
+    const std::uint64_t from_a = r.w.id(r.b.node, r.a.node), from_c = r.w.id(r.b.node, c.node);
+    const std::uint64_t from_d = r.w.id(r.b.node, d.node);
+    const auto page_from = [&](std::uint64_t x) {  // A's headers from position x on
+        pb::HeadersReply p{0, x, {}};
+        for (; x <= PageRig::kHeaders; ++x) p.headers.push_back(pb::header_of(*r.h[r.a.node].bodies().get(r.id_at(x))));
+        return *pb::encode_fc_headers(p, 1u << 22);
+    };
+    std::uint64_t dropped = 0;
+    std::size_t asked = 0;
+    bool sent = false;
+    r.at = [&](std::size_t k) {
+        if (rb.holds_node()) return;
+        if (k == 1) {
+            FakeLinks& in = *r.w.links[r.b.node];
+            in.frame(from_d, page_from(2));
+            sent = r.nb().request_headers(from_d, r.nb().tree().genesis().id, r.id_at(PageRig::kHeaders), PageRig::kHeaders,
+                                          r.h.now, pb::PathbNode::HeaderOwner::Tip);
+            while (step_only(r.w, {r.a.relay.get(), c.relay.get(), d.relay.get()})) {
+            }
+            in.frame(from_a, page_from(1));
+            in.frame(from_a, r.carrier(3));
+            in.frame(from_c, *pb::encode_fc_carrier(0, *r.h[c.node].bodies().get(c1), 16));
+        }
+        if (k == 3) dropped = rb.stats().drops.load();
+        for (const FakeWire::Msg& m : r.w.q)
+            asked += m.from == r.b.node && !m.f.empty() && m.f[0] == pb::kOpFcGetCarrier ? 1 : 0;
+        r.h.now += r.nb().config().abandon_timeout_s + 1;
+        rb.tick();
+    };
+    r.w.connect(r.a.node, r.b.node);
+    r.w.connect(c.node, r.b.node);
+    r.w.connect(d.node, r.b.node);
+    r.w.run();
+    check(r.ok && mined && sent && r.made.size() == PageRig::kHeaders + 1 && r.made[1] == c1 && r.locked == 1,
+          "pagetwo: a carrier that comes in the page's first hash is hashed next, and no header twice (" +
+                  std::to_string(r.made.size()) + " hashes, " + std::to_string(r.locked) + " under the node lock)");
+    check(dropped == 1, "pagetwo: a page that answers no request is dropped while the page of its link is in hand");
+    check(asked == 0, "pagetwo: no parent is asked while the page of a first request is in hand (" + std::to_string(asked) + ")");
+    check(rb.stats().catchup_requests == 2 && rb.stats().headers_retired_dropped == 0 && rb.stats().drops == 2 && r.on_a_tip(),
+          "pagetwo: the page of the other link waits its turn and is not asked again; B reaches A's tip");
+    check(!r.nb().header_slot(from_d), "pagetwo: a reply that comes behind a page nobody asked, on its link, is judged too");
+    check(r.nb().nothing_in_hand(), "pagetwo: the pages that waited were judged each in its turn: none is left in hand");
 }
 
 // gatenowin (E-194 (v)): after the first round a page or side-header delivery holds the gate only toward a tip whose
@@ -40755,6 +41035,10 @@ int main(int argc, char** argv) {
                                 {"relayrxhdr", relayrxhdr, 0},
                                 {"hdrnohash", hdrnohash, 0},
                                 {"relayrxnohash", relayrxnohash, 0},
+                                {"pageahead", pageahead, 0},
+                                {"pagewait", pagewait, 0},
+                                {"pageends", pageends, 0},
+                                {"pagetwo", pagetwo, 0},
                                 {"relayrxtype", relayrxtype, 0},
                                 {"relaystalem", relaystalem, 0},
                                 {"relayrxbind", relayrxbind, 0},

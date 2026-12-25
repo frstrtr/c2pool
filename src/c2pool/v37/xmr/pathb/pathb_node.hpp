@@ -105,6 +105,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <limits>
 #include <functional>
 #include <map>
@@ -2685,9 +2686,77 @@ public:
         std::string why;  // the deciding check, for the relay's log line
     };
 
+    // ---- the hashes of a header page, made before the page is judged ----
+    // One hash that on_headers will ask for: the caller makes them one at a time, without its lock between two of them, and
+    // gives each result back; on_headers then finds them in the memo. The memo's key is all that a result depends on (the
+    // id, the work, the seed), and on_headers judges the whole page by its own reading: what does not fit it is not found.
+    struct PageHash {
+        HashingBlob blob;
+        std::uint64_t d = 0;
+        Hash32 seed{};
+        std::exception_ptr failed;  // no hash was computed: why (on_headers meets it at that header)
+    };
+    // Under the lock: the hashes that on_headers would make of this frame now, in its order. None, or none after a header,
+    // where it would make none: no open request that this frame answers, a P_r not held, a header that fails its link, its
+    // height, a row of header_rows or the time rule. Those the memo holds are left out. Changes nothing here; the seeds'
+    // reader counts its own calls: a header whose seed comes without a median is counted now and at its judgement.
+    std::deque<PageHash> page_hashes(std::uint64_t peer, std::span<const std::uint8_t> frame) const {
+        std::deque<PageHash> out;
+        const auto it = header_req_.find(peer);
+        if (stopped() || it == header_req_.end() || it->second.retired || frame.size() > frame_bytes_headers()) return out;
+        const HeaderRequest& req = it->second;
+        HeadersReply rep;
+        if (!req.fold || !req.fold->st || !page_decodes(frame, rep) || rep.headers.empty()
+            || rep.headers.front().own.side.tip != req.from)
+            return out;
+        std::vector<CarrierAnnounce> ann;
+        ann.reserve(rep.headers.size());
+        for (const CarrierHeader& h : rep.headers) {
+            const PrInfo pr = io_.resolve_pr ? io_.resolve_pr(h.own.blob.prev_id) : PrInfo{};
+            if (pr.status != PrInfo::Status::Held) return out;
+            ann.push_back(CarrierAnnounce{receipt_id(h.own), h.own.side.tip, pr.height + 1, h.own.side.receipts_root,
+                                          h.own.side.ballot});
+        }
+        CarrierTree::SideFold st = *req.fold->st;
+        std::size_t k = 0;
+        (void)CarrierTree::step_side_headers(st, ann, [&](const CarrierAnnounce& a, std::uint64_t d) {
+            const CarrierHeader& h = rep.headers[k++];
+            const HeaderRows rows = header_rows(h, d);
+            if (!rows.pass()) return false;
+            const auto m = memo_.find(MemoKey{a.id, d, rows.seed->id});
+            if (m == memo_.end())
+                out.push_back(PageHash{h.own.blob, d, rows.seed->id, nullptr});
+            else if (!m->second)
+                return false;
+            return time_rule_after_hash(h.own.blob, rows.in, *rows.seed, nullptr) == HeaderFault::None;
+        });
+        return out;
+    }
+    // Without the lock (it reads the I/O alone): one of them. No hash computed: RandomxFailure.
+    bool make_page_hash(const PageHash& a) const { return randomx(a.blob, a.d, a.seed); }
+    // Under the lock: the result of the first of `todo`, kept as that of any body; it leaves `todo`. No further one is
+    // needed after a hash that does not meet d, for on_headers ends the page there, and where the frame answers no request
+    // any more: the link ended, or a chain was taken over.
+    void keep_page_hash(std::uint64_t peer, std::deque<PageHash>& todo, bool ok) {
+        ++verify_calls_;
+        keep_hash(receipt_id(todo.front().blob), todo.front().d, todo.front().seed, ok);
+        todo.pop_front();
+        const auto it = header_req_.find(peer);
+        if (!ok || stopped() || it == header_req_.end() || it->second.retired) todo.clear();
+        while (!todo.empty()) {  // hashed meanwhile, for a body: not twice
+            const auto m = memo_.find(MemoKey{receipt_id(todo.front().blob), todo.front().d, todo.front().seed});
+            if (m == memo_.end()) break;
+            if (m->second)
+                todo.pop_front();
+            else
+                todo.clear();
+        }
+    }
+
     // `arrival`: the frame's arrival at the caller's link (the template gate's delivery clock; unstamped: none).
+    // `unmade`: the hash of this page that the caller asked for ahead and that was not computed.
     HeadersOutcome on_headers(std::uint64_t peer, std::span<const std::uint8_t> frame, std::uint64_t now_s,
-                              Arrival arrival = {}) {
+                              Arrival arrival = {}, const PageHash* unmade = nullptr) {
         HeadersOutcome out;
         clock_s_ = std::max(clock_s_, now_s);
         if (stopped()) {
@@ -2719,11 +2788,7 @@ public:
             return out;
         }
         HeadersReply rep;
-        // a header in another form than its own rules', which the table has, does not decode
-        const bool decoded = decode_fc_headers(frame, cfg_.identity.chain_id, frame_bytes_headers(), cfg_.p, rep).ok()
-                             && std::none_of(rep.headers.begin(), rep.headers.end(), [this](const CarrierHeader& h) {
-                                    return h.other_form && has_rules(h.own.side.rules_epoch);
-                                });
+        const bool decoded = page_decodes(frame, rep);
         // a reply whose first header's parent is not the open request's `from` answers no request of this node: DROP
         // (no verdict, no token); the open request and its P-53 clock stay
         if (decoded && !rep.headers.empty() && rep.headers.front().own.side.tip != it->second.from) {
@@ -2818,7 +2883,8 @@ public:
         const auto pow_ok = [&](const CarrierAnnounce& a, std::uint64_t d) {
             const std::size_t i = k++;
             const CarrierHeader& h = rep.headers[i];
-            if (h.own.side.t_origin != d) {
+            const HeaderRows rows = header_rows(h, d);
+            if (!rows.origin) {
                 const Basis b = basis_of(claims_, RowClass::Retarget, a.parent, pos0 + 1 + i);
                 if (is_claim_basis(b) && !claim_fail) {
                     claim_fail = i;
@@ -2828,28 +2894,27 @@ public:
                 pow_row = 8;
                 return false;
             }
-            const PrInfo pr = io_.resolve_pr(h.own.blob.prev_id);
-            const HeaderFault hf = header_fields(h.own, encoded_length(h.own), pr.in);
+            const HeaderFault hf = rows.fault;
             if (hf == HeaderFault::SizeUndecided && !size_undecided) size_undecided = i;
             if (header_fields_verdict(hf)) {
                 pow_why = "S1.3 #7 header fault " + std::to_string(static_cast<int>(hf));
                 pow_row = 7;
                 return false;
             }
-            const std::optional<SeedAnswer> seed = io_.seed_of ? io_.seed_of(h.own.blob.prev_id) : std::nullopt;
+            const std::optional<SeedAnswer>& seed = rows.seed;
             if (!seed) {
                 if (!seed_missing) seed_missing = i;
                 pow_why = "S1.3 #11 no seed for P_r " + hex32(h.own.blob.prev_id).substr(0, 16);
                 pow_row = 11;
                 return false;
             }
-            if (!verify_memo(h.own.blob, d, seed->id)) {
+            if (!verify_memo(h.own.blob, d, seed->id, unmade)) {
                 pow_why = "S1.3 #11 PoW below d " + std::to_string(d);
                 pow_row = 11;
                 return false;
             }
             // #7's time rule, where #7 had no median: with the one that came with the seed
-            if (const HeaderFault late = time_rule_after_hash(h.own.blob, pr.in, *seed, &late_medians_);
+            if (const HeaderFault late = time_rule_after_hash(h.own.blob, rows.in, *seed, &late_medians_);
                 late != HeaderFault::None) {
                 pow_why = "S1.3 #7 header fault " + std::to_string(static_cast<int>(late));
                 pow_row = 7;
@@ -3559,11 +3624,59 @@ private:
         for (const XmrKeyRef& k : refs) (*refs_)[key_ref_identity(k)] = k;
     }
 
+    // A header in another form than its own rules', which the table has, does not decode.
+    bool page_decodes(std::span<const std::uint8_t> frame, HeadersReply& rep) const {
+        return decode_fc_headers(frame, cfg_.identity.chain_id, frame_bytes_headers(), cfg_.p, rep).ok()
+               && std::none_of(rep.headers.begin(), rep.headers.end(), [this](const CarrierHeader& h) {
+                      return h.other_form && has_rules(h.own.side.rules_epoch);
+                  });
+    }
+    // The rows of one header of a page that need no hash, in their order: S1.3 #8 (t_origin == d), #7's fields, #11's seed;
+    // those after the first that fails are not read. One function for the look ahead of a page (page_hashes) and for its
+    // judgement (on_headers).
+    struct HeaderRows {
+        bool origin = false;
+        HeaderFault fault = HeaderFault::None;
+        HeaderInputs in;
+        std::optional<SeedAnswer> seed;
+        bool pass() const { return origin && !header_fields_verdict(fault) && seed.has_value(); }
+    };
+    HeaderRows header_rows(const CarrierHeader& h, std::uint64_t d) const {
+        HeaderRows r;
+        r.origin = h.own.side.t_origin == d;
+        if (!r.origin) return r;
+        r.in = io_.resolve_pr(h.own.blob.prev_id).in;
+        r.fault = header_fields(h.own, encoded_length(h.own), r.in);
+        if (!header_fields_verdict(r.fault) && io_.seed_of) r.seed = io_.seed_of(h.own.blob.prev_id);
+        return r;
+    }
+
+    // RandomX itself. An exception from io.verify leaves as RandomxFailure (node-internal).
+    bool randomx(const HashingBlob& blob, std::uint64_t d, const Hash32& seed) const {
+        try {
+            return io_.verify && io_.verify(blob, d, seed);
+        } catch (const RandomxFailure&) {
+            throw;
+        } catch (const std::exception& e) {
+            throw RandomxFailure(e.what());
+        } catch (...) {
+            throw RandomxFailure("RandomX: unknown failure");
+        }
+    }
+    void keep_hash(const Hash32& id, std::uint64_t d, const Hash32& seed, bool ok) {
+        const MemoKey k{id, d, seed};
+        if (!memo_.emplace(k, ok).second) return;  // kept by another judgement meanwhile
+        memo_order_.push_back(k);
+        while (memo_order_.size() > memo_cap()) {
+            memo_.erase(memo_order_.front());
+            memo_order_.pop_front();
+        }
+    }
     // RandomX through the verified-body memo (a body is hashed once); the
     // node's own share returns its own hash's result when its job's seed is
-    // the seed asked, and is hashed as any body otherwise. An exception from
-    // io.verify leaves as RandomxFailure (node-internal).
-    bool verify_memo(const HashingBlob& blob, std::uint64_t d, const Hash32& seed) {
+    // the seed asked, and is hashed as any body otherwise. `unmade` (a page's):
+    // that hash was asked for ahead and not computed: not asked for again.
+    bool verify_memo(const HashingBlob& blob, std::uint64_t d, const Hash32& seed, const PageHash* unmade = nullptr) {
         const Hash32 id = receipt_id(blob);
         if (own_pow_ && own_pow_->id == id) {
             if (own_pow_->seed && *own_pow_->seed == seed) {
@@ -3577,22 +3690,10 @@ private:
         const MemoKey k{id, d, seed};
         if (const auto it = memo_.find(k); it != memo_.end()) return it->second;
         ++verify_calls_;
-        bool ok = false;
-        try {
-            ok = io_.verify && io_.verify(blob, d, seed);
-        } catch (const RandomxFailure&) {
-            throw;
-        } catch (const std::exception& e) {
-            throw RandomxFailure(e.what());
-        } catch (...) {
-            throw RandomxFailure("RandomX: unknown failure");
-        }
-        memo_.emplace(k, ok);
-        memo_order_.push_back(k);
-        while (memo_order_.size() > memo_cap()) {
-            memo_.erase(memo_order_.front());
-            memo_order_.pop_front();
-        }
+        if (unmade != nullptr && unmade->failed && unmade->d == d && unmade->seed == seed && receipt_id(unmade->blob) == id)
+            std::rethrow_exception(unmade->failed);
+        const bool ok = randomx(blob, d, seed);
+        keep_hash(id, d, seed, ok);
         return ok;
     }
     std::size_t memo_cap() const noexcept { return static_cast<std::size_t>(2 * relay_horizons(cfg_.p).pending_cap); }
@@ -5102,11 +5203,11 @@ private:
     }
 
     // Headers first is live (no parent ask, first or repeated, goes out): (a) a catch-up round's first request is in
-    // flight (sent, no frame of its reply arrived, not retired); or (b) while the deferred store is not full, a body a
+    // flight (sent, its reply not judged yet, not retired); or (b) while the deferred store is not full, a body a
     // header page asked is in flight within P-53, or one was placed within P-53.
     bool headers_first_live() const {
         for (const auto& [p, r] : header_req_)
-            if (r.owner == HeaderOwner::CatchUp && r.first && !r.arrived && !r.retired) return true;
+            if (r.owner == HeaderOwner::CatchUp && r.first && !r.retired) return true;
         if (deferred_.size() >= deferred_.cap()) return false;
         if (hf_placed_s_ != 0 && clock_s_ < hf_placed_s_ + cfg_.abandon_timeout_s) return true;
         for (const auto& [id, t] : bodies_asked_)

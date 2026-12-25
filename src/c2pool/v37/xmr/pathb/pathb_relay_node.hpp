@@ -72,6 +72,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1007,7 +1008,11 @@ public:
             case kOpFcHeaders: {
                 bool node_reply = false;  // the frame answers this node's own request in link order
                 if (route_reply(p, f, &node_reply)) return;
-                judge([this, p, f, node_reply] { handle_headers(p, f, node_reply); });
+                ++rx_events_;  // not judged until handle_headers has the node lock: its hashes come before
+                if (owner)
+                    page_in(p, f, node_reply);
+                else
+                    post_from(p, [this, p, f, node_reply] { page_in(p, f, node_reply); }, [this] { --rx_events_; });
                 return;
             }
             case kOpFcBuckets:
@@ -2250,8 +2255,11 @@ private:
     // Under the node lock, as a hold of it begins: the template gate's clock (E-194), so that its one wait ends by the clock
     // also where no tick came.
     void gate_clock_locked() {
-        if (node_ != nullptr) node_->gate_clock(now_ms(), lock_.busy_ms());
+        if (node_ != nullptr) node_->gate_clock(now_ms(), own_ms());
     }
+    // The node's own processing, for that clock (ms): the time the node lock was held, and the time in which it was free
+    // while the owner made a page's hashes.
+    std::uint64_t own_ms() { return lock_.busy_ms() + ahead_ms_.load(); }
     // Under the node lock, as a hold of it ends: the best tip or the work mark is not the one told last, or the template
     // gate opened (set_on_best_moved). Every hold ends here, so no way of moving it is left out; what a join's hold moved
     // before one of its pauses (JoinRelease) is told by the next hold that ends.
@@ -4913,8 +4921,8 @@ private:
             if (!node_->holds_tip(tip) && node_->pair_lives(tip, p)) return true;
         return false;
     }
-    // A reply frame's arrival at its link (E-194): the relay clock and the node lock's busy total now.
-    PathbNode::Arrival arrival_now() { return PathbNode::Arrival{now_ms(), lock_.busy_ms(), true}; }
+    // A reply frame's arrival at its link (E-194): the relay clock and the node's own processing now.
+    PathbNode::Arrival arrival_now() { return PathbNode::Arrival{now_ms(), own_ms(), true}; }
     // Under the node lock and cumtx_: FC_GETHEADERS to the peer's tip (one in flight per peer), from the best tip,
     // then, after empty replies, a locator step down the best chain: pos - 1, pos - 2, pos - 4, ..., then the lowest
     // position held (position 0 on an unpruned store): at most floor(log2 pos) + 2 requests per round.
@@ -4945,8 +4953,74 @@ private:
         st_.catchup_requests++;
         if (c.step > 0) st_.catchup_steps++;
     }
+    // ---- a header page (the owner thread) ----
+    // Its hashes are made before it is judged, one an event, without the node lock: whoever waits for that lock or for the
+    // owner waits for one of them. The first event names them (PathbNode::page_hashes); after each of the next a short hold
+    // keeps the result. That hold is also what lets the others in: the node has one RandomX machine, and a verify worker
+    // asks for it under the node lock. The last event runs handle_headers, whole and in one hold. One page at a time, the
+    // others in the order they came, so its results are the memo's newest.
+    struct HeaderPage {
+        std::uint64_t peer = 0;
+        std::vector<std::uint8_t> f;
+        bool node_reply = false;
+        bool looked = false;                   // its hashes are named
+        std::deque<PathbNode::PageHash> todo;  // ... those still to make
+    };
+    // A page is in hand (rx_events_) and its mark of arrival stands (hdr_arrived_) until handle_headers begins. Its link's
+    // reader goes on after this event. The node has one header request open per link, so a frame that answered none in link
+    // order while a page of its link is here is dropped at once: the pages that wait here are bounded by the links.
+    void page_in(std::uint64_t p, const std::vector<std::uint8_t>& f, bool node_reply) {
+        if (!node_reply && std::any_of(pages_.begin(), pages_.end(), [p](const HeaderPage& g) { return g.peer == p; })) {
+            --rx_events_;
+            token(p, FrameToken::Drop);
+            return;
+        }
+        pages_.push_back(HeaderPage{p, f, node_reply, false, {}});
+        if (pages_.size() == 1) page_turn();
+    }
+    void page_turn() {
+        HeaderPage& g = pages_.front();
+        std::optional<PathbNode::PageHash> unmade;
+        if (!g.looked) {
+            const NodeGuard n(*this);
+            g.todo = node_->page_hashes(g.peer, g.f);
+            g.looked = true;
+        } else {
+            const std::uint64_t t0 = now_ms(), busy0 = lock_.busy_ms();
+            bool ok = false;
+            try {
+                ok = node_->make_page_hash(g.todo.front());
+            } catch (const RandomxFailure&) {  // on_headers meets it at that header, and asks for no hash after it
+                unmade = std::move(g.todo.front());
+                unmade->failed = std::current_exception();
+                g.todo.clear();
+            }
+            const std::uint64_t took = now_ms() - t0, held = lock_.busy_ms() - busy0;
+            if (took > held) ahead_ms_ += took - held;
+            if (!running_) return;  // the node stops: no more hashes, and the page is not judged
+            if (!unmade) {
+                const NodeGuard n(*this);
+                node_->keep_page_hash(g.peer, g.todo, ok);
+            }
+        }
+        if (!g.todo.empty()) {
+            post([this] { page_turn(); });
+            return;
+        }
+        const HeaderPage page = std::move(g);
+        pages_.pop_front();
+        if (peer_known(page.peer)) {
+            handle_headers(page.peer, page.f, page.node_reply, unmade ? &*unmade : nullptr);
+        } else {  // its link went down meanwhile
+            --rx_events_;
+            st_.stale_events++;
+        }
+        if (!pages_.empty()) post([this] { page_turn(); });
+    }
     // `node_reply`: the frame answered the node's own request in link order (its arrival was counted).
-    void handle_headers(std::uint64_t p, const std::vector<std::uint8_t>& f, bool node_reply) {
+    // `unmade`: its hash that was asked for ahead and not computed.
+    void handle_headers(std::uint64_t p, const std::vector<std::uint8_t>& f, bool node_reply,
+                        const PathbNode::PageHash* unmade) {
         using K = PathbNode::HeadersOutcome::Kind;
         PathbNode::HeadersOutcome o;
         bool join = false;
@@ -4954,6 +5028,7 @@ private:
         {
             const NodeGuard g(*this, false, HoldKind::Headers);
             PathbNode::Arrival arrival;  // a reply to the node's own request: its arrival in link order (E-194)
+            --rx_events_;  // judged now
             if (node_reply) {  // handled now: no longer waiting for the owner
                 std::lock_guard<std::mutex> lk(kmtx_);
                 const auto a = hdr_arrived_.find(p);
@@ -4966,7 +5041,7 @@ private:
                 }
             }
             try {
-                o = node_->on_headers(p, f, now_s(), arrival);
+                o = node_->on_headers(p, f, now_s(), arrival, unmade);
             } catch (const RandomxFailure& e) {  // node-internal, a local alarm; no token, no ban; a comparison
                                                  // past its first checked header pauses (its next request resumes it)
                 if (const std::optional<Hash32> nk = not_keyed_seed(e)) {  // no alarm: resumed when the seed is keyed
@@ -6941,7 +7016,9 @@ private:
     std::map<std::uint64_t, Hash32> fold_wait_;            // a catch-up comparison stopped on a seed not keyed
     std::optional<Hash32> join_wait_seed_;                 // a join attempt ended on a seed not keyed
     std::atomic<std::size_t> vbusy_{0};        // verify jobs taken from their queue and still running (taken under vmtx_)
-    std::atomic<std::int64_t> rx_events_{0};   // owner events of received frames posted and not run yet (E-193)
+    std::atomic<std::int64_t> rx_events_{0};   // received frames whose owner event has not run, and pages_ (E-193)
+    std::deque<HeaderPage> pages_;             // header pages not judged yet, the first at work (the owner's alone)
+    std::atomic<std::uint64_t> ahead_ms_{0};   // own_ms: the pages' hashes made while the node lock was free
     std::atomic<bool> caught_due_{false};      // every HELLO catch-up ended; K_CAUGHT waits for the drain (E-193)
     std::atomic<bool> defer_ends_{false};      // test_defer_ends
     std::atomic<bool> kept_due_{false};        // a kept join attempt or an adoption; K_CAUGHT waits for the drain
