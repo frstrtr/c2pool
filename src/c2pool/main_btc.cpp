@@ -58,6 +58,7 @@
 #include <impl/btc/ratchet_entry.hpp>    // the ratchet steps only at the best, under the tracker guard
 #include <impl/btc/share_check.hpp>      // RefHashParams + compute_ref_hash_for_work
 #include <impl/btc/share_tracker.hpp>    // get_v35_expected_payouts
+#include <impl/btc/deferred_mint_btc.hpp> // shares from the miners' solves
 #include <impl/btc/dashboard_found_block.hpp> // btc::dashboard::row_from_won_block — a won block's own row facts
 #include <impl/btc/dashboard_pplns.hpp>  // btc::dashboard::pplns_payouts_current — pool-wide Current Payouts (read-only)
 #include <impl/btc/dashboard_sharechain.hpp> // btc::dashboard window / delta / tip / share detail (read-only)
@@ -2777,239 +2778,40 @@ int main(int argc, char* argv[])
     // ── Sharechain WRITE path (Phase 11) ──────────────────────────────────
     //
     // mining_submit calls this when a stratum submission's PoW meets the
-    // sharechain target. The lambda:
-    //   1. Parses 80-byte header → SmallBlockHeaderType (the v35 share's
-    //      "min_header" field — a trimmed block header that omits the
-    //      merkle_root since that's reconstructible from the share's
-    //      coinbase + frozen branches).
-    //   2. Wraps full_coinbase in a BaseScript.
-    //   3. Converts string-hex merkle_branches → vector<uint256>.
-    //   4. Acquires EXCLUSIVE tracker lock via try_to_lock — non-blocking;
-    //      defer to next miner submission if compute thread is mid-think.
-    //   5. Calls btc::create_local_share<TrackerT>(...) which builds a
-    //      v35 PaddingBugfixShare, runs PoW recheck, and tracker.add()s
-    //      it. Returns share_hash on success, uint256::ZERO on failure.
-    //   6. On success: broadcast_share + notify_local_share so peers learn
-    //      our new tip and miners get fresh work.
-    //
-    // create_local_share INTERNAL behavior (relevant to debug):
-    //   - validates PoW against bits-derived target
-    //   - reconstructs ref_hash from frozen fields and verifies it matches
-    //     what the coinbase OP_RETURN claims
-    //   - calls tracker.add(share) — attempt_verify runs later in think()
+    // sharechain target. The solve becomes a share in the tracker and goes to
+    // the peers, and miners get fresh work on it. The try for the tracker's
+    // lock, the share itself and what follows it: impl/btc/deferred_mint_btc.hpp;
+    // the queue behind a taken lock and the counters: core/share_mints.hpp.
+    btc::mint::MintDeps mint_deps;
+    mint_deps.dev_donation = dev_donation;
+    mint_deps.merged_addrs = [&merged_configs](const std::vector<unsigned char>& payout_script,
+                                               const btc::mint::MergedScripts& merged_scripts) {
+        return btc::merged_addr_entries(merged_configs, payout_script, merged_scripts);
+    };
+    mint_deps.keep_template_txs = [&template_capture](const uint256& share_hash, nlohmann::json txs) {
+        template_capture.capture(share_hash, std::move(txs));
+    };
+    auto share_mints = std::make_shared<btc::mint::ShareMints>(
+        ioc, "BTC-CREATE-SHARE",
+        [p2p_node_raw, mint_deps](const btc::mint::Solve& s, const core::MintAttempt& a) {
+            return btc::mint::mint_solve_once(*p2p_node_raw, mint_deps, s, a);
+        },
+        [p2p_node_raw]() { p2p_node_raw->kick_think(); });
+    share_mints->bind_owner_thread();   // this thread runs ioc
+    p2p_node->set_deferred_mint_drain([w = std::weak_ptr<btc::mint::ShareMints>(share_mints)]() {
+        if (auto m = w.lock())
+            m->drain();
+    });
     work_source->set_create_share_fn(
-        [p2p_node_raw, &template_capture, &merged_configs, dev_donation](const std::vector<unsigned char>& full_coinbase,
-                       const std::vector<uint8_t>&        header_80b,
-                       const core::stratum::JobSnapshot&  job,
-                       const std::vector<unsigned char>& payout_script,
-                       const btc::stratum::BTCWorkSource::MergedScripts& merged_scripts)
+        [share_mints](const std::vector<unsigned char>& full_coinbase,
+                      const std::vector<uint8_t>&        header_80b,
+                      const core::stratum::JobSnapshot&  job,
+                      const std::vector<unsigned char>& payout_script,
+                      const btc::stratum::BTCWorkSource::MergedScripts& merged_scripts)
         -> uint256
         {
-            if (!p2p_node_raw || header_80b.size() != 80) {
-                LOG_WARNING << "[BTC-CREATE-SHARE] precondition fail: p2p_node="
-                            << (p2p_node_raw ? "ok" : "null")
-                            << " header_size=" << header_80b.size();
-                return uint256::ZERO;
-            }
-
-            // ── Parse 80B BTC block header ──
-            auto read_le32 = [](const uint8_t* p) -> uint32_t {
-                return uint32_t(p[0]) | (uint32_t(p[1]) << 8)
-                     | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
-            };
-
-            btc::coin::SmallBlockHeaderType min_header;
-            min_header.m_version   = read_le32(header_80b.data() + 0);
-            std::memcpy(min_header.m_previous_block.data(),
-                        header_80b.data() + 4, 32);
-            // bytes 36..67 are merkle_root — not stored in min_header
-            min_header.m_timestamp = read_le32(header_80b.data() + 68);
-            min_header.m_bits      = read_le32(header_80b.data() + 72);
-            min_header.m_nonce     = read_le32(header_80b.data() + 76);
-
-            // ── Wrap coinbase scriptSig + convert merkle branches ──
-            // The share's m_coinbase field is the coinbase *scriptSig*
-            // (share_init_verify bounds it to 2..100 bytes), NOT the full
-            // coinbase transaction. Storing the whole 600+ byte gentx here
-            // made attempt_verify throw "bad coinbase size" and the share got
-            // zero PPLNS credit. Extract the scriptSig at the fixed offset
-            // (mirrors dgb/stratum/work_source.cpp:118). actual_coinbase_bytes
-            // below stays the full gentx (hash_link + OP_RETURN ref override).
-            BaseScript coinbase_bs(
-                btc::stratum::extract_coinbase_scriptsig(full_coinbase));
-
-            // Wire format for stratum branches is hex of LE-internal bytes
-            // (see get_stratum_merkle_branches).  Parse via ParseHex+memcpy
-            // — SetHex would reverse, producing uint256s that don't match
-            // the bytes the miner already used to build their merkle root.
-            std::vector<uint256> merkle_branches;
-            merkle_branches.reserve(job.merkle_branches.size());
-            for (const auto& bhex : job.merkle_branches) {
-                uint256 b;
-                auto bb = ParseHex(bhex);
-                if (bb.size() == 32) std::memcpy(b.begin(), bb.data(), 32);
-                merkle_branches.push_back(b);
-            }
-
-            // ── Acquire EXCLUSIVE tracker lock (try, non-blocking) ──
-            std::unique_lock<std::shared_mutex> lk(
-                p2p_node_raw->tracker_mutex(), std::try_to_lock);
-            if (!lk.owns_lock()) {
-                LOG_INFO << "[BTC-CREATE-SHARE] tracker busy — share deferred";
-                return uint256::ZERO;
-            }
-
-            // A solve on a job that builds on no share starts a chain: only while
-            // the share gate serves and the node has no best share. A block it
-            // solved was submitted before the mint.
-            if (!pool::mint_makes_share("BTC-CREATE-SHARE", job.prev_share_hash, p2p_node_raw->share_gate_inputs(lk)))
-                return uint256::ZERO;
-            const std::size_t unverified = p2p_node_raw->tracker().chain.size() - p2p_node_raw->tracker().verified.size();
-
-            // ── Call into btc::create_local_share ──
-            // v35 path: dispatches internally based on share_version arg.
-            // No merged_addrs (BTC v35 has no merged mining).
-            // Pillar 1: the share version and vote frozen on the job when it
-            // was built (the ratchet's answer then, at the node's best).
-            // create_local_share dispatches on it: <=35 -> V35 gentx path,
-            // >=36 -> V36 path (P2SH donation + decayed PPLNS). The submit
-            // does not ask the ratchet again: had it moved since the build,
-            // a new answer would not match the coinbase the miner hashed, and
-            // a step here would feed it the job's share, not the best.
-            const int64_t  voted_ver     = job.frozen_ref.share_version;
-            const uint64_t voted_desired = job.frozen_ref.desired_version;
-
-            // ── C1: fail-closed mint-freshness gate (money) ──────────────────
-            // job.prev_share_hash is our best-VERIFIED tip (best_share_hash_fn →
-            // NodeImpl::best_share_hash, the verified head). On a mature foreign
-            // v35 chain the verified tip can lag the tallest RAW head the network
-            // handed us by thousands of shares while verification catches up.
-            // Minting on that stale parent extends a PRIVATE low-difficulty fork:
-            // compute_share_target has retargeted the share target down to our own
-            // few-TH/s, so the minted share sits far below the network's real
-            // share difficulty, the public PPLNS never credits it, and python
-            // peers reject/disconnect after the broadcast. Fail-closed: refuse the
-            // mint (miners keep their accepted pseudoshare work) until the verified
-            // tip catches the raw head. This STRICTLY REDUCES what we broadcast and
-            // can never mint a wrong share — reward-path safe. Cold start / genesis
-            // (prev null or unknown) is exempt so the first shares can still form.
-            {
-                auto& tk = p2p_node_raw->tracker();
-                int32_t raw_h = -1;
-                for (const auto& [hh, th] : tk.chain.get_heads()) {
-                    auto h = tk.chain.get_height(hh);
-                    if (h > raw_h) raw_h = h;
-                }
-                int32_t v_h = (!job.prev_share_hash.IsNull()
-                               && tk.chain.contains(job.prev_share_hash))
-                    ? tk.chain.get_height(job.prev_share_hash) : -1;
-                constexpr int32_t STALE_SHARES = 30;  // ~15 min at the ~30s cadence
-                if (raw_h >= 0 && v_h >= 0 && (raw_h - v_h) > STALE_SHARES) {
-                    static int stale_log = 0;
-                    if (stale_log++ % 20 == 0)
-                        LOG_WARNING << "[BTC-CREATE-SHARE] refused: verified tip stale"
-                                    << " (v_h=" << v_h << " raw_h=" << raw_h
-                                    << " gap=" << (raw_h - v_h) << " > " << STALE_SHARES
-                                    << ") — not extending a private low-diff fork";
-                    return uint256::ZERO;
-                }
-            }
-
-            uint256 share_hash;
-            // Merged-mining (NMC AuxPoW): one aux payout entry per --merged
-            // chain, keyed by chain_id, paying the SAME deterministic effective
-            // payout_script the ref lambda commits (both derive
-            // merged_addr_entries over the identical script), so the minted
-            // share's m_merged_addresses reproduces the frozen ref byte-for-byte.
-            // The aux commitment itself + the per-share frozen aux-header blob
-            // (job.frozen_ref.frozen_merged_coinbase_info) are already carried
-            // through the generic freeze plumbing below — so a found BTC block
-            // now yields a valid NMC AuxPoW and every share is share-consistent
-            // (verify_merged_coinbase_commitment passes). Empty absent --merged
-            // => v35 byte-for-byte.
-            std::vector<btc::MergedAddressEntry> merged_addrs =
-                btc::merged_addr_entries(merged_configs, payout_script, merged_scripts);
-            try {
-                share_hash = btc::create_local_share(
-                    p2p_node_raw->tracker(),
-                    min_header,
-                    coinbase_bs,
-                    /* subsidy */               job.subsidy,
-                    /* prev_share */            job.prev_share_hash,
-                    merkle_branches,
-                    payout_script,
-                    /* donation */              core::author_fee_u16(dev_donation, voted_ver),  // the ref_hash's
-                    /* merged_addrs */          merged_addrs,
-                    /* stale_info */            btc::StaleInfo::none,
-                    /* segwit_active */         job.segwit_active,
-                    /* witness_commitment */    job.witness_commitment_hex,
-                    /* message_data */          {},
-                    /* actual_coinbase_bytes */ std::vector<unsigned char>(
-                                                    full_coinbase.begin(),
-                                                    full_coinbase.end()),
-                    /* witness_root */          job.witness_root,
-                    /* override_max_bits */     job.frozen_ref.max_bits,
-                    /* override_bits */         job.frozen_ref.bits,
-                    /* frozen_absheight */      job.frozen_ref.absheight,
-                    /* frozen_abswork */        job.frozen_ref.abswork,
-                    /* frozen_far_share_hash */ job.frozen_ref.far_share_hash,
-                    /* frozen_timestamp */      job.frozen_ref.timestamp,
-                    /* frozen_merged_payout */  job.frozen_ref.merged_payout_hash,
-                    // Phase 12: frozen_ref is now fully populated by
-                    // build_connection_coinbase from the ref_hash_fn result
-                    // (which walks the tracker for share_target + absheight
-                    // + abswork + far_share_hash + clipped timestamp). The
-                    // override values match what create_local_share_v35 would
-                    // compute itself — but using the FROZEN values avoids
-                    // races between template-build time and submit time
-                    // (best_share could move under us mid-submit otherwise).
-                    /* has_frozen */            true,
-                    /* frozen_merkle_branches*/ job.frozen_ref.frozen_merkle_branches,
-                    /* frozen_witness_root */   job.frozen_ref.frozen_witness_root,
-                    /* frozen_merged_cb_info */ job.frozen_ref.frozen_merged_coinbase_info,
-                    /* share_version */         voted_ver,
-                    /* desired_version */       voted_desired);
-            } catch (const std::exception& e) {
-                LOG_WARNING << "[BTC-CREATE-SHARE] threw: " << e.what();
-                return uint256::ZERO;
-            }
-
-            // Into LevelDB like a received share, before any peer has it: a restart
-            // then reloads our own shares too.
-            if (!share_hash.IsNull() && !p2p_node_raw->persist_local_share(share_hash))
-                LOG_WARNING << "[BTC-CREATE-SHARE] share " << share_hash.GetHex().substr(0, 16)
-                            << " not stored (no LevelDB): only peers can give it back after a restart";
-
-            // Lock release order: drop the unique_lock BEFORE calling
-            // broadcast_share / notify_local_share — those acquire their
-            // own locks (or post to io_context) and we don't want to hold
-            // exclusive while they run.
-            lk.unlock();
-
-            if (!share_hash.IsNull()) {
-                pool::log_chain_start("BTC-CREATE-SHARE", job.prev_share_hash, unverified);
-                // Retain the template's non-coinbase tx set keyed by THIS share's
-                // hash for the won-block reconstructor (#840 decode contract:
-                // [{"data": <raw-tx-hex>}, ...] in template order). A capture MISS
-                // at won time decodes to empty -> a valid coinbase-only block.
-                nlohmann::json tmpl_txs = nlohmann::json::array();
-                if (job.tx_data)
-                    for (const auto& tx_hex : *job.tx_data)
-                        tmpl_txs.push_back(nlohmann::json::object({{"data", tx_hex}}));
-                // F3: hand the template's tx set to the node (which owns
-                // m_known_txs and takes its own lock) so every tx this share's
-                // template committed to is forwardable and the share is backable
-                // BEFORE we broadcast it. Must precede the capture move.
-                p2p_node_raw->register_template_txs(share_hash, tmpl_txs);
-
-                template_capture.capture(share_hash, std::move(tmpl_txs));
-
-                p2p_node_raw->broadcast_share(share_hash);
-                p2p_node_raw->notify_local_share(share_hash);
-                LOG_INFO << "[BTC-CREATE-SHARE] OK + broadcast: hash="
-                         << share_hash.GetHex().substr(0, 16);
-            }
-            return share_hash;
+            return share_mints->on_solve(
+                btc::mint::Solve{full_coinbase, header_80b, job, payout_script, merged_scripts});
         });
 
     LOG_INFO << "[BTC-STRATUM] sharechain write path wired (mining_submit"
@@ -4248,11 +4050,14 @@ int main(int argc, char* argv[])
     // the compute thread under the exclusive lock. Guarded on p2p_node non-null.
     auto btc_think_timer = std::make_shared<boost::asio::steady_timer>(ioc);
     std::function<void(boost::system::error_code)> btc_think_tick;
+    unsigned think_ticks = 0;
     if (p2p_node) {
         btc_think_tick = [&, btc_think_timer](boost::system::error_code ec) {
             if (ec || shutdown_initiated) return;
             btc_think_timer->expires_after(std::chrono::seconds(5));
             btc_think_timer->async_wait(btc_think_tick);
+            if (++think_ticks % 6 == 0)   // every 30 s, when a number changed
+                share_mints->log_counts();
             try {
                 p2p_node->clean_tracker();
             } catch (const std::exception& e) {
@@ -4302,6 +4107,9 @@ int main(int argc, char* argv[])
     // answered meanwhile).
     g_shutdown_watch.start({STOPPING_LIMIT, TEARDOWN_LIMIT});
     job_push->unbind();   // the stratum server is stopped; ioc runs again below
+    // No solve comes in any more. Those that still wait end here, counted: ioc
+    // runs again below, and the tracker goes later.
+    share_mints->stop();
     if (p2p_node && !p2p_node->stop_for_teardown(COMPUTE_DEADLINE)) {
         // Closing the stores under a running cycle is what this order
         // prevents: exit with them at their last flush.

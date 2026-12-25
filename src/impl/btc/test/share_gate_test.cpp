@@ -116,17 +116,19 @@ TEST(BtcShareGate, MainSetsTheGateBeforeTheIoContextRunsAndTheMintAsksIt)
     std::ifstream in(BTC_MAIN_SRC);
     const std::string src = pool::share_gate_kat::squeezed(in);
     ASSERT_GT(src.size(), 50'000u);
-    const auto r = pool::share_gate_kat::check_main(src, src, {
+    std::ifstream mint_in(BTC_MINT_SRC);
+    const std::string mint_src = pool::share_gate_kat::squeezed(mint_in);
+    const auto r = pool::share_gate_kat::check_main(src, mint_src, {
         .dials = "p2p_node->start_outbound_connections();",
         .server = "stratum_server=std::make_unique<core::StratumServer>(",
         .gate = "if(p2p_node)pool::run_share_gate(ioc,*p2p_node,work_source,"
                 "[&stratum_server_for_shutdown]{returnstratum_server_for_shutdown.get();});",
         .run = "ioc.run",
-        .mint_lock = "std::unique_lock<std::shared_mutex>lk(p2p_node_raw->tracker_mutex(),std::try_to_lock);",
+        .mint_lock = "std::unique_lock<std::shared_mutex>lk(node.tracker_mutex(),std::try_to_lock);",
         .mint_asks = "if(!pool::mint_makes_share(\"BTC-CREATE-SHARE\",job.prev_share_hash,"
-                     "p2p_node_raw->share_gate_inputs(lk)))returnuint256::ZERO;",
+                     "node.share_gate_inputs(lk)))returndropped(MintDropReason::gate);",
         .mint_makes = "share_hash=btc::create_local_share(",
-        .mint_stores = "p2p_node_raw->persist_local_share(share_hash)",
+        .mint_stores = "node.persist_local_share(share_hash)",
         .chain_start_log = "pool::log_chain_start(\"BTC-CREATE-SHARE\",job.prev_share_hash,unverified);",
     });
     for (const auto& f : r.failures)

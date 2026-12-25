@@ -9,7 +9,7 @@
 // runs. A second node opens the same store and must hold both, linked. A third
 // share, added to the chain only, is the control: it is not there.
 //
-// The mint path (main_btc.cpp) is read as source: the share is stored after
+// The mint path (deferred_mint_btc.hpp) is read as source: the share is stored after
 // create_local_share and before the tracker lock is released, that is before
 // broadcast_share.
 
@@ -34,8 +34,8 @@
 #include <impl/btc/share.hpp>
 #include <impl/btc/share_check.hpp>
 
-#ifndef BTC_MAIN_SRC
-#error "BTC_MAIN_SRC must be defined (the source that wires the mint)"
+#ifndef BTC_MINT_SRC
+#error "BTC_MINT_SRC must be defined (the source of the mint)"
 #endif
 
 namespace {
@@ -176,7 +176,7 @@ TEST(BtcOwnShareStore, IsBackAfterTheProcessWasKilled)
 
 TEST(BtcOwnShareStore, TheMintStoresItBeforeAPeerHasIt)
 {
-    const auto src = read_source(BTC_MAIN_SRC);
+    const auto src = read_source(BTC_MINT_SRC);
     ASSERT_TRUE(!src.empty()) << "the source is readable";
     const auto mint = src.find("share_hash = btc::create_local_share(");
     ASSERT_TRUE(mint != std::string::npos) << "the mint";
