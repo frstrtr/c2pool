@@ -38,9 +38,14 @@ struct Msg {
 };
 
 // A template as the serve pass sets it: an Ok template gets the carried list of the tick at its tip (carried_step:
-// on the best tip one build; off it the list is voided and the template has none, so make_job gives no job).
+// on the best tip one build; off it the list is voided and the template has none, so make_job gives no job). Its output
+// keys are derived before the tick and given to the node's cache in it, as the serve loop does.
 inline pb::PathbTemplate listed(pb::PathbNode& n, pb::PathbTemplate t) {
     if (t.status != pb::TemplateStatus::Ok) return t;
+    if (t.work) {
+        t.work->derive();
+        n.hold_keys(*t.work);
+    }
     const pb::PathbNode::CarriedStep st = n.carried_step(t.tip, t.h);
     if (st.tip_is_best) t.carried = st.set;
     return t;

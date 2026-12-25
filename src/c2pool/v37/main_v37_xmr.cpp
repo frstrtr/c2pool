@@ -26,10 +26,12 @@
 // pool's start-up checks (startup_checks, again while the start waits:
 // start_when_ready), the store (pathb_load) and the node.
 //
-// Threading: every PathbNode call runs under the relay node's node lock
+// Threading: every PathbNode call but two runs under the relay node's node lock
 // (PathbRelayNode::with_node): the relay threads, the stratum listener thread
-// (jobs, the node's own shares), the serve loop (main thread: templates,
-// timers, the prune step, status) and the CPU miner pump (main thread). The
+// (the node's own shares), the serve loop (main thread: templates, timers, the
+// prune step, status) and the CPU miner pump (main thread). The two take no
+// lock: make_job, a function of the template and the session (the listener
+// thread and the main thread build jobs), and work_mark, an atomic. The
 // serve loop never calls the listener while it holds the node lock. The
 // follower rows are recorded on the native node's verify thread under the
 // chain index mutex.
@@ -893,13 +895,6 @@ static void name_other_stores(const XmrNodeConfig& cfg, const std::filesystem::p
     }
 }
 
-// The listener's view of the job a session receives (the login reply's ballot).
-static pb::BallotChoice ballot_now(pb::PathbNode& n, const std::optional<std::uint32_t>& vote) {
-    const pb::CarrierNode& b = n.tree().best();
-    const pb::PathbNodeConfig& c = n.config();
-    return pb::ballot_to_write(c.rp, b.rs, b.pos + 1, n.table(), vote, c.vote_no);
-}
-
 static const char* template_status_name(pb::TemplateStatus s) {
     switch (s) {
         case pb::TemplateStatus::Ok: return "ok";
@@ -1533,9 +1528,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     if (g_relay_partition_s) std::signal(SIGUSR1, on_sigusr1);
 
     // ---- stratum: the job source, the publish arm, the exact gate, the listener ----
+    // a job is made from the template alone, with no turn at the node lock; the node's work mark says whether the
+    // template still stands
     pb::PathbJobSource jobs([&relay](const pb::PathbTemplate& t, const pb::PathbSession& s) {
-        return relay->with_node([&](pb::PathbNode& n) { return n.make_job(t, s); });
+        return relay->make_job(t, s);
     });
+    jobs.set_work_mark([&relay] { return relay->work_mark(); });
     // an issued job lives by time too: a new share of the pool makes a new template at once, and a share or a Monero
     // block found on the job of before needs its time to arrive
     jobs.set_job_life(pb::PathbJobSource::job_life_ms(poll_ms),
@@ -1734,7 +1732,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         return o2::StratumListener::LoginDecision{h.refusal, h.stated_vote};
     });
     listener.set_login_reply_hook([&](const std::optional<std::uint32_t>& vote) {
-        const pb::BallotChoice b = relay->with_node([&](pb::PathbNode& n) { return ballot_now(n, vote); });
+        // the ballot of the job this session receives: a reply goes out with a job, so a template was set
+        const pb::BallotChoice b = jobs.ballot(vote).value_or(pb::BallotChoice{});
         return pbs::login_reply_c2pool(give_bp, owner_bp, b);
     });
     listener.set_session_binder([&jobs, lnet](std::uint32_t en, const std::string& address,
@@ -1895,6 +1894,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     bool tstatus_old = false;  // the template waits for old shares of the pool: a word of its own
     const auto tstatus_word = [&] { return tstatus_old ? pb::kTemplateOldSharesWord : template_status_name(tstatus); };
     pb::TemplateLineState tline;  // the status and reason the template line last changed to (template_change_line)
+    pb::WorkLineState work_said;  // the status block's line of the templates' work (work_line)
     bool last_unverified_claims = false;
     bool template_kept = false, fork_fuse = false;
     std::uint64_t templates = 0, tip_extends = 0, tip_reorgs = 0, tip_orphans = 0, prunes = 0;
@@ -2072,7 +2072,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         }
         if (now >= last_prune_s + prune_every_s) {
             last_prune_s = now;
-            last_prune = relay->with_node([&](pb::PathbNode& n) { return n.prune(now); });
+            last_prune = pb::prune_step([&](auto&& f) { return relay->with_node(f); }, jobs, now);
             if (last_prune.written) ++prunes;
             if (last_prune.floors_set) floors_now = last_prune.floors;
         }
@@ -2123,7 +2123,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         din.epoch_moved = epoch_moved;
         din.held = jobs.has_template();
         din.thr = now >= last_refresh_s + refresh_every_s;
+        din.mark_moved = jobs.mark_moved();
         pb::TemplateNetwork tnet;  // this pass's template-network decision (the counts read it at the set)
+        std::shared_ptr<const pb::TemplateWork> work = jobs.work();  // the held template's, or the one made this pass
         pb::ServePassOps ops;
         ops.reset_clock = [&](pb::ServeDue d) {
             last_refresh_s = now;
@@ -2161,6 +2163,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 });
                 net = tnet.net;
                 tstatus_why = pb::template_network_reason(tnet);
+                // the output keys of its jobs, here with no lock held: every job of it finds them made
+                t.work->derive();
+                work = t.work;
             } else if (t.status == pb::TemplateStatus::NoTemplate) {
                 template_kept = jobs.has_template();   // the previous template stays (E2 step 8)
             } else if (t.status == pb::TemplateStatus::WaitingForChain) {
@@ -2230,7 +2235,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 #endif
         };
         ops.tick = [&](const pb::Hash32& tip, std::uint64_t h) {
-            return relay->with_node([&](pb::PathbNode& n) { return n.carried_step(tip, h); });
+            return relay->with_node([&](pb::PathbNode& n) { return pb::tick_step(n, work.get(), tip, h); });
         };
         ops.set_template = [&](const pb::PathbTemplate& t, const pb::JobNetwork& net) {
             const std::uint32_t tid = jobs.set_template(t, net);
@@ -2265,6 +2270,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             });
         };
         const pb::ServePassOut pass = pb::serve_pass(ops, serve_state, din);
+        if (din.mark_moved && pass.due == pb::ServeDue::Attempt) ++work_said.asked;
         const bool gate_closed = pass.gate_closed;
         if (miners_port.later() && miners_port.due(jobs, nn->index().sync_state().synced)) {
             if (const std::string e = open_miners_port(); !e.empty()) {
@@ -2618,6 +2624,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             std::printf("  %s\n", nn->native_sync_line().c_str());
             for (const std::string& l : pb::kept_status_lines(kept_status_values(cfg, *backend, transport.get())))
                 std::printf("%s\n", l.c_str());
+            // when it changed; read past the pass, so a template made in it is in the counts
+            if (const std::optional<std::string> wl = pb::work_line(work_said, jobs.marks(), relay->key_sets()))
+                std::printf("%s\n", wl->c_str());
             std::fflush(stdout);
         }
         if (g_web && now >= last_web_s + 2) {

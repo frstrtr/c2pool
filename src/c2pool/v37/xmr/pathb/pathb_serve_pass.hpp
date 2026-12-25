@@ -26,7 +26,10 @@
 //        attempts. Before the tick, a held template (subject Kept) with no
 //        seed is given its parent's seed when found (late_seed); a seed given
 //        on a pass whose tick ends Nothing or Void sends one notify (a
-//        re-issue notifies by itself)
+//        re-issue notifies by itself). So does a hold that filled the last
+//        hole of the held template's keys (keys_whole): the same template,
+//        its list too, under a new id, for a miner that found no job under
+//        the old one is served at another id only
 //   4    apply_lane_gate (the ops' apply_gate); the preview against its
 //        return: a mismatch on a pass that dropped its template is counted
 //        apart (drop_mismatch), any other is counted as a gate mismatch
@@ -51,6 +54,10 @@
 //   late_seed(template) -> bool             optional: the held template's
 //                                           seed given (true) when it had none
 //   apply_gate() -> bool                    true: closed
+//
+// prune_step: the prune's hold, which the serve loop makes before the pass.
+// tick_step: what the tick's hold does (the ops' tick): the output keys of the
+// jobs' template given to the node's cache, then the carried step.
 //
 // Header-only.
 // ---------------------------------------------------------------------------
@@ -90,7 +97,7 @@ struct ServePassOut {
     bool preview_closed = false;  // the drain's gate
     bool gate_closed = false;     // apply_gate's return
     bool mismatch = false;
-    std::uint32_t tid = 0;        // the template id set or re-issued (0: none)
+    std::uint32_t tid = 0;        // the template id set or re-issued, with the list as it was too (0: none)
     bool late_seed = false;       // the held template was given its seed on this pass (late_seed)
 };
 
@@ -114,6 +121,26 @@ struct ServePassOps {
     std::function<bool()> apply_gate;
     std::function<bool(const PathbTemplate&)> late_seed;  // optional
 };
+
+// The prune in one hold of the node lock (`with_node`: the caller's, called with a function of the node). The tip of the
+// template that the job source holds goes with it, not the last one made: a pass that made none keeps the one before.
+template <class WithNode>
+PathbNode::PruneReport prune_step(WithNode&& with_node, const PathbJobSource& jobs, std::uint64_t now_s) {
+    const std::optional<PathbTemplate> held = jobs.current();
+    const std::optional<Hash32> tip = held ? std::optional<Hash32>(held->tip) : std::nullopt;
+    return with_node([&](PathbNode& n) { return n.prune(now_s, tip); });
+}
+
+// Under the node lock: the keys that the jobs of a template were or will be made from (`work`, none: no template) given to
+// the node's cache, so that the first share judged on that tip does not derive them again; then the carried step at `tip`.
+// The held template's keys too: one whose window lacked a payee's key can have it since, and the step says so once
+// (keys_whole).
+inline PathbNode::CarriedStep tick_step(PathbNode& n, const TemplateWork* work, const Hash32& tip, std::uint64_t h) {
+    const bool whole = work != nullptr && n.hold_keys(*work);
+    PathbNode::CarriedStep step = n.carried_step(tip, h);
+    step.keys_whole = whole;
+    return step;
+}
 
 template <class Ops>
 ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
@@ -169,6 +196,16 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
         const PathbNode::CarriedStep step = ops.tick(s.tip, s.h);
         out.changed = step.changed;
         out.action = serve_tick_action(out.subject, step.tip_is_best, step.changed);
+        // The held template stays as it is: told when its keys became whole in this hold or when its seed was given on this
+        // pass. The first under a new id: up to that hold no session had a job of it, and each that asked did so under the
+        // old one.
+        const auto told_again = [&] {
+            if (step.keys_whole) {
+                out.tid = ops.reissue(cur->carried);
+                ++st.reissues;
+            }
+            if (out.tid != 0 || out.late_seed) ops.notify();
+        };
         switch (out.action) {
             case TickAction::SetTemplate:
                 made->carried = step.set;
@@ -187,11 +224,11 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
                 break;
             case TickAction::Void:
                 ++st.voids;
-                if (out.late_seed) ops.notify();  // the seed given this pass: the sessions get the job
+                told_again();
                 break;
             case TickAction::None:
             case TickAction::Nothing:
-                if (out.late_seed) ops.notify();  // the seed given this pass: the sessions get the job
+                told_again();
                 break;
         }
     }

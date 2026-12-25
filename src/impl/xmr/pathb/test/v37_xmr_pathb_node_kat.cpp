@@ -656,6 +656,36 @@
 //   listpins     the tip in the compare, a new seq for a returning list,
 //                h_c not compared (a lower h_c voids), the void off best;
 //   listadopt    an adoption voids the current list;
+//   jobsame      a job made from the template is byte for byte the one made
+//                of the node itself: the author paid, an owner fee, stated
+//                votes, the first position, around an activation position;
+//   joblock      three sessions and a login get their jobs while another
+//                thread holds the node lock;
+//   jobstale     another epoch table, an adoption: no job of the template
+//                held before, the next one gives jobs;
+//   jobtips      a new best tip, a side branch pruned: the held template
+//                still gives jobs;
+//   jobhole      a window payee without a key reference: his own login has a
+//                job, one before it none, those after it one; the tick gives
+//                the keys to the node;
+//   joblearned   such a reference learned after the template was made, from a
+//                carrier beside the best chain: the next tick gives every
+//                session its job, and the node the keys;
+//   jobgap       a login between that reference and the tick: the tick gives
+//                the same template under a new id and tells it once, on the
+//                best tip and off it; a hole that the payee's own login
+//                filled is not told;
+//   jobshare     the other miner's share after such a login and before the
+//                tick brings the keys and is placed; a job whose keys the
+//                node has brings none;
+//   workline     the status block's line of the templates' work: the two
+//                marks, the passes that a risen mark asked for, who derived
+//                the keys; what it shows while the serve loop leaves out one
+//                of the three; given when something in it changed;
+//   jobprune     the held template's tip pruned while the best tip stays: no
+//                job of it, the loop is woken, the next pass makes one and
+//                serves the login that waited;
+//   jobtwo       the port's thread and the main thread build jobs at once;
 //   demotedseal  a demoted own receipt's watch ends sealed (its origin bin
 //                sealed at the best tip while it was pending) or placed
 //                dead, each counted once; at the pending cap (P-09) it
@@ -839,6 +869,72 @@ struct PathbNodeTestAccess {
     static void add_pending(PathbNode& n, PendingReceipt r) { n.pending_.add(std::move(r)); }
     static void add_peer(PathbNode& n, std::uint64_t p) { n.peers_[p] = HelloTail{}; }  // a peer past HELLO
     static void drop_body(PathbNode& n, const Hash32& id) { n.bodies_->erase(id); }
+    // The key reference of identity `id` held no more; held again.
+    static bool forget_ref(PathbNode& n, const Hash32& id) { return n.refs_->erase(id) == 1; }
+    static void hold_ref(PathbNode& n, const XmrKeyRef& r) { (*n.refs_)[key_ref_identity(r)] = r; }
+    // The work mark up by one, with nothing changed.
+    static void raise_mark(PathbNode& n) { n.raise_mark(); }
+    // The jobs' reference (jobsame, jobhole): a job made of the node itself, under its lock, with every value read when the
+    // job is asked for and the output keys through a cache, here `keys`.
+    static std::optional<PathbJob> live_job(PathbNode& n, KeyCache& keys, const PathbTemplate& t, const PathbSession& s) {
+        const PathbNodeConfig& cfg = n.cfg_;
+        if (t.status != TemplateStatus::Ok) return std::nullopt;
+        if (!t.carried || t.carried->tip != t.tip) return std::nullopt;
+        const CarrierNode* tip = n.tree_->find(t.tip);
+        if (tip == nullptr) return std::nullopt;
+        PathbJob job;
+        job.tip = t.tip;
+        job.d = t.d;
+        job.h = t.h;
+        ReceiptBodyV3& r = job.body;
+        r.blob.major = t.hf;
+        r.blob.minor = kHf16;
+        r.blob.timestamp = t.timestamp;
+        r.blob.prev_id = t.p_r;
+        r.blob.nonce = 0;
+        r.extra_nonce = s.extra_nonce;
+        r.payee = s.payee;
+        r.side.pool_id = cfg.identity.pool_id;
+        const EpochAt ea = epoch_at(cfg.rp, n.table(), std::optional<RatchetState>(tip->rs), *n.ar_, tip->pos, tip->rs,
+                                    tip->pos, t.x);
+        r.side.rules_epoch = ea.epoch;
+        job.ballot = ballot_to_write(cfg.rp, tip->rs, t.x, n.table(), s.stated_vote, cfg.vote_no);
+        r.side.ballot = job.ballot.ballot;
+        r.side.payee = key_ref_identity(s.payee);
+        r.side.t_origin = t.d;
+        r.side.tip = t.tip;
+        job.carried = t.carried->bodies;
+        job.carried_seq = t.carried->seq;
+        if (!t.carried->receipts_root) return std::nullopt;
+        r.side.receipts_root = *t.carried->receipts_root;
+        r.side.window_root = t.window.window_root;
+        r.side.mmr_root = t.window.mmr_root;
+        r.side.fee_rate_bp = cfg.owner_fee_bp;
+        if (cfg.owner_fee_bp > 0 && cfg.owner) {
+            r.side.owner = key_ref_identity(*cfg.owner);
+            r.owner = cfg.owner;
+        }
+        r.side.give_author_bp = cfg.give_author_bp;
+        r.reward_total = t.reward;
+        const RefLookup held = n.ref_lookup();
+        const RefLookup refs = [&](const Hash32& id) {
+            std::optional<XmrKeyRef> k = held(id);
+            if (!k && id == r.side.payee) k = s.payee;
+            return k;
+        };
+        const CanonicalTx ct = canonical_miner_tx(r, window_at(t.window), t.tip, t.p_r, t.h, t.hf, keys, refs, cfg.author);
+        if (ct.stop != CoinbaseCheck::Match || !ct.tx) return std::nullopt;
+        job.miner_tx = *ct.tx;
+        std::vector<::xmr::coin::Hash256> hashes;
+        hashes.push_back(PathbNode::to_coin(ct.tx->tx_hash));
+        for (const TemplateTx& x : t.txs) hashes.push_back(PathbNode::to_coin(x.hash));
+        ::xmr::coin::TreeBranch br;
+        if (!::xmr::coin::make_coinbase_branch(hashes, br)) return std::nullopt;
+        for (const ::xmr::coin::Hash256& b : br.branch) r.branch.push_back(PathbNode::from_coin(b));
+        r.blob.tx_count = hashes.size();
+        r.blob.tree_root = tree_root_fold(ct.tx->tx_hash, std::span<const Hash32>(r.branch));
+        return job;
+    }
     static std::vector<ReceiptBodyV3> carried(PathbNode& n, std::uint64_t x, std::uint64_t h) {
         (void)x;
         return carried_on(n, n.tree().best().id, h);
@@ -30508,6 +30604,9 @@ struct PassRig {
     pb::TemplateLineState line_state;
     std::vector<std::string> lines;                              // the template lines, as the serve loop prints them
     std::function<void()> on_notify;                             // at each notify, after its count
+    std::shared_ptr<const pb::TemplateWork> work;                // the held template's, or the one made this pass
+    bool tell_mark = true;                                       // the pass decision is told of a risen work mark
+    std::uint64_t asked = 0;                                     // the passes that it asked for (the serve loop's count)
 
     PassRig(Harness& hh, std::size_t node)
         : h(hh), a(node),
@@ -30520,6 +30619,7 @@ struct PassRig {
                      return pb::own_share_waits(js, o, h[a].best_record(), pb::kRuledLaneParams.open_bins);
                  }) {
         js.bind_own(kRigMine, h.session(1, kRigMine));
+        js.set_work_mark([this] { return h[a].work_mark(); });
     }
     pb::PathbNode& n() { return h[a]; }
     std::uint64_t builds() { return h[a].carried_stats().builds; }
@@ -30576,6 +30676,8 @@ struct PassRig {
                         t, source_seed ? &src : nullptr, [this](const pb::Hash32& p) { return seed_read(p); },
                         [this](std::uint64_t hh) { return main_read(hh); });
                 reason = pb::template_network_reason(tnet);
+                t.work->derive();
+                work = t.work;
             }
             net = tnet.net;
             return t;
@@ -30615,7 +30717,7 @@ struct PassRig {
         };
         o.tick = [this](const pb::Hash32& tip, std::uint64_t hh) {
             ++ticks;
-            return h[a].carried_step(tip, hh);
+            return pb::tick_step(h[a], work.get(), tip, hh);
         };
         o.set_template = [this](const pb::PathbTemplate& t, const pb::JobNetwork& net) {
             seed_counts.on_set(tnet);
@@ -30641,16 +30743,20 @@ struct PassRig {
         };
         return o;
     }
-    // One pass: the node view's best tip, then the pass.
-    pb::ServePassOut pass(const pb::ServeDueIn& in) {
+    // One pass: the node view's best tip, then the pass. Whether the held template's work mark is still the node's is read
+    // here, as the serve loop reads it: an input of every pass.
+    pb::ServePassOut pass(pb::ServeDueIn in) {
         nv_best = h[a].tree().best().id;
         queue_at = js.arrival();
         nv_first = h[a].at_first_position();
         const pb::LaunchReason why = h[a].launch_reason();
         nv_counts = why == pb::LaunchReason::Counts;
         nv_again = pb::launch_can_count_again(why);
+        in.mark_moved = tell_mark && js.mark_moved();
+        work = js.work();
         pb::ServePassOps o = ops();
         const pb::ServePassOut out = pb::serve_pass(o, st, in);
+        if (in.mark_moved && out.due == pb::ServeDue::Attempt) ++asked;
         passed_at = std::chrono::steady_clock::now();
         if (const std::optional<std::string> l = pb::template_change_line(line_state, status, reason, status_word(status)))
             lines.push_back(*l);
@@ -33323,16 +33429,17 @@ void late_launch() {
           "late_launch: a share on the job given before is kept as a receipt; no second chain begins");
 }
 
-// servedecision: the pass's decisions (pathb_serve_decision.hpp) as tables. Due: each of the 256 inputs against the
-// rule (an attempt on any unthrottled trigger or the redo, or with the throttle passed on an epoch move or no template
-// held; else a check iff the throttle passed and a template is held; the clock reset iff either), its 8 flags (no
+// servedecision: the pass's decisions (pathb_serve_decision.hpp) as tables. Due: each of the 512 inputs against the
+// rule (an attempt on any unthrottled trigger, a work mark that is not the held template's among them, or the redo, or with
+// the throttle passed on an epoch move or no template
+// held; else a check iff the throttle passed and a template is held; the clock reset iff either), its 9 flags (no
 // pending-set input), and named rows. Tick: the subject for each (due, template step, held) and the action for each
 // (subject, tip is best, changed). The lane gate's preview: each template-step outcome, with `fresh` and the held
 // template read only when they decide.
 void servedecision() {
-    static_assert(sizeof(pb::ServeDueIn) == 8, "the due decision: 8 flag inputs, none a pending-set value");
+    static_assert(sizeof(pb::ServeDueIn) == 9, "the due decision: 9 flag inputs, none a pending-set value");
     std::size_t bad = 0;
-    for (unsigned m = 0; m < 256; ++m) {
+    for (unsigned m = 0; m < 512; ++m) {
         pb::ServeDueIn in;
         in.best_moved = (m & 1) != 0;
         in.tip_moved = (m & 2) != 0;
@@ -33342,8 +33449,9 @@ void servedecision() {
         in.held = (m & 32) != 0;
         in.thr = (m & 64) != 0;
         in.redo = (m & 128) != 0;
+        in.mark_moved = (m & 256) != 0;
         pb::ServeDue want = pb::ServeDue::None;
-        if (in.best_moved || in.tip_moved || in.prev_moved || !in.have_state || in.redo)
+        if (in.best_moved || in.tip_moved || in.prev_moved || !in.have_state || in.redo || in.mark_moved)
             want = pb::ServeDue::Attempt;
         else if (in.thr && (in.epoch_moved || !in.held))
             want = pb::ServeDue::Attempt;
@@ -33352,7 +33460,7 @@ void servedecision() {
         const pb::ServeDueOut o = pb::serve_due(in);
         if (o.due != want || o.reset_clock != (want != pb::ServeDue::None)) ++bad;
     }
-    check(bad == 0, "servedecision: the due decision on each of 256 inputs: " + std::to_string(bad) + " rows off the rule (0)");
+    check(bad == 0, "servedecision: the due decision on each of 512 inputs: " + std::to_string(bad) + " rows off the rule (0)");
     pb::ServeDueIn q;
     q.have_state = true;
     q.held = true;
@@ -33369,11 +33477,17 @@ void servedecision() {
     r.held = true;
     r.redo = true;
     const pb::ServeDueOut redo = pb::serve_due(r);
+    pb::ServeDueIn u;
+    u.have_state = true;
+    u.held = true;
+    u.mark_moved = true;
+    const pb::ServeDueOut mark = pb::serve_due(u);
     check(quiet.due == pb::ServeDue::None && !quiet.reset_clock && chk.due == pb::ServeDue::Check && chk.reset_clock &&
                   fee_wait.due == pb::ServeDue::None && fee.due == pb::ServeDue::Attempt && redo.due == pb::ServeDue::Attempt &&
-                  redo.reset_clock,
+                  redo.reset_clock && mark.due == pb::ServeDue::Attempt && mark.reset_clock,
           "servedecision: due rows: quiet (throttle not passed): none, no clock reset; the throttle passed with a template "
-          "held: a check (clock reset); an epoch move waits for the throttle, then an attempt; the redo: an attempt");
+          "held: a check (clock reset); an epoch move waits for the throttle, then an attempt; the redo: an attempt; a work "
+          "mark that is not the held template's: an attempt at once");
     // the tick decision: the subject
     using D = pb::ServeDue;
     using A = pb::PassTemplate;
@@ -33907,6 +34021,861 @@ void listadopt() {
           "listadopt: setup (J ticked a list at its best tip; A's tip offered; the attempt adopts)");
     check(voided && seq1 > seq0, "listadopt: after the adoption no list is current and the seq moved on (" +
                                          std::to_string(seq0) + " -> " + std::to_string(seq1) + ")");
+}
+
+// ---------------------------------------------------------------------------
+// A miner's job made from the template alone (PathbNode::make_job): no turn at the node lock.
+// ---------------------------------------------------------------------------
+// A job source over node `a` as the serve loop has it: its jobs made from the template it holds, the node's work mark
+// beside it.
+struct JobsOf {
+    Harness& h;
+    std::size_t a;
+    pb::PathbJobSource js;
+    std::uint32_t en = 0;  // the extra nonce given last, one a login
+
+    JobsOf(Harness& hh, std::size_t node)
+        : h(hh), a(node), js([this](const pb::PathbTemplate& t, const pb::PathbSession& s) { return h[a].make_job(t, s); }) {
+        js.set_work_mark([this] { return h[a].work_mark(); });
+    }
+    // The node's template of this moment, with the list of a tick at its tip, set as the serve loop sets it.
+    bool set() {
+        const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
+        return t.status == pb::TemplateStatus::Ok && t.carried && js.set_template(t, kat_job_network()) != 0;
+    }
+    // A login's first look: is there a template that gives a job?
+    bool peek() {
+        ::v37::xmr::stratum::TemplateJob o;
+        return js.get_job(0, o);
+    }
+    // A login of payee k: the look, then the job of its own.
+    bool login(std::size_t k) {
+        if (!peek()) return false;
+        ++en;
+        js.bind(en, h.session(k, en));
+        ::v37::xmr::stratum::TemplateJob o;
+        return js.get_job(en, o) && !o.blob.empty();
+    }
+    // The job of the last login, as its share brings it back.
+    std::optional<pb::IssuedJob> last() const { return js.issued(js.template_id(), en); }
+};
+
+// Two jobs the same: every field, and the bytes of the body and of the coinbase.
+bool same_job(const std::optional<pb::PathbJob>& a, const std::optional<pb::PathbJob>& b) {
+    if (!a || !b) return !a && !b;
+    const pb::MinerTx &x = a->miner_tx, &y = b->miner_tx;
+    return a->body == b->body && bytes_of(a->body) == bytes_of(b->body) && a->carried == b->carried
+           && a->carried_seq == b->carried_seq && a->d == b->d && a->h == b->h && a->tip == b->tip && a->ballot == b->ballot
+           && x.r == y.r && x.r_tx == y.r_tx && x.extra == y.extra && x.prefix == y.prefix && x.prefix_hash == y.prefix_hash
+           && x.tx_hash == y.tx_hash;
+}
+
+// jobsame: a job made from the template is, byte for byte, the one made of the node itself under its lock (live_job).
+// Each walk mines its templates away one by one, every second share the author's own, and asks on each template for the
+// jobs of four payees by four votes (none stated, 0, 1 and 2: epoch 2 is no epoch of any table here): 16 jobs a template.
+// The payees: one that mines from the start (0), one whose first share comes with the seventh template (1), one that never
+// mines (9), and the author. The templates carry feediverse's two transactions.
+//   launched   from the first position (a window without payees) on, 10 templates: each of the five miners once;
+//   fee, no    the same with an owner fee of 1 % (startup_checks' 100) and --vote no, under a table that lists a vote;
+//   change     a chain at 22 that voted for epoch 1: the templates for 23, 24, 25 and 26, the rules changing at 24.
+void jobsame() {
+    struct Seen {
+        std::uint64_t templates = 0, placed = 0, jobs = 0, differ = 0, holes = 0;
+        std::uint64_t empty = 0, author = 0;  // the templates with no payee in the window; those that pay the author
+        std::set<std::uint64_t> at;           // their positions
+        std::set<std::uint16_t> epochs, ballots;
+        std::string text() const {
+            return std::to_string(jobs) + " jobs of " + std::to_string(templates) + " templates, " + std::to_string(differ)
+                   + " differ; " + std::to_string(placed) + " shares placed, " + std::to_string(empty)
+                   + " windows without payees, " + std::to_string(author) + " that pay the author, " + std::to_string(holes)
+                   + " references not held";
+        }
+    };
+    const auto walk = [](Harness& h, std::size_t a, int count) {
+        Seen s;
+        pb::KeyCache keys;
+        std::uint32_t en = 0;
+        const std::size_t author = h.net.refs.size();
+        const std::array<std::optional<std::uint32_t>, 4> votes{std::nullopt, 0u, 1u, 2u};
+        h.txs = {{seq32(0xE1), 2000, 3000000}, {seq32(0xE2), 1500, 2000000}};
+        const auto session = [&](std::size_t k) {
+            ++en;
+            pb::PathbSession x = h.session(k, en);
+            if (k == author) x.payee = h.net.author;
+            return x;
+        };
+        for (int i = 0; i < count; ++i) {
+            if (i % 3 == 0) h.tick_monero();
+            pb::PathbTemplate made = h[a].make_template(h.now);
+            if (made.work) made.work->derive();
+            // counted before the tick, which would fill one that make_template left out
+            const std::size_t holes = made.work && made.work->keys ? made.work->keys->holes() : 0;
+            const pb::PathbTemplate t = listed(h[a], std::move(made));
+            if (t.status != pb::TemplateStatus::Ok || !t.work || !t.window.window) break;
+            ++s.templates;
+            s.at.insert(t.x);
+            s.empty += t.window.window->weight.empty() ? 1 : 0;
+            s.author += t.window.window->weight.count(h.net.author_id);
+            s.holes += holes;
+            for (const std::size_t k : {std::size_t{0}, std::size_t{1}, std::size_t{9}, author})
+                for (const std::optional<std::uint32_t>& vote : votes) {
+                    pb::PathbSession x = session(k);
+                    x.stated_vote = vote;
+                    const std::optional<pb::PathbJob> job = h[a].make_job(t, x);
+                    const std::optional<pb::PathbJob> live = pb::PathbNodeTestAccess::live_job(h[a], keys, t, x);
+                    if (!job || !same_job(live, job)) ++s.differ;
+                    if (!job) continue;
+                    ++s.jobs;
+                    s.epochs.insert(job->body.side.rules_epoch);
+                    s.ballots.insert(job->ballot.ballot);
+                }
+            const std::optional<pb::PathbJob> mine =
+                    h.seeded(a, h[a].make_job(t, session(i % 2 == 1 ? author : static_cast<std::size_t>(i % 5))));
+            if (mine && h[a].on_own_share(*mine, en, pb::Hash32{}).action == pb::NodeAction::Placed) ++s.placed;
+            h.q.clear();
+        }
+        return s;
+    };
+    const KatNet net;
+    {
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true);
+        const Seen s = walk(h, a, 10);
+        check(s.templates == 10 && s.placed == 10 && s.jobs == 160 && s.differ == 0 && s.holes == 0 && s.empty >= 1
+                      && s.author >= 1 && s.at.count(1) == 1,
+              "jobsame: from the first position on, the author a payee of the windows: each job is the node's own, byte for "
+              "byte (" + s.text() + ")");
+    }
+    {
+        Harness h(net);
+        pb::PathbNodeConfig cfg = h.config(vote_table(net), true);
+        cfg.rp = kVoteRp;
+        cfg.owner_fee_bp = 100;
+        cfg.owner = net.refs[5];
+        cfg.vote_no = true;
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(0)));
+        const Seen s = walk(h, 0, 10);
+        check(s.templates == 10 && s.placed == 10 && s.jobs == 160 && s.differ == 0 && s.holes == 0
+                      && s.ballots.count(pb::make_ballot(0, false)) == 1 && s.ballots.count(pb::make_ballot(1, true)) == 1,
+              "jobsame: an owner fee, the node's own no and the miners' stated votes: each job is the node's own (" + s.text()
+                      + ")");
+    }
+    {
+        const JoinNet jnet(900);
+        const pb::EpochTable with = vote_table(jnet);
+        const std::uint64_t y = pb::window_h_act(kVoteRp, 0);
+        ChainShape up;  // older_table_new_rules' chain
+        up.tweak = [y](pb::ReceiptBodyV3& b, std::uint64_t x) {
+            b.side.ballot = pb::make_ballot(1, false);
+            if (x >= y) b.side.rules_epoch = 1;
+        };
+        KatNode below(jnet, kShortJ, kVoteRp, with);
+        grow(below, y - 2, up);
+        Harness h(jnet);
+        h.nodes.push_back(late_node_from(h, below, with, kShortJ, 0));
+        h.mon_tip = below.tree.best().H;
+        const Seen s = walk(h, 0, 4);
+        check(s.templates == 4 && s.placed == 4 && s.jobs == 64 && s.differ == 0 && s.holes == 0
+                      && s.at == std::set<std::uint64_t>{y - 1, y, y + 1, y + 2} && s.epochs == std::set<std::uint16_t>{0, 1},
+              "jobsame: at 23, 24, 25 and 26, the rules changing at 24: each job is the node's own (" + s.text() + ")");
+    }
+}
+
+// joblock: the node lock is held by another thread for the whole leg, and three sessions and one new login each get their
+// job of the held template: the login its first look, the ballot of its reply and its job. The holder lets go when the
+// last job is there. A job that asked for the lock would wait for the holder, which waits for the job: so the holder goes
+// after 10 s (this file's longest wait) in any case, and a job that came only then is counted apart. The chain: relaytok's
+// six shares, under a table with an open vote, so that a miner with no stated vote votes for epoch 1.
+void joblock() {
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, vote_table(net), true, false, nullptr,
+                           [](pb::PathbNodeConfig& c) { c.rp = kVoteRp; });
+    pb::PathbRelayNode& ra = *a.relay;
+    bool mined = true;
+    for (int i = 0; i < 6; ++i) {
+        if (i % 3 == 0) h.tick_monero();
+        mined = mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), 100 + static_cast<std::uint32_t>(i)) && mined;
+    }
+    pb::PathbJobSource js([&ra](const pb::PathbTemplate& t, const pb::PathbSession& s) { return ra.make_job(t, s); });
+    js.set_work_mark([&ra] { return ra.work_mark(); });
+    const std::uint32_t tid = js.set_template(
+            ra.with_node([&](pb::PathbNode& n) { return listed(n, n.make_template(h.now)); }), kat_job_network());
+    std::atomic<bool> held{false}, done{false};
+    std::thread holder([&] {
+        ra.with_node([&](pb::PathbNode&) {
+            held = true;
+            (void)wait_for([&] { return done.load(); }, 10000);
+            held = false;  // still under the lock: whoever waited for it sees this
+            return 0;
+        });
+    });
+    const bool locked = wait_for([&] { return held.load(); }, 10000);
+    int while_held = 0, after = 0;
+    const auto take = [&](std::uint32_t en) {
+        js.bind(en, h.session(en, en));
+        ::v37::xmr::stratum::TemplateJob o;
+        if (js.get_job(en, o) && !o.blob.empty()) ++(held.load() ? while_held : after);
+    };
+    for (std::uint32_t en = 1; en <= 3; ++en) take(en);
+    ::v37::xmr::stratum::TemplateJob seen;
+    const bool look = js.get_job(0, seen);
+    const std::optional<pb::BallotChoice> reply = js.ballot(std::nullopt);
+    take(4);
+    done = true;
+    holder.join();
+    const std::optional<pb::IssuedJob> own = js.issued(tid, 4);
+    check(mined && locked && look && while_held == 4 && after == 0,
+          "joblock: the node lock held by another thread: " + std::to_string(while_held)
+                  + " of 4 jobs (three sessions, one new login) came while it was held, " + std::to_string(after) + " after it");
+    check(reply && own && *reply == own->job.ballot && reply->ballot == pb::make_ballot(1, false),
+          "joblock: the login's reply states the ballot that its job writes");
+}
+
+// jobstale: a template held while what its jobs rest on changes gives no job, not even the first look of a login; a session
+// keeps the job it has; the next template gives jobs again.
+//   table      older_table_deep's node on the old chain at 266, its journal of 16 from 250 on: the older table. Its own
+//              next share takes the base to 251, and the table is the full one;
+//   adoption   adoptwords' two nodes: B, 24 shares of its own past its journal of 20, takes over A's heavier chain.
+void jobstale() {
+    {
+        const JoinNet net(900);
+        const pb::EpochTable with = vote_table(net);
+        const std::uint64_t span = pb::kRuledLaneParams.open_bins + pb::kRuledLaneParams.fresh_max;
+        const HOf hof = [](std::uint64_t x) { return h_pos(std::min(x, kLastShown)) + (x > kLastShown ? x - kLastShown : 0); };
+        KatNode own(net, kShortJ, kVoteRp);
+        grow(own, kLastShown + span - 1 + kShortJ, old_chain(hof));
+        Harness h(net);
+        h.nodes.push_back(late_node_from(h, own, with, kShortJ, 0));
+        h.mon_tip = own.tree.best().H;
+        JobsOf j(h, 0);
+        const bool before = reads_older(h[0]) && j.set() && j.login(1);
+        const std::uint32_t first = j.en;
+        const std::uint64_t mark = h[0].work_mark();
+        const bool placed = h.mine(0, 1, 50820, /*deliver=*/false).action == pb::NodeAction::Placed;
+        h.q.clear();
+        check(before && placed && h[0].table().attempts.size() == 1 && h[0].work_mark() != mark,
+              "jobstale: set-up: a template of the older table gave a job; the node's next share brings the full table");
+        ::v37::xmr::stratum::TemplateJob again;
+        check(!j.peek() && !j.login(2) && j.js.mark_moved() && j.js.get_job(first, again) && !again.blob.empty(),
+              "jobstale: another table: the held template gives no job, no login its first look; a job given before stays");
+        check(j.set() && !j.js.mark_moved() && j.login(3), "jobstale: another table: the next template gives a job");
+    }
+    {
+        const KatNet net;
+        OwnWait r(net, 0, 20);
+        pb::PathbRelayNode& rb = *r.b.relay;
+        bool ok = r.ok;
+        std::uint32_t nonce = 1300;
+        const auto mine = [&](std::size_t node, int i) {
+            if (i % 3 == 0) r.h.tick_monero();
+            ok = ok && mine_on(r.h, r.w, node, static_cast<std::size_t>(i % 5), nonce++);
+        };
+        const auto second = [&] {  // adoptwords' step
+            r.h.now += 1;
+            for (pb::PathbRelayNode* n : r.w.relays) {
+                n->tick();
+                n->pump();
+            }
+            r.w.run();
+            for (int m = 0; m < 4 && rb.join_step(); ++m) {
+            }
+            r.w.run();
+        };
+        for (int i = 0; i < 39; ++i) mine(r.a.node, i);
+        mine(r.b.node, 39);
+        r.w.links[r.b.node]->disconnect(r.w.id(r.b.node, r.a.node));
+        r.w.run();
+        for (int i = 0; i < 24; ++i) mine(r.b.node, i);
+        JobsOf j(r.h, r.b.node);
+        const bool before = j.set() && j.login(1);
+        for (int i = 0; i < 32; ++i) mine(r.a.node, i);
+        r.w.reconnect(r.a.node, r.b.node);
+        r.w.run();
+        const auto adopted = [&] {
+            return r.nb().switch_counts().joiner_adopted + r.nb().switch_counts().joiner_switches == 1;
+        };
+        for (int k = 0; k < 60 && !adopted(); ++k) second();
+        check(ok && before && adopted(), "jobstale: set-up: a template of B's own chain gave a job; B takes over A's chain");
+        check(!j.peek() && !j.login(2) && j.js.mark_moved(),
+              "jobstale: an adoption: the held template gives no job, no login its first look");
+        bool next = j.set();
+        for (int k = 0; k < 60 && !next; ++k) {  // the wait for a job after an adoption is the template gate's
+            second();
+            next = j.set();
+        }
+        check(next && !j.js.mark_moved() && j.login(3) && r.nb().tree().best().id == r.na().tree().best().id,
+              "jobstale: an adoption: the next template, on A's chain, gives a job");
+    }
+}
+
+// jobtips: what the jobs of a held template do not rest on: a new best tip under the same table, and a side branch that a
+// prune drops. Until the next pass a login gets a job on the tip of before, and a share on it counts as a receipt.
+//   relaytok's six shares and one more; prune_side's chain with its side carrier that forks below the side floor.
+void jobtips() {
+    {
+        const KatNet net;
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true);
+        bool mined = true;
+        for (int i = 0; i < 6; ++i) {
+            if (i % 3 == 0) h.tick_monero();
+            mined = mined && h.mine(a, static_cast<std::size_t>(i % 5), 100 + static_cast<std::uint32_t>(i)).action == pb::NodeAction::Placed;
+        }
+        JobsOf j(h, a);
+        const bool set = j.set();
+        const pb::Hash32 tip = h[a].tree().best().id;
+        const std::uint64_t mark = h[a].work_mark();
+        const bool moved = h.mine(a, 1, 110).action == pb::NodeAction::Placed && h[a].tree().best().id != tip;
+        const bool job = j.login(2);
+        const std::optional<pb::IssuedJob> i = j.last();
+        check(mined && set && moved && h[a].work_mark() == mark && !j.js.mark_moved() && job && i && i->job.tip == tip
+                      && h[a].on_own_share(i->job, 120, pb::Hash32{}).action == pb::NodeAction::Pending,
+              "jobtips: a new best tip under the same table: a login still gets a job of the held template, and a share on it "
+              "is a receipt");
+    }
+    {
+        PruneChain& c = prune_chain();
+        Harness h(c.net);
+        h.nodes.push_back(node_from(h, c.sn->n, kPruneJ, 0));
+        h.mon_tip = h_pos(kPruneL) + 1;
+        JobsOf j(h, 0);
+        const bool set = j.set() && j.login(1) && h[0].tree().find(c.side_below) != nullptr;
+        const std::uint64_t mark = h[0].work_mark();
+        const pb::PathbNode::PruneReport r = pb::prune_step([&](auto&& f) { return f(h[0]); }, j.js, h.now);
+        check(set && r.root == c.fb && h[0].tree().find(c.side_below) == nullptr && h[0].work_mark() == mark
+                      && !j.js.mark_moved() && j.login(2),
+              "jobtips: a prune that drops a side branch, not the held template's tip: a login still gets its job");
+    }
+}
+
+// jobhole: a payee of the window whose key reference the node does not hold (mined, then taken out of its map). Its own
+// miner's login gives the reference: that login has a job, one before it has none, every one after it has one; so it is
+// with the jobs made of the node itself (live_job, its keys in one cache). Then the tick gives the keys to the node: a
+// further template on the tip finds them made, and another payee's share is judged and placed although that reference is
+// still not held. The chain: ten shares of the five miners.
+void jobhole() {
+    using Access = pb::PathbNodeTestAccess;
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), gone = 2;
+    bool mined = true;
+    for (int i = 0; i < 10; ++i) {
+        if (i % 3 == 0) h.tick_monero();
+        mined = mined && h.mine(a, static_cast<std::size_t>(i % 5), 100 + static_cast<std::uint32_t>(i)).action == pb::NodeAction::Placed;
+    }
+    const bool had = Access::forget_ref(h[a], net.ids[gone]);
+    JobsOf j(h, a);
+    const bool set = j.set();
+    const std::optional<pb::PathbTemplate> t = j.js.current();
+    const bool hole = set && t && t->work && t->work->keys && t->window.window->weight.count(net.ids[gone]) == 1
+                      && t->work->keys->holes() == 1;
+    check(mined && had && hole && j.peek(), "jobhole: set-up: a template whose window pays one payee without a reference");
+    if (!hole) return;
+    pb::KeyCache keys;
+    bool same = true;
+    const auto login = [&](std::size_t k) {
+        const bool got = j.login(k);
+        const pb::PathbSession s = h.session(k, j.en);
+        const std::optional<pb::PathbJob> live = Access::live_job(h[a], keys, *t, s);
+        same = same && got == live.has_value() && same_job(live, h[a].make_job(*t, s));
+        return got;
+    };
+    const bool before = login(0), own = login(gone), after = login(1), again = login(0);
+    check(!before && own && after && again,
+          std::string("jobhole: a login before that payee's has no job (") + (before ? "it has" : "none") + "), that payee's own has one ("
+                  + (own ? "one" : "none") + "), those after it have one (" + (after ? "one" : "none") + ", " + (again ? "one" : "none") + ")");
+    check(same, "jobhole: the jobs made of the node itself: none before that payee's, the same three from there on");
+    const auto made = [&] {  // the keys of a template of this moment: whole, with nothing derived for it
+        const pb::PathbTemplate x = h[a].make_template(h.now);
+        return x.work && x.work->keys && x.tip == t->tip && x.work->keys->derived() && x.work->keys->holes() == 0;
+    };
+    const bool cold = !made();
+    (void)pb::tick_step(h[a], t->work.get(), t->tip, t->h);
+    const bool warm = made();
+    const std::optional<pb::PathbJob> other = h.seeded(a, h[a].make_job(*t, h.session(1, 200)));
+    check(cold && warm && other && h[a].on_own_share(*other, 200, pb::Hash32{}).action == pb::NodeAction::Placed,
+          "jobhole: the tick gives the keys to the node: the next template on this tip derives none, and another payee's share "
+          "is placed");
+}
+
+// joblearned: a window payee's key reference that the node learns after its template was made: jobhole's hole, without that
+// payee's login. Nodes A and B have nine shares of the five miners in turn, a Monero height every three; then, cut from
+// each other, A mines two more (miners 0 and 1) and B one, of miner 2. That miner's reference is taken out of A's map, and
+// A's template on its eleventh share has the one hole. B's carrier comes: A judges it with the keys that it holds of the
+// ninth share's window, learns its miner's reference and places it beside its own chain, which is a share longer: the best
+// tip stays. The next pass has the refresh throttle alone, so it ticks the held template: from there on each of the four
+// other miners has its job, the one made of the node itself (live_job), and a further template on the tip derives none.
+void joblearned() {
+    using Access = pb::PathbNodeTestAccess;
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true), gone = 2;
+    bool mined = true;
+    const auto mine = [&](std::size_t node, std::size_t payee, std::uint32_t nonce) {
+        mined = h.mine(node, payee, nonce).action == pb::NodeAction::Placed && mined;
+    };
+    for (std::uint32_t i = 0; i < 9; ++i) {
+        if (i % 3 == 0) h.tick_monero();
+        mine(a, i % 5, 100 + i);
+    }
+    mined = mined && h[b].tree().best().id == h[a].tree().best().id;
+    h.cut = {{a, b}, {b, a}};
+    mine(a, 0, 109);
+    mine(a, 1, 110);
+    mine(b, gone, 111);
+    h.cut.clear();
+    const pb::Hash32 tip = h[a].tree().best().id, beside = h[b].tree().best().id;
+    const bool had = Access::forget_ref(h[a], net.ids[gone]);
+    PassRig rig(h, a);
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    const std::optional<pb::PathbTemplate> t = rig.js.current();
+    const bool hole = p1.action == pb::TickAction::SetTemplate && t && t->tip == tip && t->window.window
+                      && t->window.window->weight.count(net.ids[gone]) == 1 && t->work && t->work->keys
+                      && t->work->keys->holes() == 1;
+    check(mined && had && hole, "joblearned: set-up: a template whose window pays one payee without a reference");
+    if (!hole) return;
+    std::uint32_t en = 0;
+    const auto login = [&](std::size_t k) {  // the first look, then the job of its own
+        ::v37::xmr::stratum::TemplateJob o;
+        if (!rig.js.get_job(0, o)) return false;
+        ++en;
+        rig.js.bind(en, h.session(k, en));
+        return rig.js.get_job(en, o) && !o.blob.empty();
+    };
+    const auto made = [&] {  // the keys of a template of this moment: whole, with nothing derived for it
+        const pb::PathbTemplate x = h[a].make_template(h.now);
+        return x.work && x.work->keys && x.tip == tip && x.work->keys->derived() && x.work->keys->holes() == 0;
+    };
+    const bool before = login(0);
+    const pb::NodeAction side = h[a].on_carrier(b, *pb::encode_fc_carrier(0, *h[b].bodies().get(beside), 16)).action;
+    const bool learned = h[a].tree().find(beside) != nullptr && h[a].tree().best().id == tip && t->work->keys->holes() == 1;
+    const bool cold = !made();
+    check(!before && side == pb::NodeAction::SideBranch && learned && !login(0) && cold,
+          "joblearned: a carrier placed beside the best chain brings the reference: the held template has its hole until the "
+          "next tick, and another miner no job");
+    const pb::ServePassOut p2 = rig.pass(in_check());
+    const std::optional<pb::PathbTemplate> held = rig.js.current();
+    pb::KeyCache keys;
+    int jobs = 0, same = 0;
+    for (std::size_t k = 0; k < 5 && held; ++k) {
+        if (k == gone) continue;
+        jobs += login(k) ? 1 : 0;
+        const pb::PathbSession s = h.session(k, en);
+        const std::optional<pb::PathbJob> job = h[a].make_job(*held, s);
+        same += job && same_job(Access::live_job(h[a], keys, *held, s), job) ? 1 : 0;
+    }
+    check(p2.due == pb::ServeDue::Check && p2.subject == pb::TickSubject::Kept && held && held->tip == tip && jobs == 4 && same == 4,
+          "joblearned: the next tick, on the held template: " + std::to_string(jobs) + " of the 4 other miners have their job, "
+                  + std::to_string(same) + " of them the node's own");
+    check(made(), "joblearned: that tick gives the keys to the node: a further template on this tip derives none");
+}
+
+// jobgap: a login at the port in the gap between the moment when the node has a payee's reference and the tick that fills
+// the hole. The listener serves a miner once under one template id, with a job or without (served_tid, failed_tid), so the
+// tick has to bring another one; `Miner` keeps that rule here, at each signal, for this program has no listener (its own
+// legs of it: SR9 and SR10c of v37_xmr_stratum_resume_kat). Two miners: `on` (payee 0) is there from the start, with a job
+// of the template before; `gap` (payee 3) logs in in the gap. The chain is jobhole's, ten shares of the five miners; each
+// template with a hole is on one share more of payee 0 (nonces 110 to 112), so its keys are not those of one before. The
+// reference is put into the node's map by hand (hold_ref), so nothing but the hole has changed at the tick: no list, no
+// tip.
+void jobgap() {
+    using Access = pb::PathbNodeTestAccess;
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), gone = 2;
+    bool mined = true;
+    for (std::uint32_t i = 0; i < 10; ++i) {
+        if (i % 3 == 0) h.tick_monero();
+        mined = h.mine(a, i % 5, 100 + i).action == pb::NodeAction::Placed && mined;
+    }
+    PassRig rig(h, a);
+    std::uint32_t en = 0;
+    const auto ask = [&](std::size_t payee) -> std::uint32_t {  // the look, then a job of its own: its id (0: none)
+        ::v37::xmr::stratum::TemplateJob o;
+        if (!rig.js.get_job(0, o)) return 0;
+        ++en;
+        rig.js.bind(en, h.session(payee, en));
+        return rig.js.get_job(en, o) && !o.blob.empty() ? o.template_id : 0;
+    };
+    struct Miner {
+        std::size_t payee = 0;
+        bool there = false;
+        std::uint32_t tried = 0, job = 0;  // the id it was served under last; that of its job
+        int given = 0;                     // jobs
+    };
+    Miner on{0, true}, gap{3, false};
+    const auto serve = [&](Miner& m) {
+        const std::uint32_t tid = rig.js.template_id();
+        if (!m.there || m.tried == tid) return;
+        m.tried = tid;
+        if (const std::uint32_t got = ask(m.payee); got != 0) {
+            m.job = got;
+            ++m.given;
+        }
+    };
+    rig.on_notify = [&] {
+        serve(on);
+        serve(gap);
+    };
+    const auto with_hole = [&](std::uint32_t nonce) {  // the template on one share more, that payee's reference not held
+        Access::hold_ref(h[a], net.refs[gone]);
+        const bool placed = h.mine(a, 0, nonce).action == pb::NodeAction::Placed;
+        (void)Access::forget_ref(h[a], net.ids[gone]);
+        const pb::ServePassOut p = rig.pass(in_attempt(true));
+        const std::optional<pb::PathbTemplate> t = rig.js.current();
+        const bool hole = placed && p.action == pb::TickAction::SetTemplate && t && t->window.window
+                          && t->window.window->weight.count(net.ids[gone]) == 1 && t->work && t->work->keys
+                          && t->work->keys->holes() == 1;
+        return hole ? p.tid : 0u;
+    };
+
+    const pb::ServePassOut p0 = rig.pass(in_attempt(false));
+    const bool first = p0.tid != 0 && on.job == p0.tid && on.given == 1;
+    const std::uint32_t t1 = with_hole(110);
+    check(mined && first && t1 != 0 && on.tried == t1 && on.given == 1,
+          "jobgap: set-up: the held template has a hole, and the miner that is there has a job of the one before alone");
+    if (t1 == 0) return;
+    const std::optional<pb::PathbTemplate> t = rig.js.current();
+    Access::hold_ref(h[a], net.refs[gone]);
+    gap.there = true;
+    serve(gap);
+    const std::uint64_t told = rig.notifies, made = rig.made;
+    const bool none = gap.tried == t1 && gap.given == 0;
+    const pb::ServePassOut p2 = rig.pass(in_check());
+    const std::optional<pb::PathbTemplate> s = rig.js.current();
+    check(none && p2.action == pb::TickAction::Nothing && p2.tid != 0 && p2.tid != t1 && rig.notifies == told + 1
+                  && rig.made == made && s && s->tip == t->tip && s->carried == t->carried && s->work == t->work
+                  && gap.job == p2.tid && gap.given == 1,
+          "jobgap: a login after the reference and before the tick has its job at the tick: the same template, a new id, told "
+          "once (" + std::to_string(rig.notifies - told) + ")");
+    check(on.job == p2.tid && on.given == 2, "jobgap: the miner with a job of the template before has one of this one now");
+    const pb::ServePassOut p3 = rig.pass(in_check());
+    check(p3.due == pb::ServeDue::Check && p3.action == pb::TickAction::Nothing && p3.tid == 0 && rig.js.template_id() == p2.tid
+                  && rig.notifies == told + 1 && on.given == 2 && gap.given == 1,
+          "jobgap: a further tick tells nothing: nobody with a job of the template gets another");
+
+    const std::uint32_t t4 = with_hole(111);
+    const std::uint32_t own = ask(gone);  // the payee's own login
+    const std::uint64_t told4 = rig.notifies;
+    const pb::ServePassOut p5 = rig.pass(in_check());
+    check(t4 != 0 && own == t4 && p5.action == pb::TickAction::Nothing && p5.tid == 0 && rig.js.template_id() == t4
+                  && rig.notifies == told4,
+          "jobgap: a hole that the payee's own login filled: the tick tells nothing, his job stays that of the held template");
+
+    const std::uint32_t t6 = with_hole(112);
+    Access::hold_ref(h[a], net.refs[gone]);
+    const pb::Hash32 tip6 = h[a].tree().best().id;
+    const bool moved = h.mine(a, 0, 113).action == pb::NodeAction::Placed && h[a].tree().best().id != tip6;
+    const std::uint64_t told6 = rig.notifies;
+    rig.script = pb::TemplateStatus::NoTemplate;
+    const pb::ServePassOut p7 = rig.pass(in_attempt(true));
+    const std::optional<pb::PathbTemplate> v = rig.js.current();
+    check(t6 != 0 && moved && p7.action == pb::TickAction::Void && p7.tid != 0 && p7.tid != t6 && rig.notifies == told6 + 1 && v
+                  && v->tip == tip6 && on.job == p7.tid && gap.job == p7.tid,
+          "jobgap: so too while no template can be made on a new best tip: the held one gives both miners a job");
+}
+
+// jobshare: the share of another miner than the payee without a reference, found after that payee's login and before the
+// next tick: the node's cache has not got the template's keys, so the share brings them, and it is judged at once and
+// placed as a carrier, though that reference is still not held. The chain is jobhole's; the first template, of the Monero
+// height before, has every reference: the node got its keys with the tick, and a job of it brings none.
+void jobshare() {
+    using Access = pb::PathbNodeTestAccess;
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), gone = 2;
+    bool mined = true;
+    for (std::uint32_t i = 0; i < 10; ++i) {
+        if (i % 3 == 0) h.tick_monero();
+        mined = h.mine(a, i % 5, 100 + i).action == pb::NodeAction::Placed && mined;
+    }
+    JobsOf j(h, a);
+    const bool set = j.set() && j.login(1);
+    const std::optional<pb::IssuedJob> usual = j.last();
+    check(mined && set && usual && !usual->job.work, "jobshare: a job of a template whose keys the node has got brings none");
+    const bool had = Access::forget_ref(h[a], net.ids[gone]);
+    h.tick_monero();
+    const bool holed = had && j.set() && !j.login(1);
+    const bool own = j.login(gone), after = j.login(1);
+    const std::optional<pb::IssuedJob> job = j.last();
+    if (!job) {
+        check(false, "jobshare: a miner has no job after the payee's own login");
+        return;
+    }
+    const std::uint64_t derived = h[a].keys().computations();
+    const pb::NodeEventResult r = h[a].on_own_share(job->job, 200, pb::Hash32{});
+    const bool still = !Access::forget_ref(h[a], net.ids[gone]);
+    check(holed && own && after && r.action == pb::NodeAction::Placed && h[a].tree().best().id != job->tip
+                  && h[a].keys().computations() == derived && still,
+          "jobshare: before the tick, a miner's share after that payee's login is placed as a carrier: it brings the keys, the "
+          "node derives none, that payee's reference is still not held");
+}
+
+// workline: the status block's line of the templates' work, which serve_pathb prints last: each figure at its name, `-` for a
+// mark that is not there, and no line while nothing in it changed. Then the figures themselves over a node with six shares
+// (relaytok's), its passes the rig's, which does as the serve loop does. The mark is raised by hand: what raises it is
+// jobstale's and jobprune's.
+//   as it is   the pass derives the keys, no job does; the held template has the node's mark. After a rise the next pass
+//              makes a template for it, though nothing else moved, and is counted; on the same tip it derives no keys;
+//   left out   what tells that the serve loop leaves out one of its three lines. The mark not told to the pass decision: the
+//              node's mark stands above the held template's and no pass is counted. The keys not derived by the pass: a job
+//              derives them, the first one for all. The mark not given to the job source: `-` for the node's.
+void workline() {
+    using Access = pb::PathbNodeTestAccess;
+    using Marks = pb::PathbJobSource::Marks;
+    {
+        pb::WorkLineState st;
+        st.asked = 3;
+        const std::optional<std::string> full = pb::work_line(st, Marks{1, 2}, pb::KeySets{4, 5, 6});
+        const std::optional<std::string> again = pb::work_line(st, Marks{1, 2}, pb::KeySets{4, 5, 6});
+        const std::optional<std::string> none = pb::work_line(st, Marks{}, pb::KeySets{4, 5, 6});
+        const std::optional<std::string> back = pb::work_line(st, Marks{1, 2}, pb::KeySets{4, 5, 6});
+        check(full && *full == "  template work: node-mark=1 held-mark=2 asked-by-mark=3 keys-by-pass=4 keys-by-job=5 "
+                               "keys-longest-ms=6",
+              "workline: the six figures at their names (" + full.value_or("none") + ")");
+        check(none && *none == "  template work: node-mark=- held-mark=- asked-by-mark=3 keys-by-pass=4 keys-by-job=5 "
+                               "keys-longest-ms=6",
+              "workline: `-` for a mark that is not there (" + none.value_or("none") + ")");
+        check(!again && back == full, "workline: no line while it is the last one again; one as soon as it differs");
+    }
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true);
+    bool mined = true;
+    for (std::uint32_t i = 0; i < 6; ++i) {
+        if (i % 3 == 0) h.tick_monero();
+        mined = h.mine(a, i % 5, 100 + i).action == pb::NodeAction::Placed && mined;
+    }
+    PassRig rig(h, a);
+    const Marks m0 = rig.js.marks();
+    const pb::KeySets k0 = h[a].key_sets();  // with those of the six shares' templates
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    const bool own = rig.mine_job() != 0;
+    const Marks m1 = rig.js.marks();
+    const pb::KeySets k1 = h[a].key_sets();
+    check(mined && m0.node && !m0.held && p1.action == pb::TickAction::SetTemplate && own && m1.node && *m1.node == h[a].work_mark()
+                  && m1.held == m1.node && rig.asked == 0 && k1.by_pass == k0.by_pass + 1 && k1.by_job == k0.by_job,
+          "workline: a template and a job of it: the held mark is the node's, and the pass derived the keys ("
+                  + std::to_string(k1.by_pass - k0.by_pass) + " by the pass, " + std::to_string(k1.by_job - k0.by_job) + " by a job)");
+
+    Access::raise_mark(h[a]);
+    rig.tell_mark = false;
+    const pb::ServePassOut p2 = rig.pass(in_none(true));
+    const Marks m2 = rig.js.marks();
+    check(p2.due == pb::ServeDue::None && m2.node && m2.held && *m2.node == *m2.held + 1 && m2.held == m1.held && rig.asked == 0,
+          "workline: a risen mark that the pass decision is not told of: the node's stands above the held one, no pass counted");
+    rig.tell_mark = true;
+    const pb::ServePassOut p3 = rig.pass(in_none(true));
+    const Marks m3 = rig.js.marks();
+    const pb::KeySets k3 = h[a].key_sets();
+    check(p3.action == pb::TickAction::SetTemplate && m3.node == m2.node && m3.held == m3.node && rig.asked == 1,
+          "workline: told of it, the pass makes a template with the node's mark and is counted (" + std::to_string(rig.asked) + ")");
+    check(k3.by_pass == k1.by_pass && k3.by_job == k1.by_job,
+          "workline: that template, on the same tip and Monero parent, takes the keys that the tick gave to the node");
+
+    mined = h.mine(a, 1, 110).action == pb::NodeAction::Placed;
+    const pb::KeySets k4 = h[a].key_sets();
+    pb::PathbTemplate bare = h[a].make_template(h.now);
+    const pb::PathbNode::CarriedStep step = h[a].carried_step(bare.tip, bare.h);
+    if (step.tip_is_best) bare.carried = step.set;
+    const bool set = rig.js.set_template(bare, kat_job_network()) != 0;
+    const bool first = rig.mine_job() != 0;
+    rig.js.bind(1, h.session(2, 1));
+    ::v37::xmr::stratum::TemplateJob o;
+    const bool second = rig.js.get_job(1, o) && !o.blob.empty();
+    const pb::KeySets k5 = h[a].key_sets();
+    check(mined && set && first && second && k5.by_job == k4.by_job + 1 && k5.by_pass == k4.by_pass,
+          "workline: a template set with its keys not derived: the first job derives them, for the second too ("
+                  + std::to_string(k5.by_job - k4.by_job) + " by a job, " + std::to_string(k5.by_pass - k4.by_pass) + " by the pass)");
+
+    rig.js.set_work_mark(nullptr);
+    Access::raise_mark(h[a]);
+    const Marks m6 = rig.js.marks();
+    check(!m6.node && m6.held && !rig.js.mark_moved(),
+          "workline: a job source without the node's mark has none to show, and its template stands");
+}
+
+// jobprune: the job source holds the template of the tenth share while the chain goes on to 3,720: the last pass found no
+// template (NoTemplate) and kept it, and a login still gets its job. Then the prune step lets that share go, under the
+// node lock, while the best tip stays: the held template gives no job from there on, the relay tells the serve loop's wake,
+// and the next pass makes a template though nothing else moved: a login that came in between has its job in that pass.
+// Its time is printed; the leg counts passes alone. The node and its chain are seedprune's (a journal of 20, the bodies of
+// 5 positions kept, 3,700 shares, twelve to a Monero height, and 20 more of a height each). The serve loop runs on a
+// thread of its own: it rests a --poll-ms (5 s) between two passes, unless a move is told; two passes after the prune
+// without a job for the login end the leg.
+void jobprune() {
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay r = kat_relay(h, w, table0(net), true, false, nullptr, [](pb::PathbNodeConfig& c) {
+        c.journal_depth = 20;
+        c.body_keep = 5;
+    });
+    pb::PathbRelayNode& relay = *r.relay;
+    const std::size_t a = r.node;
+    bool mined = true;
+    const auto mine = [&](std::uint32_t i, bool height) {
+        if (height) h.tick_monero();
+        mined = mine_on(h, w, a, i % 5, 120000 + i) && mined;
+    };
+    PassRig rig(h, a);
+    std::uint32_t en = 0;
+    const auto login = [&](std::size_t payee) {  // the first look, then the job of its own
+        ::v37::xmr::stratum::TemplateJob o;
+        if (!rig.js.get_job(0, o)) return false;
+        ++en;
+        rig.js.bind(en, h.session(payee, en));
+        return rig.js.get_job(en, o) && !o.blob.empty();
+    };
+    for (std::uint32_t i = 0; i < 10; ++i) mine(i, i % 12 == 0);
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    const pb::Hash32 tenth = h[a].tree().best().id;
+    for (std::uint32_t i = 10; i < 3700; ++i) mine(i, i % 12 == 0);
+    for (std::uint32_t i = 3700; i < 3720; ++i) mine(i, true);
+    rig.script = pb::TemplateStatus::NoTemplate;
+    const pb::ServePassOut p2 = rig.pass(in_attempt(true));
+    const pb::Hash32 best = h[a].tree().best().id;
+    const std::optional<pb::PathbTemplate> held = rig.js.current();
+    check(mined && h[a].tree().best().pos == 3720 && p1.action == pb::TickAction::SetTemplate
+                  && p2.tmpl == pb::PassTemplate::NoTemplate && held && held->tip == tenth && login(2),
+          "jobprune: set-up: a pass without a template keeps the one of the tenth share, which gives a login its job");
+
+    pb::ServeWake wake;
+    std::atomic<int> told{0};
+    relay.set_on_best_moved([&] {
+        ++told;
+        wake.moved();
+    });
+    std::atomic<bool> stop{false}, parked{false};
+    std::atomic<int> passes{0};
+    int served = 0;  // the pass in which the parked login got its job; written and read under the node lock or after the loop
+    std::chrono::steady_clock::time_point rose{}, got{};
+    rig.on_notify = [&] {  // the listener's turn at a template signal: the parked login is tried again
+        if (!parked.load() || !login(3)) return;
+        served = passes.load();
+        got = std::chrono::steady_clock::now();
+        parked = false;
+    };
+    std::thread loop([&] {
+        while (!stop.load()) {
+            const std::uint64_t moves = wake.seen();
+            relay.with_node([&](pb::PathbNode&) {
+                ++passes;
+                return rig.pass(in_none(rig.js.has_template()));  // nothing moved but, it may be, the work mark
+            });
+            (void)wake.rest(pb::serve_rest(5000, false), moves);
+        }
+    });
+    while (passes.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    int at_rise = 0, told_before = 0;
+    bool none = false;
+    std::uint64_t made = 0;  // the templates made before: the loop's passes until then had no reason to make one
+    const pb::PathbNode::PruneReport pruned = pb::prune_step(
+            [&](auto&& step) {
+                return relay.with_node([&](pb::PathbNode& n) {
+                    at_rise = passes.load();
+                    told_before = told.load();
+                    made = rig.made;
+                    const pb::PathbNode::PruneReport out = step(n);
+                    rose = std::chrono::steady_clock::now();
+                    none = !login(3);  // the login comes now: no job, it waits
+                    parked = none;
+                    return out;
+                });
+            },
+            rig.js, h.now);
+    const int told_by = told.load() - told_before;
+    while (parked.load() && passes.load() <= at_rise + 2) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    stop = true;
+    wake.moved();
+    loop.join();
+    const std::optional<pb::PathbTemplate> next = rig.js.current();
+    check(pruned.root > 10 && h[a].tree().find(tenth) == nullptr && h[a].tree().best().id == best && none,
+          "jobprune: the prune step lets the held template's tip go (root " + std::to_string(pruned.root)
+                  + "): no job of it, no login its first look; the best tip stays");
+    check(told_by == 1, "jobprune: the relay tells the serve loop's wake of it, though no tip moved (" + std::to_string(told_by) + ")");
+    check(none && served == at_rise + 1 && rig.made == made + 1 && next && next->tip == best && !rig.js.mark_moved(),
+          "jobprune: the next pass makes a template on the best tip, and the login that waited has its job in that pass ("
+                  + std::to_string(served - at_rise) + ")");
+    if (served != 0)
+        std::printf("  jobprune: the waiting login had its job %.1f ms after the mark rose, in pass %d after it; the least rest "
+                    "is %u ms\n",
+                    std::chrono::duration<double, std::milli>(got - rose).count(), served - at_rise,
+                    static_cast<unsigned>(pb::kServeRestLeastMs));
+}
+
+// jobtwo: the two threads that build jobs, at once: the miners' port (logins of the five miners by turns, each with its
+// look, its ballot and its job) and the main thread (the templates, the built-in miner's own job of each, the tick's hold
+// that gives the keys to the node, and a share on that job). The templates are set with their keys not derived, so that
+// both threads come upon them (make_template derives none: it runs under the node lock); on every second one a payee's
+// reference is not held, so the built-in miner's job waits for that payee's login. 40 templates, one a share, twelve to a
+// Monero height (tipwake's). Each job of the built-in miner on the other templates is the node's own. The leg's use under
+// the thread sanitizer: what the two threads share.
+void jobtwo() {
+    using Access = pb::PathbNodeTestAccess;
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay r = kat_relay(h, w, table0(net), true);
+    pb::PathbRelayNode& relay = *r.relay;
+    constexpr std::size_t gone = 2;
+    bool mined = true;
+    for (int i = 0; i < 6; ++i) {
+        if (i % 3 == 0) h.tick_monero();
+        mined = mine_on(h, w, r.node, static_cast<std::size_t>(i % 5), 100 + static_cast<std::uint32_t>(i)) && mined;
+    }
+    pb::PathbJobSource js([&relay](const pb::PathbTemplate& t, const pb::PathbSession& s) { return relay.make_job(t, s); });
+    js.set_work_mark([&relay] { return relay.work_mark(); });
+    js.bind_own(kRigMine, h.session(1, kRigMine));
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> logins{0};
+    std::thread port([&] {
+        for (std::uint32_t en = 1; !stop.load(); ++en) {
+            ::v37::xmr::stratum::TemplateJob o;
+            if (!js.get_job(0, o) || !js.ballot(std::nullopt)) continue;  // before the first template
+            js.bind(en, h.session(en % 5, en));
+            if (js.get_job(en, o) && !o.blob.empty()) ++logins;
+        }
+    });
+    pb::KeyCache keys;
+    int own = 0, same = 0, placed = 0, holes = 0, bare = 0;
+    for (std::uint32_t i = 0; i < 40; ++i) {
+        if (i % 12 == 0) h.tick_monero();
+        const bool hole = i % 2 == 1;
+        const pb::PathbTemplate t = relay.with_node([&](pb::PathbNode& n) {
+            if (hole) (void)Access::forget_ref(n, net.ids[gone]);
+            else Access::hold_ref(n, net.refs[gone]);
+            pb::PathbTemplate x = n.make_template(h.now);
+            const pb::PathbNode::CarriedStep st = n.carried_step(x.tip, x.h);
+            if (st.tip_is_best) x.carried = st.set;
+            return x;
+        });
+        if (hole && t.window.window && t.window.window->weight.count(net.ids[gone]) == 1) ++holes;
+        const bool none = t.work && t.work->keys && !t.work->keys->derived();
+        const std::uint32_t tid = js.set_template(t, kat_job_network());
+        ::v37::xmr::stratum::TemplateJob o;
+        const bool got = wait_for([&] { return js.get_job(kRigMine, o); }, 10000);
+        const std::optional<pb::IssuedJob> job = got ? js.issued(tid, kRigMine) : std::nullopt;
+        if (!job) break;
+        ++own;
+        bare += none ? 1 : 0;
+        relay.with_node([&](pb::PathbNode& n) {
+            if (!hole && same_job(Access::live_job(n, keys, t, h.session(1, kRigMine)), n.make_job(t, h.session(1, kRigMine)))) ++same;
+            (void)pb::tick_step(n, t.work.get(), t.tip, t.h);
+            if (n.on_own_share(job->job, 900 + i, pb::Hash32{}).action == pb::NodeAction::Placed) ++placed;
+            return 0;
+        });
+    }
+    stop = true;
+    port.join();
+    check(bare == own, "jobtwo: make_template leaves the output keys to be derived outside the node lock (" + std::to_string(bare)
+                               + " of " + std::to_string(own) + " templates)");
+    check(mined && holes == 20 && own == 40 && placed == 40 && same == 20 && logins.load() >= 20,
+          "jobtwo: two threads build jobs at once: the built-in miner has one of each template (" + std::to_string(own)
+                  + " of 40), each share on them is placed (" + std::to_string(placed) + "), " + std::to_string(same)
+                  + " of 20 compared are the node's own, the port gave " + (logins.load() >= 20 ? "at least 20" : "fewer than 20"));
 }
 
 // demotedseal: the watch of a demoted own receipt ends when it leaves the pending set. Sealed: the share of a job
@@ -38645,6 +39614,18 @@ int main(int argc, char** argv) {
                                 {"mineevict", mineevict, 0},
                                 {"listpins", listpins, 0},
                                 {"listadopt", listadopt, 1},
+                                // the jobs' legs: weights estimated from the positions they mine and place
+                                {"jobsame", jobsame, 1},
+                                {"joblock", joblock, 0},
+                                {"jobstale", jobstale, 3},
+                                {"jobtips", jobtips, 2, "prune_chain"},
+                                {"jobhole", jobhole, 0},
+                                {"joblearned", joblearned, 0},
+                                {"jobgap", jobgap, 0},
+                                {"jobshare", jobshare, 0},
+                                {"workline", workline, 0},
+                                {"jobprune", jobprune, 2},
+                                {"jobtwo", jobtwo, 1},
                                 {"demotedseal", demotedseal, 1},
                                 {"ctxgate", ctxgate, 1},
                                 {"onlylink", onlylink, 0},
