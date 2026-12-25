@@ -1828,7 +1828,8 @@ public:
     void test_fail_next_complete(const Hash32& seed) { test_fail_next_complete_ = seed; }
 
     // The placement on the owner executor: when the best chain changed since
-    // the ticket's admission, its cheap rows run again (RandomX from the memo).
+    // the ticket's admission, its cheap rows run again (RandomX from the memo);
+    // a carrier found held then is looked up again (an adoption may drop it).
     NodeEventResult complete_carrier(CarrierTicket t) {
         if (test_fail_next_complete_) {  // test_fail_next_complete: cleared as it fires
             const Hash32 seed = *test_fail_next_complete_;
@@ -1837,7 +1838,7 @@ public:
         }
         if (stopped()) return node_internal();
         note_body_arrival(t);
-        if (t.generation != generation_ && admitted(t.admit))
+        if (t.generation != generation_ && (admitted(t.admit) || held_answer(t.admit)))
             t.admit = admit_frame_from(env(), t.peer, t.frame, CarrierRole::Frame);
         NodeEventResult out = settle_carrier(t.peer, t.frame, t.admit, t.relayed, t.solicited, t.src, t.key_fails);
         if (names_object(out.admit.verdict)) {  // the body the verdict names (logs only)
@@ -3528,7 +3529,8 @@ private:
                         claims_,
                         &cfg_.T,
                         first_least(),
-                        &late_medians_};
+                        &late_medians_,
+                        [this](const Hash32& id, std::span<const std::uint8_t> f) { return judged_copy(id, f); }};
     }
     // The least height a share on position 0 stands above it, on the pool's network.
     std::uint64_t first_least() const noexcept { return first_share_least(cfg_.identity.network); }
@@ -4778,12 +4780,17 @@ private:
             park(peer, frame, r, solicited, src, key_fails);
             return out;
         }
-        if (r.verdict != AdmitVerdict::AdmitCarrier) {
+        const bool held = held_answer(r);  // a carrier held and judged here: the key references of its bodies alone
+        if (r.verdict != AdmitVerdict::AdmitCarrier && !held) {
             out.action = r.verdict == AdmitVerdict::AdmitPending ? NodeAction::Pending : NodeAction::Verdict;
             return out;
         }
         for (const ReceiptBodyV3& b : r.carrier->carried) learn_refs(b);
         learn_refs(r.carrier->own);
+        if (held) {
+            out.action = NodeAction::Verdict;
+            return out;
+        }
         if (r.store_placements.size() == r.carrier->carried.size() + 1) {  // the carried list, then the own body
             for (std::size_t k = 0; k < r.carrier->carried.size(); ++k)
                 note_amount(r.carrier->carried[k], r.store_placements[k].bin);
@@ -4974,13 +4981,21 @@ private:
 
     // A copy of a carrier the tree holds whose body bytes are those of its stored body (a copy with other bytes, such as
     // another carried list, is parked and judged as any frame).
-    bool placed_copy(const Hash32& id, const std::vector<std::uint8_t>& frame) const {
+    bool placed_copy(const Hash32& id, std::span<const std::uint8_t> frame) const {
         if (frame.size() <= kFrameHeaderBytes || tree_->find(id) == nullptr) return false;
         const CarrierBodyV3* c = bodies_->get(id);
         if (c == nullptr) return false;
         const std::optional<std::vector<std::uint8_t>> held = carrier_frame(*c, cfg_.p.r_max);
         return held && held->size() == frame.size()
                && std::equal(frame.begin() + kFrameHeaderBytes, frame.end(), held->begin() + kFrameHeaderBytes);
+    }
+    // Such a copy of a carrier this node judged itself: on a joined store one above x1 (up to there the join's claims
+    // stand). The tree's flags do not say it (set for claimed positions too), nor the hash memo (empty after a start).
+    bool judged_copy(const Hash32& id, std::span<const std::uint8_t> frame) const {
+        const CarrierNode* n = tree_->find(id);
+        if (n == nullptr) return false;
+        const std::optional<std::uint64_t> x1 = joined_x1_now();
+        return (!x1 || n->pos > *x1) && placed_copy(id, frame);
     }
 
     // Headers first is live (no parent ask, first or repeated, goes out): (a) a catch-up round's first request is in
