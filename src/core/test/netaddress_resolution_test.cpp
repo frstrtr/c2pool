@@ -281,13 +281,75 @@ TEST_F(ResolvedHostsFixture, MemoRefusesNonNumericAnswersAndLiteralKeys)
     EXPECT_EQ(wire_quad(NetAddress(std::string("1.2.3.4"))),
               (std::vector<uint8_t>{0x01, 0x02, 0x03, 0x04}));
 
-    // An AAAA-only answer cannot be squeezed into four IPv4 bytes, so it is
-    // treated as unknown rather than corrupting the envelope.
+    // A non-routable AAAA answer (here the documentation range) is memoised
+    // but never advertised.
     core::record_resolved_host(HOST_USA, "2001:db8::1");
     EXPECT_TRUE(core::lookup_resolved_host(HOST_USA).has_value());
     EXPECT_FALSE(NetAddress(std::string(HOST_USA)).is_wire_advertisable());
     EXPECT_EQ(wire_quad(NetAddress(std::string(HOST_USA))),
               (std::vector<uint8_t>{0x00, 0x00, 0x00, 0x00}));
+}
+
+// ---------------------------------------------------------------------------
+// #965: IPv6 rendering. The 16-byte field carries a real IPv6 address as its
+// own bytes; canonical IPV6AddressType (p2pool/util/pack.py) reads any value
+// without the ::ffff prefix as eight hex groups.
+// ---------------------------------------------------------------------------
+
+const std::vector<uint8_t> V6_BYTES{0x2a, 0x00, 0x14, 0x50, 0x40, 0x01, 0x08, 0x1b,
+                                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x0e};
+constexpr const char* IP_V6      = "2a00:1450:4001:81b::200e";
+constexpr const char* IP_V6_FULL = "2a00:1450:4001:081b:0000:0000:0000:200e";
+
+TEST_F(ResolvedHostsFixture, AaaaOnlyNameIsAdvertisedAsItsAaaaRecord)
+{
+    core::record_resolved_host(HOST_USA, IP_V6);
+    NetService svc{std::string(HOST_USA), uint16_t{8999}};
+    EXPECT_TRUE(svc.is_wire_advertisable());
+    EXPECT_EQ(serialize(svc), V6_BYTES);
+    EXPECT_EQ(svc.address(), HOST_USA) << "the name stays the dialled identity";
+
+    // The whole addrs record, as a peer reads it back.
+    PackStream stream;
+    stream << addr_record_t{1, svc, 1234};
+    addr_record_t read;
+    stream >> read;
+    EXPECT_EQ(read.m_endpoint.address(), IP_V6_FULL);
+    EXPECT_EQ(read.m_endpoint.port(), uint16_t{8999});
+}
+
+TEST_F(ResolvedHostsFixture, BareV6LiteralSerializesItsSixteenBytes)
+{
+    // A NetAddress made from a string is NET_IPV4 whatever the string holds.
+    NetAddress literal{std::string(IP_V6)};
+    EXPECT_TRUE(literal.is_wire_advertisable());
+    EXPECT_EQ(serialize(literal), V6_BYTES);
+    EXPECT_EQ(serialize(literal),
+              serialize(NetAddress(boost::asio::ip::make_address(IP_V6))));
+    // The uncompressed spelling already produced these bytes.
+    EXPECT_EQ(serialize(NetAddress(std::string(IP_V6_FULL))), V6_BYTES);
+}
+
+TEST_F(ResolvedHostsFixture, V6SurvivesAJsonRoundTrip)
+{
+    // The JSON form holds the address string only, not the family.
+    nlohmann::json j = NetService(boost::asio::ip::make_address(IP_V6), uint16_t{8999});
+    auto back = j.get<NetService>();
+    EXPECT_TRUE(back.is_wire_advertisable());
+    EXPECT_EQ(serialize(back), V6_BYTES);
+}
+
+TEST_F(ResolvedHostsFixture, NonRoutableAaaaIsNeverAdvertised)
+{
+    for (const char* ip : {"::1", "::", "fe80::1", "fd00::1", "ff02::1", "2001:db8::1",
+                           "::ffff:10.0.0.1"})
+    {
+        core::clear_resolved_hosts();
+        core::record_resolved_host(HOST_USA, ip);
+        NetAddress name{std::string(HOST_USA)};
+        EXPECT_FALSE(name.is_wire_advertisable()) << ip;
+        EXPECT_EQ(wire_quad(name), (std::vector<uint8_t>{0x00, 0x00, 0x00, 0x00})) << ip;
+    }
 }
 
 // ---------------------------------------------------------------------------
