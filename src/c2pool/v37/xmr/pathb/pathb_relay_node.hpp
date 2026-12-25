@@ -32,6 +32,11 @@
 //                wait (FC_* replies, wait_until, FB_GETCTX), around each
 //                RandomX hash of the attempt and between its replay steps, so
 //                the attempt's reads of the adopted state run under the lock
+//   signs of     a thread of their own (live_loop): the PINGs, the silent
+//   life         links' drops and the words about a long hold of the node
+//                lock. It never takes the node lock, so they go on while the
+//                owner and the maintenance thread wait for it; a link whose
+//                reader waits for the owner is marked and is not silent
 //   joiner       JoinTransport over the links: the reply frames of a request
 //                reach its ticket (FC_HEADERS in request order, FC_CARRIER by
 //                the asked ids, FC_BUCKETS by (peer, at)); a ticket of a
@@ -77,6 +82,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -388,18 +394,57 @@ struct PathbCtxSource {
 };
 
 // ---------------------------------------------------------------------------
+// What one hold of the node lock works on, for the words about the long ones.
+// Words and counters only: nothing decides by it.
+// ---------------------------------------------------------------------------
+enum class HoldKind : std::uint8_t {
+    Headers,   // a header page (FC_HEADERS)
+    Held,      // a placed carrier with the held ones that waited for it, all of them in one hold
+    Walk,      // a walked branch bound and placed
+    TakeOver,  // a peer's chain taken over
+    Prune,     // the prune step
+    Own,       // an own share, with the held ones that waited for it: these are not told apart here, and the next hold
+               // that asks for them (the tick, a placed carrier) takes over their results
+    Else
+};
+inline constexpr std::size_t kHoldKinds = static_cast<std::size_t>(HoldKind::Else) + 1;
+inline const char* hold_kind_name(HoldKind k) noexcept {
+    switch (k) {
+        case HoldKind::Headers: return "header-page";
+        case HoldKind::Held: return "held-chain";
+        case HoldKind::Walk: return "walked-branch";
+        case HoldKind::TakeOver: return "take-over";
+        case HoldKind::Prune: return "prune";
+        case HoldKind::Own: return "own-share";
+        case HoldKind::Else: break;
+    }
+    return "else";
+}
+// A hold longer than this (ms) is long: it is said while it lasts, and counted (policy, words only).
+inline constexpr std::uint64_t kLongHoldMs = 1000;
+
+// ---------------------------------------------------------------------------
 // The node lock: FIFO order, so a waiting owner event runs as soon as the
 // join worker or a verify worker lets the lock go.
 // ---------------------------------------------------------------------------
 class RelayNodeLock {
 public:
+    struct Hold {
+        std::uint64_t ms = 0;
+        HoldKind kind = HoldKind::Else;
+    };
+    struct LongHolds {
+        std::uint64_t n = 0;
+        std::uint64_t max_ms = 0;
+    };
     // The clock (ms) of the busy total (unset: none kept).
     void set_clock(std::function<std::uint64_t()> c) { clock_ = std::move(c); }
-    void lock() {
+    void lock(HoldKind kind = HoldKind::Else) {
         std::unique_lock<std::mutex> l(m_);
         const std::uint64_t t = next_++;
         cv_.wait(l, [&] { return serving_ == t; });
         held_ = true;
+        kind_ = kind;
         if (clock_) since_ = clock_();
     }
     void unlock() {
@@ -407,8 +452,16 @@ public:
             std::lock_guard<std::mutex> l(m_);
             if (held_ && clock_) {
                 const std::uint64_t n = clock_();
-                busy_ += n > since_ ? n - since_ : 0;
+                const std::uint64_t ms = n > since_ ? n - since_ : 0;
+                busy_ += ms;
+                if (ms > kLongHoldMs) {
+                    LongHolds& k = long_[static_cast<std::size_t>(kind_)];
+                    ++k.n;
+                    k.max_ms = std::max(k.max_ms, ms);
+                }
+                if (said_) ended_ = Hold{ms, kind_};
             }
+            said_ = false;
             held_ = false;
             ++serving_;
         }
@@ -422,6 +475,35 @@ public:
         const std::uint64_t n = clock_();
         return busy_ + (n > since_ ? n - since_ : 0);
     }
+    // The holder: this hold works on `k` from now on.
+    void set_kind(HoldKind k) {
+        std::lock_guard<std::mutex> l(m_);
+        kind_ = k;
+    }
+    // The holder: there was no `k` in this hold after all.
+    void not_kind(HoldKind k) {
+        std::lock_guard<std::mutex> l(m_);
+        if (kind_ == k) kind_ = HoldKind::Else;
+    }
+    // The hold in progress, once, as soon as it is long; said_end: the end of the one given here last, once. One caller
+    // (the thread that says them), said_end first: so no end is lost between two holds.
+    std::optional<Hold> say_long() {
+        std::lock_guard<std::mutex> l(m_);
+        if (!held_ || !clock_ || said_) return std::nullopt;
+        const std::uint64_t n = clock_();
+        if (n <= since_ || n - since_ <= kLongHoldMs) return std::nullopt;
+        said_ = true;
+        return Hold{n - since_, kind_};
+    }
+    std::optional<Hold> said_end() {
+        std::lock_guard<std::mutex> l(m_);
+        return std::exchange(ended_, std::nullopt);
+    }
+    // The long holds since the start, by HoldKind.
+    std::array<LongHolds, kHoldKinds> long_holds() {
+        std::lock_guard<std::mutex> l(m_);
+        return long_;
+    }
 
 private:
     std::mutex m_;
@@ -432,6 +514,10 @@ private:
     bool held_ = false;
     std::uint64_t since_ = 0;
     std::uint64_t busy_ = 0;
+    HoldKind kind_ = HoldKind::Else;  // of the hold in progress
+    bool said_ = false;               // ... and whether say_long gave it
+    std::optional<Hold> ended_;       // the end of a hold that say_long gave
+    std::array<LongHolds, kHoldKinds> long_{};
 };
 
 // ---------------------------------------------------------------------------
@@ -623,7 +709,7 @@ public:
                 if (const std::string k = rly::peer_key(h, pt); self_keys_.count(k) == 0)
                     listed_.emplace(k, Listed{h, pt});
         }
-        disc_slow_ms_ = disc_saved_ms_ = live_tick_ms_ = now_ms();
+        disc_slow_ms_ = disc_saved_ms_ = live_tick_ms_ = upkeep_ms_ = now_ms();
         if (o_.threads) {
             const std::size_t n = std::clamp<std::size_t>(o_.verify_threads, 1, kMaxVerifyThreads);
             st_.verify_threads = n;
@@ -631,6 +717,7 @@ public:
             for (std::size_t i = 0; i < n; ++i) verify_.emplace_back([this] { verify_loop(); });
             join_ = std::thread([this] { join_loop(); });
             maint_ = std::thread([this] { maint_loop(); });
+            live_ = std::thread([this] { live_loop(); });
         } else {
             st_.verify_threads = 1;
         }
@@ -640,6 +727,7 @@ public:
     void stop() {
         if (!running_.exchange(false)) return;
         { const std::lock_guard<std::mutex> lk(emtx_); }  // a waiter on ecv_ / fcv_ sees running_ false
+        { const std::lock_guard<std::mutex> lk(lmtx_); }  // ... and the one on lcv_
         ecv_.notify_all();
         fcv_.notify_all();
         vcv_.notify_all();
@@ -647,12 +735,14 @@ public:
         kcv_.notify_all();
         ccv_.notify_all();
         mcv_.notify_all();
+        lcv_.notify_all();
         if (join_.joinable()) join_.join();
         for (std::thread& t : verify_)
             if (t.joinable()) t.join();
         verify_.clear();
         if (owner_.joinable()) owner_.join();
         if (maint_.joinable()) maint_.join();
+        if (live_.joinable()) live_.join();  // before the links end: it sends on them and drops them
         links_.stop();
         if (o_.discovery) save_book(true);
     }
@@ -660,7 +750,9 @@ public:
     // Runs fn(node) under the node lock (the stratum, the miner, the template routine, a status line).
     template <class F>
     auto with_node(F&& fn) {
-        const NodeGuard g(*this);
+        // its caller names no kind; the prune step is known by what it returns
+        using R = std::decay_t<std::invoke_result_t<F&, PathbNode&>>;
+        const NodeGuard g(*this, false, std::is_same_v<R, PathbNode::PruneReport> ? HoldKind::Prune : HoldKind::Else);
         return fn(*node_);
     }
     // The two that take no node lock, on any thread: a job, which is made from the template alone (PathbNode::make_job),
@@ -681,7 +773,7 @@ public:
         NodeEventResult r;
         Effects fx;
         {
-            const NodeGuard g(*this);
+            const NodeGuard g(*this, false, HoldKind::Own);
             r = node_->on_own_share(job, nonce, pow_hash, tag);
             if (r.action != NodeAction::Parked && r.action != NodeAction::NodeInternal) return r;
             ReceiptBodyV3 body = job.body;
@@ -980,7 +1072,10 @@ public:
             log("relay: partition over -- redialing");
         }
         dial_targets();
-        drive_liveness();
+        if (o_.threads)
+            upkeep_paused();  // the signs of life have a thread of their own (live_loop)
+        else
+            drive_liveness();
         if (o_.discovery) disc_tick();
         drive_own_want();
         drive_ctx();
@@ -1021,6 +1116,21 @@ public:
     }
     // The node lock's busy total (ms).
     std::uint64_t node_busy_ms() { return lock_.busy_ms(); }
+    // Before start(): the two lines about a long hold of the node lock (say_long_hold) go to `f`, not to the log. It is
+    // called on the thread of the signs of life while the hold lasts, so it may wait for nothing that such a hold keeps, and
+    // it brings the line out itself: whoever empties the log can be waiting for that hold. While `f` stands still, so do the
+    // PINGs and the drops of silent links: they come from the same thread.
+    void set_on_long_hold(LogFn f) { on_long_hold_ = std::move(f); }
+    // The status line of the long holds of the node lock since the start, by what they worked on (HoldKind): how many, and
+    // the longest of them in ms. Without the node lock.
+    std::string holds_line() {
+        const auto held = lock_.long_holds();
+        std::string s = "node lock: holds over " + std::to_string(kLongHoldMs) + " ms (count/longest):";
+        for (std::size_t k = 0; k < held.size(); ++k)
+            s += std::string(" ") + hold_kind_name(static_cast<HoldKind>(k)) + "=" + std::to_string(held[k].n) + "/" +
+                 std::to_string(held[k].max_ms);
+        return s;
+    }
     // The KATs: every parked frame runs again at `not_before_ms` (a time counted from an event of the section).
     void test_repark(std::uint64_t not_before_ms) {
         std::lock_guard<std::mutex> lk(vmtx_);
@@ -1987,13 +2097,14 @@ private:
     static constexpr std::size_t kCtxPowKeep = 256;
     static constexpr int kUpGateWaitMs = 2000;
 
-    // The node lock as a scope; join: the join worker's hold (released at its waits).
+    // The node lock as a scope; join: the join worker's hold (released at its waits); kind: what it works on (words only).
     struct NodeGuard {
         PathbRelayNode& r;
         const PathbRelayNode* prev;
         const PathbRelayNode* prev_held;
-        explicit NodeGuard(PathbRelayNode& rr, bool join = false) : r(rr), prev(t_join_relay), prev_held(t_node_held) {
-            r.lock_.lock();
+        explicit NodeGuard(PathbRelayNode& rr, bool join = false, HoldKind kind = HoldKind::Else)
+            : r(rr), prev(t_join_relay), prev_held(t_node_held) {
+            r.lock_.lock(kind);
             t_join_relay = join ? &r : nullptr;
             t_node_held = &r;
             r.gate_clock_locked();
@@ -2102,6 +2213,16 @@ private:
         }
         ecv_.notify_one();
     }
+    // The mark of a link whose reader waits in post_from, as long as this stands: set and taken back under emtx_, on every
+    // way out. The pass of the signs of life reads the marks (drive_liveness).
+    struct ReaderWaits {
+        std::multiset<std::uint64_t>& marks;
+        std::multiset<std::uint64_t>::iterator at;
+        ReaderWaits(std::multiset<std::uint64_t>& m, std::uint64_t p) : marks(m), at(m.insert(p)) {}
+        ~ReaderWaits() { marks.erase(at); }
+        ReaderWaits(const ReaderWaits&) = delete;
+        ReaderWaits& operator=(const ReaderWaits&) = delete;
+    };
     // A reader thread's event for peer `p`: one posted event per peer in flight; the reader waits until the
     // previous one has run (the link's TCP flow control engages). The readers' events are bounded by the link
     // count; the workers' posts (a carrier's completion, the join outcome, a link's down, our HELLO) are outside
@@ -2123,6 +2244,7 @@ private:
             std::unique_lock<std::mutex> lk(emtx_);
             if (inflight_.count(p) != 0) {
                 st_.owner_waits++;
+                const ReaderWaits mark(waiting_, p);
                 fcv_.wait(lk, [&] { return !running_ || inflight_.count(p) == 0; });
             }
             if (!running_) return;
@@ -2169,11 +2291,13 @@ private:
             recheck_caught_up();
         }
     }
+    // The pace of the upkeep and of the signs of life (ms).
+    static constexpr int kUpkeepMs = 250;
     void maint_loop() {
         while (running_) {
             {
                 std::unique_lock<std::mutex> lk(mmtx_);
-                mcv_.wait_for(lk, std::chrono::milliseconds(250), [&] { return !running_ || maint_wake_; });
+                mcv_.wait_for(lk, std::chrono::milliseconds(kUpkeepMs), [&] { return !running_ || maint_wake_; });
                 maint_wake_ = false;
             }
             if (!running_) break;
@@ -2186,6 +2310,44 @@ private:
             maint_wake_ = true;
         }
         mcv_.notify_one();
+    }
+    // The signs of life, on a thread of their own: they wait for nobody who holds the node lock. It has a condition
+    // variable of its own, for a wake of the upkeep wakes one waiter. It ends before the links do (stop).
+    // Its locks, one after the other, none taken while another one is held but where it says so:
+    //   the words     the small mutex inside the node lock (never the node lock itself)
+    //   the pass      emtx_ (the marks), then pmtx_ (the links and their clocks)
+    //   a PING        rmtx_, the transport's list of links, the link's queue: it only stands in line there. A queue that is
+    //                 full ends the link: then as a drop
+    //   a drop        the transport's list and the link's queue (up to kDisconnectFlushMs for what is queued), the link's
+    //                 descriptor; then its down event on this thread: pmtx_ (in it the frame meter's), nkmtx_, vmtx_, kmtx_,
+    //                 rmtx_, cumtx_, tmtx_ (in it the peer book's) and emtx_ for the event that the owner runs later
+    // cumtx_ is held inside some holds of the node lock, for short work: a drop can wait there, so the PINGs go first.
+    // The drops of one pass begin within kUpkeepMs, and a stop ends them.
+    // What these PINGs do not change: a neighbour also ends a link when a write of its own makes no progress for the
+    // transport's limit (carrier_net.hpp, m_send_timeout_ms). While a reader here waits, nothing empties its socket, so
+    // that comes once the buffers of both systems are full. The neighbour dials again, and what was asked is asked again.
+    void live_loop() {
+        while (running_) {
+            {
+                std::unique_lock<std::mutex> lk(lmtx_);
+                lcv_.wait_for(lk, std::chrono::milliseconds(kUpkeepMs), [&] { return !running_; });
+            }
+            if (!running_) break;
+            say_long_hold();
+            drive_liveness();
+        }
+    }
+    // One line as soon as a hold of the node lock is long, while it lasts, and one at its end.
+    void say_long_hold() {
+        const auto say = [this](const std::string& l) {
+            if (on_long_hold_) on_long_hold_(l);
+            else log(l);
+        };
+        if (const std::optional<RelayNodeLock::Hold> e = lock_.said_end())
+            say("relay: node lock: free after " + std::to_string(e->ms) + " ms, kind=" + hold_kind_name(e->kind));
+        if (const std::optional<RelayNodeLock::Hold> h = lock_.say_long())
+            say("relay: node lock: held " + std::to_string(h->ms) + " ms so far, kind=" + hold_kind_name(h->kind) +
+                "; this node judges nothing else meanwhile");
     }
 
     // ---- links ----
@@ -2714,7 +2876,7 @@ private:
         bool later = false, alarm = false;  // run again: a RandomX failure, or the relay stops (own_waiting counts it)
         std::string why;
         {
-            const NodeGuard g(*this);
+            const NodeGuard g(*this, false, HoldKind::Own);
             try {
                 if (!running_) {
                     later = true;
@@ -2879,7 +3041,7 @@ private:
         std::string rx_why;
         std::optional<Hash32> nk;
         {
-            const NodeGuard g(*this);
+            const NodeGuard g(*this, false, HoldKind::Held);
             try {
                 r = node_->complete_carrier(std::move(t));
             } catch (const RandomxFailure& e) {
@@ -2888,7 +3050,7 @@ private:
                 nk = not_keyed_seed(e);
             }
             if (!rx_fail) after_result_locked(peer, r, digest, fx, !solicited);
-            take_rx_failed_locked(fx);
+            if (!take_rx_failed_locked(fx)) lock_.not_kind(HoldKind::Held);
         }
         if (rx_fail) {
             if (!nk) rx_alarm("carrier placement", rx_why);
@@ -3169,13 +3331,16 @@ private:
     // Under the node lock: the released carriers whose admission failed with a RandomX failure, to park; the carriers
     // the node placed on its own (a drain's released carriers, a bind's walked carriers), counted as received frames are,
     // and their STRIKE and BAN verdicts charged to their senders as a received frame's are (run_effects).
-    void take_rx_failed_locked(Effects& fx) {
+    // True: the node judged carriers on its own (words only: the kind of the hold).
+    bool take_rx_failed_locked(Effects& fx) {
         for (auto& [f, nk] : node_->take_rx_failed_seeded()) {
             if (nk) fx.rx_not_keyed.emplace_back(taken_locked(std::move(f)), *nk);
             else fx.rx_retry.push_back(taken_locked(std::move(f)));
         }
         for (const PathbNode::PlacedRelease& c : node_->take_placed_released()) fx.p15.emplace_back(c.peer, c.objects);
+        bool ran = false;
         for (const PathbNode::DrainedResult& d : node_->take_drained()) {
+            ran = true;
             account_locked(d.peer, d.action, d.row, d.verdict, d.omitted, d.repended, d.lost, d.no_body);
             gap_locked(d.peer, d.gap, d.gap_h, fx);
             if (d.verdict == AdmitVerdict::Strike || d.verdict == AdmitVerdict::Refuse)
@@ -3187,6 +3352,7 @@ private:
                 fx.penalties.push_back(d);
         }
         park_unheld_locked(fx);  // the receipts of a switch that wait for their Monero parent
+        return ran;
     }
     // After the node lock: a drained carrier's STRIKE costs its sender the verdict's tokens and its BAN bans the sender
     // with its reason, as for a received frame (apply_result), by the source recorded with the frame. A sender whose
@@ -3360,6 +3526,7 @@ private:
                 if (!relay_withheld(to, r.admit.fetch) && may(r.admit.fetch)) request_carrier(to, r.admit.fetch);
                 break;
             case Missing::TipBodies: {
+                lock_.set_kind(HoldKind::Walk);
                 const PathbNode::WalkBind wb = node_->bind_walked_branch(r.admit.bind);
                 if (wb.rx_failed) {
                     // node-internal (the walk stopped at a RandomX failure; what it found stays): the alarm; the
@@ -4631,7 +4798,7 @@ private:
         bool join = false;
         std::string jp_line, re_line;
         {
-            const NodeGuard g(*this);
+            const NodeGuard g(*this, false, HoldKind::Headers);
             PathbNode::Arrival arrival;  // a reply to the node's own request: its arrival in link order (E-194)
             if (node_reply) {  // handled now: no longer waiting for the owner
                 std::lock_guard<std::mutex> lk(kmtx_);
@@ -5039,8 +5206,9 @@ private:
             post([this, sh] {
                 JoinStep r;
                 {
-                    const NodeGuard g(*this);
+                    const NodeGuard g(*this, false, HoldKind::TakeOver);
                     r = node_->apply_join(std::move(sh->t));
+                    if (!r.switched) lock_.not_kind(HoldKind::TakeOver);
                     applied_locked(r);
                 }
                 std::lock_guard<std::mutex> lk(sh->m);
@@ -5053,8 +5221,9 @@ private:
             if (!sh->done) return std::nullopt;
             s = std::move(sh->s);
         } else {
-            const NodeGuard g(*this);
+            const NodeGuard g(*this, false, HoldKind::TakeOver);
             s = node_->apply_join(std::move(t));
+            if (!s->switched) lock_.not_kind(HoldKind::TakeOver);
             applied_locked(*s);
         }
         if (s->switched) repend_offer();
@@ -5696,34 +5865,60 @@ private:
         st_.ping_rx++;
         if (send_link(p, rly::encode_ping(kOpFbPong, n))) st_.pong_tx++;
     }
-    void drive_liveness() {
+    // A gap far over the pace of the passes and of the ticks.
+    bool long_gap(std::uint64_t gap) const { return gap > std::max<std::uint64_t>(2000, o_.keepalive_ms); }
+    // At the tick, words only: how long the upkeep stood still. The clocks of the links are left alone: the signs of life
+    // went on meanwhile.
+    void upkeep_paused() {
         if (o_.keepalive_ms == 0) return;
         const std::uint64_t now = now_ms();
-        const std::uint64_t gap = now - live_tick_ms_;
-        live_tick_ms_ = now;
-        // a gap far over the tick: this process was not running; the peers' frames wait unread, so re-arm
-        const bool rearm = gap > std::max<std::uint64_t>(2000, o_.keepalive_ms);
-        std::vector<std::uint64_t> ping, silent;
+        const std::uint64_t gap = now - std::exchange(upkeep_ms_, now);
+        if (!long_gap(gap)) return;
+        {
+            std::lock_guard<std::mutex> lk(pmtx_);
+            if (peers_.empty()) return;
+        }
+        log("relay: liveness: maintenance paused " + std::to_string(gap) + " ms");
+    }
+    // One pass: the PINGs, then the links that were silent for too long. On a thread of its own (live_loop has its locks);
+    // manual mode: the tick.
+    void drive_liveness() {
+        if (o_.keepalive_ms == 0) return;
+        std::set<std::uint64_t> waits;  // the links whose reader waits for the owner now
+        {
+            std::lock_guard<std::mutex> lk(emtx_);
+            waits.insert(waiting_.begin(), waiting_.end());
+        }
+        std::vector<std::uint64_t> ping;
+        std::vector<std::pair<std::uint64_t, std::string>> silent;  // with the line of its drop
         std::vector<std::string> msgs;
         {
             std::lock_guard<std::mutex> lk(pmtx_);
-            if (rearm && !peers_.empty()) {
+            const std::uint64_t now = now_ms();  // under the lock, as every stamp of a link: none is later
+            const std::uint64_t gap = now - std::exchange(live_tick_ms_, now);
+            // no pass for long, as when this process was not running; the peers' frames wait unread, so re-arm
+            if (long_gap(gap) && !peers_.empty()) {
                 st_.ka_rearm++;
-                msgs.push_back("relay: liveness: maintenance paused " + std::to_string(gap) +
+                msgs.push_back("relay: liveness: no pass for " + std::to_string(gap) +
                                " ms -- every link's silence clock re-armed");
                 for (auto& [p, s] : peers_) s.last_rx_ms = now;
             }
             for (auto& [p, s] : peers_) {
+                // while its reader waits, a link is not read: its silence is this node's own, and an answer to a PING may
+                // lie there. Its clock stands, also while its HELLO waits; its PINGs go out so that the peer hears this
+                // node, and none is counted
+                const bool read = waits.count(p) == 0;
+                if (!read) s.last_rx_ms = now;
                 if (!s.hello_ok) continue;
                 const std::uint64_t quiet = now - s.last_rx_ms;
                 if (s.ka && o_.silence_timeout_ms && quiet > o_.silence_timeout_ms) {
-                    silent.push_back(p);
-                    msgs.push_back("relay: LINK SILENT -- peer " + std::to_string(p) + " sent NOTHING for " +
-                                   std::to_string(quiet) + " ms (silence timeout " + std::to_string(o_.silence_timeout_ms) +
-                                   " ms) while the link is up: dropping the link and redialing");
+                    silent.emplace_back(p, "relay: LINK SILENT -- peer " + std::to_string(p) + " sent NOTHING for " +
+                                                   std::to_string(quiet) + " ms (silence timeout " +
+                                                   std::to_string(o_.silence_timeout_ms) +
+                                                   " ms) while the link is up: dropping the link and redialing");
                     continue;
                 }
-                if (!s.ka && s.unanswered >= kLegacyProbes) {
+                if (read && !s.ka && s.unanswered >= kLegacyProbes) {
                     if (!s.legacy_noted) {
                         s.legacy_noted = true;
                         st_.ka_legacy++;
@@ -5734,18 +5929,23 @@ private:
                 }
                 if (s.last_ping_ms == 0 || now - s.last_ping_ms >= o_.keepalive_ms) {
                     s.last_ping_ms = now;
-                    if (!s.ka) ++s.unanswered;
+                    if (read && !s.ka) ++s.unanswered;
                     ping.push_back(p);
                 }
             }
         }
+        for (std::uint64_t p : ping)
+            if (send_link(p, rly::encode_ping(kOpFbPing, ++ping_nonce_))) st_.ping_tx++;
         for (const std::string& m : msgs) log(m);
-        for (std::uint64_t p : silent) {
+        // one drop can take kDisconnectFlushMs, and the next PINGs wait for them: a link left here goes with the next pass,
+        // if it is silent then
+        const std::uint64_t t0 = now_ms();
+        for (const auto& [p, line] : silent) {
+            if (!running_ || now_ms() - t0 >= static_cast<std::uint64_t>(kUpkeepMs)) break;
+            log(line);
             st_.silent_drops++;
             links_.disconnect(p);
         }
-        for (std::uint64_t p : ping)
-            if (send_link(p, rly::encode_ping(kOpFbPing, ++ping_nonce_))) st_.ping_tx++;
     }
 
     // ---- discovery (FB_GETADDR / FB_ADDR) and the node nonce ----
@@ -6459,6 +6659,7 @@ private:
     RelayLinks& links_;
     RelayClock clock_;
     LogFn log_;
+    LogFn on_long_hold_;  // set_on_long_hold, before start()
     PathbNode* node_ = nullptr;
     PathbCtxSource ctx_;
     std::function<bool()> drive_;
@@ -6530,6 +6731,7 @@ private:
     std::condition_variable ecv_;
     std::condition_variable fcv_;      // a reader waiting for its peer's event in flight
     std::set<std::uint64_t> inflight_;  // peers with a posted event in flight (emtx_)
+    std::multiset<std::uint64_t> waiting_;  // the links whose reader waits for that (emtx_; ReaderWaits)
     std::deque<std::function<void()>> events_;
 
     mutable std::mutex vmtx_;  // verify queues, parked list, the budget, the strikes
@@ -6639,6 +6841,8 @@ private:
     std::mutex mmtx_;  // the maintenance thread
     std::condition_variable mcv_;
     bool maint_wake_ = false;
+    std::mutex lmtx_;  // the sign-of-life thread: its wait alone
+    std::condition_variable lcv_;
 
     rly::PeerBook book_;
     std::string dial_host_;  // the address being dialed (the maintenance thread)
@@ -6646,7 +6850,8 @@ private:
     std::uint64_t disc_tick_ms_ = 0;
     std::uint64_t disc_slow_ms_ = 0;
     std::uint64_t disc_saved_ms_ = 0;
-    std::uint64_t live_tick_ms_ = 0;
+    std::uint64_t live_tick_ms_ = 0;  // the last pass of the signs of life (its thread; manual mode: the tick)
+    std::uint64_t upkeep_ms_ = 0;     // the last tick (the maintenance thread)
     std::atomic<std::uint64_t> ping_nonce_{0};
     std::atomic<bool> dialing_{true};
     std::atomic<bool> partitioned_{false};
@@ -6657,6 +6862,7 @@ private:
     std::vector<std::thread> verify_;
     std::thread join_;
     std::thread maint_;
+    std::thread live_;
 
     static inline thread_local const PathbRelayNode* t_node_held = nullptr;  // the relay whose node lock this thread holds
     static inline thread_local const PathbRelayNode* t_join_relay = nullptr;     // the join worker's relay
