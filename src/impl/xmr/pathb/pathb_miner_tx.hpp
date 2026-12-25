@@ -26,7 +26,10 @@
 // (impl/xmr/coin/xmr_derivation, xmr_blob); the extra is encode_pbx1.
 //
 // KeyCache (policy P-36): output keys per (tip, P_r) for a window with payees,
-// per (tip, P_r, payee) for the finder-only coinbase.
+// per (tip, P_r, payee) for the finder-only coinbase. WindowKeys: the output
+// keys of one template's window, derived once for all its jobs with no lock but
+// their own; KeySetCounts: how often, by whom, and the longest time, for the
+// status block.
 //
 // hf >= 17 (format only): miner outputs by Ko strictly ascending (memcmp); two
 // equal Ko have no order.
@@ -37,6 +40,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -44,11 +48,13 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "impl/xmr/coin/xmr_blob.hpp"           // write_coinbase_prefix_head, tx_prefix_hash, coinbase_tx_hash
@@ -330,6 +336,30 @@ public:
         insert(key, Entry{pool_id, h, digest, keys, entry_bytes(keys->keys.size()), {}});
         return KeysResult{KeysStatus::Ok, keys};
     }
+    // The keys of a window with payees that were derived elsewhere (WindowKeys), kept as the ones derived here are.
+    // `digest`: payee_digest of its payees. An entry held for the same request stays.
+    void put(const Hash32& pool_id, const Hash32& tip, const Hash32& p_r, std::uint64_t h, const Hash32& digest,
+             std::shared_ptr<const OutputKeys> keys) {
+        const Key key{tip, p_r, Hash32{}};
+        if (auto it = map_.find(key); it != map_.end()) {
+            Entry& e = it->second;
+            if (e.pool_id == pool_id && e.h == h && e.digest == digest) {
+                lru_.splice(lru_.begin(), lru_, e.lru);
+                return;
+            }
+            erase(it);
+        }
+        const std::size_t bytes = entry_bytes(keys->keys.size());
+        insert(key, Entry{pool_id, h, digest, std::move(keys), bytes, {}});
+    }
+    // The keys held for such a request, or none: nothing is derived, counted or moved.
+    std::shared_ptr<const OutputKeys> held(const Hash32& pool_id, const Hash32& tip, const Hash32& p_r, std::uint64_t h,
+                                           const Hash32& digest) const {
+        const auto it = map_.find(Key{tip, p_r, Hash32{}});
+        if (it == map_.end()) return nullptr;
+        const Entry& e = it->second;
+        return e.pool_id == pool_id && e.h == h && e.digest == digest ? e.keys : nullptr;
+    }
 
     std::uint64_t computations() const noexcept { return computations_; }
     std::uint64_t hits() const noexcept { return hits_; }
@@ -389,6 +419,170 @@ private:
     std::uint64_t hits_ = 0;
     std::map<Key, Entry> map_;
     std::list<Key> lru_;  // most recent first
+};
+
+// How often the output keys of a template's window were derived, and the longest time that one derivation took. For the
+// status block alone: nothing decides by them.
+struct KeySets {
+    std::uint64_t by_pass = 0;     // by the pass that made the template, before the template was set
+    std::uint64_t by_job = 0;      // by the first job that asked for them
+    std::uint64_t longest_ms = 0;  // of the two
+};
+// The same, counted by the derivation itself (WindowKeys), on any thread.
+class KeySetCounts {
+public:
+    void add(bool by_job, std::uint64_t ms) noexcept {
+        (by_job ? by_job_ : by_pass_).fetch_add(1);
+        std::uint64_t most = longest_ms_.load();
+        while (most < ms && !longest_ms_.compare_exchange_weak(most, ms)) {}
+    }
+    KeySets now() const noexcept { return KeySets{by_pass_.load(), by_job_.load(), longest_ms_.load()}; }
+    // The caller's clock (ms), by which a derivation is timed: given before any set of keys counts here; none: no time.
+    void set_clock(std::function<std::uint64_t()> ms) { clock_ = std::move(ms); }
+    std::uint64_t clock_ms() const { return clock_ ? clock_() : 0; }
+
+private:
+    std::function<std::uint64_t()> clock_;
+    std::atomic<std::uint64_t> by_pass_{0};
+    std::atomic<std::uint64_t> by_job_{0};
+    std::atomic<std::uint64_t> longest_ms_{0};
+};
+
+// ---------------------------------------------------------------------------
+// WindowKeys: the output keys of the window that one template pays, one object for all its jobs. The references of the
+// payees are copied where they are held (the node lock); the keys are derived from them once, outside it. A payee whose
+// reference is not held is a hole: its own miner's login gives the reference, or the node holds it by the next tick (into);
+// the key made from it stays here, and from then on every session has the whole set. While a hole stands no other session
+// has a job. Any thread; the object's own lock, under which nothing else is taken.
+// ---------------------------------------------------------------------------
+class WindowKeys {
+public:
+    // A window payee and its key reference; none: not held.
+    struct Payee {
+        Hash32 id{};
+        std::optional<XmrKeyRef> ref;
+    };
+    // payees: in vout order; digest: KeyCache::payee_digest of their identities; counts (none: not counted): of the
+    // derivation.
+    WindowKeys(const Hash32& pool_id, const Hash32& tip, const Hash32& p_r, std::uint64_t h, const Hash32& digest,
+               std::vector<Payee> payees, std::shared_ptr<KeySetCounts> counts = nullptr)
+        : pool_id_(pool_id), tip_(tip), p_r_(p_r), h_(h), digest_(digest), payees_(std::move(payees)),
+          counts_(std::move(counts)) {}
+    // Of keys derived before (KeyCache::held): a further template on the same tip and Monero parent derives nothing.
+    WindowKeys(const Hash32& pool_id, const Hash32& tip, const Hash32& p_r, std::uint64_t h, const Hash32& digest,
+               std::shared_ptr<const OutputKeys> whole)
+        : pool_id_(pool_id), tip_(tip), p_r_(p_r), h_(h), digest_(digest), derived_(true), whole_(std::move(whole)),
+          in_node_(true) {}
+
+    // The keys of every payee whose reference is held. The first call does the work, a later one nothing.
+    void derive() {
+        std::lock_guard<std::mutex> lk(mu_);
+        derive_locked(/*by_job=*/false);
+    }
+    // The keys for a job of the session of payee `id` with the reference `ref`, put into that job's cache. False: a
+    // payee's reference is still not held, or a key does not derive: no job.
+    bool give(const Hash32& id, const XmrKeyRef& ref, KeyCache& to) {
+        std::lock_guard<std::mutex> lk(mu_);
+        derive_locked();
+        fill_locked(id, ref);
+        return put_locked(to);
+    }
+    // The keys put into the node's cache, once they are derived and no hole is left (the caller holds the node lock).
+    bool into(KeyCache& to) {
+        std::lock_guard<std::mutex> lk(mu_);
+        in_node_ = derived_ && put_locked(to);
+        return in_node_;
+    }
+    // The same, with each payee whose key is still missing asked for once more first: `held`(identity) gives the reference
+    // that the caller holds by now, or none. So one learned after the template was made fills its hole for every session.
+    // A set without a hole asks for nobody. True: this call filled the last hole. It is so once for a set at the most,
+    // and no session has a job made of the set by then.
+    template <class Held>
+    bool into(KeyCache& to, const Held& held) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!derived_) return false;
+        const bool missing = !holes_.empty();
+        for (auto it = holes_.begin(); it != holes_.end();) {
+            const Hash32 id = (it++)->first;  // fill_locked takes the entry out
+            if (const std::optional<XmrKeyRef> ref = held(id)) fill_locked(id, *ref);
+        }
+        in_node_ = put_locked(to);
+        return in_node_ && missing;
+    }
+    // The set was put into the node's cache. Not yet, with a job made of it: a payee's own session filled the last hole
+    // since the last tick.
+    bool in_node() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return in_node_;
+    }
+    bool derived() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return derived_;
+    }
+    // The payees whose key is still missing.
+    std::size_t holes() {
+        std::lock_guard<std::mutex> lk(mu_);
+        derive_locked();
+        return holes_.size();
+    }
+
+private:
+    // by_job: the first use, where the pass did not call derive().
+    void derive_locked(bool by_job = true) {
+        if (derived_) return;
+        derived_ = true;
+        const std::uint64_t from = counts_ ? counts_->clock_ms() : 0;
+        keys_.r = derive_r_v3(pool_id_, tip_, p_r_, h_);
+        const std::optional<Hash32> r_tx = tx_public_key(keys_.r);
+        underivable_ = !r_tx;
+        keys_.r_tx = r_tx.value_or(Hash32{});
+        keys_.keys.resize(payees_.size());
+        for (std::size_t i = 0; i < payees_.size(); ++i) {
+            const Payee& p = payees_[i];
+            if (underivable_) continue;
+            if (!p.ref || key_ref_identity(*p.ref) != p.id) {  // not held under its own identity
+                holes_.emplace(p.id, i);
+                continue;
+            }
+            const std::optional<OutKey> k = derive_out_key(keys_.r, *p.ref, i);
+            underivable_ = !k;
+            if (k) keys_.keys[i] = *k;
+        }
+        payees_ = std::vector<Payee>();
+        if (counts_) counts_->add(by_job, counts_->clock_ms() - from);
+    }
+    void fill_locked(const Hash32& id, const XmrKeyRef& ref) {
+        const auto it = holes_.find(id);
+        if (it == holes_.end() || underivable_ || key_ref_identity(ref) != id) return;
+        const std::optional<OutKey> k = derive_out_key(keys_.r, ref, it->second);
+        if (!k) return;
+        keys_.keys[it->second] = *k;
+        holes_.erase(it);
+    }
+    bool put_locked(KeyCache& to) {
+        if (underivable_ || !holes_.empty()) return false;
+        if (!whole_) {
+            whole_ = std::make_shared<const OutputKeys>(std::move(keys_));
+            keys_ = OutputKeys{};
+        }
+        to.put(pool_id_, tip_, p_r_, h_, digest_, whole_);
+        return true;
+    }
+
+    const Hash32 pool_id_;
+    const Hash32 tip_;
+    const Hash32 p_r_;
+    const std::uint64_t h_;
+    const Hash32 digest_;                  // of the payees, as KeyCache takes it
+    std::mutex mu_;
+    std::vector<Payee> payees_;            // until the keys are derived
+    const std::shared_ptr<KeySetCounts> counts_;
+    bool derived_ = false;
+    bool underivable_ = false;             // r not reduced or a payee key not a point
+    OutputKeys keys_;                      // until they are whole
+    std::map<Hash32, std::size_t> holes_;  // identity -> its place in vout order
+    std::shared_ptr<const OutputKeys> whole_;
+    bool in_node_ = false;                 // into put it into the node's cache, or it is from there
 };
 
 // ---------------------------------------------------------------------------
