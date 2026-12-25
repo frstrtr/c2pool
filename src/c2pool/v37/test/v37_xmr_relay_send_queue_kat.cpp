@@ -53,6 +53,15 @@
 //       one, within one step); nothing queued, or no link: at once, no
 //       sleep. Its cap and drain times are test inputs; the step is the
 //       transport's (kDisconnectFlushStepMs).
+//   S7  a header ask that a link's send queue does not take (the bound one
+//       byte below that ask with its length prefix, set once the link is
+//       up): the transport ends the link inside the send. The call comes
+//       back, the link is gone on both sides, no header request of it stays
+//       once the owner has run the link's end, and the node places its next
+//       share. A node of its own (at position 0, no PING) and a raw peer
+//       with the node's own tip. The ask runs on a thread of its own: one
+//       that is not back within 30 s (the wait bound of the legs above) is
+//       left behind with its node, and the leg ends red.
 // ===========================================================================
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -324,10 +333,66 @@ static void s6_stop_wait(Checker& C) {
     }
 }
 
+// S7: the node that asks; kept by the asking thread too, so that one left behind keeps what it uses.
+struct FullAsk {
+    Rig rig;
+    std::unique_ptr<RNode> A;
+    std::atomic<bool> back{false};
+};
+static void s7_full_ask(Checker& C) {
+    const auto s = std::make_shared<FullAsk>();
+    pb::PathbRelayOptions o = Rig::opts(true);
+    o.keepalive_ms = 0;   // no PING: the ask is the only frame after the HELLO
+    s->A = s->rig.make("A7", o, /*launch=*/true);
+    std::string why;
+    const bool started = s->A->start(why);
+    ::c2pool::v37n::CarrierPeerNode& net = s->A->links.net();
+    RawPeer peer(s->A->port(), s->A->hello_bytes(s->A->r().node_nonce() ^ 0x5454ull, 0));
+    const bool up = started && peer.connected() && wait_until([&] {
+        return s->A->r().ready_peers().size() == 1 && s->A->st().hello_sent.load() >= 1;
+    }, 30000ms);
+    C(up, "S7 a node with one link, its HELLO sent " + why);
+    if (!up) return;
+    const std::uint64_t link = s->A->r().ready_peers().front();
+    // what the ask takes in the queue: its frame (one size for every ask) and the length before it
+    const std::size_t need =
+            pb::encode_fc_getheaders(pb::GetHeaders{0, pb::Hash32{}, s->rig.other_pool, 1}).size() + sizeof(std::uint32_t);
+    const std::uint64_t f0 = net.peers_dropped_queue_full(), a0 = s->A->st().tip_header_requests.load();
+    net.set_send_queue(need - 1);
+    std::thread asker([s, link] {
+        s->A->r().test_tip_headers(link, pb::Hash32{}, s->rig.other_pool);   // a tip no node holds
+        s->back = true;
+    });
+    const bool back = wait_until([&] { return s->back.load(); }, 30000ms);
+    C(back, "S7 a header ask the link's send queue does not take comes back");
+    if (!back) {
+        asker.detach();
+        return;
+    }
+    asker.join();
+    net.set_send_queue(o.send_queue_bytes);
+    // one request made of the open link, one drop: it was the frame that did not fit
+    const std::uint64_t full = net.peers_dropped_queue_full() - f0, asks = s->A->st().tip_header_requests.load() - a0;
+    const bool gone = !s->A->links.has_peer(link) && s->A->r().ready_peers().empty();
+    const bool closed = wait_until([&] { return peer.closed(); }, 30000ms);
+    C(asks == 1 && full == 1 && gone && closed,
+      "S7 that link is ended once and gone at once (" + std::to_string(full) + " dropped for a full queue at " +
+              std::to_string(asks) + " header request), its peer sees the end");
+    const bool clear = wait_until([&] {
+        return s->A->r().header_records(link) == 0 && s->A->r().catchup_peers() == 0;
+    }, 30000ms);
+    const std::size_t left = s->A->r().header_records(link);
+    const pb::NodeEventResult next = s->rig.mine(*s->A, 1, 0x70000000u);
+    C(clear && next.action == pb::NodeAction::Placed,
+      "S7 no header request of the ended link stays (" + std::to_string(left) + "), and the node places its next share");
+    peer.stop();
+}
+
 int main() {
     Checker C;
     std::printf("== v37_xmr_relay_send_queue_kat ==\n");
     s6_stop_wait(C);
+    s7_full_ask(C);
     Rig rig;
     const std::size_t K = static_cast<std::size_t>(pb::relay_horizons(pb::kRuledLaneParams).pending_cap);   // P-09
     // each node: K shares of one job at position 0, then a carrier at position 1: K pending receipts it holds alone
