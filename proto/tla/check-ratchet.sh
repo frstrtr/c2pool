@@ -82,8 +82,10 @@ green() {
 # other changes since taken out, the old numbers come back exactly; only the
 # tally taken out, each run is above its old number; only the tally left in,
 # each run is below it.
-# The three long GREEN runs (G_T_adv2_n18 G_M_n38 G_MT_n40) have not run on
-# this model.  They keep their old floors, which the same cause can make fail.
+# The three long GREEN runs (G_T_adv2_n18 G_M_n38 G_MT_n40) carry the numbers
+# of the nightly runs of 2026-12-24 and 2026-12-25 on this model: the same on
+# both nights, with no state left on the queue.  On the model before it they
+# were 47389, 1613127 and 1485356.
 run G_A_n22;        green G_A_n22        58765 28
 run G_S_n22;        green G_S_n22        58713 28
 run G_B_n24;        green G_B_n24        79345 30
@@ -153,9 +155,9 @@ run W_jheld_w2_A;         expect W_jheld_w2_A         'Invariant WJoinHeldW2 is 
 run W_jheld_other_A;      expect W_jheld_other_A      'Invariant WJoinHeldOther is violated'
 
 if [ "${TLC_LONG:-0}" = 1 ]; then
-    run G_T_adv2_n18; green G_T_adv2_n18 47389 21
-    run G_M_n38;      green G_M_n38      1613127 44
-    run G_MT_n40;     green G_MT_n40     1485356 46
+    run G_T_adv2_n18; green G_T_adv2_n18 36393 23
+    run G_M_n38;      green G_M_n38      1124778 44
+    run G_MT_n40;     green G_MT_n40     1167454 46
     run W_sc2;        expect W_sc2       'Invariant Sc2 is violated'
     run W_jheld_w2w3_M
     expect W_jheld_w2w3_M 'Invariant WJoinHeldW2W3 is violated'
