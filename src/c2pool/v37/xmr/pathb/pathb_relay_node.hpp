@@ -3130,6 +3130,7 @@ private:
         std::vector<std::uint64_t> strikes;                 // servers of walked body sets struck once
         std::vector<Taken> rx_retry;                        // frames whose admission failed with a RandomX failure
         std::vector<Taken> rx_rerun;                        // frames to run again after a counted RandomX failure
+        std::vector<Taken> again;                           // released carriers that wait again: they run again at once
         std::vector<std::pair<Taken, Hash32>> rx_not_keyed;  // ... failed on a seed not keyed: (frame, seed)
         std::vector<std::pair<std::uint64_t, std::uint64_t>> p15;  // released carriers placed: (peer, objects)
         std::vector<std::string> lines;                     // the STRIKE / REFUSE lines of the drained carriers
@@ -3140,6 +3141,9 @@ private:
     // Under the node lock: the released carriers whose admission failed with a RandomX failure, to park; the carriers
     // the node placed on its own (a drain's released carriers, a bind's walked carriers), counted as received frames are,
     // and their STRIKE and BAN verdicts charged to their senders as a received frame's are (run_effects).
+    // A released carrier that waits again, for a cause that a later event ends (rerun_cause), leaves the deferred store
+    // here and runs once more as a frame of its sender: that run asks for what it waits for, indexes it and counts it, so
+    // it is not counted here. Its parent is placed, so no drain has it again.
     void take_rx_failed_locked(Effects& fx) {
         for (auto& [f, nk] : node_->take_rx_failed_seeded()) {
             if (nk) fx.rx_not_keyed.emplace_back(taken_locked(std::move(f)), *nk);
@@ -3147,8 +3151,15 @@ private:
         }
         for (const PathbNode::PlacedRelease& c : node_->take_placed_released()) fx.p15.emplace_back(c.peer, c.objects);
         for (const PathbNode::DrainedResult& d : node_->take_drained()) {
+            std::optional<ParkedFrame> f;
+            if (d.cause && rerun_cause(*d.cause)) f = node_->take_parked(d.digest);
+            if (f) {
+                fx.again.push_back(taken_locked(std::move(*f)));
+                continue;
+            }
             account_locked(d.peer, d.action, d.row, d.verdict, d.omitted, d.repended, d.lost, d.no_body);
             gap_locked(d.peer, d.gap, d.gap_h, fx);
+            placed_locked(d.action, fx);
             if (d.verdict == AdmitVerdict::Strike || d.verdict == AdmitVerdict::Refuse)
                 fx.lines.push_back("relay: peer " + std::to_string(d.peer) +
                                    (d.verdict == AdmitVerdict::Strike ? " STRIKE: " : " REFUSE: ") +
@@ -3256,23 +3267,13 @@ private:
         fx.gaps.emplace_back(peer, std::move(offers));
         fx.gap_cap = static_cast<std::size_t>(node_->pending_cap());
     }
-    // Under the node lock: the requests a DEFER names, sent to the object's sender (FC_GETHEADERS of t's branch,
-    // FC_GETCARRIER of a walked carrier's bodies or of a carrier, FB_GETCTX, FC_GETBUCKETS), the walked branch of a
-    // TipBodies DEFER bound and placed, the joiner's signal.
-    // carrier: the object is a carrier (its Monero context climbs to P-07), else a receipt (P-06).
-    // receipt: a DEFERred receipt this node parked (park_receipt_locked): indexed under its cause by its key; each peer
-    // is asked for one cause and object at most once per parked receipt; a TipBodies bind runs on every re-run.
-    // An object of the node itself: its requests go to a peer (own_ask_peer_locked).
-    void after_result_locked(std::uint64_t peer, const NodeEventResult& r, std::optional<Hash32> digest, Effects& fx,
-                             bool relayed = true, bool carrier = true, std::optional<Hash32> receipt = std::nullopt) {
-        if (relayed && r.admit.missing == Missing::ClaimAlarm) claim_charge(peer);
-        account_locked(peer, r.action, r.admit.row, r.admit.verdict, r.omitted, r.repended, r.lost, r.no_body);
-        gap_locked(peer, r.gap, r.gap_h, fx);
-        switch (r.action) {
+    // Under the node lock: what follows the action of a carrier, received or placed by the node on its own.
+    void placed_locked(NodeAction action, Effects& fx) {
+        switch (action) {
             case NodeAction::JoinerPath: fx.join = true; break;
             case NodeAction::Placed:
             case NodeAction::Switched:
-                if (r.action == NodeAction::Switched && node_->reask_pending()) {
+                if (action == NodeAction::Switched && node_->reask_pending()) {
                     reask_due_ = true;  // a joined store (its session or a restart): its claimed leaves from the first leaf on again
                     fx.join = true;
                 }
@@ -3287,6 +3288,20 @@ private:
                 break;
             default: break;
         }
+    }
+    // Under the node lock: the requests a DEFER names, sent to the object's sender (FC_GETHEADERS of t's branch,
+    // FC_GETCARRIER of a walked carrier's bodies or of a carrier, FB_GETCTX, FC_GETBUCKETS), the walked branch of a
+    // TipBodies DEFER bound and placed, the joiner's signal.
+    // carrier: the object is a carrier (its Monero context climbs to P-07), else a receipt (P-06).
+    // receipt: a DEFERred receipt this node parked (park_receipt_locked): indexed under its cause by its key; each peer
+    // is asked for one cause and object at most once per parked receipt; a TipBodies bind runs on every re-run.
+    // An object of the node itself: its requests go to a peer (own_ask_peer_locked).
+    void after_result_locked(std::uint64_t peer, const NodeEventResult& r, std::optional<Hash32> digest, Effects& fx,
+                             bool relayed = true, bool carrier = true, std::optional<Hash32> receipt = std::nullopt) {
+        if (relayed && r.admit.missing == Missing::ClaimAlarm) claim_charge(peer);
+        account_locked(peer, r.action, r.admit.row, r.admit.verdict, r.omitted, r.repended, r.lost, r.no_body);
+        gap_locked(peer, r.gap, r.gap_h, fx);
+        placed_locked(r.action, fx);
         const std::optional<Hash32> d =
                 digest ? std::optional<Hash32>(r.admit.digest != Hash32{} ? r.admit.digest : *digest) : std::nullopt;
         const std::optional<Hash32> object = receipt ? receipt : d;  // what is parked, or was
@@ -3701,6 +3716,11 @@ private:
         for (Taken& f : fx.rx_rerun) {
             park_job(again_job(f), now_ms() + o_.park_retry_ms);
         }
+        for (Taken& f : fx.again) {  // at once: nothing it waits for is asked before this run
+            st_.parked_reruns++;
+            enqueue_job(again_job(f));
+        }
+        fx.again.clear();
         for (auto& [f, seed] : fx.rx_not_keyed) {  // no alarm: held by seed (no token)
             hold_by_seed(again_job(f), seed);
         }

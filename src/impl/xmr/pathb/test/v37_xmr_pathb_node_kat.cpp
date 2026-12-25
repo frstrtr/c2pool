@@ -505,6 +505,23 @@
 //   gonetip      the parent of the best tip is not held any more: the node asks
 //                its linked peers for it in turn, at the pace of every context,
 //                until it is held or needed no more, after a restart too;
+//   waitsblock   a share that waited for its parent and waits again once the
+//                parent is placed, for its own Monero block: the node asks for
+//                that block, and with it the share and those behind it (none,
+//                two side by side, two in line) are placed from the one copy
+//                that came;
+//   waitsbody    the same for a branch that the share's list names: not known
+//                at all, or its header held and its bodies not;
+//   waitsgone    the same for the block and for the bodies, the sender's link
+//                gone before the parent is placed;
+//   waitswalk    the same for the block, the parent placed by a walk of the
+//                branch that another share's list names;
+//   waitsthird   a third share waits for that branch while the parent and the
+//                share on it are placed: it is placed with them where that
+//                share becomes the best tip, else by the answer to its own
+//                ask;
+//   waitsown     this node's own share on a parent not held: its second wait,
+//                for its Monero block, is asked for too;
 //   adoptwords   a node takes over another chain: each own share that it
 //                leaves without a place gets its end named; one that both
 //                chains hold and one that still waits get none;
@@ -18745,6 +18762,513 @@ void gonetip() {
         check(served && next && g.placed(*id),
               "gonetip: the block is asked for, and with it the next carrier takes that receipt");
     }
+}
+
+// ---------------------------------------------------------------------------
+// The rig of waitsblock, waitsbody, waitsgone, waitswalk and waitsown: a share waits for its parent, is released by it and
+// has to wait again. A mines, V receives, B is V's other peer. A and B are linked during the setup alone: what A mines after
+// it comes to V from A, once, and B gets it from V or not at all.
+// The setup: four carriers, two on a Monero block; a fifth, with a receipt found one share earlier left pending; then two
+// shares on the fifth, both with that receipt, the one with the higher id (`side`) first, the other one takes its place. V
+// catches up on those 6 positions (a page takes 16 headers) and never has `side`; A and B keep it, A a job made on it too.
+// The feed: A mines the parent, on a Monero block V does not hold, then the child, then what stands behind it (Behind): two
+// to four frames wait at V, its cap is the program's default. The child lacks one thing more (Lacks):
+//   Block    the Monero block it stands on, the one after the parent's;
+//   Branch   it carries a receipt found on `side`, which V knows nothing of: the header first, then the bodies;
+//   Bodies   the same receipt, and V has the header, from B: the bodies alone.
+// The other feed (feed_walk): the parent is `side`, the child a share on it made by a miner whose Monero view is one block
+// further; V has the child from B, whose answer for the parent is lost on the way. Then A's next share, on the block that V
+// is at, carries the receipt found on `side`: V walks that branch at A and places the parent by itself.
+// V makes no template and no list here, so nothing but a share that waits can have a thing asked for. No peer has a Monero
+// block to give: each answers so, and the blocks come by V's own Monero view. The nonces only tell the shares apart.
+struct WaitsAgain {
+    enum class Lacks { Block, Branch, Bodies };
+    // Behind the child: nothing; one share on it; two on it, side by side; two, the second on the first.
+    enum class Behind { None, One, Beside, InLine };
+    using Count = std::map<pb::Hash32, std::size_t>;
+    KatNet net;
+    Harness h;
+    FakeWire w;
+    std::set<pb::Hash32> hidden;  // the Monero blocks V does not hold
+    HiddenRows rows;
+    pb::FollowerBranchView view;
+    Count copies;              // the carrier frames that came to V, by the carrier's id
+    Count asked_blocks;        // V's asks for a Monero block
+    Count asked_shares;        // V's asks for the headers up to a carrier, and for its bodies
+    bool no_receipts = false;  // the receipts sent to V are lost on the way
+    bool b_silent = false;     // V's asks to B for `side` are lost on the way
+    KatRelay a, b, v;
+    pb::Hash32 side{}, first{}, second{}, parent{}, child{};  // first, second: the parent's and the child's Monero block
+    std::vector<pb::Hash32> shares;                           // the shares fed to V: the parent, the child, the ones behind
+    std::optional<pb::PathbJob> on_side;                      // A's job whose tip is `side`
+    SiblingFrame ahead;                                       // feed_walk: the child
+    std::string stop;  // the first step of the setup that did not come out
+
+    explicit WaitsAgain(bool walk = false) : h(net), rows(net.rows, hidden), view(rows) {
+        a = kat_relay(h, w, table0(net), true);
+        b = kat_relay(h, w, table0(net), false);
+        v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, hide_blocks(hidden, view));
+        pb::PathbCtxSource source;  // a node asks its peers for a block only when it has an index to judge it by
+        source.chain.verified = [this](const pb::Hash32& id) { return rows.block(id).has_value(); };
+        source.chain.target = [](const pb::Hash32&, const std::vector<pb::rly::CtxStep>&, std::uint64_t,
+                                 pb::rly::CtxTarget&, std::string& why) {
+            why = "no peer gives a block here";
+            return false;
+        };
+        v.relay->set_ctx_source(std::move(source));
+        w.edit = [this](FakeWire::Msg& m) { note(m); };
+        w.connect(a.node, b.node);
+        w.run();
+        bool mined = true;
+        for (int i = 0; i < 4; ++i) {
+            if (i % 2 == 0) h.tick_monero();
+            mined = mined && mine_on(h, w, a.node, 1, 300 + static_cast<std::uint32_t>(i));
+        }
+        const std::optional<pb::PathbJob> q = h.job(a.node, 2, 350);
+        mined = mined && mine_on(h, w, a.node, 1, 352);
+        need(mined && q && h[a.node].on_own_share(*q, 350, pb::Hash32{}).action == pb::NodeAction::Pending,
+             "five carriers and a pending receipt at A");
+        w.run();
+        const SiblingFrame x = sibling_frame(h, a.node, 2, 400), y = sibling_frame(h, a.node, 3, 401);
+        const SiblingFrame& loses = x.id < y.id ? y : x;
+        const SiblingFrame& wins = x.id < y.id ? x : y;
+        need(!x.frame.empty() && !y.frame.empty(), "two shares on the fifth carrier");
+        side = loses.id;
+        const auto give = [this](const SiblingFrame& f) {  // to A and to B, each as if from the other
+            a.relay->receive(w.id(a.node, b.node), f.frame);
+            b.relay->receive(w.id(b.node, a.node), f.frame);
+            w.run();
+        };
+        give(loses);
+        on_side = h.job(a.node, 4, 410);
+        need(on_side && on_side->tip == side, "a job of A on the side share");
+        if (walk) {
+            h.mon_tip += 1;  // the view of a miner that is one block further
+            second = mon_block(h.mon_tip);
+            hidden.insert(second);
+            ahead = sibling_frame(h, a.node, 5, 402);
+            h.mon_tip -= 1;
+            need(!ahead.frame.empty(), "a share on the side share, on the next Monero block");
+        }
+        give(wins);
+        const pb::CarrierBodyV3* s = h[a.node].bodies().get(side);
+        need(h[a.node].tree().best().id == wins.id && h[b.node].tree().best().id == wins.id && s != nullptr &&
+                     s->carried.size() == 1 && h[b.node].tree().find(side) != nullptr,
+             "the side share, with one receipt, beside the best tip of A and B");
+        w.connect(v.node, a.node);
+        w.connect(v.node, b.node);
+        w.run();
+        for (int k = 0; k < 8 && nv().tree().best().id != wins.id; ++k) seconds(1);
+        w.links[a.node]->disconnect(w.id(a.node, b.node));
+        w.run();
+        need(nv().tree().best().id == wins.id && !placed(side), "V at the best tip, without the side share");
+    }
+    WaitsAgain(const WaitsAgain&) = delete;
+    WaitsAgain& operator=(const WaitsAgain&) = delete;
+
+    pb::PathbNode& nv() { return h[v.node]; }
+    void need(bool good, const char* step) {
+        if (!good && stop.empty()) stop = step;
+    }
+    static std::size_t of(const Count& c, const pb::Hash32& id) {
+        const auto it = c.find(id);
+        return it == c.end() ? 0 : it->second;
+    }
+    // Counts what comes to V and what V asks for.
+    void note(FakeWire::Msg& m) {
+        if (m.f.empty()) return;
+        const std::uint8_t op = m.f[0];
+        if (m.to == v.node && op == pb::kOpFbReceipts && no_receipts) {
+            m.f.clear();
+            return;
+        }
+        pb::CarrierBodyV3 c;
+        if (m.to == v.node && op == pb::kOpFcCarrier && m.f.size() > pb::kFrameHeaderBytes &&
+            pb::decode_carrier_body_v3(m.f.data() + pb::kFrameHeaderBytes, m.f.size() - pb::kFrameHeaderBytes,
+                                       pb::CarrierLimits{nv().config().buffers.receipt, pb::kRuledLaneParams.r_max},
+                                       c) == pb::WireError::None)
+            ++copies[pb::receipt_id(c.own)];
+        if (m.from != v.node) return;
+        std::uint32_t chain = 0;
+        std::vector<pb::Hash32> ids;
+        if (op == pb::rly::FB_GETCTX && pb::rly::decode_getctx(m.f, chain, ids))
+            for (const pb::Hash32& id : ids) ++asked_blocks[id];
+        pb::GetHeaders up_to;
+        if (op == pb::kOpFcGetHeaders && pb::decode_fc_getheaders(m.f, 0, up_to).ok()) ++asked_shares[up_to.stop];
+        pb::GetCarrier of_ids;
+        if (op == pb::kOpFcGetCarrier && pb::decode_fc_getcarrier(m.f, 0, pb::kRuledLaneParams, of_ids).ok()) {
+            for (const pb::Hash32& id : of_ids.ids) ++asked_shares[id];
+            if (b_silent && m.to == b.node && std::find(of_ids.ids.begin(), of_ids.ids.end(), side) != of_ids.ids.end())
+                m.f.clear();
+        }
+    }
+    // The Monero chain moves to a block that V does not hold.
+    pb::Hash32 new_block() {
+        h.tick_monero();
+        const pb::Hash32 x = mon_block(h.mon_tip);
+        hidden.insert(x);
+        return x;
+    }
+    // V's Monero view gets the block: the follower's event, and what it sets running.
+    void comes(const pb::Hash32& block) {
+        hidden.erase(block);
+        v.relay->on_monero_tip();
+        w.run();
+    }
+    // A's next carrier, on the Monero block `on`.
+    pb::Hash32 next(const pb::Hash32& on, std::uint32_t nonce, const char* step) {
+        const bool mined = mine_on(h, w, a.node, 1, nonce);
+        const pb::Hash32 id = h[a.node].tree().best().id;
+        const pb::CarrierBodyV3* c = h[a.node].bodies().get(id);
+        need(mined && c != nullptr && c->own.blob.prev_id == on, step);
+        return id;
+    }
+    // Whether A's carrier carries a receipt found on `side`.
+    bool names_side(const pb::Hash32& id) {
+        const pb::CarrierBodyV3* c = h[a.node].bodies().get(id);
+        return c != nullptr && std::any_of(c->carried.begin(), c->carried.end(),
+                                           [this](const pb::ReceiptBodyV3& r) { return r.side.tip == side; });
+    }
+    // A's share on `side` is found: a receipt pending at A. It does not come to V by itself, or V would ask for its branch
+    // on its own account.
+    void find_on_side() {
+        no_receipts = true;
+        need(on_side && h[a.node].on_own_share(*on_side, 410, pb::Hash32{}).action == pb::NodeAction::Pending,
+             "a receipt found on the side share, pending at A");
+        w.run();
+    }
+    void feed(Lacks what, Behind behind) {
+        first = new_block();
+        parent = next(first, 420, "the parent on the first block");
+        if (what == Lacks::Block) {
+            second = new_block();
+        } else {
+            find_on_side();
+        }
+        const pb::Hash32 on = what == Lacks::Block ? second : first;
+        child = next(on, 421, "the child");
+        need(!names_side(parent) && names_side(child) == (what != Lacks::Block),
+             "the child carries the receipt found on the side share, the parent does not");
+        shares = {parent, child};
+        const SiblingFrame beside = behind == Behind::Beside ? sibling_frame(h, a.node, 3, 424) : SiblingFrame{};
+        if (behind != Behind::None) shares.push_back(next(on, 422, "a share on the child"));
+        if (behind == Behind::InLine) shares.push_back(next(on, 424, "a second share, on that one"));
+        if (behind == Behind::Beside) {
+            need(!beside.frame.empty(), "a second share on the child");
+            shares.push_back(beside.id);
+            w.q.push_back(FakeWire::Msg{a.node, v.node, beside.frame});
+            w.run();
+        }
+        const pb::CarrierBodyV3* s = h[a.node].bodies().get(side);
+        if (what == Lacks::Bodies)
+            need(s != nullptr && pb::PathbNodeTestAccess::hold_header(nv(), w.id(v.node, b.node), *s, h_of(net, s->own)) ==
+                                         pb::IndexAdd::Added,
+                 "the side share's header at V");
+        need(pb::PathbNodeTestAccess::headers(nv()).variants(side).empty() == (what != Lacks::Bodies),
+             "the side share's header at V in the bodies' form alone");
+        const pb::DeferredCarriers& d = nv().deferred();
+        need(d.size() == shares.size() && once() &&
+                     std::all_of(shares.begin(), shares.end(), [&d](const pb::Hash32& id) { return d.holds_id(id); }),
+             "the shares wait at V, each came once");
+    }
+    void feed_walk() {
+        parent = side;
+        child = ahead.id;
+        b_silent = true;
+        w.q.push_back(FakeWire::Msg{b.node, v.node, ahead.frame});
+        w.run();
+        const pb::ParkedFrame* f = child_frame();
+        need(f != nullptr && f->cause == pb::Missing::ParentUnknown && f->parent == side && nv().deferred().size() == 1,
+             "the child waits at V for the side share");
+        find_on_side();
+    }
+    bool placed(const pb::Hash32& id) { return nv().tree().find(id) != nullptr; }
+    std::size_t placed_count() {
+        return static_cast<std::size_t>(
+                std::count_if(shares.begin(), shares.end(), [this](const pb::Hash32& id) { return placed(id); }));
+    }
+    bool once() const {
+        return std::all_of(shares.begin(), shares.end(), [this](const pb::Hash32& id) { return of(copies, id) == 1; });
+    }
+    // V's asks for what the child lacks.
+    std::size_t asks(Lacks what) const { return what == Lacks::Block ? of(asked_blocks, second) : of(asked_shares, side); }
+    // V's verdicts that a peer's object has to wait.
+    std::uint64_t waits_counted() const {
+        std::uint64_t n = 0;
+        for (const auto& row : v.relay->verdict_counts()) n += row[static_cast<std::size_t>(pb::AdmitVerdict::Defer)];
+        return n;
+    }
+    // The child's frame where it waits at V; null: it does not wait.
+    const pb::ParkedFrame* child_frame() {
+        const pb::DeferredCarriers& d = nv().deferred();
+        for (const pb::Hash32& x : d.digests())
+            if (const pb::ParkedFrame* f = d.get(x); f != nullptr && f->id == child) return f;
+        return nullptr;
+    }
+    // What the child's frame waits for at V, by the number of its cause (Missing).
+    std::string child_waits() {
+        const pb::ParkedFrame* f = child_frame();
+        return f == nullptr ? "does not wait" : "waits, cause " + std::to_string(static_cast<int>(f->cause));
+    }
+    void seconds(std::uint64_t n) {
+        for (std::uint64_t k = 0; k < n; ++k) {
+            h.now += 1;
+            v.relay->tick();
+            w.run();
+        }
+    }
+    // Time for two asks one after the other (a header, then the bodies), each made to a next peer when the first one does
+    // not answer: an ask ends after abandon_timeout_s, and the tick that sees it is at most a second later.
+    void wait_asks() { seconds(2 * (nv().config().abandon_timeout_s + 1)); }
+};
+// One run of the rig: the parent's Monero block comes, the parent is placed and releases the child, which waits again. The
+// node asks for what the child lacks; once that is here the child and the shares behind it are placed, from the one copy of
+// each that A sent, over the links that were there. `sender_goes`: V's link to A ends while they wait, B is left.
+// Where the child lacks its Monero block, the shares that run again are counted: two with the parent's block, the parent (its
+// block is here) and the child (its parent released it); none in the time of wait_asks, in which V asks and nothing comes.
+// The shares behind the child stay where they are until it is placed.
+void waits_again(const std::string& leg, WaitsAgain::Lacks what, WaitsAgain::Behind behind, bool sender_goes) {
+    using Lacks = WaitsAgain::Lacks;
+    using Behind = WaitsAgain::Behind;
+    const std::string tag = leg + (what == Lacks::Block ? " (block" : what == Lacks::Branch ? " (branch" : " (bodies") +
+                            (behind == Behind::None ? ", alone)" : behind == Behind::Beside ? ", two side by side)"
+                             : behind == Behind::InLine ? ", two in line)" : ")");
+    WaitsAgain r;
+    if (r.stop.empty()) r.feed(what, behind);
+    if (!r.stop.empty()) {
+        check(false, tag + ": setup: " + r.stop);
+        return;
+    }
+    if (sender_goes) {
+        r.w.links[r.v.node]->disconnect(r.w.id(r.v.node, r.a.node));
+        r.w.run();
+    }
+    const pb::PathbRelayStats& st = r.v.relay->stats();
+    const std::size_t before = r.asks(what);
+    const std::uint64_t wanted0 = st.ctx_wanted.load(), waits0 = r.waits_counted(), links0 = st.hello_ok.load();
+    const std::uint64_t again0 = st.parked_reruns.load();
+    r.comes(r.first);
+    const bool parent = r.placed(r.parent);
+    const std::string waits = r.child_waits();
+    const std::uint64_t wanted = st.ctx_wanted.load() - wanted0, counted = r.waits_counted() - waits0;  // before a tick
+    const std::uint64_t again = st.parked_reruns.load() - again0;
+    r.wait_asks();
+    const std::uint64_t later = st.parked_reruns.load() - again0 - again;
+    const std::size_t asks = r.asks(what) - before;
+    if (what == Lacks::Block) r.comes(r.second);
+    const std::size_t placed = r.placed_count(), all = r.shares.size();
+    const std::string of_all = std::to_string(placed) + " of " + std::to_string(all);
+    std::printf("  %s: the parent placed %d, then the child %s; blocks wanted at once %llu, asks for what it lacks %zu; "
+                "shares run again %llu, then %llu; placed %s\n",
+                tag.c_str(), parent ? 1 : 0, waits.c_str(), static_cast<unsigned long long>(wanted), asks,
+                static_cast<unsigned long long>(again), static_cast<unsigned long long>(later), of_all.c_str());
+    check(parent && before == 0,
+          tag + ": parent: its Monero block comes and it is placed; what the child lacks was not asked for before");
+    if (what == Lacks::Block) {
+        check(counted == 1, tag + ": counted: the child's second wait is counted once (" + std::to_string(counted) + ")");
+        check(again == 2 && later == 0,
+              tag + ": once: with the parent's Monero block the parent and the child run again (" + std::to_string(again) +
+                      " of 2), and nothing runs again while the child's block is missing (" + std::to_string(later) + ")");
+        check(wanted == 1 && asks > 0,
+              tag + ": asked: the released child waits again and the node wants its Monero block at once (" +
+                      std::to_string(wanted) + ") and asks for it (" + std::to_string(asks) + " asks)");
+    } else {
+        check(asks > 0, tag + ": asked: the released child waits again and the node asks for the branch its list names (" +
+                                std::to_string(asks) + " asks)");
+    }
+    check(placed == all && r.nv().tree().best().pos == r.h[r.a.node].tree().best().pos,
+          tag + ": placed: once that is here the child and those behind it are placed (" + of_all + ", with the parent)");
+    check(r.once() && st.hello_ok.load() == links0 && st.strikes.load() == 0 && st.bans.load() == 0,
+          tag + ": copies: each share came to the node once and no link is new; nobody is struck or banned");
+}
+void waitsblock() {
+    for (const WaitsAgain::Behind behind :
+         {WaitsAgain::Behind::None, WaitsAgain::Behind::Beside, WaitsAgain::Behind::InLine})
+        waits_again("waitsblock", WaitsAgain::Lacks::Block, behind, false);
+}
+void waitsbody() {
+    for (const WaitsAgain::Lacks what : {WaitsAgain::Lacks::Branch, WaitsAgain::Lacks::Bodies})
+        waits_again("waitsbody", what, WaitsAgain::Behind::One, false);
+}
+// The form for a branch not known at all is in waitsbody.
+void waitsgone() {
+    for (const WaitsAgain::Lacks what : {WaitsAgain::Lacks::Block, WaitsAgain::Lacks::Bodies})
+        waits_again("waitsgone", what, WaitsAgain::Behind::One, true);
+}
+// waitswalk: the parent is placed by the walk that A's next share needs, and releases the child inside it.
+void waitswalk() {
+    using Lacks = WaitsAgain::Lacks;
+    WaitsAgain r(true);
+    if (r.stop.empty()) r.feed_walk();
+    const pb::PathbRelayStats& st = r.v.relay->stats();
+    const std::size_t before = r.asks(Lacks::Block);
+    const std::uint64_t wanted0 = st.ctx_wanted.load(), links0 = st.hello_ok.load(), walked0 = st.walk_placed.load();
+    pb::Hash32 walker{};
+    if (r.stop.empty()) {
+        walker = r.next(mon_block(r.h.mon_tip), 420, "A's next share, on the block that V is at");
+        r.need(r.names_side(walker), "it carries the receipt found on the side share");
+    }
+    // a header request can wait for a tick; less than the time after which V asks another peer for the parent itself
+    for (int k = 0; k < 8 && r.stop.empty() && !r.placed(r.parent); ++k) r.seconds(1);
+    if (!r.stop.empty()) {
+        check(false, "waitswalk: setup: " + r.stop);
+        return;
+    }
+    r.shares = {r.parent, r.child, walker};
+    const std::uint64_t walked = st.walk_placed.load() - walked0;
+    const std::uint64_t wanted = st.ctx_wanted.load() - wanted0;  // with the release
+    const bool parent = r.placed(r.parent) && walked == 1 && r.nv().tree().best().id == walker;
+    const std::string waits = r.child_waits();
+    r.h.tick_monero();  // the Monero chain is at the child's block now
+    r.wait_asks();
+    const std::size_t asks = r.asks(Lacks::Block) - before;
+    r.comes(r.second);
+    const bool child = r.placed(r.child);
+    std::printf("  waitswalk: the parent placed by the walk %d (%llu), then the child %s; blocks wanted at once %llu, asks for "
+                "its block %zu; the child placed %d\n",
+                parent ? 1 : 0, static_cast<unsigned long long>(walked), waits.c_str(),
+                static_cast<unsigned long long>(wanted), asks, child ? 1 : 0);
+    check(parent && before == 0,
+          "waitswalk: parent: the walk of the branch that another share names places it (" + std::to_string(walked) +
+                  " placed by a walk) and that share; the child's block was not asked for before");
+    check(wanted == 1 && asks > 0,
+          "waitswalk: asked: the released child waits again and the node wants its Monero block at once (" +
+                  std::to_string(wanted) + ") and asks for it (" + std::to_string(asks) + " asks)");
+    check(child, "waitswalk: placed: once that is here the child is placed");
+    check(r.once() && st.hello_ok.load() == links0 && st.strikes.load() == 0 && st.bans.load() == 0,
+          "waitswalk: copies: the two shares and the parent's bodies came to the node once and no link is new; nobody is "
+          "struck or banned");
+}
+// waitsthird: on the rig of waitswalk a third share, A's next one, carries the receipt found on the side share and waits for
+// that branch, V's header ask still on the way. The child's Monero block is here before the parent comes, as a plain carrier
+// of A: V places the parent beside its best chain and judges the child that it releases.
+//   (switch)  the child stands one position above V's best tip, so V switches to it whatever its id, and with that the third
+//             share is judged again and placed, before a tick and before an answer;
+//   (side)    V's best chain is two shares longer, so the child ends beside it whatever its id: the third share goes on
+//             waiting and is placed by the answer to its own ask.
+void waits_third(bool switches) {
+    const std::string tag = switches ? "waitsthird (switch): " : "waitsthird (side): ";
+    std::optional<FakeWire::Msg> ask;  // V's header ask for the branch, on the way
+    bool on_the_way = true;
+    WaitsAgain r(true);
+    r.w.edit = [&](FakeWire::Msg& m) {
+        r.note(m);
+        pb::GetHeaders up_to;
+        if (!on_the_way || m.from != r.v.node || m.f.empty() || m.f[0] != pb::kOpFcGetHeaders ||
+            !pb::decode_fc_getheaders(m.f, 0, up_to).ok() || up_to.stop != r.side)
+            return;
+        ask = m;
+        m.f.clear();
+    };
+    const pb::Hash32 on = mon_block(r.h.mon_tip);  // the block that V is at
+    for (std::uint32_t k = 0; !switches && k < 2 && r.stop.empty(); ++k)
+        (void)r.next(on, 418 + k, "a share that makes the best chain longer");
+    const pb::Hash32 top = r.nv().tree().best().id;
+    const std::uint64_t top_pos = r.nv().tree().best().pos;
+    r.need(top == r.h[r.a.node].tree().best().id, "V at A's best tip");
+    if (r.stop.empty()) r.feed_walk();
+    pb::Hash32 third{};
+    if (r.stop.empty()) {
+        third = r.next(on, 420, "A's next share, on the block that V is at");
+        r.need(r.names_side(third), "it carries the receipt found on the side share");
+    }
+    const auto waits = [&] {  // the third share, for the branch that its list names
+        const pb::DeferredCarriers& d = r.nv().deferred();
+        for (const pb::Hash32& x : d.digests())
+            if (const pb::ParkedFrame* f = d.get(x); f != nullptr && f->id == third) return f->cause == pb::Missing::TipUnknown;
+        return false;
+    };
+    // a header request can wait for a tick; less than the time after which V asks another peer for the parent itself
+    for (int k = 0; k < 8 && r.stop.empty() && !ask; ++k) r.seconds(1);
+    r.need(ask.has_value() && waits(), "the third share waits at V for that branch, V's header ask on the way");
+    if (!r.stop.empty()) {
+        check(false, tag + "setup: " + r.stop);
+        return;
+    }
+    const pb::PathbRelayStats& st = r.v.relay->stats();
+    const std::uint64_t links0 = st.hello_ok.load(), moves0 = r.nv().switch_counts().switches;
+    r.shares = {r.parent, r.child, third};
+    r.h.tick_monero();  // the Monero chain is at the child's block now
+    r.comes(r.second);
+    const bool before = r.placed_count() == 0 && waits();
+    r.w.q.push_back(FakeWire::Msg{r.a.node, r.v.node,
+                                  *pb::encode_fc_carrier(0, *r.h[r.a.node].bodies().get(r.side), 16)});
+    r.w.run();  // no tick from here on
+    const std::uint64_t moves = r.nv().switch_counts().switches - moves0;
+    const bool two = before && r.placed(r.parent) && r.placed(r.child);
+    const std::uint64_t child_pos = two ? r.nv().tree().find(r.child)->pos : 0;
+    const bool with_it = r.placed(third), goes_on = waits();
+    std::printf("  %sthe parent and the child placed %d, the child at %llu, the best tip was at %llu; switches %llu; the third "
+                "share placed with it %d, waits %d\n",
+                tag.c_str(), two ? 1 : 0, static_cast<unsigned long long>(child_pos),
+                static_cast<unsigned long long>(top_pos), static_cast<unsigned long long>(moves), with_it ? 1 : 0,
+                goes_on ? 1 : 0);
+    if (switches) {
+        check(two && child_pos == top_pos + 1 && moves >= 1,
+              tag + "parent: the parent comes and is placed beside the best chain, and the child it releases becomes the best tip");
+        check(with_it,
+              tag + "third: the share that waited for that branch is judged again with it and placed, before a tick and before "
+                    "the answer to its own ask");
+    } else {
+        check(two && child_pos < top_pos && moves == 0 && r.nv().tree().best().id == top,
+              tag + "parent: the parent comes and is placed beside the best chain, and so is the child it releases");
+        check(!with_it && goes_on, tag + "third: the share that waits for that branch goes on waiting");
+        on_the_way = false;
+        r.w.q.push_back(*ask);
+        r.w.run();
+        check(r.placed(third) && r.nv().tree().best().id == third,
+              tag + "answer: with the answer to its own ask it is judged again and placed");
+    }
+    check(r.once() && st.hello_ok.load() == links0 && st.strikes.load() == 0 && st.bans.load() == 0,
+          tag + "copies: each share came to the node once and no link is new; nobody is struck or banned");
+}
+void waitsthird() {
+    waits_third(true);
+    waits_third(false);
+}
+// waitsown: the child is this node's own share. The node makes a share on a tip it holds, so its own share waits for a parent
+// only where the store has lost that tip, as at a start on an older store; it waits as a receipt then, not among the frames
+// that a parent releases. V reads such a share as at a start: on the parent, on the second Monero block, both missing here.
+// Nobody else has it.
+void waitsown() {
+    WaitsAgain r;
+    r.first = r.new_block();
+    r.parent = r.next(r.first, 420, "the parent on the first block");
+    r.second = r.new_block();
+    const std::optional<pb::PathbJob> j = r.h.job(r.a.node, 2, 423);
+    r.need(j && j->tip == r.parent && j->body.blob.prev_id == r.second, "a job on the parent, on the second block");
+    std::optional<pb::WaitingShare> row;
+    if (j) {
+        pb::ReceiptBodyV3 own = j->body;
+        own.blob.nonce = 423;
+        row = pb::waiting_share(0, pb::kRuledLaneParams, own, j->h);
+    }
+    r.need(row.has_value(), "the row of the share");
+    if (!r.stop.empty()) {
+        check(false, "waitsown: setup: " + r.stop);
+        return;
+    }
+    pb::PathbRelayNode& rv = *r.v.relay;
+    const pb::PathbRelayNode::TakenBack back = rv.take_back(std::vector<pb::WaitingShare>{*row});
+    r.w.run();
+    const bool waits = back.judged == 1 && rv.own_waiting() == 1 && rv.parked_receipts() == 1 && !r.placed(r.parent);
+    const std::size_t before = r.asks(WaitsAgain::Lacks::Block);
+    r.comes(r.first);
+    const bool again = r.placed(r.parent) && rv.own_waiting() == 1 && rv.take_own_ends().empty();
+    r.wait_asks();
+    const std::size_t asks = r.asks(WaitsAgain::Lacks::Block) - before;
+    r.comes(r.second);
+    const std::vector<pb::PathbNode::OwnEnd> ends = rv.take_own_ends();
+    const bool counts = ends.size() == 1 && ends[0].id == row->id && ends[0].why.empty();
+    std::printf("  waitsown: waits for its parent %d, waits again once that is placed %d; asks for its Monero block %zu; "
+                "pending %d, counts %d\n",
+                waits ? 1 : 0, again ? 1 : 0, asks, r.nv().pending().holds(row->id) ? 1 : 0, counts ? 1 : 0);
+    check(waits && again && before == 0,
+          "waitsown: waits: the node's own share waits for its parent, and waits again once the parent is placed");
+    check(asks > 0,
+          "waitsown: asked: the node asks for the Monero block of its own share (" + std::to_string(asks) + " asks)");
+    check(counts && r.nv().pending().holds(row->id) && rv.own_waiting() == 0,
+          "waitsown: counts: with that block the node's own share is judged, pending, and its end says that it counts");
 }
 
 // ---------------------------------------------------------------------------
@@ -38392,6 +38916,12 @@ int main(int argc, char** argv) {
                                 {"waitfile", waitfile, 0},
                                 {"gonelist", gonelist, 0},
                                 {"gonetip", gonetip, 0},
+                                {"waitsblock", waitsblock, 0},
+                                {"waitsbody", waitsbody, 0},
+                                {"waitsgone", waitsgone, 0},
+                                {"waitswalk", waitswalk, 0},
+                                {"waitsthird", waitsthird, 0},
+                                {"waitsown", waitsown, 0},
                                 {"ownputback", ownputback, 0},
                                 {"putbackpark", putbackpark, 0},
                                 {"adoptwords", adoptwords, 2},
