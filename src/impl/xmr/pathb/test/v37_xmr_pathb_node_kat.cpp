@@ -704,6 +704,11 @@
 //   parkidx      the park index keeps only objects that wait: frames
 //                evicted past the deferred store's cap leave it (at most
 //                the cap more indexed);
+//   waitline     what waits for a Monero input now, as the status line says
+//                it: by kind the blocks, the longest wait, its block and how
+//                that one stands; a wait that began again; an object that is
+//                gone; a want without a place; a comparison that ended with no
+//                block named; the seconds without a seed; the line itself;
 //   catchjoin    a store not caught up whose catch-up step stays deferred
 //                on a P_r no node serves: no mark in its store, the tip
 //                offered to the joiner after kCtxTtlMs, the pair paced on
@@ -35590,6 +35595,301 @@ void seedlate() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// waitline: what waits for a Monero input now and how long (PathbRelayNode::waits, NoSeedTime), as the status line says it:
+//   objects  B holds carriers of A's whose Monero parent S has no weights there (ctxgate's rig: six shares, a parent every
+//            three). One key, two frames 5 s apart: one block, its age from the first frame, its want alive. Then keys of
+//            each kind for the first frame: a younger one on another parent, a block nobody has, the weights and the seed
+//            of held blocks, and one for an object that is not there, which does not count: the first object that comes on
+//            it begins a new wait. The receipts' wants have one place here (ctx_want_max 1, as in gonetip's room): the
+//            second want finds none. A key that runs again and parks again is a new wait. After 625 s (catchjoin's 125 ticks
+//            of 5 s, past the 10 min of a want) S is no more wanted, but held;
+//   own      an own receipt that waits for its Monero parent (ownwait's rig);
+//   came     gonetip's climb: the block of A's best tip comes from B on the first of two ticks of 1 s, and the one under it
+//            nobody has: both wants live, and the first block is said to have come. A header reply waits for it, so that the
+//            line speaks of it;
+//   page     a catch-up that stops at a Monero block X that nobody serves (catchjoin's rig and its numbers): one block, however
+//            many replies wait for it, from the first of them; a reply for an object that is gone does not count; past the
+//            10 min the want has ended without the block;
+//   pair     then the attempt ends on X and its pair waits: from that end on; let go by a new peer and ended on X again, it is
+//            a new wait. Its fetch of X failed too, but the end names X: not counted as unnamed;
+//   unnamed  a joiner without the block 30 below the parent of A's tip (floorpr's joinrepeat, here with nobody to fetch it
+//            from): the attempt ends with no block named, its pair stands ready, and only the count tells of it;
+//   seed     the seconds without a seed follow the job source's own answers: none without a template, from the pass that finds
+//            a template without one to the pass that finds the seed;
+//   line     the whole line by literal.
+// The steps of 1 to 6 s between the parts are only distinct, so that an age tells from which step it runs; the values of the
+// literal line are made up, each another one.
+void waitline() {
+    using Node = pb::PathbRelayNode;
+    const KatNet net;
+    const auto is = [](const Node::Waiting& x, std::size_t ids, std::uint64_t age_s, const pb::Hash32& id, const char* word) {
+        return x.ids == ids && x.age_ms == age_s * 1000 && x.oldest == id && std::string(x.word) == word;
+    };
+    const auto nothing = [&is](const Node::Waiting& x) { return is(x, 0, 0, pb::Hash32{}, "-"); };
+    const auto said = [](const Node::Waits& v) { return " (" + Node::waits_line(v, pb::NoSeedTime{}) + ")"; };
+    {  // objects
+        Harness h(net);
+        FakeWire w;
+        std::set<pb::Hash32> noweights, noseed;
+        KatRelay a = kat_relay(h, w, table0(net), true);
+        KatRelay b = kat_relay(h, w, table0(net), false, false, [](pb::PathbRelayOptions& o) { o.ctx_want_max = 1; }, nullptr,
+                               hide_inputs(noweights, noseed));
+        bool ok = true;
+        for (int i = 0; i < 6; ++i) {
+            if (i % 3 == 0) h.tick_monero();
+            ok = ok && mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), 1100 + static_cast<std::uint32_t>(i));
+        }
+        w.connect(0, 1);
+        w.run();
+        ok = ok && h[b.node].tree().best().id == h[a.node].tree().best().id;
+        h.tick_monero();
+        const pb::Hash32 S = h[a.node].make_template(h.now).p_r;
+        noweights.insert(S);
+        Node& rb = *b.relay;
+        const Node::Waits v0 = rb.waits();
+        const auto park = [&](std::uint32_t k) {
+            rb.receive(1, sibling_frame(h, a.node, k % 5, 1200 + k).frame);
+            w.run();
+        };
+        park(0);
+        const std::set<pb::Hash32> first = rb.parked_ctx_digests(pb::Missing::MoneroBlock, S);
+        h.now += 5;
+        park(1);
+        rb.test_parked(1, pb::Missing::MissingBlock, seq32(0x70), seq32(0x79));  // an object that is not there
+        h.now += 2;
+        const Node::Waits v1 = rb.waits();
+        if (!ok || first.size() != 1 || rb.parked_ctx_size(pb::Missing::MoneroBlock, S) != 2) {
+            check(false, "waitline: setup (two frames parked on one Monero parent)");
+            return;
+        }
+        check(nothing(v0.block) && v0.block.begun == 0 && is(v1.block, 1, 7, S, "wanted") && v1.block.begun == 1 &&
+                      nothing(v1.window) && nothing(v1.weights) && nothing(v1.seed) && nothing(v1.page) && nothing(v1.pair) &&
+                      v1.own == 0 && v1.refused == 0 && v1.unnamed == 0,
+              "waitline: two frames on one parent are one block, waited for since the first of them, and its want lives" +
+                      said(v1));
+        const pb::Hash32 d = *first.begin();
+        const pb::Hash32 S2 = mon_block(kPoolH + 3), light = mon_block(kPoolH + 4), dark = mon_block(kPoolH + 5),
+                         nobody = seq32(0x77);
+        noweights.insert(S2);
+        noseed.insert(dark);
+        rb.test_parked(1, pb::Missing::MoneroBlock, d, S2);
+        rb.want_context(seq32(0x78), 0);  // the one place of the receipts' wants
+        rb.test_parked(1, pb::Missing::MissingBlock, d, nobody, true, /*carrier=*/false);
+        rb.test_parked(1, pb::Missing::MissingWeights, d, light);
+        rb.test_parked(1, pb::Missing::Seed, d, dark);
+        h.now += 4;
+        const Node::Waits v2 = rb.waits();
+        check(is(v2.block, 2, 11, S, "wanted") && v2.block.begun == 2,
+              "waitline: of two blocks the one waited for longer gives the age and the id" + said(v2));
+        check(v2.window.ids == 1 && v2.window.oldest == nobody && v2.window.age_ms == 4000,
+              "waitline: a key whose objects are gone does not count as a wait" + said(v2));
+        check(v2.refused == 1 && std::string(v2.window.word) == "unasked",
+              "waitline: a want that found no place is counted, and its block is said to be unasked" + said(v2));
+        check(is(v2.weights, 1, 4, light, "held") && v2.weights.begun == 1 && is(v2.seed, 1, 4, dark, "held") &&
+                      v2.seed.begun == 1,
+              "waitline: the weights and the seed of held blocks: each its own kind, and the block is said to be held" +
+                      said(v2));
+        rb.test_parked(1, pb::Missing::MissingBlock, d, seq32(0x79));  // the first object there that waits
+        rb.test_rerun(pb::Missing::MoneroBlock);  // both frames run again and park on S again
+        w.run();
+        h.now += 1;
+        const Node::Waits v3 = rb.waits();
+        check(rb.parked_ctx_size(pb::Missing::MoneroBlock, S) == 2 && is(v3.block, 1, 1, S, "wanted") && v3.block.begun == 3,
+              "waitline: a key that ran again and parked again is a new wait: its age anew, the waits since start one more" +
+                      said(v3));
+        check(v2.window.begun == 2 && v3.window.ids == 2 && v3.window.oldest == nobody && v3.window.age_ms == 5000 &&
+                      v3.window.begun == 3,
+              "waitline: an object parked on a block whose objects are all gone begins a new wait, not the old one's age" +
+                      said(v3));
+        for (int k = 0; k < 125; ++k) {  // 625 s
+            h.now += 5;
+            rb.tick();
+            w.run();
+        }
+        const Node::Waits v4 = rb.waits();
+        check(!rb.ctx_want_bound(S) && is(v4.block, 1, 626, S, "held"),
+              "waitline: the want ended and the block is held all the same: that is what is said" + said(v4));
+    }
+    {  // own
+        OwnWait r(net, 1);
+        const std::optional<pb::PathbJob> j = r.behind(810);
+        if (!r.ok || !j) {
+            check(false, "waitline: setup (a job behind the best tip)");
+            return;
+        }
+        Node& ra = *r.a.relay;
+        r.hidden.insert(j->body.blob.prev_id);
+        (void)ra.own_share(*j, 810, pb::Hash32{}, 7);
+        r.w.run();
+        r.h.now += 3;
+        const Node::Waits v = ra.waits();
+        check(v.own == 1 && v.block.ids == 1 && v.block.oldest == j->body.blob.prev_id && v.block.age_ms == 3000,
+              "waitline: an own receipt that waits counts, and so does the block it waits for" + said(v));
+    }
+    {  // came
+        GoneTip g;
+        g.h.mon_tip = g.height - 1;
+        if (!g.ok) {
+            check(false, "waitline: setup (a best tip whose Monero block A does not hold)");
+            return;
+        }
+        Node& ra = *g.a.relay;
+        g.gone.insert(g.net.rows.rows.at(g.block).prev_id);
+        const bool lacks = g.waits(g.a.node);
+        ra.test_defer_headers(g.w.id(g.a.node, g.b.node), pb::PathbNode::HeaderOwner::Tip,
+                              g.h[g.a.node].tree().genesis().id, seq32(0x50), g.block);
+        const Node::Waits c0 = ra.waits();
+        g.seconds(ra, 2);
+        const Node::Waits c1 = ra.waits();
+        check(lacks && is(c0.page, 1, 0, g.block, "unasked") && ra.ctx_wants() == 2 && g.sent == 0 &&
+                      is(c1.page, 1, 2, g.block, "came"),
+              "waitline: a block that came and stands on one that is missing is said to have come, not to be asked for" +
+                      said(c1));
+    }
+    {  // page, pair, unnamed
+        Harness h(net);
+        FakeWire w;
+        std::set<pb::Hash32> hidden, below;
+        const HiddenRows hrows(net.rows, hidden), brows(net.rows, below);
+        const pb::FollowerBranchView hview(hrows), bview(brows);
+        const auto alone = [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; };
+        KatRelay a = kat_relay(h, w, table0(net), true);
+        bool ok = true;
+        for (int i = 0; i < 8; ++i) {
+            if (i % 3 == 0) h.tick_monero();
+            ok = ok && mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), 2100 + static_cast<std::uint32_t>(i));
+        }
+        const std::optional<pb::Hash32> c1 = h[a.node].store().best_at(1);
+        const pb::CarrierBodyV3* b1 = c1 ? h[a.node].bodies().get(*c1) : nullptr;
+        const pb::CarrierBodyV3* bt = h[a.node].bodies().get(h[a.node].tree().best().id);
+        const std::optional<pb::BranchBlock> top = bt ? pb::FollowerBranchView(net.rows).block(bt->own.blob.prev_id) : std::nullopt;
+        if (!ok || b1 == nullptr || !top || top->height <= kAnchorH + 30) {
+            check(false, "waitline: setup (A's chain)");
+            return;
+        }
+        const pb::Hash32 X = b1->own.blob.prev_id;
+        hidden.insert(X);
+        KatRelay j = kat_relay(h, w, table0(net), false, false, alone, nullptr, hide_blocks(hidden, hview), true);
+        Node& rj = *j.relay;
+        w.connect(0, 1);
+        w.run();
+        h.now += 5;
+        const Node::Waits p1 = rj.waits();
+        check(is(p1.page, 1, 5, X, "wanted") && p1.page.begun >= 1 && p1.page.begun == rj.stats().headers_ctx_deferred.load() &&
+                      nothing(p1.block) && nothing(p1.pair),
+              "waitline: a header reply that stopped at a block waits for it" + said(p1));
+        for (int k = 0; k < 125; ++k) {  // 625 s
+            h.now += 5;
+            rj.tick();
+            w.run();
+        }
+        const pb::Hash32 g = h[j.node].tree().genesis().id;
+        rj.test_defer_headers(1, pb::PathbNode::HeaderOwner::Tip, g, seq32(0x50), X);
+        rj.test_defer_headers(1, pb::PathbNode::HeaderOwner::Tip, g, seq32(0x51), seq32(0x78), seq32(0x90));  // object gone
+        const Node::Waits p2 = rj.waits();
+        check(p2.page.ids == 1 && p2.page.oldest == X && p2.page.age_ms == 630000,
+              "waitline: replies on one block are one wait, from the first; one for an object that is gone is none" + said(p2));
+        check(std::string(p2.page.word) == "gave-up",
+              "waitline: a want that ended without its block is said to have given up" + said(p2));
+
+        const std::optional<pb::JoinStep> s1 = rj.join_step();
+        w.run();
+        const bool on_x = s1 && s1->report && s1->report->end == pb::AttemptEnd::NotServed && s1->report->unresolved_pr &&
+                          *s1->report->unresolved_pr == X;
+        for (int k = 0; k < 20; ++k) {
+            h.now += 5;
+            rj.tick();
+            w.run();
+            (void)rj.join_step();
+            w.run();
+        }
+        const Node::Waits p3 = rj.waits();
+        check(on_x && is(p3.pair, 1, 100, X, "wanted") && p3.pair.begun == 1,
+              "waitline: the pair of an attempt that ended on a block waits for it from that end on" + said(p3));
+        check(on_x && p3.unnamed == 0, "waitline: an attempt that ended on a block it names is not counted as unnamed" + said(p3));
+        KatRelay c = kat_relay(h, w, table0(net), true);  // a new Path B peer
+        w.connect(2, 1);
+        w.run();
+        const std::optional<pb::JoinStep> s2 = rj.join_step();
+        w.run();
+        h.now += 2;
+        const Node::Waits p4 = rj.waits();
+        check(s2 && s2->report && s2->report->end == pb::AttemptEnd::NotServed && is(p4.pair, 1, 2, X, "wanted") &&
+                      p4.pair.begun == 2,
+              "waitline: a pair let go that ends on the block again is a new wait" + said(p4));
+        (void)c;
+
+        const pb::Hash32 gap = mon_block(top->height - 30);
+        below.insert(gap);
+        KatRelay u = kat_relay(h, w, table0(net), false, /*failed=*/true, alone, nullptr, hide_blocks(below, bview));
+        Node& ru = *u.relay;
+        w.connect(0, 3);
+        w.run();
+        const std::optional<pb::JoinStep> s3 = ru.join_step();
+        w.run();
+        const Node::Waits q = ru.waits();
+        const bool no_name = s3 && s3->report && s3->report->end == pb::AttemptEnd::NotServed && !s3->report->unresolved_pr;
+        check(no_name && ru.ctx_want_bound(gap) && h[u.node].joiner().queue().ready() == 1 && nothing(q.pair),
+              "waitline: setup of an end without a name: the block was asked for and did not come, the pair stands ready (" +
+                      std::string(s3 && s3->report ? s3->report->what : "no attempt") + ")" + said(q));
+        check(q.unnamed == 1, "waitline: an attempt whose fetch failed and that names no block is counted" + said(q));
+    }
+    {  // seed
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        pb::NoSeedTime t;
+        std::uint64_t at_ms = 1000;
+        const auto pass = [&](std::uint64_t gone_ms) {
+            at_ms += gone_ms;
+            t.at(at_ms, rig.js);
+        };
+        pass(0);
+        pass(5000);
+        const bool none = !rig.js.has_template() && t.all_ms == 0 && t.this_ms == 0;
+        std::uint32_t tid_old = 0, tid_none = 0;
+        if (!seed_none_set(rig, tid_old, tid_none) || rig.js.has_template_seed()) {
+            check(false, "waitline: setup (a template whose parent has no seed set)");
+            return;
+        }
+        pass(6000);  // the pass that finds it
+        const bool found = t.all_ms == 0 && t.this_ms == 0;
+        pass(2000);
+        pass(3000);
+        const bool runs = t.all_ms == 5000 && t.this_ms == 5000;
+        rig.no_seed.clear();
+        const bool given = rig.pass(in_check()).late_seed && rig.js.has_template_seed();
+        pass(4000);  // the pass that finds the seed
+        const bool over = t.all_ms == 9000 && t.this_ms == 0;
+        pass(1000);
+        check(none && found, "waitline: no second is counted without a template, nor before the pass that finds no seed (" +
+                                     std::to_string(t.all_ms) + " ms in all)");
+        check(runs, "waitline: the seconds without a seed add up over the passes");
+        check(given && over && t.all_ms == 9000,
+              "waitline: the seconds without a seed end at the pass that finds the seed (" + std::to_string(t.all_ms) +
+                      " ms in all, " + std::to_string(t.this_ms) + " now)");
+    }
+    {  // line
+        Node::Waits v;
+        v.block = {2, 34999, seq32(0x40), "wanted", 7};
+        v.window = {1, 1000, seq32(0x50), "unasked", 1};
+        v.weights = {3, 2000, seq32(0x60), "held", 4};
+        v.seed = {1, 3000, seq32(0x70), "held", 2};
+        v.page = {1, 630000, seq32(0x80), "gave-up", 5};
+        v.own = 6;
+        v.refused = 8;
+        v.unnamed = 9;
+        pb::NoSeedTime t;
+        t.all_ms = 61000;
+        t.this_ms = 5000;
+        const std::string line = Node::waits_line(v, t);
+        check(line == "  waits: block=2/34s/404142434445/wanted/7 window=1/1s/505152535455/unasked/1 "
+                      "weights=3/2s/606162636465/held/4 seed=1/3s/707172737475/held/2 page=1/630s/808182838485/gave-up/5 "
+                      "pair=0/0s/-/-/0 own-waiting=6 want-no-place=8 join-unnamed=9 seedless=61s seedless-now=5s",
+              "waitline: the line by literal: '" + line + "'");
+    }
+}
+
 // seedtime: a template whose builder found no seed gets it afterwards, at each of the two places that ask again:
 //   writer  the question of template_network, in the same pass, behind the builder's
 //   late    a template held with no seed, on the next check
@@ -39951,6 +40251,7 @@ int main(int argc, char** argv) {
                                 {"seedjobmain", seedjobmain, 0},
                                 {"seedlines", seedlines, 0},
                                 {"seedlate", seedlate, 0},
+                                {"waitline", waitline, 0},
                                 {"seedtime", seedtime, 0},
                                 {"seedjobbranch", seedjobbranch, 0},
                                 {"ownseed", ownseed, 0},
