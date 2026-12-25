@@ -1292,12 +1292,25 @@ TEST_F(MwebAdvisorKat, K28_SpawnResource)
     ASSERT_TRUE(at_pop(1));
     const Copy c = copy_of(fixture(3200572));
     a.post(c.post, tag_from("peer-a"), c.raw);
+    // Files at high numbers, as a parent process can hand them down: a limit
+    // taken from the count of open files leaves free numbers below it.
+    std::vector<int> high;
+    for (int i = 0; i < 3; ++i) {
+        high.push_back(::fcntl(2, F_DUPFD_CLOEXEC, 200));
+        ASSERT_GE(high.back(), 200);
+    }
+    // The lowest free number as the limit: no file opens below it.
+    const int lowest_free = ::dup(0);
+    ASSERT_GE(lowest_free, 0) << "file 0 is not open";
+    ::close(lowest_free);
     rlimit low = old;
-    low.rlim_cur = static_cast<rlim_t>(open_fd_count() + 1);
+    low.rlim_cur = static_cast<rlim_t>(lowest_free);
     ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &low), 0);
     release_one();
     const bool parked = at_pop(2);
     ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &old), 0);
+    for (const int fd : high)
+        ::close(fd);
     ASSERT_TRUE(parked);
     auto s = a.snapshot();
     EXPECT_EQ(s.spawn_resource, 1u);
