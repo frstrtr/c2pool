@@ -5974,8 +5974,9 @@ private:
                 ++out;
                 if (s.hello_ok) outs.emplace_back(s.out_host, s.out_port);
             }
+            const std::uint64_t now_tx = now_ms();  // read under pmtx_, as send_getaddr's stamp: no stamp is later
             for (const auto& [p, s] : peers_)
-                if (s.hello_ok && nowc - s.getaddr_tx_ms >= o_.addr_reask_ms) reask.push_back(p);
+                if (s.hello_ok && now_tx - s.getaddr_tx_ms >= o_.addr_reask_ms) reask.push_back(p);
         }
         std::set<std::string> skip = linked_keys();
         for (const auto& kv : linked_node_keys()) skip.insert(kv.first);
@@ -6325,11 +6326,11 @@ private:
     // rounds); a kept proof judged again at the ask pace.
     void drive_ctx() {
         const std::vector<std::uint64_t> ready = ready_peers();
-        const std::uint64_t now = now_ms();
         std::map<std::uint64_t, std::vector<Hash32>> ask;
         std::vector<Hash32> retry, local;
         {
             std::lock_guard<std::mutex> lk(cmtx_);
+            const std::uint64_t now = now_ms();  // read under cmtx_, as a want's stamps: no stamp is later
             for (auto it = ctx_local_ms_.begin(); it != ctx_local_ms_.end();)  // the looks older than the pace leave
                 it = now - it->second >= kCtxLocalMs ? ctx_local_ms_.erase(it) : std::next(it);
             for (auto it = ctx_want_.begin(); it != ctx_want_.end();) {
