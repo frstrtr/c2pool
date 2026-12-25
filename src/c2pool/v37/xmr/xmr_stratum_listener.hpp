@@ -2223,7 +2223,9 @@ private:
         }
     }
 
-    // A connection that sent no login request within login_timeout_ms is banned. Not called after the intake stop.
+    // A connection that sent no login request within login_timeout_ms is banned. What its socket holds is read right before
+    // its own verdict: a check, or the login of the one before it, can take this thread long, and a login that came meanwhile
+    // lies unread. Not called after the intake stop.
     void service_login_deadline() {
         if (m_opts.login_timeout_ms <= 0) return;
         const auto t = now();
@@ -2232,6 +2234,9 @@ private:
         for (const auto& [cid, c] : m_clients)
             if (!c.dead && !c.login_seen && t - c.connected >= limit) late.push_back(cid);
         for (std::uint64_t cid : late) {
+            do_read(cid);
+            const Client* c = live(cid);   // the read may have closed it
+            if (!c || c->login_seen) continue;
             m_stats.login_timeouts.fetch_add(1, std::memory_order_relaxed);
             ban_client(cid, "no login within " + std::to_string(m_opts.login_timeout_ms) + " ms");
         }
