@@ -4121,7 +4121,7 @@ private:
             if (!file.empty() && same(file.back(), DifficultyRow{low->row.timestamp, low->row.cumulative_difficulty})
                 && rows_.difficulty_window_ending_at(base_height, window.size(), seen)
                 && std::equal(seen.begin(), seen.end(), window.begin(), window.end(), same)
-                && same_difficulties_over_(anchor->height))
+                && same_difficulties_over_(*low))
                 return RowsUnder::AnchorFile;
         }
         rows_.seed_pre_window(base_height, window);
@@ -4131,9 +4131,9 @@ private:
     // The held blocks above the anchor whose window has rows under it, up to the tip: each one's difficulty, made again
     // from the rows that stand there now by the call that judges a side block on the same parent, is the one it is held
     // with. At most DIFFICULTY_BLOCKS_COUNT - 1 retargets, each the one that a block's connect makes.
-    bool same_difficulties_over_(std::uint64_t anchor_height) const {
-        const RowRecord* parent = rows_.by_height(anchor_height);
-        for (std::uint64_t h = anchor_height + 1; h < anchor_height + DIFFICULTY_BLOCKS_COUNT; ++h) {
+    bool same_difficulties_over_(const RowRecord& anchor) const {
+        const RowRecord* parent = &anchor;
+        for (std::uint64_t h = anchor.row.height + 1; h < anchor.row.height + DIFFICULTY_BLOCKS_COUNT; ++h) {
             const RowRecord* block = rows_.by_height(h);
             if (block == nullptr) break;   // above the tip
             U128        d{};
