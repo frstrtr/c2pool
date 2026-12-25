@@ -73,7 +73,9 @@ resumed once from a TLC checkpoint). It is not a floor.
 The `.github/workflows/tla-model-check.yml` lane runs both scripts on every PR
 that touches `proto/tla/**` (a pinned, sha256-verified `tla2tools.jar`), nightly
 and on manual dispatch; `TLC_LONG=1` (nightly and manual dispatch) applies to
-`check-ratchet.sh` only.
+`check-ratchet.sh` only. A pull request that changes a model gets one long run
+by hand on its head before it is READY (`gh workflow run tla-model-check.yml
+--ref <branch>`), since its own runs leave the long configs out.
 
 Owed-sign checks (revision 2: base-red, spec GREEN, three negative controls, two
 reachability witnesses) in one go, one verdict line per run:
