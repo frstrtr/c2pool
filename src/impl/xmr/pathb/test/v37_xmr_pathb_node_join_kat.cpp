@@ -48,6 +48,14 @@
 //              with the lowest of them gone it cannot: the chain asks for no
 //              row more than that join reads. For its first 1,152 shares the
 //              node keeps the rows of before too (shutout);
+//   anchorstop a new node in a young pool, its own Monero chain begun 60 blocks
+//              under the pool's starting block; stopped above that block and
+//              started again from its save, it joins as one that never
+//              stopped;
+//   anchorunder a new node's own Monero chain begun 60, 59 and no blocks under
+//              the pool's starting block: the first joins, the others end on
+//              the weights of the block 60 under it, which their rows do not
+//              have;
 //   x1         a joined node: a fork at or below x1 (above the journal base)
 //              takes the joiner path by a body and by headers;
 //   twogroups  a pool parted for some nine hours: full and joined nodes on both
@@ -148,6 +156,8 @@
 #include <tuple>
 #include <cstdio>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <set>
@@ -155,9 +165,14 @@
 #include <utility>
 #include <vector>
 
+#include <unistd.h>
+
+#include "c2pool/v37/xmr/pathb/pathb_follower_rows.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_relay_node.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_startup.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_status.hpp"
+#include "impl/xmr/native/chain/xmr_chain_index.hpp"
+#include "impl/xmr/native/node/xmr_chain_boot.hpp"
 
 #include "pathb_kat_join.hpp"
 #include "pathb_kat_node.hpp"
@@ -174,6 +189,7 @@ struct PathbNodeTestAccess {
 
 using namespace pathb_kat;
 namespace pb = ::c2pool::xmr::pathb;
+namespace nat = ::c2pool::xmr::native;
 
 namespace {
 
@@ -993,6 +1009,281 @@ void shutout() {
     const bool there = near && feed(L + kJ, L + kJ);
     check(near && stands && there && n.monero_rows_floor() == n.chain_rows_floor() && n.monero_rows_floor().value_or(0) >= own,
           "shutout: the floor of before stands for 1,151 shares and ends by itself at the next one");
+}
+
+// ---------------------------------------------------------------------------
+// anchorstop, anchorunder: where a new node's own Monero chain begins. The node walks that chain up from the anchor file of
+// its release: the program's index and follower rows, begun, saved and resumed on the program's own path (ChainBoot), over
+// real blocks that have the net's times and difficulty. The pool's shares stand on the net's ids, so what the program's rows
+// answer after the walk is put under the net's id of each height (MonSide::show), and the joining node reads that. This rig
+// has no fetch of a Monero context: a join that misses a row ends there.
+
+// The net's main row at a height.
+pb::BranchBlock net_row(const KatNet& net, std::uint64_t h) {
+    return h <= kAnchorH ? net.rows.below.at(h) : net.rows.rows.at(mon_block(h));
+}
+
+// The Monero blocks that one node walks, from its anchor up; the first one stands on the net's block below it.
+struct MonChain {
+    std::uint64_t anchor;
+    std::vector<nat::BlockEntry> blocks;  // [k] at anchor + k
+    std::vector<nat::Hash> ids;
+
+    MonChain(std::uint64_t from, std::uint64_t to) : anchor(from) {
+        nat::Hash prev = mon_block(from - 1);
+        for (std::uint64_t h = from; h <= to; ++h) {
+            blocks.push_back(block(prev, h));
+            nat::EvaluatedBlock ev;
+            std::string why;
+            const bool ok = nat::evaluate_block(blocks.back(), ev, why) == nat::EvalStatus::Ok;
+            prev = ok ? ev.input.identity.id : nat::Hash{};
+            ids.push_back(prev);
+        }
+    }
+    const nat::Hash& id(std::uint64_t h) const { return ids[static_cast<std::size_t>(h - anchor)]; }
+
+    // The block of v37_xmr_pathb_behind_kat: one coinbase output at the tail reward, no transactions.
+    static nat::BlockEntry block(const nat::Hash& prev, std::uint64_t h) {
+        nat::BlockEntry e;
+        std::vector<std::uint8_t>& b = e.block_blob;
+        const auto v = [&b](std::uint64_t x) { nat::blob_write_varint(b, x); };
+        v(nat::MAX_IMPLEMENTED_HF_VERSION);
+        v(nat::MAX_IMPLEMENTED_HF_VERSION);
+        v(mon_ts(h));
+        b.insert(b.end(), prev.begin(), prev.end());
+        for (int i = 0; i < 4; ++i) b.push_back(static_cast<std::uint8_t>((h >> (8 * i)) & 0xff));  // the nonce
+        v(2);
+        v(h + pb::CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW);
+        v(1);
+        b.push_back(nat::TX_IN_GEN);
+        v(h);
+        v(1);
+        v(kReward);
+        b.push_back(nat::TX_OUT_TO_TAGGED_KEY);
+        for (std::uint64_t i = 0; i < 32; ++i) b.push_back(static_cast<std::uint8_t>(0x10 + ((i + h) & 0x3f)));
+        b.push_back(static_cast<std::uint8_t>(h & 0xff));  // the view tag
+        v(33);                                             // the extra: a public key
+        b.push_back(0x01);
+        for (int i = 0; i < 32; ++i) b.push_back(static_cast<std::uint8_t>(0x40 + i));
+        b.push_back(0x00);
+        v(0);
+        return e;
+    }
+
+    // The release's anchor file at this chain's first block: the net's 735 rows that end there, its weights.
+    bool write_anchor(const KatNet& net, const std::string& path) const {
+        nat::AnchorBundle b;
+        b.network = nat::to_string(nat::XmrNet::Regtest);
+        b.height = anchor;
+        b.id = ids.front();
+        b.prev_id = mon_block(anchor - 1);
+        b.timestamp = mon_ts(anchor);
+        b.major_version = nat::MAX_IMPLEMENTED_HF_VERSION;
+        const pb::RowWeights w = net.rows.w.at(mon_block(anchor));
+        b.already_generated_coins = w.agc_after;
+        const std::uint64_t seed = nat::rx_seedheight(anchor + 1);
+        b.seed_ids.emplace_back(seed, mon_block(seed));
+        for (std::uint64_t h = anchor + 1 - nat::ANCHOR_DIFFICULTY_WINDOW; h <= anchor; ++h) {
+            const pb::BranchBlock r = net_row(net, h);
+            b.difficulty_window.emplace_back(r.timestamp, r.cumulative_difficulty);
+        }
+        b.cumulative_difficulty = b.difficulty_window.back().second;
+        b.short_term_weights.assign(nat::ANCHOR_SHORT_TERM_WEIGHTS, w.z_child);
+        b.long_term_weights.assign(nat::ANCHOR_LONG_TERM_WEIGHTS, w.ltem_child);
+        b.digest = nat::anchor_digest(b);
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f << nat::write_anchor_inc(b, "node join KAT");
+        f.close();
+        return !f.fail();
+    }
+};
+
+// One life of a node's Monero side, as the program builds it.
+struct MonSide {
+    nat::NoPowSource pow;
+    nat::ChainIndex idx;
+    nat::rt::ChainBoot boot;
+    pb::PathbFollowerRows rows;
+
+    static nat::ChainIndexOptions options() {
+        nat::ChainIndexOptions o;
+        o.net = nat::XmrNet::Regtest;
+        o.require_pow = false;
+        return o;
+    }
+    explicit MonSide(const std::string& table)
+        : idx(options(), pow), boot(idx, nat::rt::BootMode::Anchor, nat::Hash{}, nat::XmrNet::Regtest), rows(table) {
+        idx.subscribe_rows([this](const nat::ConsensusState& st, const nat::ChainRow& row, bool seeded) {
+            rows.on_row(st, row, seeded);
+        });
+        rows.bind(&idx);
+    }
+    MonSide(const MonSide&) = delete;
+    MonSide& operator=(const MonSide&) = delete;
+
+    std::uint64_t tip() const {
+        const auto t = idx.tip();
+        return t ? t->height : 0;
+    }
+    // The start: the anchor file, the network's word on its block, then the save of the life before (null: none).
+    bool start(const MonChain& c, const std::string& anchor_file, const std::vector<std::uint8_t>* save, std::string& why) {
+        if (!boot.boot_from_anchor(anchor_file, nat::XmrNet::Regtest, {}, why)) return false;
+        std::vector<nat::BlockEntry> served;
+        served.push_back(c.blocks.front());
+        boot.on_objects(nat::PeerRef{}, std::move(served), std::vector<nat::Hash>{}, c.anchor + 1);
+        if (!boot.serving_ready()) {
+            why = "the anchor block is not confirmed";
+            return false;
+        }
+        return save == nullptr || boot.resume_from_snapshot(*save, why);
+    }
+    bool walk(const MonChain& c, std::uint64_t to, std::string& why) {
+        for (std::uint64_t h = tip() + 1; h <= to; ++h) {
+            const nat::OfferResult r = idx.offer_block(nullptr, c.blocks[static_cast<std::size_t>(h - c.anchor)], false);
+            if (r.outcome == nat::OfferOutcome::Connected) continue;
+            why = "block " + std::to_string(h) + " not connected: " + r.why;
+            return false;
+        }
+        return true;
+    }
+    // What the rows answer, under the net's ids: the held blocks with their weights, and the rows by height that a window
+    // ending at the anchor reads.
+    void show(const MonChain& c, KeptRows& out) const {
+        KatMoneroRows& r = out.rows;
+        r.rows.clear();
+        r.below.clear();
+        r.w.clear();
+        const auto named = [](pb::BranchBlock b) {
+            b.id = mon_block(b.height);
+            b.prev_id = mon_block(b.height - 1);
+            return b;
+        };
+        for (std::uint64_t h = c.anchor; h <= tip(); ++h) {
+            if (const std::optional<pb::BranchBlock> b = rows.block(c.id(h))) r.rows[mon_block(h)] = named(*b);
+            if (const std::optional<pb::RowWeights> w = rows.weights(c.id(h))) r.w[mon_block(h)] = *w;
+        }
+        for (std::uint64_t h = c.anchor + 1 - nat::ANCHOR_DIFFICULTY_WINDOW; h <= c.anchor; ++h)
+            if (const std::optional<pb::BranchBlock> b = rows.block_at_or_below_anchor(h)) r.below[h] = *b;
+        r.anchor_row = named(rows.anchor());
+        r.tip = mon_block(tip());
+    }
+};
+
+// A new node's join of a's pool, over a Monero chain of its own that begins `under` blocks under the pool's starting block
+// and ends one block above a's tip. `stopped`: half way up it is stopped and started again from its save.
+struct NewNode {
+    bool walked = false;                // its starts, its save and its walk went through
+    bool same = false;                  // the rows it reads are the net's, block for block from its anchor up
+    std::uint64_t stop = 0, tip = 0;    // where it stopped, and where it stood when it was started again
+    std::uint64_t oldest = 0, low = 0;  // its oldest block, and the lowest row by height that it reads without a gap
+    bool joined = false, young = false;
+    pb::AttemptEnd end = pb::AttemptEnd::Completed;
+    std::optional<pb::Missing> missing;
+    std::string text = "no attempt";
+};
+NewNode new_node(const KatNet& net, const KatNode& a, std::uint64_t under, bool stopped) {
+    NewNode o;
+    const std::uint64_t from = kPoolH - under, to = h_pos(a.store.tip_pos()) + 1;
+    const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() / ("v37-xmr-node-join-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    const std::string anchor = (dir / "anchor.inc").string(), table = (dir / "row_weights").string();
+    const MonChain chain(from, to);
+    KeptRows kept(net);
+    {
+        std::vector<std::uint8_t> save;
+        std::string why = "the anchor file is not written";
+        bool went = chain.write_anchor(net, anchor);
+        if (stopped) {
+            MonSide before(table);
+            o.stop = from + (to - from) / 2;
+            went = went && before.start(chain, anchor, nullptr, why) && before.walk(chain, o.stop, why) &&
+                   before.rows.save(why) && before.idx.save_snapshot(save, why);
+        }
+        MonSide now(table);
+        went = went && now.rows.load(why) && now.start(chain, anchor, stopped ? &save : nullptr, why);
+        o.tip = now.tip();
+        o.walked = went && now.walk(chain, to, why);
+        std::filesystem::remove_all(dir);
+        if (!o.walked) {
+            o.text = why;
+            return o;
+        }
+        now.show(chain, kept);
+    }
+    o.oldest = kept.rows.anchor_row.height;
+    o.low = o.oldest;
+    while (kept.rows.below.count(o.low - 1) != 0) --o.low;
+    o.same = kept.rows.rows.size() == to - from + 1;
+    for (const auto& [id, b] : kept.rows.rows) {
+        const pb::BranchBlock r = net_row(net, b.height);
+        o.same = o.same && b.timestamp == r.timestamp && b.cumulative_difficulty == r.cumulative_difficulty &&
+                 kept.view.weights_at(id).has_value() && kept.view.weights_at(id) == a.mon.weights_at(id);
+    }
+    for (const auto& [h, b] : kept.rows.below) {
+        const pb::BranchBlock r = net_row(net, h);
+        o.same = o.same && b.timestamp == r.timestamp && b.cumulative_difficulty == r.cumulative_difficulty;
+    }
+    Harness h(net);
+    h.nodes.push_back(server_from(h, a, kJ, 0));
+    h.mon_tip = to;
+    const Joining jn = joining_node(h, net, kJ, &kept);
+    (void)h.hello(jn.j, 0);
+    const pb::JoinStep st = h[jn.j].run_join();
+    o.joined = st.switched && h[jn.j].tree().best().id == a.store.best_tip();
+    o.young = h[jn.j].joined() != nullptr && h[jn.j].joined()->young;
+    if (st.report) {
+        o.end = st.report->end;
+        o.missing = st.report->missing;
+        o.text = rep_desc(*st.report);
+    }
+    o.text += " (its rows by height reach " + std::to_string(kPoolH - o.low) + " blocks under the starting block)";
+    return o;
+}
+
+// anchorstop: 1,152 shares, twelve a Monero block, so the pool stands 97 blocks above its starting block, and the anchor 60
+// under it (the depth at which the first window reads its weights). Half way up the node stands 19 blocks above the starting
+// block. The first share's window ends at the starting block and reads 734 rows under it, from the anchor down by height; a
+// stop at or under the starting block would not touch these.
+void anchorstop() {
+    const auto t0 = std::chrono::steady_clock::now();
+    const JoinNet net(rows_for(kJ));
+    KatNode a(net, kJ);
+    grow(a, kJ);
+    constexpr std::uint64_t UNDER = pb::CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW;
+    const NewNode on = new_node(net, a, UNDER, false), again = new_node(net, a, UNDER, true);
+    check(on.walked && on.same && on.joined && on.young,
+          "anchorstop: a new node that never stopped joins the young pool: " + on.text);
+    check(again.walked && again.same && again.stop > kPoolH && again.tip == again.stop && again.oldest == kPoolH - UNDER,
+          "anchorstop: another one, stopped above the starting block, goes on from its save over the same blocks (stopped at " +
+                  std::to_string(again.stop) + ", started at " + std::to_string(again.tip) + "): " + again.text);
+    check(again.joined && again.young, "anchorstop: and it joins as the one that never stopped does: " + again.text);
+    std::printf("  anchorstop: %.1f s; never stopped: %s; stopped at %llu: %s\n", secs_since(t0), on.text.c_str(),
+                static_cast<unsigned long long>(again.stop), again.text.c_str());
+}
+
+// anchorunder: the chain of `young` (600 shares), the node never stopped. The first share's window reads its weights 60
+// blocks under the starting block, and a node has weights from its anchor up: 60 under is the highest anchor that will do.
+void anchorunder() {
+    const auto t0 = std::chrono::steady_clock::now();
+    const JoinNet net(900);
+    KatNode a(net, kJ);
+    grow(a, 600);
+    constexpr std::uint64_t UNDER = pb::CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW;
+    const NewNode at60 = new_node(net, a, UNDER, false), at59 = new_node(net, a, UNDER - 1, false),
+                  at0 = new_node(net, a, 0, false);
+    check(at60.walked && at60.same && at59.walked && at59.same && at0.walked && at0.same,
+          "anchorunder: three nodes walk up from their anchors over the net's blocks: " + at60.text + "; " + at59.text + "; " +
+                  at0.text);
+    check(at60.joined && at60.young, "anchorunder: the anchor 60 blocks under the starting block: it joins: " + at60.text);
+    const auto no_weights = [](const NewNode& n) {
+        return n.walked && !n.joined && n.end == pb::AttemptEnd::NotServed && n.missing == pb::Missing::MissingWeights &&
+               n.text.find("the weights of a held Monero block, not recorded") != std::string::npos;
+    };
+    check(no_weights(at59), "anchorunder: 59 blocks under it: the join ends on the weights: " + at59.text);
+    check(no_weights(at0), "anchorunder: at the starting block: the join ends on the weights: " + at0.text);
+    std::printf("  anchorunder: %.1f s; 60 under: %s; 59 under: %s; at it: %s\n", secs_since(t0), at60.text.c_str(),
+                at59.text.c_str(), at0.text.c_str());
 }
 
 // ---------------------------------------------------------------------------
@@ -5670,6 +5961,8 @@ int main(int argc, char** argv) {
                                 {"splitrows", splitrows, 50},
                                 {"joinagain", joinagain, 60},
                                 {"shutout", shutout, 150},
+                                {"anchorstop", anchorstop, 12},
+                                {"anchorunder", anchorunder, 8},
                                 {"x1", x1, 82},
                                 {"reask", reask, 25},
                                 {"adoptbelow", adoptbelow, 27},

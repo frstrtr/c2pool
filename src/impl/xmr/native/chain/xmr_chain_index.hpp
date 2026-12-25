@@ -695,6 +695,16 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return rows_.pre_window_row(h);
     }
+    // Whose difficulty rows stand under the oldest block a loaded image brought (load_snapshot).
+    enum class RowsUnder : std::uint8_t {
+        Image,          // the image's own window, which ends at its base
+        AnchorFile,     // the anchor file's rows, which end at the anchor
+        FileDiffers,    // the image's own window: the anchor file's rows do not go with the image
+    };
+    RowsUnder rows_under() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return rows_under_;
+    }
 
     void subscribe_txs(TxEventSink sink) override {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1532,11 +1542,13 @@ public:
         return save_snapshot_locked_(out, why);
     }
 
-    bool load_snapshot(const std::vector<std::uint8_t>& in, std::string& why) {
+    // `anchor`: the bundle this node booted from, or nullptr. Its difficulty rows go under an image whose oldest block is
+    // that anchor (seed_rows_under_); rows_under() says which rows the load took.
+    bool load_snapshot(const std::vector<std::uint8_t>& in, std::string& why, const AnchorBundle* anchor = nullptr) {
         bool ok;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            ok = load_snapshot_locked_(in, why);
+            ok = load_snapshot_locked_(in, why, anchor);
         }
         flush_events_();
         return ok;
@@ -3897,7 +3909,7 @@ private:
         return true;
     }
 
-    bool load_snapshot_locked_(const std::vector<std::uint8_t>& in, std::string& why) {
+    bool load_snapshot_locked_(const std::vector<std::uint8_t>& in, std::string& why, const AnchorBundle* anchor) {
         if (in.size() < 40) { why = "snapshot is too short"; return false; }
         const std::size_t body_len = in.size() - 32;
         anchor_hash::Sha256 hh;
@@ -4077,6 +4089,7 @@ private:
             push_long_mirror_(co.row.long_term_weight);
             cache_entry_locked_(co.row.id, a.entry, ev.input.parsed.tx_hashes);
         }
+        rows_under_ = seed_rows_under_(base.row.height, dwin, anchor);
         // COLD-BOOT-3: where this process resumed (the resume latch of the pacing).
         resumed_tip_ = rows_.tip_height();
         // A resume is not a re-verification: the events it would raise describe a
@@ -4085,6 +4098,51 @@ private:
         queued_tx_events_.clear();
         update_synced_locked_();
         why.clear();
+        return true;
+    }
+
+    // The difficulty rows under the held ones. The image's own window ends at its base. When the oldest held row is the
+    // anchor this node booted from, height and id, the anchor file's rows end there and the held rows go on from it: a
+    // branch from any block since the anchor is judged as by an index that never stopped. The file's rows are taken only
+    // when they end in the anchor's own row and, with the held rows over them, give the image's window back row for row
+    // and each held block the difficulty it is held with (same_difficulties_over_); otherwise the image's window stays.
+    // Asked when the image's blocks are all in: their rows are held then, and the oldest one may have left.
+    RowsUnder seed_rows_under_(std::uint64_t base_height, const std::vector<DifficultyRow>& window, const AnchorBundle* anchor) {
+        const RowRecord* low = anchor ? rows_.by_height(anchor->height) : nullptr;
+        const bool from_anchor = low != nullptr && rows_.oldest_height() == anchor->height && low->row.id == anchor->id;
+        if (from_anchor) {
+            const auto same = [](const DifficultyRow& a, const DifficultyRow& b) {
+                return a.timestamp == b.timestamp && a.cumulative_difficulty == b.cumulative_difficulty;
+            };
+            std::vector<DifficultyRow> file, seen;
+            file.reserve(anchor->difficulty_window.size());
+            for (const auto& p : anchor->difficulty_window) file.push_back(DifficultyRow{p.first, p.second});
+            rows_.seed_pre_window(anchor->height, file);
+            if (!file.empty() && same(file.back(), DifficultyRow{low->row.timestamp, low->row.cumulative_difficulty})
+                && rows_.difficulty_window_ending_at(base_height, window.size(), seen)
+                && std::equal(seen.begin(), seen.end(), window.begin(), window.end(), same)
+                && same_difficulties_over_(anchor->height))
+                return RowsUnder::AnchorFile;
+        }
+        rows_.seed_pre_window(base_height, window);
+        return from_anchor ? RowsUnder::FileDiffers : RowsUnder::Image;
+    }
+
+    // The held blocks above the anchor whose window has rows under it, up to the tip: each one's difficulty, made again
+    // from the rows that stand there now by the call that judges a side block on the same parent, is the one it is held
+    // with. At most DIFFICULTY_BLOCKS_COUNT - 1 retargets, each the one that a block's connect makes.
+    bool same_difficulties_over_(std::uint64_t anchor_height) const {
+        const RowRecord* parent = rows_.by_height(anchor_height);
+        for (std::uint64_t h = anchor_height + 1; h < anchor_height + DIFFICULTY_BLOCKS_COUNT; ++h) {
+            const RowRecord* block = rows_.by_height(h);
+            if (block == nullptr) break;   // above the tip
+            U128        d{};
+            std::string why;
+            if (!branch_difficulty_locked_(parent->row.id, h - 1, hf_rules_version(block->row.major_version), d, why)
+                || !(d == block->row.difficulty))
+                return false;
+            parent = block;
+        }
         return true;
     }
 
@@ -4142,6 +4200,7 @@ private:
 
     std::vector<std::pair<std::uint64_t, Hash>> checkpoints_;
     Hash anchor_id_{};
+    RowsUnder rows_under_ = RowsUnder::Image;   // of the last load
 
     std::map<Key, CachedEntry> entries_;
     std::deque<Key>            entry_order_;
