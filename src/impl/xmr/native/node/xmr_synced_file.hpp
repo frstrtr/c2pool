@@ -48,8 +48,10 @@
 #include <cerrno>
 #include <climits>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <system_error>
 
@@ -172,6 +174,14 @@ struct SyncedFileSys {
     void remove(const std::string& path) {
         std::error_code ec;
         std::filesystem::remove(path, ec);
+    }
+
+    // The bytes this user can still write on the file system that holds `path`; no limit where it does not say.
+    std::uint64_t room(const std::string& path) {
+        const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+        std::error_code ec;
+        const std::filesystem::space_info s = std::filesystem::space(parent.empty() ? std::filesystem::path(".") : parent, ec);
+        return ec ? std::numeric_limits<std::uint64_t>::max() : static_cast<std::uint64_t>(s.available);
     }
 
     // Called before a file that could not be read is looked at once more. Nothing is done here: a test sees it.

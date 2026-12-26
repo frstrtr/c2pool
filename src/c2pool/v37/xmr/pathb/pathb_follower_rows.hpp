@@ -769,6 +769,14 @@ private:
     ::c2pool::xmr::native::rt::WorkerLoop loop_{"rows-save"};
 };
 
+// The rows' own save as whoever makes one apart from a snapshot makes it: RowsSaver, and the end of a pool's start. `kept`:
+// the node keeps a snapshot it could not take (NativeNode::keeps_a_snapshot). The rows of its walk are of other heights
+// than that snapshot and would leave it without its own, so nothing is written then, and that is no failure. `rows`
+// outlives it.
+inline RowsSaver::Save rows_save_beside(PathbFollowerRows& rows, std::function<bool()> kept) {
+    return [&rows, kept = std::move(kept)](std::string& why) { return kept() || rows.save(why); };
+}
+
 // What the native node calls before it writes a snapshot (NativeNodeConfig::before_snapshot), on the snapshot's loop: the
 // rows recorded since the last save go to the disk first. A save that fails is said each time and holds nothing up: the
 // snapshot is written all the same. That a directory cannot be synced is for RowsSaver to say. `rows` outlives the node.

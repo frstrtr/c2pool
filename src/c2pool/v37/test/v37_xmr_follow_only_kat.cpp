@@ -724,6 +724,14 @@ void lines() {
                   "p2p-first", 13ull, 5ull, 8ull, 4ull);
     want_s.emplace_back(b);
     check(pb::kept_status_lines(v) == want_s, "lines: good-citizen, txpool, wire RPC, rpc_on_find_path in master's formats");
+    pb::KeptStatusValues off = v;
+    off.txpool_rings_off = true;
+    std::vector<std::string> want_off = want_s;
+    want_off[1] += " rings=OFF";
+    check(pb::kept_status_lines(off) == want_off, "lines: the txpool line says it while the node checks no rings, and says nothing else");
+    off.txpool_damaged_parts = 2;
+    want_off[1] += " damaged_parts=2";
+    check(pb::kept_status_lines(off) == want_off, "lines: and how many parts of its output set are damaged");
     // the follow-only witness: no pool transport, no daemon endpoint
     const std::vector<std::string> w0 = pb::kept_status_lines(pb::KeptStatusValues{});
     check(w0.size() == 4 && w0[2].rfind("  wire RPC to monerod: TOTAL=0 = template-path 0 ", 0) == 0
