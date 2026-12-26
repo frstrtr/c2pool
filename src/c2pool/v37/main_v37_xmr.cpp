@@ -2095,7 +2095,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         //    a Monero tip, the source's prev_id, or (behind the refresh throttle) the source's epoch or no template
         //    held; a status other than Ok and NoTemplate clears the job source (LateCheck pauses it). 3a': the lane state
         //    (HOLD, FORK-FUSE, a launch order that cannot count again, a late node's wait, a program without the pool's
-        //    new rules); a launch order that waits clears the job source. The --mine hits drained, whatever the gate
+        //    new rules, this node's data broken); a launch order that waits clears the job source. The --mine hits
+        //    drained, whatever the gate
         //    says. 3b: one carried-list tick (one build) on the template made this pass, or on the held one on a NoTemplate pass or a check (the throttle
         //    passed, nothing else due): the made template set with its list, the held one re-issued when its list
         //    changed; a subject off the best tip voids the list (a made template is dropped, the next pass attempts).
@@ -2187,7 +2188,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                             pb::launch_reason_text(nv.launch).c_str());
             const LaneSuspendState::Edge edge =
                     lane_state.update(nv.hold.hold, fork_fuse, launch_state == LaunchJobs::Over, nv.hold.late,
-                                      nv.hold.outdated, nv.room && !nv.room->failed);
+                                      nv.hold.outdated, nv.room && !nv.room->failed, nv.poisoned);
             if (lane_state.late_wait(nv.hold.late, nv.hold.late_from, nv.hold.late_s, unix_now_s()))
                 std::printf("%s\n", LaneSuspendState::late_line(lane_state.late_since).c_str());
             if (edge.suspend_edge || edge.resume_edge)
@@ -2197,6 +2198,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             if (edge.added & LaneSuspendState::kLaunchOver)
                 std::printf("launch: the jobs at the first position are withdrawn and the miners' connections closed: %s\n",
                             pb::launch_reason_text(nv.launch).c_str());
+            if (edge.added & LaneSuspendState::kBroken) std::printf("%s\n", LaneSuspendState::broken_line().c_str());
             if (nv.hold.hold && edge.suspend_edge)
                 std::printf("HOLD: epoch %u, x=%llu, H_act %llu: rules-behind -> upgrade\n",
                             static_cast<unsigned>(nv.hold.epoch_cur), static_cast<unsigned long long>(nv.hold.x),
@@ -2387,11 +2389,13 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                                 ? std::nullopt
                                 : pb::status_behind_line(nv.share_on, tipm ? tipm->height : 0, P.fresh_max))
                 std::printf("%s\n", bl->c_str());
-            if (const std::optional<std::string> cl = pb::status_comparison_line(nv.comparison))
+            // A node whose data is broken goes on after a restart alone: no line says that something ends by itself then.
+            if (const std::optional<std::string> cl = nv.poisoned ? std::nullopt : pb::status_comparison_line(nv.comparison))
                 std::printf("%s\n", cl->c_str());
-            if (lane_state.late_since != 0)
+            if (lane_state.late_since != 0 && !nv.poisoned)
                 std::printf("%s\n", LaneSuspendState::late_line(lane_state.late_since).c_str());
-            if (nv.room) std::printf("  %s\n", pb::store_room_line(*nv.room).c_str());
+            if (nv.room && (nv.room->failed || !nv.poisoned))
+                std::printf("  %s\n", pb::store_room_line(*nv.room).c_str());
             if (nv.hold.unknown_at || nv.hold.outdated)
                 std::printf("  %s\n",
                             pb::unknown_rules_line(nv.hold.unknown_at, nv.pos, P.carrier_interval_s, nv.hold.outdated).c_str());
@@ -2656,9 +2660,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             w.pathb.pending_ids = nv.pending_ids;
             w.pathb.repended_last_switch = nv.sw.last_repended;
             w.pathb.switches = nv.sw.switches;
-            w.pathb.template_status = nv.room                      ? pb::store_room_line(*nv.room)
-                                      : lane_state.late_since != 0 ? LaneSuspendState::late_line(lane_state.late_since)
-                                                                 : tstatus_word();
+            w.pathb.template_status = nv.room && (nv.room->failed || !nv.poisoned) ? pb::store_room_line(*nv.room)
+                                      : lane_state.late_since != 0 && !nv.poisoned
+                                              ? LaneSuspendState::late_line(lane_state.late_since)
+                                              : tstatus_word();
             w.pathb.hold = nv.hold.hold;
             w.pathb.fork_fuse = fork_fuse;
             w.pathb.template_kept = template_kept;

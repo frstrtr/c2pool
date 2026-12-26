@@ -23,7 +23,15 @@
 //   outdated   the pool's miners voted in rules this program does not know, and
 //              the next position is under them, or a heavier chain under them was
 //              seen: no template; the node goes on relaying and judging by the
-//              rules it has.
+//              rules it has;
+//   no_room    too little free disk to take over the pool's chain with the old
+//              shares that this node keeps: no template; nothing is broken, and
+//              the cause falls by itself when there is room;
+//   broken     this node's data is broken: a write of its store failed, or a
+//              placement in memory did not hold together. It judges and builds
+//              nothing more, and nothing mends it while it runs: this cause
+//              never falls, only the next start opens the lane.
+// Each closes the lane at the pass that sees it; none of them waits.
 // Every cause is counted on its own rising edge, whether or not the lane was
 // already suspended, and the active cause set is reported with the edge.
 // ===========================================================================
@@ -71,7 +79,9 @@ constexpr LaunchJobs launch_jobs(LaunchJobs was, bool first, bool counts, bool a
 constexpr bool launch_jobs_gone(LaunchJobs s) { return s != LaunchJobs::Stand; }
 
 struct LaneSuspendState {
-    enum Cause : unsigned { kHold = 1u, kForkFuse = 2u, kLaunchOver = 4u, kLate = 8u, kOutdated = 16u, kNoRoom = 32u };
+    enum Cause : unsigned {
+        kHold = 1u, kForkFuse = 2u, kLaunchOver = 4u, kLate = 8u, kOutdated = 16u, kNoRoom = 32u, kBroken = 64u
+    };
 
     struct Edge {
         bool     suspend_edge = false;   // the lane went from served to suspended
@@ -82,14 +92,15 @@ struct LaneSuspendState {
     };
 
     unsigned      causes = 0;
-    std::uint64_t n_hold = 0, n_fork_fuse = 0, n_launch_over = 0, n_late = 0, n_outdated = 0, n_no_room = 0, n_resume = 0, n_suspend = 0;
+    std::uint64_t n_hold = 0, n_fork_fuse = 0, n_launch_over = 0, n_late = 0, n_outdated = 0, n_no_room = 0, n_broken = 0;
+    std::uint64_t n_resume = 0, n_suspend = 0;
     std::uint64_t late_since = 0;   // the wait of the late cause began (unix seconds; 0: no wait)
     std::uint64_t late_from = 0;    // ... at this second of the node's clock
 
     bool suspended() const { return causes != 0; }
 
     Edge update(bool hold, bool fork_fuse, bool launch_over = false, bool late = false, bool outdated = false,
-                bool no_room = false) {
+                bool no_room = false, bool broken = false) {
         unsigned now = 0;
         if (hold)      now |= kHold;
         if (fork_fuse) now |= kForkFuse;
@@ -97,6 +108,7 @@ struct LaneSuspendState {
         if (late)      now |= kLate;
         if (outdated)  now |= kOutdated;
         if (no_room)   now |= kNoRoom;
+        if (broken || (causes & kBroken) != 0) now |= kBroken;  // once there, until the program ends
         Edge e;
         e.added   = now & ~causes;
         e.cleared = causes & ~now;
@@ -108,6 +120,7 @@ struct LaneSuspendState {
         if (e.added & kLate)     ++n_late;
         if (e.added & kOutdated) ++n_outdated;
         if (e.added & kNoRoom)   ++n_no_room;
+        if (e.added & kBroken)   ++n_broken;
         if (e.suspend_edge) ++n_suspend;
         if (e.resume_edge)  ++n_resume;
         causes = now;
@@ -124,19 +137,36 @@ struct LaneSuspendState {
         if (c & kLate)     add("late");
         if (c & kOutdated) add("outdated-program");
         if (c & kNoRoom)   add("no-room");
+        if (c & kBroken)   add("broken-data");
         return s.empty() ? "-" : s;
     }
 
-    // What the stratum door says while the pool's rules are not this program's (hold, outdated), or while its disk has no room
-    // to take over the pool's chain: that ends with the owner's new program, or with room, not by itself. With these words a miner is refused and its connection closed (apply_lane_gate), so one
-    // with another pool in its list goes there. Empty for every other set of causes: a login waits for the next job.
+    // What the stratum door says for a reason that needs the owner: the pool's rules are not this program's (hold,
+    // outdated: the owner's new program ends it), the disk has no room to take over the pool's chain (it ends with the
+    // room), or this node's data is broken (his restart ends it). With these words a miner is refused and its connection
+    // closed (apply_lane_gate), so one with another pool in its list goes there. Empty for every other set of causes: a
+    // login waits for the next job. Broken data goes first: without a restart neither room nor a new program helps then.
+    // Its words promise nothing about the shares that this node has not judged: a clean stop keeps them for the next
+    // start, a kill does not.
     static std::string door_words(unsigned c) {
+        if ((c & kBroken) != 0)
+            return "This node has stopped: its data is broken, and it gives no work until its owner starts it again. "
+                   "Go to your next pool";
         if ((c & (kHold | kOutdated)) == 0)
             return (c & kNoRoom) == 0 ? std::string()
                                       : "This pool node has too little free disk to go on with the pool's chain: it gives no "
                                         "work until its owner makes room. Go to your next pool";
         return "This pool has new rules, and this node runs an old program: it gives no work until its owner updates it. "
                "Go to your next pool. The shares you found before the change still count";
+    }
+
+    // The owner's line of the broken cause, once, at its edge; every status block has the alarm after it.
+    static std::string broken_line() {
+        return "THIS NODE HAS STOPPED: its data is broken (a write to its store failed, or a share did not fit into the chain "
+               "it holds). It gives no work, and the miners' connections are closed with the reason. Look at the disk first "
+               "(free space, errors), then stop the program and start it again: the next start takes the pool's chain from "
+               "another pool node. A clean stop keeps the shares that wait here, if the disk can take their "
+               "file; a kill does not.";
     }
 
     // The late node's wait as the node counts it, once per pass: `from` the second of the node's clock it began at,

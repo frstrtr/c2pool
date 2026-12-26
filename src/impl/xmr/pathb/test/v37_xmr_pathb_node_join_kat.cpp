@@ -5563,6 +5563,7 @@ void oldkept() {
         const std::size_t r = restarted(h, net, kv, nullptr, f, true);
         if (r == SIZE_MAX) return;
         KatTransport tr(h, r);
+        h.will_stop(r, "fail_next: the first write of its change of chain fails");
         const pb::JoinStep st = over(r, tr, [&kv] { kv.fail_next = 1; });
         const pb::LoadResult lr = pb::pathb_load(kv, net.pool_id, net.rules_g, load_inputs(net, kJ));
         const std::size_t left = count_prefix(kv, bodies), had = count_prefix(store, bodies);

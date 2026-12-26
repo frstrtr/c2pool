@@ -24,6 +24,7 @@
 
 #include "c2pool/v37/xmr/pathb/pathb_node.hpp"
 #include "pathb_kat_admit.hpp"
+#include "pathb_kat_check.hpp"
 #include "pathb_kat_store.hpp"
 
 namespace pathb_kat {
@@ -94,7 +95,29 @@ struct Harness {
     std::map<std::size_t, pb::LaunchSign> launch_signs;  // what a node's directory says of a chain it held (default: None)
     std::vector<SeedOf> seed_ofs;                       // each node's seed_of, kept beside the node (keep_seed_of)
 
+    // A NODE THAT STOPPED ITSELF (its data counts as broken, or the launch sign was refused) judges and builds nothing
+    // more, and a leg that does not ask can stay green over it. So a harness asks every node that it holds when the leg
+    // ends. A leg that stops a node on purpose names the node beforehand, with the reason.
+    std::map<const pb::PathbNode*, const char*> stops;  // the nodes named -> why
+    void will_stop(std::size_t i, const char* why) { stops[nodes[i].get()] = why; }
+    // The nodes held that have stopped themselves and were not named (none: empty).
+    std::string stopped_unnamed() const {
+        std::string out;
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            const pb::PathbNode* n = nodes[i].get();
+            if (n == nullptr || stops.count(n) != 0 || (!n->poisoned() && !n->sign_refused())) continue;
+            out += (out.empty() ? "node " : ", node ") + std::to_string(i) +
+                   (n->poisoned() ? " (its data counts as broken)" : " (the launch sign was refused)");
+        }
+        return out;
+    }
+
     explicit Harness(const KatNet& n) : net(n) {}
+    Harness(Harness&&) = default;  // as without the destructor: a rig that holds a harness can be returned
+    ~Harness() {
+        const std::string s = stopped_unnamed();
+        check(s.empty(), "harness: at the end of the leg a node has stopped itself and the leg did not name it: " + s);
+    }
 
     pb::PathbNodeConfig config(const pb::EpochTable& T, bool launch = false, std::uint64_t J = 1152) const {
         pb::PathbNodeConfig c;
