@@ -12,9 +12,10 @@
 //                       template) or none, at most one; the refresh clock is
 //                       reset on an attempt or a check. Attempt: the best tip
 //                       moved, the Monero tip moved, the source's prev_id moved,
-//                       no state yet, the last pass dropped its template, or
-//                       (the source's epoch moved or no template held) with the
-//                       refresh throttle passed. Check: no attempt, the
+//                       no state yet, the last pass dropped its template, the
+//                       node's work mark is not the held template's any more,
+//                       or (the source's epoch moved or no template held) with
+//                       the refresh throttle passed. Check: no attempt, the
 //                       throttle passed and a template held.
 //   serve_tick_subject  the tick decision: whether the list tick runs this
 //                       pass and on which template: the one made this pass
@@ -41,8 +42,8 @@
 //                       source.
 //   serve_rest          the rest between this pass and the next: --poll-ms, or
 //                       less while the Monero follower catches up. A move of the
-//                       best tip ends it (pathb_serve_wake.hpp), never before
-//                       its least.
+//                       best tip, a new Monero block and what else is told
+//                       (pathb_serve_wake.hpp) end it, never before its least.
 //
 // Header-only.
 // ---------------------------------------------------------------------------
@@ -64,6 +65,7 @@ struct ServeDueIn {
     bool held = false;         // the job source holds a template
     bool thr = false;          // the refresh throttle passed: now >= last refresh + refresh_every_s
     bool redo = false;         // the last pass dropped the template it made
+    bool mark_moved = false;   // the held template's work mark is not the node's: it gives no job any more
 };
 
 enum class ServeDue : std::uint8_t { None, Attempt, Check };
@@ -75,7 +77,7 @@ struct ServeDueOut {
 
 constexpr ServeDueOut serve_due(const ServeDueIn& in) {
     const bool attempt = in.best_moved || in.tip_moved || in.prev_moved || !in.have_state || in.redo ||
-                         ((in.epoch_moved || !in.held) && in.thr);
+                         in.mark_moved || ((in.epoch_moved || !in.held) && in.thr);
     const bool check = !attempt && in.thr && in.held;
     return ServeDueOut{attempt ? ServeDue::Attempt : check ? ServeDue::Check : ServeDue::None, attempt || check};
 }

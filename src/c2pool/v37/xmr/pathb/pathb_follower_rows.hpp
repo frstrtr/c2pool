@@ -11,7 +11,7 @@
 //                connected or seeded row and of each alt block on its own
 //                branch, by id (snapshot_after_connect)
 //   block        a held row by id: a main-chain row or a resolved alt block; else a row
-//                kept from before a restart
+//                kept since it was recorded, or from before a restart
 //   block_at_or_below_anchor
 //                the seeded difficulty rows by height
 //   anchor       the oldest main-chain row held
@@ -250,12 +250,15 @@ public:
         b.timestamp = row.timestamp;
         b.cumulative_difficulty = row.cumulative_difficulty;
         rows_[row.id] = b;
+        // Kept from its record on: a block beside the chain can leave the index before the next save, and what stands on
+        // it reads through it. A save drops what is further below the tip than the rows are kept.
+        kept_[row.id] = b;
         ++recorded_;
     }
 
     // ---- IMoneroRows ----
-    // A held row (main or alt); else a row kept from before a restart (row_weights_kept) while within k_alt of the
-    // index tip.
+    // A held row (main or alt); else a row kept since it was recorded (on_row) or from before a restart
+    // (row_weights_kept) while within k_alt of the index tip.
     std::optional<BranchBlock> block(const Hash32& id) const override {
         if (index_ == nullptr) return std::nullopt;
         if (const auto r = index_->held_row(id)) return branch_block(*r);
@@ -692,7 +695,7 @@ private:
     mutable std::mutex mu_;  // the rows and the bounds below; never held during a write
     std::map<Hash32, RowWeights> table_;
     std::map<Hash32, BranchBlock> rows_;  // the row of every RowWeights recorded or loaded with one
-    std::map<Hash32, BranchBlock> kept_;  // rows kept across a restart (served by block() when not held)
+    std::map<Hash32, BranchBlock> kept_;  // rows kept from their record on and across a restart (served by block() when not held)
     std::uint64_t alt_keep_ = kAltDepth;
     std::optional<std::uint64_t> pool_floor_;  // keep_for_pool: rows off the main chain from here up stay too; none: no pool
     std::optional<Hash32> pool_parent_;        // the Monero parent of the pool's newest share: the first room in the file

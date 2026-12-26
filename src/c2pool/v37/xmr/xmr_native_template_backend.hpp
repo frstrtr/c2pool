@@ -68,6 +68,7 @@
 
 #include "impl/xmr/native/node/xmr_native_node.hpp"
 #include "impl/xmr/native/template/xmr_resolved_miner_data.hpp"
+#include "xmr_load_wait.hpp"
 #include "xmr_node_config.hpp"
 
 namespace c2pool::v37n::xmr::o2 {
@@ -149,7 +150,8 @@ struct NativeTemplateConfig {
     std::string              parity_ledger_path;
     std::string              c2pool_commit;
 
-    // How long start_and_wait() gives the node to reach a ready native arm.
+    // How long start_and_wait() goes on without the node coming nearer to
+    // Monero's newest block (xmr_load_wait.hpp).
     std::uint32_t            ready_timeout_s = 120;
 
     // D-14 / c2pool#1551: the fork choice's rule at EQUAL cumulative difficulty
@@ -314,6 +316,20 @@ inline NativeTemplateConfig native_template_config_of(const XmrNodeConfig& cfg) 
     return n;
 }
 
+// What the caller of start_and_wait() brings.
+struct StartAsks {
+    std::function<void()>                   started;   // called once: the node runs and the wait begins
+    std::function<bool()>                   stopped;   // the program is to end
+    std::function<void(const std::string&)> say;       // a line of the wait, for the log
+    bool                                    own_shares = false;   // own shares wait for this start (own_shares_wait)
+};
+
+enum class StartEnd : std::uint8_t {
+    Up,        // the arm is ready, or `why` says why the start goes on without it
+    Refused,   // `why`; the node is gone and its log is in start_log()
+    Stopped,   // the same, for a program that is to end
+};
+
 class NativeTemplateBackend {
 public:
     explicit NativeTemplateBackend(NativeTemplateConfig cfg) : cfg_(std::move(cfg)) {}
@@ -386,41 +402,38 @@ public:
     // Start, then wait for the configured serving arm to be ready. The wait is
     // what makes a cold start honest: a provider bound before the difficulty
     // window exists would log a readiness refusal every poll and look broken.
-    bool start_and_wait(std::string& why,
-                        const std::function<void(const std::string&)>& progress = {}) {
-        if (!start(why)) return false;
+    // It goes on for as long as the node comes nearer to Monero's newest block
+    // (xmr_load_wait.hpp). A wait that ends without the arm stops the node,
+    // which saves its snapshot, and only then says what became of it.
+    StartEnd start_and_wait(std::string& why, const StartAsks& asks = {}) {
+        if (!start(why)) return StartEnd::Refused;
+        if (asks.started) asks.started();
 
-        const auto deadline = std::chrono::steady_clock::now()
-                            + std::chrono::seconds(cfg_.ready_timeout_s);
-        std::string last;
-        while (std::chrono::steady_clock::now() < deadline) {
+        LoadIo io;
+        io.look = [this] {
             native::IMinerDataSource* want = arms_->arm(cfg_.serve);
             const native::MinerDataReadiness r =
                 want ? want->readiness() : native::MinerDataReadiness{};
-            if (r.ok()) { why.clear(); return true; }
-            // COLD-BOOT-2: the catch-up download is paused at the follower's
-            // ceiling (anchor + window before the follower records a row): the
-            // index cannot sync until the follower records, and it records from
-            // the serve loop. Proceed; the arm becomes ready as the gap is
-            // recorded (the serve loop parks miners until the first template).
-            if (node_ && node_->index().consumer_held()) {
-                why = "catch-up held at the settlement ceiling h=" + std::to_string(node_->index().consumer_ceiling()) +
-                      " (tip " + std::to_string(node_->index().sync_state().header_frontier) + "; " + r.why + ")";
-                return true;
-            }
-            // COLD-BOOT-3: the download waits for the serve loop to drain the
-            // event queue (backpressure); only the serve loop drains it.
-            if (node_ && cfg_.chain_event_backpressure && node_->chain_events_backpressured()) {
-                why = "catch-up waiting for the serve loop to drain the chain-event queue (tip " +
-                      std::to_string(node_->index().sync_state().header_frontier) + "; " + r.why + ")";
-                return true;
-            }
-            if (progress && r.why != last) { progress(r.why); last = r.why; }
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            return load_look(node_->index(), r.ok(), r.why,
+                             cfg_.chain_event_backpressure && node_->chain_events_backpressured());
+        };
+        io.stopped = asks.stopped;
+        io.now_ms  = [] {
+            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        };
+        io.rest = [] { std::this_thread::sleep_for(std::chrono::milliseconds(kLoadRestMs)); };
+        io.say  = asks.say;
+        LoadLook      last;
+        const LoadEnd end = wait_while_loading(io, cfg_.ready_timeout_s, !asks.own_shares, last);
+        if (end == LoadEnd::GoOn) {
+            why = last.go_on;
+            return StartEnd::Up;
         }
-        why = "the " + std::string(native::to_string(cfg_.serve)) + " template arm did not become ready in "
-            + std::to_string(cfg_.ready_timeout_s) + "s (" + last + ")";
-        return false;
+        const std::string loaded = stop_and_tell_();
+        why = end == LoadEnd::Stopped ? load_stopped_words(last, loaded)
+                                      : load_over_words(last, cfg_.ready_timeout_s, !asks.own_shares, loaded);
+        return end == LoadEnd::Stopped ? StartEnd::Stopped : StartEnd::Refused;
     }
 
     void stop() {
@@ -466,12 +479,25 @@ public:
 
     const NativeTemplateConfig& config() const noexcept { return cfg_; }
 
-    // The node's log lines from a start that REFUSED, kept after the node
-    // itself is gone. Empty on a successful start (the node still owns its log
-    // then, and node()->take_log() is the live drain).
+    // The node's log lines from a start that did not come up, kept after the
+    // node itself is gone. Empty on a successful start (the node still owns its
+    // log then, and node()->take_log() is the live drain).
     const std::vector<std::string>& start_log() const noexcept { return start_log_; }
 
 private:
+    // The node of a start that ends here, stopped: its last save is made and
+    // its log kept. Returns what became of the blocks it loaded.
+    std::string stop_and_tell_() {
+        resolved_.reset();
+        arms_ = nullptr;
+        const std::uint64_t before = node_->snapshot_stats().ok;
+        node_->stop();
+        const bool saved = node_->snapshot_stats().ok > before, other = node_->keeps_a_snapshot();
+        start_log_ = node_->take_log();
+        node_.reset();
+        return loaded_words(cfg_.snapshot_path, saved, before != 0, other);
+    }
+
     NativeTemplateConfig                             cfg_;
     std::unique_ptr<nrt::NativeNode>                 node_;
     ntmpl::ArmResolver*                              arms_ = nullptr;

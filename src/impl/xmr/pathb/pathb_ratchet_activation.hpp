@@ -156,11 +156,15 @@ struct CompiledEpoch {
     std::uint16_t epoch_no = 0;
     Hash32 digest{};
     std::optional<PathbLaneRules> rules;
+
+    friend bool operator==(const CompiledEpoch&, const CompiledEpoch&) = default;
 };
 
 struct EpochTable {
     std::vector<CompiledEpoch> compiled;  // ascending epoch_no, epoch 0 first
     std::vector<Deployment> attempts;     // ascending (epoch_no, start); the last of an epoch_no is the own attempt
+
+    friend bool operator==(const EpochTable&, const EpochTable&) = default;
 };
 
 inline const Deployment* own_attempt(const EpochTable& T, std::uint32_t e) noexcept {
@@ -675,16 +679,32 @@ inline constexpr std::string_view ballot_source_name(BallotSource s) noexcept {
     return s == BallotSource::Own ? "own" : s == BallotSource::OptOut ? "opt-out" : "default";
 }
 
-// stated: the miner's vote=n (stratum password field); opt_out: --vote no.
-inline BallotChoice ballot_to_write(const RatchetParams& p, const RatchetState& s, std::uint64_t x, const EpochTable& T,
-                                    std::optional<std::uint32_t> stated, bool opt_out) noexcept {
-    const std::uint32_t ec = s.epoch_cur;
-    const bool op = open(p, s, x, T);
+// What a ballot at one position depends on besides the miner's own vote: the epoch there, whether the next one is open
+// to votes, and --vote no.
+struct BallotGround {
+    std::uint16_t epoch_cur = 0;
+    bool open = false;
+    bool opt_out = false;
+};
+inline BallotGround ballot_ground(const RatchetParams& p, const RatchetState& s, std::uint64_t x, const EpochTable& T,
+                                  bool opt_out) noexcept {
+    return BallotGround{s.epoch_cur, open(p, s, x, T), opt_out};
+}
+
+// stated: the miner's vote=n (stratum password field).
+inline BallotChoice ballot_to_write(const BallotGround& g, std::optional<std::uint32_t> stated) noexcept {
+    const std::uint32_t ec = g.epoch_cur;
+    const bool op = g.open;
     if (stated.has_value() && *stated <= kEpochMax && ((*stated == ec + 1 && op) || *stated <= ec))
         return BallotChoice{make_ballot(static_cast<std::uint16_t>(*stated), true), BallotSource::Own};
-    if (opt_out) return BallotChoice{make_ballot(static_cast<std::uint16_t>(ec), false), BallotSource::OptOut};
+    if (g.opt_out) return BallotChoice{make_ballot(static_cast<std::uint16_t>(ec), false), BallotSource::OptOut};
     if (op) return BallotChoice{make_ballot(static_cast<std::uint16_t>(ec + 1), false), BallotSource::Default};
     return BallotChoice{make_ballot(static_cast<std::uint16_t>(ec), false), BallotSource::Default};
+}
+// The same from the state itself; opt_out: --vote no.
+inline BallotChoice ballot_to_write(const RatchetParams& p, const RatchetState& s, std::uint64_t x, const EpochTable& T,
+                                    std::optional<std::uint32_t> stated, bool opt_out) noexcept {
+    return ballot_to_write(ballot_ground(p, s, x, T, opt_out), stated);
 }
 
 // The login reply's vote object.

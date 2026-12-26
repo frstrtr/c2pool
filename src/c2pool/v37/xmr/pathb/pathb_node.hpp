@@ -36,6 +36,7 @@
 //   make_template     E2: hold, FORK-FUSE, catch-up P_r, the window at A_t, the
 //                     reward inputs at P_r, the selection with the real coinbase
 //                     size; R = Monero's reward for a child of P_r (no list)
+//                     and, in the same hold, what its jobs need (TemplateWork)
 //   carried_tick      E3: one carried-list build at (tip, h_c) (the honest
 //                     default, the canonical order, the deep-tip boundary and
 //                     the closure), compared with the current list by (tip,
@@ -45,7 +46,12 @@
 //                     tick at the best tip only, else the void
 //   make_job          E3: side_data_v3, the template's carried list (copied,
 //                     with its seq; no build), the canonical miner tx, the tree
-//                     root
+//                     root; a function of the template and the session, called
+//                     on any thread without the node lock
+//   work_mark         an atomic that goes up when what the jobs of a template
+//                     rest on can have changed: another epoch table, another
+//                     tree, the held template's tip pruned. A template whose
+//                     mark is another one gives no job (PathbJobSource)
 //   on_own_share      E5: the node's own receipt with its own hash: a carrier
 //                     on the best tip when its job's list is the current one
 //                     (its seq) and the Monero inputs of the receipts in it are
@@ -95,6 +101,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -407,6 +414,22 @@ struct CarriedSet {
     std::uint64_t seq = 0;
 };
 
+// What the jobs of a template need of the node besides the template's own fields, taken in the hold of the node lock
+// that made the template. One object for all of them, never written again but for the output keys, which are derived
+// outside that hold and have a lock of their own (WindowKeys).
+struct TemplateWork {
+    std::uint16_t epoch = 0;             // the rules epoch at the template's position
+    BallotGround ballot;                 // what a ballot there depends on besides the miner's own vote
+    Hash32 pool_id{};
+    std::uint16_t owner_fee_bp = 0;
+    std::optional<XmrKeyRef> owner;      // with a fee only
+    std::uint16_t give_author_bp = 0;
+    XmrKeyRef author;
+    std::unique_ptr<WindowKeys> keys;    // none: a window without payees
+
+    void derive() const { if (keys) keys->derive(); }
+};
+
 struct PathbTemplate {
     TemplateStatus status = TemplateStatus::NoTemplate;
     Hash32 tip{};
@@ -429,6 +452,8 @@ struct PathbTemplate {
     std::uint64_t bins_got = 0;
     LaunchReason launch = LaunchReason::Counts;  // WaitingForChain: why the launch order does not count
     std::shared_ptr<const CarriedSet> carried;  // the list its jobs carry (the serve pass's tick at tip); none: no job
+    std::shared_ptr<const TemplateWork> work;   // Ok: what its jobs need of the node; none: no job
+    std::uint64_t mark = 0;                     // Ok: the node's work mark in the hold that made it
 };
 
 // A stratum session (or the in-process miner's): its payee and stated vote.
@@ -448,6 +473,9 @@ struct PathbJob {
     MinerTx miner_tx;
     BallotChoice ballot;
     std::uint64_t carried_seq = 0;       // the seq of its template's list
+    // Only of a template whose output keys the node's cache has not got yet (WindowKeys::in_node): its share brings them. One
+    // object for all jobs of the template.
+    std::shared_ptr<const TemplateWork> work;
 };
 
 // ---------------------------------------------------------------------------
@@ -964,6 +992,7 @@ public:
         bool tip_is_best = false;
         bool changed = false;
         std::shared_ptr<const CarriedSet> set;
+        bool keys_whole = false;  // tick_step: this hold filled the last hole of the template's keys (hold_keys)
     };
     CarriedStep carried_step(const Hash32& tip, std::uint64_t h_c) {
         CarriedStep st;
@@ -996,6 +1025,21 @@ public:
     StoreFaults& faults() noexcept { return faults_; }
     WindowCache& windows() noexcept { return *windows_; }
     const KeyCache& keys() const noexcept { return *keys_; }
+    // The output keys of a template's window given to the node's own cache: the first share judged on its tip then does
+    // not derive them again. A payee whose key is still missing is looked up among the references held now: one learned
+    // since the template was made gives every session its job. Nothing while the keys are not derived, or one is still
+    // missing. True: this call filled the last hole, once for a set at the most; the sessions that asked before have no
+    // job of that template.
+    bool hold_keys(const TemplateWork& w) { return w.keys && w.keys->into(*keys_, ref_lookup()); }
+    // How often the keys of its templates' windows were derived, by whom, and the longest time (the status block).
+    KeySets key_sets() const noexcept { return key_sets_->now(); }
+    // The clock (ms) of that time, from the caller, before its first template.
+    void set_key_clock(std::function<std::uint64_t()> ms) { key_sets_->set_clock(std::move(ms)); }
+    // The work mark: the jobs of a template rest on the epoch table, on the tree and on the template's tip in it. It goes
+    // up when the table becomes another one (follow_table), when an adoption replaces the tree, and when a prune lets the
+    // tip of the held template go; a new best tip alone leaves it. A template made before gives no job then, and a new
+    // one is due. Written under the node lock, read on any thread.
+    std::uint64_t work_mark() const noexcept { return work_mark_.load(); }
 
     // ---- the joiner (E15; 3.3a) ----
     // The transport of the join attempts' requests (the relay node's, on the join worker).
@@ -1828,7 +1872,8 @@ public:
     void test_fail_next_complete(const Hash32& seed) { test_fail_next_complete_ = seed; }
 
     // The placement on the owner executor: when the best chain changed since
-    // the ticket's admission, its cheap rows run again (RandomX from the memo).
+    // the ticket's admission, its cheap rows run again (RandomX from the memo);
+    // a carrier found held then is looked up again (an adoption may drop it).
     NodeEventResult complete_carrier(CarrierTicket t) {
         if (test_fail_next_complete_) {  // test_fail_next_complete: cleared as it fires
             const Hash32 seed = *test_fail_next_complete_;
@@ -1837,7 +1882,7 @@ public:
         }
         if (stopped()) return node_internal();
         note_body_arrival(t);
-        if (t.generation != generation_ && admitted(t.admit))
+        if (t.generation != generation_ && (admitted(t.admit) || held_answer(t.admit)))
             t.admit = admit_frame_from(env(), t.peer, t.frame, CarrierRole::Frame);
         NodeEventResult out = settle_carrier(t.peer, t.frame, t.admit, t.relayed, t.solicited, t.src, t.key_fails);
         if (names_object(out.admit.verdict)) {  // the body the verdict names (logs only)
@@ -2049,8 +2094,47 @@ public:
         t.fees = sel.F;
         t.tx_weight = sel.T;
         t.coinbase = sel.coinbase;
+        t.work = work_of(t, tip);
+        t.mark = work_mark();
         t.status = TemplateStatus::Ok;
         return t;
+    }
+    // What the jobs of template `t` on `tip` need of this node, read in the hold that makes it. The references of the
+    // window's payees are copied, in vout order (identity order, whatever the reward); no key is derived here.
+    std::shared_ptr<const TemplateWork> work_of(const PathbTemplate& t, const CarrierNode& tip) {
+        TemplateWork w;
+        w.epoch = epoch_at(cfg_.rp, table(), std::optional<RatchetState>(tip.rs), *ar_, tip.pos, tip.rs, tip.pos, t.x).epoch;
+        w.ballot = ballot_ground(cfg_.rp, tip.rs, t.x, table(), cfg_.vote_no);
+        w.pool_id = cfg_.identity.pool_id;
+        w.owner_fee_bp = cfg_.owner_fee_bp;
+        if (cfg_.owner_fee_bp > 0) w.owner = cfg_.owner;
+        w.give_author_bp = cfg_.give_author_bp;
+        w.author = cfg_.author;
+        w.keys = window_keys(t);
+        return std::make_shared<const TemplateWork>(std::move(w));
+    }
+    // The keys of a template before it on the same tip and Monero parent are taken from the node's cache as they are.
+    std::unique_ptr<WindowKeys> window_keys(const PathbTemplate& t) {
+        const Window* win = t.window.window.get();
+        if (win == nullptr || win->weight.empty()) return nullptr;
+        const Hash32& pool = cfg_.identity.pool_id;
+        std::vector<Hash32> ids;
+        ids.reserve(win->weight.size());
+        for (const auto& kv : win->weight) ids.push_back(kv.first);
+        const Hash32 digest = KeyCache::payee_digest(ids);
+        if (std::shared_ptr<const OutputKeys> k = keys_->held(pool, t.tip, t.p_r, t.h, digest))
+            return std::make_unique<WindowKeys>(pool, t.tip, t.p_r, t.h, digest, std::move(k));
+        const Hash32 author = key_ref_identity(cfg_.author);
+        const RefLookup held = ref_lookup();
+        std::vector<WindowKeys::Payee> payees;
+        payees.reserve(ids.size());
+        for (const Hash32& id : ids) {
+            WindowKeys::Payee p;
+            p.id = id;
+            p.ref = id == author ? std::optional<XmrKeyRef>(cfg_.author) : held(id);
+            payees.push_back(std::move(p));
+        }
+        return std::make_unique<WindowKeys>(pool, t.tip, t.p_r, t.h, digest, std::move(payees), key_sets_);
     }
     // The Monero block that the last template waited for (its `fetch`), while this node does without it: the best tip is
     // still the one that template was for, and the input is not held. None for a block held without its weights: only the
@@ -2073,11 +2157,13 @@ public:
     // ---- the job (E3) ----
     // The list is the template's (its tick's set, at t.tip): copied with its seq, never built here. No set, or a set
     // at another tip: no job.
-    std::optional<PathbJob> make_job(const PathbTemplate& t, const PathbSession& s) {
+    // A function of the template and the session: it reads no node, so it runs on any thread without the node lock.
+    // Whether the template still stands is the caller's to ask (work_mark).
+    static std::optional<PathbJob> make_job(const PathbTemplate& t, const PathbSession& s) {
         if (t.status != TemplateStatus::Ok) return std::nullopt;
         if (!t.carried || t.carried->tip != t.tip) return std::nullopt;
-        const CarrierNode* tip = tree_->find(t.tip);
-        if (tip == nullptr) return std::nullopt;
+        if (!t.work) return std::nullopt;
+        const TemplateWork& w = *t.work;
         PathbJob job;
         job.tip = t.tip;
         job.d = t.d;
@@ -2090,11 +2176,9 @@ public:
         r.blob.nonce = 0;
         r.extra_nonce = s.extra_nonce;
         r.payee = s.payee;
-        r.side.pool_id = cfg_.identity.pool_id;
-        const EpochAt ea = epoch_at(cfg_.rp, table(), std::optional<RatchetState>(tip->rs), *ar_, tip->pos, tip->rs,
-                                    tip->pos, t.x);
-        r.side.rules_epoch = ea.epoch;
-        job.ballot = ballot_to_write(cfg_.rp, tip->rs, t.x, table(), s.stated_vote, cfg_.vote_no);
+        r.side.pool_id = w.pool_id;
+        r.side.rules_epoch = w.epoch;
+        job.ballot = ballot_to_write(w.ballot, s.stated_vote);
         r.side.ballot = job.ballot.ballot;
         r.side.payee = key_ref_identity(s.payee);
         r.side.t_origin = t.d;
@@ -2105,22 +2189,22 @@ public:
         r.side.receipts_root = *t.carried->receipts_root;
         r.side.window_root = t.window.window_root;
         r.side.mmr_root = t.window.mmr_root;
-        r.side.fee_rate_bp = cfg_.owner_fee_bp;
-        if (cfg_.owner_fee_bp > 0 && cfg_.owner) {
-            r.side.owner = key_ref_identity(*cfg_.owner);
-            r.owner = cfg_.owner;
+        r.side.fee_rate_bp = w.owner_fee_bp;
+        if (w.owner) {
+            r.side.owner = key_ref_identity(*w.owner);
+            r.owner = w.owner;
         }
-        r.side.give_author_bp = cfg_.give_author_bp;
+        r.side.give_author_bp = w.give_author_bp;
         r.reward_total = t.reward;
-        // the canonical miner tx of the receipt (the function every node checks it with). A login stores nothing: the
-        // payee's keys are for this tx alone until a share of it is taken in (learn_refs)
-        const RefLookup held = ref_lookup();
-        const RefLookup refs = [&](const Hash32& id) {
-            std::optional<XmrKeyRef> k = held(id);
-            if (!k && id == r.side.payee) k = s.payee;
-            return k;
-        };
-        const CanonicalTx ct = canonical_miner_tx(r, window_at(t.window), t.tip, t.p_r, t.h, t.hf, *keys_, refs, cfg_.author);
+        // the canonical miner tx of the receipt (the function every node checks it with), from the template's keys: a
+        // payee of the window whose reference this node does not hold is filled by that payee's own session. A login
+        // stores nothing in the node: the payee's keys are for this template alone until a share of it is taken in
+        // (learn_refs)
+        KeyCache keys(SIZE_MAX);  // this job's own
+        if (w.keys && !w.keys->give(r.side.payee, s.payee, keys)) return std::nullopt;
+        if (w.keys && !w.keys->in_node()) job.work = t.work;
+        const RefLookup none = [](const Hash32&) { return std::optional<XmrKeyRef>(); };
+        const CanonicalTx ct = canonical_miner_tx(r, window_at(t.window), t.tip, t.p_r, t.h, t.hf, keys, none, w.author);
         if (ct.stop != CoinbaseCheck::Match || !ct.tx) return std::nullopt;
         job.miner_tx = *ct.tx;
         std::vector<::xmr::coin::Hash256> hashes;
@@ -2146,6 +2230,9 @@ public:
             std::optional<OwnPow>& p;
             ~OwnPowReset() { p.reset(); }
         } own_pow_reset{own_pow_};  // on every exit, a RandomxFailure among them
+        // A payee's own session gave the last key of its template and no tick came since: the share brings the keys, so it
+        // does not wait for that payee's reference. They are whole, as it has a job of them: nothing is derived here.
+        if (job.work) (void)hold_keys(*job.work);
         if (own_ids_.try_emplace(own_id, OwnNote{job.h, job.carried_seq, tag}).second) own_bins_[job.h].push_back(own_id);
         CarrierBodyV3 c;
         c.own = r;
@@ -2369,7 +2456,9 @@ public:
         for (const std::uint64_t h : jbelow_unwritten_) out[h] = jbelow_.at(h);
         return out;
     }
-    PruneReport prune(std::uint64_t now_s) {
+    // `held_tip`: the tip of the template that the caller holds for its miners (none: it holds none). The work mark goes
+    // up when this prune lets that tip go; one that drops other side branches changes nothing for a job.
+    PruneReport prune(std::uint64_t now_s, const std::optional<Hash32>& held_tip = std::nullopt) {
         PruneReport out;
         out.root = tree_->genesis().pos;
         out.first = store_->first_record_pos();
@@ -2421,6 +2510,7 @@ public:
                     bodies_->erase(id);
                     side_gone.insert(id);
                 }
+        if (held_tip && tree_->find(*held_tip) == nullptr) raise_mark();
         if (PathbKv* kv = store_kv()) {  // K_PSIDE at floors.sides (a failed scan: none this step)
             LaneBatch sb;
             if (side_prune_batch(*kv, cfg_.record_chain, out.floors.sides, side_gone, sb) && !sb.ops.empty() &&
@@ -3528,7 +3618,8 @@ private:
                         claims_,
                         &cfg_.T,
                         first_least(),
-                        &late_medians_};
+                        &late_medians_,
+                        [this](const Hash32& id, std::span<const std::uint8_t> f) { return judged_copy(id, f); }};
     }
     // The least height a share on position 0 stands above it, on the pool's network.
     std::uint64_t first_least() const noexcept { return first_share_least(cfg_.identity.network); }
@@ -4091,11 +4182,16 @@ private:
         return fork < store_->base_pos();
     }
 
-    // The table follows the own chain: at a start, at an adoption and at every change of the best tip, both ways.
+    // The table follows the own chain: at a start, at an adoption and at every change of the best tip, both ways. The work
+    // mark goes up when it becomes another table, not each time it is set.
     void follow_table() {
         const VoteSeen s = vote_from(*tree_, *store_, cfg_.p, cfg_.rp, cfg_.T);
-        tree_->set_epoch_table(table_of_chain(cfg_.rp, s.rs, s.pos + 1, cfg_.T));
+        const EpochTable now = table_of_chain(cfg_.rp, s.rs, s.pos + 1, cfg_.T);
+        if (!(now == tree_->epoch_table())) raise_mark();
+        tree_->set_epoch_table(now);
     }
+    // Under the node lock (work_mark).
+    void raise_mark() noexcept { work_mark_.fetch_add(1); }
     // The own chain's side of a vote of the full table (its state and its activation record); nullopt: none.
     std::optional<VoteSide> own_vote() const {
         const VoteSeen s = vote_from(*tree_, *store_, cfg_.p, cfg_.rp, cfg_.T);
@@ -4294,6 +4390,7 @@ private:
         joined_ = js;
         prefix_ = &js->prefix_headers;
         tree_ = &*js->tree;
+        raise_mark();
         store_ = &*js->store;
         ar_ = &js->ar;
         bodies_ = &js->bodies;
@@ -4778,12 +4875,17 @@ private:
             park(peer, frame, r, solicited, src, key_fails);
             return out;
         }
-        if (r.verdict != AdmitVerdict::AdmitCarrier) {
+        const bool held = held_answer(r);  // a carrier held and judged here: the key references of its bodies alone
+        if (r.verdict != AdmitVerdict::AdmitCarrier && !held) {
             out.action = r.verdict == AdmitVerdict::AdmitPending ? NodeAction::Pending : NodeAction::Verdict;
             return out;
         }
         for (const ReceiptBodyV3& b : r.carrier->carried) learn_refs(b);
         learn_refs(r.carrier->own);
+        if (held) {
+            out.action = NodeAction::Verdict;
+            return out;
+        }
         if (r.store_placements.size() == r.carrier->carried.size() + 1) {  // the carried list, then the own body
             for (std::size_t k = 0; k < r.carrier->carried.size(); ++k)
                 note_amount(r.carrier->carried[k], r.store_placements[k].bin);
@@ -4974,13 +5076,21 @@ private:
 
     // A copy of a carrier the tree holds whose body bytes are those of its stored body (a copy with other bytes, such as
     // another carried list, is parked and judged as any frame).
-    bool placed_copy(const Hash32& id, const std::vector<std::uint8_t>& frame) const {
+    bool placed_copy(const Hash32& id, std::span<const std::uint8_t> frame) const {
         if (frame.size() <= kFrameHeaderBytes || tree_->find(id) == nullptr) return false;
         const CarrierBodyV3* c = bodies_->get(id);
         if (c == nullptr) return false;
         const std::optional<std::vector<std::uint8_t>> held = carrier_frame(*c, cfg_.p.r_max);
         return held && held->size() == frame.size()
                && std::equal(frame.begin() + kFrameHeaderBytes, frame.end(), held->begin() + kFrameHeaderBytes);
+    }
+    // Such a copy of a carrier this node judged itself: on a joined store one above x1 (up to there the join's claims
+    // stand). The tree's flags do not say it (set for claimed positions too), nor the hash memo (empty after a start).
+    bool judged_copy(const Hash32& id, std::span<const std::uint8_t> frame) const {
+        const CarrierNode* n = tree_->find(id);
+        if (n == nullptr) return false;
+        const std::optional<std::uint64_t> x1 = joined_x1_now();
+        return (!x1 || n->pos > *x1) && placed_copy(id, frame);
     }
 
     // Headers first is live (no parent ask, first or repeated, goes out): (a) a catch-up round's first request is in
@@ -5517,6 +5627,8 @@ private:
     std::map<Hash32, XmrKeyRef> own_refs_;
     std::map<std::uint64_t, CarrierHeader> own_prefix_;  // the headers below the tree's root (joined, pruned)
     CarrierTree* tree_ = nullptr;
+    std::atomic<std::uint64_t> work_mark_{0};  // work_mark(); written under the node lock
+    const std::shared_ptr<KeySetCounts> key_sets_ = std::make_shared<KeySetCounts>();  // key_sets(); the templates share it
     BinStore* store_ = nullptr;
     ActivationRecord* ar_ = nullptr;
     CarrierBodies* bodies_ = nullptr;

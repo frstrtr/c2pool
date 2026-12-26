@@ -15,13 +15,21 @@
 //                 the listener's session binder): taken by the next get_job of
 //                 that extra_nonce on every return path
 //   bind_own      the CPU miner's own slot: kept for every template
-//   get_job       PathbNode::make_job for the extra_nonce's session (through
-//                 the caller's make_job function, under the node lock); the
-//                 job's hashing blob (nonce 0) and its block blob; an
-//                 extra_nonce with no session gets the template's values and
-//                 no blob (a peek)
+//   get_job       PathbNode::make_job for the extra_nonce's session, from the
+//                 template alone: no turn at the node lock; the job's hashing
+//                 blob (nonce 0) and its block blob; an extra_nonce with no
+//                 session gets the template's values and no blob (a peek)
 //                 no job and no peek while the template's network values
-//                 hold no seed (its Monero parent's seed not held)
+//                 hold no seed (its Monero parent's seed not held), nor of a
+//                 template whose work mark is not the node's any more
+//                 (set_work_mark); a job given before is given again
+//   mark_moved    the held template is such a one: a new one is due
+//                 (serve_due)
+//   ballot, work  what a job of the last template writes for a miner's stated
+//                 vote (the login's reply), and what its jobs were made from
+//                 (its output keys go to the node's cache with the tick)
+//   marks         the two marks that mark_moved compares; work_line, the
+//                 status block's last line, shows them
 //   give_seed     the seed of a held template that has none, found later:
 //                 written under the template's own id (no new id); the
 //                 template's time is not below the median that came with it
@@ -231,6 +239,12 @@ public:
     // hash is not tried again. Called without this source's lock.
     using OpenRule = std::function<bool(std::uint64_t h)>;
     void set_open_rule(OpenRule f) { open_ = std::move(f); }  // before the first submit
+    // The node's work mark now (PathbNode::work_mark), before the first template. It is read under this source's lock
+    // and takes none. Unset: every template stands.
+    void set_work_mark(std::function<std::uint64_t()> now) {
+        std::lock_guard<std::mutex> lk(mu_);
+        mark_now_ = std::move(now);
+    }
     // The time an issued job is kept at the least once a newer id has given one: what kKeptTemplates ids take from that
     // one on when there is one a `poll_ms`.
     static constexpr std::uint64_t job_life_ms(std::uint32_t poll_ms) noexcept {
@@ -268,6 +282,7 @@ public:
     std::uint32_t set_template(const PathbTemplate& t, const JobNetwork& net) {
         std::lock_guard<std::mutex> lk(mu_);
         tpl_ = t;
+        work_ = t.work;
         net_ = net;
         return next_id_locked();
     }
@@ -353,6 +368,35 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return tpl_;
     }
+    // The held template's work mark is not the node's: it gives no job any more, and a new one is due.
+    bool mark_moved() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return outlived_locked();
+    }
+    // The two marks that it compares, for the status block: the node's as this source reads it (none: set_work_mark was
+    // not called) and the held template's (none: no template is held).
+    struct Marks {
+        std::optional<std::uint64_t> node;
+        std::optional<std::uint64_t> held;
+    };
+    Marks marks() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        Marks m;
+        if (mark_now_) m.node = mark_now_();
+        if (tpl_) m.held = tpl_->mark;
+        return m;
+    }
+    // What the jobs of the last template set were made from; it stays when that template is withdrawn.
+    std::shared_ptr<const TemplateWork> work() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return work_;
+    }
+    // The ballot that a job of the last template set carries for a miner who stated `vote`. None: no template was set.
+    std::optional<BallotChoice> ballot(const std::optional<std::uint32_t>& vote) const {
+        const std::shared_ptr<const TemplateWork> w = work();
+        if (!w) return std::nullopt;
+        return ballot_to_write(w->ballot, vote);
+    }
 
     // The session of one job's extra_nonce: the next get_job of that extra_nonce takes it.
     void bind(std::uint32_t extra_nonce, const PathbSession& s) {
@@ -393,6 +437,7 @@ public:
                 fill(j->second.job, out);
                 return true;
             }
+            if (outlived_locked()) return false;  // what its jobs rest on changed: the next template gives one
             if (s) ++ids_[tid].building;
         }
         if (!s) {
@@ -542,6 +587,8 @@ public:
     }
 
 private:
+    // The held template was made before the node's work mark went up.
+    bool outlived_locked() const { return mark_now_ && tpl_ && tpl_->mark != mark_now_(); }
     // What the jobs of one id share, held once: set by its first job.
     struct Parts {
         std::shared_ptr<const std::vector<TemplateTx>> txs;
@@ -734,6 +781,8 @@ private:
     MakeJob make_;
     mutable std::mutex mu_;
     std::optional<PathbTemplate> tpl_;
+    std::shared_ptr<const TemplateWork> work_;     // the last template's
+    std::function<std::uint64_t()> mark_now_;      // set_work_mark
     JobNetwork net_;
     std::uint32_t tid_ = 0;
     std::uint32_t next_tid_ = 0;
@@ -753,6 +802,28 @@ private:
     std::uint64_t issued_ = 0;
     std::uint64_t make_failed_ = 0;
 };
+
+// The last line of serve_pathb's status block: the templates' work, each figure counted where the thing happens.
+//   node-mark, held-mark   PathbJobSource::marks (`-`: none)
+//   asked-by-mark          the passes that were to make a template because the held one's mark was not the node's any more
+//   keys-by-pass, keys-by-job, keys-longest-ms   KeySets
+// None while it is the line given last: it is printed when something in it changed. Nothing decides by it.
+struct WorkLineState {
+    std::uint64_t asked = 0;  // the serve loop counts them
+    std::string last;         // the line given last
+};
+inline std::optional<std::string> work_line(WorkLineState& st, const PathbJobSource::Marks& marks, const KeySets& keys) {
+    const auto mark = [](const std::optional<std::uint64_t>& m) { return m ? std::to_string(*m) : std::string("-"); };
+    std::string line = "  template work: node-mark=" + mark(marks.node);
+    line += " held-mark=" + mark(marks.held);
+    line += " asked-by-mark=" + std::to_string(st.asked);
+    line += " keys-by-pass=" + std::to_string(keys.by_pass);
+    line += " keys-by-job=" + std::to_string(keys.by_job);
+    line += " keys-longest-ms=" + std::to_string(keys.longest_ms);
+    if (line == st.last) return std::nullopt;
+    st.last = line;
+    return line;
+}
 
 // The CPU miner's job per template (W-E5b): next() gives the own slot's job of the current template while the miner
 // holds no job of it; the caller reports pushed() or refused(); settle() counts a template the miner holds no job
@@ -846,7 +917,9 @@ public:
         ::v37::xmr::stratum::TemplateJob tj;
         if (!jobs.get_job(en_, tj)) {
             no_seed_ = !jobs.has_template_seed();
-            why_ = no_seed_ ? "no job (no RandomX seed for the template's Monero parent)" : "no job (make_job failed)";
+            why_ = no_seed_            ? "no job (no RandomX seed for the template's Monero parent)"
+                   : jobs.mark_moved() ? "no job (what the template rests on changed: a new one is due)"
+                                       : "no job (make_job failed)";
             return std::nullopt;
         }
         if (tj.blob.empty()) {
