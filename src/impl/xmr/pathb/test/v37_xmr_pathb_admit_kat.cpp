@@ -1974,7 +1974,8 @@ void p49() {
 }
 
 // ---------------------------------------------------------------------------
-// Rows 5 / 19 with 8 / 23: P_r held on resolve_pr_on_branch, a main row 30 below P_r neither held nor seeded
+// Rows 5 / 19 with 8 / 23: P_r held on resolve_pr_on_branch, a main row 30 below P_r neither held nor seeded; and rows 12 /
+// 29, where the median that the header row did not have comes with the seed
 // ---------------------------------------------------------------------------
 void median_short() {
     run_part("rows 5 / 19 median", [] {
@@ -2004,18 +2005,82 @@ void median_short() {
         pb::AdmitEnv ef = n.env();
         ef.resolve_pr = on_branch(fv, net.rows);
         const Tweak low = [&](pb::ReceiptBodyV3& r) { r.blob.timestamp = mon_ts(hc - 41); };
-        const std::vector<std::uint8_t> f = frame_of(carrier_on(n, L, hc, {}, 1, 9950, low));
+        const pb::CarrierBodyV3 cl = carrier_on(n, L, hc, {}, 1, 9950, low);
+        const std::vector<std::uint8_t> f = frame_of(cl);
         const pb::AdmitResult ch = pb::admit_carrier(eh, f, CarrierRole::Frame);
         const pb::AdmitResult cf = pb::admit_carrier(ef, f, CarrierRole::Frame);
         check(ch.row != RowId::R5 && ch.row != RowId::R8 && ch.strike == 0,
-              "row 5 / 8: no median -> judged on (" + desc(ch) + ")");
+              "row 5 / 8: no median at the header row and none with the seed -> judged on (" + desc(ch) + ")");
         check(is(cf, AdmitVerdict::Strike, RowId::R8), "row 8: timestamp below median60 -> STRIKE (" + desc(cf) + ")");
         const std::vector<std::uint8_t> rb = bytes_of(body_on(n, L, hc, 2, 9951, low));
         const pb::AdmitResult rh = pb::admit_receipt(eh, rb, pb::Role::Pending);
         const pb::AdmitResult rf = pb::admit_receipt(ef, rb, pb::Role::Pending);
         check(rh.row != RowId::R19 && rh.row != RowId::R23 && rh.strike == 0,
-              "row 19 / 23: no median -> judged on (" + desc(rh) + ")");
+              "row 19 / 23: no median at the header row and none with the seed -> judged on (" + desc(rh) + ")");
         check(is(rf, AdmitVerdict::Strike, RowId::R23), "row 23: timestamp below median60 -> STRIKE (" + desc(rf) + ")");
+
+        // The same bodies at a node whose walk to the seed read P_r's 60 times: the header row has no median, the seed comes
+        // with it. The time is judged once the PoW has passed, by the words, the body index and the tokens of the header
+        // row. `late` counts the bodies judged so. low is the time of the block 41 under the carrier's height; the median lies
+        // between those 31 and 30 under it.
+        const auto as_whole = [](const pb::AdmitResult& x, const pb::AdmitResult& whole) {
+            return x.verdict == whole.verdict && x.row == whole.row && x.strike == whole.strike && x.body == whole.body
+                   && x.missing == whole.missing && x.alarm == whole.alarm && x.randomx_called && !whole.randomx_called;
+        };
+        const std::optional<std::uint64_t> m = pf.in.median60;
+        std::optional<std::uint64_t> with = m;
+        std::uint64_t late = 0;
+        const std::function<std::optional<pb::SeedAnswer>(const pb::Hash32&)> answers = [&with](const pb::Hash32&) {
+            return std::optional<pb::SeedAnswer>(pb::SeedAnswer(seq32(0x99), with));
+        };
+        pb::AdmitEnv es = n.env();
+        es.resolve_pr = on_branch(hv, holed);
+        es.seed_of = answers;
+        es.late_medians = &late;
+        const pb::AdmitResult own = pb::admit_carrier(es, f, CarrierRole::Frame);
+        check(as_whole(own, cf) && own.strike == 1 && late == 1,
+              "row 12 / 8: the median comes with the seed: the carrier's own time below it -> STRIKE as at row 8, after the PoW ("
+                      + desc(own) + ")");
+        const std::vector<std::uint8_t> fc = frame_of(carrier_on(n, L, hc, {body_on(n, L, hc, 3, 9952, low)}, 1, 9953));
+        const pb::AdmitResult cs = pb::admit_carrier(es, fc, CarrierRole::Frame);
+        const pb::AdmitResult cw = pb::admit_carrier(ef, fc, CarrierRole::Frame);
+        check(is(cw, AdmitVerdict::Strike, RowId::R23) && cw.body == 1 && as_whole(cs, cw) && late == 3,
+              "row 29 / 23: a carried body's time below the median that came with the seed -> STRIKE as at row 23, that body named ("
+                      + desc(cs) + ")");
+        const pb::AdmitResult rs = pb::admit_receipt(es, rb, pb::Role::Pending);
+        check(as_whole(rs, rf) && rs.strike == 1 && late == 4,
+              "row 29 / 23: a lone receipt's time below the median that came with the seed -> STRIKE as at row 23 (" + desc(rs) + ")");
+        // a hash that does not meet d is a BAN, whatever the time
+        n.bad_pow.insert(pb::receipt_id(cl.own));
+        const pb::AdmitResult ban = pb::admit_carrier(es, f, CarrierRole::Frame);
+        n.bad_pow.clear();
+        check(is(ban, AdmitVerdict::Ban, RowId::R12) && late == 4,
+              "row 12 before the time: a low time and a bad PoW -> BAN, the time not judged (" + desc(ban) + ")");
+        // the bound: the median itself passes, one second less does not
+        const auto at = [&](std::uint64_t t, std::uint64_t nonce) {
+            return frame_of(carrier_on(n, L, hc, {}, 1, nonce, [t](pb::ReceiptBodyV3& r) { r.blob.timestamp = t; }));
+        };
+        const pb::AdmitResult eq = pb::admit_carrier(es, at(*m, 9954), CarrierRole::Frame);
+        const pb::AdmitResult under = pb::admit_carrier(es, at(*m - 1, 9955), CarrierRole::Frame);
+        check(eq.verdict == AdmitVerdict::AdmitCarrier && is(under, AdmitVerdict::Strike, RowId::R8) && late == 6,
+              "row 12 / 8: a time equal to the median that came with the seed passes, one second less is a STRIKE (" + desc(eq)
+                      + "; " + desc(under) + ")");
+        // the header row's own median counts where it has one, whatever comes with the seed
+        with = mon_ts(hc);
+        const std::vector<std::uint8_t> fn = frame_of(carrier_on(n, L, hc, {}, 1, 9956));
+        pb::AdmitEnv ew = n.env();
+        ew.resolve_pr = on_branch(fv, net.rows);
+        ew.seed_of = answers;
+        ew.late_medians = &late;
+        const pb::AdmitResult head = pb::admit_carrier(ew, fn, CarrierRole::Frame);
+        const pb::AdmitResult seen = pb::admit_carrier(es, fn, CarrierRole::Frame);
+        check(head.verdict == AdmitVerdict::AdmitCarrier && is(seen, AdmitVerdict::Strike, RowId::R8) && late == 7,
+              "row 8: the header row has a median and another one comes with the seed -> the header row's counts (" + desc(head) + ")");
+        // neither has one: the rule is not applied, and nothing is counted
+        with.reset();
+        const pb::AdmitResult none = pb::admit_carrier(es, f, CarrierRole::Frame);
+        check(none.verdict == ch.verdict && none.row == ch.row && none.strike == 0 && late == 7,
+              "row 12 / 8: a seed without a median -> judged on, as with neither (" + desc(none) + ")");
     });
 }
 

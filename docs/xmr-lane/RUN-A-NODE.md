@@ -978,6 +978,7 @@ The lines to watch:
 | `wire RPC to monerod: TOTAL=0` | monerod RPC calls made. It stays 0 in this setup. |
 | `run-node: <binary> <flags>` | printed once by `run-node.sh`: the exact command it started (package installs) |
 | `memory: in-use= held= big= windows= keys=` | the node's memory in bytes: what its heap uses, what the heap holds for that, the large blocks beside the heap (RandomX among them, unless it has large pages), and two caches that fill for some time after a start and then keep their size (`-`: the system does not tell) |
+| `medians: judged-after-pow= seeds-without-median=` | how often this node checked a share's time only after its proof of work, and how often it asked for the RandomX seed of a Monero block, for a share it judged or for a job it was making, and got the seed without the median time of the 60 blocks that end there. The second number should stay 0: while it grows, shares on that block can be placed here without a check of their time. There is nothing to repair: keep the chain snapshot (`--native-snapshot-path`) as it is and tell us. |
 | `memguard[<pid>]: watching, stop threshold ...` | memguard is running. `sending SIGINT (clean stop)` means the machine ran low on memory and memguard stopped the node. |
 
 `floor-left-out-work` on the `window:` line is the work those addresses would

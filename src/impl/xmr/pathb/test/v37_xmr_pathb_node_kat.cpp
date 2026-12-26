@@ -8147,7 +8147,7 @@ void relayrxtype() {
     KatRelay a = kat_relay(h, w, table0(net), true);
     auto armed = std::make_shared<bool>(false);
     KatRelay b = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, [armed](pb::PathbNodeIo& io) {
-        io.seed_of = [armed, s = io.seed_of](const pb::Hash32& p) -> std::optional<pb::Hash32> {
+        io.seed_of = [armed, s = io.seed_of](const pb::Hash32& p) -> std::optional<pb::SeedAnswer> {
             if (*armed) {
                 *armed = false;
                 throw std::logic_error("kat: seed index broken");
@@ -8391,7 +8391,7 @@ void rev99_complete() {
                 throw std::runtime_error("rev99: RandomX failed on Y's re-admission");
             return v(b, d, seed);
         };
-        io.seed_of = [s, hp, f = io.seed_of](const pb::Hash32& p) -> std::optional<pb::Hash32> {
+        io.seed_of = [s, hp, f = io.seed_of](const pb::Hash32& p) -> std::optional<pb::SeedAnswer> {
             if (s->armed && !s->evicted && s->y_calls == 1 && (*hp)[s->node].tree().find(s->x) != nullptr) {
                 pb::PathbNodeTestAccess::memo_clear((*hp)[s->node]);
                 s->evicted = true;
@@ -11465,7 +11465,7 @@ void hdrseed() {
     pb::Hash32 hidden{};
     pb::PathbNodeIo io = h.io(1);
     const auto inner = io.seed_of;
-    io.seed_of = [&no_seed, &hidden, inner](const pb::Hash32& p_r) -> std::optional<pb::Hash32> {
+    io.seed_of = [&no_seed, &hidden, inner](const pb::Hash32& p_r) -> std::optional<pb::SeedAnswer> {
         if (no_seed && p_r == hidden) return std::nullopt;
         return inner(p_r);
     };
@@ -16783,7 +16783,7 @@ std::function<void(pb::PathbNodeIo&)> floor_reads(const pb::IMoneroRows& rows, c
             return r;
         };
         io.seed_of = [&unkeyed, inner = io.seed_of](const pb::Hash32& p_r) {
-            return unkeyed.count(p_r) != 0 ? std::optional<pb::Hash32>() : inner(p_r);
+            return unkeyed.count(p_r) != 0 ? std::optional<pb::SeedAnswer>() : inner(p_r);
         };
     };
 }
@@ -17470,7 +17470,7 @@ std::function<void(pb::PathbNodeIo&)> hide_inputs(std::set<pb::Hash32>& noweight
             return noweights.count(p_r) != 0 ? pb::PrInfo{} : inner(p_r);  // held, its RowWeights not recorded
         };
         const auto seed = io.seed_of;
-        io.seed_of = [seed, &noseed](const pb::Hash32& p_r) -> std::optional<pb::Hash32> {
+        io.seed_of = [seed, &noseed](const pb::Hash32& p_r) -> std::optional<pb::SeedAnswer> {
             if (noseed.count(p_r) != 0) return std::nullopt;
             return seed(p_r);
         };
@@ -20732,8 +20732,9 @@ void statustime() {
 
 // statusmemory: the status block's memory line (serve_pathb prints it after `open-state:`): each figure at its name, whole
 // above 4 GB; `-` for the heap's three where the C library does not tell them, the caches' two all the same. On glibc a
-// block above the largest size that stays on the heap is mapped by itself: big= rises by it, in-use= and held= do not. The
-// block is not written to. A sanitizer's own heap is not the C library's: no figure is asked for there.
+// block above the largest size that the heap grows by is mapped by itself, unless the heap has as much free: the block is
+// larger than all that the heap has free, whatever the legs before left there. big= rises by it, in-use= and held= do not.
+// It is not written to. A sanitizer's own heap is not the C library's: no figure is asked for there.
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define PATHB_KAT_OWN_HEAP 1
 #elif defined(__has_feature)
@@ -20753,9 +20754,14 @@ void statusmemory() {
     std::printf("  statusmemory: a sanitizer's heap, not read; told %d\n", before ? 1 : 0);
 #else
     // twice glibc's largest threshold for a block mapped by itself (4 MB x sizeof(long), its malloc's
-    // DEFAULT_MMAP_THRESHOLD_MAX)
-    constexpr std::size_t kBlock = std::size_t{2} * 4 * 1024 * 1024 * sizeof(long);
-    char* volatile block = new char[kBlock];
+    // DEFAULT_MMAP_THRESHOLD_MAX), and all that the heap has free
+    const std::size_t kBlock = std::size_t{2} * 4 * 1024 * 1024 * sizeof(long) +
+                               (before && before->held > before->in_use ? before->held - before->in_use : 0);
+    char* volatile block = new (std::nothrow) char[kBlock];
+    if (block == nullptr) {
+        std::printf("  statusmemory: the system has no room for a block of %zu bytes, not read\n", kBlock);
+        return;
+    }
     const std::optional<pb::HeapFigures> after = pb::heap_figures();
     delete[] block;
     if (!before || !after) {
@@ -27178,16 +27184,24 @@ struct KatSeedRows final : pb::ISeedRows {
         const std::optional<pb::BranchBlock> b = rows->block(id);
         if (!b) return std::nullopt;
         const std::optional<pb::Hash32> m = main_at(b->height);
-        return pb::SeedRow{b->id, b->prev_id, b->height, m && *m == id};
+        return pb::SeedRow{b->id, b->prev_id, b->height, m && *m == id, b->timestamp};
     }
     std::optional<pb::SeedRow> kept(const pb::Hash32& id, std::uint64_t) const override {
         ++lookups;
         looked.insert(id);
         const auto it = kept_rows.find(id);
         if (it == kept_rows.end()) return std::nullopt;
-        return pb::SeedRow{it->second.id, it->second.prev_id, it->second.height, false};
+        const pb::BranchBlock& b = it->second;
+        return pb::SeedRow{b.id, b.prev_id, b.height, false, b.timestamp};
     }
     std::optional<pb::Hash32> main_id_at(std::uint64_t h) const override { return main_at(h); }
+    std::optional<std::uint64_t> main_time_at(std::uint64_t h) const override {
+        const std::optional<pb::Hash32> id = main_at(h);
+        if (!id || hidden.count(*id) != 0) return std::nullopt;
+        const std::optional<pb::BranchBlock> b = rows->block(*id);
+        if (!b) return std::nullopt;
+        return b->timestamp;
+    }
     std::optional<pb::Hash32> seed_id_for(std::uint64_t h_child) const override {
         return main_at(::xmr::coin::rx_seedheight(h_child));
     }
@@ -28833,6 +28847,9 @@ struct SynthSeedRows final : pb::ISeedRows {
     std::optional<pb::Hash32> main_id_at(std::uint64_t h) const override {
         return h <= tip ? std::optional<pb::Hash32>(block_id(0x53, h)) : std::nullopt;
     }
+    std::optional<std::uint64_t> main_time_at(std::uint64_t h) const override {
+        return h <= tip ? std::optional<std::uint64_t>(mon_ts(h)) : std::nullopt;
+    }
     std::optional<pb::Hash32> seed_id_for(std::uint64_t h_child) const override {
         return main_id_at(::xmr::coin::rx_seedheight(h_child));
     }
@@ -29111,7 +29128,7 @@ void seedmemo() {
         std::size_t most = 0, seeds = 0;
         for (const pb::Hash32& k : keys) {
             r.looked.clear();
-            seeds += io.seed_of(k) == std::optional<pb::Hash32>(mon_block(kSeedEdge)) ? 1 : 0;
+            seeds += pb::seed_id(io.seed_of(k)) == std::optional<pb::Hash32>(mon_block(kSeedEdge)) ? 1 : 0;
             most = std::max(most, r.looked.size());
         }
         return std::make_pair(most, seeds);
@@ -29147,7 +29164,7 @@ void seedmemo() {
     // a held P_r: its seed memoised while it is held; a P_r nobody holds or keeps: no entry; a DEFER not asked again
     // goes at the second row event
     const pb::Hash32 held_pr = mon_block(3000450);
-    const bool s1 = io.seed_of(held_pr) == std::optional<pb::Hash32>(mon_block(kSeedEdge));
+    const bool s1 = pb::seed_id(io.seed_of(held_pr)) == std::optional<pb::Hash32>(mon_block(kSeedEdge));
     const std::size_t memo1 = io.memo->seeds();
     r.hidden.insert(held_pr);
     io.on_rows_event();
@@ -29168,6 +29185,423 @@ void seedmemo() {
     check(s1 && memo1 == 1 && memo2 == 0 && none && d1 == 1 && d2 == 1 && io.memo->defers() == 0,
           "seedmemo: a held P_r's seed kept while held, dropped at the row event after; a P_r nobody holds: no entry; "
           "a DEFER not asked goes");
+}
+
+// The 60 of the median's window, the program's constant.
+constexpr std::uint64_t kMedianWin = ::c2pool::xmr::native::BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW;
+
+// seedmedian: the median that goes with the seed, through a stop. The rows are seedmemo's: 40 kept rows 3000461 ..
+// 3000500 on the row 3000460, which nobody holds at first, on the main chain; P_r 3000500, 3000495 and 3000490. The rows are 120 s
+// apart and the stopping row's time is above all of them: taken twice or left out, it moves the median by a block's 120 s.
+// The kept row 3000480, which each walk has left by then, is gone before the stopping row arrives: its time is the
+// entry's.
+void seedmedian() {
+    constexpr std::uint64_t kStop = 3000460, kLast = 3000500;
+    const std::uint64_t late = mon_ts(kLast + 1);
+    KatNet net;
+    KatSeedRows r;
+    r.rows = &net.rows;
+    const auto row = [](const pb::Hash32& id, const pb::Hash32& prev, std::uint64_t height, std::uint64_t t) {
+        pb::BranchBlock b;
+        b.id = id;
+        b.prev_id = prev;
+        b.height = height;
+        b.timestamp = t;
+        return b;
+    };
+    const pb::Hash32 stop = block_id(0x44, kStop);
+    const auto kept = [&](std::uint64_t h) { return h == kStop ? stop : block_id(0x43, h); };
+    for (std::uint64_t h = kStop + 1; h <= kLast; ++h) r.kept_rows[kept(h)] = row(kept(h), kept(h - 1), h, mon_ts(h));
+    const auto own = [&](std::uint64_t h) {
+        std::vector<std::uint64_t> t;
+        for (; t.size() < kMedianWin; --h) t.push_back(h == kStop ? late : mon_ts(h));
+        return ::c2pool::xmr::native::median_of(std::move(t));
+    };
+    KatRxEngine eng;
+    pb::NodeRxWiring wr;
+    wr.engine = &eng;
+    wr.rows = r.hold();
+    wr.manual = true;
+    const pb::NodeRxIo io = pb::make_node_rx_io(std::move(wr));
+    const std::vector<std::uint64_t> heights = {kLast, kLast - 5, kLast - 10};
+    std::size_t none = 0, right = 0, most = 0;
+    for (const std::uint64_t h : heights) none += io.seed_of(kept(h)) ? 0 : 1;
+    r.kept_rows.erase(kept(3000480));
+    r.kept_rows[stop] = row(stop, mon_block(kStop - 1), kStop, late);
+    io.on_rows_event();
+    for (const std::uint64_t h : heights) {
+        r.looked.clear();
+        const std::optional<pb::SeedAnswer> a = io.seed_of(kept(h));
+        most = std::max(most, r.looked.size());
+        right += a && a->id == mon_block(kSeedEdge) && a->median60 == std::optional<std::uint64_t>(own(h)) ? 1 : 0;
+        if (a) std::printf("  seedmedian: P_r at %llu: the median %lld s from its own time (due %lld)\n", (unsigned long long)h,
+                           (long long)(a->median60.value_or(0) - mon_ts(h)), (long long)(own(h) - mon_ts(h)));
+    }
+    check(none == 3 && right == 3,
+          "seedmedian: 3 P_r whose walk stopped at 3000460: with the seed the median of the 60 times, those left before the "
+          "stop, the stopping row's once, then the main chain's");
+    check(most <= 3 && io.memo->stats().walks == 3 && io.memo->stats().resumes == 3 && io.memo->defers() == 0,
+          "seedmedian: one walk each and no row read twice: the times down the main chain are no look-up by id (" +
+                  std::to_string(most) + " ids at most)");
+}
+
+// Rows written down by a KAT for the walk: held and kept rows by id, the main chain by height, the seed table's answer.
+struct HandRows final : pb::ISeedRows {
+    std::map<pb::Hash32, pb::SeedRow> held_rows, kept_rows;
+    std::map<std::uint64_t, pb::Hash32> main;
+    std::optional<pb::Hash32> table;
+    static pb::Hash32 main_id(std::uint64_t h) { return block_id(0x49, h); }
+    static pb::Hash32 kept_id(std::uint64_t h) { return block_id(0x4A, h); }
+    void put_main(std::uint64_t h) {
+        main[h] = main_id(h);
+        held_rows.insert_or_assign(main_id(h), pb::SeedRow{main_id(h), main_id(h - 1), h, true, mon_ts(h)});
+    }
+    // The kept row of height h on `prev`; `says`: the height it states, `t`: its time.
+    void put_kept(std::uint64_t h, const pb::Hash32& prev, std::uint64_t says, std::uint64_t t) {
+        kept_rows.insert_or_assign(kept_id(h), pb::SeedRow{kept_id(h), prev, says, false, t});
+    }
+    // Kept rows of the heights to .. from, each on the one below it, the lowest on `on`.
+    void put_branch(std::uint64_t from, std::uint64_t to, const pb::Hash32& on) {
+        for (std::uint64_t h = from; h <= to; ++h) put_kept(h, h == from ? on : kept_id(h - 1), h, mon_ts(h));
+    }
+    std::optional<pb::SeedRow> held(const pb::Hash32& id) const override {
+        const auto it = held_rows.find(id);
+        return it == held_rows.end() ? std::nullopt : std::optional<pb::SeedRow>(it->second);
+    }
+    std::optional<pb::SeedRow> kept(const pb::Hash32& id, std::uint64_t) const override {
+        const auto it = kept_rows.find(id);
+        return it == kept_rows.end() ? std::nullopt : std::optional<pb::SeedRow>(it->second);
+    }
+    std::optional<pb::Hash32> main_id_at(std::uint64_t h) const override {
+        const auto it = main.find(h);
+        return it == main.end() ? std::nullopt : std::optional<pb::Hash32>(it->second);
+    }
+    std::optional<std::uint64_t> main_time_at(std::uint64_t h) const override {
+        const auto it = main.find(h);
+        return it == main.end() ? std::nullopt : std::optional<std::uint64_t>(held_rows.at(it->second).timestamp);
+    }
+    std::optional<pb::Hash32> seed_id_for(std::uint64_t) const override { return table; }
+    std::uint64_t tip_height() const override { return main.empty() ? 0 : main.rbegin()->first; }
+};
+
+// seedmedianrows: the same median over rows written by hand, the memo alone. All heights are below the first change of the
+// seed, whose height is 0. The main chain ends at 120 (two windows), a branch of 40 kept rows stands on it (as many as in
+// seedmemo), P_r is its top at 160: 40 times by links and 20 down the main chain, 120 s apart.
+//   a  two stops on one P_r, at 150 and at 130, whose times are above all others; the rows left before each are gone;
+//   b  the walk ends on the main chain and the seed is not known yet: it stops there; then the seed is known;
+//   c  a row whose height does not follow the one above it: the seed, and no median, also where 60 times could be had;
+//   d  a height of the main chain without a row, rows under it: the seed, and no median;
+//   e  a branch that leaves the main chain at the seed's own height: that row's time is the 60th of a P_r at height 59, and
+//      a P_r at 58 has no median.
+void seedmedianrows() {
+    constexpr std::uint64_t kMain = 2 * kMedianWin, kTop = kMain + 40;
+    const pb::Hash32 seed = HandRows::main_id(0), p_r = HandRows::kept_id(kTop);
+    const auto plain = [](std::uint64_t h) { return mon_ts(h) - 60 * (kMedianWin - 1); };  // the middle of 60 times 120 s apart
+    const auto rows = [&](std::uint64_t main_from) {
+        HandRows r;
+        r.table = seed;
+        for (std::uint64_t h = main_from; h <= kMain; ++h) r.put_main(h);
+        r.put_branch(kMain + 1, kTop, HandRows::main_id(kMain));
+        return r;
+    };
+    const auto is = [&](const std::optional<pb::SeedAnswer>& a, std::optional<std::uint64_t> m) {
+        return a && a->id == seed && a->median60 == m;
+    };
+    {
+        HandRows r = rows(kMain - 40);
+        pb::SeedMemo m;
+        const bool whole = is(m.seed_of(r, p_r), plain(kTop));
+        const std::uint64_t s1 = kTop - 10, s2 = kTop - 30, t1 = mon_ts(kTop + 1), t2 = mon_ts(kTop + 2);
+        std::vector<std::uint64_t> t = {t1, t2};
+        for (std::uint64_t h = kTop; t.size() < kMedianWin; --h)
+            if (h != s1 && h != s2) t.push_back(mon_ts(h));
+        const std::uint64_t due = ::c2pool::xmr::native::median_of(std::move(t));
+        r.kept_rows.erase(HandRows::kept_id(s1));
+        r.kept_rows.erase(HandRows::kept_id(s2));
+        pb::SeedMemo two;
+        const bool first = !two.seed_of(r, p_r) && two.stop_of(p_r) == std::optional<pb::Hash32>(HandRows::kept_id(s1));
+        for (std::uint64_t h = s1 + 1; h <= kTop; ++h) r.kept_rows.erase(HandRows::kept_id(h));
+        r.put_kept(s1, HandRows::kept_id(s1 - 1), s1, t1);
+        const bool second = !two.seed_of(r, p_r) && two.stop_of(p_r) == std::optional<pb::Hash32>(HandRows::kept_id(s2));
+        for (std::uint64_t h = s2 + 1; h <= s1; ++h) r.kept_rows.erase(HandRows::kept_id(h));
+        r.put_kept(s2, HandRows::kept_id(s2 - 1), s2, t2);
+        const std::optional<pb::SeedAnswer> a = two.seed_of(r, p_r);
+        check(whole && first && second && two.stats().walks == 1 && two.stats().resumes == 2,
+              "seedmedianrows a: set-up: the whole branch has its median; without two rows the walk stops at 150, then at 130");
+        check(is(a, due) && due != plain(kTop),
+              "seedmedianrows a: two stops on one P_r: the times left before the first and before the second are in the median, "
+              "each stopping row's once");
+    }
+    {
+        HandRows r = rows(kMain - 10);  // 11 main rows: fewer than the window still needs
+        r.table.reset();
+        pb::SeedMemo m;
+        const bool stopped = !m.seed_of(r, p_r) && m.stop_of(p_r) == std::optional<pb::Hash32>(HandRows::main_id(kMain));
+        r.table = seed;
+        for (std::uint64_t h = kMain - 40; h < kMain - 10; ++h) r.put_main(h);
+        check(stopped && is(m.seed_of(r, p_r), plain(kTop)),
+              "seedmedianrows b: the walk stopped on a main row for want of the seed: the run down the main chain is made once the "
+              "seed is known, over the rows held then");
+    }
+    {
+        HandRows r = rows(kMain - 40);
+        r.put_kept(kTop - 20, HandRows::kept_id(kTop - 21), kTop - 19, mon_ts(kTop - 20));
+        pb::SeedMemo m;
+        const bool link = is(m.seed_of(r, p_r), std::nullopt);
+        HandRows q = rows(kMain - 40);
+        q.put_kept(kMain + 1, HandRows::main_id(kMain - 1), kMain + 1, mon_ts(kMain + 1));
+        pb::SeedMemo n;
+        check(link && is(n.seed_of(q, p_r), std::nullopt),
+              "seedmedianrows c: a row whose height does not follow, among the kept rows or where the branch meets the main "
+              "chain: the seed without a median");
+    }
+    {
+        HandRows r = rows(kMain - 40);
+        r.main.erase(kMain - 10);
+        pb::SeedMemo m;
+        check(is(m.seed_of(r, p_r), std::nullopt),
+              "seedmedianrows d: a height of the main chain that nobody holds: the seed without a median, no row under it taken");
+    }
+    {
+        HandRows r;
+        r.put_main(0);
+        r.put_branch(1, kMedianWin - 1, seed);
+        pb::SeedMemo m;
+        check(is(m.seed_of(r, HandRows::kept_id(kMedianWin - 1)), plain(kMedianWin - 1)) &&
+                      is(m.seed_of(r, HandRows::kept_id(kMedianWin - 2)), std::nullopt),
+              "seedmedianrows e: a branch from the seed's own row: that row's time is the 60th for a P_r at 59; none at 58");
+    }
+}
+
+// hdrmedian: the header page where the header row has no median of P_r's 60 times and the seed comes with one. S's six
+// shares stand on two Monero blocks, 1 to 3 and 4 to 6. J reads P_r as the program does, on rows with a hole 30 under the
+// second block, so under both; its seed's answer carries each block's own median, or one second more for the second one (`over`).
+// S's clock stands below every median, so each share's time is the median itself: one second more is above it. One page
+// holds them all.
+//   over        STRIKE that names the fourth header (3) and #7, nothing indexed; the three below it and it were judged
+//   false hash  the same with a bad PoW there: BAN, #11: the PoW is judged first
+//   right       all six pass; J asks the bodies, judges them the same way and stands at S's tip
+//   cut         the last header states rules this program has not, one second under the median: the page ends before it and
+//               nobody is struck; the same time in a header under the known rules is a STRIKE
+void hdrmedian() {
+    using K = pb::PathbNode::HeadersOutcome::Kind;
+    const KatNet net;
+    struct Got {
+        pb::PathbNode::HeadersOutcome o;
+        std::size_t headers = 0;
+        std::uint64_t judged = 0;
+        bool at_tip = false;
+    };
+    const pb::FollowerBranchView full(net.rows);
+    const auto run = [&](std::uint64_t over, bool false_hash, const std::function<void(pb::ReceiptBodyV3&)>& edit) {
+        KatMoneroRows holed = net.rows;
+        const pb::FollowerBranchView hv(holed);
+        std::map<pb::Hash32, std::uint64_t> medians;
+        Harness h(net);
+        const std::size_t s = h.add(table0(net), true), j = 1;
+        pb::PathbNodeIo io = h.io(j);
+        io.resolve_pr = [&holed, &hv](const pb::Hash32& p_r) {
+            return pb::resolve_pr_on_branch(hv, holed, p_r, [&hv](const pb::Hash32& id) -> std::optional<std::uint8_t> {
+                return hv.block(id) ? std::optional<std::uint8_t>(16) : std::nullopt;
+            });
+        };
+        io.seed_of = [&medians](const pb::Hash32& p_r) -> std::optional<pb::SeedAnswer> {
+            const auto it = medians.find(p_r);
+            return pb::SeedAnswer(kat_seed(), it == medians.end() ? std::nullopt : std::optional<std::uint64_t>(it->second));
+        };
+        const auto resolve = io.resolve_pr;
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(table0(net), false), std::move(io), nullptr));
+        h.cut = {{s, j}, {j, s}};
+        for (int i = 0; i < 6; ++i) {
+            if (i % 3 == 0) h.tick_monero();
+            h.mine(s, static_cast<std::size_t>(i % 5), 760 + static_cast<std::uint32_t>(i));
+        }
+        h.cut.clear();
+        h.q.clear();
+        const pb::Hash32 one = h[s].bodies().get(*h[s].store().best_at(1))->own.blob.prev_id;
+        const pb::Hash32 two = h[s].bodies().get(*h[s].store().best_at(4))->own.blob.prev_id;
+        for (const pb::Hash32& p : {one, two}) {
+            std::optional<std::uint64_t> m;
+            if (pb::timestamp_median_for_child(full, p, m).selected() && m) medians[p] = *m + (p == two ? over : 0);
+        }
+        holed.rows.erase(mon_block(net.rows.block(two)->height - 30));
+        const pb::PrInfo r1 = resolve(one), r2 = resolve(two);
+        check(!(one == two) && medians.size() == 2 && r1.status == pb::PrInfo::Status::Held && !r1.in.median60 &&
+                      r2.status == pb::PrInfo::Status::Held && !r2.in.median60,
+              "hdrmedian: set-up: J holds both Monero blocks and has no median of either at the header row");
+        if (false_hash) h.bad_pow.insert(*h[s].store().best_at(4));
+        const pb::Hash32 g = h[j].tree().genesis().id, tip = h[s].tree().best().id;
+        (void)h[j].request_headers(s, g, tip, 64, h.now);
+        std::vector<std::uint8_t> f = h[s].serve_getheaders(j, h.q.back().frame, h.now).frames.at(0);
+        h.q.clear();
+        if (edit) {
+            pb::HeadersReply rep;
+            (void)pb::decode_fc_headers(f, 0, h[j].frame_bytes_headers(), pb::kRuledLaneParams, rep);
+            edit(rep.headers.back().own);  // the last header: no later link reads its id
+            f = *pb::encode_fc_headers(rep, h[j].frame_bytes_headers());
+        }
+        Got got;
+        got.o = h[j].on_headers(s, f, h.now);
+        got.headers = pb::PathbNodeTestAccess::headers(h[j]).size();
+        got.judged = h[j].late_medians();
+        if (!edit) h.pump();
+        got.at_tip = h[j].tree().best().id == tip;
+        return got;
+    };
+    const auto said = [](const Got& g) {
+        return " (kind " + std::to_string(static_cast<int>(g.o.kind)) + ", " + std::to_string(g.o.ids.size()) + " headers taken, " +
+               std::to_string(g.judged) + " judged, why '" + g.o.why + "')";
+    };
+    const auto names = [](const Got& g, const char* header, const char* row) {
+        return g.o.why.find(header) != std::string::npos && g.o.why.find(row) != std::string::npos;
+    };
+    const Got over = run(1, false, nullptr);
+    check(over.o.kind == K::Strike && names(over, "header 3 ", "#7") && over.o.indexed == 0 && over.headers == 0 && over.judged == 4,
+          "hdrmedian over: a header's time below the median that came with its seed: STRIKE, header 3 and #7 named, nothing indexed" +
+                  said(over));
+    const Got ban = run(1, true, nullptr);
+    check(ban.o.kind == K::Ban && names(ban, "header 3 ", "#11") && ban.o.indexed == 0 && ban.judged == 3,
+          "hdrmedian false hash: a low time and a bad PoW: BAN by #11, the time not judged" + said(ban));
+    const Got right = run(0, false, nullptr);
+    check(right.o.kind == K::FetchBodies && right.o.ids.size() == 6 && right.judged == 6 && right.at_tip,
+          "hdrmedian right: each time is the median that came with the seed: the bodies asked, J at S's tip" + said(right));
+    const Got cut = run(0, false, [](pb::ReceiptBodyV3& b) {
+        b.blob.timestamp -= 1;
+        b.side.rules_epoch = 1;
+    });
+    check(cut.o.kind == K::FetchBodies && cut.o.ids.size() == 5 && cut.o.why.empty() && cut.judged == 6,
+          "hdrmedian cut: under rules this program has not, a time below that median: the page ends before the header, nobody struck" +
+                  said(cut));
+    const Got known = run(0, false, [](pb::ReceiptBodyV3& b) { b.blob.timestamp -= 1; });
+    check(known.o.kind == K::Strike && names(known, "header 5 ", "#7"),
+          "hdrmedian cut: the control: the same time under the known rules is a STRIKE" + said(known));
+}
+
+// medianlate: the whole path over the program's own seed memo (make_node_rx_io). A and B hold A's first share, on the Monero
+// block P; B's memo keeps P's median with its seed. Then the block 30 under P is gone at B: from the rows its header row
+// reads and from the rows of its walk. B judges the shares on P by the median its memo kept, as A does by its rows, and a
+// share of its own gets that median as its least time (both clocks stand far below it). Last, B's memo has lost P too: the
+// seed comes without a median, the rule is not applied, and the count of such seeds shows it.
+void medianlate() {
+    const KatNet net;
+    KatMoneroRows thin = net.rows;  // B's rows, as its header row reads them
+    const pb::FollowerBranchView full(net.rows), thin_view(thin);
+    KatRxNode A, B;
+    A.rows.rows = &net.rows;
+    B.rows.rows = &net.rows;
+    Harness h(net);
+    constexpr std::size_t a = 0, b = 1;
+    const auto add = [&](std::size_t i, KatRxNode& k, const pb::FollowerBranchView& view) {
+        pb::PathbNodeIo io = h.io(i);
+        rx_io(k, net)(io);
+        io.resolve_pr = [&h, &view](const pb::Hash32& p_r) { return h.resolve(view, p_r); };
+        h.keep_seed_of(i, io.seed_of);
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(table0(net), true), std::move(io), nullptr));
+    };
+    add(a, A, full);
+    add(b, B, thin_view);
+    const auto even = [&] { return h[a].tree().best().id == h[b].tree().best().id; };
+    const bool first = h.mine(a, 1, 100).action == pb::NodeAction::Placed && even();
+    const pb::CarrierBodyV3* const c1 = h[a].bodies().get(h[a].tree().best().id);
+    const pb::Hash32 p = c1 != nullptr ? c1->own.blob.prev_id : pb::Hash32{};
+    std::optional<std::uint64_t> m;
+    const bool read = pb::timestamp_median_for_child(full, p, m).selected() && m.has_value();
+    if (first && read) {
+        const pb::Hash32 under = mon_block(net.rows.block(p)->height - 30);
+        thin.rows.erase(under);
+        B.rows.hidden.insert(under);
+    }
+    pb::SeedMemo fresh;
+    const std::optional<pb::SeedAnswer> walked = fresh.seed_of(B.rows, p);
+    const pb::PrInfo header_row = h.resolve(thin_view, p);
+    check(first && read && header_row.status == pb::PrInfo::Status::Held && !header_row.in.median60 && walked && !walked->median60 &&
+                  h.now < *m && h[b].late_medians() == 0,
+          "medianlate: set-up: both hold A's first share; at B neither the header row nor a new walk has P's median any more");
+    if (!first || !read) return;
+
+    const pb::SeedMemo::Stats s0 = B.io.memo->stats();
+    const bool second = h.mine(a, 2, 200).action == pb::NodeAction::Placed && even();
+    const pb::SeedMemo::Stats s1 = B.io.memo->stats();
+    check(second && s1.hits == s0.hits + 1 && s1.walks == s0.walks && s1.waits == s0.waits && s1.no_median == 0 &&
+                  h[b].late_medians() == 1 && h[a].late_medians() == 0,
+          "medianlate: the next share on P: placed at both, B judged its time by the memo's median, without a walk and without "
+          "a wait");
+
+    // a carrier like it with a time one second under the median, from no miner of either: the same token at both
+    const std::optional<pb::PathbJob> j = h.job(a, 1, 300);
+    check(j.has_value(), "medianlate: set-up: a job for the third share");
+    if (!j) return;
+    pb::CarrierBodyV3 c;
+    c.own = j->body;
+    c.own.blob.nonce = 300;
+    c.own.blob.timestamp = *m - 1;
+    c.carried = j->carried;
+    const std::vector<std::uint8_t> low = pb::encode_fc_carrier(0, c, pb::kRuledLaneParams.r_max).value_or(std::vector<std::uint8_t>{});
+    const pb::NodeEventResult ra = h[a].on_carrier(b, low), rb = h[b].on_carrier(a, low);
+    const auto struck = [](const pb::NodeEventResult& r) {
+        return r.action == pb::NodeAction::Verdict && r.admit.verdict == pb::AdmitVerdict::Strike && r.admit.row == pb::RowId::R8 &&
+               r.admit.strike == 1;
+    };
+    check(struck(ra) && struck(rb) && !ra.admit.randomx_called && rb.admit.randomx_called && even() && h[b].late_medians() == 2,
+          "medianlate: a share's time one second under the median: STRIKE at row 8 and one token at both, at B after the PoW");
+
+    // B's own share: the builder asks the memo once and takes the median for the least time
+    const std::uint64_t hits = B.io.memo->stats().hits;
+    const pb::PathbTemplate t = h[b].make_template(h.now);
+    const bool asked = B.io.memo->stats().hits == hits + 1;
+    const bool own = h.mine(b, 2, 400).action == pb::NodeAction::Placed && even();
+    const pb::CarrierBodyV3* const co = h[a].bodies().get(h[a].tree().best().id);
+    check(t.status == pb::TemplateStatus::Ok && t.timestamp == *m && asked,
+          "medianlate: B's template on P: its clock is under the median, the time is the memo's median, asked once");
+    check(own && co != nullptr && co->own.blob.nonce == 400 && co->own.blob.timestamp == *m && h[b].late_medians() == 3,
+          "medianlate: B's own share on it: placed at B and at A");
+    check(pb::medians_line(h[b].late_medians(), B.io.seeds_without_median()) ==
+                  "  medians: judged-after-pow=3 seeds-without-median=0",
+          "medianlate: the status line of B: three times judged after the PoW, no seed without a median");
+
+    B.rows.hidden.insert(p);
+    B.io.on_rows_event();  // the memo lets go of what the index does not hold
+    B.rows.hidden.erase(p);
+    const bool third = h.mine(a, 1, 500).action == pb::NodeAction::Placed && even();
+    check(third && h[b].late_medians() == 3 && B.io.seeds_without_median() == 1,
+          "medianlate: the memo lost P: the seed comes without a median, the share is placed without the rule, the count says so");
+}
+
+// joinmedian: J, a load-failed node, joins A's young chain of six shares on two Monero blocks (relaytok's chain). J reads its
+// Monero parents without a median at the header row, and its seeds come with it. The attempt judges the six times by those
+// medians, in a state of its own, and counts them where the node does: J's own count shows them, those of the headers and
+// those of the bodies together.
+void joinmedian() {
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    bool mined = true;
+    for (int i = 0; i < 6; ++i) {
+        if (i % 3 == 0) h.tick_monero();
+        mined = mined && mine_only(h, a.node, static_cast<std::size_t>(i % 5), 100 + static_cast<std::uint32_t>(i));
+    }
+    const pb::Hash32 tip = h[a.node].tree().best().id;
+    KatRelay j = kat_relay(h, w, table0(net), false, true, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; }, nullptr,
+                           [](pb::PathbNodeIo& io) {
+                               const auto rows = io.resolve_pr;
+                               io.resolve_pr = [rows](const pb::Hash32& p_r) {
+                                   pb::PrInfo r = rows(p_r);
+                                   r.in.median60.reset();
+                                   return r;
+                               };
+                               io.seed_of = [rows](const pb::Hash32& p_r) -> std::optional<pb::SeedAnswer> {
+                                   return pb::SeedAnswer(kat_seed(), rows(p_r).in.median60);
+                               };
+                           });
+    w.connect(0, 1);
+    w.run();
+    const std::uint64_t before = h[j.node].late_medians();
+    const std::optional<pb::JoinStep> s = j.relay->join_step();
+    const std::uint64_t judged = h[j.node].late_medians() - before;
+    w.run();
+    check(mined && s && s->switched && h[j.node].tree().best().id == tip && judged >= 6,
+          "joinmedian: the attempt completes, and the node counts the times judged in it (" + std::to_string(judged) + ")");
 }
 
 // ---------------------------------------------------------------------------
@@ -29867,9 +30301,11 @@ struct PassRig {
     std::chrono::steady_clock::time_point drained_at{}, passed_at{};
     // The template step's seed reads, through the template-network functions the serve loop calls: seed_of answers
     // the harness's seed (kat_seed; branch: another id in its place) and none for a parent in no_seed; the index's
-    // by-height value is the harness's seed (main_seed: another id in its place).
+    // by-height value is the harness's seed (main_seed: another id in its place). median: the one that comes with
+    // seed_of's seed (none: the seed alone).
     std::set<pb::Hash32> no_seed;
     std::optional<pb::Hash32> branch, main_seed;
+    std::optional<std::uint64_t> median;
     // the source branch: the template step gives the writer a source snapshot of the template's own parent and
     // height, with this seed (none: no snapshot, the else-branch)
     std::optional<pb::Hash32> source_seed;
@@ -29915,10 +30351,10 @@ struct PassRig {
                     runner.submit(pb::own_share_of(x.template_id, kRigMine, *j, x.nonce, pb::Hash32{}, arrival)))
             results.push_back(*r);
     }
-    std::optional<pb::Hash32> seed_read(const pb::Hash32& p_r) {
+    std::optional<pb::SeedAnswer> seed_read(const pb::Hash32& p_r) {
         ++seed_calls;
         if (no_seed.count(p_r) != 0) return std::nullopt;
-        return branch ? *branch : kat_seed();
+        return pb::SeedAnswer(branch ? *branch : kat_seed(), median);
     }
     std::optional<pb::Hash32> main_read(std::uint64_t) const { return main_seed ? *main_seed : kat_seed(); }
     pb::ServePassOps ops() {
@@ -33712,7 +34148,7 @@ void seedlate() {
         // (h) a held template WITH a seed: no seed_of call; give_seed on it answers false and the seed stays
         const std::uint64_t ch = rig.seed_calls;
         const pb::ServePassOut ph = rig.pass(in_check());
-        const bool gave = rig.js.give_seed(br2_block(kSeedEdge));
+        const bool gave = rig.js.give_seed(pb::SeedAnswer(br2_block(kSeedEdge), std::nullopt));
         const auto jh = rig_job(rig);
         check(!ph.late_seed && rig.seed_calls == ch && !gave && jh && jh->second == kat_seed(),
               "seedlate (h): a held template with a seed: no seed_of call; give_seed answers false; the seed stays");
@@ -33837,6 +34273,81 @@ void seedlate() {
     }
 }
 
+// seedtime: a template whose builder found no seed gets it afterwards, at each of the two places that ask again:
+//   writer  the question of template_network, in the same pass, behind the builder's
+//   late    a template held with no seed, on the next check
+// The one node reads its Monero parent P without a median at its header row, so its builder and its judge go by its seed_of:
+// that answers the harness's seed while four shares are mined, none while the template is built, and after that what the rig's
+// seed reads answered. The median m is the one that the rows give a node which holds all 60. The harness's clock (1000 s)
+// stands far below every m, or it is set one second above this one.
+//   behind   the clock below m: the job's time is m, and the node's own share on it is placed, judged by m after the PoW
+//   ahead    the clock above m: the job's time is the clock's, judged too
+//   without  the seed comes without a median, the clock below m: the job's time is the clock's, nothing is judged
+void seedtime() {
+    const KatNet net;
+    const pb::FollowerBranchView full(net.rows);
+    enum class Clock { Behind, Ahead, Without };
+    struct Got {
+        bool ready = false, placed = false;
+        std::uint64_t time = 0, median = 0, clock = 0, judged = 0;
+    };
+    const auto run = [&](bool late, Clock c) {
+        Got g;
+        std::optional<pb::SeedAnswer> answer = pb::SeedAnswer(kat_seed(), std::nullopt);  // of the node's seed_of
+        Harness h(net);
+        pb::PathbNodeIo io = h.io(0);
+        const auto rows = io.resolve_pr;
+        io.resolve_pr = [rows](const pb::Hash32& p_r) {
+            pb::PrInfo r = rows(p_r);
+            r.in.median60.reset();
+            return r;
+        };
+        io.seed_of = [&answer](const pb::Hash32&) { return answer; };
+        h.keep_seed_of(0, io.seed_of);
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(table0(net), true), std::move(io), nullptr));
+        bool mined = true;
+        for (int i = 0; i < 4; ++i) {  // SeedRigNet's shares
+            h.tick_monero();
+            mined = mined && h.mine(0, 1, 20 + static_cast<std::uint32_t>(i)).action == pb::NodeAction::Placed;
+        }
+        const pb::Hash32 p = h[0].make_template(h.now).p_r;
+        std::optional<std::uint64_t> m;
+        if (!pb::timestamp_median_for_child(full, p, m).selected() || !m) return g;
+        if (c == Clock::Ahead) h.now = *m + 1;
+        PassRig rig(h, 0);
+        if (c != Clock::Without) rig.median = m;
+        answer.reset();
+        if (late) rig.no_seed.insert(p);
+        const pb::ServePassOut made = rig.pass(in_attempt(false));
+        const bool waits = rig.mine_job() == 0;
+        rig.no_seed.clear();
+        const pb::ServePassOut check_pass = late ? rig.pass(in_check()) : made;
+        const std::uint32_t tid = rig.mine_job();
+        const std::optional<pb::IssuedJob> j = rig.js.issued(tid, kRigMine);
+        g.ready = mined && made.action == pb::TickAction::SetTemplate && waits == late && check_pass.late_seed == late &&
+                  tid == made.tid && j && j->p_r == p && h[0].late_medians() == 0;
+        if (!g.ready) return g;
+        g.time = j->job.body.blob.timestamp;
+        g.median = *m;
+        g.clock = h.now;
+        answer = pb::SeedAnswer(kat_seed(), rig.median);
+        rig.on_hit(RigHit{tid, 4001});
+        g.placed = rig.results.size() == 1 && rig.results.front().action == pb::NodeAction::Placed;
+        g.judged = h[0].late_medians();
+        return g;
+    };
+    for (const bool late : {false, true}) {
+        const Got b = run(late, Clock::Behind), a = run(late, Clock::Ahead), n = run(late, Clock::Without);
+        check(b.ready && b.clock < b.median && b.time == b.median && b.placed && b.judged == 1,
+              std::string(late ? "seedtime late, the clock behind the median: " : "seedtime writer, the clock behind the median: ") +
+                      "the job's time is the median that came with the seed, and the node places a share on it");
+        check(a.ready && a.clock == a.median + 1 && a.time == a.clock && a.placed && a.judged == 1,
+              std::string(late ? "seedtime late, the clock ahead of it: " : "seedtime writer, the clock ahead of it: ") + "the clock's time stays");
+        check(n.ready && n.clock < n.median && n.time == n.clock && n.placed && n.judged == 0,
+              std::string(late ? "seedtime late, no median: " : "seedtime writer, no median: ") + "the clock's time stays, the rule is not applied");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The own share checked under the seed its job was issued with.
 //   seedjobbranch  V caught up to L's chain on branch 2, V's own Monero tip below its best tip's parent: V's template
@@ -33898,7 +34409,7 @@ void seedjobbranch() {
         check(false, "seedjobbranch: setup (L's chain mined on branch 2, V caught up to it)");
         return;
     }
-    const pb::PathbTemplate t = listed(nv, nv.make_template(h.now));
+    pb::PathbTemplate t = listed(nv, nv.make_template(h.now));
     const std::optional<pb::BranchBlock> pr = s.net.rows.block(t.p_r);
     const bool on_br2 = t.status == pb::TemplateStatus::Ok && pr && t.p_r == br2_block(pr->height);
     // the writer's decision with V's seed_of and V's by-height read
@@ -33964,7 +34475,7 @@ void ownseed() {
         bool deny = false;
         pb::PathbNodeIo io = h.io(0);
         const auto inner = io.seed_of;
-        io.seed_of = [&deny, inner](const pb::Hash32& p_r) -> std::optional<pb::Hash32> {
+        io.seed_of = [&deny, inner](const pb::Hash32& p_r) -> std::optional<pb::SeedAnswer> {
             if (deny) return std::nullopt;
             return inner(p_r);
         };
@@ -34062,7 +34573,8 @@ void ownseed() {
         const pb::ServePassOut p = rig.pass(in_attempt(false));
         const std::uint32_t tid = rig.mine_job();
         const std::optional<pb::IssuedJob> ij = rig.js.issued(tid, kRigMine);
-        const std::optional<pb::Hash32> own_value = ij ? s.h.seed_ofs[s.a](ij->job.body.blob.prev_id) : std::nullopt;
+        const std::optional<pb::Hash32> own_value =
+                ij ? pb::seed_id(s.h.seed_ofs[s.a](ij->job.body.blob.prev_id)) : std::nullopt;
         if (ij) s.h.bad_pow.insert(share_id(ij->job, 4001));
         const std::size_t q_e = s.h.q.size();
         rig.on_hit(RigHit{tid, 4001});
@@ -38098,10 +38610,16 @@ int main(int argc, char** argv) {
                                 {"askcost", askcost, 5},
                                 {"parkretry", parkretry, 0},
                                 {"seedmemo", seedmemo, 0},
+                                {"seedmedian", seedmedian, 0},
+                                {"seedmedianrows", seedmedianrows, 0},
+                                {"hdrmedian", hdrmedian, 0},
+                                {"medianlate", medianlate, 0},
+                                {"joinmedian", joinmedian, 0},
                                 {"seedjobnone", seedjobnone, 0},
                                 {"seedjobmain", seedjobmain, 0},
                                 {"seedlines", seedlines, 0},
                                 {"seedlate", seedlate, 0},
+                                {"seedtime", seedtime, 0},
                                 {"seedjobbranch", seedjobbranch, 0},
                                 {"ownseed", ownseed, 0},
                                 {"viins", viins, 1},

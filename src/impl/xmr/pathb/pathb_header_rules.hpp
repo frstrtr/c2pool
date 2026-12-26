@@ -12,7 +12,9 @@
 //     major == hf_version(h)                    (hf_version_for_height on the lane's network)
 //     vote(minor) >= hf_version(h)              (vote(m) = m, minor 0 counts as 1; E-48)
 //     timestamp >= median60(P_r branch)         (pathb_branch.hpp timestamp_median_for_child;
-//                                                no median below 60 blocks: the rule does not apply)
+//                                                no median below 60 blocks: the rule does not apply; a row of the 60
+//                                                not held: asked after the PoW with the median that came with the
+//                                                seed, time_rule_after_hash)
 //     n_tx <= floor(2 Z(P_r) / w_min); D == floor(log2(n_tx + 1 + X(hf)))
 //     body length <= RECEIPT_CAP(hf, P_r)
 //   The floor reading (operator ruling): where the node holds P_r verified on its branch without its weight state,
@@ -77,6 +79,31 @@ struct HeaderInputs {
     std::uint64_t z_lt = 0;                 // Z_lt(P_r): RECEIPT_CAP
     bool floor = false;                     // z and z_lt are Monero's floor (lower bounds), not P_r's exact values
 };
+
+// What the walk down P_r's branch answers: the RandomX seed, and the median of the times of the 60 Monero blocks ending
+// at P_r where the walk read all of them. Both come from one walk over the rows: a walk that had to stop keeps the times it
+// has, and goes on from the row it stopped at. Made with both parts named, and never read as a bare id: a caller that
+// wants the seed alone writes so.
+struct SeedAnswer {
+    SeedAnswer(const Hash32& seed, std::optional<std::uint64_t> median) : id(seed), median60(median) {}
+    Hash32 id;
+    std::optional<std::uint64_t> median60;
+};
+inline std::optional<Hash32> seed_id(const std::optional<SeedAnswer>& a) {
+    if (!a) return std::nullopt;
+    return a->id;
+}
+// The time rule for a header whose own row had no median (header_rules judged it without one): the same bound, with the
+// median that came with the seed. Asked once the PoW has passed. None: the time passes, or neither read has a median (P_r
+// below height 59, or a row that nobody holds under a seed that is known): the rule is not applied. `judged` counts the
+// headers whose time was judged here.
+inline HeaderFault time_rule_after_hash(const HashingBlob& b, const HeaderInputs& in, const SeedAnswer& s,
+                                        std::uint64_t* judged) {
+    if (in.median60 || !s.median60) return HeaderFault::None;
+    if (judged != nullptr) ++*judged;
+    if (b.timestamp < *s.median60) return HeaderFault::TimestampBelowMedian;
+    return HeaderFault::None;
+}
 
 // The floor reading (operator ruling): Monero floors the effective median at min_block_weight(hf) of the child's
 // version and the long-term median at ZONE_V5; for hf 5..16 both equal the lane's zone(hf).

@@ -362,7 +362,7 @@ struct JoinInputs {
     std::uint64_t first_least = kGenesisMinDepth;  // first_share_least of the pool's network
     std::size_t key_cache_bytes = kKeyCacheBytesDefault;  // P-36: the key cache of a joined state
     std::function<PrInfo(const Hash32& p_r)> resolve_pr;
-    std::function<std::optional<Hash32>(const Hash32& p_r)> seed_of;
+    std::function<std::optional<SeedAnswer>(const Hash32& p_r)> seed_of;  // the seed, and the median read with it
     std::function<bool(const HashingBlob&, std::uint64_t d, const Hash32& seed)> randomx;
     // FB_GETCTX of a Monero block from any peer into the follower within the
     // timeout (data any peer may serve); true: now held.
@@ -372,6 +372,7 @@ struct JoinInputs {
     // lack: what it costs is on no server's clock.
     std::function<std::uint64_t()> now_ms;
     std::function<bool()> monero_level;
+    std::uint64_t* late_medians = nullptr;  // counts the headers and bodies whose time was judged after the PoW
 };
 
 // ---------------------------------------------------------------------------
@@ -616,7 +617,8 @@ public:
                         alarm,
                         &claims_,
                         &in_->T,
-                        in_->first_least};
+                        in_->first_least,
+                        in_->late_medians};
     }
 
     // The references a body brings (its payee and owner keys).
@@ -1261,8 +1263,8 @@ inline std::optional<Hash32> digest_of(const CarrierHeader& h) { return header_d
 
 // A header's own PoW at its claimed t_origin (the header path of a side variant).
 inline bool header_path_ok(const JoinInputs& in, const CarrierHeader& h) {
-    const std::optional<Hash32> seed = in.seed_of ? in.seed_of(h.own.blob.prev_id) : std::nullopt;
-    return seed && in.randomx && in.randomx(h.own.blob, h.own.side.t_origin, *seed);
+    const std::optional<SeedAnswer> seed = in.seed_of ? in.seed_of(h.own.blob.prev_id) : std::nullopt;
+    return seed && in.randomx && in.randomx(h.own.blob, h.own.side.t_origin, seed->id);
 }
 
 }  // namespace join_detail
@@ -1908,14 +1910,21 @@ private:
                 why = "#7 header fault " + std::to_string(static_cast<int>(hf));
                 return false;
             }
-            const std::optional<Hash32> sd = in_.seed_of ? in_.seed_of(h.own.blob.prev_id) : std::nullopt;
+            const std::optional<SeedAnswer> sd = in_.seed_of ? in_.seed_of(h.own.blob.prev_id) : std::nullopt;
             if (!sd) {
                 undecided = Missing::Seed;
                 undecided_pr = h.own.blob.prev_id;
                 return false;
             }
-            if (!join_detail::header_path_ok(in_, h)) {  // the PoW at t_origin == d
+            // the PoW at t_origin == d, under the seed of this one answer: its median is the one asked below
+            if (!in_.randomx || !in_.randomx(h.own.blob, h.own.side.t_origin, sd->id)) {
                 why = "#11 PoW below d " + std::to_string(d);
+                return false;
+            }
+            // #7's time rule, where #7 had no median: with the one that came with the seed
+            if (const HeaderFault late = time_rule_after_hash(h.own.blob, pr.in, *sd, in_.late_medians);
+                late != HeaderFault::None) {
+                why = "#7 header fault " + std::to_string(static_cast<int>(late));
                 return false;
             }
             return true;

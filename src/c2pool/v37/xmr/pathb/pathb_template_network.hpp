@@ -10,8 +10,9 @@
 //   template_network         the writer's decision for a template with status
 //                            Ok: the source's values when the source's parent
 //                            is the template's Monero parent; else the seed of
-//                            that parent's branch (seed_of), or no seed: the
-//                            template is set and no job is built from it
+//                            that parent's branch (seed_of), the template's time
+//                            not below the median that came with it, or no seed:
+//                            the template is set and no job is built from it
 //   template_network_reason  the status reason of that decision
 //   template_rows_reason     the status reason of a template deferred because
 //                            this node does not hold the Monero rows under the
@@ -22,7 +23,8 @@
 //   template_change_line     the template line: once per change of the status
 //                            or its reason
 //   template_late_seed       for a template already held with no seed: its
-//                            parent's seed, when seed_of answers, given to it
+//                            parent's seed, when seed_of answers, given to it,
+//                            with the median that came with it for its time
 //                            (the branch-seed count and the reason with it)
 //
 // Header-only.
@@ -54,10 +56,12 @@ struct TemplateNetwork {
 };
 
 // For a template with status Ok. source: the source's snapshot (none: the else-branch). seed_of(p_r): the seed of
-// p_r's branch as the admission reads it. main_seed_at(h): the index's seed for height h (the by-height read): it
-// sets the branch-seed fact only and is never written into a job.
+// p_r's branch as the admission reads it, and the median read with it: asked again here, after the builder, that can have
+// had no answer yet, so the template's time is raised to that median where it is below it (time_with_seed).
+// main_seed_at(h): the index's seed for height h (the by-height read): it sets the branch-seed fact only and is never
+// written into a job.
 template <class SeedOf, class MainSeedAt>
-TemplateNetwork template_network(const PathbTemplate& t, const ::c2pool::xmr::node::MinerData* source,
+TemplateNetwork template_network(PathbTemplate& t, const ::c2pool::xmr::node::MinerData* source,
                                  SeedOf&& seed_of, MainSeedAt&& main_seed_at) {
     TemplateNetwork r;
     if (source != nullptr && source->prev_id == t.p_r && source->height == t.h) {
@@ -79,16 +83,17 @@ TemplateNetwork template_network(const PathbTemplate& t, const ::c2pool::xmr::no
     //   2,048 (policy: the index's row_retention): the least main rows the index keeps; it bounds how far down a seed walk
     //     reads a main row before it reads the seed table (not the epoch length 2,048, a different number of the
     //     same value).
-    const std::optional<Hash32> s = seed_of(t.p_r);
+    const std::optional<SeedAnswer> s = seed_of(t.p_r);
     if (!s) {
         r.no_seed = true;
         return r;
     }
-    r.net.seed = *s;
+    r.net.seed = s->id;
+    time_with_seed(t, *s);
     // Two reads, two holds of the index: a rows event between them can set the branch-seed fact for values read in
     // two states. It steps a count only; the job's seed is seed_of's.
     const std::optional<Hash32> m = main_seed_at(t.h);
-    r.branch_seed = !m || *m != *s;
+    r.branch_seed = !m || *m != s->id;
     return r;
 }
 
@@ -201,18 +206,19 @@ inline std::optional<std::string> template_seeds_line(const TemplateSeedCounts& 
 }
 
 // A template already held with no seed (no job is built from it): the else-branch's rule for it. An answer of
-// seed_of is given to the held template under its own id; no answer changes nothing; the by-height value is compared
-// for the branch-seed count and never given. At a give the branch-seed count steps when the seed is not the by-height
-// value, and the no-seed reason (status Ok) is cleared, or becomes the branch-seed reason. True: a seed given.
+// seed_of is given to the held template under its own id, the median in it for the template's time (give_seed); no answer
+// changes nothing; the by-height value is compared for the branch-seed count and never given. At a give the branch-seed
+// count steps when the seed is not the by-height value, and the no-seed reason (status Ok) is cleared, or becomes the
+// branch-seed reason. True: a seed given.
 template <class SeedOf, class MainSeedAt>
 bool template_late_seed(PathbJobSource& jobs, const PathbTemplate& held, SeedOf&& seed_of, MainSeedAt&& main_seed_at,
                         TemplateSeedCounts& counts, TemplateStatus status, std::string& reason) {
     if (!jobs.has_template() || jobs.has_template_seed()) return false;
-    const std::optional<Hash32> s = seed_of(held.p_r);
+    const std::optional<SeedAnswer> s = seed_of(held.p_r);
     if (!s) return false;
     const std::optional<Hash32> m = main_seed_at(held.h);
     if (!jobs.give_seed(*s)) return false;
-    const bool branch = !m || *m != *s;
+    const bool branch = !m || *m != s->id;
     if (branch) ++counts.branch_seed;
     if (status == TemplateStatus::Ok && reason == kTemplateNoSeedReason)
         reason = branch ? kTemplateBranchSeedReason : "";

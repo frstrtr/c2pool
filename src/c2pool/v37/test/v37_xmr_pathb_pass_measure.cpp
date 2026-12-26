@@ -205,8 +205,8 @@ struct Monero {
         if (height == POOL_H) pool_block = r.id;
         return true;
     }
-    std::optional<pb::Hash32> seed_of(const pb::Hash32& p_r) {
-        std::optional<pb::Hash32> out;
+    std::optional<pb::SeedAnswer> seed_of(const pb::Hash32& p_r) {
+        std::optional<pb::SeedAnswer> out;
         hold([&](const pb::ISeedRows& r) { out = seeds.seed_of(r, p_r); });
         return out;
     }
