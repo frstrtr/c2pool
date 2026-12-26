@@ -1041,21 +1041,29 @@ public:
         bool root_evidence = false;  // a root-evidence pair: its attempt checks E-78's condition (W); never cleared
         bool attempted = false;      // an attempt of this pair ran (re-queued after it)
         std::optional<Hash32> sleeps;  // its last attempt met rules this program has not: A's tip then (Joiner::wake_sleepers)
+        // the last share of its server's chain that the node's own comparison by headers proved, at a chain that counts more
+        // than its own: such a pair is tried with fewer links than others need (next, `proven`)
+        std::optional<Hash32> proved;
     };
 
     // `root_evidence`: a marked offer; one that finds its pair queued and not yet attempted marks it.
-    void offer(const Hash32& candidate, std::uint64_t server, const U128& claimed_work = {}, bool root_evidence = false) {
+    // `proved`: the same mark for a pair proved by headers; one that finds its pair queued marks it.
+    void offer(const Hash32& candidate, std::uint64_t server, const U128& claimed_work = {}, bool root_evidence = false,
+               const std::optional<Hash32>& proved = std::nullopt) {
         if (excluded_.count(server) != 0) return;
         const Key k{candidate, server};
         if (known_.count(k) != 0) {  // queued, or attempted once
-            if (root_evidence)
-                for (Pair& q : q_)
-                    if (q.candidate == candidate && q.server == server && !q.attempted) q.root_evidence = true;
+            for (Pair& q : q_) {
+                if (q.candidate != candidate || q.server != server) continue;
+                if (root_evidence && !q.attempted) q.root_evidence = true;
+                if (proved) q.proved = proved;
+            }
             return;
         }
         known_.insert(k);
         Pair np{candidate, server, claimed_work, ++seq_};
         np.root_evidence = root_evidence;
+        np.proved = proved;
         q_.push_back(np);
         // the server's pairs waiting for a new candidate: queued again, after it
         std::vector<Pair> moved;
@@ -1071,11 +1079,15 @@ public:
         q_.insert(q_.end(), moved.begin(), moved.end());
     }
 
+    static bool ready_now(const Pair& p, bool proven) {
+        return !p.waits_on && !p.waits_offer && !p.sleeps && (!proven || p.proved);
+    }
     // The next pair not waiting on a P_r or a new candidate, nor asleep (removed from the queue): the first in the queue.
     // `turns`: the servers with a first turn come before, by their claimed work, the greatest first; the one taken has spent
     // it.
-    std::optional<Pair> next(std::set<std::uint64_t>* turns = nullptr) {
-        const auto ready = [](const Pair& p) { return !p.waits_on.has_value() && !p.waits_offer && !p.sleeps; };
+    // `proven`: of the pairs proved by headers alone.
+    std::optional<Pair> next(std::set<std::uint64_t>* turns = nullptr, bool proven = false) {
+        const auto ready = [proven](const Pair& p) { return ready_now(p, proven); };
         auto pick = std::find_if(q_.begin(), q_.end(), ready);
         if (pick == q_.end()) return std::nullopt;
         for (auto it = pick; turns != nullptr && it != q_.end(); ++it)
@@ -1088,9 +1100,14 @@ public:
         return p;
     }
     // The pairs that may be attempted now (not waiting on a P_r or a new candidate, not asleep).
-    std::size_t ready() const {
+    std::size_t ready(bool proven = false) const {
         return static_cast<std::size_t>(
-                std::count_if(q_.begin(), q_.end(), [](const Pair& p) { return !p.waits_on && !p.waits_offer && !p.sleeps; }));
+                std::count_if(q_.begin(), q_.end(), [proven](const Pair& p) { return ready_now(p, proven); }));
+    }
+    // A pair of `server` may be attempted now.
+    bool ready_of(std::uint64_t server, bool proven) const {
+        return std::any_of(q_.begin(), q_.end(),
+                           [&](const Pair& p) { return p.server == server && ready_now(p, proven); });
     }
     // The pairs asleep since another tip than `tip` wake (nullopt: all of them).
     void wake(const std::optional<Hash32>& tip) {
@@ -1241,6 +1258,8 @@ struct AttemptReport {
     Missing unresolved_cause = Missing::MoneroBlock;  // its cause: MoneroBlock (a P_r), MissingWeights (a held block's)
     bool side_unserved = false;            // NotServed on a side-headers reply with no header: the pair waits for a
                                            // new candidate of its server
+    bool by_work = false;                  // OutOfScope by E-78's condition: the branch was weighed and does not win
+    bool unproved = false;                 // NotServed: the server's chain has not the share that the pair's proof names
     bool clock_spent = false;              // NotServed: a server's clock is spent (ServerClock), nothing more was asked
     std::vector<std::uint64_t> at_fault;   // more than one server was asked: those whose own bytes failed; of an end that
                                            // excludes, the last one (none: `server`)
@@ -1394,6 +1413,14 @@ public:
     void set_force_young(bool y) noexcept { force_young_ = y; }
     // The pair's root-evidence mark: a fork at or above A's root and below its base needs E-78's condition (W).
     void set_root_evidence(bool r) noexcept { root_evidence_ = r; }
+    // At a node with fewer links than an attempt needs: the attempt goes on only where the chain it reads holds this share,
+    // the last one that the node's own comparison by headers proved. The server's chain of now may be another one, and then
+    // one server's word is all there is for it. The same holds across a passed vote of the own chain, one that passed since
+    // that comparison too.
+    void set_proved(const std::optional<Hash32>& id) {
+        proved_ = id;
+        by_proof_ = id.has_value();
+    }
     // The caller's A of the moment. An attempt waits for replies while the node goes on, and a node that had no chain
     // when the attempt began can hold one before the reply is here: A is asked again where L is recorded and before each
     // test that reads it.
@@ -1798,6 +1825,8 @@ private:
         if (short_headers(r, max, rep_.L)) return fail(AttemptEnd::NotServed, "a short FC_HEADERS reply");
         if (r.first_pos == 0) return fail(AttemptEnd::NotServed, "a header at position 0");
         if (!take_headers(r, std::nullopt)) return false;
+        // a server on A's own chain: the end of step 2a, before a header of that page is hashed
+        if (a_ != nullptr && a_->holds(rep_.tip)) return fail(AttemptEnd::OutOfScope, "L held by A");
         // the next page named before the top page is checked (VER m-15; one outstanding)
         if (const std::optional<std::uint64_t> need = next_need()) ahead_headers(*need);
         // (5) on the top page: x0 is not known, so every held header is a candidate (a no-PoW server is caught here,
@@ -1825,6 +1854,7 @@ private:
         const std::uint64_t lo = std::max(lo_pos_, scope_floor_);  // never below x0(L') - N_rt (E-82, E-104)
         for (std::uint64_t x = hi; x-- > lo;) {
             const Hash32 id = receipt_id(header_at(x)->own);
+            if (proved_ && id == *proved_) proved_.reset();
             if (!a_->on_chain(id)) continue;
             scope_done_ = true;
             const std::uint64_t f = a_->pos_of(id).value_or(x);
@@ -1832,6 +1862,7 @@ private:
             const bool voted = other_side(*a_, f);
             const bool deep = (ax1 && f <= *ax1) || f < a_->store_base() || voted;
             if (!deep) return fail(AttemptEnd::OutOfScope, "the fork lies above A's x1 and at or above its base");
+            if (!holds_proved(voted)) return false;
             // read here: a prune between the attempt and its outcome can take the share out of A's tree
             if (const std::optional<U128> w = voted ? std::nullopt : a_->work_at(id))
                 rep_.common = AttemptReport::Common{id, *w};
@@ -1939,6 +1970,7 @@ private:
                     return fail(AttemptEnd::NotServed, "E-78's condition: an input not held");
                 }
                 if (why.empty() || k != i + 1) why = ann[i].parent != (i == 0 ? f_id : ann[i - 1].id) ? "the link" : "#6 h below the record";
+                rep_.by_work = true;
                 return fail(AttemptEnd::OutOfScope, "E-78's condition: header " + std::to_string(f + 1 + i) + ": " + why);
             }
             work = ::c2pool::xmr::native::u128_add(work, U128{side[i].work, 0});
@@ -1949,13 +1981,24 @@ private:
             return fail(AttemptEnd::NotServed, "E-78's condition: no best tip of A");
         }
         const Hash32 last = ann.empty() ? f_id : ann.back().id;
-        if (!side_work_wins(b->cum_work, b->id, work, last))
+        if (!side_work_wins(b->cum_work, b->id, work, last)) {
+            rep_.by_work = true;
             return fail(AttemptEnd::OutOfScope, "E-78's condition: the branch's work from the fork does not win");
+        }
         return true;
     }
     bool in_scope() {
         if (!scope_scan()) return false;
-        return true;  // ruling 47: the links reach x0(L') - N_rt without meeting A's chain; the fork lies below, in scope
+        // the links reach x0(L') - N_rt without meeting A's chain; the fork lies below
+        return holds_proved(other_side(*a_, 0));
+    }
+    // The headers read so far, down to the fork or to the floor, hold the share of the pair's proof (set_proved); `voted`: and
+    // that chain is on the other side of a vote, where no proof stands for a second server.
+    bool holds_proved(bool voted) {
+        if (!by_proof_ || (!proved_ && !voted)) return true;
+        rep_.unproved = true;
+        return fail(AttemptEnd::NotServed, voted ? "the two chains took different sides of a passed vote"
+                                                 : "not among the headers read: the share that the comparison by headers proved");
     }
 
     // ---- span ----
@@ -2724,6 +2767,8 @@ private:
     std::uint64_t pow_lo_ = 0;    // the lowest position (5)-checked so far (0 = none)
     bool force_young_ = false;    // the young path forced by the pair's mark (the ruling-47 fallback)
     bool root_evidence_ = false;  // a root-evidence pair (W at a full node's fork below its base)
+    bool by_proof_ = false;       // one server is enough for this attempt, by the pair's proof (set_proved)
+    std::optional<Hash32> proved_;  // the share the chain read must hold (set_proved); met: none
     std::optional<std::pair<Hash32, std::uint64_t>> named_;  // the page named to the link and not yet taken
     bool scope_done_ = false;     // the fork with A's best chain met (in scope: deep)
     std::uint64_t scope_lo_ = 0;  // the lowest position the scope scan has read (0: none)
@@ -2821,9 +2866,10 @@ public:
 
     // A server offers its best tip (HELLO; a trigger of 3.1): the pair is
     // queued in the order of first offer. A trigger never discards A.
-    void offer(const Hash32& candidate, JoinLink& server, const U128& claimed_work = {}, bool root_evidence = false) {
+    void offer(const Hash32& candidate, JoinLink& server, const U128& claimed_work = {}, bool root_evidence = false,
+               const std::optional<Hash32>& proved = std::nullopt) {
         links_[server.peer()] = &server;
-        queue_.offer(candidate, server.peer(), claimed_work, root_evidence);
+        queue_.offer(candidate, server.peer(), claimed_work, root_evidence, proved);
     }
     void disconnect(std::uint64_t server) {
         links_.erase(server);
@@ -2901,7 +2947,8 @@ public:
         if (other_) queue_.wake(other_rules_lead() ? std::optional<Hash32>(own_tip()) : std::nullopt);
     }
     void server_moved(std::uint64_t server) { queue_.wake_server(server); }
-    std::optional<Attempted> attempt_next() {
+    // `proven`: the caller has fewer links than an attempt needs; a pair proved by headers alone may be tried.
+    std::optional<Attempted> attempt_next(bool proven = false) {
         wake_sleepers();
         if (begin()) return next_turn();
         for (;;) {
@@ -2914,7 +2961,7 @@ public:
                 turns_.emplace();
                 for (const AttemptQueue::Pair& q : queue_.pairs()) turns_->insert(q.server);
             }
-            const std::optional<AttemptQueue::Pair> p = queue_.next(turns_ ? &*turns_ : nullptr);
+            const std::optional<AttemptQueue::Pair> p = queue_.next(turns_ ? &*turns_ : nullptr, proven);
             if (!p) return std::nullopt;
             const auto li = links_.find(p->server);
             if (li == links_.end()) continue;
@@ -2924,6 +2971,7 @@ public:
             att.set_known([this](const Hash32& tip) { return known_.count(tip) != 0; });
             att.set_force_young(p->young);
             att.set_root_evidence(p->root_evidence);
+            if (proven) att.set_proved(p->proved);
             try {
                 return Attempted{*p, att.run(p->candidate)};
             } catch (const RandomxFailure& e) {  // node-internal: the attempt ends; no token; the pair stays queued
@@ -2956,6 +3004,7 @@ public:
                 q.waits_on = rep.unresolved_pr;  // re-attempted once that input moves (release_waits)
                 q.waits_cause = rep.unresolved_cause;
                 q.waits_offer = rep.side_unserved;  // re-attempted once its server offers a new candidate
+                if (rep.unproved) q.proved.reset();  // one of those that need the links now
                 if (rep.other_rules && other_rules_lead()) q.sleeps = own_tip();
                 queue_.requeue(q);
                 break;
