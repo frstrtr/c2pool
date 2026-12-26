@@ -14,7 +14,8 @@
 // block bits make the PPLNS cap bind. Every share must pass this node's full
 // verification (verify_share) with its stored hash. Mutated copies (wrong
 // max_bits, bits outside the clip range, timestamp, absheight, abswork,
-// far_share_hash) must fail them on share_info.
+// far_share_hash) must fail them on share_info. A fixed vector pins a share
+// whose first nonce hashes above the share target: the next nonce mints it.
 //
 // With DGB_ORACLE_VECTORS=<file> it writes the packed shares, their hashes
 // and generation transactions as JSON for scripts/dgb_oracle_harness/
@@ -59,6 +60,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -88,6 +90,15 @@ Bytes payout_of(int i)
     }
     }
 }
+
+// A nonce whose hash is above the job's share target (stratum error 23).
+bool low_difficulty(const nlohmann::json& r)
+{
+    return r.is_array() && r.size() >= 2 && r[0].is_boolean() && !r[0].get<bool>() && r[1].is_array() &&
+           !r[1].empty() && r[1][0].is_number_integer() && r[1][0].get<int>() == 23;
+}
+// Nonces per share: all eight above the target, 1 in 2^128.
+constexpr uint32_t kNonceTries = 8;
 
 // The gap before share i: mostly 1..9 s, so the pool rate over
 // TARGET_LOOKBEHIND drives the target below MAX_TARGET and the +-10% clip of
@@ -128,6 +139,7 @@ struct OracleRig {
     std::string tip_bits = "1b0404cb";
     uint256 minted;
     std::vector<uint256> order;   // shares in chain order
+    uint32_t above_target = 0;    // submits answered 23 (hash above the share target)
 
     OracleRig()
     {
@@ -261,7 +273,7 @@ struct OracleRig {
         j.gbt_prevhash = cbr.snapshot.gbt_prevhash;
         j.nbits = cbr.snapshot.block_nbits_hex;
         j.version = cbr.snapshot.header_version;
-        j.share_bits = 0x2100ffffu;          // every hash is a share (PoW stubbed)
+        j.share_bits = 0x2100ffffu;          // all but 1 hash in 65536 (see the submit)
         j.block_nbits = "03000001";          // never a block
         j.prev_share_hash = order.back();
         j.subsidy = cbr.snapshot.subsidy;
@@ -274,8 +286,21 @@ struct OracleRig {
         std::snprintf(en2, sizeof en2, "%08x", static_cast<unsigned>(i));
         std::snprintf(ntime, sizeof ntime, "%08x", cbr.snapshot.frozen_ref.timestamp);
         minted = uint256();
+        // The submit hashes the header with the real scrypt (only pow_func
+        // is stubbed), and 0x2100ffff, the largest share target this
+        // mantissa fits in 256 bits, leaves 1 hash in 65536 above it: answer
+        // 23, nothing minted. A miner hashes on; so does this, with the
+        // next nonce.
         // The job carries its payout (has_payout): the username only labels the log.
-        auto r = ws->mining_submit("oracle-miner", "job", "cafef00d", en2, ntime, "00c0ffee", "rid", {}, &j);
+        nlohmann::json r;
+        for (uint32_t k = 0; k < kNonceTries; ++k) {
+            char nonce[9];
+            std::snprintf(nonce, sizeof nonce, "%08x", 0x00c0ffeeu + k);
+            r = ws->mining_submit("oracle-miner", "job", "cafef00d", en2, ntime, nonce, "rid", {}, &j);
+            if (!low_difficulty(r))
+                break;
+            ++above_target;
+        }
         if (!(r.is_boolean() && r.get<bool>()) || minted.IsNull())
             return false;
         order.push_back(minted);
@@ -410,6 +435,46 @@ TEST(DgbOracleVectors, MintedChainPassesOwnChecksAndIsDumped)
         std::printf("[oracle-vectors] wrote %zu shares + %zu negatives to %s\n", out["shares"].size(),
                     out["negatives"].size(), path);
     }
+}
+
+// A fixed vector for the nonce loop in mine(). At a fixed clock the chain
+// differs between runs only in hashes: the first two shares draw their
+// coinbase nonce at random, and every later share commits to its parent.
+// With share 65 put in under a fixed hash, share 66 and the job for share
+// 67 are fixed too. Share 67's first nonce hashes above the share target
+// (scrypt digest ffff6279... over 0xffff << 240): answer 23, and the next
+// nonce mints it.
+TEST(DgbOracleVectors, AHashAboveTheShareTargetTakesTheNextNonce)
+{
+    constexpr uint32_t kT0 = 1798114665u;
+    uint256 h65, h66, h67;
+    h65.SetHex("4b16c5f9376903b2f72fcaee0faa634cf4d21b23e22a2545a7de39a3fb3b7d46");
+    h66.SetHex("6f0ced353d5c95f93ec42c2ca5dbfa6198dcb9cc2aff2220c1340f19f8e4c4b6");
+    h67.SetHex("c3863d5ebed175924bdc375d7bb652711cbeb97b01e49ea8385c8121343dd2df");
+
+    OracleRig rig;
+    rig.genesis(kT0);
+    rig.direct(1);
+    for (int i = 2; i <= 65; ++i)
+        ASSERT_TRUE(rig.mine(i)) << "share " << i << " was not minted";
+
+    // Share 65 again under the fixed hash, as the tip.
+    dgb::ShareType st;
+    rig.tracker.chain.get(rig.order.back()).share.invoke([&](auto* s) {
+        auto* copy = new std::remove_pointer_t<decltype(s)>(*s);
+        copy->m_hash = h65;
+        st = copy;
+    });
+    rig.tracker.add(st);
+    rig.order.back() = h65;
+
+    const uint32_t above = rig.above_target;
+    ASSERT_TRUE(rig.mine(66)) << "share 66 was not minted";
+    EXPECT_EQ(rig.order.back(), h66);
+    EXPECT_EQ(rig.above_target, above);           // its first nonce
+    ASSERT_TRUE(rig.mine(67)) << "share 67 was not minted";
+    EXPECT_EQ(rig.above_target, above + 1);       // 00c0ffee: answer 23
+    EXPECT_EQ(rig.order.back(), h67);             // 00c0ffef
 }
 
 // The python -> c2pool direction: shares minted by the
