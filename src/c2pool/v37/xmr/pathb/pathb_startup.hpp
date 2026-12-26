@@ -650,7 +650,27 @@ inline void configure_depths(Config& c, const StoreForStart& st, std::uint64_t a
     c.prune_for_depth = asked;
 }
 
+// The three keep flags as given into the node's configuration. --pathb-body-keep and --pathb-header-keep raise what the
+// node keeps by itself and never lower it: a node that kept less could not join the other side of a split.
+template <class Config>
+inline void configure_keeps(Config& c, const std::optional<std::uint64_t>& body, const std::optional<std::uint64_t>& header,
+                            const std::optional<std::uint64_t>& side) {
+    c.body_keep = body;
+    c.header_keep = header;
+    c.side_keep = side;
+    c.keep_raises_only = true;
+}
+
 // ---- the lines ----
+// The start, with one of the two given: a smaller number changes nothing.
+inline std::string keep_flags_line(const std::optional<std::uint64_t>& body, const std::optional<std::uint64_t>& header) {
+    if (!body && !header) return {};
+    std::string s = "store:";
+    if (body) s += " " + std::string(kBodyKeepFlag) + " " + std::to_string(*body);
+    if (header) s += std::string(body ? "," : "") + " " + std::string(kHeaderKeepFlag) + " " + std::to_string(*header);
+    return s + ": raise only: a number below what the node keeps by itself changes nothing and saves no disk (with less the "
+               "node could not join the other side of a split)";
+}
 // --help.
 inline std::string journal_depth_help() {
     return "  --journal-depth <n>          positions rewound by the journal (default and floor 1152; raise only; a store\n"

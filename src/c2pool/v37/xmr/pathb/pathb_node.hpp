@@ -160,6 +160,9 @@ struct PathbNodeConfig {
     // the same Monero rows as one that prunes (monero_rows_floor)
     std::optional<std::uint64_t> body_keep;    // --pathb-body-keep: carrier bodies, tree nodes
     std::optional<std::uint64_t> header_keep;  // --pathb-header-keep: carrier headers
+    // The two keep more than the node does by itself, never less: with less it cannot join the other side of a split (the
+    // daemon: configure_keeps). False: as given (the tests, whose chains are short).
+    bool keep_raises_only = false;
     std::optional<std::uint64_t> side_keep;    // --pathb-side-keep: side headers, side views
     XmrKeyRef author;                       // K16 author reference
     std::uint16_t give_author_bp = kDonationBp;
@@ -715,7 +718,17 @@ public:
     // (JoinServeHold). None: no view of the best tip held.
     //   Node policy: the caller keeps the Monero rows by it, and no frame, template or verdict reads it. A row held too
     // long costs memory; a row let go too early leaves its frames deferred, or a heavier branch out of reach.
+    //   THE FIRST JOIN. A node without a chain takes the one its peers show it. In a split that can be the lighter side, and
+    // the headers of the heavier one stand on Monero blocks below this side's own floor: a row let go does not come back.
+    // So the floor of before the join stays in force for J_0 (1,152) shares above the tip it took (first_rows_): the lower
+    // of the two is given. It ends by itself as the chain grows, and with the process.
     std::optional<std::uint64_t> monero_rows_floor() const {
+        const std::optional<std::uint64_t> own = chain_rows_floor();
+        if (!own || !first_rows_ || tree_->best().pos >= first_rows_->until) return own;
+        return std::min(*own, first_rows_->floor);
+    }
+    // ... and what the chain held here asks for by itself.
+    std::optional<std::uint64_t> chain_rows_floor() const {
         if (rows_floor_no_flags_) return rows_floor_no_flags_;
         return rows_floor_of(tree_->genesis().pos, store_->first_record_pos());
     }
@@ -1323,6 +1336,11 @@ public:
         else
             own_ids_.erase(it);
     }
+    // A share that is this node's own, from before its judgement: one that waited when the node stopped last, before the first
+    // link comes up, or one that the node could not judge. A peer's copy that comes first is this node's own then.
+    void note_own(const Hash32& id, std::uint64_t h, std::uint64_t tag = 0) {
+        if (own_ids_.try_emplace(id, OwnNote{h, 0, tag}).second) own_bins_[h].push_back(id);
+    }
     void own_counts(const Hash32& id, bool now) {
         if (const auto it = own_ids_.find(id); it != own_ids_.end()) it->second.counts = now;
     }
@@ -1352,6 +1370,24 @@ public:
         std::uint64_t h = 0;
     };
     std::vector<Unheld> take_unheld() { return std::exchange(unheld_out_, {}); }
+    // This node's own shares that wait here for a place on the pool's chain, each with its origin bin: the pending ones, the
+    // carriers in the deferred store, and what a switch put out and the caller has not taken yet (take_unheld).
+    std::vector<Unheld> own_unplaced() const {
+        std::vector<Unheld> out;
+        for (const PendingReceipt* r : pending_.all())
+            if (r->own) out.push_back(Unheld{r->body, r->h});
+        for (const Hash32& d : own_deferred_.digests()) {
+            const ParkedFrame& f = *own_deferred_.get(d);
+            const std::optional<OwnNote> n = own_note(f.id);
+            CarrierBodyV3 c;
+            if (n && decode_carrier_body_v3(f.frame.data() + kFrameHeaderBytes, f.frame.size() - kFrameHeaderBytes,
+                                            CarrierLimits{cfg_.buffers.receipt, cfg_.p.r_max}, c) == WireError::None)
+                out.push_back(Unheld{c.own, n->h});
+        }
+        for (const Unheld& u : unheld_out_)
+            if (const std::optional<OwnNote> n = own_note(receipt_id(u.body))) out.push_back(Unheld{u.body, n->h});
+        return out;
+    }
 
     // A frame this node parked, by its digest, taken out of the deferred store to be run again; nullopt: not held.
     std::optional<ParkedFrame> take_parked(const Hash32& digest) {
@@ -2165,13 +2201,14 @@ public:
         PruneFloors f;
         const std::uint64_t tip = store_->tip_pos();
         const JoinServeFloors p51 = serve_floors_now();
-        const auto kept = [tip](const std::optional<std::uint64_t>& n, std::uint64_t dflt) -> std::uint64_t {
+        const auto kept = [tip](const std::optional<std::uint64_t>& n, std::uint64_t dflt, bool raise) -> std::uint64_t {
             if (!n) return dflt;
-            return tip + 1 > *n ? tip + 1 - *n : 0;
+            const std::uint64_t at = tip + 1 > *n ? tip + 1 - *n : 0;
+            return raise ? std::min(at, dflt) : at;
         };
-        f.bodies = kept(body_keep, p51.bodies);
-        f.records = kept(header_keep, p51.headers);
-        f.sides = kept(side_keep, p51.bodies);
+        f.bodies = kept(body_keep, p51.bodies, cfg_.keep_raises_only);
+        f.records = kept(header_keep, p51.headers, cfg_.keep_raises_only);
+        f.sides = kept(side_keep, p51.bodies, false);
         if (const std::optional<JoinServeFloors> h = held_floors(now_s)) {
             f.bodies = std::min(f.bodies, h->bodies);
             f.records = std::min(f.records, h->headers);
@@ -3894,6 +3931,9 @@ private:
         if (js == nullptr || !js->tree || !js->store) return false;
         const bool ncu = not_caught_up_ || compared;
         const std::vector<ReceiptBodyV3> left = left_placed(*js);
+        if (joined_ == nullptr && tree_->best().pos == 0)  // no chain here before: its first join (monero_rows_floor)
+            if (const std::optional<std::uint64_t> floor = monero_rows_floor())
+                first_rows_ = FirstRows{*floor, js->tree->best().pos + admit_j0(cfg_.p)};
         joiner_->drop_left();
         joined_ = js;
         prefix_ = &js->prefix_headers;
@@ -5020,6 +5060,12 @@ private:
     // With --pathb-body-keep or --pathb-header-keep: the Monero rows' floor the last prune step would have left without
     // them. It outlives a switch of the chain: the floor in force at the caller has it already and never falls.
     std::optional<std::uint64_t> rows_floor_no_flags_;
+    // The Monero rows' floor of before the first join, and the best position from which on it is not asked for any more.
+    struct FirstRows {
+        std::uint64_t floor = 0;
+        std::uint64_t until = 0;
+    };
+    std::optional<FirstRows> first_rows_;
     // The store's mark that it caught up (K_CAUGHT), into the caller's batch. Never while the best tip is the first
     // position.
     void put_caught_up(LaneBatch& b) const { b.put(store_keys::caught(cfg_.record_chain), encode_caught()); }

@@ -411,6 +411,8 @@ public:
         if (m_listen_fd < 0 || m_thread.joinable()) return false;
         m_stop.store(false, std::memory_order_release);
         m_intake_stop.store(false, std::memory_order_release);
+        m_unhashed.clear();
+        m_taken_over = false;
         {
             std::lock_guard<std::mutex> lk(m_intake_mtx);
             m_intake_seen = false;
@@ -484,6 +486,57 @@ public:
         return d;
     }
 
+    // THE SUBMITS THAT NOBODY HAS HASHED, for the caller, who keeps them for the next start (after stop_intake; not on the
+    // listener thread). The loop ends; a queued submit is named by its job, its nonce and its number, and stays queued.
+    // With them those that left the queue after the intake stop without a hash, because this node could not compute one, and
+    // those whose work is proven and which do not count here ("Stale share"): a node that cannot judge has taken its jobs
+    // back, and that is no end of a share, so the caller decides (waiting_at_stop).
+    // Their miner is gone and cannot send them again. One whose fields do not parse, or whose job has left the ring of its
+    // session, is no share here. Called again it names what is left.
+    struct Unjudged {
+        std::uint32_t template_id = 0;
+        std::uint32_t extra_nonce = 0;
+        std::uint32_t nonce = 0;
+        std::uint64_t arrival = 0;   // the read that ended its line (ITemplateSource::arrival)
+    };
+    std::vector<Unjudged> take_over() {
+        request_stop();
+        if (m_thread.joinable()) m_thread.join();
+        // Single-threaded from here.
+        m_taken_over = true;
+        std::vector<Unjudged> out = m_unhashed;
+        for (const auto& [cid, c] : m_clients)
+            for (const Client::Pending& p : c.pending)
+                if (const std::optional<Unjudged> u = unjudged(c, p)) out.push_back(*u);
+        return out;
+    }
+
+    // After take_over(), with what it named on the disk: the queued submits that claim a Monero block are verified, in turns
+    // over their connections, so that a block among them goes out now: a later start comes too late for it. All of them, and
+    // no time bounds it: what a miner claims is not believed, so there can be as many as are queued, and a service that ends
+    // the process meanwhile loses no share. How many were verified.
+    std::size_t drain_claims() {
+        std::size_t n = 0;
+        for (bool any = true; any;) {
+            any = false;
+            for (auto& [cid, c] : m_clients) {
+                if (c.claims == 0) continue;
+                const Client::Pending job = take_out(c, first_in(c));
+                verify_submit(cid, job);
+                ++n;
+                any = true;
+            }
+        }
+        return n;
+    }
+    // The most submits that can be queued with `o`: those of the open connections and as many of closed ones (kept_cap), and
+    // of each connection, open or closed, one more that claims a Monero block (keep_claim, close_client).
+    static std::size_t queue_most(const StratumListenerOptions& o) {
+        return 2 * o.max_clients * o.max_pending_submits + 2 * o.max_clients;
+    }
+    // The queued submits that claim a Monero block (after take_over()).
+    std::size_t claims_queued() const { return m_claims; }
+
     // Stop + join, then close every socket. Safe to call repeatedly and when
     // never started. Call BEFORE XmrNode::stop() (donor order: network first).
     void stop() {
@@ -497,7 +550,8 @@ public:
         }
         m_clients.clear();
         if (m_pending_total != 0)
-            log("stop: " + std::to_string(m_pending_total) + " queued submit(s) dropped, not verified");
+            log("stop: " + std::to_string(m_pending_total) +
+                (m_taken_over ? " queued submit(s) handed over, not verified" : " queued submit(s) dropped, not verified"));
         m_pending_total = 0;   // NET-DOS: the queued submits went with their connections
         m_kept_total = 0;
         m_claims = 0;
@@ -1746,6 +1800,15 @@ private:
         return c.session->find_job(job_id, job) && m_templates.holds_job(job.template_id, job.extra_nonce);
     }
 
+    // A submit by its job, its nonce and its number (take_over); none: it does not parse, or its session has no such job.
+    static std::optional<Unjudged> unjudged(const Client& c, const Client::Pending& p) {
+        strat::ParsedSubmit ps;
+        strat::XmrStratumSession::SavedJob job;
+        if (strat::StratumDialect::parse_submit(p.f, ps) != strat::SubmitError::None || !c.session->find_job(ps.job_id, job))
+            return std::nullopt;
+        return Unjudged{job.template_id, job.extra_nonce, ps.nonce, p.arrival};
+    }
+
     // The submit's `result` claims a Monero block, by the newest template's difficulty. Read for the order only: nobody
     // believes it, the hash that this node computes decides.
     bool claims_block(const strat::ParsedSubmit& ps) const {
@@ -1956,6 +2019,11 @@ private:
         if (proof == strat::SubmitProof::Met || proof == strat::SubmitProof::NotChecked || went) give_back(*c);
         // not judged: the same share may come again and is no repeated one then
         if (proof == strat::SubmitProof::NotChecked && s.pair) forget(*c, *s.pair);
+        // after the intake stop nobody can send it again: it goes to the next start (take_over), and so does one with proven
+        // work that does not count here: a proven one gets no other error than "Stale share"
+        if ((proof == strat::SubmitProof::NotChecked || (proof == strat::SubmitProof::Met && c->last_reply_error)) &&
+            intake_stopped())
+            if (const std::optional<Unjudged> u = unjudged(*c, s)) m_unhashed.push_back(*u);
         if (c->last_reply_error) {
             m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
             log("client " + std::to_string(cid) + " submit REJECTED: " +
@@ -2057,6 +2125,8 @@ private:
     std::size_t              m_pending_total = 0;      // submits queued, all connections (listener thread)
     std::size_t              m_kept_total = 0;         // ... those of closed connections among them
     std::size_t              m_claims = 0;             // ... those that claim a Monero block among them
+    std::vector<Unjudged>    m_unhashed;               // left the queue after the intake stop with no hash, or proven and stale: at most what was queued
+    bool                     m_taken_over = false;     // take_over() was called since the start
     std::uint64_t            m_mainchain_target = 0;   // the newest template's Monero target (0: none)
     std::uint64_t            m_turn = 1;               // the turn of service_submits() (next_due)
     std::uint64_t            m_kept_claim_turn = 0;    // the last turn in which a closed connection's claim went first

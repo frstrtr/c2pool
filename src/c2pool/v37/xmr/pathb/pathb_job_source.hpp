@@ -272,13 +272,17 @@ public:
     // THE ARRIVAL RULE: a share that came as number `arrival` (0: no number, as one that came after) on a job of
     // `template_id` with the Monero parent `p_r` counts now.
     bool share_counts(std::uint32_t template_id, const Hash32& p_r, std::uint64_t arrival) const {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (template_id <= final_) return false;
-            const std::uint64_t at = withdrawn_at_locked(template_id);
-            if (at == 0 || (arrival != 0 && arrival < at)) return true;
-        }
+        if (const std::optional<bool> by = counts_by_order(template_id, arrival)) return *by;
         return late_ && late_(p_r);
+    }
+    // ... as far as the order of the two and the withdrawal's kind decide it, with no question to the node. None: the late
+    // rule decides, by the job's Monero parent alone.
+    std::optional<bool> counts_by_order(std::uint32_t template_id, std::uint64_t arrival) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (template_id <= final_) return false;
+        const std::uint64_t at = withdrawn_at_locked(template_id);
+        if (at == 0 || (arrival != 0 && arrival < at)) return true;
+        return std::nullopt;
     }
     // The same for a submit on an issued job: false when the job is not held any more. The late rule may wait for the
     // node, so the stratum asks after the hash and after the job's Monero block went out.

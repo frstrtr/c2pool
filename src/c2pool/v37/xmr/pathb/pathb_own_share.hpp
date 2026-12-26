@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -24,6 +25,7 @@
 
 #include "pathb_job_source.hpp"
 #include "pathb_node.hpp"
+#include "pathb_waiting_shares.hpp"
 
 namespace c2pool::xmr::pathb {
 
@@ -48,10 +50,11 @@ inline OwnShare own_share_of(std::uint32_t template_id, std::uint32_t extra_nonc
 // A kept own share still waits to be run: it counts by the arrival rule, and its bin is open at the best chain's record
 // `best` (none: not known, it waits). It keeps its job, so it waits on when the job source has dropped that job. The
 // kept ones are bounded as the pending own ones are (PendingReceipt::own): each cost this node a hash, its bin ends.
+// `can_judge` false (PathbNode::can_judge_own): the late rule's "no" can be this node's own state, which is no end.
 inline bool own_share_waits(const PathbJobSource& jobs, const OwnShare& s, const std::optional<std::uint64_t>& best,
-                            std::uint64_t open_bins) {
+                            std::uint64_t open_bins, bool can_judge = true) {
     if (best && !open_at(*best, s.job.h, open_bins)) return false;
-    return jobs.share_counts(s.template_id, s.job.body.blob.prev_id, s.arrival);
+    return !can_judge || jobs.share_counts(s.template_id, s.job.body.blob.prev_id, s.arrival);
 }
 // Why a share answered OK does not count when the job source names no job for it (PathbJobSource::issued). `node_why`:
 // PathbNode::cannot_judge when the node cannot judge it now, else empty: the node's own flags come first.
@@ -155,6 +158,10 @@ public:
         std::lock_guard<std::mutex> lk(m_);
         return kept_.size();
     }
+    std::vector<OwnShare> kept_shares() const {
+        std::lock_guard<std::mutex> lk(m_);
+        return {kept_.begin(), kept_.end()};
+    }
     Stats stats() const {
         std::lock_guard<std::mutex> lk(m_);
         return st_;
@@ -196,5 +203,66 @@ private:
     bool failing_ = false;
     bool seed_alarm_ = false;  // the first seed line said, the second not yet
 };
+
+// EVERY OWN SHARE THAT HAS NO END YET as the node stops, a row each and each once (WaitingSharesFile::write):
+//   submits   the queued submits that no hash was made for, or that are proven and were called stale here
+//             (StratumListener::take_over): the job by the arrival rule. When the node cannot judge an own share now, that is
+//             no reason to leave one out: its job is enough then. A job is read once, and the late rule, which may wait for
+//             the node, is asked once for a Monero parent, however many submits stand on it
+//   kept      the shares that a RandomX failure keeps (OwnShareRunner)
+//   relay     what waits for an input, for the node or for a place in a list (PathbRelayNode::own_unplaced)
+// `no_job`: the submits whose job is not held any more, or was taken back for good before they came: they are stale, as a
+// miner would have been told.
+struct StopShares {
+    std::vector<WaitingShare> rows;
+    std::size_t no_job = 0;
+};
+template <class Relay, class Submits>
+StopShares waiting_at_stop(Relay& relay, const OwnShareRunner& runner, const PathbJobSource& jobs, const Submits& submits) {
+    StopShares out;
+    std::uint32_t chain_id = 0;
+    LaneParams p = kRuledLaneParams;
+    const bool can_judge = relay.with_node([&](PathbNode& n) {
+        chain_id = n.config().identity.chain_id;
+        p = n.config().p;
+        return n.can_judge_own();
+    });
+    std::map<Hash32, WaitingShare> rows;
+    const auto add = [&](std::optional<WaitingShare> w) {
+        if (w) rows.insert_or_assign(w->id, std::move(*w));
+    };
+    const auto share = [&](ReceiptBodyV3 r, std::uint64_t h, std::uint32_t nonce) {
+        r.blob.nonce = nonce;
+        add(waiting_share(chain_id, p, r, h));
+    };
+    struct JobOf {  // what a row takes of a job
+        ReceiptBodyV3 body;
+        std::uint64_t h = 0;
+    };
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::optional<JobOf>> held;  // by template id and extra nonce
+    std::map<Hash32, bool> late;  // the late rule's answer by the job's Monero parent
+    for (const auto& s : submits) {
+        const auto [it, first] = held.try_emplace(std::make_pair(s.template_id, s.extra_nonce));
+        if (first)
+            if (const std::optional<IssuedJob> j = jobs.network_job(s.template_id, s.extra_nonce))
+                it->second = JobOf{j->job.body, j->job.h};
+        const std::optional<JobOf>& job = it->second;
+        std::optional<bool> counts = job ? jobs.counts_by_order(s.template_id, s.arrival) : std::optional<bool>(false);
+        if (job && !can_judge) counts = true;
+        if (!counts) {
+            const auto [a, ask] = late.try_emplace(job->body.blob.prev_id, false);
+            if (ask) a->second = jobs.share_counts(s.template_id, a->first, s.arrival);
+            counts = a->second;
+        }
+        if (*counts)
+            share(job->body, job->h, s.nonce);
+        else
+            ++out.no_job;
+    }
+    for (const OwnShare& o : runner.kept_shares()) share(o.job.body, o.job.h, o.nonce);
+    for (WaitingShare& w : relay.own_unplaced()) add(std::move(w));
+    for (auto& [id, w] : rows) out.rows.push_back(std::move(w));
+    return out;
+}
 
 }  // namespace c2pool::xmr::pathb
