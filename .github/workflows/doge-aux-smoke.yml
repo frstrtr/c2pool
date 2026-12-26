@@ -17,7 +17,7 @@ on:
   push:
     branches: [master]
   pull_request:
-    branches: [master]
+    branches: [master, release/**]
     # Not run when every changed file is outside the LTC/DOGE build: other
     # coins' sources and entrypoints, docs and UI. Push runs always run.
     paths-ignore:

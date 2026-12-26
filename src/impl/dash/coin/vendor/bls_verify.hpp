@@ -42,6 +42,7 @@
 /// operator key set; without it we fail closed.
 
 #include <impl/dash/coin/vendor/llmq_commitment.hpp>
+#include <impl/dash/coin/vendor/opkey_conversions.hpp>
 
 #include <core/uint256.hpp>
 
@@ -292,9 +293,10 @@ inline bool opkey_point_eq(const std::array<uint8_t, CFinalCommitment::BLS_PUBKE
 // We canonicalize every STORED opkey to BASIC (opkey_to_basic) so the store is
 // scheme-unambiguous, then emit each SML leaf in the scheme its nVersion dictates
 // (opkey_for_leaf: legacy iff nVersion < BASIC_BLS). Both no-op the a==b path and
-// fall back to the input on decode failure.
+// fall back to the input on decode failure. Both remember what they converted
+// (opkey_conversions.hpp); the _compute functions are the conversions themselves.
 inline std::array<uint8_t, CFinalCommitment::BLS_PUBKEY_SIZE>
-opkey_to_basic(const std::array<uint8_t, CFinalCommitment::BLS_PUBKEY_SIZE>& wire, bool wire_legacy)
+opkey_to_basic_compute(const std::array<uint8_t, CFinalCommitment::BLS_PUBKEY_SIZE>& wire, bool wire_legacy)
 {
 #ifndef C2POOL_DASH_BLS
     (void)wire_legacy;
@@ -319,7 +321,20 @@ opkey_to_basic(const std::array<uint8_t, CFinalCommitment::BLS_PUBKEY_SIZE>& wir
 }
 
 inline std::array<uint8_t, CFinalCommitment::BLS_PUBKEY_SIZE>
-opkey_for_leaf(const std::array<uint8_t, CFinalCommitment::BLS_PUBKEY_SIZE>& stored_basic, bool want_legacy)
+opkey_to_basic(const std::array<uint8_t, CFinalCommitment::BLS_PUBKEY_SIZE>& wire, bool wire_legacy)
+{
+#ifndef C2POOL_DASH_BLS
+    return opkey_to_basic_compute(wire, wire_legacy);   // nothing to convert
+#else
+    using Kind = OpkeyConversions::Kind;
+    return OpkeyConversions::instance().get(
+        wire_legacy ? Kind::BasicFromLegacy : Kind::BasicFromBasic, wire,
+        [wire_legacy](const auto& k) { return opkey_to_basic_compute(k, wire_legacy); });
+#endif
+}
+
+inline std::array<uint8_t, CFinalCommitment::BLS_PUBKEY_SIZE>
+opkey_for_leaf_compute(const std::array<uint8_t, CFinalCommitment::BLS_PUBKEY_SIZE>& stored_basic, bool want_legacy)
 {
 #ifndef C2POOL_DASH_BLS
     (void)want_legacy;
@@ -339,6 +354,19 @@ opkey_for_leaf(const std::array<uint8_t, CFinalCommitment::BLS_PUBKEY_SIZE>& sto
         } catch (...) { /* try the other scheme */ }
     }
     return stored_basic;
+#endif
+}
+
+inline std::array<uint8_t, CFinalCommitment::BLS_PUBKEY_SIZE>
+opkey_for_leaf(const std::array<uint8_t, CFinalCommitment::BLS_PUBKEY_SIZE>& stored_basic, bool want_legacy)
+{
+#ifndef C2POOL_DASH_BLS
+    return opkey_for_leaf_compute(stored_basic, want_legacy);   // nothing to convert
+#else
+    using Kind = OpkeyConversions::Kind;
+    return OpkeyConversions::instance().get(
+        want_legacy ? Kind::LeafLegacy : Kind::LeafBasic, stored_basic,
+        [want_legacy](const auto& k) { return opkey_for_leaf_compute(k, want_legacy); });
 #endif
 }
 

@@ -230,7 +230,9 @@ python3 explorer/explorer.py \
   --host 127.0.0.1 --web-port 9090
 ```
 
-Then browse `http://localhost:9090/`.
+It reads the node token from `~/.c2pool/web-admin.token`; for a node run with
+`--data-dir DIR`, add `--c2pool-token-file DIR/web-admin.token`. Then browse
+`http://localhost:9090/`.
 
 The full REST API reference and the dashboard/explorer integration guide are in
 [DASHBOARD_INTEGRATION.md](DASHBOARD_INTEGRATION.md) (the earlier gap tracked in

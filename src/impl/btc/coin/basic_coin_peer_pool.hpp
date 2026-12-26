@@ -416,6 +416,11 @@ public:
                                         const uint256& stop) = 0;
     /// Relay a serialized block; true iff it was written to the peer.
     virtual bool        relay_block(const std::vector<unsigned char>& block_bytes) = 0;
+    /// The last won block relayed here still waits for the peer's answer to
+    /// the ping after it (core/coin/won_block_drain.hpp). Default: never.
+    virtual bool        won_block_waiting() const { return false; }
+    /// While it waits: the line that names the block and the peer.
+    virtual std::string won_block_wait_text() const { return {}; }
     /// getdata for a block body / a transaction.
     virtual void        request_block(const uint256& hash) = 0;
     virtual void        request_tx(const uint256& txid) = 0;
@@ -630,6 +635,26 @@ public:
             LOG_INFO << m_tag << " won block relayed to " << sent << "/" << live
                      << " pooled coin peers (" << block_bytes.size() << " bytes)";
         return sent;
+    }
+
+    /// No pooled peer still owes the answer to the ping after a won block
+    /// (IO thread).
+    bool won_blocks_settled() const
+    {
+        for (const auto& [key, s] : m_slots)
+            if (s->peer->won_block_waiting())
+                return false;
+        return true;
+    }
+
+    /// One line per pooled peer that still owes it (IO thread).
+    std::vector<std::string> won_block_wait_texts() const
+    {
+        std::vector<std::string> out;
+        for (const auto& [key, s] : m_slots)
+            if (s->peer->won_block_waiting())
+                out.push_back(s->peer->won_block_wait_text());
+        return out;
     }
 
     /// getheaders from `locator` to every pooled peer with a completed

@@ -183,11 +183,28 @@ private:
     void close_socket();
     void process_request();
     // The status line and headers every response carries (server, content
-    // type, CORS when configured, security headers).
+    // type, CORS when configured and the target is not local-only, security
+    // headers).
     http::response<http::string_body> base_response(http::status status) const;
     void send_response(http::response<http::string_body> response);
     void handle_error(beast::error_code ec, char const* what);
     bool is_direct_local() const;
+    // Why this request does not pass as a local one (core/web_local_auth.hpp);
+    // None when it does:
+    // - pow_refusal(): direct local, and Host, Origin and Sec-Fetch-Site pass.
+    //   The JSON-RPC methods that hand out or take proof of work need this.
+    // - admin_refusal(): the same, and the node token (unless
+    //   --web-local-auth loopback). Every other local-only route and method
+    //   needs this, and a viewer to see peer addresses unmasked.
+    LocalRefusal pow_refusal() const;
+    LocalRefusal admin_refusal() const;
+    bool admin_ok() const { return admin_refusal() == LocalRefusal::None; }
+    // Answer 403 with `body` (a JSON object), and "reason" for a direct local
+    // client.
+    void refuse_local_only(http::response<http::string_body> response, const char* body);
+    // Log a direct local request refused for its Host, once per server each for
+    // no, one and more Host headers.
+    void note_refused_host(LocalRefusal why) const;
     // Test access (core_test).
     friend struct HttpSessionTestAccess;
 };
@@ -195,7 +212,9 @@ private:
 /// True when an HTTP request came straight from this host: the peer address
 /// is loopback and the request has no reverse-proxy forwarding header
 /// (X-Forwarded-For, Forwarded, X-Real-IP, X-Forwarded-Host,
-/// X-Forwarded-Proto). A reverse proxy on the same host connects from
+/// X-Forwarded-Proto, Via, X-Forwarded-Server, X-Original-Forwarded-For,
+/// X-Client-IP, True-Client-IP, CF-Connecting-IP, Fastly-Client-IP). A
+/// reverse proxy on the same host connects from
 /// 127.0.0.1, so a loopback peer alone does not mean a local user. Caddy's
 /// reverse_proxy adds X-Forwarded-For, -Proto and -Host by default; nginx
 /// adds none unless configured
@@ -204,7 +223,7 @@ bool is_direct_local_request(const boost::asio::ip::address& peer,
                              const http::fields& headers);
 
 /// Coin peer rows (/broadcaster_status "peers" and "connected_peers",
-/// /merged_broadcaster_status "peers") for a viewer that is not direct local.
+/// /merged_broadcaster_status "peers") for a viewer that is not local (HttpSession::admin_ok).
 /// Every row is masked, outgoing and pinned (--coin-p2p-connect) peers
 /// included: a coin peer list names the hosts this node talks to. The rule
 /// holds at every depth: objects and arrays inside the rows are walked, and a
@@ -232,7 +251,7 @@ bool is_direct_local_request(const boost::asio::ip::address& peer,
 /// "[2001:db8::22]:22556".
 void mask_coin_peer_rows(nlohmann::json& rows);
 
-/// /api/coin_peers for a viewer that is not direct local. The route is also
+/// /api/coin_peers for a viewer that is not local. The route is also
 /// the HTTP peer-seed feed remote c2pool nodes fetch
 /// (CoinPeerManager::http_fetch_coin_peers). `feed` is
 /// {"<coin>": ["ip:port", ...]}; `in_use` is
@@ -413,6 +432,13 @@ public:
     StratumHttpHandler stratum_http_handler();
     /// The stratum server's own StratumServer (null when not started).
     StratumServer* get_stratum_server() const { return stratum_server_.get(); }
+
+    /// The local-only routes: `settings` as the command line and the settings
+    /// file gave them (web_local_auth_setting()). Reads the node token from
+    /// `data_dir`, creating it on the first start (core/web_local_auth.hpp),
+    /// and logs where it is. Call before start(). A server it was not called
+    /// for has no token: its local-only routes answer 403.
+    void set_local_auth(const WebLocalAuthSettings& settings, const std::filesystem::path& data_dir);
 
     // Dashboard directory for static file serving
     void set_dashboard_dir(const std::string& dir);

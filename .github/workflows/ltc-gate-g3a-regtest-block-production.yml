@@ -25,7 +25,7 @@ on:
   push:
     branches: [master, ltc-doge/ltc-g3a-regtest-gate]
   pull_request:
-    branches: [master]
+    branches: [master, release/**]
 
 env:
   # Fail-fast on a stalled git HTTP transfer instead of hanging to the job

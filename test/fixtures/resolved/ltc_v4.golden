@@ -1,0 +1,5 @@
+meta.data_dir=<DATADIR> source=cli
+money.give_author_pct=0.5 source=compiled
+sharechain.listen=0.0.0.0:9326 source=compiled
+web.local_auth=loopback source=cli
+web.port=8080 source=compiled

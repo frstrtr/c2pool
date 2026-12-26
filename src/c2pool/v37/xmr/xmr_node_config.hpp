@@ -98,6 +98,7 @@ inline const char* net_dir(MoneroNetwork n) { return to_string(n); }
 //     index + relayed txpool). The template path then makes NO monerod call at
 //     all; the daemon stays configured as the C6 parity judge and as the block
 //     submit arm, both of which are off the template path.
+// The pool mode runs on Native only (pool_template_refusal below).
 enum class TemplateSourceMode : std::uint8_t { Monerod = 0, Native = 1 };
 
 inline const char* to_string(TemplateSourceMode m) {
@@ -285,8 +286,11 @@ struct XmrNodeConfig {
     // production posture; OFF is what makes "the template path made no daemon
     // call" falsifiable rather than merely asserted.
     bool            native_template_fallback = true;
-    // How long the daemon waits for the native arm to become ready before it
-    // refuses to start (fail-closed: it never serves a half-built window).
+    // How long a start goes on without the node coming nearer to Monero's
+    // newest block before the daemon refuses to start (fail-closed: it never
+    // serves a half-built window). A start whose own shares waited at the last
+    // stop ends this long after its wait began, and so does the wait for the
+    // weights of the tip's block (xmr_load_wait.hpp).
     std::uint32_t   native_ready_timeout_s = 120;
     // Rebuild the served template when the POOL moves, not only when the parent
     // tip does, at most once per this many seconds. Applies to BOTH template
@@ -504,6 +508,18 @@ inline std::string solo_refusal(const XmrNodeConfig& c) {
     if (!c.relay_listen.empty()) return "--native-solo takes no --relay-listen";
     if (!c.relay_peers.empty()) return "--native-solo takes no --relay-peer";
     return {};
+}
+
+// ---------------------------------------------------------------------------
+// The pool mode's template source, a pure function as the two above: the pool
+// does not run on an outside monerod's templates yet, so the monerod source,
+// typed or by default, is refused before anything starts. --follow-only always
+// has the native source (apply_follow_only) and is not asked.
+// ---------------------------------------------------------------------------
+inline std::string pool_template_refusal(const XmrNodeConfig& c) {
+    if (c.follow_only || c.template_source == TemplateSourceMode::Native) return {};
+    return "the pool does not run on an outside monerod's templates yet (--xmr-template-source "
+           "monerod, the default): start it with --xmr-template-source native --arm-order p2p-first";
 }
 
 // ---------------------------------------------------------------------------

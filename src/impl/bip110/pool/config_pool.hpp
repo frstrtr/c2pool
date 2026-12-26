@@ -140,6 +140,7 @@ public:
     // beacons here (one place). Mirrors btc/config_pool.hpp DEFAULT_BOOTSTRAP_HOSTS.
     static inline const std::vector<std::string> DEFAULT_BOOTSTRAP_HOSTS = {
         "bip110.voidbind.com:9337",
+        "109.123.238.32:9337",
     };
 
     // ---- Bootstrap ladder — OurBeacon default, prefix-guarded ---------------

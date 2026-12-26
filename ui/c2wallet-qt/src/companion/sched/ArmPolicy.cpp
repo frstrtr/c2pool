@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ArmPolicy.hpp"
 
+#include "AdminToken.hpp"
 #include "Clock.hpp"
 #include "Json.hpp"
 #include "TokenFile.hpp"
@@ -88,8 +89,9 @@ bool keys_are_exactly_arm_key(const json::J& j, const char* field)
     return k.is_string() && k.get<std::string>() == kArmKey;
 }
 
-// Map a non-success apply reply to a result kind.
-ArmResult map_failure(const HttpReply& r, const json::J& j, bool parsed, int posts)
+// Map a non-success apply reply to a result kind. `refused`: what local_refusal
+// says about it.
+ArmResult map_failure(const HttpReply& r, const json::J& j, bool parsed, int posts, const std::string& refused)
 {
     ArmResult out;
     out.posts = posts;
@@ -107,7 +109,7 @@ ArmResult map_failure(const HttpReply& r, const json::J& j, bool parsed, int pos
         out.why = "control plane not armed on the node (--control-plane-token-file missing)";
     } else if (r.status == 403 || status == "no_token") {
         out.kind = ArmResultKind::NoToken;
-        out.why = "node refused the control token";
+        out.why = refused.empty() ? "node refused the control token" : refused;
     } else if (r.status == 409 || status == "money_gate") {
         out.kind = ArmResultKind::MoneyGate;
         out.why = "money_gate: the node's tripwire fired (" + (err.empty() ? status : err) + ")";
@@ -135,10 +137,12 @@ ArmResult two_phase_apply(NodeApi& api, const c2w::secure::SecureString& token, 
     json::J j1;
     std::string perr;
     const bool p1 = r1.transport_ok && json::parse_bounded(r1.body, j1, perr) && j1.is_object();
+    std::string refused;
+    local_refusal(r1, refused);
     wipe_string(r1.body); // carries the nonce on need_confirm
     const std::string st1 = p1 && j1.contains("status") && j1["status"].is_string() ? j1["status"].get<std::string>()
                                                                                       : std::string();
-    if (!(r1.transport_ok && r1.status == 200 && p1)) return map_failure(r1, j1, p1, 1);
+    if (!(r1.transport_ok && r1.status == 200 && p1)) return map_failure(r1, j1, p1, 1, refused);
 
     if (st1 == "applied") {
         // The node took it without a confirmation phase (the key is not on its
@@ -150,7 +154,7 @@ ArmResult two_phase_apply(NodeApi& api, const c2w::secure::SecureString& token, 
                                                      : "phase 1 applied unexpected keys";
         return out;
     }
-    if (st1 != "need_confirm") return map_failure(r1, j1, p1, 1);
+    if (st1 != "need_confirm") return map_failure(r1, j1, p1, 1, refused);
     if (!keys_are_exactly_arm_key(j1, "money_keys")) {
         ArmResult out;
         out.posts = 1;
@@ -188,7 +192,10 @@ ArmResult two_phase_apply(NodeApi& api, const c2w::secure::SecureString& token, 
     const bool p2 = r2.transport_ok && json::parse_bounded(r2.body, j2, perr) && j2.is_object();
     const std::string st2 = p2 && j2.contains("status") && j2["status"].is_string() ? j2["status"].get<std::string>()
                                                                                       : std::string();
-    if (!(r2.transport_ok && r2.status == 200 && p2 && st2 == "applied")) return map_failure(r2, j2, p2, 2);
+    if (!(r2.transport_ok && r2.status == 200 && p2 && st2 == "applied")) {
+        local_refusal(r2, refused);
+        return map_failure(r2, j2, p2, 2, refused);
+    }
     ArmResult out;
     out.posts = 2;
     if (!keys_are_exactly_arm_key(j2, "applied_keys")) {

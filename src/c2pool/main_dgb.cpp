@@ -56,6 +56,8 @@
 #include <core/coin/utxo_view_cache.hpp>           // core::coin::UTXOViewCache (spent-aware fee view)
 #include <impl/dgb/coin/won_block_dispatch.hpp>
 #include <impl/dgb/coin/stratum_won_block.hpp>     // send_stratum_won_block — P2P relay and submitblock at once
+#include <core/coin/won_block_drain.hpp>           // won-block relays still queued at the stop
+#include <core/shutdown_watch.hpp>                 // ends a stop that hangs, never cuts a store close
 #include <impl/dgb/coin/reconstruct_closure.hpp>  // make_reconstruct_closure_from_template (#280)
 #include <impl/dgb/coin/parent_rules.hpp>          // the found-block hook behind the network's rules
 #include <impl/dgb/coin/template_capture.hpp>      // TemplateCapture per-job retain (#300/#271)
@@ -104,6 +106,7 @@
 #include <core/stratum_server.hpp>
 #include <core/web_server.hpp>     // H-STATS.944: operator dashboard + graph_db persist
 #include <core/analytics_tag.hpp>  // --analytics-id / web.analytics_id
+#include <core/web_local_auth.hpp>  // --web-local-auth / web.local_auth, --web-local-host
 #include <core/sha256_init.hpp>    // core::init_sha256 (SHA-256 implementation + self-test)
 #include <core/thread_stack_floor.hpp>  // core::ensure_thread_stack_floor (8 MiB thread stacks)
 #include <btclibs/util/strencodings.h>
@@ -163,6 +166,24 @@
 
 namespace io = boost::asio;
 
+// The shutdown's watchdog (core/shutdown_watch.hpp), started when the run
+// loop ends. It never ends the process while the stores close.
+static core::ShutdownWatch g_shutdown_watch;
+// The stop's steps, each with its own bound, one after the other.
+static constexpr auto COMPUTE_DEADLINE = std::chrono::seconds(10);    // the think/verify pools
+static constexpr auto WON_BLOCK_DRAIN_LIMIT = std::chrono::seconds(5); // core::BlockRelays::kDrainLimit
+// The steps around the two bounds: the drain's last slice (10 ms at most)
+// and the ERROR lines. A policy value: the watch does not cut a stop that
+// keeps both bounds.
+static constexpr auto STOP_STEPS_MARGIN = std::chrono::seconds(2);
+// Past the sum a step that hangs ends the process (status 1). A service
+// manager's stop timeout has to be longer; the shortest we know of is 30 s.
+static constexpr std::chrono::milliseconds STOPPING_LIMIT =
+    COMPUTE_DEADLINE + WON_BLOCK_DRAIN_LIMIT + STOP_STEPS_MARGIN;
+static_assert(STOPPING_LIMIT < std::chrono::seconds(30));
+// Destructors and statics after the last store has closed: status 0 past it.
+static constexpr auto TEARDOWN_LIMIT = std::chrono::seconds(20);
+
 namespace {
 
 // What the found-block report takes at the moment of the find (run_node,
@@ -208,12 +229,13 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "       [--stratum-tls-rate-per-ip R] [--stratum-tls-burst-per-ip N]\n"
         << "       [--stratum-tls-handshakes N] [--stratum-tls-handshakes-per-ip N]\n"
         << "       [--analytics-id ID] [--external-ip ADDR]\n"
+        << "       [--web-local-auth token|loopback] [--web-local-host NAME ...]\n"
         << "       [--data-dir PATH] [--dev-relax-algo-softforks]\n"
         << "       [--coin-p2p-discover] [--coin-p2p-exclusive] [--offline|--no-discovery]\n"
         << "       [--explorer|--no-explorer]\n\n"
         << "  --no-explorer    no /api/explorer (default on; with --http: the read-only\n"
-        << "                   explorer API explorer/explorer.py --c2pool reads, answering\n"
-        << "                   direct local requests only, with the bodies of at most the\n"
+        << "                   explorer API explorer/explorer.py --c2pool reads,\n"
+        << "                   local-only, with the bodies of at most the\n"
         << "                   last 288 blocks received kept in memory)\n"
         << "  --coin-p2p-exclusive  the coin peer pool dials only the --coin-daemon\n"
         << "                   pin (default: the pin, kept outside the target, and\n"
@@ -263,6 +285,13 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "        every HTML page --http serves shows a consent bar; only after a visitor\n"
         << "        accepts are GA4 page views sent, with addresses and query strings\n"
         << "        stripped. You are responsible for your own privacy notice.\n"
+        << "        --web-local-auth token|loopback: how local-only routes are\n"
+        << "        authorised. token (default): a loopback request with the token from\n"
+        << "        <data-dir>/web-admin.token (HTTP Basic, any user name). loopback: a\n"
+        << "        loopback request without the token; removed in the next release.\n"
+        << "        Settings key web.local_auth.\n"
+        << "        --web-local-host NAME: also accept NAME as a local Host on\n"
+        << "        local-only routes (repeatable; default localhost, 127.0.0.0/8, [::1]).\n"
         << "        Embedded P2P won-block relay + external digibyted\n"
         << "        RPC fallback land in the next slices.\n"
         << "        --regtest-force-won-share (regtest-ONLY; requires\n"
@@ -376,7 +405,7 @@ int run_node(const core::CoinParams& params, bool testnet,
              // --offline / --no-discovery (impl/dgb/network_plan.hpp).
              bool offline = false,
              // web.explorer, --explorer / --no-explorer: with --http, the
-             // read-only /api/explorer (direct local requests only) and the
+             // read-only /api/explorer (local-only) and the
              // block bodies it keeps.
              bool explorer_enabled = true)
 {
@@ -398,6 +427,13 @@ int run_node(const core::CoinParams& params, bool testnet,
                   << (net_plan.sharechain_listener ? std::to_string(sharechain_port) : std::string())
                   << (net_plan.discover_ignored ? "; --coin-p2p-discover ignored" : "") << "\n";
     coin_p2p_discover = net_plan.coin_discover;
+    // Declared before ioc, so it runs after ~io_context: the sharechain node,
+    // and its store with it, can live until then (its pending accepts and
+    // dials hold it). Every way out of run_node passes here; before the stop
+    // starts the mark does nothing.
+    struct StoresClosedMark {
+        ~StoresClosedMark() { g_shutdown_watch.stores_closed(); }
+    } stores_closed_mark;
     io::io_context ioc;
 
     // Author/dev donation (p2pool committed donation field). With no
@@ -1021,6 +1057,11 @@ int run_node(const core::CoinParams& params, bool testnet,
     dgb::Node& p2p_node = *p2p_node_holder;
     p2p_node_holder->set_lifetime(p2p_node_holder);
     assert(p2p_node_holder->lifetime_armed() && "DGB sharechain node dial/accept lifetime failed to arm");
+    // The won-block relays (make_io_relay) hold a count here until they ran;
+    // the stop runs ioc again until none of them is left and every coin peer
+    // a won block went to has answered the ping after it
+    // (drain_won_block_posts below).
+    core::coin::WonBlockPosts won_block_posts;
     p2p_node.set_target_outbound_peers(4);
     if (net_plan.sharechain_named_only) {
         // --offline: never an address learned from a peer or kept in addrs.json.
@@ -1253,7 +1294,7 @@ int run_node(const core::CoinParams& params, bool testnet,
 
     auto dgb_on_block_found = dgb::coin::make_on_block_found(
         /*reconstruct=*/std::move(faithful_reconstruct),
-        /*p2p_relay=*/[relay = dgb::coin::make_io_relay(ioc, coin_p2p, no_p2p_relay),
+        /*p2p_relay=*/[relay = dgb::coin::make_io_relay(ioc, coin_p2p, no_p2p_relay, won_block_posts),
                        no_p2p_relay](const std::vector<unsigned char>& block_bytes) {
             // #82 PRIMARY arm: relay the won block over the embedded coin-daemon
             // P2P producer, on the io thread (NodeP2P is single-thread-confined):
@@ -1694,7 +1735,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     // --no-p2p-relay drops only the relay. Reuses the coin_node seam the
     // sharechain arm shares; NodeRPC serializes its requests.
     auto stratum_submit_fn =
-        [relay = dgb::coin::make_io_relay(ioc, coin_p2p, no_p2p_relay), post_won_block_rpc,
+        [relay = dgb::coin::make_io_relay(ioc, coin_p2p, no_p2p_relay, won_block_posts), post_won_block_rpc,
          &coin_node, bcast_telem](const std::vector<unsigned char>& block_bytes, uint32_t height) -> bool {
             std::cout << "[DGB-STRATUM-BLOCK] won block height=" << height
                       << " bytes=" << block_bytes.size()
@@ -2662,6 +2703,8 @@ int run_node(const core::CoinParams& params, bool testnet,
         mi->set_dashboard_always_ready(true);
         web_server->set_dashboard_dir("web-static");
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
+        // --web-local-auth, --web-local-host; the token is <data-dir>/web-admin.token.
+        web_server->set_local_auth(core::web_local_auth_setting(), core::filesystem::config_path());
         // Fees for /local_stats and /fee: the node-owner fee armed above, and
         // the donation of the shares the node mints now (core::author_fee_pct
         // of the version it mints).
@@ -2803,7 +2846,7 @@ int run_node(const core::CoinParams& params, bool testnet,
         if (explorer_enabled) {
             dgb::coin::wire_explorer(*mi, header_chain, explorer_ring, mempool,
                                      dgb::coin::explorer_net(testnet, regtest));
-            LOG_INFO << "[DGB] explorer API on (direct local requests only): /api/explorer/{getblockchaininfo,"
+            LOG_INFO << "[DGB] explorer API on (local-only): /api/explorer/{getblockchaininfo,"
                         "getblockhash,getblock,getmempoolinfo,getrawmempool,getmempoolentry}; block bodies kept for "
                      << "at most " << dgb::coin::kExplorerDepth << " heights";
         }
@@ -3383,6 +3426,38 @@ int run_node(const core::CoinParams& params, bool testnet,
 
     ioc.run();
 
+    // ── The stop's first steps, before anything below is reset ───────────
+    // The node is kept alive by its pending accepts and dials until
+    // ~io_context, at the very end of run_node, so nothing below stops it.
+    // Stop its think and verify pools here, within a deadline, while
+    // everything they call into still exists (the found-block hook reaches
+    // coin_p2p, won_block_rpc and the found-block report); then run ioc again
+    // for the won-block relays the last cycle queued, and until the coin
+    // peers they went to have processed the block (their requests for its
+    // parts are answered meanwhile). Both steps come before
+    // won_block_rpc->close(), so the last cycle's submitblock is queued on
+    // that thread and not run on the compute thread, and before
+    // coin_p2p->stop(), which drops the coin peers.
+    g_shutdown_watch.start({STOPPING_LIMIT, TEARDOWN_LIMIT});
+    if (!p2p_node.stop_for_teardown(COMPUTE_DEADLINE)) {
+        // Closing the stores under a running cycle is what this order
+        // prevents: exit with them at their last flush.
+        LOG_ERROR << "Shutdown: sharechain compute still running past its deadline; exiting with "
+                  << won_block_posts.pending() << " won-block relay(s) still queued";
+        std::_Exit(1);
+    }
+    const auto won_blocks_settled = [&coin_p2p]() { return !coin_p2p || coin_p2p->won_blocks_settled(); };
+    if (!core::coin::drain_won_block_posts(ioc, won_block_posts, won_blocks_settled, WON_BLOCK_DRAIN_LIMIT)) {
+        LOG_ERROR << "Shutdown: the won-block relays did not end within "
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(WON_BLOCK_DRAIN_LIMIT).count()
+                  << " ms; " << won_block_posts.pending() << " still queued";
+        if (coin_p2p)
+            for (const auto& line : coin_p2p->won_block_wait_texts())
+                LOG_ERROR << "Shutdown: " << line;
+    }
+    g_shutdown_watch.stores_closing();
+    p2p_node.shutdown();   // the LevelDB buffers, while the node is quiet
+
     // LTC-parity site 3/3 (the TRUE third, missing until now): save the stat
     // log on clean shutdown. load-on-start (L1367) + periodic-100s (L1379) only
     // persist at tick boundaries, so without this every restart drops whatever
@@ -3592,6 +3667,19 @@ int main(int argc, char** argv)
                 return 1;
             }
         }
+        else if (std::strcmp(argv[i], "--web-local-auth") == 0 && i + 1 < argc) {   // core/web_local_auth.hpp
+            if (!core::parse_web_local_auth(argv[++i], core::web_local_auth_setting().mode)) {
+                std::cerr << "bad value: --web-local-auth " << argv[i] << " (expected token or loopback)\n";
+                return 1;
+            }
+        }
+        else if (std::strcmp(argv[i], "--web-local-host") == 0 && i + 1 < argc) {
+            if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
+                std::cerr << "bad value: --web-local-host " << argv[i]
+                          << " (expected a host name or an IP address, no port)\n";
+                return 1;
+            }
+        }
         else if (std::strcmp(argv[i], "--coin-daemon") == 0 && i + 1 < argc) {
             coin_daemon = argv[++i];               // embedded coin-daemon P2P endpoint
         }
@@ -3778,6 +3866,9 @@ int main(int argc, char** argv)
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());
+        if (rc.file_set("web.local_auth"))   // --web-local-auth: a bad value is warned about and ignored
+            core::apply_web_local_auth_setting(rc.get_string("web.local_auth").value_or(""),
+                                               core::web_local_auth_setting().mode);
         if (rc.file_set("stratum.http"))   // --stratum-http: true / false / auto
             core::apply_stratum_http_setting(rc.get_string("stratum.http").value_or(""),
                                              core::stratum_http_mode_setting());

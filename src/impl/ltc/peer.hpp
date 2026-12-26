@@ -23,6 +23,8 @@ struct Peer
     uint64_t m_nonce;
     std::chrono::steady_clock::time_point m_connected_at{std::chrono::steady_clock::now()};
 
+    uint256 m_named_best;   // the best share its version message named (IO thread)
+
     std::set<uint256> m_remote_txs; // hashes
     // int32_t remote_remembered_txs_size = 0;
 

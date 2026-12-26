@@ -21,6 +21,8 @@
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 
+#include "web_local_auth_test_util.hpp"
+
 #include <core/web_server.hpp>
 
 namespace {
@@ -39,6 +41,7 @@ http::response<http::string_body> fetch(uint16_t port, const std::string& target
     sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
     http::request<http::string_body> req{http::verb::get, target, 11};
     req.set(http::field::host, "127.0.0.1");
+    req.set(http::field::authorization, core::test::node_token_header());
     for (const auto& [n, v] : headers) req.set(n, v);
     http::write(sock, req);
     beast::flat_buffer buffer;
@@ -60,6 +63,7 @@ TEST(WebUtxoScan, RouteIsDirectLocalAndUnwiredAnswers404)
 {
     net::io_context ioc;
     core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(ws);
     ws.set_stratum_port(0);
     ws.start();
     const uint16_t port = ws.bound_port();
@@ -104,6 +108,7 @@ TEST(WebUtxoScan, TheFnsStatusHintIsTheWireStatus)
 {
     net::io_context ioc;
     core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(ws);
     ws.set_stratum_port(0);
     ws.get_mining_interface()->set_utxo_scan_fn([](const std::string&, const std::atomic<bool>&) {
         return nlohmann::json{{"ok", false}, {"error", "utxo-set-catching-up"}, {"http_status", 409}};
@@ -235,6 +240,7 @@ TEST(WebUtxoScan, StopDoesNotWaitOutARunningPass)
 {
     net::io_context ioc;
     auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(*ws);
     ws->set_stratum_port(0);
     std::atomic<bool> started{false}, saw_cancel{false};
     ws->get_mining_interface()->set_utxo_scan_fn([&](const std::string&, const std::atomic<bool>& cancel) {

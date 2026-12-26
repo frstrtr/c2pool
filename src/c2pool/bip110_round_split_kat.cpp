@@ -74,7 +74,12 @@
 //   l  of two reports of one block in a drain one is walked: the held finder
 //      start, else a held start, else the first to arrive; on the paths that
 //      walk nothing (busy tries run out, a tracker read that throws, no node)
-//      the block still gets one row and the other report counts as merged.
+//      the block still gets one row and the other report counts as merged;
+//   m  the stop's close of the round stores (bip110::stratum::
+//      close_round_stores), run before the exit while a compute cycle holds
+//      the tracker past its deadline: within drain_now()'s wait every
+//      pending report has its row on disk (an empty segment); and an
+//      accumulator not yet saved is on disk after it.
 
 #include <c2pool/storage/found_block_store.hpp>
 #include <c2pool/storage/round_record_queue.hpp>
@@ -1586,6 +1591,48 @@ void queue_rules()
                   own == kBlocks && g.q->stats().walked == kBlocks && g.q->pending() == 0);
         rs_expect("[23j] a drain walks 32 reports at most",
                   Queue::kMaxPerDrain == 32 && g.q->stats().drains >= 3);
+    }
+
+    {   // m: the stop's close of the round stores, a compute cycle past its deadline
+        QRig g(db, "QCL", qtiming(150, 600, 100, 3));   // a label of its own: no stored mark
+        g.line(1, 3);
+        const std::string bm = qblock(0x1a0);
+        g.q->report(qrep(bm, qid(3), true));
+        QClock::duration spent{};
+        {
+            std::unique_lock<std::shared_mutex> cycle(g.node.mtx);   // held throughout
+            const auto t0 = QClock::now();
+            bip110::stratum::close_round_stores(g.q.get(), g.rec.get());
+            spent = QClock::now() - t0;
+        }
+        rs_expect("[23m] the close returns after drain_now()'s wait while the cycle holds the tracker",
+                  spent >= milliseconds(20 * 50) && spent < milliseconds(5000));
+        rs_expect("[23m] the pending report's row is on disk, an empty segment",
+                  empty_row(g.seg(bm)) && g.q->pending() == 0);
+
+        // An accumulator not yet saved: the tail's child of a real chain, removed.
+        bip110::pool::ShareChain chain;
+        for (unsigned n = 1; n <= 3; ++n) {
+            auto* sh = new bip110::pool::MergedMiningShare(qid(0x300 + n), n > 1 ? qid(0x300 + n - 1) : uint256::ZERO);
+            sh->m_bits = kQBits;
+            sh->m_max_bits = kQBits;
+            sh->m_absheight = n;
+            sh->m_pubkey_type = 1;
+            std::memset(sh->m_pubkey_hash.data(), static_cast<int>(0xd0 + n), 20);
+            chain.add(sh);
+        }
+        chain.on_removed([&](const uint256& h) {
+            g.rec->on_removed(chain, h, bip110::stratum::RoundShareScript{});
+        });
+        rs_expect("[23m] an accumulated share, not yet saved",
+                  chain.remove(qid(0x301)) && g.rec->walker().accumulated_shares() == 1 && g.rec->walker().dirty());
+        {
+            std::unique_lock<std::shared_mutex> cycle(g.node.mtx);
+            bip110::stratum::close_round_stores(g.q.get(), g.rec.get());
+        }
+        qst::RoundSplitRecorder reread(db, g.label);
+        rs_expect("[23m] the close saves it: a recorder over the same store reads it back",
+                  !g.rec->walker().dirty() && reread.walker().accumulated_shares() == 1);
     }
 
     db.reset();

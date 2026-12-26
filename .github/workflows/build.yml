@@ -5,7 +5,7 @@ on:
     branches: [master, btc-embedded, dash-spv-embedded, windows-build, service-update]
     tags: ['v*']
   pull_request:
-    branches: [master, btc-embedded, dash-spv-embedded, dgb/**]
+    branches: [master, btc-embedded, dash-spv-embedded, dgb/**, release/**]
   # Merge queue: GitHub builds master + the queued PRs on a temporary
   # gh-readonly-queue/master/* ref before it merges them. Only the Linux x86_64
   # leg and the cheap required checks run there; every other job is skipped on
@@ -2133,6 +2133,7 @@ jobs:
               libxkbcommon-dev libnss3 libxcomposite1 libxdamage1 \
               libxrandr2 libxtst6 libatk1.0-0 libatk-bridge2.0-0 \
               libasound2t64 libdrm2 libgbm1 \
+              nlohmann-json3-dev \
               xvfb
           '
 
@@ -2156,6 +2157,23 @@ jobs:
           ./build-qt/c2pool-qt_test_address_validator
           ./build-qt/c2pool-qt_test_node_stats
           ./build-qt/c2pool-qt_test_api_reachability
+
+      # Every source file of the app compiles and links, and its widgets'
+      # test runs offscreen.
+      - name: Build the c2pool-qt app
+        run: |
+          cmake --build build-qt --target c2pool-qt c2pool-qt_test_pages -j"${BUILD_J:-8}"
+          QT_QPA_PLATFORM=offscreen timeout 300 ./build-qt/c2pool-qt_test_pages
+
+      # The wallet companion without Qt: scheduler, scan and CLI tests. They
+      # compare its route and cause lists with the node's sources. Release, as it
+      # is shipped: the key-free guards read the programs' symbols, and without
+      # optimization a small static helper (hexval) stays in them.
+      - name: Build + run the c2wallet-qt companion tests
+        run: |
+          cmake -S ui/c2wallet-qt/src/companion -B build-companion -DCMAKE_BUILD_TYPE=Release -DC2WALLET_QT_BUILD_TESTS=ON -DCMAKE_DISABLE_FIND_PACKAGE_Qt6=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-companion -j"${BUILD_J:-8}"
+          ctest --test-dir build-companion --output-on-failure -j4
 
       - name: Run leak harness under xvfb
         continue-on-error: true
@@ -2996,7 +3014,7 @@ jobs:
         # same suite name carries 21 more cases in test_dash_embedded_gbt, which
         # this leg does not build, so a bare name would register them as Not Run
         # and turn the step red.
-        run: ctest --output-on-failure --no-tests=error -j8 -R 'DashBlsVerify|DashQuorumMembers|DashQuorumMemberSource|DashGovVoteBLS|DashChainLockVerify|DashIsdlockBls|DashCreditPoolIdx|DashCreditPoolLane|DashV24ProTxCheck|DashV24AllTx|DashProTxSigBls|DashSupersetSpecialTx\.(ProUpServTxWithStaleOperatorKeyIsRefused|ProUpRevTxWithWrongOperatorKeyIsRefused|RealMainnetProUpServTxRidesOnlyUnderItsOperatorKey)'
+        run: ctest --output-on-failure --no-tests=error -j8 -R 'DashBlsVerify|DashOpkeyConversions|DashQuorumMembers|DashQuorumMemberSource|DashGovVoteBLS|DashChainLockVerify|DashIsdlockBls|DashCreditPoolIdx|DashCreditPoolLane|DashV24ProTxCheck|DashV24AllTx|DashProTxSigBls|DashSupersetSpecialTx\.(ProUpServTxWithStaleOperatorKeyIsRefused|ProUpRevTxWithWrongOperatorKeyIsRefused|RealMainnetProUpServTxRidesOnlyUnderItsOperatorKey)'
 
       # The Dash Core v24 provider-payload rules with the real backend: Core's
       # BLS operator-key and signature decoding (stub lanes run the same

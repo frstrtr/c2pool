@@ -177,6 +177,16 @@ runs:
         rm -rf "$C2POOL_MACOS_DEPS"
         JOBS="${BUILD_J:-4}" bash scripts/ci/build_macos_deps.sh "$C2POOL_MACOS_ARCH" "$C2POOL_MACOS_DEPS"
 
+    # Conan Center and nothing else, not even a disabled remote.
+    - name: Check the Conan remotes
+      shell: bash
+      run: |
+        set -euo pipefail
+        want='conancenter: https://center2.conan.io [Verify SSL: True, Enabled: True]'
+        got="$(conan remote list)"
+        printf '%s\n' "$got"
+        [ "$got" = "$want" ] || { echo "::error::conan remote list must show exactly one line: $want"; exit 1; }
+
     - name: Conan install (${{ inputs.arch }})
       shell: bash
       run: |

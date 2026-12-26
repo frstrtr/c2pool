@@ -221,6 +221,8 @@ public:
     std::uint64_t handled(u8 op) const noexcept { return h_[op].load(); }
     // Sees every frame before the relay node does (set before start()).
     void set_tap(Tap t) { tap_ = std::move(t); }
+    // Called as the relay node drops a link, before the drop, on the thread that drops it (set before start()).
+    void set_before_drop(std::function<void(std::uint64_t peer)> f) { before_drop_ = std::move(f); }
     // While held, a link-down event is kept here (the link is already gone from the link table);
     // release_downs() ends the hold and hands the kept ones to the relay node in order.
     void hold_downs() {
@@ -272,7 +274,10 @@ public:
     std::uint16_t listen_port() const override { return in_.listen_port(); }
     std::uint64_t dial(const std::string& host, std::uint16_t port) override { return in_.dial(host, port); }
     bool send_to(std::uint64_t p, const std::vector<std::uint8_t>& f) override { return in_.send_to(p, f); }
-    void disconnect(std::uint64_t p) override { in_.disconnect(p); }
+    void disconnect(std::uint64_t p) override {
+        if (before_drop_) before_drop_(p);
+        in_.disconnect(p);
+    }
     void ban_key(std::uint64_t key, std::uint32_t seconds) override { in_.ban_key(key, seconds); }
     bool is_banned_key(std::uint64_t key) override { return in_.is_banned_key(key); }
     std::uint64_t addr_key(std::uint64_t p) const override { return in_.addr_key(p); }
@@ -290,6 +295,7 @@ private:
     pb::CarrierLinks in_;
     std::array<std::atomic<std::uint64_t>, 256> n_{}, h_{};
     Tap tap_;
+    std::function<void(std::uint64_t)> before_drop_;
     EventFn ev_;
     mutable std::mutex dm_;
     bool hold_ = false;

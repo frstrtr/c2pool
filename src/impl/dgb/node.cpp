@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <random>
 #include <utility>
@@ -1238,13 +1239,13 @@ uint256 NodeImpl::best_share_hash()
         return best;
     }
 
-    // No verified chain yet — return null to prevent creating shares with
-    // MAX_TARGET max_bits.  p2pool does the same: best_share_var.value = None
-    // until the verified chain exists, and generate_transaction refuses to
-    // create work when best_share is None (with peers connected).
+    // No verified chain yet. With a peer connected the answer is null: an
+    // unverified head is not built on. Null alone stops nothing: a job built
+    // on it starts a new chain. On mainnet the work gate
+    // (stratum_work_gate.hpp) gives no work while the best share is null.
     //
-    // On a genesis node (no peers, fresh chain), this returns ZERO which
-    // triggers genesis share creation with 100% donation payout.
+    // With no peer connected the tallest stored head is the best share. An
+    // empty store answers null: the node's first share starts a chain.
     if (!m_peers.empty()) {
         static int wait_log = 0;
         if (wait_log++ % 12 == 0)
@@ -1920,6 +1921,45 @@ void NodeImpl::shutdown()
         m_removal_flush_buf.clear();
     }
     LOG_INFO << "[Pool] NodeImpl shutdown complete";
+}
+
+bool NodeImpl::stop_for_teardown(std::chrono::milliseconds deadline)
+{
+    if (m_torn_down)
+        return *m_torn_down;
+
+    // Compute side first: stop() drops the queued tasks and lets a running
+    // think()/verify task end; the joiner waits for it. A block the last cycle
+    // found has its relay queued to the IO context by then.
+    m_think_pool.stop();
+    m_verify_pool.stop();
+    auto joined = std::make_shared<std::promise<void>>();
+    auto done = joined->get_future();
+    std::thread joiner([this, joined]() {
+        m_think_pool.join();
+        m_verify_pool.join();
+        joined->set_value();
+    });
+    if (done.wait_for(deadline) != std::future_status::ready) {
+        joiner.detach();  // the caller exits without destroying the node
+        LOG_ERROR << "[Pool] compute thread still running after "
+                  << deadline.count() << " ms";
+        m_torn_down = false;
+        return false;
+    }
+    joiner.join();
+    // The stop's order is checked on this line: it comes before any store
+    // closes and before the node can be freed.
+    LOG_INFO << "[Pool] compute pools joined";
+
+    // Nothing left can call these: clear the ones that point into main.
+    m_tracker.m_on_block_found = nullptr;
+    m_on_best_share_changed = nullptr;
+    m_on_bestblock = nullptr;
+    m_on_clean_pass = nullptr;
+    m_block_rel_height_fn = nullptr;
+    m_torn_down = true;
+    return true;
 }
 
 void NodeImpl::start_outbound_connections()

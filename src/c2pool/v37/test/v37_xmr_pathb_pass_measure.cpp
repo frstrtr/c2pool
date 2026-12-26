@@ -21,7 +21,8 @@
 //             daemon does once a status period
 //   template  make_template at a new best tip: that tip's window read from the
 //             735 rows under it
-//   list      the receipts the next carrier carries (carried_step)
+//   list      the receipts the next carrier carries (carried_step), the keys of
+//             the template's window given to the node before it
 //   flag      unverified_claims
 //   share     beside the pass: one own share judged and placed
 //   prune     once a minute, not at every pass
@@ -35,10 +36,16 @@
 // row weights' save, which the loop's thread makes once a minute without the
 // node's lock.
 // Then the job of one miner (make_job), which the listener makes for each of its
-// connections at every template, each under the node's lock: with two payees in
-// the window and with as many as the test net has, with an empty block and with a
-// full one. The first job of a template computes the keys of its outputs; the
-// next ones find them.
+// connections at every template, from the template alone, without the node's lock:
+// with two payees in the window and with as many as the test net has, with an
+// empty block and with a full one. The keys of the template's outputs are derived
+// once before its jobs, without the lock too.
+// Then the same for a window of the largest size, as many payees as a block at the
+// pool's Monero height has outputs for (N; 3,747 at a zone median of 300,000):
+// what make_template copies for the jobs under the lock, the derivation of the
+// keys without it, the keys given to a cache, the copy when the node has the keys
+// already, one miner's job. Its payees are pairs of public points the net has: no
+// key is made for them. The leg puts that window into a template: no share made it.
 //
 // NOT DRIVEN: the wait for the lock behind the relay's threads; the Monero
 // source and its transactions (the templates of the passes are empty; those of
@@ -87,6 +94,12 @@ namespace nat = c2pool::xmr::native;
 namespace pb  = c2pool::xmr::pathb;
 using nat::BlockEntry;
 using nat::Hash;
+
+namespace c2pool::xmr::pathb {
+struct PathbNodeTestAccess {
+    static void hold_ref(PathbNode& n, const XmrKeyRef& r) { (*n.refs_)[key_ref_identity(r)] = r; }
+};
+}  // namespace c2pool::xmr::pathb
 
 namespace {
 
@@ -291,7 +304,11 @@ struct Pool {
             std::printf("no template: status %d\n", static_cast<int>(t.status));
             return false;
         }
-        const pb::PathbNode::CarriedStep st = list.of([&] { return n.carried_step(t.tip, t.h); });
+        if (t.work) t.work->derive();
+        const pb::PathbNode::CarriedStep st = list.of([&] {
+            if (t.work) n.hold_keys(*t.work);
+            return n.carried_step(t.tip, t.h);
+        });
         if (st.tip_is_best) t.carried = st.set;
         sum += flag.of([&] { return n.unverified_claims() ? 1 : 0; });
         const std::uint32_t x = ++nonce;
@@ -327,7 +344,7 @@ struct Pool {
     // A carrier of a peer on the best tip that carries no receipt: judged and placed, what it left out counted.
     bool peer_carrier(Times& peer) {
         pb::PathbNode& n = *node;
-        pb::PathbTemplate t = n.make_template(0);
+        pb::PathbTemplate t = pathb_kat::listed(n, n.make_template(0));  // its keys given to the node; its list replaced below
         if (t.status != pb::TemplateStatus::Ok) return false;
         const std::shared_ptr<pb::CarriedSet> none = std::make_shared<pb::CarriedSet>();
         none->tip = t.tip;
@@ -427,25 +444,76 @@ bool measure_jobs(Pool& p) {
         if (!start_pool(p)) return false;
         for (const bool full : {false, true}) {
             if (full) p.m.txs = block_of_txs();
-            Times first, next;
+            Times keys, jobs;
             std::size_t outs = 0, txs = 0;
             for (int i = 0; i < PASSES; ++i) {
                 Times v, t, l, f, s;
                 if (!p.pass(v, t, l, f, s)) return false;  // a new best tip
-                const pb::PathbTemplate now = pathb_kat::listed(*p.node, p.node->make_template(0));
+                pb::PathbTemplate now = p.node->make_template(0);
+                if (!now.work) return false;
+                (void)keys.of([&] {
+                    now.work->derive();
+                    return true;
+                });
+                now = pathb_kat::listed(*p.node, std::move(now));
                 for (int k = 0; k <= PASSES; ++k) {
                     const std::uint32_t x = 0x80000000u + static_cast<std::uint32_t>(k);
-                    const std::optional<pb::PathbJob> j = (k == 0 ? first : next).of([&] { return p.job(now, x); });
+                    const std::optional<pb::PathbJob> j = jobs.of([&] { return p.job(now, x); });
                     if (!j) return false;
                     outs = j->miner_tx.outs.size();
                 }
                 txs = now.txs.size();
             }
             std::printf("a miner's job, %3zu outputs, %4zu transactions | ms, median / longest%s%s\n", outs, txs,
-                        first.text("a template's first").c_str() + 2, next.text("the next").c_str());
+                        keys.text("a template's keys").c_str() + 2, jobs.text("each job").c_str());
             std::fflush(nullptr);
         }
     }
+    return true;
+}
+
+// The keys of a window of the largest size, at the best tip of measure_jobs' last pool.
+bool measure_keys(Pool& p) {
+    pb::PathbNode& n = *p.node;
+    pb::PathbTemplate t = pathb_kat::listed(n, n.make_template(0));
+    if (t.status != pb::TemplateStatus::Ok) return false;
+    const std::optional<pb::PathbJob> j = p.job(t, 0x80000000u);
+    if (!j) return false;
+    std::vector<pb::Hash32> points;  // public keys: the net's references, and the outputs of a job of the pool
+    for (const pb::XmrKeyRef& r : p.net.refs) {
+        points.push_back(r.spend);
+        points.push_back(r.view);
+    }
+    for (const pb::MinerOut& o : j->miner_tx.outs) points.push_back(o.key);
+    const std::size_t most = static_cast<std::size_t>(pb::window_params(t.window.inputs, t.window.v, pb::Hash32{}).N);
+    if (most > points.size() * points.size()) return false;
+    const std::shared_ptr<pb::Window> w = std::make_shared<pb::Window>();
+    for (std::size_t i = 0; i < most; ++i) {
+        pb::XmrKeyRef r;
+        r.spend = points[i / points.size()];
+        r.view = points[i % points.size()];
+        pb::PathbNodeTestAccess::hold_ref(n, r);
+        w->weight[pb::key_ref_identity(r)] = pb::Work(1);
+    }
+    w->W = pb::Work(w->weight.size());
+    t.window.window = w;
+    Times copy, keys, give, again, job;
+    for (int i = 0; i < PASSES; ++i) {
+        t.work = copy.of([&] { return n.work_of(t, n.tree().best()); });
+        (void)keys.of([&] {
+            t.work->derive();
+            return true;
+        });
+        pb::KeyCache cache;
+        if (!t.work->keys || !give.of([&] { return t.work->keys->into(cache); })) return false;
+        if (!job.of([&] { return p.job(t, 0x80000000u + static_cast<std::uint32_t>(i)); })) return false;
+    }
+    n.hold_keys(*t.work);
+    for (int i = 0; i < PASSES; ++i) (void)again.of([&] { return n.work_of(t, n.tree().best()); });
+    std::printf("a window of %zu payees | ms, median / longest under the node's lock%s%s%s | without it%s%s\n", w->weight.size(),
+                copy.text("the copy").c_str(), give.text("the keys given").c_str(), again.text("the copy, keys held").c_str(),
+                keys.text("the keys derived").c_str(), job.text("a miner's job").c_str());
+    std::fflush(nullptr);
     return true;
 }
 
@@ -477,6 +545,7 @@ int main(int argc, char** argv) {
         Pool p{net, m, c, nullptr};
         for (const std::uint64_t n : sizes) ok = ok && measure(p, n, owns);
         ok = ok && measure_jobs(p);
+        ok = ok && measure_keys(p);
         std::printf("(%llu)\n", static_cast<unsigned long long>(p.sum));
     }
     std::filesystem::remove_all(dir);

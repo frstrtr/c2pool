@@ -36,6 +36,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -308,6 +309,57 @@ TEST(LevelDBStoreSnapshot, ASnapshotDroppedAfterCloseTouchesNoDb)
     db.reset();
     held.reset();
     copy.reset();
+}
+
+// A scan in parts of one record each, while the store changes, is the whole scan
+// of the snapshot. A part begins with the key it is given.
+TEST(LevelDBStoreSnapshot, AScanGoesOnWhereItStopped)
+{
+    TempDir t;
+    core::LevelDBStore db(t.dir.string(), core::LevelDBOptions{});
+    ASSERT_TRUE(db.open());
+    using Records = std::vector<std::pair<std::string, std::string>>;
+    for (const char* k : {"a9", "k1", "k3", "k5", "k7", "m1"}) ASSERT_TRUE(db.put(k, bytes(k)));
+    const auto at = db.snapshot();
+    const auto scan = [&](const std::string& prefix, std::string from, size_t most, Records& seen,
+                          std::string& next) {
+        next.clear();
+        size_t n = 0;
+        return db.for_each_prefix_at(at, prefix, [&](std::string_view k, std::string_view v) {
+            if (n++ == most) {
+                next = std::string(k);
+                return false;
+            }
+            seen.emplace_back(k, v);
+            return true;
+        }, from);
+    };
+    for (const std::string prefix : {"k", ""}) {
+        SCOPED_TRACE("prefix '" + prefix + "'");
+        Records whole, parts;
+        std::string next;
+        ASSERT_TRUE(scan(prefix, {}, 100, whole, next));
+        EXPECT_EQ(whole.size(), prefix.empty() ? 6u : 4u);
+        size_t calls = 0;
+        do {
+            ASSERT_TRUE(scan(prefix, next, 1, parts, next));
+            // Before, at and behind the place where the next part begins.
+            ASSERT_TRUE(db.put("k0", bytes("new")));
+            ASSERT_TRUE(db.put("k4" + std::to_string(calls), bytes("new")));
+            ASSERT_TRUE(db.put("k5", bytes("changed")));
+            ASSERT_TRUE(db.remove("k7"));
+        } while (!next.empty() && ++calls < 20);
+        EXPECT_EQ(parts, whole);
+        EXPECT_EQ(calls + 1, whole.size()) << "one record in each part";
+    }
+    Records seen;
+    std::string next;
+    EXPECT_TRUE(scan("k", "k2", 100, seen, next));
+    EXPECT_EQ(seen, (Records{{"k3", "k3"}, {"k5", "k5"}, {"k7", "k7"}})) << "a key that is not there";
+    seen.clear();
+    for (const std::string outside : {"a9", "j", "l", "m1"})
+        EXPECT_FALSE(scan("k", outside, 100, seen, next)) << outside;
+    EXPECT_TRUE(seen.empty());
 }
 
 // A snapshot of an earlier open is refused by a scan of the reopened store,

@@ -15,6 +15,7 @@
 #include <future>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -281,7 +282,77 @@ TEST(UtxoWriteWatch, SiteNames)
     EXPECT_STREQ(ltc::utxo_write_site_name(ltc::UtxoWriteSite::Rewind), "rewind");
     EXPECT_STREQ(ltc::utxo_write_site_name(ltc::UtxoWriteSite::Wipe), "wipe");
     EXPECT_STREQ(ltc::utxo_write_site_name(ltc::UtxoWriteSite::RawBlock), "raw block");
+    EXPECT_STREQ(ltc::utxo_write_site_name(ltc::UtxoWriteSite::DogeBlock), "doge block");
+    EXPECT_STREQ(ltc::utxo_write_site_name(ltc::UtxoWriteSite::DogeTip), "doge tip");
+    EXPECT_STREQ(ltc::utxo_write_site_name(ltc::UtxoWriteSite::DogeStartup), "doge startup");
+    EXPECT_STREQ(ltc::utxo_write_site_name(ltc::UtxoWriteSite::DogeRawBlock), "doge raw block");
     EXPECT_STREQ(ltc::utxo_write_site_name(ltc::UtxoWriteSite::None), "none");
+}
+
+// ── The small DOGE set's writes ─────────────────────────────────────────────
+
+TEST(UtxoWriteWatch, ADogeWriteWaitsWhileItRunsAndLaterSilenceStillAbortsAtThirtySeconds)
+{
+    struct Case { ltc::UtxoWriteSite site; const char* name; };
+    for (const Case c : {Case{ltc::UtxoWriteSite::DogeBlock, "doge block"},
+                         Case{ltc::UtxoWriteSite::DogeTip, "doge tip"},
+                         Case{ltc::UtxoWriteSite::DogeStartup, "doge startup"},
+                         Case{ltc::UtxoWriteSite::DogeRawBlock, "doge raw block"}}) {
+        SCOPED_TRACE(c.name);
+        ltc::UtxoWriteMark mark;
+        {
+            // A 40 s write on a slow disk: the watchdog waits and says why.
+            SlowFakeWrite w(mark, kPulse + kSec, c.site, 5512345);
+            const auto v = ltc::judge_io_freeze(kPulse + 40 * kSec, kPulse, mark);
+            EXPECT_EQ(v.action, ltc::FreezeAction::Wait);
+            EXPECT_TRUE(v.writing);
+            EXPECT_EQ(ltc::utxo_write_stall_line(v),
+                      std::string("[WATCHDOG] io_context silent 40 s (UTXO writes 39 s, outside 1 s; ") + c.name
+                          + " h=5512345, running 39 s); abort past 300 s, or past 30 s outside UTXO writes");
+            w.finish(kPulse + 41 * kSec);
+        }
+        // The write has ended: the silence after it counts against 30 s.
+        EXPECT_EQ(mark.since_ms(), 0);
+        EXPECT_EQ(at(mark, 70 * kSec), ltc::FreezeAction::Wait);   // 40 s written, 30 s outside
+        EXPECT_EQ(at(mark, 71 * kSec), ltc::FreezeAction::Abort);  // 31 s outside
+    }
+}
+
+TEST(UtxoWriteWatch, AThrowingDogeWriteEndsTheMark)
+{
+    ltc::UtxoWriteMark mark;
+    g_clock_ms.store(kPulse + kSec);
+    try {
+        ltc::UtxoWriteScope scope(mark, fake_clock, ltc::UtxoWriteSite::DogeTip, 77);
+        g_clock_ms.store(kPulse + 6 * kSec);
+        throw std::runtime_error("the store refused the write");
+    } catch (const std::runtime_error&) {
+    }
+    EXPECT_EQ(mark.since_ms(), 0);
+    EXPECT_EQ(mark.written_ms(), 5 * kSec);
+    EXPECT_EQ(at(mark, 35 * kSec), ltc::FreezeAction::Wait);   // 5 s written, 30 s outside
+    EXPECT_EQ(at(mark, 36 * kSec), ltc::FreezeAction::Abort);  // 31 s outside
+}
+
+TEST(UtxoWriteWatch, ADogeScopeInsideAnotherLeavesTheMarkToTheOuterOne)
+{
+    ltc::UtxoWriteMark mark;
+    g_clock_ms.store(kPulse + kSec);
+    {
+        ltc::UtxoWriteScope outer(mark, fake_clock, ltc::UtxoWriteSite::DogeBlock, 100);
+        g_clock_ms.store(kPulse + 2 * kSec);
+        {
+            ltc::UtxoWriteScope inner(mark, fake_clock, ltc::UtxoWriteSite::DogeRawBlock, 100);
+            EXPECT_EQ(mark.site(), ltc::UtxoWriteSite::DogeBlock);
+            g_clock_ms.store(kPulse + 3 * kSec);
+        }
+        // The inner end left the outer write marked: still a write at 40 s.
+        EXPECT_EQ(mark.since_ms(), kPulse + kSec);
+        EXPECT_EQ(ltc::judge_io_freeze(kPulse + 40 * kSec, kPulse, mark).action, ltc::FreezeAction::Wait);
+        g_clock_ms.store(kPulse + 40 * kSec);
+    }
+    EXPECT_EQ(mark.since_ms(), 0);
+    EXPECT_EQ(mark.written_ms(), 39 * kSec);  // counted once, by the outer scope
 }
 
 // ── main_ltc.cpp wiring (source-structural) ─────────────────────────────────
@@ -359,6 +430,16 @@ std::vector<std::string> scopes_of(const std::string& src, const std::string& si
     return out;
 }
 
+// `s` without its spaces, tabs and line breaks.
+std::string squeezed(const std::string& s)
+{
+    std::string out;
+    for (const char c : s)
+        if (!std::isspace(static_cast<unsigned char>(c)))
+            out += c;
+    return out;
+}
+
 std::string main_ltc()
 {
     return strip_comments(read_text(std::string(C2POOL_IMPL_DIR) + "/../c2pool/main_ltc.cpp"));
@@ -380,7 +461,8 @@ TEST(UtxoWriteWatchWiring, EveryWriteToTheLtcUtxoStoreIsMarked)
 {
     const auto src = main_ltc();
     // The LTC UTXO store's write calls in main_ltc.cpp. DOGE's raw blocks go
-    // through the same utxo_db calls with doge_explorer_depth.
+    // through the same utxo_db calls with explorer_depth_doge (marked as the
+    // small DOGE set's writes, below).
     EXPECT_EQ(count_of(src, "utxo->connect_block("), 2u);
     EXPECT_EQ(count_of(src, "utxo->flush("), 3u);
     EXPECT_EQ(count_of(src, "utxo->reanchor()"), 2u);
@@ -426,6 +508,65 @@ TEST(UtxoWriteWatchWiring, EveryWriteToTheLtcUtxoStoreIsMarked)
         EXPECT_NE(r.find("utxo_db->prune_raw_blocks("), std::string::npos);
         EXPECT_NE(r.find("explorer_depth_ltc);"), std::string::npos);
     }
+}
+
+TEST(UtxoWriteWatchWiring, EveryWriteOfTheSmallDogeSetOnTheIoThreadIsMarked)
+{
+    const auto src = main_ltc();
+    // The small set's lane is called on the io thread at these three places
+    // only; the full set's lane runs on its own pool and is not marked.
+    EXPECT_EQ(count_of(src, "doge_lane->on_block("), 1u);
+    EXPECT_EQ(count_of(src, "doge_lane->on_tip_changed("), 1u);
+    EXPECT_EQ(count_of(src, "doge_lane->startup()"), 1u);
+    // DOGE raw blocks: two of the small set (the lane's connected() hook,
+    // inside on_block, and the handler's own copy), two of the full set.
+    EXPECT_EQ(count_of(src, "explorer_depth_doge);"), 4u);
+    EXPECT_EQ(count_of(src, "utxo_db->prune_raw_blocks(h, explorer_depth_doge);"), 1u);
+    // Named objects, alive for their block.
+    EXPECT_EQ(count_of(src, "ltc::UtxoWriteScope doge_block_write("), 1u);
+    EXPECT_EQ(count_of(src, "ltc::UtxoWriteScope doge_tip_write("), 1u);
+    EXPECT_EQ(count_of(src, "ltc::UtxoWriteScope doge_startup_write("), 1u);
+    EXPECT_EQ(count_of(src, "ltc::UtxoWriteScope doge_raw_write("), 1u);
+
+    // Each scope holds its writes and nothing else: from the scope to the
+    // first `}` after it (no `{` in between, so that `}` ends the scope's
+    // block), the text without spaces is the scope and its calls.
+    const auto block = scopes_of(src, "ltc::UtxoWriteScope doge_block_write(");
+    ASSERT_EQ(block.size(), 1u);
+    EXPECT_EQ(squeezed(block[0]),
+              "ltc::UtxoWriteScopedoge_block_write(*utxo_write_mark,now_ms,"
+              "ltc::UtxoWriteSite::DogeBlock,height);"
+              "returndoge_lane->on_block(block,block_hash,height);");
+
+    const auto tip = scopes_of(src, "ltc::UtxoWriteScope doge_tip_write(");
+    ASSERT_EQ(tip.size(), 1u);
+    EXPECT_EQ(squeezed(tip[0]),
+              "ltc::UtxoWriteScopedoge_tip_write(*utxo_write_mark,now_ms,"
+              "ltc::UtxoWriteSite::DogeTip,new_height);"
+              "doge_lane->on_tip_changed(old_tip,old_height,new_tip,new_height);");
+
+    const auto startup = scopes_of(src, "ltc::UtxoWriteScope doge_startup_write(");
+    ASSERT_EQ(startup.size(), 1u);
+    EXPECT_EQ(squeezed(startup[0]),
+              "ltc::UtxoWriteScopedoge_startup_write(*utxo_write_mark,now_ms,"
+              "ltc::UtxoWriteSite::DogeStartup,chain->height());"
+              "doge_lane->startup();");
+
+    const auto raw = scopes_of(src, "ltc::UtxoWriteScope doge_raw_write(");
+    ASSERT_EQ(raw.size(), 1u);
+    EXPECT_EQ(squeezed(raw[0]),
+              "ltc::UtxoWriteScopedoge_raw_write(*utxo_write_mark,now_ms,"
+              "ltc::UtxoWriteSite::DogeRawBlock,height);"
+              "utxo_db->put_raw_block(height,raw);"
+              "utxo_db->prune_raw_blocks(height,explorer_depth_doge);");
+
+    // Each DOGE site is set at its own scope only.
+    for (const char* site : {"UtxoWriteSite::DogeBlock", "UtxoWriteSite::DogeTip",
+                             "UtxoWriteSite::DogeStartup", "UtxoWriteSite::DogeRawBlock"})
+        EXPECT_EQ(count_of(src, site), 1u) << site;
+
+    for (const auto* s : {&block, &tip, &startup, &raw})
+        EXPECT_EQ((*s)[0].find("doge_full_lane"), std::string::npos) << "the full set's lane is not marked";
 }
 
 TEST(UtxoWriteWatchWiring, ThePulseNotesTheWriteTotalAfterItsTime)

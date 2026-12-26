@@ -57,12 +57,19 @@ bool CliJob::start(std::vector<std::string> args, Done done)
         env.out = &os;
         env.err = &os;
         env.clock = &clock;
-        env.make_api = [](const std::string& url, std::string& why) -> std::unique_ptr<sched::NodeApi> {
-            return sched::QtNodeApi::create(url, why);
+        env.make_api = [](const std::string& url, const std::string& admin_token_file,
+                          std::string& why) -> std::unique_ptr<sched::NodeApi> {
+            auto api = sched::QtNodeApi::create(url, why);
+            if (api) api->set_admin_token_file(admin_token_file);
+            return api;
         };
-        env.make_scan_api = [cancel](const std::string& url, std::string& why) -> std::unique_ptr<sched::NodeApi> {
+        env.make_scan_api = [cancel](const std::string& url, const std::string& admin_token_file,
+                                     std::string& why) -> std::unique_ptr<sched::NodeApi> {
             auto api = sched::QtNodeApi::create(url, why, 130000);
-            if (api) api->set_stop_check([cancel] { return cancel->load(); });
+            if (api) {
+                api->set_admin_token_file(admin_token_file);
+                api->set_stop_check([cancel] { return cancel->load(); });
+            }
             return api;
         };
         env.make_rpc = [](const std::string& url, const std::string& auth, std::string& why) -> std::unique_ptr<RpcApi> {

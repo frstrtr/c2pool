@@ -38,6 +38,7 @@
 #include <pool/node.hpp>
 #include <pool/protocol.hpp>
 #include <pool/share_download.hpp>  // shared downloader helpers (#754)
+#include <pool/share_gate_wiring.hpp> // the share gate's record and open requests
 #include <core/p2p_message_stats.hpp>
 #include <core/reply_matcher.hpp>
 #include <core/tx_advertiser.hpp>
@@ -74,6 +75,8 @@ struct HandleSharesData
     std::vector<ShareType> m_items;
     std::vector<chain::RawShare> m_raw_items; // original raw bytes, parallel with m_items
     std::map<uint256, std::vector<coin::MutableTransaction>> m_txs;
+    // The request this batch answers; null for shares nobody asked for.
+    pool::ShareAskPtr m_ask;
 
     void add(const ShareType& share, std::vector<coin::MutableTransaction> txs)
     {
@@ -114,6 +117,11 @@ protected:
     share_getter_t m_share_getter;
     ShareTracker m_tracker;
     std::unique_ptr<c2pool::storage::SharechainStorage> m_storage;
+
+    // The share gate (core/share_gate.hpp): what this node still asks peers for
+    // while it has no best share. Fed by the version handler, the share
+    // requests, the store, think() and the end of a connection.
+    pool::ShareGateFeed m_share_gate;
 
     // Global pool of known transactions, populated by remember_tx and the coin
     // daemon. Reception-slice protocol handlers look up tx hashes here.
@@ -247,7 +255,14 @@ protected:
         // advertised_best_share() when the compute thread holds the
         // exclusive lock — see snapshot_best_share().
         uint256 best_share;
+        // The best VERIFIED share at publish time, null when no share is
+        // verified: the fallback of best_share_hash() while a peer is
+        // connected (published_work_share).
+        uint256 verified_best;
     };
+    /// The best verified share, or null: elect_best_share with a peer
+    /// connected. Tracker lock held. Body in node.cpp.
+    uint256 verified_best_locked();
     void publish_snapshot() {
         TrackerSnapshot s;
         s.chain_count = static_cast<int>(m_tracker.chain.size());
@@ -255,6 +270,7 @@ protected:
         s.head_count = static_cast<int>(m_tracker.chain.get_heads().size());
         s.fork_count = s.head_count;
         s.best_share = m_best_share_hash;
+        s.verified_best = verified_best_locked();
         publish_timestamp_diagnostics();
         {
             std::lock_guard<std::mutex> lock(m_snapshot_mutex);
@@ -726,7 +742,7 @@ public:
                     req_id, hashes, parents, stops);
                 to_peer->write(std::move(rmsg));
             },
-            15)  // p2pool p2p.py:80 — 15s timeout for share requests
+            ::pool::download::SHARE_REQUEST_TIMEOUT_SEC)
     {
         // Seed addr store with hardcoded bootstrap peers.
         m_addrs.load(config->pool()->m_bootstrap_addrs);
@@ -931,9 +947,13 @@ public:
 
     void connected(std::shared_ptr<core::Socket> socket) override
     {
+        // The dial this link came from; its own address for an inbound one.
+        const NetService dialled = socket->dial_target().value_or(socket->get_addr());
+
         // Reject banned peers (btc node.cpp:133-139).
         if (is_banned(socket->get_addr()))
         {
+            m_share_gate.dial_ended(dialled);
             LOG_INFO << "[Pool] Rejecting connection from banned peer "
                      << socket->get_addr().to_string();
             socket->close();
@@ -953,6 +973,7 @@ public:
         {
             if (is_outbound)
                 m_outbound_addrs.insert(socket->get_addr());
+            m_share_gate.linked(dialled, socket->get_addr());
             send_version(it->second);
         }
     }
@@ -992,6 +1013,7 @@ public:
                    std::source_location::current()) override
     {
         cancel_peer_share_requests(service);
+        m_share_gate.left(service);
         erase_peer_nonce_entries(service);
         m_pending_outbound.erase(service);
         m_outbound_addrs.erase(service);
@@ -1003,6 +1025,7 @@ public:
     void close_connection(const NetService& service) override
     {
         cancel_peer_share_requests(service);
+        m_share_gate.left(service);
         erase_peer_nonce_entries(service);
         m_pending_outbound.erase(service);
         m_outbound_addrs.erase(service);
@@ -1032,6 +1055,7 @@ public:
     // moves. INLINE for the same vtable reason as connected()/error().
     void connect_failed(const NetService& addr) override
     {
+        m_share_gate.dial_ended(addr);
         const bool was_pending = m_pending_outbound.erase(addr) > 0;
         const bool was_outbound =
             !m_connections.contains(addr) && m_outbound_addrs.erase(addr) > 0;
@@ -1286,8 +1310,11 @@ public:
                      << " advertises best share "
                      << msg->m_best_share.ToString().substr(0, 16)
                      << (known ? " (known)" : " (unknown — queued for download)");
+            if (!known)
+                m_share_gate.named(peer->addr(), msg->m_best_share);
             park_best_advert(msg->m_best_share, peer);
         }
+        m_share_gate.handshake();   // after named(): its claim holds on from here
 
         // Legacy/actual split for the G2 dual-pool: only once the operator has
         // ratcheted the floor above the oracle baseline do at-or-above-floor
@@ -1386,8 +1413,9 @@ public:
     void clean_tracker();
 
     /// Verified-work-first best share (mint_runloop.hpp elect_best_share
-    /// policy — btc parity). ZERO with peers but no verified chain (never
-    /// mint on an unverified foreign chain); raw-head bootstrap on genesis.
+    /// policy — btc parity). ZERO with peers but no verified chain (an
+    /// unverified head is not built on; a job on ZERO is the share gate's
+    /// question, share_gate_inputs()); the tallest raw head with no peer.
     /// (advertised_best_share — the peer-facing raw-head variant — is inline
     /// above, next to send_version.)
     uint256 best_share_hash();
@@ -1718,7 +1746,26 @@ public:
     /// node.cpp:968-1105 port). Returns false only when its stops build found
     /// the tracker busy and nothing was sent; true otherwise (sent, already in
     /// flight, failed out this think() cycle, or no peer to ask).
+    /// Every request is one of m_share_gate's (pool::ShareAsk) until its
+    /// answer has been through the store.
     bool download_shares(peer_ptr peer, const uint256& target_hash);
+
+    // ── The share gate (core/share_gate.hpp) ─────────────────────────────
+    const pool::ShareGateFeed& share_gate() const { return m_share_gate; }
+
+    /// The gate's inputs. The best share is best_share_hash()'s: a verified
+    /// one while a peer is connected. Any thread. Body in node.cpp.
+    core::share_gate::Inputs share_gate_inputs();
+
+    /// Request again every share the gate still waits for, except one whose
+    /// request is in flight or whose answer is on its way to the store: a
+    /// named best share from the peer that named it, a missing parent from
+    /// any peer. IO thread, about once a second while the gate holds. Body in
+    /// node.cpp.
+    void ask_waited_shares();
+    /// The gate's look from inside the running io_context (the clock of the
+    /// start hold). IO thread.
+    void share_gate_running() { m_share_gate.running(); }
 
     /// Asks for `hash` (download_shares); when its stops build finds the
     /// tracker busy, parks it for the next drain instead, with `seq` passed
@@ -2046,6 +2093,10 @@ public:
     /// (asserted). Body in node.cpp.
     uint256 best_share_hash(const TrackerReadGuard& held);
 
+    /// share_gate_inputs() for a caller that holds `held`: the best share is
+    /// best_share_hash(held)'s. Body in node.cpp.
+    core::share_gate::Inputs share_gate_inputs(const TrackerReadGuard& held);
+
     /// Acquire shared (reader) lock on the tracker mutex — BLOCKING. Only for
     /// consensus-critical paths (share creation) where skipping is unacceptable.
     std::shared_lock<std::shared_mutex> tracker_shared_lock() {
@@ -2100,6 +2151,13 @@ public:
     uint256 snapshot_best_share() const {
         std::lock_guard<std::mutex> lock(m_snapshot_mutex);
         return m_snapshot.best_share;
+    }
+    /// What best_share_hash() answers while the tracker is busy: the last
+    /// published election. With a peer connected only a verified share is a
+    /// best share, so then the published verified one, or null.
+    uint256 published_work_share(bool has_peers) const {
+        std::lock_guard<std::mutex> lock(m_snapshot_mutex);
+        return has_peers ? m_snapshot.verified_best : m_snapshot.best_share;
     }
 };
 

@@ -7,6 +7,7 @@ and address validation system with the actual C2Pool web server APIs.
 """
 
 import json
+import os
 import requests
 import time
 import subprocess
@@ -21,6 +22,12 @@ class C2PoolAPITester:
             'Content-Type': 'application/json',
             'User-Agent': 'C2Pool-API-Tester/1.0'
         })
+        # getblockcandidate needs the node token (<data-dir>/web-admin.token).
+        token_file = os.environ.get("C2POOL_TOKEN_FILE",
+                                    os.path.expanduser("~/.c2pool/web-admin.token"))
+        if os.path.exists(token_file):
+            with open(token_file) as f:
+                self.session.auth = ("", f.read().strip())
 
     def call_rpc(self, method: str, params: Any = None) -> Dict:
         """Call RPC method on C2Pool server"""

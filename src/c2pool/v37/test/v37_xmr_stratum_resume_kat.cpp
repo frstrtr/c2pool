@@ -82,6 +82,13 @@
 //        counted. It goes with the last of them: a share on it that comes then
 //        is answered "Stale share" without a hash, and the next good share, on
 //        the next job, is OK: no ban.
+//   SR17 the node's work mark moves while no new template came: a login gets
+//        no job of the template held, is parked with no error, and has its
+//        login result of the next pass's template; that pass comes at the
+//        move, though the loop rests a --poll-ms (5 s, the default). The
+//        login's time is printed; the leg judges passes alone. A miner logged
+//        in before keeps its connection and has one job push. Real Path B job
+//        source, wake and pass decision; the stub build, a mark of the leg's.
 //   SF1  five shares of one miner on one job over one connection, five
 //        nonces, the template replaced after the second: each is answered OK
 //        and reaches the sink on that job; so does a sixth when three
@@ -115,6 +122,8 @@
 #include <vector>
 
 #include "c2pool/v37/xmr/pathb/pathb_job_source.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_serve_decision.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_serve_wake.hpp"
 #include "c2pool/v37/xmr/xmr_lane_resume_fresh.hpp"
 #include "c2pool/v37/xmr/xmr_lane_suspend_state.hpp"
 #include "c2pool/v37/xmr/xmr_stratum_listener.hpp"
@@ -1253,6 +1262,82 @@ int main() {
         ::close(a);
         ::close(b);
         L16.stop();
+    }
+    // ── SR17: the work mark moves while no new template came ────────────────
+    {
+        std::atomic<std::uint64_t> mark17{0};
+        pb::PathbJobSource js17(stub_make);
+        js17.set_work_mark([&mark17] { return mark17.load(); });
+        HeldVerifier v17;
+        JobSink s17(js17);
+        c2pool::v37n::xmr::o2::StratumListenerOptions o17;
+        o17.bind_host = "127.0.0.1"; o17.bind_port = 0;
+        c2pool::v37n::xmr::o2::StratumListener L17(js17, v17, s17, o17);
+        L17.set_session_binder([&js17](std::uint32_t en, const std::string&, const std::optional<std::uint32_t>&) {
+            js17.bind(en, pb::PathbSession{});
+        });
+        if (std::string e = L17.bind(); !e.empty()) { check("SR17 bind", false, e); return 1; }
+        L17.start();
+        // the serve loop: a template and its signal when the pass decision asks for one, then the rest
+        pb::ServeWake wake17;
+        std::atomic<bool> stop17{false}, hold17{false}, at17{false};
+        std::atomic<int> passes17{0}, made17{0};
+        std::thread loop17([&] {
+            while (!stop17.load()) {
+                while (hold17.load() && !stop17.load()) {   // the leg's hand on the loop, before a pass
+                    at17 = true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                const std::uint64_t moves = wake17.seen();
+                pb::ServeDueIn in;
+                in.have_state = passes17.load() != 0;
+                in.held = js17.has_template();
+                in.mark_moved = js17.mark_moved();
+                if (pb::serve_due(in).due == pb::ServeDue::Attempt) {
+                    pb::PathbTemplate t = stub_template(47);   // the same tip and height each time
+                    t.mark = mark17.load();
+                    (void)js17.set_template(t, stub_network(t, 0));
+                    ++made17;
+                    L17.notify_new_template();
+                }
+                ++passes17;
+                (void)wake17.rest(pb::serve_rest(5000, false), moves);
+            }
+        });
+        const bool first17 = comes_true([&] { return passes17.load() == 1; }) && made17.load() == 1;
+        const int a = connect_to(L17.bound_port());
+        send_line(a, kLogin);
+        const std::string ra = read_line(a, 3000);
+        // the move: told to the wake at once, the loop held before its pass until the login has been read
+        hold17 = true;
+        const int made_before = made17.load(), passes_before = passes17.load();
+        ++mark17;
+        const Clock::time_point rose = Clock::now();
+        wake17.moved();
+        const bool woken = comes_true([&] { return at17.load(); });
+        const int b = connect_to(L17.bound_port());
+        send_line(b, kLogin);
+        const std::string none = read_line(b, 300);   // SR6's window for no line
+        const bool parked = none.empty() && js17.mark_moved() && passes17.load() == passes_before;
+        const Clock::time_point freed = Clock::now();
+        hold17 = false;
+        const std::string rb = read_line(b, 3000);
+        const long waited = ms_since(freed), whole = ms_since(rose);
+        const std::string pa = read_line(a, 3000);
+        const int took = passes17.load() - passes_before;
+        check("SR17 the work mark moves: the loop is woken, a login meanwhile is parked with no error and has its login result "
+              "of the next pass's template; the miner logged in before has one job push",
+              first17 && is_login_result(ra) && woken && parked && is_login_result(rb) && count_job_pushes(pa) == 1 &&
+                  made17.load() == made_before + 1 && took <= 1 && !js17.mark_moved(),
+              "none='" + none + "' rb='" + rb.substr(0, 60) + "' pa='" + pa.substr(0, 60) + "' passes " + std::to_string(took));
+        std::printf("  SR17: the parked login had its result %ld ms after the pass was let go, %ld ms after the mark moved\n",
+                    waited, whole);
+        stop17 = true;
+        wake17.moved();
+        loop17.join();
+        ::close(a);
+        ::close(b);
+        L17.stop();
     }
     // ── SF1: five shares of one miner on one job ──
     {

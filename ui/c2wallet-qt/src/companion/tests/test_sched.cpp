@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// KATs for the c2wallet-qt companion INJECT SCHEDULER core (K1-K27; K22 is
+// KATs for the c2wallet-qt companion INJECT SCHEDULER core (K1-K44; K22 is
 // folded into K19). A scripted fake node (FakeNode: tip, mempool, retained
 // block bodies, the tx-inject status, the submit gate and the two-phase config
 // apply) and a fake clock drive the Qt-free core end to end. No network, no Qt.
@@ -11,6 +11,7 @@
 // signed txs are synthetic, structurally valid legacy txs (the scheduler never
 // runs scripts). The control token fixture lives in a 0600 temp file.
 
+#include "../sched/AdminToken.hpp"
 #include "../sched/ArmPolicy.hpp"
 #include "../sched/ChainView.hpp"
 #include "../sched/Clock.hpp"
@@ -48,6 +49,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 extern char** environ;
@@ -565,6 +567,7 @@ struct World {
     std::string last_persisted;
     int64_t persist_count = 0;
     SchedulerOptions opt;
+    NodeApi* api = &node; // rebuild() after a change
     std::unique_ptr<Scheduler> s;
 
     explicit World(SchedulerOptions o = {}) : opt(std::move(o))
@@ -578,7 +581,7 @@ struct World {
     }
     void rebuild()
     {
-        s = std::make_unique<Scheduler>(q, node, clock, sink, opt);
+        s = std::make_unique<Scheduler>(q, *api, clock, sink, opt);
         s->set_persist([this](const Queue& qq, std::string&) {
             last_persisted = queue_to_json(qq);
             ++persist_count;
@@ -898,6 +901,7 @@ static void k9_refusal_cause_table()
         {"inject-bad-txns-vout-range", 422, State::Refused, RetryClass::None, false},
         {"inject-spent-shaped-output", 422, State::Refused, RetryClass::None, false},
         {"inject-bad-assetlocktx", 422, State::Refused, RetryClass::None, false},
+        {"inject-dust", 422, State::Refused, RetryClass::None, false},
         {"inject-sandbox-too-many-inputs", 422, State::Refused, RetryClass::None, false},
         {"inject-sandbox-too-many-outputs", 422, State::Refused, RetryClass::None, false},
         {"inject-sandbox-scriptsig-too-large", 422, State::Refused, RetryClass::None, false},
@@ -1180,6 +1184,22 @@ static void k12_token_never_persisted_or_logged()
     const std::string link = w.token_path + ".lnk";
     if (::symlink(w.token_path.c_str(), link.c_str()) == 0) g_tmpfiles.push_back(link);
     CHECK(!TokenFile::read(link, tok, why) && why.find("symlink") != std::string::npos, "K12: symlink refused");
+    {
+        const std::string fifo = w.token_path + ".fifo";
+        const bool made = ::mkfifo(fifo.c_str(), 0600) == 0;
+        const pid_t pid = ::fork(); // a reader that waits for a writer ends here, not the test
+        if (pid == 0) {
+            ::alarm(30);
+            ::_exit(!TokenFile::read(fifo, tok, why) && why.find("not a regular file") != std::string::npos ? 0 : 1);
+        }
+        int status = -1;
+        ::waitpid(pid, &status, 0);
+        ::unlink(fifo.c_str());
+        CHECK(made && WIFEXITED(status) && WEXITSTATUS(status) == 0, "K12: a fifo refused at once");
+    }
+    const std::string fp = TokenFile::fingerprint(w.token_path), owner = ":" + std::to_string(::geteuid());
+    CHECK(fp.size() > owner.size() && fp.compare(fp.size() - owner.size(), owner.size(), owner) == 0,
+          "K12: the owner is part of the file's fingerprint");
     CHECK(contains_secret(std::string("x") + kToken, tok) == false, "K12: belt sees nothing once the buffer is cleared");
 }
 
@@ -1989,7 +2009,7 @@ static void k9d_node_vocabulary()
 {
     size_t n = 0;
     const char* const* names = node_cause_names(n);
-    // Master 7ab5099b0, copied from the node sources (see SubmitOutcome.hpp).
+    // Master 73d18430a, copied from the node sources (see SubmitOutcome.hpp).
     const char* master[] = {
         "ok", "inject-disabled", "inject-type-unsupported", "inject-oversize", "inject-script-check-unarmed",
         "inject-already-known", "inject-already-confirmed", "inject-unpriceable", "inject-bip68-unsupported",
@@ -2000,16 +2020,16 @@ static void k9d_node_vocabulary()
         "inject-rate-limited-peers-count", "inject-rate-limited-peers-bytes", "inject-rate-limited-peers-unknown",
         "inject-sandbox-too-many-inputs", "inject-sandbox-too-many-outputs", "inject-sandbox-scriptsig-too-large",
         "inject-sandbox-total-scriptsig-too-large", "inject-sandbox-too-many-sigops", "inject-sandbox-unknown",
-        "inject-pool-parent-refused", "inject-bad-assetlocktx", "inject-pool-not-tracked",
+        "inject-pool-parent-refused", "inject-bad-assetlocktx", "inject-pool-not-tracked", "inject-dust",
     };
     std::set<std::string> ours(names, names + n), want(std::begin(master), std::end(master));
     size_t pn = 0;
     const char* const* pending = pending_node_cause_names(pn);
     // N3 names (inject-tip-unknown, inject-input-spent-in-mempool) land with
     // the node PR: the tripwire below accepts them in node headers, the
-    // 35-name master equality does not count them (K9e).
+    // 36-name master equality does not count them (K9e).
     const std::set<std::string> pending_set(pending, pending + pn);
-    CHECK(ours == want, "K9d/L6: scheduler vocabulary == master node vocabulary (35 names)");
+    CHECK(ours == want, "K9d/L6: scheduler vocabulary == master node vocabulary (36 names)");
     int recognized = 0;
     for (size_t i = 0; i < n; ++i) recognized += classify_cause(names[i], 422).recognized ? 1 : 0;
     CHECK(recognized == static_cast<int>(n) && !classify_cause("inject-some-future-cause", 422).recognized,
@@ -2048,7 +2068,7 @@ static void k9d_node_vocabulary()
 }
 
 // The node slice N3 names (validate dry-run branch; they land with that node
-// PR). They stay OUT of the 35-name master list K9d pins, are recognized and
+// PR). They stay OUT of the 36-name master list K9d pins, are recognized and
 // classified on their own (never the generic unknown-cause alert), and the
 // drift tripwire accepts them once the node headers carry them.
 static void k9e_pending_n3_vocabulary()
@@ -2062,7 +2082,7 @@ static void k9e_pending_n3_vocabulary()
           "K9e: the pending N3 names");
     bool disjoint = true;
     for (const auto& s : ps) disjoint &= !ms.count(s);
-    CHECK(disjoint && m == 35, "K9e: none of them is in the master list (still 35 names)");
+    CHECK(disjoint && m == 36, "K9e: none of them is in the master list (still 36 names)");
     for (const auto& s : ps) {
         const Outcome o = classify_cause(s, 422);
         CHECK(o.recognized && !(o.next == State::BlockedNode && o.retry == RetryClass::Operator),
@@ -2393,6 +2413,60 @@ struct ForwardApi : NodeApi {
     const char* name() const override { return "forward"; }
 };
 
+static const char* kNodeToken = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+// printf ':%s' $kNodeToken | base64 -w0
+static const char* kNodeTokenHeader =
+    "Basic OjAwMTEyMjMzNDQ1NTY2Nzc4ODk5YWFiYmNjZGRlZWZmMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmY=";
+static const char* kOtherNodeToken = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+static const char* kOtherNodeTokenHeader =
+    "Basic OmZmZWVkZGNjYmJhYTk5ODg3NzY2NTU0NDMzMjIxMTAwZmZlZWRkY2NiYmFhOTk4ODc3NjY1NTQ0MzMyMjExMDA=";
+static const char* kNeedsToken = "send the token in <data-dir>/web-admin.token (HTTP Basic, any user name)";
+static const char* kNoToken = "this node has loaded no token; its log says why";
+
+static HttpReply refused(const char* error, const char* reason)
+{
+    nj j{{"error", error}};
+    if (*reason) j["reason"] = reason;
+    return HttpReply{true, 403, j.dump(), ""};
+}
+
+// The FakeNode behind the node's token rule, with the header the transport
+// would send (admin_authorization) from the token file `file`.
+struct GuardedApi : NodeApi {
+    NodeApi& n;
+    std::string file;
+    std::string takes = kNodeTokenHeader;
+    std::string restarts_at;   // the route at whose next request the node is back with another token
+    std::vector<std::string> served, refusals;
+    GuardedApi(NodeApi& x, std::string f) : n(x), file(std::move(f)) {}
+    HttpReply guard(const std::string& path, const std::function<HttpReply()>& serve)
+    {
+        if (!is_local_only_route(path)) return serve();
+        if (path == restarts_at) {
+            takes = kOtherNodeTokenHeader;
+            restarts_at.clear();
+        }
+        c2w::secure::SecureString h;
+        std::string why;
+        admin_authorization(file, h, why);
+        const bool ok = std::string(reinterpret_cast<const char*>(h.bytes()), h.size()) == takes;
+        (ok ? served : refusals).push_back(path);
+        HttpReply r = ok ? serve() : refused("Explorer API is local-only", kNeedsToken);
+        r.admin_token_file = file;
+        r.admin_token_error = why;
+        return r;
+    }
+    HttpReply get(const std::string& p) override
+    {
+        return guard(p, [&] { return n.get(p); });
+    }
+    HttpReply post_json(const std::string& p, const std::string& b) override
+    {
+        return guard(p, [&] { return n.post_json(p, b); });
+    }
+    const char* name() const override { return "guarded"; }
+};
+
 // The FakeNode with a hook on submit POSTs (an operator edit "during" a tick).
 struct HookApi : NodeApi {
     NodeApi& n;
@@ -2442,6 +2516,8 @@ struct CliWorld {
     cli::Env env;
     int sleeps = 0, max_sleeps = 0;
     std::function<void(int)> on_sleep;
+    std::vector<std::string> node_token_files; // what make_api was given
+    bool need_node_token = false;              // the node refuses without it (GuardedApi)
 
     CliWorld()
     {
@@ -2456,9 +2532,12 @@ struct CliWorld {
         env.out = &out;
         env.err = &err;
         env.clock = &clock;
-        env.make_api = [this](const std::string&, std::string&) -> std::unique_ptr<NodeApi> {
+        env.make_api = [this](const std::string&, const std::string& f, std::string&) -> std::unique_ptr<NodeApi> {
+            node_token_files.push_back(f);
+            if (need_node_token) return std::make_unique<GuardedApi>(node, f);
             return std::make_unique<ForwardApi>(node);
         };
+        env.default_admin_token_file = dir + "/data/web-admin.token";
         env.sleep_ms = [this](int64_t ms) {
             clock.t += ms / 1000;
             ++sleeps;
@@ -2499,6 +2578,15 @@ static void k29_cli_parsing()
     CHECK(w.run({"--token", kToken, "list"}) == cli::kExitUsage && w.err.str().find("--token-file") != std::string::npos,
           "K29: --token VALUE is a usage error naming --token-file");
     CHECK(w.run({std::string("--token=") + kToken, "status"}) == cli::kExitUsage, "K29: --token=VALUE too");
+    CHECK(w.run({"--admin-token", kNodeToken, "list"}) == cli::kExitUsage &&
+              w.err.str().find("there is no --admin-token VALUE") != std::string::npos &&
+              w.err.str().find("--admin-token-file") != std::string::npos,
+          "K29: --admin-token VALUE is a usage error naming --admin-token-file");
+    CHECK(w.run({std::string("--admin-token=") + kNodeToken, "list"}) == cli::kExitUsage &&
+              w.err.str().find("there is no --admin-token VALUE") != std::string::npos &&
+              w.err.str().find(kNodeToken) == std::string::npos,
+          "K29: --admin-token=VALUE too, and it is not repeated");
+    CHECK(w.run({"--admin-token-file", "", "list"}) == cli::kExitUsage, "K29: --admin-token-file needs a path");
     w.all_output.clear(); // those two carried the token in argv on purpose
     w.argvs.clear();
     CHECK(w.run({"--node-url", "http://10.0.0.5:8080", "init"}) == cli::kExitUsage, "K29: non-loopback --node-url refused");
@@ -3202,6 +3290,177 @@ static void k43_stale_temp_sweep()
     ::unlink(other.c_str());
 }
 
+// K44: the node token of the local-only routes: which routes, the header, where
+// the file is, what a refusal says, and a scheduler run through it.
+static void k44_node_token()
+{
+    // The routes are the node's own list.
+    const std::string node = slurp(std::string(C2POOL_NODE_COIN_DIR) + "/../../../core/http_session.cpp");
+    const size_t from = node.find("static bool is_local_only_path(");
+    const std::string list = from == std::string::npos ? "" : node.substr(from, node.find("\n}", from) - from);
+    size_t routes = 0;
+    std::string missing;
+    for (size_t q = list.find("\"/"); q != std::string::npos; q = list.find("\"/", q + 1)) {
+        std::string p = list.substr(q + 1, list.find('"', q + 1) - q - 1);
+        ++routes;
+        if (p.back() == '/') p += "x";
+        if (!is_local_only_route(p)) missing += " " + p;
+    }
+    if (!missing.empty()) std::printf("  not local-only here:%s\n", missing.c_str());
+    CHECK(routes >= 12 && missing.empty(), "K44: every local-only route of the node");
+    for (const char* p : {route::kSubmit, route::kStatus, route::kConfigApply, route::kChainInfo, route::kRawMempool,
+                          route::kMempoolEntry, route::kBlockAtHeight, route::kBlockHash,
+                          "/api/utxo/scan?address=X", "/api/tx-inject/validate"})
+        CHECK(is_local_only_route(p), "K44: the companion's routes need the token");
+    for (const char* p : {route::kUptime, "/", "/stratum_stats", "/api/configs", "/uptime?x=/api/config"})
+        CHECK(!is_local_only_route(p), "K44: a public route does not");
+
+    // The header, and the file rules.
+    c2w::secure::SecureString h;
+    std::string why;
+    const std::string good = make_file(std::string(kNodeToken) + "\n", 0600);
+    CHECK(admin_authorization(good, h, why) && why.empty() &&
+              std::string(reinterpret_cast<const char*>(h.bytes()), h.size()) == kNodeTokenHeader,
+          "K44: Basic, no user name, the token as the password");
+    CHECK(!admin_authorization(make_file(kNodeToken, 0644), h, why) && h.empty() && why.find("0600") != std::string::npos,
+          "K44: a file others can read gives no header");
+    CHECK(!admin_authorization("/nonexistent/web-admin.token", h, why) && h.empty() && !why.empty() &&
+              why.find(kNodeToken) == std::string::npos,
+          "K44: a missing file gives no header");
+
+    // What a refusal says.
+    HttpReply r = refused("Explorer API is local-only", kNeedsToken);
+    std::string text;
+    r.admin_token_file = "/d/web-admin.token";
+    CHECK(local_refusal(r, text) == LocalRefusal::Token && text.find("does not take the one in /d/web-admin.token") != std::string::npos &&
+              text.find("--admin-token-file") != std::string::npos,
+          "K44: a wrong token names its file and the option");
+    r.admin_token_error = "cannot open token file (No such file or directory)";
+    CHECK(local_refusal(r, text) == LocalRefusal::Token &&
+              text.find("/d/web-admin.token: cannot open token file") != std::string::npos,
+          "K44: no token: the file and the reason");
+    const HttpReply host = refused("Explorer API is local-only", "Host must be localhost");
+    CHECK(local_refusal(host, text) == LocalRefusal::NotLocal && text.find("Host must be localhost") != std::string::npos,
+          "K44: another reason is the node's own");
+    CHECK(local_refusal(refused("Explorer API is local-only", kNoToken), text) == LocalRefusal::NotLocal &&
+              text == std::string("node refused the request (Explorer API is local-only: ") + kNoToken + ")",
+          "K44: a node without a token: its own text");
+    const std::string reasons = slurp(std::string(C2POOL_NODE_COIN_DIR) + "/../../../core/web_local_auth.cpp");
+    const size_t named = reasons.find(kAdminTokenFileName);
+    CHECK(reasons.find(std::string("return \"") + kNeedsToken + "\";") != std::string::npos &&
+              reasons.find(std::string("return \"") + kNoToken + "\";") != std::string::npos &&
+              named != std::string::npos && reasons.find(kAdminTokenFileName, named + 1) == std::string::npos,
+          "K44: the node's reasons; one of them names the token file");
+    CHECK(local_refusal(refused("Explorer API is local-only", ""), text) == LocalRefusal::NotLocal &&
+              text.find("proxy") != std::string::npos,
+          "K44: no reason: not a direct request");
+    CHECK(local_refusal(refused("missing or invalid control token", ""), text) == LocalRefusal::None && text.empty() &&
+              local_refusal(HttpReply{true, 403, R"({"ok":false,"cause":"missing or invalid control token"})", ""}, text) ==
+                  LocalRefusal::None &&
+              local_refusal(HttpReply{true, 404, R"({"error":"x is local-only"})", ""}, text) == LocalRefusal::None,
+          "K44: a refused control token is none");
+
+    // The outcome of a submit.
+    Outcome o = classify_submit(r, "tx");
+    CHECK(o.next == State::BlockedToken && o.retry == RetryClass::TokenChange && o.why.find("--admin-token-file") != std::string::npos,
+          "K44: submit without the node token -> blocked_token, retried when a token file changes");
+    o = classify_submit(host, "tx");
+    CHECK(o.next == State::BlockedNode && o.retry == RetryClass::Operator && o.why.find("Host must be localhost") != std::string::npos,
+          "K44: submit refused for another reason -> blocked_node");
+    CHECK(classify_submit(HttpReply{true, 403, R"({"ok":false,"cause":"missing or invalid control token"})", ""}, "tx")
+                  .why.find("control token") != std::string::npos,
+          "K44: a refused control token keeps its own text");
+
+    // A node that refuses the token refuses every local-only read of a tick:
+    // nothing is armed or submitted, and the item goes on by itself once the
+    // file holds the node's token.
+    {
+        World w;
+        const std::string admin = make_file(std::string(kOtherNodeToken) + "\n", 0600);
+        w.opt.admin_token_file = admin;
+        GuardedApi api(w.node, admin);
+        w.api = &api;
+        w.rebuild();
+        CHECK(arm::record_consent(w.q.arm_policy, true, false, "K44", w.clock.t, why), "K44: consent");
+        w.add(simple(440));
+        w.node.enabled = false;
+        w.tick();
+        CHECK((w.item().state == State::Waiting || w.item().state == State::BlockedNode) && api.served.empty() &&
+                  w.item().why.find("--admin-token-file") != std::string::npos,
+              "K44: a token the node does not take: waiting or blocked_node, and why");
+        CHECK(w.node.count("POST", route::kConfigApply) == 0 && w.node.count("POST", route::kSubmit) == 0,
+              "K44: nothing armed or submitted");
+        write_text(admin, std::string(kNodeToken) + "\n");
+        w.tick(300);
+        CHECK(w.item().state == State::Admitted, "K44: the file holds the node's token: armed and submitted, no operator");
+    }
+    // The node restarts with another token between the status read and the
+    // apply of one tick.
+    {
+        World w;
+        const std::string admin = make_file(std::string(kNodeToken) + "\n", 0600);
+        w.opt.admin_token_file = admin;
+        GuardedApi api(w.node, admin);
+        w.api = &api;
+        w.rebuild();
+        CHECK(arm::record_consent(w.q.arm_policy, true, false, "K44", w.clock.t, why), "K44: consent");
+        w.add(simple(442));
+        w.node.enabled = false;
+        api.restarts_at = route::kConfigApply;
+        w.tick();
+        CHECK(w.item().state == State::BlockedToken && w.item().why.find("--admin-token-file") != std::string::npos &&
+                  api.refusals == std::vector<std::string>{route::kConfigApply},
+              "K44: auto-arm refused for the node token -> blocked_token");
+        const auto applies = [&] { return std::count(api.refusals.begin(), api.refusals.end(), route::kConfigApply); };
+        w.tick(700);
+        CHECK(w.item().state == State::BlockedToken && applies() == 1, "K44: no retry while both token files are unchanged");
+        write_text(admin, std::string(kOtherNodeToken) + "\n");
+        struct timespec ts[2] = {{1000000, 0}, {1000000, 0}};
+        ::utimensat(AT_FDCWD, admin.c_str(), ts, 0);
+        w.tick(700);
+        CHECK(w.item().state == State::Admitted, "K44: the node token file changed -> armed and submitted");
+    }
+
+    // The file a command uses: the option, the queue, the default.
+    CHECK(cli::default_admin_token_file().find("/.c2pool/web-admin.token") != std::string::npos,
+          "K44: the default is the default data directory's");
+    CliWorld w;
+    const std::string def = w.env.default_admin_token_file;
+    CHECK(w.init() == cli::kExitOk && w.out.str().find(def + " (default") != std::string::npos &&
+              w.out.str().find("node token  NOT usable by this user") != std::string::npos,
+          "K44: init names the default file and says that it gives no token yet");
+    w.run({"status"});
+    CHECK(w.node_token_files == std::vector<std::string>{def}, "K44: status reads the default file");
+    const std::string mine = w.dir + "/node.token";
+    write_text(mine, std::string(kNodeToken) + "\n");
+    ::chmod(mine.c_str(), 0600);
+    CHECK(w.run({"--admin-token-file", mine, "init"}) == cli::kExitOk && w.load().node.admin_token_file == mine &&
+              w.out.str().find("node token  readable by this user") != std::string::npos,
+          "K44: init records --admin-token-file");
+    w.run({"status"});
+    CHECK(w.node_token_files.back() == mine, "K44: status reads the recorded file");
+    w.run({"--admin-token-file=" + def, "status"});
+    CHECK(w.node_token_files.back() == def, "K44: the option wins");
+
+    // A run against a node that needs the token.
+    w.need_node_token = true;
+    w.run({"add", "--hex", w.put("a", simple(441))});
+    CHECK(w.run({"--admin-token-file", def, "run", "--once"}) == cli::kExitOk &&
+              w.node.count("POST", route::kSubmit) == 0 && w.load().items[0].state == State::Waiting &&
+              w.load().items[0].why.find("--admin-token-file") != std::string::npos &&
+              w.out.str().find("WARNING node token file not usable") != std::string::npos,
+          "K44: without the token nothing is submitted and the item says what is missing");
+    CHECK(w.run({"--admin-token-file", def, "status"}) == cli::kExitAttention &&
+              w.out.str().find("--admin-token-file") != std::string::npos,
+          "K44: status says it too");
+    CHECK(w.run({"run", "--once"}) == cli::kExitOk && w.load().items[0].state == State::Admitted &&
+              w.out.str().find("node token file usable") != std::string::npos,
+          "K44: with the token the item is submitted");
+    CHECK(w.all_output.find(kNodeToken) == std::string::npos && w.all_output.find(std::string(kNodeTokenHeader).substr(6)) == std::string::npos &&
+              slurp(w.queue).find(kNodeToken) == std::string::npos,
+          "K44: the token is in no output and not in the queue file");
+}
+
 int main()
 {
     k1_maturity_boundary();
@@ -3262,6 +3521,7 @@ int main()
     k41_opt_in_respects_reorg();
     k42_scan_stops_on_transport_error();
     k43_stale_temp_sweep();
+    k44_node_token();
 
     for (const auto& f : g_tmpfiles) {
         ::unlink(f.c_str());

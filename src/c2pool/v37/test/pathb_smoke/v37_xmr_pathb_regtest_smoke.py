@@ -63,6 +63,12 @@
 #             (--pathb-regtest-k30 2,4,8: G of its own) and a kind-2
 #             deployment file naming epoch 1, which the build lacks: HOLD at
 #             fixed - 1; the job counter stops; no strike
+#   wake      W (a pool of its own on M1, --pathb-launch, no miner, no peer),
+#             the other nodes stopped: no share comes, and --poll-ms is longer
+#             than all the waits of the part, so nothing but a Monero block
+#             brings W's next pass. One block made on M1, then 30 in one call:
+#             each time W's last template comes to stand on M1's tip. A stop
+#             waits for the end of the rest too, so one block more ends W's
 # After the parts (checks "lines", every run of the daemon under test):
 #   every status block has one `  time: t=<unix ms>` line before the next
 #   block; t rises within a run and lies within the rig's run; every
@@ -72,7 +78,8 @@
 #   one `  roots: tip=` line, the tip of the last `template <n>: tip=` line
 #   before it (`-` when window_root and mmr_root are `-`); every polled
 #   /xmr/pathb answer carries roots_tip (64 hex, empty when window_root is
-#   empty), the tip of a `template <n>: tip=` line of its node
+#   empty), the tip of a `template <n>: tip=` line of its node; the first
+#   `  waits:` line has all its fields in their order
 # Inputs: --daemon (the c2pool-v37-xmr under test); XMR_REGTEST_MONEROD,
 # XMR_REGTEST_WALLET_RPC (default: beside monerod), XMR_PATHB_SMOKE_OLD_BINARY
 # (the old binary; the part "old" needs it). A missing monerod, wallet-rpc
@@ -96,7 +103,7 @@ import time
 import urllib.request
 
 SKIP = 77
-PARTS_ALL = ["chain", "pool", "old", "partition", "restart", "fo", "solo", "hold"]
+PARTS_ALL = ["chain", "pool", "old", "partition", "restart", "fo", "solo", "hold", "wake"]
 PARTS_KNOWN = PARTS_ALL + ["altctx"]
 CTX_RE = re.compile(r"ctx_wants=(\d+) ctx_want_bytes=(\d+) ctx_wanted=(\d+) ctx_resolved=(\d+) ctx_gave_up=(\d+)")
 
@@ -132,7 +139,12 @@ TEMPLATE_RE = re.compile(r"^\[follow-only\] template h=(\d+) (.*)$")
 WIRE_RE = re.compile(r"wire RPC to monerod: TOTAL=(\d+)")
 TIME_RE = re.compile(r"^  time: t=(\d+)$")
 ROOTS_RE = re.compile(r"^  roots: tip=([0-9a-f]{16}|-)$")
+WAITS_RE = re.compile(r"^  waits:" +
+                      "".join(r" %s=\d+/\d+s/([0-9a-f]{12}|-)/(wanted|came|held|gave-up|unasked|-)/\d+" % k
+                              for k in ("block", "window", "weights", "seed", "page", "pair")) +
+                      r" own-waiting=\d+ want-no-place=\d+ join-unnamed=\d+ seedless=\d+s seedless-now=\d+s$")
 TPL_TIP_RE = re.compile(r"^template \d+: tip=([0-9a-f]{16}) ")
+TPL_PR_RE = re.compile(r"^template \d+: tip=.* P_r=([0-9a-f]{16}) ", re.M)
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 CAUGHT_RE = re.compile(r"^  relay: caught up \((.*)\) at pos (\d+) t=(\d+)$")
 CAUGHT_FORMS = ("the catch-up from every HELLO peer ended by its done test",
@@ -477,6 +489,7 @@ class Rig:
             "web_A": b + 30, "web_B": b + 31, "web_C": b + 32, "web_E": b + 33,
             "stratum_K": b + 25, "web_K": b + 34,
             "relay_F": b + 14, "relay_H": b + 16, "stratum_F": b + 26, "stratum_H": b + 28, "web_F": b + 35, "web_H": b + 37,
+            "relay_W": b + 15, "stratum_W": b + 27, "web_W": b + 36,
         }
         self.addr = {}
         self.genesis = None
@@ -1565,6 +1578,57 @@ class Rig:
         p.stop()
         self.no_booking("hold", ["K"])
 
+    # ---- part wake ----
+    def part_wake(self):
+        for n, q in self.nodes.items():    # from here on only the rig makes blocks on M1
+            if q.alive():
+                self.web.unwatch(n)
+                q.stop()
+        wait_s = 180                       # as for a node's start
+        poll_ms = 3 * wait_s * 1000        # above the two waits below and what lies between them
+        self.addr["W"] = self.addr["E"]
+        argv, d = self.pool_argv("W", False, True, [])
+        h = self.chain_tip()
+        genesis = hashlib.sha256(b"v37 pathb regtest smoke wake" + bytes.fromhex(self.hash_at(h))).hexdigest()
+        argv[argv.index("--pool-genesis") + 1] = "%s:%d" % (genesis, h)
+        argv[argv.index("--poll-ms") + 1] = str(poll_ms)
+        p = self.start("W", argv, cwd=d)
+        self.nodes["W"] = p
+        wait_for(lambda: last_status(p.text()) is not None or not p.alive(), wait_s, "W's first pass")
+        if not p.alive():
+            raise Fail("node W exited: see %s" % p.logpath)
+        time.sleep(10)                     # W rests
+
+        def generate(k):
+            rpc(self.m1(), "generateblocks", {"amount_of_blocks": k, "wallet_address": self.addr["fund"]})
+
+        def on_tip():
+            t = TPL_PR_RE.findall(p.text())
+            return bool(t) and self.hash_at(self.chain_tip()).startswith(t[-1])
+
+        def followed(k):
+            generate(k)
+            t0 = now()
+            try:
+                wait_for(on_tip, wait_s, "W's template on M1's tip")
+            except Fail:
+                return None
+            return now() - t0
+        one = followed(1)
+        self.res.check("wake", one is not None,
+                       "a new Monero block ends the rest of a node that gets no share: a template on it (--poll-ms %d, %s)" %
+                       (poll_ms, "not in %d s" % wait_s if one is None else "seen after %.0f s" % one))
+        # 32 blocks in all over W's start, the one of the stop too: under the 95 heights (F - 1) up to which a first
+        # share's template follows Monero's tip
+        many = None if one is None else followed(30)
+        self.res.check("wake", many is not None,
+                       "Monero blocks one right after the other: the template comes to stand on the last of 30 (%s)" %
+                       ("not asked" if one is None else "not in %d s" % wait_s if many is None else "seen after %.0f s" % many))
+        if p.alive():
+            os.kill(p.pid, signal.SIGINT)
+            generate(1)
+        p.stop()
+
     # ---- the lines of every run of the daemon under test (after the parts) ----
     def part_lines(self):
         t1 = int(time.time() * 1000) + 1
@@ -1667,6 +1731,9 @@ class Rig:
                        "a `template <n>: tip=` line of its node (answers %d, without roots_tip %d, malformed %d, not a "
                        "template tip %d, on another tip than best_tip.id %d)%s" %
                        (wn, wabsent, wbad, len(wunknown), wother, (": " + "; ".join(wunknown[:4])) if wunknown else ""))
+        waits = next((l for p in runs for l in p.text().splitlines() if l.startswith("  waits:")), "")
+        self.res.check("lines", WAITS_RE.match(waits),
+                       "the status block's `  waits:` line has all its fields in their order: %s" % (waits.strip() or "no line"))
 
     # ---- the run ----
     def run(self):
@@ -1675,7 +1742,7 @@ class Rig:
             self.part_chain()
             self.part_altctx()
             return
-        need_chain = any(x in parts for x in ["chain", "pool", "old", "partition", "restart", "fo"])
+        need_chain = any(x in parts for x in ["chain", "pool", "old", "partition", "restart", "fo", "wake"])
         if need_chain:
             self.part_chain()
         if "fo" in parts:
@@ -1705,6 +1772,8 @@ class Rig:
         if "hold" in parts:
             self.ensure_wallets(True)
             self.part_hold()
+        if "wake" in parts:
+            self.part_wake()
 
 
 def main():

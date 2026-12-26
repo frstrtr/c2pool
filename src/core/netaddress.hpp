@@ -55,8 +55,8 @@ namespace core
     // ── Dial-family memo (#965 Phase-3) ──────────────────────────────────────
     // Which address family last COMPLETED an outbound connect to `host`, so the
     // next dial to a dual-family name leads with it (core/dial.hpp). Kept apart
-    // from the memo above on purpose: that one feeds the WIRE (A records only,
-    // see wire_ipv4_literal); this one only reorders our own dial attempts and
+    // from the memo above on purpose: that one feeds the WIRE (see
+    // NetAddress::Write_IPV4); this one only reorders our own dial attempts and
     // never reaches a peer. Written only for mixed-family dials; literals are
     // never stored.
     enum class DialFamily { V4, V6 };
@@ -138,8 +138,9 @@ public:
     std::optional<std::string> wire_ipv4_literal() const;
 
     /// True when Serialize() will emit a real address for this entry. False for
-    /// a DNS name that has not been resolved yet; such an entry must be skipped
-    /// rather than advertised. Numeric literals — including a legitimate
+    /// a DNS name that has not been resolved yet, or whose only answer is a
+    /// non-routable AAAA record; such an entry must be skipped rather than
+    /// advertised. Numeric literals, v4 or v6 — including a legitimate
     /// `--addnode 127.0.0.1:18999` — are always advertisable.
     bool is_wire_advertisable() const;
 

@@ -1359,6 +1359,8 @@ int run_template_finality_kat();
 int run_round_split_kat();
 // (22) the node's own orphan/DOA report (bip110_stale_info_kat.cpp).
 int run_stale_info_kat();
+// (24) a block solved by a share of the pool (bip110_found_block_kat.cpp).
+int run_found_block_kat();
 
 int main() {
     using namespace bip110::coin;
@@ -2104,6 +2106,8 @@ int main() {
     g_fail += run_round_split_kat();
     // ── (22) the node's own orphan/DOA report (bip110_stale_info_kat.cpp) ─────
     g_fail += run_stale_info_kat();
+    // ── (24) a block solved by a share of the pool (bip110_found_block_kat.cpp)
+    g_fail += run_found_block_kat();
 
     std::printf("%s\n", g_fail == 0 ? "bip110_m3_serving_kat PASS" : "bip110_m3_serving_kat FAIL");
     return g_fail == 0 ? 0 : 1;

@@ -6,9 +6,10 @@
 // It is synchronous on purpose, so Scheduler::tick() is a plain function and
 // the KATs drive it with a scripted fake. The Qt Network implementation
 // (QtNodeApi, slice S2) runs each request to completion with a 15 s guard, no
-// proxy, no redirects and no custom headers.
+// proxy, no redirects and one header of its own: the node token on a local-only
+// route (AdminToken.hpp).
 //
-// Routes the core uses (all loopback-only on the node, all on master):
+// Routes the core uses (all but /uptime local-only on the node, all on master):
 //   POST /api/tx-inject/submit           the inject itself (token in the body)
 //   GET  /api/tx-inject-status           armed? pool and rate-limit counts
 //   POST /api/config/apply               two-phase arm, only with recorded consent
@@ -28,6 +29,10 @@ struct HttpReply {
     int status = 0;            // HTTP status when transport_ok
     std::string body;
     std::string error;         // transport error text when !transport_ok
+    // A request to a local-only route: the node token's file, and why it gave
+    // no token ("" when the request carried it).
+    std::string admin_token_file;
+    std::string admin_token_error;
 };
 
 struct NodeApi {

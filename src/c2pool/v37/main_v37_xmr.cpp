@@ -26,10 +26,12 @@
 // pool's start-up checks (startup_checks, again while the start waits:
 // start_when_ready), the store (pathb_load) and the node.
 //
-// Threading: every PathbNode call runs under the relay node's node lock
+// Threading: every PathbNode call but two runs under the relay node's node lock
 // (PathbRelayNode::with_node): the relay threads, the stratum listener thread
-// (jobs, the node's own shares), the serve loop (main thread: templates,
-// timers, the prune step, status) and the CPU miner pump (main thread). The
+// (the node's own shares), the serve loop (main thread: templates, timers, the
+// prune step, status) and the CPU miner pump (main thread). The two take no
+// lock: make_job, a function of the template and the session (the listener
+// thread and the main thread build jobs), and work_mark, an atomic. The
 // serve loop never calls the listener while it holds the node lock. The
 // follower rows are recorded on the native node's verify thread under the
 // chain index mutex.
@@ -403,13 +405,33 @@ static void say_missing_rows(const native::rt::NativeNode& nn, const pb::PathbFo
     if (!missing.empty()) std::printf("%s: row weights: %s\n", who, missing.c_str());
 }
 
+// Whether own shares of this node wait for this start, asked before its Monero node runs: the file beside the store of the
+// pool that the identity names as typed. An identity that does not parse names none; the checks refuse it later.
+static bool own_shares_at_start(const std::filesystem::path& netdir, pb::LaneNet net, std::uint32_t chain_id,
+                                const PathbFlags& pf, const pb::Hash32& G) {
+    pb::Hash32 pool_id{};
+    if (pf.genesis_from) {
+        pb::GenesisSpec g;
+        if (!pb::parse_genesis_from(*pf.genesis_from, g).empty()) return false;
+        pool_id = pb::identity_derived(net, chain_id, g).pool_id;
+    } else {
+        const pb::RawIdentity ri =
+                pb::raw_identity_from(net, chain_id, pb::RawStartInputs{pf.pool_genesis, pf.pool_genesis_height});
+        if (!ri.refusal.empty()) return false;
+        pool_id = ri.identity.pool_id;
+    }
+    const std::filesystem::path store_dir = netdir / "pathb_db" / pb::store_dir_name(pool_id, G);
+    return o2::own_shares_wait(pb::waiting_shares_path(store_dir.string()), pb::encode_waiting(chain_id, {}).size());
+}
+
 // ---------------------------------------------------------------------------
-// The embedded native Monero node. Returns null on refusal, the reason printed.
+// The embedded native Monero node. Returns null on refusal, the reason printed,
+// and on a stop during its wait (g_stop).
 // ---------------------------------------------------------------------------
 static std::unique_ptr<o2::NativeTemplateBackend> start_native_backend(
         const XmrNodeConfig& cfg, native::ChainIndex::RowSink row_sink,
         std::function<void(const native::ChainIndex&)> before_snapshot, bool serve_monerod,
-        std::optional<std::uint64_t> rows_floor) {
+        std::optional<std::uint64_t> rows_floor, bool own_shares) {
     if (cfg.native_connect.empty() && !cfg.native_solo && !cfg.native_use_seeds) {
         std::printf("REFUSED: the native Monero node needs an address source -- at least one "
                     "--native-connect <ip:port> levin peer, or --native-seeds to bootstrap "
@@ -446,15 +468,23 @@ static std::unique_ptr<o2::NativeTemplateBackend> start_native_backend(
                     static_cast<unsigned long long>(ncfg.snapshot_every_s));
 
     auto backend = std::make_unique<o2::NativeTemplateBackend>(std::move(ncfg));
-    std::string why;
-    if (!backend->start_and_wait(why, [](const std::string& w) {
-            std::printf("  native: not ready yet -- %s\n", w.c_str());
+    o2::StartAsks asks;
+    asks.own_shares = own_shares;
+    asks.started = [] {  // a stop from here on is an ordered one: what is loaded is saved
+        std::signal(SIGINT, on_sigint);
+        std::signal(SIGTERM, on_sigint);
+    };
+    asks.stopped = [] { return g_stop.load(); };
+    asks.say =
+        [](const std::string& l) {
+            std::printf("  native: %s\n", l.c_str());
             std::fflush(stdout);
-        })) {
-        std::printf("REFUSED: %s\n", why.c_str());
+        };
+    std::string why;
+    const o2::StartEnd end = backend->start_and_wait(why, asks);
+    if (end != o2::StartEnd::Up) {
+        std::printf("%s%s\n", end == o2::StartEnd::Stopped ? "c2pool-v37-xmr: " : "REFUSED: ", why.c_str());
         for (const std::string& l : backend->start_log()) std::fprintf(stderr, "  node: %s\n", l.c_str());
-        if (auto* n = backend->node())
-            for (const std::string& l : n->take_log()) std::fprintf(stderr, "  node: %s\n", l.c_str());
         return nullptr;
     }
     if (!why.empty())
@@ -550,8 +580,8 @@ static int run_follow_only(XmrNodeConfig& cfg, const PathbFlags& pf) {
             cfg,
             [&rows](const native::ConsensusState& st, const native::ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); },
             pb::rows_before_snapshot(rows, [](const std::string& w) { std::printf("follow-only: row weights %s\n", w.c_str()); }),
-            false, std::nullopt);
-    if (!backend) return 2;
+            false, std::nullopt, false);
+    if (!backend) return g_stop.load() ? 0 : 2;
     native::rt::NativeNode* nn = backend->node();
     rows.bind(&nn->index());
     say_missing_rows(*nn, rows, "follow-only");
@@ -893,13 +923,6 @@ static void name_other_stores(const XmrNodeConfig& cfg, const std::filesystem::p
     }
 }
 
-// The listener's view of the job a session receives (the login reply's ballot).
-static pb::BallotChoice ballot_now(pb::PathbNode& n, const std::optional<std::uint32_t>& vote) {
-    const pb::CarrierNode& b = n.tree().best();
-    const pb::PathbNodeConfig& c = n.config();
-    return pb::ballot_to_write(c.rp, b.rs, b.pos + 1, n.table(), vote, c.vote_no);
-}
-
 static const char* template_status_name(pb::TemplateStatus s) {
     switch (s) {
         case pb::TemplateStatus::Ok: return "ok";
@@ -1056,12 +1079,15 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     // the pool's Monero rows, from the identity as typed until the node reports (the serve loop's pool_rows_pass)
     const std::uint64_t first_floor = pb::first_rows_floor(P, lnet, static_cast<std::uint32_t>(cfg.lane_chain), pf.genesis_from,
                                                            pb::RawStartInputs{pf.pool_genesis, pf.pool_genesis_height});
+    pb::ServeWake wake;  // ends the serve loop's rest; declared above all who tell it (the follower's node, the relay, the
+                         // miner), so it outlives them
     auto backend = start_native_backend(
             cfg,
             [&rows](const native::ConsensusState& st, const native::ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); },
             pb::rows_before_snapshot(rows, [](const std::string& w) { std::printf("follower: row weights %s\n", w.c_str()); }),
-            !p2p_first && cfg.template_source == TemplateSourceMode::Monerod, first_floor);
-    if (!backend) return 2;
+            !p2p_first && cfg.template_source == TemplateSourceMode::Monerod, first_floor,
+            own_shares_at_start(netdir, lnet, static_cast<std::uint32_t>(cfg.lane_chain), pf, G));
+    if (!backend) return g_stop.load() ? 0 : 2;
     native::rt::NativeNode* nn = backend->node();
     rows.bind(&nn->index());
     const pb::RowsSaver::Save save_rows = pb::rows_save_beside(rows, [nn] { return nn->keeps_a_snapshot(); });
@@ -1072,11 +1098,21 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     // the follower's weights at its tip (hf and Z_lt of the relay buffers)
     std::optional<pb::RowWeights> tipw;
     std::optional<node::ChainMainBlock> tip;
-    for (std::uint32_t waited = 0; waited <= cfg.native_ready_timeout_s * 2; ++waited) {
+    o2::LoadIo weights_io;
+    weights_io.look = [&] {
+        o2::LoadLook l;
         tip = nn->index().tip();
         if (tip) tipw = rows.weights(tip->id);
-        if (tipw || g_stop.load()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        l.ready = tipw.has_value();
+        return l;
+    };
+    weights_io.stopped = [] { return g_stop.load(); };
+    weights_io.now_ms = pb::RelayClock::system().mono_ms;
+    weights_io.rest = [] { std::this_thread::sleep_for(std::chrono::milliseconds(o2::kLoadRestMs)); };
+    if (o2::wait_for_weights(weights_io, cfg.native_ready_timeout_s) == o2::LoadEnd::Stopped) {
+        backend->stop();
+        std::printf("c2pool-v37-xmr: stopped\n");
+        return 0;
     }
     if (!tip || !tipw) {
         std::printf("REFUSED: the follower holds no RowWeights at its tip\n");
@@ -1397,11 +1433,15 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::mutex relay_log_mtx;
     std::deque<std::string> relay_log;
     pb::CarrierLinks links;
-    pb::ServeWake wake;  // ends the serve loop's rest when the best tip moves; told by the relay, so it outlives it
     auto relay = std::make_unique<pb::PathbRelayNode>(ro, links, pb::RelayClock::system(), [&](const std::string& l) {
         std::lock_guard<std::mutex> lk(relay_log_mtx);
         if (relay_log.size() >= 4096) relay_log.pop_front();
         relay_log.push_back(l);
+    });
+    // printed as they come: the serve loop, which prints the list above, waits for a long hold of the node lock itself
+    relay->set_on_long_hold([](const std::string& l) {
+        std::printf("  %s\n", l.c_str());
+        std::fflush(stdout);
     });
     io = relay->bind_io(std::move(io));
 
@@ -1440,6 +1480,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     }
     relay->attach(*node);
     relay->set_on_best_moved([&wake] { wake.moved(); });
+    pb::tell_new_blocks(nn->index(), wake);  // after the node's own sinks, which it put there as it started
     // before the relay starts: they are this node's own before a peer can bring one of them
     if (!waited.empty()) {
         const pb::PathbRelayNode::TakenBack tb = relay->take_back(std::move(waited));
@@ -1535,9 +1576,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     if (g_relay_partition_s) std::signal(SIGUSR1, on_sigusr1);
 
     // ---- stratum: the job source, the publish arm, the exact gate, the listener ----
+    // a job is made from the template alone, with no turn at the node lock; the node's work mark says whether the
+    // template still stands
     pb::PathbJobSource jobs([&relay](const pb::PathbTemplate& t, const pb::PathbSession& s) {
-        return relay->with_node([&](pb::PathbNode& n) { return n.make_job(t, s); });
+        return relay->make_job(t, s);
     });
+    jobs.set_work_mark([&relay] { return relay->work_mark(); });
     // an issued job lives by time too: a new share of the pool makes a new template at once, and a share or a Monero
     // block found on the job of before needs its time to arrive
     jobs.set_job_life(pb::PathbJobSource::job_life_ms(poll_ms),
@@ -1736,7 +1780,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         return o2::StratumListener::LoginDecision{h.refusal, h.stated_vote};
     });
     listener.set_login_reply_hook([&](const std::optional<std::uint32_t>& vote) {
-        const pb::BallotChoice b = relay->with_node([&](pb::PathbNode& n) { return ballot_now(n, vote); });
+        // the ballot of the job this session receives: a reply goes out with a job, so a template was set
+        const pb::BallotChoice b = jobs.ballot(vote).value_or(pb::BallotChoice{});
         return pbs::login_reply_c2pool(give_bp, owner_bp, b);
     });
     listener.set_session_binder([&jobs, lnet](std::uint32_t en, const std::string& address,
@@ -1888,6 +1933,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     pb::Hash32 last_best{};
     std::uint64_t last_opens = 0;  // the openings of the template gate the last pass knew
     pb::ServePassState serve_state;  // the serve pass's state across passes (pathb_serve_pass.hpp)
+    pb::NoSeedTime no_seed;          // how long a template was held without a seed (the status line)
     native::MinerDataEpoch last_epoch{};
     std::uint64_t last_refresh_s = 0, last_prune_s = 0, last_save_s = 0, last_status_s = 0, last_web_s = 0;
     std::uint64_t last_kept_ms = 0;
@@ -1897,6 +1943,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     bool tstatus_old = false;  // the template waits for old shares of the pool: a word of its own
     const auto tstatus_word = [&] { return tstatus_old ? pb::kTemplateOldSharesWord : template_status_name(tstatus); };
     pb::TemplateLineState tline;  // the status and reason the template line last changed to (template_change_line)
+    pb::WorkLineState work_said;  // the status block's line of the templates' work (work_line)
     bool last_unverified_claims = false;
     bool template_kept = false, fork_fuse = false;
     std::uint64_t templates = 0, tip_extends = 0, tip_reorgs = 0, tip_orphans = 0, prunes = 0;
@@ -2035,14 +2082,16 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         if (chain.set_booking_frontier)
             if (const auto f = rows.frontier()) chain.set_booking_frontier(*f);
         bool tip_moved = false;
-        if (chain.drain) {
+        // the moves told are read before the drain: a block, a best tip or a hit told after it ends this pass's rest
+        const std::uint64_t moves = pb::seen_then_drain(wake, [&] {
+            if (!chain.drain) return;
             for (const node::MainchainEvent& e : chain.drain()) {
                 tip_moved = true;
                 if (e.kind == node::MainchainEventKind::Reorg) ++tip_reorgs;
                 else if (e.kind == node::MainchainEventKind::Orphan) ++tip_orphans;
                 else ++tip_extends;
             }
-        }
+        });
         // a Monero tip change or a new RowWeights record: one event (node_rx_event): the keyer's new interval; the pinned
         // main seeds of the new tip keyed ahead (off the node lock); the seed memo's row event (under the node lock);
         // the frames parked on a Monero input run again (the relay node's on_monero_tip, outside the node lock)
@@ -2074,13 +2123,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         }
         if (now >= last_prune_s + prune_every_s) {
             last_prune_s = now;
-            last_prune = relay->with_node([&](pb::PathbNode& n) { return n.prune(now); });
+            last_prune = pb::prune_step([&](auto&& f) { return relay->with_node(f); }, jobs, now);
             if (last_prune.written) ++prunes;
             if (last_prune.floors_set) floors_now = last_prune.floors;
         }
 
         // 2. the best tip and hold()
-        const std::uint64_t moves = wake.seen();  // before the look: a move after it ends this pass's rest
         const std::uint64_t opens = relay->gate_opens();
         const NodeView nv = node_view(now);
         pb::pool_rows_pass(nn->index(), rows, nv.rows_floor, nv.best_parent);
@@ -2125,7 +2173,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         din.epoch_moved = epoch_moved;
         din.held = jobs.has_template();
         din.thr = now >= last_refresh_s + refresh_every_s;
+        din.mark_moved = jobs.mark_moved();
         pb::TemplateNetwork tnet;  // this pass's template-network decision (the counts read it at the set)
+        std::shared_ptr<const pb::TemplateWork> work = jobs.work();  // the held template's, or the one made this pass
         pb::ServePassOps ops;
         ops.reset_clock = [&](pb::ServeDue d) {
             last_refresh_s = now;
@@ -2163,6 +2213,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 });
                 net = tnet.net;
                 tstatus_why = pb::template_network_reason(tnet);
+                // the output keys of its jobs, here with no lock held: every job of it finds them made
+                t.work->derive();
+                work = t.work;
             } else if (t.status == pb::TemplateStatus::NoTemplate) {
                 template_kept = jobs.has_template();   // the previous template stays (E2 step 8)
             } else if (t.status == pb::TemplateStatus::WaitingForChain) {
@@ -2232,7 +2285,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 #endif
         };
         ops.tick = [&](const pb::Hash32& tip, std::uint64_t h) {
-            return relay->with_node([&](pb::PathbNode& n) { return n.carried_step(tip, h); });
+            return relay->with_node([&](pb::PathbNode& n) { return pb::tick_step(n, work.get(), tip, h); });
         };
         ops.set_template = [&](const pb::PathbTemplate& t, const pb::JobNetwork& net) {
             const std::uint32_t tid = jobs.set_template(t, net);
@@ -2267,6 +2320,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             });
         };
         const pb::ServePassOut pass = pb::serve_pass(ops, serve_state, din);
+        if (din.mark_moved && pass.due == pb::ServeDue::Attempt) ++work_said.asked;
+        no_seed.at(now_ms, jobs);
         const bool gate_closed = pass.gate_closed;
         if (miners_port.later() && miners_port.due(jobs, nn->index().sync_state().synced)) {
             if (const std::string e = open_miners_port(); !e.empty()) {
@@ -2584,6 +2639,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                             static_cast<unsigned long long>(rs.join_releases.load()),
                             static_cast<unsigned long long>(rs.parked_frames_sealed.load()),
                             static_cast<unsigned long long>(rs.ctx_held.load()));
+                std::printf("  %s\n", relay->holds_line().c_str());
+                std::printf("%s\n", pb::PathbRelayNode::waits_line(relay->waits(), no_seed).c_str());
             }
             {
                 const std::map<std::uint64_t, std::uint64_t> om = relay->omission_counts();
@@ -2620,6 +2677,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             std::printf("  %s\n", nn->native_sync_line().c_str());
             for (const std::string& l : pb::kept_status_lines(kept_status_values(cfg, *backend, transport.get())))
                 std::printf("%s\n", l.c_str());
+            // when it changed; read past the pass, so a template made in it is in the counts
+            if (const std::optional<std::string> wl = pb::work_line(work_said, jobs.marks(), relay->key_sets()))
+                std::printf("%s\n", wl->c_str());
             std::fflush(stdout);
         }
         if (g_web && now >= last_web_s + 2) {
@@ -2688,7 +2748,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             g_web->publish(std::move(w));
         }
 
-        // 7. the cadence: --poll-ms, faster while the follower catches up; a new best tip ends the rest
+        // 7. the cadence: --poll-ms, faster while the follower catches up; a new tip, the pool's or Monero's, ends the rest
         const bool catching_up = chain.catchup_held && chain.catchup_held();
         (void)wake.rest(pb::serve_rest(poll_ms, catching_up), moves);
     }
@@ -3018,7 +3078,8 @@ static void print_help() {
             " the Monero node:\n"
             "  --arm-order <daemon-first|p2p-first>   daemon-first (default): monerod submit_block publishes;\n"
             "                               p2p-first: a found block goes out over levin\n"
-            "  --xmr-template-source <monerod|native>  the template's transactions (daemon-first: either)\n"
+            "  --xmr-template-source <monerod|native>  the template's transactions (default: monerod); the pool needs\n"
+            "                               native: it does not run on an outside monerod's templates yet\n"
             "  --rpc-host <h>  --rpc-port <p>  --zmq-port <p>   monerod\n"
             "  --no-daemon-rpc              no monerod endpoint for the native node\n"
             "  --native-parity-monerod      p2p-first: monerod as the compare-only parity judge\n"
@@ -3028,7 +3089,10 @@ static void print_help() {
             "  --anchor-confirm-peers <n>  --anchor-confirm-peer-ms <ms>  --anchor-confirm-timeout-ms <ms>\n"
             "  --native-snapshot-path <file>  --native-snapshot-every <s>  --native-catchup-window <n>\n"
             "  --native-force-synced  --native-allow-unverified-pow  --native-template-fallback <on|off>\n"
-            "  --native-ready-timeout <s>  --native-backlog-refresh <s>, --backlog-refresh <s>\n"
+            "  --native-ready-timeout <s>   a start that loads the Monero chain goes on as long as it comes nearer to\n"
+            "                               the newest block, and ends when it came no nearer for so long; with own\n"
+            "                               shares from before the last stop it ends so long after it began\n"
+            "  --native-backlog-refresh <s>, --backlog-refresh <s>\n"
             "  --native-dos-solicited-credits <n>  --no-good-citizen\n"
             "  --native-txpool-warm-timeout-ms <ms>  after a restart, no template until the tx pool is warm or\n"
             "                               this many ms passed (default 30000; 0 = no warm gate)\n"
@@ -3309,7 +3373,8 @@ int main(int argc, char** argv) {
     }
 
     // The mode: --follow-only's effects, then the mode refusals (fence, mainnet,
-    // follow-only, solo, arm order), before anything is constructed.
+    // follow-only, solo, arm order, the pool's template source), before anything
+    // is constructed.
     pmode::apply_follow_only(cfg);
     if (const std::string r = pmode::mode_refusal(cfg); !r.empty()) {
         std::printf("REFUSED: %s\n", r.c_str());

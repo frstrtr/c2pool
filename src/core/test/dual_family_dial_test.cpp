@@ -755,4 +755,46 @@ TEST(DualFamilyDial, FactoryClientRecordsWinningFamily)
     core::clear_dial_families();
 }
 
+TEST(DualFamilyDial, WireMemoPrefersTheARecord)
+{
+    auto ep = [](const char* ip) { return tcp::endpoint(boost::asio::ip::make_address(ip), 1); };
+    using boost::asio::ip::make_address;
+    EXPECT_EQ(core::wire_memo_address({ep("2a00::1"), ep("1.2.3.4")}), make_address("1.2.3.4"));
+    EXPECT_EQ(core::wire_memo_address({ep("2a00::1"), ep("2a00::2")}), make_address("2a00::1"));
+    EXPECT_FALSE(core::wire_memo_address({}).has_value());
+}
+
+// RED without the fix: the resolver hook memoised A records only, so a name
+// with nothing but an AAAA record was never advertised. Real resolver, real
+// Client; the memo is written before the connect is tried.
+TEST(DualFamilyDial, FactoryClientMemoisesAnAaaaOnlyAnswer)
+{
+    boost::asio::io_context ioc;
+    const std::string host = "ip6-localhost";
+    {
+        tcp::resolver res(ioc);
+        boost::system::error_code ec;
+        auto results = res.resolve(host, "9999", ec);
+        if (ec || results.empty()) GTEST_SKIP() << host << " does not resolve here";
+        for (const auto& r : results)
+            if (!r.endpoint().address().is_v6())
+                GTEST_SKIP() << host << " is not AAAA-only here";
+    }
+    auto v6 = try_listen(ioc, "::1");
+    if (!v6) GTEST_SKIP() << "no ::1 listener here";
+
+    core::clear_resolved_hosts();
+    auto node = std::make_shared<DialProbeNode>(&ioc);
+    node->set_lifetime(node);
+    node->connect(::NetService(host, std::to_string(port_of(*v6))));
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!node->last && !node->failed
+           && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5))
+        ioc.run_for(std::chrono::milliseconds(20));
+    ASSERT_TRUE(node->last) << "connected() never fired";
+    EXPECT_EQ(core::lookup_resolved_host(host), std::optional<std::string>("::1"));
+    node->last->close();
+    core::clear_resolved_hosts();
+}
+
 } // namespace

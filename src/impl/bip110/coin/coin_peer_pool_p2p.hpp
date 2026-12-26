@@ -82,6 +82,10 @@ public:
     {
         return m_inner->relay_block(block_bytes);
     }
+    // The ping after a won block: without these the pool would read every
+    // peer as settled (the PoolPeer defaults).
+    bool won_block_waiting() const override { return m_inner->won_block_waiting(); }
+    std::string won_block_wait_text() const override { return m_inner->won_block_wait_text(); }
     void request_block(const uint256& hash) override { m_inner->request_block(hash); }
     void request_tx(const uint256& txid) override { m_inner->request_tx(txid); }
     void request_txs(const std::vector<uint256>& txids) override { m_inner->request_txs(txids); }

@@ -556,6 +556,17 @@ public:
     /// until the next block (cause mn-payee-uncertain), and the last of them.
     uint64_t payee_uncertain_declines() const { return m_payee_uncertain_declines.load(); }
     uint32_t payee_uncertain_last_height() const { return m_payee_uncertain_last_h.load(); }
+
+    /// The masternode store expects the block at `next_h` to pay another
+    /// masternode than the payment queue in use, and has no list to replace it
+    /// with: no embedded template for that height (cause mn-payee-disputed).
+    /// 0 ends it.
+    void set_payee_disputed(uint32_t next_h) { m_payee_disputed_h.store(next_h); }
+    bool payee_disputed_at_tip() const
+    {
+        const uint32_t h = m_payee_disputed_h.load();
+        return h != 0 && h == m_prev_height + 1;
+    }
     V24State v24_state_for(uint32_t height) const
     {
         return m_v24_state_fn ? m_v24_state_fn(height) : dash::coin::v24_state(m_v24_net, height);
@@ -1908,6 +1919,10 @@ public:
                 return reject("emit-mn-payee-uncertain",
                               "protx=" + protx->GetHex().substr(0, 12),
                               "settled-by-next-block");
+        if (m_require_resolvable_payee && payee_disputed_at_tip())
+            return reject("emit-mn-payee-disputed",
+                          "h=" + std::to_string(m_prev_height + 1),
+                          "same-payee-in-mn-store");
         // Incident h=2516595 (bad-cb-payee) mirror of the viability clause:
         // a template whose scheduled MN has an UNPROVEN operator-reward
         // split must never reach a miner, even via a cached template or a
@@ -2882,6 +2897,9 @@ private:
                                " block.";
             }
         }
+        else if (m_require_resolvable_payee && payee_disputed_at_tip())
+            d = refuse("mn-payee-disputed", "h=" + std::to_string(next_h),
+                       "same-payee-in-mn-store");
         else if (m_require_provable_payout_split) {
             // Incident h=2516595 (bad-cb-payee): serving a height whose
             // scheduled MN carries an UNPROVEN operator-reward split builds
@@ -3301,6 +3319,7 @@ private:
     mutable std::atomic<uint32_t> m_v24_payout_list_last_h{0};
     mutable std::atomic<uint64_t> m_payee_uncertain_declines{0};
     mutable std::atomic<uint32_t> m_payee_uncertain_last_h{0};
+    std::atomic<uint32_t>         m_payee_disputed_h{0};
     int      m_mn_min_confirmations{DASH_MN_MIN_CONFIRMATIONS_MAINNET}; // network nMasternodeMinimumConfirmations (rollover projection)
     uint256  m_credit_pool_current_hash;     // block hash the credit-pool seed is current at
     int32_t  m_credit_pool_height{-1};       // seed cbTx's OWN height (-1 = never seeded)

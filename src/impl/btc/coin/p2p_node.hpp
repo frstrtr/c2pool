@@ -8,6 +8,7 @@
 #include "mempool.hpp"
 #include "idle_progress_gate.hpp"
 #include "bip339.hpp"
+#include <core/coin/won_block_drain.hpp>
 
 #include <memory>
 
@@ -106,10 +107,15 @@ private:
     // Last compact block we SENT — cached to serve getblocktxn requests
     BlockType m_sent_cmpct_block;
     uint256   m_sent_cmpct_hash;
+    bool      m_sent_cmpct_txs_served{false};   // a getblocktxn for it was answered (once a relay)
     // Last full block we RELAYED — cached raw bytes + hash to serve a
     // follow-up getdata(MSG_BLOCK / MSG_WITNESS_BLOCK) from our single peer.
     std::vector<unsigned char> m_served_block_bytes;
     uint256                    m_served_block_hash;
+    bool                       m_served_block_served{false};   // a getdata for it was answered (once a relay)
+    // The last won block sent here, until the peer answers the ping after it
+    // (core/coin/won_block_drain.hpp).
+    core::coin::WonBlockDelivery m_won_delivery;
     // External mempool for compact block tx matching
     Mempool* m_mempool{nullptr};
 
@@ -208,6 +214,7 @@ public:
         m_peer_wtxidrelay = false;
         m_wtxidrelay_sent = false;
         m_idle_gate.reset();
+        won_block_lost("disconnected");
         m_peer.reset();
     }
 
@@ -267,6 +274,7 @@ public:
                     << " disconnected: " << err;
         if (m_peer)
         {
+            won_block_lost(err);
             m_peer.reset();
         }
         // else: already disconnected (double-fire race) — safe to ignore
@@ -474,6 +482,7 @@ public:
                 // Also cache raw bytes so a getdata(MSG_BLOCK) fallback (peer
                 // failed compact reconstruction) can be served the full body.
                 cache_served_block(block_bytes);
+                won_block_sent(blockhash);
 
                 LOG_INFO << "[" << m_chain_label << "] Sent compact block "
                          << blockhash.GetHex()
@@ -507,10 +516,27 @@ public:
         PackStream ps(block_bytes);
         auto rmsg = std::make_unique<RawMessage>("block", std::move(ps));
         m_peer->write(rmsg);
+        won_block_sent(m_served_block_hash);
         LOG_INFO << "[" << m_chain_label << "] Sent full block message ("
                  << block_bytes.size() << " bytes) to " << m_target_addr.to_string();
         return true;
     }
+
+    /// The last won block sent here still waits for the peer's answer to the
+    /// ping after it.
+    bool won_block_waiting() const { return m_won_delivery.waiting(); }
+
+    /// While it waits: the line that names the block and the peer.
+    std::string won_block_wait_text() const
+    {
+        if (!m_won_delivery.waiting())
+            return {};
+        return "won block " + m_won_delivery.block().GetHex() + ": peer " + m_target_addr.to_string()
+             + " has not answered the ping after it";
+    }
+
+    /// Tests: the last won block's delivery state.
+    core::coin::WonBlockDelivery::State won_block_state() const { return m_won_delivery.state(); }
 
     /// Cache the raw bytes + hash of the block we just relayed, so the getdata
     /// handler can serve the body on a subsequent MSG_BLOCK / MSG_WITNESS_BLOCK
@@ -525,6 +551,9 @@ public:
             hp >> hdr;
             auto packed_hdr = pack(hdr);
             m_served_block_hash = Hash(packed_hdr.get_span());
+            m_served_block_served = false;
+            if (m_served_block_hash == m_sent_cmpct_hash)
+                m_sent_cmpct_txs_served = false;
         } catch (const std::exception& e) {
             LOG_WARNING << "[" << m_chain_label
                         << "] cache_served_block: header hash failed: " << e.what();
@@ -620,6 +649,40 @@ private:
     {
         auto endpoint = m_peer ? m_peer->get_addr() : m_target_addr;
         error(std::string("peer timeout: ") + reason, endpoint);
+    }
+
+    // A won block went out: the ping after it, with a nonce of its own.
+    void won_block_sent(const uint256& block)
+    {
+        if (!m_peer)
+            return;
+        const uint64_t nonce = core::random::random_nonce();
+        m_won_delivery.sent(block, nonce);
+        auto msg = message_ping::make_raw(nonce);
+        m_peer->write(msg);
+    }
+
+    // We answered a request for the won block's parts: a new ping, whose pong
+    // alone ends the wait.
+    void won_block_answered(const uint256& block)
+    {
+        if (!m_peer)
+            return;
+        const uint64_t nonce = core::random::random_nonce();
+        if (!m_won_delivery.answered(block, nonce))
+            return;
+        auto msg = message_ping::make_raw(nonce);
+        m_peer->write(msg);
+    }
+
+    // The connection ends (before m_peer is reset).
+    template <typename Reason>
+    void won_block_lost(const Reason& why)
+    {
+        if (m_won_delivery.lost())
+            LOG_ERROR << "[" << m_chain_label << "] won block " << m_won_delivery.block().GetHex()
+                      << " not delivered to " << m_target_addr.to_string()
+                      << ": the connection ended before the ping after it was answered (" << why << ")";
     }
 
     void send_ping()
@@ -732,7 +795,10 @@ private:
     
     ADD_P2P_HANDLER(pong)
     {
-        // just handled pong
+        // A keepalive pong carries another nonce and changes nothing here.
+        if (m_won_delivery.pong(msg->m_nonce))
+            LOG_INFO << "[" << m_chain_label << "] won block " << m_won_delivery.block().GetHex()
+                     << " processed by " << m_target_addr.to_string() << " (the ping after it answered)";
     }
 
     ADD_P2P_HANDLER(alert)
@@ -1043,6 +1109,11 @@ private:
                             << req.blockhash.GetHex() << " — ignoring";
             return;
         }
+        if (m_sent_cmpct_txs_served) {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn for " << req.blockhash.GetHex()
+                            << ": answered already since the block was relayed";
+            return;
+        }
 
         BlockTransactionsResponse resp;
         resp.blockhash = req.blockhash;
@@ -1057,10 +1128,12 @@ private:
             resp.txs.push_back(m_sent_cmpct_block.m_txs[idx]);
         }
 
+        m_sent_cmpct_txs_served = true;
         auto rmsg = message_blocktxn::make_raw(resp);
         m_peer->write(rmsg);
         LOG_INFO << "[" << m_chain_label << "] Served " << resp.txs.size()
                  << " txs via blocktxn for " << req.blockhash.GetHex();
+        won_block_answered(req.blockhash);
     }
 
     ADD_P2P_HANDLER(blocktxn)
@@ -1199,6 +1272,12 @@ private:
                                 << req.m_hash.GetHex() << " — ignoring";
                 continue;
             }
+            if (m_served_block_served) {
+                LOG_DEBUG_COIND << "[" << m_chain_label << "] getdata(block) for " << req.m_hash.GetHex()
+                                << ": answered already since the block was relayed";
+                continue;
+            }
+            m_served_block_served = true;
             PackStream ps(m_served_block_bytes);
             auto rmsg = std::make_unique<RawMessage>("block", std::move(ps));
             m_peer->write(rmsg);
@@ -1206,6 +1285,7 @@ private:
             LOG_INFO << "[" << m_chain_label << "] Served full block via getdata "
                      << req.m_hash.GetHex() << " (" << m_served_block_bytes.size()
                      << " bytes)";
+            won_block_answered(req.m_hash);
         }
         if (served == 0)
             LOG_DEBUG_COIND << "[" << m_chain_label << "] Peer getdata with "

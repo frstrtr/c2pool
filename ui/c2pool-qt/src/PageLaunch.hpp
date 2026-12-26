@@ -67,6 +67,10 @@ public:
     /// True when the managed QProcess is running.
     bool isDaemonRunning() const;
 
+    /// The token file of the node this page runs, when a request to `baseUrl`
+    /// reaches that node (launchedTokenFileFor, NodeToken.hpp); "" otherwise.
+    QString launchedTokenFile(const QString& baseUrl) const;
+
 public slots:
     void launch();
     void stop();
@@ -115,6 +119,10 @@ private:
 
     SettingsStore* settings_{nullptr};
     QProcess* process_;
+    // The node process_ runs, as launch() started it.
+    QString launchedApiUrl_;
+    QString launchedTokenFile_;
+    bool    launchedPortFree_ = false;   // nothing listened on its web port
 
     // ── Mode / Network ──────────────────────────────────────────────────────
     QComboBox* modeCombo_;       ///< integrated / sharechain / solo / custodial / standalone

@@ -193,6 +193,16 @@ void clear_control_token();  // test helper
 std::optional<std::string> load_control_token_file(const std::string& path,
                                                    std::string* reason = nullptr);
 
+// The checks above for any owner-only token file (load_control_token_file, and
+// the web server's <data-dir>/web-admin.token, core/web_local_auth.hpp). On
+// Windows, where a file takes its directory's ACL, the mode and the owner are
+// not checked; load_control_token_file refuses there.
+std::optional<std::string> load_owner_token_file(const std::string& path,
+                                                 std::string* reason = nullptr);
+
+// Two secrets are equal; the time taken depends on their lengths only.
+bool ct_equal(const std::string& a, const std::string& b);
+
 // M0 tripwire: fires on any attempt to write a money-path key without a valid
 // confirmed nonce (or with an address that fails validation). Process-global,
 // observable; a KAT pins "money key without confirmed nonce => tripwire".

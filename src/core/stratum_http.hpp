@@ -13,9 +13,9 @@
 //   headers, the real peer address on the socket. Anything else (a stratum
 //   JSON line, garbage) takes the stratum path as before.
 // - On the stratum port the session is read-only: GET and HEAD only (other
-//   methods 405); no request is direct-local; every local-only, token-gated
-//   or state-changing route answers 403 whatever the token; the event stream
-//   answers 405; one response per connection.
+//   methods 405); no request is direct-local; every local-only route answers
+//   403 whatever the request carries; the event stream answers 405; one
+//   response per connection.
 // - --stratum-http=true|false|auto (default false). auto is on only when the
 //   stratum port reaches no interface the web server does not already listen
 //   on (resolve_stratum_http): off for a web server bound to loopback, to one

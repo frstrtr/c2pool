@@ -301,6 +301,7 @@ void NodeImpl::error(const message_error_type& err, const NetService& service, c
             m_share_getter.cancel(req_id);
         }
     }
+    m_share_record.left(service);
 
     ::pool::link::after_link_removed(m_link_records, m_peers, link_nonce, std::time(nullptr));
     base_t::error(err, service, where);
@@ -364,6 +365,7 @@ void NodeImpl::close_connection(const NetService& service)
             m_share_getter.cancel(req_id);
         }
     }
+    m_share_record.left(service);
 
     base_t::close_connection(service);
     ::pool::link::after_link_removed(m_link_records, m_peers, link_nonce, std::time(nullptr));
@@ -490,6 +492,8 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
 
             if (!peer_best_share_held(msg->m_best_share)) {
                 // Start downloading shares we don't have (or cannot read now)
+                peer->m_named_best = msg->m_best_share;
+                m_share_record.named(peer->addr(), msg->m_best_share);
                 download_shares(peer, msg->m_best_share);
             } else {
                 // p2pool: handle_share_hashes → handle_shares → set_best_share()
@@ -1307,6 +1311,16 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
                  << " chain=" << m_tracker.chain.size() << ")";
     }
 
+    // The share gate's record: what came in, and a reply without the share
+    // that was asked for (or with one that failed its checks).
+    {
+        const auto in_store = [this](const uint256& hash) { return m_chain->contains(hash); };
+        if (new_count > 0)
+            m_share_record.delivered(addr, in_store);
+        if (data.m_ask && data.m_ask->counts && !in_store(data.m_ask->hash))
+            m_share_record.request_failed(data.m_ask->peer, data.m_ask->hash);
+    }
+
     // Release the tracker lock before triggering think(): run_think() posts the
     // think+prune job to the compute thread, which needs the exclusive lock. All
     // chain mutations above are complete at this point.
@@ -1902,7 +1916,7 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
     core::commit_broadcast_marks(m_shared_share_hashes, actually_sent);
 }
 
-void NodeImpl::notify_local_share(const uint256& share_hash)
+void NodeImpl::notify_local_share(const uint256& share_hash, bool think)
 {
     // p2pool: set_best_share() → think() synchronously on the reactor thread.
     // Use think() for ALL best_share decisions, as p2pool does.
@@ -1936,7 +1950,8 @@ void NodeImpl::notify_local_share(const uint256& share_hash)
     // Trigger async think() — will pick up the local share through scoring.
     // The think goes through kick_think() (the caller may be the HTTP
     // JSON-RPC thread, mining.submit).
-    kick_think();
+    if (think)
+        kick_think();
 }
 
 void NodeImpl::kick_think()
@@ -2212,8 +2227,80 @@ bool NodeImpl::reply_should_ask_parent(const uint256& oldest_parent) const
     return held.has_value() && !*held;
 }
 
+core::share_gate::Inputs NodeImpl::share_gate_inputs(bool may_start_chain)
+{
+    return core::share_gate::read_inputs(m_share_record, /*has_share_chain=*/true, may_start_chain,
+                                         m_peer_count.load(std::memory_order_relaxed),
+                                         [this]() { return best_share_hash().IsNull(); });
+}
+
+core::share_gate::Inputs NodeImpl::share_gate_inputs(bool may_start_chain,
+                                                     const std::unique_lock<std::shared_mutex>& held)
+{
+    if (!held.owns_lock() || held.mutex() != &m_tracker_mutex)
+        return share_gate_inputs(may_start_chain);
+    return core::share_gate::read_inputs(m_share_record, /*has_share_chain=*/true, may_start_chain,
+                                         m_peer_count.load(std::memory_order_relaxed),
+                                         [this]() { return best_share_hash_and_publish().IsNull(); });
+}
+
+void NodeImpl::note_store_examined(const std::vector<std::pair<NetService, uint256>>& desired)
+{
+    m_share_record.examined(desired, /*complete=*/!m_tracker.m_think_needs_continue,
+                            [this](const uint256& hash) { return m_tracker.chain.contains(hash); });
+}
+
+bool NodeImpl::share_wait_due(const share_wait_t& wait)
+{
+    const auto oldest = share_ask_now() - std::chrono::seconds(SHARE_REQUEST_TIMEOUT_SEC);
+    std::erase_if(m_share_waits_asked, [&](const auto& w) { return w.second <= oldest; });
+    return !m_share_waits_asked.contains(wait);
+}
+
+std::shared_ptr<const ShareAsk> NodeImpl::open_share_ask(const peer_ptr& peer, const uint256& hash)
+{
+    const NetService addr = peer->addr();
+    share_wait_t wait{std::nullopt, hash};
+    if (peer->m_named_best == hash)
+        wait.first = addr;
+    const bool counts = share_wait_due(wait);
+    if (counts)
+        m_share_waits_asked[wait] = share_ask_now();
+    std::erase_if(m_share_asks, [](const auto& a) { return a.expired(); });
+    auto ask = std::make_shared<const ShareAsk>(ShareAsk{addr, hash, counts});
+    m_share_asks.push_back(ask);
+    return ask;
+}
+
+bool NodeImpl::share_ask_open(const uint256& hash) const
+{
+    for (const auto& a : m_share_asks)
+        if (const auto ask = a.lock(); ask && ask->hash == hash)
+            return true;
+    return false;
+}
+
+void NodeImpl::ask_waited_shares()
+{
+    std::size_t asked = 0;
+    for (const auto& want : m_share_record.to_ask()) {
+        if (share_ask_open(want.hash) || !share_wait_due({want.peer, want.hash}))
+            continue;
+        peer_ptr named_by;
+        if (want.peer) {
+            for (const auto& [nonce, p] : m_peers)
+                if (p && p->addr() == *want.peer) { named_by = p; break; }
+            if (!named_by)
+                continue;
+        }
+        download_shares(named_by, want.hash, 0, /*only_peer=*/named_by != nullptr);
+        if (++asked >= DESIRED_REQUEST_BUDGET)
+            break;   // the rest at the next call
+    }
+}
+
 void NodeImpl::download_shares(peer_ptr advertiser, const uint256& target_hash,
-                               std::uint64_t walk_depth)
+                               std::uint64_t walk_depth, bool only_peer)
 {
     // download_shares(): C++ implementation of the p2pool share-download loop.
     //
@@ -2262,11 +2349,14 @@ void NodeImpl::download_shares(peer_ptr advertiser, const uint256& target_hash,
         m_fetch_failures.prune(fnow);
         m_peer_keys_snapshot = peer_keys;  // keep fresh for clean_tracker's parent_abandoned
     }
-    chosen_key = m_fetch_rotation.choose(
-        target_hash, advertiser_key, peer_keys, fnow,
-        [](std::size_t n) -> std::size_t {
-            return static_cast<std::size_t>(core::random::random_uint256().GetLow64() % n);
-        });
+    if (only_peer)
+        chosen_key = advertiser_key;
+    else
+        chosen_key = m_fetch_rotation.choose(
+            target_hash, advertiser_key, peer_keys, fnow,
+            [](std::size_t n) -> std::size_t {
+                return static_cast<std::size_t>(core::random::random_uint256().GetLow64() % n);
+            });
     if (!chosen_key.has_value()) {
         m_downloading_shares.erase(target_hash);
         return;
@@ -2361,13 +2451,16 @@ void NodeImpl::download_shares(peer_ptr advertiser, const uint256& target_hash,
 
     request_shares(req_id, peer, hashes, parents, stops,
         [this, weak_peer, target_hash, peer_addr_for_log, req_id, chosen_key_val,
-         advertiser_key, walk_depth](ltc::ShareReplyData reply)
+         advertiser_key, walk_depth,
+         ask = open_share_ask(peer, target_hash)](ltc::ShareReplyData reply)
         {
             m_downloading_shares.erase(target_hash);
             m_pending_share_reqs.erase(req_id);
 
             if (reply.empty())
             {
+                if (ask->counts)
+                    m_share_record.request_failed(chosen_key_val, target_hash);
                 // Empty reply = timeout, disconnect, or this peer had no
                 // matching shares. #25(C): remember the (hash, peer) failure; the
                 // head is abandoned only once the whole peer set has failed it
@@ -2454,6 +2547,7 @@ void NodeImpl::download_shares(peer_ptr advertiser, const uint256& target_hash,
             // every verify failure, and a reply that arrived after its 15 s
             // timeout — or after cancel() on disconnect — leaked in full.
             HandleSharesData data;
+            data.m_ask = ask;
             for (size_t idx = 0; idx < owned.m_items.size(); ++idx)
             {
                 if (idx < owned.m_raw_items.size())
@@ -2739,6 +2833,8 @@ void NodeImpl::load_persisted_shares()
              << std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - t0).count()
              << "ms";
+    if (m_tracker.chain.size() > m_tracker.verified.size())
+        m_share_record.loaded();
 
     // Prune the shares below the window (they are never reloaded, so nothing
     // else would ever remove them) — only below a VERIFIED anchor: an
@@ -3292,6 +3388,7 @@ void NodeImpl::run_think()
 
         // Publish lock-free snapshot for all IO-thread consumers
         publish_snapshot();
+        note_store_examined(result.desired);
 
         needs_continue = m_tracker.m_think_needs_continue;
 
@@ -3460,6 +3557,9 @@ void NodeImpl::run_think()
             }
 
             // Drain share batches queued while think() held the mutex
+            // The miners' solves that waited for the lock come first. The slot
+            // is still held: the think they ask for is the one owed below.
+            run_deferred_mint_drain();
             LOG_INFO << "[ASYNC-THINK] IO-phase: draining " << m_pending_adds.size()
                      << " pending batches, peers=" << m_peers.size();
             drain_pending_adds();
@@ -3490,6 +3590,19 @@ void NodeImpl::run_think()
       });
     });
     dispatch.posted = true;
+}
+
+void NodeImpl::run_deferred_mint_drain()
+{
+    if (!m_deferred_mint_drain)
+        return;
+    try {
+        m_deferred_mint_drain();
+    } catch (const std::exception& e) {
+        LOG_ERROR << "[ShareCreate] drain failed: " << e.what();
+    } catch (...) {
+        LOG_ERROR << "[ShareCreate] drain failed: unknown error";
+    }
 }
 
 // ── Drain pending share batches ─────────────────────────────────────────
@@ -3972,6 +4085,7 @@ void NodeImpl::clean_tracker()
             best_at_exit = m_best_share_hash;
         }
         publish_snapshot();
+        note_store_examined(result.desired);
         flush_verified_to_leveldb();
         // Work refresh deferred to IO thread (after lock release)
     }
@@ -4066,6 +4180,7 @@ void NodeImpl::clean_tracker()
             } else if (tails_dropped && m_on_tails_dropped) {
                 m_on_tails_dropped();
             }
+            run_deferred_mint_drain();   // before the peers' batches, as after a think
             drain_pending_adds();
         } catch (const std::exception& e) {
             LOG_ERROR << "[CLEAN] IO phase failed: " << e.what();

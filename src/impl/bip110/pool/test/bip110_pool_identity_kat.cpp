@@ -199,14 +199,16 @@ int main()
         // sharechain to form (a fresh miner needs a seed to dial).
         {
             const auto& seeds = PoolConfig::default_bootstrap_hosts();
-            bool has_beacon = false, has_btc = false;
+            bool has_beacon = false, has_second = false, has_btc = false;
             for (const auto& h : seeds) {
+                if (h == "109.123.238.32:9337") has_second = true;
                 if (h.find("bip110.voidbind.com:9337") != std::string::npos) has_beacon = true;
                 if (h.find(":9333")   != std::string::npos) has_btc = true;
                 if (h.find("2472ef")  != std::string::npos) has_btc = true;
                 if (h.find("p2p-spb") != std::string::npos) has_btc = true;
             }
             expect_true("[D] bootstrap beacon present (bip110.voidbind.com:9337)", has_beacon);
+            expect_true("[D] second bootstrap beacon present (109.123.238.32:9337)", has_second);
             expect_true("[D] bootstrap list carries NO btc host (no :9333/2472ef/p2p-spb)", !has_btc);
             expect_true("[D] bootstrap list non-empty (sharechain can form)", !seeds.empty());
         }

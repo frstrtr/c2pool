@@ -251,7 +251,11 @@ int main(int argc, char** argv) {
         form->addRow("source", source);
         form->addRow("dashd URL (loopback)", dashdUrl);
         form->addRow("dashd credentials file", authFile);
+        auto* adminTokenFile = new QLineEdit;
+        adminTokenFile->setPlaceholderText(
+            qstr("the node's web-admin.token; empty: " + c2w::companion::sched::cli::default_admin_token_file()));
         form->addRow("node URL (loopback)", nodeUrl);
+        form->addRow("node token file", adminTokenFile);
         form->addRow("", single);
         form->addRow("mode", mode);
         form->addRow("gov hash", govHash);
@@ -330,6 +334,11 @@ int main(int argc, char** argv) {
                 if (b) b->setEnabled(false);
             out->setPlainText(qstr("running: " + shown + "\n"));
         };
+        auto node_args = [=] {
+            std::vector<std::string> a = {"--node-url", sstr(nodeUrl->text())};
+            if (!adminTokenFile->text().isEmpty()) a.insert(a.end(), {"--admin-token-file", sstr(adminTokenFile->text())});
+            return a;
+        };
         auto source_args = [=](std::vector<std::string>& a) {
             const std::string src = sstr(source->currentText());
             a.insert(a.end(), {"--source", src});
@@ -339,7 +348,8 @@ int main(int argc, char** argv) {
             if (auto j = weak_job.lock()) j->cancel();
         });
         QObject::connect(scanBtn, &QPushButton::clicked, [=] {
-            std::vector<std::string> a = {"--node-url", sstr(nodeUrl->text()), "scan"};
+            std::vector<std::string> a = node_args();
+            a.push_back("scan");
             for (const std::string& w : words(addresses->text())) a.insert(a.end(), {"--address", w});
             source_args(a);
             if (single->isChecked()) a.push_back("--allow-single-source");
@@ -365,7 +375,8 @@ int main(int argc, char** argv) {
             if (!force->text().isEmpty()) a.insert(a.end(), {"--force", sstr(force->text())});
         };
         auto globals = [=] {
-            std::vector<std::string> a = {"--queue", sstr(queueFile->text()), "--node-url", sstr(nodeUrl->text())};
+            std::vector<std::string> a = node_args();
+            a.insert(a.end(), {"--queue", sstr(queueFile->text())});
             if (!tokenFile->text().isEmpty()) a.insert(a.end(), {"--token-file", sstr(tokenFile->text())});
             return a;
         };

@@ -16,7 +16,13 @@
 #include <string>
 
 #include <errno.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <fcntl.h>        // _sopen_s + _O_NOINHERIT
+#include <io.h>
+#include <share.h>
+#include <sys/stat.h>
+#include <filesystem>
+#else
 #include <fcntl.h>        // open(2) + O_NOFOLLOW/O_CLOEXEC/O_NOCTTY
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -499,8 +505,8 @@ std::string random_hex_128() {
     return std::string(buf, 32);
 }
 
-// Constant-time-ish string compare (avoids trivial early-out timing on the
-// loopback token; defense in depth, the endpoint is loopback-only anyway).
+} // namespace
+
 bool ct_equal(const std::string& a, const std::string& b) {
     if (a.size() != b.size()) return false;
     unsigned char acc = 0;
@@ -508,8 +514,6 @@ bool ct_equal(const std::string& a, const std::string& b) {
         acc |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
     return acc == 0;
 }
-
-} // namespace
 
 void set_control_token(std::string token) {
     std::lock_guard<std::mutex> lk(g_mu);
@@ -531,6 +535,20 @@ void clear_control_token() {
 
 std::optional<std::string> load_control_token_file(const std::string& path,
                                                    std::string* reason) {
+#if defined(_WIN32)
+    // The launch seam relies on POSIX file semantics (O_NOFOLLOW, fstat mode
+    // bits, owner==euid). There is no equivalent guarantee here, so refuse by
+    // name and arm nothing — fail-closed, identical security posture.
+    if (reason)
+        *reason = path.empty() ? "empty path" : "token-file seam unsupported on this platform";
+    return std::nullopt;
+#else
+    return load_owner_token_file(path, reason);
+#endif
+}
+
+std::optional<std::string> load_owner_token_file(const std::string& path,
+                                                 std::string* reason) {
     auto refuse = [&](std::string why) -> std::optional<std::string> {
         if (reason) *reason = std::move(why);
         return std::nullopt;   // arm NOTHING
@@ -539,18 +557,34 @@ std::optional<std::string> load_control_token_file(const std::string& path,
         return refuse("empty path");
 
 #if defined(_WIN32)
-    // The launch seam relies on POSIX file semantics (O_NOFOLLOW, fstat mode
-    // bits, owner==euid). There is no equivalent guarantee here, so refuse by
-    // name and arm nothing — fail-closed, identical security posture.
-    (void)path;
-    return refuse("token-file seam unsupported on this platform");
+    std::error_code ec;
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec)))
+        return refuse("path is a symlink; refusing (provide a real regular file)");
+    int fd = -1;
+    if (const errno_t e = ::_sopen_s(&fd, path.c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT,
+                                     _SH_DENYNO, _S_IREAD);
+        e != 0)
+        return refuse(std::string("cannot open file (") + std::strerror(e) + ")");
+    auto refuse_fd = [&](std::string why) -> std::optional<std::string> {
+        ::_close(fd);
+        return refuse(std::move(why));
+    };
+    struct _stat64 st{};
+    if (::_fstat64(fd, &st) != 0)
+        return refuse_fd(std::string("cannot stat file (") + std::strerror(errno) + ")");
+    if ((st.st_mode & _S_IFMT) != _S_IFREG)
+        return refuse_fd("path is not a regular file");
+    const auto read_some = [&](char* buf, size_t len) {
+        return static_cast<long long>(::_read(fd, buf, static_cast<unsigned int>(len)));
+    };
 #else
     // Open the file ONCE and validate the resulting fd — never re-resolve the
     // path. A name-based lstat() then open-by-path is a TOCTOU: a symlink
     // swapped in between the two can redirect the open at someone else's
     // secret. O_NOFOLLOW makes a final-component symlink fail with ELOOP;
-    // O_CLOEXEC / O_NOCTTY are hygiene. Every check below runs on `fd`.
-    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY);
+    // O_CLOEXEC / O_NOCTTY are hygiene; with O_NONBLOCK the open of a fifo
+    // returns at once. Every check below runs on `fd`.
+    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
         if (errno == ELOOP)
             return refuse("path is a symlink; refusing (provide a real regular file)");
@@ -581,6 +615,10 @@ std::optional<std::string> load_control_token_file(const std::string& path,
     // Owner must be the current effective uid.
     if (st.st_uid != ::geteuid())
         return refuse_fd("file is not owned by the current (effective) user");
+    const auto read_some = [&](char* buf, size_t len) {
+        return static_cast<long long>(::read(fd, buf, len));
+    };
+#endif
 
     // Bounded size (a token file is tiny; refuse anything absurd before reading).
     if (st.st_size > 4096)
@@ -591,7 +629,7 @@ std::optional<std::string> load_control_token_file(const std::string& path,
     {
         char rbuf[512];
         for (;;) {
-            ssize_t n = ::read(fd, rbuf, sizeof(rbuf));
+            const long long n = read_some(rbuf, sizeof(rbuf));
             if (n < 0) {
                 if (errno == EINTR) continue;
                 return refuse_fd(std::string("cannot read file (") +
@@ -603,7 +641,11 @@ std::optional<std::string> load_control_token_file(const std::string& path,
                 return refuse_fd("token file is implausibly large (>4096 bytes)");
         }
     }
+#if defined(_WIN32)
+    ::_close(fd);
+#else
     ::close(fd);
+#endif
 
     // Trim surrounding ASCII whitespace (a trailing newline is expected).
     auto is_ws = [](unsigned char c) {
@@ -625,7 +667,6 @@ std::optional<std::string> load_control_token_file(const std::string& path,
             return refuse("token contains a non-printable/non-ASCII character");
     }
     return token;   // never logged by this function
-#endif  // _WIN32
 }
 
 TripwireState tripwire_state() {

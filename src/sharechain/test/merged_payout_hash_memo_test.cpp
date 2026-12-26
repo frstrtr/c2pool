@@ -80,6 +80,19 @@ TEST(MergedPayoutHashMemo, CapacityZeroStoresNothingAndClearEmpties)
     EXPECT_EQ(st.misses, 2u);
 }
 
+TEST(MergedPayoutHashMemo, EveryFindCountsAsAHitOrAMiss)
+{
+    Memo m;
+    for (uint64_t i = 0; i < 3; ++i)
+        m.insert({h(i), 5, false}, h(100 + i));
+    for (int round = 0; round < 4; ++round)
+        for (uint64_t i = 0; i < 5; ++i)
+            EXPECT_EQ(m.find({h(i), 5, false}).has_value(), i < 3);
+    const auto st = m.stats();
+    EXPECT_EQ(st.hits, 12u);
+    EXPECT_EQ(st.misses, 8u);
+}
+
 TEST(MergedPayoutHashMemo, ThreadsSeeOnlyTheirKeysValue)
 {
     Memo m;
@@ -102,5 +115,7 @@ TEST(MergedPayoutHashMemo, ThreadsSeeOnlyTheirKeysValue)
     for (auto& x : th)
         x.join();
     EXPECT_EQ(bad.load(), 0);
-    EXPECT_GT(m.stats().hits, 0u);
+    // Every find counts once, as a hit or as a miss, however the threads ran.
+    const auto st = m.stats();
+    EXPECT_EQ(st.hits + st.misses, 4u * 4000u);
 }

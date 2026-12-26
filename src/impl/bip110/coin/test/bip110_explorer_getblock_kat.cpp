@@ -140,6 +140,8 @@ int run_header_chain_checks_kat();
 int run_utxo_resync_kat();
 // What a relayed transaction must meet (bip110_tx_admission_kat.cpp).
 int run_tx_admission_kat();
+// The ping after a won block; the stop's check (bip110_won_block_delivery_kat.cpp).
+int run_won_block_delivery_kat();
 
 int main()
 {
@@ -272,6 +274,7 @@ int main()
     g_fail += run_header_chain_checks_kat();
     g_fail += run_utxo_resync_kat();
     g_fail += run_tx_admission_kat();
+    g_fail += run_won_block_delivery_kat();
 
     if (g_fail == 0) std::printf("\nALL PASS: bip110 explorer retention + full-then-partial getblock"
                                  " + cmpct short ids + coin peer pool\n");

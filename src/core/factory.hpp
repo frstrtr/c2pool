@@ -592,21 +592,18 @@ private:
 
 				// #910: this is the ONE resolver in the outbound path, and it
 				// has just produced the answer the serializer needs. Memoise
-				// the A record against the configured host string so an
+				// the A record (the AAAA record when the name has no A, #965)
+				// against the configured host string so an
 				// `--addnode rov.p2p-spb.xyz:8999` seed is advertised to peers
 				// by its real address instead of being rewritten to 127.0.0.1
 				// in NetAddress::Write_IPV4. No second lookup is introduced,
 				// so the two paths cannot disagree; the memo is skipped
 				// automatically when the host is already a literal.
+				std::vector<io::ip::tcp::endpoint> ordered;
 				for (const auto& entry : endpoints)
-				{
-					if (entry.endpoint().address().is_v4())
-					{
-						core::record_resolved_host(addr.address(),
-							entry.endpoint().address().to_string());
-						break;
-					}
-				}
+					ordered.push_back(entry.endpoint());
+				if (auto ip = core::wire_memo_address(ordered))
+					core::record_resolved_host(addr.address(), ip->to_string());
 
 				// Liveness re-check before chaining connect_socket. For the
 				// explicit-managed path `strong` is held by value here, so the
@@ -622,9 +619,6 @@ private:
 				// #965 Phase-3: the resolver already returns A AND AAAA (AF_UNSPEC);
 				// order them A/AAAA-interleaved, led by the family that last worked
 				// for this host. Single-family lists come back unchanged.
-				std::vector<io::ip::tcp::endpoint> ordered;
-				for (const auto& entry : endpoints)
-					ordered.push_back(entry.endpoint());
 				ordered = core::order_dial_endpoints(std::move(ordered),
 					core::preferred_dial_family(addr.address()));
 				connect_socket(std::move(ordered), addr, strong, weak_node, was_managed);

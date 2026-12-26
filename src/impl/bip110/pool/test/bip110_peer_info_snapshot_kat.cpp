@@ -304,6 +304,9 @@ int run_bip110_version_gate_checks();        // bip110_version_gate_kat.cpp
 int run_bip110_best_share_lock_checks();     // bip110_best_share_lock_kat.cpp
 int run_bip110_think_slot_checks();          // bip110_think_slot_kat.cpp
 int run_bip110_send_shares_lock_checks();    // bip110_send_shares_lock_kat.cpp
+int run_bip110_share_gate_checks();          // bip110_share_gate_kat.cpp
+int run_bip110_stop_for_teardown_checks();   // bip110_stop_for_teardown_kat.cpp
+int run_bip110_won_block_hold_checks();      // bip110_won_block_hold_kat.cpp
 
 int main()
 {
@@ -714,6 +717,9 @@ int main()
     g_fail += run_bip110_best_share_lock_checks();
     g_fail += run_bip110_think_slot_checks();
     g_fail += run_bip110_send_shares_lock_checks();
+    g_fail += run_bip110_share_gate_checks();
+    g_fail += run_bip110_stop_for_teardown_checks();
+    g_fail += run_bip110_won_block_hold_checks();
 
     if (g_fail == 0) std::printf("RESULT: PASS — peer-info feed reflects live "
                                  "sharechain peers; empty only when genuinely none.\n");

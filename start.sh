@@ -152,9 +152,17 @@ for a in "$@"; do
     prev="$a"
 done
 EXPLORER_API="http://127.0.0.1:${WEB_PORT}/api/explorer"
+# The node token that API needs: the node writes it to its data directory on
+# the first start. The node runs in this directory (cd below), so a relative
+# path is relative to it.
+TOKEN_FILE="${DATA_DIR_ARG:-${HOME:-.}/.c2pool}/web-admin.token"
+case "$TOKEN_FILE" in
+    /*) ;;
+    *) TOKEN_FILE="$DIR/$TOKEN_FILE" ;;
+esac
 
-# Explorer: explorer.py reads the node's /api/explorer surface, which answers
-# direct local requests only. c2pool-dash, c2pool-bip110 and c2pool-ltc serve
+# Explorer: explorer.py reads the node's /api/explorer surface, which is
+# local-only. c2pool-dash, c2pool-bip110 and c2pool-ltc serve
 # it by default; c2pool-ltc not with --no-explorer, or with "explorer: false"
 # in its config (no config: web.explorer = false in its TOML settings file,
 # below) and no --explorer. btc, dgb and bch do not serve it.
@@ -174,11 +182,11 @@ case "$COIN" in
                 EH=$(grep -E '^explorer_host:' "$CONFIG" 2>/dev/null | head -1 | awk '{print $2}' | tr -d '\r"'"'"'')
                 [ -n "$EH" ] && EXPLORER_BIND="$EH"
             fi
-            EXPLORER_ARGS=(--host "$EXPLORER_BIND" --web-port "$EXPLORER_PORT" --ltc-c2pool "$EXPLORER_API" --doge-c2pool "$EXPLORER_API")
+            EXPLORER_ARGS=(--host "$EXPLORER_BIND" --web-port "$EXPLORER_PORT" --ltc-c2pool "$EXPLORER_API" --doge-c2pool "$EXPLORER_API" --c2pool-token-file "$TOKEN_FILE")
         fi
         ;;
     dash|bip110)
-        EXPLORER_ARGS=(--coin "$COIN" --c2pool "$EXPLORER_API" --web-port "$EXPLORER_PORT")
+        EXPLORER_ARGS=(--coin "$COIN" --c2pool "$EXPLORER_API" --web-port "$EXPLORER_PORT" --c2pool-token-file "$TOKEN_FILE")
         ;;
     *)
         EXPLORER_NOTE="not available for $BIN_NAME (no explorer API)"
@@ -249,7 +257,9 @@ start_explorer() {
     command -v curl >/dev/null 2>&1 || i=120   # no curl: explorer.py retries itself
     while [ $i -lt 120 ]; do
         kill -0 "$node_pid" 2>/dev/null || return 0
-        if curl -s "${EXPLORER_API}/getblockchaininfo" 2>/dev/null | grep -q '"blocks"'; then
+        # curl reads the token from stdin, so it is in no process list.
+        if printf 'user = ":%s"\n' "$(cat "$TOKEN_FILE" 2>/dev/null)" \
+             | curl -s --noproxy '*' -K - "${EXPLORER_API}/getblockchaininfo" 2>/dev/null | grep -q '"blocks"'; then
             break
         fi
         sleep 2

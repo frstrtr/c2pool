@@ -46,6 +46,13 @@ std::string Scheduler::token_path() const
     return opt_.token_file.empty() ? q_.node.token_file : opt_.token_file;
 }
 
+std::string Scheduler::tokens_fingerprint() const
+{
+    std::string fp = TokenFile::fingerprint(token_path());
+    if (!opt_.admin_token_file.empty()) fp += " " + TokenFile::fingerprint(opt_.admin_token_file);
+    return fp;
+}
+
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 std::string Scheduler::belt(const std::string& s) const
@@ -924,8 +931,8 @@ void Scheduler::block_token(Item& it, const std::string& why)
 {
     it.retry.cls = RetryClass::TokenChange;
     it.retry.not_before.reset();
-    it.retry.token_fingerprint = TokenFile::fingerprint(token_path());
-    transition(it, State::BlockedToken, why + "; retries when the token file changes (or operator Retry)");
+    it.retry.token_fingerprint = tokens_fingerprint();
+    transition(it, State::BlockedToken, why + "; retries when a token file changes (or operator Retry)");
 }
 
 void Scheduler::block_node(Item& it, RetryClass cls, const std::string& why)
@@ -1028,10 +1035,10 @@ void Scheduler::act_blocked_not_armed(Item& it)
 
 void Scheduler::act_blocked_token(Item& it)
 {
-    const std::string fp = TokenFile::fingerprint(token_path());
+    const std::string fp = tokens_fingerprint();
     if (it.retry.token_fingerprint && fp == *it.retry.token_fingerprint) return;
     clear_retry_gate(it);
-    transition(it, State::Ready, "ready — the token file changed; retrying");
+    transition(it, State::Ready, "ready — a token file changed; retrying");
     act_waiting_or_ready(it);
 }
 

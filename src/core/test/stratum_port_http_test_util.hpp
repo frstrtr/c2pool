@@ -20,6 +20,8 @@
 
 #include <boost/asio.hpp>
 
+#include "web_local_auth_test_util.hpp"
+
 #include <core/web_server.hpp>
 
 namespace stratum_http_test {
@@ -216,10 +218,13 @@ inline Response exchange(const std::string& addr, uint16_t port, const std::stri
     return parse_response(c.read_all(timeout));
 }
 
+/// It carries the node token (core::test::give_node_token): what the web port
+/// answers a local request with it, the stratum port refuses.
 inline std::string request(const std::string& method, const std::string& target,
                            const std::string& extra_headers = {}, const std::string& body = {})
 {
-    std::string r = method + " " + target + " HTTP/1.1\r\nHost: test\r\n" + extra_headers;
+    std::string r = method + " " + target + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: "
+                  + core::test::node_token_header() + "\r\n" + extra_headers;
     if (!body.empty() || method == "POST")
         r += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
     return r + "\r\n" + body;
@@ -249,6 +254,7 @@ public:
             web->set_stratum_port(stratum_port);
             if (mode)
                 web->set_stratum_http_mode(*mode);
+            core::test::give_node_token(*web);
             configure(*web);
             if (web->start() && web->is_stratum_running())
                 break;

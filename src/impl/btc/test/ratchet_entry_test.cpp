@@ -1089,8 +1089,8 @@ TEST(BtcRatchetEntry, MainWiresTheJobSitesTheReadersAndTheTick)
         << "a job whose ratchet answer moved during its build is held";
 }
 
-// The submit mints with the pair frozen on the job at build time: the
-// create-share callback asks no ratchet, and the work source freezes the
+// The submit mints with the pair frozen on the job at build time: the mint
+// (deferred_mint_btc.hpp) and its callback in main_btc ask no ratchet, and the work source freezes the
 // share-fields callback's pair on the job.
 TEST(BtcRatchetEntry, SubmitMintsWithTheJobsFrozenPair)
 {
@@ -1099,9 +1099,10 @@ TEST(BtcRatchetEntry, SubmitMintsWithTheJobsFrozenPair)
     ASSERT_NE(begin, std::string::npos);
     auto end = main.find("work_source->set_", begin + 10);
     if (end == std::string::npos) end = main.size();
-    const std::string create = main.substr(begin, end - begin);
-    EXPECT_NE(create.find("= job.frozen_ref.share_version;"), std::string::npos);
-    EXPECT_NE(create.find("= job.frozen_ref.desired_version;"), std::string::npos);
+    const std::string mint = read_src(BTC_MINT_SRC);
+    EXPECT_NE(mint.find("= job.frozen_ref.share_version;"), std::string::npos);
+    EXPECT_NE(mint.find("= job.frozen_ref.desired_version;"), std::string::npos);
+    const std::string create = main.substr(begin, end - begin) + mint;
     EXPECT_EQ(create.find("get_share_version"), std::string::npos);
     EXPECT_EQ(create.find("ratchet_entry"), std::string::npos);
     EXPECT_EQ(create.find("auto_ratchet"), std::string::npos);

@@ -350,6 +350,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # that ends lets the next tick dial (real sockets on 127.0.0.1). Same
     # folding rule.
     #
+    # won_block_delivery_test.cpp: a won LTC or DOGE block at the stop: the
+    # ping after it, the answers to requests for it (getblocktxn; getdata of
+    # the type of the bytes sent, once), the drain ending at the last pong,
+    # the merged broadcaster's view of its slots, and main_ltc.cpp's relays
+    # and drain (read through C2POOL_IMPL_DIR). Same folding rule.
+    #
     # doge_p2p_raw_parser_test.cpp: NodeP2P with a raw (AuxPoW) parser: what
     # it cannot read is delivered by no standard-parse fallback. Same
     # folding rule.
@@ -646,7 +652,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # thread (abort past 30 s outside marked UTXO writes or past 300 s in all;
     # a stall line per check while it waits), writes held open by a test
     # thread, and main_ltc.cpp's wiring of the mark at each write to the LTC
-    # UTXO store, in the io pulse and in the external watchdog. Reads
+    # UTXO store and to the small DOGE set on the io thread, in the io pulse
+    # and in the external watchdog. Reads
     # main_ltc.cpp through C2POOL_IMPL_DIR. Same folding rule.
     #
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
@@ -693,6 +700,9 @@ if (BUILD_TESTING AND GTest_FOUND)
         compact_block_merkle_test.cpp
         compact_block_mweb_relay_test.cpp
         dashboard_found_block_test.cpp
+        # deferred_mint_ltc_test.cpp: a solve that finds the tracker's lock taken
+        # waits and becomes the same share; every solve is counted in one place.
+        deferred_mint_ltc_test.cpp
         desired_request_pacer_test.cpp
         desired_version_tally_test.cpp
         doge_auxpow_witness_test.cpp
@@ -703,6 +713,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         doge_mempool_validity_test.cpp
         doge_p2p_raw_parser_test.cpp
         coin_dial_in_flight_test.cpp
+        won_block_delivery_test.cpp
         doge_range_sync_test.cpp
         doge_schedule_witness_test.cpp
         doge_template_budget_test.cpp
@@ -813,6 +824,11 @@ if (BUILD_TESTING AND GTest_FOUND)
         script_verify_api_test.cpp
         segwit_none_value_test.cpp
         self_connection_ban_test.cpp
+        # share_gate_wiring_test.cpp: the share gate (core/share_gate.hpp) on
+        # the real node: its record is fed by the version handler, the share
+        # requests, the store, think() and the end of a link; main_ltc.cpp
+        # sets the gate before its io_context runs and the mint asks it.
+        share_gate_wiring_test.cpp
         one_link_per_peer_test.cpp
         # loopback_self_dial_test.cpp: a real node dials its own 127.0.0.1
         # listen address, once, 20 times, two at once; nothing is left and the

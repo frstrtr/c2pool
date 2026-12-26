@@ -26,6 +26,7 @@
 #include <nlohmann/json.hpp>
 
 #include <btclibs/util/strencodings.h>
+#include <core/test/web_local_auth_test_util.hpp>
 #include <core/pack.hpp>
 #include <core/web_server.hpp>
 
@@ -67,6 +68,7 @@ std::pair<unsigned, std::string> http_get(uint16_t port, const std::string& targ
     sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
     http::request<http::string_body> req{http::verb::get, target, 11};
     req.set(http::field::host, "127.0.0.1");
+    req.set(http::field::authorization, core::test::node_token_header());
     http::write(sock, req);
     beast::flat_buffer buffer;
     http::response<http::string_body> res;
@@ -190,6 +192,7 @@ struct Server {
             node = std::thread([this] { ioc.run(); });
         }
         ws.set_stratum_port(0);
+        core::test::give_node_token(ws);
         ws.start();
         port = ws.bound_port();
     }

@@ -2,6 +2,7 @@
 #include "SettingsStore.hpp"
 
 #include <QCoreApplication>
+#include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -22,6 +23,18 @@ constexpr int         DEFAULT_REFRESH_MS = 5000;
 constexpr const char* KEYCHAIN_SERVICE  = "c2pool Qt Control Panel";
 #endif
 
+// The settings file is its user's alone. True on Windows and macOS too, where
+// the settings are the user's registry and preferences.
+bool makeOwnerOnly(const QSettings& s)
+{
+#if defined(Q_OS_UNIX) && !defined(Q_OS_DARWIN)
+    return QFile::setPermissions(s.fileName(), QFile::ReadOwner | QFile::WriteOwner);
+#else
+    (void)s;
+    return true;
+#endif
+}
+
 } // namespace
 
 SettingsStore::SettingsStore(QObject* parent) : QObject(parent) {}
@@ -35,6 +48,13 @@ int SettingsStore::schemaVersion() const
 
 void SettingsStore::runMigrationsIfNeeded()
 {
+    {
+        // A file with secrets from before writeSecret() set its mode.
+        QSettings s;
+        s.beginGroup(QStringLiteral("secrets"));
+        if (!s.allKeys().isEmpty())
+            makeOwnerOnly(s);
+    }
     const int v = schemaVersion();
     if (v >= kSchemaVersion) return;
     if (v == 1) {
@@ -373,8 +393,9 @@ void SettingsStore::deleteSecret(const QString& key, std::function<void(bool)> c
 
 // QSettings-fallback implementation — kept for systems where
 // qtkeychain isn't available at build time. Stores plaintext under
-// [secrets/<profile>/<key>]; risk is documented at the schema level
-// so a future migration can transparently upgrade to keychain.
+// [secrets/<profile>/<key>] in the settings file, mode 0600 (Windows and
+// macOS: the user's registry and preferences); risk is documented at the
+// schema level so a future migration can transparently upgrade to keychain.
 
 void SettingsStore::readSecret(const QString& key,
                                std::function<void(QString, bool)> cb)
@@ -393,9 +414,25 @@ void SettingsStore::writeSecret(const QString& key, const QString& value,
                                 std::function<void(bool)> cb)
 {
     const QString path = secretsKey(activeProfile(), key);
-    QSettings{}.setValue(path, value);
+    QSettings s;
+#if defined(Q_OS_UNIX) && !defined(Q_OS_DARWIN)
+    // QSettings creates its file with the umask's mode and keeps the mode of
+    // one that exists: the file is there, and its user's alone, before the
+    // value is in it.
+    if (!QFile::exists(s.fileName())) {
+        s.setValue(path, QString());
+        s.sync();
+    }
+#endif
+    if (!makeOwnerOnly(s)) {
+        QTimer::singleShot(0, this, [cb]() { if (cb) cb(false); });
+        return;
+    }
+    s.setValue(path, value);
+    s.sync();
+    const bool ok = s.status() == QSettings::NoError;
     emit changed(path);
-    QTimer::singleShot(0, this, [cb]() { if (cb) cb(true); });
+    QTimer::singleShot(0, this, [cb, ok]() { if (cb) cb(ok); });
 }
 
 void SettingsStore::deleteSecret(const QString& key, std::function<void(bool)> cb)
