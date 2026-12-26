@@ -4,7 +4,7 @@ on:
   push:
     branches: ["master"]
   pull_request:
-    branches: ["master"]
+    branches: ["master", "release/**"]
     # Pull requests run CodeQL only when a C/C++ or CMake source (or this
     # file) changes. CodeQL is not a branch-protection or ruleset required
     # context, so a pull request outside these paths has no CodeQL run and

@@ -7,7 +7,7 @@ name: CI Required
 # aggregate) instead of 10, so path-filter skips no longer block merges.
 on:
   pull_request:
-    branches: [master]
+    branches: [master, release/**]
   # Merge queue: the four required gate contexts (dash-g1, dash-g3a, bch-g3a,
   # bch-g3b) must report on the queue's merge_group run. Their called workflows
   # skip their job there (a skipped job reports success under its full

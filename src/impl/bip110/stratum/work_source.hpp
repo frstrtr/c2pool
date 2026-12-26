@@ -23,6 +23,7 @@
 
 #include <core/stratum_work_source.hpp>
 #include <core/uint256.hpp>
+#include <pool/job_gate.hpp>   // pool::JobGate: no miners while the node still downloads shares
 
 #include <atomic>
 #include <cstdint>
@@ -248,6 +249,14 @@ public:
     // prev_share_hash (via get_best_share_hash_fn -> the generic stratum_server
     // seam); ref_hash_fn_ produces the coinbase ref commitment + frozen fields.
     void set_best_share_hash_fn(std::function<uint256()> fn) { best_share_hash_fn_ = std::move(fn); }
+
+    /// The share gate (core/share_gate.hpp). While `reason` is not empty a
+    /// login is refused with it and there is no template, so no job is sent.
+    void set_work_hold(const std::string& reason) { job_gate_.set_hold(reason); }
+    /// Asked when a job on no share is built; false: no job. Unset: it is built.
+    void set_chain_start_fn(std::function<bool()> fn) { job_gate_.set_chain_start_fn(std::move(fn)); }
+    // Both are left unset without the sharechain: every job is on no share then
+    // and is built.
     void set_ref_hash_fn(RefHashFn fn) { ref_hash_fn_ = std::move(fn); }
     // M3 PR-C F1b: the PPLNS-distributed coinbase producer (flag-ON only). Set from
     // main_bip110 INSIDE the --bip110-sharechain block alongside set_ref_hash_fn.
@@ -326,6 +335,7 @@ private:
 
     // M3 PR-C sharechain ref-commitment (flag-ON only; unset in M2). See setters.
     std::function<uint256()>     best_share_hash_fn_;   // sharechain tip -> job.prev_share_hash
+    ::pool::JobGate              job_gate_{"BIP110-STRATUM"};   // the share gate
     RefHashFn                    ref_hash_fn_;          // coinbase ref_hash + frozen fields
     PplnsFn                      pplns_fn_;             // F1b: PPLNS-distributed coinbase payouts (flag-ON only)
 

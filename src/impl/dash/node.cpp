@@ -249,6 +249,9 @@ void NodeImpl::add_verified_shares(HandleSharesData& data, NetService addr)
                     free_unadopted_shares(data.m_items), std::memory_order_relaxed);
                 data.m_raw_items.clear();
                 data.m_txs.clear();
+                // The request it answers ended without the share.
+                if (data.m_ask)
+                    m_share_gate.failed(*data.m_ask);
             }
             return;
         }
@@ -290,6 +293,9 @@ void NodeImpl::add_verified_shares(HandleSharesData& data, NetService addr)
         // Commit all shares atomically (one WriteBatch — crash-safe).
         if (!db_batch.empty() && m_storage && m_storage->is_available())
             m_storage->store_shares_batch(db_batch);
+
+        // The share gate: what came in, and whether the share asked for did.
+        m_share_gate.stored(addr, new_count > 0, data.m_ask, m_tracker.chain);
 
         if (new_count > 0)
         {
@@ -581,6 +587,7 @@ void NodeImpl::load_persisted_shares()
     m_best_share_hash =
         dash::mint::elect_best_share(m_tracker, m_best_share_hash, /*has_peers=*/false);
     publish_snapshot();
+    m_share_gate.loaded(m_tracker.chain, m_tracker.verified.size());
     if (!m_best_share_hash.IsNull())
         LOG_INFO << "[Pool] Seeded best share from persisted chain: "
                  << m_best_share_hash.GetHex().substr(0, 16);
@@ -913,6 +920,7 @@ void NodeImpl::run_think()
 
             needs_continue = m_tracker.m_think_needs_continue
                           || m_tracker.m_think_walk_needs_continue;
+            m_share_gate.examined(result.desired, /*complete=*/!needs_continue, m_tracker.chain);
 
             flush_verified_to_leveldb();
         } catch (const std::exception& e) {
@@ -1142,7 +1150,8 @@ bool NodeImpl::download_shares(peer_ptr peer, const uint256& target_hash)
     const auto peer_addr_for_log = peer->addr();
 
     request_shares(req_id, peer, hashes, parents, stops,
-        [this, weak_peer, target_hash, peer_addr_for_log, req_id]
+        [this, weak_peer, target_hash, peer_addr_for_log, req_id,
+         ask = m_share_gate.open(peer_addr_for_log, target_hash)]
         (dash::ShareReplyData reply)
         {
             m_pending_share_reqs.erase(req_id);
@@ -1150,6 +1159,7 @@ bool NodeImpl::download_shares(peer_ptr peer, const uint256& target_hash)
             if (reply.m_items.empty())
             {
                 // Empty reply = timeout, cancel, or peer had no match.
+                m_share_gate.failed(*ask);
                 const int fails = m_download_gate.on_empty(target_hash);
                 LOG_INFO << "[Pool] Share request empty for "
                          << target_hash.ToString().substr(0, 16)
@@ -1168,6 +1178,7 @@ bool NodeImpl::download_shares(peer_ptr peer, const uint256& target_hash)
             // X11 verify → tracker insert → run_think (verify/root + next
             // desired set).
             HandleSharesData data;
+            data.m_ask = ask;
             for (size_t idx = 0; idx < reply.m_items.size(); ++idx)
             {
                 if (idx < reply.m_raw_items.size())
@@ -1207,6 +1218,35 @@ bool NodeImpl::download_shares(peer_ptr peer, const uint256& target_hash)
             }
         });
     return true;
+}
+
+core::share_gate::Inputs NodeImpl::share_gate_inputs()
+{
+    return m_share_gate.inputs(m_peer_count.load(std::memory_order_relaxed),
+                               [this] { return best_share_hash(); });
+}
+
+core::share_gate::Inputs NodeImpl::share_gate_inputs(const TrackerReadGuard& held)
+{
+    return m_share_gate.inputs(m_peer_count.load(std::memory_order_relaxed),
+                               [this, &held] { return best_share_hash(held); });
+}
+
+void NodeImpl::ask_waited_shares()
+{
+    m_share_gate.ask_again([this](const std::optional<NetService>& named_by, const uint256& hash) {
+        peer_ptr peer;
+        if (named_by) {
+            const auto it = m_connections.find(*named_by);
+            if (it == m_connections.end())
+                return;
+            peer = it->second;
+        }
+        // The gate counts its own failures; the cycle's fail gate is for
+        // think()'s requests.
+        m_download_gate.fail_count.erase(hash);
+        download_shares(peer, hash);
+    });
 }
 
 void NodeImpl::note_advert_busy()
@@ -1338,6 +1378,11 @@ void NodeImpl::start_outbound_connections()
     }
 
     try_connect_peers();  // initial burst (--addnode/--connect seeds)
+    // An empty share store waits for the first of these peers (pool::StartHold):
+    // a dial takes the connect timeout at most, a silent link the handshake
+    // timeout.
+    m_share_gate.first_round(m_pending_outbound,
+                             core::DIAL_CONNECT_TIMEOUT + std::chrono::seconds(NEW_PEER_TIMEOUT_TIME));
 
     // Periodic maintenance — top up outbound peers every 30 seconds.
     m_connect_timer = std::make_unique<core::Timer>(m_context, true);
@@ -1597,6 +1642,10 @@ void NodeImpl::clean_tracker()
             clean_best_changed =
                 dash::think::clean_cycle_best_changed(best_at_entry, m_best_share_hash);
             publish_snapshot();
+            m_share_gate.examined(result.desired,
+                                  /*complete=*/!m_tracker.m_think_needs_continue
+                                      && !m_tracker.m_think_walk_needs_continue,
+                                  m_tracker.chain);
             flush_verified_to_leveldb();
         }
 
@@ -1674,8 +1723,13 @@ uint256 NodeImpl::best_share_hash()
                                             has_peers);
     std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
     if (!lock.owns_lock())
-        return snapshot_best_share();
+        return published_work_share(has_peers);
     return dash::mint::elect_best_share(m_tracker, m_best_share_hash, has_peers);
+}
+
+uint256 NodeImpl::verified_best_locked()
+{
+    return dash::mint::elect_best_share(m_tracker, m_best_share_hash, /*has_peers=*/true);
 }
 
 uint256 NodeImpl::best_share_hash(const TrackerReadGuard& held)
@@ -1684,9 +1738,9 @@ uint256 NodeImpl::best_share_hash(const TrackerReadGuard& held)
     assert(!is_compute_thread() &&
            "best_share_hash(guard) is for IO-side guards; the compute thread "
            "reads the tracker directly");
-    if (!held)
-        return snapshot_best_share();
     const bool has_peers = m_peer_count.load(std::memory_order_relaxed) > 0;
+    if (!held)
+        return published_work_share(has_peers);
     return dash::mint::elect_best_share(m_tracker, m_best_share_hash, has_peers);
 }
 
@@ -2086,6 +2140,12 @@ NodeImpl::LocalAddResult NodeImpl::add_local_share_ex(ShareType share, bool bloc
         // Local share: verify inline (p2pool: set_best_share → think verifies;
         // the inline attempt keeps the just-mint tip usable immediately).
         m_tracker.attempt_verify(hash);
+        // The first verified share of a chain is the best share at once, also
+        // for a reader that finds the tracker busy with the next think().
+        if (m_tracker.verified.size() == 1 && m_tracker.verified.contains(hash)) {
+            std::lock_guard<std::mutex> snap(m_snapshot_mutex);
+            m_snapshot.best_share = m_snapshot.verified_best = hash;
+        }
 
         if (m_storage && m_storage->is_available()) {
             std::vector<c2pool::storage::SharechainStorage::ShareBatchEntry> db_batch;

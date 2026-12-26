@@ -319,6 +319,33 @@ TEST(DashboardHookWiring, BtcBchDgbPassTheExternalIpSetting)
     }
 }
 
+// Every binary passes --web-local-auth / --web-local-host and the node token's
+// directory to its web server before it starts; the five with a settings file
+// read web.local_auth.
+TEST(DashboardHookWiring, EveryBinaryWiresTheLocalOnlyRoutes)
+{
+    for (const auto& b : kBinaries) {
+        const std::string code = wiring_code(b);
+        const std::string call =
+            "set_local_auth(core::web_local_auth_setting(), core::filesystem::config_path());";
+        const auto at = code.find(call);
+        ASSERT_NE(at, std::string::npos) << b.name;
+        EXPECT_EQ(code.find("set_local_auth(", at + 1), std::string::npos) << b.name;
+        const std::string start = b.name == "ltc" ? "web_server.start();"
+                                : b.name == "bch" ? "if (start_dashboard(web_server"
+                                                  : "if (web_server->start()";
+        const auto started = code.find(start);
+        ASSERT_NE(started, std::string::npos) << b.name;
+        EXPECT_LT(at, started) << b.name << ": the token is loaded after the web server started";
+        for (const char* text : {"\"--web-local-auth\"", "\"--web-local-host\"",
+                                 "core::parse_web_local_auth(argv[++i], core::web_local_auth_setting().mode)",
+                                 "core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)"})
+            EXPECT_NE(code.find(text), std::string::npos) << b.name << ": " << text;
+        EXPECT_EQ(code.find("if (rc.file_set(\"web.local_auth\"))") != std::string::npos, b.name != "bip110")
+            << b.name;
+    }
+}
+
 namespace {
 
 // The text of `function name(...) { ... }` in `src`, braces matched.

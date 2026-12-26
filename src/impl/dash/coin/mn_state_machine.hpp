@@ -623,6 +623,23 @@ public:
         return n;
     }
 
+    /// How many masternodes of `other`, a list as of the same block, are missing
+    /// here, stand at another place, differ in validity or in the payout script,
+    /// or are not in it.
+    size_t payment_queue_differences(const std::vector<std::pair<uint256, MNState>>& other) const
+    {
+        size_t n = 0, both = 0;
+        for (const auto& [h, o] : other) {
+            const auto it = m_entries.find(h);
+            if (it == m_entries.end()) { ++n; continue; }
+            ++both;
+            const MNState& e = it->second;
+            if (e.isValid != o.isValid || e.scriptPayout != o.scriptPayout
+                || (e.isValid && payee_score(e) != payee_score(o))) ++n;
+        }
+        return n + (m_entries.size() - both);
+    }
+
     /// Re-adopt what a persisted record carried for the SAME entries just
     /// load()ed from it: the height its ban state was measured at, and the
     /// possible later places. A resumed set must know what a continuous one

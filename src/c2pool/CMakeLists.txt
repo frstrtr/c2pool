@@ -559,12 +559,15 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # Also (22, bip110_stale_info_kat.cpp): the node's own orphan/DOA report
 # (stale_info): the ledger, and a real Node whose job after an orphan commits
 # 253 and whose share carries it.
+# Also (24, bip110_found_block_kat.cpp): a block solved by a share of the pool:
+# the finder's block and a peer's, relayed once and recorded once, on real Nodes.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
     bip110_relay_template_kat.cpp
     bip110_template_finality_kat.cpp
     bip110_round_split_kat.cpp
     bip110_stale_info_kat.cpp
+    bip110_found_block_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
     # (18) a real bip110::pool::Node behind the production sharechain seams.

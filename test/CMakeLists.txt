@@ -535,6 +535,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     target_compile_definitions(test_dash_node PRIVATE
         C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl")
 
+    # test_dash_share_gate.cpp: the share gate (core/share_gate.hpp) on the
+    # real node, work source and mint body, wired by pool/share_gate_wiring.hpp
+    # as main_dash.cpp does; DASHWorkSource needs dash_stratum.
+    target_sources(test_dash_node PRIVATE test_dash_share_gate.cpp)
+    target_link_libraries(test_dash_node PRIVATE dash_stratum)
+
     # Registered last: gtest_add_tests(... AUTO) reads the target's SOURCES
     # when it is called, so the TESTs of a file added to test_dash_node after
     # this line compile but never reach ctest. Every source of the target
@@ -827,6 +833,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         test_dash_tx_version_rules.cpp    # Dash Core v23.1.9 A: negative nVersion + payload-gate parity (vs the vendored dashd codec)
         test_dash_protx_mempool_eviction.cpp  # Dash Core v23.1.8 B.8: block-connect ProTx eviction
         test_dash_utxo_full.cpp           # S2: full UTXO set from a pinned snapshot (lane, open rule, pin, status)
+        test_dash_utxo_partial.cpp        # the partial set connects every block in order, or starts over
         test_dash_utxo_scan.cpp           # N1: GET /api/utxo/scan over the full set (rows, posture, tip moved, mempool)
         test_dash_mempool_probe.cpp       # GET /mempool_entry: one entry's template candidacy (fee-parity shadow)
         test_dash_min_relay_fee.cpp       # Dash Core v24.0.5 min relay fee at admission (KATs from Core's fee tests)
@@ -1163,6 +1170,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     add_executable(test_dash_mn_state test_dash_mn_state.cpp
                    test_dash_mn_diff_store.cpp
                    test_dash_pose_oracle_feeder.cpp
+                   test_dash_mn_replay_store.cpp
                    test_dash_replay_fold.cpp
                    test_dash_replay_run.cpp
                    test_dash_replay_quorum_seam.cpp

@@ -1860,6 +1860,160 @@ TEST(DashHeaderChainAnchor, AStoreBelowTheAnchorStartsFromItAndReachesTheLiveCha
     std::filesystem::remove_all(dir);
 }
 
+// ── Going back to a build with an earlier anchor. The later build left headers
+// from its own anchor on, which are on no chain through the earlier one. ──
+namespace {
+struct TwoAnchors {
+    static constexpr uint32_t kEarly = 40, kLate = 60, kTip = 80;
+    AnchoredNet n = make_anchored_net(kTip, kEarly);
+    DashChainParams early = n.params, late = n.params, none = n.params;
+    std::filesystem::path dir;
+    std::string db;
+
+    explicit TwoAnchors(const char* name)
+    {
+        late.fast_start_checkpoint->height = kLate;
+        late.fast_start_checkpoint->hash = n.hash[kLate];
+        none.fast_start_checkpoint.reset();
+        dir = std::filesystem::temp_directory_path() / (std::string("c2pool-hc-") + name + "-" + std::to_string(::getpid()));
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        db = (dir / "dash_headers").string();
+    }
+    ~TwoAnchors() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+
+    /// A run of the later build from its own anchor to the tip, with the headers
+    /// below that anchor it fetches for the quorums.
+    void run_late(uint32_t span)
+    {
+        HeaderChain hc(late, db);
+        ASSERT_TRUE(hc.init());
+        ASSERT_EQ(hc.height(), kLate);
+        const std::vector<BlockHeaderType> below(n.hdr.begin() + (kLate - span), n.hdr.begin() + kLate + 1);
+        if (span) ASSERT_EQ(hc.install_preanchor_span(n.hash[kLate], below), span);
+        resync_from_locator(hc, n, kTip);
+        ASSERT_EQ(hc.height(), kTip);
+    }
+    void run_early_to(uint32_t h)
+    {
+        HeaderChain hc(early, db);
+        ASSERT_TRUE(hc.init());
+        hc.add_headers({n.hdr.begin() + kEarly + 1, n.hdr.begin() + h + 1});
+        ASSERT_EQ(hc.height(), h);
+    }
+    size_t held(HeaderChain& hc, uint32_t from, uint32_t to) const
+    {
+        size_t c = 0;
+        for (uint32_t h = from; h <= to; ++h) c += hc.get_header(n.hash[h]).has_value();
+        return c;
+    }
+};
+} // namespace
+
+TEST(DashHeaderChainStepBack, AStoreOfALaterAnchorReachesTheLiveChain)
+{
+    TwoAnchors t("step-back");
+    ASSERT_NO_FATAL_FAILURE(t.run_late(15));
+    {
+        HeaderChain hc(t.early, t.db);
+        ASSERT_TRUE(hc.init());
+        EXPECT_EQ(hc.height(), TwoAnchors::kEarly) << "nothing below the later anchor's span is held";
+        EXPECT_EQ(t.held(hc, TwoAnchors::kEarly + 1, TwoAnchors::kTip), 0u);
+        resync_from_locator(hc, t.n, TwoAnchors::kTip);
+        EXPECT_EQ(hc.height(), TwoAnchors::kTip);
+        EXPECT_EQ(hc.tip()->hash, t.n.hash[TwoAnchors::kTip]);
+        EXPECT_TRUE(hc.is_synced());
+        // Every height answers with the block of the one chain.
+        for (uint32_t h = TwoAnchors::kEarly; h <= TwoAnchors::kTip; ++h) {
+            ASSERT_TRUE(hc.get_header_by_height(h).has_value()) << h;
+            EXPECT_EQ(hc.get_header_by_height(h)->hash, t.n.hash[h]) << h;
+        }
+    }
+    // And forward again: the later anchor is on that chain, nothing is lost.
+    HeaderChain hc(t.late, t.db);
+    ASSERT_TRUE(hc.init());
+    EXPECT_EQ(hc.height(), TwoAnchors::kTip);
+    EXPECT_EQ(t.held(hc, TwoAnchors::kEarly, TwoAnchors::kTip), TwoAnchors::kTip - TwoAnchors::kEarly + 1);
+}
+
+// The node had run the earlier build before, up to a block below the later
+// anchor. That chain is kept and goes on.
+TEST(DashHeaderChainStepBack, TheEarlierChainGoesOnWhereItStopped)
+{
+    for (const uint32_t stopped : {50u, TwoAnchors::kLate - 1}) {
+        SCOPED_TRACE(stopped);
+        TwoAnchors t("step-back-gap");
+        ASSERT_NO_FATAL_FAILURE(t.run_early_to(stopped));
+        ASSERT_NO_FATAL_FAILURE(t.run_late(0));
+        {
+            HeaderChain hc(t.early, t.db);
+            ASSERT_TRUE(hc.init());
+            EXPECT_EQ(hc.height(), stopped);
+            EXPECT_EQ(t.held(hc, TwoAnchors::kEarly, stopped), stopped - TwoAnchors::kEarly + 1);
+            EXPECT_EQ(t.held(hc, stopped + 1, TwoAnchors::kTip), 0u);
+        }
+        // Removed from the disk too, not only from memory.
+        {
+            HeaderChain raw(t.none, t.db);
+            ASSERT_TRUE(raw.init());
+            EXPECT_EQ(raw.height(), stopped);
+            EXPECT_EQ(t.held(raw, stopped + 1, TwoAnchors::kTip), 0u);
+        }
+        HeaderChain hc(t.early, t.db);
+        ASSERT_TRUE(hc.init());
+        resync_from_locator(hc, t.n, TwoAnchors::kTip);
+        EXPECT_EQ(hc.height(), TwoAnchors::kTip);
+        EXPECT_TRUE(hc.is_synced());
+    }
+}
+
+// A node that already went back with a build that keeps those headers stands
+// one block below the later anchor. Its tip is on the right chain; the headers
+// above it are not.
+TEST(DashHeaderChainStepBack, AChainThatEndedBelowTheLaterAnchorGoesOn)
+{
+    TwoAnchors t("step-back-stuck");
+    ASSERT_NO_FATAL_FAILURE(t.run_early_to(TwoAnchors::kLate - 1));
+    ASSERT_NO_FATAL_FAILURE(t.run_late(0));
+    {
+        core::LevelDBStore raw(t.db, core::LevelDBOptions{});
+        ASSERT_TRUE(raw.open());
+        const auto& below = t.n.hash[TwoAnchors::kLate - 1];
+        ASSERT_TRUE(raw.put("tip", std::vector<uint8_t>(below.data(), below.data() + 32)));
+    }
+    HeaderChain hc(t.early, t.db);
+    ASSERT_TRUE(hc.init());
+    EXPECT_EQ(hc.height(), TwoAnchors::kLate - 1);
+    resync_from_locator(hc, t.n, TwoAnchors::kTip);
+    EXPECT_EQ(hc.height(), TwoAnchors::kTip);
+}
+
+// The other direction: headers below the new anchor stay for lookups, and a
+// store whose tip record is gone finds its tip again.
+TEST(DashHeaderChainStepBack, HeadersBelowTheAnchorStayAndALostTipIsFound)
+{
+    TwoAnchors t("step-forward");
+    ASSERT_NO_FATAL_FAILURE(t.run_early_to(50));
+    {
+        HeaderChain hc(t.late, t.db);
+        ASSERT_TRUE(hc.init());
+        EXPECT_EQ(hc.height(), TwoAnchors::kLate);
+        EXPECT_EQ(t.held(hc, TwoAnchors::kEarly, 50), 11u);
+    }
+    TwoAnchors lost("lost-tip");
+    ASSERT_NO_FATAL_FAILURE(lost.run_early_to(70));
+    {
+        core::LevelDBStore raw(lost.db, core::LevelDBOptions{});
+        ASSERT_TRUE(raw.open());
+        ASSERT_TRUE(raw.remove("tip"));
+    }
+    HeaderChain hc(lost.early, lost.db);
+    ASSERT_TRUE(hc.init());
+    EXPECT_EQ(hc.height(), 70u);
+    resync_from_locator(hc, lost.n, TwoAnchors::kTip);
+    EXPECT_EQ(hc.height(), TwoAnchors::kTip);
+}
+
 namespace {
 // A fast-start anchor at height A that carries its pinned header with `bits`,
 // built on an arbitrary parent (the store never holds anything below it).

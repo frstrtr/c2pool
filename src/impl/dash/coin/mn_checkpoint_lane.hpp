@@ -388,6 +388,46 @@ public:
     /// terminal fail_closed behavior byte-identical.
     void set_gap_repair(MnGapRepairFn fn)        { m_gap_repair = std::move(fn); }
 
+    /// ── THE REPLAY STAYS WITH ITS STORE ───────────────────────────────────
+    /// The store behind set_gap_repair() folds the same blocks as this replay
+    /// and holds a masternode list that matched the root in every block. What
+    /// it has reached decides how far the replay may go:
+    ///   * it asks for no block above the store's height + its buffer, so the
+    ///     store drops no body and none is fetched twice for that reason;
+    ///   * at a block that needs a ban state, it waits for the store instead of
+    ///     asking the network;
+    ///   * before the set is published, the store's list settles the payment
+    ///     queue.
+    /// A store further away than its buffer is not waited for (a lost one starts
+    /// at the anchor), nor is one that reached no new height for stand_still_ms.
+    /// Optional: unset, the replay runs as it did without a store.
+    struct StoreProgress
+    {
+        uint32_t    height{0};          // the last block the store has folded
+        uint32_t    buffer{0};          // bodies it keeps ahead of that
+        int64_t     stand_still_ms{0};  // a longer stop is not a normal wait
+        int64_t     refetch_ms{0};      // when it asks again for a body
+        std::string waiting_for;        // for the log
+    };
+    using StoreProgressFn = std::function<std::optional<StoreProgress>()>;
+    void set_store_progress_fn(StoreProgressFn fn) { m_store_progress = std::move(fn); }
+
+    /// The store reached a new height: go on with whatever waited for it. Not
+    /// from inside the store's own call; post it.
+    void on_store_advanced() { resume_from_store(/*timer=*/false); }
+
+    /// Does this replay bring the body at `height`? Not below its cursor: it has
+    /// had that one and never asks again. Whatever it waits for the store with
+    /// is there, so a store that lacks such a body asks for it at once.
+    bool expects_body(uint32_t height) const
+    {
+        return m_state == State::Bridging && height >= m_next;
+    }
+    /// The block whose pre-block list the replay waits for (0 = none).
+    uint32_t waits_for_store_at() const { return m_store_wait_for.value_or(0); }
+    bool     publish_waits_for_store() const { return m_publish_waits; }
+    uint64_t store_waits() const { return m_store_waits; }
+
     /// ── THE MN-DIFF-STORE WRITE FEED (dashd-cut ARM) ──────────────────────
     /// Called with (block, height) the instant AFTER m_machine.apply_block()
     /// has folded a bridge block CLEANLY at the contiguous cursor — no gap, no
@@ -834,6 +874,11 @@ public:
         if (!m_tip_height) return;
         const uint32_t tip = m_tip_height();
         if (tip == 0) return;
+        if (m_store_wait_for || m_publish_waits
+            || (m_window_held && m_requested_through < m_next)) {
+            resume_from_store(/*timer=*/true);
+            return;
+        }
         // A peer that completes its handshake after the first pump is seen
         // here, within one service interval, not at the next tip change.
         if (maybe_arm_resume_fold(tip)) return;
@@ -889,6 +934,12 @@ public:
                    + std::to_string(m_anchor_height);
         if (!m_restore_settled && m_pending_restore && m_r7_defers > 0)
             return "restore-hold@h=" + std::to_string(m_pending_restore->cursor_height);
+        if (m_store_wait_for)
+            return "store@h=" + std::to_string(*m_store_wait_for);
+        if (m_publish_waits)
+            return "store@h=" + std::to_string(m_next - 1);
+        if (m_window_held && m_requested_through < m_next)
+            return "store-within-its-buffer@h=" + std::to_string(m_next);
         if (m_requested_through >= m_next)
             return "block-bodies@h=" + std::to_string(m_next) + ".."
                    + std::to_string(m_requested_through);
@@ -2231,6 +2282,7 @@ public:
         // silent-refusal defect class. Re-ask, then give up on THAT fold point
         // and carry on degraded rather than wedge.
         if (m_snapshot_pending && !tick_pending_fold()) return;
+        if (m_store_wait_for) { resume_from_store(/*timer=*/false); return; }
 
         // Cursor already at (or past) the tip: the bridge is complete. An
         // unfalsified resume is HELD by publish(); maybe_arm_resume_fold()
@@ -2245,7 +2297,7 @@ public:
         // mainnet), so "the cursor has not moved since the last pump" means a
         // getdata response was dropped. Re-request from the cursor rather than
         // waiting forever with no symptom other than "the arm never armed".
-        if (m_next == m_last_pump_next) {
+        if (m_next == m_last_pump_next && !m_window_held) {
             ++m_stalled_pumps;
             m_rerequest_from_cursor = true;
             if ((m_stalled_pumps % 5) == 0)
@@ -2313,7 +2365,9 @@ public:
             return;
         }
         // height == m_next: the head-of-line block just arrived. Apply it, then
-        // drain every contiguous body the staging buffer already holds.
+        // drain every contiguous body the staging buffer already holds. While
+        // the replay waits for the store, the block it waits with is staged.
+        if (m_store_wait_for) return;
         drain_from_cursor(block);
     }
 
@@ -2357,7 +2411,7 @@ public:
     /// synchronous (inline) getdata answer cannot re-enter it.
     void drain_loop()
     {
-        while (m_state == State::Bridging && !m_snapshot_pending) {
+        while (m_state == State::Bridging && !m_snapshot_pending && !m_store_wait_for) {
             auto it = m_stage.find(m_next);
             if (it == m_stage.end()) break;
             BlockType next = std::move(it->second);
@@ -2404,9 +2458,12 @@ public:
         // is valid by the same construction every other fold here relies on.
         // Returns true when a request is outstanding (replay PAUSED; the reply
         // resumes it and re-delivers this very block).
-        if (begin_revive_probe(block, height)) return;
+        // A block that waited for the store with a payee mismatch was applied
+        // already, all but its payment: it is judged again, not applied again.
+        if (!m_mismatch_waits && begin_revive_probe(block, height)) return;
 
-        auto r = m_machine.apply_block(block, height);
+        auto r = m_mismatch_waits ? *std::exchange(m_mismatch_waits, std::nullopt)
+                                  : m_machine.apply_block(block, height);
 
         // ── DIFF-STORE GAP REPAIR (dashd GetListForBlockInternal analogue,
         // evo/deterministicmns.cpp:778-870). A machine-level APPLY GAP was
@@ -2474,6 +2531,12 @@ public:
                         << m_ondemand_folds << "/" << m_ondemand_cap
                         << " on-demand budget is untouched.";
                     r = m_machine.apply_block(block, height);
+                }
+                // The store is on its way to that list: wait for it rather than
+                // ask the network for the same one.
+                else if (wait_for_store(block, height)) {
+                    m_mismatch_waits = r;
+                    return;
                 }
             }
         }
@@ -3428,6 +3491,7 @@ public:
         if (m_revive_probe_at == height - 1) return false;
         const auto cands = m_machine.unmeasured_revive_candidates(block, height);
         if (cands.empty()) return false;
+        if (wait_for_store(block, height)) return true;
 
         // ── STORE-FIRST (0-RTT, dashd GetListForBlockInternal). Before
         // spending a CAPPED network probe, ask the diff store for the list AS
@@ -4486,7 +4550,15 @@ public:
             return fail_closed("no block-request seam wired — the bridge cannot"
                                " fetch the blocks it must replay");
         }
-        const uint32_t end = std::min<uint32_t>(m_next + kWindow - 1, tip);
+        uint32_t end = std::min<uint32_t>(m_next + kWindow - 1, tip);
+        // The store keeps `buffer` bodies ahead of itself and drops the rest.
+        m_window_held = false;
+        if (store_at(m_next - 1) != StoreAt::Gone) {
+            const uint32_t room = m_store_height + m_store_buffer;
+            if (room < end) { end = room; m_window_held = true; }
+            // Nothing to ask for: a re-request that is due stays due.
+            if (end < m_next) return;
+        }
         // Ask only for heights not already asked for, so a 20k-block bridge
         // issues ~20k getdata rather than 20k x kWindow. A detected stall
         // (pump()) forces one re-request pass from the cursor; getdata for a
@@ -4539,6 +4611,108 @@ public:
         }
     }
 
+    // ── THE REPLAY STAYS WITH ITS STORE (see set_store_progress_fn) ───────
+    enum class StoreAt { Reached, Coming, Gone };
+
+    /// Where the store stands against the list as of `want`. `only_confirms`: the
+    /// list would change nothing that is known to be open, so a store that stands
+    /// still is given one repeated request for its next body, not its own limit.
+    StoreAt store_at(uint32_t want, bool only_confirms = false)
+    {
+        if (!m_store_progress) return StoreAt::Gone;
+        const auto p = m_store_progress();
+        if (!p) return StoreAt::Gone;
+        const int64_t now = m_now();
+        if (!m_store_seen || p->height != m_store_height) {
+            m_store_seen     = true;
+            m_store_moved_at = now;
+        }
+        m_store_height  = p->height;
+        m_store_buffer  = p->buffer;
+        m_store_lacks   = p->waiting_for;
+        if (p->height >= want) return StoreAt::Reached;
+        if (want - p->height > p->buffer) return StoreAt::Gone;
+        const int64_t limit = only_confirms ? p->refetch_ms : p->stand_still_ms;
+        return now - m_store_moved_at < limit ? StoreAt::Coming : StoreAt::Gone;
+    }
+
+    /// The block at `height` needs the list as of height - 1. TRUE: the store is
+    /// on its way there; the block is kept, and resume_from_store() applies it.
+    bool wait_for_store(const BlockType& block, uint32_t height)
+    {
+        if (store_at(height - 1) != StoreAt::Coming) return false;
+        m_stage.emplace(height, block);
+        m_store_wait_for    = height - 1;
+        m_store_wait_logged = false;
+        ++m_store_waits;
+        return true;
+    }
+
+    void resume_from_store(bool timer)
+    {
+        if (m_state != State::Bridging || m_snapshot_pending || m_draining) return;
+        if (m_store_wait_for) {
+            const uint32_t want = *m_store_wait_for;
+            const auto at = store_at(want);
+            if (at == StoreAt::Coming) {
+                // Most waits end within the same second. One line for a longer one.
+                if (timer && !std::exchange(m_store_wait_logged, true))
+                    LOG_INFO << "[MN-CKPT] replay at h=" << (want + 1)
+                             << " waits for the masternode store: it stands at h="
+                             << m_store_height << " and waits for " << m_store_lacks;
+                return;
+            }
+            if (at == StoreAt::Gone)
+                LOG_WARNING << "[MN-CKPT] the masternode store stands at h="
+                            << m_store_height << " and waits for " << m_store_lacks
+                            << ": the replay goes on from h=" << (want + 1)
+                            << " and asks the network";
+            m_store_wait_for.reset();
+            drain_staged_from_cursor();
+        }
+        if (m_state != State::Bridging || m_snapshot_pending || m_store_wait_for
+            || !m_tip_height) return;
+        const uint32_t tip = m_tip_height();
+        if (m_next > tip) { if (m_publish_waits) publish(tip); return; }
+        m_publish_waits = false;
+        if (m_window_held) request_window(tip);
+    }
+
+    /// The store's list as of the last replayed block decides the payment queue:
+    /// it matched the root in every block, and every payee was found in the
+    /// coinbase. FALSE: the store is on its way there, ask again.
+    bool settle_from_store()
+    {
+        const uint32_t as_of = m_next - 1;
+        const size_t   open  = m_machine.uncertain_places();
+        const auto     at    = store_at(as_of, /*only_confirms=*/open == 0);
+        if (at == StoreAt::Coming) return false;
+        std::string why = "it does not follow this replay";
+        if (at == StoreAt::Reached && m_gap_repair) {
+            auto rep = m_gap_repair(as_of);
+            if (rep.ok && !rep.entries.empty() && rep.as_of == as_of) {
+                const size_t moved = m_machine.payment_queue_differences(rep.entries);
+                if (open != 0 || moved != 0) {
+                    LOG_WARNING << "[MN-CKPT] payment queue as of h=" << as_of
+                                << " taken from the masternode store: " << open
+                                << " masternode(s) had more than one possible"
+                                   " place, " << moved << " differ";
+                    m_machine.load(std::move(rep.entries), as_of);
+                    m_machine.mark_ban_state_measured(as_of);
+                }
+                return true;
+            }
+            why = rep.error.empty() ? "refused" : rep.error;
+        }
+        LOG_WARNING << "[MN-CKPT] payment queue as of h=" << as_of << " not checked"
+                       " against the masternode store, which has no list (" << why << "): "
+                    << (open == 0 ? std::string("every place in it is certain")
+                                  : std::to_string(open) + " masternode(s) have more than"
+                                    " one possible place, no template is served while one"
+                                    " of them is first");
+        return true;
+    }
+
     void publish(uint32_t bridged_to)
     {
         if (!m_publish) {
@@ -4578,6 +4752,12 @@ public:
             }
             m_status = "resume HOLD at h=" + std::to_string(m_restored_at)
                        + ": restored set awaiting its first falsification";
+            return;
+        }
+        // The store's list settles the payment queue before anybody is paid.
+        m_publish_waits = !settle_from_store();
+        if (m_publish_waits) {
+            m_status = "waiting for the masternode store at h=" + std::to_string(m_next - 1);
             return;
         }
         // Last chance for the wholesale PoSe fold: this is the cursor ==
@@ -4927,6 +5107,12 @@ public:
         // range; a re-arm replays the same heights from the anchor, so any body
         // staged by the previous attempt is stale and must not be inherited.
         m_stage.clear();
+        m_store_seen            = false;
+        m_store_wait_for.reset();
+        m_mismatch_waits.reset();
+        m_window_held           = false;
+        m_publish_waits         = false;
+        m_store_waits           = 0;
         m_draining              = false;
         m_last_wait_log         = 0;
         m_last_reqfail_logged   = 0;   // #138: same class as m_last_wait_log —
@@ -5183,6 +5369,19 @@ public:
     // measured ~1000x fold throttle. Retained state only — it changes WHEN a
     // body is applied, never WHAT apply_block derives.
     std::map<uint32_t, BlockType> m_stage;
+    // The store behind m_gap_repair, as store_at() last saw it.
+    StoreProgressFn         m_store_progress;
+    bool                    m_store_seen{false};
+    uint32_t                m_store_height{0};
+    uint32_t                m_store_buffer{0};
+    int64_t                 m_store_moved_at{0};
+    std::string             m_store_lacks;
+    std::optional<uint32_t> m_store_wait_for;       // the list this block needs
+    bool                    m_store_wait_logged{false};
+    std::optional<MnStateMachine::ApplyResult> m_mismatch_waits;   // of that block
+    bool                    m_window_held{false};   // heights not asked for yet
+    bool                    m_publish_waits{false};
+    uint64_t                m_store_waits{0};
     bool     m_draining{false};          // re-entrancy guard for the drain loop
     size_t   m_stage_peak{0};            // telemetry: high-water reorder depth
     uint32_t m_last_wait_log{0};

@@ -12,6 +12,7 @@
 //     from apiOnlineForStatus(httpStatus); MainWindow::refreshCurrentPage
 //     probes /uptime when pageRefreshQueriesApi(idx) is false;
 //     MainWindow::updateDaemonState reads externalDaemonStateText.
+//   * the node token: test_node_token.cpp.
 // Qt-free, runs headless.
 
 #include "../src/ApiReachability.hpp"
@@ -22,6 +23,8 @@
 #include <string>
 
 using namespace c2pool_qt;
+
+int nodeTokenFailures();   // test_node_token.cpp
 
 namespace {
 
@@ -104,6 +107,8 @@ int main()
 
     std::printf("call sites\n");
     checkCallSites();
+
+    failures += nodeTokenFailures();
 
     std::printf("%s (%d failure(s))\n", failures == 0 ? "OK" : "FAILED", failures);
     return failures == 0 ? 0 : 1;

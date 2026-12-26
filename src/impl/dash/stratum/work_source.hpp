@@ -63,6 +63,8 @@
 #include <impl/dash/coin/serve_gate_ledger.hpp>  // coin::ServeGateLedger — cumulative cross-restart never-a-reject accounting
 #include <impl/dash/coin/serve_gate_persist.hpp> // cross-restart cumulative accounting + QC-NULL-SERVE counters
 #include <impl/dash/coin/embedded_shadow_compare.hpp> // coin::EmbeddedShadowCompare — OBSERVE-only serve-vs-dashd diff
+#include <pool/job_gate.hpp>   // pool::JobGate: no miners while the node still downloads shares
+
 #include <impl/dash/stratum/get_work.hpp>       // dash::stratum::get_work() fused capstone
 
 #include <atomic>
@@ -565,6 +567,13 @@ public:
     /// hash. Called once at startup from main_dash.cpp after the DASH
     /// ShareTracker is constructed.
     void set_best_share_hash_fn(std::function<uint256()> fn);
+
+    /// The share gate (core/share_gate.hpp). While `reason` is not empty a
+    /// login is refused with it and there is no template, so no job is sent.
+    void set_work_hold(const std::string& reason) { job_gate_.set_hold(reason); }
+    /// Asked when a job on no share is built; false: no job. Unset: it is built.
+    void set_chain_start_fn(std::function<bool()> fn) { job_gate_.set_chain_start_fn(std::move(fn)); }
+    std::string authorize_refusal(const std::string& /*username*/) const override { return job_gate_.reason(); }
 
     /// Best-share (highest-difficulty pseudoshare) reporter. Fired from
     /// record_best_pseudoshare for EVERY accepted submission with the actual
@@ -1165,6 +1174,7 @@ private:
     std::map<std::string, core::stratum::WorkerInfo> workers_;
 
     // Best-share callback (from ShareTracker). Empty until wired.
+    pool::JobGate               job_gate_{"DASH-STRATUM"};
     mutable std::mutex          best_share_mutex_;
     std::function<uint256()>    best_share_hash_fn_;
 

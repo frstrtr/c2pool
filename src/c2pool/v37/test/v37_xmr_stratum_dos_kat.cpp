@@ -172,6 +172,20 @@
 //   SD53 the ordered stop with shares that wait for a hash and one that is
 //        tried after it: each is named once (take_over); one that claims a
 //        Monero block has one try more
+//   SD54 a login that came while the loop stood in another miner's check (test
+//        clock): its socket is read before the login limit is applied to it, so
+//        it is answered: no login timeout, no ban
+//   SD55 ... two of them, and the first one's login stands still for longer than
+//        the limit: each is read right before its own verdict, and a younger
+//        connection whose login came meanwhile is answered too
+//   SD56 a login that came while another one stood still in the reading of the
+//        same pass is answered too
+//   SD57 a connection that sent nothing, one whose login has no end of line, and
+//        one that sent a whole line of another kind are closed at the limit and
+//        banned; one that ended itself is closed: no login timeout, no ban
+//   SD58 a login that is read at its limit while the template source has no job
+//        is parked: no login timeout and no ban, now or in a later pass; it is
+//        answered once there is a job
 // (The verification times, bounds and waits in SD9-SD53 are test inputs.)
 // Nonzero exit on any failure.
 // ===========================================================================
@@ -236,9 +250,10 @@ struct Templates final : strat::ITemplateSource {
     std::atomic<bool> gone{false};                            // the templates of the jobs given out are not held any more
     std::atomic<std::uint32_t> gone_upto{0};                  // ... of these ids: gone, but for a submit that holds its job
     std::atomic<bool> later{false};                           // a share that could not be hashed may be tried again
+    std::atomic<bool> none{false};                            // there is no job now: a login waits for one
     bool get_job(std::uint32_t extra_nonce, strat::TemplateJob& out) override {
         ++reads;
-        return fill(extra_nonce, out);
+        return !none.load() && fill(extra_nonce, out);
     }
     bool fill(std::uint32_t extra_nonce, strat::TemplateJob& out) const {
         out.blob.assign(76, 0);
@@ -457,6 +472,27 @@ struct Rig {
         const std::string r = read_line(fd, kEventLimitMs);
         if (reply) *reply = r;
         return field_of(r, "job_id");
+    }
+    // Connect from `src` and send nothing; the loop has accepted it at the clock of now. -1: it did not come.
+    int dial(const char* src) {
+        const std::uint64_t before = L.stats().connections;
+        const int fd = dial_from(src, L.bound_port());
+        if (fd < 0 || wait_for_event([&] { return L.stats().connections == before + 1; })) return fd;
+        ::close(fd);
+        return -1;
+    }
+    // The loop held in the check of one share of `fd` until ver.allow lets it end. What comes meanwhile lies unread: the
+    // sockets of this pass were read before the check.
+    bool hold(int fd, const std::string& jid) {
+        ver.allow(0);
+        send_line(fd, submit_req(500, jid, 5000));
+        return wait_for_event([&] { return ver.hashes.load() == 1; });
+    }
+    // `bytes` sent on `fd`, and all of them lie in the socket here.
+    bool lies(int fd, const std::string& bytes) {
+        if (fd < 0) return false;
+        send_raw(fd, bytes);
+        return wait_for_event([&] { return arrived(fd); });
     }
     // The intake stop while the loop is held in the first verification of the submits of `queued` (the newest of them):
     // they are read and queued first, `meanwhile` runs (what it sends stays in the sockets), the stop is asked for, and
@@ -3004,6 +3040,233 @@ int main() {
               "first " + first + "second " + second + "tries " + std::to_string(R.ver.tries.load()));
         R.L.stop();
         if (fd >= 0) ::close(fd);
+    }
+
+    // ── SD54 a login that lies unread at its limit (test clock) ─────────────
+    // The loop is held in the check of another miner's share by the leg's hand (Rig::hold). The login comes meanwhile, and
+    // the clock goes 100 ms past the limit of the options, as in SD12. A login judged late shows as a login timeout, a ban
+    // and a closed socket; one that was read shows as a reply with a job.
+    {
+        const auto o = opts();
+        Rig R(o);
+        std::atomic<int> at{0};
+        const auto base = Clock::now();
+        R.L.set_now_fn([&] { return base + std::chrono::milliseconds(at.load()); });
+        check("SD54 listener up (defaults, test clock)", R.up());
+        int fa = -1;
+        const std::string ja = R.login(fa, "127.0.0.61", "");
+        const int fb = R.dial("127.0.0.62");
+        const bool held = R.hold(fa, ja);
+        const bool unread = R.lies(fb, login_req("") + "\n");
+        at = o.login_timeout_ms + 100;
+        R.ver.allow(-1);
+        const std::string told = read_line(fb, kEventLimitMs);
+        const int ok = answered(fb, 501, field_of(told, "job_id"), 5001, 1, "");
+        R.L.stop();
+        const auto s = R.L.stats();
+        check("SD54 a login that came while the loop stood in a check, its limit past since: it is read before the limit is "
+              "applied and answered, and its session works; no login timeout, no ban",
+              !ja.empty() && held && unread && !field_of(told, "job_id").empty() && ok == 1 && s.login_timeouts == 0 &&
+                  s.bans == 0,
+              "told='" + told.substr(0, 40) + "' share=" + std::to_string(ok) + " timeouts=" +
+                  std::to_string(s.login_timeouts) + " bans=" + std::to_string(s.bans));
+        for (const int fd : {fa, fb})
+            if (fd >= 0) ::close(fd);
+    }
+
+    // ── SD55 two of them, the first login standing still (test clock) ───────
+    // Held as in SD54; then the first login stands in the login hook until the gate opens. The clock: two connect at 0, a
+    // younger one 100 ms before their limit (as SD6: still open). 100 ms past it the two are late and the younger one is
+    // not. While the first login stands, the younger one's login comes and the clock goes on by as much again: so the first
+    // login has stood for longer than the limit, and the younger one is past its own.
+    {
+        const auto o = opts();
+        const int early = o.login_timeout_ms - 100, past = o.login_timeout_ms + 100;
+        Gate gate;   // its hook is the login hook here: a call a login
+        Rig R(o);
+        std::atomic<int> at{0};
+        const auto base = Clock::now();
+        R.L.set_now_fn([&] { return base + std::chrono::milliseconds(at.load()); });
+        R.L.set_login_hook([&](const std::string&, const std::string&) {
+            gate.hook();
+            return o2::StratumListener::LoginDecision{};
+        });
+        check("SD55 listener up (defaults, test clock, the login hook)", R.up());
+        int fa = -1;
+        const std::string ja = R.login(fa, "127.0.0.61", "");
+        const int f1 = R.dial("127.0.0.62"), f2 = R.dial("127.0.0.63");
+        at = early;
+        const int f3 = R.dial("127.0.0.64");
+        const bool held = R.hold(fa, ja);
+        const bool unread = R.lies(f1, login_req("") + "\n") && R.lies(f2, login_req("") + "\n");
+        at = past;
+        gate.shut = true;
+        R.ver.allow(-1);
+        const bool stands = wait_for_event([&] { return gate.calls.load() == 2; });   // the first call: the miner's login
+        const bool young = R.lies(f3, login_req("") + "\n");
+        at = 2 * past;
+        gate.shut = false;
+        const std::string r1 = read_line(f1, kEventLimitMs), r2 = read_line(f2, kEventLimitMs),
+                          r3 = read_line(f3, kEventLimitMs);
+        R.L.stop();
+        const auto s = R.L.stats();
+        check("SD55 two late logins, the first one standing still in its turn for longer than the limit: both are answered, "
+              "and so is a younger connection's that came meanwhile; no login timeout, no ban",
+              !ja.empty() && held && unread && stands && young && !field_of(r1, "job_id").empty() &&
+                  !field_of(r2, "job_id").empty() && !field_of(r3, "job_id").empty() && s.login_timeouts == 0 && s.bans == 0,
+              "first='" + r1.substr(0, 40) + "' second='" + r2.substr(0, 40) + "' younger='" + r3.substr(0, 40) +
+                  "' timeouts=" + std::to_string(s.login_timeouts) + " bans=" + std::to_string(s.bans));
+        for (const int fd : {fa, f1, f2, f3})
+            if (fd >= 0) ::close(fd);
+    }
+
+    // ── SD56 a login behind one that stands still (test clock) ──────────────
+    // Held as in SD54 while the second connection's login comes. Nobody is late then: the next pass reads that login, and it
+    // stands in the login hook until the gate opens. The first connection's login comes meanwhile, when this pass has
+    // looked at its socket already, and the clock goes 100 ms past the limit of both.
+    {
+        const auto o = opts();
+        Gate gate;   // as in SD55
+        Rig R(o);
+        std::atomic<int> at{0};
+        const auto base = Clock::now();
+        R.L.set_now_fn([&] { return base + std::chrono::milliseconds(at.load()); });
+        R.L.set_login_hook([&](const std::string&, const std::string&) {
+            gate.hook();
+            return o2::StratumListener::LoginDecision{};
+        });
+        check("SD56 listener up (defaults, test clock, the login hook)", R.up());
+        int fa = -1;
+        const std::string ja = R.login(fa, "127.0.0.61", "");
+        const int f1 = R.dial("127.0.0.62"), f2 = R.dial("127.0.0.63");
+        const bool held = R.hold(fa, ja);
+        const bool unread = R.lies(f2, login_req("") + "\n");
+        gate.shut = true;
+        R.ver.allow(-1);
+        const bool stands = wait_for_event([&] { return gate.calls.load() == 2; });   // the first call: the miner's login
+        const bool behind = R.lies(f1, login_req("") + "\n");
+        at = o.login_timeout_ms + 100;
+        gate.shut = false;
+        const std::string r1 = read_line(f1, kEventLimitMs), r2 = read_line(f2, kEventLimitMs);
+        R.L.stop();
+        const auto s = R.L.stats();
+        check("SD56 a login that came while another one stood still in the same pass, its limit past since: both are "
+              "answered; no login timeout, no ban",
+              !ja.empty() && held && unread && stands && behind && !field_of(r1, "job_id").empty() &&
+                  !field_of(r2, "job_id").empty() && s.login_timeouts == 0 && s.bans == 0,
+              "behind='" + r1.substr(0, 40) + "' standing='" + r2.substr(0, 40) + "' timeouts=" +
+                  std::to_string(s.login_timeouts) + " bans=" + std::to_string(s.bans));
+        for (const int fd : {fa, f1, f2})
+            if (fd >= 0) ::close(fd);
+    }
+
+    // ── SD57 no login at the limit (test clock) ─────────────────────────────
+    // Held as in SD54, the clock 100 ms past the limit of four connections: one sends nothing, one a login without the end
+    // of its line, one ends its side, one sends the keepalive of SD15, a whole line that needs no login: its reply says that
+    // the line was read before the limit was applied. The log says which verdict each has: "BANNED for" by the limit,
+    // "closed: peer closed" by its own end.
+    {
+        const auto o = opts();
+        Rig R(o);
+        std::atomic<int> at{0};
+        const auto base = Clock::now();
+        R.L.set_now_fn([&] { return base + std::chrono::milliseconds(at.load()); });
+        check("SD57 listener up (defaults, test clock)", R.up());
+        int fa = -1;
+        const std::string ja = R.login(fa, "127.0.0.61", "");
+        const int f2 = R.dial("127.0.0.62"), f3 = R.dial("127.0.0.63"), f4 = R.dial("127.0.0.64"),
+                  f5 = R.dial("127.0.0.65");
+        const bool held = R.hold(fa, ja);
+        const bool half = R.lies(f3, login_req(""));   // no "\n"
+        const bool other =
+            R.lies(f5, std::string(R"({"id":502,"jsonrpc":"2.0","method":"keepalived","params":{"id":"1"}})") + "\n");
+        bool ended = false;
+        if (f4 >= 0) {
+            ::shutdown(f4, SHUT_WR);
+            ended = wait_for_event([&] { return arrived(f4); });   // the end takes its place in the count of what is sent
+        }
+        at = o.login_timeout_ms + 100;
+        R.ver.allow(-1);
+        // closed by the listener, and a new connection from the same address is refused
+        const auto out = [&](int fd, const char* src) {
+            if (fd < 0 || !closed_within(fd, kEventLimitMs)) return false;
+            const int again = dial_from(src, R.L.bound_port());
+            const bool refused = again >= 0 && closed_within(again, kEventLimitMs);
+            if (again >= 0) ::close(again);
+            return refused;
+        };
+        const bool out2 = out(f2, "127.0.0.62"), out3 = out(f3, "127.0.0.63");
+        const std::string alive = read_line(f5, kEventLimitMs);
+        const bool out5 = out(f5, "127.0.0.65");
+        const bool closed4 = f4 >= 0 && closed_within(f4, kEventLimitMs);
+        int back = -1;
+        const bool served = !R.login(back, "127.0.0.64", "").empty();
+        R.L.stop();
+        const auto s = R.L.stats();
+        const std::vector<std::string> log = R.L.drain_log();
+        const auto said = [&](int client, const char* what) {   // the log lines of one connection, numbered as they came
+            const std::string who = "client " + std::to_string(client) + " (";
+            int k = 0;
+            for (const std::string& l : log)
+                if (l.rfind(who, 0) == 0 && l.find(what) != std::string::npos) ++k;
+            return k;
+        };
+        check("SD57 a connection that sent nothing is closed at the limit, and its address is refused",
+              !ja.empty() && held && out2 && said(2, " BANNED for ") == 1,
+              "banned=" + std::to_string(said(2, " BANNED for ")) + (out2 ? " refused" : " not refused"));
+        check("SD57 a login without the end of its line is none: closed at the limit, and its address is refused",
+              held && half && out3 && said(3, " BANNED for ") == 1,
+              "banned=" + std::to_string(said(3, " BANNED for ")) + (out3 ? " refused" : " not refused"));
+        check("SD57 a whole line that is no login is answered and spares nobody: closed at the limit, and its address is "
+              "refused",
+              held && other && reply_to(alive, 502) && !is_error(alive) && out5 && said(5, " BANNED for ") == 1,
+              "told='" + alive.substr(0, 60) + "' banned=" + std::to_string(said(5, " BANNED for ")) +
+                  (out5 ? " refused" : " not refused"));
+        check("SD57 one that ended itself is closed as such: no login timeout is counted beside the bans of the log, none of "
+              "them is its own, and a login from its address is answered",
+              held && ended && closed4 && said(4, " closed: peer closed") == 1 && said(4, " BANNED for ") == 0 &&
+                  s.login_timeouts == count_lines(log, " BANNED for ") && served,
+              "timeouts=" + std::to_string(s.login_timeouts) + " bans=" + std::to_string(count_lines(log, " BANNED for ")) +
+                  " its own=" + std::to_string(said(4, " BANNED for ")) + (served ? " served" : " not served"));
+        for (const int fd : {fa, f2, f3, f4, f5, back})
+            if (fd >= 0) ::close(fd);
+    }
+
+    // ── SD58 a late login that finds no job (test clock) ────────────────────
+    // Held as in SD54; in the hold the source loses its job. The login is read at its limit then and parked. While one is
+    // parked each pass asks the source once, after the limit was applied: the second look from here on is of a later pass.
+    // A verdict on the parked one shows as a closed connection, and ends both waits.
+    {
+        const auto o = opts();
+        Rig R(o);
+        std::atomic<int> at{0};
+        const auto base = Clock::now();
+        R.L.set_now_fn([&] { return base + std::chrono::milliseconds(at.load()); });
+        check("SD58 listener up (defaults, test clock)", R.up());
+        int fa = -1;
+        const std::string ja = R.login(fa, "127.0.0.61", "");
+        const int fb = R.dial("127.0.0.62");
+        const bool held = R.hold(fa, ja);
+        const bool unread = R.lies(fb, login_req("") + "\n");
+        R.tpl.none = true;
+        at = o.login_timeout_ms + 100;
+        R.ver.allow(-1);
+        const auto shut = [&] { return R.L.stats().closed != 0; };
+        const bool parked = wait_for_event([&] { return R.L.stats().parked_logins == 1 || shut(); }) && !shut();
+        const int looks = R.tpl.reads.load();
+        const bool stays = wait_for_event([&] { return R.tpl.reads.load() >= looks + 2 || shut(); }) && !shut();
+        R.tpl.none = false;
+        const std::string told = read_line(fb, kEventLimitMs);   // the first line that it gets
+        R.L.stop();
+        const auto s = R.L.stats();
+        check("SD58 a login read at its limit while there is no job is parked, and no later pass applies the limit to it: no "
+              "login timeout, no ban; it is answered once there is a job",
+              !ja.empty() && held && unread && parked && stays && !field_of(told, "job_id").empty() &&
+                  s.parked_logins == 1 && s.login_timeouts == 0 && s.bans == 0,
+              "told='" + told.substr(0, 40) + "' parked=" + std::to_string(s.parked_logins) + " timeouts=" +
+                  std::to_string(s.login_timeouts) + " bans=" + std::to_string(s.bans));
+        for (const int fd : {fa, fb})
+            if (fd >= 0) ::close(fd);
     }
 
     std::printf("== v37_xmr_stratum_dos_kat: %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);

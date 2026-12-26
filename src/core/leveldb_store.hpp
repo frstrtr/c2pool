@@ -144,9 +144,13 @@ public:
     /// and value bytes in place, valid only during the call. The pass does
     /// not fill the block cache (a full-prefix scan must not evict the
     /// working set). Same return contract as for_each_prefix.
+    /// `from`: the key to begin at, that key included, for a scan that goes on
+    /// where it stopped. False if it is not under `prefix`: such a scan would
+    /// end at once and look complete.
     bool for_each_prefix_at(const Snapshot& at, const std::string& prefix,
                             const std::function<bool(std::string_view key,
-                                                     std::string_view value)>& fn);
+                                                     std::string_view value)>& fn,
+                            const std::string& from = {});
 
     void compact();
 

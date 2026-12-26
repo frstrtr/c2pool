@@ -284,10 +284,9 @@ and `core::obs::best_chainlock()`, `src/core/inject_ledger_obs.hpp`); nothing
 in template building, share validation or payout reads them, and the web
 thread takes no node lock to answer.
 
-**`GET /api/tx-inject/ledger`** (`src/core/http_session.cpp`). Loopback-only:
-the request must come straight from 127.0.0.1 / ::1 and carry none of
-`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`,
-`X-Forwarded-Proto`; otherwise `403 {"error":"tx-inject ledger is local-only"}`.
+**`GET /api/tx-inject/ledger`** (`src/core/http_session.cpp`). Local-only (see
+"Local-only routes" in the README): a direct loopback request with the node
+token; otherwise 403 with `"error":"tx-inject ledger is local-only"`.
 A build that has the route always answers `200`, so a client feature-detects it
 by the `404` of an older build. Every field is present on every answer; absent
 values are explicit `null`s.

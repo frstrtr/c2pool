@@ -7,14 +7,16 @@
 // transport, the clock, stdout/stderr and signal-aware sleeping.
 //
 //   c2wallet-qt-schedd [--queue PATH] [--node-url URL] [--token-file PATH]
-//                      [--poll-sec N] <command> [options]
+//                      [--admin-token-file PATH] [--poll-sec N] <command> [options]
 //
 // Commands: init, add, list, show, pause, resume, rm, requeue, retry,
 // set-max-fee, arm-policy (alias set-arm-policy), ack-alerts, status, run,
 // and the Scan & Plan commands scan, plan, preflight, watch (scan/ScanCli).
 // usage_text() is the reference. Rules the parser enforces:
-//   * there is no --token VALUE in any spelling (argv is world-readable): the
-//     token is only ever read from the 0600 --token-file by the runner;
+//   * there is no --token or --admin-token VALUE in any spelling (argv is
+//     world-readable): the control token is only ever read from the 0600
+//     --token-file by the runner, the node token from the 0600
+//     --admin-token-file by the node transport (AdminToken.hpp);
 //   * --node-url must be loopback http (Config.hpp);
 //   * auto-arm consent is recorded only by `arm-policy --auto-arm yes
 //     --consent "<text>"` (timestamped in the queue file); nothing defaults
@@ -25,6 +27,8 @@
 //     must be able to read the file back after the atomic rename).
 
 #include "Clock.hpp"
+#include "Config.hpp"
+#include "InjectQueue.hpp"
 #include "NodeApi.hpp"
 
 #include "../scan/RpcApi.hpp"
@@ -48,14 +52,18 @@ struct Env {
     std::ostream* out = nullptr;
     std::ostream* err = nullptr;
     const Clock* clock = nullptr;
-    // Build the node transport for a validated loopback URL (QtNodeApi in the
-    // daemon, a scripted fake in the KATs).
-    std::function<std::unique_ptr<NodeApi>(const std::string& url, std::string& why)> make_api;
+    // Build the node transport for a validated loopback URL and the node
+    // token's file (QtNodeApi in the daemon, a scripted fake in the KATs).
+    std::function<std::unique_ptr<NodeApi>(const std::string& url, const std::string& admin_token_file, std::string& why)>
+        make_api;
     // Wait up to `ms` between ticks; return early once a stop was requested.
     std::function<void(int64_t ms)> sleep_ms;
     std::function<bool()> stop_requested;
     // Used when --queue is not given (see default_queue_path()).
     std::string default_queue_path;
+    // Used when neither --admin-token-file nor the queue names one (see
+    // default_admin_token_file()).
+    std::string default_admin_token_file;
     // Scan & Plan (scan/ScanCli): the dashd JSON-RPC transport for a validated
     // loopback URL and a 0600 credentials file (QtRpcApi in the daemon and the
     // GUI, a scripted fake in the KATs); empty: the dashd source is refused.
@@ -64,13 +72,23 @@ struct Env {
     // The node transport for GET /api/utxo/scan: a long timeout (the node may
     // take up to 120 s) and aborted on stop_requested (the operator's cancel).
     // Empty: make_api. The scan commands poll stop_requested as their cancel.
-    std::function<std::unique_ptr<NodeApi>(const std::string& url, std::string& why)> make_scan_api;
+    std::function<std::unique_ptr<NodeApi>(const std::string& url, const std::string& admin_token_file, std::string& why)>
+        make_scan_api;
 };
 
 // $XDG_DATA_HOME/c2wallet-qt/companion/queue.json when XDG_DATA_HOME is an
 // absolute path, else <home of the effective uid from passwd>/.local/share/...
 // (the passwd home, not $HOME, so `sudo -u c2pool` lands on c2pool's queue).
 std::string default_queue_path();
+
+// <data-dir>/web-admin.token of a node run without --data-dir:
+// <home>/.c2pool/web-admin.token, the home as for the queue
+// (%APPDATA%\c2pool\web-admin.token on Windows).
+std::string default_admin_token_file();
+
+// The node token's file: --admin-token-file, else the queue's
+// node.admin_token_file, else the default.
+std::string admin_token_file_of(const Env& env, const CliOverrides& g, const NodeConfig& node);
 
 const char* usage_text();
 

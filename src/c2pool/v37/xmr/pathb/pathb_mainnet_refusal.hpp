@@ -21,6 +21,7 @@
 //                       3 follow_only_refusal (its first clause: the fence)
 //                       4 solo_refusal
 //                       5 arm_order_refusal
+//                       6 pool_template_refusal
 //
 // Header-only.
 // ---------------------------------------------------------------------------
@@ -66,7 +67,8 @@ inline std::string mode_refusal(const XmrNodeConfig& c) {
     if (std::string r = mainnet_refusal(c); !r.empty()) return r;
     if (std::string r = follow_only_refusal(c); !r.empty()) return r;
     if (std::string r = solo_refusal(c); !r.empty()) return r;
-    return arm_order_refusal(c);
+    if (std::string r = arm_order_refusal(c); !r.empty()) return r;
+    return pool_template_refusal(c);
 }
 
 }  // namespace c2pool::v37n::xmr::pathb_mode

@@ -87,6 +87,7 @@
 #include <impl/dash/coin/replay_quorum_bridge.hpp>
 #include <impl/dash/coin/historical_sml.hpp>
 #include <impl/dash/coin/dkg_commitments.hpp>
+#include <impl/dash/coin/vendor/opkey_conversions.hpp>
 #include <impl/dash/coin/vendor/quorum_rotation_info.hpp>
 #include <impl/dash/coin/vendor/simplifiedmns.hpp>
 #include <impl/dash/coin/vendor/smldiff.hpp>
@@ -176,9 +177,10 @@ struct PoseOracleIo
     /// Run `fn` on a LATER io turn (long catch-up yields between batches).
     std::function<void(std::function<void()>)> post;
     std::function<uint64_t()> now_ms;
-    /// True while another lane is replaying the same bodies (first requests
-    /// are then delayed by fetch_grace_ms so the wire carries one getdata).
-    std::function<bool()> other_lane_fetching;
+    /// True while another lane is about to receive the body at this height, or
+    /// to ask for it (the first request is then delayed by fetch_grace_ms so the
+    /// wire carries one getdata). False: nobody else brings it, ask at once.
+    std::function<bool(uint32_t)> other_lane_fetching;
     /// Anchor seed: the DIP-4 anchor SML merged with the checkpoint's
     /// forward-fold facets (payee fields) — main_dash's merge.
     std::function<std::vector<std::pair<uint256, ReplayMNState>>(
@@ -240,6 +242,55 @@ public:
 
     bool seeded() const { return m_eng.size() != 0; }
 
+    /// The masternode the block after (height, hash) must pay, by the list of
+    /// this store. Nothing while it stands on another block, or before a block it
+    /// folded has paid the masternode it expected.
+    std::optional<uint256> next_payee(uint32_t height, const uint256& hash) const
+    {
+        const auto cur = cursor();
+        if (!cur || !m_payee_proven || *cur != std::make_pair(height, hash))
+            return std::nullopt;
+        return m_eng.project_payee(static_cast<int32_t>(height) + 1);
+    }
+    /// The list next_payee() is taken from.
+    const DmlFoldEngine::Entries& entries() const { return m_eng.entries(); }
+
+    /// How far this store is, for a replay that stays with it.
+    struct Progress {
+        uint32_t    height{0};         // the last block whose list it has; the one
+                                       // before its first, while it has none
+        uint32_t    buffer{0};         // bodies kept ahead of that
+        int64_t     stand_still_ms{0}; // longer than this without a new height is
+                                       // no normal wait: see progress()
+        int64_t     refetch_ms{0};     // when it asks again for a body
+        std::string waiting_for;
+    };
+    /// Nothing once it has failed for good. The longest normal wait is one for
+    /// the inputs of its start: folds are held back for them until
+    /// bootstrap_give_up_ms, or until a repeated getqrinfo; then one body.
+    std::optional<Progress> progress() const
+    {
+        if (m_eng.poisoned()) return std::nullopt;
+        Progress p;
+        p.buffer         = static_cast<uint32_t>(m_cfg.buffer_cap);
+        p.stand_still_ms = int64_t(std::max(m_cfg.bootstrap_give_up_ms, m_cfg.qrinfo_retry_ms))
+                         + m_cfg.refetch_ms;
+        p.refetch_ms     = m_cfg.refetch_ms;
+        if (!seeded()) {
+            p.height      = m_resume_height != 0 ? m_resume_height
+                          : m_cfg.anchor_height != 0 ? m_cfg.anchor_height - 1 : 0;
+            p.waiting_for = "the list it starts from";
+            return p;
+        }
+        p.height = m_eng.height();
+        const uint32_t h = p.height + 1;
+        p.waiting_for = (!boot_gate_open(h)        ? "the quorums of its start"
+                         : m_last_hold_logged == h ? "the members of a quorum"
+                                                   : "the block")
+                      + std::string(" at h=") + std::to_string(h);
+        return p;
+    }
+
     /// The caller seeded the engine itself (a replay prestate, a KAT): adopt
     /// its cursor exactly as a resumed snapshot would be adopted (quorum
     /// cursor, retained list, straddle bootstrap, writer re-ground).
@@ -248,6 +299,13 @@ public:
         m_resume_settled = true;
         if (seeded()) on_seeded(source);
         pump();
+    }
+
+    /// Take up the state saved by an earlier run now, if its block is held, so
+    /// that progress() is right before the first tick. Asks the network nothing.
+    void take_up_saved_state()
+    {
+        if (!seeded() && !m_resume_settled) try_resume(m_io.tip_height());
     }
 
     /// The straddle bootstrap plan (diagnostics + KATs).
@@ -419,6 +477,7 @@ public:
         s += " boot=" + std::string(!m_boot.active ? "-"
                                      : m_boot.complete ? "complete" : "pending");
         s += " fallback=" + std::to_string(m_br.stats().members_from_fallback);
+        s += " keys=" + std::to_string(vendor::OpkeyConversions::instance().size());
         return s;
     }
 
@@ -465,14 +524,17 @@ private:
     PoseOracleIo         m_io;
 
     std::map<uint32_t, BlockType>  m_buf;
-    std::map<uint32_t, uint64_t>   m_requested;   // height -> when (0: noted only)
+    struct Asked { uint64_t at{0}; bool ours{false}; };   // !ours: noted, not asked
+    std::map<uint32_t, Asked>      m_requested;
     std::map<uint256, HistReq>     m_hist_req;
     std::optional<vendor::CSimplifiedMNList> m_anchor_sml;
     bool     m_anchor_own{false};
     uint64_t m_unseeded_since{0};
     bool     m_resume_settled{false};
     bool     m_resumed_from_file{false};
+    uint32_t m_resume_height{0};   // a snapshot that waits for its header
     bool     m_reseed_after_poison_tried{false};
+    bool     m_payee_proven{false};     // the last block folded paid whom we expected
     bool     m_poison_logged{false};
     bool     m_quorum_err_logged{false};
     uint32_t m_last_persist_h{0};
@@ -574,7 +636,9 @@ private:
                         << m_cfg.anchor_height << ") — anchor re-seed";
             return;
         }
+        m_resume_height = probe.height();
         if (tip < probe.height()) return;   // header chain not there yet: wait
+        m_resume_height = 0;
         auto on_chain = m_io.hash_at(probe.height());
         if (!on_chain || *on_chain != probe.block_hash()) {
             m_resume_settled = true;
@@ -636,6 +700,7 @@ private:
         m_last_persist_h    = S;
         m_ring.clear();
         m_poison_logged = false;
+        m_payee_proven = false;
         for (auto it = m_buf.begin(); it != m_buf.end();)
             it = (it->first <= S) ? m_buf.erase(it) : std::next(it);
         start_bootstrap(S);
@@ -686,6 +751,7 @@ private:
         auto on_chain = m_io.hash_at(h);
         if (!on_chain || *on_chain == m_eng.block_hash()) return false;
         ++m_stats.rollbacks;
+        m_payee_proven = false;
         LOG_WARNING << "[POSE-ORACLE] REORG: cursor h=" << h << " block "
                     << m_eng.block_hash().GetHex().substr(0, 16)
                     << " left the best chain";
@@ -1099,6 +1165,7 @@ private:
                 return;
             }
             ++m_stats.folded;
+            m_payee_proven = r.payee_paid_verified;
             m_stats.root_resolved_bans   += r.root_resolved_bans;
             m_stats.root_resolved_nobans += r.root_resolved_nobans;
             if (m_stats.first_fold_h == 0) m_stats.first_fold_h = h;
@@ -1170,20 +1237,20 @@ private:
         const uint64_t t = now();
         const uint32_t from = m_eng.height() + 1;
         const uint32_t to = std::min<uint32_t>(tip, from + m_cfg.fetch_window - 1);
-        const bool other = m_io.other_lane_fetching && m_io.other_lane_fetching();
         for (uint32_t h = from; h <= to && h >= from; ++h) {
             if (m_buf.count(h)) continue;
             auto hh = m_io.hash_at(h);
             if (!hh) break;
-            auto [it, fresh] = m_requested.emplace(h, 0);
-            if (fresh && other) { it->second = t; continue; }   // grace first
-            if (!fresh && it->second != 0) {
+            const bool other = m_io.other_lane_fetching && m_io.other_lane_fetching(h);
+            auto [it, fresh] = m_requested.emplace(h, Asked{});
+            if (fresh && other) { it->second.at = t; continue; }   // grace first
+            if (!fresh && (it->second.ours || other)) {
                 const uint64_t wait = other ? std::max(m_cfg.fetch_grace_ms, m_cfg.refetch_ms)
                                             : m_cfg.refetch_ms;
-                if (t - it->second < wait) continue;
+                if (t - it->second.at < wait) continue;
             }
             m_io.request_block(*hh);
-            it->second = t == 0 ? 1 : t;
+            it->second = Asked{t, true};
             ++m_stats.requested;
         }
         for (auto it = m_requested.begin(); it != m_requested.end();)

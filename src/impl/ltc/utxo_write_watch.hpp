@@ -14,6 +14,17 @@
 //   wipe       the re-anchor wipe, with two callers: the rewind that cannot
 //              finish, and the Bootstrap armed again (cold start timer)
 //   raw block  the explorer's copy of a block and its pruning (same LevelDB)
+// and the small DOGE UTXO set (the accrual lane, its own LevelDB) at:
+//   doge block      a DOGE block fed to the lane: connect, flush, the in-order
+//                   drain, the walk back on a parent mismatch, and the
+//                   explorer's copies made in the lane's connected() hook
+//   doge tip        a DOGE tip change: on a reorg, the walk back to the best
+//                   chain (disconnects, flush, wipe)
+//   doge startup    the same walk back once at start (a reorg whose tip was
+//                   stored but whose walk back never ran)
+//   doge raw block  the explorer's copy of a DOGE block and its pruning, made
+//                   in the block handler after the lane
+// The full DOGE set's lane runs on its own thread and is not marked.
 // Each write runs inside a UtxoWriteScope. A scope covers the whole call:
 // the disk I/O, the in-memory work and the cache lock it takes. The mark
 // adds up the time spent in marked writes; the io pulse records that total
@@ -47,17 +58,24 @@ inline constexpr int64_t kUtxoWriteCapSec = 300;
 // The clock of the io pulse, in ms.
 using WatchClock = int64_t (*)();
 
-enum class UtxoWriteSite : int { None = 0, Block = 1, Drain = 2, Rewind = 3, Wipe = 4, RawBlock = 5 };
+enum class UtxoWriteSite : int {
+    None = 0, Block = 1, Drain = 2, Rewind = 3, Wipe = 4, RawBlock = 5,
+    DogeBlock = 6, DogeTip = 7, DogeStartup = 8, DogeRawBlock = 9
+};
 
 inline const char* utxo_write_site_name(UtxoWriteSite s)
 {
     switch (s) {
-    case UtxoWriteSite::Block:    return "block";
-    case UtxoWriteSite::Drain:    return "drain";
-    case UtxoWriteSite::Rewind:   return "rewind";
-    case UtxoWriteSite::Wipe:     return "wipe";
-    case UtxoWriteSite::RawBlock: return "raw block";
-    default:                      return "none";
+    case UtxoWriteSite::Block:        return "block";
+    case UtxoWriteSite::Drain:        return "drain";
+    case UtxoWriteSite::Rewind:       return "rewind";
+    case UtxoWriteSite::Wipe:         return "wipe";
+    case UtxoWriteSite::RawBlock:     return "raw block";
+    case UtxoWriteSite::DogeBlock:    return "doge block";
+    case UtxoWriteSite::DogeTip:      return "doge tip";
+    case UtxoWriteSite::DogeStartup:  return "doge startup";
+    case UtxoWriteSite::DogeRawBlock: return "doge raw block";
+    default:                          return "none";
     }
 }
 

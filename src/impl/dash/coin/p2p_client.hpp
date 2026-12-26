@@ -1714,6 +1714,9 @@ private:
     using BlockBodyFilter =
         std::function<bool(const uint256&, const BlockType&)>;
     BlockBodyFilter m_block_body_filter;
+    // Further lanes that fetch old bodies for themselves. Each claims only what
+    // it asked for.
+    std::vector<BlockBodyFilter> m_block_body_claims;
     using BlockNotFoundCallback = std::function<void(const uint256&)>;
     BlockNotFoundCallback m_on_block_notfound;
 
@@ -2470,6 +2473,8 @@ public:
     void set_headers_filter(HeadersFilter f) { m_headers_filter = std::move(f); }
     /// Register the bulk block-body demux (single slot, same rationale).
     void set_block_body_filter(BlockBodyFilter f) { m_block_body_filter = std::move(f); }
+    /// Register one more lane beside the bulk lane's slot (additive).
+    void add_block_body_claim(BlockBodyFilter f) { m_block_body_claims.push_back(std::move(f)); }
     /// Fired for every notfound(block) inv AFTER the reply matchers complete
     /// (tip-lane semantics unchanged); the bulk lane requeues off this.
     void set_on_block_notfound(BlockNotFoundCallback cb) { m_on_block_notfound = std::move(cb); }
@@ -7032,7 +7037,11 @@ private:
         // bulk scheduler itself requested, so a tip body can never be
         // swallowed. DEBUG, not INFO: bulk arrival rate would flood the
         // journal (the [BULK] telemetry line is the throughput surface).
-        if (m_block_body_filter && m_block_body_filter(blockhash, block))
+        bool claimed = false;
+        for (const auto& claim : m_block_body_claims)
+            if (claim(blockhash, block)) claimed = true;
+        if (m_block_body_filter && m_block_body_filter(blockhash, block)) claimed = true;
+        if (claimed)
         {
             LOG_DEBUG_COIND << "[" << m_chain_label << "] bulk body from "
                             << p->key << ": "

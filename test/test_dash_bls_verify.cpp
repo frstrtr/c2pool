@@ -22,12 +22,16 @@
 
 #include <gtest/gtest.h>
 
+#include <impl/dash/coin/mn_state_db.hpp>
+#include <impl/dash/coin/v24_sml_leaf.hpp>
 #include <impl/dash/coin/vendor/bls_verify.hpp>
 #include <impl/dash/coin/vendor/llmq_commitment.hpp>
 #include <core/uint256.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -378,4 +382,108 @@ TEST(DashBlsVerify, OpkeyPointEqIsSchemeFaithful)
     EXPECT_EQ(opkey_for_leaf(p_basic, /*want_legacy=*/false), p_basic);
 }
 
+// The conversions remember their results. Whatever comes back must be what the
+// conversion itself gives, the first time and every other time, also for bytes
+// that mean one point in one encoding and another point in the other.
+TEST(DashOpkeyConversions, ARememberedResultIsTheConversionItself)
+{
+    using namespace dash::coin::vendor;
+    bls::BasicSchemeMPL scheme;
+    size_t two_meanings = 0;
+    const size_t before = OpkeyConversions::instance().size();
+    std::vector<OpkeyConversions::Key> keys;
+    for (uint8_t i = 1; i <= 60; ++i) {
+        const bls::G1Element p = scheme.KeyGen(std::vector<uint8_t>(32, i)).GetG1Element();
+        for (const bool legacy : {false, true}) {
+            const std::vector<uint8_t> v = p.Serialize(legacy);
+            OpkeyConversions::Key k{};
+            std::copy_n(v.begin(), k.size(), k.begin());
+            keys.push_back(k);
+        }
+    }
+    keys.push_back({});                                // no key
+    OpkeyConversions::Key junk{}; junk.fill(0xff);     // no point
+    keys.push_back(junk);
+    OpkeyConversions::Key small{}; small[0] = 0x80;    // x = 0: on the curve, not in the subgroup
+    keys.push_back(small);
+    for (int round = 0; round < 2; ++round)
+        for (const auto& k : keys) {
+            for (const bool legacy : {false, true}) {
+                ASSERT_EQ(opkey_to_basic(k, legacy), opkey_to_basic_compute(k, legacy));
+                ASSERT_EQ(opkey_for_leaf(k, legacy), opkey_for_leaf_compute(k, legacy));
+            }
+            two_meanings += opkey_to_basic_compute(k, false) != opkey_to_basic_compute(k, true);
+        }
+    EXPECT_GT(two_meanings, 40u);
+    EXPECT_EQ(OpkeyConversions::instance().size() - before, 4 * keys.size());
+    // What is no valid key comes back as it is.
+    for (const auto& k : {junk, small})
+        for (const bool legacy : {false, true}) {
+            EXPECT_EQ(opkey_to_basic(k, legacy), k);
+            EXPECT_EQ(opkey_for_leaf(k, legacy), k);
+        }
+}
+
+// The leaf of a masternode that changes its operator key carries the new key,
+// and the old one again if it goes back.
+TEST(DashOpkeyConversions, AMasternodeWithANewKeyGetsANewLeaf)
+{
+    using namespace dash::coin::vendor;
+    bls::BasicSchemeMPL scheme;
+    const auto key_of = [&](uint8_t seed, bool legacy) {
+        const std::vector<uint8_t> v = scheme.KeyGen(std::vector<uint8_t>(32, seed)).GetG1Element().Serialize(legacy);
+        OpkeyConversions::Key k{};
+        std::copy_n(v.begin(), k.size(), k.begin());
+        return k;
+    };
+    for (const uint16_t version : {ProTxVersion::LEGACY_BLS, ProTxVersion::BASIC_BLS}) {
+        const bool legacy = version == ProTxVersion::LEGACY_BLS;
+        dash::coin::MNState mn;
+        mn.nVersion = version;
+        const auto leaf_key = [&] {
+            CSimplifiedMNListEntry e;
+            dash::coin::v24::write_sml_leaf_fields(mn, e);
+            return e.pubKeyOperator;
+        };
+        for (const uint8_t seed : {uint8_t(0x91), uint8_t(0x92), uint8_t(0x91)}) {
+            mn.pubKeyOperator = key_of(seed, false);
+            EXPECT_EQ(leaf_key(), key_of(seed, legacy)) << int(seed) << " version " << version;
+        }
+    }
+}
+
 #endif // C2POOL_DASH_BLS
+
+TEST(DashOpkeyConversions, ConvertsOnceAndStartsOverWhenFull)
+{
+    using dash::coin::vendor::OpkeyConversions;
+    using Kind = OpkeyConversions::Kind;
+    OpkeyConversions t;
+    size_t converted = 0;
+    const auto key = [](uint32_t n) { OpkeyConversions::Key k{}; std::memcpy(k.data() + 20, &n, 4); return k; };
+    const auto flip = [&](const OpkeyConversions::Key& k) { ++converted; auto o = k; o[0] ^= 1; return o; };
+    const auto expect = [&](Kind kind, uint32_t n) {
+        auto want = key(n); want[0] ^= 1;
+        EXPECT_EQ(t.get(kind, key(n), flip), want);
+    };
+    expect(Kind::LeafLegacy, 1);
+    expect(Kind::LeafLegacy, 1);
+    EXPECT_EQ(converted, 1u);
+    for (const Kind k : {Kind::LeafBasic, Kind::BasicFromLegacy, Kind::BasicFromBasic}) expect(k, 1);
+    EXPECT_EQ(converted, 4u) << "each conversion for itself";
+    // Two keys that differ in a single byte, wherever it is, are two keys.
+    for (size_t i = 0; i < 48; ++i) {
+        auto k = key(1), want = k;
+        k[i] ^= 0x40; want[i] ^= 0x40; want[0] ^= 1;
+        EXPECT_EQ(t.get(Kind::LeafLegacy, k, flip), want) << i;
+    }
+    EXPECT_EQ(converted, 52u);
+    for (uint32_t n = 2; t.size() < OpkeyConversions::kMax; ++n) t.get(Kind::LeafLegacy, key(n), flip);
+    const size_t full = converted;
+    expect(Kind::LeafLegacy, 1);
+    EXPECT_EQ(converted, full);
+    expect(Kind::LeafLegacy, 1u << 30);                // one more than it holds
+    EXPECT_EQ(t.size(), 1u);
+    expect(Kind::LeafLegacy, 1);
+    EXPECT_EQ(converted, full + 2);
+}

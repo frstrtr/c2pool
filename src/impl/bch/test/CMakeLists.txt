@@ -510,6 +510,12 @@ if(BUILD_TESTING)
     target_sources(bch_embedded_block_broadcast_test PRIVATE raw_share_bytes_kat_test.cpp)
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_SHARE_TRACKER_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/share_tracker.hpp")
+    # The share gate (share_gate_test.cpp): the shared lane KATs
+    # (src/pool/test/share_gate_kat.hpp) through the real bch::NodeImpl and
+    # BCHWorkSource, and the pool_entrypoint.hpp wiring
+    # (BCH_POOL_ENTRYPOINT_SRC above). Same target; main() calls
+    # run_share_gate_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE share_gate_test.cpp)
     # Inbound share ownership (ingest_ownership_kat_test.cpp, port of the LTC
     # rule): a real default-constructed NodeImpl runs phase 2, the pending_adds
     # cap and drain, and a sharereply for a gone request; the oracle is

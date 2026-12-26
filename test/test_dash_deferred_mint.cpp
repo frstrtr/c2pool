@@ -634,11 +634,12 @@ dash::mint::DeferredSolve solve_of(const SolvedJob& j, bool won_block = false)
 
 struct Solves {
     SolvedJob genesis, child, other;   // other: a second genesis (another miner)
+    SolvedJob sibling;                 // a second child of genesis (another miner)
     uint256 g, c, o;
 };
 
-// Real X11 nonce searches: a genesis, a child on top of it, and an unrelated
-// second genesis.
+// Real X11 nonce searches: a genesis, two children on top of it, and an
+// unrelated second genesis.
 Solves make_solves(const core::CoinParams& p)
 {
     Solves t;
@@ -657,6 +658,8 @@ Solves make_solves(const core::CoinParams& p)
     t.child = solve_job(scratch, p, t.g, h160(0xb2), wd, 8, wd.m_curtime + 20);
     EXPECT_TRUE(t.child.built && t.child.solved);
     t.c = t.child.in.pow_hash;
+    t.sibling = solve_job(scratch, p, t.g, h160(0xd5), wd, 10, wd.m_curtime + 20);
+    EXPECT_TRUE(t.sibling.built && t.sibling.solved);
     return t;
 }
 
@@ -812,11 +815,14 @@ TEST(DashDeferredMint, WonBlockShareIsQueuedFirstAndCountedOnlyIfLost)
 {
     NodeCase k("c2pool_dash_defer_won");
     auto w = wire_minter(k.a, k.p, true);
+    // Both solves build on one share: a chain takes no second first share.
+    ASSERT_EQ(w.m->on_solve(solve_of(k.t.genesis), false).outcome.result, MintResult::Minted);
+    ASSERT_TRUE(k.a.settled([](dash::ShareTracker&) {}));
     {
         TrackerHold hold(k.a.node->tracker_mutex(), Mode::exclusive,
                          dash::tracker_acquire::BLOCK_SHARE_LOCK_BUDGET + 300ms);
-        EXPECT_TRUE(w.m->on_solve(solve_of(k.t.genesis), false).queued);
-        const auto r = w.m->on_solve(solve_of(k.t.other, /*won_block=*/true), true);
+        EXPECT_TRUE(w.m->on_solve(solve_of(k.t.child), false).queued);
+        const auto r = w.m->on_solve(solve_of(k.t.sibling, /*won_block=*/true), true);
         EXPECT_EQ(r.outcome.result, MintResult::Busy) << "the bounded wait expired";
         EXPECT_TRUE(r.queued);
         EXPECT_EQ(k.a.node->block_share_lock_forfeits(), 0u) << "queued, not lost";
@@ -825,7 +831,7 @@ TEST(DashDeferredMint, WonBlockShareIsQueuedFirstAndCountedOnlyIfLost)
     k.a.node->run_deferred_mint_drain();
     EXPECT_EQ(w.m->counters().minted, 2u);
     ASSERT_EQ(w.queue_attempts->size(), 2u);
-    EXPECT_EQ((*w.queue_attempts)[0], k.t.o) << "the won-block share goes first";
+    EXPECT_EQ((*w.queue_attempts)[0], k.t.sibling.in.pow_hash) << "the won-block share goes first";
     EXPECT_EQ(k.a.node->block_share_lock_forfeits(), 0u);
 }
 
@@ -855,14 +861,16 @@ TEST(DashDeferredMint, QueuedDuplicateIsDroppedNotRetried)
     auto w = wire_minter(k.a, k.p, true);
 
     ASSERT_TRUE(k.a.settled([](dash::ShareTracker&) {}));
-    const auto first = w.m->on_solve(solve_of(k.t.genesis), false);
+    ASSERT_EQ(w.m->on_solve(solve_of(k.t.genesis), false).outcome.result, MintResult::Minted);
+    ASSERT_TRUE(k.a.settled([](dash::ShareTracker&) {}));
+    const auto first = w.m->on_solve(solve_of(k.t.child), false);
     ASSERT_EQ(first.outcome.result, MintResult::Minted) << "a free tracker mints synchronously";
-    EXPECT_EQ(first.outcome.hash, k.t.g);
+    EXPECT_EQ(first.outcome.hash, k.t.c);
     ASSERT_TRUE(k.a.settled([](dash::ShareTracker&) {}));
 
     {
         TrackerHold hold(k.a.node->tracker_mutex(), Mode::exclusive);
-        EXPECT_TRUE(w.m->on_solve(solve_of(k.t.genesis), false).queued);
+        EXPECT_TRUE(w.m->on_solve(solve_of(k.t.child), false).queued);
         hold.release();
     }
     k.a.node->run_deferred_mint_drain();

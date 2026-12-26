@@ -44,11 +44,15 @@ if (BUILD_TESTING AND GTest_FOUND)
         ingest_ownership_test.cpp   # inbound share objects and wire bytes follow the sharechain
         share_contents_end_test.cpp # load_share refuses bytes after the share (p2pool LateEnd)
         io_tracker_reads_test.cpp
+        stop_for_teardown_test.cpp  # the stop joins the think before main tears down
+        won_block_drain_test.cpp    # a won-block relay queued at the stop still runs
+        won_block_delivery_test.cpp # the stop waits for the peer's answer to the ping after a won block
         known_txs_cap_test.cpp
         think_slot_test.cpp
         known_txs_retention_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp   # #925 (b): addrme only from a bound listener
+        deferred_mint_btc_test.cpp   # a share made after the tracker's lock was taken; its wiring
         merged_backend_test.cpp
         merged_commitment_test.cpp
         merged_donation_kat_test.cpp
@@ -71,6 +75,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         one_link_per_peer_test.cpp
         serve_from_storage_test.cpp
         own_share_store_test.cpp
+        share_gate_test.cpp   # the share gate on the node and work source, main_btc wiring
         share_remove_owns_data_test.cpp
         share_test.cpp
         stale_submit_classifier_test.cpp
@@ -99,6 +104,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         job_guards_test.cpp
         job_snapshot_header_test.cpp
         job_merkle_check_test.cpp
+        job_push_btc_test.cpp   # the job a new block, its body and its late connect push; the wiring
         template_finality_test.cpp
         web_stratum_once_test.cpp
         won_share_dualpath_test.cpp
@@ -121,7 +127,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # dashboard_found_block_test.cpp: main_btc.cpp's won-block reporter records
     # the row impl/btc/dashboard_found_block.hpp reads off the block.
     target_compile_definitions(btc_share_test PRIVATE
-        BTC_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../../../c2pool/main_btc.cpp")
+        BTC_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../../../c2pool/main_btc.cpp"
+        BTC_MINT_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../deferred_mint_btc.hpp")   # the mint main_btc.cpp wires
     # explorer_api_test.cpp: the methods explorer.py's c2pool client sends, and
     # the shared /api/explorer route that dispatches them.
     target_compile_definitions(btc_share_test PRIVATE

@@ -29,6 +29,9 @@
 //       heavy body connects.
 //   [H] a won block goes to every connected peer; the same bytes once per
 //       kCoinPoolRelayDedupSec, different bytes for the same header both.
+//   [H2] the stop's check: not settled while any slot (dialing or connected)
+//       owes the ping after a won block, with that slot's line; settled once
+//       none does.
 //   [I] request_txs (the mempool's parent fetches) asks one connected peer,
 //       the next one each call, all of them in one request (one getdata);
 //       slot_keys lists dialing and connected slots.
@@ -303,6 +306,10 @@ struct FakePeer : PoolPeer {
     }
     void request_block(const uint256& h) override { requested.push_back(h); }
     void request_tx(const uint256& h) override { requested_txs.push_back(h); }
+    // The ping after a won block: set while this peer owes its pong.
+    std::string won_wait;
+    bool won_block_waiting() const override { return !won_wait.empty(); }
+    std::string won_block_wait_text() const override { return won_wait; }
     std::vector<std::vector<uint256>> tx_batches;
     void request_txs(const std::vector<uint256>& txids) override
     {
@@ -820,6 +827,35 @@ int run_coin_peer_pool_kat()
         for (auto& [k, p] : hx.peers)
             got += p->relayed.size();
         CHECK(got == 15, "[H] 3 relays reached the 5 peers");
+    }
+
+    // ── [H2] the stop's check: no pooled peer owes the ping after a won block ─
+    {
+        Harness hx;
+        hx.pool->tick();
+        handshake(hx, 3);
+        CHECK(hx.pool->won_blocks_settled() && hx.pool->won_block_wait_texts().empty(),
+              "[H2] no peer waits: settled, no line");
+        FakePeer* dialing = nullptr;
+        FakePeer* live = nullptr;
+        for (auto& [k, p] : hx.peers) {
+            if (!p->hs && !dialing) dialing = p;
+            if (p->hs && !live) live = p;
+        }
+        CHECK(dialing && live, "[H2] a dialing and a connected peer");
+        if (dialing && live) {
+            live->won_wait = "won block 01: peer a has not answered the ping after it";
+            CHECK(!hx.pool->won_blocks_settled()
+                      && hx.pool->won_block_wait_texts() == std::vector<std::string>{live->won_wait},
+                  "[H2] a connected peer waits: not settled, its line");
+            live->won_wait.clear();
+            dialing->won_wait = "won block 02: peer b has not answered the ping after it";
+            CHECK(!hx.pool->won_blocks_settled() && hx.pool->won_block_wait_texts().size() == 1,
+                  "[H2] every slot counts, a dialing one too");
+            dialing->won_wait.clear();
+            CHECK(hx.pool->won_blocks_settled() && hx.pool->won_block_wait_texts().empty(),
+                  "[H2] the pong came: settled");
+        }
     }
 
     // ── [I] request_txs and slot_keys ─────────────────────────────────────────

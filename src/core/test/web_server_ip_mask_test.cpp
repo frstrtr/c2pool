@@ -55,6 +55,8 @@
 #include <boost/beast/http.hpp>
 #include <nlohmann/json.hpp>
 
+#include "web_local_auth_test_util.hpp"
+
 #include <core/ip_mask.hpp>
 #include <core/web_server.hpp>
 #include <core/uint256.hpp>
@@ -70,6 +72,8 @@ using core::MiningInterface;
 using Headers = std::vector<std::pair<std::string, std::string>>;
 
 const Headers kProxied{{"X-Forwarded-For", "198.18.0.1"}};
+// A request of this host with a wrong node token: the proxied viewer's answer.
+const Headers kWrongToken{{"Authorization", "none"}};
 
 const std::regex kToken("^h:[0-9a-f]{8}$");
 // A dotted quad not part of a longer number ("1.5e9" and "0.25" never match).
@@ -90,6 +94,7 @@ std::string fetch_at(const std::string& ip, uint16_t port, const std::string& ta
     sock.connect(tcp::endpoint(net::ip::make_address(ip), port));
     http::request<http::string_body> req{http::verb::get, target, 11};
     req.set(http::field::host, ip);
+    req.set(http::field::authorization, core::test::node_token_header());
     for (const auto& [name, value] : headers)
         req.set(name, value);
     http::write(sock, req);
@@ -273,6 +278,7 @@ TEST(IpMask, StratumStatsMaskedForProxiedViewer)
 {
     net::io_context ioc;
     core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(ws);
     ws.set_stratum_port(0);
     register_miners(ws.get_mining_interface());
     ws.start();
@@ -304,6 +310,7 @@ TEST(IpMask, StratumStatsRawForDirectLocalViewerAndSameShape)
 {
     net::io_context ioc;
     core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(ws);
     ws.set_stratum_port(0);
     register_miners(ws.get_mining_interface());
     ws.start();
@@ -452,6 +459,7 @@ TEST(IpMask, RpcGetPeerInfoAlwaysMasksIncoming)
 {
     net::io_context ioc;
     core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(ws);
     ws.set_stratum_port(0);
     ws.get_mining_interface()->set_peer_info_fn([] { return peers(); });
     ws.start();
@@ -805,6 +813,7 @@ TEST(IpMask, CoinPeerRowsMaskEndpointKeysAndNonArrayValue)
     // "peers" masked.
     net::io_context ioc;
     core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(ws);
     ws.set_stratum_port(0);
     ws.get_mining_interface()->set_coin_peer_info_fn([] { return keyed_peers(); });
     ws.start();
@@ -1141,6 +1150,7 @@ TEST(IpMask, BroadcasterStatusRawForDirectLocalViewerOnEveryShape)
 
         net::io_context ioc;
         core::WebServer ws(ioc, "127.0.0.1", 0, false);
+        core::test::give_node_token(ws);
         ws.set_stratum_port(0);
         ws.get_mining_interface()->set_coin_peer_info_fn([shape] { return shape; });
         ws.start();
@@ -1157,6 +1167,7 @@ TEST(IpMask, BroadcasterStatusMaskedForProxiedViewer)
 {
     net::io_context ioc;
     core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(ws);
     ws.set_stratum_port(0);
     auto* mi = ws.get_mining_interface();
     mi->set_coin_peer_info_fn([] { return coin_peer_info(); });
@@ -1199,6 +1210,7 @@ TEST(IpMask, BroadcasterStatusMaskedForNonLoopbackViewer)
         GTEST_SKIP() << "no non-loopback IPv4 on this runner";
     net::io_context ioc;
     core::WebServer ws(ioc, lan, 0, false);
+    core::test::give_node_token(ws);
     ws.set_stratum_port(0);
     auto* mi = ws.get_mining_interface();
     mi->set_coin_peer_info_fn([] { return coin_peer_info(); });
@@ -1228,6 +1240,7 @@ TEST(IpMask, BroadcasterStatusRawForDirectLocalViewerAndSameShape)
 {
     net::io_context ioc;
     core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(ws);
     ws.set_stratum_port(0);
     auto* mi = ws.get_mining_interface();
     mi->set_coin_peer_info_fn([] { return coin_peer_info(); });
@@ -1267,6 +1280,7 @@ TEST(IpMask, BroadcasterStatusMasksCoinPeerAtPort7903)
 {
     net::io_context ioc;
     core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(ws);
     ws.set_stratum_port(0);
     ws.get_mining_interface()->set_coin_peer_info_fn([] {
         return nlohmann::json::array({
@@ -1334,6 +1348,7 @@ TEST(IpMask, MergedBroadcasterStatusMaskedForProxiedViewer)
     ASSERT_TRUE(mm.has_chains());
 
     core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(ws);
     ws.set_stratum_port(0);
     auto* mi = ws.get_mining_interface();
     mi->set_merged_mining_manager(&mm);
@@ -1351,6 +1366,8 @@ TEST(IpMask, MergedBroadcasterStatusMaskedForProxiedViewer)
     EXPECT_EQ(j["peers"][0]["subver"], "/Shibetoshi:1.14.9/");
     EXPECT_EQ(j["peers"][0]["startingheight"], 5000001);
     EXPECT_TRUE(j["chains"].contains("DOGE")) << body;
+
+    expect_no_raw(fetch(port, "/merged_broadcaster_status", kWrongToken), {"203.0.113.21", "2001:db8::22"});
 
     const std::string local_body = fetch(port, "/merged_broadcaster_status");
     const auto local = nlohmann::json::parse(local_body);
@@ -1502,6 +1519,7 @@ std::string fetch_coin_peers(const nlohmann::json& feed, const nlohmann::json& i
 {
     net::io_context ioc;
     core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(ws);
     ws.set_stratum_port(0);
     auto* mi = ws.get_mining_interface();
     mi->set_coin_peers_fn([feed] { return feed; });
@@ -1528,6 +1546,7 @@ void expect_merged_stats_rule(const std::string& host)
     ASSERT_TRUE(mm.has_chains());
 
     core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(ws);
     ws.set_stratum_port(0);
     auto* mi = ws.get_mining_interface();
     mi->set_merged_mining_manager(&mm);
@@ -1544,6 +1563,8 @@ void expect_merged_stats_rule(const std::string& host)
     EXPECT_EQ(net_view["chain_id"], 98);
     EXPECT_EQ(net_view["rpc_port"], 22555);
     EXPECT_EQ(net_view["multiaddress"], true);
+
+    EXPECT_EQ(fetch(port, "/merged_stats", kWrongToken).find("rpc_host"), std::string::npos);
 
     const std::string local_body = fetch(port, "/merged_stats");
     const auto local = nlohmann::json::parse(local_body);
@@ -1576,6 +1597,8 @@ TEST(IpMask, CoinPeerSeedsServeOnlyUnusedPublicPeers)
     for (const char* left_out : {"44.55.66.77", "45.56.67.78", "192.168.", "100.64.", ".onion",
                                  "127.0.0.1", "seed.example.org"})
         EXPECT_EQ(body.find(left_out), std::string::npos) << left_out << " in " << body;
+
+    EXPECT_EQ(fetch_coin_peers(mixed_coin_peers(), mixed_in_use(), kWrongToken), body);
 
     const std::string local = fetch_coin_peers(mixed_coin_peers(), mixed_in_use(), {});
     EXPECT_EQ(nlohmann::json::parse(local), mixed_coin_peers()) << local;

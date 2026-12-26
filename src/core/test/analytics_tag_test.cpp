@@ -41,6 +41,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "web_local_auth_test_util.hpp"
+
 #include <core/analytics_tag.hpp>
 #include <core/param_catalog.hpp>
 #include <core/settings_cli.hpp>
@@ -130,6 +132,7 @@ http::response<http::string_body> fetch(uint16_t port, const std::string& target
     sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
     http::request<http::string_body> req{http::verb::get, target, 11};
     req.set(http::field::host, "127.0.0.1");
+    req.set(http::field::authorization, core::test::node_token_header());   // /control/* is local-only
     http::write(sock, req);
     beast::flat_buffer buffer;
     http::response<http::string_body> res;
@@ -143,6 +146,7 @@ std::unique_ptr<core::WebServer> make_server(net::io_context& ioc, const fs::pat
                                              const std::string& id)
 {
     auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
+    core::test::give_node_token(*ws);
     ws->set_stratum_port(0);
     ws->get_mining_interface()->set_dashboard_always_ready(true);
     ws->set_dashboard_dir(dir.string());
@@ -635,24 +639,6 @@ TEST(AnalyticsTag, WebServerNoTagOnGatedPathsTokenOrNonHtml)
             EXPECT_EQ(res.result_int(), 200) << target;   // served, so the page did reach the injector
             EXPECT_EQ(res.body(), kPage) << target;
         }
-        ws->stop();
-    }
-    {
-        // Behind the auth token: /control/* needs ?token=, and that page gets no tag.
-        net::io_context ioc;
-        auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
-        ws->set_stratum_port(0);
-        ws->get_mining_interface()->set_dashboard_always_ready(true);
-        ws->get_mining_interface()->set_auth_token("s3cret-token");
-        ws->set_dashboard_dir(dir.string());
-        ws->set_analytics_id(kId);
-        ws->start();
-        const uint16_t port = ws->bound_port();
-        EXPECT_EQ(fetch(port, "/control/page.html").result_int(), 401);
-        const auto res = fetch(port, "/control/page.html?token=s3cret-token");
-        EXPECT_EQ(res.result_int(), 200);
-        EXPECT_EQ(res.body(), kPage);
-        EXPECT_EQ(fetch(port, "/dashboard.html?token=s3cret-token").body(), kPage);
         ws->stop();
     }
     std::error_code ec;

@@ -551,6 +551,42 @@ TEST(DashSmlServeTipHold, BodyFirstThenDiffPromotesInTheSameStep)
     EXPECT_LT(index_of(r.events, "notify"), index_of(r.events, "persist"));
 }
 
+// The held list completes the inputs of the new tip last: the next payee is
+// settled with the masternode store before the work for it is issued.
+TEST(DashSmlServeTipHold, ThePayeeIsSettledBeforeTheWorkForANewTipIsIssued)
+{
+    Rig r;
+    const Step s1 = r.establish();
+    const Step s2 = r.make(H, s1.hash, {mn_entry(100)});
+    const uint256 theirs = h256(0x02, 0x61);
+    r.m.set_payee_store({[&](uint32_t h, const uint256& bh) -> std::optional<uint256> {
+                             if (h != H || bh != s2.hash) return std::nullopt;
+                             return theirs;
+                         },
+                         [&] {
+                             std::vector<std::pair<uint256, MNState>> list;
+                             for (const auto& e : std::as_const(r.st).mnstates().entries())
+                                 list.emplace_back(e.first, e.second);
+                             list.push_back(list[0]);
+                             list.back().first = theirs;
+                             list.back().second.nLastPaidHeight = H - 9;
+                             return list;
+                         }});
+    std::vector<std::optional<uint256>> named;
+    r.m.set_on_state_dirty([&] {
+        if (r.m.serve_tip_height() == H)
+            named.push_back(std::as_const(r.st).mnstates().find_expected_payee());
+    });
+    r.header(s2);
+    r.m.on_block_connected(s2.body, H);
+    ASSERT_EQ(r.m.serve_tip_height(), H - 1);
+    r.m.on_mnlistdiff(s2.diff);
+    ASSERT_EQ(r.m.serve_tip_height(), H);
+    EXPECT_EQ(r.m.payee_check_stats().taken, 1u);
+    ASSERT_FALSE(named.empty());
+    for (const auto& n : named) EXPECT_EQ(n, theirs);
+}
+
 TEST(DashSmlServeTipHold, WindowTemplateCommitsTheServeTipRoots)
 {
     Rig r;

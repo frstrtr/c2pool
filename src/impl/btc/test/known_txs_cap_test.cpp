@@ -272,10 +272,11 @@ TEST(BtcKnownTxsCap, ALearnedTxTheWindowHoldsIsKept)
 // - the stratum server accepts on that io_context and starts no thread, and
 //   the work source calls the create-share callback inline (no thread, no
 //   post), so a mint runs in the stratum session's handler on `ioc`;
-// - main_btc reaches the cache only from that callback: register_template_txs
-//   once, then broadcast_share (register before broadcast); no other cache
-//   function is called from main_btc, so the HTTP server's own thread never
-//   reaches it;
+// - the mint (deferred_mint_btc.hpp) runs on `ioc`, from that callback or from
+//   the queue behind a taken lock (core/share_mints.hpp: the io thread's own
+//   timer and IO phases); it calls register_template_txs once, then
+//   broadcast_share (register before broadcast); no cache function is called
+//   from main_btc, so the HTTP server's own thread never reaches it;
 // - the verify and think pools never touch the cache.
 TEST(BtcKnownTxsCap, TheCacheLivesOnTheIoThread)
 {
@@ -288,18 +289,23 @@ TEST(BtcKnownTxsCap, TheCacheLivesOnTheIoThread)
     for (const char* other : {"ioc.run(", "ioc.run_one(", "ioc.poll(", "ioc.poll_one(", "ioc.run_until("})
         EXPECT_EQ(count_of(main_code, other), 0u) << other;
     EXPECT_EQ(count_of(main_code, "set_create_share_fn("), 1u);
-    const auto setter = main_code.find("work_source->set_create_share_fn(");
-    const auto call = main_code.find("register_template_txs(");
-    ASSERT_NE(setter, std::string::npos) << "the create-share callback is the stratum work source's";
+    EXPECT_NE(main_code.find("work_source->set_create_share_fn("), std::string::npos)
+        << "the create-share callback is the stratum work source's";
+    EXPECT_EQ(count_of(main_code, "share_mints->bind_owner_thread();"), 1u) << "the queue's thread runs ioc";
+    const std::string mint_code = code_only(read_src(BTC_MINT_SRC));
+    const auto call = mint_code.find("register_template_txs(");
     ASSERT_NE(call, std::string::npos);
-    EXPECT_GT(call, setter);
-    EXPECT_EQ(count_of(main_code, "register_template_txs("), 1u);
-    const auto bcast = main_code.find("broadcast_share(", call);
+    EXPECT_EQ(count_of(mint_code, "register_template_txs("), 1u);
+    const auto bcast = mint_code.find("broadcast_share(", call);
     ASSERT_NE(bcast, std::string::npos) << "the share is broadcast after its template txs are registered";
-    EXPECT_EQ(count_of(main_code, "broadcast_share("), 1u);
+    EXPECT_EQ(count_of(mint_code, "broadcast_share("), 1u);
     for (const char* other : {"send_shares(", "readvertise_best_share(", "advertise_known_txs(",
-                              "evict_known_txs_io_phase(", "m_known_txs", "m_template_recent_sets"})
+                              "evict_known_txs_io_phase(", "m_known_txs", "m_template_recent_sets"}) {
+        EXPECT_EQ(count_of(mint_code, other), 0u) << "the mint reaches " << other;
         EXPECT_EQ(count_of(main_code, other), 0u) << "main_btc reaches " << other;
+    }
+    for (const char* mints : {"register_template_txs(", "broadcast_share("})
+        EXPECT_EQ(count_of(main_code, mints), 0u) << "main_btc reaches " << mints;
 
     const std::string stratum_code = code_only(lane_src("../../core/stratum_server.cpp"));
     const std::string work_code = code_only(lane_src("stratum/work_source.cpp"));

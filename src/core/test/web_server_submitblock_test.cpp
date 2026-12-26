@@ -405,8 +405,16 @@ TEST(SubmitOverJsonRpc, AnswersDirectLocalClientsOnly) {
     EmbeddedFixture f(kEasyBits);
     const auto call = [&](const char* method, const nlohmann::json& params, bool local) {
         struct Scope {
-            explicit Scope(bool v) { core::MiningInterface::t_direct_local_request = v; }
-            ~Scope() { core::MiningInterface::t_direct_local_request = false; }
+            explicit Scope(bool v)
+            {
+                core::MiningInterface::t_direct_local_request = v;
+                core::MiningInterface::t_local_admin_request = v;
+            }
+            ~Scope()
+            {
+                core::MiningInterface::t_direct_local_request = false;
+                core::MiningInterface::t_local_admin_request = false;
+            }
         } scope(local);
         return f.mi.HandleRequest(nlohmann::json{{"jsonrpc", "2.0"}, {"id", 1},
                                                  {"method", method}, {"params", params}}.dump());

@@ -13,6 +13,7 @@
 #include <pool/sharechain_node.hpp>
 #include <pool/protocol.hpp>
 #include <pool/share_download.hpp>     // shared downloader helpers (build_stops)
+#include <pool/share_gate_wiring.hpp>  // the share gate's record and open requests
 #include <core/message.hpp>
 #include <core/tx_advertiser.hpp>
 #include <core/reply_matcher.hpp>
@@ -196,6 +197,7 @@ protected:
     // epilogue posts one run_think() for it (think_gate.hpp).
     std::atomic<bool> m_rethink_pending{false};
     std::atomic<uint64_t> m_think_kicks_posted{0};   // kick_think() posts (see the accessor)
+    std::function<void()> m_deferred_mint_drain;     // set_deferred_mint_drain(); IO thread
     // A clean_tracker() skipped because a think cycle held m_think_running:
     // that cycle's epilogue runs one clean when it releases (think_gate.hpp).
     std::atomic<bool> m_clean_owed{false};
@@ -203,6 +205,7 @@ protected:
     // posted but not necessarily run).
     std::atomic<uint64_t> m_think_computed{0};
     std::atomic<bool> m_clean_running{false};
+    std::optional<bool> m_torn_down;   // stop_for_teardown()'s result (owner thread only)
     mutable std::shared_mutex m_tracker_mutex;
 
     // ── Lock-free stats snapshot ─────────────────────────────────────────
@@ -425,7 +428,7 @@ public:
                 auto rmsg = btc::message_sharereq::make_raw(req_id, hashes, parents, stops);
                 to_peer->write(std::move(rmsg));
             },
-            15)  // p2pool p2p.py:80: timeout=15 for share requests
+            ::pool::download::SHARE_REQUEST_TIMEOUT_SEC)
     {
         // Seed addr store with hardcoded bootstrap peers
         m_addrs.load(config->pool()->m_bootstrap_addrs);
@@ -635,7 +638,7 @@ public:
     // defers forever and the whole send path -- F3 tx-completeness gate,
     // per-peer send, mark-only-what-was-sent bookkeeping -- is unreachable
     // dead code. These counters let broadcast_lock_discipline_test pin that
-    // the production caller (main_btc create_share_fn drops the exclusive
+    // the production caller (btc::mint::mint_solve_once drops the exclusive
     // lock with lk.unlock() BEFORE calling broadcast_share) actually REACHES
     // the send loop, and that an exclusive-lock caller would not.
     uint64_t broadcast_deferred_count() const { return m_broadcast_deferred.load(); }
@@ -656,7 +659,30 @@ public:
     /// Returns false only when the request was abandoned because the tracker
     /// was busy (no stops could be built); true otherwise. A target the chain
     /// already holds is not requested.
-    bool download_shares(peer_ptr peer, const uint256& target_hash);
+    /// `named_by`: ask this peer (the share gate asks the peer that named a
+    /// best share for it); none: a random one. Every request is one of
+    /// m_share_gate's (pool::ShareAsk) until its answer has been through the
+    /// store.
+    bool download_shares(peer_ptr peer, const uint256& target_hash, peer_ptr named_by = nullptr);
+
+    // ── The share gate (core/share_gate.hpp) ─────────────────────────────
+    const ::pool::ShareGateFeed& share_gate() const { return m_share_gate; }
+
+    /// The gate's inputs. The best share is best_share_hash()'s: a verified
+    /// one while a peer is connected. Any thread.
+    core::share_gate::Inputs share_gate_inputs();
+    /// The same for the mint, which holds the tracker lock (`held`)
+    /// exclusively.
+    core::share_gate::Inputs share_gate_inputs(const std::unique_lock<std::shared_mutex>& held);
+
+    /// Request again every share the gate still waits for, except one whose
+    /// request is in flight or whose answer is on its way to the store: a
+    /// named best share from the peer that named it, a missing parent from
+    /// any peer. IO thread, about once a second while the gate holds.
+    void ask_waited_shares();
+    /// The gate's look from inside the running io_context (the clock of the
+    /// start hold). IO thread.
+    void share_gate_running() { m_share_gate.running(); }
 
     /// The best share a peer names in its version message: downloaded when
     /// the chain does not have it, otherwise think() runs again. The chain is
@@ -740,6 +766,18 @@ public:
 
     /// Graceful shutdown: flush pending verified/removal buffers to LevelDB.
     void shutdown();
+
+    /// Teardown before main destroys what the node calls into (the coin node
+    /// behind the won-block relay, the work refresh, the dashboard). Call once
+    /// the run loop has ended, before main resets anything. The think and
+    /// verify pools are stopped (queued work dropped) and joined within
+    /// `deadline`; then the callbacks into main's objects are cleared. False
+    /// when a running cycle outlived the deadline: nothing is cleared, and the
+    /// caller must exit without destroying what the cycle uses. A second call
+    /// returns the first call's result. The flush (shutdown()) is the
+    /// caller's next step, once the stores may close. The node's owners do not
+    /// matter here: a pending accept or dial keeps it alive until ~io_context.
+    bool stop_for_teardown(std::chrono::milliseconds deadline);
 
     /// Start dialing outbound peers from AddrStore / bootstrap list.
     /// Maintains target outbound peer count active outbound connections.
@@ -877,7 +915,8 @@ public:
     /// try-lock) and kicks a think() cycle on the io thread (kick_think), which
     /// elects it and refreshes the miners' work.
     /// p2pool equivalent: set_best_share() → work_event.happened().
-    void notify_local_share(const uint256& share_hash);
+    /// `think` false: the caller kicks one cycle for several shares.
+    void notify_local_share(const uint256& share_hash, bool think = true);
 
     /// Start a think() cycle from any thread. run_think() runs on the io
     /// thread: inline when already there, posted otherwise (a submit path on
@@ -895,6 +934,13 @@ public:
     /// Drain share batches queued while think() held the tracker mutex.
     /// Called on the IO thread after think() releases the lock.
     void drain_pending_adds();
+
+    /// Run in the IO phase of every think and clean, once the lock is free and
+    /// the miners have their new work, before the peers' queued batches: the
+    /// solves that waited for the lock (core/share_mints.hpp). Null: none.
+    /// IO thread.
+    void set_deferred_mint_drain(std::function<void()> fn) { m_deferred_mint_drain = std::move(fn); }
+    void run_deferred_mint_drain();
 
     /// p2pool-style heartbeat: chain height, local/pool hashrate, orphan/DOA stats.
     /// Runs on a separate 30s timer — diagnostic only, not consensus-critical.
@@ -1041,6 +1087,11 @@ protected:
     // respond_all() on just that peer's deferrer. c2pool has a shared m_share_getter,
     // so we track which req_ids belong to which peer for cancel-on-disconnect.
     std::map<uint256, NetService> m_pending_share_reqs;  // req_id → peer addr
+
+    // The share gate: what this node still asks peers for while it has no
+    // best share. Fed by the version handler, the share requests, the store,
+    // think() and the end of a connection.
+    ::pool::ShareGateFeed m_share_gate;
 
     // Track recently-broadcast share hashes + timestamp so we can detect
     // rapid disconnections (peer rejected our share → PoW invalid loop).
@@ -1205,6 +1256,8 @@ struct HandleSharesData
     std::vector<ShareType> m_items;
     std::vector<chain::RawShare> m_raw_items; // original raw bytes, parallel with m_items
     std::map<uint256, std::vector<coin::MutableTransaction>> m_txs;
+    // The request this batch answers; null for shares nobody asked for.
+    ::pool::ShareAskPtr m_ask;
 
     HandleSharesData() = default;
     HandleSharesData(const HandleSharesData&) = delete;
@@ -1213,7 +1266,8 @@ struct HandleSharesData
     HandleSharesData(HandleSharesData&& o) noexcept
         : m_items(std::move(o.m_items)),
           m_raw_items(std::move(o.m_raw_items)),
-          m_txs(std::move(o.m_txs))
+          m_txs(std::move(o.m_txs)),
+          m_ask(std::move(o.m_ask))
     {
         o.m_items.clear();
         o.m_raw_items.clear();
@@ -1228,6 +1282,7 @@ struct HandleSharesData
             m_items     = std::move(o.m_items);
             m_raw_items = std::move(o.m_raw_items);
             m_txs       = std::move(o.m_txs);
+            m_ask       = std::move(o.m_ask);
             o.m_items.clear();
             o.m_raw_items.clear();
             o.m_txs.clear();

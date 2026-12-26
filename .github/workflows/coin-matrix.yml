@@ -79,6 +79,7 @@ jobs:
             binary: ltc
             gate_file: src/impl/ltc/coin/header_chain.hpp
             gtest: narrow
+            gtest_timeout: 50
             gtest_sel: '^(Ltc[A-Za-z0-9]*|LTC_[A-Za-z0-9_]*)[.]'
             paths_re: '^(src/impl/(ltc|doge|bitcoin_family)/|\.github/workflows/coin-matrix\.yml$)'
           - coin: doge-daemonless

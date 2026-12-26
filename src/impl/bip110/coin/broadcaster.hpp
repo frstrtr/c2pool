@@ -266,6 +266,26 @@ public:
             if (slot && m_is_live && m_is_live(*slot)) fn(key, *slot);
     }
 
+    /// No slot still owes the answer to the ping after a won block
+    /// (core/coin/won_block_drain.hpp). Every slot, live or not (IO thread).
+    bool won_blocks_settled() const
+    {
+        for (const auto& [key, slot] : m_slots)
+            if (slot && slot->won_block_waiting())
+                return false;
+        return true;
+    }
+
+    /// One line per slot that still owes it (IO thread).
+    std::vector<std::string> won_block_wait_texts() const
+    {
+        std::vector<std::string> out;
+        for (const auto& [key, slot] : m_slots)
+            if (slot && slot->won_block_waiting())
+                out.push_back(slot->won_block_wait_text());
+        return out;
+    }
+
     size_t slot_count() const { return m_slots.size(); }
     bool has_slot(const std::string& key) const { return m_slots.count(key) != 0; }
     /// The key of every slot, dialing or live (main: the coin peer pool dials

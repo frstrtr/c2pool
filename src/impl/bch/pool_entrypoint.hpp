@@ -84,8 +84,10 @@
 
 #include <core/log.hpp>
 #include <core/stratum_server.hpp>
+#include <pool/share_gate_wiring.hpp>   // pool::run_share_gate, the mint's side of the share gate
 #include <core/web_server.hpp>       // H-STATS.944: operator dashboard + graph_db persist
 #include <core/analytics_tag.hpp>    // --analytics-id (core::analytics_id_setting)
+#include <core/web_local_auth.hpp>   // --web-local-auth, --web-local-host (core::web_local_auth_setting)
 #include <core/config_endpoint.hpp>  // M1 control-plane READ-ONLY endpoints
 #include <core/filesystem.hpp>      // config_path() for the graph_db location
 #include <core/found_block_lookups.hpp> // header-bits difficulty by block hash
@@ -170,7 +172,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                              // the found-block ledger (canonical, in order).
                              const std::vector<std::string>& import_found_blocks = {},
                              // --explorer / --no-explorer: /api/explorer
-                             // (direct local requests only) and its body
+                             // (local-only) and its body
                              // store (default on; the store needs --http).
                              bool explorer_enabled = true)
 {
@@ -899,6 +901,13 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                 return uint256::ZERO;
             }
 
+            // A solve on a job that builds on no share starts a chain: only while
+            // the share gate serves and the node has no best share. A block it
+            // solved was submitted before the mint.
+            if (!pool::mint_makes_share("BCH-CREATE-SHARE", job.prev_share_hash, node.share_gate_inputs(lk)))
+                return uint256::ZERO;
+            const std::size_t unverified = node.tracker().chain.size() - node.tracker().verified.size();
+
             // Author at the current tip's version (35 on an empty chain), voting
             // desired=36. Same-version authoring never trips the 60%-by-work
             // accept gate; the ratchet-driven upgrade to v36 is a follow-up slice.
@@ -962,6 +971,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             // own locks / post to the io_context).
             lk.unlock();
             if (!share_hash.IsNull()) {
+                pool::log_chain_start("BCH-CREATE-SHARE", job.prev_share_hash, unverified);
                 // #2250: remember the mint (p2pool work.py my_share_hashes,
                 // my_doa_share_hashes) with the byte it announces.
                 stale_ledger->record_mint(share_hash, solve_doa, job_stale);
@@ -1036,6 +1046,15 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         LOG_INFO << "[BCH-POOL] stratum disabled (no --stratum bind given);"
                  << " embedded daemon run-loop only.";
     }
+
+    // The share gate (core/share_gate.hpp): no miners while this node has no
+    // best share and still asks peers for one. Set here, before ioc runs, so
+    // before the first login is read; then once a second. It ends with the
+    // first verified share, or once no peer gives what is asked for. With no
+    // peer connected it does not hold, except at a start with an empty store:
+    // until a peer answers or the first dials (start_outbound_connections()
+    // above) have ended.
+    pool::run_share_gate(ioc, node, work_source, [&stratum_server] { return stratum_server.get(); });
 
     // ── Operator-facing dashboard + graph_db stats persistence (H-STATS.944) ─
     // Option A (integrator 2026-08-03): construct core::WebServer INSIDE this
@@ -1126,6 +1145,8 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         mi->set_dashboard_always_ready(true);
         web_server->set_dashboard_dir("web-static");
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
+        // --web-local-auth, --web-local-host; the token is <data-dir>/web-admin.token.
+        web_server->set_local_auth(core::web_local_auth_setting(), core::filesystem::config_path());
         // Fees for /local_stats and /fee: the node-owner fee armed above, and
         // the donation of the shares the node mints now (core::author_fee_pct
         // of the last job's share version).
@@ -1521,12 +1542,12 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         }
 
         // /api/explorer for explorer/explorer.py --c2pool (chain "bch"):
-        // direct local requests only, read-only, display only. Off with
+        // local-only, read-only, display only. Off with
         // --no-explorer.
         if (explorer_enabled) {
             explorer::install(*mi, daemon.chain(), daemon.mempool(), explorer_db.get(),
                               explorer::chain_params(is_testnet, is_regtest));
-            LOG_INFO << "[BCH-POOL] /api/explorer on (direct local requests only); bodies kept for the last "
+            LOG_INFO << "[BCH-POOL] /api/explorer on (local-only); bodies kept for the last "
                      << explorer::DEPTH << " blocks"
                      << (explorer_db ? "" : " -- store not open, headers only");
         }
@@ -1697,6 +1718,23 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     // may be inside a won block, calling the sink into `daemon`) and clear its
     // callbacks, so no node code runs against a destroyed object.
     node.stop_for_teardown();
+    // A block that think() found reached the pool leg as a post to ioc
+    // (broadcast_won_block_pool), and ioc.run() has returned: run ioc again
+    // until those posts have run and every pool peer a won block went to has
+    // answered the ping after it (its requests for the block's parts are
+    // answered meanwhile), bounded as core::BlockRelays' drain.
+    {
+        constexpr auto WON_BLOCK_DRAIN_LIMIT = std::chrono::seconds(5);
+        if (!core::coin::drain_won_block_posts(ioc, daemon.won_block_posts(),
+                                              [&daemon]() { return daemon.won_blocks_settled(); },
+                                              WON_BLOCK_DRAIN_LIMIT)) {
+            LOG_ERROR << "Shutdown: the won-block relays did not end within "
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(WON_BLOCK_DRAIN_LIMIT).count()
+                      << " ms; " << daemon.won_block_posts().pending() << " still queued";
+            for (const auto& line : daemon.won_block_wait_texts())
+                LOG_ERROR << "Shutdown: " << line;
+        }
+    }
     // stratum_notify is emptied by stratum_notify_guard, before stratum_server
     // is destroyed.
 

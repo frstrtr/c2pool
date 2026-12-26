@@ -96,7 +96,7 @@ struct World {
     FixedClock clock;
     std::ostringstream out, err;
     std::string dir, auth, token, queue;
-    std::vector<std::string> rpc_urls, rpc_auth;
+    std::vector<std::string> rpc_urls, rpc_auth, node_token_files;
     bool cancel = false;
 
     World()
@@ -121,9 +121,11 @@ struct World {
         env.out = &out;
         env.err = &err;
         env.clock = &clock;
-        env.make_api = [this](const std::string&, std::string&) -> std::unique_ptr<sched::NodeApi> {
+        env.make_api = [this](const std::string&, const std::string& f, std::string&) -> std::unique_ptr<sched::NodeApi> {
+            node_token_files.push_back(f);
             return std::make_unique<NodeRef>(&node);
         };
+        env.default_admin_token_file = dir + "/default/web-admin.token";
         env.make_rpc = [this](const std::string& url, const std::string& a, std::string&) -> std::unique_ptr<RpcApi> {
             rpc_urls.push_back(url);
             rpc_auth.push_back(a);
@@ -243,6 +245,10 @@ static void c5_preflight_and_add()
                          {});
     CHECK(w.run(pre) == 0 && w.out.str().find("preflight: PASS") != std::string::npos && w.node.posts.size() == 1,
           "a clean pair passes (dry run posted once)");
+    CHECK(w.node_token_files.back() == w.dir + "/default/web-admin.token", "the node transport reads the default node token file");
+    CHECK(w.run(cat({"--admin-token-file", "/srv/node/web-admin.token"}, pre)) == 0 &&
+              w.node_token_files.back() == "/srv/node/web-admin.token",
+          "--admin-token-file names another");
     const dash::Utxo& in0 = plan.batches[0].inputs[0];
     w.dashd.spent.insert({in0.txid, in0.vout});
     CHECK(w.run(pre) == 1 && w.out.str().find("REFUSED: input " + in0.txid) != std::string::npos, "a spent input refuses");

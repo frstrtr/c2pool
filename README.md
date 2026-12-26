@@ -235,7 +235,7 @@ Pre-built binaries are available on the [Releases page](https://github.com/frstr
 |----------|---------|-------|
 | Linux x86_64 | `.tar.gz` | Extract and run `./c2pool-<coin>` (or `./start.sh`); requires glibc 2.38 and libstdc++ from GCC 13 or later (Ubuntu 24.04+, Debian 13+). The packages do not start on older distributions (Ubuntu 22.04, Debian 11/12); build from source there (see doc/build-unix.md; tested on Ubuntu 24.04). |
 | macOS (universal) | `.dmg` or `.zip` | One universal binary for Apple Silicon and Intel Macs; requires macOS 26.0 or later; no Homebrew needed |
-| Windows x86_64 | `.zip` or `setup.exe` | Installer bundles VC++ Runtime + firewall rules |
+| Windows x86_64 | `.zip` or `setup.exe` | Windows 10 or later. From v0.2.12.22 on, both bring the Microsoft Visual C++ runtime files the programs need; `setup.exe` also installs the runtime itself and adds firewall rules. The packages up to v0.2.12.21 do not bring them: install the [Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) first. |
 
 macOS packages are built on an Apple Silicon build host. The arm64 slice is a
 native build; the x86_64 slice is cross-compiled there and started under
@@ -288,7 +288,8 @@ inside the `.tar.gz` or `.zip` (top-level directory included), or from the
 root of the `.dmg` volume. The Windows installer (`setup.exe`) is listed in
 `SHA256SUMS` only: the release build packs it from the same files as the
 portable `.zip` of the same coin, so look a file it installed up under that
-`.zip`'s lines (the VC++ runtime it bundles is not in the `.zip`).
+`.zip`'s lines. The one file that is not there is `vc_redist.x64.exe`,
+Microsoft's installer of the VC++ runtime, which `setup.exe` runs and removes.
 The file carries its own detached signature, `SHA256SUMS-CONTENTS.asc`.
 Check it first, with the key imported above:
 
@@ -567,8 +568,9 @@ not relay. The node never holds keys; transactions are signed on an offline mach
   exact change. `--embedded-tx-inject` arms it at start-up instead and survives
   restarts.
 - **Submit.** `POST /api/tx-inject/submit` with `{"control_token": ..., "raw_tx": ...}`.
-  Status: `GET /api/tx-inject-status`. All three endpoints answer only direct loopback
-  requests; forwarded requests are refused. A remote node is reached through an SSH
+  Status: `GET /api/tx-inject-status`. All three endpoints are
+  [local-only](#local-only-routes): direct loopback requests with the node token;
+  forwarded requests are refused. A remote node is reached through an SSH
   port-forward.
 - **What to expect.** A transaction without an InstantSend lock waits 10 minutes before
   it is selected (the same rule as Dash Core), then rides every template until the pool
@@ -1197,14 +1199,18 @@ The sharechain P2P layer discovers peers from multiple sources:
 | `~/.c2pool/ltc/pool.yaml` | `bootstrap_addrs:` (auto-generated, persists learned peers) | Medium |
 | Hardcoded bootstrap hosts | `ltc.voidbind.com`, `p2p-spb.xyz`, `usa.p2p-spb.xyz`, + 3 IPs (V36 share-chain nodes only) | Fallback |
 
-With `startup_mode: wait` (default), the node waits until peers deliver
-shares before opening stratum. This matches p2pool's `PERSIST=True` behavior.
+With `startup_mode: wait` (default), the node refuses miners until it has a
+best share: a login gets the reason ("p2pool is downloading shares" or "p2pool
+is not connected to any peers"), so a rig goes to its next pool. This matches
+p2pool's `PERSIST=True` behavior. A restart with a filled share store serves at
+once. While a share-chain peer is connected, only a verified share is a best
+share; with no peer the node also builds on its tallest stored share.
 
 | Startup mode | CLI flag | Behavior |
 |-------------|----------|----------|
 | **wait** (default) | `--wait-for-peers` | Wait for peers to deliver shares, then mine |
-| genesis | `--genesis` | Create first share immediately (new chain) |
-| auto | `--startup-mode auto` | Wait 60s for peers, then genesis |
+| genesis | `--genesis` | Create first share immediately (new chain), unless a connected peer names a best share or stored shares still wait for their parents |
+| auto | `--startup-mode auto` | As genesis: serve, and refuse miners only while a peer's best share is being downloaded |
 
 ### Startup with no share-chain peer (non-LTC binaries)
 
@@ -1223,11 +1229,30 @@ such switch. What they do when no share-chain peer answers:
 
 | Binary | Peers dialed by default | Stratum work with no share-chain peer | Own share chain started? |
 |--------|-------------------------|---------------------------------------|--------------------------|
-| `c2pool-btc` | Compiled seed list on 9333; target 4 outbound (src: src/impl/btc/config_pool.hpp:212-221, src/c2pool/main_btc.cpp:1927-1939, 1950-1953) | Served once the embedded header chain gives a block template; no share-chain gate (src: src/c2pool/main_btc.cpp:3031-3040, src/core/stratum_server.cpp:3339, 3361) | Yes |
-| `c2pool-bch` | Compiled seed list on 9349; target 8 outbound (src: src/impl/bch/config_pool.hpp:252-260, src/impl/bch/node.hpp:1295-1297) | Held only until the coin headers catch up (header IBD) (src: src/impl/bch/pool_entrypoint.hpp:326, src/impl/bch/stratum/work_source.cpp:221-229) | Yes |
-| `c2pool-dgb` | Compiled seed list on 5024; target 4 outbound (src: src/impl/dgb/config_pool.hpp:151-153, src/c2pool/main_dgb.cpp:1014) | **Held on mainnet**: miners are refused while the node has no share-chain peer (src: src/impl/dgb/stratum_work_gate.hpp:67-72, src/c2pool/main_dgb.cpp:2341, 2362) | No (mainnet) |
-| `c2pool-dash` | **None**: no compiled seeds; only `--addnode` / `--connect` and peers saved in `addrs.json` (src: src/c2pool/main_dash.cpp:1772-1774, 1809-1810) | Served once the embedded coin state can build a template; no share-chain gate (src: src/c2pool/main_dash.cpp:5768-5772, src/impl/dash/stratum/work_source.cpp:2657) | Yes |
-| `c2pool-bip110` | No share chain unless `--bip110-sharechain`; with it, `bip110.voidbind.com:9337`, target 4 (src: src/c2pool/main_bip110.cpp:790-791, 652-654, src/impl/bip110/pool/config_pool.hpp:141-143) | Held only while the header chain syncs (src: src/c2pool/main_bip110.cpp:815-816, src/impl/bip110/stratum/work_source.cpp:112-119) | Yes, with `--bip110-sharechain` |
+| `c2pool-btc` | Compiled seed list on 9333; target 4 outbound (src: src/impl/btc/config_pool.hpp:212-223, src/c2pool/main_btc.cpp:1927-1939, 1950-1953) | Served once the embedded header chain gives a block template; with no peer the share gate holds only until the first dials have ended (src: src/c2pool/main_btc.cpp:3031-3040, src/core/stratum_server.cpp:3339, 3361) | Yes |
+| `c2pool-bch` | Compiled seed list on 9349; target 8 outbound (src: src/impl/bch/config_pool.hpp:255-263, src/impl/bch/node.hpp:1295-1297) | Held until the coin headers catch up (header IBD); with no peer the share gate holds only until the first dials have ended (src: src/impl/bch/pool_entrypoint.hpp:326, src/impl/bch/stratum/work_source.cpp:221-229) | Yes |
+| `c2pool-dgb` | Compiled seed list on 5024, `dgb.voidbind.com` on 9435; target 4 outbound (src: src/impl/dgb/config_pool.hpp:151-156, src/c2pool/main_dgb.cpp:1014) | **Held on mainnet**: miners are refused while the node has no share-chain peer (src: src/impl/dgb/stratum_work_gate.hpp:67-72, src/c2pool/main_dgb.cpp:2341, 2362) | No (mainnet) |
+| `c2pool-dash` | **None**: no compiled seeds; only `--addnode` / `--connect` and peers saved in `addrs.json` (src: src/c2pool/main_dash.cpp:1772-1774, 1809-1810) | Served once the embedded coin state can build a template; with no peer the share gate holds only until the first dials have ended (src: src/c2pool/main_dash.cpp:5768-5772, src/impl/dash/stratum/work_source.cpp:2657) | Yes |
+| `c2pool-bip110` | No share chain unless `--bip110-sharechain`; with it, `bip110.voidbind.com:9337` and `109.123.238.32:9337`, target 4 (src: src/c2pool/main_bip110.cpp:790-791, 652-654, src/impl/bip110/pool/config_pool.hpp:141-144) | Held while the header chain syncs; with `--bip110-sharechain` and no peer the share gate holds only until the first dials have ended (src: src/c2pool/main_bip110.cpp:815-816, src/impl/bip110/stratum/work_source.cpp:112-119) | Yes, with `--bip110-sharechain` |
+
+**The share gate.** `c2pool-dash`, `c2pool-btc`, `c2pool-bch` and
+`c2pool-bip110` (with `--bip110-sharechain`) refuse miners while the node has
+no best share and still asks its peers for one: a connected peer names a best
+share this node lacks, or stored shares wait for a missing parent. A login
+gets `p2pool is downloading shares` (error 24), so a rig goes to its next
+pool; sessions already open are closed after 15 s; the log reads
+`[<coin>-STRATUM] work held, miners refused: p2pool is downloading shares`.
+The hold ends with the first verified share, or once three requests for each
+share asked for have failed, sent at least 15 s apart (30 s of empty answers,
+45 s at a silent peer); then the node serves and may start its own chain. It
+does not hold with no peer connected, with peers that name no best share, or
+after a restart with a verified chain in the store. A node that starts with an
+empty store and dials peers gives no work either (`p2pool is not connected to
+any peers`) until one of them has answered or all these dials have ended: 10 s
+when nobody answers, 20 s when a peer accepts and stays silent. While a peer
+is connected only a verified share is a best share. A block solved on a job
+from before a hold is submitted as always (src: src/core/share_gate.hpp,
+src/pool/share_gate_wiring.hpp).
 
 Details per binary:
 
@@ -1274,8 +1299,8 @@ Details per binary:
   src/core/addr_store.hpp:56, 67). The `[run] outbound dialing started` line
   is printed only when there is a seed to dial (src:
   src/c2pool/main_dash.cpp:1946-1949). With no peer, the node mints on its
-  own chain from genesis; once a peer connects it refuses to mint until a
-  verified head exists (src: src/impl/dash/mint_runloop.hpp:1809-1816,
+  own chain from genesis; once a peer connects it builds only on a verified
+  head, and the share gate says whether it may start a chain (src: src/impl/dash/mint_runloop.hpp:1809-1816,
   src/impl/dash/share_producer.hpp:565). The public example above passes
   `--addnode <sharechain-peer>:8999`, and
   [Run your own node](#run-your-own-node-recommended) gives the public peers
@@ -1283,9 +1308,8 @@ Details per binary:
 - **`c2pool-bip110`.** Without `--bip110-sharechain` it is a header follower
   with Stratum and no share chain: `M3 sharechain DISABLED ... nothing minted,
   no sharechain node` (src: src/c2pool/main_bip110.cpp:790-791). With it and
-  no peer, the best share is `uint256::ZERO`, which the source says "triggers
-  genesis share creation with 100% donation payout" (src:
-  src/impl/bip110/pool/node.cpp:1343-1359). Coin-seed escalation is off on
+  no peer and an empty store, the best share is `uint256::ZERO` and the first
+  share starts a chain (src: src/impl/bip110/pool/node.cpp:1343-1359). Coin-seed escalation is off on
   this binary (src: src/c2pool/main_bip110.cpp:654). When a peer's chain
   wins the work election, miners' jobs are refreshed (src:
   src/impl/bip110/pool/node.cpp:2620-2624).
@@ -1523,10 +1547,10 @@ such a request on the stratum port too: the stratum server looks at the first
 line of a connection, and an
 HTTP request line hands the connection to the web server's own request
 handler. Same routes and JSON as the web port, but strictly read-only: GET and
-HEAD only (other methods get 405), every local-only, token-gated or
-state-changing route (`/control/*`, `/web/log`, `/logs/export`,
+HEAD only (other methods get 405), every local-only route
+(`/control/*`, `/web/log`, `/logs/export`,
 `/api/config*`, `/api/admin/*`, ...) answers 403 there whatever the client's
-address or `?token=`, the event stream answers 405, and the connection closes
+address, the event stream answers 405, and the connection closes
 after one response. Stratum lines are served exactly as before. An HTTP
 connection is not a miner session, but it counts toward
 `--max-stratum-connections` and the per-IP cap while open. At the stratum
@@ -1552,7 +1576,17 @@ use `auto`; keep `--stratum-http=false` (the default). The startup log says whic
 `stratum HTTP: ON (web bound to 0.0.0.0)` or
 `stratum HTTP: OFF (web bound to 10.8.0.1, stratum to 0.0.0.0)`.
 
-**Direct local requests.** A direct local request comes from a loopback address (IPv4-mapped included) and carries none of the headers `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Via`; a request on the stratum port is never one. Local-only routes (`/api/explorer/*`, `/api/config*`, `/api/admin/*`, `/api/tx-inject*`, ..., the JSON-RPC methods that answer direct local clients only, and `/control/*`, `/web/log`, `/logs/export` when no auth token is set) answer only direct local requests, and some other routes give more detail to them. A reverse proxy on the same host must add one of those headers (Caddy `reverse_proxy` adds `X-Forwarded-For` by default; nginx needs `proxy_set_header X-Forwarded-For $remote_addr;`, HAProxy `option forwardfor`), or must not pass those routes. A TCP-level forwarder on the same host (socat, stunnel, `ssh -L`, nginx `stream`, HAProxy `mode tcp`) makes every request it forwards a direct local request.
+<a id="local-only-routes"></a>
+**Local-only routes.** `/api/explorer/*`, `/api/config*`, `/api/admin/*`, `/api/tx-inject*`, `/api/utxo/scan`, `/mempool_entry`, `/control/*`, `/web/log` and `/logs/export` answer 403 unless every rule below holds; the JSON-RPC methods `setmessageblob`, `getblockcandidate` and the explorer's then give an error or their not-enabled answer (on c2pool-dash `getblockchaininfo` and `getblockhash` answer any client), routes that list peers show their addresses masked, `/merged_stats` has no `rpc_host`, and `/api/coin_peers` lists only public peers the node does not use now.
+
+- **Direct local request.** It comes from a loopback address (IPv4-mapped included) and carries none of the headers `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Via`, `X-Forwarded-Server`, `X-Original-Forwarded-For`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`, `Fastly-Client-IP`; a request on the stratum port is never one. A reverse proxy on the same host must add one of those headers (Caddy `reverse_proxy` adds `X-Forwarded-For` by default; nginx needs `proxy_set_header X-Forwarded-For $remote_addr;`, HAProxy `option forwardfor`), or must not pass those routes. A request through a TCP-level forwarder on the same host (`ssh -L`, socat, stunnel, nginx `stream`, HAProxy `mode tcp`) is a direct local request.
+- **Host.** `localhost`, a `127.0.0.0/8` address or `[::1]`, with any port, or a name given with `--web-local-host NAME` (repeatable).
+- **Same origin.** `Origin` and `Sec-Fetch-Site`, when present, are the same origin's.
+- **Node token.** `Authorization: Basic` with any user name and the token as the password: `printf 'user = ":%s"\n' "$(cat ~/.c2pool/web-admin.token)" | curl --noproxy '*' -K - http://127.0.0.1:8080/api/config`. The node writes the token (64 hex characters) to `<data-dir>/web-admin.token`, readable by its user only, on the first start and keeps it across restarts; to replace it, delete the file and restart the node. Nodes that share a data directory share the token. A file with another mode or owner, or with other content, is left as it is: the log names the path and the reason, and these routes answer 403. Keep the data directory on a filesystem with file modes: on one without them (exFAT, some CIFS and container mounts) the file is never mode 0600. On Windows the file takes the access rights of the data directory: keep it under the user profile.
+
+`getwork`, `submitwork`, `getblocktemplate`, `submitblock` and `mining.submit` need the first three rules only, no token. The `/api/admin/*` routes that change state answer `POST` only. No answer on these routes carries a CORS header, with or without `--cors-origin`. The dashboard sends no token, so a browser on the node's host shows peer addresses masked too.
+
+`scripts/c2pool-admin` and `explorer/explorer.py` read `~/.c2pool/web-admin.token` themselves. For another file, or a URL that does not name this host, give the file with `C2POOL_TOKEN_FILE` or `--c2pool-token-file`. When they run as another user than the node, give them a copy of the file that their user can read (the node's own file stays mode 0600), and copy it again after you replace the token. For a remote node, forward the port (`ssh -L 8080:127.0.0.1:8080 user@host`; any local port works) and give them a copy of the token file. `--web-local-auth loopback` (settings key `web.local_auth`) drops the token rule; it is removed in the next release. `c2pool-qt` and the `c2wallet-qt` companion send the token too: [ui/c2pool-qt](ui/c2pool-qt/README.md#node-token), [ui/c2wallet-qt](ui/c2wallet-qt/README.md).
 
 **TLS stratum (`stratum+ssl://`).** On a plain stratum connection a miner
 cannot tell who sends it work: anything on the path (a hijacked route or DNS
@@ -1648,6 +1682,8 @@ is `src/core/param_catalog.inc`. Commented example files for c2pool-ltc, -dash,
 | `--ack-money-settings` | ltc, dash, btc, dgb, bch | Compute and print the money-ack hash for the resolved settings file, then exit. Requires a settings file (`--settings PATH` or the data-dir default); exit 78 otherwise. |
 | `--data-dir PATH` | ltc, dash, btc, dgb, bch | Root all per-instance state (sharechain LevelDB, addr store, logs, …) under `PATH` (default `~/.c2pool`). Handled before the settings probe, so the default `c2pool.toml` is looked up under the final data dir. Requires a non-empty, non-flag argument (exit 1 otherwise). |
 | `--analytics-id ID` | ltc, dash, btc, dgb, bch, bip110 | Off by default. Google Analytics (GA4) page views, only after the visitor accepts the consent bar, with addresses and query strings stripped; the operator is responsible for the privacy notice. Settings key `web.analytics_id` (`[<coin>.web] analytics_id`, not on bip110, which reads no settings file); the CLI wins. See [Google Analytics tag](#google-analytics-tag). |
+| `--web-local-auth token\|loopback` | ltc, dash, btc, dgb, bch, bip110 | How [local-only routes](#local-only-routes) are authorised. `token` (default): a loopback request with the token from `<data-dir>/web-admin.token` (HTTP Basic, any user name). `loopback`: a loopback request without the token; removed in the next release. Settings key `web.local_auth` (`[<coin>.web] local_auth`, not on bip110); the CLI wins. |
+| `--web-local-host NAME` | ltc, dash, btc, dgb, bch, bip110 | Also accept NAME as a local `Host` on [local-only routes](#local-only-routes) (repeatable; default `localhost`, `127.0.0.0/8`, `[::1]`). A host name or an IP address, no port. Command line only. |
 
 **Money gate.** A settings file can never silently arm a money-class key
 (`MONEY_*` rows in the catalog: fees, donation, payout addresses, network
@@ -1795,15 +1831,17 @@ legacy YAML key set.
 | `--p2p-max-peers` | `p2p_max_peers` | 30 | Max total P2P peers |
 | `--ban-duration` | `ban_duration` | 300 | P2P ban duration (seconds) |
 | `--rss-limit-mb` | `rss_limit_mb` | 5000 | RSS memory abort limit (MB) |
-| `--cors-origin` | `cors_origin` | -- | CORS Allow-Origin header |
+| `--cors-origin` | `cors_origin` | -- | CORS Allow-Origin header; never sent on [local-only routes](#local-only-routes) |
 | `--payout-window` | `payout_window_seconds` | 86400 | PPLNS window (seconds) |
 | `--storage-save-interval` | `storage_save_interval` | 300 | Sharechain save interval |
 | `--dashboard-dir` | `dashboard_dir` | web-static | Static dashboard directory |
 | `--analytics-id` | `analytics_id` | -- (off) | Google Analytics measurement ID (`G-XXXXXXXXXX`): GA4 page views after the visitor accepts the consent bar, addresses and query strings stripped (see [Google Analytics tag](#google-analytics-tag)); TOML `web.analytics_id` |
+| `--web-local-auth token\|loopback` | -- | token | How [local-only routes](#local-only-routes) are authorised; TOML `web.local_auth` |
+| `--web-local-host NAME` | -- | -- | Another local `Host` name on [local-only routes](#local-only-routes) (repeatable) |
 | -- | `address_explorer_prefix` | Blockchair | Custom address explorer URL prefix |
 | -- | `block_explorer_prefix` | Blockchair | Custom block explorer URL prefix |
 | -- | `tx_explorer_prefix` | Blockchair | Custom tx explorer URL prefix |
-| `--explorer` / `--no-explorer` | `explorer` | true | Lite block explorer: `/api/explorer` (direct local requests only) + recent-block store (`explorer: false` or `--no-explorer` turns it off; the command line wins); TOML `web.explorer` |
+| `--explorer` / `--no-explorer` | `explorer` | true | Lite block explorer: `/api/explorer` ([local-only](#local-only-routes)) + recent-block store (`explorer: false` or `--no-explorer` turns it off; the command line wins); TOML `web.explorer` |
 | -- | `explorer_host` | 127.0.0.1 | `start.sh` / `start.bat`: the address `explorer.py` binds for c2pool-ltc (`0.0.0.0` = every interface). While it is `127.x`, `localhost` or `::1`, the dashboard shows its Explorer link to a visitor on the node's host only |
 | -- | `explorer_url` | -- | Explorer URL injected into dashboard nav (e.g. `http://localhost:9090`); set, it is shown to every visitor |
 | -- | `explorer_depth_ltc` | 288 | LTC blocks to keep in explorer store |
@@ -2126,7 +2164,8 @@ dashd-attached default OFF)
 | `--dashboard-dir PATH` | `web-static` | Static dashboard root. |
 | `--analytics-id ID` | off | GA4 page views after the visitor accepts the consent bar, addresses and query strings stripped ([Google Analytics tag](#google-analytics-tag)); settings key `web.analytics_id`. |
 | `--external-ip ADDR` (aliases `--stratum-advertise`, `--public-host`) | auto-detect | Miner-facing host shown in the dashboard Stratum URL (NAT). |
-| `--explorer` / `--no-explorer` | on | `/api/explorer` surface (direct local requests only) + raw-block retention. |
+| `--explorer` / `--no-explorer` | on | `/api/explorer` surface ([local-only](#local-only-routes)) + raw-block retention. |
+| `--web-local-auth token\|loopback`, `--web-local-host NAME` | `token` | Which requests [local-only routes](#local-only-routes) answer; settings key `web.local_auth`. |
 | `--give-author PCT` (alias `--dev-donation`) | 0.5 | Author donation percent. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent. |
 | `--node-owner-address ADDR` | — | Fee destination. |
@@ -2134,7 +2173,7 @@ dashd-attached default OFF)
 | `--coinbase-text TEXT` | `/P2Pool-DASH/c2pool/` | Coinbase scriptSig text, max 64 bytes (see [Coinbase structure](#coinbase-structure)). |
 | `--message-blob-hex HEX` (alias `--transition-message`) | — | Encrypted authority message blob. |
 | `--deferred-mint` / `--no-deferred-mint` | off | A share solved while the tracker is busy is minted at the next free lock instead of being declined. |
-| `--mempool-entry-probe` | off | Wire the direct-local `GET /mempool_entry?txid=` probe. |
+| `--mempool-entry-probe` | off | Wire the [local-only](#local-only-routes) `GET /mempool_entry?txid=` probe. |
 | `--allow-stub-bls` | off | Run a `bls=stub` build in a configuration that relies on BLS. Testing only, never in production (see the BLS section above). |
 
 Alert relay: see `c2pool-dash --help`.
@@ -2172,7 +2211,8 @@ usage and exits 1.
 | `--stratum [HOST:]PORT` | off | Stratum listener. |
 | `--http [HOST:]PORT` | off | Operator dashboard (`web-static` relative to the working directory; parser only — not in the `--help` text). |
 | `--analytics-id ID` | off | GA4 page views of the `--http` pages after the visitor accepts the consent bar, addresses and query strings stripped ([Google Analytics tag](#google-analytics-tag)); settings key `web.analytics_id`. |
-| `--explorer` / `--no-explorer` | on | With `--http`: `/api/explorer` for `explorer/explorer.py --coin btc --c2pool`, answering direct local requests only, plus the block bodies within 288 heights of the header tip, kept for its `getblock`; settings key `web.explorer`. |
+| `--web-local-auth token\|loopback`, `--web-local-host NAME` | `token` | Which requests [local-only routes](#local-only-routes) answer; settings key `web.local_auth`. |
+| `--explorer` / `--no-explorer` | on | With `--http`: `/api/explorer` for `explorer/explorer.py --coin btc --c2pool`, [local-only](#local-only-routes), plus the block bodies within 288 heights of the header tip, kept for its `getblock`; settings key `web.explorer`. |
 | `--coin-rpc HOST:PORT` | — | `submitblock` RPC backup endpoint (no secret on argv). |
 | `--coin-rpc-auth PATH` | `~/.bitcoin/bitcoin.conf` | `rpcuser`/`rpcpassword` file for the backup. Omit both to run daemonless. |
 | `--merged SYMBOL:CHAIN_ID:HOST:PORT:USER:PASS[:P2P_PORT]` (repeatable) | — | Embedded merged-mined aux chain (NMC under BTC). |
@@ -2205,6 +2245,7 @@ destination.
 | `--stratum [HOST:]PORT` | off | Stratum listener. |
 | `--http [HOST:]PORT` | off | Dashboard + stats persistence (`web-static` relative to the working directory). |
 | `--analytics-id ID` | off | GA4 page views of the `--http` pages after the visitor accepts the consent bar, addresses and query strings stripped ([Google Analytics tag](#google-analytics-tag)); settings key `web.analytics_id`. |
+| `--web-local-auth token\|loopback`, `--web-local-host NAME` | `token` | Which requests [local-only routes](#local-only-routes) answer; settings key `web.local_auth`. |
 | `--sharechain-port P` | 5024 | Sharechain listener port. |
 | `--sharechain-addnode HOST:PORT` (repeatable) | public defaults | Pin sharechain peers; suppresses the default bootstrap list. `92.53.224.27:5024` is the live public DGB sharechain seed named in the source. |
 | `--coin-p2p-discover` | off | DGB-isolated scored, diverse coin-peer discovery — daemonless. |
@@ -2251,10 +2292,11 @@ loop. Unknown argument → `unknown argument: …`, exit 1. The pool mode is
 | `--stratum [HOST:]PORT` | off | Stratum listener. |
 | `--http [HOST:]PORT` | off | Dashboard. |
 | `--analytics-id ID` | off | GA4 page views of the `--http` pages after the visitor accepts the consent bar, addresses and query strings stripped ([Google Analytics tag](#google-analytics-tag)); settings key `web.analytics_id`. |
+| `--web-local-auth token\|loopback`, `--web-local-host NAME` | `token` | Which requests [local-only routes](#local-only-routes) answer; settings key `web.local_auth`. |
 | `--rpc-conf PATH` | — | BCHN `bitcoin.conf` for the external-RPC fallback (`rpcuser`/`rpcpassword`; endpoint is `127.0.0.1:<rpcport>`). |
 | `--coin-p2p-discover` | off | Daemonless coin-peer discovery (CoinAddrMan); no `--peer` needed. |
-| `--explorer` / `--no-explorer` | on | With `--http`: `/api/explorer` for `explorer/explorer.py --coin bch --c2pool`, answering direct local requests only, plus the bodies of the last 288 best-chain blocks, kept in `<chain state>/explorer_blocks` for its `getblock`; settings key `web.explorer`. |
-| `--sharechain-addnode HOST:PORT` (repeatable) | public defaults | Pin sharechain peers (`92.53.224.27:9349` is the live public BCH sharechain seed named in the source). |
+| `--explorer` / `--no-explorer` | on | With `--http`: `/api/explorer` for `explorer/explorer.py --coin bch --c2pool`, [local-only](#local-only-routes), plus the bodies of the last 288 best-chain blocks, kept in `<chain state>/explorer_blocks` for its `getblock`; settings key `web.explorer`. |
+| `--sharechain-addnode HOST:PORT` (repeatable) | public defaults | Pin sharechain peers (`92.53.224.27:9349` is the public BCH sharechain node `p2p-spb.xyz` of the built-in list). |
 | `--give-author PCT` (alias `--dev-donation`) | 0.1 while the node mints V35 shares, 0.5 from its first V36 share | Author donation percent. A value given is used for every share version. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent; needs `--node-owner-address`. |
 | `--node-owner-address ADDR` | — | Node-owner fee destination. |
@@ -2292,7 +2334,8 @@ cd /opt/c2pool-bip110 && ./c2pool-bip110 --run --coin-p2p-discover \
 | `--serve-mempool-txs` / `--no-serve-mempool-txs` | on | Include real network txs in served templates (M3 good-citizen); the `--no-` form is the coinbase-only escape hatch. |
 | `--bip110-sharechain` | off | Arm the M3 sharechain mint on `:9337` and dial the federation sharechain. First outbound is irreversible (params-freeze checkpoint). Absent → M2 header-follower only. |
 | `--sharechain-addnode HOST:PORT` (repeatable) | beacon list | Override the default sharechain bootstrap beacons. |
-| `--explorer` / `--no-explorer` | on | `/api/explorer` (direct local requests only) + raw-block retention. |
+| `--explorer` / `--no-explorer` | on | `/api/explorer` ([local-only](#local-only-routes)) + raw-block retention. |
+| `--web-local-auth token\|loopback`, `--web-local-host NAME` | `token` | Which requests [local-only routes](#local-only-routes) answer; command line only (no settings file). The token is in `~/.c2pool/web-admin.token`. |
 | `--node-owner-address ADDR` (alias `--donation`) | — | Node-owner fee destination and subsidy fallback when a miner's username has no resolvable address. |
 | `--give-author PCT` (alias `--dev-donation`) | 0.5 (catalog `money.give_author_pct`) | Author donation percent. With `--bip110-sharechain` every share the node mints carries it. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent. |
@@ -2306,20 +2349,20 @@ runs an XMR node (src: scripts/xmr-node/c2pool-xmr.service:15). The units
 below start each binary with the flags `start.sh` gives it (src:
 start.sh:59-99), plus `--data-dir` and `--node-owner-address`, which
 `start.sh` passes through from its own arguments (src: start.sh:16, 146,
-218); `c2pool-dash` also gets an `--addnode` peer (see its unit), and the
+226); `c2pool-dash` also gets an `--addnode` peer (see its unit), and the
 dashboard is bound to the loopback address (see **Dashboard** below). Every flag used is parsed by that binary's `main_<coin>.cpp` (cited per
 unit).
 
 What the units take from the source:
 
 - **Working directory.** `start.sh` runs the node from the package directory
-  (src: start.sh:267-269): `c2pool-btc`, `-dgb`, `-bch` and `-bip110` serve
+  (src: start.sh:277-279): `c2pool-btc`, `-dgb`, `-bch` and `-bip110` serve
   the dashboard from `web-static` relative to the working directory (src:
   src/c2pool/main_btc.cpp:3211, src/c2pool/main_dgb.cpp:2637,
   src/impl/bch/pool_entrypoint.hpp:1061, src/c2pool/main_bip110.cpp:1909).
   Hence `WorkingDirectory=`.
 - **Libraries.** `start.sh` puts the package's `lib/` on `LD_LIBRARY_PATH`
-  (src: start.sh:270). Hence `Environment=LD_LIBRARY_PATH=`.
+  (src: start.sh:280). Hence `Environment=LD_LIBRARY_PATH=`.
 - **Run mode.** Without `--run`, `c2pool-dgb`, `c2pool-bip110` and
   `c2pool-dash` run their self-test and exit (src: start.sh:85, 95;
   README.md:1842). `c2pool-bch` runs the pool only with `--pool`, which needs
@@ -2388,12 +2431,12 @@ What the units take from the source:
   close stratum to miners too. Its unit keeps the default (0.0.0.0); keep
   port 8080 closed in the firewall.
 - **Explorer.** `start.sh` also starts `explorer/explorer.py` for `ltc`,
-  `dash` and `bip110` (src: start.sh:156-160, 271-273); these units do not.
+  `dash` and `bip110` (src: start.sh:164-168, 281-283); these units do not.
   To keep it, set `ExecStart=/opt/c2pool-<coin>/start.sh <extra flags>`
   instead (it picks the coin from the binary in its directory, src:
-  start.sh:51): `start.sh` appends your flags to its own (src: start.sh:218) and
+  start.sh:51): `start.sh` appends your flags to its own (src: start.sh:226) and
   replaces itself with the node (`exec`), so systemd still tracks
-  the node as the main process (src: start.sh:274).
+  the node as the main process (src: start.sh:284).
 
 Not from the source, ordinary systemd choices: `User=`, `After=` /
 `Wants=network-online.target`, `Restart=on-failure`, `WantedBy=`, the
@@ -2712,9 +2755,9 @@ curl -s https://bch.voidbind.com/recent_blocks -o bch-blocks.json
 | `/current_merged_payouts` | Current merged mining payouts |
 | `/recent_merged_blocks` | Recent merged-mined blocks |
 | `/broadcaster_status` | Parent chain broadcaster status |
-| `/api/explorer/getblockchaininfo` | Chain info (direct local requests only; off with `explorer: false` / `--no-explorer`) |
-| `/api/explorer/getblockhash` | Block hash by height (direct local requests only) |
-| `/api/explorer/getblock` | Full block JSON by hash or height (direct local requests only) |
+| `/api/explorer/getblockchaininfo` | Chain info ([local-only](#local-only-routes); off with `explorer: false` / `--no-explorer`) |
+| `/api/explorer/getblockhash` | Block hash by height ([local-only](#local-only-routes)) |
+| `/api/explorer/getblock` | Full block JSON by hash or height ([local-only](#local-only-routes)) |
 
 See [docs/DASHBOARD_INTEGRATION.md](docs/DASHBOARD_INTEGRATION.md) for the
 complete REST API reference and dashboard/explorer integration guide (and
@@ -2737,7 +2780,9 @@ explorer_url: "http://localhost:9090"
 ```
 
 ```bash
-# Run the explorer UI against c2pool's API
+# Run the explorer UI against c2pool's API. It reads the node token from
+# ~/.c2pool/web-admin.token; for a node run with --data-dir DIR, add
+# --c2pool-token-file DIR/web-admin.token
 python3 explorer/explorer.py --ltc-c2pool http://127.0.0.1:8080/api/explorer --web-port 9090
 ```
 

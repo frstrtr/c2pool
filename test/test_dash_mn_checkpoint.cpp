@@ -6906,8 +6906,8 @@ TEST(DashMnCheckpointReseed, ALocallyDeadRequestSeamMustNotAdvanceTheLedger)
 // runs — plus the deliveries it earns. No stall-probe wait (~2.5 min on
 // mainnet per pump), no new mechanism.
 // ═══════════════════════════════════════════════════════════════════════════
-TEST(DashMnCheckpointReseed,
-     AWithheldTipBodyIsReAskedWithinOnePumpOnceTheTipPassesTheReseedCursor)
+// On one line: before CMake 3.30 gtest_add_tests() does not find a name on the next line.
+TEST(DashMnCheckpointReseed, AWithheldTipBodyIsReAskedWithinOnePumpOnceTheTipPassesTheReseedCursor)
 {
     ReseedRig r(/*wire_the_reseed_seam=*/true);
 

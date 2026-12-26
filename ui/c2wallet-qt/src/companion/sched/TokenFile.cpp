@@ -34,7 +34,7 @@ bool TokenFile::read(const std::string& path, c2w::secure::SecureString& out, st
     why = "token-file reader unsupported on this platform";
     return false;
 #else
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK); // a fifo opens at once
     if (fd < 0) {
         why = errno == ELOOP ? "token file is a symlink; refusing (provide a real regular file)"
                              : std::string("cannot open token file (") + std::strerror(errno) + ")";
@@ -113,7 +113,7 @@ std::string TokenFile::fingerprint(const std::string& path)
     const long long mtime_ns = static_cast<long long>(mt.tv_sec) * 1000000000LL + static_cast<long long>(mt.tv_nsec);
     return std::to_string(static_cast<unsigned long long>(st.st_ino)) + ":" +
            std::to_string(static_cast<long long>(st.st_size)) + ":" + std::to_string(mtime_ns) + ":" +
-           std::to_string(static_cast<unsigned>(st.st_mode & 07777));
+           std::to_string(static_cast<unsigned>(st.st_mode & 07777)) + ":" + std::to_string(st.st_uid);
 #endif
 }
 

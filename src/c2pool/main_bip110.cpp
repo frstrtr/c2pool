@@ -48,6 +48,7 @@
 #include <impl/bip110/coin/utxo_reorg.hpp>         // GAP4 reorg-blindness fix
 #include <impl/bip110/coin/utxo_follow.hpp>        // UtxoFollower: the UTXO view on the active chain (keep, catch up, re-anchor)
 #include <impl/bip110/stratum/work_source.hpp>
+#include <impl/bip110/stratum/found_block_relay.hpp>   // won blocks: relay + record, the found-block hook
 #include <impl/bip110/stratum/sharechain_wiring.hpp>   // mint_submitted_share, job_ref_hash (the sharechain seams)
 #ifdef C2POOL_BIP110_TEST_SEAMS
 #error "test seam must not be compiled into c2pool-bip110"
@@ -64,6 +65,7 @@
 #include <core/view_block_hashes.hpp>   // core::found_block_hashes_in (block_hashes of a view)
 #include <core/coin/utxo_view_db.hpp>              // M3 own-UTXO view (T2 pricing)
 #include <core/coin/utxo_view_cache.hpp>
+#include <core/coin/won_block_drain.hpp>           // the stop: coin peers answer the ping after a won block
 #include <core/pack.hpp>
 #include <core/hash.hpp>
 
@@ -74,10 +76,13 @@
 #include <core/author_fee.hpp>              // donation_percent_to_u16 (--give-author)
 #include <core/netaddress.hpp>
 #include <core/stratum_server.hpp>
+#include <pool/share_gate_wiring.hpp>   // pool::run_share_gate
 #include <core/web_server.hpp>              // shared coin-generic dashboard + /node_info
 #include <core/analytics_tag.hpp>           // --analytics-id
+#include <core/web_local_auth.hpp>          // --web-local-auth, --web-local-host
 #include <core/filesystem.hpp>             // config_path() for graph_db stats persistence
 #include <core/log.hpp>
+#include <core/shutdown_watch.hpp>          // the stop's bounds
 #include <core/param_catalog.hpp>           // M0b catalog: C_BIP110 / BIN_BIP110
 #include <core/settings_file.hpp>           // M0b resolved-config (give_author / fee L0)
 #include <impl/bip110/catalog_defaults.hpp> // M0b L0 compiled defaults (author 0.5%)
@@ -151,6 +156,13 @@ void print_banner(const char* argv0)
         "                       a consent bar; only after a visitor accepts are GA4\n"
         "                       page views sent, with addresses and query strings\n"
         "                       stripped. You are responsible for your own privacy notice.\n"
+        "  --web-local-auth token|loopback  how local-only routes are authorised.\n"
+        "                       token (default): a loopback request with the token from\n"
+        "                       ~/.c2pool/web-admin.token (HTTP Basic, any user name).\n"
+        "                       loopback: a loopback request without the token; removed\n"
+        "                       in the next release\n"
+        "  --web-local-host NAME  also accept NAME as a local Host on local-only routes\n"
+        "                       (repeatable; default localhost, 127.0.0.0/8, [::1])\n"
         "  --stratum-http[=true|false|auto]  also answer the web API (GET/HEAD,\n"
         "                       read-only) on the stratum port, as python p2pool did\n"
         "                       on its worker port; default false; auto = on when\n"
@@ -259,6 +271,24 @@ struct MiniConfig {
 // header_height/blake2b_height/on_blake2b_chain fields the old endpoint carried
 // now ride /api/node_topology (node_topology_fn) + /broadcaster_status.
 
+// The shutdown's watchdog (core/shutdown_watch.hpp), started when the run
+// loop ends. It never ends the process while the stores close.
+static core::ShutdownWatch g_shutdown_watch;
+// The stop's steps, each with its own bound, one after the other.
+static constexpr auto COMPUTE_DEADLINE = std::chrono::seconds(10);    // the think/verify pools
+static constexpr auto WON_BLOCK_DRAIN_LIMIT = std::chrono::seconds(5); // the coin peers' pongs
+// The steps around the two bounds: the hook's unbind (it waits for the
+// tracker's lock), the drain's last slice, and on a missed deadline the round
+// stores' close before the exit (drain_now() waits 1 s at most).
+static constexpr auto STOP_STEPS_MARGIN = std::chrono::seconds(2);
+// Past the sum a step that hangs ends the process (status 1). A service
+// manager's stop timeout has to be longer; the shortest we know of is 30 s.
+static constexpr std::chrono::milliseconds STOPPING_LIMIT =
+    COMPUTE_DEADLINE + WON_BLOCK_DRAIN_LIMIT + STOP_STEPS_MARGIN;
+static_assert(STOPPING_LIMIT < std::chrono::seconds(30));
+// Destructors and statics after the last store has closed: status 0 past it.
+static constexpr auto TEARDOWN_LIMIT = std::chrono::seconds(20);
+
 int run_embedded(bool coin_p2p_discover,
                  const std::vector<NetService>& explicit_peers,
                  bool fork_checkpoint,
@@ -310,6 +340,13 @@ int run_embedded(bool coin_p2p_discover,
              << " genesis=" << chain_params.genesis_hash.GetHex().substr(0, 16)
              << " blake2b_height=" << chain_params.blake2b_height;
 
+    // Declared before ioc, so it runs after ~io_context: the sharechain node,
+    // and its store with it, can live until then (its pending accepts and
+    // dials hold it). Every way out of run_embedded passes here; before the
+    // stop starts the mark does nothing.
+    struct StoresClosedMark {
+        ~StoresClosedMark() { g_shutdown_watch.stores_closed(); }
+    } stores_closed_mark;
     io::io_context ioc;
 
     MiniConfig config;
@@ -415,39 +452,39 @@ int run_embedded(bool coin_p2p_discover,
     // coin P2P (submit_block_with_fallback: P2P relay + optional submitblock RPC
     // backup). The work source serves coinbase-only jobs, validates shares with
     // an independent BLAKE2b recompute, and dispatches block-target hits here.
-    // ── #995-shape found-block PRODUCER slot (dashboard telemetry) ──────────
-    // Fired from stratum_submit_fn right after a won block is dispatched, this
-    // records the block into the MiningInterface for the /recent_blocks card +
-    // the confirm/orphan verdict lane (set_block_verify_fn below). Declared here
-    // so the stratum submit path can fire it; BOUND later inside the web-server
-    // wiring where the MiningInterface (mi) is live. Empty until bound and when
-    // the dashboard is off → a no-op. TELEMETRY ONLY: strictly downstream of the
-    // block submit, never gates broadcast/mint/target/payout, zero consensus.
-    auto found_block_report =
-        std::make_shared<std::function<
-            void(const std::vector<unsigned char>&, uint32_t)>>();
-
-    auto stratum_submit_fn =
-        [primary_relay, &coin_broadcaster_full, found_block_report](
-            const std::vector<unsigned char>& block_bytes, uint32_t height) -> bool {
-            LOG_INFO << "[EMB-BIP110] submitting won block height=" << height
-                     << " bytes=" << block_bytes.size();
-            // FLAG-ON: route through the found-block keystone — ARM A fans the
-            // block to every live NODE_BLAKE2B fan-out peer, ARM B is the
-            // primary relay (the coin peer pool, then coin_node's
-            // submit_block_with_fallback: primary relay + optional RPC).
-            // FLAG-OFF: coin_broadcaster_full is null -> the primary relay alone.
-            const bool reached = coin_broadcaster_full
+    // ── Won blocks (stratum/found_block_relay.hpp) ──────────────────────────
+    // One pair of sinks for the two sources of a won block: this node's own
+    // miner (stratum_submit_fn below) and a share of any pool node (the
+    // tracker's found-block hook, bound with the sharechain node). The marks
+    // keep a block that both report to one relay and one record.
+    auto won_blocks = std::make_shared<bip110::stratum::WonBlockSinks>();
+    // FLAG-ON: route through the found-block keystone — ARM A fans the
+    // block to every live NODE_BLAKE2B fan-out peer, ARM B is the
+    // primary relay (the coin peer pool, then coin_node's
+    // submit_block_with_fallback: primary relay + optional RPC).
+    // FLAG-OFF: coin_broadcaster_full is null -> the primary relay alone.
+    won_blocks->relay =
+        [primary_relay, &coin_broadcaster_full](const std::vector<unsigned char>& block_bytes) -> bool {
+            return coin_broadcaster_full
                 ? coin_broadcaster_full->on_block_found(block_bytes).reached_network()
                 : primary_relay(block_bytes);
-            // TELEMETRY (dashboard only, downstream of submit): record the won
-            // block so the found-blocks card + confirm/orphan lane observe it.
-            // The block met block target (independent BLAKE2b recompute upstream)
-            // → it is a real found block; the verdict poller resolves whether it
-            // actually buried on-chain. Never gates the submit above.
-            if (found_block_report && *found_block_report)
-                (*found_block_report)(block_bytes, height);
-            return reached;
+        };
+    // won_blocks->record is the #995-shape found-block PRODUCER slot (dashboard
+    // telemetry): the block's row on the /recent_blocks card + the
+    // confirm/orphan verdict lane (set_block_verify_fn below). BOUND later
+    // inside the web-server wiring where the MiningInterface (mi) is live.
+    // Empty until bound and when the dashboard is off → a no-op. TELEMETRY
+    // ONLY: strictly downstream of the block submit, never gates
+    // broadcast/mint/target/payout, zero consensus.
+
+    auto stratum_submit_fn =
+        [won_blocks](const std::vector<unsigned char>& block_bytes, uint32_t height) -> bool {
+            LOG_INFO << "[EMB-BIP110] submitting won block height=" << height
+                     << " bytes=" << block_bytes.size();
+            // Relay, then the row: the block met block target (independent
+            // BLAKE2b recompute upstream) → it is a real found block; the
+            // verdict poller resolves whether it actually buried on-chain.
+            return bip110::stratum::submit_won_block(*won_blocks, block_bytes, height);
         };
     auto work_source = std::make_shared<bip110::stratum::Bip110WorkSource>(
         header_chain, /*is_testnet=*/false, std::move(stratum_submit_fn));
@@ -631,8 +668,8 @@ int run_embedded(bool coin_p2p_discover,
         // The removal watcher is registered here: after the node's own (its
         // constructor), on this thread, before the IO context runs and so
         // before the first think.
-        // TODO(#1830 slice 2): record blocks found by a peer's share, and keep
-        // this lane's found-block rows across restarts.
+        // TODO(#1830 slice 2): the round segment of a block found by a peer's
+        // share, and keep this lane's found-block rows across restarts.
         {
             // One store per sharechain net: a mark of one chain never meets
             // the shares of another.
@@ -742,8 +779,9 @@ int run_embedded(bool coin_p2p_discover,
         // The generic stratum_server seam (stratum_server.cpp:1607) calls this to
         // freeze the tip ONCE per job and stores it on the job (:1807) — the SAME
         // value build_connection_coinbase's ref walk uses. Cold start / empty chain
-        // => uint256::ZERO, and the ref walk then takes the genesis branch (correct
-        // pre-bootstrap). Mirrors main_btc.cpp:1812-1816.
+        // => uint256::ZERO, and the ref walk then takes the genesis branch: a new
+        // chain's first share. Whether such a job is built is the share gate's
+        // question (pool::run_share_gate below). Mirrors main_btc.cpp:1812-1816.
         work_source->set_best_share_hash_fn(
             [node_raw]() -> uint256 {
                 if (!node_raw) return uint256::ZERO;
@@ -815,6 +853,12 @@ int run_embedded(bool coin_p2p_discover,
         LOG_INFO << "[EMB-BIP110] M3 PR-C ref-commitment wired (best_share + ref_hash;"
                     " coinbase carries the v36 ref_hash, mint has_frozen=TRUE)";
 
+        // The found-block hook: a share of any pool node that solves a block is
+        // rebuilt into the block, checked against the header chain, relayed
+        // through won_blocks and recorded. Bound before the first peer is
+        // dialed; taken off after the io loop ends.
+        bip110::stratum::bind_found_block_relay(*sharechain_node, header_chain, ioc, won_blocks);
+
         // FINDING C — arm the standalone periodic verified-flush timer so a
         // low-share-rate / idle node persists recent verified shares on a fixed
         // cadence, independent of think() events and the >=50 fast path. Flag-ON
@@ -845,6 +889,17 @@ int run_embedded(bool coin_p2p_discover,
         else
             LOG_WARNING << "[EMB-BIP110] stratum server failed to bind :" << stratum_port;
     }
+
+    // The share gate (core/share_gate.hpp), with --bip110-sharechain only: no
+    // miners while this node has no best share and still asks peers for one.
+    // Set here, before ioc runs, so before the first login is read; then once
+    // a second. It ends with the first verified share, or once no peer gives
+    // what is asked for. With no peer connected it does not hold, except at a
+    // start with an empty store: until a peer answers or the first dials
+    // (start_outbound_connections() above) have ended.
+    if (sharechain_node)
+        ::pool::run_share_gate(ioc, *sharechain_node, work_source,
+                               [&stratum_server] { return stratum_server.get(); });
 
     auto header_block_hash = [](const bip110::coin::BlockHeaderType& hdr) {
         return bip110::coin::block_hash(hdr);
@@ -1872,7 +1927,7 @@ int run_embedded(bool coin_p2p_discover,
                         {"chain", "bip110"}};
                 });
 
-            LOG_INFO << "[EMB-BIP110] Explorer API wired (loopback-only): header browse + "
+            LOG_INFO << "[EMB-BIP110] Explorer API wired (local-only): header browse + "
                         "found-block coinbase + mempool, retention depth=" << EXPLORER_DEPTH;
         }
 
@@ -1953,6 +2008,8 @@ int run_embedded(bool coin_p2p_discover,
         // commit.
         web_server->set_dashboard_dir(dashboard_dir);
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
+        // --web-local-auth, --web-local-host; the token is <data-dir>/web-admin.token.
+        web_server->set_local_auth(core::web_local_auth_setting(), core::filesystem::config_path());
         // Fees for the Node fee card and local_stats.author_fee_percent.
         // With --bip110-sharechain the shares carry --give-author
         // (share_donation, sharechain_wiring.hpp) and the node fee is --fee.
@@ -2681,9 +2738,11 @@ int run_embedded(bool coin_p2p_discover,
             // (SHA256d below the fork, BLAKE2b v2 at/after), computed the SAME way
             // header_chain stores block_hash, so the verdict fn resolves this exact
             // row. Reading the leading header off the won block bytes yields the
-            // identity. this_node: the stratum work source built + dispatched it.
-            *found_block_report =
-                [mi](const std::vector<unsigned char>& block_bytes, uint32_t height) {
+            // identity. this_node: the stratum work source built + dispatched it,
+            // now; sharechain_peer: a share of another node solved it, at its
+            // header's time.
+            won_blocks->record =
+                [mi](const std::vector<unsigned char>& block_bytes, uint32_t height, bool found_here) {
                     bip110::coin::BlockHeaderType hdr;
                     try {
                         PackStream ps(block_bytes);
@@ -2697,7 +2756,8 @@ int run_embedded(bool coin_p2p_discover,
                     if (id == uint256::ZERO) return;  // unsupported layout: no key
                     mi->record_found_block(
                         static_cast<uint64_t>(height), id,
-                        static_cast<uint64_t>(std::time(nullptr)),
+                        found_here ? static_cast<uint64_t>(std::time(nullptr))
+                                   : static_cast<uint64_t>(bip110::coin::block_time(hdr)),
                         /*chain=*/"BIP110", /*miner=*/"",
                         /*share_hash=*/id.GetHex(),
                         mi->get_network_difficulty(), /*share_difficulty=*/0.0,
@@ -2708,7 +2768,8 @@ int run_embedded(bool coin_p2p_discover,
                         // block's luck was measured against one node's
                         // miners, not the pool.
                         /*pool_hashrate=*/0.0, /*subsidy=*/0,
-                        core::MiningInterface::BlockAuthorship::this_node);
+                        found_here ? core::MiningInterface::BlockAuthorship::this_node
+                                   : core::MiningInterface::BlockAuthorship::sharechain_peer);
                     mi->schedule_block_verification(id.GetHex());
                     LOG_INFO << "[EMB-BIP110] recorded found block h=" << height
                              << " id=" << id.GetHex().substr(0, 16)
@@ -2935,32 +2996,82 @@ int run_embedded(bool coin_p2p_discover,
     }
 
     io::signal_set signals(ioc, SIGINT, SIGTERM);
-    // FINDING C — graceful-shutdown flush. NodeImpl::shutdown() flushes the
-    // pending verified/removal buffers to LevelDB (and cancels the periodic flush
-    // timer). It existed but was NEVER called — the handler only did ioc.stop(),
-    // so a clean SIGTERM lost every verified share minted since the last flush.
-    // Flag-OFF: sharechain_node is null, so this is a no-op (M2 unchanged). The
-    // capture keeps a shared_ptr copy so the node outlives the flush call.
-    signals.async_wait([&ioc, sharechain_node, round_split, round_queue](const boost::system::error_code&, int) {
+    // The signal only ends the run loop. The stop's steps run after it, in
+    // order, on this thread (below).
+    signals.async_wait([&ioc](const boost::system::error_code&, int) {
         LOG_INFO << "[EMB-BIP110] shutdown signal — stopping";
-        if (sharechain_node)
-            sharechain_node->shutdown();
-        // #1830: the round records still pending get their segments now. This
-        // handler runs on the IO context's one thread, so no won block
-        // reports and no other drain runs meanwhile, and shutdown() above has
-        // returned the tracker's lock. drain_now() waits 1 s at most for that
-        // lock (20 tries, 50 ms apart).
-        if (round_queue)
-            round_queue->drain_now();
-        // #1830: the round accumulator (its own mutex, no tracker lock).
-        if (round_split) {
-            try { round_split->flush(); } catch (...) {}
-        }
         ioc.stop();
     });
 
     LOG_INFO << "[EMB-BIP110] entering io loop";
     ioc.run();
+
+    // ── The stop, before anything below is destroyed ─────────────────────
+    // 1. The think and verify pools stop and are joined within a deadline,
+    //    while everything they call into still exists.
+    // 2. The found-block hook comes off (the tracker's lock is free here).
+    // 3. ioc runs again until every won block the hook posted has been
+    //    relayed, and every coin peer a won block went to has answered the
+    //    ping after it (its requests for the block's parts are answered
+    //    meanwhile). Stratum stays open on purpose: a block a miner finds
+    //    during the drain is relayed inline and waited for like the others
+    //    (main_btc closes stratum in its signal handler instead).
+    // 4. The stores close: the sharechain's LevelDB buffers, then the round
+    //    records and the round accumulator. None of these needs ioc running
+    //    (drain_now() and flush() are synchronous). The sharechain's flush
+    //    may not run before step 1: it takes the tracker's lock the compute
+    //    thread uses. The round stores read the tracker by try-lock only, so
+    //    they close on a missed deadline too, before the exit.
+    g_shutdown_watch.start({STOPPING_LIMIT, TEARDOWN_LIMIT});
+    if (sharechain_node && !sharechain_node->stop_for_teardown(COMPUTE_DEADLINE)) {
+        // The sharechain's flush under a running cycle is what this order
+        // prevents: its verified marks stay at their last flush (at most
+        // FLUSH_TIMER_SECONDS ago), and the next start verifies those shares
+        // again. The round stores close all the same.
+        LOG_ERROR << "Shutdown: sharechain compute still running past its deadline; exiting with "
+                  << won_blocks->posts.pending() << " won-block relay(s) still queued; the shares verified"
+                  << " since the sharechain's last flush are verified again at the next start";
+        bip110::stratum::close_round_stores(round_queue.get(), round_split.get());
+        std::_Exit(1);
+    }
+    // No think() runs any more: the found-block hook comes off at once.
+    if (sharechain_node)
+        bip110::stratum::unbind_found_block_relay(*sharechain_node);
+    // Every holder of coin peers a won block goes to: the pool, the fan-out,
+    // and coin_node's own link (never dialed here; checked all the same).
+    const auto won_blocks_settled = [&]() {
+        auto* primary = coin_node.p2p();
+        return (!primary || !primary->won_block_waiting())
+            && (!coin_pool || coin_pool->won_blocks_settled())
+            && (!coin_broadcaster || coin_broadcaster->won_blocks_settled());
+    };
+    if (!core::coin::drain_won_block_posts(ioc, won_blocks->posts, won_blocks_settled, WON_BLOCK_DRAIN_LIMIT)) {
+        // A relay still queued names its block as it is dropped (~Hold).
+        LOG_ERROR << "Shutdown: " << won_blocks->posts.pending()
+                  << " won-block relay(s) still queued, or the coin peers did not answer the ping after a won block, within "
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(WON_BLOCK_DRAIN_LIMIT).count()
+                  << " ms";
+        if (auto* primary = coin_node.p2p(); primary && primary->won_block_waiting())
+            LOG_ERROR << "Shutdown: " << primary->won_block_wait_text();
+        if (coin_pool)
+            for (const auto& line : coin_pool->won_block_wait_texts())
+                LOG_ERROR << "Shutdown: " << line;
+        if (coin_broadcaster)
+            for (const auto& line : coin_broadcaster->won_block_wait_texts())
+                LOG_ERROR << "Shutdown: " << line;
+    }
+    g_shutdown_watch.stores_closing();
+    if (sharechain_node)
+        sharechain_node->shutdown();   // the LevelDB buffers, while the node is quiet
+    // #1830: the round records still pending get their segments, then the
+    // round accumulator is saved (bip110::stratum::close_round_stores).
+    // Nothing reports any more and no other drain runs: ioc has stopped
+    // again and the compute thread is joined.
+    bip110::stratum::close_round_stores(round_queue.get(), round_split.get());
+    // The sharechain's and the round stores close for good as the locals
+    // below are destroyed; the StoresClosedMark above ioc marks the end of
+    // that. header_chain's store is declared before the mark and closes
+    // after it, in the teardown phase.
     (void)keepalive; (void)tip_ka; (void)resolve_keepalive;
     return 0;
 }
@@ -3076,6 +3187,19 @@ int main(int argc, char** argv)
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
                 std::fprintf(stderr, "bad value: --analytics-id %s (expected a Google Analytics "
                                      "measurement ID, G-XXXXXXXXXX)\n", argv[i]);
+                return 1;
+            }
+        }
+        else if (arg == "--web-local-auth" && i + 1 < argc) {   // core/web_local_auth.hpp
+            if (!core::parse_web_local_auth(argv[++i], core::web_local_auth_setting().mode)) {
+                std::fprintf(stderr, "bad value: --web-local-auth %s (expected token or loopback)\n", argv[i]);
+                return 1;
+            }
+        }
+        else if (arg == "--web-local-host" && i + 1 < argc) {
+            if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
+                std::fprintf(stderr, "bad value: --web-local-host %s (expected a host name or an IP "
+                                     "address, no port)\n", argv[i]);
                 return 1;
             }
         }

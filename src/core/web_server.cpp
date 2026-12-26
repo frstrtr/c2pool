@@ -160,12 +160,26 @@ void MiningInterface::stop_background()
 void MiningInterface::setup_methods()
 {
     // Core mining methods - explicitly cast to MethodHandle
-    // The methods that hand out or take work, and setmessageblob, answer direct
-    // local clients only (loopback, no proxy headers).
-    const auto require_direct_local = [](const char* method, const char* hint = "; remote miners use stratum") {
+    // The methods that hand out or take work answer direct local clients only
+    // (HttpSession::pow_refusal); getblockcandidate and setmessageblob answer what
+    // passes HttpSession::admin_ok.
+    const auto refuse_not_local = [](const char* method, const char* hint) {
+        const std::string rule(local_refusal_reason(t_direct_local_refusal));
+        throw jsonrpccxx::JsonRpcException(-1, std::string(method) + " answers direct local clients only"
+                                                   + (rule.empty() ? hint : ": " + rule));
+    };
+    const auto require_direct_local = [refuse_not_local](const char* method) {
+        t_local_only_method = true;
         if (!t_direct_local_request)
-            throw jsonrpccxx::JsonRpcException(-1, std::string(method)
-                                                   + " answers direct local clients only" + hint);
+            refuse_not_local(method, "; remote miners use stratum");
+    };
+    const auto require_local_admin = [refuse_not_local](const char* method, const char* hint = "") {
+        t_local_only_method = true;
+        if (t_direct_local_request && !t_local_admin_request)
+            throw jsonrpccxx::JsonRpcException(-1, std::string(method) + " needs the token in "
+                                                   "<data-dir>/web-admin.token (HTTP Basic, any user name)");
+        if (!t_local_admin_request)
+            refuse_not_local(method, hint);
     };
     Add("getwork", jsonrpccxx::MethodHandle([this, require_direct_local](const nlohmann::json& params) -> nlohmann::json {
         require_direct_local("getwork");
@@ -249,8 +263,8 @@ void MiningInterface::setup_methods()
         return validate_coinbase(params[0]);
     }));
     
-    Add("getblockcandidate", jsonrpccxx::MethodHandle([this, require_direct_local](const nlohmann::json& params) -> nlohmann::json {
-        require_direct_local("getblockcandidate");
+    Add("getblockcandidate", jsonrpccxx::MethodHandle([this, require_local_admin](const nlohmann::json& params) -> nlohmann::json {
+        require_local_admin("getblockcandidate", "; remote miners use stratum");
         return getblockcandidate(params);
     }));
     
@@ -262,8 +276,8 @@ void MiningInterface::setup_methods()
         return getminerstats();
     }));
 
-    Add("setmessageblob", jsonrpccxx::MethodHandle([this, require_direct_local](const nlohmann::json& params) -> nlohmann::json {
-        require_direct_local("setmessageblob", "");
+    Add("setmessageblob", jsonrpccxx::MethodHandle([this, require_local_admin](const nlohmann::json& params) -> nlohmann::json {
+        require_local_admin("setmessageblob");
         if (params.empty()) {
             throw jsonrpccxx::JsonRpcException(-1, "setmessageblob requires hex blob parameter");
         }
@@ -282,10 +296,11 @@ void MiningInterface::setup_methods()
     // object naming the blocking condition when it cannot answer; forward it
     // verbatim rather than flattening it to a zero or an empty string.
     // The explorer callbacks answer here only as on /api/explorer: the
-    // explorer is on and the request is direct local (loopback, no proxy
-    // headers). Otherwise each method gives its not-enabled answer.
+    // explorer is on and the request passes HttpSession::admin_ok. Otherwise
+    // each method gives its not-enabled answer.
     const auto explorer_rpc_ok = [this]() {
-        return is_explorer_enabled() && t_direct_local_request;
+        t_local_only_method = true;
+        return is_explorer_enabled() && t_local_admin_request;
     };
     Add("getblockchaininfo", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
         if (has_coin_chain_query_fn())
@@ -2755,7 +2770,24 @@ double MiningInterface::get_mweb_hold_seconds() const
     return total_ms / 1000.0;
 }
 
+void MiningInterface::refuse_held_work() const
+{
+    if (const std::string why = m_work_hold.reason(); !why.empty())
+        throw jsonrpccxx::JsonRpcException(-1, why);
+}
+
+std::string MiningInterface::authorize_refusal(const std::string& username) const
+{
+    std::string why = m_work_hold.reason();
+    return why.empty() ? core::stratum::IWorkSource::authorize_refusal(username) : why;
+}
+
 nlohmann::json MiningInterface::get_current_work_template() const
+{
+    return m_work_hold.held() ? nlohmann::json::object() : cached_work_template();
+}
+
+nlohmann::json MiningInterface::cached_work_template() const
 {
     std::lock_guard<std::mutex> lock(m_work_mutex);
     return m_work_valid ? m_cached_template : nlohmann::json{};
@@ -2831,6 +2863,7 @@ MiningInterface::WorkSnapshot MiningInterface::get_work_snapshot() const
 nlohmann::json MiningInterface::getwork(const std::string& request_id)
 {
     LOG_INFO << "getwork request received";
+    refuse_held_work();
     
     // Get current difficulty from the c2pool node
     double current_difficulty = 1.0; // Default fallback
@@ -3017,6 +3050,7 @@ nlohmann::json MiningInterface::getblocktemplate(const nlohmann::json& params, c
             throw jsonrpccxx::JsonRpcException(-1, "no merged chain " + *chain + " on this node");
         return j;
     }
+    refuse_held_work();
 
     // Return live template if available. A degraded template (MWEB-active,
     // no MWEB state yet) is never handed out: an external GBT miner would
@@ -5840,7 +5874,7 @@ void MiningInterface::record_merged_found_block(const std::string& symbol, int h
     if (ctx) {
         std::optional<uint64_t> parent_height = ctx->parent_height;
         if (!parent_height && !ctx->parent_prev_hash.empty()) {
-            auto tmpl = get_current_work_template();
+            auto tmpl = cached_work_template();
             if (tmpl.is_object() && tmpl.contains("previousblockhash") && tmpl.contains("height")
                 && tmpl["previousblockhash"].is_string()
                 && tmpl["previousblockhash"].get<std::string>() == ctx->parent_prev_hash
@@ -8686,7 +8720,7 @@ nlohmann::json MiningInterface::rest_coin_peers(const std::string& remote_ip, bo
 
     nlohmann::json feed = m_coin_peers_fn();
     if (reveal_ips)
-        return feed;   // direct local viewer: the lane's feed as it is
+        return feed;   // local viewer: the lane's feed as it is
 
     // Any other viewer, a remote c2pool node fetching seeds included: the
     // publicly routable "ip:port" entries this node does not use now. With no
@@ -11461,8 +11495,8 @@ nlohmann::json MiningInterface::rest_merged_stats(bool reveal_ips)
         net["blocks_found"]   = m_mm_manager->get_chain_block_count(ci.chain_id);
         net["current_height"] = ci.current_height;
         net["current_tip"]    = ci.current_tip;
-        // The merged daemon's configured host name or IP: a direct local
-        // viewer only. No token for the others: the dashboard does not read
+        // The merged daemon's configured host name or IP: a local viewer
+        // only (HttpSession::admin_ok). No token for the others: the dashboard does not read
         // this key, and a host name is not an IP endpoint.
         if (reveal_ips)
             net["rpc_host"]   = ci.rpc_host;
@@ -12518,7 +12552,7 @@ nlohmann::json MiningInterface::rest_discovered_merged_blocks()
     return arr;
 }
 
-// ── Coin peer rows for a viewer that is not direct local ────────────────────
+// ── Coin peer rows for a viewer that is not local ───────────────────────────
 namespace {
 
 // A key whose value is a peer address, whatever the value's form.
@@ -16200,6 +16234,26 @@ void WebServer::set_merged_mining_manager(c2pool::merged::MergedMiningManager* m
     mining_interface_->set_merged_mining_manager(mgr);
 }
 
+void WebServer::set_local_auth(const WebLocalAuthSettings& settings, const std::filesystem::path& data_dir)
+{
+    WebLocalAuth auth;
+    auth.mode = settings.mode;
+    auth.hosts = settings.hosts;
+    if (auth.mode == WebLocalAuthMode::Loopback) {
+        LOG_WARNING << "web: --web-local-auth loopback: local-only routes answer loopback requests "
+                       "without the token; removed in the next release";
+    } else {
+        auto file = load_or_create_web_admin_token(data_dir);
+        auth.token = std::move(file.token);
+        if (auth.token.empty())
+            LOG_WARNING << "web: token file " << file.path << " refused (" << file.reason
+                        << "); local-only routes answer 403";
+        else
+            LOG_INFO << "web: local-only routes need the token in " << file.path;
+    }
+    mining_interface_->set_web_local_auth(std::move(auth));
+}
+
 void WebServer::set_dashboard_dir(const std::string& dir)
 {
     if (!dir.empty()) {
@@ -16240,7 +16294,7 @@ void WebServer::set_explorer_enabled(bool enabled)
 {
     mining_interface_->set_explorer_enabled(enabled);
     if (enabled)
-        LOG_INFO << "[Explorer] API enabled (direct local requests only)";
+        LOG_INFO << "[Explorer] API enabled (local-only)";
 }
 
 void WebServer::set_explorer_url(const std::string& url)

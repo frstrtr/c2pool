@@ -409,28 +409,34 @@ void suite_c(const Vector& kat) {
 // Suite D (seedstarve) — the verifier's turns against back-to-back hashes:
 //   three threads hash the pinned KAT seed back to back (no gap) on one NodeRxVerifier while another thread takes
 //   the verifier by a turn, three tries each:
-//   (1) key() of a new seed into the third slot (two holds of the verifier: the check and the install) is blocked for
-//       at most L = max(2 H, F + E) and returns before the 30 s liveness cap. Blocked = the wall time of the call less
-//       the calling thread's CPU time and its run-queue delay (schedstat), so a busy host does not count. F and E are
-//       the two hashes the call may wait for: F from the call's start to the first hash completed after it, E the last
-//       hash completed before its return. 1.5 R + 2 H is printed beside the wall time, no pass test; R = a bare build
-//       of another seed (alloc, Argon2d, free) on the keying thread just before, under the same hashing;
-//   (2) resident(A) (the hold's residency read) and
-//   (3) set_pins({A}) (the main loop's re-pin, the pins unchanged; no build): at most one verifier hash
+//   (1) resident(A) (the hold's residency read) and
+//   (2) set_pins({A}) (the main loop's re-pin, the pins unchanged; no build): at most one verifier hash
 //       (stats().hashes) completes during the call, and the call returns before the 30 s liveness cap; the wall time
-//       is printed beside 2 H / S + 2 H (S = the same set_pins call alone), underived lines, no pass test.
+//       is printed beside 2 H / S + 2 H (S = the same set_pins call alone), underived lines, no pass test;
+//   (3) key() of a new seed into the third slot (two holds of the verifier: the check and the install) is blocked for
+//       at most L = max(2 H, F + E) + 2 D and returns before the 30 s liveness cap. Blocked = the wall time of the
+//       call less the calling thread's CPU time and its run-queue delay (schedstat), so a busy host does not count. F
+//       and E are the two hashes the call may wait for: F from the call's start to the first hash completed after it,
+//       E the last hash completed before its return. D, for each of the two holds, is the way from the end of the
+//       awaited hash to the verifier: the verifier's lock wakes the threads that sleep on it one after the other, and
+//       a sleeping thread needs time to run again, which is no run-queue delay. D is measured, not set: the longest
+//       such way of the calls of (1) and (2), one hold each, less the call's CPU time and its run-queue delay.
+//       1.5 R + 2 H is printed beside the wall time, no pass test; R = a bare build of another seed (alloc, Argon2d,
+//       free) on the keying thread just before, under the same hashing.
 //   H = the longest of 8 hashes alone. The count rule relies on NodeRxVerifier::hash() counting a hash under m_mu
 //   and on stats() taking no lock (xmr_node_rx_verify.hpp).
-// What (1) does not see: a wait by spinning, and extra CPU work such as a second build. Both are CPU time, not blocked
+// What (3) does not see: a wait by spinning, and extra CPU work such as a second build. Both are CPU time, not blocked
 // time; a large one shows in the printed 1.5 R + 2 H line only.
-// F and E come from a clock stamp each hasher takes after hash() returns. A late stamp can shorten either by up to one
-// hash; L is never below 2 H. The count that picks E is read after the call returns: if a hash completed between the
-// install and that read, E is that hash and not the awaited one, still one hash.
+// F, E and D come from a clock stamp each hasher takes after hash() returns. A late stamp can shorten F or E by up to
+// one hash and D to nothing, never lengthen D; L is never below 2 H. D counts from the last hash completed before the
+// return, however many the call waited for, so a verifier that lets more hashes by does not raise it. The count that
+// picks E is read after the call returns: if a hash completed between the install and that read, E is that hash and
+// not the awaited one, still one hash.
 // Without schedstat the run-queue delay is taken as 0, so the limit is harder to hold on a busy host; each try says so.
-// The hashers stop at the 30 s cap in (1), and in (2) / (3) at two hashes counted while the call runs or at that cap;
+// The hashers stop at the 30 s cap in (3), and in (1) / (2) at two hashes counted while the call runs or at that cap;
 // a call the hashers held then gets the verifier and the try ends (a call that never returns still waits at the join).
 // A key call not returned at the cap FAILS.
-// In (2) / (3) a stop is a signal only: the verdict is the calling thread's own count and the cap (a try that
+// In (1) / (2) a stop is a signal only: the verdict is the calling thread's own count and the cap (a try that
 // reaches the cap FAILS), and a try that passed after a stop restarts the hashers. Every hash stays the KAT PoW.
 // ---------------------------------------------------------------------------
 #if defined(V37_XMR_O2_WITH_RANDOMX)
@@ -532,10 +538,14 @@ void suite_d(const Vector& kat) {
         for (std::thread& h : hs) h.join();
         hs.clear();
     };
-    // F and E in ms for a call that began at t0 with the count h0 and returned with the count h1 (0: no such hash).
-    const auto awaited = [&](KatClock::time_point t0, std::uint64_t h0, std::uint64_t h1) {
-        std::pair<double, double> fe{0, 0};
-        if (h1 <= h0 || h0 <= base) return fe;
+    // For a call that began at t0 with the count h0 and returned at t1 with the count h1, in ms: F, E, and the way from
+    // the last hash completed to the return (0: no such hash).
+    struct Awaited {
+        double F = 0, E = 0, after = 0;
+    };
+    const auto awaited = [&](KatClock::time_point t0, KatClock::time_point t1, std::uint64_t h0, std::uint64_t h1) {
+        Awaited a;
+        if (h1 <= h0 || h0 <= base) return a;
         std::vector<KatClock::time_point> at;
         const auto w0 = KatClock::now();
         for (;;) {  // a hash counted is stamped as soon as its hasher runs
@@ -546,39 +556,45 @@ void suite_d(const Vector& kat) {
             if (!at.empty() || ms_since(w0) >= kCapMs) break;
             sleep_ms(1);
         }
-        if (at.empty()) return fe;
+        if (at.empty()) return a;
         std::sort(at.begin(), at.end());
         const auto stamp = [&](std::uint64_t n) { return at[static_cast<std::size_t>(n - base - 1)]; };
-        const auto gap = [](KatClock::time_point a, KatClock::time_point b) {
-            return std::max(0.0, std::chrono::duration<double, std::milli>(b - a).count());
+        const auto gap = [](KatClock::time_point x, KatClock::time_point y) {
+            return std::max(0.0, std::chrono::duration<double, std::milli>(y - x).count());
         };
-        fe.first = gap(t0, stamp(h0 + 1));
-        fe.second = gap(stamp(h1 - 1), stamp(h1));
-        return fe;
+        a.F = gap(t0, stamp(h0 + 1));
+        a.E = gap(stamp(h1 - 1), stamp(h1));
+        a.after = gap(stamp(h1), t1);
+        return a;
     };
+    double D = 0;  // the longest way from an awaited hash's end to the call's return, of the tries with one hold
     // One try beside the hashers, on its own thread: `pre` (untimed; returns the bound in ms, printed under the name
     // `line`), then `call` timed from t0, the verifier's hash count read before the call and after its return (counted:
     // the hashes completed during the call). by_count (a residency read, a pin update): the main thread stops the
     // hashers at two hashes counted while the call runs or at kCapMs, and the verdict is the caller's count (at most 1)
-    // and the cap; a try that passed after a stop restarts the hashers. Otherwise (a key try): the hashers stop at
-    // kCapMs, and the verdict is the caller's blocked time (at most L) and the cap. The bound is printed only.
+    // and the cap; a try that passed after a stop restarts the hashers; the way from the last hash to the return counts
+    // for D. Otherwise (a key try): the hashers stop at kCapMs, and the verdict is the caller's blocked time (at most
+    // L) and the cap. The bound is printed only.
     const auto beside = [&](const std::string& what, const char* line, bool by_count, auto pre, auto call) {
         std::atomic<int> phase{0};
-        double bound = 0, took = 0, wall = 0, cpu = 0;
+        double bound = 0, took = 0, wall = 0, cpu = 0, call_cpu = 0;
         std::optional<double> delay;
         std::uint64_t counted = 0, from = 0;
         bool ok = false;
         std::string note;
-        KatClock::time_point t0{};
+        KatClock::time_point t0{}, t1{};
         std::thread ct([&] {
             bound = pre(note);
             const auto w0 = KatClock::now();
             const double c0 = thread_cpu_ms();
             const std::optional<double> d0 = thread_run_delay_ms();
             t0 = KatClock::now();
+            const double k0 = thread_cpu_ms();
             const std::uint64_t h0 = v.stats().hashes;
             phase.store(1);
             ok = call();
+            t1 = KatClock::now();
+            call_cpu = thread_cpu_ms() - k0;
             const std::uint64_t h1 = v.stats().hashes;
             took = ms_since(t0);
             const std::optional<double> d1 = thread_run_delay_ms();
@@ -605,18 +621,22 @@ void suite_d(const Vector& kat) {
         const std::uint64_t during = hashed.load() - n0;
         if (!in) stop.store(true);  // the hashers stop: the call then takes the verifier and the try ends
         ct.join();
-        std::pair<double, double> fe{0, 0};
-        if (!by_count) fe = awaited(t0, from, from + counted);
-        const double limit = std::max(2.0 * H, fe.first + fe.second);
+        const Awaited w = awaited(t0, t1, from, from + counted);
+        // blocked leaves out the call's CPU time and its run-queue delay, so D does too
+        const double way = std::max(0.0, w.after - call_cpu - delay.value_or(0.0));
+        if (by_count) D = std::max(D, way);
+        const double limit = std::max(2.0 * H, w.F + w.E) + 2.0 * D;
         const double blocked = wall - cpu - delay.value_or(0.0);
         const bool pass = ok && !capped && (by_count ? counted <= 1 : blocked <= limit);
         const bool restart = by_count && !in && pass;
         if (by_count) {
             std::printf("  %s: %sH %.1f ms; took %.1f ms (%.2f H); verifier hashes during the call %llu"
-                        " (pass: at most 1); hashes meanwhile %llu;"
+                        " (pass: at most 1); returned %.3f ms after the last one, %.3f ms of it blocked;"
+                        " hashes meanwhile %llu;"
                         " %s = %.1f ms (underived; printed, not a pass test): %s%s\n",
                         what.c_str(), note.c_str(), H, took, took / H, static_cast<unsigned long long>(counted),
-                        static_cast<unsigned long long>(during), line, bound, took <= bound ? "within" : "over",
+                        w.after, way, static_cast<unsigned long long>(during), line, bound,
+                        took <= bound ? "within" : "over",
                         restart ? "; the hashers were stopped and restarted" : "");
             check(ok && counted <= 1,
                   ("starve: " + what + ": at most one verifier hash completed during the call").c_str());
@@ -625,10 +645,11 @@ void suite_d(const Vector& kat) {
             const std::string waited = delay ? "run-queue delay " + ms_str(*delay) + " ms"
                                              : "run-queue delay NOT READ (schedstat), taken as 0";
             std::printf("  %s: %sH %.3f ms; wall %.1f ms, CPU %.1f ms, %s; blocked %.3f ms (%.3f H);"
-                        " F %.3f ms, E %.3f ms, L = max(2 H, F + E) = %.3f ms: %s%s; hashes meanwhile %llu;"
+                        " F %.3f ms, E %.3f ms, returned %.3f ms after it, D %.3f ms,"
+                        " L = max(2 H, F + E) + 2 D = %.3f ms: %s%s; hashes meanwhile %llu;"
                         " %s = %.1f ms (printed, not a pass test): %s\n",
-                        what.c_str(), note.c_str(), H, wall, cpu, waited.c_str(), blocked, blocked / H, fe.first,
-                        fe.second, limit, blocked <= limit ? "within L" : "OVER L",
+                        what.c_str(), note.c_str(), H, wall, cpu, waited.c_str(), blocked, blocked / H, w.F, w.E,
+                        w.after, D, limit, blocked <= limit ? "within L" : "OVER L",
                         capped ? ", NOT returned at the 30 s cap" : "", static_cast<unsigned long long>(during), line,
                         bound, took <= bound ? "within" : "over");
             check(pass, ("starve: " + what + ": blocked within L, returned before the 30 s liveness cap").c_str());
@@ -640,10 +661,38 @@ void suite_d(const Vector& kat) {
         return pass;
     };
 
-    // (1) key() of a new seed into the third slot
+    // (1) resident(A): the hold's residency read
+    int read_in = 0;
+    check(start_hashers(), "starve: three threads hash A back to back");
+    for (int t = 0; t < kTries && read_in == t; ++t)
+        if (beside("resident try " + std::to_string(t), "2 H", true, [&](std::string&) { return 2.0 * H; },
+                   [&] { return v.resident(A); }))
+            ++read_in;
+    stop_hashers();
+    check(read_in == kTries, "starve: every residency read: at most one verifier hash completed during the call");
+
+    // (2) set_pins({A}): the main loop's re-pin
+    int pin_in = 0;
+    check(start_hashers(), "starve: the hashers again (pin updates)");
+    for (int t = 0; t < kTries && pin_in == t; ++t)
+        if (beside(
+                    "set_pins try " + std::to_string(t), "S + 2 H", true,
+                    [&](std::string& note) {
+                        note = "S " + ms_str(S) + " ms, ";
+                        return S + 2.0 * H;
+                    },
+                    [&] {
+                        v.set_pins(pinsA);
+                        return true;
+                    }))
+            ++pin_in;
+    stop_hashers();
+    check(pin_in == kTries, "starve: every pin update: at most one verifier hash completed during the call");
+
+    // (3) key() of a new seed into the third slot
     int landed = 0, installed = 0;
     Seed32 last{};
-    check(start_hashers(), "starve: three threads hash A back to back");
+    check(start_hashers(), "starve: the hashers again (key tries)");
     for (int t = 0; t < kTries && landed == t; ++t) {
         Seed32 B = kat.seed, C = kat.seed;
         B[2] ^= static_cast<uint8_t>(0x30 + t);  // keyed into the third slot
@@ -671,36 +720,8 @@ void suite_d(const Vector& kat) {
         }
         if (in) ++landed;
     }
-    stop_hashers();
-    check(landed == kTries, "starve: every install landed, blocked within L");
-
-    // (2) resident(A): the hold's residency read
-    int read_in = 0;
-    check(start_hashers(), "starve: the hashers again (residency reads)");
-    for (int t = 0; t < kTries && read_in == t; ++t)
-        if (beside("resident try " + std::to_string(t), "2 H", true, [&](std::string&) { return 2.0 * H; },
-                   [&] { return v.resident(A); }))
-            ++read_in;
-    stop_hashers();
-    check(read_in == kTries, "starve: every residency read: at most one verifier hash completed during the call");
-
-    // (3) set_pins({A}): the main loop's re-pin
-    int pin_in = 0;
-    check(start_hashers(), "starve: the hashers again (pin updates)");
-    for (int t = 0; t < kTries && pin_in == t; ++t)
-        if (beside(
-                    "set_pins try " + std::to_string(t), "S + 2 H", true,
-                    [&](std::string& note) {
-                        note = "S " + ms_str(S) + " ms, ";
-                        return S + 2.0 * H;
-                    },
-                    [&] {
-                        v.set_pins(pinsA);
-                        return true;
-                    }))
-            ++pin_in;
     stop_hashers();  // the residency reads below run after the hashers end
-    check(pin_in == kTries, "starve: every pin update: at most one verifier hash completed during the call");
+    check(landed == kTries, "starve: every install landed, blocked within L");
 
     check(wrong.load() == 0 && hashed.load() > 0, "starve: every hash beside the turns -> the KAT PoW");
     const NodeRxStats st = v.stats();

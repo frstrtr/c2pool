@@ -150,6 +150,9 @@ public:
     // JOINS the existing chain through the standard handshake; it cannot fork it.
     static inline const std::vector<std::string> DEFAULT_BOOTSTRAP_HOSTS = {
         "92.53.224.27",   // kr1z1s DGB scrypt sharechain (p2p-spb.xyz), :5024
+        "ekb.p2p-spb.xyz",
+        "usa.p2p-spb.xyz",
+        "dgb.voidbind.com:9435",
     };
 
     // -----------------------------------------------------------------------

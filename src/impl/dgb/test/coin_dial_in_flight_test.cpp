@@ -8,7 +8,9 @@
 //
 // Pinned, on the REAL NodeP2P over 127.0.0.1 (a 1 s tick), every accept
 // bounded by a deadline:
-//   (D) 5 ticks towards an address that never answers: one connect pending;
+//   (D) 5 ticks towards an address that never answers: one connect pending,
+//       and one after 2 more ticks when the driver is stopped; once the address
+//       is closed the driver has dialed once in all;
 //   (E) a driver stopped while its connect is pending closes the connection
 //       when it completes, and sends nothing on it;
 //   (G) a dial that ends (refused, or connected and then closed by the peer)
@@ -27,7 +29,6 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
-#include <cstdio>
 #include <fstream>
 #include <future>
 #include <memory>
@@ -42,9 +43,13 @@
 #include <impl/dgb/config_coin.hpp>
 #include <impl/dgb/coin/node_interface.hpp>
 #include <impl/dgb/coin/p2p_node.hpp>
+#include <impl/bitcoin_family/test/pending_connects.hpp>
 
 namespace {
 
+using bitcoin_family::test::Blackhole;     // an address that never answers
+using bitcoin_family::test::dials_reported;
+using bitcoin_family::test::syn_sent_to;   // connects pending to 127.0.0.1:port
 using boost::asio::ip::tcp;
 using namespace std::chrono_literals;
 
@@ -70,44 +75,7 @@ public:
 private:
     CoinPart m_coin;
 };
-using Driver = dgb::coin::p2p::NodeP2P<TestConfig>;
-
-// A 127.0.0.1 listener that never accepts, its accept queue already full: the
-// kernel drops every further SYN, so a connect to it stays in SYN-SENT (as a
-// connect to a host that never answers does).
-struct Blackhole {
-    boost::asio::io_context io;
-    tcp::acceptor acc{io};
-    tcp::socket filler{io};
-    uint16_t port = 0;
-    Blackhole()
-    {
-        acc.open(tcp::v4());
-        acc.bind(tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
-        acc.listen(0);                        // a queue of one
-        port = acc.local_endpoint().port();
-        filler.connect(acc.local_endpoint()); // fills it
-    }
-};
-
-// Sockets in SYN-SENT towards 127.0.0.1:port (/proc/net/tcp, state 02).
-int syn_sent_to(uint16_t port)
-{
-    std::ifstream in("/proc/net/tcp");
-    std::string line;
-    std::getline(in, line);   // header
-    char want[16];
-    std::snprintf(want, sizeof want, "0100007F:%04X", port);
-    int n = 0;
-    while (std::getline(in, line)) {
-        std::istringstream ss(line);
-        std::string sl, local, remote, st;
-        ss >> sl >> local >> remote >> st;
-        if (st == "02" && remote == want)
-            ++n;
-    }
-    return n;
-}
+using Driver = bitcoin_family::test::CountsFailedDials<dgb::coin::p2p::NodeP2P<TestConfig>>;
 
 bool have_proc_net_tcp()
 {
@@ -179,7 +147,8 @@ std::shared_ptr<Driver> make_driver(boost::asio::io_context& ioc, TestConfig& cf
 
 } // namespace
 
-// (D) Reconnect ticks while a connect is pending: one connect at most.
+// (D) Reconnect ticks while a connect is pending: one connect at most, also
+// after stop(), and one dial in all.
 TEST(DgbCoinDialInFlight, TicksTowardsAnUnansweringAddressLeaveOneConnectPending)
 {
     if (!have_proc_net_tcp()) GTEST_SKIP() << "no /proc/net/tcp";
@@ -195,6 +164,10 @@ TEST(DgbCoinDialInFlight, TicksTowardsAnUnansweringAddressLeaveOneConnectPending
         std::this_thread::sleep_for(5500ms);   // 5 ticks
         EXPECT_EQ(syn_sent_to(bh.port), 1) << "one connect pending after 5 reconnect ticks";
         on_io(ioc, [&] { node->stop(); });
+        std::this_thread::sleep_for(2300ms);   // 2 ticks
+        EXPECT_EQ(syn_sent_to(bh.port), 1) << "a stopped driver keeps its one connect";
+        bh.close();
+        EXPECT_EQ(dials_reported(node->failed), 1) << "and dialed once in all";
     }
     node.reset();
 }

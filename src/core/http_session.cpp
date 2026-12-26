@@ -20,6 +20,7 @@
 #include "config_endpoint.hpp"   // #157 Slice B: check_control_token() on the submit route
 #include "filesystem.hpp"
 #include "static_file_path.hpp"     // the one static-file resolver (web + stratum port)
+#include "log_text.hpp"            // a refused Host header in the log
 #include "p2p_message_stats.hpp"
 #include "inject_ledger_obs.hpp"   // S4: /api/tx-inject/ledger
 
@@ -31,6 +32,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 namespace core {
@@ -296,6 +298,51 @@ static std::string url_decode(const std::string& str)
     return result;
 }
 
+// The URL-decoded value of the first `key=value` in the target's query whose
+// key is exactly `key`; "" when there is none.
+static std::string query_param(const std::string& raw_target, const std::string& key)
+{
+    const auto q = raw_target.find('?');
+    if (q == std::string::npos)
+        return {};
+    for (std::size_t pos = q + 1; pos <= raw_target.size();) {
+        auto end = raw_target.find('&', pos);
+        if (end == std::string::npos)
+            end = raw_target.size();
+        const auto eq = raw_target.find('=', pos);
+        if (eq < end && raw_target.compare(pos, eq - pos, key) == 0)
+            return url_decode(raw_target.substr(eq + 1, end - eq - 1));
+        pos = end + 1;
+    }
+    return {};
+}
+
+// A target (without its query) that only local requests are answered on
+// (HttpSession::admin_ok): it carries no CORS header, whatever the answer.
+static bool is_local_only_path(std::string_view path)
+{
+    for (std::string_view prefix : {"/control/", "/api/admin/", "/api/explorer/", "/api/tx-inject/"})
+        if (path.substr(0, prefix.size()) == prefix)
+            return true;
+    for (std::string_view p : {"/web/log", "/logs/export", "/mempool_entry", "/api/tx-inject-status",
+                               "/api/utxo/scan", "/api/config", "/api/config/schema", "/api/config/apply"})
+        if (path == p)
+            return true;
+    return false;
+}
+
+// The /api/admin/* routes that change node state: they answer POST only.
+static bool is_state_changing_admin_path(std::string_view path)
+{
+    for (std::string_view p : {"/api/admin/pool/bans/add", "/api/admin/pool/bans/remove",
+                               "/api/admin/pool/whitelist/add", "/api/admin/pool/whitelist/remove",
+                               "/api/admin/pool/peers/drop", "/api/admin/pool/peers/dial",
+                               "/api/admin/coin/peer/add"})
+        if (path == p)
+            return true;
+    return false;
+}
+
 // Validate that a string is a hex hash (exactly 64 hex chars)
 static bool is_valid_hex_hash(const std::string& s)
 {
@@ -473,7 +520,10 @@ bool is_direct_local_request(const boost::asio::ip::address& peer,
         return false;
     // Via: RFC 9110 7.6.3, set by proxies that add none of the others.
     for (const char* name : {"X-Forwarded-For", "Forwarded", "X-Real-IP",
-                             "X-Forwarded-Host", "X-Forwarded-Proto", "Via"})
+                             "X-Forwarded-Host", "X-Forwarded-Proto", "Via",
+                             "X-Forwarded-Server", "X-Original-Forwarded-For",
+                             "X-Client-IP", "True-Client-IP", "CF-Connecting-IP",
+                             "Fastly-Client-IP"})
         if (headers.count(name) != 0)
             return false;
     return true;
@@ -489,6 +539,81 @@ bool HttpSession::is_direct_local() const
     if (ec)
         return false;
     return is_direct_local_request(ep.address(), request_);
+}
+
+// The request's target without its query string.
+static std::string_view target_path(const http::request<http::string_body>& request)
+{
+    const std::string_view target(request.target().data(), request.target().size());
+    return target.substr(0, target.find('?'));
+}
+
+// Every value the request has for the header `name`.
+static std::vector<std::string_view> header_values(const http::fields& headers, beast::string_view name)
+{
+    std::vector<std::string_view> out;
+    for (const auto& f : headers)
+        if (beast::iequals(f.name_string(), name))
+            out.emplace_back(f.value().data(), f.value().size());
+    return out;
+}
+
+LocalRefusal HttpSession::pow_refusal() const
+{
+    if (!is_direct_local())
+        return LocalRefusal::NotDirect;
+    const auto host = header_values(request_, "Host");
+    if (host.size() != 1 || !is_local_host_header(host[0], mining_interface_->web_local_auth().hosts))
+        return LocalRefusal::Host;
+    for (const auto origin : header_values(request_, "Origin"))
+        if (!is_same_http_origin(origin, host[0]))
+            return LocalRefusal::Origin;
+    for (const auto site : header_values(request_, "Sec-Fetch-Site"))
+        if (site != "same-origin" && site != "none")
+            return LocalRefusal::Origin;
+    return LocalRefusal::None;
+}
+
+LocalRefusal HttpSession::admin_refusal() const
+{
+    if (const auto why = pow_refusal(); why != LocalRefusal::None)
+        return why;
+    const auto& auth = mining_interface_->web_local_auth();
+    if (auth.mode == WebLocalAuthMode::Loopback)
+        return LocalRefusal::None;
+    if (auth.token.empty())
+        return LocalRefusal::NoToken;
+    const auto given = header_values(request_, "Authorization");
+    return given.size() == 1 && has_basic_token(given[0], auth.token) ? LocalRefusal::None
+                                                                      : LocalRefusal::Token;
+}
+
+void HttpSession::note_refused_host(LocalRefusal why) const
+{
+    if (why != LocalRefusal::Host)
+        return;
+    const auto host = header_values(request_, "Host");
+    if (mining_interface_->first_refused_host(host.size()))
+        LOG_WARNING << "web: refused a loopback request with "
+                    << (host.empty()       ? std::string("no Host header")
+                        : host.size() == 1 ? "Host " + log_text(host[0])
+                                           : std::to_string(host.size()) + " Host headers")
+                    << ": " << local_refusal_reason(why) << " (logged once)";
+}
+
+void HttpSession::refuse_local_only(http::response<http::string_body> response, const char* body)
+{
+    const LocalRefusal why = admin_refusal();
+    note_refused_host(why);
+    response.result(http::status::forbidden);
+    response.body() = body;
+    if (const auto reason = local_refusal_reason(why); !reason.empty()) {
+        auto j = nlohmann::json::parse(body);
+        j["reason"] = std::string(reason);
+        response.body() = j.dump();
+    }
+    response.prepare_payload();
+    send_response(std::move(response));
 }
 
 void HttpSession::read_request()
@@ -569,9 +694,10 @@ http::response<http::string_body> HttpSession::base_response(http::status status
     response.set(http::field::server, mining_interface_->get_pool_version());
     response.set(http::field::content_type, "application/json");
 
-    // CORS — only set if operator configured an origin
+    // CORS — only set if operator configured an origin, never on a local-only
+    // target.
     const auto& cors_origin = mining_interface_->get_cors_origin();
-    if (!cors_origin.empty()) {
+    if (!cors_origin.empty() && !is_local_only_path(target_path(request_))) {
         response.set(http::field::access_control_allow_origin, cors_origin);
         // The stratum port answers GET and HEAD only.
         response.set(http::field::access_control_allow_methods,
@@ -604,17 +730,20 @@ void HttpSession::process_request()
         return send_response(std::move(response));
     }
 
-    // Admin endpoints accept both GET and POST so CLI tools can POST
-    // mutations without falling through to the JSON-RPC handler.
-    // Covers /api/admin/pool/* AND /api/admin/coin/*.
+    // Admin endpoints take POST here so CLI tools can POST mutations without
+    // falling through to the JSON-RPC handler; the read-only ones take GET
+    // too. Covers /api/admin/pool/* AND /api/admin/coin/*.
     bool is_admin_path = std::string(request_.target()).substr(0, 11) == "/api/admin/";
 
     try {
         std::string response_body;
 
         if (request_.method() == http::verb::options) {
-            // Handle CORS preflight
-            response_body = "";
+            // Handle CORS preflight; a local-only target has none to answer.
+            if (is_local_only_path(target_path(request_))) {
+                response.result(http::status::forbidden);
+                response_body = R"({"error":"local-only"})";
+            }
         }
         else if (request_.method() == http::verb::get || head_request_
                  || (is_admin_path && request_.method() == http::verb::post)) {
@@ -626,72 +755,42 @@ void HttpSession::process_request()
             if (qpos != std::string::npos) target = target.substr(0, qpos);
 
             auto getQueryParam = [&raw_target](const std::string& key) -> std::string {
-                const auto qp = raw_target.find('?');
-                if (qp == std::string::npos) {
-                    return {};
-                }
-                const std::string query = raw_target.substr(qp + 1);
-                const std::string prefix = key + "=";
-                auto pos = query.find(prefix);
-                if (pos == std::string::npos) {
-                    return {};
-                }
-                pos += prefix.size();
-                auto end = query.find('&', pos);
-                if (end == std::string::npos) {
-                    end = query.size();
-                }
-                return url_decode(query.substr(pos, end - pos));
+                return query_param(raw_target, key);
             };
 
-            // ── Auth gate for sensitive endpoints ──────────────────────
+            // ── The logs and /control/: local-only ─────────────────────
             // The logs show peer and miner IP addresses. No route serves
-            // /control/ any more; the prefix stays behind this gate. With an
-            // auth token set they need ?token=. Without one they answer only
-            // direct local requests (is_direct_local()).
-            const bool needs_auth = (target.substr(0, 9) == "/control/"
+            // /control/ any more; the prefix stays behind this gate. They
+            // answer only local requests (admin_ok()).
+            const bool local_only = (target.substr(0, 9) == "/control/"
                                   || target == "/web/log"
                                   || target == "/logs/export");
-            // HEAD on /api/admin/* (routes that change state on GET) and on
-            // the /control/ prefix: 405 on the web port; 403 on the stratum
-            // port (below).
+            // HEAD on /api/admin/* and on the /control/ prefix: 405 on the web
+            // port; 403 on the stratum port (below).
             if (head_request_ && !opts_.stratum_port
                 && (target.substr(0, 9) == "/control/" || target.substr(0, 11) == "/api/admin/")) {
                 response.result(http::status::method_not_allowed);
                 response.set(http::field::allow,
-                             target.substr(0, 11) == "/api/admin/" ? "GET, POST" : "GET");
+                             is_state_changing_admin_path(target) ? "POST"
+                             : target.substr(0, 11) == "/api/admin/" ? "GET, POST" : "GET");
                 response.body() = R"({"error":"Method not allowed"})";
                 response.prepare_payload();
                 send_response(std::move(response));
                 return;
             }
-            if (needs_auth) {
-                if (opts_.stratum_port) {
-                    // The stratum port: 403 whatever ?token= says (the web
-                    // port's text for a client that is not local).
-                    response.result(http::status::forbidden);
-                    response.body() = R"({"error":"Logs and control are local-only"})";
-                    response.prepare_payload();
-                    send_response(std::move(response));
-                    return;
-                }
-                if (mining_interface_->auth_required()) {
-                    const std::string token = getQueryParam("token");
-                    if (!mining_interface_->verify_auth_token(token)) {
-                        response.result(http::status::unauthorized);
-                        response.body() = R"({"error":"Unauthorized – supply ?token=<auth_token>"})";
-                        response.prepare_payload();
-                        send_response(std::move(response));
-                        return;
-                    }
-                } else if (!is_direct_local()) {
-                    response.result(http::status::forbidden);
-                    response.body() = R"({"error":"Logs and control are local-only"})";
-                    response.prepare_payload();
-                    send_response(std::move(response));
-                    return;
-                }
-            }
+            // A route that changes state answers POST only: 405, and nothing runs.
+            auto refuse_unless_post = [&]() {
+                if (request_.method() == http::verb::post || !is_state_changing_admin_path(target))
+                    return false;
+                response.result(http::status::method_not_allowed);
+                response.set(http::field::allow, "POST");
+                response.body() = R"({"error":"Method not allowed"})";
+                response.prepare_payload();
+                send_response(std::move(response));
+                return true;
+            };
+            if (local_only && !admin_ok())
+                return refuse_local_only(std::move(response), R"({"error":"Logs and control are local-only"})");
 
             nlohmann::json rest_result;
             // The routes are matched by four consecutive else-if chains, because
@@ -702,7 +801,7 @@ void HttpSession::process_request()
             // original order and only the last chain's final else serves a
             // target that no route takes.
             bool route_matched = true;
-            // Per-coin REST override (unset on every coin but c2pool-v37-xmr):
+            // Per-coin REST override (c2pool-dash and c2pool-v37-xmr set one):
             // the coin answers the path itself, or returns nullopt to fall through.
             std::optional<nlohmann::json> rest_override = mining_interface_->call_rest_override(target);
             if (rest_override)
@@ -728,7 +827,7 @@ void HttpSession::process_request()
             else if (target == "/connected_miners")
                 rest_result = mining_interface_->rest_connected_miners();
             else if (target == "/stratum_stats")
-                rest_result = mining_interface_->rest_stratum_stats(is_direct_local());
+                rest_result = mining_interface_->rest_stratum_stats(admin_ok());
             else if (target == "/global_stats")
                 rest_result = mining_interface_->rest_global_stats();
             else if (target == "/sharechain/stats")
@@ -874,19 +973,19 @@ void HttpSession::process_request()
                     rest_result = mining_interface_->rest_user_stales();
                 else if (target == "/peer_addresses") {
                     response.set(http::field::content_type, "text/plain; charset=utf-8");
-                    response.body() = mining_interface_->rest_peer_addresses(is_direct_local());
+                    response.body() = mining_interface_->rest_peer_addresses(admin_ok());
                     response.prepare_payload();
                     send_response(std::move(response));
                     return;
                 }
                 else if (target == "/peer_versions")
-                    rest_result = mining_interface_->rest_peer_versions(is_direct_local());
+                    rest_result = mining_interface_->rest_peer_versions(admin_ok());
                 else if (target == "/peer_txpool_sizes")
-                    rest_result = mining_interface_->rest_peer_txpool_sizes(is_direct_local());
+                    rest_result = mining_interface_->rest_peer_txpool_sizes(admin_ok());
                 else if (target == "/peer_list")
-                    rest_result = mining_interface_->rest_peer_list(is_direct_local());
+                    rest_result = mining_interface_->rest_peer_list(admin_ok());
                 else if (target == "/pings")
-                    rest_result = mining_interface_->rest_pings(is_direct_local());
+                    rest_result = mining_interface_->rest_pings(admin_ok());
                 else if (target == "/stale_rates")
                     rest_result = mining_interface_->rest_stale_rates();
                 else if (target == "/node_info")
@@ -906,10 +1005,8 @@ void HttpSession::process_request()
                         response.prepare_payload();
                         send_response(std::move(response));
                     };
-                    if (!is_direct_local()) {
-                        answer(403, {{"error", "mempool-entry-local-only"}});
-                        return;
-                    }
+                    if (!admin_ok())
+                        return refuse_local_only(std::move(response), R"({"error":"mempool-entry-local-only"})");
                     auto j = mining_interface_->rest_mempool_entry(getQueryParam("txid"));
                     int st = j.is_object() ? j.value("http_status", 200) : 200;
                     if (st < 100 || st > 599) st = 200;
@@ -930,13 +1027,8 @@ void HttpSession::process_request()
                     // same posture as /api/config: it reveals whether the injection
                     // lane is armed, which is local-operator information. SHOWS
                     // state only — never arms, submits, or writes config.
-                    if (!is_direct_local()) {
-                        response.result(http::status::forbidden);
-                        response.body() = R"({"error":"tx-inject status is local-only"})";
-                        response.prepare_payload();
-                        send_response(std::move(response));
-                        return;
-                    }
+                    if (!admin_ok())
+                        return refuse_local_only(std::move(response), R"({"error":"tx-inject status is local-only"})");
                     rest_result = build_tx_inject_status_json();
                 }
                 else if (target == "/api/utxo/scan") {
@@ -952,10 +1044,9 @@ void HttpSession::process_request()
                         response.prepare_payload();
                         send_response(std::move(response));
                     };
-                    if (!is_direct_local()) {
-                        answer(403, {{"ok", false}, {"error", "utxo-scan-local-only"}});
-                        return;
-                    }
+                    if (!admin_ok())
+                        return refuse_local_only(std::move(response),
+                                                 R"({"error":"utxo-scan-local-only","ok":false})");
                     if (!mining_interface_->has_utxo_scan_fn()) {
                         answer(404, {{"ok", false}, {"error", "utxo-scan-not-wired"}});
                         return;
@@ -973,23 +1064,13 @@ void HttpSession::process_request()
                     // Read-only per-inject ledger (S4). Loopback-only, same posture
                     // as /api/tx-inject-status: it names the txids this node is
                     // injecting. SHOWS state only.
-                    if (!is_direct_local()) {
-                        response.result(http::status::forbidden);
-                        response.body() = R"({"error":"tx-inject ledger is local-only"})";
-                        response.prepare_payload();
-                        send_response(std::move(response));
-                        return;
-                    }
+                    if (!admin_ok())
+                        return refuse_local_only(std::move(response), R"({"error":"tx-inject ledger is local-only"})");
                     rest_result = build_tx_inject_ledger_json();
                 }
                 else if (target == "/api/config" || target == "/api/config/schema") {
-                    if (!is_direct_local()) {
-                        response.result(http::status::forbidden);
-                        response.body() = R"({"error":"Config API is local-only"})";
-                        response.prepare_payload();
-                        send_response(std::move(response));
-                        return;
-                    }
+                    if (!admin_ok())
+                        return refuse_local_only(std::move(response), R"({"error":"Config API is local-only"})");
                     if (!mining_interface_->has_config_fns()) {
                         response.result(http::status::not_found);
                         response.body() = R"({"error":"config endpoint not wired"})";
@@ -1025,7 +1106,7 @@ void HttpSession::process_request()
 
                 // Merged mining endpoints
                 else if (target == "/merged_stats")
-                    rest_result = mining_interface_->rest_merged_stats(is_direct_local());
+                    rest_result = mining_interface_->rest_merged_stats(admin_ok());
                 else if (target == "/current_merged_payouts")
                     rest_result = mining_interface_->rest_current_merged_payouts();
                 else if (target == "/pplns/current")
@@ -1063,9 +1144,9 @@ void HttpSession::process_request()
                 else if (target == "/discovered_merged_blocks")
                     rest_result = mining_interface_->rest_discovered_merged_blocks();
                 else if (target == "/broadcaster_status")
-                    rest_result = mining_interface_->rest_broadcaster_status(is_direct_local());
+                    rest_result = mining_interface_->rest_broadcaster_status(admin_ok());
                 else if (target == "/merged_broadcaster_status")
-                    rest_result = mining_interface_->rest_merged_broadcaster_status(is_direct_local());
+                    rest_result = mining_interface_->rest_merged_broadcaster_status(admin_ok());
                 else if (target == "/network_difficulty") {
                     // #1142 item 11: honour ?period=; no period keeps the full history.
                     const std::string period = getQueryParam("period");
@@ -1205,13 +1286,13 @@ void HttpSession::process_request()
                 }
 
                 // ── Coin peer sharing (public, rate-limited) ──────────────
-                // The full feed only for a direct local viewer; any other
+                // The full feed only for a local viewer (admin_ok); any other
                 // viewer (remote seed fetchers too) gets the publicly routable
                 // "ip:port" entries this node does not use now
                 // (core::coin_peer_seeds_for_remote_viewer).
                 else if (target == "/api/coin_peers") {
                     auto remote_ip = socket_.remote_endpoint().address().to_string();
-                    auto result = mining_interface_->rest_coin_peers(remote_ip, is_direct_local());
+                    auto result = mining_interface_->rest_coin_peers(remote_ip, admin_ok());
                     if (result.contains("error")) {
                         response.result(http::status::too_many_requests);
                         response.set(http::field::retry_after, "10");
@@ -1223,15 +1304,12 @@ void HttpSession::process_request()
                 }
 
                 else {
-                    // ── Admin API endpoints (loopback-only) ───────────────────
+                    // ── Admin API endpoints (local-only) ──────────────────────
                     if (target.substr(0, 16) == "/api/admin/pool/") {
-                        if (!is_direct_local()) {
-                            response.result(http::status::forbidden);
-                            response.body() = R"({"error":"Admin API is local-only"})";
-                            response.prepare_payload();
-                            send_response(std::move(response));
+                        if (!admin_ok())
+                            return refuse_local_only(std::move(response), R"({"error":"Admin API is local-only"})");
+                        if (refuse_unless_post())
                             return;
-                        }
                         if (!mining_interface_->has_admin_fns()) {
                             response.result(http::status::not_found);
                             response.body() = R"({"error":"Admin API not enabled"})";
@@ -1298,13 +1376,10 @@ void HttpSession::process_request()
                     }
                     // ── Admin API: embedded-coin peer management ──────────────
                     else if (target.substr(0, 16) == "/api/admin/coin/") {
-                        if (!is_direct_local()) {
-                            response.result(http::status::forbidden);
-                            response.body() = R"({"error":"Admin API is local-only"})";
-                            response.prepare_payload();
-                            send_response(std::move(response));
+                        if (!admin_ok())
+                            return refuse_local_only(std::move(response), R"({"error":"Admin API is local-only"})");
+                        if (refuse_unless_post())
                             return;
-                        }
                         if (!mining_interface_->has_admin_coin_fns()) {
                             response.result(http::status::not_found);
                             response.body() = R"({"error":"Coin admin API not enabled"})";
@@ -1341,17 +1416,11 @@ void HttpSession::process_request()
                         }
                     }
                     else
-                    // ── Explorer API endpoints (direct local only) ────────────
+                    // ── Explorer API endpoints (local-only) ───────────────────
                     if (target.substr(0, 14) == "/api/explorer/") {
-                        // Direct local guard: a loopback peer with no proxy
-                        // headers (is_direct_local), never on the stratum port.
-                        if (opts_.stratum_port || !is_direct_local()) {
-                            response.result(http::status::forbidden);
-                            response.body() = R"({"error":"Explorer API is local-only"})";
-                            response.prepare_payload();
-                            send_response(std::move(response));
-                            return;
-                        }
+                        // Local-only (admin_ok), never on the stratum port.
+                        if (!admin_ok())
+                            return refuse_local_only(std::move(response), R"({"error":"Explorer API is local-only"})");
 
                         if (!mining_interface_->is_explorer_enabled()) {
                             response.result(http::status::not_found);
@@ -1633,13 +1702,8 @@ void HttpSession::process_request()
             // two-phase money nonce (bound to the exact diff) + AddressValidator
             // + M0 tripwire for money-path keys — never a silent default.
             if (std::string(request_.target()) == "/api/config/apply") {
-                if (!is_direct_local()) {
-                    response.result(http::status::forbidden);
-                    response.body() = R"({"error":"Config API is local-only"})";
-                    response.prepare_payload();
-                    send_response(std::move(response));
-                    return;
-                }
+                if (!admin_ok())
+                    return refuse_local_only(std::move(response), R"({"error":"Config API is local-only"})");
                 if (!mining_interface_->has_config_apply_fn()) {
                     // Dormant: no apply fn installed => preserve the M1 posture.
                     response.result(http::status::service_unavailable);
@@ -1669,13 +1733,8 @@ void HttpSession::process_request()
             // is never touched from the WEB thread. Reward path untouched: an
             // inject is an ordinary block-body tx.
             if (std::string(request_.target()) == "/api/tx-inject/submit") {
-                if (!is_direct_local()) {
-                    response.result(http::status::forbidden);
-                    response.body() = R"({"error":"tx-inject API is local-only"})";
-                    response.prepare_payload();
-                    send_response(std::move(response));
-                    return;
-                }
+                if (!admin_ok())
+                    return refuse_local_only(std::move(response), R"({"error":"tx-inject API is local-only"})");
                 if (!mining_interface_->has_tx_inject_submit_fn()) {
                     // Dormant: no submit fn installed => feature not wired.
                     response.result(http::status::service_unavailable);
@@ -1753,10 +1812,8 @@ void HttpSession::process_request()
                     response.prepare_payload();
                     send_response(std::move(response));
                 };
-                if (!is_direct_local()) {
-                    answer(403, R"({"error":"tx-inject API is local-only"})");
-                    return;
-                }
+                if (!admin_ok())
+                    return refuse_local_only(std::move(response), R"({"error":"tx-inject API is local-only"})");
                 if (!mining_interface_->has_tx_inject_validate_fn()) {
                     answer(503, R"({"ok":false,"error":"tx-inject validate not wired"})");
                     return;
@@ -1799,13 +1856,38 @@ void HttpSession::process_request()
                 }
             }
 
-            // A merged chain's getblocktemplate is answered to a direct
-            // local client only (MiningInterface::t_direct_local_request).
-            struct DirectLocalScope {
-                explicit DirectLocalScope(bool v) { MiningInterface::t_direct_local_request = v; }
-                ~DirectLocalScope() { MiningInterface::t_direct_local_request = false; }
-            } direct_local_scope(is_direct_local());
+            // What the local-only methods answer to (MiningInterface::
+            // t_direct_local_request, t_local_admin_request).
+            // An answer that a local-only method had a part in carries no
+            // CORS header.
+            struct LocalScope {
+                http::response<http::string_body>& response;
+                LocalScope(http::response<http::string_body>& r, LocalRefusal pow, bool admin) : response(r)
+                {
+                    set(pow, admin);
+                }
+                ~LocalScope()
+                {
+                    if (MiningInterface::t_local_only_method)
+                        for (auto h : {http::field::access_control_allow_origin,
+                                       http::field::access_control_allow_methods,
+                                       http::field::access_control_allow_headers})
+                            response.erase(h);
+                    set(LocalRefusal::NotDirect, false);
+                }
+                static void set(LocalRefusal pow, bool admin)
+                {
+                    MiningInterface::t_direct_local_request = pow == LocalRefusal::None;
+                    MiningInterface::t_direct_local_refusal = pow;
+                    MiningInterface::t_local_admin_request = admin;
+                    MiningInterface::t_local_only_method = false;
+                }
+            };
+            const LocalRefusal why = pow_refusal();
+            LocalScope local_scope(response, why, admin_ok());
             response_body = mining_interface_->HandleRequest(request_body);
+            if (MiningInterface::t_local_only_method)
+                note_refused_host(why);
         }
         else {
             response.result(http::status::method_not_allowed);

@@ -155,6 +155,28 @@ void clear_dial_families()
 
 } // namespace core
 
+namespace
+{
+    // The IPv6 address a NetAddress string puts on the wire (#965): the literal
+    // itself, or the AAAA record its name last resolved to. A name's AAAA is
+    // used only when it is globally routable.
+    std::optional<boost::asio::ip::address_v6> wire_ipv6(const std::string& host)
+    {
+        boost::system::error_code ec;
+        auto literal = boost::asio::ip::make_address_v6(host, ec);
+        if (!ec)
+            return literal;
+
+        auto memo = core::lookup_resolved_host(host);
+        if (!memo || !is_routable(*memo))
+            return std::nullopt;
+        auto resolved = boost::asio::ip::make_address_v6(*memo, ec);
+        if (ec)
+            return std::nullopt;
+        return resolved;
+    }
+}
+
 std::optional<std::string> NetAddress::wire_ipv4_literal() const
 {
     // Already a dotted quad: hand it back unchanged so the bytes we emit are
@@ -173,8 +195,7 @@ std::optional<std::string> NetAddress::wire_ipv4_literal() const
     // it to. Never resolve here — this runs on the serialize/IO path.
     //
     // Only an A record is usable: the caller splits on '.' and must produce
-    // exactly four bytes, so a memoised AAAA answer is deliberately treated as
-    // "unknown" rather than fed into the IPv4 encoder.
+    // exactly four bytes. A memoised AAAA answer goes out through wire_ipv6().
     auto memo = core::lookup_resolved_host(m_ip);
     if (memo && is_numeric_v4(*memo))
         return memo;
@@ -185,24 +206,27 @@ bool NetAddress::is_wire_advertisable() const
 {
     if (m_type == NET_IPV6)
         return is_numeric_address(m_ip);
-    return wire_ipv4_literal().has_value();
+    return wire_ipv4_literal().has_value() || wire_ipv6(m_ip).has_value();
 }
 
 void NetAddress::Write_IPV4(PackStream& os) const
 {
     auto ip = m_ip;
     std::vector<uint8_t> data;
-    if (ip.find(':') < ip.size())
+    auto literal = wire_ipv4_literal();
+    auto v6 = literal ? std::nullopt : wire_ipv6(ip);
+    if (v6)
     {
-        boost::erase_all(ip, ":");
-        data = ParseHex(ip);
+        // m_type is NET_IPV4 for every address made from a string, so an IPv6
+        // literal, or a name with only an AAAA record, arrives here (#965).
+        auto bytes = v6->to_bytes();
+        data.assign(bytes.begin(), bytes.end());
     } else
     {
         // #910: a DNS-named address used to be silently rewritten to 127.0.0.1
         // right here, and that rewrite is what we advertised — pointing every
         // peer that learned the address from us back at itself. Render the name
         // as the A record the connect path has already resolved instead.
-        auto literal = wire_ipv4_literal();
         if (!literal)
         {
             // Loud, and NOT loopback. 0.0.0.0 is rejected by is_connectable()

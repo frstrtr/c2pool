@@ -830,6 +830,8 @@ public:
             demote();
         else
             republish();
+        // A list from another source is held against the store as well.
+        if (!m_taking_store_list) check_payee_against_store();
         // The promotion just closed a pending window during which the work
         // source cached a fallback (or old-tip) decision. Re-issue work
         // event-driven — same sink as the body-fold promotion — so the next
@@ -838,6 +840,46 @@ public:
         if (promoted)
             notify_state_dirty();
     }
+
+    // ── The payee of the next block, compared with the masternode store ────
+    //
+    // The store folds every block a second time, on its own. Its list is held
+    // against the chain's masternode root and its payee against the payment of
+    // every block. The payment queue in use is held against the payments only,
+    // so a wrong order in it would show no earlier than in the block that pays
+    // somebody else. Once both stand on the serve tip, their next payees are
+    // compared, before the work for that block is issued if the store is there
+    // first. If they differ, or the one in use is not certain, the store's list
+    // takes over and new work is issued.
+
+    struct PayeeStore {
+        /// The masternode the store expects the block after (height, hash) to
+        /// pay. Nothing while it stands on another block.
+        std::function<std::optional<uint256>(uint32_t height, const uint256& hash)> next_payee;
+        /// Its list as of the block it stands on; empty if it can give none.
+        std::function<std::vector<std::pair<uint256, MNState>>()> list;
+    };
+    void set_payee_store(PayeeStore s) { m_payee_store = std::move(s); }
+
+    /// NotNow: one of the two is not on the serve tip. Same: nothing to do.
+    /// ListTaken: the store's list is in use. Refused: they differ and the store
+    /// gave no list that settles it, so this height gets no embedded template.
+    /// Two masternodes that are paid alike do not differ in that sense: a template
+    /// is right whichever of them it names, and the block cannot tell them apart.
+    enum class PayeeCheck { NotNow, Same, ListTaken, Refused };
+
+    /// The store or the payment queue has folded a block.
+    PayeeCheck on_payee_store_advanced()
+    {
+        const PayeeCheck r = check_payee_against_store();
+        if (r == PayeeCheck::ListTaken || r == PayeeCheck::Refused)
+            notify_state_dirty();
+        return r;
+    }
+
+    /// Heights that agreed, lists taken, heights refused.
+    struct PayeeCheckStats { uint64_t same{0}, taken{0}, refused{0}; };
+    PayeeCheckStats payee_check_stats() const { return m_payee_checks; }
 
     /// ── STANDING-STATE READOUTS (telemetry only) ─────────────────────────
     /// The two halves of populated(), the snapshot cursor and the authoritative
@@ -1495,8 +1537,7 @@ private:
             // promotion may be due now (the body folded first): it publishes
             // the slot inside its step, and this caller notifies after it.
             hold_tip_sml(commit, std::move(*held_copies));
-            if (maybe_promote_pending_tip()) {
-                republish();
+            if (promote_pending_tip_and_check()) {
                 notify_state_dirty();
             } else if (m_on_new_quorum_commitments && !qt.newQuorums.empty()) {
                 // The tee was handed a commitment: the window plan for the
@@ -1514,11 +1555,12 @@ private:
         // the cold-start path: the initial header sync ends at a tip whose
         // body is never inv'd, and the tip-targeted mnlistdiff is what makes
         // it servable).
-        maybe_promote_pending_tip();
+        const bool promoted_by_diff = maybe_promote_pending_tip();
         if (!m_have_mn_sml)
             demote();
         else
             republish();
+        if (promoted_by_diff) check_payee_against_store();
         // H-6: the SML just advanced (potentially catching up to a moved tip).
         // Bump work-generation + re-notify so a fresh template is issued now
         // that the freshness gate can pass — otherwise miners stay on the dashd
@@ -3277,6 +3319,7 @@ public:
             // byte-identical to the pre-split behaviour.
             promote_serve_tip();
             republish();
+            check_payee_against_store();
             return;
         }
         // Body-first: a new header tip opens (or re-opens) the body-pending
@@ -3286,8 +3329,7 @@ public:
         m_tip_body_pending  = true;
         m_tip_pending_since = m_now_fn();
         m_tip_overdue_latched = false;
-        if (maybe_promote_pending_tip()) {
-            republish();
+        if (promote_pending_tip_and_check()) {
             // Promotion is a serve-arm transition, not just a state write: the
             // work source may hold a fallback template cached during the (now
             // closed) pending window. Fire the same event-driven re-issue path
@@ -3347,11 +3389,12 @@ public:
         // observe the state between the fold and this promotion). The
         // atomicity invariant this pins: the serve height never exceeds the
         // height whose body has been parsed.
-        if (maybe_promote_pending_tip()) {
-            republish();
+        if (promote_pending_tip_and_check()) {
             notify_state_dirty();
             return r;
         }
+        // The payment queue has reached a serve tip that was there before it.
+        on_payee_store_advanced();
         const bool cp_now_current_at_tip =
             m_have_tip
             && m_state.credit_pool_height() == static_cast<int32_t>(m_prev_height);
@@ -3361,6 +3404,80 @@ public:
     }
 
 private:
+    /// The serve tip moves to a block whose inputs are complete: publish it, and
+    /// settle its next payee before the caller issues the work for it.
+    bool promote_pending_tip_and_check()
+    {
+        if (!maybe_promote_pending_tip()) return false;
+        republish();
+        check_payee_against_store();
+        return true;
+    }
+
+    /// See PayeeStore. Issues no work itself.
+    /// Would a block pay `a` and `b` the same outputs?
+    bool paid_alike(const uint256& a, const uint256& b) const
+    {
+        const auto& mns = std::as_const(m_state).mnstates().entries();
+        const auto  x = mns.find(a), y = mns.find(b);
+        if (x == mns.end() || y == mns.end()) return false;
+        const auto p = vendor::payments::dmn_payee_of(x->second);
+        const auto q = vendor::payments::dmn_payee_of(y->second);
+        return p.owner_payouts == q.owner_payouts && p.shares == q.shares
+            && p.nOperatorReward == q.nOperatorReward
+            && p.scriptOperatorPayout == q.scriptOperatorPayout;
+    }
+
+    PayeeCheck check_payee_against_store()
+    {
+        if (!m_payee_store.next_payee || !m_have_tip || !m_have_mn)
+            return PayeeCheck::NotNow;
+        const MnStateMachine& own = std::as_const(m_state).mnstates();
+        if (own.last_applied_height() != m_prev_height) return PayeeCheck::NotNow;
+        const auto theirs = m_payee_store.next_payee(m_prev_height, m_prev_hash);
+        if (!theirs) return PayeeCheck::NotNow;
+        const auto agrees = [&] {
+            return own.find_expected_payee() == theirs && !own.uncertain_payee();
+        };
+        const uint32_t next_h = m_prev_height + 1;
+        const auto agreed = [&] {
+            m_state.set_payee_disputed(0);
+            if (std::exchange(m_payee_same_h, next_h) != next_h) ++m_payee_checks.same;
+            return PayeeCheck::Same;
+        };
+        if (agrees()) return agreed();
+        const auto     ours      = own.find_expected_payee();
+        const bool     uncertain = ours == theirs;
+        LOG_WARNING << "[PAYEE-CHECK] h=" << next_h << ": the payment queue names "
+                    << (ours ? ours->GetHex().substr(0, 16) : std::string("nobody"))
+                    << (uncertain ? " but may be wrong about it" : ", the masternode store "
+                                                                 + theirs->GetHex().substr(0, 16))
+                    << ". Taking the store's list as of h=" << m_prev_height;
+        auto list = m_payee_store.list ? m_payee_store.list()
+                                       : std::vector<std::pair<uint256, MNState>>{};
+        if (!list.empty()) {
+            // The queue stays with the lane it came from: that lane goes on
+            // saving it, now from the better list.
+            const std::string source = m_mn_source;
+            m_taking_store_list = true;
+            on_mn_list_update(std::move(list), m_prev_height, source);
+            m_taking_store_list = false;
+            if (agrees()) {
+                m_state.set_payee_disputed(0);
+                ++m_payee_checks.taken;
+                return PayeeCheck::ListTaken;
+            }
+        }
+        // An uncertain payee is refused by its own rule until the next block.
+        if (uncertain) return PayeeCheck::NotNow;
+        if (ours && paid_alike(*ours, *theirs)) return agreed();
+        m_state.set_payee_disputed(next_h);
+        ++m_payee_checks.refused;
+        LOG_WARNING << "[PAYEE-CHECK] h=" << next_h << ": no list from the store settles"
+                       " it. No embedded template for this height.";
+        return PayeeCheck::Refused;
+    }
+
     /// The body of on_block_connected. Reached ONLY through the public wrapper
     /// above (which detects the credit-pool stale->fresh transition around it).
     MnStateMachine::ApplyResult
@@ -5920,6 +6037,10 @@ private:
     std::function<void()> m_on_mn_reseed;    // payee desync -> authoritative protx re-seed
     ReseedReason m_last_reseed_reason{ReseedReason::None};   // F2: why the last ask fired
     std::optional<GapSeed> m_gap_seed;       // F2: the queue a GAP wiped (resume point)
+    PayeeStore      m_payee_store;
+    PayeeCheckStats m_payee_checks;
+    uint32_t        m_payee_same_h{0};
+    bool            m_taking_store_list{false};
     PayeeFoldedFn m_on_payee_folded;         // F3: clean fold -> live cursor persistence
     uint256  m_payee_cursor_hash;            // block folded at m_payee_cursor_hash_height
     uint32_t m_payee_cursor_hash_height{0};

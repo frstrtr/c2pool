@@ -49,26 +49,46 @@
 //          the network's tip the view is not synced (L2); when the walk is done
 //          the day is over (L3). The guide says what is left: the monerod a node
 //          connects to must be synced.
+//   T1-T7  how long a start waits for its Monero chain (xmr_load_wait.hpp), on a
+//          clock of the test's own: the limit is --native-ready-timeout's
+//          default (120 s), a part is 5/6 of it (100 s), so two parts are
+//          longer than the limit. A step nearer to the told height begins the
+//          clock anew (T1), and no other look does (T2, T3); a start with own
+//          shares waiting ends at the limit (T4); the loop goes on while the
+//          distance falls, says where it stands, and ends at the limit or at a
+//          stop (T5); the second wait keeps to its own limit (T6); the words
+//          (T7).
+//   N1-N8  the same wait of the backend over a whole NATIVE NODE with a limit of
+//          1 s, the shortest one there is. The peer is the test's own, and one
+//          block comes at each look, so how fast the machine is does not
+//          matter: 5 looks (LOOKS) with a rest after each take longer than two
+//          limits. It goes on to a ready arm, or it ends and says what became
+//          of the blocks once its node has stopped.
 //
 // Network-free, RandomX-free. Nonzero exit on any failure.
 // ===========================================================================
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "impl/xmr/native/chain/xmr_chain_index.hpp"
 #include "impl/xmr/native/consensus/xmr_reward.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_follower_rows.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_startup.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_waiting_shares.hpp"
 #include "c2pool/v37/xmr/xmr_native_chain_source.hpp"
+#include "c2pool/v37/xmr/xmr_load_wait.hpp"
 
 namespace nat = c2pool::xmr::native;
 namespace pb  = c2pool::xmr::pathb;
@@ -507,6 +527,315 @@ pb::LaunchReason launch_at(const Index& ix, std::uint64_t height, std::uint64_t 
     return pb::launch_order(in);
 }
 
+// ---- how long a start waits for its Monero chain ----------------------------------
+namespace o2 = c2pool::v37n::xmr::o2;
+constexpr std::uint64_t SEC = 1000;   // ms
+const std::uint32_t WAIT_S = c2pool::v37n::xmr::XmrNodeConfig{}.native_ready_timeout_s;
+const std::uint64_t PART = std::uint64_t{WAIT_S} * 5 / 6;
+
+struct At {
+    std::uint64_t s, height, told;   // one look, `s` seconds after the wait began
+};
+// The second at which the clock is over, when it is asked each second and nothing comes after these looks.
+std::uint64_t over_at(bool anew, const std::vector<At>& looks) {
+    o2::LoadWait clock(0, WAIT_S * SEC, anew);
+    const std::uint64_t end = looks.back().s + WAIT_S + 1;
+    std::size_t i = 0;
+    for (std::uint64_t s = 0; s <= end; ++s) {
+        for (; i < looks.size() && looks[i].s == s; ++i) clock.at(looks[i].height, looks[i].told, s * SEC);
+        if (clock.over(s * SEC)) return s;
+    }
+    return end + 1;
+}
+std::vector<At> each_second(std::uint64_t from, std::uint64_t to, const std::function<At(std::uint64_t)>& at) {
+    std::vector<At> v;
+    for (std::uint64_t s = from; s <= to; ++s) v.push_back(at(s));
+    return v;
+}
+std::string at_second(std::uint64_t s) { return "over at " + std::to_string(s) + " s"; }
+
+// The wait's own loop. Its time moves by its rests alone.
+struct FedWait {
+    o2::LoadEnd end = o2::LoadEnd::GoOn;
+    o2::LoadLook last;
+    std::uint64_t ms = 0;
+    std::vector<std::pair<std::uint64_t, std::string>> places;   // the lines of progress, each with its time
+    std::size_t reasons = 0;                                     // the other lines
+};
+using LookAt = std::function<o2::LoadLook(std::uint64_t s)>;
+FedWait fed_wait(const LookAt& look, bool weights = false, std::optional<std::uint64_t> stop_s = {}) {
+    FedWait r;
+    o2::LoadIo io;
+    io.look = [&] { return look(r.ms / SEC); };
+    io.stopped = [&] { return stop_s && r.ms >= *stop_s * SEC; };
+    io.now_ms = [&] { return r.ms; };
+    io.rest = [&] { r.ms += o2::kLoadRestMs; };
+    io.say = [&](const std::string& l) {
+        if (l.rfind("at Monero ", 0) == 0) r.places.emplace_back(r.ms, l);
+        else ++r.reasons;
+    };
+    r.end = weights ? o2::wait_for_weights(io, WAIT_S) : o2::wait_while_loading(io, WAIT_S, true, r.last);
+    return r;
+}
+o2::LoadLook look_of(std::uint64_t height, std::uint64_t told) {
+    o2::LoadLook l;
+    l.why = "loading";
+    l.height = height;
+    l.told = told;
+    return l;
+}
+std::string fed_detail(const FedWait& r) {
+    return "end=" + std::to_string(static_cast<int>(r.end)) + " after " + std::to_string(r.ms / SEC) + " s at " +
+           o2::height_words(r.last) + ", lines " + std::to_string(r.places.size()) + "+" + std::to_string(r.reasons) +
+           (r.places.empty() ? "" : ", the first \"" + r.places.front().second + "\"");
+}
+
+void waits_on_a_clock(const std::filesystem::path& dir) {
+    const std::uint64_t LONG = 3 * std::uint64_t{WAIT_S};   // a walk of a block each second, three limits long
+    const std::uint64_t TOLD = 4 * std::uint64_t{WAIT_S};   // the height told above it: the walk does not reach it
+    std::uint64_t s = over_at(true, {{0, 0, GAP + 1}, {PART, WINDOW, GAP + 1}, {2 * PART, 2 * WINDOW, GAP + 1}});
+    check("T1 three looks, each nearer to the told height and within the limit of the one before: the limit runs from the last",
+          s == 2 * PART + WAIT_S, at_second(s));
+    s = over_at(true, each_second(0, WAIT_S, [](std::uint64_t t) { return At{t, t, GAP + 1 + t}; }));
+    check("T2a a block each second while the told height rises as fast: no step nearer, the wait ends at the limit",
+          s == WAIT_S, at_second(s));
+    s = over_at(true, {{0, 0, GAP + 1}, {PART, 0, 2 * GAP + 1}, {PART + 1, 0, GAP + 1}});
+    check("T2b the told height jumps up and falls back to where it was: no step nearer", s == WAIT_S, at_second(s));
+    s = over_at(true, each_second(0, WAIT_S, [&](std::uint64_t t) { return At{t, 0, TOLD - t}; }));
+    check("T2c the told height falls each second and no block comes: no step nearer, the wait ends at the limit", s == WAIT_S,
+          at_second(s));
+    std::vector<At> behind = each_second(0, PART - 1, [](std::uint64_t t) { return At{t, 0, 1}; });
+    for (const At& a : each_second(PART, PART + LONG, [&](std::uint64_t t) { return At{t, t - PART, TOLD}; })) behind.push_back(a);
+    s = over_at(true, behind);
+    check("T3a first a peer that is behind us, then one that is ahead: each block after that is a step nearer",
+          s == PART + LONG + WAIT_S, at_second(s));
+    s = over_at(true, each_second(0, WAIT_S, [](std::uint64_t t) { return At{t, t, t + 1}; }));
+    check("T3b blocks come, and no peer tells a height above our own next one: the wait ends at the limit", s == WAIT_S,
+          at_second(s));
+
+    std::filesystem::create_directories(dir);
+    const std::string file = pb::waiting_shares_path((dir / "store").string());
+    const std::vector<std::uint8_t> none = pb::encode_waiting(0, {});
+    const auto waits_with = [&](const std::vector<std::uint8_t>& bytes) {
+        std::ofstream(file, std::ios::binary | std::ios::trunc)
+            .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        return o2::own_shares_wait(file, none.size());
+    };
+    const bool absent = o2::own_shares_wait(file, none.size()), blank = waits_with({}), listed_none = waits_with(none);
+    check("T4a no file of waiting shares, an empty one, and one that lists no share: no own share waits",
+          !absent && !blank && !listed_none,
+          std::to_string(absent) + std::to_string(blank) + std::to_string(listed_none));
+    check("T4b a file that lists a share: own shares wait for this start", waits_with(pb::encode_waiting(0, {pb::WaitingShare{}})));
+    s = over_at(false, each_second(0, LONG, [&](std::uint64_t t) { return At{t, t, TOLD}; }));
+    check("T4c with own shares waiting, a block nearer each second does not lengthen the wait: it ends at the limit", s == WAIT_S,
+          at_second(s));
+
+    const FedWait up = fed_wait([&](std::uint64_t t) {
+        o2::LoadLook l = look_of(t, TOLD);
+        l.ready = t >= LONG;
+        return l;
+    });
+    check("T5a the loop goes on for three limits while each second brings a block, and ends when the arm is ready",
+          up.end == o2::LoadEnd::GoOn && up.ms == LONG * SEC, fed_detail(up));
+    bool spaced = true;
+    for (std::size_t i = 0; i < up.places.size(); ++i)
+        spaced = spaced && up.places[i].first - (i ? up.places[i - 1].first : 0) >= o2::kLoadLineEveryMs;
+    const std::uint64_t first_s = o2::kLoadLineEveryMs / SEC;
+    check("T5b a line of progress at the most every 10 s, with the height and the told one; the reason is said once",
+          spaced && up.places.size() == LONG / first_s - 1 && up.reasons == 1 &&
+              up.places.front().second ==
+                  "at Monero height " + std::to_string(first_s) + " of about " + std::to_string(TOLD),
+          fed_detail(up));
+    const FedWait half = fed_wait([&](std::uint64_t t) { return look_of(std::min(t, PART), TOLD); });
+    check("T5c the blocks end half-way: the loop ends one limit after the last of them",
+          half.end == o2::LoadEnd::Over && half.ms == (PART + WAIT_S) * SEC && half.last.height == PART &&
+              half.last.told == TOLD,
+          fed_detail(half));
+    const FedWait late = fed_wait([&](std::uint64_t t) {
+        o2::LoadLook l = look_of(0, TOLD);
+        if (t >= WAIT_S) l.go_on = "held";
+        return l;
+    });
+    check("T5d what only the serve loop can bring on is seen at the very look that ends the wait: the start goes on",
+          late.end == o2::LoadEnd::GoOn && late.ms == WAIT_S * SEC, fed_detail(late));
+    const FedWait halt = fed_wait([&](std::uint64_t) { return look_of(0, TOLD); }, false, PART);
+    check("T5e a stop ends the loop at the look that finds it", halt.end == o2::LoadEnd::Stopped && halt.ms == PART * SEC,
+          fed_detail(halt));
+    const FedWait alone = fed_wait([&](std::uint64_t t) { return look_of(t, t + 1); });
+    check("T5f a told height that is not above our own next one is left out of the line",
+          alone.end == o2::LoadEnd::Over && !alone.places.empty() &&
+              alone.places.front().second == "at Monero height " + std::to_string(first_s),
+          fed_detail(alone));
+
+    const FedWait second = fed_wait([&](std::uint64_t t) { return look_of(t, TOLD); }, true);
+    check("T6 the second wait, for the weights of the tip's block, ends at its own limit though blocks go on coming",
+          second.end == o2::LoadEnd::Over && second.ms == WAIT_S * SEC, fed_detail(second));
+
+    check("T7a what became of the blocks: kept, no snapshot set, the save failed, failed after an earlier save, an earlier "
+          "run's snapshot in the way",
+          o2::loaded_words("P", true, false, false) == "What was loaded is kept in P." &&
+              o2::loaded_words("", false, false, false) == "What was loaded is not kept (no snapshot is set)." &&
+              o2::loaded_words("P", false, false, false) == "What was loaded is not kept (the save failed)." &&
+              o2::loaded_words("P", false, true, false) ==
+                  "What was loaded since the last save is not kept (the save failed)." &&
+              o2::loaded_words("P", false, false, true) == "What was loaded is not kept (an earlier snapshot stays at P).");
+    const std::string last_words = o2::load_over_words(half.last, WAIT_S, true, "K.");
+    check("T7b the last words name the limit, the height, the told one, what is missing and what to do",
+          last_words == "the node came no nearer to Monero's newest block in " + std::to_string(WAIT_S) + " s (at height " +
+                            std::to_string(PART) + " of about " + std::to_string(TOLD) +
+                            "; loading). K. Look at the peers and the line, or give a longer --native-ready-timeout.",
+          last_words);
+}
+
+constexpr std::uint32_t NODE_WAIT_S = 1;
+constexpr std::uint64_t LOOKS = 2 * NODE_WAIT_S * SEC / o2::kLoadRestMs + 1;
+
+struct NodeWait {
+    o2::StartEnd end = o2::StartEnd::Refused;
+    bool began = false, gone = false;   // the node ran; it is gone at the end
+    std::string why, log;
+    std::uint64_t looks = 0, tip = 0;
+};
+// Before the first look.
+using BeforeWait = std::function<void(nat::rt::NativeNode&, const Chain&)>;
+// After each look of the wait: true stops the program.
+using EachLook = std::function<bool(nat::rt::NativeNode&, const Chain&, std::uint64_t look)>;
+// The backend's start and wait over a whole native node that begins at a local genesis, without peers or sockets: one peer
+// of the test's own tells that its tip stands at `net_tip`, and the blocks come from `before` and `each`.
+NodeWait node_wait(o2::NativeTemplateConfig c, std::uint64_t net_tip, bool own_shares, const EachLook& each,
+                   const BeforeWait& before = {}) {
+    NodeWait r;
+    c.net = nat::rt::NativeNet::Regtest;
+    c.boot = nat::rt::BootMode::LocalGenesis;
+    c.parity = false;
+    c.allow_unverified_pow = true;   // no RandomX here
+    c.txpool_warm_timeout_ms = 0;    // no peer fills a tx pool here
+    c.ready_timeout_s = NODE_WAIT_S;
+    o2::NativeTemplateBackend b(std::move(c));
+    std::optional<Chain> chain;
+    o2::StartAsks asks;
+    asks.own_shares = own_shares;
+    asks.started = [&] {
+        ChainIndex& idx = b.node()->index();
+        const auto root = idx.tip();
+        if (!root) return;
+        chain.emplace(root->id, idx.view().state().rows().front().already_generated_coins, net_tip);
+        nat::PeerRef p; p.peer_id = 7; p.addr = "127.0.0.1:1";
+        nat::PeerSyncData d; d.current_height = net_tip + 1; d.top_id = chain->ids[net_tip]; d.top_version = 0;
+        idx.on_peer_sync_data(p, d);
+        r.began = true;
+        if (before) before(*b.node(), *chain);
+    };
+    asks.stopped = [&] {
+        if (!chain) return true;
+        const bool stop = each(*b.node(), *chain, ++r.looks);
+        if (const auto t = b.node()->index().tip()) r.tip = t->height;
+        return stop;
+    };
+    r.end = b.start_and_wait(r.why, asks);
+    r.gone = b.node() == nullptr;
+    for (const std::string& l : b.start_log()) r.log += l + "\n";
+    return r;
+}
+// One block on the node's tip.
+void one_block(nat::rt::NativeNode& n, const Chain& c) {
+    const auto t = n.index().tip();
+    if (t && t->height + 1 < c.ids.size()) (void)drive(n.index(), c, t->height + 1);
+}
+std::string wait_detail(const NodeWait& w) {
+    return "end=" + std::to_string(static_cast<int>(w.end)) + " looks=" + std::to_string(w.looks) + " tip=" +
+           std::to_string(w.tip) + " \"" + w.why + "\"";
+}
+bool has(const std::string& s, const std::string& part) { return s.find(part) != std::string::npos; }
+
+void waits_of_a_node(const std::filesystem::path& dir) {
+    std::filesystem::create_directories(dir);
+    constexpr std::uint64_t NET = 2 * LOOKS;   // the peer's tip: above every block that comes
+    const std::string place = "height " + std::to_string(LOOKS) + " of about " + std::to_string(NET + 1);
+    const std::string over = "came no nearer to Monero's newest block in " + std::to_string(NODE_WAIT_S) + " s (at " + place + "; ";
+    // LOOKS blocks, one at each look; then nothing.
+    const EachLook some = [](nat::rt::NativeNode& n, const Chain& c, std::uint64_t look) {
+        if (look <= LOOKS) one_block(n, c);
+        return false;
+    };
+    const EachLook nothing = [](nat::rt::NativeNode&, const Chain&, std::uint64_t) { return false; };
+
+    const NodeWait up = node_wait({}, NET, false, [](nat::rt::NativeNode& n, const Chain& c, std::uint64_t look) {
+        if (look <= LOOKS) one_block(n, c);
+        else n.force_synced(true);
+        return false;
+    });
+    check("N1 one block nearer at each look for longer than two limits, then the arm is ready: the node is up",
+          up.began && up.end == o2::StartEnd::Up && up.why.empty() && up.tip == LOOKS && !up.gone, wait_detail(up));
+
+    o2::NativeTemplateConfig kept;
+    kept.snapshot_path = (dir / "kept").string();
+    const NodeWait end = node_wait(kept, NET, false, some);
+    check("N2 the blocks end: the wait ends, the snapshot is written, and the last words name both heights and the file",
+          end.began && end.end == o2::StartEnd::Refused && has(end.why, over) &&
+              has(end.why, "What was loaded is kept in " + kept.snapshot_path + ".") && end.gone &&
+              std::filesystem::exists(kept.snapshot_path) && has(end.log, "[snapshot] wrote "),
+          wait_detail(end));
+    const NodeWait bare = node_wait({}, NET, false, some);
+    check("N3 the same without a snapshot path: the words say that nothing is kept and why",
+          bare.began && bare.end == o2::StartEnd::Refused && has(bare.why, over) &&
+              has(bare.why, "What was loaded is not kept (no snapshot is set)."),
+          wait_detail(bare));
+    o2::NativeTemplateConfig failed;
+    failed.snapshot_path = (dir / "failed").string();
+    const NodeWait lost = node_wait(failed, NET, false, some, [&](nat::rt::NativeNode&, const Chain&) {
+        // a directory stands where the save writes first
+        std::filesystem::create_directory(nat::rt::snapshot_overlay_next_path(failed.snapshot_path) + ".tmp");
+    });
+    check("N4 the same with a save that fails: the words say so",
+          lost.began && lost.end == o2::StartEnd::Refused && has(lost.why, over) &&
+              has(lost.why, "What was loaded is not kept (the save failed).") &&
+              !std::filesystem::exists(failed.snapshot_path),
+          wait_detail(lost));
+    o2::NativeTemplateConfig stopped;
+    stopped.snapshot_path = (dir / "stopped").string();
+    const NodeWait halt = node_wait(stopped, NET, false, [&](nat::rt::NativeNode& n, const Chain& c, std::uint64_t look) {
+        (void)some(n, c, look);
+        return look > LOOKS;
+    });
+    check("N5 a stop during the wait ends it at that look, and the snapshot is written",
+          halt.began && halt.end == o2::StartEnd::Stopped && halt.looks == LOOKS + 1 && has(halt.why, "at " + place + ". ") &&
+              has(halt.why, "What was loaded is kept in " + stopped.snapshot_path + ".") && halt.gone &&
+              std::filesystem::exists(stopped.snapshot_path),
+          wait_detail(halt));
+
+    o2::NativeTemplateConfig window;
+    window.consumer_window = WINDOW;
+    const NodeWait held = node_wait(window, WALK_NT, false, nothing, [](nat::rt::NativeNode& n, const Chain& c) {
+        for (int i = 0; i < 2500 && !n.index().consumer_held(); ++i) (void)drive(n.index(), c, WALK_NT);
+    });
+    check("N6 the download stands at the window above the follower's records: the start goes on at the first look",
+          held.began && held.end == o2::StartEnd::Up && held.looks == 1 && held.tip >= WINDOW && !held.gone &&
+              held.why.rfind("catch-up held at the settlement ceiling h=", 0) == 0,
+          wait_detail(held));
+    const std::uint64_t HALF = nat::rt::NativeNodeConfig{}.chain_event_cap / 2;   // the queue holds the download from here
+    o2::NativeTemplateConfig queue;
+    queue.chain_event_backpressure = true;
+    const NodeWait full = node_wait(queue, HALF + WINDOW, false, nothing, [](nat::rt::NativeNode& n, const Chain& c) {
+        for (int i = 0; i < 2500 && !n.chain_events_backpressured(); ++i) (void)drive(n.index(), c, c.ids.size() - 1);
+    });
+    check("N7 the queue of chain events holds the download: the start goes on at the first look",
+          full.began && full.end == o2::StartEnd::Up && full.looks == 1 && full.tip >= HALF && !full.gone &&
+              full.why.rfind("catch-up waiting for the serve loop to drain the chain-event queue", 0) == 0,
+          wait_detail(full));
+
+    // a start that went on past its limit would meet the stop
+    const NodeWait own = node_wait({}, 3 * LOOKS, true, [](nat::rt::NativeNode& n, const Chain& c, std::uint64_t look) {
+        one_block(n, c);
+        return look > 2 * LOOKS;
+    });
+    check("N8 own shares wait for this start: it ends at the limit though each look brings a block",
+          own.began && own.end == o2::StartEnd::Refused &&
+              has(own.why, "the node was not ready in " + std::to_string(NODE_WAIT_S) +
+                               " s, and a start whose own shares wait goes on no longer (at "),
+          wait_detail(own));
+}
+
 } // namespace
 
 int main() {
@@ -652,6 +981,11 @@ int main() {
         check("L3 the walk done, the newest block is recent and the launch day is over: too late",
               synced(ix) && launch_at(ix, H, NOW) == pb::LaunchReason::TooLate, "tip=" + std::to_string(ix.tip()));
     }
+
+    std::printf("-- T: how long a start waits for its Monero chain, on a clock --\n");
+    waits_on_a_clock(tmp / "own_shares");
+    std::printf("-- N: the same wait over a whole native node --\n");
+    waits_of_a_node(tmp / "waits");
 
     std::filesystem::remove_all(tmp);
     std::printf("== %s (%d failure(s)) ==\n", g_fail ? "FAIL" : "PASS", g_fail);

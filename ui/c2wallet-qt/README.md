@@ -150,7 +150,8 @@ offline signer signs, and the scheduler submits only what `add` queued under
 its own arm policy.
 
 ```sh
-S="c2wallet-qt-schedd --queue $Q --node-url http://127.0.0.1:8080 --token-file /path/control.token"
+S="c2wallet-qt-schedd --queue $Q --node-url http://127.0.0.1:8080 --token-file /path/control.token \
+   --admin-token-file /path/web-admin.token"      # the node token, below; default ~/.c2pool/web-admin.token
 # scan (dashd + node cross-checked); credentials only from a 0600 file, never argv
 $S scan --address XdgF55wEHBRWwbuBniNYH4GvvaoYMgL84u --source both \
         --dashd-url http://127.0.0.1:9998 --dashd-auth-file ~/.dash-rpc.auth \
@@ -226,7 +227,7 @@ GUI queue tab is a later slice.
   `flock`s: `queue.json.runner.lock` held by the one runner for its lifetime,
   `queue.json.lock` held for each short read-modify-write (operator edits and
   every runner persist; edits bump the item's `rev`, the runner never
-  overwrites a higher one). Never the control token, a money nonce or a key.
+  overwrites a higher one). Never a token, a money nonce or a key.
 - **Enqueue** verifies the hex file's sha256 against the manifest, each line's
   txid, the manifest's maturity claim against its own inputs, and the node caps
   (100000 B, 1000 inputs, 1000 outputs, a signed shape). An input txid that is
@@ -263,13 +264,23 @@ GUI queue tab is a later slice.
   the node kept running, or with no usable `/uptime`, is the operator's:
   auto-arm is suspended (alert `operator_disarm`, `status` exit 1) until
   `arm-policy --auto-arm yes --consent "..."` records consent again.
-- **Token**: read at use from a 0600 file (the node's own loader rules), held in
-  a zeroizing buffer, placed only into the POST body; there is no
+- **Control token**: read at use from a 0600 file (the node's own loader rules),
+  held in a zeroizing buffer, placed only into the POST body; there is no
   `--token VALUE` option. The node URL must be loopback (use `ssh -L` for a
   remote node).
+- **Node token**: every node route used here but `/uptime` is local-only
+  ("Local-only routes" in the top-level README) and needs the token the node
+  wrote to `<data-dir>/web-admin.token`. The transport reads that file at every
+  request and sends it as the HTTP Basic password, on those routes only.
+  `--admin-token-file PATH` names it (kept in the queue file by `init`);
+  default `~/.c2pool/web-admin.token` of the user the runner runs as. It must be
+  mode 0600 and owned by that user, so run the scheduler as the node's user, or
+  give it a 0600 copy (a node behind `ssh -L`). A node that answers 403 shows in
+  `list` / `status` with the file and what is wrong with it. There is no
+  `--admin-token VALUE`.
 
 KATs: `c2wallet-companion-sched-test` (ctest `companion_sched_kats`) drives the
-core against a scripted fake node and a fake clock (K1-K27).
+core against a scripted fake node and a fake clock (K1-K44).
 
 ### Headless runner `c2wallet-qt-schedd`
 
@@ -278,7 +289,8 @@ only; `ci/check_no_gui_link.sh` and `ci/check_key_free.sh` run over the binary).
 The transport (`sched/QtNodeApi`, library `c2wallet-companion-qtnet`) talks to a
 loopback URL only, with no proxy, no redirects, no HTTP/2, no cookies and a
 15 s timeout per request. Operator commands (all accept `--queue PATH`,
-`--node-url URL`, `--token-file PATH`; there is no `--token`):
+`--node-url URL`, `--token-file PATH`, `--admin-token-file PATH`; no token is
+given by value):
 
 ```sh
 Q=/home/c2pool/.local/share/c2wallet-qt/companion/queue.json

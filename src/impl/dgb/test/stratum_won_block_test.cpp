@@ -99,15 +99,17 @@ struct IoRig {
     }
 };
 
-// The coin P2P driver: NodeP2P::submit_block_p2p_raw's shape.
+// The coin P2P driver: CoinPool::submit_block_p2p_raw's shape (it returns the
+// coin peers the block was written to).
 struct FakeDriver {
     std::atomic<int> calls{0};
     std::function<void(const std::vector<unsigned char>&)> on_submit;
-    void submit_block_p2p_raw(const std::vector<unsigned char>& bytes)
+    size_t submit_block_p2p_raw(const std::vector<unsigned char>& bytes)
     {
         ++calls;
         if (on_submit)
             on_submit(bytes);
+        return 1;
     }
 };
 
@@ -213,7 +215,7 @@ TEST(DgbStratumWonBlock, ABlockedSubmitblockHoldsNeitherTheRelayNorTheCaller)
     const auto t0 = Clock::now();
     boost::asio::post(rig.ioc, [&] {   // the stratum session, on the io thread
         dgb::coin::StratumWonBlock d;
-        d.post_p2p = dgb::coin::make_io_relay(rig.ioc, driver, /*no_p2p_relay=*/false);
+        d.post_p2p = dgb::coin::make_io_relay(rig.ioc, driver, /*no_p2p_relay=*/false, core::coin::WonBlockPosts{});
         d.post_rpc = rig.post_rpc();
         d.rpc_submit = [&](const std::string& hex) {
             rpc_hex = hex;
@@ -266,7 +268,7 @@ TEST(DgbStratumWonBlock, TheRelayLeavesBeforeTheCallerContinues)
     const auto t0 = Clock::now();
     boost::asio::post(rig.ioc, [&] {
         dgb::coin::StratumWonBlock d;
-        d.post_p2p = dgb::coin::make_io_relay(rig.ioc, driver, /*no_p2p_relay=*/false);
+        d.post_p2p = dgb::coin::make_io_relay(rig.ioc, driver, /*no_p2p_relay=*/false, core::coin::WonBlockPosts{});
         d.post_rpc = rig.post_rpc();
         d.rpc_submit = [](const std::string&) { return true; };
         const auto sent = dgb::coin::send_stratum_won_block(d, block);
@@ -313,7 +315,8 @@ TEST(DgbStratumWonBlock, AWonShareOnTheIoThreadDoesNotWaitOnSubmitblock)
             -> std::optional<std::pair<std::vector<unsigned char>, std::string>> {
             return std::make_pair(block, std::string("42"));
         },
-        /*p2p_relay=*/[relay = dgb::coin::make_io_relay(rig.ioc, driver, /*no_p2p_relay=*/false)](
+        /*p2p_relay=*/[relay = dgb::coin::make_io_relay(rig.ioc, driver, /*no_p2p_relay=*/false,
+                                                        core::coin::WonBlockPosts{})](
                           const std::vector<unsigned char>& bytes) { relay(bytes); },
         /*seam=*/&seam,
         /*on_found=*/dgb::coin::make_found_block_report<std::thread::id>(
@@ -381,12 +384,12 @@ TEST(DgbStratumWonBlock, MakeIoRelayHandsOverOnlyWithTheRelayOnAndADriver)
     std::promise<void> flushed;
     IoRig rig;
 
-    auto off = dgb::coin::make_io_relay(rig.ioc, driver, /*no_p2p_relay=*/true);
+    auto off = dgb::coin::make_io_relay(rig.ioc, driver, /*no_p2p_relay=*/true, core::coin::WonBlockPosts{});
     EXPECT_FALSE(off(block)) << "--no-p2p-relay handed the block over";
-    auto no_driver = dgb::coin::make_io_relay(rig.ioc, none, /*no_p2p_relay=*/false);
+    auto no_driver = dgb::coin::make_io_relay(rig.ioc, none, /*no_p2p_relay=*/false, core::coin::WonBlockPosts{});
     EXPECT_FALSE(no_driver(block)) << "no driver, yet the block was handed over";
 
-    auto late = dgb::coin::make_io_relay(rig.ioc, later, /*no_p2p_relay=*/false);
+    auto late = dgb::coin::make_io_relay(rig.ioc, later, /*no_p2p_relay=*/false, core::coin::WonBlockPosts{});
     EXPECT_FALSE(late(block));
     later = std::make_shared<FakeDriver>();   // the driver comes up after the relay was made
     later->on_submit = [&](const std::vector<unsigned char>&) { ran_on.set_value(std::this_thread::get_id()); };
@@ -413,7 +416,7 @@ TEST(DgbStratumWonBlock, NoP2pSinkStillSubmits)
     IoRig rig;
 
     dgb::coin::StratumWonBlock d;
-    d.post_p2p = dgb::coin::make_io_relay(rig.ioc, driver, /*no_p2p_relay=*/true);   // --no-p2p-relay
+    d.post_p2p = dgb::coin::make_io_relay(rig.ioc, driver, /*no_p2p_relay=*/true, core::coin::WonBlockPosts{});   // --no-p2p-relay
     d.post_rpc = rig.post_rpc();
     d.rpc_submit = [](const std::string&) { return false; };   // refused
     d.on_rpc_done = [&](bool ok, bool p2p_sent) { done.set_value(std::make_pair(ok, p2p_sent)); };
@@ -549,17 +552,20 @@ TEST(DgbStratumWonBlock, MainDgbWiresBothArmsThatWay)
     EXPECT_NE(record.find("at.network_difficulty,"), std::string::npos);
 
     // The sharechain arm: relay through make_io_relay, submitblock on the pool.
+    // Each relay holds a count for the stop's drain (won_block_posts).
     const std::string share = between(m, "auto dgb_on_block_found = dgb::coin::make_on_block_found(",
                                       "post_won_block_rpc);");
     ASSERT_FALSE(share.empty()) << "the sharechain arm does not take the submitblock thread";
-    EXPECT_NE(share.find("relay = dgb::coin::make_io_relay(ioc, coin_p2p, no_p2p_relay)"), std::string::npos);
+    EXPECT_NE(share.find("relay = dgb::coin::make_io_relay(ioc, coin_p2p, no_p2p_relay, won_block_posts)"),
+              std::string::npos);
     EXPECT_NE(share.find("relay(block_bytes);"), std::string::npos);
     EXPECT_EQ(share.find("io::post("), std::string::npos) << "the relay is queued behind the caller";
 
     // The stratum arm.
     const std::string stratum = between(m, "auto stratum_submit_fn =", "return sent.any();");
     ASSERT_FALSE(stratum.empty());
-    EXPECT_NE(stratum.find("relay = dgb::coin::make_io_relay(ioc, coin_p2p, no_p2p_relay)"), std::string::npos);
+    EXPECT_NE(stratum.find("relay = dgb::coin::make_io_relay(ioc, coin_p2p, no_p2p_relay, won_block_posts)"),
+              std::string::npos);
     EXPECT_NE(stratum.find("d.post_p2p = relay;"), std::string::npos);
     EXPECT_NE(stratum.find("d.post_rpc = post_won_block_rpc;"), std::string::npos);
     EXPECT_NE(stratum.find("dgb::coin::send_stratum_won_block(d, block_bytes)"), std::string::npos);

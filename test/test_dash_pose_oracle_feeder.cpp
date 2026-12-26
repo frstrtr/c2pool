@@ -244,6 +244,8 @@ struct SynthChain
     uint64_t clock{1000};
     std::string snap_path;
 
+    std::function<bool(uint32_t)> other_lane;
+    std::function<void(rp::PoseOracleConfig&)> edit_config;
     std::unique_ptr<rp::PoseOracleFeeder> feeder;
 
     explicit SynthChain(const std::string& snap = "")
@@ -271,7 +273,9 @@ struct SynthChain
         cfg.snapshot_path = snap_path;
         cfg.straddle_bootstrap = false;     // synthetic heights: below every LLMQ floor
         cfg.persist_every_tip = 1;
+        if (edit_config) edit_config(cfg);
         rp::PoseOracleIo io;
+        io.other_lane_fetching = other_lane;
         io.hash_at = [this](uint32_t h) -> std::optional<uint256> {
             auto it = chain.find(h);
             if (it == chain.end()) return std::nullopt;
@@ -649,6 +653,120 @@ TEST(DashPoseOracleFeeder, RequestsHeightsNobodyDeliversAndRefetchesOnTimeout)
     EXPECT_EQ(ch.eng.height(), 103u);
 }
 
+// A body the other lane is about to bring is waited for; one it no longer
+// brings is asked for at once, also when it was noted before.
+TEST(DashPoseOracleFeeder, AsksAtOnceForABodyNobodyElseBrings)
+{
+    SynthChain ch;
+    Shadow sh(ch);
+    std::set<uint32_t> brought;
+    ch.other_lane = [&](uint32_t h) { return brought.count(h) != 0; };
+    ch.make_feeder();
+    ch.seed_via_lane();
+    for (uint32_t h = 101; h <= 104; ++h) sh.fold(ch.make(h, {}, sh.eng), h);
+    brought = {101, 102, 103};
+    ch.feeder->on_tick();
+    EXPECT_EQ(ch.requested, (std::vector<uint256>{ch.chain[104]}));
+
+    ch.requested.clear();
+    brought = {102, 103};
+    ch.feeder->on_tick();
+    EXPECT_EQ(ch.requested, (std::vector<uint256>{ch.chain[101]})) << "noted a moment ago, asked for now";
+
+    ch.requested.clear();
+    ch.clock += 29'000;
+    ch.feeder->on_tick();
+    EXPECT_TRUE(ch.requested.empty());
+    ch.clock += 1'000;
+    ch.feeder->on_tick();
+    EXPECT_EQ(ch.requested.size(), 4u) << "30 seconds: each of them once more, or for the first time";
+}
+
+// What a replay that stays with this store is told.
+TEST(DashPoseOracleFeeder, TellsHowFarItIsAndWhatItWaitsFor)
+{
+    SynthChain ch;
+    Shadow sh(ch);
+    auto p = ch.feeder->progress();
+    ASSERT_TRUE(p.has_value());
+    EXPECT_EQ(p->height, 99u) << "the list as of the anchor is not there yet";
+    EXPECT_EQ(p->buffer, 256u);
+    EXPECT_EQ(p->stand_still_ms, 930'000);
+    EXPECT_EQ(p->refetch_ms, 30'000);
+    EXPECT_EQ(p->waiting_for, "the list it starts from");
+
+    ch.seed_via_lane();
+    p = ch.feeder->progress();
+    ASSERT_TRUE(p.has_value());
+    EXPECT_EQ(p->height, 100u);
+    EXPECT_EQ(p->waiting_for, "the block at h=101");
+
+    const auto b101 = ch.make(101, {}, sh.eng);
+    sh.fold(b101, 101);
+    ch.feeder->on_block(b101, 101);
+    EXPECT_EQ(ch.feeder->progress()->height, 101u);
+
+    // A commitment that names a failed member waits for the members' names.
+    const auto b102 = ch.make(102, {ch.qc_marking(ch.b)}, sh.eng);
+    ch.feeder->on_block(b102, 102);
+    p = ch.feeder->progress();
+    EXPECT_EQ(p->height, 101u);
+    EXPECT_EQ(p->waiting_for, "the members of a quorum at h=102");
+
+    // The limit follows the timers of this store.
+    ch.edit_config = [](rp::PoseOracleConfig& c) { c.bootstrap_give_up_ms = 1000; c.qrinfo_retry_ms = 7000; c.refetch_ms = 50; c.buffer_cap = 9; };
+    ch.make_feeder();
+    p = ch.feeder->progress();
+    ASSERT_TRUE(p.has_value());
+    EXPECT_EQ(p->stand_still_ms, 7050);
+    EXPECT_EQ(p->refetch_ms, 50);
+    EXPECT_EQ(p->buffer, 9u);
+}
+
+TEST(DashPoseOracleFeeder, AStoreThatFailedForGoodTellsNothing)
+{
+    SynthChain ch;
+    Shadow sh(ch);
+    ch.seed_via_lane();
+    const auto bad = ch.make(101, {}, sh.eng, {ch.a});      // a root that does not match
+    ch.feeder->on_block(bad, 101);
+    ASSERT_TRUE(ch.eng.poisoned());
+    EXPECT_FALSE(ch.feeder->progress().has_value());
+}
+
+// A state saved by an earlier run counts from the start, also while its header
+// is still on the way.
+TEST(DashPoseOracleFeeder, ASavedStateIsTakenUpBeforeTheFirstTick)
+{
+    const std::string path = (std::filesystem::temp_directory_path()
+                              / ("dash_oracle_early_" + std::to_string(::getpid()))).string();
+    std::filesystem::remove(path);
+    SynthChain ch(path);
+    Shadow sh(ch);
+    ch.seed_via_lane();
+    for (uint32_t h = 101; h <= 103; ++h) {
+        const auto b = ch.make(h, {}, sh.eng);
+        sh.fold(b, h);
+        ch.feeder->on_block(b, h);
+    }
+    ASSERT_TRUE(ch.feeder->persist_now());
+
+    ch.eng.seed({}, 0, 0, uint256::ZERO, "mainnet");
+    const auto held = ch.chain;
+    ch.chain.erase(103);
+    ch.requested.clear();
+    ch.make_feeder();
+    ch.feeder->take_up_saved_state();
+    EXPECT_FALSE(ch.feeder->seeded());
+    EXPECT_EQ(ch.feeder->progress()->height, 103u) << "its header is not held yet";
+    ch.chain = held;
+    ch.feeder->take_up_saved_state();
+    EXPECT_TRUE(ch.feeder->seeded());
+    EXPECT_EQ(ch.feeder->progress()->height, 103u);
+    EXPECT_TRUE(ch.requested.empty()) << "it asks the network nothing";
+    std::filesystem::remove(path);
+}
+
 TEST(DashPoseOracleFeeder, HoldsAPunishingBlockUntilTheMemberSourceAnswersNeverPoisons)
 {
     SynthChain ch;
@@ -695,6 +813,35 @@ TEST(DashPoseOracleFeeder, OracleAnswersOnlyAtTheTemplateTip)
     // The tip moved on but its body has not arrived: not at tip.
     auto b102 = ch.make(102, {}, sh.eng);
     EXPECT_FALSE(ch.feeder->oracle_bounds(102, ch.chain[102], ch.b).has_value());
+}
+
+TEST(DashPoseOracleFeeder, NamesTheNextPayeeOnlyForTheBlockItStandsOn)
+{
+    SynthChain ch;
+    Shadow sh(ch);
+    EXPECT_FALSE(ch.feeder->next_payee(0, uint256())) << "no list yet";
+    ch.seed_via_lane();
+    ASSERT_TRUE(ch.feeder->seeded());
+    EXPECT_FALSE(ch.feeder->next_payee(100, ch.chain[100]))
+        << "no block has confirmed the payment order of this list yet";
+
+    auto b101 = ch.make(101, {}, sh.eng);
+    sh.fold(b101, 101);
+    ch.feeder->on_block(b101, 101);
+    ASSERT_EQ(ch.eng.height(), 101u);
+    const auto next = ch.feeder->next_payee(101, ch.chain[101]);
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next, sh.eng.project_payee(102));
+    EXPECT_EQ(ch.feeder->entries().size(), sh.eng.size());
+    EXPECT_FALSE(ch.feeder->next_payee(100, ch.chain[100]));
+    EXPECT_FALSE(ch.feeder->next_payee(102, ch.chain[101]));
+    EXPECT_FALSE(ch.feeder->next_payee(101, raw256(0x55))) << "another block at the same height";
+
+    auto b102 = ch.make(102, {}, sh.eng);     // pays exactly the one it named
+    sh.fold(b102, 102);
+    ch.feeder->on_block(b102, 102);
+    ASSERT_EQ(ch.eng.height(), 102u);
+    EXPECT_NE(ch.feeder->next_payee(102, ch.chain[102]), next);
 }
 
 TEST(DashPoseOracleFeeder, PersistsV4AndResumesOnlyWhenTheBlockIsOnOurHeaderChain)
@@ -780,7 +927,10 @@ TEST(DashPoseOracleFeeder, RollsBackOnReorgFromTheInMemoryRing)
     EXPECT_EQ(ch.feeder->stats().rollbacks, 1u);
     EXPECT_EQ(ch.eng.height(), 102u);
     EXPECT_EQ(ch.eng.block_hash(), ch.chain[102]);
+    EXPECT_FALSE(ch.feeder->next_payee(102, ch.chain[102]))
+        << "a list taken up again names nobody before the next block confirms it";
     ch.feeder->on_block(alt, 103);
+    EXPECT_TRUE(ch.feeder->next_payee(103, ch.chain[103]));
     EXPECT_EQ(ch.eng.height(), 103u);
     EXPECT_EQ(ch.eng.block_hash(), ch.chain[103]);
 }

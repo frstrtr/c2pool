@@ -5,6 +5,8 @@
 // web server: core/web_server.hpp includes this header, and the stratum
 // server includes only this one.
 
+#include <algorithm>
+#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -36,6 +38,7 @@
 #include <core/featured_node.hpp>
 #include <core/stratum_types.hpp>
 #include <core/hashing_elsewhere.hpp>
+#include <core/share_gate.hpp>
 #include <core/stratum_work_source.hpp>
 #include <c2pool/payout/payout_manager.hpp>
 #include <core/found_block_submit.hpp>
@@ -43,6 +46,7 @@
 #include <core/graph_history.hpp>
 #include <core/pool_luck.hpp>
 #include <core/template_refresh.hpp>
+#include <core/web_local_auth.hpp>
 
 // Forward declaration for merged mining integration
 namespace c2pool { namespace merged { class MergedMiningManager; } }
@@ -131,13 +135,23 @@ public:
     // read-only, for local cross-checks; over JSON-RPC only to a direct local
     // request (t_direct_local_request). Any other chain: the node's own.
     nlohmann::json getblocktemplate(const nlohmann::json& params = nlohmann::json::array(), const std::string& request_id = "");
-    // Set by the HTTP session around a JSON-RPC call from a direct local
-    // client (loopback, no proxy headers).
-    // Inline with its constant initializer: every TU accesses it directly,
+    // Set by the HTTP session around a JSON-RPC call:
+    // - t_direct_local_request: a direct local request whose Host, Origin and
+    //   Sec-Fetch-Site pass (HttpSession::pow_refusal). It opens the methods that
+    //   hand out or take proof of work.
+    // - t_direct_local_refusal: which of those rules it fails; the method's
+    //   error names the rule to a direct local client.
+    // - t_local_admin_request: HttpSession::admin_ok. It opens every other
+    //   local-only method.
+    // - t_local_only_method: a method that asked for either was called.
+    // Inline with their constant initializers: every TU accesses them directly,
     // with no thread_local wrapper (_ZTW/_ZTH). Through the wrapper, GCC 13's
     // -fsanitize=null check read the flags of an `add x@gottpoff(%rip)` that
     // ld relaxes to a flagless `lea`, and UBSan reported a store to null.
     inline static thread_local bool t_direct_local_request = false;
+    inline static thread_local LocalRefusal t_direct_local_refusal = LocalRefusal::NotDirect;
+    inline static thread_local bool t_local_admin_request = false;
+    inline static thread_local bool t_local_only_method = false;
     // The aux chain a getblocktemplate params names, if not the node's own.
     std::optional<std::string> aux_template_chain(const nlohmann::json& params) const;
     // `solved_header_hex`: the 80-byte header (hex) whose proof of work the
@@ -226,7 +240,8 @@ public:
     // Monitoring endpoints for Qt control panel
     nlohmann::json rest_uptime();
     nlohmann::json rest_connected_miners();
-    // reveal_ips: raw miner IPs only for a direct local viewer (#1985);
+    // reveal_ips: raw miner IPs only for a local viewer (a request that passes
+    // HttpSession::admin_ok; here and below, #1985);
     // otherwise each address is a core::mask_ip_endpoint() token.
     nlohmann::json rest_stratum_stats(bool reveal_ips = false);
     nlohmann::json rest_miner_thresholds();
@@ -279,7 +294,7 @@ public:
     nlohmann::json rest_difficulty();               // /difficulty — share difficulty (single number)
     nlohmann::json rest_user_stales();              // /user_stales — per-user stale proportions
     // reveal_ips on the peer views below: incoming peer addresses are raw only
-    // for a direct local viewer (#1985); outgoing peers are shown as before.
+    // for a local viewer (#1985); outgoing peers are shown as before.
     // /peer_addresses drops incoming peers instead of masking them.
     std::string    rest_peer_addresses(bool reveal_ips = false);  // /peer_addresses — space-separated peer list (text)
     nlohmann::json rest_peer_versions(bool reveal_ips = false);      // /peer_versions — p2pool version per peer
@@ -305,7 +320,7 @@ public:
     // Merged mining endpoints
     // /merged_stats — merged mining statistics. reveal_ips: networks.<SYM>
     // carries "rpc_host" (the merged daemon's configured host name or IP)
-    // only for a direct local viewer; for any other viewer the key is absent.
+    // only for a local viewer; for any other viewer the key is absent.
     // The default is the view without it.
     nlohmann::json rest_merged_stats(bool reveal_ips = false);
     nlohmann::json rest_current_merged_payouts();    // /current_merged_payouts — cached wrapper (legacy shape)
@@ -325,7 +340,7 @@ public:
     nlohmann::json rest_discovered_merged_blocks();  // /discovered_merged_blocks — merged block proofs
     // /broadcaster_status — parent chain broadcaster, and
     // /merged_broadcaster_status — merged broadcaster. reveal_ips: raw coin
-    // peer addresses only for a direct local viewer; otherwise every peer row
+    // peer addresses only for a local viewer; otherwise every peer row
     // goes through core::mask_coin_peer_rows(). The default is the masked view.
     nlohmann::json rest_broadcaster_status(bool reveal_ips = false);
     nlohmann::json rest_merged_broadcaster_status(bool reveal_ips = false);
@@ -752,10 +767,10 @@ public:
     // daemon.connected_peer() too); "pinned": the pinned and connect targets
     // (the local daemon, connect-only peers, --peer / --coin-daemon, and a
     // host-name pin as the IPs it resolved to). A feed key with no entry here
-    // is served empty to a viewer that is not direct local.
+    // is served empty to a viewer that is not local.
     void set_coin_peers_in_use_fn(coin_peers_fn_t fn) { m_coin_peers_in_use_fn = std::move(fn); }
     // /api/coin_peers, also the HTTP peer-seed feed other c2pool nodes fetch
-    // (CoinPeerManager::http_fetch_coin_peers). reveal_ips (a direct local
+    // (CoinPeerManager::http_fetch_coin_peers). reveal_ips (a local
     // viewer): the lane's feed as it is. Any other viewer:
     // core::coin_peer_seeds_for_remote_viewer() of the feed and the in-use
     // sets; with no in-use hook wired, a hook that throws or one that returns
@@ -1229,8 +1244,18 @@ public:
     void set_coin_node(core::coin::ICoinNode* node);
     // Fetch a fresh block template from the coin daemon and cache it
     void refresh_work();
-    // Return the most recently cached block template (empty json if unavailable)
+    // Return the most recently cached block template (empty json if unavailable,
+    // an empty object while the work is held: set_work_hold)
     nlohmann::json get_current_work_template() const override;
+    // The same, held or not: for the record of a found block, never for work
+    // that is handed out.
+    nlohmann::json cached_work_template() const;
+    // The reason miners get no work (core/share_gate.hpp gate_tick); empty:
+    // serve. While one is set a login is refused with it, no job is sent, and
+    // the web port's getwork and getblocktemplate answer it as their error.
+    // Any thread.
+    void set_work_hold(const std::string& reason) { m_work_hold.set(reason); }
+    std::string authorize_refusal(const std::string& username) const override;
     // Return Stratum-ready merkle branch hashes
     std::vector<std::string> get_stratum_merkle_branches() const override;
     // Return coinb1 and coinb2 (coinbase parts split around extranonce)
@@ -2839,7 +2864,8 @@ private:
     // Stratum tuning (shared with all StratumSessions via pointer)
     StratumConfig m_stratum_config;
     std::string m_cors_origin;  // empty = no CORS header; set explicitly if needed
-    std::string m_auth_token;   // auth token for sensitive endpoints; empty = no auth
+    core::share_gate::WorkHold m_work_hold;   // set_work_hold
+    void refuse_held_work() const;            // throws its reason as a JSON-RPC error
 public:
     void set_stratum_config(const StratumConfig& cfg) { m_stratum_config = cfg; }
     bool merged_ready() const override { return !m_stratum_config.merged_chains_expected || m_mm_manager != nullptr; }
@@ -2850,13 +2876,20 @@ public:
     void set_cors_origin(const std::string& origin) { m_cors_origin = origin; }
     const std::string& get_cors_origin() const { return m_cors_origin; }
 
-    // Authentication token for sensitive endpoints (/control/*, /web/log, /logs/export)
-    // Empty = no auth required (NOT recommended for production)
-    void set_auth_token(const std::string& token) { m_auth_token = token; }
-    bool verify_auth_token(const std::string& token) const {
-        return !m_auth_token.empty() && token == m_auth_token;
+    // The local-only routes (core/web_local_auth.hpp). Set before the web
+    // server starts: its HTTP thread reads it without a lock.
+    void set_web_local_auth(WebLocalAuth auth) { m_web_local_auth = std::move(auth); }
+    const WebLocalAuth& web_local_auth() const { return m_web_local_auth; }
+    /// True once each for no, one and more Host headers: the first direct local
+    /// request refused for them is logged.
+    bool first_refused_host(std::size_t host_headers)
+    {
+        return !m_refused_host_logged[std::min<std::size_t>(host_headers, 2)].exchange(true);
     }
-    bool auth_required() const { return !m_auth_token.empty(); }
+private:
+    WebLocalAuth m_web_local_auth;
+    std::array<std::atomic<bool>, 3> m_refused_host_logged{};
+public:
 
     // Dashboard static file serving directory
     void set_dashboard_dir(const std::string& dir) { m_dashboard_dir = dir; }
@@ -2981,7 +3014,7 @@ public:
 
     // ── Runtime admin callbacks (pool peer bans + whitelist) ─────────────
     // Dispatched to NodeImpl on the io_context thread via thread_safe_wrap.
-    // All endpoints gated by loopback-only check in process_request.
+    // All endpoints gated by HttpSession::admin_ok in process_request.
     using admin_list_bans_fn_t        = std::function<nlohmann::json()>;
     using admin_ban_ip_fn_t           = std::function<nlohmann::json(const std::string& ip, int duration_sec)>;
     using admin_unban_ip_fn_t         = std::function<nlohmann::json(const std::string& ip)>;
