@@ -79,10 +79,20 @@ std::string string_field(const nlohmann::json& obj, const char* key)
     return (it != obj.end() && it->is_string()) ? it->get<std::string>() : std::string();
 }
 
-/// An address-looking miner (base58 / bech32: letters and digits only).
+/// An address-looking miner: letters and digits only (base58, bech32, a
+/// CashAddr without its prefix), or a CashAddr with its own prefix
+/// (bitcoincash:, bchtest:, bchreg:, any case), kept without the prefix and in
+/// lower case, the form the pool's own rows show.
 std::string miner_field(const nlohmann::json& obj)
 {
     std::string m = string_field(obj, "miner");
+    if (const auto colon = m.find(':'); colon != std::string::npos) {
+        std::string prefix = m.substr(0, colon);
+        for (char& c : prefix) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (prefix != "bitcoincash" && prefix != "bchtest" && prefix != "bchreg") return {};
+        m.erase(0, colon + 1);
+        for (char& c : m) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
     if (m.size() < 20 || m.size() > 100) return {};
     for (char c : m)
         if (!std::isalnum(static_cast<unsigned char>(c))) return {};

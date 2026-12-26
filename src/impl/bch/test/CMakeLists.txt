@@ -446,6 +446,11 @@ if(BUILD_TESTING)
     # (reads the two sources named above); main() calls
     # run_found_block_ledger_checks().
     target_sources(bch_embedded_block_broadcast_test PRIVATE found_block_ledger_kat_test.cpp)
+    # A pool block found by any node gets its /recent_blocks row
+    # (peer_found_block_test.cpp): row_from_share, the real NodeImpl hook and
+    # its teardown, pins on node.hpp and pool_entrypoint.hpp (BCH_NODE_HPP_SRC,
+    # BCH_POOL_ENTRYPOINT_SRC). main() calls run_peer_found_block_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE peer_found_block_test.cpp)
     # /api/explorer KAT (explorer_api_kat_test.cpp): explorer.py C2PoolClient
     # method parity over loopback HTTP, off = 404, getblock round trip on a
     # fixture block (real v35 gentx) and the body-store bounds. Same target;
