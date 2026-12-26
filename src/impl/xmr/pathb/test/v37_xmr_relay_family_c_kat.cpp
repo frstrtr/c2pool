@@ -16,10 +16,12 @@
 //       refused, trailing and truncated refused;
 //   (4) FC_GETHEADERS: FH | from | stop | u16 max, 72 B;
 //   (5) FC_HEADERS at frame version 0x02: FH | u64 first_pos | u16 n | n x
-//       header, first_pos at bytes 6..13 and n at 14..15; header = u8 ver |
-//       own body | u8 n_carried | u128 cum_work_claim; round trip; a frame at
-//       version 0x01 refused; n_carried above R_MAX refused; packing stops at
-//       the frame bytes;
+//       (u16 length | header), first_pos at bytes 6..13 and n at 14..15;
+//       header = u8 ver | own body | u8 n_carried | u128 cum_work_claim; round
+//       trip; a frame at version 0x01 refused; n_carried above R_MAX refused;
+//       packing stops at the frame bytes; a length that is not its header's
+//       refused; a header of another form that states an epoch other than 0
+//       read by its fixed places;
 //   (6) FB_RECEIPTS at frame version 0x02: FH | u8 n | n x v3 body; n 1..17,
 //       n = 18 refused; a version-0x01 frame refused; a body above the
 //       receipt buffer (P-10) or a frame above P-11: DROP.
@@ -155,7 +157,8 @@ void fc_headers() {
     check(f && le(*f, 6, 8) == 0x0123456789ABCDEFull, "(5) u64 first_pos is the first field (bytes 6..13)");
     check(f && le(*f, 14, 2) == 3, "(5) u16 n follows first_pos (bytes 14..15), next to its list");
     std::vector<std::uint8_t> h0 = *pb::header_bytes(r.headers[0]);
-    check(f && std::equal(h0.begin(), h0.end(), f->begin() + 16), "(5) the first header at byte 16");
+    check(f && le(*f, 16, 2) == h0.size() && std::equal(h0.begin(), h0.end(), f->begin() + 18),
+          "(5) the first header's length at bytes 16..17, the header at byte 18");
     const std::vector<std::uint8_t> own0 = enc(r.headers[0].own);
     check(h0.size() == 1 + own0.size() + 1 + 16 && h0.front() == pb::kCarrierBodyVersion
                   && std::equal(own0.begin(), own0.end(), h0.begin() + 1) && h0[1 + own0.size()] == 0
@@ -169,13 +172,103 @@ void fc_headers() {
           "(5) FC_HEADERS at frame version 0x01 refused");
     pb::HeadersReply over = r;
     over.headers[1].n_carried = 17;
+    over.headers[1].own.side.rules_epoch = 0;
     const std::optional<std::vector<std::uint8_t>> fo = pb::encode_fc_headers(over, 1u << 20);
     check(fo && pb::decode_fc_headers(*fo, kChain, 1u << 20, kP, d).body_error == pb::WireError::CarriedCount,
           "(5) a header with n_carried 17 > R_MAX refused");
-    const std::size_t one = 16 + h0.size();
+    over.headers[1].own.side.rules_epoch = 1;
+    const std::optional<std::vector<std::uint8_t>> later = pb::encode_fc_headers(over, 1u << 20);
+    // read by its places: the number, the depth of the branch, the epoch, the difficulty and the parent, nothing else, and
+    // no bytes to store or serve
+    const auto by_places = [&](const std::vector<std::uint8_t>& g) {
+        if (!pb::decode_fc_headers(g, kChain, 1u << 20, kP, d).ok() || d.headers.size() != 3) return false;
+        const pb::CarrierHeader& h = d.headers[1];
+        pb::CarrierHeader want;
+        want.own.blob = over.headers[1].own.blob;
+        want.own.branch.resize(over.headers[1].own.branch.size());
+        want.own.side.rules_epoch = 1;
+        want.own.side.t_origin = over.headers[1].own.side.t_origin;
+        want.own.side.tip = over.headers[1].own.side.tip;
+        want.other_form = true;
+        return !want.own.branch.empty() && h == want && !pb::header_bytes(h) && !pb::header_digest(h) && d.headers[0] == r.headers[0]
+               && d.headers[2] == r.headers[2];
+    };
+    check(later && by_places(*later), "(5) a header with n_carried 17 that states epoch 1 is read by its places");
+    // a value that these rules refuse, at its old place in the side data of header 1 or in the ref behind them
+    struct Refused {
+        const char* name;
+        std::size_t at;  // from the side data on
+        std::uint8_t value;
+        pb::WireError error;
+    };
+    for (const Refused& v : {Refused{"another payee kind", pb::side_v3::kSize, 9, pb::WireError::PayeeRefKind},
+                             Refused{"a fee above the limit", pb::side_v3::kGiveAuthorOff + 1, 0xff,
+                                     pb::WireError::GiveAuthorRange},
+                             Refused{"an owner without a fee", pb::side_v3::kOwnerOff, 1, pb::WireError::OwnerIdentity}}) {
+        over = r;
+        for (const std::uint16_t epoch : {std::uint16_t{0}, std::uint16_t{1}}) {
+            over.headers[1].own.side.rules_epoch = epoch;
+            std::vector<std::uint8_t> g = pb::encode_fc_headers(over, 1u << 20).value();
+            // header 1: ver, blob_len, the blob, the extra nonce, the depth, the branch, the side data
+            const std::size_t h1 = 18 + h0.size() + 2, branch = over.headers[1].own.branch.size() * pb::kHashBytes;
+            g[h1 + 2 + g[h1 + 1] + pb::kExtraNonceBytes + 1 + branch + v.at] = v.value;
+            const bool read = by_places(g);
+            check(epoch == 1 ? read : pb::decode_fc_headers(g, kChain, 1u << 20, kP, d).body_error == v.error,
+                  std::string("(5) a header with ") + v.name + (epoch == 1 ? " that states epoch 1 is read by its places"
+                                                                           : " that states epoch 0 is refused"));
+        }
+    }
+    // headers of another form: header 1's bytes under epoch 1, its fixed places kept. Each under a length of its own
+    using Bytes = std::vector<std::uint8_t>;
+    const auto framed = [&](const std::vector<Bytes>& headers, std::vector<std::size_t> lengths = {}) {
+        for (std::size_t i = lengths.size(); i < headers.size(); ++i) lengths.push_back(headers[i].size());
+        Bytes g(f->begin(), f->begin() + 14);
+        pb::detail::put_le(g, static_cast<std::uint16_t>(headers.size()));
+        for (std::size_t i = 0; i < headers.size(); ++i) {
+            pb::detail::put_le(g, static_cast<std::uint16_t>(lengths[i]));
+            g.insert(g.end(), headers[i].begin(), headers[i].end());
+        }
+        return g;
+    };
+    over = r;
+    over.headers[1].own.side.rules_epoch = 1;
+    const Bytes h1 = *pb::header_bytes(over.headers[1]), h2 = *pb::header_bytes(r.headers[2]);
+    const std::size_t b = h1[1], s = 7 + b + 32 * h1[6 + b];  // the hashed blob's bytes; where the side data begins
+    const pb::Hash32& tip = over.headers[1].own.side.tip;
+    check(le(h1, s + 33, 2) == 1 && le(h1, s + 69, 8) == over.headers[1].own.side.t_origin
+                  && std::equal(tip.begin(), tip.end(), h1.begin() + static_cast<std::ptrdiff_t>(s + 77)),
+          "(5) the fixed places: the epoch at s + 33, the difficulty at s + 69, the parent at s + 77");
+    Bytes cut(h1.begin(), h1.begin() + static_cast<std::ptrdiff_t>(s + 109)), longer = h1, versions = h1;
+    longer.insert(longer.end(), 600, 0x5A);
+    versions[0] = versions[s] = 9;  // the header's version and the side data's
+    check(by_places(framed({h0, cut, h2})) && by_places(framed({h0, longer, h2})) && by_places(framed({h0, versions, h2})),
+          "(5) a header that states epoch 1 and ends behind its parent, is 600 bytes longer or has other versions is read by "
+          "its fixed places, and so is what follows it");
+    cut.pop_back();
+    check(!pb::decode_fc_headers(framed({h0, cut, h2}), kChain, 1u << 20, kP, d).ok(),
+          "(5) one that ends inside its parent is refused");
+    // a length that is not its header's
+    pb::HeadersReply old = r;
+    for (pb::CarrierHeader& h : old.headers) h.own.side.rules_epoch = 0;
+    const std::vector<Bytes> bytes{*pb::header_bytes(old.headers[0]), *pb::header_bytes(old.headers[1]),
+                                   *pb::header_bytes(old.headers[2])};
+    const auto refused = [&](std::size_t length0) {
+        return pb::decode_fc_headers(framed(bytes, {length0}), kChain, 1u << 20, kP, d).body_error;
+    };
+    const std::size_t true0 = bytes[0].size();
+    check(pb::decode_fc_headers(framed(bytes), kChain, 1u << 20, kP, d).ok() && d == old
+                  && refused(true0 + 1) == pb::WireError::Trailing && refused(true0 - 1) == pb::WireError::Truncated
+                  && refused(0) == pb::WireError::Truncated,
+          "(5) a header of epoch 0 under a length one more, one less or 0 is refused");
+    Bytes past_end = framed({h0, h1});
+    past_end.pop_back();
+    check(pb::decode_fc_headers(past_end, kChain, 1u << 20, kP, d).body_error == pb::WireError::Truncated,
+          "(5) a length that ends behind the frame is refused, also where the header states epoch 1");
+    const std::size_t one = 18 + h0.size();
     std::size_t p1 = 0;
     const std::optional<std::vector<std::uint8_t>> small = pb::encode_fc_headers(r, one, &p1);
     check(small && p1 == 1 && le(*small, 14, 2) == 1 && small->size() == one, "(5) packing stops at the frame bytes");
+    check(pb::encode_fc_headers(r, one - 1, &p1) && p1 == 0, "(5) a frame one byte smaller holds no header: its length counts");
     check(f && pb::decode_fc_headers(*f, kChain, f->size() - 1, kP, d).error == pb::FrameWireError::OverBuffer,
           "(5) a frame above its buffer: DROP");
     std::vector<std::uint8_t> tr = *f;

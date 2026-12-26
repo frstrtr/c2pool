@@ -604,7 +604,26 @@
 //                voted in has the position of the change from the window's
 //                last share on, before the change and after it; a node that
 //                knows them has none; the line for the owner, and when the
-//                log says it: at the first sight, a day later;
+//                log says it: at the first sight, a day later, at the change;
+//   outdated_stop  such a node gives its last job for the position before the
+//                change; then no job, the lane closed with words for the
+//                miners; the shares found before count, on its own chain and
+//                under the new rules; a chain without the vote ends it;
+//   outdated_seen  the same program with a chain of its own that ends below
+//                the change, with none, and with a lighter one after its stop:
+//                no work once it has checked the pool's chain past the change;
+//                a node on the heaviest chain works on; a server that leaves
+//                that chain is asked again;
+//   outdated_forms  the same where the new rules change what such a program
+//                can read: the bodies, the buckets, the difficulty, a header's
+//                values, the order of heights: it stops by the headers and by
+//                what stands below the change;
+//   outdated_least  the least work with which headers under unknown rules stop
+//                such a node: one whose chain ends below their heights, and an
+//                empty one; without their server it lasts; more work on the
+//                node's own chain there, or a chain it joins, ends it;
+//   outdated_follows  a stopped node reads its peer's headers on past the
+//                change, as far as the peer goes;
 //   servedecision the pass's decisions as tables (due, tick, the gate preview);
 //   mineorder    --mine hits queued before a pass are judged before its
 //                tick, on the last tick's list; the template is set after;
@@ -3250,6 +3269,18 @@ void joinpages() {
     check(!r6.headers.empty() && r6.headers.size() < 20 && pb::receipt_id(r6.headers.back().own) == g[s].tree().best().id
                   && r6.first_pos + r6.headers.size() - 1 == 20 && links(r6),
           "joinpages: a frame-limited page (" + std::to_string(r6.headers.size()) + " headers) ends at stop: the newest kept");
+    // the length before each header counts: a frame with room for three headers, not for their lengths, holds two
+    Harness tight(net);
+    tight.headers_frame = pb::kHeadersFrameHeadBytes + 3 * pb::header_bytes(r6.headers.back()).value().size() + 1;
+    const std::size_t server = tight.add(table0(net), true);
+    for (int i = 0; i < 6; ++i) {
+        if (i % 3 == 0) tight.tick_monero();
+        tight.mine(server, 1, 700 + i);
+    }
+    const pb::HeadersReply r7 = page_of(tight, server, pb::Hash32{}, 6);
+    check(r7.headers.size() == 2 && pb::receipt_id(r7.headers.back().own) == tight[server].tree().best().id && links(r7),
+          "joinpages: in a frame with room for three headers without their lengths a page holds two and ends at stop ("
+                  + std::to_string(r7.headers.size()) + ")");
 }
 
 // ---------------------------------------------------------------------------
@@ -11318,6 +11349,14 @@ struct LateStart {
     std::uint64_t span = 0;                 // the seconds from its first parking to the end
     std::uint64_t rounds_after = 0;         // the catch-up's header asks after A left
 };
+// The table of ANOTHER program, one that works on with the old rules past a vote it takes no part in. This program without
+// the rules (table0) gives no work there (outdated), so the legs that need a chain past the change build it with this one: it
+// lists epoch 1 at a fixed position that no rig comes to, so it asks nothing of the vote.
+pb::EpochTable keeps_old(pb::EpochTable with) {
+    with.attempts = {ratchet_sim::fixed2(1, with.compiled.back().digest, 0, std::numeric_limits<std::uint64_t>::max())};
+    return with;
+}
+
 LateStart late_start(bool builds) {
     const KatNet net;
     LateStart out;
@@ -11334,7 +11373,7 @@ LateStart late_start(bool builds) {
     Harness h(net);
     FakeWire w;
     KatRelay v = kat_relay(h, w, with, true, false, nullptr, rules);
-    KatRelay a = kat_relay(h, w, table0(net), true, false, nullptr, rules);
+    KatRelay a = kat_relay(h, w, keeps_old(with), true, false, nullptr, rules);
     KatRelay j = kat_relay(h, w, with, false, false, nullptr, rules);
     w.connect(v.node, a.node);
     w.run();
@@ -11490,7 +11529,7 @@ KatRelay kat_relay_loaded(Harness& h, FakeWire& w, const MemoryKv& from, const p
                           const std::function<void(pb::PathbNodeIo&)>& io_tweak, std::optional<std::uint64_t> load_depth);
 
 // cform_moves: a node updated late whose own store went past the activation position 24 on the old chain. V (its table
-// lists the vote) builds 1 .. 4, O (its table does not) the old chain from 5 on; C has V's table and starts from O's
+// lists the vote) builds 1 .. 4, O (another program: keeps_old) the old chain from 5 on; C has V's table and starts from O's
 // store at 30. The table follows C's tip: the older one while its chain is past 24 without the rules, the full one after
 // V's heavier chain took C over. D starts from O's store at 152: once S shows the voted window no more (tip 154) the
 // table stays the older one, and so it does at a node started from D's own store after that.
@@ -11503,7 +11542,7 @@ void cform_moves() {
     Harness h(net);
     FakeWire w;
     KatRelay v = kat_relay(h, w, with, true, false, nullptr, rules);
-    KatRelay o = kat_relay(h, w, table0(net), true, false, nullptr, rules, nullptr, /*persist=*/true);
+    KatRelay o = kat_relay(h, w, keeps_old(with), true, false, nullptr, rules, nullptr, /*persist=*/true);
     w.connect(v.node, o.node);
     w.run();
     const std::uint64_t y = pb::window_h_act(kVoteRp, 0);
@@ -11605,7 +11644,7 @@ void cform_level() {
     Harness h(net);
     FakeWire w;
     KatRelay v = kat_relay(h, w, with, true, false, nullptr, rules, view);
-    KatRelay o = kat_relay(h, w, table0(net), true, false, nullptr, rules, nullptr, /*persist=*/true);
+    KatRelay o = kat_relay(h, w, keeps_old(with), true, false, nullptr, rules, nullptr, /*persist=*/true);
     w.connect(v.node, o.node);
     w.run();
     const std::uint64_t y = pb::window_h_act(kVoteRp, 0);
@@ -11719,7 +11758,7 @@ void cform_less_depth() {
           "cform_less_depth: with a table that lists no vote: the same depth, no passed vote");
 }
 
-// The rig of the late node: V and J (their table lists the vote) and O (its table does not) share 1 .. 23, the last
+// The rig of the late node: V and J (their table lists the vote) and O (another program: keeps_old) share 1 .. 23, the last
 // position before the activation position 24; then O is cut from both and goes on with the old rules. J runs with no
 // launch flag. `short_pages`: O's FC_HEADERS frames hold a few headers.
 struct LateRig {
@@ -11739,7 +11778,8 @@ struct LateRig {
     }
     explicit LateRig(bool short_pages) {
         v = kat_relay(h, w, with, true, false, nullptr, old_rules);
-        o = kat_relay(h, w, table0(net), true, false, nullptr, short_pages ? old_rules_short : old_rules, nullptr, /*persist=*/true);
+        o = kat_relay(h, w, keeps_old(with), true, false, nullptr, short_pages ? old_rules_short : old_rules, nullptr,
+                      /*persist=*/true);
         j = kat_relay(h, w, with, false, false, one_tail, old_rules);
         w.connect(v.node, o.node);
         w.connect(o.node, j.node);
@@ -12502,8 +12542,8 @@ void late_limit() {
     h.nodes.push_back(late_node_from(h, at23, with, kPruneJ, j));
     h.mon_tip = at23.tree.best().H;
     check(bytes && bytes->size() == 1 + pb::receipt_cap(pb::kHf16, zone).value() + 1 + 16 && full && packed == page
-                  && page == 644 && h[j].late_check_limit_s() == 2 * timeout,
-          "late_limit: the frame of the least zone holds 644 headers of the largest size, " + std::to_string(packed)
+                  && page == 643 && h[j].late_check_limit_s() == 2 * timeout,
+          "late_limit: the frame of the least zone holds 643 headers of the largest size, " + std::to_string(packed)
                   + " packed by the encoder: the limit is two further pages, 22 s");
     (void)h.hello(j, 0);
     h.q.clear();
@@ -12536,8 +12576,8 @@ void late_limit() {
 }
 
 // late_limit_dense: the limit follows the node's own chain where that had more positions in 96 Monero heights than the
-// average. Two pages hold 1,288 headers: a chain with 1,288 positions in 92 heights keeps two, one more position makes it
-// three; 1,289 positions over 107 heights have no more than the average in any 96 and keep two.
+// average. Two pages hold 1,286 headers: a chain with 1,286 positions in 91 heights keeps two, one more position makes it
+// three; 1,287 positions over 107 heights have no more than the average in any 96 and keep two.
 void late_limit_dense() {
     const KatNet net;
     const std::uint64_t two = 2 * pb::PathbNode::smallest_headers_page(), timeout = pb::kAbandonTimeoutDefault;
@@ -12554,11 +12594,11 @@ void late_limit_dense() {
     h.nodes.push_back(late_node_from(h, past_two, with, kPruneJ, 1));
     h.nodes.push_back(late_node_from(h, average, with, kPruneJ, 2));
     const std::uint64_t F = pb::kRuledLaneParams.open_bins;
-    check(two == 1288 && past_two.tree.best().H - kLaneB0 < F && average.tree.best().H - kLaneB0 >= F
+    check(two == 1286 && past_two.tree.best().H - kLaneB0 < F && average.tree.best().H - kLaneB0 >= F
                   && past_two.tree.best().pos == two + 1 && average.tree.best().pos == two + 1,
-          "late_limit_dense: set-up: 1,288 and 1,289 positions within 96 Monero heights, and 1,289 over more of them");
+          "late_limit_dense: set-up: 1,286 and 1,287 positions within 96 Monero heights, and 1,287 over more of them");
     check(h[0].late_check_limit_s() == 2 * timeout && h[1].late_check_limit_s() == 3 * timeout,
-          "late_limit_dense: 1,288 positions in 96 heights: two further pages, 22 s; one position more: three, 33 s");
+          "late_limit_dense: 1,286 positions in 96 heights: two further pages, 22 s; one position more: three, 33 s");
     check(h[2].most_positions() == pb::positions_for_heights(pb::kRuledLaneParams, F) && h[2].late_check_limit_s() == 2 * timeout,
           "late_limit_dense: as many positions over more heights: the most in any 96 are the average 1,152: two further pages");
 }
@@ -12626,7 +12666,7 @@ bool takes_chain(pb::PathbNode& n, const KatNode& from, std::uint64_t lo, std::u
 }
 bool reads_older(const pb::PathbNode& n) { return n.table().attempts.empty() && !n.hold_state().hold; }
 
-// older_table_ends: O is a node of the old program, D and E were updated late: they go on with the old chain and read it
+// older_table_ends: O is a node of another program (keeps_old), D and E were updated late: they go on with the old chain and read it
 // with the older table. The voted window leaves the state with position 154. Two receipts found on 153 are pending, one at
 // O and D, one at D alone. The state below them still shows the passed vote, so the older table stays: O's next carrier
 // with the first receipt is taken by D, by E, which never had it, and by R, a node started at 154; D's own share carries
@@ -12640,7 +12680,7 @@ void older_table_ends() {
     const std::uint64_t H = chain.tree.best().H, edge = kLastShown + 1;
     Harness h(net);
     const std::size_t o = 0, d = 1, e = 2, r = 3;
-    h.nodes.push_back(late_node_from(h, chain, table0(net), kPruneJ, o));
+    h.nodes.push_back(late_node_from(h, chain, keeps_old(with), kPruneJ, o));
     h.nodes.push_back(late_node_from(h, chain, with, kPruneJ, d));
     h.nodes.push_back(late_node_from(h, chain, with, kPruneJ, e));
     h.mon_tip = H;
@@ -13346,15 +13386,24 @@ void rulesnotice() {
     check(before && st.switched && h[e].tree().best().pos == 10 && h[e].hold_state().unknown_at == std::optional<std::uint64_t>(y),
           "rulesnotice: an empty store with the old program has it as soon as it takes the chain");
     const std::uint64_t every = pb::kRuledLaneParams.carrier_interval_s, day = pb::kUnknownRulesEveryS;
-    const std::string soon = pb::unknown_rules_line(156840, 35880, every), past = pb::unknown_rules_line(156840, 156840, every);
+    const std::string soon = pb::unknown_rules_line(156840, 35880, every), past = pb::unknown_rules_line(156840, 156839, every);
     check(soon == "new pool rules were voted in, and this program does not know them. They take effect at position 156840, 120960 "
-                  "positions after this node's newest share, about 336 hours of the pool's work. From that position on "
-                  "the nodes with the new rules do not pay the work of this node's miners. Install the new program before "
-                  "then."
-                  && past == "new pool rules took effect at position 156840, and this program does not know them. Since that "
-                             "position the nodes with the new rules do not pay the work of this node's miners. Install the new "
-                             "program.",
-          "rulesnotice: the line before the change (" + soon + ") and from it on (" + past + ")");
+                  "positions after this node's newest share, about 336 hours of the pool's work. From that position on this "
+                  "node gives no work and closes its miners' connections. Install the new program before then."
+                  && past == "new pool rules are in force from position 156840 on, and this program does not know them. This "
+                             "node gives no work and closes its miners' connections, so that nobody works for nothing; the "
+                             "shares found before the change count as usual. Install the new program now."
+                  && pb::unknown_rules_line(156840, 156838, every).find("They take effect at position 156840, 2 positions")
+                             != std::string::npos,
+          "rulesnotice: the line before the change (" + soon + ") and from the share before it on (" + past + ")");
+    const std::string seen_ahead = pb::unknown_rules_line(156840, 35880, every, true),
+                      seen_only = pb::unknown_rules_line(std::nullopt, 0, every, true);
+    std::string bare = past;
+    const std::string where = " from position 156840 on";
+    if (const std::size_t at = bare.find(where); at != std::string::npos) bare.erase(at, where.size());
+    check(seen_ahead == past && seen_only == bare && bare.size() + where.size() == past.size(),
+          "rulesnotice: a node that saw the change in another chain than its own says that the rules are in force, with the "
+          "position where its own chain shows it, else without one (" + seen_only + ")");
     pb::UnknownRulesClock c;
     const bool quiet = !c.due(std::nullopt, 50);
     const bool first = c.due(y, 100), again = c.due(y, 100 + day - 1), gone = c.due(std::nullopt, 100 + day - 1),
@@ -13362,6 +13411,21 @@ void rulesnotice() {
                other = c.due(y + 5, 100 + 2 * day - 1);
     check(quiet && first && !again && !gone && !back && daily && !next && other && day == 86400,
           "rulesnotice: the log says it at the first sight, then a day later and not before; another vote is another first sight");
+    pb::UnknownRulesClock t;
+    const bool seen = t.due(y, 100, false), change = t.due(y, 101, true), once = !t.due(y, 102, true),
+               below = !t.due(y, 103, false) && !t.due(y, 104, true),
+               later = t.due(y, 101 + day, false) && !t.due(y, 102 + day, true),
+               another = t.due(y + 5, 103 + day, false) && t.due(y + 5, 104 + day, true);
+    pb::UnknownRulesClock past_it;
+    const bool start = past_it.due(y, 100, true) && !past_it.due(y, 101, true);
+    check(seen && change && once && below && later && another && start,
+          "rulesnotice: the log says it at the change too, once for a vote, also after a switch below it, a day long as well; "
+          "a start past the change says it once");
+    pb::UnknownRulesClock only;
+    const bool now = only.due(std::nullopt, 100, true), more = only.due(std::nullopt, 101, true),
+               still = only.due(std::nullopt, 100 + day, true), over = only.due(std::nullopt, 101 + 2 * day);
+    check(now && !more && still && !over,
+          "rulesnotice: the log says it without a position too, at the first sight and once a day, as long as it stands");
 }
 
 // open_link_moved_peer, the header path: O's old chain goes on while J waits. Each ask names O's newest carrier, and the
@@ -28832,8 +28896,10 @@ bool same_but_list(const pb::PathbTemplate& x, const pb::PathbTemplate& y) {
 // when it is taken (the serve loop's two numbers). The pow hash of every hit is zero (it meets any d).
 struct RigGate {
     bool suspended = false;
+    std::string words;  // the door's
     bool lane_suspended() const { return suspended; }
     void set_lane_suspended(bool v) { suspended = v; }
+    void set_lane_refusal(const std::string& w) { words = w; }
 };
 struct RigHit {
     std::uint32_t template_id = 0;
@@ -28853,6 +28919,7 @@ const char* status_word(pb::TemplateStatus s) {
         case pb::TemplateStatus::Hold: return "hold";
         case pb::TemplateStatus::LateWait: return "late-wait";
         case pb::TemplateStatus::LateCheck: return "late-check";
+        case pb::TemplateStatus::Outdated: return "outdated";
         case pb::TemplateStatus::ForkFuse: return "fork-fuse";
         case pb::TemplateStatus::Defer: return "defer";
         case pb::TemplateStatus::NoTemplate: return "no-template";
@@ -28987,12 +29054,12 @@ struct PassRig {
         };
         o.lane_update = [this] {
             const LaunchJobs was = launch_state;
-            const bool waits = h[a].hold_state().late;
+            const pb::PathbNode::HoldState nv = h[a].hold_state();
             launch_state = ::c2pool::v37n::xmr::launch_jobs(launch_state, nv_first, nv_counts, nv_again, job_out,
-                                                            status == pb::TemplateStatus::Ok, waits);
+                                                            status == pb::TemplateStatus::Ok, nv.late || nv.outdated);
             if (::c2pool::v37n::xmr::launch_jobs_gone(launch_state) && (js.has_template() || launch_state != was))
                 js.clear(launch_state == LaunchJobs::Over ? pb::TakenBack::Over : pb::TakenBack::Final);
-            (void)lane.update(hold, fork_fuse, launch_state == LaunchJobs::Over, waits);
+            (void)lane.update(hold, fork_fuse, launch_state == LaunchJobs::Over, nv.late, nv.outdated);
         };
         o.lane_suspended = [this] { return lane.suspended(); };
         o.listener_suspended = [this] { return gate.lane_suspended(); };
@@ -29029,7 +29096,7 @@ struct PassRig {
                     [this](std::uint64_t hh) { return main_read(hh); }, seed_counts, status, reason);
         };
         o.apply_gate = [this] {
-            return ::c2pool::v37n::xmr::apply_lane_gate(gate, lane.suspended(), [this] {
+            return ::c2pool::v37n::xmr::apply_lane_gate(gate, lane.suspended(), lane.door_words(lane.causes), [this] {
                 if (gate_fresh) return *gate_fresh;
                 const std::optional<pb::PathbTemplate> c = js.current();
                 return c && c->tip == nv_best;
@@ -29153,25 +29220,27 @@ void arrivalrule() {
     {  // reasons
         using S = pb::TemplateStatus;
         std::string wrong;
-        for (const S st : {S::Hold, S::ForkFuse, S::NoPathbPeer, S::CatchingUp, S::Defer, S::LateWait, S::LateCheck,
-                           S::Poisoned, S::RestsOnClaims, S::WaitingForChain, S::SignRefused}) {
+        for (const S st : {S::Hold, S::Outdated, S::ForkFuse, S::NoPathbPeer, S::CatchingUp, S::Defer, S::LateWait,
+                           S::LateCheck, S::Poisoned, S::RestsOnClaims, S::WaitingForChain, S::SignRefused}) {
             pb::PathbJobSource js(slot_make(nullptr));
             js.set_late_rule([](const pb::Hash32&) { return true; });
             const std::uint32_t t1 = stub_job(js, slot_template(1), 9);
             const std::uint64_t early = js.arrival();
             js.clear(pb::taken_back(st));
             const std::uint64_t after = js.arrival();
-            const int want = st == S::Hold || st == S::ForkFuse || st == S::NoPathbPeer || st == S::CatchingUp ||
+            const int want = st == S::Hold || st == S::Outdated || st == S::ForkFuse || st == S::NoPathbPeer || st == S::CatchingUp ||
                              st == S::Defer || st == S::LateWait || st == S::LateCheck;
             const bool first = t1 != 0 && share_word(js, t1, 9, early) == want && share_word(js, t1, 9, after) == want;
             js.clear(pb::TakenBack::Final);  // the data breaks while the job is withdrawn
             const bool then = share_word(js, t1, 9, early) == 0 && share_word(js, t1, 9, after) == 0;
-            // at the first position the late wait takes back the launch order's jobs for good; no other status differs there
-            const bool there = pb::taken_back(st, true) == (st == S::LateWait ? pb::TakenBack::Final : pb::taken_back(st));
+            // at the first position the late wait takes back the launch order's jobs for good, and so does the stop of a
+            // program without the new rules; no other status differs there
+            const bool there = pb::taken_back(st, true)
+                               == (st == S::LateWait || st == S::Outdated ? pb::TakenBack::Final : pb::taken_back(st));
             if (!first || !then || !there || !js.network_job(t1, 9)) wrong += std::string(" ") + status_word(st);
         }
         check(wrong.empty(),
-              "arrivalrule: held, fork-fuse, no peer, catching up, a missing input, a late node's wait and its comparison: a "
+              "arrivalrule: held, a program without the new rules, fork-fuse, no peer, catching up, a missing input, a late node's wait and its comparison: a "
               "share of before counts and a later one by the late rule; broken data, a state on claims, a launch order that "
               "waits, a refused sign: none counts, a "
               "Monero block stays possible; wrong:" + (wrong.empty() ? std::string(" none") : wrong));
@@ -30660,6 +30729,1003 @@ void late_wait_share() {
                   && placed_at(h, j, at_pos(own, 1)),
           "late_wait_share: the lane is open again, the miner's job on that chain gives a carrier with epoch 1, both in its list");
     h[j].set_join_transport(nullptr);
+}
+
+// outdated_stop: the program without the rules that the pool voted in gives no work from the change on. Window 0 voted, the
+// rules take effect at 24. First the tips around the change and at the end of the state's memory of the window (153, 154),
+// at O (the program without them), K (the one that lists the vote), another program that keeps the old rules, and the next
+// release, which lists this vote and proposes the epoch again from 150 on. Then the serve pass at O from 22 on: its miner's
+// share is the carrier at 23, the last one. The next pass withdraws the job for a reason that passes, closes the lane and
+// has the words for the miners; a share found before it is a receipt, one found after it by the late rule. N is O started
+// again with the new program: its own first carrier, at 24 with epoch 1, places both. O does not place that carrier, places
+// another program's with the old rules, and gives no work either way. D, whose chain another one without the vote replaces,
+// gives work again.
+void outdated_stop() {
+    using Lane = ::c2pool::v37n::xmr::LaneSuspendState;
+    using S = pb::TemplateStatus;
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0);
+    Harness h(net);
+    pb::EpochTable next = with;
+    const std::uint64_t start = kVoteRp.timeout + kVoteRp.grace;
+    next.attempts.push_back(pb::Deployment{1, with.compiled.back().digest, pb::kKindVote, start, start + kVoteRp.timeout, 0});
+    KatNode chain(net, kPruneJ, kVoteRp);
+    std::string got;
+    bool last = y == 24, others = true, later = true;
+    for (const std::uint64_t x : {y - 2, y - 1, y, kLastShown, kLastShown + 1}) {
+        grow(chain, x - chain.tree.best().pos, old_chain());
+        h.mon_tip = chain.tree.best().H;
+        const std::size_t i = h.nodes.size();
+        h.nodes.push_back(late_node_from(h, chain, table0(net), kPruneJ, i));
+        h.nodes.push_back(late_node_from(h, chain, with, kPruneJ, i + 1));
+        h.nodes.push_back(late_node_from(h, chain, keeps_old(with), kPruneJ, i + 2));
+        h.nodes.push_back(late_node_from(h, chain, next, kPruneJ, i + 3));
+        const S o = h[i].make_template(h.now).status;
+        last = last && o == (x == y - 2 || x > kLastShown ? S::Ok : S::Outdated);
+        others = others && h[i + 1].make_template(h.now).status == S::Ok && h[i + 2].make_template(h.now).status == S::Ok;
+        later = later && h[i + 3].make_template(h.now).status == (x == y - 1 ? S::Outdated : S::Ok)
+                && h[i + 3].hold_state().unknown_at == (x < y ? std::optional<std::uint64_t>(y) : std::nullopt);
+        got += " " + std::to_string(x) + ":" + status_word(o);
+    }
+    check(last, "outdated_stop: the last job is the one for 23: a job at the tip 22, none at 23, 24 and 153, one again at 154, "
+                "whose state shows the vote no more (" + got + " )");
+    check(others, "outdated_stop: a program that lists the vote, and another one that keeps the old rules, give a job at each of "
+                  "these tips");
+    check(later, "outdated_stop: the next release, which lists that vote too, is warned of it up to 23 and stops there; it works "
+                 "on a chain that went past it: a job at 22, 24, 153 and 154");
+
+    KatNode at22(net, kPruneJ, kVoteRp);
+    grow(at22, y - 2, old_chain());
+    h.mon_tip = at22.tree.best().H;
+    const std::size_t o = h.nodes.size();
+    h.nodes.push_back(late_node_from(h, at22, table0(net), kPruneJ, o));
+    PassRig rig(h, o);
+    bool yes = false;
+    rig.js.set_late_rule([&yes](const pb::Hash32&) { return yes; });
+    (void)rig.pass(in_attempt(false));
+    const std::uint32_t tid = rig.mine_job();
+    const bool open = rig.status == S::Ok && tid != 0 && rig.lane.causes == 0 && !rig.gate.suspended && rig.gate.words.empty();
+    rig.late.push_back(RigHit{tid, 1, /*network=*/false, /*share=*/true});
+    rig.late_pop();
+    check(open && rig.results.size() == 1 && rig.results[0].action == pb::NodeAction::Placed
+                  && h[o].tree().best().pos == y - 1 && tip_epoch(h, o) == std::optional<std::uint16_t>(0),
+          "outdated_stop: at 22 the lane is open and the miner's share is the carrier at 23, by the old rules");
+    if (tid == 0) return;
+    rig.queue.push_back(RigHit{tid, 2, /*network=*/false, /*share=*/true});
+    const pb::ServePassOut p = rig.pass(in_attempt(true));
+    check(p.tmpl == pb::PassTemplate::Cleared && rig.status == S::Outdated && rig.clears == 1 && !rig.js.has_template()
+                  && rig.mine_job() == 0,
+          "outdated_stop: at 23 the pass takes the template back: no job for 24");
+    check(rig.lane.causes == Lane::kOutdated && p.gate_closed && rig.gate.suspended && !rig.gate.words.empty()
+                  && rig.gate.words == Lane::door_words(Lane::kOutdated),
+          "outdated_stop: the lane closes for a cause of its own, and the door has the words for the miners ("
+                  + rig.gate.words + ")");
+    check(rig.stale == 0 && rig.results.size() == 2 && rig.results[1].action == pb::NodeAction::Pending
+                  && h[o].take_own_ends().empty(),
+          "outdated_stop: a share found before the pass on the job for 23 is a receipt");
+    rig.late.push_back(RigHit{tid, 3, /*network=*/false, /*share=*/true});
+    rig.late_pop();
+    const bool no = rig.stale == 1 && rig.results.size() == 2;
+    yes = true;
+    rig.late.push_back(RigHit{tid, 4, /*network=*/false, /*share=*/true});
+    rig.late_pop();
+    check(no && rig.stale == 1 && rig.results.size() == 3 && rig.results[2].action == pb::NodeAction::Pending
+                  && h[o].pending().own() == 2,
+          "outdated_stop: one found after it counts by the late rule alone: stale while it says no, a receipt once it says yes");
+
+    KatNode at23(at22);
+    const bool built = place_direct(at23, *h[o].bodies().get(h[o].tree().best().id)).outcome == pb::WriteOutcome::Extended;
+    const std::size_t n = h.nodes.size(), a = n + 1;
+    h.nodes.push_back(late_node_from(h, at23, with, kPruneJ, n));
+    h.nodes.push_back(late_node_from(h, at23, keeps_old(with), kPruneJ, a));
+    std::vector<pb::Hash32> found;
+    bool wait = built;
+    for (const pb::PendingReceipt* r : h[o].pending().all()) {
+        wait = wait && own_on(h[n], r->body, r->h).action == pb::NodeAction::Pending;
+        found.push_back(r->id);
+    }
+    const pb::NodeEventResult first = h.mine(n, 1, 52300, /*deliver=*/false);
+    bool paid = found.size() == 2;
+    for (const pb::Hash32& id : found) paid = paid && placed_at(h, n, id);
+    check(wait && first.action == pb::NodeAction::Placed && h[n].tree().best().pos == y
+                  && tip_epoch(h, n) == std::optional<std::uint16_t>(1) && paid,
+          "outdated_stop: the new program on that chain: its carrier at 24 states epoch 1 and places the receipts found before");
+    const auto give = [&](std::size_t from) {
+        return h[o].on_carrier(9, *pb::encode_fc_carrier(0, *h[from].bodies().get(h[from].tree().best().id), 16));
+    };
+    const pb::NodeEventResult theirs = give(n);
+    const bool stays = theirs.action == pb::NodeAction::Verdict && theirs.admit.verdict == pb::AdmitVerdict::Refuse
+                       && theirs.admit.strike == 0 && h[o].tree().best().pos == y - 1 && h[o].pending().own() == 2;
+    const bool made = h.mine(a, 2, 52310, /*deliver=*/false).action == pb::NodeAction::Placed;
+    const pb::NodeEventResult old = give(a);
+    (void)rig.pass(in_attempt(false));
+    check(stays && made && old.action == pb::NodeAction::Placed && h[o].tree().best().pos == y && rig.status == S::Outdated
+                  && rig.lane.causes == Lane::kOutdated && rig.gate.suspended && rig.mine_job() == 0,
+          "outdated_stop: the old program judges on as before: the carrier with the new rules is refused, no strike; "
+          "another program's with the old ones is placed; no job after either");
+    h.q.clear();
+
+    KatNode own(net, kShortJ, kVoteRp), none(net, kPruneJ, kVoteRp);
+    grow(own, y - 1, old_chain());
+    ChainShape quiet;  // no vote for epoch 1 in it
+    quiet.nonce0 = 8800000;
+    quiet.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t) { b.side.ballot = pb::make_ballot(0, false); };
+    grow(none, 3 * kVoteRp.grace, quiet);
+    const std::size_t s = h.nodes.size(), d = s + 1;
+    h.nodes.push_back(node_from(h, none, kPruneJ, s));
+    h.nodes.push_back(late_node_from(h, own, table0(net), kShortJ, d));
+    h.mon_tip = none.tree.best().H;
+    PassRig back(h, d);
+    (void)back.pass(in_attempt(false));
+    const bool shut = back.status == S::Outdated && back.gate.suspended && back.lane.causes == Lane::kOutdated;
+    KatTransport tr(h, d);
+    h[d].set_join_transport(&tr);
+    (void)h.hello(d, s);
+    (void)h[d].offer_empty_store_tip(s);
+    const pb::JoinStep st = h[d].run_join();
+    h[d].set_join_transport(nullptr);
+    h.q.clear();
+    (void)back.pass(in_attempt(false));
+    check(shut && st.switched && h[d].tree().best().id == none.tree.best().id && !h[d].hold_state().outdated
+                  && back.status == S::Ok && back.lane.causes == 0 && !back.gate.suspended && back.gate.words.empty()
+                  && back.mine_job() != 0,
+          "outdated_stop: a chain without the vote takes the place of that one: the lane opens, no words, a job again"
+                  + (st.report ? ": " + rep_desc(*st.report) : std::string()));
+}
+
+// outdated_seen: the program without the rules that the pool voted in, where its own chain does not show the change. The
+// pool's chain, with the new rules from 24 on, stands at 60, its state at 24 replayed by an attempt; and at 4,600, where an
+// attempt starts from a state that has the new rules already. D's own chain ends below, at 3 (before the vote) or at 20:
+// it has work until its joiner has checked the pool's chain, and none from then on. E is an empty store with a launch order.
+// F stopped at 23, on the pool's chain, and has the pool's headers up to 60; then a chain without the vote takes the place
+// of its own, lighter than the pool's: no work; a heavier one: work. N's own chain without the vote is the heaviest: neither
+// the pool's chain stops it, nor one whose newest header states more than its difficulty is, nor a heavier one whose newest
+// header alone states epoch 1.
+void outdated_seen() {
+    using Lane = ::c2pool::v37n::xmr::LaneSuspendState;
+    using S = pb::TemplateStatus;
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0), top = 60, far_top = 4600;
+    ChainShape up;  // the pool's chain
+    up.tweak = [y](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(1, false);
+        if (x >= y) b.side.rules_epoch = 1;
+    };
+    KatNode pool(net, kPruneJ, kVoteRp, with), stop(net, kShortJ, kVoteRp, with);
+    grow(pool, top, up);
+    grow(stop, y - 1, up);
+    KatNode far(pool), tall(pool);
+    grow(far, far_top - top, up);
+    const std::uint64_t rule = pool.tree.next_difficulty(pool.tree.best().id).value_or(0);
+    ChainShape much = up;
+    much.tweak = [rule](pb::ReceiptBodyV3& b, std::uint64_t) {
+        b.side.ballot = pb::make_ballot(1, false);
+        b.side.rules_epoch = 1;
+        b.side.t_origin = 1000 * rule;
+    };
+    grow(tall, 1, much);
+    ChainShape second = up;  // another chain with the new rules, lighter
+    second.nonce0 = 8600000;
+    KatNode less(net, kPruneJ, kVoteRp, with);
+    grow(less, top - 10, second);
+    const auto quiet = [](std::uint64_t nonce0) {  // no vote for epoch 1 in it
+        ChainShape s;
+        s.nonce0 = nonce0;
+        s.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t) { b.side.ballot = pb::make_ballot(0, false); };
+        return s;
+    };
+    KatNode light(net, kPruneJ, kVoteRp), heavy(net, kPruneJ, kVoteRp), odd(net, kPruneJ, kVoteRp);
+    grow(light, top - 5, quiet(8700000));
+    grow(heavy, top + 10, quiet(8800000));
+    grow(odd, top + 20, quiet(8900000));
+    ChainShape one = quiet(8900000);
+    one.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t) {
+        b.side.ballot = pb::make_ballot(0, false);
+        b.side.rules_epoch = 1;
+    };
+    grow(odd, 1, one);
+    ChainShape other = up;
+    other.nonce0 = 7300000;
+    KatNode at3(net, kPruneJ, kVoteRp);
+    grow(at3, 3, other);
+    KatNode at20(at3);
+    grow(at20, y - 4 - 3, other);
+    Harness h(net);
+    enum : std::size_t { kPool, kFar, kTall, kLess, kLight, kHeavy, kOdd };
+    for (const KatNode* n : {&pool, &far, &tall, &less, &light, &heavy, &odd})
+        h.nodes.push_back(node_from(h, *n, kPruneJ, h.nodes.size()));
+    check(y == 24 && at_pos(pool, y - 1) == stop.tree.best().id && pool.ar.rows().size() == 1 && far.ar.rows().size() == 1
+                  && rule != 0 && !(tall.tree.best().id == pool.tree.best().id) && heavy.ar.rows().empty(),
+          "outdated_seen: set-up: the pool's chain takes the new rules at 24 and stands at 60, further on at 4,600");
+    std::deque<KatTransport> links;
+    const auto status = [&](std::size_t j, const KatNode& own) {
+        h.mon_tip = own.tree.best().H;
+        return h[j].make_template(h.now).status;
+    };
+    const auto meets = [&](std::size_t j, std::size_t s) {  // one attempt at the chain of server s
+        links.emplace_back(h, j);
+        h[j].set_join_transport(&links.back());
+        (void)h.hello(j, s);
+        (void)h[j].offer_empty_store_tip(s);
+        pb::JoinStep st = h[j].run_join();
+        h[j].set_join_transport(nullptr);
+        h.q.clear();
+        return st;
+    };
+    const auto starts = [&](const KatNode& n) {
+        const std::size_t j = h.nodes.size();
+        h.nodes.push_back(late_node_from(h, n, table0(net), n.store.journal_depth(), j));
+        return j;
+    };
+    // the attempt found rules that this program does not have: no fault of the server's, which is asked again
+    const auto seen = [&](std::size_t j, std::size_t s, const pb::JoinStep& st) {
+        return st.report && st.report->end == pb::AttemptEnd::NotServed && st.report->other_rules && st.report->strike == 0
+               && !st.switched && !h[j].joiner().queue().excluded(s) && h[j].joiner().queue().size() == 1;
+    };
+    const auto said = [](const pb::JoinStep& st) { return st.report ? ": " + rep_desc(*st.report) : std::string(": no attempt"); };
+
+    for (const std::size_t s : {std::size_t{kPool}, std::size_t{kFar}})
+        for (const KatNode* own : {&at3, &at20}) {
+            const std::uint64_t at = own->tree.best().pos;
+            const std::string name = "outdated_seen: a node whose own chain ends at " + std::to_string(at) + ", the pool's at "
+                                     + std::to_string(s == kPool ? top : far_top);
+            const std::size_t d = starts(*own);
+            const bool works = status(d, *own) == S::Ok && !h[d].hold_state().outdated;
+            const pb::JoinStep st = meets(d, s);
+            const bool where = seen(d, s, st) && st.report->at == (s == kPool ? y : st.report->span.x0)
+                               && (s == kPool) == st.report->span.young;
+            check(works && where, name + ": it has work, and its joiner ends where the new rules begin, or at its first "
+                                         "position past them; the server is no worse for it" + said(st));
+            check(status(d, *own) == S::Outdated && h[d].hold_state().outdated && h[d].tree().best().pos == at
+                          && h[d].hold_state().unknown_at == (at == 3 ? std::nullopt : std::optional<std::uint64_t>(y)),
+                  name + ": no work from then on (" + status_word(status(d, *own)) + ")");
+        }
+
+    pb::PathbNodeConfig cfg = h.config(table0(net), /*launch=*/true);
+    cfg.rp = kVoteRp;
+    const std::size_t e = h.nodes.size();
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(e)));
+    h.mon_tip = kLaneB0 + 2;
+    PassRig rig(h, e);
+    (void)rig.pass(in_attempt(false));
+    const bool out = rig.status == S::Ok && rig.job_out && rig.mine_job() != 0;
+    const pb::JoinStep first = meets(e, kPool);
+    h.mon_tip = kLaneB0 + 2;
+    (void)rig.pass(in_attempt(true));
+    check(out && seen(e, kPool, first) && h[e].at_first_position() && rig.status == S::Outdated && !rig.js.has_template()
+                  && rig.lane.causes == Lane::kOutdated && rig.launch_state == LaunchJobs::Stand && rig.gate.suspended
+                  && rig.gate.words == Lane::door_words(Lane::kOutdated),
+          "outdated_seen: an empty store with a launch order: that chain has begun: its job is withdrawn, the lane closes for "
+          "that one cause with the words for the miners" + said(first));
+    h[e].disconnect(kPool);
+    (void)rig.pass(in_attempt(false));
+    check(h[e].launch_reason() == pb::LaunchReason::Counts && rig.status == S::Outdated && rig.mine_job() == 0
+                  && rig.lane.causes == Lane::kOutdated,
+          "outdated_seen: the empty store: that server leaves and the order would count again: no job");
+    const pb::JoinStep twice = meets(e, kLess);
+    h[e].disconnect(kLess);
+    const pb::JoinStep takes = meets(e, kLight);
+    const bool lighter = twice.report && twice.report->other_rules && takes.switched
+                         && h[e].tree().best().id == light.tree.best().id;
+    check(lighter && !h[e].hold_state().unknown_at && h[e].hold_state().outdated && status(e, light) == S::Outdated,
+          "outdated_seen: the empty store sees a lighter chain with the new rules as well and takes one without the vote, "
+          "lighter than the first: still no work" + said(takes));
+    const pb::JoinStep more = meets(e, kHeavy);
+    check(more.switched && h[e].tree().best().id == heavy.tree.best().id && !h[e].hold_state().outdated,
+          "outdated_seen: the empty store takes a chain without the vote that is heavier than each of them: the stop ends"
+                  + said(more));
+
+    const std::size_t f = starts(stop);
+    const bool own = status(f, stop) == S::Outdated && !h[f].joiner().other_rules();
+    pb::PathbNode::HeadersOutcome page;
+    h.q.clear();
+    (void)h.hello(f, kPool);
+    h.q.clear();
+    (void)h[f].request_headers(kPool, stop.tree.best().id, pool.tree.best().id, static_cast<std::uint16_t>(kPruneJ), h.now);
+    while (!h.q.empty()) {
+        const std::vector<std::vector<std::uint8_t>> reply = h[kPool].serve_getheaders(f, h.q.front().frame, h.now).frames;
+        h.q.clear();
+        if (!reply.empty()) page = h[f].on_headers(kPool, reply.front(), h.now);
+    }
+    check(own && page.kind == pb::PathbNode::HeadersOutcome::Kind::Paused && h[f].comparison_paused(kPool)
+                  && h[f].joiner().other_rules() && h[f].joiner().other_rules()->tip == pool.tree.best().id,
+          "outdated_seen: a node that stopped at 23 reads the pool's headers up to 60, asks for no body of them and goes on "
+          "from there");
+    h[f].disconnect(kPool);
+    const pb::JoinStep side = meets(f, kLight);
+    check(side.switched && h[f].tree().best().id == light.tree.best().id && !h[f].hold_state().unknown_at
+                  && h[f].hold_state().outdated && status(f, light) == S::Outdated,
+          "outdated_seen: that node takes a chain without the vote, heavier than its own and lighter than the pool's: still no "
+          "work" + said(side));
+    const pb::JoinStep back = meets(f, kHeavy);
+    check(back.switched && h[f].tree().best().id == heavy.tree.best().id && !h[f].hold_state().outdated
+                  && status(f, heavy) == S::Ok,
+          "outdated_seen: that node takes a chain without the vote that is heavier than the pool's: work again" + said(back));
+
+    const std::size_t n = starts(heavy);
+    const bool before = status(n, heavy) == S::Ok;
+    const pb::JoinStep less_work = meets(n, kPool);
+    check(before && seen(n, kPool, less_work) && !h[n].hold_state().outdated && status(n, heavy) == S::Ok,
+          "outdated_seen: a node on the heaviest chain, without the vote, works on though it checked one with the new rules"
+                  + said(less_work));
+    h[n].disconnect(kPool);
+    const pb::JoinStep states = meets(n, kTall);
+    check(seen(n, kTall, states) && !h[n].hold_state().outdated && status(n, heavy) == S::Ok,
+          "outdated_seen: that node works on though the newest header of such a chain states a thousand times its difficulty: "
+          "it counts for that difficulty alone" + said(states));
+    h[n].disconnect(kTall);
+    const pb::JoinStep alone = meets(n, kOdd);
+    check(alone.report && alone.report->end == pb::AttemptEnd::Unplaceable && !alone.report->other_rules
+                  && !h[n].joiner().other_rules() && status(n, heavy) == S::Ok,
+          "outdated_seen: that node works on though the newest header of a heavier chain states epoch 1: no vote passed on it"
+                  + said(alone));
+
+    // two servers whose chains have the new rules; one goes over to a chain without them, on the same link
+    const std::size_t w = starts(at20);
+    links.emplace_back(h, w);
+    h[w].set_join_transport(&links.back());
+    const auto newest = [&](const KatNode& c) {
+        (void)h[w].on_carrier(kPool, *pb::encode_fc_carrier(0, *c.bodies.get(c.tree.best().id), pb::kRuledLaneParams.r_max));
+        h.q.clear();
+        return h[w].joiner().queue().ready();
+    };
+    (void)h.hello(w, kPool);
+    (void)h[w].offer_empty_store_tip(kPool);
+    const pb::JoinStep behind = h[w].run_join();
+    const bool alone_rests = seen(w, kPool, behind);
+    (void)h.hello(w, kLess);
+    (void)h[w].offer_empty_store_tip(kLess);
+    const pb::JoinStep beside = h[w].run_join();
+    const bool rests = alone_rests && beside.report && beside.report->server == kLess && beside.report->other_rules
+                       && h[w].joiner().queue().size() == 2 && status(w, at20) == S::Outdated && newest(pool) == 0;
+    h.nodes[kPool] = node_from(h, heavy, kPruneJ, kPool);
+    const std::size_t wakes = newest(heavy);
+    const pb::JoinStep over = h[w].run_join();
+    h[w].set_join_transport(nullptr);
+    check(rests,
+          "outdated_seen: neither server is asked again at a new carrier of a chain with the new rules" + said(behind)
+                  + said(beside));
+    check(wakes == 1 && over.switched && h[w].tree().best().id == heavy.tree.best().id && status(w, heavy) == S::Ok,
+          "outdated_seen: the first goes over to a heavier chain without the vote: at its first carrier the node asks that one "
+          "again, takes that chain and works (" + std::to_string(wakes) + " asked)" + said(over));
+}
+
+// A block of two to four transactions, and the branch that a share of it then shows (receipt_size_rules).
+void more_transactions(pb::ReceiptBodyV3& b, std::uint64_t x) {
+    b.blob.tx_count = 2 + x % 3;
+    b.branch.assign(static_cast<std::size_t>(pb::receipt_depth_for(b.blob.major, b.blob.tx_count)), seq32(0x5c));
+}
+// A value that a header's side data or the refs behind them hold at its old place, and that the old rules refuse; or
+// another form of all that stands behind the parent.
+struct HeaderValue {
+    std::string name;
+    std::function<void(std::uint8_t* side)> set;  // on the side data of a header and the refs behind them
+    std::optional<std::size_t> rest = {};         // so many other bytes stand behind the parent, and nothing else
+};
+// Sets `v` in each header of the frame whose id `past` picks: no encoder here writes such a header.
+void set_in_headers(std::vector<std::uint8_t>& f, const HeaderValue& v, const std::function<bool(const pb::Hash32&)>& past) {
+    pb::HeadersReply r;
+    if (!pb::decode_fc_headers(f, 0, 1u << 22, pb::kRuledLaneParams, r).ok()) return;
+    f.resize(pb::kHeadersFrameHeadBytes);
+    for (const pb::CarrierHeader& e : r.headers) {
+        std::vector<std::uint8_t> one = pb::header_bytes(e).value();
+        const std::size_t side = 2 + one[1] + pb::kExtraNonceBytes + 1 + e.own.branch.size() * pb::kHashBytes;
+        if (past(pb::receipt_id(e.own))) {
+            if (v.set) v.set(one.data() + side);
+            if (v.rest) {
+                one.resize(side + pb::side_v3::kReceiptsRootOff);
+                one.resize(one.size() + *v.rest, 0x5A);
+            }
+        }
+        pb::detail::put_le(f, static_cast<std::uint16_t>(one.size()));
+        f.insert(f.end(), one.begin(), one.end());
+    }
+}
+
+// outdated_forms: the program without the rules that the pool voted in, where those rules also change what it can read: the
+// bodies and buckets from the change on (here a version it refuses, and more receipts in a carrier than it allows), or the
+// difficulty (here twice the old rule's). D's own chain ends at 20. It stops at a chain that stands past the change wherever
+// it looks, at 4,600, without one body or bucket of it, and at one whose span lies across the change, by the bodies below.
+// B is a release with rules of its own under the same number. E and G, empty stores, compare two servers: no work, with the
+// words, and neither server is worse for it. P stands at 20 on the pool's chain: a page of headers across the change brings
+// it to 23, where it stops by its own chain. So it does where the headers themselves hold what the old rules refuse: a value
+// at its old place (another kind of payee, other fees, another owner field), another form of all that stands behind the
+// parent, shorter and longer than the old one, another order of heights; and so it reads them page after page, to their end,
+// and where its own chain goes past their fork by more than its journal. A difficulty below the least one is the exception:
+// such headers are not read on, and the node works on. The blocks of the pool's chains hold two to four transactions, so that
+// each header has a branch.
+void outdated_forms() {
+    using K = pb::PathbNode::HeadersOutcome::Kind;
+    using Lane = ::c2pool::v37n::xmr::LaneSuspendState;
+    using S = pb::TemplateStatus;
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0), top = 60, far_top = 4600;
+    const auto voted = [](std::uint64_t change, std::uint64_t times, std::uint64_t nonce0 = 1) {
+        ChainShape s;
+        s.nonce0 = nonce0;
+        s.tweak = [change, times](pb::ReceiptBodyV3& b, std::uint64_t x) {
+            more_transactions(b, x);
+            b.side.ballot = pb::make_ballot(1, false);
+            if (x < change) return;
+            b.side.rules_epoch = 1;
+            b.side.t_origin *= times;
+        };
+        return s;
+    };
+    KatNode at20(net, kPruneJ, kVoteRp);  // the pool's chain up to 20
+    grow(at20, y - 4, voted(y, 1));
+    KatNode once(net, kPruneJ, kVoteRp, with), twice(net, kPruneJ, kVoteRp, with);
+    grow(once, top, voted(y, 1));
+    grow(twice, top, voted(y, 2));
+    KatNode far(twice);
+    grow(far, far_top - top, voted(y, 2));
+    KatNode stamp(net, kPruneJ, kVoteRp, with);  // from 24 on another rule for a header's time
+    ChainShape early = voted(y, 1);
+    early.tweak = [y, all = early.tweak](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        all(b, x);
+        if (x >= y) b.blob.timestamp = 0;
+    };
+    grow(stamp, top, early);
+    KatNode liar(at20);  // the known epoch, and twice its difficulty
+    ChainShape wrong = voted(y, 1);
+    wrong.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t) { b.side.t_origin *= 2; };
+    grow(liar, 1, wrong);
+    KatNode own(net, kPruneJ, kVoteRp);  // another chain, further on by one below
+    grow(own, y - 4, voted(y, 1, 7300000));
+    KatNode own21(own);
+    grow(own21, 1, voted(y, 1, 7300000));
+    KatNode quiet(net, kPruneJ, kVoteRp);  // one without the vote, more work than the pool's chain has at 23
+    ChainShape none;
+    none.nonce0 = 8800000;
+    none.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t) { b.side.ballot = pb::make_ballot(0, false); };
+    grow(quiet, y + 6, none);
+    // the span across the change: window 15, GRACE 60, the change at 74. The chain climbs two heights a share up to 60 and
+    // stands at 3,398: its span begins at 63
+    constexpr pb::RatchetParams wide{3 * kVoteRp.window, 3 * kVoteRp.grace, 3 * kVoteRp.timeout};
+    const std::uint64_t z = pb::window_h_act(wide, 0);
+    ChainShape climbs = voted(z, 1), climbs_too = voted(z, 1, 7300000);
+    climbs.hof = climbs_too.hof = climb_shape(0, 60);
+    KatNode across(net, kPruneJ, wide, with), own_wide(net, kPruneJ, wide);
+    grow(across, 3398, climbs);
+    grow(own_wide, y - 4, climbs_too);
+
+    Harness h(net);
+    h.program_headers_frame();
+    enum : std::size_t { kOnce, kTwice, kTwin, kFar, kFarTwin, kStamp, kLiar, kAcross };
+    for (const KatNode* n : {&once, &twice, &twice, &far, &far, &stamp, &liar, &across})
+        h.nodes.push_back(node_from(h, *n, kPruneJ, h.nodes.size()));
+    std::deque<KatTransport> links;
+    const auto stands_past = [&h](std::uint64_t server, std::uint64_t change, const pb::Hash32& id) {
+        const pb::CarrierNode* n = h[server].tree().find(id);
+        return n != nullptr && n->pos >= change;
+    };
+    // the bodies and buckets of server s from `change` on that were asked over t
+    const auto asked_past = [&](const KatTransport& t, std::size_t s, std::uint64_t change) {
+        std::size_t n = 0;
+        for (const KatTransport::Logged& l : t.log) {
+            pb::GetCarrier c;
+            pb::GetBuckets b;
+            if (l.op == pb::kOpFcGetCarrier && pb::decode_fc_getcarrier(l.request, 0, pb::kRuledLaneParams, c).ok())
+                for (const pb::Hash32& id : c.ids) n += stands_past(s, change, id) ? 1 : 0;
+            if (l.op == pb::kOpFcGetBuckets && pb::decode_getbuckets(l.request, 0, b) == pb::BucketsWireError::None)
+                n += stands_past(s, change, b.at) ? 1 : 0;
+        }
+        return n;
+    };
+    const std::vector<HeaderValue> values = {
+            {"another kind of payee", [](std::uint8_t* s) { ++s[pb::side_v3::kSize]; }},
+            {"fees above the old limit", [](std::uint8_t* s) { s[pb::side_v3::kGiveAuthorOff + 1] = 0xff; }},
+            {"another owner field", [](std::uint8_t* s) { s[pb::side_v3::kOwnerOff] = 1; }},
+            {"nothing behind the parent", nullptr, 0},
+            // 223: the old bytes behind the parent of a header without an owner; the page of 1,152 still fits its frame
+            {"a longer form behind the parent", nullptr, 240}};
+    // the servers write what stands from `change` on in the new form; `value`: that one in the headers
+    const auto linked = [&](std::size_t j, std::uint64_t change, const HeaderValue* value = nullptr) -> KatTransport& {
+        links.emplace_back(h, j);
+        KatTransport& t = links.back();
+        t.edit = [&t, change, value, stands_past](std::uint64_t peer, std::uint8_t op,
+                                                  std::vector<std::vector<std::uint8_t>>& out) {
+            const auto past = [&](const pb::Hash32& id) { return stands_past(peer, change, id); };
+            pb::GetBuckets q;
+            const bool buckets = op == pb::kOpFcGetBuckets
+                                 && pb::decode_getbuckets(t.log.back().request, 0, q) == pb::BucketsWireError::None
+                                 && past(q.at);
+            for (std::vector<std::uint8_t>& f : out) {
+                pb::HeadersReply r;
+                pb::CarrierBodyV3 c;
+                if (op == pb::kOpFcGetHeaders && value != nullptr) {
+                    set_in_headers(f, *value, past);
+                } else if (op == pb::kOpFcGetHeaders && pb::decode_fc_headers(f, 0, 1u << 22, pb::kRuledLaneParams, r).ok()) {
+                    for (pb::CarrierHeader& e : r.headers)
+                        if (past(pb::receipt_id(e.own))) e.n_carried = static_cast<std::uint8_t>(pb::kRuledLaneParams.r_max + 1);
+                    f = *pb::encode_fc_headers(r, 1u << 22);
+                } else if (op == pb::kOpFcGetCarrier
+                           && pb::decode_carrier_body_v3(f.data() + pb::kFrameHeaderBytes, f.size() - pb::kFrameHeaderBytes,
+                                                         pb::CarrierLimits{1u << 20, pb::kRuledLaneParams.r_max}, c)
+                                      == pb::WireError::None
+                           && past(pb::receipt_id(c.own))) {
+                    ++f[pb::kFrameHeaderBytes];  // the body's version
+                } else if (buckets) {
+                    ++f[1];  // the frame's version
+                }
+            }
+        };
+        h[j].set_join_transport(&t);
+        return t;
+    };
+    const auto starts = [&](const KatNode& n) {
+        const std::size_t j = h.nodes.size();
+        h.nodes.push_back(late_node_from(h, n, table0(net), kPruneJ, j));
+        return j;
+    };
+    const auto status = [&](std::size_t j) {
+        h.mon_tip = h[j].tree().best().H;
+        return h[j].make_template(h.now).status;
+    };
+    const auto ends = [&](const pb::JoinStep& st, std::uint64_t at) {
+        return st.report && st.report->end == pb::AttemptEnd::NotServed && st.report->other_rules && st.report->at == at
+               && st.report->strike == 0 && !st.switched;
+    };
+    const auto said = [](const pb::JoinStep& st) { return st.report ? ": " + rep_desc(*st.report) : std::string(": no attempt"); };
+    check(y == 24 && z == 74 && at_pos(once, y - 1) == at_pos(twice, y - 1) && at_pos(once, y - 4) == at20.tree.best().id
+                  && far.ar.rows().size() == 1 && across.ar.rows().size() == 1,
+          "outdated_forms: set-up: the pool's chain takes the new rules at 24, the long one of the other rig at 74");
+
+    // D: a chain past the change, asked again only where that can change something
+    const std::size_t d = starts(own);
+    KatTransport& td = linked(d, y);
+    const bool works = status(d) == S::Ok;
+    (void)h.hello(d, kFar);
+    (void)h[d].offer_empty_store_tip(kFar);
+    const pb::JoinStep beyond = h[d].run_join();
+    check(works && ends(beyond, beyond.report ? beyond.report->span.x0 : 0) && !beyond.report->span.young
+                  && td.requests_of(pb::kOpFcGetCarrier) == 0 && td.requests_of(pb::kOpFcGetBuckets) == 0
+                  && td.requests_of(pb::kOpFcGetHeaders) != 0
+                  && h[d].hold_state().outdated && status(d) == S::Outdated,
+          "outdated_forms: a node whose own chain ends at 20 has no work once it has read the headers of a chain that stands "
+          "past the change; no body and no bucket is asked" + said(beyond));
+    const std::size_t asked = td.log.size();
+    const bool rests = h[d].joiner().queue().size() == 1 && h[d].joiner().queue().ready() == 0 && !h[d].run_join().report
+                       && td.log.size() == asked;
+    (void)h[d].on_carrier(9, *pb::encode_fc_carrier(0, *own21.bodies.get(own21.tree.best().id), pb::kRuledLaneParams.r_max));
+    h.q.clear();
+    const pb::JoinStep anew = h[d].run_join();
+    check(rests && h[d].tree().best().id == own21.tree.best().id && ends(anew, anew.report ? anew.report->span.x0 : 0)
+                  && !h[d].run_join().report && status(d) == S::Outdated,
+          "outdated_forms: that server is not asked again while its chain leads and the node's own stands still; one share more "
+          "on the own chain, and it is asked once" + said(anew));
+    // the same where the headers hold what the old rules refuse
+    for (const HeaderValue& v : values) {
+        const std::size_t j = starts(own);
+        KatTransport& t = linked(j, y, &v);
+        (void)h.hello(j, kFar);
+        (void)h[j].offer_empty_store_tip(kFar);
+        const pb::JoinStep st = h[j].run_join();
+        check(ends(st, st.report ? st.report->span.x0 : 0) && t.requests_of(pb::kOpFcGetCarrier) == 0
+                      && !h[j].joiner().queue().excluded(kFar) && status(j) == S::Outdated,
+              "outdated_forms: that node reads the headers past the change also with " + v.name + " in each: no work, and the "
+              "server is not excluded" + said(st));
+    }
+    // the exception: a step below the least difficulty
+    {
+        const HeaderValue low{"a difficulty below the least one", [](std::uint8_t* s) {
+                                  for (std::size_t i = 0; i < pb::kU64Bytes; ++i)
+                                      s[pb::side_v3::kTOriginOff + i] = static_cast<std::uint8_t>((pb::kDMin - 1) >> (8 * i));
+                              }};
+        const std::size_t j = starts(own);
+        (void)linked(j, y, &low);
+        (void)h.hello(j, kFar);
+        (void)h[j].offer_empty_store_tip(kFar);
+        const pb::JoinStep st = h[j].run_join();
+        check(st.report && st.report->end == pb::AttemptEnd::Header && !st.report->other_rules && st.report->strike == 0
+                      && h[j].joiner().queue().excluded(kFar) && !h[j].joiner().other_rules() && status(j) == S::Ok,
+              "outdated_forms: " + low.name + " in each of these headers: they are not read on, no strike, and that node works on"
+                      + said(st));
+    }
+
+    // B: a release that gave the same number to rules of its own; the bodies are in a form it reads
+    pb::PathbLaneRules rules = pb::epoch0_lane_rules(pb::LaneNet::Regtest);
+    rules.coverage = static_cast<std::uint8_t>(rules.coverage + 2);
+    const pb::Hash32 digest = pb::rules_digest(rules);
+    pb::EpochTable another = table0(net);
+    another.compiled.push_back(pb::CompiledEpoch{1, digest, rules});
+    another.attempts.push_back(pb::Deployment{1, digest, pb::kKindVote, 0, kVoteRp.timeout, 0});
+    const std::size_t b = h.nodes.size();
+    h.nodes.push_back(late_node_from(h, own, another, kPruneJ, b));
+    links.emplace_back(h, b);
+    h[b].set_join_transport(&links.back());
+    const bool has_work = status(b) == S::Ok;
+    (void)h.hello(b, kFar);
+    (void)h[b].offer_empty_store_tip(kFar);
+    const pb::JoinStep same = h[b].run_join();
+    check(has_work && ends(same, same.report ? same.report->span.x0 : 0) && status(b) == S::Outdated,
+          "outdated_forms: a release that has other rules under that number stops by the state at the first body" + said(same));
+
+    // W: a span across the change
+    const std::size_t w = h.nodes.size();
+    h.nodes.push_back(node_from(h, own_wide, kPruneJ, w, 0, [&](pb::PathbNodeConfig& c) { c.rp = wide; }));
+    KatTransport& tw = linked(w, z);
+    (void)h.hello(w, kAcross);
+    (void)h[w].offer_empty_store_tip(kAcross);
+    const pb::JoinStep cross = h[w].run_join();
+    check(ends(cross, z) && !cross.report->span.young && cross.report->span.x0 == 63
+                  && tw.requests_of(pb::kOpFcGetBuckets) != 0 && asked_past(tw, kAcross, z) == 0 && h[w].hold_state().outdated,
+          "outdated_forms: a node that finds the pool's chain with its span across the change reads the bodies below it, none "
+          "above, and stops" + said(cross));
+
+    // E and G: two servers compared
+    for (const bool far_on : {false, true}) {
+        const std::size_t j = h.nodes.size();
+        pb::PathbNodeConfig cfg = h.config(table0(net), false);
+        cfg.rp = kVoteRp;
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(j)));
+        (void)linked(j, y);
+        PassRig rig(h, j);
+        const std::size_t one = far_on ? kFar : kTwice, two = far_on ? kFarTwin : kTwin;
+        for (const std::size_t s : {one, two}) {
+            (void)h.hello(j, s);
+            h[j].join_server(s, "10.0.7." + std::to_string(s) + ":18", true, true);
+            (void)h[j].offer_empty_store_tip(s);
+        }
+        const pb::JoinStep first = h[j].run_join();
+        (void)rig.pass(in_attempt(true));
+        const bool told = rig.status == S::Outdated && rig.lane.causes == Lane::kOutdated && rig.gate.suspended
+                          && rig.gate.words == Lane::door_words(Lane::kOutdated) && !rig.gate.words.empty();
+        const pb::JoinStep second = h[j].run_join();
+        const auto at = [&](const pb::JoinStep& st) { return far_on && st.report ? st.report->span.x0 : y; };
+        check(ends(first, at(first)) && told && ends(second, at(second)) && !h[j].joiner().queue().excluded(one)
+                      && !h[j].joiner().queue().excluded(two) && !h[j].run_join().report && !h[j].comparing(),
+              std::string("outdated_forms: an empty store that compares two servers, their chains at ") + (far_on ? "4,600" : "60")
+                      + " with twice the difficulty: no work and the words for the miners from the first answer on; neither server "
+                        "is excluded, nor asked again" + said(first) + said(second));
+    }
+
+    // a page of headers across the change; `value`: that one in the headers from the change on; `dips`: the block under the
+    // twelve positions from 24 on counts as two lower, so the height falls there
+    bool dips = false;
+    const auto page = [&](std::size_t j, const pb::Hash32& from, std::size_t s, std::vector<pb::Hash32>& bodies,
+                          const HeaderValue* value = nullptr, bool falls = false) {
+        h.q.clear();
+        (void)h.hello(j, s);
+        h.q.clear();
+        (void)h[j].request_headers(s, from, h[s].tree().best().id, static_cast<std::uint16_t>(kPruneJ), h.now);
+        pb::PathbNode::HeadersOutcome o;
+        if (!h.q.empty()) {
+            std::vector<std::vector<std::uint8_t>> reply = h[s].serve_getheaders(j, h.q.front().frame, h.now).frames;
+            h.q.clear();
+            if (!reply.empty() && value != nullptr)
+                set_in_headers(reply.front(), *value, [&](const pb::Hash32& id) { return stands_past(s, y, id); });
+            dips = falls;
+            if (!reply.empty()) o = h[j].on_headers(s, reply.front(), h.now);
+            dips = false;
+        }
+        for (const auto& m : h.q) {
+            pb::GetCarrier q;
+            if (pb::decode_fc_getcarrier(m.frame, 0, pb::kRuledLaneParams, q).ok())
+                bodies.insert(bodies.end(), q.ids.begin(), q.ids.end());
+        }
+        h.q.clear();
+        return o;
+    };
+    struct Crossing {
+        std::size_t s;
+        std::string name;
+        const HeaderValue* value = nullptr;
+        bool falls = false;
+    };
+    const auto dipping = [&](const KatNode& n) {
+        const std::size_t j = h.nodes.size();
+        h.nodes.push_back(late_node_from(h, n, table0(net), kPruneJ, j, [&dips](pb::PathbNodeIo& io) {
+            io.resolve_pr = [&dips, plain = io.resolve_pr](const pb::Hash32& p_r) {
+                pb::PrInfo in = plain(p_r);
+                if (dips && p_r == mon_block(kLaneB0 + 1)) in.height -= 2;
+                return in;
+            };
+        }));
+        return j;
+    };
+    for (const Crossing& c : {Crossing{kTwice, "another difficulty"}, Crossing{kStamp, "another rule for the time"},
+                              Crossing{kOnce, "another form of the bodies"}, Crossing{kOnce, values[0].name, &values[0]},
+                              Crossing{kOnce, values[3].name, &values[3]}, Crossing{kOnce, values[4].name, &values[4]},
+                              Crossing{kOnce, "another order of heights", nullptr, true}}) {
+        const std::size_t s = c.s;
+        const std::string& name = c.name;
+        const bool whole = s == kOnce && !c.falls;  // the page is read to its end
+        const KatNode& theirs = s == kTwice ? twice : s == kStamp ? stamp : once;
+        const std::size_t p = c.falls ? dipping(at20) : starts(at20);
+        std::vector<pb::Hash32> asks, more;
+        const pb::PathbNode::HeadersOutcome o = page(p, at20.tree.best().id, s, asks, c.value, c.falls);
+        const std::vector<pb::Hash32> below{at_pos(theirs, y - 3), at_pos(theirs, y - 2), at_pos(theirs, y - 1)};
+        const bool worked = status(p) == S::Ok;
+        for (const pb::Hash32& id : asks)
+            if (const pb::CarrierBodyV3* body = theirs.bodies.get(id))
+                (void)h[p].on_carrier(s, *pb::encode_fc_carrier(0, *body, pb::kRuledLaneParams.r_max));
+        const bool stops = h[p].tree().best().pos == y - 1 && status(p) == S::Outdated;
+        const pb::PathbNode::HeadersOutcome next = page(p, h[p].tree().best().id, s, more, c.value, c.falls);
+        check(o.kind == K::FetchBodies && (whole ? o.ids.size() == top - (y - 4) : o.ids == below) && asks == below && worked
+                      && stops,
+              "outdated_forms: a node at 20 on the pool's chain, " + name + " from 24 on: the page brings the bodies up to 23, no "
+              "strike, and the node stops there by its own chain (kind " + std::to_string(static_cast<int>(o.kind)) + ", "
+                      + std::to_string(o.ids.size()) + " headers, " + std::to_string(asks.size()) + " bodies)");
+        check(next.kind == K::Paused && more.empty() && h[p].comparison_paused(s) == whole,
+              "outdated_forms: " + name + ": the next page decides nothing: no strike, no body, and the catch-up goes on (kind "
+                      + std::to_string(static_cast<int>(next.kind)) + ")");
+        (void)h[p].request_headers(s, h[p].tree().best().id, h[s].tree().best().id, static_cast<std::uint16_t>(kPruneJ), h.now);
+        pb::GetHeaders again;
+        const bool read = !h.q.empty() && pb::decode_fc_getheaders(h.q.front().frame, 0, again).ok();
+        h.q.clear();
+        check(read && again.max == (whole ? kPruneJ : 1),
+              "outdated_forms: " + name + ": then it asks that server for " + (whole ? "a page" : "one header") + " at a time ("
+                      + std::to_string(again.max) + ")");
+    }
+    for (const HeaderValue* v : {&values[0], &values[4]}) {  // a program that has the rules of that epoch
+        const std::size_t j = h.nodes.size();
+        h.nodes.push_back(late_node_from(h, at20, with, kPruneJ, j));
+        std::vector<pb::Hash32> none_asked;
+        const K kind = page(j, at20.tree.best().id, kOnce, none_asked, v).kind;
+        check(kind == K::Undecodable && none_asked.empty(),
+              "outdated_forms: a node with the new rules refuses a page with " + v->name + " as before (kind "
+                      + std::to_string(static_cast<int>(kind)) + ")");
+    }
+    for (const HeaderValue* v : {&values[0], &values[4]}) {  // the headers in pages of twelve, `v` in each from 24 on
+        KatNode at23(at20);
+        grow(at23, 3, voted(y, 1));
+        const std::size_t j = starts(at23);
+        h.q.clear();
+        (void)h.hello(j, kOnce);
+        h.q.clear();
+        (void)h[j].request_headers(kOnce, at23.tree.best().id, once.tree.best().id, 12, h.now);
+        pb::PathbNode::HeadersOutcome o;
+        std::size_t pages = 0;
+        while (!h.q.empty() && pages < top) {
+            std::vector<std::vector<std::uint8_t>> reply = h[kOnce].serve_getheaders(j, h.q.front().frame, h.now).frames;
+            h.q.clear();
+            if (reply.empty()) break;
+            set_in_headers(reply.front(), *v, [&](const pb::Hash32& id) { return stands_past(kOnce, y, id); });
+            o = h[j].on_headers(kOnce, reply.front(), h.now);
+            ++pages;
+        }
+        check(at23.tree.best().id == at_pos(once, y - 1) && o.kind == K::Paused && pages == 4 && h[j].comparison_paused(kOnce)
+                      && h[j].joiner().other_rules() && h[j].joiner().other_rules()->tip == once.tree.best().id,
+              "outdated_forms: a node that stopped at 23 reads the headers with " + v->name + " page after page, twelve "
+              "at a time, up to 60 (" + std::to_string(pages) + " pages, kind " + std::to_string(static_cast<int>(o.kind)) + ")");
+    }
+    // the side headers of an attempt: both chains go on from 9; the pool's votes in window 2, for rules from 34 on
+    for (const HeaderValue* v : {&values[0], &values[4]}) {
+        const std::uint64_t at34 = pb::window_h_act(kVoteRp, 2);
+        ChainShape calm, vote;
+        calm.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t x) {
+            more_transactions(b, x);
+            b.side.ballot = pb::make_ballot(0, false);
+        };
+        vote.nonce0 = 8700000;
+        vote.tweak = [at34](pb::ReceiptBodyV3& b, std::uint64_t x) {
+            more_transactions(b, x);
+            b.side.ballot = pb::make_ballot(1, false);
+            if (x >= at34) b.side.rules_epoch = 1;
+        };
+        KatNode pools(net, kPruneJ, kVoteRp, with), mine(net, kShortJ, kVoteRp);
+        grow(pools, 2 * kVoteRp.window - 1, calm);
+        grow(mine, 2 * kVoteRp.window - 1, calm);
+        const bool common = pools.tree.best().id == mine.tree.best().id;
+        grow(pools, top - pools.tree.best().pos, vote);
+        grow(mine, top - 20 - mine.tree.best().pos, calm);
+        const std::size_t s = h.nodes.size(), j = s + 1;
+        h.nodes.push_back(node_from(h, pools, kPruneJ, s));
+        h.nodes.push_back(late_node_from(h, mine, table0(net), kShortJ, j));
+        KatTransport& t = linked(j, at34, v);
+        const bool works = status(j) == S::Ok && common && at34 == 34;
+        (void)h.hello(j, s);
+        (void)h[j].offer_empty_store_tip(s, /*root_evidence=*/true);
+        const pb::JoinStep st = h[j].run_join();
+        check(works && ends(st, at34) && t.requests_of(pb::kOpFcGetCarrier) != 0 && status(j) == S::Outdated,
+              "outdated_forms: a node at 40 on a chain without the vote, the fork at 9, below its journal: the headers from the "
+              "fork on, " + v->name + " in each from 34 on, are in scope, and it stops" + said(st));
+    }
+    const std::size_t p = starts(at20), n = starts(quiet);
+    std::vector<pb::Hash32> asks;
+    const K lies = page(p, at20.tree.best().id, kLiar, asks).kind;
+    const pb::PathbNode::HeadersOutcome o = page(n, h[n].tree().genesis().id, kTwice, asks);
+    check(lies == K::Strike && asks.empty(),
+          "outdated_forms: a header that states a known epoch and another difficulty is a strike as before");
+    check(o.kind == K::Paused && o.ids.size() == y - 1 && h[n].comparison_paused(kTwice)
+                  && h[n].tree().best().id == quiet.tree.best().id && status(n) == S::Ok,
+          "outdated_forms: a node on a chain without the vote, with more work than the pool's has below the change, reads the "
+          "headers up to 23 and works on; that catch-up goes on (kind " + std::to_string(static_cast<int>(o.kind)) + ", "
+                  + std::to_string(o.ids.size()) + " headers)");
+    for (std::size_t j = kAcross + 1; j < h.nodes.size(); ++j) h[j].set_join_transport(nullptr);
+}
+
+// outdated_least: the least work with which a list of headers under unknown rules stops a node whose own chain has nothing at
+// their heights: 3,336 of them, each hashed here, 2,160 counted, each at the least difficulty. The list stands at 4,488, the
+// shortest one whose span does not begin at position 1; what counts begins 194 heights above the pool's start. D's own chain,
+// without the vote, ends at 192. The newest of the 3,336 a step below the least difficulty: D works on. At it: no work, the
+// lane closed with the words, and so it stays without that server and 44 s on. Then the next carrier of D's own chain, from an
+// honest peer, counts more at those heights than the whole list: work again. A node started from the same store without that
+// server has work. E, an empty store, waits for a chain; that list gives it the stop and its words in place of the wait, until
+// it joins an honest chain.
+void outdated_least() {
+    using Lane = ::c2pool::v37n::xmr::LaneSuspendState;
+    using S = pb::TemplateStatus;
+    const JoinNet net(900, 1000000000000ull);  // D_net above each share's difficulty here
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t least = pb::kRuledLaneParams.d_min, counted = pb::kRuledLaneParams.retarget_span,
+                        F = pb::kRuledLaneParams.open_bins, step = pb::kRuledLaneParams.fresh_max,
+                        y = pb::window_h_act(kVoteRp, 0), top = 4488, hashed = 3336, from = F + F + step;
+    ChainShape listed;
+    listed.nonce0 = 8600000;
+    listed.carry_every = 0;
+    listed.tweak = [y, least](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(1, false);
+        if (x >= y) b.side.rules_epoch = 1;
+        b.side.t_origin = least;
+    };
+    ChainShape below = listed;
+    below.tweak = [least, all = listed.tweak](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        all(b, x);
+        b.side.t_origin = least - 1;
+    };
+    KatNode list(net, kPruneJ, kVoteRp, with);
+    grow(list, top - 1, listed);
+    KatNode under(list);
+    grow(under, 1, below);
+    grow(list, 1, listed);
+    // 1,300 shares, 200 on a height, so that the difficulty rises by the rule; then the most heights a share climbs
+    constexpr std::uint64_t kFlat = 1300, kEach = 200;
+    ChainShape quiet;
+    quiet.hof = [step](std::uint64_t x) {
+        return kLaneB0 + (x <= kFlat ? x / kEach : kFlat / kEach + step * (x - kFlat));
+    };
+    quiet.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t) { b.side.ballot = pb::make_ballot(0, false); };
+    KatNode own(net, kPruneJ, kVoteRp);
+    grow(own, kFlat + (from - step - kFlat / kEach) / step, quiet);
+    KatNode honest(own);
+    grow(honest, 1, quiet);
+    const std::uint64_t one = own.tree.next_difficulty(own.tree.best().id).value_or(0);
+    Harness h(net);
+    enum : std::size_t { kUnder, kList, kHonest };
+    for (const KatNode* n : {&under, &list, &honest}) h.nodes.push_back(node_from(h, *n, kPruneJ, h.nodes.size()));
+    check(own.tree.best().H == kLaneB0 + from - step && honest.tree.best().H == kLaneB0 + from && one > counted * least
+                  && under.tree.best().pos == top && list.tree.best().pos == top,
+          "outdated_least: set-up: D's chain ends two heights below what counts of the list; its next share, at difficulty "
+                  + std::to_string(one) + ", is more than the list's " + std::to_string(counted * least));
+    std::deque<KatTransport> links;
+    const auto meets = [&](std::size_t j, std::size_t s) {  // one attempt at the chain of server s
+        links.emplace_back(h, j);
+        h[j].set_join_transport(&links.back());
+        (void)h.hello(j, s);
+        (void)h[j].offer_empty_store_tip(s);
+        pb::JoinStep st = h[j].run_join();
+        h[j].set_join_transport(nullptr);
+        h.q.clear();
+        return st;
+    };
+    const auto pass = [&](PassRig& rig) {
+        h.mon_tip = std::max<std::uint64_t>(rig.n().tree().best().H, own.tree.best().H);
+        (void)rig.pass(in_attempt(rig.js.has_template()));
+    };
+    const auto works = [&](PassRig& rig) {
+        pass(rig);
+        return rig.status == S::Ok && rig.lane.causes == 0 && !rig.gate.suspended && rig.mine_job() != 0;
+    };
+    const auto shut = [&](PassRig& rig) {
+        pass(rig);
+        return rig.status == S::Outdated && rig.lane.causes == Lane::kOutdated && rig.gate.suspended && rig.mine_job() == 0
+               && rig.gate.words == Lane::door_words(Lane::kOutdated) && !rig.gate.words.empty();
+    };
+    const auto refused = [&](std::size_t j, const pb::JoinStep& st) {
+        return st.report && st.report->end == pb::AttemptEnd::Header && !st.report->other_rules && st.report->strike == 0
+               && !h[j].joiner().other_rules();
+    };
+    const auto said = [](const pb::JoinStep& st) { return st.report ? ": " + rep_desc(*st.report) : std::string(": no attempt"); };
+
+    const std::size_t d = h.nodes.size();
+    h.nodes.push_back(late_node_from(h, own, table0(net), kPruneJ, d));
+    PassRig rig(h, d);
+    const bool before = works(rig);
+    const pb::JoinStep low = meets(d, kUnder);
+    const bool still = works(rig);
+    check(before && refused(d, low) && still,
+          "outdated_least: one share of the list a step below the least difficulty: D works on" + said(low));
+    const pb::JoinStep at = meets(d, kList);
+    check(at.report && at.report->end == pb::AttemptEnd::NotServed && at.report->strike == 0 && at.report->other_rules
+                  && at.report->span.x0 == top - hashed + 1 && at.report->other_rules->lowest() == kLaneB0 + from
+                  && at.report->other_rules->from(0) == ::c2pool::xmr::native::U128{counted * least, 0},
+          "outdated_least: each share at the least difficulty: " + std::to_string(hashed) + " headers read as work, "
+                  + std::to_string(counted) + " counted" + said(at));
+    const bool closed = shut(rig);
+    h[d].disconnect(kList);
+    const bool without = shut(rig);
+    h.now += 4 * pb::kAbandonTimeoutDefault;
+    (void)h[d].tick(h.now);
+    const bool later = shut(rig);
+    check(closed && without && later,
+          "outdated_least: D has no work, its lane is closed with the words, and so it stays without that server and 44 s on ("
+                  + std::string(status_word(rig.status)) + ")");
+    const pb::NodeEventResult next = h[d].on_carrier(
+            9, *pb::encode_fc_carrier(0, *honest.bodies.get(honest.tree.best().id), pb::kRuledLaneParams.r_max));
+    h.q.clear();
+    const bool resumes = works(rig);
+    check(next.action == pb::NodeAction::Placed && h[d].tree().best().id == honest.tree.best().id
+                  && h[d].joiner().other_rules() && !h[d].joiner().other_rules_lead() && resumes,
+          "outdated_least: one honest carrier with more work at those heights: work again, the lane open ("
+                  + std::string(status_word(rig.status)) + ")");
+    const std::size_t again = h.nodes.size();
+    h.nodes.push_back(late_node_from(h, own, table0(net), kPruneJ, again));
+    PassRig fresh(h, again);
+    check(works(fresh) && !h[again].joiner().other_rules(), "outdated_least: D started again without that server has work");
+
+    pb::PathbNodeConfig cfg = h.config(table0(net), false);
+    cfg.rp = kVoteRp;
+    const std::size_t e = h.nodes.size();
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(e)));
+    PassRig empty(h, e);
+    const pb::JoinStep none = meets(e, kUnder);
+    pass(empty);
+    const bool waits = refused(e, none) && empty.status == S::WaitingForChain && empty.lane.causes == 0 && !h[e].outdated();
+    const pb::JoinStep all = meets(e, kList);
+    const bool stopped = shut(empty);
+    const std::string line = empty.lines.empty() ? std::string() : empty.lines.back();
+    const pb::PathbNode::HoldState state = h[e].hold_state();
+    const std::string words = pb::unknown_rules_line(state.unknown_at, state.x - 1, pb::kRuledLaneParams.carrier_interval_s,
+                                                     state.outdated);
+    h[e].disconnect(kList);
+    const bool stays = shut(empty);
+    check(waits && all.report && all.report->other_rules && stopped && stays
+                  && line == "template: none -- outdated"
+                  && words.rfind("new pool rules are in force, and this program does not know them.", 0) == 0,
+          "outdated_least: an empty store waits for a chain after the first list, and is outdated after the second, also "
+          "without its server (" + line + "; " + words + ")" + said(all));
+    const pb::JoinStep joins = meets(e, kHonest);
+    pass(empty);
+    check(joins.switched && h[e].tree().best().id == honest.tree.best().id && !h[e].hold_state().outdated
+                  && empty.status != S::Outdated && empty.lane.causes == 0 && !empty.gate.suspended,
+          "outdated_least: it joins an honest chain: the stop and its words end (" + std::string(status_word(empty.status)) + ")"
+                  + said(joins));
+}
+
+// outdated_follows: O, the program without the rules, and V, which has them, share the pool's chain up to 23, linked. V goes
+// on with the new rules. O places nothing past 23 and gives no work, and it follows V's headers: it knows how much work
+// V's chain holds, up to V's newest carrier, now and after V went on.
+void outdated_follows() {
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay v = kat_relay(h, w, vote_table(net), true, false, nullptr, LateRig::old_rules);
+    KatRelay o = kat_relay(h, w, table0(net), true, false, nullptr, LateRig::old_rules);
+    w.connect(v.node, o.node);
+    w.run();
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0);
+    bool ok = mine_more(h, w, v, y - 1, 52700) && h[o.node].tree().best().id == h[v.node].tree().best().id
+              && h[o.node].hold_state().outdated;
+    const auto follows = [&] {
+        const auto& seen = h[o.node].joiner().other_rules();
+        return seen && seen->tip == h[v.node].tree().best().id;
+    };
+    int secs[2] = {0, 0};
+    for (int& s : secs) {
+        ok = ok && mine_more(h, w, v, 6, 52800);
+        for (; s < 4 * static_cast<int>(pb::kAbandonTimeoutDefault) && !follows(); ++s)
+            catch_second(h, w, {v.relay.get(), o.relay.get()});
+    }
+    check(ok && h[v.node].tree().best().pos == y - 1 + 12 && tip_epoch(h, v.node) == std::optional<std::uint16_t>(1),
+          "outdated_follows: set-up: V goes on from 24 with the new rules, twice six carriers");
+    const std::uint64_t at = h[o.node].tree().best().pos;
+    const pb::TemplateStatus gives = h[o.node].make_template(h.now).status;
+    const auto& seen = h[o.node].joiner().other_rules();
+    const std::uint64_t strikes = o.relay->stats().strikes.load(), waited = o.relay->stats().rx_deferred.load();
+    check(follows() && at == y - 1 && gives == pb::TemplateStatus::Outdated,
+          "outdated_follows: O stands at 23 without work and has V's headers up to its newest carrier, after " +
+                  std::to_string(secs[0]) + " and " + std::to_string(secs[1]) + " s (O at " + std::to_string(at) +
+                  ", template status " + std::to_string(static_cast<int>(gives)) + ", heaviest chain under other rules " +
+                  (seen ? "up to " + hex32(seen->tip).substr(0, 16) : std::string("none")) + ", V's newest " +
+                  hex32(h[v.node].tree().best().id).substr(0, 16) + ", " + std::to_string(h[o.node].moved_to().size()) +
+                  " peers ahead, " + std::to_string(strikes) + " strikes, " + std::to_string(waited) + " waits for a token)");
+    check(strikes == 0 && waited == 0, "outdated_follows: V's carriers cost V nothing at O: no strike, none waits for a token (" +
+                                               std::to_string(strikes) + ", " + std::to_string(waited) + ")");
 }
 
 // late_launch: E, an empty store whose owner gave the launch order, has a job at the first position out. Then it finds a
@@ -35948,6 +37014,11 @@ int main(int argc, char** argv) {
                                 {"takeover_twice", takeover_twice, 1},
                                 {"takeover_vote", takeover_vote, 1},
                                 {"rulesnotice", rulesnotice, 1},
+                                {"outdated_stop", outdated_stop, 1},
+                                {"outdated_seen", outdated_seen, 1},
+                                {"outdated_forms", outdated_forms, 1},
+                                {"outdated_least", outdated_least, 1},
+                                {"outdated_follows", outdated_follows, 1},
                                 {"servedecision", servedecision, 0},
                                 {"mineorder", mineorder, 0},
                                 {"minegate", minegate, 0},

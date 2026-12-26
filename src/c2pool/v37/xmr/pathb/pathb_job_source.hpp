@@ -127,7 +127,8 @@ inline TakenBack taken_back(TemplateStatus s, bool first_position = false) noexc
         case TemplateStatus::Defer: return TakenBack::Passing;
         // the node waits for a pool with the new rules: a job of before is right at its own tip, and the node keeps a share
         // on it as a receipt (PathbNode::own_share_in). At the first position the job was the launch order's, and another
-        // pool has begun
+        // pool has begun. The same for a program without the new rules: every job given out is right at its own tip
+        case TemplateStatus::Outdated:
         case TemplateStatus::LateWait: return first_position ? TakenBack::Final : TakenBack::Passing;
         case TemplateStatus::LateCheck: return TakenBack::Passing;  // it only sets the template aside (pause)
         // broken data; a state that rests on claims (a share whose tip the taken over chain does not hold would be

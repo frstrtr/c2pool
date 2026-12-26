@@ -776,15 +776,26 @@ It keeps trying the first one and comes back when that login works again.
 The miner does **not** move while this node is up but has no work to give (the
 log says `template: none`). The node keeps its miners connected then and sends
 a new job as soon as it has a template. Work on the job it took back still
-counts while the reason passes by itself (no peer, catching up, a missing
-input, a wait for a pool with the new rules), a Monero block on that job can
-still win, and the node can check the share. Such a block can still win while
-the node knows of one newer Monero block at most; with two it cannot. Any other
-share on that job is answered `Stale share`.
+counts for some reasons (no peer, catching up, a missing input, a wait for a pool
+with the new rules, pool rules this program does not know), as long as a Monero
+block on that job can still win and the node can check the share. Such a block
+can still win while the node knows of one newer Monero block at most; with two it
+cannot. Any other share on that job is answered `Stale share`.
 
 If that lasts, put the second node first in the miner's list, or stop this
 node: its miners then move on. A stopped node does not catch up with the
 network, so start it again later.
+
+One case is different: a node whose program is older than the pool's rules. No
+work comes there until its owner installs the new program, so the node does not
+keep its miners waiting. It closes their connections and refuses every login, and
+both times the miner's log says why: `This pool has new rules, and this node runs
+an old program: ...`. A miner with a second entry goes there after `retries`
+closes in a row and comes back when the new program runs. A miner without one
+keeps trying this node. A node that was off when the rules changed, or that has
+no chain of the pool yet, learns it from the first pool node with the new rules
+whose chain it has checked, and does the same from then on. Until then the first
+one gives work and the second one keeps its miners waiting.
 
 A node whose Monero rows do not hold the pool's starting block when it starts
 keeps the miners' port closed until it is level with its Monero peers and has a
@@ -919,7 +930,8 @@ The lines to watch:
 | `roots: tip=<16 hex>` | the line after `time: t=`: the tip of the current template; `window_root` and `mmr_root` on `status: up=` are that tip's (`-`: no template). The web view's `roots_tip` is the same tip. |
 | `behind Monero: the newest share this node holds is on Monero block ...` | that share stands more than two blocks below the Monero tip. After a restart this is usual for a while: the node has not taken the newer shares yet. If it stays, the pool stood still or is slow, or this node has no pool peer or says `template=defer`. A pool climbs back by itself, two blocks a share at most. Until it is level no Monero block can be found; the recorded shares are paid by the blocks found after that. No line: level with Monero, or the node says `Waiting since ...` instead ([Restart and resume](#9-restart-and-resume)). |
 | `comparing: this node has not taken a chain of the pool yet ...` | a node new to the pool, or one whose store did not load, compares the chains of its peers before it takes one ([Before you start](#5-before-you-start)). The line says how many are left and for how long at most, or that the node works on a chain it verified itself meanwhile. The log line `relay: the comparison is over: ...` ends it. |
-| `new pool rules were voted in, and this program does not know them. They take effect at position <n> ...` | the pool's miners decided on new rules by a vote, and your program is older than they are. The line stands in every status block and comes into the log once a day. Install the new program before the pool reaches that position; `best pos` says where it is now. From that position on the nodes with the new rules do not pay what your miners find. Once it is passed the line says `took effect`. No line: your program knows the rules, or there was no vote. A node that has no chain of the pool cannot know of a vote, and the line ends about four months after it. |
+| `new pool rules were voted in, and this program does not know them. They take effect at position <n> ...` | the pool's miners decided on new rules by a vote, and your program is older than they are. The line stands in every status block and comes into the log once a day. Install the new program before the pool reaches that position; `best pos` says where it is now. At that position this node stops giving work and closes its miners' connections ([Restart and resume](#9-restart-and-resume)). No line: your program knows the rules, or there was no vote, or this node's own chain ends before the vote: then the next line comes once it has checked the chain of a pool node with the new rules. |
+| `new pool rules are in force from position <n> on, and this program does not know them. ...` | the change is there and your program is still the old one: no work, no miner connected, `template=none: the pool has new rules, ...` on the `status:` line. Without `from position <n> on`: this node's own chain ends before the vote, or it has none, and it saw the change in the chain of another pool node. Install the new program now ([Restart and resume](#9-restart-and-resume)). |
 | `relay: join attempt at peer ... -> adopted, lost <n>; <k> receipt(s) that waited here wait on, <m> that the old chain had placed wait again` | this node took over another chain of the pool. `<k>` and `<m>` are shares, this node's own and the others', that count on the new chain too and wait there for a carrier. `<n>` counts the shares of the old chain whose block height is still open, less `<m>`: also those that both chains hold and nobody lost. |
 | `template=defer (...) the newest share this node holds is on Monero block ...` | this node does not have the Monero rows under that share, or their weights, and gives no work. The line says what is missing and what to do ([Restart and resume](#9-restart-and-resume)). When it says that there is nothing to do, or that the node asks its peers for a block, leave the node as it is: it goes on by itself. |
 | `window: payees=... floor-left-out=<n> floor-left-out-work=<w>` | the split of the block this node works on: the addresses it pays, and how many it leaves out because their whole part is too small to spend, with their work together in hashes. The others share that part. Such an address is paid again as soon as its part is large enough. The log names none of them. The web view has the same two numbers under `floor_left_out`. `shortened-to-fit=1`: the block would have had more payouts than fit in it, so the oldest shares are not paid by this one. |
@@ -1153,6 +1165,47 @@ anchor's output-set file. What a node does then depends on what it has:
 Once the pool is level again and has gone on for two days, start the nodes with the
 new anchor as usual.
 
+**A node whose program is older than the rules the pool voted in** gives its last
+job for the position before the change. The line `new pool rules were voted in`
+says so 14 days ahead. From the change on it gives no work, closes its miners'
+connections and refuses logins with the reason ([A second pool](#71-a-second-pool-for-the-time-this-node-is-down)),
+so that nobody works for nothing. What its miners found before counts as usual:
+those shares went to the other nodes when they came. The node goes on relaying,
+checks what it gets by the rules it has, and keeps its store. Install the new
+program and start it with the same data: it goes on from that chain with the new
+rules, and the miners come back by themselves. If nearly all nodes are late, the
+pool goes on with the new rules without them until they are updated. Should
+another program carry the old chain on past the change, this node follows it
+without giving work until about four months after the vote. Then that chain shows
+the vote no more, and the node gives work on it, unless it knows of a chain with
+the new rules that holds more work.
+
+The same node gives no work either when it was off at the change, or is empty, or
+goes over to another chain without the vote, as long as it has seen headers with
+the new rules that hold more work than its own chain at the same Monero heights.
+It computes the hash of each of these headers itself, and none may be below the
+pool's least difficulty: a peer's word alone stops no node. What stands behind the
+headers past the change it cannot check, for it does not know those rules. An
+empty node, or one whose chain ends below those heights, has no work of its own to
+set against them. The least that stops it is 3,336 headers in a row at the least
+difficulty, some 61 million hashes. It then gives no work, its miners' connections
+stay closed, and it goes on asking its peers for the pool's chain. The stop ends
+when the node's own chain holds more work at those heights, or when it takes a
+chain that does. Both need an honest peer: without one the stop does not end by
+itself. Nothing of it is stored: a restarted node gives work on its own chain until
+it has checked such headers again.
+
+It cannot see every change. A vote that changes the first part of a share's header
+(the hashed part, or where the number of the rules, the difficulty and the parent
+stand), how its number or its hash is made, that lowers the least difficulty of a
+share, or that changes how nodes greet each other and serve headers and the shares
+from before the change, can be invisible to it: a node that was off then works for
+nothing until its owner updates it. Where a vote changes the difficulty, the order
+of heights, the time or the size of a share, a node on a lighter chain without the
+vote goes on working there, apart from the pool. And any node that was off works
+for nothing from its first job until it has read the first pages of the pool's
+chain. So look for a new release before you start a node that was off for long.
+
 A start that prints `store: the pool's rules changed at position <H> and this
 store's chain kept the old ones (epoch <e>): the node goes on with its chain,
 the miners keep their work` is a node updated late. The chain in its store
@@ -1169,7 +1222,8 @@ the pool's change of rules, and the pool it found did not take that change. It
 keeps its chain, follows the pool's headers and gives its miners no jobs, so
 that no share is made on a chain nobody else mines. A pool with the new rules
 ends the wait by itself, without a restart. If the pool stays with the old
-rules, install the next program or the old one again. The line stands in every
+rules, install the next program; the old one gives no work on that chain either,
+until about four months after the vote. The line stands in every
 status print until the wait ends. Nothing of it is stored: a restarted node
 looks again. An empty node waits at once, with `--pathb-launch` too: that pool's
 chain has begun. So does a node whose own chain lies more than 96 Monero

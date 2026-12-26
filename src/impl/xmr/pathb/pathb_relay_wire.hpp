@@ -21,9 +21,11 @@
 //   0x51 FC_GETCARRIER  FH | u8 n | n x id[32] | u8 want_bodies (0 or 1);
 //                       n <= 1 + R_MAX = 17
 //   0x52 FC_GETHEADERS  FH | from[32] | stop[32] | u16 max
-//   0x53 FC_HEADERS     FH | u64 first_pos | u16 n | n x header
+//   0x53 FC_HEADERS     FH | u64 first_pos | u16 n | n x (u16 length | header)
 //                       header = u8 ver 3 | own body | u8 n_carried
-//                       | u128 cum_work_claim (LE); n_carried <= R_MAX
+//                       | u128 cum_work_claim (LE); n_carried <= R_MAX; one
+//                       that states an epoch other than 0 and is not of this
+//                       form is read by its FIXED PLACES (named below)
 //   0x41 FB_RECEIPTS    FH | u8 n | n x v3 receipt body (no length prefix);
 //                       1 <= n <= 1 + R_MAX
 //
@@ -165,6 +167,60 @@ inline WireError read_carrier_header(BlobReader& r, std::uint64_t r_max, Carrier
     out = std::move(h);
     return WireError::None;
 }
+// THE FIXED PLACES: what this program reads of a header under rules that it has not. A node that was off at a change of the
+// rules knows it by these places alone, so no later release may move them or give them another meaning, nor the frame around
+// them: opcode 0x53, frame version 0x02, chain_id, first_pos and n at the bytes 0, 1, 2, 6 and 14, and from byte 16 on n
+// times a length (u16) and a header of that many bytes. In a header, counted from its own first byte:
+//   1            u8        b, the bytes of the hashed blob
+//   2            b bytes   the hashed blob: a Monero block's header, the root of its transactions and their number
+//   6 + b        u8        D, the depth of the branch, as the number of transactions gives it (receipt_size_rules); the
+//                          extra nonce, 4 bytes, before it; 32 D bytes behind it
+//   s + 33       u16       the epoch of the rules; s = 7 + b + 32 D, where the side data begins
+//   s + 69       u64       the difficulty
+//   s + 77       32 bytes  the parent's id
+// All else in it is skipped by its length and may change: the version bytes at 0 and at s, and whatever stands from s + 109
+// on or between these places.
+static_assert(kFrameHeaderBytes == 6 && frame_version_of(kOpFcHeaders) == 2 && kHeadersFrameHeadBytes == 16
+                      && kHeaderLengthBytes == 2,
+              "FC_HEADERS: FH | first_pos at 6 | n at 14 | from 16 on n x (u16 length | header)");
+static_assert(kExtraNonceBytes == 4 && kHashBytes == 32 && side_v3::kRulesEpochOff == 33 && side_v3::kTOriginOff == 69
+                      && side_v3::kTipOff == 77 && side_v3::kReceiptsRootOff == 109,
+              "a header's fixed places are the ones named above");
+// The longest header that this program writes: a branch of 255, the count of its carried and the work claim behind the body.
+static_assert(kU8Bytes + receipt_max(UINT8_MAX) + kU8Bytes + 2 * kU64Bytes <= UINT16_MAX, "a header's length fits its u16");
+
+// A header by its fixed places: the hashed blob, the depth of the branch (as many empty hashes: the size rules of a header
+// read their number), the epoch, the difficulty and the parent. Nothing else of it is read or kept, and it is never encoded
+// (header_bytes), so neither indexed, stored nor served; its carrier is refused as before (decode_carrier_body_v3). false:
+// one that states epoch 0, whose form this program has, or that ends before the parent's last byte.
+inline bool read_other_form(BlobReader r, CarrierHeader& out) {
+    std::uint8_t blob_len = 0, depth = 0;
+    CarrierHeader h;
+    SideDataV3& s = h.own.side;
+    if (!r.skip(kU8Bytes) || !r.read_byte(blob_len) || blob_len > kHashingBlobMaxBytes
+        || detail::read_hashing_blob(r, blob_len, h.own.blob) != WireError::None || !r.skip(kExtraNonceBytes)
+        || !r.read_byte(depth) || !r.skip(depth * kHashBytes) || !r.skip(side_v3::kRulesEpochOff)
+        || !detail::get_le(r, s.rules_epoch) || s.rules_epoch == 0 || !r.skip(side_v3::kTOriginOff - side_v3::kBallotOff)
+        || !detail::get_le(r, s.t_origin) || !detail::get_hash(r, s.tip))
+        return false;
+    h.own.branch.resize(depth);  // after the skip: no more bytes than the header held
+    h.other_form = true;
+    out = std::move(h);
+    return true;
+}
+
+// The next header of an FC_HEADERS frame: its length, which ends inside the frame, and a header of exactly that many bytes.
+// Where these bytes are not one of the form that this program writes, the header may state an epoch other than 0: then it
+// is read by its fixed places. A reader that has the rules of that epoch refuses it (has_rules).
+inline WireError read_framed_header(BlobReader& r, std::uint64_t r_max, CarrierHeader& out) {
+    std::uint16_t len = 0;
+    const std::uint8_t* bytes = nullptr;
+    if (!detail::get_le(r, len) || !r.read_view(bytes, len)) return WireError::Truncated;
+    BlobReader own(bytes, len);
+    WireError e = read_carrier_header(own, r_max, out);
+    if (e == WireError::None && own.remaining() != 0) e = WireError::Trailing;
+    return e == WireError::None || read_other_form(BlobReader(bytes, len), out) ? WireError::None : e;
+}
 
 // ---------------------------------------------------------------------------
 // FC_CARRIER
@@ -266,7 +322,7 @@ inline FrameDecode decode_fc_getheaders(std::span<const std::uint8_t> f, std::ui
 }
 
 // ---------------------------------------------------------------------------
-// FC_HEADERS (frame version 0x02): u64 first_pos | u16 n | n x header
+// FC_HEADERS (frame version 0x02): u64 first_pos | u16 n | n x (u16 length | header)
 // ---------------------------------------------------------------------------
 struct HeadersReply {
     std::uint32_t chain_id = 0;
@@ -275,6 +331,13 @@ struct HeadersReply {
 
     friend bool operator==(const HeadersReply&, const HeadersReply&) = default;
 };
+
+// The bytes that h takes in the frame, its length with it. nullopt: it does not encode.
+inline std::optional<std::uint64_t> framed_header_bytes(const CarrierHeader& h) {
+    const std::optional<std::vector<std::uint8_t>> hb = header_bytes(h);
+    if (!hb) return std::nullopt;
+    return kHeaderLengthBytes + hb->size();
+}
 
 // The frame of r with as many of its headers as fit in frame_bytes (in order);
 // `packed` = the headers it holds. nullopt: a header that does not encode.
@@ -287,8 +350,9 @@ inline std::optional<std::vector<std::uint8_t>> encode_fc_headers(const HeadersR
         if (n == kHeadersMax) break;
         const std::optional<std::vector<std::uint8_t>> hb = header_bytes(h);
         if (!hb) return std::nullopt;
-        if (size + hb->size() > frame_bytes) break;
-        size += hb->size();
+        if (size + kHeaderLengthBytes + hb->size() > frame_bytes) break;
+        size += kHeaderLengthBytes + hb->size();
+        detail::put_le(body, static_cast<std::uint16_t>(hb->size()));
         body.insert(body.end(), hb->begin(), hb->end());
         ++n;
     }
@@ -314,7 +378,7 @@ inline FrameDecode decode_fc_headers(std::span<const std::uint8_t> f, std::uint3
     if (!detail::get_le(r, q.first_pos) || !detail::get_le(r, n)) return rw_detail::fail(FrameWireError::Truncated);
     for (std::size_t i = 0; i < n; ++i) {
         CarrierHeader h;
-        if (const WireError e = read_carrier_header(r, p.r_max, h); e != WireError::None)
+        if (const WireError e = read_framed_header(r, p.r_max, h); e != WireError::None)
             return rw_detail::fail(FrameWireError::Body, e);
         q.headers.push_back(std::move(h));
     }

@@ -2669,9 +2669,9 @@ struct FakeHeaderServer final : pb::JoinLink {
 
     // mode: 0 flat unique blobs (no PoW); 1 cycle (2 alternating blobs, real PoW); 2 h decreases inside the top page;
     // 3 h decreases at the top page's boundary (its lowest header one height below the header under it); 4 flat unique
-    // blobs, one header of the top page claiming t_origin = d_min - 1
+    // blobs, one header of the top page claiming t_origin = d_min - 1. `edit`: on the k-th header before its id is taken
     FakeHeaderServer(const KatNet& net, std::uint64_t peer, std::uint64_t top, std::uint64_t n, std::uint64_t limit,
-                     int mode, std::uint64_t page)
+                     int mode, std::uint64_t page, const std::function<void(pb::CarrierHeader&, std::uint64_t k)>& edit = {})
         : id(peer), top_pos(top), page_limit(limit) {
         pb::Hash32 parent = seq32(0x33);
         chain.reserve(n);
@@ -2698,6 +2698,7 @@ struct FakeHeaderServer final : pb::JoinLink {
             r.side.give_author_bp = 10;
             r.reward_total = kReward;
             r.side.ballot = static_cast<std::uint16_t>(k);
+            if (edit) edit(h, k);
             chain.push_back(h);
             parent = pb::receipt_id(r);
         }
@@ -2828,6 +2829,58 @@ void header() {
         const std::optional<pb::AttemptReport> r2 = j.run_next();
         check(r2 && r2->end == pb::AttemptEnd::Completed && j.adopted() && digest_of(*j.adopted(), at_pos(a, L)) == dL,
               "header (5) t_origin: the honest pair queued behind it completes" + (r2 ? ": " + rep_desc(*r2) : ""));
+    }
+    // headers under rules that the table has not (epoch 1), each one at the least difficulty: the order of heights is not
+    // asked of them. They climb a height in twelve shares, but 3,697 to 3,840 stand five below the share under them (at a
+    // page's end) and 5,000 two below its neighbours (inside one). The span is read by the greatest height so far: 308 above
+    // b0 at L' = 3,840, so x0 is the first share above 210, 2,532, and 3,697 to 6,000 count. Below 372: one a request
+    {
+        const std::uint64_t top = 6000;
+        const auto height = [](std::uint64_t x) {
+            return x > 3696 && x <= 3840 ? h_pos(3696) - 5 : x == 5000 ? h_pos(x) - 2 : h_pos(x);
+        };
+        const std::uint64_t least = pb::kRuledLaneParams.d_min;
+        FakeHeaderServer f(net, 412, top, top, top, 4, page, [&](pb::CarrierHeader& c, std::uint64_t k) {
+            c.own.blob.prev_id = mon_block(height(k + 1) - 1);
+            c.own.side.rules_epoch = 1;
+            c.own.side.t_origin = least;
+        });
+        JoinerEnv je(net);
+        pb::Joiner j(je.in, kP53);
+        j.offer(f.best_id(), f);
+        const std::optional<pb::AttemptReport> r = j.run_next();
+        check(r && r->end == pb::AttemptEnd::NotServed && r->other_rules && r->strike == 0 && r->span.x0 == 2532
+                      && r->other_rules->from(0) == ::c2pool::xmr::native::U128{(top - 3696) * least, 0}
+                      && !j.queue().excluded(412),
+              "header (4): under rules that the table has not the order of heights is not asked; each share counts at the least "
+              "difficulty that it states" + (r ? ": " + rep_desc(*r) : ""));
+    }
+    // the least difficulty is asked of them: a list without an end, each share a step below it, ends with its first page
+    {
+        FakeHeaderServer f(net, 413, 1000000000000ull, page * 6, 100, 0, page, [](pb::CarrierHeader& c, std::uint64_t) {
+            c.own.side.rules_epoch = 1;
+            c.own.side.t_origin = pb::kRuledLaneParams.d_min - 1;
+        });
+        JoinerEnv je(net);
+        pb::Joiner j(je.in, kP53);
+        j.offer(f.best_id(), f);
+        const std::optional<pb::AttemptReport> r = j.run_next();
+        check(r && r->end == pb::AttemptEnd::Header && r->strike == 0 && !r->other_rules && f.pages == 1
+                      && j.queue().excluded(413),
+              "header (5): the least difficulty is asked under such rules too: a list a step below it ends with its first page, "
+              "excluded, and shows no work (" + std::to_string(f.pages) + " pages)" + (r ? ": " + rep_desc(*r) : ""));
+    }
+    // a header in another form than its rules' (pathb_relay_wire.hpp, read_other_form) where the table has them: the page is
+    // refused as one that does not decode
+    {
+        FakeHeaderServer f(net, 414, page, page, 100, 0, page,
+                           [&](pb::CarrierHeader& c, std::uint64_t k) { c.other_form = k + 2 == page; });
+        JoinerEnv je(net);
+        pb::Joiner j(je.in, kP53);
+        j.offer(f.best_id(), f);
+        const std::optional<pb::AttemptReport> r = j.run_next();
+        check(r && r->end == pb::AttemptEnd::NotServed && r->strike == 1 && !r->other_rules && f.pages == 1,
+              "header: another form under rules that the table has: not served, a token" + (r ? ": " + rep_desc(*r) : ""));
     }
     // the young path's header phase (the pair's young mark): (5) on arrival, page by page; a server whose top page has
     // real PoW and every lower header none ends the attempt at its second reply, excluded, 0 tokens
@@ -3670,7 +3723,8 @@ void jc_v13(const JoinNet& net) {
     check(j.adopted() && j.adopted()->tree->find(br.back()) != nullptr, "V13: the branch's tip placed in J's tree");
 }
 
-// N-1 (the cards check; E-86): FC_HEADERS frames of B bytes holding headers at their maximum size h_max, with
+// N-1 (the cards check; E-86): FC_HEADERS frames of B bytes holding headers at their maximum size, h_max with the length
+// before each, with
 // (B - 8) mod h_max < 8: an honest full frame holds (B - 16) / h_max headers after its v0x02 head (FH 6 | u64
 // first_pos | u16 n); the attempt takes such replies as full and completes (a head of 8 B would expect one more header
 // and end the attempt as a short reply).
@@ -3679,7 +3733,7 @@ void jc_n1(const JoinNet& net) {
     KatNode a(net, 9000);
     grow(a, L + 10);
     JoinerEnv je(net);
-    const std::uint64_t h_max = 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
+    const std::uint64_t h_max = pb::kHeaderLengthBytes + 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
     const std::uint64_t n = 3, B = (n + 1) * h_max + 8 + 3;
     je.in.headers_frame_bytes = B;
     auto s = jc_server(a, 650, L, false);
@@ -4388,7 +4442,7 @@ void chainrose() {
 // waitset: whose chains a node compares before it takes one, and each server's clock (JoinServers). A server is its
 // address; S grows until each listed address was tried once; where none answered it is the servers linked then.
 // ---------------------------------------------------------------------------
-const std::uint64_t kFirst = pb::ceil_div(kNrt + kSpan, 623);  // 6: the smallest span's headers, 623 in the smallest frame
+const std::uint64_t kFirst = pb::ceil_div(kNrt + kSpan, 621);  // 6: the smallest span's headers, 621 in the smallest frame
 
 void waitset() {
     const std::uint64_t ms = kP53 * 1000;
@@ -4551,7 +4605,7 @@ void turns() {
     // page's heights and less than the chain
     {
         JoinerEnv je(net);
-        const std::uint64_t header = 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
+        const std::uint64_t header = pb::kHeaderLengthBytes + 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
         je.in.headers_frame_bytes = pb::kJoinHeadersFrameHead + kBatch * header;  // a page: one batch of headers
         KatServer s(a, 313);
         s.max_size_frame = je.in.headers_frame_bytes;
@@ -4572,7 +4626,7 @@ void turns() {
     // is heard to its end, and nothing more is asked
     for (const bool ends : {false, true}) {
         JoinerEnv je(net);
-        const std::uint64_t header = 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
+        const std::uint64_t header = pb::kHeaderLengthBytes + 1 + je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
         je.in.headers_frame_bytes = pb::kJoinHeadersFrameHead + kBatch * header;  // three pages, one batch of headers each
         KatServer s(a, 315);
         s.max_size_frame = je.in.headers_frame_bytes;
@@ -5183,7 +5237,8 @@ void compare() {
         const std::unique_ptr<KatNode> G = young_chain(net, 5 * k, 780000), C = young_chain(net, 4 * k, 790000);
         Comparing c(net);
         c.je.in.headers_frame_bytes =  // a page: one batch of headers
-                pb::kJoinHeadersFrameHead + k * (1 + c.je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t));
+                pb::kJoinHeadersFrameHead
+                + k * (pb::kHeaderLengthBytes + 1 + c.je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t));
         const std::uint64_t id = answers ? 503 : 505;
         KatServer g(*G, id), l(*C, id + 1);
         g.max_size_frame = l.max_size_frame = c.je.in.headers_frame_bytes;

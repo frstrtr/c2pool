@@ -912,6 +912,7 @@ static const char* template_status_name(pb::TemplateStatus s) {
         case pb::TemplateStatus::Hold: return "hold";
         case pb::TemplateStatus::LateWait: return "waiting for a pool with the new rules";
         case pb::TemplateStatus::LateCheck: return "comparing with a pool that kept the old rules";
+        case pb::TemplateStatus::Outdated: return "none: the pool has new rules, and this program does not know them";
         case pb::TemplateStatus::ForkFuse: return "fork-fuse";
         case pb::TemplateStatus::Defer: return "defer (a Monero input, a weight input or a bucket is missing)";
         case pb::TemplateStatus::NoTemplate: return "no template fits";
@@ -2082,12 +2083,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         // 3. the serve pass (pathb_serve_pass.hpp). 3a: the template (E2) without the carried list, at a new best tip,
         //    a Monero tip, the source's prev_id, or (behind the refresh throttle) the source's epoch or no template
         //    held; a status other than Ok and NoTemplate clears the job source (LateCheck pauses it). 3a': the lane state
-        //    (HOLD, FORK-FUSE, a launch order that cannot count again, a late node's wait); a launch order that waits
-        //    clears the job source. The --mine hits drained, whatever the gate says. 3b: one carried-list tick (one
-        //    build) on the template made this pass, or on the held one on a NoTemplate pass or a check (the throttle
+        //    (HOLD, FORK-FUSE, a launch order that cannot count again, a late node's wait, a program without the pool's
+        //    new rules); a launch order that waits clears the job source. The --mine hits drained, whatever the gate
+        //    says. 3b: one carried-list tick (one build) on the template made this pass, or on the held one on a NoTemplate pass or a check (the throttle
         //    passed, nothing else due): the made template set with its list, the held one re-issued when its list
         //    changed; a subject off the best tip voids the list (a made template is dropped, the next pass attempts).
-        //    4: the lane gate (logins park while it is closed).
+        //    4: the lane gate (logins park while it is closed, or are refused with the door's words).
 #if defined(V37_XMR_O2_WITH_RANDOMX)
         if (cpu_miner) {
             mine::MinerHit h;
@@ -2156,7 +2157,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             const LaunchJobs launch_was = launch_state;
             launch_state = launch_jobs(launch_was, nv.first_position, nv.launch == pb::LaunchReason::Counts,
                                        pb::launch_can_count_again(nv.launch), launch_job_out,
-                                       tstatus == pb::TemplateStatus::Ok, nv.hold.late);
+                                       tstatus == pb::TemplateStatus::Ok, nv.hold.late || nv.hold.outdated);
             // no new job, and no share on an old one counts; a Monero block on it still goes out while the order waits,
             // and is refused once the order is over
             if (launch_jobs_gone(launch_state) && (jobs.has_template() || launch_state != launch_was))
@@ -2166,7 +2167,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                             "get work when the order counts again or the pool's chain is here\n",
                             pb::launch_reason_text(nv.launch).c_str());
             const LaneSuspendState::Edge edge =
-                    lane_state.update(nv.hold.hold, fork_fuse, launch_state == LaunchJobs::Over, nv.hold.late);
+                    lane_state.update(nv.hold.hold, fork_fuse, launch_state == LaunchJobs::Over, nv.hold.late,
+                                      nv.hold.outdated);
             if (lane_state.late_wait(nv.hold.late, nv.hold.late_from, nv.hold.late_s, unix_now_s()))
                 std::printf("%s\n", LaneSuspendState::late_line(lane_state.late_since).c_str());
             if (edge.suspend_edge || edge.resume_edge)
@@ -2234,7 +2236,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         };
         ops.notify = [&] { listener.notify_new_template(); };
         ops.apply_gate = [&] {
-            return apply_lane_gate(listener, lane_state.suspended(), [&]() {
+            return apply_lane_gate(listener, lane_state.suspended(), LaneSuspendState::door_words(lane_state.causes), [&]() {
                 const std::optional<pb::PathbTemplate> cur = jobs.current();
                 return cur && cur->tip == nv.best;
             });
@@ -2331,8 +2333,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             for (const std::string& l : lines) std::printf("  %s\n", l.c_str());
         }
         say_found();
-        if (rules_clock.due(nv.hold.unknown_at, now))
-            std::printf("%s\n", pb::unknown_rules_line(*nv.hold.unknown_at, nv.pos, P.carrier_interval_s).c_str());
+        if (rules_clock.due(nv.hold.unknown_at, now, nv.hold.outdated))
+            std::printf("%s\n", pb::unknown_rules_line(nv.hold.unknown_at, nv.pos, P.carrier_interval_s, nv.hold.outdated).c_str());
         std::fflush(stdout);  // the pass's log lines
         if (now >= last_save_s + save_every_s) {
             last_save_s = now;
@@ -2362,7 +2364,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             if (const std::optional<std::string> jl = pb::journal_depth_line(nv.pos, nv.base, depth_asked))
                 std::printf("%s\n", jl->c_str());
             if (const std::optional<std::string> bl =
-                        nv.first_position || nv.hold.late  // a late node's chain stands; its own line says why
+                        nv.first_position || nv.hold.late || nv.hold.outdated  // the chain stands; a line of its own says why
                                 ? std::nullopt
                                 : pb::status_behind_line(nv.share_on, tipm ? tipm->height : 0, P.fresh_max))
                 std::printf("%s\n", bl->c_str());
@@ -2370,8 +2372,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 std::printf("%s\n", cl->c_str());
             if (lane_state.late_since != 0)
                 std::printf("%s\n", LaneSuspendState::late_line(lane_state.late_since).c_str());
-            if (nv.hold.unknown_at)
-                std::printf("  %s\n", pb::unknown_rules_line(*nv.hold.unknown_at, nv.pos, P.carrier_interval_s).c_str());
+            if (nv.hold.unknown_at || nv.hold.outdated)
+                std::printf("  %s\n",
+                            pb::unknown_rules_line(nv.hold.unknown_at, nv.pos, P.carrier_interval_s, nv.hold.outdated).c_str());
             if (nv.poisoned || fork_fuse || template_kept || nv.coinbase_internal != 0 || nv.hold.hold)
                 std::printf("  ALARM:%s%s%s%s%s\n", nv.poisoned ? " store-poisoned(no template; the joiner path at the next start)" : "",
                             fork_fuse ? " fork-fuse" : "", template_kept ? " template-kept" : "",

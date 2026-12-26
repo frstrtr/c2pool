@@ -227,30 +227,40 @@ inline std::optional<std::string> status_comparison_line(const ComparisonStatus&
 
 // The pool's miners voted in rules that this program does not know (unknown_vote_at): they take effect at position `at`,
 // the node's best tip is `pos`; interval_s: the seconds between two positions the pool aims at. In every status block, and
-// in the log when the vote is seen and once a day from then on. The nodes that have the rules hold back what this node's
-// miners find from that position on, and never place it.
-inline std::string unknown_rules_line(std::uint64_t at, std::uint64_t pos, std::uint64_t interval_s) {
+// in the log when the vote is seen, once a day from then on, and when the change is there. This node's best tip stays at the
+// position before `at`: it gives no work for that one, for the nodes that have the rules would never place it. `there`: the
+// change is there wherever this node's own chain stands (PathbNode::outdated); a node whose chain ends before the vote, or
+// that has none, knows no position (no `at`).
+inline std::string unknown_rules_line(const std::optional<std::uint64_t>& at_or_none, std::uint64_t pos, std::uint64_t interval_s,
+                                      bool there = false) {
     using status_detail::u;
-    if (pos >= at)
-        return status_detail::fmt(
-                "new pool rules took effect at position %llu, and this program does not know them. Since that position the nodes "
-                "with the new rules do not pay the work of this node's miners. Install the new program.",
-                u(at));
+    const std::uint64_t at = at_or_none.value_or(0);
+    if (there || pos + 1 >= at)
+        return "new pool rules are in force" + (at_or_none ? status_detail::fmt(" from position %llu on", u(at)) : std::string())
+               + ", and this program does not know them. This node gives no work and closes its miners' connections, so that "
+                 "nobody works for nothing; the shares found before the change count as usual. Install the new program now.";
     return status_detail::fmt(
             "new pool rules were voted in, and this program does not know them. They take effect at position %llu, %llu positions "
-            "after this node's newest share, about %llu hours of the pool's work. From that position on the nodes with the new "
-            "rules do not pay the work of this node's miners. Install the new program before then.",
+            "after this node's newest share, about %llu hours of the pool's work. From that position on this node gives no work "
+            "and closes its miners' connections. Install the new program before then.",
             u(at), u(at - pos), u((at - pos) * interval_s / 3600));
 }
-// When the log says it: at the first sight of the vote, then once a day. The position is remembered while the vote is out
-// of sight (a switch back below its last share): the same one again is no first sight.
+// When the log says it: at the first sight of the vote, then once a day, and once when the change is there (`now_there`),
+// with a position or without one.
+// The position is remembered while the vote is out of sight (a switch back below its last share): the same one again is no
+// first sight, and its change is said once.
 inline constexpr std::uint64_t kUnknownRulesEveryS = 24 * 3600;  // this node's own choice: a day
 struct UnknownRulesClock {
     std::optional<std::uint64_t> at;
+    bool there = false;  // the change at `at` was said
     std::uint64_t said_s = 0;
-    // `now_at`: the position now (none: no such vote), now_s: the node's clock. True: the line is due.
-    bool due(const std::optional<std::uint64_t>& now_at, std::uint64_t now_s) {
-        if (!now_at || (at == now_at && now_s < said_s + kUnknownRulesEveryS)) return false;
+    // `now_at`: the position now (none: the node's own chain shows no such vote), now_s: the node's clock, now_there: the
+    // change is there (PathbNode::outdated). True: the line is due.
+    bool due(const std::optional<std::uint64_t>& now_at, std::uint64_t now_s, bool now_there = false) {
+        if (!now_at && !now_there) return false;
+        const bool same = at == now_at;
+        if (same && (there || !now_there) && now_s < said_s + kUnknownRulesEveryS) return false;
+        there = now_there || (same && there);
         at = now_at;
         said_s = now_s;
         return true;

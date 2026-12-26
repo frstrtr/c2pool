@@ -2422,8 +2422,25 @@ void other_epoch() {
     struck = struck && is(judge(a, H - 1, 1, nullptr), AdmitVerdict::Strike, RowId::R3)
              && is(judge(o, H - 1, 1, &full), AdmitVerdict::Strike, RowId::R3);
     check(struck, "other_epoch_deferred: any other number at 24 or above, and the new epoch below 24: struck as before");
-    check(is(judge(o, H, 1, nullptr), AdmitVerdict::Strike, RowId::R3) && a.rx_calls == rx_a && o.rx_calls == rx_o,
-          "other_epoch_deferred: a node whose release lists no vote strikes as before; no hash is computed for any of them");
+    // a node whose release lists no vote, on a chain that shows a passed one
+    const pb::AdmitResult first = judge(o, H, 1, nullptr);
+    check(is(first, AdmitVerdict::Refuse, RowId::R3) && first.strike == 0,
+          "other_epoch_refused: a node whose release lists no vote refuses the new epoch at 24, no strike");
+    check(is(judge(o, H - 1, 1, nullptr), AdmitVerdict::Strike, RowId::R3)
+                  && is(judge(o, H, 2, nullptr), AdmitVerdict::Strike, RowId::R3)
+                  && is(judge(o, H + 3, 1, nullptr), AdmitVerdict::Strike, RowId::R3),
+          "other_epoch_refused: that node strikes it below 24 and above, and any other number at 24, as before");
+    check(a.rx_calls == rx_a && o.rx_calls == rx_o, "other_epoch_refused: no hash is computed for any of them");
+    // a receipt found for 24 by the new rules: alone, and carried by a carrier of the old epoch
+    const pb::Hash32 last = *o.store.best_at(H - 1);
+    const pb::ReceiptBodyV3 found = body_on(o, last, o.node(last).h + 1, 12, 9820,
+                                            [](pb::ReceiptBodyV3& r) { r.side.rules_epoch = 1; });
+    const pb::AdmitResult alone = pb::admit_receipt(o.env(), bytes_of(found), pb::Role::Pending);
+    check(is(alone, AdmitVerdict::Refuse, RowId::R18) && alone.strike == 0,
+          "other_epoch_refused: a receipt of the new epoch found for 24 is refused there, no strike (" + desc(alone) + ")");
+    const pb::AdmitResult carried = admit(o, carrier_on(o, *o.store.best_at(H + 4), h_pos(H + 5), {found}, 1, 9821));
+    check(is(carried, AdmitVerdict::Strike, RowId::R18) && carried.body == 1,
+          "other_epoch_refused: carried by a carrier of the old epoch it is struck as before (" + desc(carried) + ")");
 }
 
 }  // namespace
