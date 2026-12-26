@@ -89,6 +89,7 @@
 //              with its P-01; with P-01 4,000 a load failure, never a BAN of
 //              an honest heavier branch;
 //   reaskrelay reask after a restart through the relay node;
+//   reaskreleased the same by a share released from its wait;
 //   joinedpeer a full node behind a joined node by less than the joined node's
 //              root work: its catch-up starts toward the unheld HELLO tip and
 //              reaches it (the HELLO best_cum_work is not read);
@@ -2794,19 +2795,21 @@ struct ServerLinks final : pb::RelayLinks {
 // reaskrelay: reask after a restart through the relay node (manual mode, the server behind its one link): a switch by
 // the journal arriving over the link sets the re-ask from the node's own flag (no session joined state, no queued
 // pair); the join step runs it: every claimed leaf asked again and rebound.
-void reaskrelay() {
+// back: the branch forks so many positions below L. released: its first share, too low to be the best, comes last, and the
+// switch is made by a share that waited for it.
+void reask_over_relay(const std::string& leg, std::uint64_t back, bool released) {
     JoinNet net(900);
     const std::uint64_t L = 4704;
     ChainShape sb;
     sb.nonce0 = 7230000;
     KatNode a(net, kJ);
-    grow(a, L - 1);
+    grow(a, L - back);
     KatNode b(a);
-    grow(a, 1);
-    const std::vector<pb::Hash32> bb = grow(b, 3, sb);
+    grow(a, back);
+    std::vector<pb::Hash32> bb = grow(b, 3, sb);
     Harness h(net);
     Joined jd = join_at(h, net, a, kJ);
-    check(jd.ok, "reaskrelay: joined at L");
+    check(jd.ok, leg + ": joined at L");
     if (!jd.ok) return;
     MemoryKv& kv = *h.kvs.back();
     const std::uint64_t x1 = h[jd.jn.j].joined()->x1;
@@ -2814,7 +2817,7 @@ void reaskrelay() {
     h.q.clear();
     pb::LoadResult rl = pb::pathb_load(kv, net.pool_id, net.rules_g, load_inputs(net, kJ));
     if (!rl.state) {
-        check(false, "reaskrelay: the restart");
+        check(false, leg + ": the restart");
         return;
     }
     ServerLinks links;
@@ -2840,11 +2843,18 @@ void reaskrelay() {
     links.run();
     const bool hello = relay.hello_ok(1) && h[r].joined() == nullptr;
     h.mon_tip = h_pos(L + 2) + 1;
+    const pb::Hash32 top = bb.back();
+    if (released) std::rotate(bb.begin(), bb.begin() + 1, bb.end());  // the second, the third, the first
+    std::size_t waited = 0;  // before the last one comes
     for (const pb::Hash32& id : bb) {
+        waited = h[r].deferred().size();
         relay.receive(1, *pb::encode_fc_carrier(0, *b.bodies.get(id), pb::kRuledLaneParams.r_max));
         links.run();
     }
-    const bool switched = h[r].store().best_tip() == bb.back();
+    const bool switched = h[r].store().best_tip() == top;
+    if (released)
+        check(switched && waited == 2 && h[r].switch_counts().switches == 1,
+              leg + ": the branch's first share comes last: the two on it waited, and one of them makes the switch");
     const bool none_queued = h[r].joiner().queue().size() == 0;
     const std::optional<pb::JoinStep> st = relay.join_step();
     links.run();
@@ -2857,11 +2867,13 @@ void reaskrelay() {
     for (const auto& [bin, at] : bclaims(kv)) above += h[r].store().below_first_leaf(bin) ? 0 : 1;
     check(started && hello && switched && none_queued && st && above > 0 && st->reasked == above && rebound == above
                   && bclaims(kv).size() == claimed && !st->reask_joiner && relay.stats().bans.load() == 0,
-          "reaskrelay: after a restart a switch by the journal over the relay: the join step re-asks every claimed leaf from "
+          leg + ": after a restart a switch by the journal over the relay: the join step re-asks every claimed leaf from "
           "the first leaf on (" + std::to_string(st ? st->reasked : 0) + " of " + std::to_string(above) + ", rebound "
                   + std::to_string(rebound) + ")" + (why.empty() ? "" : "; " + why));
     relay.stop();
 }
+void reaskrelay() { reask_over_relay("reaskrelay", 1, false); }
+void reaskreleased() { reask_over_relay("reaskreleased", 2, true); }
 
 // ---------------------------------------------------------------------------
 // The catch-up trigger toward a joined peer: a joined node counts cum_work from its joined root, so its HELLO
@@ -5772,6 +5784,7 @@ int main(int argc, char** argv) {
                                 {"r60seed", r60seed, 20},
                                 {"prunedj", prunedj, 43},
                                 {"reaskrelay", reaskrelay, 28},
+                                {"reaskreleased", reaskreleased, 28},  // as reaskrelay
                                 {"joinedpeer", joinedpeer, 45},
                                 {"joinedstall", joinedstall, 60},
                                 {"joinedfresh", joinedfresh, 60},
