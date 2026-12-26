@@ -1015,8 +1015,8 @@ inline ReaskReplay reask_replay(std::uint64_t seal_pos, std::uint64_t base_pos) 
 // P-52: the queue of (candidate, server) pairs, in the order of first offer.
 // Each pair is attempted once; a non-service re-queues it at the end; an
 // alarm, a contradiction or an unplaceable span carrier excludes the server
-// with all its pairs in this join; a pair lives while its server is
-// connected. Neither claimed work nor the tip id orders. A pair whose attempt
+// with all its pairs in this join; a pair and an exclusion live while the
+// server is connected. Neither claimed work nor the tip id orders. A pair whose attempt
 // ended NotServed on a Monero input it could not resolve (a P_r, or the
 // weights of a held block) waits, queued, until that input moves
 // (release_waits: the id and its cause, or every id at a new peer). A pair
@@ -1130,6 +1130,7 @@ public:
     }
     void disconnect(std::uint64_t server) {
         drop_server(server);
+        excluded_.erase(server);  // the id of a link, which is not used again
         for (auto it = known_.begin(); it != known_.end();) it = it->second == server ? known_.erase(it) : std::next(it);
     }
     // A comparison before the first adoption leaves its pairs where they stand, so the order of offer stays:

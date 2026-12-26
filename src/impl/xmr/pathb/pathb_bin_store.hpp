@@ -58,10 +58,11 @@
 //                   a carrier c is held only from a served bucket of a carrier
 //                   of that branch (fill_side_seal): until then it is pending
 //                   at c (no root at c; a window reading it DEFERs MissingBucket).
-//   retention       P-37 / P-38 (policy, ruling 23): by default every placement
-//                   and every sealed bucket body is kept (leaf hashes always).
+//   retention       P-37 / P-38 (policy, ruling 23): every sealed bucket body
+//                   is kept by default (leaf hashes always).
 //                   A node may drop the placements of bins below a floor (at
-//                   most H(L - J - J_0) - 2 x (F + Fresh) + 1, L the best tip)
+//                   most H(L - J - J_0) - 2 x (F + Fresh) + 1, L the best tip;
+//                   its prune step sets that one)
 //                   and the bucket bodies of bins below a floor; a
 //                   read of a dropped bin is MissingEntries / MissingBucket
 //                   (DEFER), never an empty bin. restore_bucket takes a served
@@ -193,10 +194,11 @@ struct SealedBin {
 };
 
 // ---------------------------------------------------------------------------
-// Retention (policy, ruling 23). Defaults keep everything.
-//   P-37 placements: kept for every bin; a floor drops the placements of the
-//        bins below it, clamped to H(L - J - J_0) - 2 x (F + Fresh) + 1. Flag
-//        --pathb-entry-retention.
+// Retention (policy, ruling 23).
+//   P-37 placements: the prune step of a node drops those of the bins below
+//        H(L - J - J_0) - 2 x (F + Fresh) + 1 from memory; a store that no
+//        step prunes keeps every bin. A floor given here is clamped to that
+//        one. Flag --pathb-entry-retention.
 //   P-38 bucket bodies: kept for every sealed bin from b0, leaf hashes always;
 //        a floor drops the bodies of the bins below it. Flag
 //        --pathb-bucket-retention.
@@ -1093,13 +1095,11 @@ public:
         const std::uint64_t to = std::min(keep_from, entry_floor_limit());
         if (to <= entry_floor_) return entry_floor_;
         entry_floor_ = to;
-        for (auto it = by_bin_.begin(); it != by_bin_.end() && it->first < entry_floor_;) it = by_bin_.erase(it);
-        for (auto it = placed_q_.begin(); it != placed_q_.end();) {
-            if (it->second.bin < entry_floor_)
-                it = placed_q_.erase(it);
-            else
-                ++it;
-        }
+        // The bins that go name the ids that go, so the ids that stay are not walked. An id stands in one bin, and the two
+        // maps are filled together (restored(), the replay of switch_best) and erased together (the rewind of switch_best,
+        // here); nothing else changes them.
+        for (auto it = by_bin_.begin(); it != by_bin_.end() && it->first < entry_floor_; it = by_bin_.erase(it))
+            for (const Placement& x : it->second) placed_q_.erase(x.id);
         return entry_floor_;
     }
 

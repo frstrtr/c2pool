@@ -370,8 +370,13 @@ pb::Hash32 kv_digest(const MemoryKv& kv) {
 // is over a store's records, which hold S and the carrier ids: these two values move with the bytes of S, the digests
 // over a reference map (key, spend, view) do not. R and RO again since a receipt that a peer's carrier shows missing is
 // given again: one frame more on the wire in each run, 61 digests for 60, every other count of the runs as before.
-const char* const kEqR = "d5244ae40c27e87d6601aaaf95dd4efb474194c12bacfbd234ea0ea6b52c1963";
-const char* const kEqRO = "1e1db4a570a8c3c82c6391fb12457f673dceceb160d1dadc1106d563ff345255";
+// And again since a payee's keys are stored with a share of it: at each point the map is the one of before without the keys
+// of a carrier that is not placed yet and, at the last, of the miner that X gives a job. R-end and RO-end, the maps after
+// the last frame of the runs, are those of the way before: these two values were taken from it.
+const char* const kEqR = "abc538a44419ec0e7ebf6aeb9a993a9deac3c2584cfa8420416e6fa694bb893c";
+const char* const kEqRO = "2202197df26fb6b61bf38568204b8f624e1d8ba717ff60b1b559fa75fe23050e";
+const char* const kEqREnd = "3675f1ddda930d90df58bff20d5fa27a26ede7ff7acccaf31604108fdff75b9f";
+const char* const kEqROEnd = "bb5f60ab8b2d805e16303d654bc1afcdb468676ca30eab0323d65da0226a789a";
 const char* const kEqJC = "0ecea22d627ce281f6c4e1ef475ad1d292565ec90006c664ba29ba8595ed958c";
 const char* const kEqJCO = "a5b292395deb5327a2788158c74d5f862d1833628e1bf5d498425070b779e146";
 const char* const kEqS0 = "19ce0be684ae1b6e50fcd54dbfba2c1524127b716dd0419491fc6fab9a016d6d";
@@ -663,6 +668,7 @@ struct Effects {
     std::uint64_t body_set_requests = 0, tip_header_requests = 0, bucket_requests = 0, ctx_asked = 0;
     pb::TemplateStatus tst = pb::TemplateStatus::NoTemplate;
     bool job_ok = false;
+    pb::Hash32 refs{};  // the digest of X's reference map after the last frame
 };
 Effects effects(World& s, std::uint32_t nonce) {
     Effects e;
@@ -687,6 +693,7 @@ Effects effects(World& s, std::uint32_t nonce) {
         s.w.run();  // A relays rk (FB_RECEIPTS) to X
     }
     s.mark();
+    e.refs = map_digest(refs_of(X));
     e.c_placed = X.tree().find(e.c) != nullptr;
     e.rk_pending = X.pending().holds(e.rk);
     e.best_moved = X.tree().best().id != best0;
@@ -906,7 +913,8 @@ struct OrderRun {
     std::optional<pb::Hash32> h_ident;
     pb::Hash32 H{};
     Effects e;
-    Chain eq;
+    Chain eq;   // the map after every frame
+    Chain end;  // ... and after the last frame of the run, before X gives a job to a miner without a share (Effects::refs)
     std::uint64_t merged_back = 0, evaluated = 0;
 };
 OrderRun run_order(const std::array<int, 4>& prio, bool rewrite, bool l_first, bool owner_fee, bool owned = false) {
@@ -992,6 +1000,7 @@ OrderRun run_order(const std::array<int, 4>& prio, bool rewrite, bool l_first, b
     o.inv_bad = s.inv_bad;
     o.max_bad = std::max(o.max_bad, s.inv_max);
     o.eq = s.eq;
+    o.end.add(o.e.refs);
     o.merged_back = X.window_flags().merged_back;
     o.evaluated = X.window_flags().evaluated;
     return o;
@@ -1011,7 +1020,7 @@ void section_r() {
         std::size_t delivered = 0, late = 0, max_bad = 0, refs_min = SIZE_MAX, refs_max = 0;
         std::uint64_t points = 0, merged_back = 0, evaluated = 0;
         std::set<std::string> seqs;
-        Chain all;
+        Chain all, ends;
         for (const bool l_first : {false, true}) {
             std::array<int, 4> prio{0, 1, 2, 3};
             do {
@@ -1052,6 +1061,7 @@ void section_r() {
                 merged_back += o.merged_back;
                 evaluated += o.evaluated;
                 all.fold(o.eq);
+                ends.fold(o.end);
             } while (std::next_permutation(prio.begin(), prio.end()));
         }
         std::printf("COUNT %s summary: %d runs (%d set up), %zu distinct reply sequences; replies delivered %zu (late %zu); runs "
@@ -1070,6 +1080,7 @@ void section_r() {
         if (std::string(md.tag) == "R") {
             check(all_ok, "R the honest race: " + pred);
             check_eq("R", all, kEqR, "the reference-map digests of the 48 runs");
+            check_eq("R-end", ends, kEqREnd, "the reference maps after the last frame of the 48 runs");
         } else if (std::string(md.tag) == "RA") {
             check(all_ok, "RA A's replies rewritten: " + pred);
         } else if (std::string(md.tag) == "RA2") {
@@ -1077,6 +1088,7 @@ void section_r() {
         } else {
             check(all_ok, "RO A and L paying an owner fee: " + pred);
             check_eq("RO", all, kEqRO, "the reference-map digests of the 48 runs");
+            check_eq("RO-end", ends, kEqROEnd, "the reference maps after the last frame of the 48 runs");
         }
     }
 }

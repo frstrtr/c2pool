@@ -1019,6 +1019,9 @@ public:
         if (it != peers_.end() && it->second.inflight > 0) --it->second.inflight;
     }
 
+    // The peer's link ended: a link id is not used again, so what is counted for it is of no use.
+    void forget(std::uint64_t peer) { peers_.erase(peer); }
+
     std::uint64_t inflight(std::uint64_t peer) const {
         const auto it = peers_.find(peer);
         return it == peers_.end() ? 0 : it->second.inflight;

@@ -36,6 +36,9 @@
 //   fiveshares   five shares of one miner on one job: a carrier and four
 //                receipts, each at full weight, the pay of five shares on five
 //                jobs; a sixth later, eighteen, a restart, a switch and back;
+//   keymap       a payee's keys are stored with a share of it, not with a login
+//                and not from the bodies of a carrier that is not placed; both
+//                nodes pay it from then on;
 //   weightfirst  more shares wait than a list takes: those that would weigh
 //                nothing in the next one go first, and so do those of a side
 //                branch that no later list can take, for its own depth or for
@@ -250,7 +253,8 @@
 //                those of objects no longer waiting first; 20,000 junk receipts;
 //   buckets      a full node's FC_GETBUCKETS: one assembly per (peer, at), a
 //                prefix assembled across frames P-53 - 1 s apart, a gap of
-//                P-53 + 1 s ends it and the late frame DROPs, 0 tokens;
+//                P-53 + 1 s ends it and the late frame DROPs, 0 tokens; the
+//                bytes counted for a link go with it;
 //   relaytok     the relay node (pathb_relay_node.hpp) over links delivered
 //                by hand: HELLO both ways and the catch-up headers first from
 //                position 0; per opcode 0x51 / 0x52 / 0x54 and 0x53 / 0x55
@@ -350,6 +354,9 @@
 //                one stays, watched;
 //   openstate    the open state at the best tip: its placements and
 //                their receipt bodies' wire bytes, against a sum by hand;
+//   statusmemory the memory line: its five figures in order, `-` for the first
+//                three where the C library does not tell; a block mapped by
+//                itself counts in big= alone;
 //   opendead     a legally dead placement in an open bin counts in the
 //                open state (6 of 6 placements, 2,382 B);
 //   statusperiod the status line's open state and liveness, computed once
@@ -758,6 +765,12 @@
 //                and on the sealed side carrier the same BAN and the same
 //                placement, windows and mmr_root; R - J_0 - 1 outside both
 //                view horizons;
+//   prunefloor   the prune step drops the placements of the bins that no
+//                judgement reaches any more, also where the root stays, not
+//                during a join attempt: beside a node that keeps them all,
+//                the same verdicts at the deepest forks, the same switch at
+//                the journal's base, the same chain mined, before and after
+//                a restart;
 //   eboldbranch  side carriers on R - J_0 and R - 1 settled before the
 //                prune: in the restarted node's tree only; a carrier on them
 //                DEFERs there (parked, not placed, no verdict);
@@ -859,6 +872,7 @@ struct PathbNodeTestAccess {
         n.pending_.erase_if([](const PendingReceipt&) { return true; });
     }
     static const HeaderIndex& headers(const PathbNode& n) { return *n.headers_; }
+    static const std::map<Hash32, XmrKeyRef>& refs(const PathbNode& n) { return *n.refs_; }  // the key references held
     static bool seen(const PathbNode& n, std::uint64_t p) { return n.seen_.count(p) != 0; }  // shown by a comparison
     static std::uint64_t max_settle_depth(const PathbNode& n) { return n.max_settle_depth_; }
     static std::size_t closed(const PathbNode& n) { return n.closed_.size(); }
@@ -932,6 +946,10 @@ struct PathbNodeTestAccess {
     }
     static bool amount_held(const PathbNode& n, const Hash32& tip, const Hash32& p_r) {
         return n.amounts_.count(std::make_pair(tip, p_r)) != 0;
+    }
+    // P-42: the bytes of buckets that node n still serves the peer in the minute of now_s.
+    static std::uint64_t buckets_left(PathbNode& n, std::uint64_t peer, std::uint64_t now_s) {
+        return n.budget_.remaining(peer, now_s);
     }
     // A body asked by a header page (FetchBodies) at time t.
     static void body_asked(PathbNode& n, const Hash32& id, std::uint64_t t) { n.bodies_asked_[id] = t; }
@@ -3793,6 +3811,7 @@ void buckets() {
         h.q.pop_front();
         fd = h[d].serve_getbuckets(a, req.frame, t2).frames;
     }
+    const std::uint64_t served = t2;
     bool all = fd.size() >= 3;
     std::size_t expired2 = 0;
     for (const auto& f : fd) {
@@ -3802,6 +3821,12 @@ void buckets() {
     }
     check(all && expired2 == 0 && h[a].open_assemblies() == 0,
           "buckets: " + std::to_string(fd.size()) + " frames P-53 - 1 s apart: no expiry, assembled whole");
+    const std::uint64_t left = pb::PathbNodeTestAccess::buckets_left(h[d], a, served);
+    h[d].disconnect(a);
+    const std::uint64_t after = pb::PathbNodeTestAccess::buckets_left(h[d], a, served);
+    check(left < after && after == h.bucket_policy->bytes_per_minute,
+          "buckets: the link ends: C counts nothing for it any more (" + std::to_string(left) + " bytes left before, "
+                  + std::to_string(after) + " after)");
 }
 
 // ---------------------------------------------------------------------------
@@ -5079,6 +5104,58 @@ void fiveshares() {
         check(j && none && live_of(h[a], miner, j->h) == LiveOf{5, 5 * j->d} && pay_of(h, a).same(pay_of(h, o)),
               "fiveshares: and back: each is placed once and counts, the pay is that of the node that never left");
     }
+}
+
+// keymap: the key references a node holds (a payee's two public keys, under the hash that rows and coinbases name). They
+// come with the shares it takes in and with nothing else:
+//   login  jobs for two payees that B never saw: its map stays as it was. The one's share is placed: both nodes hold its keys
+//          and their next blocks pay it alike; the other's is a receipt, and paid once a carrier took it;
+//   body   the bodies of a carrier that B does not place (on_body_set): taken, the map stays as it was; then that carrier's
+//          frame: placed, and its finder and the finder of the receipt in it are paid at B as at A.
+void keymap() {
+    using TA = pb::PathbNodeTestAccess;
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        h.tick_monero();
+        h.mine(i % 2 == 0 ? a : b, 1, 500 + i);
+    }
+    const auto knows = [&](std::size_t i, std::size_t payee) { return TA::refs(h[i]).count(net.ids[payee]) != 0; };
+    const auto pays = [&](std::size_t payee) {  // both nodes' next blocks, the same one
+        const PayOf x = pay_of(h, a), y = pay_of(h, b);
+        return x.same(y) && x.weight.count(net.ids[payee]) != 0;
+    };
+    // login
+    const std::size_t held = TA::refs(h[b]).size();
+    const std::optional<pb::PathbJob> j7 = h.job(b, 7, 510), j8 = h.job(b, 8, 511);
+    check(j7 && j8 && TA::refs(h[b]).size() == held && !knows(b, 7) && !knows(b, 8),
+          "keymap login: jobs for two new payees store no keys (" + std::to_string(TA::refs(h[b]).size()) + " held)");
+    const bool first = j7 && h[b].on_own_share(*j7, 510, pb::Hash32{}).action == pb::NodeAction::Placed;
+    h.pump();
+    check(first && knows(a, 7) && knows(b, 7) && pays(7), "keymap login: a share on the one's job is placed; both nodes pay it");
+    const bool second = j8 && h[b].on_own_share(*j8, 511, pb::Hash32{}).action == pb::NodeAction::Pending && knows(b, 8);
+    h.pump();
+    h.tick_monero();
+    const std::optional<pb::PathbJob> j11 = h.job(a, 11, 520);
+    const bool third = h.mine(a, 1, 521).action == pb::NodeAction::Placed;
+    check(second && third && pays(8), "keymap login: a share on the other's job is a receipt; the next carrier takes it, both pay it");
+    // body
+    h.cut = {{a, b}, {b, a}};
+    const bool waits = j11 && h[a].on_own_share(*j11, 520, pb::Hash32{}).action == pb::NodeAction::Pending;
+    const bool made = h.mine(a, 10, 530).action == pb::NodeAction::Placed;
+    h.q.clear();
+    h.cut.clear();
+    const pb::CarrierBodyV3 c = *h[a].bodies().get(h[a].tree().best().id);
+    const std::vector<std::uint8_t> frame = *pb::encode_fc_carrier(0, c, pb::kRuledLaneParams.r_max);
+    const std::size_t was = TA::refs(h[b]).size();
+    const bool taken = h[b].on_body_set(a, frame);
+    check(waits && made && c.carried.size() == 1 && taken && TA::refs(h[b]).size() == was && !knows(b, 10) && !knows(b, 11),
+          "keymap body: the bodies of a carrier that is not placed store no keys (" + std::to_string(was) + " held)");
+    const bool placed = h[b].on_carrier(a, frame).action == pb::NodeAction::Placed;
+    h.q.clear();
+    check(placed && knows(b, 10) && knows(b, 11) && pays(10) && pays(11) && !knows(a, 9) && !knows(b, 9),
+          "keymap body: the carrier placed: both nodes pay its finder and the finder of the receipt in it");
 }
 
 std::size_t count_keys(const MemoryKv& kv, const std::string& prefix) {
@@ -6408,6 +6485,163 @@ void ebedges() {
               "ebedges (J 64, L 4,000, D_net 100 x): the store restarts: root_pos() = base_pos() = L - J, no adopt bound; "
               "the never-restarted node's base_pos() R");
         if (b != SIZE_MAX) ebedges_at(h, b, t, sn.n, R, 0xEE00000, "ebedges (J 64, L 4,000, D_net 100 x) ");
+    }
+}
+
+// prunefloor (J 64, L 4,000, R = L - J; the Monero difficulty 100 x the default: the windows read sealed buckets far below
+// their open bins; no bin is sealed at the body floor, so the prune leaves the tree's root at position 0). f(L) = f(L, J) as
+// in ebrestart. Two nodes on one chain, one of them pruned while it runs, the other never:
+//   floor    after the step entry_floor() = f(L), above b0, though the root stays; as many placed ids as placements in the
+//            bins, fewer than before; the bins from f(L) on hold what the never-pruned node's hold;
+//   edges    ebedges_at, at two nodes of its own: carriers and late receipts at the deepest forks a view opens;
+//   switch   a heavier branch on R, the deepest place the journal rewinds to: at both the same step switches, as many
+//            receipts wait again, the same lane digest; then 24 positions mined by both, the same digest after each;
+//   attempt  a step inside a join attempt leaves the floor; the next one after it moves it to f of the tip;
+//   restart  a node with a store, pruned while it runs 24 positions later (nothing written), and the node restarted from
+//            that store: the floor and the bins the same; 24 positions more, two bins sealed: the never-pruned node's digest.
+void prunefloor() {
+    using namespace ebn;
+    using TA = pb::PathbNodeTestAccess;
+    static const KatNet net(kMonDiff * 100);
+    const std::uint64_t J = 64, L = 4000, R = L - J;
+    KatStoreNode sn(net, J);
+    store_chain(sn, L, 0xE7, 2, 1301);
+    const auto placed = [](const pb::PathbNode& n) { return n.store().view_at(n.tree().best().id).placement_count(); };
+    const auto whole = [&placed](const pb::PathbNode& n) {  // as many placed ids as placements in the bins
+        std::size_t in_bins = 0;
+        for (const auto& [bin, v] : n.store().placements_by_bin()) in_bins += v.size();
+        return in_bins == placed(n);
+    };
+    const auto bins_as = [](const pb::PathbNode& x, const pb::PathbNode& y) {  // from x's floor on
+        const pb::CarrierNode& tip = x.tree().best();
+        return same_bins(x.store(), y.store(), tip.id, x.store().entry_floor(), tip.H + P.fresh_max);
+    };
+    Harness h(net);
+    constexpr std::size_t t = 0, b = 1;  // never pruned; pruned while it runs
+    h.nodes.push_back(node_from(h, sn.n, J, t));
+    h.nodes.push_back(node_from(h, sn.n, J, b));
+    const std::size_t all = placed(h[b]);
+    const bool before = h[b].store().entry_floor() == 0 && whole(h[b]);
+    const pb::PathbNode::PruneReport p1 = h[b].prune(h.now);
+    const std::uint64_t f1 = h[b].store().entry_floor();
+    std::printf("  prunefloor: %zu placements, %zu after the step; entry_floor %llu (b0 %llu), root %llu\n", all,
+                placed(h[b]), (unsigned long long)f1, (unsigned long long)kLaneB0, (unsigned long long)p1.root);
+    check(before && p1.floors_set && p1.root == 0 && p1.first == 0 && f1 == floor_at(L, J) && f1 > kLaneB0
+                  && h[t].store().entry_floor() == 0,
+          "prunefloor floor: the root stays at position 0 and the entry floor moves to f(L) = " + std::to_string(f1));
+    check(whole(h[b]) && placed(h[b]) < all && placed(h[t]) == all && bins_as(h[b], h[t]),
+          "prunefloor floor: the placed ids go with their bins; the bins from the floor on are the never-pruned node's");
+    // edges: two nodes of their own, because the last carrier of ebedges_at leaves both of them stopped (it has no view)
+    {
+        Harness g(net);
+        g.nodes.push_back(node_from(g, sn.n, J, t));
+        g.nodes.push_back(node_from(g, sn.n, J, b));
+        const pb::PathbNode::PruneReport p = g[b].prune(g.now);
+        check(p.floors_set && g[b].store().entry_floor() == f1, "prunefloor edges: the same step at a second pair of nodes");
+        ebedges_at(g, b, t, sn.n, R, 0xEF00000, "prunefloor edges (J 64, L 4,000, D_net 100 x; pruned, not restarted) ");
+    }
+    // switch
+    {
+        KatNode side(sn.n);
+        pb::Hash32 on = *sn.n.store.best_at(R);
+        bool alike = h[b].store().base_pos() == R && h[t].store().base_pos() == R, switched = false;
+        std::uint64_t repended = 0;
+        for (std::uint64_t x = R + 1; x <= L + 12 && alike && !switched; ++x) {
+            const pb::CarrierBodyV3 c = carrier_on(side, on, h_pos(x), {}, 1 + x % 3, 0xEF80000 + x);
+            const bool built = admit_place(side, c, pb::CarrierRole::Closure).placed;
+            const std::vector<std::uint8_t> fr = frame_of(c);
+            const pb::NodeEventResult rt = TA::settle(h[t], 7, fr, TA::admit_closure(h[t], 7, fr));
+            const pb::NodeEventResult rb = TA::settle(h[b], 7, fr, TA::admit_closure(h[b], 7, fr));
+            switched = rt.action == pb::NodeAction::Switched;
+            alike = built && (switched || rt.action == pb::NodeAction::SideBranch) && rb.action == rt.action
+                    && rb.repended == rt.repended && rb.lost == rt.lost;
+            repended = rb.repended;
+            on = pb::receipt_id(c.own);
+        }
+        const auto waiting = [](const pb::PathbNode& n) {
+            std::set<pb::Hash32> out;
+            for (const pb::PendingReceipt* r : n.pending().all()) out.insert(r->id);
+            return out;
+        };
+        std::printf("  prunefloor: the branch on R leads at %llu, %llu receipts wait again\n",
+                    (unsigned long long)h[b].tree().best().pos, (unsigned long long)repended);
+        check(alike && switched && repended > 0 && h[b].tree().best().id == on && waiting(h[b]) == waiting(h[t])
+                      && h[b].lane_digest() == h[t].lane_digest() && whole(h[b]) && bins_as(h[b], h[t]),
+              "prunefloor switch: from the journal's base both nodes switch at the same share, the same receipts wait again ("
+                      + std::to_string(repended) + "), the same lane digest");
+    }
+    check(!h[b].poisoned() && !h[t].poisoned(), "prunefloor switch: both nodes run on");
+    TA::clear_pending(h[b]);  // the chain's own receipts are a scaffold's, without a coinbase: no carrier takes them
+    TA::clear_pending(h[t]);
+    h.q.clear();
+    h.mon_tip = h_pos(L);
+    bool same = true;
+    for (std::uint32_t i = 0; i < 24 && same; ++i) {
+        if (i % 12 == 0) h.mon_tip += 1;
+        same = h.mine(i % 2 == 0 ? b : t, i % 3, 920 + i).action == pb::NodeAction::Placed
+               && h[b].lane_digest() == h[t].lane_digest();
+    }
+    check(same && h[b].alarms().count() == h[t].alarms().count(),
+          "prunefloor switch: 24 positions mined by both after it: the same lane digest after each, no alarm more");
+    // attempt
+    {
+        const std::uint64_t f2 = floor_at(h[b].store().tip_pos(), J);
+        (void)h.mine(t, 0, 950, false);  // a tip that b does not hold
+        h.q.clear();
+        KatTransport tr(h, b);
+        tr.fake = [](std::uint64_t, const std::vector<std::uint8_t>&) { return std::vector<std::vector<std::uint8_t>>{}; };
+        std::size_t inside = 0;
+        bool stood = true;
+        tr.on_request = [&] {
+            ++inside;
+            const pb::PathbNode::PruneReport in = h[b].prune(h.now);
+            stood = stood && h[b].attempting() && !in.floors_set && h[b].store().entry_floor() == f1;
+        };
+        h[b].set_join_transport(&tr);
+        (void)h.hello(b, t);
+        const bool offered = h[b].offer_empty_store_tip(t);
+        const pb::JoinStep st = h[b].run_join();
+        h[b].set_join_transport(nullptr);
+        check(offered && st.report && !st.switched && inside > 0 && stood && f2 > f1,
+              "prunefloor attempt: the prune step inside a join attempt leaves the entry floor (" + std::to_string(inside)
+                      + " step(s))" + (st.report ? ": " + rep_desc(*st.report) : std::string()));
+        const pb::PathbNode::PruneReport p2 = h[b].prune(h.now);
+        check(p2.floors_set && p2.root == 0 && h[b].store().entry_floor() == f2 && whole(h[b]) && bins_as(h[b], h[t]),
+              "prunefloor attempt: the step after it moves the floor to f of the tip, " + std::to_string(f2));
+    }
+    // restart
+    {
+        Harness g(net);
+        const std::size_t k = load_node(g, sn.kv, g.config(kat_table(net), true, J));
+        const std::size_t u = g.nodes.size();
+        g.nodes.push_back(node_from(g, sn.n, J, u));  // never pruned
+        g.mon_tip = h_pos(L);
+        const auto mined = [&](std::uint32_t from, std::uint32_t n) {
+            bool ok = true;
+            for (std::uint32_t i = from; i < from + n && ok; ++i) {
+                if (i % 12 == 0) g.mon_tip += 1;
+                ok = g.mine(i % 2 == 0 ? k : u, i % 3, 960 + i).action == pb::NodeAction::Placed;
+                for (const std::unique_ptr<pb::PathbNode>& x : g.nodes) ok = ok && x->lane_digest() == g[u].lane_digest();
+            }
+            return ok;
+        };
+        const bool ran = mined(0, 24);
+        const std::uint64_t f0 = g[k].store().entry_floor();
+        const pb::PathbNode::PruneReport p = g[k].prune(g.now);
+        const std::uint64_t f = floor_at(L + 24, J);
+        MemoryKv kv = *g.kvs.back();
+        pb::StoreFault fault = pb::StoreFault::None;
+        const std::size_t r = reload_node(g, kv, J, &fault);
+        const bool up = r != SIZE_MAX;
+        check(ran && up && p.floors_set && !p.written && p.root == 0 && f0 == floor_at(L, J) && f > f0
+                      && g[k].store().entry_floor() == f && g[r].store().entry_floor() == f && whole(g[k]) && whole(g[r])
+                      && bins_as(g[k], g[u]) && bins_as(g[r], g[u]),
+              "prunefloor restart: pruned while it runs, and restarted from its store: the entry floor " + std::to_string(f)
+                      + " and the never-pruned node's bins from it on");
+        const std::uint64_t sealed = g[u].store().head().leaf_count;
+        check(up && mined(24, 24) && g[u].store().head().leaf_count == sealed + 2 && g[k].alarms().count() == 0
+                      && g[r].alarms().count() == 0,
+              "prunefloor restart: 24 positions more by both, two bins sealed: the never-pruned node's lane digest after each");
     }
 }
 
@@ -9181,6 +9415,12 @@ void relayrxbind2() {
     std::string esc;
     std::uint64_t placed_at_fail = 0, walk_before = 0;
     bool sa1_at_fail = false, captured = false;
+    // the keys of sa2's finder and of u's, whose shares stand on this branch first
+    const auto keys_of_branch = [&] {
+        const auto& refs = pb::PathbNodeTestAccess::refs(h[x.node]);
+        return refs.count(net.ids[2]) + refs.count(net.ids[6]);
+    };
+    std::size_t keys_unplaced = 0;
     try {
         w.connect(a.node, x.node);
         w.run();
@@ -9192,6 +9432,7 @@ void relayrxbind2() {
         walk_before = st.walk_placed.load();
         // sa2's body set into X's index (as A's reply would put it), then sa1's body set
         const bool injected = h[x.node].on_body_set(a.node + 1, *pb::encode_fc_carrier(0, *h[a.node].bodies().get(sa2), 16));
+        keys_unplaced = keys_of_branch();
         const bool both = sets.size() == 1 && injected && h[x.node].tree().find(sa1) == nullptr;
         if (!both) {
             w.edit = nullptr;
@@ -9223,6 +9464,9 @@ void relayrxbind2() {
                   && h[x.node].tree().best().id == c && st.strikes.load() == 0 && st.bans.load() == 0,
           "relayrxbind2: one walk placed a walked carrier, then the bind of the next failed on RandomX: the placed one kept "
           "and counted, the failure counted; the re-run places the rest and the tip");
+    check(keys_unplaced == 0 && keys_of_branch() == 2,
+          "relayrxbind2: sa2's body set stores no keys while sa2 is not placed (" + std::to_string(keys_unplaced)
+                  + " of 2); placed, its finder's and its receipt's are held (" + std::to_string(keys_of_branch()) + ")");
 }
 
 
@@ -20256,6 +20500,46 @@ void statustime() {
     check(parsed && inside && rising,
           "statustime: three time lines on the system relay clock parse whole, each inside the system clock's unix-ms "
           "bracket, and rise");
+}
+
+// statusmemory: the status block's memory line (serve_pathb prints it after `open-state:`): each figure at its name, whole
+// above 4 GB; `-` for the heap's three where the C library does not tell them, the caches' two all the same. On glibc a
+// block above the largest size that stays on the heap is mapped by itself: big= rises by it, in-use= and held= do not. The
+// block is not written to. A sanitizer's own heap is not the C library's: no figure is asked for there.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define PATHB_KAT_OWN_HEAP 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define PATHB_KAT_OWN_HEAP 1
+#endif
+#endif
+void statusmemory() {
+    const std::string full = pb::memory_line(pb::HeapFigures{5000000001ULL, 6000000002ULL, 7000000003ULL}, 4, 5);
+    const std::string none = pb::memory_line(std::nullopt, 4, 5);
+    check(full == "  memory: in-use=5000000001 held=6000000002 big=7000000003 windows=4 keys=5",
+          "statusmemory: the five figures at their names (" + full + ")");
+    check(none == "  memory: in-use=- held=- big=- windows=4 keys=5",
+          "statusmemory: without the C library's figures `-` for the heap's three (" + none + ")");
+    const std::optional<pb::HeapFigures> before = pb::heap_figures();
+#if defined(PATHB_KAT_OWN_HEAP)
+    std::printf("  statusmemory: a sanitizer's heap, not read; told %d\n", before ? 1 : 0);
+#else
+    // twice glibc's largest threshold for a block mapped by itself (4 MB x sizeof(long), its malloc's
+    // DEFAULT_MMAP_THRESHOLD_MAX)
+    constexpr std::size_t kBlock = std::size_t{2} * 4 * 1024 * 1024 * sizeof(long);
+    char* volatile block = new char[kBlock];
+    const std::optional<pb::HeapFigures> after = pb::heap_figures();
+    delete[] block;
+    if (!before || !after) {
+        std::printf("  statusmemory: this C library does not tell\n");
+        return;
+    }
+    std::printf("  statusmemory: %s\n  statusmemory: %s\n", pb::memory_line(before, 0, 0).c_str(),
+                pb::memory_line(after, 0, 0).c_str());
+    check(after->big >= before->big + kBlock && after->held < before->held + kBlock && after->in_use < before->in_use + kBlock
+                  && after->in_use > 0 && after->in_use <= after->held,
+          "statusmemory: a block mapped by itself counts in big= alone, and what is in use is not more than what is held");
+#endif
 }
 
 // statusdoor: the status block's receipts line: what waits for a carrier, since how many Monero blocks, and what went over
@@ -37189,6 +37473,7 @@ int main(int argc, char** argv) {
                                 {"m23", m23, 0},
                                 {"restart", restart, 1},
                                 {"fiveshares", fiveshares, 0},
+                                {"keymap", keymap, 0},
                                 {"weightfirst", weightfirst, 1},
                                 {"n5", n5, 0},
                                 {"hold", hold_kind2, 0},
@@ -37378,6 +37663,7 @@ int main(int argc, char** argv) {
                                 {"ebraise", ebraise, 70, "prune_chain"},
                                 {"ebraisewire", ebraisewire, 20, "prune_chain"},
                                 {"ebedges", ebedges, 25, "prune_chain"},
+                                {"prunefloor", prunefloor, 25},  // an estimate from ebedges, whose second chain it grows
                                 {"eboldbranch", eboldbranch, 18, "prune_chain"},
                                 {"ebratchet", ebratchet, 12, "prune_chain"},
                                 {"below", below, 111},
@@ -37520,6 +37806,7 @@ int main(int argc, char** argv) {
                                 {"statustime", statustime, 0},
                                 {"statusroots", statusroots, 0},
                                 {"statusdoor", statusdoor, 0},
+                                {"statusmemory", statusmemory, 0},
                                 {"launchwait", launchwait, 0},
                                 {"launchsign", launchsign, 0},
                                 {"first_share_rows", first_share_rows, 0},

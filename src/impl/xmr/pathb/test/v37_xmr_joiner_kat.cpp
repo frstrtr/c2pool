@@ -1694,6 +1694,11 @@ void candidates() {
         bool none12 = true;
         for (const auto& x : q.pairs()) none12 = none12 && x.server != 12;
         check(none12 && q.size() == 7, "P-52: an excluded server's pairs and later offers are dropped");
+        q.exclude(13);
+        const bool both = q.excluded(12) && q.excluded(13);
+        q.disconnect(12);
+        check(both && !q.excluded(12) && q.excluded(13) && q.size() == 6,
+              "P-52: an exclusion ends with its server's link, and no other one");
     }
     JoinNet net(900);
     KatNode a(net, kJ0);

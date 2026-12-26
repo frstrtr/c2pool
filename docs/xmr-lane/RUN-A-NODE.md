@@ -965,6 +965,7 @@ The lines to watch:
 | `follower: rows= recorded= events ...` | the Monero chain index |
 | `wire RPC to monerod: TOTAL=0` | monerod RPC calls made. It stays 0 in this setup. |
 | `run-node: <binary> <flags>` | printed once by `run-node.sh`: the exact command it started (package installs) |
+| `memory: in-use= held= big= windows= keys=` | the node's memory in bytes: what its heap uses, what the heap holds for that, the large blocks beside the heap (RandomX among them, unless it has large pages), and two caches that fill for some time after a start and then keep their size (`-`: the system does not tell) |
 | `memguard[<pid>]: watching, stop threshold ...` | memguard is running. `sending SIGINT (clean stop)` means the machine ran low on memory and memguard stopped the node. |
 
 `floor-left-out-work` on the `window:` line is the work those addresses would
