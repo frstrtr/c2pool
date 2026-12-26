@@ -77,9 +77,11 @@
 //        on it is answered "Stale share", and one on a younger job is OK. A job
 //        the source dropped before the session was given its next one: "Stale
 //        share" too.
-//   SR16 a job that goes while 24 good shares on it wait in the listener's
-//        queue: each is answered "Stale share" without a hash and gives its
-//        token back, so the next good share, on the next job, is OK: no ban.
+//   SR16 a job whose time passes while 24 good shares on it wait in the
+//        listener's queue: they hold it, so each is hashed, answered OK and
+//        counted. It goes with the last of them: a share on it that comes then
+//        is answered "Stale share" without a hash, and the next good share, on
+//        the next job, is OK: no ban.
 //   SF1  five shares of one miner on one job over one connection, five
 //        nonces, the template replaced after the second: each is answered OK
 //        and reaches the sink on that job; so does a sixth when three
@@ -91,8 +93,10 @@
 // Nonzero exit on any failure.
 // ===========================================================================
 #include <arpa/inet.h>
+#include <linux/sockios.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -312,6 +316,13 @@ bool comes_true(Pred p) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     return p();
+}
+// All that `fd` sent is in the listener's socket: its side has confirmed every byte (as in v37_xmr_stratum_dos_kat).
+bool arrived(int fd) {
+    return comes_true([&] {
+        int left = -1;
+        return ::ioctl(fd, SIOCOUTQ, &left) == 0 && left == 0;
+    });
 }
 std::string job_id_of(const std::string& line) {
     const std::string k = "\"job_id\":\"";
@@ -1203,6 +1214,7 @@ int main() {
         for (std::uint32_t i = 0; i < 24; ++i) many += submit_line(10 + i, ja, 100 + i) + (i < 23 ? "\n" : "");   // the burst
         send_line(b, submit_line(3, jb, 2));
         send_line(a, many);
+        held = held && arrived(b) && arrived(a);   // before the second verification ends
         v16.allow(2);
         held = held && comes_true([&] { return v16.hashes.load() == 3; }) && L16.stats().submits == 27;
         // the job goes at the source: four newer ids give a job each, and its time passes
@@ -1217,19 +1229,25 @@ int main() {
         next();
         v16.allow(-1);
         const std::string first = read_line(a, 3000);
-        int stale = 0;
-        for (int i = 0; i < 24; ++i) stale += read_line(a, 3000).find("Stale share") != std::string::npos ? 1 : 0;
-        const int hashed = v16.hashes.load();
+        int ok = 0;
+        for (int i = 0; i < 24; ++i) ok += read_line(a, 3000).find("\"status\":\"OK\"") != std::string::npos ? 1 : 0;
+        const int hashed = v16.hashes.load(), counted = s16.counted.load();
+        send_line(a, submit_line(40, ja, 200));   // the same job, now that no share holds it
+        const std::string late = read_line(a, 3000);
+        const int hashed_late = v16.hashes.load() - hashed;
         L16.notify_new_template();
         const std::string fresh = job_id_of(read_line(a, 3000));
         send_line(a, submit_line(50, fresh, 500));
         const std::string r50 = read_line(a, 3000);
         const auto st = L16.stats();
-        check("SR16 24 good shares whose job goes while they wait in the queue are answered \"Stale share\" without a hash and "
-              "keep their tokens: the next good share, on the next job, is OK, no ban",
-              !ja.empty() && !jb.empty() && held && ok_to(first, 2) && stale == 24 && hashed == 3 && !fresh.empty() &&
-                  ok_to(r50, 50) && st.submits_over_budget == 0 && st.bans == 0 && st.closed == 0,
-              "stale " + std::to_string(stale) + ", hashed " + std::to_string(hashed) + ", r50='" + r50.substr(0, 60) +
+        check("SR16 24 good shares whose job goes while they wait in the queue hold it: each is hashed, answered OK and counted; "
+              "one that comes on it after them is answered \"Stale share\" without a hash; the next, on the next job, is OK, no ban",
+              !ja.empty() && !jb.empty() && held && ok_to(first, 2) && ok == 24 && hashed == 27 && counted == 27 &&
+                  late.find("\"id\":40,") != std::string::npos && late.find("Stale share") != std::string::npos &&
+                  hashed_late == 0 && !fresh.empty() && ok_to(r50, 50) && st.submits_over_budget == 0 && st.bans == 0 &&
+                  st.closed == 0,
+              "ok " + std::to_string(ok) + ", hashed " + std::to_string(hashed) + ", counted " + std::to_string(counted) +
+                  ", late='" + late.substr(0, 90) + "' hashed " + std::to_string(hashed_late) + ", r50='" + r50.substr(0, 60) +
                   "' over " + std::to_string(st.submits_over_budget));
         ::close(a);
         ::close(b);
