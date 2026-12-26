@@ -476,6 +476,8 @@ enum class WalkVerdict : std::uint8_t {
 struct WalkResult {
     WalkVerdict v = WalkVerdict::Boundary;
     std::uint64_t f = 0;      // the fork position of t's branch with c's chain
+    std::uint64_t f_least = 0;  // the least fork that the passing path reads: f, those of the branches that its carried
+                                // lists enter, and theirs. No verdict reads it. 0: no pass
     std::uint64_t pos_t = 0;  // pos(t) on the passing path
     bool claim_based = false; // decided while an unbound header was walked
     Hash32 fetch{};
@@ -506,6 +508,7 @@ public:
         switch (r.kind) {
             case Kind::Pass:
                 out.f = r.st->f;
+                out.f_least = r.st->f_least;
                 out.pos_t = r.st->pos;
                 out.d_tip = below_root(r.st->pos + 1) ? 0 : d_after(r.st);
                 if (r.st->on_chain) {
@@ -542,6 +545,7 @@ private:
         const State* parent = nullptr;   // the walked node below (nullptr: the parent lies on c's chain)
         std::uint64_t pos = 0;
         std::uint64_t f = 0;             // the fork with c's chain
+        std::uint64_t f_least = 0;       // the least fork read on the path up to here (WalkResult::f_least)
         std::uint64_t h = 0;
         std::uint64_t H = 0;
         std::uint64_t d = 0;
@@ -757,6 +761,7 @@ private:
                 s.on_chain = true;
                 s.pos = n.pos;
                 s.f = n.pos;
+                s.f_least = n.pos;
                 s.h = n.h;
                 s.H = n.H;
                 s.d = n.d;
@@ -783,6 +788,7 @@ private:
             s.parent = pr.st->on_chain ? nullptr : pr.st;
             s.pos = n.pos;
             s.f = pr.st->f;
+            s.f_least = pr.st->f_least;
             s.h = n.h;
             s.H = n.H;
             s.d = n.d;
@@ -881,6 +887,7 @@ private:
             s.parent = ps.on_chain ? nullptr : &ps;
             s.pos = ps.pos + 1;
             s.f = ps.on_chain ? ps.pos : ps.f;
+            s.f_least = ps.f_least;
             s.h = y.height;
             s.H = record_height(ps.H, y.height);
             s.d = f.d;
@@ -968,6 +975,7 @@ private:
         if (r.st->on_chain) return ret(r);  // a tip on c's chain is not touched
         if (closure_fork_deferred(own_.pos(), r.st->f, env_.j0)) return ret(fail(Kind::Closure));
         f.s->nested.push_back(r.st);
+        f.s->f_least = std::min(f.s->f_least, r.st->f_least);
         return ret(r);
     }
 
