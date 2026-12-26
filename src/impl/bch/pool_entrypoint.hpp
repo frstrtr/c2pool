@@ -1523,11 +1523,41 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                     static_cast<uint64_t>(std::time(nullptr)),
                     bch::found_block_ledger::kChainLabel, miner, hash_hex,
                     mi->get_network_difficulty(),
-                    /*share_difficulty=*/0.0, pool_hr, subsidy);
+                    /*share_difficulty=*/0.0, pool_hr, subsidy,
+                    core::MiningInterface::BlockAuthorship::this_node);
                 mi->schedule_block_verification(hash_hex);
                 if (!reached_network)
                     LOG_WARNING << "[BCH-POOL] recorded found block height=" << height
                                 << " that reached NO network sink";
+            });
+
+        //   (c) a block found by ANY node of the pool: the tracker fires
+        //       m_on_block_found for every verified share that meets the BCH
+        //       block target, and NodeImpl hands its row (row_from_share,
+        //       dashboard_found_block.hpp) to this recorder. The recorder runs
+        //       under the tracker lock, so it only posts: record_found_block
+        //       takes the ledger's lock and writes found_blocks_db on the
+        //       io_context. A block of this node's own miners is recorded by
+        //       (a) as well, as this node's; (hash, chain) dedups and the
+        //       authorship only climbs, so it stays this node's in any order.
+        //       Rows of block shares verified before this line are held by
+        //       the node and handed over here.
+        node.set_found_block_recorder(
+            [&ioc, mi](const bch::dashboard::FoundBlockRow& row) {
+                boost::asio::post(ioc, [mi, row] {
+                    const double live = mi->get_network_difficulty();
+                    mi->record_found_block(
+                        row.height, row.block_hash, row.timestamp,
+                        bch::found_block_ledger::kChainLabel, row.miner, row.share_hash,
+                        row.network_difficulty > 0.0 ? row.network_difficulty : live,
+                        row.share_difficulty, /*pool_hashrate=*/0.0, row.subsidy,
+                        core::MiningInterface::BlockAuthorship::sharechain_peer,
+                        /*height_from_block=*/row.height != 0);
+                    mi->schedule_block_verification(row.share_hash);
+                    LOG_INFO << "[BCH-POOL] pool block from the share chain: height="
+                             << row.height << " hash=" << row.share_hash.substr(0, 16)
+                             << " miner=" << (row.miner.empty() ? "?" : row.miner);
+                });
             });
 
         // The block's OWN difficulty and time, by hash, off the embedded
