@@ -43,8 +43,12 @@
 //   timeout, a short FC_HEADERS / FC_GETCARRIER reply; the pair to the end of
 //   the queue); the server contradicting itself (excluded); a span carrier
 //   that cannot be placed with nothing left to fetch (excluded).
-//   Candidates (E-77 as ruling 45 amends it): the first completed attempt is
-//   adopted; a completed candidate replaces the adopted chain when its work
+//   Candidates (E-77 as ruling 45 amends it): a node without a chain compares
+//   the chains of its servers before it takes one (Joiner, pathb_join_wait.hpp):
+//   the best completed one is kept in memory and adopted once, when no server
+//   it waits for is left (a caller that names no server: the first completed
+//   attempt is adopted);
+//   a completed candidate replaces the adopted chain when its work
 //   bound by computed S1.3 #9 at the Monero heights from h_f up is greater
 //   (equal: the lower tip id), h_f = the greater of the two bound parts'
 //   lowest heights. The attempt order is a queue of (candidate, server)
@@ -78,6 +82,7 @@
 #include "pathb_bucket_wire.hpp"
 #include "pathb_emission.hpp"  // kHf16
 #include "pathb_headers_first.hpp"  // side_work_wins
+#include "pathb_join_wait.hpp"
 #include "pathb_joiner.hpp"
 
 namespace c2pool::xmr::pathb {
@@ -197,7 +202,27 @@ public:
         (void)want_bodies;
         (void)timeout_s;
     }
+    // The time this link's server took since the last call, in ms (ServerClock): its requests, each from the send to the
+    // reply, or to the abandon timeout's end where none came, and the waits for its bucket window. 0: not measured.
+    virtual std::uint64_t take_spent_ms() { return 0; }
+    // What this link's server has left on its clock, in ms, for the requests that follow (nullopt: it has no clock). It runs
+    // from a request's send while the reply comes, and where it ends no other request is sent. A header or body reply that
+    // is open there is heard to its end: one frame, or at most one an id asked, each within the abandon timeout of the one
+    // before. A bucket reply has no last frame: it ends there, with the frames that came. A link that measures no time
+    // ignores it.
+    virtual void set_left_ms(std::optional<std::uint64_t> left) { (void)left; }
 };
+
+// What `ask` asks of the link, its time on its server's clock (none: no limit), a request still open included.
+template <class Ask>
+auto on_clock(JoinLink& link, ServerClock* clock, std::uint64_t timeout_s, Ask&& ask) {
+    if (clock == nullptr) return ask(link);
+    link.set_left_ms(clock->left_ms(timeout_s));
+    auto r = ask(link);
+    link.set_left_ms(std::nullopt);
+    clock->spent_ms += link.take_spent_ms();
+    return r;
+}
 
 // ---------------------------------------------------------------------------
 // The serving side of a join (P-51, policy, the flags of S4w-a): what a
@@ -311,6 +336,11 @@ struct JoinInputs {
     // FB_GETCTX of a Monero block from any peer into the follower within the
     // timeout (data any peer may serve); true: now held.
     std::function<bool(const Hash32& id, std::uint64_t timeout_s)> fetch_context;
+    // A comparison before the first adoption (JoinServers) reads these: the time in ms (unset: it stands still), and
+    // whether the node's Monero view is level (unset: it is). A block that view does not have yet is the node's own
+    // lack: what it costs is on no server's clock.
+    std::function<std::uint64_t()> now_ms;
+    std::function<bool()> monero_level;
 };
 
 // ---------------------------------------------------------------------------
@@ -1038,6 +1068,19 @@ public:
         drop_server(server);
         for (auto it = known_.begin(); it != known_.end();) it = it->second == server ? known_.erase(it) : std::next(it);
     }
+    // A comparison before the first adoption leaves its pairs where they stand, so the order of offer stays:
+    // the queued pair, its marks changed (a pair gone meanwhile stays gone); a pair put back, whose server is compared
+    // again; a server's pairs, their verdict given, not offered again on this link.
+    void update(const Pair& p) {
+        for (Pair& q : q_)
+            if (q.candidate == p.candidate && q.server == p.server) q = p;
+    }
+    void put_back(const Pair& p) {
+        for (const Pair& q : q_)
+            if (q.candidate == p.candidate && q.server == p.server) return;
+        requeue(p);
+    }
+    void judged(std::uint64_t server) { drop_server(server); }
     bool excluded(std::uint64_t server) const { return excluded_.count(server) != 0; }
     std::size_t size() const noexcept { return q_.size(); }
     const std::deque<Pair>& pairs() const noexcept { return q_; }
@@ -1066,6 +1109,8 @@ enum class AttemptEnd : std::uint8_t {
     OutOfScope,     // 3.3 step 2a: L held by A, or forking above A's x1 and at or above its base: dropped
     Known,          // 3.3a (5): a completed candidate that did not replace A: dropped
     NodeInternal,   // a RandomX failure inside the attempt (node-internal): the end, a local alarm, no token, re-queued
+    Lesser,         // a comparison before the first adoption: its headers, or its completed chain, count no more than the
+                    // best chain so far
 };
 
 inline constexpr const char* attempt_end_name(AttemptEnd e) noexcept {
@@ -1079,6 +1124,7 @@ inline constexpr const char* attempt_end_name(AttemptEnd e) noexcept {
         case AttemptEnd::OutOfScope: return "OutOfScope";
         case AttemptEnd::Known: return "Known";
         case AttemptEnd::NodeInternal: return "NodeInternal";
+        case AttemptEnd::Lesser: return "Lesser";
     }
     return "?";
 }
@@ -1117,6 +1163,9 @@ struct AttemptReport {
     Missing unresolved_cause = Missing::MoneroBlock;  // its cause: MoneroBlock (a P_r), MissingWeights (a held block's)
     bool side_unserved = false;            // NotServed on a side-headers reply with no header: the pair waits for a
                                            // new candidate of its server
+    bool clock_spent = false;              // NotServed: a server's clock is spent (ServerClock), nothing more was asked
+    std::vector<std::uint64_t> at_fault;   // more than one server was asked: those whose own bytes failed; of an end that
+                                           // excludes, the last one (none: `server`)
     std::unique_ptr<JoinedState> state;    // Completed: the attempt's state
 };
 
@@ -1142,31 +1191,117 @@ inline bool header_path_ok(const JoinInputs& in, const CarrierHeader& h) {
 
 }  // namespace join_detail
 
+// One FC_GETHEADERS page: at most N_rt headers, so no page asks below the server's P-51 header floor x0(L') - N_rt (every
+// position the span scan needs lies at or above x0 - 1).
+inline std::uint64_t join_header_page(const JoinInputs& in) {
+    return std::min<std::uint64_t>(std::max<std::uint64_t>(1, in.journal_depth), join_n_rt(in.p));
+}
+// What one FC_HEADERS frame can carry of whole headers at their maximum size: its head at frame version 0x02 is
+// FH | u64 first_pos | u16 n (E-86).
+inline std::uint64_t join_frame_fit(const JoinInputs& in) {
+    const std::uint64_t max_header = 1 + in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
+    const std::uint64_t room =
+            in.headers_frame_bytes > kJoinHeadersFrameHead ? in.headers_frame_bytes - kJoinHeadersFrameHead : 0;
+    return std::max<std::uint64_t>(1, room / max_header);
+}
+// The header requests of the smallest span, N_rt + join_span positions, at the least a page brings.
+inline std::uint64_t join_first_requests(const JoinInputs& in) {
+    return ceil_div(join_n_rt(in.p) + join_span(in.p, kSealDepth), std::min(join_header_page(in), join_frame_fit(in)));
+}
+
 class JoinAttempt {
 public:
+    // A server the attempt asks: its link, and its clock in a comparison before the first adoption (none: no limit).
+    struct Source {
+        JoinLink* link = nullptr;
+        ServerClock* clock = nullptr;
+        bool out = false;  // it missed a reply or sent bytes that failed: not asked again in this attempt
+    };
+    // The best chain of such a comparison: its counted work, its tip and its header list.
+    struct Best {
+        const BoundWork* work = nullptr;
+        Hash32 tip{};
+        const JoinAttempt* list = nullptr;
+    };
+
     JoinAttempt(const JoinInputs& in, JoinLink& link, std::uint64_t timeout_s, const AdoptedChain* adopted,
                 std::function<void(JoinedState&, std::uint64_t)> on_step = {})
-        : in_(in), link_(link), timeout_(timeout_s), a_(adopted), on_step_(std::move(on_step)),
+        : in_(in), src_{Source{&link}}, timeout_(timeout_s), a_(adopted), on_step_(std::move(on_step)),
           jb_(in.b0, in.p.open_bins, in.bucket_frame_bytes, in.chain_id) {}
 
     AttemptReport run(const Hash32& candidate) {
-        rep_.server = link_.peer();
-        rep_.candidate = candidate;
-        st_ = std::make_unique<JoinedState>(in_, link_.peer());  // its own tree, store, AR, index and caches
-        if (!fetch_top()) return finish();
-        // 3.3 step 2a: L held by A ends the attempt before any further fetch (any node of A's tree)
-        if (a_ != nullptr && rep_.L != 0 && a_->holds(rep_.tip)) return end(AttemptEnd::OutOfScope, "L held by A");
-        if (known_ && known_(rep_.tip)) return end(AttemptEnd::Known, "a completed candidate not attempted again");
-        if (!scope_on_page()) return finish();  // the fork of L with A's best chain, from the first reply on
-        if (!bounds()) return finish();  // pages headers to the retarget-prefix start x0(L') - N_rt (the retarget-prefix floor)
-        if (a_ != nullptr && !in_scope()) return finish();  // no candidate header on A's chain down to that floor
-        if (!build()) return finish();
-        if (!replay()) return finish();
-        st_->claims().set_phase(JoinClaims::Phase::AfterL);
-        rep_.end = AttemptEnd::Completed;
-        rep_.state = std::move(st_);
-        return std::move(rep_);
+        if (std::optional<AttemptReport> ended = read_headers(candidate)) return std::move(*ended);
+        return read_bodies();
     }
+
+    // ---- a comparison before the first adoption: the attempt in two turns ----
+    // The headers' turn, against the best chain so far (its work nullptr: none yet), on `clock`. nullopt: the list is held
+    // (its prefix below x0 - N_rt perhaps not: prefix), each header of its span hashed and at its window's difficulty, and it
+    // counts more than the best, or nothing can be said of it from headers; it waits for its bodies' turn. Else the attempt's
+    // end; Lesser: no body was asked, and the list stays for a later comparison (stated, tip), its prefix perhaps not read.
+    std::optional<AttemptReport> headers_turn(const Hash32& candidate, ServerClock& clock, const Best& best) {
+        src_.front().clock = &clock;
+        best_ = best;
+        compares_ = true;
+        std::optional<AttemptReport> ended = read_headers(candidate);
+        if (!ended && !proven()) ended = finish();
+        if (!ended) clock.list(served_, rest_requests());
+        if (!ended || ended->end == AttemptEnd::Lesser) {
+            const AttemptReport& r = ended ? *ended : rep_;
+            kept_ = Kept{candidate, r.L, r.tip, r.span, r.a_profile, r.a_profile_read};
+        }
+        st_.reset();
+        best_ = Best{};  // the caller's: it can change before the next turn
+        return ended;
+    }
+    // The bodies' turn of a held list, from `sources`: its own server first, then those that showed the same headers.
+    AttemptReport bodies_turn(std::vector<Source> sources) {
+        src_ = std::move(sources);
+        cur_ = 0;
+        side_ = 0;
+        rep_ = AttemptReport{};
+        rep_.server = link().peer();
+        rep_.candidate = kept_.candidate;
+        rep_.L = kept_.L;
+        rep_.tip = kept_.tip;
+        rep_.span = kept_.span;
+        rep_.a_profile = kept_.a_profile;
+        rep_.a_profile_read = kept_.a_profile_read;
+        st_ = std::make_unique<JoinedState>(in_, rep_.server);
+        jb_ = JoinBuckets(in_.b0, in_.p.open_bins, in_.bucket_frame_bytes, in_.chain_id);
+        claimed_s_.clear();
+        span_s_done_.clear();
+        AttemptReport r = prefix() ? read_bodies() : finish();
+        span_bodies_.clear();
+        sent_by_.clear();
+        st_.reset();
+        return r;
+    }
+    // The work the finished attempt will count, from the headers alone: those above x1 (a young chain: all), each at its
+    // Monero height with the difficulty it states. The replay takes a carrier at no other difficulty (row #8), so the sum of
+    // the stated ones bounds the finished one from above before a hash is computed.
+    BoundWork stated() const { return stated_work(kept_.span); }
+    const Hash32& tip() const noexcept { return kept_.tip; }
+    std::uint64_t top() const noexcept { return lo_pos_ + hdr_.size() - 1; }  // L, of a held list
+    // The lowest position its attempt counts, and the lowest whose body it reads.
+    std::uint64_t counted_from() const noexcept { return kept_.span.young ? 1 : kept_.span.x1 + 1; }
+    std::uint64_t bodies_from() const noexcept { return kept_.span.young ? 1 : kept_.span.x0; }
+    // This list shows the headers of `o` from the position `from` up to o's tip: the bytes a body is checked against, not
+    // the ids alone (an id says nothing of the difficulty and the parent stated beside it).
+    bool shows(const JoinAttempt& o, std::uint64_t from) const {
+        if (hdr_.empty() || o.hdr_.empty() || from < lo_pos_ || from < o.lo_pos_ || from > o.top() || top() < o.top())
+            return false;
+        for (std::uint64_t x = o.top() + 1; x-- > from;) {
+            const CarrierHeader *a = header_at(x), *b = o.header_at(x);
+            if (!(a->own == b->own) || a->n_carried != b->n_carried) return false;
+        }
+        return true;
+    }
+    // This list is `o` further on: the same headers over what o counts, as far as both show it, and others above.
+    bool goes_on_from(const JoinAttempt& o) const { return shows(o, std::max({lo_pos_, o.lo_pos_, o.counted_from()})); }
+    // The stated work of this held list is what its attempt will count, or the attempt ends: it cannot turn to the young
+    // path and count [1, L].
+    bool decides() const { return kept_.span.young || fallback_closed(kept_.span.x0); }
 
     // The tips of completed candidates kept by tip id (3.3a (5)).
     void set_known(std::function<bool(const Hash32&)> f) { known_ = std::move(f); }
@@ -1174,8 +1309,177 @@ public:
     void set_force_young(bool y) noexcept { force_young_ = y; }
     // The pair's root-evidence mark: a fork at or above A's root and below its base needs E-78's condition (W).
     void set_root_evidence(bool r) noexcept { root_evidence_ = r; }
+    // The caller's A of the moment. An attempt waits for replies while the node goes on, and a node that had no chain
+    // when the attempt began can hold one before the reply is here: A is asked again where L is recorded and before each
+    // test that reads it.
+    void set_chain(std::function<const AdoptedChain*()> f) { chain_ = std::move(f); }
 
 private:
+    // ---- the two halves ----
+    // nullopt: the headers of the span and of its prefix are held (in a comparison the prefix from x0 - N_rt up: prefix).
+    std::optional<AttemptReport> read_headers(const Hash32& candidate) {
+        rep_.server = link().peer();
+        rep_.candidate = candidate;
+        st_ = std::make_unique<JoinedState>(in_, link().peer());  // its own tree, store, AR, index and caches
+        if (!fetch_top()) return finish();
+        if (compares_ && rep_.L == 0) return end(AttemptEnd::Lesser, "the server holds no chain");
+        // 3.3 step 2a: L held by A ends the attempt before any further fetch (any node of A's tree)
+        read_chain();
+        if (a_ != nullptr && rep_.L != 0 && a_->holds(rep_.tip)) return end(AttemptEnd::OutOfScope, "L held by A");
+        if (known_ && known_(rep_.tip)) return end(AttemptEnd::Known, "a completed candidate not attempted again");
+        if (!scope_on_page()) return finish();  // the fork of L with A's best chain, from the first reply on
+        if (!bounds()) return finish();  // pages headers to the retarget-prefix start x0(L') - N_rt (the retarget-prefix floor)
+        read_chain();
+        if (a_ != nullptr && !in_scope()) return finish();  // no candidate header on A's chain down to that floor
+        return std::nullopt;
+    }
+    AttemptReport read_bodies() {
+        if (!build()) return finish();
+        if (!replay()) return finish();
+        st_->claims().set_phase(JoinClaims::Phase::AfterL);
+        rep_.end = AttemptEnd::Completed;
+        rep_.what.clear();  // a reply missed at one server and made at another
+        rep_.clock_spent = false;
+        rep_.state = std::move(st_);
+        return std::move(rep_);
+    }
+
+    // ---- the servers asked ----
+    JoinLink& link() const { return *src_[cur_].link; }
+    bool spent(const Source& s) const { return s.clock != nullptr && s.clock->over(timeout_); }
+    // One request to the current source, its time on that server's clock; nothing is asked of one whose clock is spent.
+    template <class Ask>
+    auto ask(Ask&& f) {
+        Source& s = src_[cur_];
+        using Reply = decltype(f(*s.link));
+        if (spent(s)) {
+            rep_.clock_spent = true;
+            return Reply{};
+        }
+        return on_clock(*s.link, s.clock, timeout_, f);
+    }
+    // After a missed reply: the next server that showed the same headers and has time left. False: none.
+    bool next_source() {
+        src_[cur_].out = true;
+        for (std::size_t i = 0; i < src_.size(); ++i)
+            if (!src_[i].out && !spent(src_[i])) {
+                cur_ = i;
+                rep_.clock_spent = false;
+                return true;
+            }
+        return false;
+    }
+    // The current source's own bytes failed; one server alone: the end charges it as ever.
+    void blame(std::uint64_t peer) {
+        if (src_.size() > 1) rep_.at_fault.push_back(peer);
+    }
+    // A request the chain asks for beside the counted ones (a side branch, a bucket on demand): counted in this attempt, so
+    // that the server's limit is what one attempt at its chain needs, however often one is made.
+    void one_more() {
+        ++side_;
+        if (ServerClock* c = src_[cur_].clock) c->needs(rest_requests() + side_);
+    }
+    BucketsFetch fetch_buckets(const BucketsAnchor& anchor, const AtHeader& at, std::uint64_t lo, std::uint64_t hi) {
+        for (;;) {
+            BucketsFetch f = ask([&](JoinLink& l) { return jb_.fetch(l, anchor, at, lo, hi, timeout_); });
+            if (f.end == BucketsEnd::AtClaim || f.end == BucketsEnd::Struck) blame(link().peer());
+            if (f.end != BucketsEnd::NotServed || !next_source()) return f;
+        }
+    }
+    // A Monero block the attempt names, from any peer into the follower. Its time is on the clock of the server whose
+    // chain names it, but not while this node's own Monero view is not level.
+    bool bring(const Hash32& id) {
+        if (!in_.fetch_context) return false;
+        const Source& s = src_[cur_];
+        if (spent(s)) {
+            rep_.clock_spent = true;
+            return false;
+        }
+        const bool own_lack = in_.monero_level && !in_.monero_level();
+        const std::uint64_t from = in_.now_ms ? in_.now_ms() : 0;
+        const bool held = in_.fetch_context(id, timeout_);
+        if (s.clock != nullptr && !own_lack && in_.now_ms) s.clock->spent_ms += in_.now_ms() - from;
+        return held;
+    }
+
+    // ---- the verdict on headers ----
+    BoundWork stated_work(const SpanBounds& b) const {
+        BoundWork w;
+        for (std::uint64_t x = std::max(lo_pos_, b.young ? 1 : b.x1 + 1); x < lo_pos_ + hdr_.size(); ++x)
+            w.add(heights_[x - lo_pos_], header_at(x)->own.side.t_origin);
+        return w;
+    }
+    bool sealed(std::uint64_t record) const { return bin_leaf_count(record, in_.b0, in_.p.open_bins) != 0; }
+    // No side branch of the span forks below the first sealed bin: the attempt cannot turn to the young path and count
+    // other positions than the span's. That is so where the record at the prefix start x_pre has a sealed bin. It is known
+    // with x_pre, and before it where x_pre lies below x0 - N_rt: its record is then above H(x0 - 1 - J_0) - F - Fresh
+    // (pre_start).
+    bool fallback_closed(std::uint64_t x0) const {
+        const PreStart ps = pre_start(in_.p, x0, [this](std::uint64_t x) { return rec(x); });
+        if (ps.status == SpanStatus::Ok) {
+            const std::optional<std::uint64_t> h = rec(ps.x_pre);
+            return h && sealed(*h);
+        }
+        const std::uint64_t nrt = join_n_rt(in_.p), j0 = journal_j0(in_.p, kSealDepth), fr = in_.p.open_bins + in_.p.fresh_max;
+        if (x0 <= nrt || !rec(x0 - nrt)) return false;
+        const std::optional<std::uint64_t> hy = rec(x0 > j0 ? x0 - 1 - j0 : 0);
+        return hy && *hy >= fr && sealed(*hy - fr + 1);
+    }
+    // The headers held are exactly those the finished attempt counts, or those and lower ones: one missing would change
+    // the lowest height, and with it both sums (candidate_replaces).
+    bool verdict_readable(const SpanBounds& b) const {
+        if (b.young) return lo_pos_ <= 1;
+        return lo_pos_ <= b.x1 + 1 && fallback_closed(b.x0);
+    }
+    // False: the attempt ended, its chain counts no more than the best so far. A list that is the best one further on
+    // counts for the best: its new headers are the best's own.
+    bool counts_more(const SpanBounds& b) {
+        if (best_.work == nullptr || verdict_read_ || lo_pos_ > (b.young ? 1 : b.x1 + 1)) return true;
+        if (best_.list != nullptr && goes_on_from(*best_.list))
+            return fail(AttemptEnd::Lesser, "the best chain so far, further on");
+        if (!verdict_readable(b)) return true;
+        verdict_read_ = true;
+        if (candidate_replaces(stated_work(b), rep_.tip, *best_.work, best_.tip)) return true;
+        return fail(AttemptEnd::Lesser, "its headers count no more than the best chain so far");
+    }
+    // Row #8 over the header list: the difficulty each span header states is its window's next one. The hash was checked at
+    // the stated difficulty, so only with this does the list prove its work. The windows below x0 read the prefix as the
+    // server gives it, hash-linked and without its hashes, as the replay's do.
+    bool proven() {
+        const std::uint64_t from = rep_.span.young ? 1 : rep_.span.x0;
+        RetargetWindow w(in_.p);
+        for (std::uint64_t x = rep_.span.young ? from : x_pre_; x < from; ++x)
+            w.push(RetargetEntry{header_at(x)->own.side.t_origin, *rec(x)});
+        for (std::uint64_t x = from; x <= rep_.L; ++x) {
+            const std::uint64_t d = w.next_difficulty();
+            if (header_at(x)->own.side.t_origin != d) {
+                rep_.at = x;
+                rep_.row = RowId::R8;
+                return fail(AttemptEnd::Header, "a header's difficulty is not its window's");
+            }
+            w.push(RetargetEntry{d, *rec(x)});
+        }
+        return true;
+    }
+    // The requests that follow the list: the bodies, 1 + R_MAX a request; where the span rests on claims, the bodies of x0
+    // and L alone (build) and the two bucket fetches, A at c_x0 and B at c_L.
+    std::uint64_t rest_requests() const {
+        const std::uint64_t from = rep_.span.young ? 1 : rep_.span.x0;
+        const std::uint64_t bodies = ceil_div(rep_.L + 1 - from, 1 + in_.p.r_max);
+        return rep_.span.young ? bodies : bodies + 2 + 2;
+    }
+
+    // A as it stands now, with its bound work the first time an attempt that holds L sees one.
+    void read_chain() {
+        if (chain_) a_ = chain_();
+        if (a_ == nullptr || rep_.a_profile_read || !l_read_) return;
+        rep_.a_profile = a_->bound_work();
+        rep_.a_profile_read = true;
+    }
+    void read_l() {
+        l_read_ = true;
+        read_chain();
+    }
     // ---- the result ----
     AttemptReport finish() { return std::move(rep_); }
     bool fail(AttemptEnd e, const std::string& what) {
@@ -1190,19 +1494,12 @@ private:
     }
 
     // ---- headers (3.3 step 2a; the positions the server claims) ----
-    // One FC_GETHEADERS page: at most N_rt headers, so no page asks below the
-    // server's P-51 header floor x0(L') - N_rt (every position the span scan
-    // needs lies at or above x0 - 1).
-    std::uint64_t header_page() const {
-        return std::min<std::uint64_t>(std::max<std::uint64_t>(1, in_.journal_depth), join_n_rt(in_.p));
-    }
-    // what one FC_HEADERS frame can carry: its head at frame version 0x02 is FH | u64 first_pos | u16 n (E-86)
-    std::uint64_t frame_fit() const {
-        const std::uint64_t max_header = 1 + in_.buffers.receipt + 1 + 2 * sizeof(std::uint64_t);
-        const std::uint64_t room = in_.headers_frame_bytes > kJoinHeadersFrameHead
-                                           ? in_.headers_frame_bytes - kJoinHeadersFrameHead
-                                           : 0;
-        return std::max<std::uint64_t>(1, room / max_header);
+    std::uint64_t header_page() const { return join_header_page(in_); }
+    std::uint64_t frame_fit() const { return join_frame_fit(in_); }
+    // A page of the list served: one more follows (its server's limit grows with the pages its chain needs).
+    void page_served() {
+        ++served_;
+        if (ServerClock* c = src_[cur_].clock) c->header_page(served_);
     }
     // A reply that carries less than the request could carry (ruling 46 S4wa-2 (a)).
     bool short_headers(const ChainHeaders& r, std::uint64_t max, std::uint64_t range) const {
@@ -1255,6 +1552,7 @@ private:
         std::vector<CarrierHeader> merged = r.headers;
         merged.insert(merged.end(), hdr_.begin(), hdr_.end());
         hdr_ = std::move(merged);
+        heights_.insert(heights_.begin(), page_h.begin(), page_h.end());
         // the records, incremental: with (4) in the page and at its boundary every held record above is at least
         // the page's top h, so only the page's own records are new (the running max of h within it)
         std::vector<std::uint64_t> page_rec(page_h.size());
@@ -1293,7 +1591,7 @@ private:
     // timeout); nullopt: not resolved (the attempt ends as non-service).
     std::optional<std::uint64_t> h_of(const ReceiptBodyV3& r) {
         std::uint64_t h = join_detail::height_of(in_, r);
-        if (h == 0 && in_.fetch_context && in_.fetch_context(r.blob.prev_id, timeout_)) h = join_detail::height_of(in_, r);
+        if (h == 0 && bring(r.blob.prev_id)) h = join_detail::height_of(in_, r);
         if (h == 0) {
             rep_.unresolved_pr = r.blob.prev_id;  // the attempt ends NotServed on it: the pair waits on it
             rep_.unresolved_cause = Missing::MoneroBlock;
@@ -1312,9 +1610,9 @@ private:
     void ahead_headers(std::uint64_t need_lo) {
         const std::uint64_t range = lo_pos_ > need_lo ? lo_pos_ - need_lo : 1;
         const std::pair<Hash32, std::uint64_t> next{hdr_.front().own.side.tip, std::min(header_page(), range)};
-        if (named_ == next) return;
+        if (named_ == next || spent(src_[cur_])) return;
         named_ = next;
-        link_.next_headers(next.first, next.second, timeout_);
+        link().next_headers(next.first, next.second, timeout_);
     }
     // What bounds' next step asks (its need_lo), from the records held, with no effect on the attempt; nullopt: the
     // span is held, or the step ends the attempt.
@@ -1331,7 +1629,7 @@ private:
                 held = lo_pos_ <= want;
             } else if (lo_pos_ <= want) {
                 const PreStart ps = pre_start(in_.p, s.bounds.x0, [this](std::uint64_t x) { return rec(x); });
-                if (ps.status == SpanStatus::Ok) held = true;
+                if (ps.status == SpanStatus::Ok || prefix_waits(s.bounds.x0)) held = true;
                 else if (ps.need >= lo_pos_) return std::nullopt;
                 else need_lo = ps.need;
             }
@@ -1345,7 +1643,8 @@ private:
         const std::uint64_t range = lo_pos_ > need_lo ? lo_pos_ - need_lo : 1;
         const std::uint64_t max = std::min(header_page(), range);
         named_.reset();
-        const ChainHeaders r = link_.headers(stop, max, timeout_);
+        const ChainHeaders r = ask([&](JoinLink& l) { return l.headers(stop, max, timeout_); });
+        if (r.status == LinkStatus::Served) page_served();
         if (r.status == LinkStatus::Served && short_headers(r, max, range))
             return fail(AttemptEnd::NotServed, "a short FC_HEADERS reply");
         return take_headers(r, stop);
@@ -1353,25 +1652,20 @@ private:
 
     bool fetch_top() {
         const std::uint64_t max = header_page();
-        const ChainHeaders r = link_.headers(Hash32{}, max, timeout_);
+        const ChainHeaders r = ask([&](JoinLink& l) { return l.headers(Hash32{}, max, timeout_); });
         if (r.status != LinkStatus::Served) return fail(AttemptEnd::NotServed, "headers not served");
+        page_served();
         if (r.headers.empty()) {  // the server's chain is position 0: L = 0
             rep_.L = 0;
             rep_.tip = in_.pool_id;
             lo_pos_ = 1;
-            if (a_ != nullptr) {
-                rep_.a_profile = a_->bound_work();
-                rep_.a_profile_read = true;
-            }
+            read_l();
             return true;
         }
         rep_.L = r.first_pos + r.headers.size() - 1;
         rep_.tip = receipt_id(r.headers.back().own);
         // A's bound work in the step that records L
-        if (a_ != nullptr) {
-            rep_.a_profile = a_->bound_work();
-            rep_.a_profile_read = true;
-        }
+        read_l();
         if (short_headers(r, max, rep_.L)) return fail(AttemptEnd::NotServed, "a short FC_HEADERS reply");
         if (r.first_pos == 0) return fail(AttemptEnd::NotServed, "a header at position 0");
         if (!take_headers(r, std::nullopt)) return false;
@@ -1392,7 +1686,10 @@ private:
     // of a vote A holds (other_side). If no candidate header lies on A's
     // chain down to the floor, the fork is below it and the candidate is in
     // scope (rule (4) decides).
-    bool scope_on_page() { return a_ == nullptr || scope_scan(); }
+    bool scope_on_page() {
+        read_chain();
+        return a_ == nullptr || scope_scan();
+    }
     bool scope_scan() {
         if (scope_done_ || rep_.L == 0) return true;  // decided, or an empty / position-0 candidate
         const std::uint64_t hi = scope_lo_ == 0 ? rep_.L + 1 : scope_lo_;
@@ -1532,6 +1829,7 @@ private:
             }
             if (!check_span_pow(1)) return false;
             rep_.span = SpanBounds{true, 0, 1, 1};
+            if (!counts_more(rep_.span)) return false;  // the fallback counts [1, L]
             return true;
         }
         for (;;) {
@@ -1557,6 +1855,9 @@ private:
                     if (ps.status == SpanStatus::Ok) {
                         x_pre_ = ps.x_pre;
                         held = true;
+                    } else if (prefix_waits(s.bounds.x0)) {
+                        x_pre_ = want;  // all that the windows of the span read (proven)
+                        prefix_due_ = held = true;
                     } else if (ps.need >= lo_pos_) {
                         return fail(AttemptEnd::NotServed, "the prefix start's record lies outside the chain");
                     } else {
@@ -1570,10 +1871,34 @@ private:
             // (5) on the span held so far (floor = x0 once known, else every held header): the PRE below x0 is exempt
             if (!check_span_pow(x0_known_ ? x0_ : lo_pos_)) return false;
             if (!scope_on_page()) return false;  // the scope over the page that arrived last
+            if (s.status == SpanStatus::Ok && !counts_more(s.bounds)) return false;
             if (held) return true;  // the span with its prefix (or the whole young chain) held
             if (lo_pos_ <= 1) return fail(AttemptEnd::NotServed, "the records do not reach the span");
             if (!more_headers(need_lo)) return false;
         }
+    }
+
+    // A comparison needs nothing below x0 - N_rt for its verdict on headers where the attempt cannot turn to the young path:
+    // those headers carry no work, and their number, one a request, is the server's. They wait for the bodies' turn.
+    bool prefix_waits(std::uint64_t x0) const { return compares_ && fallback_closed(x0); }
+    // The rest of the prefix, for a chain whose bodies are asked. Each request stands beside the counted ones (one_more); a
+    // Monero block that nobody brought is no server's miss.
+    bool prefix() {
+        while (prefix_due_) {
+            const PreStart ps = pre_start(in_.p, rep_.span.x0, [this](std::uint64_t x) { return rec(x); });
+            if (ps.status == SpanStatus::Ok) {
+                x_pre_ = ps.x_pre;
+                prefix_due_ = false;
+                break;
+            }
+            if (ps.need >= lo_pos_) return fail(AttemptEnd::NotServed, "the prefix start's record lies outside the chain");
+            one_more();
+            while (!more_headers(ps.need)) {
+                if (rep_.end == AttemptEnd::Contradiction) blame(link().peer());
+                if (rep_.end != AttemptEnd::NotServed || rep_.unresolved_pr || !next_source()) return false;
+            }
+        }
+        return true;
     }
 
     // ---- bodies of the span ----
@@ -1591,21 +1916,49 @@ private:
         const std::uint64_t batch = 1 + in_.p.r_max;  // FC_GETCARRIER n <= 1 + R_MAX
         for (std::uint64_t x = from; x <= to;) {
             const std::vector<Hash32> ids = batch_ids(x, to);
+            const std::uint64_t last = std::min(to, x + batch - 1);
+            const std::uint64_t first = x;
             x += batch;
             if (ids.empty()) continue;
-            const CarrierFrames r = link_.carriers(ids, true, timeout_);
-            if (r.status != LinkStatus::Served) return fail(AttemptEnd::NotServed, "bodies not served");
-            if (r.bodies.size() < ids.size()) return fail(AttemptEnd::NotServed, "a short FC_GETCARRIER reply");
-            for (const CarrierBodyV3& b : r.bodies) {
-                const Hash32 id = receipt_id(b.own);
-                if (std::find(ids.begin(), ids.end(), id) == ids.end()) continue;
-                const auto [it, ins] = span_bodies_.emplace(id, b);
-                if (!ins && !(it->second == b)) return fail(AttemptEnd::Contradiction, "a second body of a carrier");
+            while (!take_bodies(ask([&](JoinLink& l) { return l.carriers(ids, true, timeout_); }), ids, first, last)) {
+                if (!next_source()) return false;
+                drop_bodies(ids);  // what came of them is not judged beside another server's
             }
-            for (const Hash32& id : ids)
-                if (span_bodies_.count(id) == 0) return fail(AttemptEnd::NotServed, "a requested body not served");
         }
         return true;
+    }
+    // The bodies of `ids`, the positions first .. last, from the current source; false: the reply is not all of them, or
+    // not theirs.
+    bool take_bodies(const CarrierFrames& r, const std::vector<Hash32>& ids, std::uint64_t first, std::uint64_t last) {
+        if (r.status != LinkStatus::Served) return fail(AttemptEnd::NotServed, "bodies not served");
+        if (r.bodies.size() < ids.size()) return fail(AttemptEnd::NotServed, "a short FC_GETCARRIER reply");
+        const std::uint64_t peer = link().peer();
+        for (const CarrierBodyV3& b : r.bodies) {
+            const Hash32 id = receipt_id(b.own);
+            if (std::find(ids.begin(), ids.end(), id) == ids.end()) continue;
+            const auto [it, ins] = span_bodies_.emplace(id, b);
+            if (ins) sent_by_[id] = peer;
+            if (!ins && !(it->second == b)) {
+                blame(peer);
+                return fail(AttemptEnd::Contradiction, "a second body of a carrier");
+            }
+        }
+        for (const Hash32& id : ids)
+            if (span_bodies_.count(id) == 0) return fail(AttemptEnd::NotServed, "a requested body not served");
+        // one server alone: the replay finds it (body_matches_header); of more than one the sender is known here
+        for (std::uint64_t x = first; src_.size() > 1 && x <= last; ++x)
+            if (!body_matches_header(x)) {
+                blame(sent_by_.at(receipt_id(header_at(x)->own)));
+                return fail(AttemptEnd::Contradiction, "a body is not its header");
+            }
+        return true;
+    }
+    // The bodies of a reply that failed, before they are asked of another server.
+    void drop_bodies(const std::vector<Hash32>& ids) {
+        for (const Hash32& id : ids) {
+            span_bodies_.erase(id);
+            sent_by_.erase(id);
+        }
     }
     const CarrierBodyV3* body(std::uint64_t x) const {
         const auto it = span_bodies_.find(receipt_id(header_at(x)->own));
@@ -1683,7 +2036,7 @@ private:
                                    ids_of(cx0)};
         if (x0 > 1) {
             const std::uint64_t bin = in_.b0 + (lc0 > 0 ? lc0 - 1 : 0);
-            const BucketsFetch fa = jb_.fetch(link_, anchor_x0_, at_x0, bin, bin, timeout_);
+            const BucketsFetch fa = fetch_buckets(anchor_x0_, at_x0, bin, bin);
             if (!take_fetch(fa, true)) return false;
             if (!fa.peaks || !fa.s_parent) return fail(AttemptEnd::NotServed, "fetch A: no peaks or S");
             peaks = *fa.peaks;
@@ -1725,7 +2078,7 @@ private:
             const AtHeader at_l{receipt_id(cl.own), join_detail::digest_of(header_of(cl)).value_or(Hash32{})};
             const BucketsAnchor anchor{true, state_at(rep_.L - 1), *hl1, cl.own.side.mmr_root, cl.own.side.receipts_root,
                                        ids_of(cl)};
-            const BucketsFetch fb = jb_.fetch(link_, anchor, at_l, lo_bin, hi_b, timeout_);
+            const BucketsFetch fb = fetch_buckets(anchor, at_l, lo_bin, hi_b);
             if (!take_fetch(fb, false)) return false;
             for (const auto& [bin, sv] : fb.bins) {
                 SealedBin sb2;
@@ -1777,14 +2130,19 @@ private:
                 // the next batch goes out before this one is placed (one outstanding)
                 if (x + batch <= rep_.L) {
                     const std::vector<Hash32> next = batch_ids(x + batch, std::min(rep_.L, x + 2 * batch - 1));
-                    if (!next.empty()) link_.next_carriers(next, true, timeout_);
+                    if (!next.empty() && !spent(src_[cur_])) link().next_carriers(next, true, timeout_);
                 }
             }
             if (!body_matches_header(x)) return fail(AttemptEnd::Contradiction, "a body is not its header");
             const CarrierBodyV3& c = *body(x);
             s.learn_refs(c.own);
             for (const ReceiptBodyV3& r : c.carried) s.learn_refs(r);
-            if (!place(c, CarrierRole::Frame, x)) return false;
+            if (!place(c, CarrierRole::Frame, x)) {
+                // refused: whoever sent this body is the one it is charged to
+                if (rep_.end == AttemptEnd::Unplaceable)
+                    if (const auto by = sent_by_.find(receipt_id(c.own)); by != sent_by_.end()) blame(by->second);
+                return false;
+            }
             for (const ReceiptBodyV3& r : c.carried) {
                 const CarrierNode* t = s.tree->find(r.side.tip);
                 if (t != nullptr && (s.young || t->pos >= s.x1))
@@ -1860,7 +2218,8 @@ private:
             const AtHeader at_t{t, join_detail::digest_of(y).value_or(Hash32{})};
             const BucketsAnchor anchor{true, state_at(fn->pos), fn->H, y.own.side.mmr_root, y.own.side.receipts_root, cids};
             const std::uint64_t bin = in_.b0 + lc - 1;
-            const BucketsFetch f = jb_.fetch(link_, anchor, at_t, bin, bin, timeout_);
+            one_more();
+            const BucketsFetch f = fetch_buckets(anchor, at_t, bin, bin);
             for (const auto& [id, k] : f.refs) s.refs.emplace(id, k);
             if (f.end == BucketsEnd::AtClaim) {
                 s.alarm.raise(RowId::None, Basis::ClaimSpan, Hash32{}, Missing::ClaimAlarm);
@@ -1893,7 +2252,8 @@ private:
         const std::vector<std::uint64_t> bins = d->pending;
         const AtHeader at{receipt_id(c.own), join_detail::digest_of(header_of(c)).value_or(Hash32{})};
         const BucketsAnchor anchor{true, state_at(pn.pos), pn.H, c.own.side.mmr_root, c.own.side.receipts_root, ids_of(c)};
-        const BucketsFetch f = jb_.fetch(link_, anchor, at, bins.front(), bins.back(), timeout_);
+        one_more();
+        const BucketsFetch f = fetch_buckets(anchor, at, bins.front(), bins.back());
         if (!take_fetch(f, "a side bin's bucket not served")) return false;
         for (const std::uint64_t bin : bins) {
             const auto it = f.bins.find(bin);
@@ -2025,7 +2385,7 @@ private:
                         rep_.unresolved_cause = *r.missing;
                         return fail(AttemptEnd::NotServed, "a fetched Monero input that did not resolve the DEFER");
                     }
-                    if (!in_.fetch_context || !in_.fetch_context(r.fetch, timeout_))
+                    if (!bring(r.fetch))
                         return fail(AttemptEnd::NotServed, "data any peer may serve, not resolved");
                     fetched = k;
                     break;
@@ -2061,7 +2421,11 @@ private:
     // Side headers of a walked id from the server; one variant per id and attempt.
     bool fetch_side_headers(const Hash32& id) {
         JoinedState& s = *st_;
-        const ChainHeaders r = link_.headers(id, header_page(), timeout_);
+        one_more();
+        ChainHeaders r;
+        do
+            r = ask([&](JoinLink& l) { return l.headers(id, header_page(), timeout_); });
+        while ((r.status != LinkStatus::Served || r.headers.empty()) && next_source());
         if (r.status != LinkStatus::Served) return fail(AttemptEnd::NotServed, "side headers not served");
         // a reply with no header: NotServed, the pair waits for a new candidate of its server
         if (r.headers.empty()) {
@@ -2090,7 +2454,11 @@ private:
     // A walked carrier's carried bodies from the server; one body set per carrier and attempt.
     bool fetch_body_set(const Hash32& id) {
         JoinedState& s = *st_;
-        const CarrierFrames r = link_.carriers({id}, true, timeout_);
+        one_more();
+        CarrierFrames r;
+        do
+            r = ask([&](JoinLink& l) { return l.carriers({id}, true, timeout_); });
+        while ((r.status != LinkStatus::Served || r.bodies.empty()) && next_source());
         if (r.status != LinkStatus::Served) return fail(AttemptEnd::NotServed, "a walked body not served");
         if (r.bodies.empty()) return fail(AttemptEnd::NotServed, "a short FC_GETCARRIER reply");
         bool any = false;
@@ -2112,7 +2480,8 @@ private:
         JoinedState& s = *st_;
         if (s.young || bin < in_.b0 || bin - in_.b0 >= s.store->first_leaf())
             return fail(AttemptEnd::NotServed, "a bucket the join does not fetch");
-        const BucketsFetch f = jb_.fetch(link_, anchor_x0_, at_x0_, bin, bin, timeout_);
+        one_more();
+        const BucketsFetch f = fetch_buckets(anchor_x0_, at_x0_, bin, bin);
         if (!take_fetch(f, true)) return false;
         const auto it = f.bins.find(bin);
         if (it == f.bins.end()) return fail(AttemptEnd::NotServed, "fetch A: the bin not served");
@@ -2126,9 +2495,12 @@ private:
     }
 
     const JoinInputs& in_;
-    JoinLink& link_;
+    std::vector<Source> src_;  // the attempt's server; in a bodies' turn, then the others that showed the same headers
+    std::size_t cur_ = 0;      // the one asked now
     std::uint64_t timeout_;
     const AdoptedChain* a_;
+    std::function<const AdoptedChain*()> chain_;  // the caller's A of the moment (unset: a_ stands)
+    bool l_read_ = false;                         // L is recorded: A's bound work may be read
     std::function<void(JoinedState&, std::uint64_t)> on_step_;
     std::function<bool(const Hash32&)> known_;
     JoinBuckets jb_;
@@ -2137,6 +2509,7 @@ private:
     std::vector<CarrierHeader> hdr_;  // positions lo_pos_ .. L
     std::uint64_t lo_pos_ = 0;
     std::deque<std::uint64_t> records_;  // H(x) for x in lo_pos_ .. L (take_headers, page by page)
+    std::deque<std::uint64_t> heights_;  // h(x), the same positions
     std::set<Hash32> phase_ids_;  // ids seen in the header phase (header check (2))
     std::optional<std::uint64_t> lo_h_;  // h at the current lowest held header (header check (4) at a page boundary)
     bool x0_known_ = false;       // x0 fixed by bounds(): below it the PRE is hash-linked, no PoW (header check (5))
@@ -2149,11 +2522,28 @@ private:
     std::uint64_t scope_lo_ = 0;  // the lowest position the scope scan has read (0: none)
     std::uint64_t scope_floor_ = 0;  // x0(L') - N_rt once x0 is known: the scope scan reads nothing below it
     std::uint64_t x_pre_ = 1;     // the claimed prefix start (ruling 53, E-99)
+    bool prefix_due_ = false;     // the headers below x0 - N_rt are read at the bodies' turn (prefix)
     std::map<Hash32, RatchetState> claimed_s_;  // S(f) taken per prefix node (ruling 47, E-83)
     std::map<Hash32, CarrierBodyV3> span_bodies_;
     std::set<Hash32> span_s_done_;  // side carriers whose S(f) fetch was attempted (ruling 47)
     AtHeader at_x0_{};
     BucketsAnchor anchor_x0_{};
+    // a comparison before the first adoption
+    struct Kept {  // of a held list, for its bodies' turn
+        Hash32 candidate{};
+        std::uint64_t L = 0;
+        Hash32 tip{};
+        SpanBounds span;
+        std::shared_ptr<const BoundWork> a_profile;
+        bool a_profile_read = false;
+    };
+    Kept kept_;
+    Best best_;
+    bool compares_ = false;
+    bool verdict_read_ = false;
+    std::uint64_t served_ = 0;             // header pages served
+    std::uint64_t side_ = 0;               // requests of this attempt beside the counted ones (one_more)
+    std::map<Hash32, std::uint64_t> sent_by_;  // the server of each body held
 };
 
 // ---------------------------------------------------------------------------
@@ -2177,13 +2567,49 @@ inline SwitchPath own_switch_path(const JoinedState& a, std::uint64_t fork) {
 struct SwitchReport {
     bool adopted = false;    // the first completed attempt adopted
     bool replaced = false;   // a completed candidate replaced A (a switch by the joiner path)
+    bool kept = false;       // a completed candidate that rule (4) did not take: A stays
+    bool best = false;       // a turn of a comparison: the completed chain is the best so far, kept in memory
+    bool compared = false;   // the end of a comparison before the first adoption: the best chain, against A if one rose
+    std::size_t servers = 0;     // ... the servers it waited for
+    std::size_t uncompared = 0;  // ... and those of them that got no verdict: their clock was spent, or they could only sleep
+    std::uint64_t L = 0;         // ... the best chain's tip position
     std::uint64_t lost = 0;  // the replaced A's open-bin placements, a joined state or a full node's own chain
                              // (counted lost; nothing re-pended; the caller logs it)
 };
 
+// A node without a chain does not take the first one it completed. While the caller names its servers (server_up), the
+// first attempt begins a comparison: each server of S (JoinServers) has a headers' turn, then each whose list counts more
+// than the best chain so far has a bodies' turn, both in the order of offer. The best completed chain is kept in memory
+// and is not A: nothing reads it but the comparison, so nothing of it is stored, named or signed. When no server of S
+// holds the node any more, the best chain becomes A (hand_over). Every later candidate meets rule (4), as before. A
+// caller that names no server compares nothing: its first completed attempt is adopted.
 class Joiner {
 public:
     Joiner(const JoinInputs& in, std::uint64_t abandon_timeout_s) : in_(in), timeout_(abandon_timeout_s) {}
+
+    // The link `peer` passed HELLO (JoinServers::link); each listed address was tried once (JoinServers::set_tried).
+    void server_up(std::uint64_t peer, const std::string& addr, bool listed, bool dialled) {
+        servers_.link(peer, addr, listed, dialled, now_ms());
+    }
+    void listed_tried(bool all) { servers_.set_tried(all); }
+    const JoinServers& servers() const noexcept { return servers_; }
+    // The comparison goes on: a listed address was not tried yet, a server of S holds the node, or a best chain is kept.
+    bool waits() const { return servers_.begun() && (best_.has_value() || !servers_.closed() || open_servers() != 0); }
+    // The best chain waits only for its hand-over.
+    bool compared() const { return servers_.begun() && best_.has_value() && servers_.closed() && open_servers() == 0; }
+    // A chain of the node's own rose while it compares, each carrier of it verified here from the first position on, and no
+    // server showed more: neither a completed chain nor a held list, whose headers prove their work. Work on it goes on as at
+    // a node that compares nothing; which chain stays is decided at the end (hand_over). A turn that ended at a passed vote's
+    // hold before that chain rose is answered first (take_vote_end): the node may have to wait below that vote.
+    bool own_leads() const {
+        const AdoptedChain* own = a();
+        if (own == nullptr || vote_end_ || (best_ && beats_own())) return false;
+        const std::shared_ptr<const BoundWork> w = own->bound_work();
+        return std::none_of(lists_.begin(), lists_.end(), [&](const auto& kv) {
+            const List& l = kv.second;
+            return l.bodies_due && !own->holds(l.att->tip()) && candidate_replaces(l.work, l.att->tip(), *w, own->tip());
+        });
+    }
 
     // A server offers its best tip (HELLO; a trigger of 3.1): the pair is
     // queued in the order of first offer. A trigger never discards A.
@@ -2194,6 +2620,7 @@ public:
     void disconnect(std::uint64_t server) {
         links_.erase(server);
         queue_.disconnect(server);
+        servers_.unlink(server, now_ms());
     }
 
     // A full node's own chain as A (a deep switch); nullptr: none.
@@ -2202,6 +2629,8 @@ public:
     // The adopted state (a joined one), and A as the attempts see it.
     const JoinedState* adopted() const noexcept { return adopted_.get(); }
     JoinedState* adopted() noexcept { return adopted_.get(); }
+    // The adopted state that a later one took the place of lives until the caller has read what it still needs of it.
+    void drop_left() noexcept { left_.reset(); }
     const AdoptedChain* a() const noexcept { return adopted_ ? static_cast<const AdoptedChain*>(adopted_.get()) : own_; }
     // 3.3a (2): A's answer; true only while the node has no adopted state.
     bool rests_on_claims() const noexcept { return a() == nullptr; }
@@ -2232,8 +2661,29 @@ public:
     struct Attempted {
         AttemptQueue::Pair pair;
         AttemptReport report;
+        std::string turn = {};  // a turn of a comparison: its server's address (empty: a whole attempt)
     };
+    // The comparison begins with the first pair of a node that has no chain, where its servers are named; true: it goes on.
+    bool begin() {
+        if (!servers_.begun() && a() == nullptr && servers_.told() && queue_.size() != 0)
+            servers_.begin(join_first_requests(in_));
+        return waits();
+    }
+    // How long the caller waits before its next attempt_next, in a comparison: nothing while a server can be asked now;
+    // else to the end of the first pause (a server whose attempt ended unserved is not asked within the abandon timeout).
+    // attempt_next itself asks a pausing server only where no other can be asked.
+    std::uint64_t pause_ms() const {
+        const std::uint64_t now = now_ms();
+        std::optional<std::uint64_t> next;
+        for (const auto& [addr, s] : servers_.all()) {
+            if (!holds(s) || !askable(s)) continue;
+            const std::uint64_t left = s.not_before_ms > now ? s.not_before_ms - now : 0;
+            if (!next || left < *next) next = left;
+        }
+        return next.value_or(0);
+    }
     std::optional<Attempted> attempt_next() {
+        if (begin()) return next_turn();
         for (;;) {
             // The first attempt with a pair queued that finds the own chain on the old side of a passed vote fixes turns_:
             // the servers that have a pair at that moment, a waiting one too, each for one first turn. Nobody adds to them,
@@ -2250,24 +2700,19 @@ public:
             if (li == links_.end()) continue;
             running_ = *p;
             JoinAttempt att(in_, *li->second, timeout_, a(), on_step_);
+            att.set_chain([this] { return a(); });
             att.set_known([this](const Hash32& tip) { return known_.count(tip) != 0; });
             att.set_force_young(p->young);
             att.set_root_evidence(p->root_evidence);
             try {
                 return Attempted{*p, att.run(p->candidate)};
             } catch (const RandomxFailure& e) {  // node-internal: the attempt ends; no token; the pair stays queued
-                AttemptReport rep;
-                rep.end = AttemptEnd::NodeInternal;
-                rep.server = p->server;
-                rep.candidate = p->candidate;
-                rep.alarms = 1;
-                rep.what = e.what();
-                if (const auto* nk = dynamic_cast<const RandomxNotKeyed*>(&e)) rep.not_keyed = nk->seed;
-                return Attempted{*p, std::move(rep)};
+                return Attempted{*p, internal_end(*p, e)};
             }
         }
     }
     AttemptReport apply(Attempted&& t) {
+        if (!t.turn.empty()) return apply_turn(std::move(t));
         const std::optional<AttemptQueue::Pair> p = t.pair;
         running_.reset();
         AttemptReport rep = std::move(t.report);
@@ -2296,31 +2741,489 @@ public:
             case AttemptEnd::Unplaceable:
             case AttemptEnd::Header: queue_.exclude(p->server); break;
             case AttemptEnd::OutOfScope:
-            case AttemptEnd::Known: break;
+            case AttemptEnd::Known:
+            case AttemptEnd::Lesser: break;
         }
         return rep;
     }
+    // The comparison is over (compared()): the best chain is taken once. Against a chain of the node's own that rose
+    // meanwhile rule (4) decides as at any completed attempt: on the bound work of the state itself, at its L, and on that
+    // chain's of now. The headers counted above L (raise_best) decide nothing here: nobody holds their bodies, and their
+    // #9 is not computed. A chain that holds the best chain's tip stays: it is that chain further on, or prefers another.
+    // A completed chain that stood behind by what the comparison could not settle (List::again) is offered again: rule (4)
+    // meets it as any later candidate, from its server's tip of then.
+    bool hand_over() {
+        if (!compared()) return false;
+        const AdoptedChain* own = a();
+        const bool takes = own == nullptr || beats_own();
+        switch_ = SwitchReport{};
+        switch_.compared = true;
+        switch_.L = best_->L;
+        for (const auto& [addr, s] : servers_.all()) {
+            switch_.servers += s.member ? 1 : 0;
+            switch_.uncompared += s.member && !s.done ? 1 : 0;
+        }
+        if (takes) {
+            switch_.adopted = own == nullptr;
+            switch_.replaced = own != nullptr;
+            if (own != nullptr) switch_.lost = own->open_placements();
+            left_ = std::exchange(adopted_, std::move(best_->state));
+            own_ = nullptr;
+        } else {
+            switch_.kept = true;
+            if (!own->holds(best_->state->tip()))
+                if (const auto l = lists_.find(best_->addr); l != lists_.end()) l->second.again = true;
+        }
+        offer_again();
+        end_comparison();
+        return true;
+    }
+    // A server's chain ended a turn at a passed vote's hold: read once, by the caller, for its late wait: at once at a node
+    // with a chain of its own, else when the comparison ended with no best chain; none: no such end.
+    struct VoteEnd {
+        std::uint64_t at = 0;
+        std::uint64_t h = 0;
+    };
+    std::optional<VoteEnd> take_vote_end() { return std::exchange(vote_end_, std::nullopt); }
+    // The comparison for a status line.
+    struct WaitState {
+        bool stands = false;
+        bool tries = false;          // a listed address was not tried yet
+        std::size_t servers = 0;     // S
+        std::size_t open = 0;        // those that hold the node
+        std::size_t bodies = 0;      // of these, the ones whose header list waits for its bodies
+        std::size_t incoming_only = 0;
+        std::optional<std::uint64_t> best_L;
+        std::uint64_t at_most_s = 0;  // the time those servers have left on their clocks, one after another
+        bool level = true;            // the node's Monero view is level: until it is, what waits for it has no limit
+        bool own_leads = false;       // a chain of the node's own rose, and no server showed more
+    };
+    WaitState wait_state() const {
+        WaitState w;
+        w.stands = waits();
+        w.tries = servers_.begun() && !servers_.closed();
+        w.servers = servers_.members();
+        w.incoming_only = servers_.incoming_only();
+        w.level = level();
+        w.own_leads = own_leads();
+        if (best_) w.best_L = best_->L;
+        const std::uint64_t now = now_ms();
+        std::uint64_t left = 0;
+        for (const auto& [addr, s] : servers_.all()) {
+            if (!holds(s)) continue;
+            ++w.open;
+            const auto l = lists_.find(addr);
+            w.bodies += l != lists_.end() && l->second.bodies_due ? 1 : 0;
+            left += s.clock.limit_ms(timeout_) - s.clock.spent_ms - JoinServers::away_ms(s, now);
+        }
+        w.at_most_s = ceil_div(left, 1000);
+        return w;
+    }
 
 private:
+    // ---- the comparison before the first adoption ----
+    // A server's header list. It stays after a verdict on headers: the best chain can change, and then it is compared
+    // again. A chain that completed was compared whole and gets no second turn, so each server ends once at most and the
+    // best chain changes at most once a server.
+    struct List {
+        AttemptQueue::Pair pair;
+        std::shared_ptr<JoinAttempt> att;
+        BoundWork work;           // what its attempt counts (JoinAttempt::stated)
+        bool bodies_due = false;  // it counts more than the best chain so far: its bodies' turn is due
+        bool completed = false;   // its bodies' turn completed
+        // It completed, and time or headers alone decided against it: it lost only to headers counted above the best
+        // chain's L, whose bodies nobody has seen; or it was the best and was replaced as it stood, its servers' newer
+        // headers not counted; or it was the best at the end and an own chain that went on meanwhile counts more.
+        bool again = false;
+    };
+    struct BestChain {
+        std::string addr;  // its server
+        std::uint64_t L = 0;
+        std::unique_ptr<JoinedState> state;
+        std::shared_ptr<JoinAttempt> list;
+        BoundWork work;  // its counted work, with the headers counted since (raise_best), to `tip`
+        Hash32 tip{};
+        std::optional<CarrierTree::SideFold> fold;  // the state after `tip`
+        bool level = false;  // a server's pages of the last raise_best reach it: it is counted as far as its servers show
+    };
+    struct Turn {
+        AttemptQueue::Pair pair;
+        bool bodies = false;
+    };
+
+    std::uint64_t now_ms() const { return in_.now_ms ? in_.now_ms() : 0; }
+    static AttemptReport internal_end(const AttemptQueue::Pair& p, const RandomxFailure& e) {
+        AttemptReport rep;
+        rep.end = AttemptEnd::NodeInternal;
+        rep.server = p.server;
+        rep.candidate = p.candidate;
+        rep.alarms = 1;
+        rep.what = e.what();
+        if (const auto* nk = dynamic_cast<const RandomxNotKeyed*>(&e)) rep.not_keyed = nk->seed;
+        return rep;
+    }
+    // Does this server hold the node: it is in S, has no verdict and has time left; and it is away (its clock runs), or a
+    // pair of it can still get a verdict in this comparison (alive).
+    bool holds(const JoinServers::Server& s) const {
+        if (!JoinServers::open(s, timeout_, now_ms())) return false;
+        if (s.away) return true;
+        for (const AttemptQueue::Pair& p : queue_.pairs())
+            if (s.links.count(p.server) != 0 && alive(p)) return true;
+        return false;
+    }
+    // A pair that sleeps until its server offers another tip gets none. Nor does one whose attempt ended on a Monero block
+    // nobody brought, once the node's Monero view is level: until then that block is the node's own lack.
+    bool alive(const AttemptQueue::Pair& p) const { return !p.waits_offer && (asks(p) || !level()); }
+    // The pair can be asked: it does not sleep, and waits for no Monero input (release_waits), or for a block held by now.
+    bool asks(const AttemptQueue::Pair& p) const {
+        if (p.waits_offer) return false;
+        if (!p.waits_on) return true;
+        return p.waits_cause == Missing::MoneroBlock && in_.resolve_pr
+               && in_.resolve_pr(*p.waits_on).status == PrInfo::Status::Held;
+    }
+    bool askable(const JoinServers::Server& s) const {
+        for (const AttemptQueue::Pair& p : queue_.pairs())
+            if (s.links.count(p.server) != 0 && asks(p)) return true;
+        return false;
+    }
+    std::size_t open_servers() const {
+        std::size_t n = 0;
+        for (const auto& [addr, s] : servers_.all()) n += holds(s) ? 1 : 0;
+        return n;
+    }
+    bool beats_best(const BoundWork& w, const Hash32& tip) const {
+        return candidate_replaces(w, tip, best_->work, best_->tip);
+    }
+    bool beats_own() const {
+        const JoinedState& b = *best_->state;
+        return !a()->holds(b.tip()) && candidate_replaces(*b.bound_work(), b.tip(), *a()->bound_work(), a()->tip());
+    }
+
+    // The next turn, in the order of offer: every headers' turn before the first bodies' turn. A server in its pause is
+    // passed over while another can be asked.
+    std::optional<Turn> pick_turn() const {
+        const std::uint64_t now = now_ms();
+        for (const bool pausing : {false, true})
+            for (const bool bodies : {false, true})
+                for (const AttemptQueue::Pair& p : queue_.pairs()) {
+                    const JoinServers::Server* s = servers_.of(p.server);
+                    if (s == nullptr || !asks(p) || !JoinServers::open(*s, timeout_, now)) continue;
+                    if ((now < s->not_before_ms) != pausing) continue;
+                    const auto l = lists_.find(servers_.addr_of(p.server));
+                    if ((l != lists_.end() && l->second.bodies_due) == bodies) return Turn{p, bodies};
+                }
+        return std::nullopt;
+    }
+    // Turns until one ends an attempt or completes it; nullopt: no server can be asked now.
+    std::optional<Attempted> next_turn() {
+        while (const std::optional<Turn> t = pick_turn()) {
+            const AttemptQueue::Pair p = t->pair;
+            const std::string addr = servers_.addr_of(p.server);
+            const auto li = links_.find(p.server);
+            if (li == links_.end()) return std::nullopt;
+            JoinServers::Server& s = *servers_.at(addr);  // in S: it stays to the end of the comparison
+            running_ = p;
+            try {
+                if (t->bodies) {
+                    const std::shared_ptr<JoinAttempt> att = lists_.at(addr).att;
+                    AttemptReport r = att->bodies_turn(sources(*att, p.server, s));
+                    if (r.end == AttemptEnd::Completed && best_ && beats_best(*r.state->bound_work(), r.tip)) raise_best();
+                    return Attempted{p, std::move(r), addr};
+                }
+                List l;
+                l.pair = p;
+                l.att = std::make_shared<JoinAttempt>(in_, *li->second, timeout_, a(), on_step_);
+                l.att->set_chain([this] { return a(); });
+                l.att->set_force_young(p.young);
+                l.att->set_root_evidence(p.root_evidence);
+                (void)li->second->take_spent_ms();
+                JoinAttempt::Best b;
+                if (best_) b = JoinAttempt::Best{&best_->work, best_->tip, best_->list.get()};
+                std::optional<AttemptReport> ended = l.att->headers_turn(p.candidate, s.clock, b);
+                if (ended && ended->end != AttemptEnd::Lesser) return Attempted{p, std::move(*ended), addr};
+                l.work = l.att->stated();
+                l.bodies_due = !ended;
+                lists_.insert_or_assign(addr, std::move(l));
+                if (ended) return Attempted{p, std::move(*ended), addr};
+                running_.reset();
+            } catch (const RandomxFailure& e) {
+                return Attempted{p, internal_end(p, e), addr};
+            }
+        }
+        return std::nullopt;
+    }
+    // The servers a list's bodies are asked of: its own first, then each that showed the same headers and has time left.
+    std::vector<JoinAttempt::Source> sources(const JoinAttempt& list, std::uint64_t server, JoinServers::Server& own) {
+        std::vector<JoinAttempt::Source> v;
+        const auto add = [&](JoinLink* link, JoinServers::Server& s) {
+            (void)link->take_spent_ms();
+            v.push_back(JoinAttempt::Source{link, &s.clock});
+        };
+        add(links_.at(server), own);
+        for (const auto& [addr, l] : lists_)
+            if (JoinServers::Server* s = shows_now(addr, l, list); s != nullptr && s != &own)
+                add(links_.at(*s->links.begin()), *s);
+        return v;
+    }
+    // The server at `addr`, if it has a link and time left and its list shows the bodies' part of `list`.
+    JoinServers::Server* shows_now(const std::string& addr, const List& l, const JoinAttempt& list) {
+        JoinServers::Server* s = servers_.at(addr);
+        if (s == nullptr || s->links.empty() || links_.count(*s->links.begin()) == 0 || s->clock.over(timeout_)) return nullptr;
+        return l.att->shows(list, list.bodies_from()) ? s : nullptr;
+    }
+    // The best chain stands at the tip its headers' turn saw, while a later candidate counts the time since. So before one
+    // replaces it in the comparison, each server that showed its headers is asked for what stands above the last header
+    // counted, page below page and on its own clock, and that is counted: linked, at its window's difficulty and hashed at
+    // it. A server's chain can have left that header meanwhile (another share at its position): then what stands above the
+    // highest header that the best's own state holds is counted, in place of the state's work above that one. Where no
+    // server's pages reach down to such a header, the best is compared as it stands. This work decides only which completed
+    // chain waits for an attempt after the hand-over: what is taken is the state (beats_own reads nothing else). A raise comes
+    // once a completed rival, so S servers give at most S x S of a server's pages; hashing them is this node's own time, on
+    // no server's clock.
+    void raise_best() {
+        if (!best_->fold) return;
+        best_->level = false;
+        for (const auto& [addr, l] : lists_) {
+            JoinServers::Server* s = shows_now(addr, l, *best_->list);
+            if (s == nullptr) continue;
+            const std::optional<Above> above = pages_above(*links_.at(*s->links.begin()), s->clock);
+            if (!above) continue;
+            best_->level = true;
+            count_above(*above, s->clock);
+        }
+    }
+    // The lowest position that the best chain's state counts; `id` is a header of its chain from there up.
+    std::uint64_t best_lo() const { return best_->state->young ? 1 : best_->state->x1 + 1; }
+    bool best_holds(const Hash32& id) const {
+        return best_->state->on_chain(id) && *best_->state->pos_of(id) >= best_lo();
+    }
+    struct Above {
+        std::vector<CarrierHeader> v;
+        Hash32 from{};  // the header they stand on: the last one counted, or one that the best's state holds
+    };
+    // A server's headers above the last one counted, or above the highest one that the best's state holds, up to its tip of
+    // now, oldest first; none: its pages do not link down to such a one, or its clock is spent before. At most as many pages
+    // as its whole list took, or as the smallest span's takes where that is more.
+    std::optional<Above> pages_above(JoinLink& link, ServerClock& clock) {
+        Above a;        // newest first
+        Hash32 stop{};  // the parent of the lowest one
+        (void)link.take_spent_ms();
+        for (std::uint64_t n = std::max(clock.headers, join_first_requests(in_)); n > 0 && !clock.over(timeout_); --n) {
+            const ChainHeaders r = on_clock(link, &clock, timeout_, [&](JoinLink& l) {
+                return l.headers(stop, join_header_page(in_), timeout_);
+            });
+            if (r.status != LinkStatus::Served || r.headers.empty()) return std::nullopt;
+            for (auto h = r.headers.rbegin(); h != r.headers.rend(); ++h) {
+                const Hash32 id = receipt_id(h->own);
+                if (stop != Hash32{} && id != stop) return std::nullopt;
+                a.from = id;
+                if (id != best_->tip && !best_holds(id)) {
+                    a.v.push_back(*h);
+                    a.from = stop = h->own.side.tip;
+                }
+                if (a.from != best_->tip && !best_holds(a.from)) continue;
+                if (a.v.empty() && a.from != best_->tip) return std::nullopt;  // it stands further back
+                std::reverse(a.v.begin(), a.v.end());
+                return a;
+            }
+            if (r.first_pos <= best_lo()) return std::nullopt;  // another chain at every position that counts
+        }
+        return std::nullopt;
+    }
+    void count_above(const Above& above, ServerClock& clock) {
+        std::vector<CarrierAnnounce> ann;
+        for (const CarrierHeader& c : above.v) {
+            const ReceiptBodyV3& o = c.own;
+            std::uint64_t h = join_detail::height_of(in_, o);
+            if (h == 0 && in_.fetch_context && !clock.over(timeout_)) {
+                const bool charge = level();
+                const std::uint64_t from = now_ms();
+                if (in_.fetch_context(o.blob.prev_id, timeout_)) h = join_detail::height_of(in_, o);
+                if (charge) clock.spent_ms += now_ms() - from;
+            }
+            if (h == 0) break;
+            ann.push_back(CarrierAnnounce{receipt_id(o), o.side.tip, h, o.side.receipts_root, o.side.ballot});
+        }
+        const bool further = above.from == best_->tip;
+        BoundWork work;
+        std::optional<CarrierTree::SideFold> f;
+        if (further) {
+            work = best_->work;
+            f = best_->fold;
+        } else {  // a branch: on the state's work up to where it leaves, so that no position counts twice
+            const JoinedState& s = *best_->state;
+            for (std::uint64_t x = best_lo(), top = *s.pos_of(above.from); x <= top; ++x) {
+                const CarrierNode& n = *s.tree->find(*s.store->best_at(x));
+                work.add(n.h, n.d);
+            }
+            f = s.tree->side_fold_at(above.from);
+        }
+        if (!f) return;
+        Hash32 tip = above.from;
+        std::size_t k = 0;
+        const std::vector<SideHeader> side =
+                CarrierTree::step_side_headers(*f, ann, [&](const CarrierAnnounce&, std::uint64_t d) {
+                    const CarrierHeader& h = above.v[k++];
+                    return h.own.side.t_origin == d && join_detail::header_path_ok(in_, h);
+                });
+        for (std::size_t n = 0; n < side.size() && side[n].check == HeaderCheck::Passed; ++n) {
+            work.add(ann[n].h, side[n].work);
+            tip = side[n].id;
+        }
+        if (!further && !beats_best(work, tip)) return;  // the branch counts no more than what was counted
+        best_->work = std::move(work);
+        best_->tip = tip;
+        best_->fold = std::move(f);
+    }
+    // The best chain's work at its L, its own computed #9 alone.
+    bool beats_best_at_L(const AttemptReport& rep) const {
+        const JoinedState& b = *best_->state;
+        return candidate_replaces(*rep.state->bound_work(), rep.tip, *b.bound_work(), b.tip());
+    }
+
+    AttemptReport apply_turn(Attempted&& t) {
+        running_.reset();
+        AttemptReport rep = std::move(t.report);
+        switch_ = SwitchReport{};
+        JoinServers::Server& s = *servers_.at(t.turn);
+        AttemptQueue::Pair q = t.pair;
+        q.attempted = true;
+        switch (rep.end) {
+            case AttemptEnd::Completed:
+                judged(s, q.server);
+                lists_.at(t.turn).bodies_due = false;
+                lists_.at(t.turn).completed = true;
+                if (!best_ || beats_best(*rep.state->bound_work(), rep.tip)) {
+                    if (best_ && !best_->level)
+                        if (const auto l = lists_.find(best_->addr); l != lists_.end()) l->second.again = true;
+                    take_best(rep, t.turn);
+                    switch_.best = true;
+                } else if (beats_best_at_L(rep)) {
+                    lists_.at(t.turn).again = true;
+                }
+                break;
+            case AttemptEnd::Lesser:
+            case AttemptEnd::OutOfScope:
+            case AttemptEnd::Known: judged(s, q.server); break;
+            case AttemptEnd::NotServed:
+                lists_.erase(t.turn);  // the server moves on meanwhile: its headers again, from its tip of then
+                q.young = q.young || rep.force_young;
+                q.waits_offer = rep.side_unserved;
+                q.waits_on = rep.unresolved_pr;  // asked again once that input is held (asks)
+                q.waits_cause = rep.unresolved_cause;
+                queue_.update(q);
+                if (rep.missing == Missing::Hold) {  // the old side of a passed vote: a verdict
+                    s.done = true;
+                    if (!vote_end_ || rep.vote_h > vote_end_->h) vote_end_ = VoteEnd{rep.vote_at, rep.vote_h};
+                } else if (!rep.unresolved_pr) {
+                    pause(s, true);
+                }
+                break;
+            case AttemptEnd::NodeInternal:
+                lists_.erase(t.turn);
+                queue_.update(q);
+                pause(s, level());
+                break;
+            case AttemptEnd::Alarm:
+            case AttemptEnd::Contradiction:
+            case AttemptEnd::Unplaceable:
+            case AttemptEnd::Header:
+                lists_.erase(t.turn);
+                if (rep.at_fault.empty()) {  // else charged to who sent it (below); this server is asked again
+                    exclude(q.server);
+                    s.done = true;  // also where its link is gone meanwhile
+                }
+                break;
+        }
+        for (const std::uint64_t peer : rep.at_fault) exclude(peer);
+        return rep;
+    }
+    bool level() const { return !in_.monero_level || in_.monero_level(); }
+    // The pause after an end that brought no verdict. It is on the server's clock, so that replies without content end;
+    // not an end inside the node while its Monero view is not level.
+    void pause(JoinServers::Server& s, bool charge) {
+        s.not_before_ms = now_ms() + timeout_ * 1000;
+        if (charge) s.clock.spent_ms += timeout_ * 1000;
+    }
+    void judged(JoinServers::Server& s, std::uint64_t server) {
+        s.done = true;
+        queue_.judged(server);
+    }
+    void exclude(std::uint64_t peer) {
+        queue_.exclude(peer);
+        if (JoinServers::Server* s = servers_.of(peer)) s->done = true;
+        lists_.erase(servers_.addr_of(peer));
+    }
+    // The best chain changes: each list that did not complete is compared with it, with no request. h_f belongs to the
+    // pair of chains (candidate_replaces), so one that counted less than the old best can count more than the new one: its
+    // server is asked again, while its clock lasts. A list that is the best chain itself, further on or further back, is
+    // released: one further back (read before the best one's) is a part of the best chain, and its bodies would be read a
+    // second time for nothing.
+    void take_best(AttemptReport& rep, const std::string& addr) {
+        BestChain b;
+        b.addr = addr;
+        b.L = rep.L;
+        b.state = std::move(rep.state);
+        b.list = lists_.at(addr).att;
+        b.work = *b.state->bound_work();
+        b.tip = rep.tip;
+        b.fold = b.state->tree->side_fold_at(rep.tip);
+        best_ = std::move(b);
+        for (auto& [at, l] : lists_) {
+            JoinServers::Server* s = servers_.at(at);
+            if (l.completed || s == nullptr) continue;
+            const bool same = l.att->goes_on_from(*best_->list) || best_->list->goes_on_from(*l.att);
+            const bool more = !same && beats_best(l.work, l.att->tip());
+            if (more && s->done) {
+                s->done = false;
+                l.bodies_due = false;  // its headers' turn first
+                if (s->links.count(l.pair.server) != 0) queue_.put_back(l.pair);
+            } else if (l.bodies_due && !more && (same || l.att->decides())) {
+                l.bodies_due = false;
+                judged(*s, l.pair.server);
+            }
+        }
+    }
+    // The pairs of the lists marked `again`, at the end of the queue, for an attempt after the hand-over.
+    void offer_again() {
+        for (const auto& [addr, l] : lists_) {
+            const JoinServers::Server* s = servers_.at(addr);
+            if (!l.again || s == nullptr || s->links.empty()) continue;
+            AttemptQueue::Pair p = l.pair;
+            p.server = *s->links.begin();  // the link it has now
+            p.waits_on.reset();  // held since: the comparison asked it by that alone (asks), the queue would let it wait
+            queue_.put_back(p);
+        }
+    }
+    void end_comparison() {
+        best_.reset();
+        lists_.clear();
+        servers_.end();
+        known_.clear();
+        vote_end_.reset();
+    }
+
     void complete(AttemptReport& rep) {
         if (a() == nullptr) {
             adopted_ = std::move(rep.state);
             switch_.adopted = true;
-            known_.clear();
+            end_comparison();  // one that ended with no best chain
             return;
         }
         const std::shared_ptr<const BoundWork> c = rep.state->bound_work();
-        const std::shared_ptr<const BoundWork> ap = rep.a_profile ? rep.a_profile : std::make_shared<const BoundWork>();
+        // a chain that came after the attempt's last look at A: its bound work of now, never an empty one
+        const std::shared_ptr<const BoundWork> ap = rep.a_profile_read ? rep.a_profile : a()->bound_work();
         const Hash32 a_tip = a()->tip();
         if (candidate_replaces(*c, rep.tip, *ap, a_tip)) {
             switch_.replaced = true;
             switch_.lost = a()->open_placements();  // A's (joined or the full node's own): counted lost, never re-pended
-            adopted_ = std::move(rep.state);  // the old A is discarded with its store
+            left_ = std::exchange(adopted_, std::move(rep.state));  // the old A is discarded with its store (drop_left)
             own_ = nullptr;
-            known_.clear();
+            end_comparison();
             return;
         }
         known_.insert(rep.tip);  // kept by the tip id of the attempt's L
+        switch_.kept = true;
     }
 
     const JoinInputs& in_;
@@ -2329,11 +3232,16 @@ private:
     std::optional<std::set<std::uint64_t>> turns_;  // the servers whose first turn by claim is not spent (attempt_next)
     std::map<std::uint64_t, JoinLink*> links_;
     std::unique_ptr<JoinedState> adopted_;
+    std::unique_ptr<JoinedState> left_;  // the one before it (drop_left)
     const AdoptedChain* own_ = nullptr;
     std::set<Hash32> known_;
     std::optional<AttemptQueue::Pair> running_;
     SwitchReport switch_;
     std::function<void(JoinedState&, std::uint64_t)> on_step_;
+    JoinServers servers_;                 // whose chains are compared, and their clocks
+    std::map<std::string, List> lists_;   // their header lists, by address
+    std::optional<BestChain> best_;       // the best completed chain so far: kept, not A
+    std::optional<VoteEnd> vote_end_;
 };
 
 // ---------------------------------------------------------------------------
