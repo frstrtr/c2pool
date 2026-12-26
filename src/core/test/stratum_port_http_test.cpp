@@ -988,6 +988,7 @@ bool start_write_node(SplitNode& node, const StaticDir& dir, uint32_t handshake_
 // client's socket, from a client that never reads. Times in seconds from
 // the connect.
 struct StalledWrite {
+    clock_type::time_point t0;  // the start of these times, just before the connect
     std::size_t response_bytes = 0;
     double first_byte_s = -1;   // the first response byte is in the client's buffer
     double released_s = -1;     // the stratum slot is released (count back to 0)
@@ -1006,6 +1007,7 @@ StalledWrite stalled_get(SplitNode& node, const StaticDir& dir,
     auto& ss = *node.stratum;
     RawClient c;
     const auto t0 = clock_type::now();
+    r.t0 = t0;
     bool hold_posted = false;
     if (!c.connect("127.0.0.1", node.port))
         return r;
@@ -1113,27 +1115,36 @@ TEST(StratumHttpWriteDeadline, AReadRearmNeverMovesPastTheHandOffBound)
 
 TEST(StratumHttpWriteDeadline, AWriteStartedLateEndsAtTheHandOffBound)
 {
-    // The request completes about 700 ms after the accept; write_timeout 2 s;
-    // the hand-off bound is 1 s after the accept: the write ends at 1 s, not
-    // at 700 ms + 2 s.
+    // The hand-off bound is B = 6 s after the accept, write_timeout W = 60 s.
+    // Times count from just before the connect; the accept is at a >= 0. c is
+    // taken 3 s or more after the stratum slot is seen taken, and before the
+    // request's last bytes are sent: c >= a + 3 s, and the write starts at
+    // s >= c. It ends at a + B: not before B, and 3 s or more before the limit
+    // c + B. On any machine
+    //   - a bound counted from the write's start ends it at s + B >= c + B, and
+    //   - write_timeout alone ends it at s + W = s + 60 s > c + B:
+    // both past the limit.
+    constexpr double kBound = 6.0;
     StaticDir dir;
     SplitNode node;
-    ASSERT_TRUE(start_write_node(node, dir, 1, 2000ms));
-    const auto r = stalled_get(node, dir, [](RawClient& c) {
-        c.send("GET /big.txt HTTP/1.1\r\n");
-        for (int i = 0; i < 7; ++i) {
-            std::this_thread::sleep_for(100ms);
-            c.send("X-Slow: 1\r\n");
-        }
+    ASSERT_TRUE(start_write_node(node, dir, 6, 60000ms));
+    std::optional<clock_type::time_point> completed;   // c
+    const auto r = stalled_get(node, dir, [&](RawClient& c) {
+        c.send("GET /big.txt HTTP/1.1\r\nX-Slow: 1\r\n");
+        if (!wait_until([&] { return node.stratum->get_http_connection_count() == 1; }, 8000ms))
+            return;
+        std::this_thread::sleep_for(3s);
+        completed = clock_type::now();
         c.send("\r\n");
-    });
+    }, 20000ms);
     ASSERT_TRUE(r.held);
-    TIMING_PRECONDITION(r.first_byte_s > 0.6 && r.first_byte_s < 0.95,
-                        "the response write started at " << r.first_byte_s
-                        << " s, after the request (0.7 s) and before the 1 s bound");
+    const double completed_s = completed ? std::chrono::duration<double>(*completed - r.t0).count() : -1;
+    TIMING_PRECONDITION(r.first_byte_s > 0.0,
+                        "the request was completed at " << completed_s << " s (-1: never), the response write"
+                        " did not start before the bound, 6 s after the accept");
     ASSERT_GT(r.released_s, 0.0) << "the stratum slot was not released";
-    EXPECT_GE(r.released_s, 0.95) << r.response_bytes << " bytes fit the socket buffers";
-    EXPECT_LT(r.released_s, 1.5);
+    EXPECT_GE(r.released_s, kBound) << r.response_bytes << " bytes fit the socket buffers";
+    EXPECT_LT(r.released_s, completed_s + kBound) << "the bound counts from the write's start";
     EXPECT_TRUE(r.http_cap_untouched);
 }
 
