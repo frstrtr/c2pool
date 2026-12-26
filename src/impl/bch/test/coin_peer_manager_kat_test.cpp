@@ -25,6 +25,10 @@
 //      restores peer_count / addrman size / tried_count (addrman_BCH.json).
 //   8) discovery_enabled() gate: true when armed + bank under soft-capacity,
 //      false under disable_discovery.
+//   9) Won-block relay counts (record_block_relay): the five reputation fields
+//      (protected, score, source, sent, success_pct); the dial plan and each
+//      score are the same before and after many written / not-written relays;
+//      the counts are not saved.
 //
 // Harness: plain int main() + assert-style CHECK (CTest treats exit 0 as PASS),
 // matching the sibling bch KATs (seed_tier_kat_test.cpp). Header-only over
@@ -34,12 +38,15 @@
 // data_dir is a UNIQUE temp path (never "." -> never ~/.c2pool).
 // ---------------------------------------------------------------------------
 
+#include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <memory>
 #include <set>
 #include <string>
+#include <vector>
 #include <unistd.h>   // getpid (unique temp-dir suffix)
 
 #include <boost/asio/io_context.hpp>
@@ -255,6 +262,103 @@ int main()
         auto off = make_mgr(ioc, off_cfg, "disc_off");
         CHECK(!off->discovery_enabled());
     }
+
+    // ---- 9) won-block relay counts: shown, never scored -----------------
+    // Named on the output: [OK] / [FAIL] CoinPeerManager.RelayCountsAreShownNeverScored
+    const int failures_before_9 = failures;
+    try {
+        const std::string dir = unique_dir("relay");
+        std::vector<std::string> keys;
+        {
+            BchCoinPeerManager m(ioc, "BCH", dir, BchPeerManagerConfig{});
+            for (int i = 1; i <= 6; ++i) {
+                const auto a = ns(std::to_string(10 + i) + ".1.0.1", 8333);   // one /16 each
+                m.add_discovered_peer(a);
+                keys.push_back(a.to_string());
+            }
+            CHECK(m.peer_count() == 6);
+            auto plan_keys = [&m]() {
+                std::vector<std::string> out;
+                for (const auto& pe : m.get_peers_to_connect({}))
+                    out.push_back(pe.to_string());
+                return out;
+            };
+            const auto plan0 = plan_keys();
+            CHECK(plan0.size() == 3);   // the default budget: fewer than the peers known
+            const auto rep0 = m.reputation_snapshot();
+            CHECK(rep0.size() == 6);
+            for (const auto& k : keys) {
+                const auto it = rep0.find(k);
+                CHECK(it != rep0.end());
+                if (it == rep0.end()) continue;
+                const auto& r = it->second;
+                CHECK(r.size() == 4);   // no success_pct before a relay
+                CHECK(r.value("protected", true) == false);
+                CHECK(r.contains("score") && r["score"].is_number_integer());
+                CHECK(r.value("source", std::string()) == "addr_crawl");
+                CHECK(r.value("sent", -1) == 0);
+                CHECK(!r.contains("success_pct"));
+            }
+            // The planned peers' relays are never written, the others' always:
+            // were these counts scored, the plan would turn to the others.
+            for (int n = 0; n < 50; ++n)
+                for (const auto& k : keys) {
+                    const bool planned = std::find(plan0.begin(), plan0.end(), k) != plan0.end();
+                    m.record_block_relay(k, !planned);
+                }
+            m.record_block_relay(ns("99.1.0.1", 8333).to_string(), true);   // unknown: nothing
+            CHECK(m.peer_count() == 6);
+            CHECK(plan_keys() == plan0);
+            const auto rep1 = m.reputation_snapshot();
+            for (const auto& k : keys) {
+                const auto a = rep0.find(k);
+                const auto b = rep1.find(k);
+                CHECK(a != rep0.end() && b != rep1.end());
+                if (a == rep0.end() || b == rep1.end()) continue;
+                CHECK(b->second["score"] == a->second["score"]);
+                CHECK(b->second.value("sent", -1) == 50);
+                const bool planned = std::find(plan0.begin(), plan0.end(), k) != plan0.end();
+                CHECK(b->second.value("success_pct", -1.0) == (planned ? 0.0 : 100.0));
+            }
+            // One decimal: 2 written of 3.
+            const auto k0 = ns("8.8.4.4", 8333);
+            m.add_discovered_peer(k0);
+            m.record_block_relay(k0.to_string(), true);
+            m.record_block_relay(k0.to_string(), true);
+            m.record_block_relay(k0.to_string(), false);
+            const auto rep2 = m.reputation_snapshot();
+            CHECK(rep2.count(k0.to_string()) == 1);
+            if (rep2.count(k0.to_string())) {
+                CHECK(rep2.at(k0.to_string()).value("sent", -1) == 3);
+                CHECK(rep2.at(k0.to_string()).value("success_pct", -1.0) == 66.7);
+            }
+            // The local node: protected, no score.
+            CHECK(m.set_local_node(ns("192.168.1.10", 8333)));
+            const auto rep3 = m.reputation_snapshot();
+            const auto lk = ns("192.168.1.10", 8333).to_string();
+            CHECK(rep3.count(lk) == 1);
+            if (rep3.count(lk)) {
+                CHECK(rep3.at(lk).value("protected", false) == true);
+                CHECK(!rep3.at(lk).contains("score"));
+                CHECK(rep3.at(lk).value("source", std::string()) == "manual");
+            }
+            m.stop();   // save_peers()
+        }
+        {
+            BchCoinPeerManager m2(ioc, "BCH", dir, BchPeerManagerConfig{});
+            m2.start();   // load_peers(): the counts start again from zero
+            const auto rep = m2.reputation_snapshot();
+            CHECK(!rep.empty());
+            for (const auto& [k, r] : rep)
+                CHECK(r.value("sent", -1) == 0);
+            m2.stop();
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "FAIL: exception: " << e.what() << " @ section 9\n";
+        ++failures;
+    }
+    std::cout << (failures == failures_before_9 ? "[OK] " : "[FAIL] ")
+              << "CoinPeerManager.RelayCountsAreShownNeverScored\n";
 
     if (failures == 0) {
         std::cout << "coin_peer_manager_kat_test: ALL CHECKS PASSED\n";

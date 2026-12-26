@@ -25,6 +25,7 @@
 #pragma once
 
 #include <exception>
+#include <functional>
 #include <core/log.hpp>
 
 namespace bch {
@@ -49,9 +50,12 @@ struct BlockBroadcast {
 /// error that must NOT skip the fallback). `rpc_submit` issues the external
 /// submitblock and returns true on ok/duplicate (throwing = no-ack). A leg is
 /// attempted only when its sink is present (have_p2p / have_rpc).
+/// `p2p_outcome` (optional) hears the P2P leg's result once it was attempted,
+/// after both legs: true when the relay returned, false when it threw.
 template <class P2PRelayFn, class RpcSubmitFn>
 inline BlockBroadcast guarded_dual_broadcast(bool have_p2p, P2PRelayFn&& p2p_relay,
-                                             bool have_rpc, RpcSubmitFn&& rpc_submit)
+                                             bool have_rpc, RpcSubmitFn&& rpc_submit,
+                                             const std::function<void(bool written)>& p2p_outcome = {})
 {
     BlockBroadcast r;
 
@@ -84,6 +88,16 @@ inline BlockBroadcast guarded_dual_broadcast(bool have_p2p, P2PRelayFn&& p2p_rel
         } catch (...) {
             LOG_WARNING << "[EMB-BCH] won-block submitblock RPC threw (non-std) -- no-ack.";
             r.rpc_ok = false;
+        }
+    }
+
+    // The P2P leg's report runs after BOTH legs, so a report that waits or
+    // throws never holds back submitblock.
+    if (have_p2p && p2p_outcome) {
+        try {
+            p2p_outcome(r.p2p_sent);
+        } catch (...) {
+            LOG_WARNING << "[EMB-BCH] won-block P2P relay report threw -- ignored.";
         }
     }
 

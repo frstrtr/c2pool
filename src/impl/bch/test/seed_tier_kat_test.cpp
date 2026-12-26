@@ -30,6 +30,10 @@
 //      re-entry latch that collapses N starved ticks into ONE re-arm, and
 //      (4.3) the recovery reset that re-arms from base, not the ceiling.
 //
+//   7) Won-block relay counts -- the daemon's pool and single-transport legs
+//      count each peer's relay with record_block_relay (never the scoring
+//      calls) and sync_status() adds the five fields (source read).
+//
 // Harness: plain int main() + assert-style CHECK (CTest treats exit 0 as PASS),
 // matching the sibling bch KAT tests. Header-only over coin/seed_tier.hpp +
 // <core/netaddress.hpp>; no coin lib link -> per-coin isolation stays clean.
@@ -401,6 +405,42 @@ int main()
         CHECK(count("bch_fixed_seeds(seed_net())") == 2);
         CHECK(count("bch_dns_seeds(") == 2 && count("bch_fixed_seeds(") == 2);
         CHECK(count("return bch_seed_net(m_regtest, m_config->m_testnet4, m_config->m_testnet);") == 1);
+    }
+
+    // ---- 7) won-block relay counts: the daemon's two send legs ---------
+    // The pool leg (block_relayed) and the single transport's leg
+    // (p2p_outcome) count each peer's relay with record_block_relay and never
+    // with the scoring record_broadcast_success / record_broadcast_failure
+    // (the dial plan stays as it is); the single peer's name is asked in a
+    // guard of its own; sync_status() adds the five fields to the pool rows
+    // and to the single peer's row. Named on the output:
+    // [OK] / [FAIL] SeedTier.DaemonCountsBothRelayLegs
+    {
+        const int failures_before_7 = failures;
+        std::ifstream f(BCH_EMBEDDED_DAEMON_SRC);
+        std::stringstream ss; ss << f.rdbuf();
+        const std::string src = ss.str();
+        CHECK(!src.empty());
+        auto count = [&](const std::string& needle) {
+            std::size_t n = 0;
+            for (auto p = src.find(needle); p != std::string::npos; p = src.find(needle, p + 1)) ++n;
+            return n;
+        };
+        CHECK(count("m_peer_mgr->record_block_relay(k, written);") == 1);
+        CHECK(count("m_peer_mgr->record_block_relay(key, written);") == 1);
+        CHECK(count("w.block_relayed = [this](const std::string& k, bool written) {") == 1);
+        CHECK(count("            p2p_outcome);") == 1);
+        CHECK(count("record_broadcast_success") == 0);
+        CHECK(count("record_broadcast_failure") == 0);
+        CHECK(count("add_peer_reputation(") == 2);
+        CHECK(count("m_peer_mgr->reputation_snapshot()") == 2);
+        // The single peer's name is asked inside a guard of its own: a throw
+        // there means no count, never a skipped leg.
+        CHECK(count("        try {\n            if (m_peer_mgr) {\n"
+                    "                if (const auto peer = connected_peer())") == 1);
+        CHECK(count("        } catch (...) {\n            p2p_outcome = {};") == 1);
+        std::cout << (failures == failures_before_7 ? "[OK] " : "[FAIL] ")
+                  << "SeedTier.DaemonCountsBothRelayLegs\n";
     }
 
     if (failures == 0) {
