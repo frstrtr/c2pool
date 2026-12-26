@@ -25,6 +25,8 @@
 //                            door dropped, by its places
 //   comparing:               while a node without a chain compares the chains
 //                            of its servers before it takes one
+//   new pool rules           while the pool has voted in rules that this
+//                            program does not know; the log says it too
 //
 // Header-only.
 // ---------------------------------------------------------------------------
@@ -222,6 +224,38 @@ inline std::optional<std::string> status_comparison_line(const ComparisonStatus&
                                 u(c.at_most_s));
     return s;
 }
+
+// The pool's miners voted in rules that this program does not know (unknown_vote_at): they take effect at position `at`,
+// the node's best tip is `pos`; interval_s: the seconds between two positions the pool aims at. In every status block, and
+// in the log when the vote is seen and once a day from then on. The nodes that have the rules hold back what this node's
+// miners find from that position on, and never place it.
+inline std::string unknown_rules_line(std::uint64_t at, std::uint64_t pos, std::uint64_t interval_s) {
+    using status_detail::u;
+    if (pos >= at)
+        return status_detail::fmt(
+                "new pool rules took effect at position %llu, and this program does not know them. Since that position the nodes "
+                "with the new rules do not pay the work of this node's miners. Install the new program.",
+                u(at));
+    return status_detail::fmt(
+            "new pool rules were voted in, and this program does not know them. They take effect at position %llu, %llu positions "
+            "after this node's newest share, about %llu hours of the pool's work. From that position on the nodes with the new "
+            "rules do not pay the work of this node's miners. Install the new program before then.",
+            u(at), u(at - pos), u((at - pos) * interval_s / 3600));
+}
+// When the log says it: at the first sight of the vote, then once a day. The position is remembered while the vote is out
+// of sight (a switch back below its last share): the same one again is no first sight.
+inline constexpr std::uint64_t kUnknownRulesEveryS = 24 * 3600;  // this node's own choice: a day
+struct UnknownRulesClock {
+    std::optional<std::uint64_t> at;
+    std::uint64_t said_s = 0;
+    // `now_at`: the position now (none: no such vote), now_s: the node's clock. True: the line is due.
+    bool due(const std::optional<std::uint64_t>& now_at, std::uint64_t now_s) {
+        if (!now_at || (at == now_at && now_s < said_s + kUnknownRulesEveryS)) return false;
+        at = now_at;
+        said_s = now_s;
+        return true;
+    }
+};
 
 // serve_pathb's status block: the line after `  time: t=`: the first 16 hex digits of the current template's tip, the
 // tip of the window_root= and mmr_root= that `status: up=` prints; "-": no template.

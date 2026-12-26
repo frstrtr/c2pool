@@ -8,7 +8,8 @@
 // The Path B case group of v37_xmr_lane_rules_kat (pathb_lane_rules.hpp):
 //   the field set (22 TLV ids = the K numbers, the codec byte K22, epoch_cur in
 //   the trailer); the epoch-0 TLV (279 B) and G per network against the
-//   independent goldens; the first share's bounds in it, and a program
+//   independent goldens, and against the value frozen at that network's launch
+//   (pathb_epoch0_frozen.hpp); the first share's bounds in it, and a program
 //   without them refused both ways; rules_digest changes when any K value changes; a
 //   node whose compiled G differs refuses to start; LANE_RULES_MISMATCH names
 //   the first differing id with both values; unknown / missing / out-of-order
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include "impl/xmr/pathb/pathb_ratchet_activation.hpp"
+#include "impl/xmr/pathb/test/pathb_epoch0_frozen.hpp"
 #include "impl/xmr/pathb/test/pathb_kat_old_rules.hpp"
 
 namespace pathb_lane_rules_cases {
@@ -85,6 +87,23 @@ inline int run() {
         pb::EpochTable bad = T;
         bad.compiled[0].digest[5] ^= 1;
         check(!pb::lane_rules_valid(n, bad).ok, net + ": a compiled G that differs from rules_digest of the list: the node refuses to start");
+    }
+    // the value frozen at the launch of a network's pool: the goldens above move with a program before the launch, this one
+    // does not move after it. Not frozen yet: said, no failure
+    for (int i = 0; i < 4; ++i) {
+        const std::string net(pb::lane_net_name(pb::kLaneNets[i]));
+        const std::string live = hx(pb::rules_digest(pb::epoch0_lane_rules(pb::kLaneNets[i])));
+        const FrozenVerdict v = frozen_verdict(kFrozenEpoch0[i].digest, live);
+        if (v == FrozenVerdict::NotYet)
+            std::printf("  %s: the digest of epoch 0 is not frozen yet; at the launch tag it is %s\n", net.c_str(), live.c_str());
+        check(kFrozenEpoch0[i].net == pb::kLaneNets[i] && v != FrozenVerdict::Moved,
+              net + ": the digest of epoch 0 is the one frozen at the launch, or not frozen yet: frozen " +
+                      std::string(kFrozenEpoch0[i].digest) + ", this program " + live);
+        std::string other = live;
+        other[0] = other[0] == '0' ? '1' : '0';
+        check(frozen_verdict(live, live) == FrozenVerdict::Same && frozen_verdict(other, live) == FrozenVerdict::Moved &&
+                      frozen_verdict("", live) == FrozenVerdict::Moved && frozen_verdict(kNotFrozenYet, live) == FrozenVerdict::NotYet,
+              net + ": a frozen value that is not this program's digest fails the test");
     }
     // the first share's two bounds stand in the list (0x07: fresh_max | least | most), so a program without them and this
     // one refuse each other at HELLO. The list without them is the one such a program holds: its digest is the pinned old G.
