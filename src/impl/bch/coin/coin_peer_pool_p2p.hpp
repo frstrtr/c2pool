@@ -63,6 +63,7 @@ struct BchPoolWiring {
     std::function<void(const std::string&)> connected;      // a completed handshake
     std::function<void(const std::string&)> disconnected;
     std::function<void(const std::string&)> dial_failed;
+    std::function<void(const std::string&, bool written)> block_relayed;   // a won block's relay, per peer
     std::function<void(const std::vector<BlockHeaderType>&)> on_headers;   // default: chain->add_headers
     std::function<void(const uint256&)> on_block_announced;
     std::function<void(const Transaction&)> on_tx;
@@ -101,6 +102,7 @@ CoinPeerPoolHost make_pool_host(BchPoolWiring<ConfigT> w)
     h.connected = w.connected;
     h.disconnected = w.disconnected;
     h.dial_failed = w.dial_failed;
+    h.block_relayed = w.block_relayed;
     HeaderChain* chain = w.chain;
     h.has_header = [chain](const uint256& hash) { return chain->has_header(hash); };
     h.locator = [chain]() { return chain->get_locator(); };
