@@ -141,7 +141,7 @@ std::vector<Input> refused_inputs() {
     for (const std::string& f : kStratumFlags) flag(f);
     flag("--payout-address", "x");
     v.push_back({"payout_address", [](xn::XmrNodeConfig& c) { c.payout_address = "x"; }, fo("--payout-address")});
-    flag("--give-author-pct", "0.1");
+    flag("--give-author-pct", "0.5");
     flag("--node-owner-fee-pct", "1");
     flag("--node-owner-address", "x");
     // the Path B relay
@@ -756,8 +756,8 @@ void hooks() {
     bad.back() = 'G';
     check(!st::login_hook(bad, "vote=1", pb::LaneNet::Mainnet).refusal.empty(), "hooks: a bad checksum refused");
     const pb::BallotChoice def{0x0001, pb::BallotSource::Default};
-    check(st::login_reply_c2pool(10, 0, def)
-                  == "\"c2pool\":{\"give_author_pct\":0.1000,\"node_owner_fee_pct\":0.0000,"
+    check(st::login_reply_c2pool(pb::kDonationBp, 0, def)
+                  == "\"c2pool\":{\"give_author_pct\":0.5000,\"node_owner_fee_pct\":0.0000,"
                      "\"vote\": {\"ballot\": \"0x0001\", \"source\": \"default\"}}",
           "hooks: the c2pool object: give_author_pct, node_owner_fee_pct, vote");
     check(st::login_reply_c2pool(0, 1250, pb::BallotChoice{0x8000, pb::BallotSource::Own})

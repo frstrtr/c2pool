@@ -378,6 +378,11 @@
 //                the recorded golden;
 //   wingoldenmb  the same with an owner fee of 1 bp merged back (the flag
 //                fires): the bytes equal the recorded golden;
+//   authorshare  the author's share in a receipt is its node's own choice:
+//                three nodes state 0, the default 0.5 % and 0.1 %, each one's
+//                carrier is placed at all three, and the next window credits
+//                the author from each miner's work by the value stated; an
+//                owner's 0 is 0 in the bytes of the receipt;
 //   relayomit    the per-peer omission log: a peer's carrier with room that
 //                leaves out a receipt this node holds pending is counted for
 //                that peer's link; every link down empties the log;
@@ -868,6 +873,7 @@
 #include "c2pool/v37/xmr/pathb/pathb_own_share.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_job_source.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_serve_pass.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_policy.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_serve_wake.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_template_network.hpp"
 #include "c2pool/v37/xmr/xmr_lane_resume_fresh.hpp"
@@ -3205,7 +3211,7 @@ void launchorder() {
 // gives a G of its own (rules_digest of the rig list) and K30 of its own, the start-up checks pass, and a kind-2
 // file naming epoch 1 (not compiled) passes the table checks at fixed = start + GRACE; refused off regtest.
 void regtestk30() {
-    const pb::Hash32 golden = pb::hash_from_hex("3aee6fa74287356095d6092d4bc79c6a3908c5d26cb4e887c185eaac0f6f3af7");
+    const pb::Hash32 golden = pb::hash_from_hex("1ef21bc73a0177d448cb2f0a6cf24d86a42c822d81545c777b3b35e4b880b40b");
     const pb::PathbLaneRules def = pb::epoch0_lane_rules(pb::LaneNet::Regtest);
     const std::optional<pb::Hash32> g0 = pb::genesis_digest_for(pb::LaneNet::Regtest, def);
     const pb::RatchetParams k30{4, 8, 40};
@@ -10915,6 +10921,85 @@ void wingoldenmb() {
                   && wf.outs_shortened == 0,
           "wingoldenmb: A's windows merged the owner back (" + std::to_string(wf.merged_back) + " of " +
                   std::to_string(wf.evaluated) + " evaluated)");
+}
+
+// authorshare: the author's share in a receipt is the choice of the node that made the job, and no other node refuses it
+// for its value. Three nodes of one pool: A states 0, an owner's `--give-author-pct 0` through the functions that the
+// program reads the option with, B what a node states that nobody told otherwise (the program's default, 50 bp), C the
+// rig's 10 bp. Each places one carrier at a Monero block of its own, for a miner of its own, and
+// the two others take it. The window at the third carrier holds the three shares (54,540 of work at the first positions'
+// difficulty 18,180, below what a window reaches for here, twice the Monero difficulty of 1,000,000): one row for each
+// miner, whose part for the author is floor(work x share / 10000) by the value stated, before any floor on small payouts.
+void authorshare() {
+    const KatNet net;
+    Harness h(net);
+    const std::uint16_t untold = pb::PathbNodeConfig{}.give_author_bp;
+    const std::uint32_t owner_zero = pb::policy::pct_to_bp(pb::policy::parse_pct_exact("0"));
+    const std::array<std::uint16_t, 3> want{static_cast<std::uint16_t>(owner_zero), untold, h.give_author_bp};
+    for (const std::uint16_t v : want) {
+        pb::PathbNodeConfig c = h.config(table0(net), true);
+        c.give_author_bp = v;
+        const std::size_t i = h.nodes.size();
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(c, h.io(i)));
+    }
+    check(untold == 50, "authorshare: a node that nobody told otherwise gives the author 0.5 % of the weight of its jobs ("
+                                + std::to_string(untold) + " bp)");
+    bool taken = true;
+    std::array<std::uint64_t, 3> work{};
+    std::array<pb::Hash32, 3> placed{};
+    for (std::size_t i = 0; i < want.size(); ++i) {
+        h.tick_monero();
+        taken = taken && h.mine(i, 1 + i, static_cast<std::uint32_t>(800 + i)).action == pb::NodeAction::Placed;
+        const pb::Hash32 id = h[i].tree().best().id;
+        placed[i] = id;
+        for (std::size_t k = 0; k < want.size(); ++k) {
+            const pb::CarrierNode* at = h[k].tree().find(id);
+            const pb::CarrierBodyV3* b = h[k].bodies().get(id);
+            taken = taken && at != nullptr && at->pos == i + 1 && h[k].tree().best().id == id && b != nullptr
+                    && b->own.side.give_author_bp == want[i];
+            if (at != nullptr) work[i] = at->d;
+        }
+    }
+    check(taken, "authorshare: receipts that state 0, 0.5 % and 0.1 % for the author: each is placed at all three nodes and "
+                 "states what its own node was set to");
+    // the author's share in the bytes of a receipt, as node k holds the carrier `id`: a receipt is its blob's length in one
+    // byte, the blob, the extra nonce, the branch's length in one byte, the branch and the side data, which has the
+    // share in two bytes, the low one first
+    const auto stated = [&](std::size_t k, const pb::Hash32& id) -> std::optional<std::uint32_t> {
+        const pb::CarrierBodyV3* b = h[k].bodies().get(id);
+        std::vector<std::uint8_t> raw;
+        if (b == nullptr || pb::encode_receipt_body_v3(b->own, raw) != pb::WireError::None) return std::nullopt;
+        const std::size_t off = 1 + std::size_t{raw[0]} + b->own.extra_nonce.size() + 1
+                                + b->own.branch.size() * sizeof(pb::Hash32) + pb::side_v3::kGiveAuthorOff;
+        if (raw.size() < off + 2) return std::nullopt;
+        return std::uint32_t{raw[off]} + 256u * raw[off + 1];
+    };
+    check(stated(1, placed[0]) == 0u && stated(2, placed[0]) == 0u && stated(0, placed[1]) == std::uint32_t{untold}
+                  && stated(0, placed[2]) == std::uint32_t{h.give_author_bp},
+          "authorshare: an owner's --give-author-pct 0 is 0 in the bytes of the receipt that the two other nodes hold, and "
+          "the other two values stand in theirs");
+    bool credited = true;
+    std::set<pb::Hash32> roots;
+    for (std::size_t k = 0; k < want.size(); ++k) {
+        const pb::PathbTemplate t = listed(h[k], h[k].make_template(h.now));
+        roots.insert(t.window.window_root);
+        if (t.status != pb::TemplateStatus::Ok || !t.window.window) {
+            credited = false;
+            continue;
+        }
+        const std::vector<pb::BucketRow>& rows = t.window.window->rows;
+        credited = credited && rows.size() == want.size();
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            const auto r = std::find_if(rows.begin(), rows.end(),
+                                        [&](const pb::BucketRow& x) { return x.miner == net.ids[1 + i]; });
+            const std::uint64_t part = work[i] * want[i] / 10000;
+            credited = credited && work[i] > 0 && r != rows.end() && r->w_author == pb::Work(part)
+                       && r->w_miner == pb::Work(work[i] - part) && r->w_owner == pb::Work(0);
+        }
+    }
+    check(credited && roots.size() == 1,
+          "authorshare: the next window is one at all three and credits the author from each miner's work by the value that "
+          "miner's receipt states, nothing where it states 0");
 }
 
 // relayomit: the per-peer omission log. B holds a receipt pending that never reaches A (B's frames to A dropped); A's
@@ -40250,6 +40335,7 @@ int main(int argc, char** argv) {
                                 {"liveness", liveness, 0},
                                 {"wingolden", wingolden, 0},
                                 {"wingoldenmb", wingoldenmb, 0},
+                                {"authorshare", authorshare, 0},
                                 {"relayomit", relayomit, 0},
                                 {"relayomitgone", relayomitgone, 0},
                                 {"gapshown", gapshown, 0},

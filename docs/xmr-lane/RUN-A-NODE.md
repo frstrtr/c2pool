@@ -389,9 +389,11 @@ the network's seed nodes. On a slow link also add
 All launch flags live in `node.env` in the data directory, one flag per
 line, each with a comment. Replace every `<placeholder>`: the pool identity
 (`--pool-genesis-from`), the two public relay nodes (`--relay-peer`), your
-relay port, and your MAIN payout address. `--give-author-pct 0.1` gives
-0.1% of the weight of this node's jobs to the author; set it to 0 to opt
-out. `--node-owner-fee-pct` with `--node-owner-address` is optional: the
+relay port, and your MAIN payout address. `--give-author-pct 0.5` gives
+0.5% of the weight of this node's jobs to the author; set it to 0 to opt
+out. An update keeps your `node.env`: one that an older package wrote says
+0.1 there, and that value stays in force until you change it.
+`--node-owner-fee-pct` with `--node-owner-address` is optional: the
 node owner's weight share in this node's jobs. `--mine` stays commented
 out. Relative paths in `node.env` are under the data directory.
 
@@ -436,7 +438,7 @@ nohup ~/c2pool/build/src/c2pool/c2pool-v37-xmr --network stagenet \
   --native-snapshot-path ~/xmr-stagenet/data/native.snap \
   --data-dir ~/xmr-stagenet/data --randomx \
   --pool-genesis-from "$POOL_IDENTITY" --relay-listen "$RELAY_LISTEN" --relay-peer "$RELAY_PEER" \
-  --payout-address "$ADDR" --give-author-pct 0.1 \
+  --payout-address "$ADDR" --give-author-pct 0.5 \
   --web-port 8080 --web-host 127.0.0.1 --dashboard-dir ~/c2pool/web-static \
   --stratum-bind-host "$STRATUM_BIND" --stratum-port "$STRATUM_PORT" \
   --status-every 30 > ~/xmr-stagenet/node.log 2>&1 &
@@ -468,7 +470,7 @@ What the flags do:
 | `--payout-address <addr>` | the payee of the in-process miner's jobs |
 | `--stratum-bind-host <ip>`, `--stratum-port <p>` | where miners connect (default `127.0.0.1:3333`) |
 | `--stratum-tell-not-counted` | tell a miner in one line when a share that was answered OK did not count (default off, see [Shares that do not count](#72-shares-that-do-not-count)) |
-| `--give-author-pct <p>` | the author's weight share in this node's jobs, in percent |
+| `--give-author-pct <p>` | the author's weight share in this node's jobs, in percent (default 0.5; 0 opts out) |
 | `--node-owner-fee-pct <p>`, `--node-owner-address <addr>` | the node owner's weight share in this node's jobs, and its standard address |
 | `--mine [threads]` | the in-process RandomX CPU miner on this node's jobs |
 | `--web-port <p>`, `--web-host <ip>` | the dashboard (`http://<web-host>:<web-port>/`). Off unless `--web-port` is set. |
@@ -489,7 +491,7 @@ jobs at `d`; `--stratum-min-diff-shift <s>` serves stratum shares at
 `max(1, d >> s)`.
 
 The author's share: `--give-author-pct <p>` gives p percent of the weight of
-this node's jobs to the author; it defaults to 0.1 (`--give-author-pct 0` opts out).
+this node's jobs to the author; it defaults to 0.5 (`--give-author-pct 0` opts out).
 The value rides in each share and every node splits the share's weight by
 it, so it is never a separate output. The node owner's share
 (`--node-owner-fee-pct`, `--node-owner-address`, a MAIN address) defaults
