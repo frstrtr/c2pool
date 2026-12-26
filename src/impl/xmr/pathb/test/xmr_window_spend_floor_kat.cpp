@@ -461,6 +461,17 @@ void own_units() {
               "empty result: where nobody holds the floor it takes nobody out; the finder never gets it all");
         const pb::Window none = eval({}).window;
         check(none.empty_finder_only && none.weight.empty() && none.W == pb::Work{}, "empty result: a window without entries is the finder's");
+        // the count leaves the 21 receipts of 20,000 above the tip's own height and the tip's own share. Address 1 held the
+        // floor at the selected sum, 4,438,180, with the 2,000,000 that the count takes away; at 438,180 nobody holds it
+        std::vector<pb::WinEntry> c;
+        for (std::uint8_t i = 0; i < 20; ++i) c.push_back(carried(static_cast<std::uint8_t>(0x20 + i), 20000, 40, 100 + i));
+        c.push_back(carried(1, 20000, 40, 120));
+        const pb::WinEval after = eval({{5, c}, {4, {carried(2, 2000000, 40, 90), carried(1, 2000000, 40, 91), e(7, 18180, 40)}}}, 1,
+                                       pb::Hash32{}, 1000, 100);
+        check(after.n_dropped_bins && !after.window.empty_finder_only && after.window.weight.size() == 1
+                      && after.window.weight.count(rep(1)) && after.window.W == pb::Work(20000) && after.window.left_out == 21,
+              "empty result: where the count leaves nobody who holds the floor, he who held it at the selected sum is paid; the "
+              "finder never gets it all");
     }
     // ---- a level window: no receipt under the chain's own shares: byte for byte the reading over every entry ----
     for (const std::uint64_t N : {std::uint64_t{3747}, std::uint64_t{20}}) {

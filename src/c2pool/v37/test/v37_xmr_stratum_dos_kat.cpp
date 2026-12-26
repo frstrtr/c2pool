@@ -102,9 +102,10 @@
 //        token back; one on a job whose template is gone gives none
 //   SD31 a share this node could not hash gives its token back, and is no
 //        repeated one when it comes again
-//   SD32 a finished work gives one token back: the first of 300 proven shares
-//        sent again is refused as repeated; once its job has left the session's
-//        ring the pair is forgotten and the share stale, the session lives
+//   SD32 a finished work gives one token back: 20 of 300 proven shares, sent
+//        again, are refused as repeated, whichever they are; once their job has left the
+//        session's ring the pairs are forgotten and a share stale, the session
+//        lives
 //   SD33 at --stratum-min-diff-shift 3 a token comes back at the job's own
 //        target, an eighth of the lane's difficulty; a hash that misses it
 //        gives none
@@ -1875,16 +1876,20 @@ int main() {
 
     // ── SD32 a finished work gives one token back ───────────────────────────
     {
-        Rig R(opts());
+        auto o = opts();
+        o.bad_share_points = 0;   // the budget alone: 20 repeated shares would end the connection by their points
+        Rig R(o);
         const auto base = Clock::now();
         R.L.set_now_fn([&] { return base; });   // no refill
-        check("SD32 listener up (defaults, the test clock stands)", R.up());
+        check("SD32 listener up (no points for a repeated share, the test clock stands)", R.up());
         int fd = -1;
         const std::string jid = R.login(fd, "127.0.0.108", "");
         const int oks = answered(fd, 4700, jid, 47000, 300, "");
-        const int again = answered(fd, 5000, jid, 47000, 1, "Duplicate share");   // the first of them
-        check("SD32 the first of 300 proven shares, sent again, is refused as repeated: the work gave its token back once",
-              !jid.empty() && oks == 300 && again == 1 && R.ver.hashes.load() == 300 && R.L.stats().bans == 0,
+        int again = 0;   // the first of them and every 15th after it: 20 of the 24 tokens, for a repeated share gives none back
+        for (std::uint32_t k = 0; k < 20; ++k) again += answered(fd, 5000 + k, jid, 47000 + 15 * k, 1, "Duplicate share");
+        check("SD32 20 of 300 proven shares, sent again, are refused as repeated, whichever they are: the work gave its token "
+              "back once",
+              !jid.empty() && oks == 300 && again == 20 && R.ver.hashes.load() == 300 && R.L.stats().bans == 0,
               "ok=" + std::to_string(oks) + " repeated=" + std::to_string(again) + " hashes=" +
                   std::to_string(R.ver.hashes.load()));
         std::string newest;
@@ -1893,12 +1898,12 @@ int main() {
             R.L.notify_new_template();
             newest = field_of(read_line(fd, kEventLimitMs), "job_id");
         }
-        const int fresh = answered(fd, 5010, newest, 47000, 1, "");
-        send_line(fd, submit_req(5011, jid, 47000));
+        const int fresh = answered(fd, 5030, newest, 47000, 1, "");
+        send_line(fd, submit_req(5031, jid, 47000));
         const std::string late = read_line(fd, kEventLimitMs);
         check("SD32 once its job has left the session's ring the pair is forgotten: the share is stale, not repeated, and not "
               "hashed; the connection stays",
-              !newest.empty() && newest != jid && fresh == 1 && reply_to(late, 5011) &&
+              !newest.empty() && newest != jid && fresh == 1 && reply_to(late, 5031) &&
                   late.find("Stale share") != std::string::npos && R.ver.hashes.load() == 301 && R.L.stats().closed == 0,
               "newest=" + newest + " late='" + late.substr(0, 80) + "' hashes=" + std::to_string(R.ver.hashes.load()));
         if (fd >= 0) ::close(fd);
