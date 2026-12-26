@@ -677,7 +677,8 @@ if (BUILD_TESTING)
     #                               TAG_MISMATCH field=pool_id in both directions
     #                               and nothing crosses; same pool unchanged; a
     #                               program whose list of rules lacks the first
-    #                               share's bounds is refused, and refuses.
+    #                               share's bounds is refused, and refuses; a
+    #                               refusal is said when its link ended first too.
     #   v37_xmr_lane_rules_kat      the Path B lane rules (pathb_lane_rules.hpp):
     #                               TLV goldens, G per network, LANE_RULES_MISMATCH
     #                               by id, epoch_cur, the retired fields.
