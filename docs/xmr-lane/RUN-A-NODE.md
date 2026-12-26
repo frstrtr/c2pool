@@ -916,6 +916,24 @@ first in its list. [What miner programs do](miner-programs.md) has the details.
 A node has 256 places for miners. One more connection is closed without an
 answer; the log says so once a status period and the status block counts them.
 
+### 7.4 How far back a block pays
+
+While the pool has less than about 0.05 % of Monero's hashrate, each block pays
+the pool's last four to five days of work, 133 hours at most, and nothing
+older. A larger pool pays the work of two average waits for a block. The two
+figures are for a block reward of 0.6 XMR and Monero's lowest fee.
+
+As long as the pool's hashrate stays level, the same work is paid the same on
+average, whenever it was done. When the hashrate falls, the work of those last
+days is paid less, also for those who mine all the time: a fall to a half takes
+about a quarter of it, or roughly one day of your pay. A fall to an eighth
+takes about two days of your pay, and about four when it comes slowly, over
+five weeks. Only a later rise of the pool can bring that back.
+
+An address whose whole part of a block is too small to spend, less than about
+0.0000125 XMR, gets nothing in that block; the others share that part. See
+`floor-left-out` in [section 8](#8-read-the-status-block).
+
 ## 8. Read the status block
 
 Every `--status-every` seconds the node prints a block of lines to its log.
