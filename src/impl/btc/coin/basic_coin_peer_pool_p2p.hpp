@@ -151,6 +151,23 @@ public:
         return m_node->submit_block_raw(block_bytes);
     }
 
+    /// Where the driver keeps the ping after a won block
+    /// (core/coin/won_block_drain.hpp); else the PoolPeer defaults (never waits).
+    bool won_block_waiting() const override
+    {
+        if constexpr (requires(const Driver& d) { d.won_block_waiting(); })
+            return m_node->won_block_waiting();
+        else
+            return false;
+    }
+    std::string won_block_wait_text() const override
+    {
+        if constexpr (requires(const Driver& d) { d.won_block_wait_text(); })
+            return m_node->won_block_wait_text();
+        else
+            return {};
+    }
+
     void request_block(const uint256& hash) override { m_node->request_full_block(hash); }
     void request_tx(const uint256& txid) override { m_node->request_tx(txid); }
     /// BIP 339 where the driver negotiates it (wtxidrelay_negotiated /

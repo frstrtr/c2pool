@@ -1286,3 +1286,36 @@ TEST(DashV24Payees, EmitGateRejectsAPayoutAtTheWrongScript) {
     EXPECT_NE(why.value.find("payout0="), std::string::npos) << why.value;
     EXPECT_EQ(why.threshold, std::string("every-payout-set-output-in-template"));
 }
+
+// The masternode store names another payee and has no list to replace the queue
+// with: no template for this height, built or cached. The next height is free.
+TEST(DashUncertainPayee, ADisputedPayeeRefusesThisHeightOnly) {
+    NodeCoinState st;
+    st.mnstates().load(std::vector<std::pair<uint256, MNState>>{
+        {raw256(0x01), split_mn(0, K_OWNER_SCRIPT, {})}});
+    arm_emit_gate(st, raw256(0xAB));
+    st.set_tip(H - 1, raw256(0xAB), 0x1b104be3u, 1'700'000'000u,
+               DASH_PUBKEY_VER, DASH_P2SH_VER);
+    ASSERT_TRUE(st.make_embedded_work_inputs().viable());
+
+    UTXOViewCache utxo(nullptr);
+    Mempool mp;
+    mp.set_utxo(&utxo);
+    auto w = build_embedded_workdata(
+        H - 1, raw256(0xAB), st.mnstates(), mp,
+        0x1b104be3u, 1'700'000'000u, DASH_PUBKEY_VER, DASH_P2SH_VER);
+    dash::coin::DeclineReport why;
+
+    st.set_payee_disputed(H);
+    auto e = st.make_embedded_work_inputs();
+    EXPECT_FALSE(e.viable());
+    EXPECT_EQ(e.decline.one_line(), "cause=mn-payee-disputed value=h=" + std::to_string(H)
+                                        + " threshold=same-payee-in-mn-store");
+    EXPECT_FALSE(st.embedded_template_emit_ok(w, &why));
+    EXPECT_EQ(why.cause, std::string("emit-mn-payee-disputed"));
+
+    for (const uint32_t other : {0u, H - 1, H + 1}) {
+        st.set_payee_disputed(other);
+        EXPECT_TRUE(st.make_embedded_work_inputs().viable()) << other;
+    }
+}

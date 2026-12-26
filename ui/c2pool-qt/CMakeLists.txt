@@ -213,29 +213,57 @@ if(C2POOL_QT_BUILD_TESTS)
     # ── #2040 Overview / Mining / status-bar gates ───────────────────────
     # test_node_stats: the Overview and Mining pages read the keys the node
     # serves (/global_stats, /local_stats, /stratum_stats, /connected_miners)
-    # against DASH and LTC fixtures; Qt-Core only (NodeStats.hpp).
+    # against DASH and LTC fixtures (NodeStats.hpp), and the requests ApiClient
+    # sends, on the wire, and the saved node token in the settings file
+    # (test_api_client.cpp); Qt Core + Network.
     # test_api_reachability: the status bar's API / daemon labels (any HTTP
     # status but a proxy's 502/503/504 is an answer; pages that send no
-    # request of their own get a /uptime probe); Qt-free (ApiReachability.hpp).
+    # request of their own get a /uptime probe; ApiReachability.hpp) and the
+    # node token (test_node_token.cpp: which requests carry it, where it comes
+    # from, the refusal messages; NodeToken.hpp); Qt-free.
     # Both also pin their call sites in the widget sources (test/SourcePin.hpp).
     add_executable(c2pool-qt_test_node_stats
         test/test_node_stats.cpp
+        test/test_api_client.cpp
+        src/ApiClient.cpp
+        src/SettingsStore.cpp
     )
-    target_include_directories(c2pool-qt_test_node_stats PRIVATE src)
+    target_include_directories(c2pool-qt_test_node_stats PRIVATE
+        src "${C2POOL_NODE_SRC}")
     target_compile_definitions(c2pool-qt_test_node_stats PRIVATE
         C2POOL_QT_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(c2pool-qt_test_node_stats PRIVATE Qt6::Core)
+    target_link_libraries(c2pool-qt_test_node_stats PRIVATE Qt6::Core Qt6::Network)
     add_test(NAME node_stats
              COMMAND c2pool-qt_test_node_stats)
 
     add_executable(c2pool-qt_test_api_reachability
         test/test_api_reachability.cpp
+        test/test_node_token.cpp
     )
-    target_include_directories(c2pool-qt_test_api_reachability PRIVATE src)
+    target_include_directories(c2pool-qt_test_api_reachability PRIVATE
+        src "${C2POOL_NODE_SRC}")
     target_compile_definitions(c2pool-qt_test_api_reachability PRIVATE
         C2POOL_QT_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME api_reachability
              COMMAND c2pool-qt_test_api_reachability)
+
+    # test_pages: PageLaunch (which requests get the launched node's token) and
+    # PageTxInject (a failed status read), as widgets; runs offscreen.
+    add_executable(c2pool-qt_test_pages
+        test/test_pages.cpp
+        src/PageLaunch.cpp
+        src/PageTxInject.cpp
+        src/ApiClient.cpp
+        src/SettingsStore.cpp
+    )
+    target_include_directories(c2pool-qt_test_pages PRIVATE
+        src "${C2POOL_NODE_SRC}")
+    target_link_libraries(c2pool-qt_test_pages PRIVATE Qt6::Widgets Qt6::Network)
+    add_test(NAME pages
+             COMMAND c2pool-qt_test_pages)
+    set_tests_properties(pages PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        TIMEOUT 300)
 
     # ── Teardown leak/crash gate (issue #852) ────────────────────────────
     # The embedded-view host tore itself down via deregisterObject(nullptr),

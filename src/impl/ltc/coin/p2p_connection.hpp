@@ -67,11 +67,15 @@ public:
     void write(std::unique_ptr<RawMessage>& rmsg)
     {
         if (!m_socket) return;  // peer disconnected or destroyed
+        // Two threads may write here at once (a won block's send runs off
+        // ioc; core::Socket::write takes its own lock), so m_socket is set
+        // once and changes only in the destructor.
         try {
             m_socket->write(std::move(rmsg));
         } catch (const std::exception& e) {
-            // Socket may be closed/broken — don't crash
-            m_socket.reset();
+            // Socket may be closed/broken — don't crash; the read side ends
+            // the connection.
+            LOG_WARNING << "coin P2P write failed: " << e.what();
         }
     }
 

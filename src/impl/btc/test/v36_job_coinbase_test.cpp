@@ -615,8 +615,8 @@ TEST(BtcV36JobCoinbase, MainHoldsAV36JobOnABusySharechain)
 
 // The share donation with no --give-author follows the version of the share
 // the job mints: main_btc's ref_hash takes core::author_fee_u16 at the job's
-// share version, after the ratchet step set it, and its mint at the version
-// frozen on the job (the ref's: the work source freezes rh_result's, see
+// share version, after the ratchet step set it, and the mint
+// (deferred_mint_btc.hpp) at the version frozen on the job (the ref's: the work source freezes rh_result's, see
 // V36JobPaysTheV36RebuildsOutputs). 66 on a V35 job, 328 on a V36 job;
 // --give-author 0.3 is 197 on both.
 TEST(BtcV36JobCoinbase, ShareDonationFollowsTheJobsVersionUnlessGiven)
@@ -644,9 +644,11 @@ TEST(BtcV36JobCoinbase, ShareDonationFollowsTheJobsVersionUnlessGiven)
     EXPECT_EQ(ref.find(ref_don, don + 1), std::string::npos);
     EXPECT_EQ(ref.find("p.donation ="), don) << "another donation in the ref";
 
-    const auto voted = main.find("const int64_t voted_ver = job.frozen_ref.share_version;", mint_fn);
-    const auto mint_don = main.find("/* donation */ core::author_fee_u16(dev_donation, voted_ver),", mint_fn);
-    const auto create = main.find("share_hash = btc::create_local_share(", mint_fn);
+    EXPECT_NE(main.find("mint_deps.dev_donation = dev_donation;"), std::string::npos) << "the mint's --give-author";
+    const std::string mint = squash_spaces(read_src(BTC_MINT_SRC));
+    const auto voted = mint.find("const int64_t voted_ver = job.frozen_ref.share_version;");
+    const auto mint_don = mint.find("/* donation */ core::author_fee_u16(deps.dev_donation, voted_ver),");
+    const auto create = mint.find("share_hash = btc::create_local_share(");
     ASSERT_NE(voted, std::string::npos);
     ASSERT_NE(mint_don, std::string::npos);
     ASSERT_NE(create, std::string::npos);

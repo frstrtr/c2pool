@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "SchedCli.hpp"
 
+#include "AdminToken.hpp"
 #include "ArmPolicy.hpp"
 #include "ChainView.hpp"
 #include "Config.hpp"
@@ -366,6 +367,7 @@ int cmd_init(Ctx& c, const std::vector<std::string>& v)
             }
             if (c.g.node_url) q.node.url = *c.g.node_url;
             if (c.g.token_file) q.node.token_file = *c.g.token_file;
+            if (c.g.admin_token_file) q.node.admin_token_file = *c.g.admin_token_file;
             if (c.g.poll_sec) q.defaults.poll_sec = *c.g.poll_sec;
             result = q;
             return true;
@@ -377,17 +379,20 @@ int cmd_init(Ctx& c, const std::vector<std::string>& v)
             << "  node.url    " << result.node.url << "\n"
             << "  token_file  " << (result.node.token_file.empty() ? "(not set: pass --token-file)" : result.node.token_file)
             << "\n"
+            << "  node token  " << admin_token_file_of(c.env, c.g, result.node)
+            << (result.node.admin_token_file.empty() ? " (default; --admin-token-file PATH names another)" : "") << "\n"
             << "  poll_sec    " << result.defaults.poll_sec << "\n"
             << "  arm policy  " << policy_text(result.arm_policy) << "\n";
-    if (!result.node.token_file.empty()) {
+    const auto check_file = [&c](const char* what, const std::string& path) {
         c2w::secure::SecureString tok;
         std::string terr;
-        if (TokenFile::read(result.node.token_file, tok, terr))
-            c.out() << "  token file  readable by this user under the node's rules (content not shown)\n";
+        if (TokenFile::read(path, tok, terr))
+            c.out() << "  " << what << "  readable by this user under the node's rules (content not shown)\n";
         else
-            c.out() << "  token file  NOT usable by this user: " << terr << "\n";
-        tok.clear();
-    }
+            c.out() << "  " << what << "  NOT usable by this user: " << terr << "\n";
+    };
+    if (!result.node.token_file.empty()) check_file("token file", result.node.token_file);
+    check_file("node token", admin_token_file_of(c.env, c.g, result.node));
     return kExitOk;
 }
 
@@ -536,6 +541,7 @@ int cmd_add(Ctx& c, const std::vector<std::string>& v_in)
             if (!existed) {
                 if (c.g.node_url) q.node.url = *c.g.node_url;
                 if (c.g.token_file) q.node.token_file = *c.g.token_file;
+                if (c.g.admin_token_file) q.node.admin_token_file = *c.g.admin_token_file;
             }
             req.after_parent.clear();
             for (const PendingParent& p : parents)
@@ -784,7 +790,7 @@ int cmd_status(Ctx& c, const std::vector<std::string>& v)
 
     bool enabled = false, reachable = false;
     std::unique_ptr<NodeApi> api;
-    if (!validate_node_url(url, why) || !(api = c.env.make_api(url, why))) {
+    if (!validate_node_url(url, why) || !(api = c.env.make_api(url, admin_token_file_of(c.env, c.g, q.node), why))) {
         o << "node    " << url << ": " << why << "\n";
         attention.push_back("node transport: " + why);
     } else {
@@ -905,6 +911,7 @@ int cmd_run(Ctx& c, const std::vector<std::string>& v)
     if (!load_or_create_queue(c.path, q, created, why, [&](Queue& nq) {
             if (c.g.node_url) nq.node.url = *c.g.node_url;
             if (c.g.token_file) nq.node.token_file = *c.g.token_file;
+            if (c.g.admin_token_file) nq.node.admin_token_file = *c.g.admin_token_file;
             if (c.g.poll_sec) nq.defaults.poll_sec = *c.g.poll_sec;
         })) {
         c.err() << "queue " << c.path << ": " << why << "\n";
@@ -927,7 +934,8 @@ int cmd_run(Ctx& c, const std::vector<std::string>& v)
     const std::string token_file = c.g.token_file.value_or(q.node.token_file);
     if (token_file.empty())
         return usage_error(c, "config: no token file (pass --token-file PATH, or record it with init --token-file PATH)");
-    std::unique_ptr<NodeApi> api = c.env.make_api(url, why);
+    const std::string admin_token_file = admin_token_file_of(c.env, c.g, q.node);
+    std::unique_ptr<NodeApi> api = c.env.make_api(url, admin_token_file, why);
     if (!api) return usage_error(c, "config: node transport: " + why);
     int64_t poll = c.g.poll_sec.value_or(q.defaults.poll_sec);
     if (poll < 1 || poll > 3600) poll = 15;
@@ -935,7 +943,7 @@ int cmd_run(Ctx& c, const std::vector<std::string>& v)
     StreamSink sink(c.out());
     const std::string at = format_utc(c.now());
     sink.line(at + " runner: start queue=" + c.path + (created ? " (created)" : "") + " node=" + url +
-              " token_file=" + token_file + " poll=" + std::to_string(poll) + "s items=" + std::to_string(q.items.size()) +
+              " token_file=" + token_file + " admin_token_file=" + admin_token_file + " poll=" + std::to_string(poll) + "s items=" + std::to_string(q.items.size()) +
               (once ? " once" : ""));
     sink.line(at + " runner: arm policy: " + policy_text(q.arm_policy));
     {
@@ -943,11 +951,15 @@ int cmd_run(Ctx& c, const std::vector<std::string>& v)
         std::string terr;
         if (TokenFile::read(token_file, tok, terr)) sink.line(at + " runner: token file usable (content not shown)");
         else sink.line(at + " runner: WARNING token file not usable: " + terr + " (items block until it is fixed)");
+        // Read again at every request, so a node that starts later is fine.
+        if (TokenFile::read(admin_token_file, tok, terr)) sink.line(at + " runner: node token file usable (content not shown)");
+        else sink.line(at + " runner: WARNING node token file not usable: " + terr + " (a node that needs its token refuses until it is)");
         tok.clear();
     }
 
     SchedulerOptions so;
     so.token_file = token_file;
+    so.admin_token_file = admin_token_file;
     Runner r(c.path, std::move(q), *api, *c.env.clock, sink, so);
     int exit_code = kExitOk;
     for (;;) {
@@ -969,23 +981,42 @@ int cmd_run(Ctx& c, const std::vector<std::string>& v)
 
 } // namespace
 
+namespace {
+
+// The home of the effective uid from passwd, else $HOME, else ".".
+std::string home_dir()
+{
+#if !defined(_WIN32)
+    if (const struct passwd* pw = ::getpwuid(::geteuid()); pw && pw->pw_dir && pw->pw_dir[0] == '/') return pw->pw_dir;
+#endif
+    const char* h = std::getenv("HOME");
+    return h && h[0] == '/' ? h : ".";
+}
+
+} // namespace
+
 std::string default_queue_path()
 {
-    std::string base;
     const char* x = std::getenv("XDG_DATA_HOME");
-    if (x && x[0] == '/') {
-        base = x;
-    } else {
-#if !defined(_WIN32)
-        if (const struct passwd* pw = ::getpwuid(::geteuid()); pw && pw->pw_dir && pw->pw_dir[0] == '/')
-            base = std::string(pw->pw_dir) + "/.local/share";
-#endif
-        if (base.empty()) {
-            const char* h = std::getenv("HOME");
-            base = std::string(h && h[0] == '/' ? h : ".") + "/.local/share";
-        }
-    }
+    const std::string base = x && x[0] == '/' ? std::string(x) : home_dir() + "/.local/share";
     return base + "/c2wallet-qt/companion/queue.json";
+}
+
+std::string default_admin_token_file()
+{
+#if defined(_WIN32)
+    const char* a = std::getenv("APPDATA");
+    return std::string(a ? a : ".") + "\\c2pool\\" + kAdminTokenFileName;
+#else
+    return home_dir() + "/.c2pool/" + kAdminTokenFileName;
+#endif
+}
+
+std::string admin_token_file_of(const Env& env, const CliOverrides& g, const NodeConfig& node)
+{
+    if (g.admin_token_file) return *g.admin_token_file;
+    if (!node.admin_token_file.empty()) return node.admin_token_file;
+    return env.default_admin_token_file.empty() ? default_admin_token_file() : env.default_admin_token_file;
 }
 
 namespace {
@@ -993,16 +1024,21 @@ const char* sched_usage_text()
 {
     return R"(c2wallet-qt-schedd - headless inject scheduler for a local c2pool DASH node (key-free).
 
-usage: c2wallet-qt-schedd [--queue PATH] [--node-url URL] [--token-file PATH] [--poll-sec N] COMMAND ...
+usage: c2wallet-qt-schedd [--queue PATH] [--node-url URL] [--token-file PATH] [--admin-token-file PATH]
+                          [--poll-sec N] COMMAND ...
 
   --queue PATH       queue file (default $XDG_DATA_HOME or ~/.local/share + /c2wallet-qt/companion/queue.json)
   --node-url URL     loopback only: http://127.0.0.1:PORT, http://[::1]:PORT, http://localhost:PORT
   --token-file PATH  the node's 0600 control-token file (there is no --token VALUE)
+  --admin-token-file PATH
+                     the node's <data-dir>/web-admin.token, which its local-only routes need
+                     (default ~/.c2pool/web-admin.token; for a node behind ssh -L, a 0600 copy)
   --poll-sec N       runner tick interval, 1..3600 (default: the queue's poll_sec, 15)
 
 commands:
   init [--network mainnet|testnet]
-        create the queue, or update its node.url / token_file / poll_sec from the global options
+        create the queue, or update its node.url / token_file / admin_token_file / poll_sec
+        from the global options
   add --hex FILE [--manifest FILE | --no-manifest] [--line N] [--label TEXT]
       [--after-parent TXID[:N]]... [--no-discover-parents] [--allow-unconfirmed-parent]
       [--not-before-height H] [--not-before-time YYYY-MM-DDTHH:MM:SSZ]

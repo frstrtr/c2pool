@@ -178,9 +178,17 @@ rem [HOST:]PORT -> PORT
 for /f "tokens=2 delims=:" %%p in ("%WEB_PORT%") do set "WEB_PORT=%%p"
 for /f "tokens=2 delims=:" %%p in ("%STRATUM_PORT%") do set "STRATUM_PORT=%%p"
 set "EXPLORER_API=http://127.0.0.1:%WEB_PORT%/api/explorer"
+rem The node token that API needs: the node writes it to its data directory on
+rem the first start. The node runs in this directory (cd /d below), so a
+rem relative path is relative to it.
+set "TOKEN_FILE=%APPDATA%\c2pool\web-admin.token"
+if defined DATADIR_OVR set "TOKEN_FILE=%DATADIR_OVR%\web-admin.token"
+pushd "%DIR%"
+for %%F in ("%TOKEN_FILE%") do set "TOKEN_FILE=%%~fF"
+popd
 
-rem Explorer: explorer.py reads the node's /api/explorer surface, which answers
-rem direct local requests only. c2pool-dash, c2pool-bip110 and c2pool-ltc serve
+rem Explorer: explorer.py reads the node's /api/explorer surface, which is
+rem local-only. c2pool-dash, c2pool-bip110 and c2pool-ltc serve
 rem it by default; c2pool-ltc not with --no-explorer, or with "explorer: false"
 rem in its config (no config: web.explorer = false in its TOML settings file,
 rem below) and no --explorer. btc, dgb and bch do not serve it.
@@ -212,6 +220,7 @@ goto explorer_chosen
 set "EXPLORER_ARGS=--coin %COIN% --c2pool %EXPLORER_API% --web-port %EXPLORER_PORT%"
 :explorer_chosen
 if defined EXPLORER_ARGS if defined ANALYTICS_ID set "EXPLORER_ARGS=%EXPLORER_ARGS% --analytics-id %ANALYTICS_ID%"
+if defined EXPLORER_ARGS set EXPLORER_ARGS=%EXPLORER_ARGS% --c2pool-token-file "%TOKEN_FILE%"
 
 if not defined EXPLORER_ARGS goto python_done
 set "PY="
@@ -288,10 +297,13 @@ set /a TRIES=0
 timeout /t 2 /nobreak >nul
 tasklist /fi "imagename eq %BINNAME%" 2>nul | find /i "%BINNAME%" >nul || exit /b 0
 where curl >nul 2>&1 || goto explorer_start
-curl -s "%EXPLORER_API%/getblockchaininfo" 2>nul | findstr /c:blocks >nul && goto explorer_start
+set "TOKEN="
+if exist "%TOKEN_FILE%" for /f "usebackq delims=" %%t in ("%TOKEN_FILE%") do set "TOKEN=%%t"
+curl -s --noproxy "*" -u ":%TOKEN%" "%EXPLORER_API%/getblockchaininfo" 2>nul | findstr /c:blocks >nul && goto explorer_start
 set /a TRIES+=1
 if %TRIES% geq 120 goto explorer_start
 goto explorer_wait
 :explorer_start
+set "TOKEN="
 %PY% "%DIR%explorer\explorer.py" %EXPLORER_ARGS%
 exit /b 0

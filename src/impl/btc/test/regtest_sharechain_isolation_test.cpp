@@ -105,3 +105,11 @@ TEST(SharechainBootstrap, PublicDefaultUnchanged)
     EXPECT_EQ(select_sharechain_bootstrap_mode(false, false, false),
               SharechainBootstrapMode::PublicDefault);
 }
+
+// The default list names a c2pool node first.
+TEST(SharechainBootstrap, PublicDefaultNamesAC2poolNode)
+{
+    const auto& hosts = btc::PoolConfig::DEFAULT_BOOTSTRAP_HOSTS;
+    ASSERT_FALSE(hosts.empty());
+    EXPECT_EQ(hosts.front(), "btc.voidbind.com");
+}

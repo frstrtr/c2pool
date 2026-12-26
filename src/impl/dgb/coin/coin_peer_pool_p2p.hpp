@@ -140,11 +140,11 @@ public:
     }
 
     /// The won-block relay (make_io_relay, io thread): the block to every
-    /// handshaked pooled peer.
-    void submit_block_p2p_raw(const std::vector<unsigned char>& block_bytes)
+    /// handshaked pooled peer. Returns the number of peers it was written to.
+    size_t submit_block_p2p_raw(const std::vector<unsigned char>& block_bytes)
     {
         if (!m_pool)
-            return;
+            return 0;
         size_t n = 0;
         try {
             n = m_pool->broadcast_block(block_bytes);
@@ -154,6 +154,18 @@ public:
         if (n == 0)
             LOG_ERROR << m_w.tag << " won block reached NO pooled coin peer (" << block_bytes.size()
                       << " bytes); only the submitblock leg carries it";
+        return n;
+    }
+
+    /// No pooled peer still owes the answer to the ping after a won block
+    /// (io thread; core/coin/won_block_drain.hpp). True once stop() dropped
+    /// the pool.
+    bool won_blocks_settled() const { return !m_pool || m_pool->won_blocks_settled(); }
+    /// One line per pooled peer that still owes it, naming the block and the
+    /// peer (io thread).
+    std::vector<std::string> won_block_wait_texts() const
+    {
+        return m_pool ? m_pool->won_block_wait_texts() : std::vector<std::string>{};
     }
 
     /// Pooled peers with a completed handshake at the last tick (any thread).
@@ -252,7 +264,8 @@ private:
             auto configure = [manager, pin](p2p::NodeP2P<ConfigT>& d) {
                 // BIP 35 only to the operator's own digibyted (a public peer
                 // drops a mempool request it did not grant); a won block to
-                // it in full (it gets no answer to a compact block's getdata).
+                // it in full (the driver answers a compact block's getdata
+                // once per connection only).
                 if (pin) {
                     d.enable_mempool_request();
                     d.set_full_block_relay(true);

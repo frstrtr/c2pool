@@ -152,6 +152,7 @@ void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
         if (is_outbound)
             ban_name_with(dialed, addr);
         LOG_INFO << "[Pool] Rejecting connection from banned peer " << addr.to_string();
+        m_share_gate.dial_ended(dialed);
         socket->close();
         return;
     }
@@ -167,12 +168,14 @@ void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
             serve_pin(dialed, addr);
         LOG_INFO << "[Pool] Dial " << dialed.to_string() << " landed on " << addr.to_string()
                  << ", which already has a link: closed";
+        m_share_gate.dial_ended(dialed);
         socket->close();
         return;
     }
 
     // Let BaseNode create the peer and set up the timeout timer
     base_t::connected(socket);
+    m_share_gate.linked(dialed, addr);
 
     if (is_outbound)
         m_outbound_addrs.insert(addr);
@@ -256,6 +259,7 @@ void NodeImpl::error(const message_error_type& err, const NetService& service, c
             m_share_getter.cancel(req_id);
         }
     }
+    m_share_gate.left(service);
 
     ::pool::link::after_link_removed(m_link_records, m_peers, link_nonce, std::time(nullptr));
     base_t::error(err, service, where);
@@ -312,6 +316,7 @@ void NodeImpl::close_connection(const NetService& service)
             m_share_getter.cancel(req_id);
         }
     }
+    m_share_gate.left(service);
 
     base_t::close_connection(service);
     ::pool::link::after_link_removed(m_link_records, m_peers, link_nonce, std::time(nullptr));
@@ -443,6 +448,7 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             // download_shares' own try-lock then decides the request.
             if (!chain_contains_try(msg->m_best_share).value_or(false)) {
                 // Start downloading shares we don't have
+                m_share_gate.named(peer->addr(), msg->m_best_share);
                 download_shares(peer, msg->m_best_share);
             } else {
                 // p2pool: handle_share_hashes → handle_shares → set_best_share()
@@ -485,6 +491,7 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
         // top of it. See core/tx_advertiser.hpp.
         advertise_known_txs(peer);
 
+        m_share_gate.handshake();   // after named(): its claim holds on from here
         return pool::PeerConnectionType::legacy;
 }
 
@@ -625,6 +632,9 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
                         << "), dropping batch of " << data.m_items.size()
                         << " shares from " << addr.to_string()
                         << " — think() may be wedged";
+            // The request it answers ended without the share.
+            if (data.m_ask)
+                m_share_gate.failed(*data.m_ask);
             return;
         }
         LOG_INFO << "[ASYNC-DEFER] processing_shares_phase2: mutex busy, queuing "
@@ -799,6 +809,9 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
                  << source << "... (dup=" << dup_count
                  << " chain=" << m_tracker.chain.size() << ")";
     }
+
+    // The share gate: what came in, and whether the share asked for did.
+    m_share_gate.stored(addr, new_count > 0, data.m_ask, m_tracker.chain);
 
     // Release the tracker lock before triggering think(): run_think() posts the
     // think+prune job to the compute thread, which needs the exclusive lock. All
@@ -1267,13 +1280,14 @@ uint256 NodeImpl::best_share_hash_locked(bool& verified)
         }
     }
 
-    // No verified chain yet — return null to prevent creating shares with
-    // MAX_TARGET max_bits.  p2pool does the same: best_share_var.value = None
-    // until the verified chain exists, and generate_transaction refuses to
-    // create work when best_share is None (with peers connected).
+    // No verified chain yet. With a peer connected the answer is null: an
+    // unverified head is not built on. Null alone stops nothing: a job built
+    // on it starts a new chain. Whether such a job is built, and a share made
+    // of it, is the share gate's question (share_gate_inputs(),
+    // core/share_gate.hpp).
     //
-    // On a genesis node (no peers, fresh chain), this returns ZERO which
-    // triggers genesis share creation with 100% donation payout.
+    // With no peer connected the tallest stored head is the best share. An
+    // empty store answers null: the node's first share starts a chain.
     const size_t peers = m_peer_count.load(std::memory_order_relaxed);
     if (peers > 0) {
         static std::atomic<int> wait_log{0};
@@ -1400,7 +1414,40 @@ void NodeImpl::readvertise_best_share()
              << " head share(s) to " << m_peers.size() << " peer(s) (ROOT-2)";
 }
 
-void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_hash)
+core::share_gate::Inputs NodeImpl::share_gate_inputs()
+{
+    return m_share_gate.inputs(m_peer_count.load(std::memory_order_relaxed), [this] { return best_share_hash(); });
+}
+
+core::share_gate::Inputs NodeImpl::share_gate_inputs(const std::unique_lock<std::shared_mutex>& held)
+{
+    if (!held.owns_lock() || held.mutex() != &m_tracker_mutex)
+        return share_gate_inputs();
+    return m_share_gate.inputs(m_peer_count.load(std::memory_order_relaxed),
+                               [this] { return best_share_hash_and_publish(); });
+}
+
+void NodeImpl::ask_waited_shares()
+{
+    m_share_gate.ask_again([this](const std::optional<NetService>& named_by, const uint256& hash) {
+        peer_ptr peer;
+        if (named_by) {
+            for (const auto& [nonce, p] : m_peers)
+                if (p && p->addr() == *named_by) {
+                    peer = p;
+                    break;
+                }
+            if (!peer)
+                return;
+        }
+        // The gate counts its own failures; the cycle's fail count is for
+        // think()'s requests.
+        m_download_fail_count.erase(hash);
+        download_shares(nullptr, hash, peer);
+    });
+}
+
+void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_hash, peer_ptr named_by)
 {
     // download_shares(): C++ implementation of the p2pool share-download loop.
     //
@@ -1439,7 +1486,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
     if (m_peers.size() > 1) {
         std::advance(peer_it, core::random::random_uint256().GetLow64() % m_peers.size());
     }
-    auto& peer = peer_it->second;
+    const peer_ptr peer = named_by ? std::move(named_by) : peer_it->second;
 
     // p2pool: parents=random.randrange(500)
     uint64_t parents = core::random::random_uint256().GetLow64() % 500;
@@ -1495,7 +1542,8 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
     auto peer_addr_for_log = peer->addr();
 
     request_shares(req_id, peer, hashes, parents, stops,
-        [this, weak_peer, target_hash, peer_addr_for_log, req_id](bch::ShareReplyData reply)
+        [this, weak_peer, target_hash, peer_addr_for_log, req_id,
+         ask = m_share_gate.open(peer_addr_for_log, target_hash)](bch::ShareReplyData reply)
         {
             m_downloading_shares.erase(target_hash);
             m_pending_share_reqs.erase(req_id);
@@ -1503,6 +1551,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             if (reply.empty())
             {
                 // Empty reply = timeout or peer had no matching shares.
+                m_share_gate.failed(*ask);
                 // Track failures — stop requesting after MAX_EMPTY_RETRIES.
                 auto& fail_cnt = m_download_fail_count[target_hash];
                 ++fail_cnt;
@@ -1530,6 +1579,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             // the take (add()'s first step) cannot throw. A throw anywhere in
             // the loop therefore leaves every share with one owner.
             HandleSharesData data;
+            data.m_ask = ask;
             data.m_items.reserve(owned.m_items.size());
             data.m_raw_items.reserve(owned.m_items.size());
             for (size_t idx = 0; idx < owned.m_items.size(); ++idx)
@@ -1771,6 +1821,7 @@ void NodeImpl::load_persisted_shares()
         }
         LOG_INFO << "[Pool] Pruned " << pruned << " old shares from LevelDB";
     }
+    m_share_gate.loaded(m_tracker.chain, m_tracker.verified.size());
 }
 
 void NodeImpl::flush_verified_to_leveldb()
@@ -1849,9 +1900,18 @@ void NodeImpl::start_outbound_connections()
         m_pin_timer->start(1, [this]() { maintain_pinned_peers(std::chrono::steady_clock::now()); });
     }
 
+    // An empty share store waits for the first of the peers dialed here, the
+    // pins included (pool::StartHold): a dial takes the connect timeout at
+    // most, a silent link the handshake timeout.
+    const auto first_round = [this]() {
+        m_share_gate.first_round(m_pending_outbound,
+                                 core::DIAL_CONNECT_TIMEOUT + std::chrono::seconds(NEW_PEER_TIMEOUT_TIME));
+    };
+
     if (m_target_outbound_peers == 0)
     {
         LOG_INFO << "Outbound peer dialing disabled (target=0)";
+        first_round();
         return;
     }
 
@@ -1883,6 +1943,7 @@ void NodeImpl::start_outbound_connections()
 
     // Initial burst
     try_connect_peers();
+    first_round();
 
     // Periodic maintenance — every 30 seconds, check if we need more outbound peers
     m_connect_timer = std::make_unique<core::Timer>(m_context, true);
@@ -2270,6 +2331,7 @@ void NodeImpl::run_think()
         // continuation scheduled below.
         needs_continue = m_tracker.m_think_needs_continue
                       || m_tracker.m_think_walk_needs_continue;
+        m_share_gate.examined(result.desired, /*complete=*/!needs_continue, m_tracker.chain);
 
         // Flush verified hashes to LevelDB while lock is held
         flush_verified_to_leveldb();
@@ -2880,6 +2942,10 @@ void NodeImpl::clean_tracker()
             best_at_exit = m_best_share_hash;
         }
         publish_snapshot();
+        m_share_gate.examined(result.desired,
+                              /*complete=*/!m_tracker.m_think_needs_continue
+                                  && !m_tracker.m_think_walk_needs_continue,
+                              m_tracker.chain);
         flush_verified_to_leveldb();
         // Work refresh deferred to IO thread (after lock release)
     }

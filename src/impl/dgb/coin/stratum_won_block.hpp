@@ -29,9 +29,11 @@
 
 #include <btclibs/span.h>
 #include <btclibs/util/strencodings.h>
+#include <core/coin/won_block_drain.hpp>   // WonBlockPosts: relays still queued at the stop
 #include <core/log.hpp>
 
 #include "block_broadcast.hpp"   // won_block_lost_count
+#include "won_block_hash.hpp"    // the won block's name in those lines
 
 namespace dgb
 {
@@ -44,26 +46,33 @@ namespace coin
 /// thread, else queued to it. `driver` is the caller's pointer variable (a
 /// shared_ptr or raw pointer), read at each call and again in the relay, so
 /// it may be set after this is made; it must outlive the returned function.
+/// Each relay handed over holds a count in `posts` (a copy shares the count)
+/// until its handler is destroyed: the stop's drain runs ioc until none is
+/// left. A handler destroyed without running, or one whose driver took the
+/// block to no coin peer (submit_block_p2p_raw's count), names the block in
+/// an ERROR (core/coin/won_block_drain.hpp).
 /// The function returns true when the relay was handed over, false (and
 /// relays nothing) when the relay is off (--no-p2p-relay) or there is no
 /// driver.
 template <class DriverPtr>
 std::function<bool(const std::vector<unsigned char>&)>
-make_io_relay(boost::asio::io_context& ioc, const DriverPtr& driver, bool no_p2p_relay)
+make_io_relay(boost::asio::io_context& ioc, const DriverPtr& driver, bool no_p2p_relay,
+              const core::coin::WonBlockPosts& posts)
 {
-    return [&ioc, &driver, no_p2p_relay](const std::vector<unsigned char>& bytes) -> bool {
+    return [&ioc, &driver, no_p2p_relay, posts](const std::vector<unsigned char>& bytes) -> bool {
         if (no_p2p_relay || !driver)
             return false;
-        boost::asio::dispatch(ioc, [&driver, bytes]() {
+        boost::asio::dispatch(ioc, [&driver, bytes, held = posts.hold(won_block_hash_hex(bytes))]() {
+            held->ran();
             if (driver)
-                driver->submit_block_p2p_raw(bytes);
+                held->reached(driver->submit_block_p2p_raw(bytes));
         });
         return true;
     };
 }
 /// `driver` is read at each call: a temporary would be gone by then.
 template <class DriverPtr>
-void make_io_relay(boost::asio::io_context&, const DriverPtr&&, bool) = delete;
+void make_io_relay(boost::asio::io_context&, const DriverPtr&&, bool, const core::coin::WonBlockPosts&) = delete;
 
 /// submitblock's own thread for both won-block arms. post() and
 /// post_report() hand a job to it until close(); from then on they take

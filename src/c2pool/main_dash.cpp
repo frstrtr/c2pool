@@ -174,6 +174,7 @@
 #include <impl/dash/coin/v36_work_policy.hpp>    // dash::coin::resolve_v36_work_policy (DASH v36 network: work source)
 #include <impl/dash/stratum/tip_refresh.hpp>   // dash::stratum::fire_share_tip_refresh — bump + notify_all + dashboard refresh
 #include <impl/dash/local_mint_ledger.hpp>     // dash::mint::LocalMintLedger — display-only local orphan/sibling gauge
+#include <pool/share_gate_wiring.hpp>          // pool::run_share_gate — no miners while shares are downloading
 #include <impl/dash/deferred_mint_dash.hpp>    // dash::mint::DeferredSolve / mint_solve_once — deferred-mint queue binding
 #include <impl/dash/share_messages.hpp>        // dash::validate_message_data — operator message-blob validation (EMIT side, mirrors main_ltc.cpp)
 #include <c2pool/storage/found_block_store.hpp>  // FoundBlockStore/Record + LevelDBStore + MergedBlockStore (persistence, main_ltc parity)
@@ -182,6 +183,7 @@
 #include <impl/dash/round_segment_wiring.hpp>     // #1830 the DASH round queue, removal watcher, save timer
 #include <c2pool/storage/the_checkpoint.hpp>   // TheCheckpointStore — #159 (G9) DASH parity wiring (inert until merged mining)
 #include <core/analytics_tag.hpp>              // --analytics-id / web.analytics_id
+#include <core/web_local_auth.hpp>             // --web-local-auth / web.local_auth, --web-local-host
 #include <core/web_server.hpp>                 // core::WebServer — the EXISTING c2pool dashboard (same wiring main_ltc.cpp uses)
 #include <impl/dash/enhanced_node.hpp>         // dash::EnhancedDashNode — core::IMiningNode the WebServer ctor takes
 #include <impl/dash/share_messages.hpp>        // dash::unpack_share_messages — signed transitional-blob DISPLAY+VERIFY feed
@@ -748,6 +750,7 @@ void print_banner(const char* argv0)
         << "           [--stratum [HOST:]PORT] [--coin-p2p-connect HOST:PORT]... [--coin-p2p-discover]\n"
         << "           [--web-port PORT] [--web-host ADDR] [--dashboard-dir PATH]\n"
         << "           [--analytics-id ID]\n"
+        << "           [--web-local-auth token|loopback] [--web-local-host NAME]...\n"
         << "           [--stratum-http[=true|false|auto]]\n"
         << "           [--stratum-http-budget N] [--stratum-http-per-ip N]\n"
         << "           [--stratum-start-difficulty N]\n"
@@ -784,7 +787,7 @@ void print_banner(const char* argv0)
         << "             (frozen-job registry byte cap in MiB; default min(256, cgroup\n"
         << "              memory.max / 8), at least 64; for shadow runs)\n"
         << "           [--mempool-entry-probe]\n"
-        << "             (wire the direct-local GET /mempool_entry?txid= probe for the fee-parity\n"
+        << "             (wire the local-only GET /mempool_entry?txid= probe for the fee-parity\n"
         << "              shadow; default off)\n"
         << "           [--embedded-tx-serve-own-set[=false]]\n"
         << "             (ALL embedded serving levers default ON when NO dashd arm is given —\n"
@@ -972,6 +975,13 @@ void print_banner(const char* argv0)
         << "        every HTML page it serves shows a consent bar; only after a visitor\n"
         << "        accepts are GA4 page views sent, with addresses and query strings\n"
         << "        stripped. You are responsible for your own privacy notice.\n"
+        << "        --web-local-auth token|loopback: how local-only routes are\n"
+        << "        authorised. token (default): a loopback request with the token from\n"
+        << "        <data-dir>/web-admin.token (HTTP Basic, any user name). loopback: a\n"
+        << "        loopback request without the token; removed in the next release.\n"
+        << "        Settings key web.local_auth.\n"
+        << "        --web-local-host NAME: also accept NAME as a local Host on\n"
+        << "        local-only routes (repeatable; default localhost, 127.0.0.0/8, [::1]).\n"
         << "        --stratum-http[=true|false|auto] also answers that API (GET/HEAD,\n"
         << "        read-only) on the stratum port, as python p2pool did on its\n"
         << "        worker port (trackers poll host:<stratum>/global_stats); default\n"
@@ -2521,6 +2531,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
 
         web_server->set_dashboard_dir(dashboard_dir);
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
+        // --web-local-auth, --web-local-host; the token is <data-dir>/web-admin.token.
+        web_server->set_local_auth(core::web_local_auth_setting(), core::filesystem::config_path());
         // Explicitly DISABLE the WebServer's own stratum acceptor. Its ctor
         // defaults stratum_port_ to (web_port + 10) (web_server.cpp:8330/8344/
         // 8358) and start() binds it unconditionally when non-zero
@@ -3806,7 +3818,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         LOG_WARNING << "[run] #157 embedded-tx-inject ARMED while the web "
                        "dashboard binds a non-loopback address (" << web_host
                     << ":" << web_port << "). The tx-inject control-plane stays "
-                       "loopback-only; review your reverse-proxy/firewall so "
+                       "local-only; review your reverse-proxy/firewall so "
                        "/api/tx-inject/* and /api/config/apply are never exposed "
                        "off-box.";
     }
@@ -3953,7 +3965,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     return dash::coin::mempool_probe_json(
                         txid, node_coin_state.mempool().probe(txid));
                 });
-            std::cout << "[run] --mempool-entry-probe: GET /mempool_entry wired (direct-local only)\n";
+            std::cout << "[run] --mempool-entry-probe: GET /mempool_entry wired (local-only)\n";
         }
     }
     // ── IS/CL MINING-SAFETY HOLD arming (dashd TestPackageTransactions) ─────
@@ -5278,8 +5290,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                   << (split_without_owner ? " (no owner: pplns)" : "") << "\n";
 
         // Best-share election: prev_share_hash for new jobs = the live tip
-        // think() elected (verified-work-first; ZERO with peers-but-no-
-        // verified-chain so we never mint on an unverified foreign chain).
+        // think() elected (verified-work-first; ZERO with a peer connected and
+        // no share verified). ZERO alone stops nothing: a job built on it
+        // starts a new chain. What stops it while this node still asks peers
+        // for a chain is the share gate (pool::run_share_gate below).
         work_source->set_best_share_hash_fn(
             [node_ptr]() -> uint256 { return node_ptr->best_share_hash(); });
 
@@ -6024,6 +6038,16 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // The TLS stratum listener (--stratum-tls), when set.
     core::configure_stratum_tls(stratum_server.get(), core::stratum_tls_setting());
 
+    // The share gate (core/share_gate.hpp): no miners while this node has no
+    // best share and still asks peers for one. Set here, before ioc runs, so
+    // before the first login is read; then once a second. It ends with the
+    // first verified share, or once no peer gives what is asked for. With no
+    // peer connected it does not hold, except at a start with an empty store:
+    // until a peer answers or the first dials (start_outbound_connections()
+    // above) have ended.
+    pool::run_share_gate(ioc, p2p_node, work_source,
+                         [&stratum_server] { return stratum_server.get(); });
+
     // ── #866 action 2: staged stratum drain on SIGUSR1 (opt-in) ───────────
     // kill -USR1 <pid> starts it: refuse new stratum connections, then shed
     // the live sessions in g_drain.cfg.steps equal steps, one step every
@@ -6739,7 +6763,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         return r;
                     });
 
-                std::cout << "[run] explorer /api/explorer ARMED (loopback-only): "
+                std::cout << "[run] explorer /api/explorer ARMED (local-only): "
                              "getblock bodies + mempool info/raw/entry, retention depth="
                           << DASH_EXPLORER_DEPTH
                           << (embedded_utxo ? "" : " (NOTE: --embedded-utxo absent -> "
@@ -10064,21 +10088,35 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // is active, so dead sends and lost bodies recover without waiting
             // for the next live block.
             utxo_lane.arm_stall_timer(ioc);
-            // S2 full set: the header chain places the base, judges every body
-            // and drives the rewind; a withhold reaches the alert relay.
-            if (utxo_lane.full()) {
-                utxo_lane.set_hash_at_fn(
-                    [hc = header_chain.get()](uint32_t h) -> std::optional<uint256> {
-                        if (auto e = hc->get_header_by_height(h)) return e->hash;
-                        return std::nullopt;
-                    });
-                utxo_lane.set_alert_fn(
-                    [&alert_relay](const std::string& event, const std::string& detail) {
-                        if (alert_relay)
-                            alert_relay->raise_utxo_withheld(event + ": " + detail, core::timestamp());
-                    });
-                utxo_lane.on_header_tip(header_chain->height());
-            }
+            // The header chain judges every body and drives the rewind; in full
+            // mode it places the base too. A withhold reaches the alert relay.
+            utxo_lane.set_hash_at_fn(
+                [hc = header_chain.get()](uint32_t h) -> std::optional<uint256> {
+                    if (auto e = hc->get_header_by_height(h)) return e->hash;
+                    return std::nullopt;
+                });
+            utxo_lane.set_alert_fn(
+                [&alert_relay](const std::string& event, const std::string& detail) {
+                    if (alert_relay)
+                        alert_relay->raise_utxo_withheld(event + ": " + detail, core::timestamp());
+                });
+            utxo_lane.set_replay_next_fn([&mn_ckpt_lane]() -> std::optional<uint32_t> {
+                if (!mn_ckpt_lane || !mn_ckpt_lane->bridging_active()
+                    || mn_ckpt_lane->cursor_height() == 0) return std::nullopt;
+                return mn_ckpt_lane->cursor_height() + 1;
+            });
+            utxo_lane.set_request_hash_fn(
+                [cp = coin_p2p.get()](const uint256& hash) { return cp->request_block(hash); });
+            utxo_lane.set_parent_of_fn(
+                [hc = header_chain.get()](const uint256& hash) -> std::optional<uint256> {
+                    if (auto e = hc->get_header(hash)) return e->prev_hash;
+                    return std::nullopt;
+                });
+            coin_p2p->add_block_body_claim(
+                [&utxo_lane](const uint256& hash, const dash::coin::BlockType& b) {
+                    return utxo_lane.on_body(hash, b);
+                });
+            utxo_lane.on_header_tip(header_chain->height());
         }
 
         // Peer's reported chain height -> header-chain sync-progress gauge.
@@ -11184,8 +11222,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                     std::chrono::steady_clock::now()
                                         .time_since_epoch()).count());
                         };
-                        pio.other_lane_fetching = [mnl]() {
-                            return std::strcmp(mnl->state_name(), "bridging") == 0;
+                        pio.other_lane_fetching = [mnl](uint32_t h) {
+                            return mnl->expects_body(h);
                         };
                         // FULL-STATE ANCHOR SEED (dashd-parity): the DIP-4-
                         // authenticated anchor SML is AUTHORITATIVE for every
@@ -11297,10 +11335,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                                " an oracle (re)seed -- store inert,"
                                                " callers unchanged.";
                         };
-                        pio.on_folded = [w](uint32_t h, const uint256& bh,
+                        pio.on_folded = [w, mnl, m = maintainer.get(), &ioc](
+                                            uint32_t h, const uint256& bh,
                                             const dash::coin::BlockType& blk,
                                             const rp::FoldResult& fr) {
                             w->on_folded(h, bh, blk, fr);
+                            // The replay may be waiting for exactly this list.
+                            if (mnl->bridging_active())
+                                boost::asio::post(ioc, [mnl]() { mnl->on_store_advanced(); });
+                            // The block is the tip we serve on: does the
+                            // payment queue in use name the same next payee?
+                            else if (m && h == m->serve_tip_height())
+                                boost::asio::post(ioc, [m]() { m->on_payee_store_advanced(); });
                         };
                         // members_for FALLBACK (design §4.2 item 1): a set the
                         // quorum lane cannot derive (a straddle quorum, or any
@@ -11336,6 +11382,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         dml_lanes->oracle.store(pose_oracle.get(),
                                                 std::memory_order_release);
                         auto* po = pose_oracle.get();
+                        if (maintainer)
+                            maintainer->set_payee_store(
+                                {[po](uint32_t h, const uint256& bh) {
+                                     return po->next_payee(h, bh);
+                                 },
+                                 [po]() {
+                                     std::vector<std::pair<uint256, dash::coin::MNState>> list;
+                                     list.reserve(po->entries().size());
+                                     for (const auto& [protx, st] : po->entries())
+                                         list.emplace_back(protx, rp::to_payee_state(st));
+                                     return list;
+                                 }});
                         mn_ckpt_lane->set_on_anchor_snapshot(
                             [po](const dash::coin::vendor::CSimplifiedMNList& asml,
                                  uint32_t /*anchor_h*/) { po->on_anchor_sml(asml); });
@@ -11496,6 +11554,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         return out;
                     };
                     mn_ckpt_lane->set_gap_repair(repair_fn);
+                    mn_ckpt_lane->set_store_progress_fn([po = pose_oracle.get()]()
+                        -> std::optional<dash::coin::MnCheckpointLane::StoreProgress> {
+                        if (!po) return std::nullopt;
+                        auto p = po->progress();
+                        if (!p) return std::nullopt;
+                        return dash::coin::MnCheckpointLane::StoreProgress{
+                            .height = p->height, .buffer = p->buffer,
+                            .stand_still_ms = p->stand_still_ms, .refetch_ms = p->refetch_ms,
+                            .waiting_for = std::move(p->waiting_for)};
+                    });
+                    // A saved state is taken up before the replay looks at it.
+                    if (pose_oracle) pose_oracle->take_up_saved_state();
 
                     std::cout << "[run] MN DIFF STORE ARMED (cold bridge): the"
                                  " MN-CKPT bridge's clean folds feed a parallel"
@@ -13121,6 +13191,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     && maintainer->mn_source_daemonless();
                 const int32_t bcl = node_coin_state.best_cl_height();
                 const int32_t cp  = node_coin_state.credit_pool_height();
+                const auto pc = maintainer
+                    ? maintainer->payee_check_stats()
+                    : dash::coin::CoinStateMaintainer::PayeeCheckStats{};
                 std::ostringstream shape;
                 shape << (d.viable ? "serve" : "decline") << '|' << d.cause
                       << '|' << ht << hm << '|' << src << '|'
@@ -13153,6 +13226,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         << " payee_cursor="
                         << node_coin_state.mnstates().last_applied_height() << "/"
                         << (header_chain ? header_chain->height() : 0)
+                        // The next payee beside the masternode store: heights
+                        // that agreed / lists taken from it / heights refused,
+                        // and heights refused because the payee was not certain.
+                        << " payee_check=" << pc.same << "/" << pc.taken << "/"
+                        << pc.refused
+                        << " payee_uncertain="
+                        << node_coin_state.payee_uncertain_declines()
                         << " mn_entries=" << node_coin_state.mnstates().size()
                         << " sml=" << (node_coin_state.have_sml() ? "ok" : "absent")
                         << " sml_h="
@@ -14828,6 +14908,20 @@ int main(int argc, char** argv)
                 return 2;
             }
         }
+        else if (std::strcmp(argv[i], "--web-local-auth") == 0 && i + 1 < argc) {   // core/web_local_auth.hpp
+            if (!core::parse_web_local_auth(argv[++i], core::web_local_auth_setting().mode)) {
+                std::cout << "c2pool-dash: bad value: --web-local-auth " << argv[i]
+                          << " (expected token or loopback)\n";
+                return 2;
+            }
+        }
+        else if (std::strcmp(argv[i], "--web-local-host") == 0 && i + 1 < argc) {
+            if (!core::add_web_local_host(argv[++i], core::web_local_auth_setting().hosts)) {
+                std::cout << "c2pool-dash: bad value: --web-local-host " << argv[i]
+                          << " (expected a host name or an IP address, no port)\n";
+                return 2;
+            }
+        }
         else if (std::strcmp(argv[i], "--stratum") == 0 && i + 1 < argc) {
             // --stratum [HOST:]PORT -- bind a Stratum TCP listener for miners.
             // Bare PORT keeps the default 0.0.0.0 bind host (parse_listen SSOT).
@@ -14960,6 +15054,9 @@ int main(int argc, char** argv)
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());
+        if (rc.file_set("web.local_auth"))   // --web-local-auth: a bad value is warned about and ignored
+            core::apply_web_local_auth_setting(rc.get_string("web.local_auth").value_or(""),
+                                               core::web_local_auth_setting().mode);
         if (rc.file_set("daemon_rpc.endpoint")) rpc_endpoint = rc.get_string("daemon_rpc.endpoint").value_or(rpc_endpoint);
         if (rc.file_set("daemon_rpc.auth_file")) rpc_conf_path = rc.get_string("daemon_rpc.auth_file").value_or(rpc_conf_path);
         if (rc.file_set("money.redistribute"))       redistribute_mode  = rc.get_string("money.redistribute").value_or(redistribute_mode);

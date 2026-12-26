@@ -570,10 +570,15 @@ LevelDBStore::Snapshot LevelDBStore::snapshot()
 
 bool LevelDBStore::for_each_prefix_at(const Snapshot& at, const std::string& prefix,
                                       const std::function<bool(std::string_view key,
-                                                               std::string_view value)>& fn)
+                                                               std::string_view value)>& fn,
+                                      const std::string& from)
 {
     if (!m_db) {
         LOG_ERROR << "LevelDB store not open";
+        return false;
+    }
+    if (!from.empty() && from.compare(0, prefix.size(), prefix) != 0) {
+        LOG_ERROR << "LevelDB scan of " << m_db_path << " would begin outside its prefix";
         return false;
     }
     if (at) {
@@ -588,10 +593,10 @@ bool LevelDBStore::for_each_prefix_at(const Snapshot& at, const std::string& pre
     ro.snapshot = at.get();
     ro.fill_cache = false;
     std::unique_ptr<leveldb::Iterator> it(m_db->NewIterator(ro));
-    if (prefix.empty())
+    if (prefix.empty() && from.empty())
         it->SeekToFirst();
     else
-        it->Seek(prefix);
+        it->Seek(from.empty() ? prefix : from);
     for (; it->Valid(); it->Next()) {
         const leveldb::Slice key = it->key();
         if (!prefix.empty() &&

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "SourceC2pool.hpp"
 
+#include "../sched/AdminToken.hpp"
 #include "../sched/Json.hpp"
 
 #include <algorithm>
@@ -82,6 +83,9 @@ ScanResult SourceC2pool::scan(const std::vector<std::string>& addresses, const S
                                                  "pass and discards it; a new scan may wait out its 10 s rate window)");
         if (!r.transport_ok) throw ScanRefusal(cause::kTransport, "c2pool " + path + ": " + r.error);
         if (r.status != 200) {
+            std::string local;
+            if (sched::local_refusal(r, local) != sched::LocalRefusal::None)
+                throw ScanRefusal(cause::kNodeRefused, "HTTP 403: " + local);
             const std::string name = refusal_name(r.body);
             if (r.status == 404) throw ScanRefusal(cause::kNodeNoRoute, "the node has no " + std::string(kUtxoScanRoute) +
                                                                        " route (HTTP 404: " + name + ")");

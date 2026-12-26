@@ -23,7 +23,9 @@ custom dashboard, or scraping pool metrics.
 - **Method:** the public stats/read API is `GET`-only. Mutating routes live
   under `/api/admin/*` and are access-gated (see below).
 - **CORS:** set `--cors-origin <origin>` (YAML `cors_origin`) to emit an
-  `Access-Control-Allow-Origin` header for cross-origin dashboards.
+  `Access-Control-Allow-Origin` header for cross-origin dashboards. Local-only
+  routes (see [Control & admin endpoints](#control--admin-endpoints)) never
+  send it.
 - **Availability:** the dashboard + REST API are served in `integrated`,
   `solo`, and `custodial` modes (not in `sharechain` relay-only mode).
 
@@ -167,11 +169,12 @@ is not switched on by any code path in-tree; the counters are the mechanism.
 
 ---
 
-## Explorer integration (direct local requests only)
+## Explorer integration (local-only)
 
 For feeding an **external block explorer**, c2pool exposes a Bitcoin-RPC-style
-subset under `/api/explorer/`. These answer **direct local requests only**
-(see "Direct local requests" in the README). On c2pool-ltc they are on by
+subset under `/api/explorer/`. These are **local-only** (see "Local-only
+routes" in the README): direct loopback requests with the node token. On
+c2pool-ltc they are on by
 default; `explorer: false` or `--no-explorer` turns them off:
 
 | Endpoint | Returns |
@@ -200,6 +203,9 @@ python3 explorer/explorer.py \
   --doge-c2pool http://127.0.0.1:8080/api/explorer \
   --web-port 9090
 ```
+
+It reads the node token from `~/.c2pool/web-admin.token`; for a node run with
+`--data-dir DIR`, add `--c2pool-token-file DIR/web-admin.token`.
 
 Then browse `http://localhost:9090/`. The explorer shows block details, decoded
 coinbase scripts, and THE commitment proofs for c2pool-found blocks, and links
@@ -241,9 +247,25 @@ tx_explorer_prefix:      "https://your-explorer.example.com/tx/"
 Mutating and administrative routes exist under `/api/admin/*`
 (`/api/admin/pool/…`, `/api/admin/coin/…`). These change node state and are
 **not** part of the read-only integration surface — treat them as operator-only
-and keep them off any public binding. Consult `src/core/web_server.cpp` for
+and keep them off any public binding. They are local-only, with
+`/api/config*`, `/api/explorer/*`, `/api/tx-inject*`, `/api/utxo/scan`,
+`/mempool_entry`, `/control/*`, `/web/log` and `/logs/export`: a direct loopback
+request that names `localhost`, `127.0.0.0/8` or `[::1]` as its `Host`, comes
+from no other origin, and carries the token from `<data-dir>/web-admin.token`
+as the HTTP Basic password (any user name), e.g.
+
+```bash
+printf 'user = ":%s"\n' "$(cat ~/.c2pool/web-admin.token)" \
+  | curl --noproxy '*' -K - http://127.0.0.1:8080/web/log
+```
+
+Anything else gets 403. The README section "Local-only routes" has the details,
+`--web-local-auth` and `--web-local-host`. The routes that change state
+(`bans/add`, `bans/remove`, `whitelist/add`, `whitelist/remove`, `peers/drop`,
+`peers/dial`, `coin/peer/add`) answer `POST` only; the list routes answer
+`GET` and `POST`. Consult `src/core/http_session.cpp` for
 their exact contracts before wiring automation to them.
 
 `/control/mining/start`, `/stop`, `/restart`, `/ban`, `/unban` and
 `/ban_stats` are removed (#1981); a request for them gets the same answer as
-any unknown path. `/control/*` stays behind the auth-token / local-only gate.
+any unknown path. `/control/*` stays local-only.

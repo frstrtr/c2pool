@@ -506,22 +506,36 @@ public:
     /// by the full_block accrual handler on a forward tip-gap (e.g. after a
     /// restart) — see impl/dgb/coin/utxo_accrual.hpp and UTXOViewDB::reset().
     ///
-    /// Fail-closed: if the backing wipe fails the cache is left UNTOUCHED and
-    /// false is returned; the caller must then NOT connect the current block.
+    /// Fail-closed: if the backing wipe fails, false is returned and the caller
+    /// must NOT connect the current block. The cache is left UNTOUCHED if the DB
+    /// is; once the DB's view has ended (wiping()) the cache is empty too.
     /// With no backing DB (an in-memory-only view) there is nothing on disk to
     /// wipe — the in-memory cache and counters are still reset and true is
     /// returned.
-    bool reanchor() {
+    bool reanchor() { return begin_reanchor() && wipe(); }
+
+    /// reanchor() for an owner with other work to do: this ends the view, and
+    /// wipe() removes the rows of the DB, in as many calls as `stop` makes of it
+    /// (UTXOViewDB::wipe). Until wiping() is false nothing may be connected.
+    bool begin_reanchor() {
         std::unique_lock<std::shared_mutex> lock(m_mu);
         bump_locked();
-        if (m_base && !m_base->reset())
-            return false;  // DB wipe failed -> fail-closed, cache held.
+        if (m_base && !m_base->begin_reset())
+            return false;  // the DB still holds the view -> fail-closed, cache held.
         m_cache.clear();
         m_blocks_connected = 0;
         m_oldest_undo_height = 0;
         m_coin_delta = 0;
         return true;
     }
+
+    bool wipe(const std::function<bool()>& stop = {}) {
+        std::unique_lock<std::shared_mutex> lock(m_mu);
+        return !m_base || m_base->wipe(stop);
+    }
+
+    /// Any thread.
+    bool wiping() const { return m_base && m_base->wiping(); }
 
     /// Number of entries in the cache (for diagnostics).
     size_t cache_size() const {

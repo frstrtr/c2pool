@@ -46,7 +46,7 @@ bool record_consent(ArmPolicyRecord& p, bool auto_arm, bool auto_disarm_when_idl
 enum class ArmResultKind : uint8_t {
     Applied,    // phase 2 answered applied with applied_keys == [embedded.tx_inject]
     NotArmed,   // 503: the node's control plane has no token registered
-    NoToken,    // 403: token refused
+    NoToken,    // 403: a token (control or node) refused
     MoneyGate,  // 409 money_gate: the node's tripwire fired; suspend auto-arm
     Rejected,   // 400 no_runtime_setter / validation
     Protocol,   // an unexpected answer (e.g. money_keys other than [embedded.tx_inject])

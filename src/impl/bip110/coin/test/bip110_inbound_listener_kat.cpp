@@ -169,12 +169,23 @@ std::vector<std::byte> kat_prefix()
     return { std::byte{0xf9}, std::byte{0xbe}, std::byte{0xb4}, std::byte{0xd9} };
 }
 
-// Drive the shared io_context for a bounded wall-clock budget (loopback handshake
-// is sub-ms; the 10s handshake timer never fires within this window).
 void pump(boost::asio::io_context& ioc, int ms)
 {
     ioc.restart();
     ioc.run_for(std::chrono::milliseconds(ms));
+}
+
+// Drive the shared io_context until `done` holds: the exchange on loopback takes
+// as long as the machine needs. At most 8 s, so the listener's 10 s handshake
+// timer never fires here. Then 300 ms more, for what must not follow.
+template <typename Done>
+void pump_until(boost::asio::io_context& ioc, Done done)
+{
+    static_assert(Listener::HANDSHAKE_TIMEOUT_SEC > 8);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (!done() && std::chrono::steady_clock::now() < deadline)
+        pump(ioc, 20);
+    pump(ioc, 300);
 }
 
 constexpr uint64_t NODE_NETWORK = 1;
@@ -222,7 +233,9 @@ int main()
         expect("[A] listener bound an ephemeral port", port != 0);
 
         auto d = dial(ioc, cfg, port, FORK_SERVICES, /*reply=*/true);
-        pump(ioc, 800);
+        pump_until(ioc, [&] {
+            return d->got_version && d->got_verack && d->got_addr && L->handshaked_count() == 1;
+        });
 
         expect("[A] dialer received the listener's version reply", d->got_version);
         expect("[A] version reply carries the BRAND subver /c2pool:0.1/bip110/frstrtr/",
@@ -248,8 +261,9 @@ int main()
         auto L = make_listener(ioc, cfg, port);
 
         auto d = dial(ioc, cfg, port, NONFORK_SERVICES, /*reply=*/true);
-        pump(ioc, 800);
+        pump_until(ioc, [&] { return d->closed; });
 
+        expect("[B] the listener closed the non-fork dialer's socket", d->closed);
         expect("[B] non-fork dialer NEVER received a verack (dropped pre-handshake)",
                !d->got_verack);
         expect("[B] listener retains 0 handshaked slots for the non-fork peer",
@@ -270,7 +284,16 @@ int main()
         std::vector<std::shared_ptr<KatDialer>> dialers;
         for (size_t i = 0; i < N; ++i)
             dialers.push_back(dial(ioc, cfg, port, FORK_SERVICES, /*reply=*/true));
-        pump(ioc, 1200);
+        const auto count = [&](bool KatDialer::*seen) {
+            size_t n = 0;
+            for (auto& d : dialers) n += (*d).*seen ? 1 : 0;
+            return n;
+        };
+        pump_until(ioc, [&] {
+            return count(&KatDialer::got_verack) >= Listener::MAX_INBOUND
+                && L->handshaked_count() >= Listener::MAX_INBOUND
+                && count(&KatDialer::closed) >= 1;
+        });
 
         expect("[C] listener accepted EXACTLY MAX_INBOUND live slots (cap enforced)",
                L->live_count() == Listener::MAX_INBOUND);
@@ -286,6 +309,7 @@ int main()
                handshaked == Listener::MAX_INBOUND);
         expect("[C] the overflow dialer was dropped at accept (no verack)",
                dropped == 1);
+        expect("[C] and its socket was closed", count(&KatDialer::closed) == 1);
     }
 
     if (g_fail == 0) {

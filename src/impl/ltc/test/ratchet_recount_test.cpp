@@ -884,6 +884,11 @@ TEST(LtcRatchetRecountPin, SubmitAsksNoRatchet)
     EXPECT_EQ(count_of(body, "ratchet_step("), 0u);
     EXPECT_EQ(count_of(body, "ratchet_job_pair("), 0u);
     EXPECT_EQ(count_of(body, "get_share_version("), 0u);
+    // The mint itself, at once or after waiting for the tracker.
+    const auto mint = code_only(read_text(std::string(C2POOL_IMPL_DIR) + "/ltc/deferred_mint_ltc.hpp"));
+    ASSERT_FALSE(mint.empty());
+    EXPECT_EQ(count_of(mint, "ratchet"), 0u);
+    EXPECT_EQ(count_of(mint, "get_share_version("), 0u);
 }
 
 // P6: the three pair hooks are installed together, once, in the sharechain

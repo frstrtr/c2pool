@@ -13,16 +13,19 @@
 //   * QNetworkProxy::NoProxy (no proxy environment variable is honoured);
 //   * redirects never followed (ManualRedirectPolicy: a 3xx is returned as is);
 //   * no HTTP/2, no cache, no cookies, no stored credentials;
-//   * no custom headers: only Content-Type: application/json on a POST (the
-//     node refuses X-Forwarded-* / Forwarded / X-Real-IP);
+//   * no forwarding headers (the node refuses X-Forwarded-* / Forwarded /
+//     X-Real-IP): only Content-Type: application/json on a POST, and
+//     Authorization: Basic with the node token on a local-only route
+//     (AdminToken.hpp), read from its file at the request;
 //   * a hard timeout per request (15 s default) and a reply size cap.
 // transport_ok is true whenever an HTTP status arrived (4xx/5xx included, the
 // body is kept for the outcome map); false on refused connections, timeouts
 // and socket errors.
 //
-// The POST body may carry the control token. Our copy of it is wiped after a
-// completed request (the caller wipes its own std::string); Qt's socket write
-// buffer is outside our reach, the same exposure class as the kernel's
+// The POST body may carry the control token. Our copy of it, and of the
+// Authorization header, is wiped after a completed request (the caller wipes
+// its own std::string); Qt's request copy and socket write
+// buffer are outside our reach, the same exposure class as the kernel's
 // loopback buffer, readable only by the token's owner or root.
 //
 // Shutdown: with a stop check installed (the daemon's SIGTERM flag), a request
@@ -60,6 +63,10 @@ public:
     const char* name() const override { return name_.c_str(); }
 
     void set_stop_check(std::function<bool()> fn) { stop_check_ = std::move(fn); }
+    // Every request goes through it; read by the tests.
+    const QNetworkAccessManager& manager() const { return *nam_; }
+    // The node token's file. Without one no request carries the token.
+    void set_admin_token_file(std::string path) { admin_token_file_ = std::move(path); }
 
 private:
     QtNodeApi(std::string base, int timeout_ms);
@@ -67,6 +74,7 @@ private:
 
     std::string base_;
     std::string name_;
+    std::string admin_token_file_;
     int timeout_ms_;
     std::unique_ptr<QNetworkAccessManager> nam_;
     std::function<bool()> stop_check_;

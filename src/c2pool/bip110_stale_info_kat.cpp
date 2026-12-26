@@ -10,10 +10,11 @@
 //         best share (election pending), off it, pruned, settled deep;
 //   [22c] DOA: the job's previous block differs from the current one;
 //   [22d] a real Node behind a real StratumServer, with the production seams
-//         (job_ref_hash / mint_submitted_share) and one ledger: two genesis
-//         shares A and B; a job on B announces orphan (253), commits it in the
-//         ref, and the share minted from it carries it; the next job, on that
-//         share, announces nothing;
+//         (job_ref_hash / mint_submitted_share) and one ledger: the chain's
+//         first share R; a second solve on no share makes no share, the chain
+//         and the ledger stay as they are; two shares A and B on R; a job on B
+//         announces orphan (253), commits it in the ref, and the share minted
+//         from it carries it; the next job, on that share, announces nothing;
 //   [22f] the byte is the job's: a job taken on D announces nothing; the node
 //         then mints E beside D, so a job built on D now announces orphan; the
 //         share minted from the first job still carries the job's byte (0);
@@ -478,16 +479,21 @@ void real_node_announces_its_orphan()
     auto job_bytes = std::make_shared<std::vector<int>>();
     // Per minted share: its job's byte and its mined coinbase.
     auto mints = std::make_shared<std::map<uint256, MintedJob>>();
+    // Per solve the mint made no share of: the share its job builds on.
+    auto declined = std::make_shared<std::vector<uint256>>();
     ws->set_create_share_fn(
-        [node_raw, ledger, job_bytes, mints](const std::vector<unsigned char>& full_coinbase,
-                                             const std::vector<unsigned char>& header_164b,
-                                             const core::stratum::JobSnapshot&  job,
-                                             const std::vector<unsigned char>& payout_script) -> uint256
+        [node_raw, ledger, job_bytes, mints, declined](const std::vector<unsigned char>& full_coinbase,
+                                                       const std::vector<unsigned char>& header_164b,
+                                                       const core::stratum::JobSnapshot&  job,
+                                                       const std::vector<unsigned char>& payout_script) -> uint256
         {
             job_bytes->push_back(job.frozen_ref.stale_info);
             const uint256 h = bip110::stratum::mint_submitted_share(node_raw, full_coinbase, header_164b,
                                                                     job, payout_script, /*donation=*/66, ledger.get(), false);
-            if (!h.IsNull()) (*mints)[h] = MintedJob{job.frozen_ref.stale_info, full_coinbase};
+            if (h.IsNull())
+                declined->push_back(job.prev_share_hash);
+            else
+                (*mints)[h] = MintedJob{job.frozen_ref.stale_info, full_coinbase};
             return h;
         });
     const auto mint_of = [&ioc, mints](const uint256& h) {
@@ -496,7 +502,7 @@ void real_node_announces_its_orphan()
             return it == mints->end() ? MintedJob{} : it->second;
         });
     };
-    // The test elects the best share (A, then B, then C).
+    // The test elects the best share (R, then B, then C, then D).
     auto best = std::make_shared<uint256>();
     ws->set_best_share_hash_fn([best]() -> uint256 { return *best; });
     ws->set_pplns_fn(
@@ -529,15 +535,54 @@ void real_node_announces_its_orphan()
     expect("[22d] stratum server started", srv->start());
     std::thread io([&] { ioc.run(); });
 
-    // Two genesis shares A and B from two sessions (no best share yet).
+    // The first share R of the chain (no best share yet).
+    const auto root = mine(ioc, node_raw, *ws, port, login, 1, 0);
+    expect("[22d] the chain's first share minted", root.size() == 1);
+    const uint256 R = root.size() == 1 ? root[0] : uint256();
+    expect("[22d] R starts the chain", root.size() == 1 && prev_of(ioc, node_raw, R).IsNull());
+
+    // R is the node's best share. A second session still has a job on no share:
+    // its solves make no share, and the chain and the ledger stay as they are.
+    bool elected = false;
+    for (int i = 0; i < 1000 && !elected; ++i) {   // a think() may hold the tracker for a moment
+        elected = !R.IsNull() && on_io(ioc, [&] { return node_raw->best_share_hash() == R; });
+        if (!elected) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    expect("[22d] R is the node's best share", elected);
+    struct Counts {
+        std::size_t asked, refused, stored, pending;
+        uint64_t mine, doa;
+    };
+    const auto counts = [&] {
+        return on_io(ioc, [&] {
+            return Counts{job_bytes->size(), declined->size(), node_raw->tracker().chain.size(),
+                          ledger->pending_count(), ledger->my_shares(), ledger->my_doa_shares()};
+        });
+    };
+    const Counts one = counts();
+    const auto again = mine(ioc, node_raw, *ws, port, login, 1, 7);
+    const Counts still = counts();
+    const bool on_no_share = on_io(ioc, [&] {
+        return std::all_of(declined->begin() + static_cast<std::ptrdiff_t>(one.refused), declined->end(),
+                           [](const uint256& prev) { return prev.IsNull(); });
+    });
+    expect("[22d] a second solve on no share reaches the mint", still.asked > one.asked);
+    expect("[22d] a second solve on no share makes no share: the mint returns null",
+           again.empty() && on_no_share && still.refused - one.refused == still.asked - one.asked);
+    expect("[22d] the chain still holds R only", one.stored == 1 && still.stored == 1);
+    expect("[22d] the ledger's counts do not change",
+           one.mine == 1 && still.mine == 1 && still.doa == one.doa && still.pending == one.pending);
+
+    // Two shares A and B on R from two sessions.
+    *best = R;
     const auto first = mine(ioc, node_raw, *ws, port, login, 1, 1);
     const auto second = mine(ioc, node_raw, *ws, port, login, 1, 2);
-    expect("[22d] two genesis shares minted", first.size() == 1 && second.size() == 1);
-    if (first.size() == 1 && second.size() == 1) {
+    expect("[22d] two shares minted on R", first.size() == 1 && second.size() == 1);
+    if (root.size() == 1 && first.size() == 1 && second.size() == 1) {
         const uint256 A = first[0], B = second[0];
-        expect("[22d] A and B are genesis shares", prev_of(ioc, node_raw, A).IsNull() && prev_of(ioc, node_raw, B).IsNull());
+        expect("[22d] A and B build on R", prev_of(ioc, node_raw, A) == R && prev_of(ioc, node_raw, B) == R);
         expect("[22d] A and B announce nothing", stale_byte_of(ioc, node_raw, A) == 0 && stale_byte_of(ioc, node_raw, B) == 0);
-        expect("[22d] the ledger holds both mints", ledger->my_shares() == 2);
+        expect("[22d] the ledger holds the three mints", ledger->my_shares() == 3);
 
         // B is elected: A is an orphan nobody announced.
         *best = B;
@@ -574,7 +619,7 @@ void real_node_announces_its_orphan()
                 const uint256 D = fourth[0];
                 expect("[22d] D builds on C", prev_of(ioc, node_raw, D) == C);
                 expect("[22d] D announces nothing (A already announced)", stale_byte_of(ioc, node_raw, D) == 0);
-                expect("[22d] the ledger holds four mints", ledger->my_shares() == 4);
+                expect("[22d] the ledger holds five mints", ledger->my_shares() == 5);
 
                 // [22f] D is elected. A job is taken on D (announces nothing);
                 // before its submit the node mints E on C, beside D: a job
@@ -609,7 +654,7 @@ void real_node_announces_its_orphan()
                     const PeerCheck f_peer = peer_check(ioc, node_raw, F, f_mint.coinbase);
                     expect("[22g] a peer rebuilds F's hash from its fields", f_peer.hash);
                     expect("[22g] a peer's generation tx for F is the mined coinbase", f_peer.gentx);
-                    expect("[22f] the ledger holds six mints", ledger->my_shares() == 6);
+                    expect("[22f] the ledger holds seven mints", ledger->my_shares() == 7);
                 }
             }
         }

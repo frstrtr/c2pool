@@ -141,6 +141,9 @@ Bip110WorkSource::NextWork Bip110WorkSource::next_work() const
 
 nlohmann::json Bip110WorkSource::get_current_work_template() const
 {
+    // The share gate: no template, so the stratum layer sends no job.
+    if (job_gate_.held())
+        return nlohmann::json::object();
     NextWork w = next_work();
     if (!w.ok) return nlohmann::json();
     nlohmann::json j;
@@ -171,6 +174,14 @@ CoinbaseResult Bip110WorkSource::build_connection_coinbase(
     const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& /*merged_addrs*/) const
 {
     CoinbaseResult out;
+    if (job_gate_.refuses_job_on(prev_share_hash)) {
+        // A job on no share starts a chain, and this node may not start one
+        // now: no job, the session tries again.
+        core::stratum::CoinbaseResult held;
+        held.held = true;
+        held.held_reason = ::pool::JobGate::kNoShareToBuildOn;
+        return held;
+    }
     NextWork w = next_work();
     if (!w.ok) return out;  // chain not synced -> core suppresses the job
 
@@ -1067,6 +1078,9 @@ nlohmann::json Bip110WorkSource::mining_submit(
 
 std::string Bip110WorkSource::authorize_refusal(const std::string& username) const
 {
+    // The share gate first: no login while the node still downloads shares.
+    if (std::string why = job_gate_.reason(); !why.empty())
+        return why;
     // The share chain on: a job's coinbase commits its payout and an empty
     // login has none, so its every job would be held. Tell the miner.
     if (ref_hash_fn_ && username.empty())

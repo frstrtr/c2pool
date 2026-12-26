@@ -10,6 +10,8 @@
 /// a solve that can never mint (drop):
 ///
 ///   read guard busy        -> Busy
+///   first share of a chain -> Dropped(gate)      the share gate holds, or the
+///                                                node has a best share by now
 ///   producer gate refusal  -> Dropped(gate)      identity / committed target
 ///   exclusive add busy     -> Busy
 ///   duplicate              -> Dropped(duplicate)
@@ -29,8 +31,11 @@
 #include <impl/dash/mint_runloop.hpp>
 #include <impl/dash/tracker_acquire.hpp>
 
+#include <pool/share_gate_wiring.hpp>
+
 #include <nlohmann/json.hpp>
 
+#include <cstddef>
 #include <optional>
 
 namespace dash::mint {
@@ -70,6 +75,7 @@ core::MintOutcome mint_solve_once(NodeT& node, const core::CoinParams& params,
     const auto budget_ms = dash::tracker_acquire::BLOCK_SHARE_LOCK_BUDGET.count();
 
     std::optional<dash::stratum::MintedShare> built;
+    std::size_t unverified = 0;   // stored shares that are not verified
     {
         auto guard = node.read_tracker(urgency);
         if (!guard) {
@@ -92,6 +98,12 @@ core::MintOutcome mint_solve_once(NodeT& node, const core::CoinParams& params,
             }
             return MintOutcome{MintResult::Busy, MintDropReason::none, uint256()};
         }
+        // A solve on a job that builds on no share starts a chain: only while
+        // the share gate serves and the node has no best share. A block it
+        // solved was submitted before the mint.
+        if (!pool::mint_makes_share("MINT", s.in.prev_share_hash, node.share_gate_inputs(guard)))
+            return MintOutcome{MintResult::Dropped, MintDropReason::gate, uint256()};
+        unverified = guard->chain.size() - guard->verified.size();
         // The share type this chain mints: v16 DashShare (public) or v36
         // DashV36Share (private/isolated v36 sharechain).
         built = mint_from_inputs_any(guard->chain, params, s.in, s.frozen);
@@ -130,6 +142,7 @@ core::MintOutcome mint_solve_once(NodeT& node, const core::CoinParams& params,
         default:               return MintOutcome{MintResult::Dropped, MintDropReason::other, uint256()};
         }
     }
+    pool::log_chain_start("MINT", s.in.prev_share_hash, unverified);
     LOG_INFO << "[MINT] share " << r.hash.GetHex().substr(0, 16)
              << " minted onto the sharechain (prev="
              << s.in.prev_share_hash.GetHex().substr(0, 16) << ")"

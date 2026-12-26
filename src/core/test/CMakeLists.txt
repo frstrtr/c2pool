@@ -452,7 +452,12 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         log_text_test.cpp
         stratum_duplicate_submit_test.cpp
         stratum_start_difficulty_test.cpp
+        job_push_test.cpp   # new work for every miner on a new best share or block
+        share_mints_test.cpp   # shares made after a taken lock: order, limits, counters
         share_gate_test.cpp
+        # mining_interface_work_hold_test.cpp: core::MiningInterface keeps a
+        # work hold: no template and a refused login while one is set.
+        mining_interface_work_hold_test.cpp
         addr_store_save_test.cpp
         address_coin_validation_test.cpp
         known_key_payout_test.cpp

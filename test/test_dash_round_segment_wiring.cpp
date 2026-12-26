@@ -1031,17 +1031,24 @@ TEST(DashRoundSegments, BestShareThroughAHeldGuardTakesNoLock)
     const auto body = section(src, "uint256NodeImpl::best_share_hash(constTrackerReadGuard&held){",
                               "voidNodeImpl::broadcast_share(");
     ASSERT_FALSE(body.empty()) << "the held-guard best_share_hash is not defined in node.cpp";
-    // The whole body: the assert, the snapshot for a guard that is not held,
-    // and the election read straight off the tracker. Any other call in it
-    // (a helper that locks the tracker itself included) changes this text.
+    // The whole body: the assert, the published election for a guard that is
+    // not held, and the election read straight off the tracker. Any other call
+    // in it (a helper that locks the tracker itself included) changes this text.
     EXPECT_EQ(body,
               "uint256NodeImpl::best_share_hash(constTrackerReadGuard&held){"
               "assert(!is_compute_thread()&&"
               "\"best_share_hash(guard)isforIO-sideguards;thecomputethread\"\"readsthetrackerdirectly\");"
-              "if(!held)returnsnapshot_best_share();"
               "constboolhas_peers=m_peer_count.load(std::memory_order_relaxed)>0;"
+              "if(!held)returnpublished_work_share(has_peers);"
               "returndash::mint::elect_best_share(m_tracker,m_best_share_hash,has_peers);}")
-        << "the held-guard overload is not the assert, the snapshot fallback and the election";
+        << "the held-guard overload is not the assert, the published fallback and the election";
+    // The published fallback reads the snapshot under its own mutex, nothing else.
+    EXPECT_NE(impl_src("/dash/node.hpp")
+                  .find("uint256published_work_share(boolhas_peers)const{"
+                        "std::lock_guard<std::mutex>lock(m_snapshot_mutex);"
+                        "returnhas_peers?m_snapshot.verified_best:m_snapshot.best_share;}"),
+              std::string::npos)
+        << "the published fallback is not one read of the snapshot";
     for (const char* word : {"m_tracker_mutex", "tracker_mutex", "read_tracker", "lock", "best_share_hash()"})
         EXPECT_EQ(body.find(word, 1), std::string::npos) << "the held-guard overload names " << word;
 

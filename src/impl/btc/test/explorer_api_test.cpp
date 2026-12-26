@@ -243,6 +243,7 @@ TEST(BtcExplorerApi, HttpDisabledIs404EnabledServesEveryMethod)
     core::WebServer web(ioc, "127.0.0.1", port, false, std::shared_ptr<core::IMiningNode>{},
                         c2pool::address::Blockchain::BITCOIN);
     web.set_stratum_port(0);
+    core::test::give_node_token(web);
     ASSERT_TRUE(web.start());
     auto guard = net::make_work_guard(ioc);
     std::thread t([&] { ioc.run(); });
@@ -358,7 +359,7 @@ TEST(BtcExplorerApi, MainWiresFlagRetentionAndInstall)
     // The API and the retention: inside the --http block (the web server
     // exists), under if (explorer_enabled), after the work bump.
     const auto web = code.find("web_server = std::make_unique<core::WebServer>(");
-    const auto bump = code.find("coin_node.full_block.subscribe(\n        [work_source](const btc::coin::BlockType&)");
+    const auto bump = code.find("core::push_jobs_on_new_block(coin_node, work_source,");
     const auto inst = code.find("btc::coin::install_explorer_api(*mi, header_chain, utxo_db, mempool,");
     const auto ret = code.find("std::make_shared<btc::coin::ExplorerRetention>(utxo_db);");
     ASSERT_NE(web, std::string::npos);

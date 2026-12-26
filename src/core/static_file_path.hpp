@@ -8,12 +8,16 @@
 // - the dashboard directory and the target both resolve (symlinks followed);
 // - the resolved target lies below the resolved dashboard directory,
 //   compared path component by path component;
-// - the resolved target is a regular file.
+// - the resolved target is a regular file, and its name is not
+//   web-admin.token (core/web_local_auth.hpp), in any case.
 // Anything else is not served (the caller answers 404).
 //
 // One helper for every static request, on the web port and on the stratum
 // port with --stratum-http alike (both go through HttpSession).
 
+#include "web_local_auth.hpp"   // kWebAdminTokenFile
+
+#include <algorithm>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -57,6 +61,11 @@ resolve_static_file(const std::filesystem::path& dashboard_dir, std::string_view
     }
 
     if (!fs::is_regular_file(resolved, ec) || ec)
+        return std::nullopt;
+    const auto name = resolved.filename();
+    if (std::equal(name.native().begin(), name.native().end(),
+                   kWebAdminTokenFile.begin(), kWebAdminTokenFile.end(),
+                   [](auto c, char want) { return (c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c) == want; }))
         return std::nullopt;
     return resolved;
 }

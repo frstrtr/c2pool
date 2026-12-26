@@ -32,6 +32,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <random>
 #include <thread>
@@ -208,6 +209,7 @@ protected:
     boost::asio::thread_pool m_think_pool{1};
     std::atomic<bool> m_think_running{false};
     std::atomic<bool> m_clean_running{false};
+    std::optional<bool> m_torn_down;   // stop_for_teardown()'s result (owner thread only)
     mutable std::shared_mutex m_tracker_mutex;
 
     // ── Lock-free stats snapshot ─────────────────────────────────────────
@@ -667,6 +669,19 @@ public:
 
     /// Graceful shutdown: flush pending verified/removal buffers to LevelDB.
     void shutdown();
+
+    /// Teardown before main destroys what the node calls into (the coin peer
+    /// pool behind the won-block relay, the found-block report, the
+    /// dashboard). Call once the run loop has ended, before main resets
+    /// anything. The think and verify pools are stopped (queued work dropped)
+    /// and joined within `deadline`; then the callbacks into main's objects
+    /// are cleared. False when a running cycle outlived the deadline: nothing
+    /// is cleared, and the caller must exit without destroying what the cycle
+    /// uses. A second call returns the first call's result. The flush
+    /// (shutdown()) is the caller's next step, once the stores may close. The
+    /// node's owners do not matter here: a pending accept or dial keeps it
+    /// alive until ~io_context.
+    bool stop_for_teardown(std::chrono::milliseconds deadline);
 
     /// Start dialing outbound peers from AddrStore / bootstrap list.
     /// Maintains target outbound peer count active outbound connections.

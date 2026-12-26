@@ -75,6 +75,8 @@
 #include "tx_admission_queue.hpp" // relayed txs wait here for the admission worker
 #include "abla_backfill.hpp"    // AblaBackfill (rate-limited anchor -> tip body catch-up)
 #include "header_ibd.hpp"       // headers_caught_up (header IBD over)
+#include <core/coin/won_block_drain.hpp>    // WonBlockPosts: pool legs still queued at the stop
+#include <impl/btc/coin/won_block_hash.hpp>  // the won block's name in those lines
 
 #include <core/log.hpp>
 #include <core/timer.hpp>    // core::Timer (dedicated emergency re-arm timer)
@@ -1146,6 +1148,20 @@ public:
     /// thread (the share tracker's think pool), the pool leg is posted there
     /// and the result reports the live peers it was handed to. The submitblock
     /// ack is logged when it returns.
+    /// The pool legs posted from the think thread whose handler has not run:
+    /// the stop runs the IO context again until none is left, and until
+    /// every pool peer a won block went to has answered the ping after it.
+    const core::coin::WonBlockPosts& won_block_posts() const { return m_won_block_posts; }
+
+    /// No pool peer still owes the answer to the ping after a won block
+    /// (IO thread).
+    bool won_blocks_settled() const { return !m_coin_pool || m_coin_pool->won_blocks_settled(); }
+    /// One line per pool peer that still owes it (IO thread).
+    std::vector<std::string> won_block_wait_texts() const
+    {
+        return m_coin_pool ? m_coin_pool->won_block_wait_texts() : std::vector<std::string>{};
+    }
+
     BlockBroadcast broadcast_won_block_pool(const std::vector<unsigned char>& block_bytes,
                                             const std::string& block_hex)
     {
@@ -1157,7 +1173,10 @@ public:
             r.p2p_peers = relay_won_block(block_bytes);
         } else {
             std::weak_ptr<char> alive = m_alive;
-            boost::asio::post(*m_context, [this, alive, bytes = block_bytes]() {
+            boost::asio::post(*m_context, [this, alive, bytes = block_bytes,
+                                           held = m_won_block_posts.hold(
+                                               btc::coin::won_block_hash_hex(block_bytes))]() {
+                held->ran();
                 if (alive.lock())
                     relay_won_block(bytes);
             });
@@ -1186,7 +1205,8 @@ public:
             LOG_ERROR << "[EMB-BCH] won-block pool broadcast threw: " << e.what();
         }
         if (n == 0)
-            LOG_ERROR << "[EMB-BCH] won-block reached NO pool peer (" << block_bytes.size()
+            LOG_ERROR << "[EMB-BCH] won-block " << btc::coin::won_block_hash_hex(block_bytes)
+                      << " reached NO pool peer (" << block_bytes.size()
                       << " bytes); only the submitblock leg carries it.";
         else
             LOG_INFO << "[EMB-BCH] won-block written to " << n << " pool peer(s).";
@@ -1997,6 +2017,7 @@ private:
     std::unique_ptr<core::Timer>        m_backfill_timer;
     std::shared_ptr<EventDisposable>    m_backfill_sub;
     std::shared_ptr<char>               m_alive = std::make_shared<char>(0); // posted-tick guard
+    core::coin::WonBlockPosts            m_won_block_posts; // pool legs posted from the think thread
     bool                                m_abla_floor_pinned = false; // non-mainnet floor pin done
     uint32_t                            m_saved_height = 0;  // ABLA cursor last written
     uint256                             m_saved_hash;

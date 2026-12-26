@@ -16,6 +16,7 @@
 #include <pool/share_download.hpp>     // shared downloader helpers (build_stops)
 
 #include <core/coin_params.hpp>
+#include <core/share_gate.hpp>
 #include <core/tx_advertiser.hpp>
 #include <pool/node.hpp>
 #include <pool/sharechain_node.hpp>
@@ -134,6 +135,17 @@ struct ShareReplyData
     bool empty() const { return size() == 0; }
 };
 
+/// One share request, from its send until it has ended: with an empty reply,
+/// a timeout or a closed link, or with a reply whose shares have been through
+/// the store. The request's callback holds it, then the reply's batch
+/// (HandleSharesData::m_ask).
+struct ShareAsk
+{
+    NetService peer;
+    uint256 hash;
+    bool counts = true;   // its failure is one of the share gate's three
+};
+
 // ── Share version 3601 flag day: peers (share.hpp FLAG_DAY_SHARE_VERSION) ──
 // A peer below PoolConfig::V3601_PROTOCOL_VERSION cannot load a 3601 share
 // (old c2pool logs "version unsupported" for each; p2pool drops the
@@ -219,7 +231,12 @@ inline bool pre_3601_share_past_flag_day(ShareType& share)
 
 class NodeImpl : public pool::SharechainNode<ltc::Config, ltc::ShareChain, ltc::Peer>
 {
+public:
+    /// A share request that got no answer ends after this
+    /// (p2pool-merged-v36@b91879d p2p.py:81, timeout=15).
+    static constexpr int SHARE_REQUEST_TIMEOUT_SEC = 15;
 
+private:
     using base_t = pool::SharechainNode<ltc::Config, ltc::ShareChain, ltc::Peer>;
     // Async share downloader:
     // ID = uint256 (matches sharereq id to sharereply id)
@@ -692,7 +709,7 @@ public:
                 auto rmsg = ltc::message_sharereq::make_raw(req_id, hashes, parents, stops);
                 to_peer->write(std::move(rmsg));
             },
-            15)  // p2pool p2p.py:80: timeout=15 for share requests
+            SHARE_REQUEST_TIMEOUT_SEC)
     {
         m_tracker.m_params = &m_coin_params;
 
@@ -1125,7 +1142,32 @@ public:
     /// Recursively fetches parents until the chain is connected or CHAIN_LENGTH reached.
     /// `walk_depth` is how many shares the recursive ancestor walk that led
     /// here has already pulled; 0 for a fresh think()-originated request.
-    void download_shares(peer_ptr peer, const uint256& target_hash, std::uint64_t walk_depth = 0);
+    /// `only_peer`: ask `peer` itself, not another that may hold the share.
+    void download_shares(peer_ptr peer, const uint256& target_hash, std::uint64_t walk_depth = 0,
+                         bool only_peer = false);
+
+    // ── The share gate (core/share_gate.hpp) ─────────────────────────────
+    // No miners while this node has no best share and still asks peers for
+    // one. The record is fed by the handlers of this class: a peer's version
+    // message, the end of each share request, the store, think(), and the end
+    // of a connection.
+    using share_record_t = core::share_gate::ShareRecord<NetService>;
+    const share_record_t& share_record() const { return m_share_record; }
+
+    /// The gate's inputs for the logins and the jobs. `may_start_chain`: this
+    /// node may make the first share of a chain (--genesis, --startup-mode
+    /// auto). The best share is best_share_hash()'s: a verified one while a
+    /// peer is connected. Any thread.
+    core::share_gate::Inputs share_gate_inputs(bool may_start_chain);
+    /// The same for the mint, which holds the tracker lock.
+    core::share_gate::Inputs share_gate_inputs(bool may_start_chain,
+                                               const std::unique_lock<std::shared_mutex>& held);
+
+    /// Request again what the record still asks for, except a share whose
+    /// request is in flight or whose answer is on its way to the store, and
+    /// each one SHARE_REQUEST_TIMEOUT_SEC after its last request that counts
+    /// at the earliest. IO thread, about once a second while the gate holds.
+    void ask_waited_shares();
 
     /// Drain up to DESIRED_REQUEST_BUDGET queued desired-share requests
     /// (m_pending_desired) per pass, reposting the remainder to the io_context
@@ -1320,7 +1362,8 @@ public:
     /// try-lock) and kicks a think() cycle on the io thread (kick_think), which
     /// elects it and refreshes the miners' work.
     /// p2pool equivalent: set_best_share() → work_event.happened().
-    void notify_local_share(const uint256& share_hash);
+    /// `think` false: the caller kicks one cycle for several shares.
+    void notify_local_share(const uint256& share_hash, bool think = true);
 
     /// Start a think() cycle from any thread. run_think() runs on the io
     /// thread: inline when already there (stratum), posted otherwise (the HTTP
@@ -1338,6 +1381,13 @@ public:
     /// Drain share batches queued while think() held the tracker mutex.
     /// Called on the IO thread after think() releases the lock.
     void drain_pending_adds();
+
+    /// Run in the IO phase of every think and clean, once the lock is free and
+    /// the miners have their new work, before the peers' queued batches: the
+    /// solves that waited for the lock (deferred_mint_ltc.hpp). Null: none.
+    /// IO thread.
+    void set_deferred_mint_drain(std::function<void()> fn) { m_deferred_mint_drain = std::move(fn); }
+    void run_deferred_mint_drain();
 
     /// p2pool-style heartbeat: chain height, local/pool hashrate, orphan/DOA stats.
     /// Runs on a separate 30s timer — diagnostic only, not consensus-critical.
@@ -1461,6 +1511,7 @@ protected:
     std::atomic<uint64_t> m_broadcast_acquired{0};
     std::atomic<uint64_t> m_broadcast_reached_send{0};
     std::atomic<uint64_t> m_think_kicks_posted{0};   // kick_think() posts (see the accessor)
+    std::function<void()> m_deferred_mint_drain;     // set_deferred_mint_drain(); IO thread
     // broadcast_bestblock: the peer walk, io thread only (or inline without an
     // io_context), how many times it ran and on which thread it last ran (read
     // by tests after the walk's thread has finished).
@@ -1609,6 +1660,26 @@ protected:
     // so we track which req_ids belong to which peer for cancel-on-disconnect.
     std::map<uint256, NetService> m_pending_share_reqs;  // req_id → peer addr
 
+    // The share gate's record, and the share requests that have not ended
+    // (IO thread; an ended one is an expired pointer).
+    share_record_t m_share_record;
+    std::vector<std::weak_ptr<const ShareAsk>> m_share_asks;
+    // A failed request counts for the record when it was sent at least
+    // SHARE_REQUEST_TIMEOUT_SEC after the last one that counted: at that peer
+    // for the best share it named, at any peer for a missing parent. A peer
+    // whose tracker is busy answers empty at once: three such answers take 30 s
+    // as three silent requests take 45 s. The send times, by (peer, share)
+    // with no peer for a parent; one older than the timeout is dropped.
+    using share_wait_t = std::pair<std::optional<NetService>, uint256>;
+    std::map<share_wait_t, std::chrono::steady_clock::time_point> m_share_waits_asked;
+    bool share_wait_due(const share_wait_t& wait);
+    virtual std::chrono::steady_clock::time_point share_ask_now() const { return std::chrono::steady_clock::now(); }
+    std::shared_ptr<const ShareAsk> open_share_ask(const peer_ptr& peer, const uint256& hash);
+    bool share_ask_open(const uint256& hash) const;
+    // think() has looked at the store (`desired`: the parents it wants).
+    // Tracker lock held, after publish_snapshot().
+    void note_store_examined(const std::vector<std::pair<NetService, uint256>>& desired);
+
     // Connection maintenance
     static constexpr size_t DEFAULT_TARGET_OUTBOUND_PEERS = 8;
     size_t m_max_peers = 30;
@@ -1690,6 +1761,8 @@ struct HandleSharesData
     std::vector<ShareType> m_items;
     std::vector<chain::RawShare> m_raw_items; // original raw bytes, parallel with m_items
     std::map<uint256, std::vector<coin::MutableTransaction>> m_txs;
+    // The request this batch answers; null for shares nobody asked for.
+    std::shared_ptr<const ShareAsk> m_ask;
 
     HandleSharesData() = default;
     HandleSharesData(const HandleSharesData&) = delete;
@@ -1699,6 +1772,7 @@ struct HandleSharesData
         : m_items(std::move(o.m_items)),
           m_raw_items(std::move(o.m_raw_items)),
           m_txs(std::move(o.m_txs)),
+          m_ask(std::move(o.m_ask)),
           m_budget(o.m_budget),
           m_admitted_shares(o.m_admitted_shares),
           m_admitted_bytes(o.m_admitted_bytes),
@@ -1717,6 +1791,7 @@ struct HandleSharesData
             m_items     = std::move(o.m_items);
             m_raw_items = std::move(o.m_raw_items);
             m_txs       = std::move(o.m_txs);
+            m_ask       = std::move(o.m_ask);
             m_budget          = o.m_budget;
             m_admitted_shares = o.m_admitted_shares;
             m_admitted_bytes  = o.m_admitted_bytes;
@@ -1759,6 +1834,7 @@ struct HandleSharesData
     void evict_oldest(std::size_t k, std::size_t bytes)
     {
         if (k == 0) return;
+        m_ask.reset();   // the share asked for may be among the evicted: no verdict on the peer
         if (k > m_items.size()) k = m_items.size();
         for (std::size_t i = 0; i < k; ++i)
         {

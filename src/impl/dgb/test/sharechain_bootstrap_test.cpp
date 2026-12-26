@@ -27,9 +27,13 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 #include <core/netaddress.hpp>
 #include "../config_pool.hpp"
@@ -74,7 +78,7 @@ TEST(DgbSharechainBootstrap, ModeSelectionPrecedence)
 
 // ---- 3) PublicDefault seeds ALL default hosts on :5024 --------------------
 // The kr1z1s DGB sharechain node 92.53.224.27 must be present, dialed at
-// P2P_PORT (5024).
+// P2P_PORT (5024). A host with its own port keeps it: dgb.voidbind.com:9435.
 TEST(DgbSharechainBootstrap, PublicDefaultSeedsAllHostsOnP2pPort)
 {
     auto addrs = build_sharechain_bootstrap(
@@ -82,11 +86,41 @@ TEST(DgbSharechainBootstrap, PublicDefaultSeedsAllHostsOnP2pPort)
     EXPECT_EQ(addrs.size(), PoolConfig::DEFAULT_BOOTSTRAP_HOSTS.size());
     EXPECT_FALSE(addrs.empty());
     bool saw_kr1z1s = false;
+    bool saw_ekb = false, saw_usa = false, saw_voidbind = false;
     for (const auto& a : addrs) {
-        EXPECT_EQ(a.port(), PoolConfig::P2P_PORT);       // every entry on 5024
+        if (a.to_string() == "dgb.voidbind.com:9435") { saw_voidbind = true; continue; }
+        EXPECT_EQ(a.port(), PoolConfig::P2P_PORT);       // every other entry on 5024
         if (a.to_string() == "92.53.224.27:5024") saw_kr1z1s = true;
+        if (a.to_string() == "ekb.p2p-spb.xyz:5024") saw_ekb = true;
+        if (a.to_string() == "usa.p2p-spb.xyz:5024") saw_usa = true;
     }
     EXPECT_TRUE(saw_kr1z1s);                              // anchor seed present
+    EXPECT_TRUE(saw_ekb);
+    EXPECT_TRUE(saw_usa);
+    EXPECT_TRUE(saw_voidbind);
+}
+
+// The pool.yaml written when there is none names the same addresses, and so
+// does a file without the list.
+TEST(DgbSharechainBootstrap, TheConfigFileNamesTheSameAddresses)
+{
+    struct FromFile : PoolConfig {
+        explicit FromFile(const std::filesystem::path& p) : PoolConfig(p) { init(); }
+    };
+    const auto text = [](const std::vector<NetService>& v) {
+        std::string s;
+        for (const auto& a : v) s += a.to_string() + " ";
+        return s;
+    };
+    const std::string want = text(build_sharechain_bootstrap(
+        SharechainBootstrapMode::PublicDefault, AddNodes{}));
+    const auto dir = std::filesystem::temp_directory_path()
+        / ("dgb_bootstrap_" + std::to_string(::getpid()));
+    const auto file = dir / "pool.yaml";
+    EXPECT_EQ(text(FromFile(file).m_bootstrap_addrs), want) << "no file: written, then read";
+    std::ofstream(file) << "prefix: 1c0553f23ebfcffe\nworker: \"\"\n";
+    EXPECT_EQ(text(FromFile(file).m_bootstrap_addrs), want) << "a file without the list";
+    std::filesystem::remove_all(dir);
 }
 
 // ---- 4) ExplicitAddnode pins EXACTLY the given peer(s) --------------------

@@ -29,10 +29,12 @@
 //
 // (A)-(C) are zero-socket / deterministic: nothing dials, resolves, or accepts.
 // (D)-(H) dial 127.0.0.1 only: one connect pending at most while reconnect
-// ticks fire; a stopped driver adopts no late connection; the broadcaster
-// stops a slot it prunes, which still reports its dial's failure; a dial that
-// ended (refused, or connected then closed) lets the next tick dial; the coin
-// peer pool stops a peer it drops.
+// ticks fire and after stop(), one dial in all; a stopped driver adopts no
+// late connection; the broadcaster stops a slot it prunes, which still reports
+// its dial's failure and dials once in all; a dial that ended (refused, or
+// connected then closed) lets the next tick dial; the coin peer pool stops a
+// peer it drops, which dials once in all. (I) the count of pending connects on
+// a given table: no socket.
 //
 // TRUE ACCEPTANCE GATE: this KAT is necessary but NOT sufficient — e527abfe's
 // KAT passed and the fix still failed live. The real gate is a crash-free soak
@@ -41,10 +43,8 @@
 // ---------------------------------------------------------------------------
 
 #include <atomic>
-#include <algorithm>
 #include <chrono>
 #include <cstdio>
-#include <fstream>
 #include <future>
 #include <memory>
 #include <sstream>
@@ -60,11 +60,15 @@
 #include "../p2p_node.hpp"           // bip110::coin::p2p::NodeP2P (the REAL type)
 #include "../broadcaster.hpp"        // (F) Bip110Broadcaster::prune_dead
 #include "../coin_peer_pool_p2p.hpp" // (H) make_pool_peer
+#include <impl/bitcoin_family/test/pending_connects.hpp>
 
 #include <poll.h>
 #include <sys/socket.h>
 
 using bip110::coin::p2p::NodeP2P;
+using bitcoin_family::test::Blackhole;     // an address that never answers
+using bitcoin_family::test::dials_reported;
+using bitcoin_family::test::syn_sent_to;   // connects pending to 127.0.0.1:port
 
 namespace {
 
@@ -92,43 +96,6 @@ struct KatConfig {
 
 // ── (D)-(F) helpers ──────────────────────────────────────────────────────────
 using boost::asio::ip::tcp;
-
-// A 127.0.0.1 listener that never accepts, its accept queue already full: the
-// kernel drops every further SYN, so a connect to it stays in SYN-SENT (as a
-// connect to a host that never answers does).
-struct Blackhole {
-    boost::asio::io_context io;
-    tcp::acceptor acc{io};
-    tcp::socket filler{io};
-    uint16_t port = 0;
-    Blackhole()
-    {
-        acc.open(tcp::v4());
-        acc.bind(tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
-        acc.listen(0);                        // a queue of one
-        port = acc.local_endpoint().port();
-        filler.connect(acc.local_endpoint()); // fills it
-    }
-};
-
-// Sockets in SYN-SENT towards 127.0.0.1:port (/proc/net/tcp, state 02).
-int syn_sent_to(uint16_t port)
-{
-    std::ifstream in("/proc/net/tcp");
-    std::string line;
-    std::getline(in, line);   // header
-    char want[16];
-    std::snprintf(want, sizeof want, "0100007F:%04X", port);
-    int n = 0;
-    while (std::getline(in, line)) {
-        std::istringstream ss(line);
-        std::string sl, local, remote, st;
-        ss >> sl >> local >> remote >> st;
-        if (st == "02" && remote == want)
-            ++n;
-    }
-    return n;
-}
 
 // Bytes read from fd until EOF, an error or `ms` (eof: the peer closed).
 size_t read_until(int fd, int ms, bool& eof)
@@ -258,28 +225,26 @@ int main()
     // stays in SYN-SENT for ~127 s, the reconnect tick (30 s) dialed again
     // anyway, and each pending connect kept a dropped driver alive, which
     // dialed again: 966 sockets in SYN-SENT, the fd limit hit. Here: a 1 s
-    // tick, 5 ticks, one connect pending at most.
+    // tick, 5 ticks, one connect pending at most; after stop() 2 ticks more,
+    // the same; once the address is closed the driver has dialed once in all.
     {
         Blackhole bh;
         boost::asio::io_context dioc;
-        auto node = std::make_shared<NodeP2P<KatConfig>>(&dioc, nullptr, &cfg, "kat-D");
+        auto node = std::make_shared<bitcoin_family::test::CountsFailedDials<NodeP2P<KatConfig>>>(
+            &dioc, nullptr, &cfg, "kat-D");
         node->set_lifetime(node);
         node->set_reconnect_interval(1);
         {
             IoRunner run(dioc);
             on_io(dioc, [&] { node->connect(NetService("127.0.0.1", bh.port)); });
             std::this_thread::sleep_for(std::chrono::milliseconds(5500));
-            // Sampled 7 times over ~300 ms, the fewest counted: a reconnect
-            // handover can show a closing socket next to the pending one for
-            // an instant; stacked dials stay above 1 in every sample.
-            int n = syn_sent_to(bh.port);
-            for (int i = 0; i < 6; ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                n = std::min(n, syn_sent_to(bh.port));
-            }
-            std::printf("  [info] (D) connects pending after 5 reconnect ticks (fewest of 7 samples): %d\n", n);
+            const int n = syn_sent_to(bh.port);
             expect_true("[D] reconnect ticks to an unanswering address leave one connect pending", n == 1);
             on_io(dioc, [&] { node->stop(); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(2300));   // 2 ticks
+            expect_true("[D] a stopped driver keeps its one connect", syn_sent_to(bh.port) == 1);
+            bh.close();
+            expect_true("[D] and dialed once in all", dials_reported(node->failed) == 1);
         }
         node.reset();
     }
@@ -347,15 +312,10 @@ int main()
             // The address goes away: the pending connect fails (RST on the
             // next SYN). The pruned slot still reports it, so the scorer counts
             // the attempt.
-            {
-                boost::system::error_code ig;
-                bh.filler.close(ig);
-                bh.acc.close(ig);
-            }
-            for (int i = 0; i < 100 && dial_failed.load() == 0; ++i)
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            std::printf("  [info] (F) dial failures reported by the pruned slot: %d\n", dial_failed.load());
-            expect_true("[F] a pruned slot reports the failure of its pending dial", dial_failed.load() >= 1);
+            bh.close();
+            const int dials = dials_reported(dial_failed);
+            expect_true("[F] a pruned slot reports the failure of its pending dial", dials >= 1);
+            expect_true("[F] and dialed once in all", dials <= 1);
         }
     }
 
@@ -421,6 +381,7 @@ int main()
         Blackhole bh;
         boost::asio::io_context pio;
         std::weak_ptr<core::INetwork> drv;
+        std::atomic<int> dial_failed{0};
         {
             IoRunner run(pio);
             std::unique_ptr<bip110::coin::PoolPeer> peer;
@@ -429,6 +390,7 @@ int main()
                     &pio, &cfg, NetService("127.0.0.1", bh.port), bip110::coin::PoolPeerHooks{},
                     [&](NodeP2P<KatConfig>& d) {
                         d.set_reconnect_interval(1);
+                        d.set_on_dial_failed([&](const NetService&) { ++dial_failed; });
                         drv = d.weak_from_this();
                     });
             });
@@ -445,7 +407,26 @@ int main()
                         stopped ? 1 : 0, n);
             expect_true("[H] a pool peer dropped while dialing has its driver stopped", stopped);
             expect_true("[H] and leaves at most its one pending connect", n <= 1);
+            bh.close();
+            expect_true("[H] it dialed once in all", dials_reported(dial_failed) == 1);
         }
+    }
+
+    // ── (I) THE COUNT OF PENDING CONNECTS ──
+    // On a given table: a socket shown twice counts once, two sockets count
+    // twice; other ports and other states do not count.
+    {
+        std::istringstream table(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt\n"
+            "   0: 0100007F:B000 0100007F:9C40 02 00000001:00000000 01:00000019 00000001\n"
+            "   1: 0100007F:A000 0100007F:9C40 01 00000000:00000000 00:00000000 00000000\n"
+            "   2: 0100007F:B000 0100007F:9C40 02 00000001:00000000 01:00000019 00000001\n"
+            "   3: 0100007F:B001 0100007F:9C41 02 00000001:00000000 01:00000019 00000001\n"
+            "   4: 0100007F:B002 0100007F:9C40 02 00000001:00000000 01:00000019 00000001\n");
+        const auto ports = bitcoin_family::test::pending_connects_in(table, 0x9C40);
+        std::printf("  [info] (I) connects pending in the given table: %zu\n", ports.size());
+        expect_true("[I] a socket shown twice counts once, two sockets count twice",
+                    ports.size() == 2 && ports.count(0xB000) == 1 && ports.count(0xB002) == 1);
     }
 
     if (g_fail == 0) {

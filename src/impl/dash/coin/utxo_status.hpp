@@ -6,6 +6,7 @@
 ///
 ///   utxo: { mode: "full" | "accrual" | "off", best_height, best_block,
 ///           state: "verifying-base" | "catching-up" | "serving" | "withheld",
+///                  accrual only: "checking" | "starting-over",
 ///           coins, connected, strict_refusals, bad_bodies, rewinds,
 ///           catch_up: { next, target }, withheld_reason, full_refused,
 ///           import_seconds,
@@ -29,6 +30,10 @@ inline nlohmann::json utxo_status_json(UtxoLane& lane, const std::string& full_r
     if (lane.live() && lane.cache()) {
         u["best_height"] = lane.cache()->get_best_height();
         u["best_block"] = lane.cache()->get_best_block().GetHex();
+        if (!lane.full()) {
+            u["state"] = lane.partial_state();
+            if (lane.check_left()) u["check_left"] = lane.check_left();
+        }
     }
     if (!full_refused.empty()) u["full_refused"] = full_refused;
     if (import_seconds >= 0) u["import_seconds"] = static_cast<int64_t>(import_seconds);
@@ -65,7 +70,9 @@ inline std::string utxo_status_line(UtxoLane& lane)
         s += "/" + st.state + " best=" + std::to_string(st.best_height) +
              " refusals=" + std::to_string(st.strict_refusals);
     } else if (lane.live() && lane.cache()) {
+        s += std::string("/") + lane.partial_state();
         s += " best=" + std::to_string(lane.cache()->get_best_height());
+        if (lane.check_left()) s += " check_left=" + std::to_string(lane.check_left());
     }
     return s;
 }

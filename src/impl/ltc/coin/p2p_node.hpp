@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <atomic>
+#include <mutex>
 #include <memory>
 
 #include <boost/asio.hpp>
@@ -21,6 +22,7 @@
 #include <core/factory.hpp>
 #include <core/reply_matcher.hpp>
 #include <core/timer.hpp>
+#include <core/coin/won_block_drain.hpp>
 
 namespace io = boost::asio;
 
@@ -84,7 +86,7 @@ private:
     // completes is closed.
     bool m_stopped = false;
     int m_reconnect_interval_sec = 30;
-    bool m_handshake_complete = false;
+    std::atomic<bool> m_handshake_complete{false};   // read off ioc (the broadcaster's relay)
     bool m_version_received = false;                 // this connection's peer sent version
     RequestedTxs m_requested_txs;                    // getdata'd tx hashes (the tx handler)
     bool m_takes_unrequested_txs = false;            // set_takes_unrequested_txs
@@ -131,6 +133,31 @@ private:
     // Last compact block we SENT — cached to serve getblocktxn requests
     BlockType m_sent_cmpct_block;
     uint256   m_sent_cmpct_hash;
+    bool      m_sent_cmpct_txs_served{false};   // a getblocktxn for it was answered (once a relay)
+    // The last won block sent here: its bytes (a getdata for its body is
+    // served) and its delivery, until the peer answers the ping after it
+    // (core/coin/won_block_drain.hpp).
+    std::shared_ptr<const std::vector<unsigned char>> m_won_block_bytes;
+    bool m_won_block_served{false};   // its body went out on a getdata (once)
+    core::coin::WonBlockDelivery m_won_delivery;
+    // A won block is sent at once on the thread that has it (the block
+    // relay's thread, an HTTP thread, or ioc), not queued behind ioc's work.
+    // That send, and every change on ioc to what it reads or writes, holds
+    // this lock: m_peer set or reset, the peer's services and compact-block
+    // versions, the last compact block sent, the won block's bytes and
+    // delivery. Order: the merged CoinBroadcaster's m_mutex, then this, then
+    // core::Socket's write lock. Other sends on ioc only read m_peer, which
+    // changes on ioc alone.
+    // - Socket's write lock is a leaf: held only around its queue and flag;
+    //   its write handler calls error() after leaving it (core/socket.cpp).
+    // - Nothing under this lock reaches error(), disconnect() or another taker
+    //   at once: Socket::write and ~Connection's cancel and close start or
+    //   cancel asio work, whose handlers run later on ioc; a write that
+    //   throws is logged (Connection::write); ~Connection's request timers
+    //   are only cancelled.
+    // - A send off ioc starts its asio write on its own thread while ioc reads
+    //   the same socket. The block relays' thread did so before this lock.
+    mutable std::mutex m_relay_mutex;
     // External mempool for compact block tx matching
     Mempool* m_mempool{nullptr};
 
@@ -221,11 +248,14 @@ public:
             socket->close();
             return;
         }
-        m_peer = std::make_unique<Connection>(m_context, socket);
-        m_handshake_complete = false;
-        m_version_received = false;
-        // The highest-version fold is per connection.
-        m_peer_cmpct_version_max = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_relay_mutex);
+            m_peer = std::make_unique<Connection>(m_context, socket);
+            m_handshake_complete = false;
+            m_version_received = false;
+            // The highest-version fold is per connection.
+            m_peer_cmpct_version_max = 0;
+        }
         LOG_INFO << "" << "[" << m_chain_label << "] Connected to " << m_target_addr.to_string();
 
         // Require version/verack progress soon after connect.
@@ -271,8 +301,10 @@ public:
     {
         stop_ping_timer();
         stop_timeout_timer();
+        std::lock_guard<std::mutex> lock(m_relay_mutex);
         m_handshake_complete = false;
         m_version_received = false;
+        won_block_lost("disconnected");
         m_peer.reset();
     }
 
@@ -320,11 +352,15 @@ public:
         NetService svc_copy = service;
         LOG_WARNING << "[" << m_chain_label << "] Peer " << svc_copy.to_string()
                     << " disconnected: " << err;
-        if (m_peer)
         {
-            m_peer.reset();
+            std::lock_guard<std::mutex> lock(m_relay_mutex);
+            if (m_peer)
+            {
+                won_block_lost(err);
+                m_peer.reset();
+            }
+            // else: already disconnected (double-fire race) — safe to ignore
         }
-        // else: already disconnected (double-fire race) — safe to ignore
 
         stop_ping_timer();
         stop_timeout_timer();
@@ -367,6 +403,7 @@ public:
 
     void submit_block(BlockType& block)
     {
+        std::lock_guard<std::mutex> lock(m_relay_mutex);
         if (m_peer)
         {
             auto rmsg = ltc::coin::p2p::message_block::make_raw(block, {});
@@ -498,13 +535,19 @@ public:
     /// Relay a pre-serialized block via P2P.
     /// Uses compact block format (BIP 152 v2) for v2 peers when the block has
     /// no HogEx (see relay_mode_for), falling back to full block otherwise.
-    void submit_block_raw(const std::vector<unsigned char>& block_bytes)
+    /// False when there is no connection to write to. Any thread.
+    bool submit_block_raw(const std::vector<unsigned char>& block_bytes)
     {
-        if (!m_peer) return;
+        std::lock_guard<std::mutex> lock(m_relay_mutex);
+        if (!m_peer) return false;
 
         const uint64_t cmpct_version = relay_cmpct_version(
             m_peer_services, m_peer_cmpct_version, m_peer_cmpct_version_max);
-        if (m_peer_supports_cmpct && cmpct_version == 2) {
+        // An AuxPoW block (version bit 0x100: NMC, DOGE): its header is longer
+        // than the 80 bytes a compact block carries, and BlockType reads the
+        // proof as transactions. It goes out whole.
+        const bool auxpow = block_bytes.size() >= 80 && (block_bytes[1] & 0x01) != 0;
+        if (m_peer_supports_cmpct && cmpct_version == 2 && !auxpow) {
             // Deserialize the block to pick the relay mode and, for a compact
             // relay, build the compact representation.
             try {
@@ -516,8 +559,7 @@ public:
                     // the full block bytes already include "01" + mweb.
                     LOG_INFO << "[" << m_chain_label << "] HogEx block: sending full block ("
                              << block_bytes.size() << " bytes) instead of a v2 compact block";
-                    submit_block_full(block_bytes);
-                    return;
+                    return send_full_block(block_bytes);
                 }
                 auto cb = BuildCompactBlock(
                     static_cast<BlockHeaderType&>(block), block.m_txs);
@@ -530,12 +572,13 @@ public:
                 // Cache the full block so we can serve getblocktxn requests.
                 m_sent_cmpct_block = std::move(block);
                 m_sent_cmpct_hash  = blockhash;
+                won_block_sent(blockhash, std::make_shared<const std::vector<unsigned char>>(block_bytes));
 
                 LOG_INFO << "[" << m_chain_label << "] Sent compact block "
                          << blockhash.GetHex()
                          << " (" << cb.short_ids.size() << " short IDs, "
                          << cb.prefilled_txns.size() << " prefilled)";
-                return;
+                return true;
             } catch (const std::exception& e) {
                 LOG_WARNING << "[" << m_chain_label
                             << "] Compact block build failed (block_size=" << block_bytes.size()
@@ -545,22 +588,64 @@ public:
             LOG_DEBUG_COIND << "[" << m_chain_label << "] No v2 compact relay to this peer"
                      << " (cmpct=" << m_peer_supports_cmpct
                      << " ver=" << cmpct_version
+                     << " auxpow=" << auxpow
                      << "), sending full block (" << block_bytes.size() << " bytes)";
         }
 
         // Fallback: send full block
-        submit_block_full(block_bytes);
+        return send_full_block(block_bytes);
     }
 
-    /// Send a full block message (legacy relay).
-    void submit_block_full(const std::vector<unsigned char>& block_bytes)
+    /// Send a full block message (legacy relay). False with no connection.
+    /// Any thread.
+    bool submit_block_full(const std::vector<unsigned char>& block_bytes)
     {
-        if (!m_peer) return;
+        std::lock_guard<std::mutex> lock(m_relay_mutex);
+        return send_full_block(block_bytes);
+    }
+
+    /// The last won block sent here still waits for the peer's answer to the
+    /// ping after it.
+    bool won_block_waiting() const
+    {
+        std::lock_guard<std::mutex> lock(m_relay_mutex);
+        return m_won_delivery.waiting();
+    }
+
+    /// While it waits: the line that names the block and the peer.
+    std::string won_block_wait_text() const
+    {
+        std::lock_guard<std::mutex> lock(m_relay_mutex);
+        if (!m_won_delivery.waiting())
+            return {};
+        return "won block " + m_won_delivery.block().GetHex() + ": peer " + m_target_addr.to_string()
+             + " has not answered the ping after it";
+    }
+
+    /// Tests: the last won block's delivery state.
+    core::coin::WonBlockDelivery::State won_block_state() const
+    {
+        std::lock_guard<std::mutex> lock(m_relay_mutex);
+        return m_won_delivery.state();
+    }
+
+    /// Tests: hold the lock a won block's send takes.
+    std::unique_lock<std::mutex> relay_lock_for_test() const { return std::unique_lock<std::mutex>(m_relay_mutex); }
+
+private:
+    // m_relay_mutex held.
+    bool send_full_block(const std::vector<unsigned char>& block_bytes)
+    {
+        if (!m_peer) return false;
         PackStream ps(block_bytes);
         auto rmsg = std::make_unique<RawMessage>("block", std::move(ps));
         m_peer->write(rmsg);
+        if (block_bytes.size() >= 80)
+            won_block_sent(Hash(std::span<const unsigned char>(block_bytes.data(), 80)),
+                           std::make_shared<const std::vector<unsigned char>>(block_bytes));
         LOG_INFO << "[" << m_chain_label << "] Sent full block message ("
                  << block_bytes.size() << " bytes) to " << m_target_addr.to_string();
+        return true;
     }
 
     //[x][x][x] void handle_message_version(std::shared_ptr<coind::messages::message_version> msg, CoindProtocol* protocol); //
@@ -627,6 +712,63 @@ private:
         error(std::string("peer timeout: ") + reason, endpoint);
     }
 
+    // m_relay_mutex held by the callers of the four below.
+    // A won block went out: the ping after it, with a nonce of its own.
+    void won_block_sent(const uint256& block, std::shared_ptr<const std::vector<unsigned char>> bytes)
+    {
+        if (!m_peer)
+            return;
+        m_won_block_bytes = std::move(bytes);
+        m_won_block_served = false;
+        if (block == m_sent_cmpct_hash)
+            m_sent_cmpct_txs_served = false;
+        const uint64_t nonce = core::random::random_nonce();
+        m_won_delivery.sent(block, nonce);
+        auto msg = message_ping::make_raw(nonce);
+        m_peer->write(msg);
+    }
+
+    // We answered a request for the won block's parts: a new ping, whose pong
+    // alone ends the wait.
+    void won_block_answered(const uint256& block)
+    {
+        if (!m_peer)
+            return;
+        const uint64_t nonce = core::random::random_nonce();
+        if (!m_won_delivery.answered(block, nonce))
+            return;
+        auto msg = message_ping::make_raw(nonce);
+        m_peer->write(msg);
+    }
+
+    // The connection ends (before m_peer is reset). Its won block is not
+    // served on a later connection.
+    template <typename Reason>
+    void won_block_lost(const Reason& why)
+    {
+        if (m_won_delivery.lost())
+            LOG_ERROR << "[" << m_chain_label << "] won block " << m_won_delivery.block().GetHex()
+                      << " not delivered to " << m_target_addr.to_string()
+                      << ": the connection ended before the ping after it was answered (" << why << ")";
+        m_won_block_bytes.reset();
+    }
+
+    // The getdata type whose answer is the bytes we sent, from the services
+    // the peer announced, as its fetch flags are (Litecoin Core
+    // net_processing.cpp:2136-2146 @ec1b6489): litecoind (NODE_MWEB) asks
+    // MSG_MWEB_BLOCK and gets the block with its MWEB part, namecoind
+    // (NODE_WITNESS) MSG_WITNESS_BLOCK, dogecoind and the chains without
+    // witness MSG_BLOCK. m_relay_mutex held.
+    inventory_type::inv_type won_block_inv_type() const
+    {
+        static constexpr uint64_t NODE_WITNESS = (1 << 3);
+        if (m_peer_services & NODE_MWEB_SERVICE)
+            return inventory_type::mweb_block;
+        if (m_peer_services & NODE_WITNESS)
+            return inventory_type::witness_block;
+        return inventory_type::block;
+    }
+
     void send_ping()
     {
         if (!m_peer || !m_handshake_complete)
@@ -639,7 +781,10 @@ private:
     ADD_P2P_HANDLER(version)
     {
         m_version_received = true;
-        m_peer_services = msg->m_services;
+        {
+            std::lock_guard<std::mutex> lock(m_relay_mutex);
+            m_peer_services = msg->m_services;
+        }
         m_peer_version = msg->m_version;
         m_peer_subver = msg->m_subversion;
         m_peer_start_height = msg->m_start_height;
@@ -734,7 +879,11 @@ private:
     
     ADD_P2P_HANDLER(pong)
     {
-        // just handled pong
+        // A keepalive pong carries another nonce and changes nothing here.
+        std::lock_guard<std::mutex> lock(m_relay_mutex);
+        if (m_won_delivery.pong(msg->m_nonce))
+            LOG_INFO << "[" << m_chain_label << "] won block " << m_won_delivery.block().GetHex()
+                     << " processed by " << m_target_addr.to_string() << " (the ping after it answered)";
     }
 
     ADD_P2P_HANDLER(alert)
@@ -1033,10 +1182,13 @@ private:
     ADD_P2P_HANDLER(sendcmpct)
     {
         // BIP 152: Compact block negotiation — record peer capability
-        m_peer_supports_cmpct = true;
-        m_peer_cmpct_version = msg->m_version;
-        m_peer_cmpct_version_max = fold_cmpct_version(m_peer_cmpct_version_max, msg->m_version);
-        m_peer_wants_cmpct_announce = msg->m_announce;
+        {
+            std::lock_guard<std::mutex> lock(m_relay_mutex);
+            m_peer_supports_cmpct = true;
+            m_peer_cmpct_version = msg->m_version;
+            m_peer_cmpct_version_max = fold_cmpct_version(m_peer_cmpct_version_max, msg->m_version);
+            m_peer_wants_cmpct_announce = msg->m_announce;
+        }
         LOG_INFO << "[" << m_chain_label << "] Peer supports compact blocks v"
                  << msg->m_version << " (announce=" << msg->m_announce << ")";
     }
@@ -1131,12 +1283,18 @@ private:
 
     ADD_P2P_HANDLER(getblocktxn)
     {
+        std::lock_guard<std::mutex> lock(m_relay_mutex);
         auto& req = msg->m_request;
 
         // Only serve our most recently sent compact block
         if (req.blockhash != m_sent_cmpct_hash || m_sent_cmpct_block.m_txs.empty()) {
             LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn for unknown block "
                             << req.blockhash.GetHex() << " — ignoring";
+            return;
+        }
+        if (m_sent_cmpct_txs_served) {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn for " << req.blockhash.GetHex()
+                            << ": answered already since the block was relayed";
             return;
         }
 
@@ -1153,10 +1311,12 @@ private:
             resp.txs.push_back(m_sent_cmpct_block.m_txs[idx]);
         }
 
+        m_sent_cmpct_txs_served = true;
         auto rmsg = message_blocktxn::make_raw(resp);
         m_peer->write(rmsg);
         LOG_INFO << "[" << m_chain_label << "] Served " << resp.txs.size()
                  << " txs via blocktxn for " << req.blockhash.GetHex();
+        won_block_answered(req.blockhash);
     }
 
     ADD_P2P_HANDLER(blocktxn)
@@ -1281,8 +1441,26 @@ private:
 
     ADD_P2P_HANDLER(getdata)
     {
-        // Peer requesting data from us — we don't serve blocks/txs
-        LOG_DEBUG_COIND << "Peer getdata with " << msg->m_requests.size() << " items (ignored)";
+        // The body of the last won block sent here, from the bytes already
+        // sent, once per connection, for a peer that could not rebuild it from
+        // the compact block; nothing else is served.
+        std::lock_guard<std::mutex> lock(m_relay_mutex);
+        size_t served = 0;
+        for (const auto& req : msg->m_requests) {
+            if (req.m_type != won_block_inv_type() || !m_won_block_bytes || !m_peer
+                || m_won_block_served || req.m_hash != m_won_delivery.block())
+                continue;
+            m_won_block_served = true;
+            PackStream ps(*m_won_block_bytes);
+            auto rmsg = std::make_unique<RawMessage>("block", std::move(ps));
+            m_peer->write(rmsg);
+            ++served;
+            LOG_INFO << "[" << m_chain_label << "] Served won block " << req.m_hash.GetHex()
+                     << " via getdata (" << m_won_block_bytes->size() << " bytes)";
+            won_block_answered(req.m_hash);
+        }
+        if (served == 0)
+            LOG_DEBUG_COIND << "Peer getdata with " << msg->m_requests.size() << " items (ignored)";
     }
 
     ADD_P2P_HANDLER(getblocks)

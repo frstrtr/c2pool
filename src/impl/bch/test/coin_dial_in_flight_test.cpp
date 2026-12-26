@@ -6,7 +6,8 @@
 //
 // Pinned on the REAL NodeP2P over 127.0.0.1, with a 1 s reconnect tick:
 //   DialsTowardsAnUnansweringAddressStayOne: 5 ticks towards an address that
-//     never answers leave one connect pending;
+//     never answers leave one connect pending, and so do 2 ticks after stop();
+//     once the address is closed the driver has dialed once in all;
 //   AStoppedDriverClosesALateConnectionUnused: a driver stopped while its
 //     connect is pending closes the connection when it completes and sends
 //     nothing on it;
@@ -25,12 +26,10 @@
 // ---------------------------------------------------------------------------
 
 #include <chrono>
-#include <cstdio>
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,12 +41,17 @@
 #include "../coin/p2p_node.hpp"
 #include "../coin/node.hpp"
 
+#include <impl/bitcoin_family/test/pending_connects.hpp>
+
 namespace {
 
 int failures = 0;
 #define CHECK(cond) do { if (!(cond)) { \
     std::cerr << "FAIL: " #cond " @ coin_dial_in_flight_test.cpp:" << __LINE__ << "\n"; ++failures; } } while (0)
 
+using bitcoin_family::test::Blackhole;     // an address that never answers
+using bitcoin_family::test::dials_reported;
+using bitcoin_family::test::syn_sent_to;   // connects pending to 127.0.0.1:port
 using boost::asio::ip::tcp;
 using namespace std::chrono_literals;
 
@@ -70,43 +74,7 @@ struct DialConfig {
     Coin* coin() { return &m_coin; }
     const Coin* coin() const { return &m_coin; }
 };
-using Driver = bch::coin::p2p::NodeP2P<DialConfig>;
-
-// A 127.0.0.1 listener that never accepts, its accept queue already full: the
-// kernel drops every further SYN, so a connect to it stays in SYN-SENT.
-struct Blackhole {
-    boost::asio::io_context io;
-    tcp::acceptor acc{io};
-    tcp::socket filler{io};
-    uint16_t port = 0;
-    Blackhole()
-    {
-        acc.open(tcp::v4());
-        acc.bind(tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
-        acc.listen(0);                        // a queue of one
-        port = acc.local_endpoint().port();
-        filler.connect(acc.local_endpoint()); // fills it
-    }
-};
-
-// Sockets in SYN-SENT towards 127.0.0.1:port (/proc/net/tcp, state 02).
-int syn_sent_to(uint16_t port)
-{
-    std::ifstream in("/proc/net/tcp");
-    std::string line;
-    std::getline(in, line);   // header
-    char want[16];
-    std::snprintf(want, sizeof want, "0100007F:%04X", port);
-    int n = 0;
-    while (std::getline(in, line)) {
-        std::istringstream ss(line);
-        std::string sl, local, remote, st;
-        ss >> sl >> local >> remote >> st;
-        if (st == "02" && remote == want)
-            ++n;
-    }
-    return n;
-}
+using Driver = bitcoin_family::test::CountsFailedDials<bch::coin::p2p::NodeP2P<DialConfig>>;
 
 bool have_proc_net_tcp()
 {
@@ -190,6 +158,10 @@ void DialsTowardsAnUnansweringAddressStayOne()
         std::this_thread::sleep_for(5500ms);   // 5 ticks
         CHECK(syn_sent_to(bh.port) == 1);
         on_io(ioc, [&] { node->stop(); });
+        std::this_thread::sleep_for(2300ms);   // 2 ticks
+        CHECK(syn_sent_to(bh.port) == 1);      // a stopped driver keeps its one connect
+        bh.close();
+        CHECK(dials_reported(node->failed) == 1);   // and dialed once in all
     }
     node.reset();
 }

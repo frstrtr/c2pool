@@ -80,6 +80,7 @@ void PageTxInject::buildUi()
     armBadge_->setStyleSheet("font-weight:bold; color:#666;");
     statusForm->addRow(tr("Arm state:"), armBadge_);
     wiredLabel_ = new QLabel("-");
+    wiredLabel_->setWordWrap(true);
     statusForm->addRow(tr("Wired:"), wiredLabel_);
     enabledLabel_ = new QLabel("-");
     statusForm->addRow(tr("Enabled (node):"), enabledLabel_);
@@ -499,9 +500,21 @@ void PageTxInject::refresh(ApiClient* api)
         [this](const QJsonDocument& doc) {
             if (doc.isObject()) renderStatus(doc.object());
         },
-        [this](const QString&) {
-            wiredLabel_->setText(tr("not wired on this build"));
+        [this](const QString& msg) {
+            renderNoStatus(msg == ApiClient::noRouteText()
+                               ? tr("not wired on this build") : msg);
         });
+}
+
+void PageTxInject::renderNoStatus(const QString& why)
+{
+    nodeWired_ = nodeEnabled_ = false;
+    wiredLabel_->setText(why);
+    for (QLabel* label : {enabledLabel_, poolLabel_, rateLimitLabel_, sandboxLabel_})
+        label->setText("-");
+    armBadge_->setText(tr("UNKNOWN"));
+    armBadge_->setStyleSheet("font-weight:bold; color:#666;");
+    updateEnablement();
 }
 
 void PageTxInject::updateEnablement()

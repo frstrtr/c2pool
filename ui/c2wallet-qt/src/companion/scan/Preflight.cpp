@@ -2,6 +2,7 @@
 #include "Preflight.hpp"
 
 #include "../Submit.hpp"            // parse_signed_artifact
+#include "../sched/AdminToken.hpp"  // local_refusal
 #include "../sched/InjectQueue.hpp" // preflight_raw_tx, kProjectedTipHashPrefix
 #include "../sched/Json.hpp"
 #include "../sched/SubmitOutcome.hpp"
@@ -421,8 +422,10 @@ PreflightReport run_preflight(const PreflightInput& in, const PreflightOptions& 
                 break;
             }
             if (rep.status == 403) {
-                forceable("UNKNOWN: (d) the node refused the dry run (HTTP 403: the token, or not a direct local "
-                          "request); the queued item would block on it too");
+                std::string local;
+                if (sched::local_refusal(rep, local) == sched::LocalRefusal::None) local = "node refused the control token";
+                forceable("UNKNOWN: (d) the node refused the dry run (HTTP 403: " + local +
+                          "); the queued item would block on it too");
                 break;
             }
             J j;

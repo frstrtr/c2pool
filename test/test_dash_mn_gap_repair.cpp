@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -552,4 +553,259 @@ TEST(DashMnGapRepair, BelowTipSeedWithoutCatchUpMustNotArmServing)
     WorkSelection sel = st.select_work([&]() { fb = true; return DashWorkData{}; });
     EXPECT_EQ(sel.source, WorkSource::DashdFallback);
     EXPECT_TRUE(fb);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// The payee of the next block, compared with the masternode store
+// (CoinStateMaintainer::PayeeStore). `at_tip` is the store's list at H-1: MN1 is
+// next. `wrong` is a payment queue that names MN2: it missed MN2's last payment.
+// ═══════════════════════════════════════════════════════════════════════════
+namespace {
+
+struct StoreCheckRig
+{
+    Fixture fx;
+    std::vector<std::pair<uint256, MNState>> at_tip = to_payee_list(fx.L2), wrong = at_tip;
+    NodeCoinState       st;
+    CoinStateMaintainer m{st};
+    std::optional<std::pair<uint32_t, uint256>> store_at{{H - 1, chain_hash(H - 1)}};
+    std::vector<std::pair<uint256, MNState>>    store_list = at_tip;
+    uint256 store_payee = h256(1);
+    int     issued = 0, lists = 0;
+
+    StoreCheckRig()
+    {
+        for (auto& [h, e] : wrong)
+            if (h == h256(2)) e.nLastPaidHeight = H - 5;   // its last payment is missing
+        m.set_payee_store({[this](uint32_t h, const uint256& bh) -> std::optional<uint256> {
+                               if (!store_at || *store_at != std::make_pair(h, bh)) return std::nullopt;
+                               return store_payee;
+                           },
+                           [this] { ++lists; return store_list; }});
+        m.set_on_state_dirty([this] { ++issued; });
+    }
+    void start(const std::vector<std::pair<uint256, MNState>>& queue)
+    {
+        tip(m, H - 1);
+        m.on_mn_list_update(queue, H - 1, "mn-ckpt");
+    }
+    std::optional<uint256> next() const { return std::as_const(st).mnstates().find_expected_payee(); }
+};
+
+using Check = CoinStateMaintainer::PayeeCheck;
+
+} // namespace
+
+TEST(DashPayeeStoreCheck, TheSamePayeeChangesNothing)
+{
+    StoreCheckRig r;
+    r.start(r.at_tip);
+    ASSERT_EQ(r.next(), h256(1));
+    r.issued = 0;
+    EXPECT_EQ(r.m.on_payee_store_advanced(), Check::Same);
+    EXPECT_EQ(r.issued, 0) << "no new work without a reason";
+    EXPECT_EQ(r.lists, 0) << "no list is converted for a mere comparison";
+    r.m.on_payee_store_advanced();
+    EXPECT_EQ(r.m.payee_check_stats().same, 1u) << "a height counts once";
+}
+
+TEST(DashPayeeStoreCheck, AnotherPayeeBringsTheStoresListAndNewWorkAtTheSameTip)
+{
+    StoreCheckRig r;
+    r.store_at.reset();                       // the store is still behind
+    r.start(r.wrong);
+    ASSERT_EQ(r.next(), h256(2)) << "precondition: the queue names the wrong one";
+    EXPECT_EQ(r.m.on_payee_store_advanced(), Check::NotNow);
+    EXPECT_EQ(r.next(), h256(2));
+    r.issued = 0;
+
+    r.store_at = {H - 1, chain_hash(H - 1)};  // now it folded the tip
+    EXPECT_EQ(r.m.on_payee_store_advanced(), Check::ListTaken);
+    EXPECT_EQ(r.next(), h256(1));
+    EXPECT_EQ(r.issued, 1) << "the miners get the right payee at the same tip";
+    EXPECT_EQ(r.m.mn_source(), "mn-ckpt") << "the lane goes on saving the queue";
+    EXPECT_FALSE(r.st.payee_disputed_at_tip());
+    EXPECT_EQ(std::as_const(r.st).mnstates().last_applied_height(), H - 1);
+    EXPECT_EQ(r.m.on_payee_store_advanced(), Check::Same);
+    EXPECT_EQ(r.issued, 1);
+}
+
+TEST(DashPayeeStoreCheck, AListIsComparedWhenItIsLoaded)
+{
+    StoreCheckRig r;
+    r.start(r.wrong);                         // the store is there first
+    EXPECT_EQ(r.next(), h256(1));
+    EXPECT_EQ(r.lists, 1);
+    EXPECT_EQ(r.m.payee_check_stats().taken, 1u);
+}
+
+TEST(DashPayeeStoreCheck, AnUncertainPayeeIsSettledWithoutWaitingForTheNextBlock)
+{
+    StoreCheckRig r;
+    r.store_at.reset();
+    auto unsure = r.at_tip;
+    for (auto& [h, e] : unsure)
+        if (h == h256(1)) e.laterPlaces = {H - 1};
+    r.start(unsure);
+    ASSERT_EQ(r.next(), h256(1));
+    ASSERT_TRUE(std::as_const(r.st).mnstates().uncertain_payee());
+
+    r.store_at = {H - 1, chain_hash(H - 1)};
+    r.issued = 0;
+    EXPECT_EQ(r.m.on_payee_store_advanced(), Check::ListTaken);
+    EXPECT_FALSE(std::as_const(r.st).mnstates().uncertain_payee());
+    EXPECT_EQ(r.issued, 1);
+}
+
+TEST(DashPayeeStoreCheck, AnUncertainPayeeWithoutAListWaitsForTheNextBlockAsBefore)
+{
+    StoreCheckRig r;
+    r.store_list.clear();
+    auto unsure = r.at_tip;
+    for (auto& [h, e] : unsure)
+        if (h == h256(1)) e.laterPlaces = {H - 1};
+    r.start(unsure);
+    EXPECT_EQ(r.m.on_payee_store_advanced(), Check::NotNow);
+    EXPECT_FALSE(r.st.payee_disputed_at_tip()) << "its own rule refuses it";
+    EXPECT_TRUE(std::as_const(r.st).mnstates().uncertain_payee());
+    EXPECT_EQ(r.m.payee_check_stats().refused, 0u);
+}
+
+TEST(DashPayeeStoreCheck, WithoutAListThatSettlesItTheHeightGetsNoTemplate)
+{
+    for (const bool empty : {true, false}) {
+        SCOPED_TRACE(empty ? "no list" : "a list that names somebody else");
+        StoreCheckRig r;
+        r.store_at.reset();
+        r.start(r.wrong);
+        r.store_at = {H - 1, chain_hash(H - 1)};
+        r.store_list = empty ? std::vector<std::pair<uint256, MNState>>{} : r.wrong;
+        r.issued = 0;
+        EXPECT_EQ(r.m.on_payee_store_advanced(), Check::Refused);
+        EXPECT_EQ(r.issued, 1) << "work built on the wrong payee is replaced";
+        EXPECT_TRUE(r.st.payee_disputed_at_tip());
+        EXPECT_EQ(r.m.payee_check_stats().refused, 1u);
+
+        // Only this height: the store agrees again at the next one.
+        r.store_at = {H, chain_hash(H)};
+        r.store_payee = h256(1);
+        ASSERT_EQ(r.m.on_block_connected(paying_block(r.fx.script2, 9), H).paid, 1u);
+        tip(r.m, H);
+        EXPECT_FALSE(r.st.payee_disputed_at_tip());
+    }
+}
+
+// Two masternodes with one payout script: a template is right whichever of them
+// it names, and no block tells them apart. Without a list that settles the order
+// the height keeps its template, at this tip and at every later one.
+TEST(DashPayeeStoreCheck, TwoThatArePaidAlikeAreNotDisputed)
+{
+    using Edit = std::function<void(MNState&)>;
+    const auto script = [](uint8_t n) { OPScript s; s.m_data = p2pkh_script(n); return s; };
+    const Edit same = [](MNState&) {};
+    const std::vector<std::pair<const char*, Edit>> others = {
+        {"the owner's script",   [&](MNState& s) { s.scriptPayout = script(0x61); }},
+        {"the operator's part",  [&](MNState& s) { s.nOperatorReward = 500; }},
+        {"the operator's script",[&](MNState& s) { s.scriptOperatorPayout = script(0x62); }},
+        {"the shares",           [&](MNState& s) { s.v24.shares.emplace_back(); }},
+        {"the payout list",      [&](MNState& s) {
+             s.nVersion = dash::coin::vendor::ProTxVersion::EXT_ADDR;
+             s.v24.payouts.resize(2);
+         }},
+    };
+    const auto rig = [&](StoreCheckRig& r, const Edit& edit) {
+        for (auto* list : {&r.at_tip, &r.wrong})
+            for (auto& [h, s] : *list) {
+                s.scriptPayout         = script(0x60);
+                s.nOperatorReward      = 1000;
+                s.scriptOperatorPayout = script(0x63);
+                if (h == h256(2)) edit(s);
+            }
+        r.store_at.reset();
+        r.start(r.wrong);
+        ASSERT_EQ(r.next(), h256(2)) << "precondition: they name different ones";
+        r.store_at = {H - 1, chain_hash(H - 1)};
+        r.store_list.clear();
+        r.issued = 0;
+    };
+    {
+        StoreCheckRig r;
+        rig(r, same);
+        EXPECT_EQ(r.m.on_payee_store_advanced(), Check::Same);
+        EXPECT_FALSE(r.st.payee_disputed_at_tip());
+        EXPECT_EQ(r.issued, 0) << "the work in use is right";
+        EXPECT_EQ(r.m.payee_check_stats().refused, 0u);
+        r.m.on_payee_store_advanced();
+        EXPECT_EQ(r.m.payee_check_stats().same, 1u) << "a height counts once";
+        // A list that names the wrong one settles nothing either.
+        r.store_list = r.wrong;
+        EXPECT_EQ(r.m.on_payee_store_advanced(), Check::Same);
+        // One that settles it is taken all the same: the order matters later.
+        r.store_list = r.at_tip;
+        EXPECT_EQ(r.m.on_payee_store_advanced(), Check::ListTaken);
+        EXPECT_EQ(r.next(), h256(1));
+    }
+    for (const auto& [what, edit] : others) {
+        SCOPED_TRACE(what);
+        StoreCheckRig r;
+        rig(r, edit);
+        EXPECT_EQ(r.m.on_payee_store_advanced(), Check::Refused);
+        EXPECT_TRUE(r.st.payee_disputed_at_tip());
+        // The queue learns that they are paid alike after all: the height is free.
+        auto alike = r.wrong;
+        const auto& one = alike[alike[0].first == h256(1) ? 0 : 1].second;
+        for (auto& [h, s] : alike) {
+            if (h != h256(2)) continue;
+            const auto paid = s.nLastPaidHeight;
+            s = one;
+            s.nLastPaidHeight = paid;
+        }
+        r.m.on_mn_list_update(alike, H - 1, "mn-ckpt");
+        EXPECT_EQ(r.next(), h256(2));
+        EXPECT_FALSE(r.st.payee_disputed_at_tip());
+    }
+    {   // The store names somebody this queue does not hold.
+        StoreCheckRig r;
+        rig(r, same);
+        r.store_payee = h256(77);
+        EXPECT_EQ(r.m.on_payee_store_advanced(), Check::Refused);
+    }
+}
+
+TEST(DashPayeeStoreCheck, ANewTipIsComparedWhicheverSideIsThereFirst)
+{
+    // The store folds the block first: the queue is compared as soon as it has
+    // folded it too, before the work for the next block is issued.
+    StoreCheckRig r;
+    r.start(r.at_tip);
+    const auto before = r.m.payee_check_stats().same;
+    r.store_at    = {H, chain_hash(H)};
+    r.store_payee = h256(2);
+    ASSERT_EQ(r.m.on_block_connected(paying_block(r.fx.script1, 5), H).paid, 1u);
+    EXPECT_EQ(r.m.payee_check_stats().same, before) << "the serve tip is still H-1";
+    tip(r.m, H);
+    EXPECT_EQ(r.m.payee_check_stats().same, before + 1);
+    ASSERT_EQ(r.next(), h256(2));
+
+    // Another block at the same height is not the one the store stands on.
+    r.store_at = {H, chain_hash(H + 1)};
+    EXPECT_EQ(r.m.on_payee_store_advanced(), Check::NotNow);
+}
+
+TEST(DashPayeeStoreCheck, AQueueBehindTheTipIsNotCompared)
+{
+    // The tip is there first, then the store, then the queue.
+    StoreCheckRig r;
+    r.start(r.at_tip);
+    const auto before = r.m.payee_check_stats().same;
+    tip(r.m, H);
+    r.store_at    = {H, chain_hash(H)};
+    r.store_payee = h256(2);
+    ASSERT_EQ(r.next(), h256(1)) << "still the payee of H itself";
+    EXPECT_EQ(r.m.on_payee_store_advanced(), Check::NotNow);
+    EXPECT_EQ(r.lists, 0);
+
+    ASSERT_EQ(r.m.on_block_connected(paying_block(r.fx.script1, 5), H).paid, 1u);
+    EXPECT_EQ(r.m.payee_check_stats().same, before + 1) << "compared once it has the block";
+    EXPECT_EQ(r.next(), h256(2));
 }

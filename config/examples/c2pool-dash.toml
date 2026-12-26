@@ -66,6 +66,7 @@ port = 8082                 # dashboard + JSON API TCP port; default 8080 (0 = o
 dashboard_dir = "web-static"   # dashboard static files; default "web-static", relative to the working directory. Use an absolute path (the release ships it beside the binary) when you start the node from elsewhere
 # external_ip = "pool.example.com"   # miner-facing host shown in the dashboard Stratum URL (behind NAT); default: auto-detect
 # analytics_id = "G-XXXXXXXXXX"   # Google Analytics: GA4 page views only after the visitor accepts the consent bar, addresses and query strings stripped; you need your own privacy notice. Default "" (off). CLI --analytics-id wins
+# local_auth = "token"      # how local-only routes are authorised: "token" (default) = a loopback request with the token from <data-dir>/web-admin.token (HTTP Basic, any user name); "loopback" = a loopback request without the token, removed in the next release. CLI --web-local-auth wins
 
 [dash.stratum]
 bind = "0.0.0.0:7903"       # Stratum (miner) listener [HOST:]PORT; default off (port 0). A bare port binds 0.0.0.0
@@ -125,7 +126,7 @@ bind = "0.0.0.0:7903"       # Stratum (miner) listener [HOST:]PORT; default off 
 #   advertise_host -- stratum advertise host (CLI: --stratum-advertise)
 # [dash.web]
 #   host -- web bind host (CLI: --web-host)
-#   explorer -- /api/explorer surface, direct local requests only (default on) (CLI: --explorer / --no-explorer)
+#   explorer -- /api/explorer surface, local-only (default on) (CLI: --explorer / --no-explorer)
 # [dash.global]
 #   message_blob_hex -- authority message blob hex (CLI: --message-blob-hex / --transition-message)
 # [dash.money]
