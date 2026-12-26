@@ -40003,67 +40003,17 @@ void meterpace() {
 // ---------------------------------------------------------------------------
 // askcost: the asked record's cost at 113 peers x its capacity (2 x P-47 = 2,304, twice the node's deferred cap by
 // default) and at a quarter of it, every peer's ids distinct (the most entries): room, a re-ask's record of one id, a reply's erase with
-// the ask again, and the sweep per ended id. Each op's time per call at the capacity is within 3 times its time at the
-// quarter. Then the worst re-ask pass as the node lock holds
+// the ask again, and the sweep per ended id. What each of them touches is counted, not timed: its own look-ups and no walk
+// of a record (v37_xmr_pathb_ask_count.cpp). Then the worst re-ask pass as the node lock holds
 // it: 1,152 parked frames (the store's cap) waiting on 1,152 parents none asked, 113 peers past HELLO, every peer's
 // record full at its capacity (room 0):
 // reask_parents tries every peer for every parent and asks nothing; its time is printed.
-struct FvCost {
-    double room_ns = 0, record_ns = 0, erase_ns = 0, sweep_ns = 0;
-    bool ok = false;
-};
-FvCost fv_cost(std::size_t a, std::uint64_t peers) {
-    using clk = std::chrono::steady_clock;
-    const auto per = [](clk::time_point t0, std::size_t n) {
-        return std::chrono::duration<double, std::nano>(clk::now() - t0).count() / static_cast<double>(n);
-    };
-    pb::AskedRecord r(a);
-    for (std::uint64_t p = 1; p <= peers; ++p) {
-        std::vector<pb::Hash32> ids;
-        for (std::size_t i = 0; i < a; ++i) ids.push_back(fv_id(p * 100000 + i));
-        (void)r.record(p, ids, 100, 100, 11);
-    }
-    FvCost c;
-    std::size_t sink = 0;
-    const std::size_t n = 100000;
-    auto t0 = clk::now();
-    for (std::size_t k = 0; k < n; ++k) sink += r.room(1 + k % peers, 105, 11);
-    c.room_ns = per(t0, n);
-    t0 = clk::now();
-    for (std::size_t k = 0; k < n; ++k) {
-        const std::uint64_t p = 1 + k % peers;
-        sink += r.record(p, {fv_id(p * 100000 + (k / peers) % a)}, 101, 101, 11).size();
-    }
-    c.record_ns = per(t0, n);
-    t0 = clk::now();
-    for (std::size_t k = 0; k < n; ++k) {
-        const std::uint64_t p = 1 + k % peers;
-        const pb::Hash32 id = fv_id(p * 100000 + (k / peers) % a);
-        sink += r.erase(p, id) ? 1 : 0;
-        sink += r.record(p, {id}, 102, 102, 11).size();
-    }
-    c.erase_ns = per(t0, n);
-    const std::size_t held = r.ids();
-    t0 = clk::now();
-    r.sweep(200, 11);
-    c.sweep_ns = per(t0, held);
-    c.ok = sink == 2 * n && held == a * peers && r.ids() == 0 && r.size(1) == 0 && r.room(1, 200, 11) == a;
-    return c;
-}
+void ask_count_kat(std::size_t a, std::uint64_t peers);  // v37_xmr_pathb_ask_count.cpp
 void askcost() {
     const std::size_t store = static_cast<std::size_t>(pb::waiting_cap_default()), cap = 2 * store;
     const std::uint64_t peers = 113;
-    const FvCost lo = fv_cost(cap / 4, peers), hi = fv_cost(cap, peers);
-    const auto x = [](double h, double l) { return l > 0 ? h / l : 1e9; };
-    const double rr = x(hi.room_ns, lo.room_ns), rc = x(hi.record_ns, lo.record_ns), re = x(hi.erase_ns, lo.erase_ns),
-                 rs = x(hi.sweep_ns, lo.sweep_ns);
-    std::printf("  askcost: 113 peers x %zu (x %zu): room %.0f ns (%.0f), record one id %.0f ns (%.0f), erase and record "
-                "%.0f ns (%.0f), sweep per ended id %.0f ns (%.0f); ratios %.2f %.2f %.2f %.2f\n",
-                cap, cap / 4, hi.room_ns, lo.room_ns, hi.record_ns, lo.record_ns, hi.erase_ns, lo.erase_ns, hi.sweep_ns,
-                lo.sweep_ns, rr, rc, re, rs);
-    check(lo.ok && hi.ok && rr <= 3 && rc <= 3 && re <= 3 && rs <= 3,
-          "askcost: at 113 peers x the capacity (2,304) against x a quarter, room, record, erase and the sweep per ended "
-          "id each within 3 times per op (O(1) or O(log a), not O(a))");
+    ask_count_kat(cap / 4, peers);
+    ask_count_kat(cap, peers);
     // the worst re-ask pass
     const KatNet net;
     Harness h(net);
