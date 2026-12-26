@@ -66,6 +66,8 @@ struct XmrWebPathb {
     std::uint64_t h_hold = 0;
     std::string   window_root_hex, mmr_root_hex;
     std::string   roots_tip_hex;          // the current template's tip: window_root and mmr_root are its ("": none)
+    std::uint64_t floor_left_out = 0;     // payees of the current template's split that the spend floor leaves out
+    std::string   floor_left_out_work = "0";  // their weights together (after shares and merge-back), decimal
     std::uint64_t leaf_count = 0;
     std::uint64_t pending = 0, deferred = 0;
     std::vector<std::string> pending_ids;  // the first 64 pending receipt ids, 12 hex digits each

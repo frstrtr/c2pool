@@ -675,7 +675,9 @@ if (BUILD_TESTING)
     #   v37_xmr_relay_pool_id_kat   the C23 pool identity in the Path B HELLO
     #                               head; another pool's node is refused as
     #                               TAG_MISMATCH field=pool_id in both directions
-    #                               and nothing crosses; same pool unchanged.
+    #                               and nothing crosses; same pool unchanged; a
+    #                               program whose list of rules lacks the first
+    #                               share's bounds is refused, and refuses.
     #   v37_xmr_lane_rules_kat      the Path B lane rules (pathb_lane_rules.hpp):
     #                               TLV goldens, G per network, LANE_RULES_MISMATCH
     #                               by id, epoch_cur, the retired fields.

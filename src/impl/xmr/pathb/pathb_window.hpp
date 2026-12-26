@@ -11,24 +11,33 @@
 //
 //   window(bins, D_net, B, f_spend, N, author): whole bins back from the block's
 //     OWN tip until the raw work reaches COVERAGE x D_net (D_net u128, compared
-//     in U256), never past W_max per entry ((W + w_b) x f_spend <= B x
-//     min(d_min, d_min(b)); a W + w_b that does not fit 256 bits is past it), no
-//     decay; when the newest bin alone fails W_max it is cut by carrier position
-//     while W_kept x f_spend <= B x d_min(kept) (R-12); then the N rule (drop the
-//     oldest bin while payees > N; one bin left -> cut by carrier position,
-//     newest first then id ascending). Payees
-//     counted for N: the identities whose total weight after shares (miner +
-//     owner + author parts, before merge-back) is > 0 (R-13). [C38, C13, K09,
-//     K11a, rulings 15/19]
-//   A bin is OPEN (its live entries) or SEALED (its L1 bucket: raw_sum, d_min,
-//     rows); both give the same window (ruling 20 Q-K). The bins are read
+//     in U256), never past W_max ((W + w_b) x f_spend <= B x min(d_own,
+//     d_own(b)), d_own the lowest work of the chain's own shares, 0 where none
+//     stands: no bound; a W + w_b that does not fit 256 bits is past it), no
+//     decay; when the newest bin with a share of the chain's own fails W_max it
+//     is cut by carrier position while W_kept x f_spend <= B x d_own(kept), its
+//     newest own share always kept (R-12);
+//     then the N rule (drop the oldest bin while payees > N; the newest bin
+//     with a payee alone over N -> cut by carrier position, newest first then
+//     id ascending). Payees counted for N: the identities that hold the floor
+//     and whose total weight after shares (miner + owner + author parts, before
+//     merge-back) is > 0 (R-13). [C38, C13, K09, K11a, rulings 15/19]
+//   the floor by payee, on raw work: an identity whose mined raw work (before
+//     the owner's and the author's parts) and whose total after shares are both
+//     under W x f_spend / B gets nothing in this block and is not counted; the
+//     others share its part. Tested at the selected W, before the count, and
+//     again at the W the count leaves. Nobody holds it: it takes nobody out.
+//   A bin is OPEN (its live entries) or SEALED (its L1 bucket: raw_sum, d_min =
+//     the bin's d_own, rows); both give the same window (ruling 20 Q-K). The bins are read
 //     newest first from a source that may name a bin it does not hold
 //     (MissingBucket / MissingEntries): the window is then not evaluated.
 //   shares: w_owner = floor(work x p / 10000), w_author = floor(work x ga /
 //     10000), w_miner = work - w_owner - w_author. [K15, K16]
 //   merge_back: identity X whose TOTAL window weight w_X (miner + owner + author
 //     parts, before merge-back) has w_X x B(A_t) < W x f_spend returns its owner /
-//     author share to the contributing receipts' miners; W constant. [K11b, 24 K-1]
+//     author share to the contributing receipts' miners. [K11b, 24 K-1] Then
+//     the identities under the floor leave with all their weight, and W = the
+//     sum of the weights that remain.
 //   split(R, w): q_i = floor(R w_i / W), largest remainder, ties by identity
 //     ascending, Sum(vout) == R exactly; no outputs unless the weights add up to
 //     W with no carry lost, every quotient fits 64 bits and the amounts add up
@@ -77,6 +86,7 @@ struct WinEntry {
     std::uint16_t give_author_bp = 0;  // donation basis points (K16)
     std::uint64_t position = 0;  // carrier position (in-bin cut key)
     Hash32 id{};                 // receipt id (in-bin cut tiebreak)
+    bool own = true;             // the chain's own share: the entry of its placing carrier; false: a carried receipt
 };
 
 struct WinBin {
@@ -105,37 +115,40 @@ inline Shares shares_of(std::uint64_t work, std::uint16_t p, std::uint16_t ga) {
     return s;
 }
 
-// A resolved window: payee -> weight (after shares and merge-back), the window
-// total W, and the sealed-bin-equivalent bucket rows the merge-back read.
+// A resolved window: payee -> weight (after shares, merge-back and the payee
+// floor), their sum W, and the sealed-bin-equivalent bucket rows it was read from.
 struct Window {
     std::map<Hash32, Work> weight;  // final payee weights, identity order
     Work W{};
-    std::vector<BucketRow> rows;    // one per (miner, owner) group, pre-merge-back
+    std::vector<BucketRow> rows;    // one per (miner, owner) group, pre-merge-back, those under the floor included
     bool empty_finder_only = false; // no window payee: one output of R to the finder
     bool merged_back = false;       // output only (logs): an owner or the author, below the floor, was merged back
+    std::size_t left_out = 0;       // output only (status): the payees the floor left without an output
+    Work left_out_work{};           // output only (status): their weights (after shares and merge-back), not in W
 };
 
 namespace detail_win {
 
+// The lower of two bounds of the chain's own shares; 0: no share of the chain's own (K02 keeps every work above 0).
+inline constexpr std::uint64_t lower_own(std::uint64_t a, std::uint64_t b) noexcept {
+    return a == 0 ? b : b == 0 ? a : std::min(a, b);
+}
+
 inline bool bin_empty(const WinBin& b) { return b.sealed != nullptr ? b.sealed->rows.empty() : b.entries.empty(); }
 
-// Raw live-work sum and the smallest live receipt-entry work of a bin (a sealed
-// bin: its bucket's raw_sum and d_min).
-inline void bin_stats(const WinBin& b, Work& raw_sum, std::uint64_t& d_min) {
+// Raw live-work sum of a bin and the lowest work of the chain's own shares in it (0: none stands in the bin); a
+// carried receipt counts in the sum alone (a sealed bin: its bucket's raw_sum and d_min).
+inline void bin_stats(const WinBin& b, Work& raw_sum, std::uint64_t& d_own) {
     if (b.sealed != nullptr) {
         raw_sum = b.sealed->raw_sum;
-        d_min = b.sealed->d_min;
+        d_own = b.sealed->d_min;
         return;
     }
     raw_sum = Work{};
-    d_min = 0;
-    bool first = true;
+    d_own = 0;
     for (const WinEntry& e : b.entries) {
         raw_sum += Work(e.work);
-        if (first || e.work < d_min) {
-            d_min = e.work;
-            first = false;
-        }
+        if (e.own) d_own = lower_own(d_own, e.work);
     }
 }
 
@@ -159,11 +172,13 @@ inline std::vector<BucketRow> rows_of(const std::vector<WinEntry>& entries) {
 
 // The rows of a set of bins: open entries after shares and sealed bucket rows,
 // aggregated by (miner, owner); W = their raw work. Over the bins the selection
-// took, no sum here, in resolve_rows or in window_root loses a carry: W is the
-// selection's own sum of these bins or a part of it, formed with its carry seen
-// (and W x f_spend <= B x d_min, W_max, holds it below 2^128 for f_spend >= 1);
-// the weights of a bucket add up to its raw_sum (bucket_check), an entry adds
-// three u64 shares, and each sum below takes a weight once.
+// took, no sum here, in holdings_of, in resolve_rows or in window_root loses a
+// carry: W is the selection's own sum of these bins or a part of it, formed with
+// its carry seen. (Where a share of the chain's own bounds it, W_max, W x f_spend
+// <= B x d_own, holds it below 2^128 for f_spend >= 1; a cut that keeps such a
+// share past W_max leaves at most COVERAGE x D_net and the works of one bin.) The
+// weights of a bucket add up to its raw_sum (bucket_check), an entry adds three
+// u64 shares, and each sum below takes a weight once.
 inline std::vector<BucketRow> rows_of_bins(const std::vector<WinBin>& bins, Work& W) {
     std::map<std::pair<Hash32, Hash32>, BucketRow> by;
     W = Work{};
@@ -202,13 +217,58 @@ inline bool below_floor(const Work& weight_x, std::uint64_t B, const Work& W, st
     return wide::mul_u256_u64(weight_x, B) < wide::mul_u256_u64(W, f_spend);
 }
 
-// Merge-back over the window rows (W = the window's raw work). author is the
-// fixed donation identity; author weight merges back exactly like an owner's.
+// What an identity has in a window's rows: `mined`, the raw work of its own entries, before the owner's and the
+// author's parts; `total`, its miner, owner and author parts after shares, before merge-back (w_X).
+struct Holding {
+    Work mined{};
+    Work total{};
+};
+
+inline std::map<Hash32, Holding> holdings_of(const std::vector<BucketRow>& rows, const Hash32& author) {
+    std::map<Hash32, Holding> h;
+    const bool have_author = !(author == kZeroHash);
+    for (const BucketRow& r : rows) {
+        Holding& m = h[r.miner];
+        m.mined += r.w_miner + r.w_owner + r.w_author;
+        m.total += r.w_miner;
+        if (!(r.owner == kZeroHash)) h[r.owner].total += r.w_owner;
+        if (have_author) h[author].total += r.w_author;
+    }
+    return h;
+}
+
+// The payee floor, on raw work: an identity holds it when the work it mined, or its total after shares, is worth
+// f_spend at the sum W. A miner's fee parts never put him under it; an owner or the author reads its total, as the
+// merge-back does. While a share of the chain's own bounds W (W_max), the miner of each such share holds it.
+//
+// Returns `out`, the identities already left out, and those that do not hold the floor at W. A test that would leave
+// nobody takes nobody out: a window with entries is never the finder's alone (ruling 35 R-12).
+inline std::set<Hash32> under_floor(const std::map<Hash32, Holding>& h, const Work& W, std::uint64_t B,
+                                    std::uint64_t f_spend, const std::set<Hash32>& out = {}) {
+    std::set<Hash32> under = out;
+    bool some_left = false, some_hold = false;
+    for (const auto& [id, x] : h) {
+        if (out.count(id) != 0) continue;
+        some_left = true;
+        if (below_floor(x.mined, B, W, f_spend) && below_floor(x.total, B, W, f_spend))
+            under.insert(id);
+        else
+            some_hold = true;
+    }
+    if (some_hold) return under;
+    return some_left ? out : std::set<Hash32>{};
+}
+
+// Merge-back over the window rows (W = their raw work), then the payee floor. author is the fixed donation identity;
+// author weight merges back exactly like an owner's. left_out: the identities under the floor at the selected sum;
+// they stay out, those under it at W go with them, each with all its parts, what was merged back to it included.
 inline Window resolve_rows(std::vector<BucketRow> rows, const Work& W, std::uint64_t B, std::uint64_t f_spend,
-                           const Hash32& author) {
+                           const Hash32& author, const std::set<Hash32>& left_out = {}) {
     Window w;
     w.rows = std::move(rows);
     w.W = W;
+    const std::map<Hash32, Holding> h = holdings_of(w.rows, author);
+    const std::set<Hash32> out = under_floor(h, W, B, f_spend, left_out);
 
     std::map<Hash32, Work> miner_w, owner_w;
     Work author_w{};
@@ -217,28 +277,22 @@ inline Window resolve_rows(std::vector<BucketRow> rows, const Work& W, std::uint
         if (!(r.owner == kZeroHash)) owner_w[r.owner] += r.w_owner;
         author_w += r.w_author;
     }
-    // w_X: the identity's total window weight before merge-back (miner + owner +
-    // author parts). Every floor test reads these pre-merge totals.
+    // Every merge-back test reads the pre-merge totals w_X (Holding::total) at W; an owner or the author that is left
+    // out returns its share too.
     const bool have_author = !(author == kZeroHash);
-    auto total_of = [&](const Hash32& x) {
-        Work t;
-        if (auto it = miner_w.find(x); it != miner_w.end()) t += it->second;
-        if (auto it = owner_w.find(x); it != owner_w.end()) t += it->second;
-        if (have_author && x == author) t += author_w;
-        return t;
+    auto merges = [&](const Hash32& x) {
+        return out.count(x) != 0 || below_floor(h.at(x).total, B, W, f_spend);
     };
     std::set<Hash32> owners_merging;
     for (const auto& [oid, ow] : owner_w)
-        if (below_floor(total_of(oid), B, w.W, f_spend)) owners_merging.insert(oid);
-    const bool author_merges = !have_author || author_w.is_zero()
-                               || below_floor(total_of(author), B, w.W, f_spend);
+        if (merges(oid)) owners_merging.insert(oid);
+    const bool author_merges = !have_author || author_w.is_zero() || merges(author);
     // merge-back: an owner below the floor returns its share to each contributing
-    // receipt group's miner.
-    for (const Hash32& oid : owners_merging) {
-        for (const BucketRow& r : w.rows)
-            if (r.owner == oid) miner_w[r.miner] += r.w_owner;
-        owner_w[oid] = Work{};  // merged back: no owner share
-    }
+    // receipt group's miner. One pass over the rows, however many owners return
+    // theirs (owners_merging holds no zero identity).
+    for (const BucketRow& r : w.rows)
+        if (owners_merging.count(r.owner) != 0) miner_w[r.miner] += r.w_owner;
+    for (const Hash32& oid : owners_merging) owner_w[oid] = Work{};  // merged back: no owner share
     w.merged_back = !owners_merging.empty() || (have_author && !author_w.is_zero() && author_merges);
     if (author_merges) {
         for (const BucketRow& r : w.rows) miner_w[r.miner] += r.w_author;
@@ -249,18 +303,35 @@ inline Window resolve_rows(std::vector<BucketRow> rows, const Work& W, std::uint
     for (auto& [oid, ow] : owner_w)
         if (!ow.is_zero()) w.weight[oid] += ow;
     if (!author_merges && !author_w.is_zero()) w.weight[author] += author_w;
+    // the payee floor: those left out go with all their weight; W = the sum of what remains. Rows whose shares are
+    // undefined (p + give_author_bp > 10000) do not sum to W: W stays, and there is no split.
+    Work all;
+    for (const auto& [id, wt] : w.weight) all += wt;
+    if (all == W) {
+        w.W = Work{};
+        for (auto it = w.weight.begin(); it != w.weight.end();) {
+            if (out.count(it->first) != 0) {
+                ++w.left_out;
+                w.left_out_work += it->second;
+                it = w.weight.erase(it);
+            } else {
+                w.W += it->second;
+                ++it;
+            }
+        }
+    }
     return w;
 }
 
-// Shares + merge-back over a set of window bins.
+// Shares + merge-back + the payee floor over a set of window bins.
 inline Window resolve_bins(const std::vector<WinBin>& bins, std::uint64_t B, std::uint64_t f_spend,
-                           const Hash32& author) {
+                           const Hash32& author, const std::set<Hash32>& left_out = {}) {
     Work W;
     std::vector<BucketRow> rows = rows_of_bins(bins, W);
-    return resolve_rows(std::move(rows), W, B, f_spend, author);
+    return resolve_rows(std::move(rows), W, B, f_spend, author, left_out);
 }
 
-// Shares + merge-back over a set of live entries.
+// Shares + merge-back + the payee floor over a set of live entries.
 inline Window resolve(const std::vector<WinEntry>& entries, std::uint64_t B, std::uint64_t f_spend,
                       const Hash32& author) {
     std::vector<WinBin> one(1);
@@ -272,23 +343,24 @@ inline Window resolve(const std::vector<WinEntry>& entries, std::uint64_t B, std
 inline std::size_t payee_count(const Window& w) { return w.weight.size(); }
 
 // The payees the N rule counts (R-13): the identities whose total window weight
-// after shares (miner + owner + author parts, before merge-back) is > 0. The
-// parts are >= 0, so an identity counts once any part of it is > 0; the count is
-// monotone in the entry set and reads the same from entries and from rows.
+// after shares (miner + owner + author parts, before merge-back) is > 0, without
+// those left out by the payee floor. A part of an owner or of the author that is
+// left out is its miner's (the merge-back returns it). The parts are >= 0 and
+// `left_out` is fixed before the count, so an identity counts once any part of it
+// is > 0; the count is monotone in the entry set and reads the same from entries
+// and from rows.
 class PayeeCount {
 public:
-    explicit PayeeCount(const Hash32& author) : author_(author), have_author_(!(author == kZeroHash)) {}
+    // left_out must outlive the counter (nullptr: nobody is left out)
+    explicit PayeeCount(const Hash32& author, const std::set<Hash32>* left_out = nullptr)
+        : author_(author), have_author_(!(author == kZeroHash)), left_out_(left_out) {}
 
     void add_entry(const WinEntry& e) {
         const Shares s = shares_of(e.work, e.p, e.give_author_bp);
-        if (s.w_miner > 0) ids_.insert(e.miner);
-        if (!(e.owner == kZeroHash) && s.w_owner > 0) ids_.insert(e.owner);
-        if (have_author_ && s.w_author > 0) ids_.insert(author_);
+        add_parts(e.miner, e.owner, s.w_miner > 0, s.w_owner > 0, s.w_author > 0);
     }
     void add_row(const BucketRow& r) {
-        if (!r.w_miner.is_zero()) ids_.insert(r.miner);
-        if (!(r.owner == kZeroHash) && !r.w_owner.is_zero()) ids_.insert(r.owner);
-        if (have_author_ && !r.w_author.is_zero()) ids_.insert(author_);
+        add_parts(r.miner, r.owner, !r.w_miner.is_zero(), !r.w_owner.is_zero(), !r.w_author.is_zero());
     }
     void add_bin(const WinBin& b) {
         if (b.sealed != nullptr) {
@@ -300,8 +372,19 @@ public:
     std::size_t count() const noexcept { return ids_.size(); }
 
 private:
+    bool out(const Hash32& id) const { return left_out_ != nullptr && left_out_->count(id) != 0; }
+    void add_parts(const Hash32& miner, const Hash32& owner, bool m, bool o, bool a) {
+        o = o && !(owner == kZeroHash);
+        a = a && have_author_;
+        const bool o_back = o && out(owner), a_back = a && out(author_);
+        if ((m || o_back || a_back) && !out(miner)) ids_.insert(miner);
+        if (o && !o_back) ids_.insert(owner);
+        if (a && !a_back) ids_.insert(author_);
+    }
+
     Hash32 author_;
     bool have_author_;
+    const std::set<Hash32>* left_out_;
     std::set<Hash32> ids_;
 };
 
@@ -319,9 +402,9 @@ inline void sort_newest_first(std::vector<WinEntry>& e) {
     });
 }
 
-// W_max over a prefix: W x f_spend <= B x d_min.
-inline bool within_w_max(const Work& W, std::uint64_t d_min, std::uint64_t B, std::uint64_t f_spend) {
-    return !(wide::mul_u64_u64(B, d_min) < wide::mul_u256_u64(W, f_spend));
+// W_max over a prefix: W x f_spend <= B x d_own; a prefix without a share of the chain's own (0) has no bound.
+inline bool within_w_max(const Work& W, std::uint64_t d_own, std::uint64_t B, std::uint64_t f_spend) {
+    return d_own == 0 || !(wide::mul_u64_u64(B, d_own) < wide::mul_u256_u64(W, f_spend));
 }
 
 }  // namespace detail_win
@@ -351,16 +434,21 @@ struct WinSelect {
     std::uint64_t missing_bin = 0;
     std::vector<WinBin> bins;  // selected, newest first
     std::uint64_t read = 0;    // bins read from the source
+    std::uint64_t oldest_read = 0;  // the oldest of them, selected or not (0: none)
 };
 
 // step 1 of window(): select whole bins back to COVERAGE x D_net, never past
-// W_max per entry ((W + w_b) x f_spend <= B x min(d_min, d_min(b))), no decay.
+// W_max ((W + w_b) x f_spend <= B x min(d_own, d_own(b)), over the chain's own
+// shares), no decay. A bin without one sets no bound: its work counts, and the
+// bins above the newest bin with one stay in. That bin failing W_max is cut by
+// carrier position while W_kept x f_spend <= B x d_own(kept) (R-12); its newest
+// own share is kept, also when it alone fails: the cut never empties a window.
 // W + w_b is formed with its carry seen: for f_spend >= 1 a sum that does not fit
-// 256 bits is past W_max (B x d_min is below 2^128), and it is taken as past it
-// for f_spend 0 too: the bin is left out and the window ends before it, as at any
-// bin past W_max.
-// The newest non-empty bin failing W_max on its own is cut by carrier position
-// while W_kept x f_spend <= B x d_min(kept) (R-12). pull() yields the next bin.
+// 256 bits is past W_max (B x d_own is below 2^128), and it is taken as past it
+// for f_spend 0, and where no share of the chain's own bounds W, too: the bin is
+// left out and the window ends before it, as at any bin past W_max; only the
+// newest bin with a share of the chain's own is cut there, as above.
+// pull() yields the next bin.
 template <class Pull>
 inline WinSelect select_window_bins_from(Pull&& pull, DNet D_net, std::uint64_t B, std::uint64_t f_spend) {
     Work coverage_target;
@@ -368,8 +456,7 @@ inline WinSelect select_window_bins_from(Pull&& pull, DNet D_net, std::uint64_t 
     for (std::uint64_t i = 0; i < kCoverage; ++i) coverage_target += d_net;
     WinSelect out;
     Work cum;              // running raw work == running W
-    std::uint64_t d_min_g = 0;
-    bool have_dmin = false;
+    std::uint64_t d_own_g = 0;  // the lowest of the chain's own shares read so far (0: none yet)
     for (;;) {
         if (!(cum < coverage_target)) break;  // reached coverage
         BinPull p = pull();
@@ -382,41 +469,45 @@ inline WinSelect select_window_bins_from(Pull&& pull, DNet D_net, std::uint64_t 
             return out;
         }
         WinBin& b = p.bin;
+        out.oldest_read = b.bin;
         if (detail_win::bin_empty(b)) continue;
         Work bin_raw;
-        std::uint64_t bin_dmin = 0;
-        detail_win::bin_stats(b, bin_raw, bin_dmin);
+        std::uint64_t bin_own = 0;
+        detail_win::bin_stats(b, bin_raw, bin_own);
         Work W_new = cum;
-        const bool fits = wide::add_fits(W_new, bin_raw);  // always for the first bin (cum 0)
-        const std::uint64_t dmin_new = have_dmin ? std::min(d_min_g, bin_dmin) : bin_dmin;
-        // W_max per entry: (W + w_b) x f_spend <= B x min(d_min, d_min(b)).
-        if (!fits || !detail_win::within_w_max(W_new, dmin_new, B, f_spend)) {
-            if (out.bins.empty()) {  // the newest bin alone fails W_max: cut it (R-12)
+        const bool fits = wide::add_fits(W_new, bin_raw);  // always for the first bin (cum 0) and an open one (u64 works)
+        const std::uint64_t own_new = detail_win::lower_own(d_own_g, bin_own);  // a bin without one: unchanged
+        // W_max: (W + w_b) x f_spend <= B x min(d_own, d_own(b)).
+        if (!fits || !detail_win::within_w_max(W_new, own_new, B, f_spend)) {
+            // the newest bin with a share of the chain's own fails W_max: cut it (R-12)
+            if (d_own_g == 0 && bin_own != 0) {
                 if (b.sealed != nullptr) {
                     out.status = WinStatus::SealedCut;
                     out.missing_bin = b.bin;
+                    out.bins.clear();
                     return out;
                 }
                 std::vector<WinEntry>& e = b.entries;
                 detail_win::sort_newest_first(e);
-                Work W;
+                Work W = cum;  // the bins above it stay in
                 std::uint64_t d = 0;
                 std::size_t keep = 0;
                 for (std::size_t i = 0; i < e.size(); ++i) {
+                    const bool newest_own = e[i].own && d == 0;
                     W += Work(e[i].work);
-                    d = i == 0 ? e[i].work : std::min(d, e[i].work);
-                    if (!detail_win::within_w_max(W, d, B, f_spend)) break;  // monotone in the prefix
-                    keep = i + 1;
+                    if (e[i].own) d = detail_win::lower_own(d, e[i].work);
+                    const bool within = detail_win::within_w_max(W, d, B, f_spend);  // monotone in the prefix
+                    if (within || newest_own) keep = i + 1;
+                    if (!within) break;
                 }
-                e.resize(keep);
-                if (keep > 0) out.bins.push_back(std::move(b));
+                e.resize(keep);  // >= 1: the entries down to the newest own share are always kept
+                out.bins.push_back(std::move(b));
             }
             break;
         }
         out.bins.push_back(std::move(b));
         cum = W_new;
-        d_min_g = dmin_new;
-        have_dmin = true;
+        d_own_g = own_new;
     }
     return out;
 }
@@ -445,7 +536,11 @@ struct WinEval {
     std::uint64_t missing_bin = 0;
     Window window;
     std::uint64_t read = 0;        // bins read from the source
+    std::uint64_t oldest_read = 0;  // the oldest of them (0: none), selected or not
     std::uint64_t oldest_bin = 0;  // the oldest bin left in the window (0: none)
+    // the oldest bin selected, before any cut (0: none): a bin that a cut dropped still helped to decide who is left out
+    // and where the cut falls
+    std::uint64_t oldest_selected = 0;
     // output only (logs; never a digest, verdict, coinbase or wire value): the N rule dropped the oldest bins; the
     // newest bin was cut by carrier position
     bool n_dropped_bins = false;
@@ -461,38 +556,53 @@ inline WinEval window_from(Pull&& pull, DNet D_net, std::uint64_t B, std::uint64
     // --- step 1: select whole bins back to COVERAGE x D_net, never past W_max ---
     WinSelect s = select_window_bins_from(std::forward<Pull>(pull), D_net, B, f_spend);
     out.read = s.read;
+    out.oldest_read = s.oldest_read;
     if (s.status != WinStatus::Ok) {
         out.status = s.status;
         out.missing_bin = s.missing_bin;
         return out;
     }
     std::vector<WinBin>& sel = s.bins;
+    out.oldest_selected = sel.empty() ? 0 : sel.back().bin;
 
-    // --- steps 3-4: N rule. Drop the OLDEST bin while the payees (R-13) exceed
-    // N: keep the longest newest prefix whose count stays <= N (the count is
-    // monotone); the newest bin alone over N -> cut it by carrier position
-    // (newest first, then id ascending), keeping the longest prefix within N. ---
+    // --- step 2: the payee floor at the selected sum: who is left out of this
+    // block, fixed before the count (a floor that moved with each dropped bin
+    // would make the count non-monotone). ---
+    Work W_sel;
+    std::vector<BucketRow> rows = detail_win::rows_of_bins(sel, W_sel);
+    const std::set<Hash32> left_out =
+            detail_win::under_floor(detail_win::holdings_of(rows, author), W_sel, B, f_spend);
+
+    // --- steps 3-4: N rule. Drop the OLDEST bin while the payees (R-13, without
+    // those left out) exceed N: keep the longest newest prefix whose count stays
+    // <= N (the count is monotone); the newest bin with a payee alone over N ->
+    // cut it by carrier position (newest first, then id ascending), keeping the
+    // longest prefix within N; the bins above it hold no payee and stay. ---
+    bool cut_by_n = false;
     if (N >= 1 && !sel.empty()) {
-        detail_win::PayeeCount pc(author);
+        detail_win::PayeeCount pc(author, &left_out);
         std::size_t k = 0;
+        std::size_t newer = 0;  // the payees in the bins newer than sel[k]
         for (; k < sel.size(); ++k) {
+            newer = pc.count();
             pc.add_bin(sel[k]);
             if (pc.count() > N) break;
         }
-        if (k >= 1) {
-            if (k < sel.size()) out.n_dropped_bins = true;
+        cut_by_n = k < sel.size();
+        if (cut_by_n && newer > 0) {
+            out.n_dropped_bins = true;
             sel.resize(k);  // the oldest bins leave the window
-        } else {
-            if (sel.size() > 1) out.n_dropped_bins = true;
-            sel.resize(1);
-            if (sel.front().sealed != nullptr) {
+        } else if (cut_by_n) {
+            if (sel.size() > k + 1) out.n_dropped_bins = true;
+            sel.resize(k + 1);
+            if (sel.back().sealed != nullptr) {
                 out.status = WinStatus::SealedCut;
-                out.missing_bin = sel.front().bin;
+                out.missing_bin = sel.back().bin;
                 return out;
             }
-            std::vector<WinEntry>& e = sel.front().entries;
+            std::vector<WinEntry>& e = sel.back().entries;
             detail_win::sort_newest_first(e);
-            detail_win::PayeeCount cut(author);
+            detail_win::PayeeCount cut(author, &left_out);
             std::size_t keep = 0;
             for (std::size_t i = 0; i < e.size(); ++i) {
                 cut.add_entry(e[i]);
@@ -504,9 +614,10 @@ inline WinEval window_from(Pull&& pull, DNet D_net, std::uint64_t B, std::uint64
         }
     }
 
-    // --- step 5: shares + merge-back over the surviving bins. ---
+    // --- step 5: shares + merge-back over the surviving bins, then the floor. ---
     out.oldest_bin = sel.empty() ? 0 : sel.back().bin;
-    out.window = detail_win::resolve_bins(sel, B, f_spend, author);
+    out.window = cut_by_n ? detail_win::resolve_bins(sel, B, f_spend, author, left_out)
+                          : detail_win::resolve_rows(std::move(rows), W_sel, B, f_spend, author, left_out);
     if (out.window.weight.empty()) out.window.empty_finder_only = true;
     return out;
 }
@@ -537,7 +648,7 @@ struct SplitOutput {
 };
 
 // The payee weights sum to W exactly, no carry lost (merge-back only moves
-// weight): then every weight is at most W.
+// weight; W is what the payee floor leaves): then every weight is at most W.
 inline bool weights_sum_to_W(const Window& w) {
     Work sum;
     for (const auto& [payee, wt] : w.weight)

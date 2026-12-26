@@ -11,17 +11,25 @@
 //       A and B link, X ends with no ready link; the refusal "TAG_MISMATCH field=pool_id" is logged by A, B and X
 //       and counted (hello_tag_mismatch) on each
 //   P3  nothing crosses: a carrier mined at X never reaches A or B; a carrier mined at A reaches B
+//   P4  live: a program of the same pool whose list of rules lacks the first share's bounds: A refuses its HELLO and
+//       it refuses A's, each with "LANE_RULES_MISMATCH refused field=fresh_max"; no strike, no ban
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "xmr_pathb_relay_test_util.hpp"
+#include "c2pool/v37/carrier_net.hpp"
 #include "impl/xmr/pathb/pathb_pool_identity.hpp"
+#include "impl/xmr/pathb/test/pathb_kat_old_rules.hpp"
 
 using namespace pathb_relay_test;
 using namespace std::chrono_literals;
+using c2pool::v37n::CarrierPeerNode;
 
 static void p1_wire(Checker& C) {
     std::printf("-- P1 the C23 pool identity in the Path B HELLO head\n");
@@ -117,10 +125,52 @@ static void p2_p3_live(Checker& C) {
     C(X->best() != A->best(), "P3 ... and not X");
 }
 
+static void p4_old_rules(Checker& C) {
+    std::printf("-- P4 live: a program whose list of rules lacks the first share's bounds\n");
+    Rig rig;
+    std::unique_ptr<RNode> A = rig.make("A", Rig::opts(true), /*launch=*/true);
+    C(A->start(), "P4 A starts");
+    CarrierPeerNode raw;  // the other program
+    std::mutex m;
+    std::vector<u8> his;  // A's HELLO as it arrives there
+    std::atomic<bool> got{false}, dropped{false};
+    raw.set_on_peer_event([&](CarrierPeerNode::PeerId, bool up) { if (!up) dropped = true; });
+    raw.set_inbound_from([&](CarrierPeerNode::PeerId, const std::vector<u8>& f) {
+        if (f.empty() || f[0] != pb::kHelloOpcode) return;
+        std::lock_guard<std::mutex> lk(m);
+        his = f;
+        got = true;
+    });
+    const auto pid = raw.add_peer_id("127.0.0.1", A->port());
+    C(pid != 0 && wait_until([&] { return got.load(); }, 5000ms), "P4 the other program dials A and has A's HELLO");
+    const std::uint64_t nonce = A->r().node_nonce() ^ 0x5151ull;
+    pb::PathbHello h = A->r().with_node([&](pb::PathbNode& n) { return n.our_hello(nonce, 0); });
+    h.tail.rules = pk::old_rules_block(h.tail.rules);
+    const std::optional<std::vector<u8>> f = pb::encode_pathb_hello(h);
+    C(f && raw.send_to(pid, *f), "P4 it sends its own HELLO: the same pool, its list without the bounds");
+    const std::string text = "LANE_RULES_MISMATCH refused field=fresh_max";
+    const std::string line = "HELLO REFUSED: " + text + " -> drop";
+    const bool refused = wait_until([&] { return A->count_logs(line) == 1 && dropped.load(); }, 5000ms);
+    C(refused, "P4 A refuses it and ends the link: " + A->first_log("HELLO REFUSED"));
+    C(A->st().hello_rules_mismatch.load() == 1 && A->st().hello_ok.load() == 0 && A->st().strikes.load() == 0 &&
+              A->st().bans.load() == 0,
+      "P4 counted as a mismatch of the rules; no strike, no ban");
+    std::vector<u8> seen;
+    {
+        std::lock_guard<std::mutex> lk(m);
+        seen = his;
+    }
+    const pb::PathbHelloDecode d = pb::decode_pathb_hello(seen);
+    const std::string back = pk::old_rules_answer(d.hello.tail.rules);
+    C(d.error == pb::HelloError::None && back == text, "P4 the other program refuses A with the same line: " + back);
+    raw.stop();
+}
+
 int main() {
     Checker C;
     std::printf("== v37_xmr_relay_pool_id_kat ==\n");
     p1_wire(C);
     p2_p3_live(C);
+    p4_old_rules(C);
     return C.done("v37_xmr_relay_pool_id_kat");
 }

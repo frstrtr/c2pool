@@ -3,7 +3,7 @@
 //
 // v37_xmr_relay_node_nonce_kat -- NODE-NONCE (the Path B HELLO node nonce)
 //   N1 HELLO nonce codec + bounds: a random 64-bit per-process nonce, never 0,
-//      at the fixed byte offset 43 of the Path B HELLO (483 B at epoch 0);
+//      at the fixed byte offset 43 of the Path B HELLO (499 B at epoch 0);
 //      every other frame length is refused
 //   N2 the Family-B opcode map: exact values, all distinct, 0x4a/0x4b unused
 //   N3 bootstrap -> discovery seeds: routed by the discovery switch; a seed is
@@ -49,7 +49,7 @@ static void n1_codec(Checker& C, Rig& rig) {
     u64 at43 = 0;
     for (int i = 7; i >= 0 && f.size() >= 51; --i) at43 = (at43 << 8) | f[43 + i];
     C(at43 == X, "N1 the nonce sits at byte 43 (LE) of the HELLO head");
-    C(f.size() == 483, "N1 the HELLO length is 483 B at epoch 0 (" + std::to_string(f.size()) + ")");
+    C(f.size() == 499, "N1 the HELLO length is 499 B at epoch 0 (" + std::to_string(f.size()) + ")");
     bool bounded = true;
     for (std::size_t n = 1; n <= f.size() + 40; ++n) {
         if (n == f.size()) continue;
