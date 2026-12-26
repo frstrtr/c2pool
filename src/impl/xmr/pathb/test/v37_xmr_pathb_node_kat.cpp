@@ -833,6 +833,7 @@ struct PathbNodeTestAccess {
     static std::size_t closed(const PathbNode& n) { return n.closed_.size(); }
     static std::size_t abandoned(const PathbNode& n) { return n.abandoned_.size(); }
     static std::shared_ptr<const BoundWork> own_profile(const PathbNode& n) { return n.own_chain_.bound_work(); }
+    static std::optional<U128> own_work_at(const PathbNode& n, const Hash32& id) { return n.own_chain_.work_at(id); }
     static void memo_clear(PathbNode& n) {
         n.memo_.clear();
         n.memo_order_.clear();
@@ -5281,6 +5282,11 @@ void prune_default() {
     check(pb_ && pa && pb_->lowest() == h_pos(1) && pb_->highest() == h_pos(kPruneL) && pb_->at == pa->at
                   && pb_->lowest() < std::optional<std::uint64_t>(h_root),
           "prune default: after the restart A's bound work counts positions 1 .. L, equal");
+    const auto at_tip = pb::PathbNodeTestAccess::own_work_at(h[b], h[b].tree().best().id);
+    check(pa && pb_ && pa->from_start && pb_->from_start && at_tip && *at_tip == h[a].tree().best().cum_work
+                  && !pb::PathbNodeTestAccess::own_work_at(h[b], below_fb),
+          "prune default: pruned, and restarted after it, A still counts from position 1; its tree has a sum at the shares it "
+          "holds and none below its root");
     // rule (4): a candidate whose bound part starts below the root: A's work from a height below the root, w + 2 more
     // there and w + 1 less at the root's next height, w = the work below the floor at the root's height (K_BWORK).
     // From that height it replaces A; counted from the root's height (A's profile without the work below the floor)
@@ -19745,7 +19751,7 @@ struct CaughtLine {
     std::uint64_t pos = 0, t = 0;
 };
 constexpr const char* kCaughtDone = "the catch-up from every HELLO peer ended by its done test";
-constexpr const char* kCaughtJoin = "a join attempt completed; rule (4) kept the node's chain";
+constexpr const char* kCaughtJoin = "a join attempt completed; the node's chain stays";
 std::optional<CaughtLine> parse_caught(const std::string& l) {
     static const std::string pre = "relay: caught up (", mid = ") at pos ", tk = " t=";
     if (l.rfind(pre, 0) != 0) return std::nullopt;

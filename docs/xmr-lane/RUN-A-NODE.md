@@ -357,6 +357,19 @@ it again. When a peer offers another chain later, the node compares it beside th
 jobs, however long that peer takes. A `--pathb-launch` order does not count while the
 node compares.
 
+The chain with more work wins, and at the same work the one whose newest share has
+the lower id. The log says what was weighed: `relay: two chains weighed by ...`, with
+both sums. `weighed=start`: all the work of both chains. `weighed=fork`: the work
+above the last share they have in common (each sum may hold the same work below it as
+well). `weighed=height`: neither can be read, as when the two parted more than some
+9 hours of the other chain's shares ago (at the pool's usual pace), or they lie on the
+two sides of a rules change, or a node weighs an old chain of its peers against one it
+began itself while it was new; then the work at the Monero heights that both count
+decides. A new node picks among the chains of its peers in the same way. The chain that
+was left, offered back, is weighed by the same measure within the same reach; past it the
+node can go back once. The `switches:` line of the status block repeats the last of these
+words (`-`: none since the start).
+
 Open `STRATUM_PORT` to your miners and `RELAY_LISTEN` to the other pool
 nodes. The node opens no levin listen port. It only dials out: to
 `LEVIN_PEER`, and to other Monero peers it learns from it.
