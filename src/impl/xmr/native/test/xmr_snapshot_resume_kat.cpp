@@ -156,6 +156,17 @@
 //                    as high, when the next start cannot take it either, and at
 //                    once when its bytes are wrong. A small file is the sign
 //                    between the two starts.
+//   Q  UNDER THE ANCHOR -- the difficulty rows under an image whose oldest block
+//                    is the anchor are the anchor file's: a node that stopped 6,
+//                    367 or 799 blocks above it, once or twice, judges a branch
+//                    from any block since, and a side block on the anchor itself,
+//                    as the index that never stopped does. The image's own window
+//                    stays, as every build before kept it, when its oldest block
+//                    is another one, by id or by height, and when the file's rows
+//                    do not go with it: one row of the two is not the same, the
+//                    file's last row is not the anchor's, or a held block's
+//                    difficulty does not come out of them. The images it writes
+//                    are the ones of the index that never stopped.
 //
 // No sockets are dialled (the node is configured with no peers and no seeds),
 // no daemon is contacted, and no RandomX is linked: the PoW gate is driven by a
@@ -1040,6 +1051,11 @@ void test_node_resumes_without_reibd() {
 
     const std::vector<std::string> log = node.take_log();
     kat::check(log_has(log, "[snapshot] RESUMED"), "node: the run says it resumed");
+    bool plain = false;
+    for (const std::string& l : log)
+        plain = plain || (l.find("[snapshot] RESUMED") != std::string::npos && l.ends_with("ring resolution intact"));
+    kat::check(plain && !log_has(log, "rows under the anchor"),
+               "node: that line ends there: a boot without an anchor file has no word on the rows under an anchor");
 
     node.stop();
 
@@ -3737,6 +3753,377 @@ void test_node_keeps_what_it_could_not_take() {
     forget(path);
 }
 
+// ===========================================================================
+// Q. THE ROWS UNDER THE ANCHOR
+//
+// A branch is judged by the difficulty rows (time, summed difficulty) of the
+// kWindow = 735 blocks that end at its parent. Above the anchor those are the
+// rows of the held blocks; under it only the anchor file has them. An image
+// carries the held blocks from the anchor up and one window that ends at its
+// base. The index that wrote the image goes on and is asked the same questions
+// as the one that loaded it, through ChainBoot and with the file at hand.
+//
+// The stops, in blocks above the anchor, from the constants:
+//   kChainHeight                6  the rows do not hold the 100 weights that an
+//                                  earlier base reads, so the image is based at
+//                                  its tip;
+//   kWindow / 2               367  based snapshot_depth = 64 under the tip, at
+//                                  303: 431 rows of its window lie under the
+//                                  anchor and are the file's too, 304 are held;
+//   kWindow + snapshot_depth  799  based at 735: its window begins above the
+//                                  anchor and has no row of the file; all 734
+//                                  held blocks with a row under the anchor in
+//                                  their window are there.
+//
+// A difficulty is made from two sums of its window, those of the places
+// DIFFICULTY_CUT = 60 and DIFFICULTY_WINDOW - DIFFICULTY_CUT - 1 = 659 from the
+// oldest on, and from the two times that stand there after sorting (here the
+// times rise). So of the file's rows, the oldest one being row 0:
+//   0 .. 59   no block above the anchor is judged from their sums;
+//   60        only the first block above the anchor is;
+//   658       only the block 599 above the anchor is, and no row waits for a
+//             later one;
+//   659 on    two blocks are.
+// No proof of work is run (NoPowSource). One clock is read, for a line that says
+// how long a load takes; nothing is judged by it.
+// ===========================================================================
+namespace {
+
+constexpr std::uint64_t kWindow = native::ANCHOR_DIFFICULTY_WINDOW;
+using RowsUnder                 = native::ChainIndex::RowsUnder;
+// The image header's fourth number: the height at which the index that wrote it began.
+constexpr std::size_t kImageBeganOff = 8 + 8 + 8;
+
+// make_bundle's bundle with a window that is the anchor's: the last row is the anchor's own, a row every 120 s under it as
+// the blocks stand above it, and the difficulty of each one more than the one before it (from make_bundle's step of
+// 3,766,353), so that a window that is one block off gives another difficulty.
+native::AnchorBundle rows_bundle(const Hash& id) {
+    native::AnchorBundle b = make_bundle(kAnchorHeight, id);
+    U128                 cd = b.difficulty_window.front().second;
+    for (std::uint64_t i = 0; i < kWindow; ++i) {
+        b.difficulty_window[static_cast<std::size_t>(i)] = {b.timestamp - 120 * (kWindow - 1 - i), cd};
+        U128 step{};
+        step.lo = 3766353ull + i;
+        cd      = native::u128_add(cd, step);
+    }
+    b.cumulative_difficulty = b.difficulty_window.back().second;
+    b.digest                = native::anchor_digest(b);
+    return b;
+}
+
+// The block at a height above the anchor, 120 s after the one under it. Another flavour is another block.
+BlockEntry rows_block(std::uint64_t height, const Hash& prev, std::uint8_t flavour = 0x33) {
+    AnchorBlockSpec s;
+    s.timestamp += 120 * (height - s.height);
+    s.height   = height;
+    s.flavour  = flavour;
+    s.pin_prev = true;
+    s.prev     = prev;
+    BlockEntry e;
+    e.block_blob = build_anchor_blob(s);
+    return e;
+}
+
+// One life of a node's chain: booted on the anchor file, the anchor's block served by a peer.
+struct AnchorNode {
+    native::NoPowSource pow;
+    native::ChainIndex  idx;
+    rt::ChainBoot       boot;
+
+    AnchorNode(const native::AnchorBundle& b, const std::vector<std::uint8_t>& blob,
+               const native::ChainIndexOptions& o = stagenet_options())
+        : idx(o, pow),
+          boot(idx, rt::BootMode::Anchor, native::p2p::genesis_id(native::p2p::XmrNet::Stagenet), native::XmrNet::Stagenet) {
+        const std::string path = "snapres_kat_rows.inc";
+        std::string       why  = "the file is not written";
+        const bool ok = write_bundle(path, b) && boot.boot_from_anchor(path, native::XmrNet::Stagenet, {}, why);
+        std::remove(path.c_str());
+        if (ok) {
+            BlockEntry e;
+            e.block_blob = blob;
+            std::vector<BlockEntry> served;
+            served.push_back(std::move(e));
+            boot.on_objects(peer("198.51.100.1:38080", 1001), std::move(served), {}, b.height + 1);
+        }
+        kat::checkf(ok && boot.serving_ready(), "rows: a node boots on its anchor and a peer confirms it (%s)", why.c_str());
+    }
+    std::uint64_t above() const { return idx.tip() ? idx.tip()->height - kAnchorHeight : 0; }
+    // Blocks on the tip, until it stands `to` above the anchor.
+    bool walk(std::uint64_t to) {
+        while (above() < to) {
+            const auto        t = idx.tip();
+            const OfferResult r = idx.offer_block(nullptr, rows_block(t->height + 1, t->id), /*own_mined=*/false);
+            if (r.outcome == OfferOutcome::Connected) continue;
+            kat::checkf(false, "rows: the block %llu above the anchor connects (%s: %s)", (unsigned long long)(above() + 1),
+                        native::to_string(r.outcome), r.why.c_str());
+            return false;
+        }
+        return true;
+    }
+};
+
+std::string from_anchor(std::uint64_t height) {
+    return std::to_string(static_cast<long long>(height) - static_cast<long long>(kAnchorHeight)) + " from the anchor";
+}
+
+// Where two indexes at one tip answer otherwise about the block that would follow a held one: its difficulty, its RandomX
+// key, its height. "" when nowhere from the anchor to the tip.
+std::string judged_otherwise(const native::ChainIndex& whole, const native::ChainIndex& again) {
+    std::string   first;
+    std::uint64_t n = 0;
+    for (std::uint64_t h = kAnchorHeight; h <= whole.tip()->height; ++h) {
+        const auto    b = whole.by_height(h);
+        U128          d1{}, d2{};
+        Hash          s1{}, s2{};
+        std::uint64_t h1 = 0, h2 = 0;
+        std::string   w1 = "not held", w2;
+        const auto    major = static_cast<std::uint8_t>(AnchorBlockSpec{}.major);
+        const bool    ok1   = b && whole.context_target(b->id, {}, major, d1, s1, h1, w1);
+        const bool    ok2   = b && again.context_target(b->id, {}, major, d2, s2, h2, w2);
+        if (ok1 && ok2 && d1 == d2 && s1 == s2 && h1 == h2) continue;
+        if (n++ == 0)
+            first = from_anchor(h) + ": " + (!ok1 ? "the one that never stopped: " + w1 : !ok2 ? w2 : "another answer");
+    }
+    return n == 0 ? std::string() : std::to_string(n) + " blocks, the first " + first;
+}
+
+// The difficulty row of a height as the index that never stopped has it: from the file up to the anchor, else its block's.
+std::optional<native::DifficultyRow> row_of(const native::ChainIndex& whole, std::uint64_t h) {
+    if (const auto s = whole.seeded_row_at(h)) return s;
+    const auto b = whole.by_height(h);
+    const auto r = b ? whole.held_row(b->id) : std::nullopt;
+    if (!r) return std::nullopt;
+    return native::DifficultyRow{r->timestamp, r->cumulative_difficulty};
+}
+
+// Where the rows seeded in `idx` are not the kWindow rows that end at `end`, neither more nor fewer. "" when nowhere.
+std::string seeded_otherwise(const native::ChainIndex& idx, const native::ChainIndex& whole, std::uint64_t end) {
+    std::string   first;
+    std::uint64_t n = 0;
+    for (std::uint64_t h = end - kWindow; h <= end + 1; ++h) {
+        std::optional<native::DifficultyRow> want;
+        if (h > end - kWindow && h <= end) want = row_of(whole, h);
+        const auto got = idx.seeded_row_at(h);
+        if (got.has_value() == want.has_value()
+            && (!got || (got->timestamp == want->timestamp && got->cumulative_difficulty == want->cumulative_difficulty)))
+            continue;
+        if (n++ == 0) first = from_anchor(h) + (got ? "" : ": no row");
+    }
+    return n == 0 ? std::string() : std::to_string(n) + " heights, the first " + first;
+}
+
+// The index that loaded an image against the one that never stopped, both at one tip.
+void expect_as_never_stopped(const char* what, native::ChainIndex& whole, AnchorNode& again) {
+    const unsigned long long at    = again.above();
+    const std::string        words = again.boot.rows_words();
+    kat::checkf(again.idx.rows_under() == RowsUnder::AnchorFile
+                    && words == "the " + std::to_string(kWindow) + " rows under the anchor are the anchor file's",
+                "rows: %s at %llu: the rows under the anchor are taken from the anchor file (it says: %s)", what, at,
+                words.c_str());
+    std::string d = seeded_otherwise(again.idx, whole, kAnchorHeight);
+    kat::checkf(d.empty(), "rows: %s at %llu: they are the rows of the index that never stopped (%s)", what, at, d.c_str());
+    d = judged_otherwise(whole, again.idx);
+    kat::checkf(d.empty(), "rows: %s at %llu: a branch from any block since the anchor is judged alike (%s)", what, at,
+                d.c_str());
+    const BlockEntry  side = rows_block(kAnchorHeight + 1, whole.by_height(kAnchorHeight)->id, AnchorBlockSpec{}.flavour);
+    const Hash        id   = id_of(side);
+    (void)whole.offer_block(nullptr, side, /*own_mined=*/false);   // from the second time on it holds it
+    const OfferResult r = again.idx.offer_block(nullptr, side, /*own_mined=*/false);
+    const auto        a = whole.held_row(id), b = again.idx.held_row(id);
+    kat::checkf(r.outcome == OfferOutcome::StoredAsAlt && a && b && a->cumulative_difficulty == b->cumulative_difficulty,
+                "rows: %s at %llu: a side block on the anchor is held, with the same work under it (%s: %s)", what, at,
+                native::to_string(r.outcome), r.why.c_str());
+}
+
+// How long a load of `image` takes without the anchor file and with it: the difference is the proof of the file's rows,
+// at its longest when kWindow - 1 held blocks are judged again.
+void say_load_times(const std::vector<std::uint8_t>& image, const native::AnchorBundle& file) {
+    const auto load_ms = [&image](const native::AnchorBundle* anchor) {
+        native::NoPowSource pow;
+        native::ChainIndex  idx(stagenet_options(), pow);
+        std::string         why;
+        const auto          t0 = std::chrono::steady_clock::now();
+        const bool          ok = idx.load_snapshot(image, why, anchor);
+        const std::chrono::duration<double, std::milli> took = std::chrono::steady_clock::now() - t0;
+        return ok ? took.count() : -1.0;
+    };
+    const double without = load_ms(nullptr), with = load_ms(&file);
+    std::printf("  rows: a load took %.1f ms without the anchor file and %.1f ms with it, %llu blocks judged again\n", without,
+                with, (unsigned long long)(kWindow - 1));
+}
+
+} // namespace
+
+void test_rows_under_the_anchor() {
+    const std::vector<std::uint8_t> blob = build_anchor_blob(AnchorBlockSpec{});
+    BlockEntry                      first;
+    first.block_blob = blob;
+    const native::AnchorBundle file  = rows_bundle(id_of(first));
+    const std::uint64_t        depth = stagenet_options().snapshot_depth;
+
+    AnchorNode whole(file, blob);
+    for (const std::uint64_t at : {kChainHeight, kWindow / 2, kWindow + depth}) {
+        if (!whole.walk(at)) return;
+        const std::uint64_t       based = at == kChainHeight ? at : at - depth;
+        std::vector<std::uint8_t> image, second, third;
+        std::string               why;
+        const bool                saved = whole.idx.save_snapshot(image, why);
+        kat::checkf(saved && image_u64(image, kImageBaseOff) == kAnchorHeight + based,
+                    "rows: the image of %llu blocks above the anchor is based at %llu (%llu%s)", (unsigned long long)at,
+                    (unsigned long long)based, (unsigned long long)image_u64(image, kImageBaseOff), why.c_str());
+        AnchorNode once(file, blob);
+        if (!saved || !once.boot.resume_from_snapshot(image, why) || once.above() != at) {
+            kat::checkf(false, "rows: the image of %llu blocks resumes (%s)", (unsigned long long)at, why.c_str());
+            return;
+        }
+        expect_as_never_stopped("a restart", whole.idx, once);
+        AnchorNode twice(file, blob);
+        if (!once.idx.save_snapshot(second, why) || !twice.boot.resume_from_snapshot(second, why) || twice.above() != at) {
+            kat::checkf(false, "rows: and so does the image it writes itself at %llu (%s)", (unsigned long long)at, why.c_str());
+            return;
+        }
+        expect_as_never_stopped("a second restart", whole.idx, twice);
+        // The images' bytes: at one tip each of the three indexes writes the same one, but for the height it began at.
+        std::vector<std::uint8_t>       want  = image;
+        const std::vector<std::uint8_t> began = le64(kAnchorHeight + based);
+        std::copy(began.begin(), began.end(), want.begin() + static_cast<std::ptrdiff_t>(kImageBeganOff));
+        redigest(want);
+        kat::checkf(second == want, "rows: the image written after a restart at %llu is the one of the index that never stopped",
+                    (unsigned long long)at);
+        const bool again = twice.idx.save_snapshot(third, why);
+        kat::checkf(again && third == second, "rows: the image written after a second restart at %llu is the one it came from (%s)",
+                    (unsigned long long)at, why.c_str());
+        if (at > kWindow) say_load_times(image, file);
+    }
+}
+
+void test_rows_that_stay_the_images() {
+    const std::vector<std::uint8_t> blob = build_anchor_blob(AnchorBlockSpec{});
+    BlockEntry                      first;
+    first.block_blob = blob;
+    const native::AnchorBundle      file = rows_bundle(id_of(first));
+    const native::ChainIndexOptions usual = stagenet_options();
+
+    AnchorNode                whole(file, blob);
+    std::vector<std::uint8_t> image;
+    std::string               why;
+    std::string               said;   // by the last start of stays()
+    // The image is resumed on another file: its own window is what lies under the held rows, up to its base.
+    const auto stays = [&](const char* what, RowsUnder want, const native::AnchorBundle& b,
+                           const std::vector<std::uint8_t>& block, const native::ChainIndexOptions& o) {
+        AnchorNode        n(b, block, o);
+        std::string       w;
+        const bool        ok    = n.boot.resume_from_snapshot(image, w);
+        const std::string words = n.boot.rows_words();
+        kat::checkf(ok && n.idx.rows_under() == want
+                        && (want == RowsUnder::Image
+                                ? words.empty()
+                                : starts_with(words, "the anchor file's " + std::to_string(kWindow)
+                                                         + " rows do not go with the snapshot")),
+                    "rows: %s: the image's own window stays (%sit says: %s)", what, w.c_str(), words.c_str());
+        const std::string d = seeded_otherwise(n.idx, whole.idx, image_u64(image, kImageBaseOff));
+        kat::checkf(ok && d.empty(), "rows: %s: the rows are its window's, row for row (%s)", what, d.c_str());
+        said = words;
+    };
+    // The file with its row `i` (the oldest one is 0) changed.
+    const auto with_row = [&file](std::size_t i, const auto& change) {
+        native::AnchorBundle b = file;
+        change(b.difficulty_window[i]);
+        b.digest = native::anchor_digest(b);
+        return b;
+    };
+    // Its sum as high as the next row's, the highest one that a loader lets pass. It is off by the difficulty of a block:
+    // one that is off by less than 599, the blocks between the two sums, can round away.
+    const auto sum_of_the_next = [&](std::size_t i) {
+        const U128 next = file.difficulty_window[i + 1].second;
+        return with_row(i, [&next](std::pair<std::uint64_t, U128>& row) { row.second = next; });
+    };
+
+    // At kWindow / 2 the image's window meets the file's rows.
+    if (!whole.walk(kWindow / 2)) return;
+    if (!whole.idx.save_snapshot(image, why)) {
+        kat::checkf(false, "rows: the image of %llu blocks is written (%s)", (unsigned long long)whole.above(), why.c_str());
+        return;
+    }
+    {   // every number of the file is the same, its block is not (a node's own file never gets here: the envelope's key)
+        AnchorBlockSpec s;
+        s.flavour = 0x33;
+        BlockEntry other;
+        other.block_blob = build_anchor_blob(s);
+        stays("another block at the anchor's height", RowsUnder::Image, rows_bundle(id_of(other)), other.block_blob, usual);
+    }
+    {   // a file made kChainHeight blocks later on the same chain: its block is held, and is not the oldest
+        const std::uint64_t  h   = kAnchorHeight + kChainHeight;
+        const auto           row = whole.idx.by_height(h);
+        native::AnchorBundle b   = make_bundle(h, row->id);
+        b.prev_id                = row->prev_id;
+        b.timestamp              = row->timestamp;
+        for (std::uint64_t i = 0; i < kWindow; ++i) {
+            const auto r = row_of(whole.idx, h + 1 - kWindow + i);
+            b.difficulty_window[static_cast<std::size_t>(i)] = {r->timestamp, r->cumulative_difficulty};
+        }
+        b.cumulative_difficulty = b.difficulty_window.back().second;
+        b.digest                = native::anchor_digest(b);
+        stays("an anchor above the oldest block", RowsUnder::Image, b, rows_block(h, row->prev_id).block_blob, usual);
+    }
+    // The highest and the lowest row under the anchor that both windows have, by one in the sum: here no held block's
+    // difficulty shows it, only the comparison row by row. The image's window begins at the file's row `lowest`.
+    const std::size_t lowest = static_cast<std::size_t>(kWindow / 2 - usual.snapshot_depth);
+    stays("a row of the file that is not the image's", RowsUnder::FileDiffers,
+          with_row(static_cast<std::size_t>(kWindow - 2), [](auto& row) { row.second.lo -= 1; }), blob, usual);
+    stays("the lowest row that both windows have", RowsUnder::FileDiffers,
+          with_row(lowest, [](auto& row) { row.second.lo += 1; }), blob, usual);
+    // The next one down is the file's alone: the block 243 above the anchor is judged from it.
+    stays("the row under the image's window", RowsUnder::FileDiffers, sum_of_the_next(lowest - 1), blob, usual);
+
+    // At kWindow + snapshot_depth it meets none of them: only the anchor's own row is on both sides.
+    if (!whole.walk(kWindow + usual.snapshot_depth)) return;
+    if (!whole.idx.save_snapshot(image, why)) {
+        kat::checkf(false, "rows: the image of %llu blocks is written (%s)", (unsigned long long)whole.above(), why.c_str());
+        return;
+    }
+    // by one second in its time: a held block is judged from the anchor's own row, so no difficulty shows it
+    stays("a last row that is not the anchor's", RowsUnder::FileDiffers,
+          with_row(static_cast<std::size_t>(kWindow - 1), [](auto& row) { row.first += 1; }), blob, usual);
+    kat::checkf(said == "the anchor file's " + std::to_string(kWindow)
+                            + " rows do not go with the snapshot: its own window stays, a side block near the anchor may not be "
+                              "judged, and this node may not be able to join a young pool",
+                "rows: a start on such a file says in full what the node cannot do (%s)", said.c_str());
+    // Under it a row far below everything that the two have in common: the first and the last one that one held block alone
+    // is judged from.
+    constexpr std::size_t kFirstRead = native::DIFFICULTY_CUT;                                   // row 60
+    constexpr std::size_t kLastOnce  = native::DIFFICULTY_WINDOW - native::DIFFICULTY_CUT - 2;   // row 658
+    stays("a row that the first block above the anchor is judged from", RowsUnder::FileDiffers, sum_of_the_next(kFirstRead),
+          blob, usual);
+    stays("a row that the block 599 above the anchor is judged from", RowsUnder::FileDiffers, sum_of_the_next(kLastOnce), blob,
+          usual);
+    {   // The highest of the rows that the cut leaves out of every window: nothing on the node shows it, and it changes no
+        // answer.
+        native::AnchorBundle b = sum_of_the_next(kFirstRead - 1);
+        b.difficulty_window[kFirstRead - 1].first += 1;
+        b.digest = native::anchor_digest(b);
+        AnchorNode        n(b, blob);
+        std::string       w;
+        const bool        ok = n.boot.resume_from_snapshot(image, w);
+        const std::string d  = ok ? judged_otherwise(whole.idx, n.idx) : w;
+        kat::checkf(ok && n.idx.rows_under() == RowsUnder::AnchorFile && d.empty(),
+                    "rows: a row that no difficulty is made from: the file is taken, and a branch from any block since the "
+                    "anchor is judged alike (%s)",
+                    d.c_str());
+    }
+    {   // an index that keeps no more rows than one window: at this height the anchor's is gone, and so are rows that the
+        // window of the usual base reads: the image is based at its tip
+        native::ChainIndexOptions few = usual;
+        few.row_retention             = static_cast<std::size_t>(kWindow);
+        AnchorNode n(file, blob, few);
+        const bool ok = n.walk(whole.above()) && n.idx.save_snapshot(image, why) && n.idx.oldest_row()
+                        && n.idx.oldest_row()->height > kAnchorHeight;
+        kat::checkf(ok && image_u64(image, kImageBaseOff) == n.idx.tip()->height,
+                    "rows: an index that keeps one window of rows has let the anchor's go (%s)", why.c_str());
+        if (ok) stays("the anchor's row is gone", RowsUnder::Image, file, blob, few);
+    }
+}
+
 int main() {
     test_fixture();
     test_genesis_resume();
@@ -3764,5 +4151,7 @@ int main() {
     test_the_parts_at_every_cut();
     test_node_makes_parts();
     test_node_keeps_what_it_could_not_take();
+    test_rows_under_the_anchor();
+    test_rows_that_stay_the_images();
     return kat::report("xmr_native_snapshot_resume_kat");
 }
