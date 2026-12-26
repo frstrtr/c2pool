@@ -124,6 +124,7 @@ inline TakenBack taken_back(TemplateStatus s, bool first_position = false) noexc
         case TemplateStatus::ForkFuse:     // the same for Monero's rules
         case TemplateStatus::NoPathbPeer:
         case TemplateStatus::CatchingUp:
+        case TemplateStatus::NoRoom:       // it ends when the owner makes room
         case TemplateStatus::Defer: return TakenBack::Passing;
         // the node waits for a pool with the new rules: a job of before is right at its own tip, and the node keeps a share
         // on it as a receipt (PathbNode::own_share_in). At the first position the job was the launch order's, and another

@@ -34,6 +34,11 @@ public:
     bool tear_next = false; // the next commit applies half of its operations, then fails
     std::uint64_t commits = 0;
     std::vector<std::size_t> batch_sizes;
+    std::optional<std::uint64_t> free;  // the free bytes of its file system; none: not known
+    std::optional<Room> room() override {
+        if (!free) return std::nullopt;
+        return Room{*free, "the test's store"};
+    }
 
     class Batch final : public pb::PathbKvBatch {
     public:
@@ -61,8 +66,14 @@ public:
         r.value = it->second;
         return r;
     }
+    std::string scan_error;  // a scan of this prefix gives its first row and fails
     bool for_each_prefix(const std::string& prefix,
                          const std::function<bool(const std::string&, const std::string&)>& fn) override {
+        if (!scan_error.empty() && prefix == scan_error) {
+            const auto it = data.lower_bound(prefix);
+            if (it != data.end() && it->first.compare(0, prefix.size(), prefix) == 0) (void)fn(it->first, it->second);
+            return false;
+        }
         for (auto it = data.lower_bound(prefix); it != data.end() && it->first.compare(0, prefix.size(), prefix) == 0;
              ++it)
             if (!fn(it->first, it->second)) break;

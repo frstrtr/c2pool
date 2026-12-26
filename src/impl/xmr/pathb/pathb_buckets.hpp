@@ -296,6 +296,11 @@ inline Hash32 mmr_root_of(std::uint64_t leaf_count, const std::vector<Hash32>& p
     return ::v37::sha256d(pre);
 }
 
+// The height of a peak over sz leaves, a power of two: 63 at the most.
+inline unsigned mmr_height_of(std::uint64_t sz) {
+    return static_cast<unsigned>(std::countr_zero(sz));
+}
+
 // O(log n) membership proof for a leaf against the root over leaf_count
 // leaves: the co-path inside its own peak subtree plus every peak (so the
 // verifier rebags against the committed root).
@@ -306,6 +311,37 @@ struct MmrProof {
     std::vector<Hash32> peaks;                   // all peaks, left-to-right
     std::size_t own_peak = 0;                    // index of the peak holding the leaf
 };
+
+// The height of the peak that holds leaf i among n leaves (its proof there has that many siblings); nullopt: i >= n.
+inline std::optional<unsigned> mmr_peak_height(std::uint64_t i, std::uint64_t n) {
+    for (const auto& [start, sz] : mmr_peak_ranges(n))
+        if (i >= start && i < start + sz) return mmr_height_of(sz);
+    return std::nullopt;
+}
+
+// The node of height path.size() above leaf i, from the leaf and its siblings, the lowest first.
+inline Hash32 mmr_fold_up(const Hash32& leaf, std::uint64_t i, const std::vector<Hash32>& path) {
+    Hash32 h = leaf;
+    for (const Hash32& sib : path) {
+        h = (i & 1u) != 0 ? sha256d_tag_pair(kDomMmrNode, sib, h) : sha256d_tag_pair(kDomMmrNode, h, sib);
+        i >>= 1;
+    }
+    return h;
+}
+
+// Leaf i with its siblings up to the peak that holds it among n leaves: they give that peak (`peaks`: the n leaves', left
+// to right). A subtree only ever grows, so the first siblings of the leaf's proof at any later leaf count are these.
+inline bool mmr_leaf_under_peaks(const Hash32& leaf, std::uint64_t i, const std::vector<Hash32>& path, std::uint64_t n,
+                                 const std::vector<Hash32>& peaks) {
+    std::size_t p = 0;
+    for (const auto& [start, sz] : mmr_peak_ranges(n)) {
+        if (i >= start && i < start + sz)
+            return p < peaks.size() && path.size() == mmr_height_of(sz)
+                   && mmr_fold_up(leaf, i, path) == peaks[p];
+        ++p;
+    }
+    return false;
+}
 
 class BinMmr {
 public:
@@ -320,7 +356,7 @@ public:
         m.n_ = leaf_count0;
         std::size_t i = 0;
         for (const auto& range : mmr_peak_ranges(leaf_count0)) {
-            const unsigned k = static_cast<unsigned>(std::countr_zero(range.second));
+            const unsigned k = mmr_height_of(range.second);
             m.ensure_level(k);
             m.lv_[k].push_back(peaks0[i++]);  // index (leaf_count0 >> k) - 1 == off_[k]
         }
@@ -354,7 +390,7 @@ public:
         if (n > n_ || (n < first_ && n != 0)) return std::nullopt;
         std::vector<Hash32> out;
         for (const auto& [start, sz] : mmr_peak_ranges(n)) {
-            const unsigned k = static_cast<unsigned>(std::countr_zero(sz));
+            const unsigned k = mmr_height_of(sz);
             const Hash32* h = node(k, start >> k);
             if (!h) return std::nullopt;
             out.push_back(*h);
@@ -390,7 +426,7 @@ public:
         for (const auto& [start, sz] : mmr_peak_ranges(cnt)) {
             if (i >= start && i < start + sz) {
                 pr.own_peak = p;
-                const unsigned height = static_cast<unsigned>(std::countr_zero(sz));
+                const unsigned height = mmr_height_of(sz);
                 for (unsigned k = 0; k < height; ++k) {
                     const std::uint64_t j = i >> k;
                     const Hash32* sib = node(k, j ^ 1u);
@@ -408,6 +444,13 @@ public:
     std::optional<Hash32> leaf(std::uint64_t i) const {
         if (i >= n_) return std::nullopt;
         const Hash32* h = node(0, i);
+        if (!h) return std::nullopt;
+        return *h;
+    }
+
+    // The stored node (k, j): the subtree of height k over leaves [j 2^k, (j + 1) 2^k); nullopt: not held.
+    std::optional<Hash32> stored(std::size_t k, std::uint64_t j) const {
+        const Hash32* h = node(k, j);
         if (!h) return std::nullopt;
         return *h;
     }

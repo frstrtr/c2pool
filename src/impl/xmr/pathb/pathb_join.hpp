@@ -962,9 +962,10 @@ public:
     bool closed(std::uint64_t peer, const Hash32& at) const { return closed_.count(Key{peer, at}) != 0; }
 
     // ---- the claimed leaves (E-72) and the re-ask (3.4) ----
-    // 'Those bins': the claimed leaves whose at header (id and digest) is not a
-    // bound carrier of the heavier chain, and those a claim-leaf mismatch
-    // entered; each asked at a carrier of that chain whose leaf_count(tip(at))
+    // 'Those bins': the claimed leaves, from the first leaf on (one below it
+    // is right on every chain the node can switch to), whose at header (id and
+    // digest) is not a bound carrier of the heavier chain, and those a
+    // claim-leaf mismatch entered; each asked at a carrier of that chain whose leaf_count(tip(at))
     // covers the bin (the first such carrier, by position).
     struct Reask {
         std::uint64_t bin = 0;
@@ -2686,7 +2687,8 @@ private:
         sb.bucket = it->second.bucket;
         sb.leaf = it->second.leaf;
         sb.refs = it->second.refs;
-        if (!s.store->adopt_below(sb)) return fail(AttemptEnd::NotServed, "fetch A: the bin not adopted");
+        sb.path = it->second.path;
+        if (!s.store->adopt_below(std::move(sb))) return fail(AttemptEnd::NotServed, "fetch A: the bin not adopted");
         s.claimed[bin] = at_x0_;
         return true;
     }
@@ -2845,6 +2847,9 @@ public:
     // Observes the attempt state while it runs (the caller's work between
     // steps: A's templates, relays).
     void set_on_step(std::function<void(JoinedState&, std::uint64_t)> f) { on_step_ = std::move(f); }
+    // The caller's word before a completed chain becomes A. No: A stays, the attempt's pair is queued again, and after a
+    // comparison the best chain waits for the next step. Not set: yes.
+    void set_on_take(std::function<bool(JoinedState&)> f) { on_take_ = std::move(f); }
 
     // Runs the next pair's attempt; nullopt: no pair queued.
     std::optional<AttemptReport> run_next() {
@@ -2925,7 +2930,15 @@ public:
         AttemptReport rep = std::move(t.report);
         switch_ = SwitchReport{};
         switch (rep.end) {
-            case AttemptEnd::Completed: complete(rep); break;
+            case AttemptEnd::Completed:
+                if (!complete(rep)) {
+                    rep.state.reset();
+                    switch_ = SwitchReport{};
+                    AttemptQueue::Pair q = *p;
+                    q.attempted = true;
+                    queue_.requeue(q);
+                }
+                break;
             case AttemptEnd::NotServed: {
                 // ruling 47: the pair's next attempt runs the young path (the mark rides the queue)
                 AttemptQueue::Pair q = *p;
@@ -2966,6 +2979,7 @@ public:
         if (!compared()) return false;
         const AdoptedChain* own = a();
         const bool takes = own == nullptr || beats_own();
+        if (takes && !taken(*best_->state)) return false;
         switch_ = SwitchReport{};
         if (own != nullptr && !own->holds(best_->state->tip()))
             switch_.weighed = weigh_list(*best_->list, *own);
@@ -3501,15 +3515,19 @@ private:
             other_->sum = ::c2pool::xmr::native::u128_add(now->cum_work, bound_work_minus(sum, par));
     }
 
-    void complete(AttemptReport& rep) {
+    bool taken(JoinedState& s) { return !on_take_ || on_take_(s); }
+    // False: the chain would become A, and the caller does not take it now (set_on_take).
+    bool complete(AttemptReport& rep) {
         if (a() == nullptr) {
+            if (!taken(*rep.state)) return false;
             adopted_ = std::move(rep.state);
             switch_.adopted = true;
             end_comparison();  // one that ended with no best chain
-            return;
+            return true;
         }
         switch_.weighed = weigh_completed(rep);
         if (switch_.weighed.takes) {
+            if (!taken(*rep.state)) return false;
             switch_.replaced = true;
             switch_.lost = a()->open_placements();  // A's (joined or the full node's own); the caller puts back what it can
             const std::optional<ChainTip> was = rep.a_profile_read ? rep.a_best : a()->best();
@@ -3517,10 +3535,11 @@ private:
             own_ = nullptr;
             carry_other(was);
             end_comparison();
-            return;
+            return true;
         }
         known_.insert(rep.tip);  // kept by the tip id of the attempt's L
         switch_.kept = true;
+        return true;
     }
 
     const JoinInputs& in_;
@@ -3535,6 +3554,7 @@ private:
     std::optional<AttemptQueue::Pair> running_;
     SwitchReport switch_;
     std::function<void(JoinedState&, std::uint64_t)> on_step_;
+    std::function<bool(JoinedState&)> on_take_;
     JoinServers servers_;                 // whose chains are compared, and their clocks
     std::map<std::string, List> lists_;   // their header lists, by address
     std::optional<BestChain> best_;       // the best completed chain so far: kept, not A

@@ -204,7 +204,7 @@ if (BUILD_TESTING)
         add_test(NAME v37_xmr_pathb_node_join_kat_s${_node_join_shard}
                 COMMAND v37_xmr_pathb_node_join_kat --shard=${_node_join_shard}/${_node_join_n} --out=${_node_join_out})
         set_tests_properties(v37_xmr_pathb_node_join_kat_s${_node_join_shard} PROPERTIES
-                LABELS slow COST 216 FIXTURES_SETUP v37_xmr_pathb_node_join_kat_shards)
+                LABELS slow COST 514 FIXTURES_SETUP v37_xmr_pathb_node_join_kat_shards)
     endforeach()
     add_test(NAME v37_xmr_pathb_node_join_kat
             COMMAND v37_xmr_pathb_node_join_kat --gather=${_node_join_n} --out=${_node_join_out})

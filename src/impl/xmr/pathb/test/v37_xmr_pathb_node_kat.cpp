@@ -2013,6 +2013,46 @@ void behindlines() {
         t.window.defer = w;
         silent = silent && pb::template_rows_reason(t, r).empty();
     }
+    // shares of the pool that this node does not hold, asked for at a carrier: the first block missed, and what came since,
+    // told at every doubling
+    t.window.defer = pb::WindowDefer::MissingBucket;
+    t.fetch.fill(7);
+    t.bins_first = 3500123;
+    const std::string none_yet = pb::template_rows_reason(t, r);
+    t.bins_got = 9;
+    const std::string some = pb::template_rows_reason(t, r);
+    t.bins_got = 15;
+    const std::string more = pb::template_rows_reason(t, r);
+    const bool old_word = pb::waits_for_old_shares(t);
+    t.fetch = pb::Hash32{};
+    const std::string head = "the pay window of the next share reads the pool's shares of Monero block 3500123 and of older ones, "
+                             "and this node does not hold them: it asks every peer it is linked to for them";
+    const std::string tail = ". Its miners get work when the last ones are here; only a node that holds the pool's older shares "
+                             "can give them";
+    check(none_yet == head + tail && some == head + " (those of 8 blocks or more came so far)" + tail && more == some,
+          "behindlines: shares of the pool are missing: \"" + some + "\"");
+    {  // the status word for that wait is its own, and the line of every start says how the old shares stand
+        pb::TemplateLineState last;
+        const std::optional<std::string> l = pb::template_change_line(last, t.status, some, pb::kTemplateOldSharesWord);
+        const bool block = pb::waits_for_old_shares(t);  // no carrier to ask at
+        const pb::BinStore s(pb::kRuledLaneParams, 64, pb::Hash32{}, kLaneB0);
+        const std::string start = pb::old_shares_line(s, 2);
+        check(old_word && !block && l && *l == "template: none -- waiting for old shares of the pool: " + some
+                      && start == "old shares: at this start: those of 0 Monero block(s) are older than this node's first one: 0 read "
+                                  "from its disk, 2 there without a proof, 0 to ask for when a window reads them",
+              "behindlines: that wait has a word of its own, and a start says how many old shares it has: \"" + start + "\"");
+        const pb::StoreRoom r{1200, 34, "/pool/store"};
+        pb::StoreRoom broken = r;
+        broken.failed = true;
+        check(pb::store_room_line(r) == "store: too little free room to take over the pool's chain: the old shares that this node "
+                                        "keeps need 1200 bytes more, and 34 bytes are free in /pool/store. Nothing was written and "
+                                        "nothing was deleted, and the miners of this node get no work. Make room: it goes on by "
+                                        "itself, without a restart"
+                      && pb::store_room_line(broken).find("a write failed") != std::string::npos
+                      && pb::store_room_line(broken).find("start it again") != std::string::npos
+                      && pb::store_room_reason(r) == "1200 bytes free in /pool/store are needed",
+              "behindlines: too little room on the disk: the bytes needed, the bytes free and the store's path");
+    }
     t.status = pb::TemplateStatus::Ok;
     t.window.defer = pb::WindowDefer::MissingBlock;
     check(silent && pb::template_rows_reason(t, r).empty(), "behindlines: no word for a deferral that is not about the rows, none without one");
@@ -3448,6 +3488,45 @@ void receive() {
         h[a].disconnect(b);
         check(pb::PathbNodeTestAccess::abandoned(h[a]) == 0 && pb::PathbNodeTestAccess::closed(h[a]) == 0,
               "receive: a disconnect drops the peer's closed and abandoned keys");
+    }
+    {  // a reply comes after its time, when the same peer is asked there for other bins: it answers the request before
+        Harness h(net);
+        h.bucket_policy = pb::BucketWirePolicy{1200, 1, 12000};
+        const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+        for (int i = 0; i < 80; ++i) {
+            h.tick_monero(2);
+            h.mine(a, static_cast<std::size_t>(i % 3), 300 + i);
+        }
+        const pb::Hash32 at = h[a].tree().best().id;
+        const std::uint64_t b0 = h[a].store().b0();
+        h.q.clear();
+        const auto reply = [&] {
+            const Msg req = h.q.front();
+            h.q.clear();
+            return h[b].serve_getbuckets(a, req.frame, h.now).frames;
+        };
+        const bool first = h[a].request_buckets(b, at, b0, b0 + 9, h.now);
+        const std::vector<std::vector<std::uint8_t>> late = reply();
+        h.now += pb::kAbandonTimeoutDefault + 1;
+        const std::size_t over = h[a].tick(h.now);
+        const bool shut = !h[a].request_buckets(b, at, b0 + 5, b0 + 9, h.now);
+        h.now += pb::kSecondsPerMinute;
+        const bool again = h[a].request_buckets(b, at, b0 + 5, b0 + 9, h.now);
+        h.q.clear();
+        const pb::BucketsEventResult u = h[a].on_buckets(b, late.at(0), h.now);
+        check(first && over == 1 && shut && again && u.frame.verdict == pb::BucketsFrameVerdict::NotServed && u.frame.strike == 0
+                      && h[a].open_assemblies() == 0,
+              "receive: a reply later than its time and than the minute after it, to a peer asked again: no strike, not served");
+        h.now += pb::kSecondsPerMinute;
+        const bool third = h[a].request_buckets(b, at, b0 + 5, b0 + 9, h.now);
+        bool good = third;
+        std::uint64_t bins = 0;
+        for (const std::vector<std::uint8_t>& f : third ? reply() : std::vector<std::vector<std::uint8_t>>{}) {
+            const pb::BucketsEventResult r = h[a].on_buckets(b, f, h.now);
+            good = good && r.frame.verdict == pb::BucketsFrameVerdict::Accepted;
+            bins += r.frame.bins_completed;
+        }
+        check(good && bins == 5, "receive: and a minute later it is asked again and gives them (" + std::to_string(bins) + " of 5)");
     }
     {
         // a closed key for an `at` below the retained floor (base_pos - J_0) goes at the next best change
@@ -13443,7 +13522,7 @@ void takeover_waiting() {
     h.q.clear();
     const pb::PendingReceipt* m = h[d].pending().get(pb::receipt_id(mine));
     check(st.switched && st.sw.replaced && h[d].tree().best().id == other.tree.best().id && st.still_wait == 3
-                  && h[d].pending().holds(pb::receipt_id(both)) && m != nullptr && m->own,
+                  && st.wait_over == 4 && h[d].pending().holds(pb::receipt_id(both)) && m != nullptr && m->own,
           "takeover_waiting: the joiner takes the chain at 240 over; the receipts found on 130 and 135 wait on ("
                   + std::to_string(st.still_wait) + " of 3 with the share that waits for its block)"
                   + (st.report ? ": " + rep_desc(*st.report) : std::string()));
@@ -13586,7 +13665,7 @@ void takeover_vote() {
     h[d].set_join_transport(nullptr);
     h.q.clear();
     check(st.switched && h[d].tree().best().id == release.tree.best().id && h[d].hold_state().epoch_cur == 1
-                  && st.still_wait == 2 && h[d].pending().holds(pb::receipt_id(both)) && h[d].pending().holds(pb::receipt_id(mine)),
+                  && st.still_wait == 2 && st.wait_over == 2 && h[d].pending().holds(pb::receipt_id(both)) && h[d].pending().holds(pb::receipt_id(mine)),
           "takeover_vote: the joiner takes the release's chain over; the two receipts found on 20 wait on ("
                   + std::to_string(st.still_wait) + " of 2)" + (st.report ? ": " + rep_desc(*st.report) : std::string()));
     const std::vector<pb::PathbNode::OwnEnd> ends = h[d].take_own_ends();
@@ -29598,6 +29677,7 @@ const char* status_word(pb::TemplateStatus s) {
         case pb::TemplateStatus::NoTemplate: return "no-template";
         case pb::TemplateStatus::WaitingForChain: return "waiting-for-chain";
         case pb::TemplateStatus::SignRefused: return "sign-refused";
+        case pb::TemplateStatus::NoRoom: return "no-room";
     }
     return "?";
 }
@@ -29893,7 +29973,7 @@ void arrivalrule() {
     {  // reasons
         using S = pb::TemplateStatus;
         std::string wrong;
-        for (const S st : {S::Hold, S::Outdated, S::ForkFuse, S::NoPathbPeer, S::CatchingUp, S::Defer, S::LateWait,
+        for (const S st : {S::Hold, S::Outdated, S::ForkFuse, S::NoPathbPeer, S::CatchingUp, S::Defer, S::NoRoom, S::LateWait,
                            S::LateCheck, S::Poisoned, S::RestsOnClaims, S::WaitingForChain, S::SignRefused}) {
             pb::PathbJobSource js(slot_make(nullptr));
             js.set_late_rule([](const pb::Hash32&) { return true; });
@@ -29902,7 +29982,7 @@ void arrivalrule() {
             js.clear(pb::taken_back(st));
             const std::uint64_t after = js.arrival();
             const int want = st == S::Hold || st == S::Outdated || st == S::ForkFuse || st == S::NoPathbPeer || st == S::CatchingUp ||
-                             st == S::Defer || st == S::LateWait || st == S::LateCheck;
+                             st == S::Defer || st == S::NoRoom || st == S::LateWait || st == S::LateCheck;
             const bool first = t1 != 0 && share_word(js, t1, 9, early) == want && share_word(js, t1, 9, after) == want;
             js.clear(pb::TakenBack::Final);  // the data breaks while the job is withdrawn
             const bool then = share_word(js, t1, 9, early) == 0 && share_word(js, t1, 9, after) == 0;
@@ -29913,7 +29993,7 @@ void arrivalrule() {
             if (!first || !then || !there || !js.network_job(t1, 9)) wrong += std::string(" ") + status_word(st);
         }
         check(wrong.empty(),
-              "arrivalrule: held, a program without the new rules, fork-fuse, no peer, catching up, a missing input, a late node's wait and its comparison: a "
+              "arrivalrule: held, a program without the new rules, fork-fuse, no peer, catching up, a missing input, no room, a late node's wait and its comparison: a "
               "share of before counts and a later one by the late rule; broken data, a state on claims, a launch order that "
               "waits, a refused sign: none counts, a "
               "Monero block stays possible; wrong:" + (wrong.empty() ? std::string(" none") : wrong));

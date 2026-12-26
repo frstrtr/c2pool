@@ -291,6 +291,7 @@ enum class FrameToken : std::uint8_t { None, Drop, Strike };
 struct ServeResult {
     FrameToken token = FrameToken::None;
     std::vector<std::vector<std::uint8_t>> frames;
+    std::uint64_t bins = 0;  // the sealed bins that the frames hold
 };
 
 // An FC_BUCKETS frame at this node: NodeInternal (the store poisoned: nothing
@@ -298,7 +299,34 @@ struct ServeResult {
 struct BucketsEventResult {
     NodeAction action = NodeAction::Verdict;
     FrameOutcome frame;
+    Hash32 at{};  // the carrier of the request that the frame answers (zero: of none)
 };
+
+// The free room that the change to another chain needs in the store's file system. The old shares that the node keeps are
+// written a second time before the store before them is cleared.
+struct StoreRoom {
+    std::uint64_t needs = 0;  // the bytes of these rows
+    std::uint64_t free = 0;   // the bytes that are free there
+    std::string path;         // the store's; empty: what is free is not known
+    bool failed = false;      // a write of these rows failed: the node stands until its next start
+};
+// The owner's line, for the log and for the status.
+inline std::string store_room_line(const StoreRoom& r) {
+    const std::string needs = "the old shares that this node keeps need " + std::to_string(r.needs) + " bytes more";
+    const std::string has = r.path.empty() ? std::string() : ", and " + std::to_string(r.free) + " bytes are free in " + r.path;
+    if (r.failed)
+        return "store: a write failed when this node took over another chain of the pool: " + needs + has +
+               ". No old share was deleted. Stop the node, make that room if it is not there, and start it again: it gives no "
+               "work until then";
+    return "store: too little free room to take over the pool's chain: " + needs + has +
+           ". Nothing was written and nothing was deleted, and the miners of this node get no work. Make room: it goes on by "
+           "itself, without a restart";
+}
+
+// Why there is no template meanwhile, the same words for as long as it lasts.
+inline std::string store_room_reason(const StoreRoom& r) {
+    return std::to_string(r.needs) + " bytes free in " + r.path + " are needed";
+}
 
 // One step of the joiner (PathbNode::run_join): the attempt's report, the
 // switch it made (adopted / replaced, the lost count) and whether the node
@@ -308,12 +336,16 @@ struct JoinStep {
     SwitchReport sw;
     bool switched = false;       // the node's state is the adopted one from now on
     bool batch_written = false;  // the adoption batch committed into an empty store
-    std::uint64_t reasked = 0;   // E-72: claimed leaves asked again at a carrier of the heavier chain
+    std::uint64_t reasked = 0;   // E-72: claimed leaves, from the first leaf on, asked again at a carrier of the heavier chain
     bool reask_joiner = false;   // E-72: a re-asked leaf differed: the joiner path
     bool caught_up = false;      // a completed attempt that rule (4) did not take: caught up (the store got K_CAUGHT)
     bool adopt_caught_up = false;  // the adoption, its drain done: caught up (the store got K_CAUGHT)
     std::uint64_t still_wait = 0;  // the adoption: the receipts that waited here and go on waiting on the adopted chain
     std::uint64_t put_back = 0;    // ... and those the chain given up had placed, pending again there
+    std::uint64_t wait_over = 0;   // ... and those that waited here and go: they count on the chain given up alone
+    std::uint64_t old_kept = 0;    // the adoption: bins of the store before it, older than the adopted chain's first leaf, kept
+    std::uint64_t old_left = 0;    // ... and those that chain does not prove: on the disk too, not in use
+    std::optional<StoreRoom> room;  // the old shares found too little free room, or their write failed: said once
     bool comparing = false;      // after the step a node without a chain still compares its servers' chains
     std::uint64_t pause_ms = 0;  // ... and no server can be asked before this time passed (Joiner::pause_ms)
     // The end of a comparison (SwitchReport::compared): the tips linked peers name now and this node does not hold. The
@@ -357,6 +389,7 @@ enum class TemplateStatus : std::uint8_t {
     Defer,        // a Monero input, a weight input or a bucket is missing (fetch)
     NoTemplate,   // no selection fits (keep the previous template; a status alarm)
     WaitingForChain,  // the first position and no launch order that counts: the pool's chain is another node's to begin
+    NoRoom,           // the pool's chain is not taken over: too little free disk for the old shares kept (store_room)
     SignRefused,      // the launch sign was not written (sign_refused): nothing more is built or sent, the program ends
 };
 
@@ -389,7 +422,9 @@ struct PathbTemplate {
     std::uint64_t coinbase = 0;    // c (the coinbase size at R)
     std::vector<TemplateTx> txs;
     TipWindow window;
-    Hash32 fetch{};                // Defer: what to fetch
+    Hash32 fetch{};                // Defer: what to fetch (a Monero block; of a missing bucket: the carrier to ask it at)
+    std::uint64_t bins_first = 0;  // Defer on a missing bucket: the first bin this need missed, and those received since
+    std::uint64_t bins_got = 0;
     LaunchReason launch = LaunchReason::Counts;  // WaitingForChain: why the launch order does not count
     std::shared_ptr<const CarriedSet> carried;  // the list its jobs carry (the serve pass's tick at tip); none: no job
 };
@@ -988,8 +1023,8 @@ public:
     }
     // The pair of the attempt taken from the queue and not yet applied; nullopt: none.
     const std::optional<AttemptQueue::Pair>& open_attempt() const noexcept { return joiner_->running(); }
-    // E-72: the claimed leaves wait to be asked again after a switch by the journal (a joined store, in its session or
-    // after a restart).
+    // E-72: the claimed leaves, from the first leaf on, wait to be asked again after a switch by the journal (a joined
+    // store, in its session or after a restart).
     bool reask_pending() const noexcept { return reask_pending_; }
     // 3.3a (2): the state rests on claims: no adopted state after a load failure, or the adopted state still
     // replayed to its L (no template, nothing relayed).
@@ -1036,7 +1071,7 @@ public:
 
     // One step of the joiner, in two halves (C-10). attempt_join runs on the
     // join worker: the E-72 re-ask's FC_GETBUCKETS after a switch by the
-    // journal, then the next queued (candidate, server) pair's attempt, with
+    // journal (no bin below the first leaf), then the next queued (candidate, server) pair's attempt, with
     // the JoinLink waits; it reads A (the scope, A's profile in the step that
     // records L) and changes nothing of the node. apply_join runs on the owner
     // executor: the re-asked leaves rebound or the joiner path, the attempt's
@@ -1054,7 +1089,7 @@ public:
         for (const auto& [peer, l] : links_) held.push_back(l);
         attempting_ = true;
         if (reask_pending_ && joined_store()) reask_fetch(out);
-        if (attempt) {
+        if (attempt && !lacks_room()) {
             (void)begin_comparison();
             out.attempt = joiner_->attempt_next();
         }
@@ -1112,7 +1147,22 @@ public:
         }
         out.comparing = comparing();
         if (out.comparing) out.pause_ms = joiner_->pause_ms();
+        if (std::exchange(room_said_due_, false)) out.room = store_room_;
         return out;
+    }
+    // The change to another chain waits for free room (has_room), or its write failed; none: neither.
+    const std::optional<StoreRoom>& store_room() const noexcept { return store_room_; }
+    // It still waits. Read anew at each call: the wait ends with the room, and with the last chain that can be taken now (a
+    // pair that waits for an input or a new offer cannot: a change it leads to finds the room short again, and waits then).
+    bool lacks_room() {
+        if (!store_room_ || store_room_->failed) return false;
+        const std::optional<PathbKv::Room> r = kv_->room();
+        if (r && r->free < store_room_->needs && (comparing() || joiner_->queue().ready() != 0)) {
+            store_room_->free = r->free;
+            return true;
+        }
+        store_room_.reset();
+        return false;
     }
     // Both halves in one call (the KATs' single-threaded form).
     JoinStep run_join() { return apply_join(attempt_join()); }
@@ -1717,7 +1767,7 @@ public:
         if (attempting_) left_.insert(peer);  // its pairs dropped again once the attempt is applied
         for (auto* keys : {&closed_, &abandoned_})
             for (auto it = keys->begin(); it != keys->end();) {
-                if (it->first == peer)
+                if (it->first.first == peer)
                     it = keys->erase(it);
                 else
                     ++it;
@@ -1907,6 +1957,7 @@ public:
         template_lacks_.reset();
         if (poisoned_) return status(t, TemplateStatus::Poisoned);
         if (sign_refused_) return status(t, TemplateStatus::SignRefused);
+        if (lacks_room()) return status(t, TemplateStatus::NoRoom);
         if (rests_on_claims()) return status(t, TemplateStatus::RestsOnClaims);
         // the pool's new rules are not in this program: no job, with peers or without; none for a launch order either, where
         // this node saw the pool's chain past the change: that pool has begun
@@ -1957,6 +2008,8 @@ public:
         t.d = *d;
         // the window inputs at A_t (window only)
         t.window = window_of(tip.id, *p_t, t.hf);
+        if (t.window.defer == WindowDefer::MissingBucket && !t.window.pending) return lacks_bins(t, *p_t);
+        template_bins_.reset();
         if (!t.window.ok())
             return lacks(t, t.window.defer == WindowDefer::MissingWeights ? Missing::MissingWeights : Missing::MissingBlock,
                          t.window.missing_id);
@@ -2170,7 +2223,7 @@ public:
         // above the tree's lowest node (position 0, or a joined or pruned tree's root, its parent not held)
         if (const CarrierNode* at = tree_->find(q.at); at != nullptr && at->pos > tree_->genesis().pos)
             if (const CarrierNode* par = tree_->find(at->parent)) s_parent = encode_ratchet_state(par->rs);
-        out.frames = serve_buckets(*store_, q, s_parent, cfg_.bucket_policy.frame_bytes, max_bytes);
+        out.frames = serve_buckets(*store_, q, s_parent, cfg_.bucket_policy.frame_bytes, max_bytes, nullptr, Hash32{}, &out.bins);
         std::uint64_t bytes = 0;
         for (const std::vector<std::uint8_t>& f : out.frames) bytes += f.size();
         budget_.sent(peer, bytes, now_s);
@@ -2936,12 +2989,19 @@ public:
 
     // ---- FC_BUCKETS (E9 receive; 3.7a) ----
     // An FC_GETBUCKETS to `peer` for `at` (one assembly per (peer, at)); false:
-    // the peer is closed for `at`, or its window has no frame left (FIX-1).
+    // the peer is closed for `at`, or its window has no frame left (FIX-1). A
+    // peer that does not serve the bins, or does not answer in time, is closed
+    // for one window of the bucket requests (kSecondsPerMinute): it may hold
+    // them later, and none other may. One whose answer was wrong stays closed.
     bool request_buckets(std::uint64_t peer, const Hash32& at, std::uint64_t bin_lo, std::uint64_t bin_hi,
                          std::uint64_t now_s) {
         if (stopped()) return false;
         const std::pair<std::uint64_t, Hash32> key{peer, at};
-        if (assemblies_.count(key) != 0 || closed_.count(key) != 0) return false;
+        if (assemblies_.count(key) != 0) return false;
+        if (const auto c = closed_.find(key); c != closed_.end()) {
+            if (now_s < c->second) return false;
+            closed_.erase(c);
+        }
         if (!window_.may_request(peer, now_s)) return false;
         GetBuckets q{cfg_.identity.chain_id, at, bin_lo, bin_hi};
         const std::optional<std::vector<std::uint8_t>> f = encode_getbuckets(q);
@@ -2951,6 +3011,70 @@ public:
         window_.requested(peer, now_s);
         send(peer, *f);
         return true;
+    }
+
+    // A request for `at` is on its way, to any peer.
+    bool buckets_open(const Hash32& at) const {
+        for (const auto& [key, a] : assemblies_)
+            if (key.second == at) return true;
+        return false;
+    }
+    // The peer may be asked again for `at` at once (its "not served" was of a longer run of bins).
+    void reopen_buckets(std::uint64_t peer, const Hash32& at) {
+        const auto it = closed_.find(std::make_pair(peer, at));
+        if (it != closed_.end() && it->second != UINT64_MAX) closed_.erase(it);
+    }
+    // When request_buckets can take the peer for `at` again, a second from now at the earliest; UINT64_MAX: never.
+    std::uint64_t buckets_ready_s(std::uint64_t peer, const Hash32& at, std::uint64_t now_s) {
+        const std::pair<std::uint64_t, Hash32> key{peer, at};
+        std::uint64_t t = now_s + 1;
+        if (const auto c = closed_.find(key); c != closed_.end()) t = std::max(t, c->second);
+        if (assemblies_.count(key) != 0) t = std::max(t, now_s + cfg_.abandon_timeout_s);
+        if (!window_.may_request(peer, now_s)) t = std::max(t, window_.window_end(peer).value_or(now_s + kSecondsPerMinute));
+        return t;
+    }
+
+    // ---- the sealed bins that the template waits for ----
+    // The newest bin that the pay window of the best tip reads and this node does not hold, as the last template found it
+    // or as the window stands now that this one is held, and the carrier to ask it at: one for the whole need, so that a
+    // peer that does not serve it is not asked anew with every share. None: the last template lacked none, its tip is the
+    // best one no more, or the window has all of them.
+    struct BinsWanted {
+        Hash32 at{};
+        std::uint64_t bin = 0;
+    };
+    std::optional<BinsWanted> template_bins() {
+        if (stopped() || !template_bins_ || template_bins_->tip != tree_->best().id) return std::nullopt;
+        TemplateBins& n = *template_bins_;
+        if (bin_held(n.bin)) {
+            const TipWindow w = window_of(n.tip, n.p_t, n.hf);
+            if (w.defer != WindowDefer::MissingBucket || w.pending) {
+                template_bins_.reset();
+                return std::nullopt;
+            }
+            n.bin = w.missing_bin;
+        }
+        return BinsWanted{n.at, n.bin};
+    }
+    // A template waited for such bins and none stood since.
+    bool bins_missing() const noexcept { return template_bins_.has_value(); }
+    // Nobody served the one bin asked at this carrier: the want goes on at the other one of the two that a peer can have it
+    // at, the best tip or the deepest one above the journal's base: a peer's oldest carriers go with time, and its newest
+    // can be of another branch. Neither of the two moves while the want stands: a share on this tip has the same window, so
+    // it waits for the same bins. So a peer without the bins is asked once a window at each.
+    Hash32 bins_elsewhere() {
+        if (!template_bins_) return Hash32{};
+        TemplateBins& n = *template_bins_;
+        n.at = n.at == store_->best_tip() ? store_->bucket_at(n.bin) : store_->best_tip();
+        return n.at;
+    }
+    // The run of bins to ask for that ends at the missing bin `hi`: its first one. At most `n` bins, none held, and no more
+    // than one frame holds at the size of the largest one received (a reply of several frames can pass the minute's bytes).
+    std::uint64_t bins_from(std::uint64_t hi, std::uint64_t n) const {
+        if (bins_most_ > 0) n = std::min(n, cfg_.bucket_policy.frame_bytes / bins_most_);
+        std::uint64_t lo = hi;
+        while (hi - lo + 1 < n && lo > store_->b0() && !bin_held(lo - 1)) --lo;
+        return lo;
     }
 
     // A frame above the bucket frame buffer (P-39): DROP. A frame that does not
@@ -2979,7 +3103,7 @@ public:
                 }
                 open = true;
                 timers_.done(Req{peer, ReqKind::Buckets, it->first.second});
-                closed_.insert(it->first);
+                closed_[it->first] = UINT64_MAX;
                 it = assemblies_.erase(it);
             }
             if (!open) {
@@ -3000,30 +3124,55 @@ public:
         }
         timers_.frame(Req{peer, ReqKind::Buckets, at}, now_s);
         window_.received(peer, frame.size(), now_s);
+        out.at = at;
         out.frame = it->second.add_frame(peer, frame, anchor_of(at));
+        // a peer whose earlier request for this carrier ran out may send that reply now: no fault of this request's
+        if (out.frame.verdict == BucketsFrameVerdict::Refused && abandoned(peer, at))
+            out.frame = FrameOutcome{BucketsFrameVerdict::NotServed};
         if (out.frame.verdict == BucketsFrameVerdict::Refused || out.frame.verdict == BucketsFrameVerdict::NotServed) {
-            closed_.insert(it->first);
+            closed_[it->first] = out.frame.verdict == BucketsFrameVerdict::Refused ? UINT64_MAX : now_s + kSecondsPerMinute;
             timers_.done(Req{peer, ReqKind::Buckets, at});
             assemblies_.erase(it);
             return out;
         }
+        const auto came = [this](const ServedBin& sb) {  // a bin this node did not hold
+            if (template_bins_) ++template_bins_->got;
+            bins_most_ = std::max<std::uint64_t>(bins_most_, bw_detail::entry_head_bytes(sb.path.size()) +
+                                                                     sb.bucket.rows.size() * (kBucketRowBytes + 2 * kKeyRefBytes));
+        };
+        bool taken = true;
+        LaneBatch rows;  // the bins of this frame below the first leaf, each with its claim: one batch
         for (const auto& [bin, sb] : it->second.bins()) {
-            if (joined_store() && bin >= store_->b0() && bin - store_->b0() < store_->first_leaf()) {
-                // below the joined MMR's start: adopted from the served bucket, a claim (3.7a; E-72)
+            if (joined_store() && store_->below_first_leaf(bin)) {
+                // below the joined MMR's start: adopted from the served bucket, a claim (3.7a; E-72), and kept on the disk
+                if (store_->below(bin) != nullptr) continue;  // from an earlier frame, or another peer
                 SealedBin a;
                 a.bucket = sb.bucket;
                 a.leaf = sb.leaf;
                 a.refs = sb.refs;
-                if (store_->adopt_below(a)) {
-                    claim_leaf(bin, at_header(at));
+                a.path = sb.path;
+                if (store_->adopt_below(std::move(a))) {
+                    put_claim(rows, bin, at_header(at));
+                    store_->write_below(rows, bin);
                     learn_bucket_refs(sb.refs);
+                    came(sb);
+                } else {
+                    taken = false;
                 }
                 continue;
             }
-            if (store_->restore_bucket(sb.bucket, sb.refs)) learn_bucket_refs(sb.refs);
+            if (bin_held(bin)) continue;
+            if (!store_->restore_bucket(sb.bucket, sb.refs)) {
+                taken = false;
+                continue;
+            }
+            learn_bucket_refs(sb.refs);
+            came(sb);
         }
+        write_rows(rows);
         if (it->second.complete()) {
             timers_.done(Req{peer, ReqKind::Buckets, at});
+            if (!taken) closed_[it->first] = now_s + kSecondsPerMinute;  // whole, and of no use here: not asked again at once
             assemblies_.erase(it);
         }
         return out;
@@ -3052,8 +3201,8 @@ public:
                 continue;
             }
             const auto key = std::make_pair(r.peer, r.at);
-            if (assemblies_.erase(key) != 0) abandoned_.insert(key);  // its later frames DROP (no assembly)
-            closed_.insert(key);
+            if (assemblies_.erase(key) != 0) abandoned_[key] = now_s;  // its later frames DROP (no assembly)
+            closed_[key] = now_s + kSecondsPerMinute;
         }
         catchup_gate_tick(now_s);
         late_question();
@@ -3225,6 +3374,32 @@ private:
         t.fetch = id;
         if (id != Hash32{}) template_lacks_ = TemplateLacks{t.tip, MoneroInput{cause, id}};
         return status(t, TemplateStatus::Defer);
+    }
+    // The deferral of a template whose window reads a sealed bin that this node does not hold: its `fetch` is the carrier
+    // to ask that bin at (template_bins). No block is missing.
+    PathbTemplate lacks_bins(PathbTemplate& t, const Hash32& p_t) {
+        const std::uint64_t bin = t.window.missing_bin;
+        TemplateBins n = template_bins_.value_or(TemplateBins{});
+        const CarrierNode* a = tree_->find(n.at);
+        const BucketsAnchor held = anchor_of(n.at);
+        if (a == nullptr || store_->best_at(a->pos) != n.at || !held.header_held ||
+            bin_leaf_count(held.tip_record, store_->b0(), cfg_.p.open_bins) <= bin - store_->b0())
+            n.at = store_->bucket_at(bin);
+        if (n.first == 0) n.first = bin;
+        n.tip = t.tip;
+        n.p_t = p_t;
+        n.hf = t.hf;
+        n.bin = bin;
+        template_bins_ = n;
+        t.fetch = n.at;
+        t.bins_first = n.first;
+        t.bins_got = n.got;
+        return status(t, TemplateStatus::Defer);
+    }
+    // The bin's body is held on the best chain.
+    bool bin_held(std::uint64_t bin) const {
+        const LaneView v = store_->view_at(store_->best_tip());
+        return v.ok() && v.bucket(bin) != nullptr;
     }
 
     static StoreHead head_of(const PathbNodeConfig& cfg) {
@@ -3780,6 +3955,7 @@ private:
         join_in_.now_ms = [this] { return transport_ != nullptr ? transport_->now_ms() : 0; };
         join_in_.monero_level = [this] { return !io_.monero_synced || io_.monero_synced(); };
         joiner_.emplace(join_in_, cfg_.abandon_timeout_s);
+        joiner_->set_on_take([this](JoinedState& s) { return has_room(s); });
         refresh_own_chain();
     }
 
@@ -3807,12 +3983,18 @@ private:
     }
     // A leaf adopted as a claim, kept in the store (K_BCLAIM) so that a restart judges with it.
     void claim_leaf(std::uint64_t bin, const AtHeader& at) {
+        LaneBatch b;
+        put_claim(b, bin, at);
+        write_rows(b);
+    }
+    void put_claim(LaneBatch& b, std::uint64_t bin, const AtHeader& at) {
         claimed_map()[bin] = at;
-        if (PathbKv* kv = store_kv()) {
-            LaneBatch b;
-            b.put(store_keys::bclaim(cfg_.record_chain, bin), encode_bclaim(BclaimRecord{bin, at.id, at.digest}));
-            if (!commit_lane_batch(*kv, b)) poison(store_->best_tip());
-        }
+        b.put(store_keys::bclaim(cfg_.record_chain, bin), encode_bclaim(BclaimRecord{bin, at.id, at.digest}));
+    }
+    // A batch of rows into the node's store, if it has one; one that fails poisons it, as any.
+    void write_rows(const LaneBatch& b) {
+        PathbKv* kv = store_kv();
+        if (kv != nullptr && !b.ops.empty() && !commit_lane_batch(*kv, b)) poison(store_->best_tip());
     }
     // The window at a tip at hf 16 reads a claimed leaf (JoinedState::window_reads_claimed, from the node's state).
     bool window_reads_claimed_now(const Hash32& tip) {
@@ -4045,6 +4227,22 @@ private:
         return AtHeader{at, b ? header_digest(header_of(*b)).value_or(Hash32{}) : Hash32{}};
     }
 
+    // Before a completed chain is taken, and before anything is written or deleted for it: the old shares that stay
+    // (read_old_bins) have the free room that their rows take. No: that chain waits (Joiner::set_on_take, lacks_room). Room
+    // that is not known does not hold it back. What else the store writes then is not in the figure.
+    bool has_room(JoinedState& s) {
+        if (kv_ == nullptr) return true;
+        if (lacks_room()) return false;
+        carried_.emplace(read_old_bins(*kv_, cfg_.record_chain, *s.store));
+        const std::optional<PathbKv::Room> r = kv_->room();
+        if (!carried_->read || !r || r->free >= carried_->bytes) return true;
+        store_room_ = StoreRoom{carried_->bytes, r->free, r->path};
+        room_said_due_ = true;
+        s.store->drop_below(carried_->bins);
+        carried_.reset();
+        return false;
+    }
+
     // The adopted state becomes the node's (3.3, 3.3a): its tree, store, AR,
     // header index, bodies, references, caches and claim view; what waits here
     // and counts on the adopted chain too goes on waiting (keep_waiting), the
@@ -4111,6 +4309,7 @@ private:
         assemblies_.clear();
         abandoned_.clear();
         closed_.clear();
+        template_bins_.reset();
         release_q_.clear();
         rx_failed_.clear();
         rx_failed_nk_.clear();
@@ -4123,6 +4322,7 @@ private:
         jbelow_done_ = 0;
         load_failed_ = false;
         poisoned_ = false;
+        store_room_.reset();
         reask_pending_ = false;
         // an adoption catches up once the drain is done (E-193); until then the adopted store holds no K_CAUGHT
         // (finish_adopted), at a node that was caught up before it too: its batch clears the mark with the store
@@ -4139,10 +4339,33 @@ private:
         reset_delivery();
         ++generation_;
         if (kv_ == nullptr) return true;
+        // what the store holds of the pool's past stays: no other node may have it
+        CarriedBins old = carried_ ? std::move(*carried_) : read_old_bins(*kv_, cfg_.record_chain, *store_);
+        carried_.reset();
+        write_old_bins(*kv_, cfg_.record_chain, *store_, old, cfg_.bucket_policy.frame_bytes);
+        const std::optional<Hash32> c_x0 = store_->best_at(js->x0);
+        const std::optional<AtHeader> at_x0 = c_x0 ? std::optional<AtHeader>(at_header(*c_x0)) : std::nullopt;
+        for (const std::uint64_t bin : old.bins) {
+            learn_bucket_refs(store_->below(bin)->refs);
+            // proved against that chain's claimed peaks, as a bin the join fetched: a claim at the same carrier, so that a
+            // share whose window reads it is judged as it would be with the bin from a peer
+            if (at_x0) js->claimed.emplace(bin, *at_x0);
+        }
+        out.old_kept = old.bins.size();
+        out.old_left = old.left;
+        if (!old.written) {
+            if (old.read) {
+                const PathbKv::Room r = kv_->room().value_or(PathbKv::Room{});
+                store_room_ = StoreRoom{old.bytes, r.free, r.path, true};
+                room_said_due_ = true;
+            }
+            poison(store_->best_tip());
+            return true;
+        }
         LaneBatch b;
-        const bool cleared = clear_store_batch(*kv_, cfg_.record_chain, b);
+        const bool cleared = clear_store_batch(*kv_, cfg_.record_chain, b, old.rows);
         const std::optional<LaneBatch> ab = adoption_batch(cfg_.record_chain, head_, *tree_, *store_, *bodies_, *ar_,
-                                                           js->young ? 0 : js->x0 - 1, &js->prefix_headers);
+                                                           js->young ? 0 : js->x0 - 1, &js->prefix_headers, old.rows);
         if (ab) b.ops.insert(b.ops.end(), ab->ops.begin(), ab->ops.end());
         put_sides(b, cfg_.record_chain, *tree_, *store_, *bodies_);  // the adopted tree's side carriers (K_PSIDE)
         // the lower edge of A's bound work (x1 + 1), read at a restart (K_BLO)
@@ -4167,9 +4390,15 @@ private:
     // claimed one is kept, its claim now at that carrier; a different leaf:
     // the replay from the position before the bin's seal lies at or below x1,
     // so the joiner path (own_switch_path; reask_replay).
+    // No bin below the first leaf is asked again: every branch that a switch by
+    // the journal can take has the store's own peaks there, and a bin held
+    // there is proved against them (BinStore::adopt_below). One that is not
+    // held is asked for when a window reads it.
     void reask_fetch(JoinAttempted& t) {
         reask_pending_ = false;
-        const std::map<std::uint64_t, AtHeader>& claimed = claimed_map();
+        std::map<std::uint64_t, AtHeader> claimed;
+        for (const auto& [bin, at] : claimed_map())
+            if (!store_->below_first_leaf(bin)) claimed.emplace(bin, at);
         const std::optional<std::uint64_t> x1 = joined_x1_now();
         if (!x1 || claimed.empty()) return;  // a young chain: no claim
         std::vector<AtHeader> bound;
@@ -4764,7 +4993,7 @@ private:
         // the bucket requests closed or abandoned for an `at` the node holds no more, or below that floor
         for (auto* keys : {&closed_, &abandoned_})
             for (auto it = keys->begin(); it != keys->end();) {
-                const CarrierNode* n = tree_->find(it->second);
+                const CarrierNode* n = tree_->find(it->first.second);
                 if (n == nullptr || n->pos < floor_pos)
                     it = keys->erase(it);
                 else
@@ -4857,6 +5086,7 @@ private:
             return v.ok() && receipt_stands(e, walk, v, r, id, h);
         };
         std::set<Hash32> gone;
+        const std::size_t waited_here = pending_.size() + own_deferred_.digests().size();
         pending_.erase_if([&](const PendingReceipt& r) {
             if (stands(r.body, r.id, r.h)) return false;
             if (r.own) gone.insert(r.id);
@@ -4875,6 +5105,7 @@ private:
             else
                 gone.insert(f.id);
         }
+        out.wait_over = waited_here - out.still_wait;
         for (const ReceiptBodyV3& r : left) {
             const Hash32 id = receipt_id(r);
             const std::optional<std::uint64_t> h = held_origin(r.blob.prev_id);
@@ -5237,7 +5468,7 @@ private:
                 }
             }
         }
-        if (joined_store()) reask_pending_ = true;  // E-72: the claimed leaves asked again at the new chain
+        if (joined_store()) reask_pending_ = true;  // E-72: the claimed leaves, from the first leaf on, asked again there
         after_best_change();
         return out;
     }
@@ -5272,6 +5503,21 @@ private:
         MoneroInput need{};
     };
     std::optional<TemplateLacks> template_lacks_;
+    // The sealed bins that the last template waited for (template_bins).
+    struct TemplateBins {
+        Hash32 tip{};
+        Hash32 p_t{};             // the tip's Monero parent, and the hard fork of the window: its key
+        std::uint8_t hf = 0;
+        Hash32 at{};              // the carrier to ask them at
+        std::uint64_t bin = 0;    // the newest one missing
+        std::uint64_t first = 0;  // that of the need's beginning
+        std::uint64_t got = 0;    // the bins received since
+    };
+    std::optional<TemplateBins> template_bins_;
+    std::optional<CarriedBins> carried_;     // read for the adoption that follows at once (has_room)
+    std::optional<StoreRoom> store_room_;    // the change to another chain waits for room, or its write failed
+    bool room_said_due_ = false;             // ... and the step says so
+    std::uint64_t bins_most_ = 0;  // the most bytes that a bin received so far takes in a frame
     // The oldest receipt that the last list left out for a block that a peer can give, its bin, that input (list_lacks).
     struct ListLacks {
         Hash32 receipt{};
@@ -5568,8 +5814,8 @@ private:
     std::set<std::uint64_t> hf_round_;              // links whose next catch-up request opens a round (first HELLO)
     std::uint64_t hf_placed_s_ = 0;                 // the last placement of a body a header page asked (s)
     std::map<std::pair<std::uint64_t, Hash32>, BucketsAssembly> assemblies_;
-    std::set<std::pair<std::uint64_t, Hash32>> abandoned_;
-    std::set<std::pair<std::uint64_t, Hash32>> closed_;
+    std::map<std::pair<std::uint64_t, Hash32>, std::uint64_t> abandoned_;  // since when
+    std::map<std::pair<std::uint64_t, Hash32>, std::uint64_t> closed_;     // until when (request_buckets)
     JoinServeHold hold_;
     std::set<std::uint64_t> hold_conns_;
     std::deque<ParkedFrame> release_q_;

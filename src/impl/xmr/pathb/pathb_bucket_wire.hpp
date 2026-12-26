@@ -561,11 +561,13 @@ struct FrameOutcome {
 };
 
 // A sealed bin received and verified: the bucket with its rows, its MMR leaf,
-// and the references of its identities (ascending by identity).
+// the references of its identities (ascending by identity), and the siblings
+// that proved the leaf at the reply's leaf count, the lowest first.
 struct ServedBin {
     L1Bucket bucket;
     Hash32 leaf{};
     std::vector<XmrKeyRef> refs;
+    std::vector<Hash32> path;
 };
 
 struct SResolution {
@@ -659,10 +661,12 @@ public:
         // pages -> bins; a bin complete from this server is checked before anything is kept
         std::map<std::uint64_t, std::vector<BucketRow>> rows = src.rows;
         std::map<std::uint64_t, L1Bucket> payloads = src.payloads;
+        std::map<std::uint64_t, const std::vector<Hash32>*> paths;  // each entry's proof held (above)
         std::vector<std::uint64_t> completed;
         for (std::size_t i = 0; i < v.entries.size(); ++i) {
             const BucketEntryView& e = v.entries[i];
             const std::uint64_t bin = e.payload.bin_lo;
+            paths[bin] = &e.path;
             payloads[bin] = e.payload;
             std::vector<BucketRow>& acc = rows[bin];
             acc.insert(acc.end(), page_rows[i].begin(), page_rows[i].end());
@@ -679,6 +683,7 @@ public:
                 return o;
             }
             sb.leaf = mmr_leaf_of(sb.bucket);
+            sb.path = *paths.at(bin);
             for (const Hash32& id : row_identities(sb.bucket.rows)) {
                 const auto in_frame = frame_refs.find(id);
                 sb.refs.push_back(in_frame != frame_refs.end() ? in_frame->second : src.refs.at(id));
@@ -808,7 +813,7 @@ private:
 struct BucketServeSource {
     std::uint64_t b0 = 0;
     std::uint64_t leaf_count = 0;                                   // leaf_count(tip(at)); 0: nothing to serve
-    const BinMmr* mmr = nullptr;                                    // proves leaves below leaf_count
+    const BinMmr* mmr = nullptr;                                    // proves leaves below leaf_count (older_path)
     std::function<const SealedBin*(std::uint64_t bin)> bucket;      // a sealed bin's body; nullptr when not held
     RatchetStateBytes s_parent{};                                   // S at at's parent
 };
@@ -833,6 +838,24 @@ inline bool refs_complete(const SealedBin& sb, std::map<Hash32, XmrKeyRef>& by_i
     return true;
 }
 
+// The proof path at n leaves of a bin (leaf i) older than the first leaf the tree has of its own, as a joined node holds
+// it. The siblings up to the peak that was over the leaf there came with the body and are kept (SealedBin::path); those
+// above that peak are nodes of the tree itself: the path of a node that has every leaf. nullopt: the body is not under
+// that peak, or its siblings are not kept.
+inline std::optional<std::vector<Hash32>> older_path(const BinMmr& mmr, const SealedBin& sb, std::uint64_t i, std::uint64_t n) {
+    const std::optional<unsigned> from = mmr_peak_height(i, mmr.first_provable());
+    const std::optional<unsigned> to = mmr_peak_height(i, n);
+    if (!from || !to || sb.path.size() != *from) return std::nullopt;
+    if (mmr.stored(*from, i >> *from) != std::optional<Hash32>(mmr_fold_up(sb.leaf, i, sb.path))) return std::nullopt;
+    std::vector<Hash32> path = sb.path;
+    for (unsigned k = *from; k < *to; ++k) {
+        const std::optional<Hash32> sib = mmr.stored(k, (i >> k) ^ 1u);
+        if (!sib) return std::nullopt;
+        path.push_back(*sib);
+    }
+    return path;
+}
+
 }  // namespace bw_detail
 
 // The FC_BUCKETS frames answering req from src, each at most frame_bytes and
@@ -840,8 +863,10 @@ inline bool refs_complete(const SealedBin& sb, std::map<Hash32, XmrKeyRef>& by_i
 // one not-served frame when nothing can be served (or the first bin alone
 // passes max_bytes). The bins are proved and collected up to the first one
 // whose frames pass max_bytes (or that no frame holds), that bin included.
+// `bins`: how many bins the frames hold.
 inline std::vector<std::vector<std::uint8_t>> serve_buckets_from(const BucketServeSource& src, const GetBuckets& req,
-                                                                 std::uint64_t frame_bytes, std::uint64_t max_bytes) {
+                                                                 std::uint64_t frame_bytes, std::uint64_t max_bytes,
+                                                                 std::uint64_t* bins = nullptr) {
     const std::vector<std::vector<std::uint8_t>> none{encode_buckets_not_served(req.chain_id, req.at)};
     if (src.leaf_count == 0 || src.mmr == nullptr || req.bin_lo > req.bin_hi) return none;
     const std::optional<std::vector<Hash32>> peaks = src.mmr->prefix_peaks(src.leaf_count);
@@ -939,14 +964,21 @@ inline std::vector<std::vector<std::uint8_t>> serve_buckets_from(const BucketSer
     for (std::uint64_t bin = req.bin_lo; bin <= req.bin_hi; ++bin) {
         // leaf_index = bin - b0; a bin below b0 wraps to an index no MMR proves
         const std::uint64_t i = bin - src.b0;
-        const std::optional<MmrProof> pr = src.mmr->prefix_proof(i, src.leaf_count);
-        if (!pr) break;  // not provable at leaf_count
+        const bool older = i < src.mmr->first_provable();  // a joined node's: proved with the siblings kept with the body
+        const std::optional<MmrProof> pr = older ? std::nullopt : src.mmr->prefix_proof(i, src.leaf_count);
+        if (!older && !pr) break;  // not provable at leaf_count
         const SealedBin* sb = src.bucket ? src.bucket(bin) : nullptr;
-        if (sb == nullptr) break;  // rows not held
-        if (sb->bucket.bin_lo != bin || src.mmr->leaf(i) != std::optional<Hash32>(sb->leaf)) break;  // not the leaf's body
-        if (!bw_detail::refs_complete(*sb, by_id)) break;  // an identity without its reference
+        if (sb == nullptr || sb->bucket.bin_lo != bin) break;  // rows not held
         Served s{sb, {}};
-        for (const auto& step : pr->path) s.path.push_back(step.first);
+        if (older) {
+            std::optional<std::vector<Hash32>> path = bw_detail::older_path(*src.mmr, *sb, i, src.leaf_count);
+            if (!path) break;  // not the leaf's body
+            s.path = std::move(*path);
+        } else {
+            if (src.mmr->leaf(i) != std::optional<Hash32>(sb->leaf)) break;  // not the leaf's body
+            for (const auto& step : pr->path) s.path.push_back(step.first);
+        }
+        if (!bw_detail::refs_complete(*sb, by_id)) break;  // an identity without its reference
         served.push_back(std::move(s));
         if (fit + 1 == served.size() && probe.add(served.back())) fit = served.size();
         if (fit < served.size()) break;  // this bin passes max_bytes (or no frame holds it): no further bin is collected
@@ -958,6 +990,7 @@ inline std::vector<std::vector<std::uint8_t>> serve_buckets_from(const BucketSer
     for (std::size_t b = 0; b < fit; ++b) (void)reply.add(served[b]);
     reply.flush();
     if (reply.frames.empty()) return none;
+    if (bins != nullptr) *bins = fit;
     return std::move(reply.frames);
 }
 
@@ -971,7 +1004,8 @@ inline std::vector<std::vector<std::uint8_t>> serve_buckets(const BinStore& stor
                                                             const std::optional<RatchetStateBytes>& s_parent,
                                                             std::uint64_t frame_bytes, std::uint64_t max_bytes,
                                                             const ClaimView* claims = nullptr,
-                                                            const Hash32& at_digest = Hash32{}) {
+                                                            const Hash32& at_digest = Hash32{},
+                                                            std::uint64_t* bins = nullptr) {
     if (claims != nullptr && !claims->at_servable(req.at, at_digest))
         return {encode_buckets_not_served(req.chain_id, req.at)};  // an at the server has not bound
     const LaneView view = store.view_at(req.at);
@@ -987,7 +1021,7 @@ inline std::vector<std::vector<std::uint8_t>> serve_buckets(const BinStore& stor
         return view.bucket(bin);
     };
     src.s_parent = s_parent.value_or(RatchetStateBytes{});
-    return serve_buckets_from(src, req, frame_bytes, max_bytes);
+    return serve_buckets_from(src, req, frame_bytes, max_bytes, bins);
 }
 
 // ---------------------------------------------------------------------------

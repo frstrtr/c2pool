@@ -30,6 +30,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -106,6 +107,20 @@ struct RowsHeld {
     std::optional<std::uint64_t> tip{};  // the height of this node's own Monero tip
 };
 
+// The lines about the pool's shares of the time before a node's own first one, which only its disk and its peers' disks
+// have. The first is said at every start of a program that keeps them, whatever its store holds (`apart`: rows on the disk
+// that this chain does not prove); the others by a node that asks for them, or serves them.
+inline std::string old_shares_line(const BinStore& s, std::uint64_t apart) {
+    return "old shares: at this start: those of " + std::to_string(s.first_leaf()) + " Monero block(s) are older than this "
+           "node's first one: " + std::to_string(s.below_count()) + " read from its disk, " + std::to_string(apart) +
+           " there without a proof, " + std::to_string(s.first_leaf() - s.below_count()) + " to ask for when a window reads them";
+}
+// Where a template is deferred for them, the status word is this one: not the one for a missing Monero block.
+inline constexpr const char* kTemplateOldSharesWord = "waiting for old shares of the pool";
+inline bool waits_for_old_shares(const PathbTemplate& t) {
+    return t.status == TemplateStatus::Defer && t.window.defer == WindowDefer::MissingBucket && t.fetch != Hash32{};
+}
+
 // Why a synced node defers the template on the newest share it holds: Monero rows that share's window or the next share's
 // own parent needs are not here, or their weights are not. Two of these end by themselves, and the owner has nothing to do:
 // a block of a Monero branch that this node's own chain does not go through is not held (the node asks its peers for it),
@@ -114,9 +129,19 @@ struct RowsHeld {
 // for as long as the pool stands; they can be gone when the chain snapshot was used for another pool or by a follow-only
 // node, when the snapshot on the disk is newer than the row weights beside it, or when the node walked from an anchor that
 // is too new. Empty: the template is not deferred, or for another reason.
+// Or no row is missing, but shares of the pool that the next share's window reads: a node that joined later, and whose
+// store does not have them (template_bins). It asks its peers; the text changes with every doubling of what came, not with
+// every bin, for each change of it is a line of the log.
 inline std::string template_rows_reason(const PathbTemplate& t, const RowsHeld& r) {
     if (t.status != TemplateStatus::Defer) return std::string();
     const WindowDefer w = t.window.defer;
+    if (waits_for_old_shares(t)) {
+        std::string l = "the pay window of the next share reads the pool's shares of Monero block " + std::to_string(t.bins_first) +
+                        " and of older ones, and this node does not hold them: it asks every peer it is linked to for them";
+        if (t.bins_got > 0) l += " (those of " + std::to_string(std::bit_floor(t.bins_got)) + " blocks or more came so far)";
+        return l + ". Its miners get work when the last ones are here; only a node that holds the pool's older shares can "
+                   "give them";
+    }
     // make_template looks the next share's own parent up before the window, and that parent's weights after it: its block
     // can be one this node does not hold (named) or its row gone, and it can stand without weights while the window is whole
     const bool before = w == WindowDefer::None && !t.window.ok();

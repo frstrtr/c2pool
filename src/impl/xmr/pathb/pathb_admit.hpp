@@ -1211,7 +1211,8 @@ inline AdmitResult window_defer(const AdmitEnv& env, const TipWindow& tw, const 
                 return r;
             }
             // FC_GETBUCKETS at a bound carrier on the best chain above the bin's seal
-            AdmitResult r = defer(Missing::MissingBucket, row, idx, env.store.best_tip());
+            AdmitResult r = defer(Missing::MissingBucket, row, idx,
+                                  tw.pending ? env.store.best_tip() : env.store.bucket_at(tw.missing_bin));
             r.fetch_bin = tw.missing_bin;
             return r;
         }

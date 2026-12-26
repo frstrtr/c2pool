@@ -536,6 +536,16 @@ int main() {
                                         "owner updates it. Go to your next pool. The shares you found before the change still "
                                         "count",
               "wrong:" + (wrong.empty() ? std::string(" none") : wrong) + " words=" + words);
+        const auto r1 = st.update(false, false, false, false, false, true);
+        const auto r2 = st.update(false, false);
+        const std::string room = S::door_words(S::kNoRoom);
+        check("LS18 a node without room for the pool's chain closes the lane by a cause of its own and says so at the door; the "
+              "lane resumes with the room, and the words for new rules go before",
+              r1.suspend_edge && r1.causes == S::kNoRoom && st.n_no_room == 1 && r2.resume_edge && S::names(r1.causes) == "no-room" &&
+              room == "This pool node has too little free disk to go on with the pool's chain: it gives no work until its owner "
+                      "makes room. Go to your next pool" &&
+              S::door_words(S::kNoRoom | S::kOutdated) == words,
+              "names=" + S::names(r1.causes) + " words=" + room);
     }
     {
         using S = c2pool::v37n::xmr::LaneSuspendState;

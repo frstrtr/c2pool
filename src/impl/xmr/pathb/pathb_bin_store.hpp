@@ -49,7 +49,8 @@
 //                   only from its served bucket (adopt_served, proved against
 //                   the fetch's at), never from the store's placements, which
 //                   lack the pre-x0 ones; a bin below lc(H(x0 - 1)) is held
-//                   only when adopted (adopt_below); a bin the store needs and
+//                   only when adopted (adopt_below, proved against the store's
+//                   own peaks by its siblings); a bin the store needs and
 //                   does not hold is MissingBucket / no seal (DEFER).
 //   claim_fork(f)   a joined store's claimed view at a prefix node f below its
 //                   root (ruling 53, E-100): its records, leaf_count lc(H(f))
@@ -79,6 +80,13 @@
 //   v37s:bleaf:<chain %010u>:<leaf_index %020u>   K_BLEAF
 //     hdr | LeafPayload v1 (96) | u32 n_rows | n_rows x row (160) | u32 n_refs
 //         | n_refs x key_ref (66)
+//   v37s:bbelow:<chain %010u>:<bin %020u>         K_BBELOW 24
+//     K_BLEAF's fields | u32 n | n x sibling[32]
+//   (a bin below a joined store's first leaf, with its siblings, the lowest
+//   first, up to the peak that holds it at that leaf, or further: written in the
+//   adoption's batch and in the batch that takes a bin fetched later; a load
+//   holds a row that the store's own peaks prove; any other stays, but for a
+//   second copy of a bin whose body the tree holds)
 //   One batch per best-chain change (with the carrier record, the caller's):
 //   deletes K_BLHASH / K_BLEAF from lc(fork), writes the new branch's leaves and
 //   K_BMMR. load_lane: K_BMMR.tip == the carrier store's tip; leaf_count ==
@@ -191,6 +199,9 @@ struct SealedBin {
     std::uint64_t sealed_at = 0;  // the fold position on its chain (not a record field)
     std::vector<XmrKeyRef> refs;  // key references of the bucket's identities, ascending by identity
     bool held = true;             // the body (rows, references) is held; the leaf always is (P-38)
+    // A bin below a joined store's first leaf only: its siblings up to the peak that holds it at that leaf, the lowest
+    // first (the store's own peaks prove it with them).
+    std::vector<Hash32> path{};
 };
 
 // ---------------------------------------------------------------------------
@@ -229,6 +240,15 @@ inline bool refs_bound_to_rows(const std::vector<BucketRow>& rows, const std::ve
         prev = id;
     }
     return true;
+}
+// References bound to the rows (refs_bound_to_rows): one for every identity of them.
+inline bool refs_cover_rows(const std::vector<BucketRow>& rows, const std::vector<XmrKeyRef>& refs) {
+    std::set<Hash32> ids;
+    for (const BucketRow& row : rows) {
+        ids.insert(row.miner);
+        if (!(row.owner == kZeroHash)) ids.insert(row.owner);
+    }
+    return ids.size() == refs.size();
 }
 
 // One held carrier: its position, record and what it changed on its chain.
@@ -324,6 +344,7 @@ inline constexpr std::uint8_t kLaneRecSchemaVer = 1;
 inline constexpr std::uint8_t K_BMMR = 11;    // proposed RecordKind ids (S4 registers them)
 inline constexpr std::uint8_t K_BLEAF = 12;
 inline constexpr std::uint8_t K_BLHASH = 13;
+inline constexpr std::uint8_t K_BBELOW = 24;  // 23 is in use by another branch of this program
 
 namespace lane_keys {
 inline std::string chain_fmt(std::uint32_t c) {
@@ -341,6 +362,8 @@ inline std::string blhash_prefix(std::uint32_t c) { return "v37s:blhash:" + chai
 inline std::string bleaf_prefix(std::uint32_t c) { return "v37s:bleaf:" + chain_fmt(c) + ":"; }
 inline std::string blhash(std::uint32_t c, std::uint64_t i) { return blhash_prefix(c) + index_fmt(i); }
 inline std::string bleaf(std::uint32_t c, std::uint64_t i) { return bleaf_prefix(c) + index_fmt(i); }
+inline std::string bbelow_prefix(std::uint32_t c) { return "v37s:bbelow:" + chain_fmt(c) + ":"; }
+inline std::string bbelow(std::uint32_t c, std::uint64_t bin) { return bbelow_prefix(c) + index_fmt(bin); }
 // The leaf index of a key under prefix (20 decimal digits), nullopt otherwise.
 inline std::optional<std::uint64_t> index_of(const std::string& key, const std::string& prefix) {
     if (key.size() != prefix.size() + 20 || key.compare(0, prefix.size(), prefix) != 0) return std::nullopt;
@@ -382,6 +405,8 @@ struct Writer {
     void u32(std::uint32_t x) {
         for (int i = 0; i < 4; ++i) s.push_back(static_cast<char>((x >> (8 * i)) & 0xffu));
     }
+    // The length of a list, which its own rule keeps far below 2^32.
+    void count(std::size_t n) { u32(static_cast<std::uint32_t>(n)); }
     void u64(std::uint64_t x) {
         for (int i = 0; i < 8; ++i) s.push_back(static_cast<char>((x >> (8 * i)) & 0xffu));
     }
@@ -467,7 +492,7 @@ inline std::string encode_bmmr(const BmmrHead& h) {
     w.u64(h.b0);
     w.u64(h.leaf_count);
     w.bytes(h.root);
-    w.u32(static_cast<std::uint32_t>(h.peaks.size()));
+    w.count(h.peaks.size());
     for (const Hash32& p : h.peaks) w.bytes(p);
     w.u64(h.tip_pos);
     w.bytes(h.tip_id);
@@ -515,29 +540,27 @@ inline constexpr std::size_t kBucketRowBytes = 160;
 inline constexpr std::size_t kLeafPayloadBytes = 96;
 inline constexpr std::size_t kKeyRefRecordBytes = 2 + 2 * kHashBytes;  // kind | len | spend | view
 
-inline std::string encode_bleaf(const SealedBin& sb) {
-    lane_rec::Writer w;
-    w.hdr(K_BLEAF);
+namespace lane_rec {
+
+// A sealed bin's body: the fields of K_BLEAF after its head.
+inline void put_bin(Writer& w, const SealedBin& sb) {
     w.bytes(leaf_payload_bytes(sb.bucket));
-    w.u32(static_cast<std::uint32_t>(sb.bucket.rows.size()));
+    w.count(sb.bucket.rows.size());
     for (const BucketRow& r : sb.bucket.rows) w.bytes(bucket_row_bytes(r));
-    w.u32(static_cast<std::uint32_t>(sb.refs.size()));
+    w.count(sb.refs.size());
     for (const XmrKeyRef& ref : sb.refs) {
         w.u8(kPayeeKindXmrStd);
         w.u8(static_cast<std::uint8_t>(2 * kHashBytes));
         w.bytes(ref.spend);
         w.bytes(ref.view);
     }
-    return w.s;
 }
 
-// K_BLEAF decoder: counts bounded by the bytes left before allocating; the
-// bucket consistent with its rows; bin_lo == b0 + leaf_index; references
-// strictly ascending by identity = xmr_identity_key(ref), each identity one of
-// the bucket's row identities.
-inline std::optional<SealedBin> decode_bleaf(const std::string& v, std::uint64_t leaf_index, std::uint64_t b0) {
-    lane_rec::Reader r(v);
-    if (!lane_rec::read_hdr(r, K_BLEAF)) return std::nullopt;
+// Reads what put_bin wrote (not its end). Counts bounded by the bytes left
+// before allocating; the bucket consistent with its rows; references strictly
+// ascending by identity = xmr_identity_key(ref), each identity one of the
+// bucket's row identities.
+inline std::optional<SealedBin> take_bin(Reader& r) {
     SealedBin sb;
     L1Bucket& b = sb.bucket;
     b.bin_lo = r.u64();
@@ -566,11 +589,54 @@ inline std::optional<SealedBin> decode_bleaf(const std::string& v, std::uint64_t
         ref.spend = r.bytes<kHashBytes>();
         ref.view = r.bytes<kHashBytes>();
     }
-    if (!r.done()) return std::nullopt;
-    if (!bucket_consistent(b)) return std::nullopt;
-    if (b.bin_lo < b0 || b.bin_lo - b0 != leaf_index) return std::nullopt;
+    if (!r.ok || !bucket_consistent(b)) return std::nullopt;
     if (!refs_bound_to_rows(b.rows, sb.refs)) return std::nullopt;
     sb.leaf = mmr_leaf_of(b);
+    return sb;
+}
+
+}  // namespace lane_rec
+
+inline std::string encode_bleaf(const SealedBin& sb) {
+    lane_rec::Writer w;
+    w.hdr(K_BLEAF);
+    lane_rec::put_bin(w, sb);
+    return w.s;
+}
+
+// K_BLEAF decoder: the bin (take_bin) and nothing after it; bin_lo == b0 + leaf_index.
+inline std::optional<SealedBin> decode_bleaf(const std::string& v, std::uint64_t leaf_index, std::uint64_t b0) {
+    lane_rec::Reader r(v);
+    if (!lane_rec::read_hdr(r, K_BLEAF)) return std::nullopt;
+    std::optional<SealedBin> sb = lane_rec::take_bin(r);
+    if (!sb || !r.done()) return std::nullopt;
+    if (sb->bucket.bin_lo < b0 || sb->bucket.bin_lo - b0 != leaf_index) return std::nullopt;
+    return sb;
+}
+
+// A bin below a joined store's first leaf, with its siblings (SealedBin::path).
+inline std::string encode_bbelow(const SealedBin& sb) {
+    lane_rec::Writer w;
+    w.hdr(K_BBELOW);
+    lane_rec::put_bin(w, sb);
+    w.count(sb.path.size());
+    for (const Hash32& h : sb.path) w.bytes(h);
+    return w.s;
+}
+
+// K_BBELOW decoder: the bin its key names, a reference for every identity of its rows (the leaf does not cover them, and
+// no peer is asked for one alone), the siblings, nothing after them. Whether they prove it: BinStore::adopt_below.
+inline std::optional<SealedBin> decode_bbelow(const std::string& v, std::uint64_t bin) {
+    lane_rec::Reader r(v);
+    if (!lane_rec::read_hdr(r, K_BBELOW)) return std::nullopt;
+    std::optional<SealedBin> sb = lane_rec::take_bin(r);
+    if (!sb || sb->bucket.bin_lo != bin) return std::nullopt;
+    if (!refs_cover_rows(sb->bucket.rows, sb->refs)) return std::nullopt;
+    const std::uint32_t n = r.u32();
+    if (!r.ok || n > r.remaining() / kHashBytes) return std::nullopt;
+    sb->path.resize(n);
+    for (Hash32& h : sb->path) h = r.bytes<kHashBytes>();
+    if (!r.done()) return std::nullopt;
     return sb;
 }
 
@@ -755,12 +821,81 @@ public:
         return served_.emplace(sb.bucket.bin_lo, sb).second;
     }
     // A joined store: the bucket of a bin below its first leaf (c_x0's
-    // prefix), proved by the caller against a carrier's root.
-    bool adopt_below(const SealedBin& sb) {
+    // prefix), from a peer or from the own disk. Its siblings (SealedBin::path,
+    // of a proof at the first leaf's count or at any later one) must give the
+    // store's own peak there; those above that peak are cut off. Every branch
+    // this store can follow forks above its root and has these peaks, so a bin
+    // held here is right on all of them. One that is not taken stays as it was
+    // with the caller.
+    bool adopt_below(SealedBin&& sb) {
         if (sb.bucket.bin_lo < b0_ || sb.bucket.bin_lo - b0_ >= lc0_ || !bucket_consistent(sb.bucket)) return false;
         if (sb.leaf != mmr_leaf_of(sb.bucket)) return false;
-        below_[sb.bucket.bin_lo] = sb;
+        const std::uint64_t i = sb.bucket.bin_lo - b0_;
+        const std::optional<unsigned> k = mmr_peak_height(i, lc0_);
+        const std::optional<std::vector<Hash32>> pk = mmr_.prefix_peaks(lc0_);
+        if (!k || !pk) return false;
+        std::vector<Hash32> path = sb.path;
+        if (path.size() > *k) path.resize(*k);
+        if (!mmr_leaf_under_peaks(sb.leaf, i, path, lc0_, *pk)) return false;
+        sb.path = std::move(path);
+        const std::uint64_t bin = sb.bucket.bin_lo;
+        below_[bin] = std::move(sb);
         return true;
+    }
+    // The bin lies below a joined store's first leaf (the tree holds no leaf there).
+    bool below_first_leaf(std::uint64_t bin) const noexcept { return bin >= b0_ && bin - b0_ < lc0_; }
+    // Such a bin held whole; nullptr: not held.
+    const SealedBin* below(std::uint64_t bin) const {
+        const auto it = below_.find(bin);
+        return it == below_.end() ? nullptr : &it->second;
+    }
+    // These are held no more.
+    void drop_below(const std::set<std::uint64_t>& bins) {
+        for (const std::uint64_t bin : bins) below_.erase(bin);
+    }
+    // How many of them are held.
+    std::size_t below_count() const noexcept { return below_.size(); }
+    // The nodes of the tree under the peaks at the first leaf that the bins held there show, by (height, index).
+    std::map<std::pair<std::size_t, std::uint64_t>, Hash32> below_nodes() const {
+        std::map<std::pair<std::size_t, std::uint64_t>, Hash32> out;
+        for (const auto& [bin, sb] : below_) {
+            std::uint64_t j = bin - b0_;
+            Hash32 h = sb.leaf;
+            for (std::size_t k = 0; k < sb.path.size(); ++k) {
+                const Hash32& sib = sb.path[k];
+                out.emplace(std::pair{k, j}, h);
+                out.emplace(std::pair{k, j ^ 1u}, sib);
+                h = mmr_fold_up(h, j, {sib});
+                j >>= 1;
+            }
+        }
+        return out;
+    }
+    // The siblings of leaf i up to the peak over it at the first leaf, the lowest first, as far as they are known: each one
+    // that the bins held there show (`shown`: below_nodes), else that of `own`, else a node of another store's tree.
+    std::vector<Hash32> siblings_known(const std::map<std::pair<std::size_t, std::uint64_t>, Hash32>& shown, std::uint64_t i,
+                                       const std::vector<Hash32>& own, const BinMmr* tree = nullptr) const {
+        std::vector<Hash32> path;
+        const std::size_t height = mmr_peak_height(i, lc0_).value_or(0);
+        for (std::size_t k = 0; k < height; ++k) {
+            const std::uint64_t j = (i >> k) ^ 1u;
+            std::optional<Hash32> sib;
+            if (const auto it = shown.find(std::pair{k, j}); it != shown.end()) sib = it->second;
+            else if (k < own.size()) sib = own[k];
+            else if (tree != nullptr) sib = tree->stored(k, j);
+            if (!sib) break;
+            path.push_back(*sib);
+        }
+        return path;
+    }
+    // The row of a bin held below the first leaf.
+    void write_below(LaneBatch& out, std::uint64_t bin) const {
+        if (const SealedBin* sb = below(bin)) out.put(lane_keys::bbelow(chain_id_, bin), encode_bbelow(*sb));
+    }
+    // The rows of all of them, but for those in `written`.
+    void write_all_below(LaneBatch& out, const std::set<std::uint64_t>& written = {}) const {
+        for (const auto& [bin, sb] : below_)
+            if (written.count(bin) == 0) write_below(out, bin);
     }
     // A joined store (ruling 53, E-100): the claimed view at the prefix node `id`
     // at position pos below the root, from the reply to its S(f) fetch: the
@@ -839,6 +974,21 @@ public:
     std::uint64_t base_pos() const noexcept {
         const std::uint64_t by_depth = tip_pos() > j_ ? tip_pos() - j_ : 0;
         return std::max(by_depth, floor_);
+    }
+    // The carrier of the best chain to ask a sealed bin at: the deepest one above the journal's base whose leaf count (its
+    // parent's chain's) covers the bin. A peer answers only for a carrier of its own best chain, and the deeper one lies,
+    // the more peers have it there, also when the pool has left this node's tip. None above the base: the best tip.
+    Hash32 bucket_at(std::uint64_t bin) const {
+        std::uint64_t lo = base_pos() + 1, hi = tip_pos();
+        if (bin < b0_ || lo > hi || lo - 1 < off_) return best_tip();
+        while (lo < hi) {
+            const std::uint64_t mid = lo + (hi - lo) / 2;
+            if (bin_leaf_count(records_[mid - 1 - off_], b0_, p_.open_bins) > bin - b0_)
+                hi = mid;
+            else
+                lo = mid + 1;
+        }
+        return best_at(lo).value_or(best_tip());
     }
     // A side branch forking at `fork` is read and written (view horizon).
     bool fork_in_view(std::uint64_t fork) const noexcept {
@@ -1285,7 +1435,7 @@ private:
     std::uint64_t lc0_ = 0;       // the first leaf the MMR holds (0; a joined store: lc(H(x0 - 1)))
     std::optional<std::uint64_t> adopt_bound_;      // a joined store: H(x0 - 1) + Fresh
     std::map<std::uint64_t, SealedBin> served_;     // bins <= the adopt bound, from their served buckets
-    std::map<std::uint64_t, SealedBin> below_;      // bins below lc0_, adopted on demand
+    std::map<std::uint64_t, SealedBin> below_;      // bins below lc0_, adopted on demand or from their rows (K_BBELOW)
     std::map<std::uint64_t, std::vector<Hash32>> claimed_peaks_;  // claim_fork: leaf count -> peaks (below lc0_)
     std::uint64_t entry_floor_ = 0;  // placements of bins below it are not held (P-37)
 

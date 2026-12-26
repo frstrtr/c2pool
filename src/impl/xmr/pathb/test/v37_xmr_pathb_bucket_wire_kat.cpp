@@ -30,8 +30,9 @@
 //           for a range of buffers.
 //   serving `at` off the best chain, unknown, without S -> n = 0 (no strike);
 //           an ancestor of the tip served; a prefix up to the first bin
-//           without its references; a joiner's prefix MMR serves only leaves
-//           after its prefix; the per-peer budget (in flight, bytes per minute).
+//           without its references; a joiner's prefix MMR serves the leaves
+//           after its prefix, and older ones by the siblings kept with their
+//           bodies; the per-peer budget (in flight, bytes per minute).
 //   refuse  refuse() resets the server's pending S: a server refused after an
 //           accepted frame is struck once and none of its S is adopted.
 //   P-48    a request over 2,000 bins at max_bytes = one frame: a prefix of
@@ -949,7 +950,8 @@ void serving_vectors() {
     check(pb::serve_buckets(q.s, qq1, kS, kFrame, kNoServeCap).at(0) == pb::encode_buckets_not_served(kChain, qat),
           "... and alone it is not served");
 
-    // a joiner's prefix MMR (from the peaks of 3 leaves) serves only the leaves appended after it;
+    // a joiner's prefix MMR (from the peaks of 3 leaves) serves the leaves appended after it, and an older one whose body
+    // has its siblings up to the peak it was under among the 3 (leaf 2 is such a peak itself);
     // at = c5, whose header commits leaf_count(tip(c5)) = 4 leaves
     ChainA ax;
     ax.extend();
@@ -963,9 +965,58 @@ void serving_vectors() {
     src.mmr = &pre;
     src.bucket = [&tip](std::uint64_t bin) { return tip.bucket(bin); };
     src.s_parent = kS;
-    const pb::GetBuckets j1{kChain, ax.s.best_tip(), kB0 + 2, kB0 + 3};
-    check(pb::serve_buckets_from(src, j1, kFrame, kNoServeCap).at(0) == pb::encode_buckets_not_served(kChain, j1.at),
-          "a prefix MMR of 3 leaves does not serve leaf 2");
+    const std::vector<std::vector<std::uint8_t>> none{pb::encode_buckets_not_served(kChain, ax.s.best_tip())};
+    const auto served = [&](const pb::BucketServeSource& from, std::uint64_t lo) {
+        return pb::serve_buckets_from(from, pb::GetBuckets{kChain, ax.s.best_tip(), kB0 + lo, kB0 + 3}, kFrame, kNoServeCap);
+    };
+    pb::BucketServeSource whole_mmr = src;
+    whole_mmr.mmr = &full;
+    check(served(src, 0) == none && served(src, 1) == none && served(whole_mmr, 0) != none,
+          "a prefix MMR of 3 leaves does not serve leaf 0 or 1 whose siblings were not kept");
+    check(served(src, 2) == served(whole_mmr, 2), "... and serves leaf 2, a peak among the 3, as the whole MMR does");
+    const auto path_of = [](const pb::BinMmr& m, std::uint64_t i, std::uint64_t n) {
+        const pb::MmrProof pr = *m.prefix_proof(i, n);
+        std::vector<pb::Hash32> p;
+        for (const auto& step : pr.path) p.push_back(step.first);
+        return p;
+    };
+    std::map<std::uint64_t, pb::SealedBin> kept;
+    for (std::uint64_t i = 0; i < 4; ++i) {
+        pb::SealedBin sb = *tip.bucket(kB0 + i);
+        sb.path = i < 3 ? path_of(full, i, 3) : std::vector<pb::Hash32>{};
+        kept.emplace(kB0 + i, std::move(sb));
+    }
+    pb::BucketServeSource older = src;
+    older.bucket = [&kept](std::uint64_t bin) -> const pb::SealedBin* {
+        const auto it = kept.find(bin);
+        return it == kept.end() ? nullptr : &it->second;
+    };
+    check(served(older, 0) == served(whole_mmr, 0), "... and with their siblings all of them, byte for byte as the whole MMR does");
+    kept.at(kB0).path.at(0)[0] ^= 1;
+    check(served(older, 0) == none, "... but not a body whose siblings do not give the peak");
+    {  // every leaf older than a prefix MMR's first, at every later leaf count: its path is the whole MMR's
+        pb::BinMmr all;
+        std::vector<pb::SealedBin> sbs(40);
+        for (std::uint64_t i = 0; i < sbs.size(); ++i) {
+            sbs[i].bucket = keyed_bin(kB0 + i, {{ka, 18180 + i}});
+            sbs[i].leaf = pb::mmr_leaf_of(sbs[i].bucket);
+            all.append(sbs[i].leaf);
+        }
+        std::uint64_t cases = 0, same = 0;
+        for (std::uint64_t n0 = 1; n0 <= 24; ++n0) {
+            pb::BinMmr from = *pb::BinMmr::from_peaks(n0, *all.prefix_peaks(n0));
+            for (std::uint64_t i = n0; i < sbs.size(); ++i) from.append(sbs[i].leaf);
+            for (std::uint64_t i = 0; i < n0; ++i) {
+                pb::SealedBin sb = sbs[i];
+                sb.path = path_of(all, i, n0);
+                for (std::uint64_t n = n0; n <= sbs.size(); ++n, ++cases)
+                    if (pb::bw_detail::older_path(from, sb, i, n) == std::optional(path_of(all, i, n))) ++same;
+            }
+        }
+        check(cases == 7400 && same == cases, "the path of a leaf older than the prefix, from its kept siblings and the "
+                                              "prefix MMR's nodes, is the whole MMR's (" + std::to_string(same) + " of " +
+                                                      std::to_string(cases) + ")");
+    }
     const pb::GetBuckets j2{kChain, ax.s.best_tip(), kB0 + 3, kB0 + 3};
     pb::BucketsAssembly ja(j2, kB0, F, kFrame);
     const pb::FrameOutcome jo = ja.add_frame(kServerA, pb::serve_buckets_from(src, j2, kFrame, kNoServeCap).at(0),

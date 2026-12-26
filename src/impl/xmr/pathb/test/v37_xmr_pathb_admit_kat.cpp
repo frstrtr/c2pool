@@ -2144,7 +2144,12 @@ void rows_more() {
         n.windows = pb::WindowCache{};
         const pb::AdmitResult a = pb::admit_receipt(n.env(), bytes_of(r), pb::Role::Pending);
         const pb::LaneView fv = n.store.view_at(a.fetch);
-        check(deferred(a, Missing::MissingBucket) && a.fetch == n.store.best_tip() && fv.ok() && fv.fork_pos() == fv.pos()
+        const pb::CarrierNode* at = n.tree.find(a.fetch);
+        const pb::CarrierNode* under = at != nullptr ? n.tree.find(at->parent) : nullptr;
+        check(under != nullptr && a.fetch == n.store.bucket_at(a.fetch_bin)
+                      && pb::bin_leaf_count(under->H, kLaneB0, n.P.open_bins) > a.fetch_bin - kLaneB0,
+              "row 26: ... one whose committed leaves have the bin");
+        check(deferred(a, Missing::MissingBucket) && fv.ok() && fv.fork_pos() == fv.pos()
                       && n.tree.find(a.fetch) != nullptr && n.tree.find(a.fetch)->verified && a.strike == 0,
               "row 26: a bucket body not held -> DEFER + FC_GETBUCKETS at a bound carrier on the best chain (" + desc(a) + ")");
         (void)P;
