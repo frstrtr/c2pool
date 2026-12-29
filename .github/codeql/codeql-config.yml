@@ -1,0 +1,47 @@
+name: "c2pool CodeQL configuration"
+
+# Read by .github/workflows/codeql-analysis.yml (init, config-file). The query
+# suite, security-and-quality, is chosen there. This file says which sources
+# and which queries are left out of the report. No query with a security
+# severity is left out.
+
+paths-ignore:
+  # Tests, their fixtures and stand-alone checks. Nothing here is linked into
+  # a program that is released.
+  - '**/test/**'
+  - '**/tests/**'
+  - '**/*_test.cpp'
+  - '**/*_kat.cpp'
+  - '**/test_*.cpp'
+  - '**/test_*.py'
+
+  # Prototypes and records. No target of the main build uses them.
+  - 'archive/**'
+  - 'proto/**'
+  - 'proofs-fa758340/**'
+
+  # Unmodified copies of other projects' sources. Copies that carry changes of
+  # ours, such as src/btclibs and src/impl/dash/coin/vendor, stay in.
+  - 'src/impl/ltc/third_party/**'
+  - 'src/impl/xmr/third_party/**'
+  - 'src/impl/xmr/coin/vendor/**'
+  - 'src/impl/dgb/crypto/digibyte/**'
+
+query-filters:
+  # Style and documentation only.
+  - exclude:
+      id:
+        - cpp/short-global-name
+        - cpp/unused-static-variable
+        - cpp/poorly-documented-function
+        - cpp/use-of-goto
+
+  # The C++ code is read without a build (build-mode: none). Where a type or a
+  # macro of a library is unknown, these queries take a declaration for an
+  # expression or a label for a bit field.
+  - exclude:
+      id:
+        - cpp/useless-expression
+        - cpp/dead-code-goto
+        - cpp/constant-comparison
+        - cpp/ambiguously-signed-bit-field

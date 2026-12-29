@@ -324,6 +324,7 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
           queries: security-and-quality
+          config-file: ./.github/codeql/codeql-config.yml
           # Empty on github-hosted forks -> init falls back to default download.
           tools: ${{ env.CODEQL_TOOLS }}
 
