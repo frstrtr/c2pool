@@ -4,17 +4,12 @@ name: "c2pool CodeQL configuration"
 # suite, security-and-quality, is chosen there. This file says which sources
 # and which queries are left out of the report. No query with a security
 # severity is left out.
+#
+# Tests are not named here: they are analysed like every other source, because
+# many headers are reached through them. The workflow leaves the results that
+# lie in a test out of the report before it is uploaded.
 
 paths-ignore:
-  # Tests, their fixtures and stand-alone checks. Nothing here is linked into
-  # a program that is released.
-  - '**/test/**'
-  - '**/tests/**'
-  - '**/*_test.cpp'
-  - '**/*_kat.cpp'
-  - '**/test_*.cpp'
-  - '**/test_*.py'
-
   # Prototypes and records. No target of the main build uses them.
   - 'archive/**'
   - 'proto/**'
@@ -35,13 +30,19 @@ query-filters:
         - cpp/unused-static-variable
         - cpp/poorly-documented-function
         - cpp/use-of-goto
+        - cpp/array-in-interface
+        - cpp/commented-out-code
+        - cpp/large-parameter
+        - cpp/trivial-switch
 
   # The C++ code is read without a build (build-mode: none). Where a type or a
   # macro of a library is unknown, these queries take a declaration for an
-  # expression or a label for a bit field.
+  # expression, a label for a bit field or a statement inside a function for a
+  # global variable.
   - exclude:
       id:
         - cpp/useless-expression
         - cpp/dead-code-goto
         - cpp/constant-comparison
         - cpp/ambiguously-signed-bit-field
+        - cpp/local-variable-hides-global-variable

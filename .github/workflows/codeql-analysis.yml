@@ -448,10 +448,80 @@ jobs:
         timeout-minutes: 120
         with:
           category: "/language:${{ matrix.language }}"
+          # The two steps below take the result file from here, leave out the
+          # results that lie in a test and upload the rest. failure-only is the
+          # action's own setting for that: it uploads by itself only when the
+          # analysis fails.
+          upload: failure-only
+          output: ${{ runner.temp }}/codeql-results
           # threads/ram are left to the action's auto-sizing for the hosted
           # runner (all vCPUs, total RAM minus the system reserve). The former
           # self-hosted caps (12 threads / 20000 MB) would exceed the hosted
           # runner's RAM, and an explicit ram of 0 is rejected by the action.
+
+      # Tests, their fixtures and stand-alone checks are analysed, because many
+      # headers are reached through them, but nothing in them is linked into a
+      # program that is released. A result counts as lying in a test by the
+      # path of its first location. The step fails, and nothing is uploaded,
+      # when there is not exactly one result file, when it cannot be read, or
+      # when a run over the whole repository (push, schedule) holds no result.
+      # A pull request's run reports only on the lines that it changes, so
+      # there an empty result is a normal one.
+      - name: Leave results in tests out of the report
+        shell: bash
+        env:
+          RESULTS: ${{ runner.temp }}/codeql-results
+          EVENT: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, re, sys
+
+          TEST = re.compile(r'(^|/)(tests?/|[^/]*_(test|kat)\.cpp$|test_[^/]*\.(cpp|py)$)')
+
+          def stop(why):
+              sys.exit('::error::' + why)
+
+          files = glob.glob(os.path.join(os.environ['RESULTS'], '*.sarif'))
+          if len(files) != 1:
+              stop(f'{len(files)} result files, wanted 1')
+          name = os.path.basename(files[0])
+          try:
+              with open(files[0], encoding='utf-8') as f:
+                  report = json.load(f)
+              runs = report['runs']
+              read = left = 0
+              for run in runs:
+                  tool = run['tool']
+                  if tool['driver']['name'] != 'CodeQL':
+                      stop(f'{name}: a run of another tool')
+                  if not any(t.get('rules') for t in [tool['driver'], *tool.get('extensions', [])]):
+                      stop(f'{name}: a run without queries')
+                  kept = []
+                  for r in run['results']:
+                      places = r.get('locations') or []
+                      path = places[0]['physicalLocation']['artifactLocation']['uri'] if places else ''
+                      if not TEST.search(path):
+                          kept.append(r)
+                  read += len(run['results'])
+                  left += len(kept)
+                  run['results'] = kept
+          except (OSError, ValueError, KeyError, TypeError, IndexError) as e:
+              stop(f'{name} cannot be read: {type(e).__name__} {e}')
+          if not runs:
+              stop(f'{name}: no run in it')
+          if read == 0 and os.environ['EVENT'] != 'pull_request':
+              stop(f'{name}: no result in a run over the whole repository')
+          with open(files[0] + '.new', 'w', encoding='utf-8') as f:
+              json.dump(report, f)
+          os.replace(files[0] + '.new', files[0])
+          print(f'{name}: {read} results read, {read - left} in tests left out, {left} left')
+          PY
+
+      - name: Upload the report
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ runner.temp }}/codeql-results
+          category: "/language:${{ matrix.language }}"
 
       # Steady-state disk hygiene on the VM905 self-hosted runners: drop the
       # checkout payload and _temp, keep _actions/_tool/_update. Always runs.
