@@ -35,6 +35,9 @@ Usage:
     python3 explorer.py --rpc-host 127.0.0.1 --rpc-port 9998 \
                         --rpc-user user --rpc-pass pass [--web-port 8888]
 
+    # The same, with the login read from the daemon's conf file:
+    python3 explorer.py --rpc-host 127.0.0.1 --rpc-port 9998 --rpc-conf FILE
+
     # Or name the coin explicitly:
     python3 explorer.py --coin dash --rpc-host 127.0.0.1 --rpc-port 9998 \
                         --rpc-user user --rpc-pass pass
@@ -2420,6 +2423,22 @@ def _read_cookie(path):
     return None, None
 
 
+def _read_rpc_conf(path):
+    """rpcuser, rpcpassword and rpcport (0: none) of a bitcoin.conf-style file."""
+    conf = {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            key, _, value = line.split("#", 1)[0].partition("=")
+            if value.strip():
+                conf[key.strip()] = value.strip()
+    if not conf.get("rpcuser") or not conf.get("rpcpassword"):
+        raise ValueError("no rpcuser and rpcpassword")
+    port = conf.get("rpcport", "0")
+    if not (port.isascii() and port.isdigit() and int(port) < 65536):
+        raise ValueError("rpcport is not a port number")
+    return conf["rpcuser"], conf["rpcpassword"], int(port)
+
+
 def _build_rpc(host, port, user, password, cookie, label):
     if cookie:
         cu, cp = _read_cookie(cookie)
@@ -2454,6 +2473,9 @@ def main():
     parser.add_argument("--rpc-port", type=int, default=None, help="Coin daemon RPC port")
     parser.add_argument("--rpc-user", default=None, help="Coin daemon RPC user")
     parser.add_argument("--rpc-pass", default=None, help="Coin daemon RPC password")
+    parser.add_argument("--rpc-conf", default=None,
+                        help="bitcoin.conf-style file to read rpcuser, rpcpassword and rpcport from, so the "
+                             "password is not on the command line (--rpc-user/--rpc-pass and --rpc-port win)")
     parser.add_argument("--rpc-cookie", default=None, help="Path to a bitcoin-style .cookie file (overrides user/pass)")
     parser.add_argument("--c2pool", default=None, help="c2pool explorer API URL (e.g. http://127.0.0.1:8080/api/explorer)")
     parser.add_argument("--c2pool-token-file", default=None, metavar="FILE",
@@ -2509,6 +2531,8 @@ def main():
 
     # Generic mode is selected when any of --coin/--rpc-host/--c2pool is given.
     generic_mode = bool(args.coin or args.rpc_host or args.c2pool)
+    if args.rpc_conf is not None and (args.c2pool or not generic_mode):
+        parser.error("--rpc-conf needs --coin or --rpc-host, without --c2pool")
 
     if generic_mode:
         coin_id = resolve_coin_id(args.coin)
@@ -2530,6 +2554,14 @@ def main():
             host = args.rpc_host or "127.0.0.1"
             user = args.rpc_user
             password = args.rpc_pass
+            if args.rpc_conf is not None:
+                try:
+                    conf_user, conf_pass, conf_port = _read_rpc_conf(args.rpc_conf)
+                except (OSError, ValueError) as e:
+                    parser.error("bad value: --rpc-conf %s (%s)" % (args.rpc_conf, e))
+                if user is None and password is None:
+                    user, password = conf_user, conf_pass
+                args.rpc_port = args.rpc_port or conf_port
             # Auto-detect coin (and thus default port) from the daemon if needed.
             if not coin_id:
                 # A probe client on the given port to read subversion/genesis.
