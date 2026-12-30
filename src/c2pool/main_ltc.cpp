@@ -2811,13 +2811,11 @@ int main(int argc, char* argv[]) {
     if (!payout_address.empty() && node_owner_address.empty() && node_owner_fee > 0.0)
         node_owner_address = payout_address;
 
-    // --solo / --custodial build their jobs on the global coinbase, which has
-    // no extranonce slot without a ref_hash: the miners' 8 extranonce bytes
-    // land after the last output and every block they find is invalid
-    // (bad-txnmrklroot; shares are still accepted, so nothing shows it).
-    // Refused until that is fixed, before anything binds.
+    // --solo / --custodial build their jobs on the global coinbase. No block
+    // built on it has been tested against a daemon: refused until one has,
+    // before anything binds.
     if (solo_mode || custodial_mode) {
-        const char* msg = "--solo/--custodial are not supported in this release: blocks would be invalid; use pool mode";
+        const char* msg = "--solo/--custodial are not supported in this release: their blocks are untested; use pool mode";
         LOG_ERROR << msg;
         std::cerr << msg << std::endl;
         return 1;
