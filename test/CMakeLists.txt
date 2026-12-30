@@ -2264,5 +2264,16 @@ if (BUILD_TESTING AND GTest_FOUND)
         set_tests_properties(monitor_dash_watch_selftest PROPERTIES
             TIMEOUT 60 LABELS "dash;monitor;python")
     endif()
+
+    # explorer/explorer.py --rpc-conf: the daemon login read from a conf file.
+    # Stdlib python3, no build target.
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME explorer_rpc_conf_selftest
+                 COMMAND ${Python3_EXECUTABLE} -I -B
+                         ${CMAKE_SOURCE_DIR}/explorer/test_explorer_rpc_conf.py)
+        set_tests_properties(explorer_rpc_conf_selftest PROPERTIES
+            TIMEOUT 60 LABELS "explorer;python")
+    endif()
 endif()
 
