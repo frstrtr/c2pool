@@ -1858,6 +1858,7 @@ void NodeImpl::stop_for_teardown()
     // the won-block sink, the stratum work refresh). The node must not reach
     // them once the entrypoint starts destroying them.
     m_block_broadcaster = nullptr;
+    clear_found_block_recorder();
     m_tracker.m_on_block_found = nullptr;
     m_on_best_share_changed = nullptr;
     m_on_bestblock = nullptr;

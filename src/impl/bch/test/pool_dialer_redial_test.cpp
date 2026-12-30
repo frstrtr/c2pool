@@ -6,7 +6,7 @@
 // Before the fix bch::NodeImpl had no connect_failed() override and its Node
 // was a stack object, so core::Factory dropped the failure signal: a dial that
 // failed left the address in m_pending_outbound for the life of the process and
-// it was never dialed again (the 92.53.224.27:9349 addnode on contabo).
+// it was never dialed again (an addnode peer of a live node).
 //
 //   ConnectFailedClearsPending          FAILS before the fix
 //   PinIsDialedAtOnceAndBacksOff        FAILS before the fix (no pins)
@@ -23,6 +23,9 @@
 //                                       that connects on ::1 (not the first IPv4
 //                                       the resolver memo keeps), drops, and must
 //                                       still be redialed
+//   ConfiguredNodeBindsTheBlockHook     the program's node (NodeImpl(ctx, config))
+//                                       binds the tracker's block-found hook and
+//                                       teardown drops it
 //   TeardownJoinsComputeAndDetaches     FAILS before the fix: a won-block call in
 //                                       flight finishes before teardown returns,
 //                                       none can follow it
@@ -435,6 +438,25 @@ void HostnamePinLandsOnAnotherAddress()
     ioc.poll();
 }
 
+// The program's node (NodeImpl(ctx, config)) binds the tracker's block-found
+// hook (wire_block_found_hook) and drops it at teardown. Without the hook a
+// won block is neither relayed nor shown in Recent Blocks.
+void ConfiguredNodeBindsTheBlockHook()
+{
+    PrivateDataDir dir;
+    bch::Config config("bch");
+    boost::asio::io_context ioc;
+    {
+        LiveNode node(&ioc, &config);
+        CHECK(static_cast<bool>(node.tracker().m_on_block_found),
+              "the configured node binds the tracker's block-found hook");
+        node.stop_for_teardown();
+        CHECK(!node.tracker().m_on_block_found, "teardown drops the hook");
+    }
+    ioc.restart();
+    ioc.poll();
+}
+
 void TeardownJoinsComputeAndDetaches()
 {
     PrivateDataDir dir;
@@ -454,6 +476,7 @@ void TeardownJoinsComputeAndDetaches()
         node.fire_broadcaster();
     });
     started.get_future().wait();
+    CHECK(static_cast<bool>(node.tracker().m_on_block_found), "the node binds the tracker's block-found hook");
     std::thread releaser([&release] {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         release.set_value();
@@ -720,6 +743,7 @@ int run_pool_dialer_redial_checks()
     run_case("UnmanagedNodeNeverHearsTheFailure", UnmanagedNodeNeverHearsTheFailure);
     run_case("SharedNodeRedialsAfterRefusedDial", SharedNodeRedialsAfterRefusedDial);
     run_case("HostnamePinLandsOnAnotherAddress", HostnamePinLandsOnAnotherAddress);
+    run_case("ConfiguredNodeBindsTheBlockHook", ConfiguredNodeBindsTheBlockHook);
     run_case("TeardownJoinsComputeAndDetaches", TeardownJoinsComputeAndDetaches);
     run_case("StandupTearsDownBeforeTheDaemon", StandupTearsDownBeforeTheDaemon);
     run_case("PinRefusedStillReachesAGossipedPeer", PinRefusedStillReachesAGossipedPeer);

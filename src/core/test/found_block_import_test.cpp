@@ -555,6 +555,38 @@ TEST(FoundBlockImport, PlainHashListImports)
     EXPECT_FALSE(fbi::parse("[{\"hash\": ").error.empty());
 }
 
+// A miner is kept when it looks like an address: letters and digits, or a
+// CashAddr with its own prefix, which is kept without the prefix and in lower
+// case. Anything else is dropped; the row stays.
+TEST(FoundBlockImport, MinerKeepsACashAddrWithoutItsPrefix)
+{
+    const std::string bare = "qpwehj6evdqlsujt45jzdzqmw2y8ahylugpxvfjkfr";
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {kMinerA, kMinerA},
+        {bare, bare},
+        {"bitcoincash:" + bare, bare},
+        {"bchtest:" + bare, bare},
+        {"bchreg:" + bare, bare},
+        {"BITCOINCASH:QPWEHJ6EVDQLSUJT45JZDZQMW2Y8AHYLUGPXVFJKFR", bare},
+        {"bitcoincash:", ""},
+        {":" + bare, ""},
+        {"litecoin:" + bare, ""},
+        {"ecash:" + bare, ""},
+        {"bitcoincash:qpwehj6evdqlsujt45jzdzqmw2y8ahylu:pxvfjkfr", ""},
+        {"bitcoincash: " + bare, ""},
+        {"bitcoincash:qpwe", ""},
+        {"bitcoincash:" + std::string(101, 'q'), ""},
+        {std::string(101, 'q'), ""},
+    };
+    nlohmann::json file = nlohmann::json::array();
+    for (std::size_t i = 0; i < cases.size(); ++i)
+        file.push_back({{"hash", hash_of(static_cast<unsigned>(0x90 + i))}, {"miner", cases[i].first}});
+    const auto parsed = fbi::parse(file.dump());
+    ASSERT_EQ(parsed.rows.size(), cases.size());
+    for (std::size_t i = 0; i < cases.size(); ++i)
+        EXPECT_EQ(parsed.rows[i].miner, cases[i].second) << "miner '" << cases[i].first << "'";
+}
+
 // ── The import waits for the header chain ────────────────────────────────────
 // Rows are imported only once the chain can judge them. Before that they wait
 // (nothing is written), and the startup one-shot retries until it is ready.
@@ -705,7 +737,7 @@ TEST(FoundBlockImport, MergedRowsCarryTxCountAndCoinbaseTxid)
 // What an outside operator does against a public node:
 //   curl .../recent_blocks > blocks.json; curl .../recent_merged_blocks > merged.json
 //   --import-found-blocks blocks.json --import-found-blocks merged.json
-// Both dumps are real ones of another node shaped like ltc.voidbind.com's:
+// Both dumps are real ones of another node shaped like a live LTC node's:
 // 6 LTC rows, 2 of them phantoms (stored at the share absheight, never on the
 // chain); 9 DOGE rows 6154761..6454700, the first below the DOGE header
 // chain's checkpoint 6,160,000. Each file gets its summary, then the total;

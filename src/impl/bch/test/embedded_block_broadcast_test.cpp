@@ -93,6 +93,7 @@ int run_coin_peer_pool_checks();        // coin_peer_pool_kat_test.cpp
 int run_relay_admission_checks();       // relay_admission_kat_test.cpp
 int run_coin_pool_driver_checks();      // coin_pool_driver_kat_test.cpp
 int run_found_block_ledger_checks();   // found_block_ledger_kat_test.cpp
+int run_peer_found_block_checks();     // peer_found_block_test.cpp
 int run_explorer_api_checks();         // explorer_api_kat_test.cpp
 int run_best_share_new_work_checks();  // best_share_new_work_test.cpp
 int run_think_best_change_notify_checks();   // think_best_change_notify_test.cpp
@@ -239,6 +240,8 @@ int main() {
 
     // Found-block ledger: found_blocks_db across a restart, --import-found-blocks.
     failures += run_found_block_ledger_checks();
+    // A pool block found by any node: its row, the node hook, the recorder.
+    failures += run_peer_found_block_checks();
     // /api/explorer: explorer.py method parity, off = 404, getblock round trip.
     failures += run_explorer_api_checks();
 

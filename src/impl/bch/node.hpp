@@ -30,6 +30,7 @@
 // Won-block assembly SSOT + the pre-broadcast self-check that refuses to relay
 // a body whose recomputed transaction root disagrees with the solved header.
 #include "coin/reconstruct_won_block.hpp"
+#include "dashboard_found_block.hpp"   // the /recent_blocks row of a pool block
 
 #include <pool/node.hpp>
 #include <pool/sharechain_node.hpp>
@@ -201,6 +202,20 @@ protected:
         std::function<void(const std::vector<unsigned char>& /*block_bytes*/,
                            const std::string& /*block_hex*/)>;
     BlockBroadcastFn m_block_broadcaster;
+
+    // Found-block recorder: the /recent_blocks row of every verified share
+    // that meets the BCH block target, whichever node's miner found it (the
+    // entrypoint records it; set_found_block_recorder). It runs inside
+    // m_on_block_found with the tracker lock held, so it must only hand the
+    // row on (pool_entrypoint.hpp posts it to the io_context). A row made
+    // while no recorder is set (a share verified before the entrypoint sets
+    // it) is held, at most kHeldFoundBlockRows, and handed over when it is.
+    using FoundBlockRecordFn = std::function<void(const bch::dashboard::FoundBlockRow&)>;
+    static constexpr std::size_t kHeldFoundBlockRows = 64;
+    mutable std::mutex m_found_block_mutex;
+    FoundBlockRecordFn m_found_block_recorder;                          // m_found_block_mutex
+    std::deque<bch::dashboard::FoundBlockRow> m_held_found_block_rows;  // m_found_block_mutex
+    bool m_found_block_testnet{false};                                  // set in the ctor
 
     // Thread pool for parallel share_init_verify (SHA256d CPU work).
     // Keeps expensive crypto off the io_context thread.
@@ -453,6 +468,7 @@ public:
             [](uint256, peer_ptr, std::vector<uint256>, uint64_t, std::vector<uint256>){})
     {
         wire_chain_hooks();
+        wire_block_found_hook();
     }
 
     // Reconstruct the full BCH block (header + [coinbase] + other_txs) for
@@ -676,6 +692,7 @@ public:
                              : config->m_testnet  ? "bitcoincash_testnet"
                                                   : "bitcoincash";
         m_storage = std::make_unique<c2pool::storage::SharechainStorage>(net_name);
+        m_found_block_testnet = config->m_testnet || config->m_testnet4;
         load_persisted_shares();
         // Seed best_share_hash()'s busy fallback from the restored verified
         // chain (single-threaded here, no lock needed): otherwise a job built
@@ -684,32 +701,58 @@ public:
 
         // Verified-hash persistence, share removal, and the raw share bytes.
         wire_chain_hooks();
+        wire_block_found_hook();
+    }
 
-        // Wire the in-operation won-block fire path (broadcaster-gate A+B).
-        // A verified share that meets the BCH block target -> reconstruct the
-        // full block -> fire BOTH broadcast paths via the entrypoint-supplied
-        // sink. Mirrors the m_on_share_verified wiring above; the sink itself
-        // is set by the binary entrypoint via set_block_broadcaster().
+    // Wire the in-operation won-block fire path (broadcaster-gate A+B), from
+    // both constructors as wire_chain_hooks().
+    // A verified share that meets the BCH block target -> reconstruct the
+    // full block -> fire BOTH broadcast paths via the entrypoint-supplied
+    // sink. Mirrors the m_on_share_verified wiring above; the sink itself
+    // is set by the binary entrypoint via set_block_broadcaster().
+    void wire_block_found_hook()
+    {
         m_tracker.m_on_block_found = [this](const uint256& share_hash) {
-            if (!m_block_broadcaster) {
-                LOG_WARNING << "[BCH-POOL] won block on share "
-                            << share_hash.GetHex().substr(0, 16)
-                            << " but NO broadcaster sink wired -- block NOT relayed";
-                return;
+            // The pool found a block: it goes out first, and its row follows
+            // in every case (no sink, a block not rebuildable, a throw in the
+            // relay, which then leaves the hook as before). Display only:
+            // record_found_block_row lets nothing out.
+            try {
+                relay_won_block(share_hash);
+            } catch (...) {
+                record_found_block_row(share_hash);
+                throw;
             }
-            auto blk = reconstruct_won_block(share_hash);
-            if (!blk) {
-                LOG_WARNING << "[BCH-POOL] won block on share "
-                            << share_hash.GetHex().substr(0, 16)
-                            << " not yet broadcastable (full block not reconstructable)";
-                return;
-            }
-            LOG_INFO << "[BCH-POOL] won block on share "
-                     << share_hash.GetHex().substr(0, 16)
-                     << " -- firing dual-path broadcast (" << blk->first.size() << " bytes)";
-            m_block_broadcaster(blk->first, blk->second);
+            record_found_block_row(share_hash);
         };
     }
+
+protected:
+    // The won block's relay: the full block rebuilt and fired down both
+    // paths through the entrypoint's sink. Virtual so that a test node can
+    // make it throw.
+    virtual void relay_won_block(const uint256& share_hash)
+    {
+        if (!m_block_broadcaster) {
+            LOG_WARNING << "[BCH-POOL] won block on share "
+                        << share_hash.GetHex().substr(0, 16)
+                        << " but NO broadcaster sink wired -- block NOT relayed";
+            return;
+        }
+        auto blk = reconstruct_won_block(share_hash);
+        if (!blk) {
+            LOG_WARNING << "[BCH-POOL] won block on share "
+                        << share_hash.GetHex().substr(0, 16)
+                        << " not yet broadcastable (full block not reconstructable)";
+            return;
+        }
+        LOG_INFO << "[BCH-POOL] won block on share "
+                 << share_hash.GetHex().substr(0, 16)
+                 << " -- firing dual-path broadcast (" << blk->first.size() << " bytes)";
+        m_block_broadcaster(blk->first, blk->second);
+    }
+
+public:
 
     // INetwork: Pool node does not initiate disconnect — peer connections
     // manage their own lifecycle via close_connection()/error() below.
@@ -825,6 +868,90 @@ public:
     /// LIVE at standup before the run-loop, and is the structural half of the
     /// dual-path evidence (the live VM300 e2e is the behavioural half).
     bool has_block_broadcaster() const { return static_cast<bool>(m_block_broadcaster); }
+
+    /// Wire the found-block recorder (the entrypoint -> record_found_block as
+    /// a sharechain peer's block). Rows held while none was set go to it now,
+    /// oldest first. Call once at startup before run(); idempotent replace.
+    void set_found_block_recorder(FoundBlockRecordFn fn)
+    {
+        std::lock_guard<std::mutex> lk(m_found_block_mutex);
+        m_found_block_recorder = std::move(fn);
+        while (m_found_block_recorder && !m_held_found_block_rows.empty()) {
+            const auto row = std::move(m_held_found_block_rows.front());
+            m_held_found_block_rows.pop_front();
+            hand_found_block_row(row);
+        }
+    }
+
+    /// True while a found-block recorder is wired (cleared at teardown).
+    bool has_found_block_recorder() const
+    {
+        std::lock_guard<std::mutex> lk(m_found_block_mutex);
+        return static_cast<bool>(m_found_block_recorder);
+    }
+
+    /// Rows waiting for a recorder.
+    std::size_t held_found_block_rows() const
+    {
+        std::lock_guard<std::mutex> lk(m_found_block_mutex);
+        return m_held_found_block_rows.size();
+    }
+
+    /// Hand the row of the block share `share_hash` to the recorder, or hold
+    /// it until one is set. Called by m_on_block_found, whose caller holds
+    /// the tracker lock; reads the share in place, copies plain data out.
+    /// Nothing leaves it: the row is display only, and the won block's relay
+    /// comes after it in the same hook.
+    void record_found_block_row(const uint256& share_hash)
+    {
+        try {
+            if (!m_tracker.chain.contains(share_hash))
+                return;
+            std::optional<bch::dashboard::FoundBlockRow> row;
+            m_tracker.chain.get_share(share_hash).invoke([&](auto* s) {
+                if (s)
+                    row = bch::dashboard::row_from_share(share_hash, *s, m_found_block_testnet);
+            });
+            if (!row)
+                return;
+            std::lock_guard<std::mutex> lk(m_found_block_mutex);
+            if (m_found_block_recorder) {
+                hand_found_block_row(*row);
+                return;
+            }
+            if (m_held_found_block_rows.size() >= kHeldFoundBlockRows)
+                m_held_found_block_rows.pop_front();
+            m_held_found_block_rows.push_back(std::move(*row));
+        } catch (const std::exception& e) {
+            LOG_WARNING << "[BCH-POOL] block share " << share_hash.GetHex().substr(0, 16)
+                        << ": its row is not recorded: " << e.what();
+        } catch (...) {
+            LOG_WARNING << "[BCH-POOL] block share " << share_hash.GetHex().substr(0, 16)
+                        << ": its row is not recorded";
+        }
+    }
+
+    /// The recorder call, m_found_block_mutex held; a throw is logged.
+    void hand_found_block_row(const bch::dashboard::FoundBlockRow& row)
+    {
+        try {
+            m_found_block_recorder(row);
+        } catch (const std::exception& e) {
+            LOG_WARNING << "[BCH-POOL] block " << row.share_hash.substr(0, 16)
+                        << ": its row is not recorded: " << e.what();
+        } catch (...) {
+            LOG_WARNING << "[BCH-POOL] block " << row.share_hash.substr(0, 16)
+                        << ": its row is not recorded";
+        }
+    }
+
+    /// Drop the recorder and every held row (teardown).
+    void clear_found_block_recorder()
+    {
+        std::lock_guard<std::mutex> lk(m_found_block_mutex);
+        m_found_block_recorder = nullptr;
+        m_held_found_block_rows.clear();
+    }
 
     /// RAII guard for IO-thread tracker reads.
     /// - IO thread: acquires shared_lock(try_to_lock). Returns falsy if busy.
