@@ -6,7 +6,9 @@
 //   D1 PeerBook: learn / good / failed-backoff / bad (never re-learned) /
 //      cap (a good entry is never displaced by a candidate) / expiry / order;
 //      refused for what an update ends: a good address stays, is asked again
-//      up to once an hour and is not handed out; a stranger goes as a silent one
+//      up to once an hour and is not handed out; a stranger goes as a silent one;
+//      a failed dial while no other link stands sets the pause alone, also
+//      across a restart: the address and its count stay
 //   D2 five nodes, each knowing ONLY node 0: every node ends linked to >= 3
 //      others, learned through FB_ADDR; each of the 6 pairs among n1..n4
 //      holds exactly one link
@@ -232,11 +234,244 @@ static void d1_refused(Checker& C) {
       "D1 refusedstranger: an address never good is out after 8 refused dials (" + std::to_string(n) + ") and may be learned again");
 }
 
+// The book while no other link stands (mark_failed, linked = false), at the default limits, for an address A with every
+// count k it can have (0 to max_fails - 1), good or not. A is dialed whenever it is due, in vain. The pause after the
+// n-th failure in a row is backoff_base_s doubled n - 1 times (5 s, 10 s, ...); it stops at the longest before a drop,
+// the one after max_fails - 1 failures (320 s). A night is max_fails times backoff_cap_s (28,800 s): a pause that went on
+// doubling would stand at that cap, an hour, for most of it.
+static void d1_alone(Checker& C) {
+    std::printf("-- D1 PeerBook: failed dials while no link stands\n");
+    const u64 T = 1'000'000;
+    const std::string A = "198.51.100.1";
+    const PeerBook::Limits lim{};
+    const u64 night = lim.max_fails * lim.backoff_cap_s;
+    const auto pause = [&](u64 n) { return lim.backoff_base_s << (std::min<u64>(n, lim.max_fails - 1) - 1); };
+    // every book here holds A alone
+    const auto due = [](const PeerBook& b, u64 now) { return !b.dial_candidates(1, now, {}).empty(); };
+    // the wait after `t` until A is dialed again (twice the cap: not before that)
+    const auto wait = [&](const PeerBook& b, u64 t) {
+        u64 n = t;
+        while (n < t + 2 * lim.backoff_cap_s && !due(b, n)) ++n;
+        return n - t;
+    };
+    // when A is dialed from `from` on, for `span` s or until it has left the book
+    const auto dial = [&](PeerBook& b, u64 from, u64 span, bool linked) {
+        std::vector<u64> at;
+        for (u64 t = from; t <= from + span && b.contains(A, 1); ++t)
+            if (due(b, t)) {
+                at.push_back(t);
+                b.mark_failed(A, 1, t, linked);
+            }
+        return at;
+    };
+    // between these dials lie the pauses after k + 1, k + 2, ... failures
+    const auto paused = [&](const std::vector<u64>& at, std::uint32_t k) {
+        for (std::size_t i = 1; i < at.size(); ++i)
+            if (at[i] - at[i - 1] != pause(k + i)) return false;
+        return true;
+    };
+    bool held = true, paces = true, loaded = true, counts = true;
+    std::size_t hour = 0;   // from count 0: the dials of the first hour, and the time of max_fails that count
+    u64 eight = 0;
+    for (std::uint32_t k = 0; k < lim.max_fails; ++k)
+        for (const bool good : {true, false}) {
+            PeerBook b;
+            b.learn(A, 1, T, T);
+            if (good) b.mark_good(A, 1, T);
+            for (std::uint32_t i = 0; i < k; ++i) b.mark_failed(A, 1, T);   // these count
+            const std::vector<PeerRecord> was = b.records();
+            b.take_dirty();
+            const std::vector<u64> at = dial(b, T, night, false);
+            held = held && b.contains(A, 1) && b.records() == was && !b.take_dirty();
+            paces = paces && at.size() > lim.max_fails && paused(at, k) && wait(b, at.back()) == pause(lim.max_fails);
+            // this node started again at the end of the night, its network still away for an hour
+            PeerBook s;
+            s.load(b.records(), T + night);
+            const std::vector<u64> on = dial(s, T + night, lim.backoff_cap_s, false);
+            loaded = loaded && s.records() == was && !on.empty() && on.front() == T + night && paused(on, k);
+            // then a link stands and A is dead: both books count on from k
+            for (PeerBook* p : {&b, &s}) {
+                const std::vector<u64> last = dial(*p, T + night + 2 * lim.backoff_cap_s, night, true);
+                counts = counts && !p->contains(A, 1) && last.size() == lim.max_fails - k && paused(last, k);
+                if (k == 0 && !last.empty()) eight = last.back() - last.front();
+            }
+            if (k == 0 && good)
+                for (const u64 t : at) hour += t <= T + lim.backoff_cap_s ? 1 : 0;
+        }
+    C(held, "D1 alone: a night without a link drops no address, good or not, whatever its count, and changes no record");
+    C(paces, "D1 alone: the pauses double as those of failures that count, and stop at the longest before a drop (" +
+                 std::to_string(pause(lim.max_fails)) + " s); from count 0 " + std::to_string(hour) + " dials in the first hour");
+    C(loaded, "D1 alone: saved in the outage and loaded: the same records, a dial at once, then the same pauses");
+    C(counts, "D1 alone: with a link again a dead address is out after the failures its count had left (from 0: " +
+                  std::to_string(lim.max_fails) + " dials in " + std::to_string(eight) + " s)");
+    // a HELLO ends the row of failures, and so does a failure that counts
+    PeerBook e;
+    u64 t = T;
+    const auto fail = [&](bool linked) {
+        e.mark_failed(A, 1, t, linked);
+        const u64 w = wait(e, t);
+        t += w;
+        return w;
+    };
+    e.mark_good(A, 1, t);
+    for (std::uint32_t i = 0; i < lim.max_fails; ++i) fail(false);
+    e.mark_good(A, 1, t);
+    const u64 hello = fail(false);
+    for (std::uint32_t i = 0; i < lim.max_fails; ++i) fail(false);
+    const u64 counted = fail(true), next = fail(false);
+    C(hello == pause(1) && counted == pause(1) && next == pause(2),
+      "D1 alone: after a HELLO, and after a failure that counts, the pauses start from there (" + std::to_string(hello) + ", " +
+          std::to_string(counted) + ", " + std::to_string(next) + " s: 5, 5, 10)");
+    // an address that refuses (mark_refused), its dial's end booked with a link or without, before the refusal or after it
+    const auto refuse = [&](PeerBook& b, u64 at, bool end_first, bool linked) {
+        const auto was = b.answered(A, 1);
+        if (end_first) b.mark_failed(A, 1, at, linked);
+        if (was) b.mark_refused(*was, at);
+        if (!end_first) b.mark_failed(A, 1, at, linked);
+    };
+    PeerBook r[4];
+    for (PeerBook& b : r) b.mark_good(A, 1, T);
+    bool alike = true;
+    u64 t9 = T;
+    for (int n = 0; n < 9; ++n) {
+        std::set<u64> waits;
+        for (int i = 0; i < 4; ++i) {
+            refuse(r[i], t9, i % 2 != 0, i < 2);
+            waits.insert(wait(r[i], t9));
+            alike = alike && r[i].is_good(A, 1) && r[i].records() == r[0].records();
+        }
+        alike = alike && waits.size() == 1;
+        t9 += *waits.begin();
+    }
+    C(alike && t9 - T == 2555, "D1 alone: an address that refuses has the same book and the same next try with a link and without, "
+                               "in both orders (nine dials, the tenth after " + std::to_string(t9 - T) + " s: 2555)");
+    // the same four, silent at the tenth dial and refusing at the next: the pause stays that of the ninth refusal, 5 s
+    // doubled eight times, and the tenth refusal doubles it again
+    std::string then;
+    bool paced = true;
+    for (int i = 0; i < 4; ++i) {
+        r[i].mark_failed(A, 1, t9, i < 2);
+        const u64 w9 = wait(r[i], t9);
+        refuse(r[i], t9 + w9, i % 2 != 0, i < 2);
+        const u64 w10 = wait(r[i], t9 + w9);
+        paced = paced && w9 == (lim.backoff_base_s << 8) && w10 == (lim.backoff_base_s << 9);
+        then += " " + std::to_string(w9) + "/" + std::to_string(w10);
+    }
+    C(paced, "D1 alone: silent after nine refusals and then refusing again, it has the pauses of a refusal, with a link and "
+             "without (" + then + " s: 1280/2560)");
+    // silent without a link for up to max_fails dials, and then it refuses twice: the later of the two waits, in both orders,
+    // and then the wait of a second refusal, for the silence is over. Each dial is booked once: the next failure that counts
+    // is the first one.
+    std::string waits;
+    bool once = true;
+    for (std::uint32_t before = 1; before <= lim.max_fails; ++before) {
+        PeerBook p1, p2;
+        for (PeerBook* p : {&p1, &p2}) {
+            p->mark_good(A, 1, T);
+            for (std::uint32_t i = 0; i < before; ++i) p->mark_failed(A, 1, T, false);
+        }
+        refuse(p1, T, false, false);
+        refuse(p2, T, true, false);
+        const u64 w1 = wait(p1, T), w2 = wait(p2, T);
+        once = once && p1.is_good(A, 1) && p1.records() == p2.records() && w1 == w2 && w1 == pause(before + 1);
+        refuse(p1, T + w1, false, false);
+        refuse(p2, T + w1, true, false);
+        const u64 x1 = wait(p1, T + w1), x2 = wait(p2, T + w1);
+        once = once && p1.records() == p2.records() && x1 == pause(2) && x2 == pause(2);
+        for (PeerBook* p : {&p1, &p2}) {
+            p->mark_failed(A, 1, T + w1 + x1);
+            once = once && p->records()[0].fails == 1;
+        }
+        waits += " " + std::to_string(w1) + "/" + std::to_string(w2) + "+" + std::to_string(x1) + "/" + std::to_string(x2);
+    }
+    C(once, "D1 alone: silent without a link, then refused: kept in both orders, the later of the two next tries (" + waits +
+                " ), and each dial is booked once");
+}
+
+// The order of the dials (dial_candidates) at the default limits, while nobody answers and no failure counts. An address is
+// called by the last sign of its host.
+static void d1_turns(Checker& C) {
+    std::printf("-- D1 PeerBook: the order of the dials\n");
+    const u64 T = 1'000'000;
+    const PeerBook::Limits lim{};
+    const u64 longest = lim.backoff_base_s << (lim.max_fails - 2), night = lim.max_fails * lim.backoff_cap_s;
+    const auto host = [](int i) { return "198.51.100." + std::to_string(i); };
+    // one place for a dial, a look every longest pause: each address is due at each. 3 is on the bootstrap list
+    const auto looks = [&](PeerBook& b, u64 from) {
+        std::string got;
+        for (u64 t = from; t < from + night; t += longest)
+            for (const PeerRecord& r : b.dial_candidates(1, t, {}, {peer_key(host(3), 1)})) {
+                got += r.host.back();
+                b.mark_failed(r.host, r.port, t, false);
+            }
+        return got;
+    };
+    std::string turns;
+    while (turns.size() < night / longest) turns += "123";
+    PeerBook b;
+    b.load({PeerRecord{host(1), 1, T, T, true, 0}, PeerRecord{host(2), 1, T - 1, T - 1, true, 0},
+            PeerRecord{host(3), 1, T, T, false, 0}}, T);
+    const std::string level = looks(b, T);
+    C(level == turns, "D1 turns: with one place two good addresses and one of the list that was never linked are dialed in turn "
+                      "for a night (" + level.substr(0, 9) + "...: 123123123)");
+    // 3 silent for a night while links stood, so that none of its failures counts; then 1 and 2, linked until now, are silent too
+    PeerBook q;
+    q.learn(host(3), 1, T, T);
+    (void)looks(q, T);
+    q.mark_good(host(2), 1, T + night - 1);
+    q.mark_good(host(1), 1, T + night);
+    const std::string behind = looks(q, T + night);
+    C(behind == turns, "D1 turns: the same when the one of the list was silent for a night before the others (" +
+                           behind.substr(0, 9) + "...: 123123123)");
+    // 1 alone in the book, and among more never-linked ones than there are dials in the longest pause; a dial every 5 s
+    const u64 many = 2 * longest / lim.backoff_base_s;
+    std::vector<u64> dialed[2];
+    for (const bool among : {false, true}) {
+        PeerBook p;
+        std::vector<PeerRecord> v{PeerRecord{host(1), 1, T, T, true, 0}};
+        for (u64 i = 1; among && i <= many; ++i)
+            v.push_back(PeerRecord{host(4), static_cast<std::uint16_t>(i), T, T, false, 0});
+        p.load(v, T);
+        for (u64 t = T; t < T + night; t += lim.backoff_base_s)
+            for (const PeerRecord& r : p.dial_candidates(1, t, {})) {
+                p.mark_failed(r.host, r.port, t, false);
+                if (r.host == host(1)) dialed[among ? 1 : 0].push_back(t);
+            }
+    }
+    C(dialed[0].size() > lim.max_fails && dialed[1] == dialed[0],
+      "D1 turns: a good address silent for a night is dialed as soon among " + std::to_string(many) +
+          " never linked ones as without them (" + std::to_string(dialed[1].size()) + " dials: " +
+          std::to_string(dialed[0].size()) + ")");
+    // one of each kind, due together: 1 to 3 good, 2 of them on the list; 4 good, two failures; 5 and 6 never linked; 7 the
+    // same, one failure; 8 refused. And with 9, on the list and never linked
+    const auto order = [&](bool stranger) {
+        std::vector<PeerRecord> v{PeerRecord{host(1), 1, T, T, true, 0},          PeerRecord{host(2), 1, T - 1, T - 1, true, 0},
+                                  PeerRecord{host(3), 1, T - 2, T - 2, true, 0},  PeerRecord{host(4), 1, T, T, true, 2},
+                                  PeerRecord{host(5), 1, T, T, false, 0},         PeerRecord{host(6), 1, T - 2, T - 2, false, 0},
+                                  PeerRecord{host(7), 1, T, T, false, 1},         PeerRecord{host(8), 1, T, T, true, 0}};
+        if (stranger) v.push_back(PeerRecord{host(9), 1, T - 1, T - 1, false, 0});
+        PeerBook p;
+        p.load(v, T);
+        p.mark_refused(*p.answered(host(8), 1), T);
+        std::string got;
+        for (const PeerRecord& r : p.dial_candidates(v.size(), T + longest, {}, {peer_key(host(stranger ? 9 : 2), 1)}))
+            got += r.host.back();
+        return got;
+    };
+    const std::string kinds = order(false), list = order(true);
+    C(kinds == "12345678" && list == "123945678",
+      "D1 turns: with no pause behind them good ones go first, then those never linked, then one that refused, each by its "
+      "failures and the freshest first; one of the list that was never linked goes with the good ones (" + kinds + ", " + list +
+          ": 12345678, 123945678)");
+}
+
 int main() {
     Checker C;
     std::printf("== v37_xmr_relay_discovery_kat ==\n");
     d1_book(C);
     d1_refused(C);
+    d1_alone(C);
+    d1_turns(C);
 
     Rig rig;
     std::printf("-- D2 five nodes, each knowing only node 0\n");

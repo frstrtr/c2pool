@@ -20,7 +20,10 @@
 // is already a --relay-peer is not dialled twice, and a default that is this
 // node itself (its port is the --relay-listen port and its host is the listen
 // host or one of this machine's addresses) is skipped. An unreachable default
-// is redialled with the relay's normal 1..60 s backoff, never fatal. With the
+// is redialled, never fatal: with --relay-discovery on after the pauses of the
+// address book (5 s doubled, up to 320 s; no failed dial drops a default from
+// it), and only while the node has a free place for a link; with it off after
+// the relay's 1..60 s backoff, as a --relay-peer always is. With the
 // relay OFF nothing is dialled (the daemon stays byte-identical to before).
 // No wire change: with --relay-discovery on (the default) the list feeds
 // RelayOptions::seeds (book candidates, good after HELLO, handed out in

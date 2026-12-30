@@ -17,7 +17,10 @@
 //                    the seed list); never good by itself
 //   mark_good()      HELLO ok on a link dialed to that address
 //   mark_failed()    dial failed / link ended before HELLO -> backoff, and
-//                    dropped after max_fails
+//                    dropped after max_fails that count: a failure counts
+//                    only while another link that has said HELLO stands, and
+//                    never against an address of the program's bootstrap list
+//                    (the caller says which: `linked`)
 //   mark_bad()       refused at HELLO (another pool): erased and never
 //                    re-learned (bounded memory of such addresses)
 //   mark_refused()   refused at HELLO for what an update of either node ends
@@ -28,7 +31,9 @@
 //                    node nonce, or it is our listen address): erased, never
 //                    learned / good / dialed / handed out again (bounded)
 //   sample_good()    the FB_ADDR answer: a random sample of good entries
-//   dial_candidates() good first (freshest), then candidates, honouring backoff
+//   dial_candidates() the good and those of the bootstrap list first, in turn
+//                    while none answers, then candidates, honouring backoff;
+//                    those that refused last
 //   expire()         drops stale candidates / stale good entries
 // Bounded: max_entries (evicts the stalest non-good entry first).
 //
@@ -71,7 +76,7 @@ public:
         std::size_t   max_entries = 1024;
         std::uint64_t candidate_ttl_s = 7 * 86400;    // a never-good address unseen this long is dropped
         std::uint64_t good_ttl_s = 30 * 86400;        // a good address unseen this long is dropped
-        std::uint32_t max_fails = 8;                  // consecutive failures before an entry is dropped
+        std::uint32_t max_fails = 8;                  // consecutive failures that count before an entry is dropped
         std::uint64_t backoff_base_s = 5;             // retry after base * 2^(fails-1), capped
         std::uint64_t backoff_cap_s = 3600;
         std::size_t   bad_memory = 1024;              // refused addresses remembered (never re-learned)
@@ -123,10 +128,17 @@ public:
             it = m_e.find(k);
         }
         it->second.r.good = true; it->second.r.fails = 0; it->second.r.last_seen = now; it->second.next_try = 0;
-        it->second.refused = 0; it->second.refused_dial = false;
+        it->second.refused = 0; it->second.refused_dial = false; it->second.alone = 0;
         m_dirty = true;
     }
-    void mark_failed(const std::string& host, std::uint16_t port, std::uint64_t now) {
+    // `linked`: another link that has said HELLO stands, and the address is none
+    // of the program's bootstrap list; the failure counts toward the drop. Without
+    // such a link this node's own network may be away, and a bootstrap address
+    // is the way back to the pool: the failure sets the pause alone, which
+    // doubles as for one that counts, up to the longest there is before a drop.
+    // It drops nothing, the record (what is saved) stays as it was, and the next
+    // one that counts goes on from there.
+    void mark_failed(const std::string& host, std::uint16_t port, std::uint64_t now, bool linked = true) {
         std::lock_guard<std::mutex> lk(m_mtx);
         auto it = m_e.find(peer_key(host, port));
         if (it == m_e.end()) return;
@@ -136,18 +148,24 @@ public:
             e.next_try = std::max(e.next_try, now + backoff_locked(e.refused));
             return;
         }
+        if (!linked) {
+            ++e.alone;
+            e.next_try = now + std::max(backoff_locked(silent_locked(e.r.fails, e.alone)), backoff_locked(e.refused));
+            return;
+        }
+        e.alone = 0;
         if (++e.r.fails >= m_l.max_fails) { m_e.erase(it); m_dirty = true; return; }
         e.next_try = now + std::max(backoff_locked(e.r.fails), backoff_locked(e.refused));
         m_dirty = true;
     }
     // A good address as it stood when the HELLO of a dial to it arrived: the
     // dial's end is not booked then. nullopt: it was never good.
-    struct Answered { PeerRecord r; std::uint32_t refused; };
+    struct Answered { PeerRecord r; std::uint32_t refused; std::uint32_t alone; };
     std::optional<Answered> answered(const std::string& host, std::uint16_t port) const {
         std::lock_guard<std::mutex> lk(m_mtx);
         auto it = m_e.find(peer_key(host, port));
         if (it == m_e.end() || !it->second.r.good) return std::nullopt;
-        return Answered{it->second.r, it->second.refused};
+        return Answered{it->second.r, it->second.refused, it->second.alone};
     }
     // Refused at HELLO for what an update of either node ends. An address that
     // was good (`was`) answered, so it is not silent: its failures start again at
@@ -161,7 +179,8 @@ public:
         const std::string k = peer_key(was.r.host, was.r.port);
         std::lock_guard<std::mutex> lk(m_mtx);
         auto it = m_e.find(k);
-        const bool booked = it == m_e.end() || it->second.r.fails != was.r.fails;   // the dial's end came first
+        const bool booked = it == m_e.end() || it->second.r.fails != was.r.fails
+                            || it->second.alone != was.alone;   // the dial's end came first
         if (it == m_e.end()) {
             Ent back; back.r = was.r;
             if (!put_locked(k, back)) return;
@@ -170,8 +189,10 @@ public:
         Ent& e = it->second;
         e.refused_dial = !booked;
         e.r.fails = 0;
+        e.alone = 0;
         e.refused = was.refused + 1;
-        e.next_try = std::max(e.next_try, now + backoff_locked(std::max(was.r.fails, was.refused) + 1));
+        e.next_try = std::max(e.next_try,
+                              now + backoff_locked(std::max(silent_locked(was.r.fails + 1, was.alone), was.refused + 1)));
         m_dirty = true;
     }
     void mark_bad(const std::string& host, std::uint16_t port) {
@@ -226,24 +247,35 @@ public:
         if (v.size() > n) v.resize(n);
         return v;
     }
-    // Addresses to dial now: good first (freshest first), then candidates
-    // (freshest first), then those that refused; entries in backoff or whose key
-    // is in `skip` are left out.
-    std::vector<PeerRecord> dial_candidates(std::size_t n, std::uint64_t now, const std::set<std::string>& skip) const {
-        std::vector<std::pair<bool, PeerRecord>> v;   // (it refused, the address)
+    // Addresses to dial now: first the good ones and those in `listed` (the keys
+    // of the bootstrap list), then the other candidates, then those that refused;
+    // entries in backoff or whose key is in `skip` are left out. Among each of
+    // these the one whose pause ended first goes first (none since the start or
+    // the last HELLO: before all), so more addresses than places take turns while
+    // none answers, however long each was silent before. Where no pause tells them
+    // apart: the fewest failures, a good one before one of the list, the freshest.
+    std::vector<PeerRecord> dial_candidates(std::size_t n, std::uint64_t now, const std::set<std::string>& skip,
+                                            const std::set<std::string>& listed = {}) const {
+        struct Due { bool refused, first; std::uint64_t since; PeerRecord r; };
+        std::vector<Due> v;
         {
             std::lock_guard<std::mutex> lk(m_mtx);
-            for (const auto& [k, e] : m_e) if (!skip.count(k) && e.next_try <= now) v.emplace_back(e.refused != 0, e.r);
+            for (const auto& [k, e] : m_e) {
+                if (skip.count(k) || e.next_try > now) continue;
+                const bool first = e.r.good || listed.count(k) != 0;
+                v.push_back(Due{e.refused != 0, first, e.next_try, e.r});
+            }
         }
-        std::sort(v.begin(), v.end(), [](const auto& x, const auto& y) {
-            if (x.first != y.first) return y.first;
-            const PeerRecord &a = x.second, &b = y.second;
-            if (a.good != b.good) return a.good;
-            if (a.fails != b.fails) return a.fails < b.fails;
-            return a.last_seen > b.last_seen;
+        std::sort(v.begin(), v.end(), [](const Due& x, const Due& y) {
+            if (x.refused != y.refused) return y.refused;
+            if (x.first != y.first) return x.first;
+            if (x.since != y.since) return x.since < y.since;
+            if (x.r.fails != y.r.fails) return x.r.fails < y.r.fails;
+            if (x.r.good != y.r.good) return x.r.good;
+            return x.r.last_seen > y.r.last_seen;
         });
         std::vector<PeerRecord> out;
-        for (std::size_t i = 0; i < v.size() && i < n; ++i) out.push_back(std::move(v[i].second));
+        for (std::size_t i = 0; i < v.size() && i < n; ++i) out.push_back(std::move(v[i].r));
         return out;
     }
     // Drop stale entries. Returns how many went.
@@ -272,10 +304,16 @@ private:
         std::uint64_t next_try = 0;
         std::uint32_t refused = 0;           // refusals in a row (mark_refused); not saved
         bool          refused_dial = false;  // the end of the refused dial is still to be booked
+        std::uint32_t alone = 0;             // failures since the last that counted (mark_failed); not saved
     };
     // The wait after the n-th failure or refusal in a row; none: 0.
     std::uint64_t backoff_locked(std::uint32_t n) const {
         return n == 0 ? 0 : std::min(m_l.backoff_cap_s, m_l.backoff_base_s << std::min<std::uint32_t>(n - 1, 20));
+    }
+    // The failures in a row that the wait goes by: those that count, and with
+    // `alone` those after them that do not, up to the last before a drop.
+    std::uint32_t silent_locked(std::uint32_t fails, std::uint32_t alone) const {
+        return alone == 0 ? fails : std::min(fails + alone, m_l.max_fails - 1);
     }
     // insert under the cap: evict the stalest non-good entry, else refuse
     // (a full book of good peers is never displaced by an unverified one).

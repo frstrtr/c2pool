@@ -31,9 +31,20 @@ your pool's operator and pass it with `--relay-peer`.
   `--relay-listen` port, on the listen host or on one of the machine's own
   addresses, is skipped. An entry that is also a `--relay-peer` is dialled
   once.
-- An unreachable peer is redialled with backoff and never stops the node
-  (as a seed: the peer book backoff, 5 s doubling, dropped after 8 failures
-  in a row and seeded again at the next start; with discovery off: 1 to 60 s).
+- An unreachable peer is redialled with backoff and never stops the node.
+  A seed is dialled again after 5 s, then after twice as long each time, up
+  to 320 s, while the node has a free place for a link. No failed dial takes
+  it out of the peer book, whether other links stand or not. So a node whose
+  own network was away finds the seeds again by itself, as a rule within six
+  minutes. A seed that was linked before and now turns the node away at its
+  HELLO waits longer, up to an hour; one of another pool is not dialled again
+  before the next start. With discovery off: 1 to 60 s.
+- Any other address leaves the peer book after 8 failed dials in a row while
+  another link stands. Without the list (`--no-relay-bootstrap`, the test
+  networks) give a node a `--relay-peer` outside your own network: that one
+  is dialled as long as the node runs. A plain restart does not replace it:
+  the node saves its peer book, and the addresses that left it are not in
+  the saved one either.
 - At start the node logs one line with the peers it uses:
   `relay: bootstrap ON: dial=... self_skipped=... already_peer=...`.
 
