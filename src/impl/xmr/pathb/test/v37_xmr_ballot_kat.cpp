@@ -16,7 +16,7 @@
 //   decimal, 0 .. 2^15 - 1; vote=0 own no); anything else ignored (no stated
 //   vote, never a refusal); the parsed value through ballot_to_write to the
 //   login reply's vote object; the moved policy helpers: parse_pct_exact /
-//   pct_to_bp (10 bp from "0.1"), a login payee XMR_STD only (the mainnet
+//   pct_to_bp (50 bp from "0.5"), a login payee XMR_STD only (the mainnet
 //   donation address decodes to the K16 author keys).
 // ---------------------------------------------------------------------------
 #include <cstdint>
@@ -182,10 +182,10 @@ int main() {
               "vote=0 from the password: own no in the ballot and the login reply's vote object");
         const pb::BallotChoice none = pb::ballot_to_write(P, g0, 10, release({}), st::parse_vote_pass("x"), false);
         check(none.source == pb::BallotSource::Default, "password x: the default ballot");
-        const pol::ExactPct pct = pol::parse_pct_exact("0.1");
+        const pol::ExactPct pct = pol::parse_pct_exact("0.5");
         check(pct.ok && pol::pct_to_bp(pct) == pb::kDonationBp && pol::pct_to_bp(pol::parse_pct_exact("100")) == 10000
                   && !pol::parse_pct_exact("1.").ok && !pol::parse_pct_exact("-1").ok && !pol::parse_pct_exact("1e2").ok,
-              "--give-author-pct 0.1 -> 10 bp in integers; malformed text refused");
+              "--give-author-pct 0.5 -> 50 bp in integers; malformed text refused");
         const st::LoginPayee lp = st::login_payee(
                 "42QtUEQ6E4v2wtkG2h72osTqZgLo7vtjg4SngeG47AnaaQLUUQrGvPXSuvCmHcRVuPa5xxUU5Mfo6jSEqYYUk34Z1PM1oPF",
                 pb::LaneNet::Mainnet);

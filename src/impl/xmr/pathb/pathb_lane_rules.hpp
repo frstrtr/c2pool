@@ -30,7 +30,7 @@
 //   0x0a n_rule_version       K10     2                                     u8
 //   0x0b w_max_rule_version   K11     2                                     u8
 //   0x0f owner_fee_version    K15     1                                     u8
-//   0x10 donation             K16     give_author_bp 10, author_ref(net)    u16 ref[66]
+//   0x10 donation             K16     give_author_bp 50, author_ref(net)    u16 ref[66]
 //   0x11 payment_groups       K17     1                                     u8
 //   0x12 receipt_size_rule    K18     1                                     u8
 //   0x14 monero_rules_digest  K20     K20 below                             b32
@@ -184,7 +184,7 @@ inline constexpr XmrKeyRef author_ref(LaneNet n) noexcept {
 inline Hash32 author_identity(LaneNet n) { return key_ref_identity(author_ref(n)); }
 
 // K16 default give_author_bp.
-inline constexpr std::uint16_t kDonationBp = 10;
+inline constexpr std::uint16_t kDonationBp = 50;
 
 // ---------------------------------------------------------------------------
 // K20 monero_rules_digest
@@ -753,13 +753,13 @@ inline constexpr Hash32 hash_from_hex(const char* h) noexcept {
 }
 
 inline constexpr Hash32 kGenesisRulesDigestMainnet =
-        hash_from_hex("16db23eac5969f52cc8e82698e5172fd096bf8b7a1175e82545947daee30716e");
+        hash_from_hex("901c8cb32332a718f881eb69a0de807004d79245cc41668e4b0ff99530c61433");
 inline constexpr Hash32 kGenesisRulesDigestTestnet =
-        hash_from_hex("f8881c7eff855408e72908136eabf33b079eb41d60797176c263cf4870a65b56");
+        hash_from_hex("8191841a24161dea499bfda999345cc36d686acde3ff939d3e0b7343251326fa");
 inline constexpr Hash32 kGenesisRulesDigestStagenet =
-        hash_from_hex("bd6fe5d551f307891b43306a1ddcf5c5bd6ab705af14abbd5d61e4641908cfa4");
+        hash_from_hex("60137de743fee55190f7ada2f718ac6b3499f578b05a4676ce4bc44b5a0c6bfa");
 inline constexpr Hash32 kGenesisRulesDigestRegtest =
-        hash_from_hex("3aee6fa74287356095d6092d4bc79c6a3908c5d26cb4e887c185eaac0f6f3af7");
+        hash_from_hex("1ef21bc73a0177d448cb2f0a6cf24d86a42c822d81545c777b3b35e4b880b40b");
 
 inline constexpr Hash32 genesis_rules_digest(LaneNet n) noexcept {
     switch (n) {

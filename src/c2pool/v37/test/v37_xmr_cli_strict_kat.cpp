@@ -33,8 +33,8 @@
 //      strict helpers (C and B rows) and is still REFUSED on mainnet: exit 2
 //      naming the flag, before any file is created.
 //   S  --node-owner-fee-pct + --give-author-pct above 10000 bp (100 + 0.01,
-//      50.01 + 50, 100 + the 0.1 default) is REFUSED at start: exit 2, the
-//      refusal line, no file created.
+//      50.01 + 50, 100 + the 0.5 default) is REFUSED at start: exit 2, the
+//      refusal line (with the default its sum, 10050 bp), no file created.
 //   P  the pool mode with the monerod template source, by default and typed, is
 //      REFUSED at start: exit 2, one line that says what to type, no file
 //      created. Native with daemon-first goes on to the pool mode's own
@@ -735,6 +735,9 @@ void share_sum_rows() {
         check(r.rc == 2, tag + ": exit " + std::to_string(r.rc) + ", want 2");
         check(r.out.find("REFUSED: --node-owner-fee-pct + --give-author-pct") != std::string::npos,
               tag + ": no share-sum refusal line: " + first_line(r.out));
+        if (tail.size() == 2)  // no --give-author-pct: the owner's 100 % is 10000 bp, the program's default 50 bp
+            check(r.out.find(" = 10050 bp, above 10000 bp") != std::string::npos,
+                  tag + ": the program's default give-author share is not 50 bp: " + first_line(r.out));
         check(r.files == 0, tag + ": created " + std::to_string(r.files) + " file(s)");
     }
 }

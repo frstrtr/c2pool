@@ -8,7 +8,8 @@
 // A program from before the pool's first share had a range of its own: the
 // list of rules it sends and what it answers to another program's. Its entry
 // 0x07 holds fresh_max alone (8 bytes), its entries 0x0a and 0x0b the version 1
-// of the pay window's two rules; all else in its list is this program's.
+// of the pay window's two rules, its entry 0x10 the author's default share of
+// that time, 0.1 %; all else in its list is this program's.
 // Test-only.
 // ---------------------------------------------------------------------------
 #pragma once
@@ -28,6 +29,8 @@ inline constexpr std::size_t kOldFreshBytes = 8;
 inline constexpr std::uint8_t kNRuleId = 0x0a;
 inline constexpr std::uint8_t kWMaxId = 0x0b;
 inline constexpr std::uint8_t kOldWindowVersion = 1;  // of both
+inline constexpr std::uint8_t kDonationId = 0x10;
+inline constexpr std::uint16_t kOldDonationBp = 10;  // the first two bytes of 0x10, little-endian
 inline constexpr std::size_t kRulesHead = 3;  // u8 codec | LE16 rules_len
 
 // `block`, a rules block of this program, as the old one sends it.
@@ -38,7 +41,11 @@ inline std::vector<std::uint8_t> old_rules_block(const std::vector<std::uint8_t>
         out.push_back(block[o]);
         out.push_back(static_cast<std::uint8_t>(len));
         const bool window = block[o] == kNRuleId || block[o] == kWMaxId;
-        for (std::size_t i = 0; i < len; ++i) out.push_back(window ? kOldWindowVersion : block[o + 2 + i]);
+        for (std::size_t i = 0; i < len; ++i) {
+            std::uint8_t v = window ? kOldWindowVersion : block[o + 2 + i];
+            if (block[o] == kDonationId && i < sizeof(kOldDonationBp)) v = static_cast<std::uint8_t>(kOldDonationBp >> (8 * i));
+            out.push_back(v);
+        }
     }
     const std::size_t n = out.size() - kRulesHead;
     out[1] = static_cast<std::uint8_t>(n);

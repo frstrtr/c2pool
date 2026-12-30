@@ -370,6 +370,21 @@ inline std::optional<std::string> store_form_line(const StoreHead& head, const P
            " pool genesis, the one given is " + name(id.form) + ": the pool is the same, the start goes on";
 }
 
+// The start's line of a store beside the node's own (`path` its directory, `name` and `ours` the names of the two by
+// store_dir_name). It is not opened, the name alone is read. It begins with the pool: a store of this pool with another
+// digest of the rules was made by a program that has other pool rules, and the line says so. One of our own name was
+// moved aside.
+inline std::string other_store_line(const std::string& path, const std::string& name, const std::string& ours) {
+    const std::size_t pool = ours.find('-') + 1;
+    const bool other_rules =
+            name.compare(0, pool, ours, 0, pool) == 0 && name.compare(0, ours.size(), ours) != 0;
+    return "store: Path B store at " + path + ": " +
+           (other_rules ? "it was made for this pool under other pool rules than this program's, so this node does not go on "
+                          "from it: "
+                        : "") +
+           "not read, never deleted";
+}
+
 // ---------------------------------------------------------------------------
 // K_PCARRIER
 // ---------------------------------------------------------------------------

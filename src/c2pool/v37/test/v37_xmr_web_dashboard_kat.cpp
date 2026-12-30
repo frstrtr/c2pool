@@ -86,7 +86,7 @@ static xweb::XmrWebState fixture(std::uint64_t foreign) {
     s.stratum_host = "127.0.0.1"; s.stratum_port = 7251;
     s.chain_height = 3000; s.network_difficulty = 120000; s.template_height = 3001; s.share_difficulty = 1000;
     s.relay_enabled = true; s.relay_ready = 2; s.relay_conns = 2; s.relay_foreign_receipts = foreign;
-    s.give_author_pct = 0.1; s.owner_fee_pct = 1.5; s.owner_address = kB;
+    s.give_author_pct = 0.5; s.owner_fee_pct = 1.5; s.owner_address = kB;
     s.payout_address = kA;
     s.stratum_connections = 3; s.stratum_active = 2; s.stratum_shares = 45; s.stratum_rejected = 1;
     s.pathb.tip_pos = 120; s.pathb.tip_id_hex = std::string(64, 'd'); s.pathb.cum_work = "123456789";
@@ -189,7 +189,7 @@ int main() {
     CHECK(vs.contains("relay") && vs["relay"].value("ready", 0ULL) == 2ULL && vs["relay"].value("conns", 0ULL) == 2ULL, "/v37_status relay");
     CHECK(vs.contains("stratum") && vs["stratum"].value("port", 0) == 7251 && vs["stratum"].value("host", std::string()) == "127.0.0.1",
           "/v37_status stratum endpoint");
-    CHECK(vs.contains("fee") && near(vs["fee"].value("give_author_pct", -1.0), 0.1) &&
+    CHECK(vs.contains("fee") && near(vs["fee"].value("give_author_pct", -1.0), 0.5) &&
           near(vs["fee"].value("owner_fee_pct", -1.0), 1.5) && vs["fee"].value("owner_address", std::string()) == kB,
           "/v37_status fee: give_author_pct, owner_fee_pct, owner_address");
     CHECK(vs.contains("found") && vs["found"].value("listed", 0ULL) == 2ULL && vs["found"].value("own_index", 0ULL) == 1ULL &&

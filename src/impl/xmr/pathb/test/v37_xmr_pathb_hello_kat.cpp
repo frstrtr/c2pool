@@ -33,7 +33,8 @@
 //   leaf_count(best_tip) only on a bound best tip, a mismatch closes the link
 //   with no strike; a self-connection; the trailer alarm local.
 //   A program whose list lacks the first share's bounds and this one refuse
-//   each other, naming fresh_max.
+//   each other, naming fresh_max; one whose list has 0.1 % as the author's
+//   default share and this one, naming donation.
 // ---------------------------------------------------------------------------
 #include <array>
 #include <cctype>
@@ -68,7 +69,7 @@ const char* kS3Golden = "0901020a01020b0102110101180859003d0022005400190202011d0
 const char* kTlvMainnet =
         "01080a00000000000000020804470000000000000311700800000000000001090000000000000004086000000000000000050801"
         "00000000000000060800000000000000000718" "0200000000000000" "3c00000000000000" "5f00000000000000"
-        "080810000000000000000901020a01020b01020f010110440a"
+        "080810000000000000000901020a01020b01020f0101104432"
         "00104014d413e6ccb14f0ba30999b97c8912a07321d893789b7f149810b7885b2cd7c7b3157741ab68969aeb7fe9ebd4fa3ec5ce"
         "4dcdc7b43249fdb40311cb03779e03110101120101142061affbea4c4ab212b9fbfd8b3a9ae6954840660890df6fca9d8027b8f0"
         "9738f41503031001170101180859003d0022005400190202011d01011e1901418800000000000080d8010000000000c05e0e0000"
@@ -333,7 +334,7 @@ void forbidden_literals() {
 // ---------------------------------------------------------------------------
 // S4w-a: the Path B HELLO
 // ---------------------------------------------------------------------------
-const char* kHelloSha256d = "a569fe94d5298d597d0415f4429fa9381ee23e801cdb3af46e0305dfe1a93a28";
+const char* kHelloSha256d = "f9d889c388c62307883d6c388da6ac655bef71fb7b646d5ab2f808f4150dd0d0";
 // The same HELLO from a program whose list of rules lacks the first share's bounds (483 B).
 const char* kOldHelloSha256d = "04841c4b59ada702437f884e14175c64c32b695302ccd72f2dc5ed59a3359f8a";
 
@@ -460,6 +461,29 @@ void s4wa_hello() {
                       && r.strike == 0 && r.text == "LANE_RULES_MISMATCH refused field=fresh_max" && back == r.text,
               "a program without the first share's bounds and this one refuse each other at HELLO, no strike (" + r.text
                       + " / " + back + ")");
+    }
+
+    // a program whose list has 0.1 % as the author's default share: its HELLO refused here, this one's there; the pool id,
+    // the network and the chain id are the same, the rules' digests are not
+    {
+        pb::PathbLaneRules before = pb::epoch0_lane_rules(pb::LaneNet::Mainnet);
+        before.give_author_bp = pathb_kat::kOldDonationBp;
+        pb::PathbHello theirs = g;
+        theirs.tail.rules = pb::rules_block(before);
+        const std::optional<std::vector<std::uint8_t>> tf = pb::encode_pathb_hello(theirs), of = pb::encode_pathb_hello(ours);
+        const pb::HelloCheck here = tf ? pb::pathb_hello_receive(ours, *tf, unbound, b0, F) : pb::HelloCheck{};
+        const pb::HelloCheck there = of ? pb::pathb_hello_receive(theirs, *of, unbound, b0, F) : pb::HelloCheck{};
+        const std::string named = "LANE_RULES_MISMATCH field=donation ours=";
+        check(pb::rules_digest(before) != pb::rules_digest(pb::epoch0_lane_rules(pb::LaneNet::Mainnet))
+                      && here.verdict == pb::HelloVerdict::Refuse && here.reason == pb::HelloReason::LaneRules
+                      && here.id == pathb_kat::kDonationId && here.strike == 0 && here.text.rfind(named + "3200", 0) == 0
+                      && here.text.find(" theirs=0a00") != std::string::npos,
+              "this program refuses the HELLO of one with 0.1 % for the author in its list, no strike ("
+                      + here.text.substr(0, 44) + ")");
+        check(there.verdict == pb::HelloVerdict::Refuse && there.reason == pb::HelloReason::LaneRules
+                      && there.id == pathb_kat::kDonationId && there.strike == 0 && there.text.rfind(named + "0a00", 0) == 0
+                      && there.text.find(" theirs=3200") != std::string::npos,
+              "... and the program with 0.1 % refuses this one's, no strike (" + there.text.substr(0, 44) + ")");
     }
 
     // mmr_leaf_count: only on a bound best tip; a mismatch closes, no strike

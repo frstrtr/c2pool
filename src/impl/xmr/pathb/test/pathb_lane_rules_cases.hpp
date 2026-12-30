@@ -10,7 +10,8 @@
 //   the trailer); the epoch-0 TLV (279 B) and G per network against the
 //   independent goldens, and against the value frozen at that network's launch
 //   (pathb_epoch0_frozen.hpp); the first share's bounds in it, and a program
-//   without them refused both ways; rules_digest changes when any K value changes; a
+//   without them refused both ways; the author's default share in it, and a program
+//   with the one of before refused; rules_digest changes when any K value changes; a
 //   node whose compiled G differs refuses to start; LANE_RULES_MISMATCH names
 //   the first differing id with both values; unknown / missing / out-of-order
 //   ids and codec byte 1 refused; peers at another epoch_cur accepted; the 29
@@ -68,10 +69,10 @@ inline int run() {
     check(pb::kPathbRulesCodec == 2 && pb::kHelloTrailerBytes == 68, "K22 is the codec byte; epoch_cur travels in the trailer");
 
     // goldens per network
-    const char* G[4] = {"16db23eac5969f52cc8e82698e5172fd096bf8b7a1175e82545947daee30716e",
-                        "f8881c7eff855408e72908136eabf33b079eb41d60797176c263cf4870a65b56",
-                        "bd6fe5d551f307891b43306a1ddcf5c5bd6ab705af14abbd5d61e4641908cfa4",
-                        "3aee6fa74287356095d6092d4bc79c6a3908c5d26cb4e887c185eaac0f6f3af7"};
+    const char* G[4] = {"901c8cb32332a718f881eb69a0de807004d79245cc41668e4b0ff99530c61433",
+                        "8191841a24161dea499bfda999345cc36d686acde3ff939d3e0b7343251326fa",
+                        "60137de743fee55190f7ada2f718ac6b3499f578b05a4676ce4bc44b5a0c6bfa",
+                        "1ef21bc73a0177d448cb2f0a6cf24d86a42c822d81545c777b3b35e4b880b40b"};
     for (int i = 0; i < 4; ++i) {
         const pb::LaneNet n = pb::kLaneNets[i];
         const pb::PathbLaneRules r = pb::epoch0_lane_rules(n);
@@ -158,6 +159,26 @@ inline int run() {
         check(c.verdict == pb::LaneRulesVerdict::Mismatch && c.id == 0x0a
                       && c.text == "LANE_RULES_MISMATCH field=n_rule_version ours=02 theirs=01",
               std::string(pb::lane_net_name(pb::kLaneNets[i])) + ": a program without the second count is refused (" + c.text + ")");
+    }
+    // the author's default share stands in the list (0x10): 50 bp. With the 10 bp of before put back, and nothing else,
+    // the list has the G of before: no other rule is another one. That program and this one are not of one network.
+    const char* G_before[4] = {"16db23eac5969f52cc8e82698e5172fd096bf8b7a1175e82545947daee30716e",
+                               "f8881c7eff855408e72908136eabf33b079eb41d60797176c263cf4870a65b56",
+                               "bd6fe5d551f307891b43306a1ddcf5c5bd6ab705af14abbd5d61e4641908cfa4",
+                               "3aee6fa74287356095d6092d4bc79c6a3908c5d26cb4e887c185eaac0f6f3af7"};
+    for (int i = 0; i < 4; ++i) {
+        const pb::PathbLaneRules now = pb::epoch0_lane_rules(pb::kLaneNets[i]);
+        const std::string net(pb::lane_net_name(pb::kLaneNets[i]));
+        pb::PathbLaneRules before = now;
+        before.give_author_bp = pathb_kat::kOldDonationBp;
+        check(now.give_author_bp == 50 && hx(pb::rules_digest(before)) == G_before[i] && hx(pb::rules_digest(now)) != G_before[i],
+              net + ": the author's default share is 0.5 %, and with 0.1 % in its place the list has the G of before");
+        const pb::LaneRulesCompare c = pb::lane_rules_mismatch(pb::rules_block(now), pb::rules_block(before));
+        check(c.verdict == pb::LaneRulesVerdict::Mismatch && c.id == pathb_kat::kDonationId
+                      && c.text.rfind("LANE_RULES_MISMATCH field=donation ours=3200", 0) == 0
+                      && c.text.find(" theirs=0a00") != std::string::npos,
+              net + ": a program with 0.1 % in its list is refused, the rule named with both values ("
+                      + c.text.substr(0, 44) + ")");
     }
     // regtest: a rig list differing in K30 only computes G at start; any other difference refuses
     pb::PathbLaneRules rig = pb::epoch0_lane_rules(pb::LaneNet::Regtest);

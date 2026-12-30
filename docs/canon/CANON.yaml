@@ -709,7 +709,7 @@ rules:
 
   - id: C26
     title: provable fees
-    statement: 'give-author value in the receipt preimage; the author donation is a weight share floor(work x give_author_bp / 10000) to the author identity, returned to the miners when below the spend floor (C38); no 0-amount marker output; default 0.1 % (10 bp), disclosed in the stratum login reply and the docs, settable to 0; node-owner fee per C19; no fixed per-node fee output; no developer fee floor.'
+    statement: 'give-author value in the receipt preimage; the author donation is a weight share floor(work x give_author_bp / 10000) to the author identity, returned to the miners when below the spend floor (C38); no 0-amount marker output; default 0.5 % (50 bp), disclosed in the stratum login reply and the docs, settable to 0; node-owner fee per C19; no fixed per-node fee output; no developer fee floor.'
     source: 'ref: the:C26'
     ruling: 'ref: the:C26'
     scope: [src/c2pool/v37/xmr/, src/c2pool/v37/main_v37_xmr.cpp, src/impl/xmr/stratum/, src/impl/xmr/receipt/]
@@ -728,12 +728,17 @@ rules:
         type: constant
         pattern: '\bkDonationBp\s*=\s*([0-9]+)'
         scope: xmr_lane_code
-        min: 10
-        max: 10
+        min: 50
+        max: 50
         absent_ok: true
       - name: give-author-default
         type: required
-        pattern: 'static\s+double\s+g_give_author_pct\s*=\s*0\.1\s*;'
+        pattern: 'static\s+double\s+g_give_author_pct\s*=\s*0\.5\s*;'
+        paths: [src/c2pool/v37/main_v37_xmr.cpp]
+        code_only: true
+      - name: give-author-reaches-jobs
+        type: required
+        pattern: '\bnc\.give_author_bp\s*=\s*static_cast<std::uint16_t>\(give_bp\)\s*;'
         paths: [src/c2pool/v37/main_v37_xmr.cpp]
         code_only: true
       - name: give-author-opt-out
@@ -753,7 +758,7 @@ rules:
         code_only: false
       - name: docs-disclosure
         type: required
-        pattern: 'defaults to 0\.1 \(`--give-author-pct 0` opts out\)'
+        pattern: 'defaults to 0\.5 \(`--give-author-pct 0` opts out\)'
         paths: [docs/xmr-lane/RUN-A-NODE.md]
         code_only: false
       - name: fee-kats
@@ -1410,7 +1415,7 @@ lane_constants:
     ref: 'the:K15'
   - id: K16
     name: author donation
-    value: 'give_author_bp 0..10000; default 10 bp; the author identity; p + give_author_bp <= 10000 (STRIKE; 10000 valid)'
+    value: 'give_author_bp 0..10000; default 50 bp; the author identity; p + give_author_bp <= 10000 (STRIKE; 10000 valid)'
     kind: ruling
     state: ruled
     ref: 'the:K16'
@@ -1482,7 +1487,7 @@ lane_constants:
     ref: 'the:C-DOM'
   - id: C-RD
     name: rules_digest and the genesis digest G
-    value: 'rules_digest(e) = sha256d("c2pool-v37-xmr-lane-rules-v1" || u8 codec || LE16 rules_len || TLV), 28-byte domain, no terminator; codec = K22 = 2; TLV entries u8 id | u8 len | value, id = the K number, ascending; K01-K08, L, GRACE, TIMEOUT u64; K07 u64 x 3: fresh_max, then the least and the most on position 0; versions and small counts u8; basis points u16; K16 u16 + author_ref[66]; K20 32 B; epoch 0: TLV 279 B, preimage 310 B; G = rules_digest(0) per network: mainnet 16db23eac5969f52cc8e82698e5172fd096bf8b7a1175e82545947daee30716e, testnet f8881c7eff855408e72908136eabf33b079eb41d60797176c263cf4870a65b56, stagenet bd6fe5d551f307891b43306a1ddcf5c5bd6ab705af14abbd5d61e4641908cfa4, regtest computed at start from the rig K30 values (default set = mainnet values: 3aee6fa74287356095d6092d4bc79c6a3908c5d26cb4e887c185eaac0f6f3af7)'
+    value: 'rules_digest(e) = sha256d("c2pool-v37-xmr-lane-rules-v1" || u8 codec || LE16 rules_len || TLV), 28-byte domain, no terminator; codec = K22 = 2; TLV entries u8 id | u8 len | value, id = the K number, ascending; K01-K08, L, GRACE, TIMEOUT u64; K07 u64 x 3: fresh_max, then the least and the most on position 0; versions and small counts u8; basis points u16; K16 u16 + author_ref[66]; K20 32 B; epoch 0: TLV 279 B, preimage 310 B; G = rules_digest(0) per network: mainnet 901c8cb32332a718f881eb69a0de807004d79245cc41668e4b0ff99530c61433, testnet 8191841a24161dea499bfda999345cc36d686acde3ff939d3e0b7343251326fa, stagenet 60137de743fee55190f7ada2f718ac6b3499f578b05a4676ce4bc44b5a0c6bfa, regtest computed at start from the rig K30 values (default set = mainnet values: 1ef21bc73a0177d448cb2f0a6cf24d86a42c822d81545c777b3b35e4b880b40b)'
     kind: chain
     state: ruled
     ref: 'the:C-RD'
