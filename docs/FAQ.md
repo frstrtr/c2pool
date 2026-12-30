@@ -189,8 +189,8 @@ would be 0, 1 satoshi moves from the largest payout). The payouts below the
 cut are in no output.
 
 `--solo` and `--custodial` are disabled in this release: c2pool-ltc refuses
-to start in them (their blocks were invalid: the coinbase had no room for
-the miners' extranonce). Use the integrated (default) mode.
+to start in them (none of their blocks has been tested against a daemon).
+Use the integrated (default) mode.
 
 ---
 

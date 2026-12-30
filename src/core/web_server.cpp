@@ -1462,7 +1462,7 @@ MiningInterface::build_coinbase_parts(
     // Count outputs: [segwit?] + PPLNS + OP_RETURN
     size_t num_outputs = outputs.size();
     if (!witness_commitment_hex.empty()) ++num_outputs;
-    if (!ref_hash_hex.empty()) ++num_outputs;
+    ++num_outputs;
 
     // Varint-encode output count
     if (num_outputs < 0xfd)
@@ -1501,13 +1501,12 @@ MiningInterface::build_coinbase_parts(
     // Script = 6a(OP_RETURN) + 28(PUSH_40) + ref_hash(32) + nonce(8)
     // Total script = 42 bytes = 0x2a
     // The nonce(8) bytes are filled by en1+en2 (between coinb1 and coinb2)
-    if (!ref_hash_hex.empty()) {
-        coinb1 << encode_le64(0);   // 0 satoshis
-        coinb1 << "2a";             // script length = 42
-        coinb1 << "6a28";           // OP_RETURN + PUSH_40
-        coinb1 << ref_hash_hex;     // 32 bytes = 64 hex chars
-        // nonce (8 bytes) = en1+en2 goes HERE (between coinb1 and coinb2)
-    }
+    // Without a ref_hash the 32 bytes are zero: en1+en2 always need this place.
+    coinb1 << encode_le64(0);   // 0 satoshis
+    coinb1 << "2a";             // script length = 42
+    coinb1 << "6a28";           // OP_RETURN + PUSH_40
+    coinb1 << (ref_hash_hex.empty() ? std::string(64, '0') : ref_hash_hex);  // 32 bytes = 64 hex chars
+    // nonce (8 bytes) = en1+en2 goes HERE (between coinb1 and coinb2)
 
     // coinb2 is just locktime
     std::string coinb2 = "00000000";
@@ -2467,7 +2466,7 @@ void MiningInterface::refresh_work()
                 witness_commitment = compute_p2pool_witness_commitment_hex(witness_root);
             }
 
-            // Build fallback coinbase (without OP_RETURN, for non-p2pool or initial work)
+            // Build fallback coinbase (zero ref_hash, for non-p2pool or initial work)
             // — only from a valid split (never a burn output).
             if (pplns_valid)
                 cb_parts = build_coinbase_parts(wd.m_data, coinbase_value, pplns_outputs,

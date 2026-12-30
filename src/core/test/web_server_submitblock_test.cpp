@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -661,6 +662,33 @@ TEST(RecentBlockDedup, ConcurrentMarksAreSafeAndBounded)
     EXPECT_LE(present, CAP) << "bound violated: more than kRecentSubmitCap entries retained";
     EXPECT_EQ(present, CAP) << "1600 distinct marks > cap: exactly kRecentSubmitCap must remain";
     EXPECT_TRUE(any_final_present) << "the globally last mark can never be evicted";
+}
+
+// The coinbase built without a ref_hash: the miner's 8 extranonce bytes, which
+// go between coinb1 and coinb2, are the end of the last output.
+TEST(GlobalCoinbase, TheExtranonceIsInsideTheLastOutput)
+{
+    Fixture f;
+    f.mi.set_pplns_fn([](const uint256&, const uint256&, uint64_t subsidy, const std::vector<unsigned char>&)
+                          -> std::map<std::vector<unsigned char>, double> {
+        return {{std::vector<unsigned char>(25, 0x51), static_cast<double>(subsidy)}};
+    });
+    f.mi.set_best_share_hash_fn([] { return uint256::ZERO; });
+    for (const bool segwit : {false, true}) {
+        SCOPED_TRACE(segwit ? "segwit" : "no segwit");
+        if (segwit) f.node.work_data["rules"] = nlohmann::json::array({"segwit"});
+        f.mi.refresh_work();
+        const auto [coinb1, coinb2] = f.mi.get_coinbase_parts();
+        ASSERT_GT(coinb1.size(), 84u);
+        // Version, input count, null prevout and index (82 characters), the scriptSig, the sequence.
+        const std::string outputs = coinb1.substr(84 + 2 * std::stoul(coinb1.substr(82, 2), nullptr, 16) + 8);
+        // With segwit the 38-byte witness commitment is the first output.
+        const size_t before = 2 + 2 * ((segwit ? 8 + 1 + 38 : 0) + 8 + 1 + 25);
+        ASSERT_GT(outputs.size(), before);
+        EXPECT_EQ(outputs.substr(0, 2), segwit ? "03" : "02") << "the payout, the OP_RETURN, the witness commitment";
+        EXPECT_EQ(outputs.substr(before), "0000000000000000" "2a" "6a28" + std::string(64, '0'));
+        EXPECT_EQ(coinb2, "00000000");
+    }
 }
 
 } // namespace

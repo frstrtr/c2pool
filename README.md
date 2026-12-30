@@ -834,9 +834,8 @@ c2pool has four operating modes. The default is a full P2P pool — no flags req
 | **Sharechain** | `--sharechain` | yes | *(no mining)* | P2P relay node only |
 
 > **`--solo` and `--custodial` are disabled (since v0.2.11.1):** c2pool-ltc
-> refuses to start in them. Their coinbase has no room for the miners'
-> extranonce, so every block they found was invalid while the shares were
-> accepted. Use the integrated (default) mode.
+> refuses to start in them. No block built in them has been tested against a
+> daemon. Use the integrated (default) mode.
 
 Legacy `--standalone` mode (minimal stratum + RPC daemon, no embedded node) is available for backwards compatibility.
 
@@ -2919,7 +2918,7 @@ cd build && ctest --output-on-failure -j$(nproc)
 | VARDIFF | Working |
 | Payout / PPLNS | Working |
 | Authority message blobs (V36) | Working |
-| Solo / Custodial modes | Disabled since v0.2.11.1, still in v0.2.12.12.2 (`c2pool-ltc` refuses to start: their blocks were invalid); not yet fixed |
+| Solo / Custodial modes | Disabled since v0.2.11.1, still in v0.2.12.12.2 (`c2pool-ltc` refuses to start: their blocks were invalid); the coinbase is fixed since, their blocks are untested |
 | Test suite | About 6,500 test cases across about 970 suites |
 
 > **Need a pool running today?** Use the
