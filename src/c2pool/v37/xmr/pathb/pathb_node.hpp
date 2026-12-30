@@ -1652,6 +1652,10 @@ public:
         std::uint64_t no_body = 0;
         std::vector<Hash32> gap{};  // NodeEventResult::gap, gap_h
         std::uint64_t gap_h = 0;
+        // A released carrier that waits again: its cause, and the digest it stands under in the deferred store. The caller
+        // may take it out in the hold in which it takes this result, and run it as a frame of its sender.
+        std::optional<Missing> cause{};
+        Hash32 digest{};
     };
     std::vector<DrainedResult> take_drained() { return std::exchange(drained_, {}); }
     // The receipts the switches by the journal and the adoptions put back into the pending set, in that order, since the last
@@ -4847,6 +4851,10 @@ private:
                     drained_.push_back(DrainedResult{f.peer, r.action, r.admit.row, r.admit.verdict, r.omitted, r.repended,
                                                      r.lost, r.admit.strike, f.id, r.object, f.src, r.no_body, r.gap,
                                                      r.gap_h});
+                    if (r.action == NodeAction::Parked) {
+                        drained_.back().cause = r.admit.missing;
+                        drained_.back().digest = f.digest;
+                    }
                     if (!f.solicited && (r.action == NodeAction::Placed || r.action == NodeAction::SideBranch ||
                                          r.action == NodeAction::Switched || r.action == NodeAction::JoinerPath))
                         placed_released_.push_back(PlacedRelease{f.peer, 1 + fresh});  // its first placement (P-15)
