@@ -340,7 +340,7 @@ public:
             why = "refusing to resume over an unconfirmed anchor";
             return false;
         }
-        if (!index_.load_snapshot(image, why)) return false;
+        if (!index_.load_snapshot(image, why, anchor())) return false;   // the anchor's rows go under it
         const auto t = index_.tip();
         std::lock_guard<std::mutex> lk(mu_);
         booted_       = true;
@@ -348,6 +348,20 @@ public:
         stats_.why    = "resumed from snapshot at height "
                       + std::to_string(t ? t->height : 0) + "; no genesis seed owed";
         return true;
+    }
+
+    // What a resume says of the difficulty rows under the anchor; "" when the anchor file was not asked for them.
+    std::string rows_words() const {
+        const AnchorBundle* a = anchor();
+        const std::string   n = std::to_string(a ? a->difficulty_window.size() : 0);
+        switch (index_.rows_under()) {
+            case ChainIndex::RowsUnder::Image: break;
+            case ChainIndex::RowsUnder::AnchorFile: return "the " + n + " rows under the anchor are the anchor file's";
+            case ChainIndex::RowsUnder::FileDiffers:
+                return "the anchor file's " + n + " rows do not go with the snapshot: its own window stays, a side block near "
+                       "the anchor may not be judged, and this node may not be able to join a young pool";
+        }
+        return {};
     }
 
     bool booted() const {

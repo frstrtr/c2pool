@@ -2558,6 +2558,7 @@ private:
                 + "; starting from the " + (cfg_.boot == BootMode::Anchor ? "confirmed anchor" : "genesis"));
             return true;
         }
+        note_rows_differ_();
         if (!tip_ok) {
             note_("[snapshot] ALARM: resumed index tip " + std::to_string(idx_h)
                 + " != output-set overlay tip " + std::to_string(set_h)
@@ -2572,7 +2573,7 @@ private:
             + ", frontier " + std::to_string(outputs_.frontier())
             + ", spent " + std::to_string(outputs_.spent_count())
             + "); no re-IBD -- ring resolution "
-            + (outputs_.resolution_enabled() ? "intact" : "disabled (the boot's own posture)"));
+            + (outputs_.resolution_enabled() ? "intact" : "disabled (the boot's own posture)") + rows_end_());
         return true;
     }
 
@@ -2638,6 +2639,7 @@ private:
             note_("[snapshot] REFUSED: " + load_why + "; image sha256 " + anchor_codec::to_hex(bind) + fallback);
             return;
         }
+        note_rows_differ_();
         // The pair was captured at one tip and bound by digest, so the resumed
         // index tip must be the overlay's. If it somehow is not, the index can
         // no longer be un-resumed: ring resolution was disabled above (every
@@ -2656,7 +2658,7 @@ private:
             + " bytes) + output-set overlay (" + blocks_held_(" post-anchor blocks")
             + ", frontier " + std::to_string(outputs_.frontier())
             + ", spent " + std::to_string(outputs_.spent_count())
-            + "); no re-walk from the anchor -- ring resolution intact");
+            + "); no re-walk from the anchor -- ring resolution intact" + rows_end_());
     }
 
     // The sync telemetry's edge lines (verify thread): a no-progress raise or
@@ -2711,6 +2713,14 @@ private:
         const std::uint64_t base = index_.anchor_height();   // the resumed view's base row
         std::lock_guard<std::mutex> lk(rec_mu_);
         resumed_ = true; resumed_base_ = base; resumed_tip_ = tip;
+    }
+    // A loaded image whose anchor file does not go with it: said before the line that says how the load ended.
+    void note_rows_differ_() {
+        if (index_.rows_under() == ChainIndex::RowsUnder::FileDiffers) note_("[snapshot] " + boot_.rows_words());
+    }
+    // The end of a RESUMED line: that the rows under the anchor are the anchor file's.
+    std::string rows_end_() const {
+        return index_.rows_under() == ChainIndex::RowsUnder::AnchorFile ? "; " + boot_.rows_words() : std::string();
     }
 
     // COLD-BOOT-2 (D4a): a snapshot save is reported where the operator reads,
