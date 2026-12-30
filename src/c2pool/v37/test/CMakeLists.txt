@@ -1061,11 +1061,18 @@ if (BUILD_TESTING)
     #   accepted flag (the parse loop, apply_native_node_flag, the repo rig/doc
     #   invocations) still parses. Every row that a broken build could turn into
     #   a live run is pinned to regtest on 127.0.0.1 port 1; no real network.
+    #   Its L rows run the daemon as a pool node of its own, which needs RandomX:
+    #   where the daemon is built with it (the condition and the definition of
+    #   c2pool-v37-xmr in src/c2pool/CMakeLists.txt), a daemon that says it has
+    #   none is a failure; elsewhere the rows say that they were not run.
     #   Listed in both build.yml --target lists.
     if (TARGET c2pool-v37-xmr)
         add_executable(v37_xmr_cli_strict_kat v37_xmr_cli_strict_kat.cpp)
         target_compile_features(v37_xmr_cli_strict_kat PRIVATE cxx_std_20)
         target_include_directories(v37_xmr_cli_strict_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
+        if (XMR_BUILD_RANDOMX AND TARGET randomx)
+            target_compile_definitions(v37_xmr_cli_strict_kat PRIVATE V37_XMR_O2_WITH_RANDOMX)
+        endif()
         add_dependencies(v37_xmr_cli_strict_kat c2pool-v37-xmr)
         add_test(NAME v37_xmr_cli_strict_kat
                  COMMAND v37_xmr_cli_strict_kat $<TARGET_FILE:c2pool-v37-xmr>)

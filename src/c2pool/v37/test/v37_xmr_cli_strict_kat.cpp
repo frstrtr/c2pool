@@ -45,6 +45,11 @@
 //      --relay-peer is not dialled twice; the node itself (the --relay-listen
 //      port on the listen host or on one of its own addresses) is skipped;
 //      --help lists --no-relay-bootstrap and the flag parses (a C row).
+//   L  the program runs as a pool node of its own on regtest (--native-solo),
+//      twice, each time until its first status block: as it is, its lane is
+//      open; with its pool's store refusing the first write, the block says
+//      that the node's data is broken, and the serve loop has closed the lane
+//      for that cause alone.
 //
 // NETWORK SAFETY. Every invocation that a broken build could turn into a live
 // run carries `--network regtest --rpc-host 127.0.0.1 --rpc-port 1 --zmq-port 1`
@@ -52,10 +57,18 @@
 // real network, never the default ports. The T/K/X/C rows (which include
 // flags that dial peers or seed nodes) run only once H has shown this binary
 // knows --version. Each child is killed after a bounded wait.
+// The L rows are live runs on purpose, on regtest: --native-solo dials nobody,
+// and the miners' port is any free one of 127.0.0.1. They too run only once H
+// has shown --version. A pool node does not end by itself, so on Linux every
+// child ends with this test, also when the test itself is killed.
 // ---------------------------------------------------------------------------
 
 #include <poll.h>
 #include <signal.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -63,6 +76,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -90,9 +104,18 @@ void check(bool ok, const std::string& what) {
 struct Run {
     int         rc = -1;          // exit status, or 128+signal
     bool        timed_out = false;
+    bool        seen = false;     // Live::until came
     std::string out;              // stdout + stderr, interleaved
     double      secs = 0;
     std::size_t files = 0;        // entries created under the scratch HOME/cwd
+    std::uintmax_t store_log = 0; // the bytes of the log file of its pool's store (0: no store)
+};
+
+// A child that goes on by itself: `until`, once in its output, ends it. `file_most`: the most bytes a file of its may have;
+// a write past it fails and the child goes on.
+struct Live {
+    std::string until;
+    rlim_t      file_most = RLIM_INFINITY;
 };
 
 std::string g_bin;
@@ -113,7 +136,7 @@ std::string join(const std::vector<std::string>& v) {
     return s;
 }
 
-Run run(const std::vector<std::string>& args, int timeout_ms) {
+Run run(const std::vector<std::string>& args, int timeout_ms, const Live& live = {}) {
     Run r;
     std::string tmpl = g_tmp_root + "/v37-cli-strict-kat.XXXXXX";
     std::vector<char> buf(tmpl.begin(), tmpl.end());
@@ -124,9 +147,14 @@ Run run(const std::vector<std::string>& args, int timeout_ms) {
     int pfd[2];
     if (::pipe(pfd) != 0) { r.out = "pipe failed"; return r; }
     const auto t0 = std::chrono::steady_clock::now();
+    [[maybe_unused]] const pid_t test = ::getpid();
     const pid_t pid = ::fork();
     if (pid == 0) {
         ::setpgid(0, 0);
+#if defined(__linux__)
+        // the second question: the test may have ended before the first took hold
+        if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != test) ::_exit(126);
+#endif
         ::dup2(pfd[1], 1);
         ::dup2(pfd[1], 2);
         ::close(pfd[0]);
@@ -134,6 +162,12 @@ Run run(const std::vector<std::string>& args, int timeout_ms) {
         if (::chdir(home.c_str()) != 0) ::_exit(126);
         ::setenv("HOME", home.c_str(), 1);
         ::unsetenv("XDG_DATA_HOME");
+        if (live.file_most != RLIM_INFINITY) {
+            struct rlimit most;
+            if (::signal(SIGXFSZ, SIG_IGN) == SIG_ERR || ::getrlimit(RLIMIT_FSIZE, &most) != 0) ::_exit(126);
+            most.rlim_cur = live.file_most;
+            if (::setrlimit(RLIMIT_FSIZE, &most) != 0) ::_exit(126);
+        }
         std::vector<char*> av;
         av.push_back(const_cast<char*>(g_bin.c_str()));
         for (const auto& a : args) av.push_back(const_cast<char*>(a.c_str()));
@@ -161,9 +195,10 @@ Run run(const std::vector<std::string>& args, int timeout_ms) {
         }
         if (!exited && ::waitpid(pid, &status, WNOHANG) == pid) exited = true;
         if (exited && eof) break;
+        if (!live.until.empty() && r.out.find(live.until) != std::string::npos) { r.seen = true; break; }
     }
     if (!exited) {
-        r.timed_out = true;
+        r.timed_out = !r.seen;
         ::kill(-pid, SIGKILL);
         ::kill(pid, SIGKILL);
         ::waitpid(pid, &status, 0);
@@ -172,8 +207,13 @@ Run run(const std::vector<std::string>& args, int timeout_ms) {
     r.secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     r.rc = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
     std::error_code ec;
-    for (auto it = fs::recursive_directory_iterator(home, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+    for (auto it = fs::recursive_directory_iterator(home, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
         ++r.files;
+        if (it->path().extension() != ".log" || it->path().string().find("pathb_db") == std::string::npos) continue;
+        std::error_code es;
+        const std::uintmax_t bytes = it->file_size(es);
+        if (!es) r.store_log = std::max(r.store_log, bytes);
+    }
     fs::remove_all(home, ec);
     return r;
 }
@@ -804,6 +844,76 @@ void bootstrap_rows() {
     check(h.out.find("--no-relay-bootstrap") != std::string::npos, "R: --help does not list --no-relay-bootstrap");
 }
 
+// ---------------------------------------------------------------------------
+// L -- the lane of the serve loop, in the running program.
+//
+// The program is a pool node of its own: --native-solo has no peer and no daemon, its Monero chain is the genesis block
+// (height 0, so the pool's starting block too), and with no launch order it waits at the pool's first position. Its first
+// pass prints the lane's line, if the lane closes, and then the first status block; the child is ended when that block's
+// "switches" line is there, which comes after the block's ALARM line.
+//   1  as it is: no line says that the lane closed. The store has had one write, the one that begins it; its log file
+//      holds that write alone, so the file's size is what the write takes.
+//   2  a file may have one byte less than that. What is written before it is smaller (LevelDB's own first files, the
+//      launch sign), so the store opens; its first write does not fit, and from there on the node's data is broken. The
+//      block's ALARM says so by itself, whatever the lane does. The lane closes for that cause and no other. It is the
+//      last of the seven flags that the loop hands to its lane state: one of them left out anywhere, and the line names
+//      another cause or is not there.
+// How long a start took is printed. A child that has not come to its block is ended, and its row is red, after the longest
+// that the program itself waits at its start: --native-ready-timeout, given here with its default, once for the Monero
+// chain and once more for the weights at its tip.
+// A pool node needs RandomX. Only a program that says it was built without it leaves the rows unrun, and only where the
+// build has none: with RandomX in the build (V37_XMR_O2_WITH_RANDOMX, set for this test on the program's own condition)
+// that word is a failure. A verifier that is switched off or does not start is one everywhere: the program ends before its
+// first block, and the row names its last line.
+// ---------------------------------------------------------------------------
+void lane_rows() {
+    const std::string ready_s = "120";
+    const int most_ms = 2 * std::stoi(ready_s) * 1000;
+    const std::vector<std::string> args = safe({
+        "--native-solo", "--arm-order", "p2p-first", "--xmr-template-source", "native", "--randomx",
+        "--pool-genesis-height", "0", "--native-txpool-warm-timeout-ms", "0", "--native-ready-timeout", ready_s,
+        "--stratum-bind-host", "127.0.0.1", "--stratum-port", "0", "--status-every", "5"});
+    const std::string block = "\n  switches: re-pended=", alarm = "\n  ALARM: store-poisoned(", lane = "\nlane SUSPEND: causes=";
+    const auto has = [](const Run& r, const std::string& s) { return r.out.find(s) != std::string::npos; };
+    // the line that begins with `s` (a new line and the words); empty: none
+    const auto line = [](const Run& r, const std::string& s) {
+        const std::size_t at = r.out.find(s);
+        return at == std::string::npos ? std::string() : first_line(r.out.substr(at + 1));
+    };
+    const auto how = [](const Run& r) {
+        const std::size_t end = r.out.find_last_not_of('\n');
+        const std::string s = r.out.substr(0, end == std::string::npos ? 0 : end + 1);
+        return "exit " + std::to_string(r.rc) + ", its last line: " + s.substr(s.rfind('\n') + 1);
+    };
+
+    const Run sound = run(args, most_ms, Live{block});
+    if (sound.rc == 3 && has(sound, "randomx is compiled-out")) {
+#if defined(V37_XMR_O2_WITH_RANDOMX)
+        check(false, "L: this build has RandomX, and the program says that it has none: " + how(sound));
+#else
+        std::printf("L rows NOT RUN: this build has no RandomX, so the program runs no pool node\n");
+#endif
+        return;
+    }
+    check(sound.seen, "L: a pool node of its own on regtest does not come to its first status block: " + how(sound));
+    check(!has(sound, lane) && !has(sound, alarm),
+          "L: the lane of a node that waits for its pool's chain is closed: " + line(sound, lane) + line(sound, alarm));
+    check(sound.store_log > 1, "L: the store of that node has no first write in its log file");
+    if (!sound.seen || sound.store_log <= 1) return;
+
+    const Run broken = run(args, most_ms, Live{block, static_cast<rlim_t>(sound.store_log - 1)});
+    std::printf("L: the store's first write takes %llu bytes; the first status block after %.1f s, and %.1f s with that "
+                "write refused: %s\n",
+                static_cast<unsigned long long>(sound.store_log), sound.secs, broken.secs, line(broken, lane).c_str());
+    check(broken.seen, "L: a node whose store refused its first write does not come to its first status block: " + how(broken));
+    check(has(broken, alarm), "L: a node whose store refused its first write does not say in its first status block that its "
+                              "data is broken");
+    const std::string closed = line(broken, lane);
+    check(closed.rfind("lane SUSPEND: causes=broken-data (", 0) == 0,
+          "L: the serve loop does not close the lane of a node whose data is broken for that cause alone: " +
+              (closed.empty() ? std::string("no line says that the lane closed") : closed));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -819,6 +929,8 @@ int main(int argc, char** argv) {
 
     const bool knows_version = help_rows();
     version_rows();
+    if (knows_version) lane_rows();
+    else std::printf("L rows SKIPPED: this binary does not list --version\n");
     bad_rows();
     bootstrap_rows();
     if (knows_version) { table_rows(); rig_rows(); fuse_rows(); share_sum_rows(); template_source_rows(); }

@@ -173,6 +173,10 @@ if (BUILD_TESTING)
     # coin-level derivation.
     target_sources(v37_xmr_pathb_miner_tx_kat PRIVATE
             v37_xmr_pathb_miner_tx_author.cpp)
+    # v37_xmr_pathb_node_kat: a test-only TU counts what a call of the asked record
+    # touches (askcost).
+    target_sources(v37_xmr_pathb_node_kat PRIVATE
+            v37_xmr_pathb_ask_count.cpp)
     # xmr_carrier_timestamp_kat scans the Path B headers for a clock read;
     # v37_xmr_pathb_hello_kat scans them for the forbidden N-rule / reserve literals.
     target_compile_definitions(xmr_carrier_timestamp_kat PRIVATE
