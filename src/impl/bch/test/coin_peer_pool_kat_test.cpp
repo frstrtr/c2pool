@@ -21,6 +21,16 @@
 //     dropped.
 //   WonBlockReachesEveryPeer: broadcast_block writes the block to all 20
 //     handshaked peers.
+//   WonBlockRelayIsReportedPerPeer: each handshaked peer's part in a won
+//     block's relay reaches the block_relayed hook (written / returned false /
+//     threw); the rows then carry the five reputation fields, kept by the mask.
+//   WonBlockRelayWithoutAHookIsUnchanged: no hook, the relay as before.
+//   SinglePeerRelayIsReported: the single transport's leg through
+//     guarded_dual_broadcast's p2p_outcome (returned / threw / no sink).
+//   WonBlockRelayIsReportedAfterTheLastPeer: by the order of the calls, every
+//     peer's relay_block comes before the first report.
+//   SinglePeerReportFollowsBothLegs: by the order of the calls, P2P, then
+//     submitblock, then the report.
 //   ConnectedMeansHandshaked: the connected report (the peer manager's
 //     notify_connected) comes at the handshake, once; a dial alone is not.
 //   RealDialReportsEachDial: the host's own dial (a real driver per slot)
@@ -83,6 +93,7 @@
 #include <chrono>
 #include <ctime>
 #include <functional>
+#include <filesystem>
 #include <future>
 #include <mutex>
 #include <iostream>
@@ -91,8 +102,10 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
+#include <unistd.h>   // getpid
 
 #include "../coin/bchn_anchor_record.hpp"
 #include "../coin/coin_peer_manager.hpp"
@@ -133,6 +146,7 @@ struct PoolConfig {
 struct FakePeer;
 std::map<std::string, FakePeer*> g_peers;
 std::vector<std::string> g_dial_order;
+std::vector<std::string>* g_call_log = nullptr;   // when set: "relay <key>" per relay_block call
 
 struct FakePeer final : PoolPeer {
     std::string key;
@@ -144,6 +158,8 @@ struct FakePeer final : PoolPeer {
     int getheaders = 0;
     std::atomic<int> relayed{0};   // written on the io thread in the daemon test
     std::chrono::steady_clock::time_point relayed_at{};
+    bool relay_refuses = false;   // relay_block returns false (not written)
+    bool relay_throws = false;    // relay_block throws
     FakePeer(std::string k, PoolPeerHooks h) : key(std::move(k)), hooks(std::move(h))
     {
         g_peers[key] = this;
@@ -157,9 +173,13 @@ struct FakePeer final : PoolPeer {
     void send_getheaders(const std::vector<uint256>&, const uint256&) override { ++getheaders; }
     bool relay_block(const std::vector<unsigned char>&) override
     {
+        if (g_call_log)
+            g_call_log->push_back("relay " + key);
+        if (relay_throws)
+            throw std::runtime_error("link closed");
         relayed_at = std::chrono::steady_clock::now();   // before the count it is read after
         ++relayed;
-        return hs;
+        return hs && !relay_refuses;
     }
     void request_block(const uint256& h) override { blocks_asked.push_back(h); }
     void request_tx(const uint256&) override {}
@@ -443,6 +463,204 @@ void WonBlockReachesEveryPeer()
     for (auto& [k, p] : g_peers)
         got += p->relayed;
     CHECK(got == 20);
+}
+
+// A won block's relay, peer by peer (BasicCoinPeerPoolHost::block_relayed,
+// wired as the daemon wires it to BchCoinPeerManager::record_block_relay):
+// written, returned false, threw; a peer without a handshake is not asked
+// and not reported; the same bytes again are not resent and not reported.
+// The rows then carry the five fields, which the page's mask keeps.
+void WonBlockRelayIsReportedPerPeer()
+{
+    boost::asio::io_context ioc;   // never run
+    // Its own directory: the manager saves there at its end.
+    const auto dir = std::filesystem::temp_directory_path()
+                     / ("bch_pool_kat_relay_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    bch::coin::BchCoinPeerManager mgr(ioc, "BCH", dir.string(), bch::coin::BchPeerManagerConfig{});
+    const auto eps = endpoints(4, 50);
+    for (const auto& ep : eps)
+        mgr.add_discovered_peer(ep.to_net_service());
+    std::vector<std::pair<std::string, bool>> reports;
+    Rig r(4, eps, Rec::time, 0, {}, false, [&](bch::coin::BchPoolWiring<PoolConfig>& w) {
+        w.block_relayed = [&](const std::string& k, bool written) {
+            reports.emplace_back(k, written);
+            mgr.record_block_relay(k, written);
+        };
+    });
+    r.pool->tick();
+    r.handshake_all(Rec::height);
+    advance(1);
+    r.pool->tick();
+    CHECK(r.pool->live_count() == 4);
+    const std::string k_ok = eps[0].to_string(), k_false = eps[1].to_string(),
+                      k_throw = eps[2].to_string(), k_nohs = eps[3].to_string();
+    FakePeer* pf = peer(k_false);
+    FakePeer* pt = peer(k_throw);
+    FakePeer* pn = peer(k_nohs);
+    CHECK(pf && pt && pn);
+    if (!pf || !pt || !pn)
+        return;
+    pf->relay_refuses = true;
+    pt->relay_throws = true;
+    pn->hs = false;
+    const std::vector<unsigned char> bytes(200, 0x5b);
+    CHECK(r.pool->broadcast_block(bytes) == 1);
+    std::map<std::string, bool> got(reports.begin(), reports.end());
+    CHECK(reports.size() == 3);
+    CHECK(got.count(k_ok) && got[k_ok]);
+    CHECK(got.count(k_false) && !got[k_false]);
+    CHECK(got.count(k_throw) && !got[k_throw]);
+    CHECK(!got.count(k_nohs));
+    CHECK(r.pool->broadcast_block(bytes) == 1);   // within the dedup window: not resent
+    CHECK(reports.size() == 3);
+
+    // The rows of the three handshaked peers, as sync_status() builds them.
+    pn->hs = true;
+    r.pool->tick();
+    const auto live = r.pool->rows();
+    auto rows = btc::coin::coin_peer_rows(live, {});
+    std::vector<std::string> keys;
+    for (const auto& row : live)
+        keys.push_back(row.addr);
+    bch::coin::add_peer_reputation(rows.peers, keys, mgr.reputation_snapshot());
+    core::mask_coin_peer_rows(rows.peers);
+    CHECK(rows.peers.size() == 4);
+    for (size_t i = 0; i < keys.size() && i < rows.peers.size(); ++i) {
+        const auto& p = rows.peers[i];
+        CHECK(p.value("protected", true) == false);
+        CHECK(p.contains("score"));
+        CHECK(p.value("source", std::string()) == "addr_crawl");
+        if (keys[i] == k_ok) {
+            CHECK(p.value("sent", -1) == 1 && p.value("success_pct", -1.0) == 100.0);
+        } else if (keys[i] == k_false || keys[i] == k_throw) {
+            CHECK(p.value("sent", -1) == 1 && p.value("success_pct", -1.0) == 0.0);
+        } else {
+            CHECK(p.value("sent", -1) == 0 && !p.contains("success_pct"));
+        }
+        CHECK(p.value("addr", std::string()) != keys[i]);   // the address is masked
+    }
+}
+
+// With no block_relayed hook (BTC's and DGB's pools set none) the relay is
+// as before: the same count, each peer asked once, nothing else called.
+void WonBlockRelayWithoutAHookIsUnchanged()
+{
+    const auto eps = endpoints(3, 60);
+    Rig r(3, eps, Rec::time, 0);
+    r.pool->tick();
+    r.handshake_all(Rec::height);
+    advance(1);
+    r.pool->tick();
+    FakePeer* p0 = peer(eps[0].to_string());
+    FakePeer* pf = peer(eps[1].to_string());
+    FakePeer* pt = peer(eps[2].to_string());
+    CHECK(p0 && pf && pt);
+    if (!p0 || !pf || !pt)
+        return;
+    pf->relay_refuses = true;
+    pt->relay_throws = true;
+    const std::vector<unsigned char> bytes(200, 0x5c);
+    CHECK(r.pool->broadcast_block(bytes) == 1);
+    CHECK(p0->relayed == 1);
+    CHECK(pf->relayed == 1);
+    CHECK(pt->relayed == 0);
+    CHECK(r.pool->live_count() == 3);   // a throwing peer is not dropped by the relay
+}
+
+// The pool reports after the last peer has the block: read by the order of
+// the calls, every relay_block comes before the first report, so a report
+// that waits or throws never holds back the next peer. A report that throws
+// stops neither the other reports nor the count.
+void WonBlockRelayIsReportedAfterTheLastPeer()
+{
+    const auto eps = endpoints(3, 70);
+    std::vector<std::string> calls;
+    int reports = 0;
+    Rig r(3, eps, Rec::time, 0, {}, false, [&](bch::coin::BchPoolWiring<PoolConfig>& w) {
+        w.block_relayed = [&](const std::string& k, bool) {
+            calls.push_back("report " + k);
+            if (++reports == 1)
+                throw std::runtime_error("report");
+        };
+    });
+    r.pool->tick();
+    r.handshake_all(Rec::height);
+    advance(1);
+    r.pool->tick();
+    CHECK(r.pool->live_count() == 3);
+    g_call_log = &calls;
+    const std::vector<unsigned char> bytes(200, 0x5d);
+    size_t sent = 0;
+    try {
+        sent = r.pool->broadcast_block(bytes);
+    } catch (...) {
+        CHECK(false);   // a report that throws stays inside broadcast_block
+    }
+    g_call_log = nullptr;
+    CHECK(sent == 3);
+    CHECK(calls.size() == 6);
+    for (size_t i = 0; i < calls.size(); ++i)
+        CHECK(calls[i].rfind(i < 3 ? "relay " : "report ", 0) == 0);
+    for (size_t i = 0; i < 3 && i + 3 < calls.size(); ++i)
+        CHECK(calls[i + 3] == "report " + calls[i].substr(6));
+}
+
+// The single transport reports after BOTH legs: read by the order of the
+// calls, P2P, then submitblock, then the report; also when the relay threw,
+// and a report that throws changes neither leg nor the result.
+void SinglePeerReportFollowsBothLegs()
+{
+    std::vector<std::string> calls;
+    const auto relay = [&calls] { calls.push_back("p2p"); };
+    const auto submit = [&calls] { calls.push_back("rpc"); return true; };
+    const std::function<void(bool)> note = [&calls](bool w) {
+        calls.push_back(w ? "report written" : "report not written");
+    };
+    auto ok = bch::coin::guarded_dual_broadcast(true, relay, true, submit, note);
+    CHECK(ok.p2p_sent && ok.rpc_ok);
+    CHECK((calls == std::vector<std::string>{"p2p", "rpc", "report written"}));
+    calls.clear();
+    auto thrown = bch::coin::guarded_dual_broadcast(
+        true, [&calls] { calls.push_back("p2p"); throw std::runtime_error("link closed"); }, true,
+        submit, note);
+    CHECK(!thrown.p2p_sent && thrown.rpc_ok);
+    CHECK((calls == std::vector<std::string>{"p2p", "rpc", "report not written"}));
+    calls.clear();
+    const std::function<void(bool)> bad = [&calls](bool) {
+        calls.push_back("report");
+        throw std::runtime_error("report");
+    };
+    auto still = bch::coin::guarded_dual_broadcast(true, relay, true, submit, bad);
+    CHECK(still.p2p_sent && still.rpc_ok && std::string(still.landed_first) == "p2p");
+    CHECK((calls == std::vector<std::string>{"p2p", "rpc", "report"}));
+}
+
+// The single-transport leg (guarded_dual_broadcast's p2p_outcome): true when
+// the relay returned, false when it threw; not heard without a P2P sink; a
+// report that throws changes nothing.
+void SinglePeerRelayIsReported()
+{
+    std::vector<bool> heard;
+    const std::function<void(bool)> note = [&heard](bool w) { heard.push_back(w); };
+    int rpc = 0;
+    auto submit = [&rpc] { ++rpc; return true; };
+    auto ok = bch::coin::guarded_dual_broadcast(true, [] {}, true, submit, note);
+    CHECK(ok.p2p_sent && ok.rpc_ok);
+    CHECK(heard.size() == 1 && heard[0]);
+    auto thrown = bch::coin::guarded_dual_broadcast(
+        true, [] { throw std::runtime_error("link closed"); }, true, submit, note);
+    CHECK(!thrown.p2p_sent && thrown.rpc_ok);
+    CHECK(heard.size() == 2 && !heard[1]);
+    auto none = bch::coin::guarded_dual_broadcast(false, [] {}, true, submit, note);
+    CHECK(!none.p2p_sent && none.rpc_ok);
+    CHECK(heard.size() == 2);
+    const std::function<void(bool)> bad = [](bool) { throw std::runtime_error("report"); };
+    auto still = bch::coin::guarded_dual_broadcast(true, [] {}, true, submit, bad);
+    CHECK(still.p2p_sent && still.rpc_ok && std::string(still.landed_first) == "p2p");
+    CHECK(rpc == 4);
+    auto plain = bch::coin::guarded_dual_broadcast(true, [] {}, false, submit);   // no report
+    CHECK(plain.p2p_sent && rpc == 4);
 }
 
 void ConnectedMeansHandshaked()
@@ -1202,6 +1420,20 @@ void DaemonRelayedTxReachesTheMempool()
 }
 } // namespace
 
+// A case with its name on the output: "[OK] <name>" or "[FAIL] <name>" (an
+// exception fails it and is not passed on).
+void named_case(const char* name, void (*fn)())
+{
+    const int before = failures;
+    try {
+        fn();
+    } catch (const std::exception& e) {
+        std::cerr << "FAIL: exception: " << e.what() << " @ coin_peer_pool_kat_test.cpp\n";
+        ++failures;
+    }
+    std::cout << (failures == before ? "[OK] " : "[FAIL] ") << name << "\n";
+}
+
 int run_coin_peer_pool_checks()
 {
     failures = 0;
@@ -1211,6 +1443,11 @@ int run_coin_peer_pool_checks()
     HeadersFailingPowDoNotMoveTheTip();
     StalledPeerIsRotatedOut();
     WonBlockReachesEveryPeer();
+    named_case("CoinPeerPool.WonBlockRelayIsReportedPerPeer", WonBlockRelayIsReportedPerPeer);
+    named_case("CoinPeerPool.WonBlockRelayWithoutAHookIsUnchanged", WonBlockRelayWithoutAHookIsUnchanged);
+    named_case("CoinPeerPool.SinglePeerRelayIsReported", SinglePeerRelayIsReported);
+    named_case("CoinPeerPool.WonBlockRelayIsReportedAfterTheLastPeer", WonBlockRelayIsReportedAfterTheLastPeer);
+    named_case("CoinPeerPool.SinglePeerReportFollowsBothLegs", SinglePeerReportFollowsBothLegs);
     ConnectedMeansHandshaked();
     RealDialReportsEachDial();
     ManagerStampsTheDial();

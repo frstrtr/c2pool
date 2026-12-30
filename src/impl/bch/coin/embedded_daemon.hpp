@@ -1101,6 +1101,22 @@ public:
         // always-fire submitblock fallback (silent won-block drop + runtime
         // removal of the external-daemon fallback). A throwing RPC submit =
         // no-ack that never masks a P2P win. Same contract as NMC #468.
+        // The single peer's part in the relay is counted for
+        // /broadcaster_status (its score and the dial plan stay as they are).
+        // Setting the count up never stops the relay: if it throws, this block
+        // is not counted and both legs run as before.
+        std::function<void(bool)> p2p_outcome;
+        try {
+            if (m_peer_mgr) {
+                if (const auto peer = connected_peer())
+                    p2p_outcome = [this, key = peer->to_string()](bool written) {
+                        m_peer_mgr->record_block_relay(key, written);
+                    };
+            }
+        } catch (...) {
+            p2p_outcome = {};
+            LOG_WARNING << "[EMB-BCH] won-block relay count not set up -- this block is not counted.";
+        }
         BlockBroadcast r = guarded_dual_broadcast(
             m_node.has_p2p(),
             [&] {
@@ -1123,7 +1139,8 @@ public:
                                  "external daemon did not confirm the block down this path.";
                 }
                 return ok;
-            });
+            },
+            p2p_outcome);
 
         if (m_node.has_p2p() && !r.p2p_sent)
             LOG_WARNING << "[EMB-BCH] won-block: P2P leg present but did not send (threw) -- "
@@ -1373,13 +1390,23 @@ public:
     /// target_height = the peer-advertised tip raised by the single embedded
     /// peer's startingheight, peers = that peer's version metadata (BCH's
     /// embedded transport is single-peer -- 0-or-1 rows, never a fabricated
-    /// getpeerinfo table).
+    /// getpeerinfo table). With the peer manager (--coin-p2p-discover) each
+    /// connected row also carries its reputation fields
+    /// (bch_peer_reputation_json), read without waiting on the manager.
     nlohmann::json sync_status() {
         const uint32_t hh = ibd_synced_height();
         uint32_t th = m_chain.peer_tip_height();
         nlohmann::json peers = nlohmann::json::array();
         if (m_coin_pool) {
-            auto rows = btc::coin::coin_peer_rows(m_coin_pool->rows(), {});
+            const auto live = m_coin_pool->rows();
+            auto rows = btc::coin::coin_peer_rows(live, {});
+            if (m_peer_mgr) {
+                std::vector<std::string> keys;
+                keys.reserve(live.size());
+                for (const auto& r : live)
+                    keys.push_back(r.addr);
+                add_peer_reputation(rows.peers, keys, m_peer_mgr->reputation_snapshot());
+            }
             th = std::max(th, rows.max_start_height);
             nlohmann::json s = nlohmann::json::object();
             s["header_height"] = hh;
@@ -1397,6 +1424,10 @@ public:
                 {"conntime", p2p->peer_uptime_sec()},
                 {"connected", true},
             });
+            if (m_peer_mgr) {
+                if (const auto peer = connected_peer())
+                    add_peer_reputation(peers, {peer->to_string()}, m_peer_mgr->reputation_snapshot());
+            }
         }
         nlohmann::json s = nlohmann::json::object();
         s["header_height"] = hh;
@@ -1539,6 +1570,9 @@ private:
             w.connected = [this](const std::string& k) { m_peer_mgr->notify_connected(k); };
             w.disconnected = [this](const std::string& k) { m_peer_mgr->notify_disconnected(k); };
             w.dial_failed = [this](const std::string& k) { m_peer_mgr->notify_dial_failed(k); };
+            w.block_relayed = [this](const std::string& k, bool written) {
+                m_peer_mgr->record_block_relay(k, written);
+            };
         }
         w.on_headers = [this](const std::vector<BlockHeaderType>& hs) { m_node.new_headers.happened(hs); };
         w.on_block_announced = [this](const uint256& h) { m_node.new_block.happened(h); };

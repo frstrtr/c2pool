@@ -477,6 +477,10 @@ struct BasicCoinPeerPoolHost {
     std::function<void(const std::string&)> connected;
     std::function<void(const std::string&)> disconnected;
     std::function<void(const std::string&)> dial_failed;
+    /// Each handshaked peer's part in a won block's relay (optional): its key
+    /// and whether relay_block wrote the block (false: it returned false or
+    /// threw). Unset: nothing is reported and the relay is as before.
+    std::function<void(const std::string& key, bool written)> block_relayed;
     /// The header chain.
     std::function<bool(const uint256&)>      has_header;
     std::function<std::vector<uint256>()>    locator;
@@ -615,17 +619,21 @@ public:
             }
         }
         size_t live = 0, sent = 0;
+        std::vector<std::pair<std::string, bool>> outcomes;   // reported after the last peer
         for (auto& [key, s] : m_slots) {
             if (!s->peer->handshaked())
                 continue;
             ++live;
+            bool written = false;
             try {
-                if (s->peer->relay_block(block_bytes))
-                    ++sent;
+                written = s->peer->relay_block(block_bytes);
             } catch (const std::exception& e) {
                 LOG_WARNING << m_tag << " won block relay to coin peer " << key
                             << " failed: " << e.what();
             }
+            if (written)
+                ++sent;
+            outcomes.emplace_back(key, written);
         }
         m_relayed[hash] = {t, sent};
         if (live == 0)
@@ -634,6 +642,18 @@ public:
         else
             LOG_INFO << m_tag << " won block relayed to " << sent << "/" << live
                      << " pooled coin peers (" << block_bytes.size() << " bytes)";
+        // The report runs only after every peer has the block, so no peer's
+        // relay waits on the count of another.
+        if (m_host.block_relayed) {
+            for (const auto& [key, written] : outcomes) {
+                try {
+                    m_host.block_relayed(key, written);
+                } catch (const std::exception& e) {
+                    LOG_WARNING << m_tag << " won block relay report for " << key
+                                << " failed: " << e.what();
+                }
+            }
+        }
         return sent;
     }
 

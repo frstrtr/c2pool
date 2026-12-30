@@ -124,6 +124,13 @@ struct BchPeerInfo
     int                 connection_successes{0};
     int                 blocks_relayed{0};
 
+    // Won blocks relayed to this peer since the start: written to its link,
+    // or not written (the relay returned false or threw). Shown on
+    // /broadcaster_status only: compute_score() never reads them and they
+    // are not saved.
+    int                 block_relays_written{0};
+    int                 block_relays_not_written{0};
+
     std::string key() const { return address.to_string(); }
 
     void record_success()
@@ -227,6 +234,53 @@ struct BchPeerInfo
         return s;
     }
 };
+
+inline const char* bch_peer_source_name(BchPeerInfo::Source s)
+{
+    switch (s) {
+    case BchPeerInfo::Source::coind:      return "coind";
+    case BchPeerInfo::Source::addr_crawl: return "addr_crawl";
+    case BchPeerInfo::Source::manual:     return "manual";
+    case BchPeerInfo::Source::dns_seed:   return "dns_seed";
+    case BchPeerInfo::Source::fixed_seed: return "fixed_seed";
+    }
+    return "unknown";
+}
+
+/// The reputation fields of one coin peer row on /broadcaster_status, in the
+/// shape of the merged lanes' peer_reputation_json(): protected, score (not
+/// for a protected peer), source, sent (won blocks relayed: written + not
+/// written) and success_pct (the written share, one decimal; only once sent).
+inline nlohmann::json bch_peer_reputation_json(const BchPeerInfo& p)
+{
+    nlohmann::json r = nlohmann::json::object();
+    r["protected"] = p.is_protected;
+    if (!p.is_protected)
+        r["score"] = p.compute_score();
+    r["source"] = bch_peer_source_name(p.source);
+    const int sent = p.block_relays_written + p.block_relays_not_written;
+    r["sent"] = sent;
+    if (sent > 0)
+        r["success_pct"] = std::round(1000.0 * p.block_relays_written / sent) / 10.0;
+    return r;
+}
+
+/// Add each live row's reputation fields: `peers[i]` is the row of the peer
+/// keyed `keys[i]` (coin_peer_rows() puts the live rows first, in order). A
+/// row whose key the snapshot lacks is left as it is.
+inline void add_peer_reputation(nlohmann::json& peers, const std::vector<std::string>& keys,
+                                const std::map<std::string, nlohmann::json>& reputation)
+{
+    if (!peers.is_array())
+        return;
+    for (size_t i = 0; i < keys.size() && i < peers.size(); ++i) {
+        const auto it = reputation.find(keys[i]);
+        if (it == reputation.end() || !peers[i].is_object())
+            continue;
+        for (const auto& [k, v] : it->second.items())
+            peers[i][k] = v;
+    }
+}
 
 // ─── Peer manager configuration ──────────────────────────────────────────────
 struct BchPeerManagerConfig
@@ -544,6 +598,39 @@ public:
             // re-drawing the dead target (mirrors dashd Attempt()).
             m_addrman.attempt(peer->address);
         }
+    }
+
+    /// One won block's relay to a peer: written to its link or not. Counts
+    /// only; the peer's score and the dial plan stay as they are.
+    void record_block_relay(const std::string& key, bool written)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_peers.find(key);
+        if (it == m_peers.end())
+            return;
+        if (written)
+            ++it->second.block_relays_written;
+        else
+            ++it->second.block_relays_not_written;
+    }
+
+    /// bch_peer_reputation_json() of every known peer, by peer key. Read from
+    /// the HTTP thread: it never waits on m_mutex. When m_mutex is busy it
+    /// returns the last snapshot it took (empty before the first one).
+    std::map<std::string, nlohmann::json> reputation_snapshot() const
+    {
+        std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            std::lock_guard<std::mutex> cache_lock(m_reputation_cache_mutex);
+            return m_reputation_cache;
+        }
+        std::map<std::string, nlohmann::json> out;
+        for (const auto& [key, peer] : m_peers)
+            out.emplace(key, bch_peer_reputation_json(peer));
+        lock.unlock();
+        std::lock_guard<std::mutex> cache_lock(m_reputation_cache_mutex);
+        m_reputation_cache = out;
+        return out;
     }
 
     /// Record broadcast success for a peer.
@@ -1428,6 +1515,9 @@ private:
     int  m_emergency_attempt{0};      // consecutive-attempt counter n (backoff key)
 
     mutable std::mutex m_mutex;
+    /// reputation_snapshot()'s last result, for a read that finds m_mutex busy.
+    mutable std::mutex m_reputation_cache_mutex;
+    mutable std::map<std::string, nlohmann::json> m_reputation_cache;
     /// Bucketed new/tried address DB (dashd CAddrMan port). mutable:
     /// draws and samples only permute internal iteration state, and the
     /// DB carries its own lock (always taken AFTER m_mutex, never the
