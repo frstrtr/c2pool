@@ -14,11 +14,11 @@ job and is then removed.
 ## Limits per container
 
 - `--cpus 12 --memory 80g --memory-swap 80g --pids-limit 16384` (memory = 48 GB of work plus the RAM-backed `_work`).
-- `_work` is a 32 GB tmpfs and `/tmp` an 8 GB tmpfs. `BUILD_J=12`.
+- `_work` is a 32 GB tmpfs and `/tmp` an 8 GB tmpfs. `BUILD_J=12`, `HEAVY_TEST_J=10` (tests at once in the sanitizer legs).
 - `--cap-drop ALL`, `no-new-privileges`, user uid 1001; no docker socket, no host path, no restart policy, `--rm`.
 - The shared ccache is a 30 GB tmpfs volume (`dl360-ct-ccache`, `CCACHE_MAXSIZE=28G`). The conan cache is a disk volume (`dl360-ct-conan`, one `CONAN_HOME` per runner name).
 
-The CPU, memory, pids, `_work` and ccache sizes are environment variables of `dl360-ct.sh` (`CPUS`, `MEM`, `PIDS`, `WORK_TMPFS`, `CCACHE_SIZE`); the 8 GB `/tmp` is fixed in the script, and `CCACHE_MAXSIZE` in the `Dockerfile`.
+The CPU, memory, pids, `_work` and ccache sizes are environment variables of `dl360-ct.sh` (`CPUS`, `HEAVY_TEST_J`, `MEM`, `PIDS`, `WORK_TMPFS`, `CCACHE_SIZE`); the 8 GB `/tmp` is fixed in the script, and `CCACHE_MAXSIZE` in the `Dockerfile`.
 
 ## Nothing starts on its own
 

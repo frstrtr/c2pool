@@ -20,6 +20,7 @@ set -euo pipefail
 
 IMAGE="${IMAGE:-c2pool-ci-runner:24.04}"
 CPUS="${CPUS:-12}"
+HEAVY_TEST_J="${HEAVY_TEST_J:-10}"  # tests at once in the sanitizer legs (build.yml: 8 when unset)
 MEM="${MEM:-80g}"                 # 48 GB working + 32 GB _work tmpfs (charged to the cgroup)
 WORK_TMPFS="${WORK_TMPFS:-32g}"
 PIDS="${PIDS:-16384}"
@@ -37,7 +38,7 @@ common_args() {  # $1 = container name
        --tmpfs "/tmp:rw,exec,nosuid,nodev,size=8g,mode=1777" \
        -v "$CCACHE_VOL:$RUNNER_HOME/.cache/ccache" \
        -v "$CONAN_VOL:$RUNNER_HOME/.conan2-ci" \
-       -e BUILD_J="$CPUS"
+       -e BUILD_J="$CPUS" -e HEAVY_TEST_J="$HEAVY_TEST_J"
 }
 
 case "${1:-}" in
