@@ -46,14 +46,15 @@
 //       to two silence timeouts in place of 10 s, so a silence would come
 //       first. The link goes, it is dialled again, and the share that stood
 //       behind the frames reaches the held node
-//   L10 THE KINDS in the status line of the long holds: a prune step, an own
-//       share and a header page that each take longer than kLongHoldMs (by
-//       one keepalive). The prune step is a function that returns what a prune
-//       returns; the other two hash in the hold, and the test's hash sleeps:
-//       an own share whose job names no seed, and the page of one header that
-//       a node of the same pool gets when it dials later. A chain of held
-//       shares, a walked branch and a chain taken over have no leg here: this
-//       rig cannot make their work last without a count of shares of its own
+//   L10 THE KINDS in the status line of the long holds: a prune step and an
+//       own share that each take longer than kLongHoldMs (by one keepalive).
+//       The prune step is a function that returns what a prune returns; the
+//       own share, whose job names no seed, hashes in the hold, and the test's
+//       hash sleeps. The page of one header that a node of the same pool gets
+//       when it dials later is no long hold: its hash, as slow, is made
+//       before the page is judged. A chain of held shares, a walked branch
+//       and a chain taken over have no leg here: this rig cannot make their
+//       work last without a count of shares of its own
 //   L11 TWO LINKS during a hold, one whose reader waits, one whose path dies:
 //       the second one is dropped before the hold ends, the first one stays
 //   L12 A HELLO THAT WAITS for a hold of two silence timeouts, a PING behind
@@ -473,7 +474,7 @@ static void l10_kinds(Checker& C) {
     C(Z->start() && wait_until([&] { return Z->best_pos() == 1 && Z->best() == X->best(); }, 20000ms),
       "L10 feed: Z dials X and takes its share, headers first");
     const auto [nh, mh] = long_holds(*Z, "header-page");
-    C(nh >= 1 && mh >= kLong, "L10 a header page is counted as one: " + Z->r().holds_line());
+    C(nh == 0 && mh == 0, "L10 a header page whose hash is slow is no long hold: " + Z->r().holds_line());
 }
 
 static void l11_two_links(Checker& C) {
